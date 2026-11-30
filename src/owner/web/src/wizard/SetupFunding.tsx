@@ -1,0 +1,469 @@
+import {chainName} from '../console/ChainIcon';
+import {UtilityButton} from "./UtilityButton";
+import {useEffect,useRef,useState} from 'react';
+import {formatUnits} from 'viem';
+import {Trouble} from "./Trouble";
+import {consoleCall,refusalData,getReviewedBatchStatus,type OnboardingStatus,type ReviewedBatchIdentity,type ReviewedBatchStatus} from '../api';
+import {readSetupStatus} from './useSetupStatus';
+import {FundingDestination,fundingChainName} from './FundingDestination';
+import {FundFromWalletWhenAvailable} from './FundFromWallet';
+import {Address} from './Address';
+import {ScopedOperation} from '../console/scopedOperation';
+import type {SafeScope} from '../console/ownerNavigation';
+import type {Navigate} from '../console/ownerNavigationHost';
+import type {GuardianFundingPlan,LiveSetupContext,SafeFundingRead,ScopedSetupTransport,SetupContext,SetupProtectionTransport} from './setupIntegration';
+import {exactExecution} from './setupIntegration';
+import {safeHomeUrl} from './safeApp';
+import {readSafeFunding,readProtection,guardianPlanMatches,setupReady,initialPrompts,bridgePrompt,type ProtectionRead} from './setupReads';
+import {SetupReview} from './SetupReview';
+import {RecoveryBackup,backupHoldsSetup,backupAskedAfterSetup} from './RecoveryBackup';
+import {FinishingList} from './Working';
+
+import {QuietChecking} from './QuietChecking';
+/** How long a guardian plan read may take before it counts as failed. */
+export const PLAN_READ_MS=30_000;
+/** How often the finishing list re-checks while the watchdog starts. */
+export const PROTECTION_RECHECK_MS=4_000;
+/** How often "Fund your Orbit wallet." checks the balance while it waits, when Orbit hasn't said its own pace. */
+export const FUNDS_RECHECK_MS=5_000;
+/** One balance check reads every known token's price route, so the wait follows the owner's
+ *  own RPC usage setting (Orbit's `rpc_usage.checks_every_s`: low, medium or high), never a pace of the page's own.
+ *  "Check now" still checks at once; a hidden tab doesn't check. */
+/** A balance observation this page already made for the same wallet is used again while it is younger
+ *  than Orbit's own check pace, instead of reading every token's price route on every protection re-check.
+ *  Only an observation that answered completely is reused; the owner's "Check now" always reads afresh. */
+export function reusableFunding<T extends {available:boolean}>(last:{key:string;at:number;value:T}|null,key:string,now:number,paceMs:number):T|null{
+ return last&&last.key===key&&last.value.available&&now-last.at<paceMs?last.value:null;
+}
+export function fundsRecheckMs(status:{rpc_usage?:{checks_every_s?:number}|null}|null|undefined):number{
+ const s=status?.rpc_usage?.checks_every_s;
+ return typeof s==='number'&&Number.isFinite(s)&&s>0?s*1000:FUNDS_RECHECK_MS;
+}
+/** A failed read retries by itself on the setup page's short schedule, a few
+ * times; the owner's Check again (or a status change) starts a fresh round.
+ * A read the page cancels itself is never a failure: its result is dropped. */
+export const PLAN_RETRY_MS=5_000,PLAN_RETRIES=6;
+/** The retry count belongs to a round (the Safe, the owner's
+ * Check again, a status change) and resets inside the read itself, so a new
+ * round sends one read, not one for the old count and one for the reset. */
+function planRound(state:{round:string;done:number},round:string):void{if(state.round!==round){state.round=round;state.done=0;}}
+function retryPlan(state:{done:number},bump:(f:(n:number)=>number)=>void):ReturnType<typeof setTimeout>|undefined{
+ if(state.done>=PLAN_RETRIES)return undefined;state.done++;return setTimeout(()=>bump(n=>n+1),PLAN_RETRY_MS);
+}
+/** A plan read that settles within PLAN_READ_MS, or fails. */
+function boundedPlan(read:Promise<GuardianFundingPlan>):Promise<GuardianFundingPlan>{
+ let timer:ReturnType<typeof setTimeout>|undefined;
+ return Promise.race([read,new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error('The funding plan read timed out.')),PLAN_READ_MS);})]).finally(()=>clearTimeout(timer));
+}
+interface Read {status:OnboardingStatus;review:ReviewedBatchStatus;funding:SafeFundingRead;protection:ProtectionRead|null}
+/** Orbit's plain figure (rounded up, with the unit); the exact base units only when it gives none. */
+export function planFigure(plan:GuardianFundingPlan,key:'amount'|'estimatedFee'|'operatorReserve'|'shortfall'):string{
+ const plain=plan.plain?.[key];if(plain)return plain;
+ const raw=key==='amount'?plan.amountBaseUnits:key==='estimatedFee'?plan.estimatedFeeBaseUnits:key==='operatorReserve'?plan.operatorReserveBaseUnits:plan.operatorFunding?.shortfallBaseUnits??'0';
+ return `${formatUnits(BigInt(raw),18)} ${plan.nativeSymbol}`;
+}
+/** What the Orbit-wallet funding screen is doing while it waits, in plain words. The screen moves on
+ *  in the same moment a balance check sees the money. */
+export function fundsWaitLine(lastSeen:string|null):string{
+ return lastSeen?`Waiting for your money. This page moves on by itself as soon as Orbit sees it (last check ${lastSeen}).`:'Waiting for your money. This page moves on by itself as soon as Orbit sees it.';
+}
+export function SetupCompletion({scope,source,prompt,navigate,backupOpen=false,onSaveBackup,backupSaved=false}:{scope:SafeScope;source?:SafeScope;prompt:string|null;navigate:Navigate;
+ /** The backup is saved, so Ready ticks it. */ backupSaved?:boolean;
+ /** The backup is still unsaved and Orbit asks for it after setup. */ backupOpen?:boolean;onSaveBackup?:()=>void;onAddChain:(scope:SafeScope,returnTo:'onboarding_completion')=>void}) {
+ // An added chain shows the one bridge prompt when there is one, otherwise the standard prompts for the new chain.
+ const quotes=source?(prompt?[prompt]:initialPrompts):initialPrompts;
+ // The checks it passed, in plain words; funding has its own screen before this one.
+ return <section className="wz-stop" data-stop="complete"><h2 className="wz-h">{source?`${fundingChainName(scope.chain).replace(/ mainnet$/,'')} is added.`:'Your Orbit is ready.'}</h2><ul className="setup-ready-ticks" aria-label="What is ready"><li>Permissions active</li><li>Protection on</li>{backupSaved&&<li>Backup saved</li>}</ul>{backupOpen&&onSaveBackup&&<section className="setup-allows setup-backup-open" aria-labelledby="setup-backup-title"><h3 id="setup-backup-title" className="setup-allows-title">Save your backup</h3><p className="setup-allows-line">It’s the only way to recover your agent’s wallet and the money on it. Keep it somewhere safe, like a password manager.</p><button type="button" className="wz-ghost" onClick={onSaveBackup}>Save backup</button></section>}<h3>{source&&prompt?'Try this with your agent':'Try these with your agent'}</h3><p className="wz-small wz-muted">Click one to copy it, then paste it into your agent.</p><div className="setup-prompts">{quotes.map(text=><CopyPrompt key={text} text={text}/>)}</div><div className="actions"><button className="wz-primary" onClick={()=>navigate({page:'portfolio',scope})}>Open console</button></div></section>;
+}
+/** A protection request Orbit refused (a typed 4xx answer: refused before anything was sent) in plain words:
+ *  Orbit's own owner_words when it gives them, otherwise one plain line. Null for anything that isn't a refusal. */
+export function refusalLine(e:unknown,chain:string):string|null{
+ const x=e as {status?:number;data?:{code?:string;owner_words?:string}}|null;
+ if(!x||typeof x.status!=='number'||x.status<400||x.status>=500||!x.data?.code)return null;
+ return x.data.owner_words?.trim()||`Protection isn’t on yet on ${chainName(chain).replace(/ mainnet$/,'')}. It turns on when its network fees arrive. Nothing was sent twice.`;
+}
+/** A refusal in plain words, and whether it is only a wait (Orbit retries; e.g. waiting for gas). */
+export type ProtectionRefusal={line:string;waiting:boolean};
+export function refusalOf(e:unknown,chain:string):ProtectionRefusal|null{
+ const line=refusalLine(e,chain);if(!line)return null;
+ const data=(e as {data?:{code?:string;retry?:boolean}}|null)?.data;
+ return {line,waiting:data?.code==='protection_waiting_for_gas'||data?.retry===true};
+}
+/** How often a protection request waiting for gas is checked again. */
+export const WAITING_GAS_RECHECK_MS=15_000;
+export function GuardianPlanView({plan,busy,pending,onEnable,onCheck,protectionStatus,protectionReason,onOpenConsole,planState='failed',refusal=null,attemptedHere=false}:{plan:GuardianFundingPlan|null;busy:boolean;pending:boolean;
+ /** This page itself sent a request that was then refused; only then does it say an attempt failed. */ attemptedHere?:boolean;
+ /** Orbit refused the request; its plain words, shown instead of "still being confirmed". A wait (gas on its way)
+  *  reads quietly and re-checks. */ refusal?:ProtectionRefusal|string|null;onEnable:()=>void;onCheck:()=>void;protectionStatus?:string;/** Orbit's own sentence for an `unknown` status (network busy, setup unreadable, connection not set up here). */protectionReason?:string|null;onOpenConsole?:()=>void;/** With no plan, whether it is still being read or the read failed. */planState?:'loading'|'failed'}) {
+ pending=pending||plan?.lastEnable==='pending'||plan?.lastEnable==='unknown';
+ // A status the backend cannot act on gets its own headline, sentence and one
+ // primary; the daemon's own words are not shown.
+ if(protectionStatus==='watchdog_unverified'||protectionStatus==='unknown'||protectionStatus==='unsupported_host'){
+  const unverified=protectionStatus==='watchdog_unverified';
+  // Orbit's reason for an unknown status names what failed, so it is the card's only line.
+  const unknownReason=protectionStatus==='unknown'?protectionReason?.trim()||null:null;
+  return <section className="wz-stop" data-stop="watchdog-plan" data-protection-status={protectionStatus}><h2 className="wz-h">{unknownReason??(unverified?'Protection is running but hasn’t reported yet.':protectionStatus==='unknown'?'Your protection wallet’s balance couldn’t be read.':'Protection can’t run on this computer.')}</h2>
+   {!unknownReason&&<p className="wz-lede" role="status">{unverified?'Give it a minute, then check again. Nothing is started twice.':protectionStatus==='unknown'?'Check again in a moment.':'Run Orbit on macOS or Linux to enable the watchdog. Everything else is set up.'}</p>}
+   {protectionStatus==='unsupported_host'?<button className="wz-primary" onClick={onOpenConsole}>Open console</button>:<button className="wz-primary" disabled={busy} onClick={onCheck}>Check again</button>}
+
+  </section>;
+ }
+ const said=typeof refusal==='string'?{line:refusal,waiting:false}:refusal;
+ if(said?.waiting)return <section className="wz-stop wz-working" data-stop="watchdog-plan" data-enable="waiting"><h2 className="wz-h">Turning on protection.</h2><p className="wz-lede" role="status">{said.line}</p><p className="wz-small wz-muted">This page checks again by itself. <button type="button" className="wz-text-link" disabled={busy} onClick={onCheck}>Check now</button></p></section>;
+ if(said)return <section className="wz-stop" data-stop="watchdog-plan" data-enable="refused"><h2 className="wz-h">Protection isn’t on yet.</h2><p className="wz-lede" role="status">{said.line}</p><button className="wz-primary" disabled={busy} onClick={onCheck}>Check again</button></section>;
+ if(pending)return <section className="wz-stop" data-stop="watchdog-plan" data-enable="pending"><h2 className="wz-h">Turning on protection.</h2><p className="wz-lede" role="status">Your last request to turn on protection is still being confirmed. This usually takes under a minute.</p><button className="wz-primary" disabled={busy} onClick={onCheck}>Check again</button></section>;
+ // While the approved spending plan pays the guardian, Enable is never offered (Orbit refuses it).
+ if(plan?.already_approved_by==='spending_plan')return <section className="wz-stop" data-stop="watchdog-plan" data-plan="spending_plan"><h2 className="wz-h">Turn on protection.</h2><p className="wz-lede" role="status">Your spending plan pays your protection wallet’s network fees. Protection turns on once they have arrived.</p><button className="wz-primary" disabled={busy} onClick={onCheck}>Check again</button></section>;
+ // A retry after a refused request is the same reviewed plan below (amount, fee, what for) with an explicit
+ // Approve, never a bare "Try again" that sends gas unseen.
+ const refusedBefore=plan?.lastEnable==='refused';
+ // Reading is not failing. The error shows only after a read failed.
+ if(!plan&&planState==='loading')return <section className="wz-stop" data-stop="watchdog-plan" data-plan="loading"><h2 className="wz-h">Turn on protection.</h2><p className="wz-lede" role="status">Reading what your protection wallet needs…</p></section>;
+ if(!plan)return <section className="wz-stop" data-stop="watchdog-plan"><h2 className="wz-h">Turn on protection.</h2><p className="wz-lede" role="status">What your protection wallet needs couldn’t be read. Check again in a moment.</p><button className="wz-primary" disabled={busy} onClick={onCheck}>Check again</button></section>;
+ if(plan.route==='operator_recovery'&&plan.operatorFunding)return <FundingDestination title="Add to your agent’s wallet" description={plan.reason} address={plan.operatorFunding.address} chain={plan.scope.chain} label="Your agent’s wallet" amount={`${planFigure(plan,'shortfall')}`} amountNote="Exact shortfall reported by the current funding plan" status="Check again after funding, then turn on protection."><UtilityButton icon="refresh" disabled={busy} onClick={onCheck}>Check balance</UtilityButton></FundingDestination>;
+ const planSentence=plan.route==='already_funded'?'It already has enough.':plan.route==='operator_native'?`${planFigure(plan,'amount')} will be sent from your agent’s wallet.`:`${planFigure(plan,'amount')} will be sent from your wallet using the fee top-ups you approved.`;
+ const sends=plan.route!=='already_funded';
+ return <section className="wz-stop" data-stop="watchdog-plan" {...(refusedBefore?{'data-enable':'refused'}:{})}><h2 className="wz-h">Turn on protection.</h2>{refusedBefore&&attemptedHere&&<p className="wz-small" role="status">Protection wasn’t turned on last time. Nothing was sent.</p>}<p className="wz-lede">{refusedBefore&&!attemptedHere?'Your protection wallet needs a little for network fees to keep protecting your wallet.':'Your protection wallet watches your Orbit wallet and needs a little for network fees.'} {planSentence}</p>{plan.route==='already_funded'?null:<><p className="quiet-gas">{planFigure(plan,'amount')}</p><Address label={plan.route==='operator_native'?'From your agent’s wallet':'From your wallet'} value={plan.sourceAddress}/></>}<Address label="Protection wallet" value={plan.guardianAddress}/>{plan.conversion&&<p className="wz-small">First, {plan.conversion.amount} {plan.conversion.asset} is converted for network fees.</p>}<button className="wz-primary" disabled={busy||!plan.available} onClick={onEnable}>{busy?'Turning on protection…':sends?'Approve and turn on protection':'Turn on protection'}</button><UtilityButton icon="refresh" disabled={busy} onClick={onCheck}>Check again</UtilityButton><div className="wz-decision-summary"><dl className="readable-details"><div><dt>Network</dt><dd>{fundingChainName(plan.scope.chain)}</dd></div><div><dt>Agent reserve retained</dt><dd>{planFigure(plan,'operatorReserve')}</dd></div><div><dt>Estimated transaction fee</dt><dd>{planFigure(plan,'estimatedFee')}</dd></div></dl></div></section>;
+}
+/**
+ * The one double-Enable guard for every protection step. A request's
+ * durable pending marker is saved BEFORE it is sent (no marker, no send), a
+ * saved marker or an unreadable store counts as pending, and the marker is
+ * cleared only when the backend has reconciled that exact revision.
+ */
+export function useGuardianEnable({context,protection,onSent}:{context:SetupContext;protection?:SetupProtectionTransport;onSent:()=>void}) {
+ const scope=context.destination,key=scope?`${scope.safe}:${scope.chainId}:${scope.address}`:'';
+ const [busy,setBusy]=useState(false),[pending,setPending]=useState(false),[error,setError]=useState<string|null>(null),[refusal,setRefusal]=useState<ProtectionRefusal|null>(null),[attemptedHere,setAttemptedHere]=useState(false);
+ const operation=useRef(new ScopedOperation()).current;operation.select(key);useEffect(()=>()=>operation.invalidate(),[operation]);
+ const pendingKey=`orbit:setup-enable:${key}`;
+ useEffect(()=>{try{setPending(!!sessionStorage.getItem(pendingKey));}catch{setPending(true);}},[key]);
+ /** Fold a freshly read plan's reconciled request state into the guard. */
+ const reconcile=(current:GuardianFundingPlan)=>{
+  setPending(old=>old||current.lastEnable==='pending'||current.lastEnable==='unknown');
+  if(current.lastEnable==='confirmed'||current.lastEnable==='refused'||current.lastEnable==='none'){
+   try{const saved=sessionStorage.getItem(pendingKey);if(!saved||JSON.parse(saved).revision===current.lastEnableRevision){sessionStorage.removeItem(pendingKey);setPending(false);}}
+   catch{/* An unreadable marker stays pending. */}
+  }
+ };
+ const enable=async(plan:GuardianFundingPlan|null,setPlan:(plan:GuardianFundingPlan|null)=>void,byOwner=false)=>{
+  if(!scope||!plan||!protection||!plan.available||pending)return;const ticket=operation.begin();if(!ticket)return;setBusy(true);setError(null);setRefusal(null);
+  try{
+   const fresh=await protection.plan(context);if(!operation.valid(ticket))return;
+   if(!guardianPlanMatches(fresh,scope)){setPlan(null);throw new Error('The current funding plan is invalid or belongs to another wallet.');}
+   if(fresh.lastEnable==='pending'||fresh.lastEnable==='unknown'){setPending(true);setPlan(fresh);throw new Error('The previous request must be reconciled before enabling again.');}
+   if(fresh.revision!==plan.revision||!fresh.available){setPlan(fresh);throw new Error('The funding plan changed. Review the current plan before enabling.');}
+   // No durable marker, no send: a lost response must be reconcilable after a reload.
+   sessionStorage.setItem(pendingKey,JSON.stringify({revision:fresh.revision}));setPending(true);
+   // Only the owner's own click is an attempt the page reports as failed; the automatic request isn't.
+   if(byOwner)setAttemptedHere(true);
+   await protection.enable(context,fresh);if(!operation.valid(ticket))return;onSent();
+  }catch(e){
+   if(!operation.valid(ticket))return;
+   // A typed refusal happened before anything was sent: no pending marker, Orbit's words (or a plain line).
+   const said=scope?refusalOf(e,scope.chain):null;
+   if(said){try{sessionStorage.removeItem(pendingKey);}catch{/* the read reconciles it */}setPending(false);setRefusal(said);return;}
+   setError((e as Error).message);
+  }finally{if(operation.finish(ticket))setBusy(false);}
+ };
+ return {busy,pending,error,setError,reconcile,enable,refusal,setRefusal,attemptedHere};
+}
+/**
+ * Protection for a network whose setup installs no root (an added
+ * configuration-only network). It is onboarding's own protection step: the
+ * same guardian plan and the same one click, which funds the guardian from
+ * the agent wallet when needed and then extends the running watchdog to this
+ * network. A lost or refused request is reconciled before another is offered.
+ */
+export function SetupProtection({context,live,protection,navigate}:{context:SetupContext;live:LiveSetupContext;protection?:SetupProtectionTransport;navigate:Navigate}) {
+ const scope=context.destination,key=scope?`${scope.safe}:${scope.chainId}:${scope.address}`:'';
+ const [plan,setPlan]=useState<GuardianFundingPlan|null>(null),[refresh,setRefresh]=useState(0),[loading,setLoading]=useState(false),[fundDirectly,setFundDirectly]=useState(false),[planFailed,setPlanFailed]=useState(false),[planRetry,setPlanRetry]=useState(0);const retries=useRef({round:'',done:0});
+ const recheck=()=>{setRefresh(v=>v+1);live.recheck();};
+ const guard=useGuardianEnable({context,protection,onSent:recheck});
+ const {busy,pending,error,refusal}=guard;
+ // A wait for gas re-checks by itself, then the request is tried again.
+ useEffect(()=>{if(!refusal?.waiting)return;const t=setTimeout(()=>{guard.setRefusal(null);recheck();},WAITING_GAS_RECHECK_MS);return()=>clearTimeout(t);},[refusal]); // eslint-disable-line react-hooks/exhaustive-deps
+ const status=live.status?.protection?.status;
+ useEffect(()=>{setFundDirectly(false);},[key]);
+ useEffect(()=>{
+  if(!scope||!protection)return;planRound(retries.current,`${key}:${refresh}:${status}`);let alive=true,retry:ReturnType<typeof setTimeout>|undefined;setLoading(true);setPlanFailed(false);
+  boundedPlan(protection.plan(context)).then(current=>{
+   if(!alive)return;if(!guardianPlanMatches(current,scope))throw new Error('The funding plan belongs to another wallet.');setPlan(current);guard.reconcile(current);
+  }).catch(()=>{if(alive){setPlan(null);setPlanFailed(true);retry=retryPlan(retries.current,setPlanRetry);}}).finally(()=>{if(alive)setLoading(false);});
+  return()=>{alive=false;clearTimeout(retry);};
+ },[key,refresh,protection,status,planRetry]);
+ const enable=()=>guard.enable(plan,setPlan);
+ const enableByOwner=()=>guard.enable(plan,setPlan,true);
+ // The same automatic protection as the setup page (shared hook); the settings-only page waits on the
+ // finishing list while it works, and says plainly when the plan can't pay.
+ const {bySetup,autoEligible,planPays,planRunning,planPhase,planStop,holding,checkPlanAgain}=useProtectionAuto({plan,key,protectionStatus:status,pending,busy,loading,error,enable,recheck});
+ if(!protection)return <section className="wz-stop" data-stop="watchdog-plan" data-adapter="missing"><h2 className="wz-h">Protection can’t be enabled from this page.</h2><p className="wz-lede" role="status">Ask your agent to enable the watchdog, or reload and try again.</p><button className="wz-primary" onClick={()=>window.location.reload()}>Reload</button></section>;
+ if(planPays&&planPhase==='failed')return <Trouble sentence={planStop==='ended'?PLAN_ENDED:planStop==='line_failed'?PLAN_LINE_FAILED:PLAN_RUN_STOPPED} primary={{label:'Check again',onClick:checkPlanAgain,disabled:loading}}/>;
+ // Once turned on, a watchdog that hasn't reported yet is still finishing.
+ const awaitingReport=status==='watchdog_unverified'&&(plan?.lastEnable==='confirmed'||plan?.lastEnable==='pending');
+ if(protection&&!error&&status!=='unsupported_host'&&(autoEligible||planRunning||holding||bySetup||awaitingReport))return <FinishingList activated protection="active"/>;
+ if(fundDirectly&&plan)return <FundingDestination title="Fund your protection wallet" description="Send the amount below to your protection wallet from any wallet, then check again. Nothing else is needed." address={plan.guardianAddress} chain={plan.scope.chain} label="Guardian" amount={`${planFigure(plan,'amount')}`} amountNote="Exact shortfall from the current plan" status="Check again after the transfer confirms."><button className="wz-primary" disabled={loading} onClick={()=>{setFundDirectly(false);recheck();}}>Check again</button></FundingDestination>;
+ // Only a reconciled typed refusal may offer another funding route.
+ const refusedTransfer=!!error&&!pending&&plan?.lastEnable==='refused'&&plan.route==='operator_native';
+ return <><div aria-live="polite">{error&&<><p className="wz-lede" role="alert">{refusedTransfer?'The transfer from your agent’s wallet was refused before sending. Nothing was sent.':'That step did not complete. Nothing was sent twice.'}</p>{refusedTransfer&&<button className="wz-primary" onClick={()=>setFundDirectly(true)}>Fund the protection wallet directly</button>}</>}</div><GuardianPlanView attemptedHere={guard.attemptedHere} plan={plan} planState={planFailed||!scope?'failed':'loading'} busy={busy||loading} pending={pending} refusal={refusal} onEnable={()=>void enableByOwner()} onCheck={recheck} protectionStatus={status} protectionReason={live.status?.protection?.reason} onOpenConsole={()=>scope&&navigate({page:'home',scope})}/></>;
+}
+/** How long "Finishing your setup." may stand before the protection card with Check again takes over (a page wait). */
+export const FINISHING_LONG_MS=10*60*1000;
+export function SetupFunding({context,identity,live,transport,protection,token,onIdentity,navigate,onAddChain}:{context:SetupContext;identity:ReviewedBatchIdentity|null;live:LiveSetupContext;transport?:ScopedSetupTransport;protection?:SetupProtectionTransport;token:string;onIdentity:(identity:ReviewedBatchIdentity)=>void;navigate:Navigate;onAddChain:(scope:SafeScope,returnTo:'manage_networks'|'onboarding_completion')=>void}) {
+ const scope=context.destination,key=scope?`${scope.safe}:${scope.chainId}:${scope.address}`:'';
+ const lastReadKey=useRef<string|null>(null);
+ const lastFunding=useRef<{key:string;at:number;value:SafeFundingRead}|null>(null);
+ const [fundDirectly,setFundDirectly]=useState(false);const [read,setRead]=useState<Read|null>(null),[plan,setPlan]=useState<GuardianFundingPlan|null>(null),[refresh,setRefresh]=useState(0),[loading,setLoading]=useState(false),[prompt,setPrompt]=useState<string|null>(null),[planFailed,setPlanFailed]=useState(false),[planRetry,setPlanRetry]=useState(0);const retries=useRef({round:'',done:0});
+ const recheck=()=>{setRefresh(v=>v+1);live.recheck();};
+ const enableGuard=useGuardianEnable({context,protection,onSent:recheck});
+ const {busy,pending,error,setError,refusal}=enableGuard;
+ // A wait for gas re-checks by itself, then the request is tried again.
+ useEffect(()=>{if(!refusal?.waiting)return;const t=setTimeout(()=>{enableGuard.setRefusal(null);recheck();},WAITING_GAS_RECHECK_MS);return()=>clearTimeout(t);},[refusal]); // eslint-disable-line react-hooks/exhaustive-deps
+ useEffect(()=>{setFundDirectly(false);},[key]);
+ useEffect(()=>{
+  if(!scope||!identity)return;planRound(retries.current,`${key}:${identity.safe_tx_hash}:${refresh}`);let alive=true,retry:ReturnType<typeof setTimeout>|undefined;const controller=new AbortController();const deadline=setTimeout(()=>controller.abort(),30000);
+  // A re-read of the same wallet keeps the last answer on screen until the next one lands. Another wallet or transaction starts clean.
+  const readKey=`${key}:${identity.safe_tx_hash}`;if(lastReadKey.current!==readKey){lastReadKey.current=readKey;setRead(null);setPlan(null);}setPlanFailed(false);setError(null);setLoading(true);
+  (async()=>{
+   const kept=reusableFunding(lastFunding.current,key,Date.now(),fundsRecheckMs(read?.status));
+   const [status,review,funding,guard]=await Promise.all([readSetupStatus(scope.chain,token,controller.signal,scope),getReviewedBatchStatus(identity),kept?Promise.resolve(kept):readSafeFunding(scope),readProtection(scope).catch(()=>null)]);
+   if(!kept)lastFunding.current={key,at:Date.now(),value:funding};
+   if(!alive)return;setRead({status,review,funding,protection:guard});
+   if(protection){const current=await boundedPlan(protection.plan(context));if(!alive)return;if(!guardianPlanMatches(current,scope))throw new Error('The funding plan belongs to another scope or has incomplete amounts.');setPlan(current);enableGuard.reconcile(current);}
+  })().catch(e=>{if(alive){setError((e as Error).message);setPlanFailed(true);retry=retryPlan(retries.current,setPlanRetry);}}).finally(()=>{clearTimeout(deadline);if(alive)setLoading(false);});
+  return()=>{alive=false;controller.abort();clearTimeout(deadline);clearTimeout(retry);};
+ },[key,identity?.safe_tx_hash,refresh,token,protection,planRetry]);
+ const ready=!!scope&&!!identity&&!!read&&setupReady(scope,read.status,identity,read.review,read.funding,read.protection);
+ useEffect(()=>{
+  setPrompt(null);if(!ready||!scope||!context.source||!protection?.bridgeEligibility)return;let alive=true;let timer:ReturnType<typeof setTimeout>|undefined;
+  protection.bridgeEligibility(context.source,scope).then(result=>{if(!alive)return;setPrompt(bridgePrompt(context.source!,scope,result));const delay=Date.parse(result.expiresAt)-Date.now();if(Number.isFinite(delay)&&delay>0)timer=setTimeout(()=>setPrompt(null),Math.min(delay,2147483647));}).catch(()=>{});
+  return()=>{alive=false;if(timer)clearTimeout(timer);};
+ },[ready,key,context.source,protection,refresh]);
+ const enable=()=>enableGuard.enable(plan,setPlan);
+ const enableByOwner=()=>enableGuard.enable(plan,setPlan,true);
+ const [savingBackup,setSavingBackup]=useState(false);
+ // Protection turns on by itself after the setup runs, through the same guard as the click.
+ // Only when the plan is available, matches this wallet (read path) and the Safe pays through the top-up permission the
+ // setup granted, or the guardian already has gas. Never from the operator wallet, never over a pending/unknown/refused
+ // request this page didn't send, never on a host that can't run the watchdog. The guard's own re-read refuses a changed
+ // revision. Anything else keeps the explicit screen.
+ const protectionStatus=read?.status.protection?.status;
+ const activeSeen=useRef(false);
+ const {bySetup,autoEligible,sentByUs,planPays,planRunning,planPhase,planStop,holding,checkPlanAgain}=useProtectionAuto({plan,key,protectionStatus,pending,busy,loading,error,enable,recheck});
+ // Waiting for the watchdog's first healthy cycle is the normal running state, not a card of its own.
+ // Once protection was turned on, a watchdog that hasn't reported yet is still finishing.
+ const awaitingReport=protectionStatus==='watchdog_unverified'&&(plan?.lastEnable==='confirmed'||plan?.lastEnable==='pending');
+ // A failed enable is remembered for its plan revision, since every re-read clears the error; the list never
+ // re-claims "finishing" for a revision that failed here. And the list is bounded: after FINISHING_LONG_MS the protection
+ // card (Check again) shows instead. A changed plan revision or another wallet starts over.
+ const failedRevision=useRef<string|null>(null);
+ if(error&&plan?.revision)failedRevision.current=plan.revision;
+ const enableFailedHere=!!plan?.revision&&failedRevision.current===plan.revision;
+ const [finishingLong,setFinishingLong]=useState(false);
+ useEffect(()=>{setFinishingLong(false);},[key,plan?.revision]);
+ const autoRunning=!error&&!enableFailedHere&&!finishingLong&&protectionStatus!=='unsupported_host'&&plan?.lastEnable!=='refused'
+  &&(autoEligible||planRunning||holding||bySetup||awaitingReport||(sentByUs&&(busy||pending||protectionStatus==='watchdog_unverified'||plan?.lastEnable==='pending'||plan?.lastEnable==='confirmed'))||(!plan&&!planFailed&&(loading||!read)));
+ // After finishing, "Fund your Orbit wallet." waits for money by itself (or "I'll add funds later"), then Done.
+ const fundLaterKey=`orbit:setup-fund-later:${key}`;
+ const [fundLater,setFundLater]=useState(()=>{try{return sessionStorage.getItem(fundLaterKey)==='yes';}catch{return false;}});
+ const [fundsCheck,setFundsCheck]=useState(0),[freshFunding,setFreshFunding]=useState<SafeFundingRead|null>(null),[fundsSeenAt,setFundsSeenAt]=useState<string|null>(null);
+ const funding=freshFunding??read?.funding??null;
+ const walletFunded=!!funding&&Array.isArray(funding.balances)&&funding.balances.some(b=>/^\d+$/.test(b.raw)&&BigInt(b.raw)>0n);
+ const waitingForFunds=ready&&!walletFunded&&!fundLater;
+ useEffect(()=>{
+  if(!waitingForFunds||!scope)return;let alive=true;
+  const poll=()=>{if(typeof document!=='undefined'&&document.hidden)return;void readSafeFunding(scope).then(f=>{if(alive){setFreshFunding(f);setFundsSeenAt(new Date().toLocaleTimeString());}}).catch(()=>{});};
+  // Coming back to this tab (after sending from a wallet app or an exchange) checks at once, so
+  // the money is seen without waiting out a whole check interval. One read per return; the pace itself is unchanged.
+  const back=()=>{if(typeof document!=='undefined'&&!document.hidden)poll();};
+  if(typeof document!=='undefined')document.addEventListener('visibilitychange',back);
+  poll();const t=setInterval(poll,fundsRecheckMs(read?.status));return()=>{alive=false;clearInterval(t);if(typeof document!=='undefined')document.removeEventListener('visibilitychange',back);};
+ },[waitingForFunds,key,fundsCheck,fundsRecheckMs(read?.status)]); // eslint-disable-line react-hooks/exhaustive-deps
+ useEffect(()=>{if(!autoRunning||ready)return;const t=setTimeout(()=>setFinishingLong(true),FINISHING_LONG_MS);return()=>clearTimeout(t);},[autoRunning,ready,key]);
+ // While protection turns on, check again by itself every few seconds until the watchdog reports healthy.
+ useEffect(()=>{if(ready||!autoRunning||(!sentByUs&&!bySetup&&!awaitingReport)||!!error)return;const t=setInterval(()=>recheck(),PROTECTION_RECHECK_MS);return()=>clearInterval(t);},[ready,autoRunning,sentByUs,error,awaitingReport]); // eslint-disable-line react-hooks/exhaustive-deps
+ if(!scope||!identity)return <SetupReview context={context} live={live} identity={identity} onIdentity={onIdentity} transport={transport} onVerified={recheck} finishingNext quietUntilKnown/>;
+ if(read&&!exactExecution(read.review,identity,scope)||read&&!read.review.local_root_active)return <SetupReview context={context} live={live} identity={identity} onIdentity={onIdentity} transport={transport} onVerified={recheck} finishingNext/>;
+ if(read?.status.recovery_backup&&backupHoldsSetup(read.status.recovery_backup))return <RecoveryBackup onSaved={recheck}/>;
+ // Asked after setup. The finished screen offers it; Save backup opens the backup screen and comes back.
+ if(savingBackup)return <RecoveryBackup onSaved={()=>{setSavingBackup(false);recheck();}}/>;
+ // A re-check clears the last read for a moment; the list stays up through it once the setup was seen active.
+ if(read&&exactExecution(read.review,identity,scope)&&read.review.local_root_active)activeSeen.current=true;
+ // This view only opens once Orbit reports the setup locally active, so before the first read the list already stands.
+ // After a reload, nothing is claimed before the first read lands; the first heading is the real one.
+ if(!read&&!activeSeen.current)return <QuietChecking chain={scope.chain} onCheck={recheck}/>;
+ if(!ready&&autoRunning&&(activeSeen.current||!read))return <FinishingList activated protection="active"/>;
+ // Adding a network funds the new wallet the same way as first setup, before its done screen.
+ if(ready&&!walletFunded&&!fundLater)return <FundingDestination title={context.source?`Fund your Orbit wallet on ${fundingChainName(scope.chain).replace(/ mainnet$/,'')}.`:"Fund your Orbit wallet."} description={fundingWords(scope.chain).description} note={fundingWords(scope.chain).note} address={scope.address} chain={scope.chain} label="Orbit wallet"
+  status={<>{fundsWaitLine(fundsSeenAt)} <button type="button" className="wz-text-link" onClick={()=>setFundsCheck(n=>n+1)}>Check now</button></>}>
+  {safeHomeUrl(scope.chain,scope.address)&&<p className="wz-small"><a className="wz-text-link" href={safeHomeUrl(scope.chain,scope.address)!} target="_blank" rel="noopener noreferrer">Check this address in the Safe app</a></p>}
+  <p className="wz-small"><button type="button" className="wz-text-link" onClick={()=>{setFundLater(true);try{sessionStorage.setItem(fundLaterKey,'yes');}catch{/* this visit only */}}}>I’ll add funds later</button></p>
+ </FundingDestination>;
+ if(ready)return <SetupCompletion scope={scope} source={context.source} prompt={prompt} navigate={navigate} onAddChain={onAddChain} backupOpen={backupAskedAfterSetup(read?.status.recovery_backup)} backupSaved={read?.status.recovery_backup?.saved_by_user===true} onSaveBackup={()=>setSavingBackup(true)}/>;
+ // A failed HTTP response does not prove the backend refused before sending.
+ // Only a reconciled typed refusal may offer another funding route.
+ const refusedTransfer=!!error&&!pending&&plan?.lastEnable==='refused'&&plan.route==='operator_native';
+ if(fundDirectly&&plan)return <FundingDestination title="Fund your protection wallet" description="Send the amount below to your protection wallet from any wallet, then check again. Nothing else is needed." address={plan.guardianAddress} chain={plan.scope.chain} label="Guardian" amount={`${planFigure(plan,'amount')}`} amountNote="Exact shortfall from the current plan" status="Check again after the transfer confirms."><button className="wz-primary" disabled={loading} onClick={()=>{setFundDirectly(false);recheck();}}>Check again</button></FundingDestination>;
+ if(planPays&&planPhase==='failed')return <Trouble sentence={planStop==='ended'?PLAN_ENDED:planStop==='line_failed'?PLAN_LINE_FAILED:PLAN_RUN_STOPPED} primary={{label:'Check again',onClick:checkPlanAgain,disabled:loading}}/>;
+ return <><div aria-live="polite">{error&&<><p className="wz-lede" role="alert">{refusedTransfer?'The transfer from your agent’s wallet was refused before sending. Nothing was sent.':'That step did not complete. Nothing was sent twice.'}</p>{refusedTransfer&&<button className="wz-primary" onClick={()=>setFundDirectly(true)}>Fund the protection wallet directly</button>}</>}{loading&&<p role="status">Reading exact execution and protection…</p>}</div>{protection?<GuardianPlanView attemptedHere={enableGuard.attemptedHere} plan={plan} planState={planFailed?'failed':'loading'} busy={busy||loading} pending={pending} refusal={refusal} onEnable={()=>void enableByOwner()} onCheck={recheck} protectionStatus={read?.status.protection?.status} protectionReason={read?.status.protection?.reason} onOpenConsole={()=>navigate({page:'home',scope})}/>:<section className="wz-stop" data-stop="watchdog-plan" data-adapter="missing"><h2 className="wz-h">Protection can’t be enabled from this page.</h2><p className="wz-lede" role="status">Ask your agent to enable the watchdog, or reload and try again.</p><button className="wz-primary" onClick={()=>window.location.reload()}>Reload</button></section>}</>;
+}
+
+/** What to send to the Orbit wallet. The agent can only use tokens, so plain gas sent there would sit
+ *  unused (no package can wrap it); the wrapped token is named instead. */
+export function fundingWords(chain:string):{description:string;note:string}{
+ const [native,wrapped]=chain==='hyperevm'?['HYPE','WHYPE']:['ETH','WETH'];
+ return {description:`Send USDC, ${wrapped} or another supported token to your Orbit wallet, from any wallet or exchange. Orbit can only use them within the rules you approved, and you can withdraw them at any time.`,
+  note:`Send wrapped ${native} (${wrapped}). Your agent can’t use plain ${native} sent here.`};
+}
+
+/** Protection that turns on by itself shared by the setup page and the settings-only
+ *  add-network page: the guard enables when the setup already pays the guardian or it has gas; the
+ *  approved spending plan is run when it pays the guardian; nothing is ever sent from the operator wallet by itself. */
+function useProtectionAuto({plan,key,protectionStatus,pending,busy,loading,error,enable,recheck}:{plan:GuardianFundingPlan|null;key:string;
+ protectionStatus?:string;pending:boolean;busy:boolean;loading:boolean;error:string|null;enable:()=>Promise<unknown>|void;recheck:()=>void}){
+ // The server's own field decides and the route must agree (defence in depth): never from the operator wallet; null, absent or
+ // "spending_plan" keep the explicit screen.
+ const autoRoute=!!plan&&plan.available&&(plan.already_approved_by==='setup_permission'||plan.already_approved_by==='nothing_to_send')
+  &&(plan.route==='safe_permission'||plan.route==='already_funded');
+ const autoSent=useRef<string|null>(null);
+ const sentByUs=!!plan&&autoSent.current!==null;
+ const priorRequest=!!plan&&(plan.lastEnable==='pending'||plan.lastEnable==='unknown'||plan.lastEnable==='refused');
+ // Gas that arrived through the spending plan (already_funded + nothing_to_send) sends nothing and
+ // needs no consent, so an earlier refusal (waiting for that gas) never holds it back; a request in flight still does.
+ const nothingToSend=!!plan&&plan.route==='already_funded'&&plan.already_approved_by==='nothing_to_send';
+ const inFlight=!!plan&&(plan.lastEnable==='pending'||plan.lastEnable==='unknown');
+ const autoEligible=autoRoute&&protectionStatus!=='unsupported_host'&&!error&&(nothingToSend?!inFlight:!priorRequest&&!refusedEnable(plan));
+ // The owner's setup approval covers protection; Orbit turns it on itself, so the page sends nothing
+ // and shows it turning on. Fees that moved past that approval bring the explicit step back.
+ const bySetup=!!plan&&plan.already_approved_by==='setup_approval'&&plan.outside_setup_approval!==true&&protectionStatus!=='unsupported_host';
+ useEffect(()=>{
+  if(!plan||!autoEligible||pending||busy||loading||autoSent.current===plan.revision)return;
+  autoSent.current=plan.revision;void enable();
+ },[plan?.revision,autoEligible,pending,busy,loading]); // eslint-disable-line react-hooks/exhaustive-deps
+ // The approved spending plan pays the guardian. The page runs the plan, then
+ // reads again: a funded guardian reads "nothing_to_send" and the guard above turns protection on. Enable is never sent
+ // while the plan still pays. Orbit answers 200 even when nothing was paid, so the guardian line is
+ // read: a refusal or a failed line stops with a plain sentence; a line still on its way is run again on a slow schedule
+ // (never once per read: the guardian revision can change on every read), at most PLAN_RUN_MAX times.
+ const planAttempts=useRef(0);
+ const [planPhase,setPlanPhase]=useState<'idle'|'running'|'waiting'|'failed'>('idle');
+ // Why the loop stopped decides the sentence: tries spent (can recover), the plan ended, or the line failed.
+ const [planStop,setPlanStop]=useState<'tries'|'ended'|'line_failed'>('tries');
+ // After the plan reports the guardian paid, a balance read that hasn't caught up is read again (twice) before
+ // any operator-paid Enable screen could show, so one click can't pay the guardian twice.
+ const sentHold=useRef(0);
+ const planMounted=useRef(true),planRunRound=useRef(0),planTimer=useRef<ReturnType<typeof setTimeout>|undefined>(undefined);
+ useEffect(()=>{planMounted.current=true;return()=>{planMounted.current=false;clearTimeout(planTimer.current);};},[]);
+ useEffect(()=>{planRunRound.current+=1;clearTimeout(planTimer.current);planAttempts.current=0;sentHold.current=0;setPlanPhase('idle');},[key]);
+ // An earlier refused Enable doesn't hold the plan back (a plan run is not an Enable retry); a request still in
+ // flight or unknown does.
+ const enableInFlight=!!plan&&(plan.lastEnable==='pending'||plan.lastEnable==='unknown');
+ const planPays=!!plan&&plan.available&&plan.already_approved_by==='spending_plan'&&protectionStatus!=='unsupported_host'&&!enableInFlight&&!error;
+ const planRunning=planPays&&planPhase!=='failed';
+ useEffect(()=>{
+  if(!plan||!planPays||planPhase!=='idle'||pending||busy||loading)return;
+  if(planAttempts.current>=PLAN_RUN_MAX){setPlanStop('tries');setPlanPhase('failed');return;}
+  planAttempts.current+=1;setPlanPhase('running');
+  const chain=plan.scope.chain,round=planRunRound.current;
+  // The run outlives this effect (it re-runs as the phase changes); only a new wallet or an unmount drops its answer.
+  consoleCall<unknown>('run_funding_plan',{}).then(reply=>{
+   if(!planMounted.current||round!==planRunRound.current)return;
+   const outcome=planRunOutcome(reply,chain);
+   if(outcome==='ended'||outcome==='line_failed'){setPlanStop(outcome);setPlanPhase('failed');return;}
+   if(outcome==='sent')sentHold.current=2;
+   recheck();setPlanPhase('waiting');
+   planTimer.current=setTimeout(()=>{if(planMounted.current&&round===planRunRound.current)setPlanPhase('idle');},PLAN_RUN_EVERY_MS);
+  },e=>{
+   if(!planMounted.current||round!==planRunRound.current)return;
+   // Another run holds the plan (the agent, a reload, another tab): keep waiting on the same schedule.
+   if(planBusy(e)){setPlanPhase('waiting');planTimer.current=setTimeout(()=>{if(planMounted.current&&round===planRunRound.current)setPlanPhase('idle');},PLAN_RUN_EVERY_MS);return;}
+   setPlanStop('tries');setPlanPhase('failed');
+  });
+ },[planPays,planPhase,pending,busy,loading]); // eslint-disable-line react-hooks/exhaustive-deps
+ const checkPlanAgain=()=>{clearTimeout(planTimer.current);planAttempts.current=0;setPlanPhase('idle');recheck();};
+ // While protection isn't on, the step reads the plan again by itself, so gas that arrives (nothing_to_send)
+ // turns protection on above with no reload and no click.
+ const notOn=protectionStatus==='needs_funding'||protectionStatus==='needs_watchdog'||protectionStatus==='watchdog_unverified';
+ useEffect(()=>{if(!plan||!notOn||busy)return;const t=setInterval(()=>recheck(),WAITING_GAS_RECHECK_MS);return()=>clearInterval(t);},[!!plan,notOn,busy]); // eslint-disable-line react-hooks/exhaustive-deps
+ const holding=!planPays&&sentHold.current>0&&!!plan&&plan.already_approved_by!=='setup_permission'&&plan.already_approved_by!=='nothing_to_send';
+ useEffect(()=>{
+  if(!holding||loading)return;
+  const t=setTimeout(()=>{sentHold.current-=1;recheck();},PROTECTION_RECHECK_MS);
+  return()=>clearTimeout(t);
+ },[holding,loading,plan?.revision]); // eslint-disable-line react-hooks/exhaustive-deps
+ return {bySetup,autoEligible,sentByUs,planPays,planRunning,planPhase,planStop,holding,checkPlanAgain};
+}
+
+/** How often, and how many times, the page runs a spending plan whose guardian line is still on its way. */
+export const PLAN_RUN_EVERY_MS=45000;
+export const PLAN_RUN_MAX=8;
+export const PLAN_RUN_STOPPED='Protection is waiting for your spending plan to pay its network fees. Check again in a few minutes, or ask your agent.';
+/** The plan was refused, stopped or expired; only a new plan helps. */
+export const PLAN_ENDED='Your spending plan has ended. Ask your agent for a new one.';
+export const PLAN_LINE_FAILED='The network fees for protection couldn’t be sent. Ask your agent to check your spending plan.';
+/** What a run_funding_plan reply means for this network's guardian line (or, adding a network, its gas line). */
+export function planRunOutcome(reply:unknown,chain:string,kind:'guardian'|'gas_route'='guardian'):'ended'|'line_failed'|'sent'|'continue'{
+ const r=reply as {refused?:unknown;status?:unknown;networks?:{chain?:string;lines?:{kind?:string;state?:{state?:string}|null}[]}[]}|null;
+ if(!r||typeof r!=='object')return 'continue';
+ if(r.refused||r.status==='stopped'||r.status==='expired')return 'ended';
+ const state=r.networks?.find(n=>n.chain===chain)?.lines?.find(l=>l.kind===kind)?.state?.state;
+ return state==='failed'?'line_failed':state==='sent'||state==='not_needed'?'sent':'continue';
+}
+/** The plan's Safe-paid top-up on Base is still to finish (waiting for the Safe's wait between swaps, or
+ *  sending). Runs while it is open don't use up the page's tries: the gas move waits for it by design. */
+export function planTopUpOpen(reply:unknown):boolean{
+ const r=reply as {networks?:{chain?:string;lines?:{kind?:string;state?:{state?:string}|null}[]}[]}|null;
+ const state=r?.networks?.find(n=>n.chain==='base')?.lines?.find(l=>l.kind==='safe_top_up')?.state?.state;
+ return state==='waiting'||state==='attempted';
+}
+/** What the owner sends so the plan can move gas to `chain`: the gas move waits because the agent's wallet
+ *  on its source network is short. Orbit's own figure and address (`source_funding` on the plan's step), or null. */
+export interface SourceFunding {chain:string;address:string;shortfall_wei:string;amount:string}
+export function planSourceShort(reply:unknown,chain:string):SourceFunding|null{
+ const steps=(reply as {steps?:{id?:unknown;state?:unknown;source_funding?:unknown}[]}|null)?.steps;
+ const f=Array.isArray(steps)?steps.find(s=>s?.id===`gas_route:${chain}`&&s.state==='waiting')?.source_funding as Partial<SourceFunding>|undefined:undefined;
+ return f&&typeof f.chain==='string'&&typeof f.amount==='string'&&typeof f.address==='string'&&/^0x[0-9a-fA-F]{40}$/.test(f.address)&&/^\d+$/.test(f.shortfall_wei??'')&&BigInt(f.shortfall_wei!)>0n
+  ?{chain:f.chain,address:f.address,shortfall_wei:f.shortfall_wei!,amount:f.amount}:null;
+}
+/** The owner's funding step for the source network, as on first setup: amount, network, address, and the
+ *  send-from-wallet button. The plan goes on by itself once it arrives. */
+export function SourceShortFund({funding,to}:{funding:SourceFunding;to:string}){
+ const from=fundingChainName(funding.chain);
+ return <FundingDestination title={`Add network fees on ${from}.`} description={`Your spending plan moves your agent’s network fees from ${from} to ${to}, and its wallet on ${from} needs a little more first. Send it from your own wallet; setup goes on by itself once it arrives.`} address={funding.address} chain={funding.chain} label="Operator wallet" amount={funding.amount} status="Orbit checks again by itself.">
+  <FundFromWalletWhenAvailable chain={funding.chain} to={funding.address} amount={funding.amount}/>
+ </FundingDestination>;
+}
+/** How long the top-up may keep the page running the plan without using up its tries. */
+export const PLAN_TOP_UP_PATIENCE_MS=30*60*1000;
+/** Another run holds the plan (Orbit's typed code). */
+export function planBusy(e:unknown):boolean{return refusalData(e)?.code==='plan_busy';}
+/** The plan read was refused for good (a typed code, no retry, not busy), for example source_gas_short.
+ *  The page shows the funding screen with its address and amount instead of reading again forever. */
+export function planRefusedForGood(e:unknown):boolean{
+ const d=refusalData(e) as {code?:unknown;retry?:unknown}|undefined|null;
+ return typeof d?.code==='string'&&d.code!=='plan_busy'&&d.retry!==true;
+}
+
+/** How many times in a row Orbit may answer that the plan can't be worked out right now (a typed, retryable
+ *  refusal such as gas_price_unavailable, PLAN_RUN_EVERY_MS apart) before the owner gets the send-it-yourself step. */
+export const PLAN_UNREAD_MAX=2;
+/** What a failed plan read means after `unworkedBefore` such answers in a row: `refused` for good, `busy`
+ *  (another run holds the plan), `unread` (read again), or `unreadable` (stop reading). A read that never
+ *  reached Orbit is `unread` and is not counted. */
+export function planReadFailure(e:unknown,unworkedBefore:number):'refused'|'busy'|'unread'|'unreadable'{
+ if(planRefusedForGood(e))return 'refused';
+ if(planBusy(e))return 'busy';
+ if(typeof refusalData(e)?.code!=='string')return 'unread';
+ return unworkedBefore+1>=PLAN_UNREAD_MAX?'unreadable':'unread';
+}
+/** Orbit answered, with a typed refusal that may clear by itself. */
+export function planUnworked(e:unknown):boolean{return typeof refusalData(e)?.code==='string'&&!planRefusedForGood(e)&&!planBusy(e);}
+
+/** A plan whose last request was refused is never retried by itself. */
+function refusedEnable(plan:GuardianFundingPlan|null):boolean{return plan?.lastEnable==='refused';}
+
+/** A prompt the owner copies with one click, and sees that it did. */
+function CopyPrompt({text}:{text:string}){
+ const [copied,setCopied]=useState(false);
+ return <button type="button" className="setup-prompt-box setup-prompt-copy" onClick={()=>{void navigator.clipboard?.writeText(text).then(()=>{setCopied(true);setTimeout(()=>setCopied(false),1600);}).catch(()=>{});}}>
+  <span>“{text}”</span><span className="setup-prompt-state" aria-live="polite">{copied?'Copied':'Copy'}</span></button>;
+}

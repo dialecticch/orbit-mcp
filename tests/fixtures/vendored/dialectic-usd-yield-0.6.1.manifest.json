@@ -1,0 +1,184 @@
+{
+  "chains": {
+    "1": {
+      "feed": {
+        "endpoint": "https://feed.dialectic.com",
+        "kind": "full",
+        "signer_pubkey": "0x7721a889635da3a720af469e64170e5638005ae0"
+      },
+      "positions": [
+        {
+          "groupId": "2",
+          "instructionKey": "morpho-vault-v1",
+          "positionId": "317674047022373827182618653676880817492",
+          "positionTokens": [
+            "0xbeef01735c132ada46aa9aa4c54623caa92a64cb"
+          ],
+          "vars": {
+            "asset_address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "label": "Steakhouse USDC",
+            "vault_address": "0xbeef01735c132ada46aa9aa4c54623caa92a64cb"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-vault-v2",
+          "positionId": "67354911689693310534889349623854270587",
+          "positionTokens": [
+            "0x9a1d6bd5b8642c41f25e0958129b85f8e1176f3e"
+          ],
+          "vars": {
+            "asset_address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "label": "Gauntlet USDC Frontier",
+            "vault_address": "0x9a1d6bd5b8642c41f25e0958129b85f8e1176f3e"
+          }
+        },
+        {
+          "groupId": "3",
+          "instructionKey": "morpho-vault-v2",
+          "positionId": "319028358984478431816090771761707097811",
+          "positionTokens": [
+            "0xe05fadf242331808f504661bea65972594869826"
+          ],
+          "vars": {
+            "asset_address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "label": "3Jane Ecosystem Vault",
+            "vault_address": "0xe05fadf242331808f504661bea65972594869826"
+          }
+        },
+        {
+          "groupId": "1",
+          "instructionKey": "morpho-vault-v1",
+          "positionId": "77590748279218246310796884579338401703",
+          "positionTokens": [
+            "0xbeefff209270748ddd194831b3fa287a5386f5bc"
+          ],
+          "vars": {
+            "asset_address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "label": "Smokehouse USDC",
+            "vault_address": "0xbeefff209270748ddd194831b3fa287a5386f5bc"
+          }
+        }
+      ],
+      "runtime_requirements": [
+        {
+          "check": {
+            "args": [
+              "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+              "0x8fffffd4afb6115b954bd326cbe7b4ba576818f6",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        }
+      ]
+    },
+    "8453": {
+      "feed": {
+        "endpoint": "https://feed.dialectic.com",
+        "kind": "full",
+        "signer_pubkey": "0x7721a889635da3a720af469e64170e5638005ae0"
+      },
+      "positions": [
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-vault-v2",
+          "positionId": "133242423309628000059155946577244883881",
+          "positionTokens": [
+            "0x91c056b6d4311a743614fbc03ac32d4e6a2d3a3c"
+          ],
+          "vars": {
+            "asset_address": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+            "label": "Clearstar cbAssets Vault",
+            "vault_address": "0x91c056b6d4311a743614fbc03ac32d4e6a2d3a3c"
+          }
+        }
+      ],
+      "runtime_requirements": [
+        {
+          "check": {
+            "args": [
+              "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+              "0x7e860098f58bbfc8648a4311b374b1d669a2bc6b",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        }
+      ]
+    }
+  },
+  "curator": {
+    "id": "dialectic",
+    "pubkey": "0x7721a889635da3a720af469e64170e5638005ae0",
+    "url": "https://dialectic.ch"
+  },
+  "metadata": {
+    "asset_universe": [
+      "USDC"
+    ],
+    "chains": [
+      1,
+      8453
+    ],
+    "description": "Curated USD yield: blue-chip Morpho USDC vaults on mainnet and Base, layer-3 freshness-gated and athena-reviewed.",
+    "name": "USD Yield",
+    "risk_profile": "conservative",
+    "strategy_type": "yield",
+    "tier": "free"
+  },
+  "package_id": "dialectic/usd-yield",
+  "recommended_mandate": {
+    "basis": "nav_pct",
+    "circuit_breaker_bleed_pct": 5,
+    "max_daily_deploy_pct": 25,
+    "max_position_pct": 40,
+    "slippage_tolerance_bps": 20,
+    "staleness_policy": "hold",
+    "veto_threshold_pct": 10
+  },
+  "schema_version": "3",
+  "subscription": {
+    "currency": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+    "hub_chain": 8453,
+    "payment_via": "caliber_position",
+    "tiers": [
+      {
+        "feed_level": "basic",
+        "id": "basic",
+        "receiver": "0xe599729c2ef323b5758211ee4908cf384eb18e44"
+      },
+      {
+        "feed_level": "pro",
+        "id": "pro",
+        "receiver": "0xe599729c2ef323b5758211ee4908cf384eb18e44"
+      }
+    ]
+  },
+  "verification": {
+    "manifest_sig": "0x13f6048d317f226002fb988c09e73e06ed705fd11962a675847d4e2cf1488ff96c1e1af77d9b181315e0558a785f2ef05f4587b10cd42e3b28bea44d4ebd15cb1c"
+  },
+  "version": "0.6.1"
+}

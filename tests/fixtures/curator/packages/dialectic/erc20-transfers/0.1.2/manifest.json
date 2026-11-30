@@ -1,0 +1,50 @@
+{
+  "access": {
+    "min_tier": "free"
+  },
+  "chains": {
+    "1": {
+      "positions": []
+    },
+    "8453": {
+      "positions": []
+    },
+    "999": {
+      "positions": []
+    }
+  },
+  "curator": {
+    "id": "dialectic",
+    "pubkey": "0x30595dc96dae0e1dbbc1c79abc4e4f69f4cf0b43",
+    "url": "https://dialectic.ch"
+  },
+  "directions": {
+    "transfer_to_address": "increase"
+  },
+  "egress": [
+    "transfer_to_address"
+  ],
+  "metadata": {
+    "asset_universe": [],
+    "chains": [
+      1,
+      999,
+      8453
+    ],
+    "description": "Token and recipient allowlist, configured and confirmed by the owner at composition. Transfer amounts are operator-chosen, repeatable and uncapped.",
+    "integrations_ref": "MakinaHQ/makina-test-integrations@3fccfefa7c8ea5fd028917536837c19777ecf874",
+    "name": "Token Transfers",
+    "permission_template": {
+      "kind": "erc20_allowlist_v1"
+    },
+    "risk_profile": "conservative",
+    "strategy_type": "ops",
+    "tier": "free"
+  },
+  "package_id": "dialectic/erc20-transfers",
+  "schema_version": "4",
+  "verification": {
+    "manifest_sig": "0x140fb780c4256e71a8a71db183d7704a4778575fe9a78bb0c30d61bcad7f6c6b5cc168fc700c459e2111f429ebd44c303d23583524bcae0dec468c56c3d086b51c"
+  },
+  "version": "0.1.2"
+}

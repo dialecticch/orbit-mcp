@@ -1,0 +1,8 @@
+{
+  "source": "Meph1587/hypercore-integrations@46beab229b6a1ddc991702fc9b0f396fdf7027eb",
+  "manifest": "dialectic/hyperliquid-perps 0.1.3 signed manifest positions",
+  "caliber": "Isolated dummy caliber 0x1111111111111111111111111111111111111111",
+  "rootfile_sha256": "0c639c72d38194eda633b60c7c1edba9d87c4deba61449524c22cab9f166fc77",
+  "scope": "Actual pinned transpiler output; all 15 non-withdrawal instructions unchanged from baseline. Generated before source commit; source bytes match that commit. Not a signed or deployed root and not Core execution evidence.",
+  "baseline_source": "Meph1587/hypercore-integrations@b8a2b679b02438a0a151d63a5636fa99e83df500"
+}

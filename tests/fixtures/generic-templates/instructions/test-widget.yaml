@@ -1,0 +1,5 @@
+# a template referencing a var name that appears NOWHERE in src/ — the
+# unknown-var fixture: the Kit must pass it through without knowing it exists
+- kind: management
+  target: "${config.caliber_address}"
+  novel: "${position.cc115_novel_probe_var}"

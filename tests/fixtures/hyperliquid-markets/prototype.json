@@ -1,0 +1,106 @@
+{
+  "schema_version": "4",
+  "package_id": "dialectic/hyperliquid-perps",
+  "version": "0.1.0",
+  "curator": {
+    "id": "dialectic",
+    "pubkey": "0xe85d9a89bbe1569a7edf46ff75efc7c7aee4e290",
+    "url": "https://dialectic.ch"
+  },
+  "metadata": {
+    "name": "Hyperliquid Perpetuals",
+    "strategy_type": "ops",
+    "asset_universe": [
+      "USDC",
+      "BTC",
+      "ETH",
+      "HYPE"
+    ],
+    "chains": [
+      999
+    ],
+    "risk_profile": "aggressive",
+    "tier": "paid",
+    "description": "DRAFT \u2014 HyperEVM only. Fund your own Safe HyperCore account with USDC; trade BTC, ETH and HYPE native perps, cancel orders and reduce-only IOC close. No spot trading, vaults, staking or API-wallet delegation. Publication pending source/runtime and module-context validation.",
+    "note": null,
+    "integrations_ref": "Meph1587/hypercore-integrations@b8a2b679b02438a0a151d63a5636fa99e83df500"
+  },
+  "chains": {
+    "999": {
+      "positions": [
+        {
+          "instructionKey": "hyperliquid-cash",
+          "positionId": "1100",
+          "groupId": "0",
+          "vars": {
+            "label": "Hyperliquid USDC funding and withdrawal"
+          },
+          "positionTokens": [],
+          "tags": [],
+          "verifier": null
+        },
+        {
+          "instructionKey": "hyperliquid-perp",
+          "positionId": "1101",
+          "groupId": "0",
+          "vars": {
+            "asset": "0",
+            "label": "BTC perpetual (USDC margin)",
+            "sz_scale_factor": "1000"
+          },
+          "positionTokens": [],
+          "tags": [],
+          "verifier": null
+        },
+        {
+          "instructionKey": "hyperliquid-perp",
+          "positionId": "1102",
+          "groupId": "0",
+          "vars": {
+            "asset": "1",
+            "label": "ETH perpetual (USDC margin)",
+            "sz_scale_factor": "10000"
+          },
+          "positionTokens": [],
+          "tags": [],
+          "verifier": null
+        },
+        {
+          "instructionKey": "hyperliquid-perp",
+          "positionId": "1103",
+          "groupId": "0",
+          "vars": {
+            "asset": "159",
+            "label": "HYPE perpetual (USDC margin)",
+            "sz_scale_factor": "1000000"
+          },
+          "positionTokens": [],
+          "tags": [],
+          "verifier": null
+        }
+      ],
+      "feed": null,
+      "runtime_requirements": [],
+      "config": {}
+    }
+  },
+  "bridges": [],
+  "subscription": null,
+  "access": {
+    "min_tier": "basic"
+  },
+  "recommended_mandate": null,
+  "directions": {
+    "cancel_order": "neutral",
+    "cancel_order_by_oid": "neutral",
+    "close_position": "decrease",
+    "deposit_usdc_for_perp": "increase",
+    "place_limit_order": "increase",
+    "transfer_usdc_perp_to_spot": "decrease",
+    "transfer_usdc_spot_to_perp": "increase",
+    "withdraw_usdc_to_evm": "decrease"
+  },
+  "verification": {
+    "manifest_sig": "0x"
+  }
+}

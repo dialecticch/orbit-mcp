@@ -1,0 +1,292 @@
+# orbit-mcp — example configuration
+#
+# The server reads exactly ONE file:
+#
+#     ~/.config/orbit/config.toml
+#     (or $XDG_CONFIG_HOME/orbit-mcp/config.toml if XDG_CONFIG_HOME is set)
+#
+# Copy this file there and edit. A config.toml in the current directory is NOT read —
+# the server warns loudly at startup if a divergent CWD copy exists (symlink
+# them if you want a repo-local mirror). After editing, call the
+# `refresh_state` tool to apply changes WITHOUT a restart (config, rootfiles,
+# swapper mappings; [signer]/[owner]/[tenderly] still need a restart).
+# Every key can also be overridden by env var: ORBIT__ prefix, __ as separator,
+# e.g. ORBIT__MCP__POLL_INTERVAL_S=30, ORBIT__RPC_URLS__MAINNET=https://…
+#
+# Minimum viable config = [rpc_urls] + one [safes.<name>] block.
+# Everything else has safe defaults.
+#
+# NOTE: write all paths ABSOLUTE. `~` is expanded only in the built-in
+# defaults, not in values you set here.
+
+# ---------------------------------------------------------------------------
+# RPC endpoints, one per chain key (REQUIRED — every machine's `chain` must
+# have a matching entry here). Use your own node, Alchemy/Infura, or a public
+# endpoint. Note: free public endpoints often reject archive calls; if event
+# backfill fails, pin `deploy_block` on the machine (see below).
+# ---------------------------------------------------------------------------
+# Each value is EITHER a single URL (shown) OR an ordered ARRAY of URLs for
+# automatic failover — the transport tries the first and rotates to the next
+# ONLY on an infrastructure error (transport/429/timeout), NEVER on a contract
+# revert (a revert is a valid RPC response, so it is surfaced, not masked).
+# health_check reports rpc_endpoint_count per machine (>1 ⇒ failover active).
+[rpc_urls]
+mainnet = "https://eth.drpc.org"
+# base = ["https://base.gateway.tenderly.co", "https://mainnet.base.org"]  # failover
+
+# ---------------------------------------------------------------------------
+# Where NEW wallets' modules are created (optional). Absent = "orbit_provider":
+# through Orbit's module provider on every network where it is available, and
+# through Makina's module factory elsewhere. "makina" keeps every network on
+# Makina's factory. A wallet that already has a module keeps it either way.
+# health_check lists each network's source (module_sources).
+# ---------------------------------------------------------------------------
+# [modules]
+# source = "makina"
+# [modules.networks.base]             # one network set apart from [modules] source
+# source = "orbit_provider"
+
+# ---------------------------------------------------------------------------
+# Machines (REQUIRED — at least one). A machine = a Gnosis Safe holding the
+# funds + a makinaX module enforcing the curator's merkle-gated strategy.
+# ---------------------------------------------------------------------------
+[safes.my-safe]
+chain = "mainnet"                       # key into [rpc_urls]
+safe = "0x0000000000000000000000000000000000000000"    # the Safe address
+module = "0x0000000000000000000000000000000000000000"  # the makinaX module address
+rootfile = "local:/path/to/rootfile.toml"  # curator rootfile: "local:<path>" or "github:<org>/<repo>/<path>"
+default_context = true                  # sticky default machine for tool calls (max one machine)
+
+# --- optional machine settings ---
+# operator_address = "0x…"   # `from` for accounting/valuation eth_calls —
+#                             # accountForPosition[Batch] is operator-gated
+#                             # (isOperator) on-chain. Write builds default to
+#                             # the signer's address; SET THIS on read-only
+#                             # builds (an address is not key material).
+# deploy_block = 25238678     # block the module was deployed at. Auto-discovered
+#                             # via archive getCode binary search when unset —
+#                             # pin it if your RPC rejects archive calls.
+# rootfile_pin = "0x…"        # expected merkle root; startup FAILS on mismatch —
+#                             # guards against linking the wrong chain's rootfile
+# mandate_path = "~/.orbit/mandates/my-safe.toml"  # default shown;
+#                             # the user-owned mandate — REQUIRED before any
+#                             # write executes (no mandate => no writes).
+#                             # Reviews: the mandate's [review] section sets
+#                             # mode = none|veto_window|explicit_approval —
+#                             # see docs/mandate.md. Activation requires a
+#                             # Safe-owner EIP-191 signature on the owner page.
+
+# Curator market-data feed (spec/data-feed). Read-class: works in BOTH build
+# variants — a reporting-only Orbit can still tell you a position was
+# blacklisted. Signature verification is against `pubkey` BELOW, never the
+# pubkey a response claims for itself.
+#   severity: BINDING (caution = no increases; exit/blacklist = exit-only)
+#   capacity.deposit_open = false: increases refused
+#   liquidity.exit_capacity_24h: binds the position size (caps.exit_capacity_pct,
+#     default 25%); absent estimate => passes with a warning
+# Curator market data comes from INSTALLED PACKAGES only (install_package):
+# the manifest carries the endpoint, the curator's signing key and the poll
+# cadences, and a package governs exactly the positions it declares. A
+# standalone [safes.<name>.data_feed] block is RETIRED and refused at load.
+
+# Quote adapter -> on-chain swapperId (write build; swaps). The Safe must have
+# registered the matching router once via setSwapperTargets — see
+# docs/swapper-runbook.md; a failed swap prints the exact call to make.
+# [safes.my-safe.swappers]
+# kyber = 1
+
+# FALLBACK valuation only — for positions WITHOUT an accounting instruction in
+# the rootfile (legal in OPEN/FENCED mode) that materialize as a receipt-token
+# balance of the Safe. Key = position_id. Priced via the module's oracle when
+# a feed route exists, otherwise reported in token units and excluded from NAV.
+# Ignored (with a warning) for any position that HAS an accounting instruction.
+# [safes.my-safe.tracked_positions.1]
+# token = "0x98C23E9d8f34FEFb1B7BD6a91B7FF122F4e16F5c"  # e.g. aEthUSDC
+# label = "aavev3.supply.USDC"
+# is_debt = false
+
+# ---------------------------------------------------------------------------
+# Signer (write build only — the read-only build REFUSES to start if key
+# material is configured). Pick exactly one `type`.
+# ---------------------------------------------------------------------------
+
+# Recommended: encrypted local keystore. Create one with
+#   orbit-mcp keystore-create
+# then store the passphrase in an env var OR the macOS Keychain:
+#   security add-generic-password -s orbit-operator -a $USER -w
+# [signer]
+# type = "keystore"
+# path = "/Users/you/.orbit/keystore/operator.json"  # absolute; printed by keystore-create
+# passphrase_env = "ORBIT_KEYSTORE_PASSPHRASE"  # checked first
+# keychain_service = "orbit-operator"        # checked second (macOS only)
+
+# Or: GCP Cloud KMS (key never leaves KMS; uses application-default credentials)
+# [signer]
+# type = "gcp"
+# project_id = "my-project"
+# location = "global"        # default
+# keyring = "my-keyring"
+# key_name = "orbit-operator"
+# key_version = 1            # default
+
+# Or: raw private key from an env var — REFUSED unless the server runs with
+# --dev. Disposable dev/test keys only, never real funds.
+# [signer]
+# type = "private_key"
+# env = "ORBIT_DEV_PRIVATE_KEY"
+
+# Or: explicitly no signer (the read-only default; writes impossible)
+# [signer]
+# type = "unsigned"
+
+# ---------------------------------------------------------------------------
+# Server behavior — all optional, defaults shown.
+# ---------------------------------------------------------------------------
+[mcp]
+# mode = "read-only"                 # informational label reported by health_check;
+#                                    # write capability is decided by the build
+#                                    # (cargo feature) + signer + the flag below.
+#                                    # The read-only build rejects "read-write".
+# poll_interval_s = 60               # background snapshot poll cadence
+# rpc_usage_mode = "medium"          # how often Orbit checks your accounts: "low" (every 300 s), "medium" (60 s), "high" (20 s). A poll_interval_s other than 60 wins.
+# snapshot_retention_days = 30       # keep every reading this many days, then one a day (default 30; "off" keeps all)
+# position_index_db = "~/.orbit/positions.db"   # SQLite snapshot/event ledger
+# audit_log = "~/.orbit/audit.jsonl"            # append-only audit trail
+# allow_mainnet_writes = ...         # DEPRECATED: no longer gates
+#                                    # execution. Mainnet writes are authorized
+#                                    # by an active owner-signed mandate + a
+#                                    # non-dev signer (keystore/gcp). If present,
+#                                    # a deprecation warning is logged. Remove it.
+# execution_paused = false           # SOFT local pause of mainnet execution —
+#                                    # "halt the agent without revoking the
+#                                    # mandate". Boot default; toggle at runtime
+#                                    # with the set_execution_paused tool (the
+#                                    # override persists across restarts). NOT a
+#                                    # security boundary (agent-writable); the real
+#                                    # stops are the guardian pause + circuit breaker.
+# sim_receipt_ttl_blocks = 20        # ignored: a simulation receipt is valid for 40 s
+# quote_ttl_s = 90                   # swap quote freshness window. The pipeline
+#                                    # AUTO-RE-QUOTES once (same params, fresh
+#                                    # min_out, recorded in the result) when a
+#                                    # quote expires between sim and execute.
+# approval_requote_drop_bps = 0      # owner approvals re-quote at approval time;
+#                                    # the approved min_out is the floor (0 = the
+#                                    # owner can never get worse than approved)
+# confirmation_expiry_s = 86400      # pending owner confirmations expire after this
+# event_chunk_size = 10000           # getLogs chunk size for event backfill
+# dev_mode = false                   # same as the --dev flag; permits the raw
+#                                    # private_key signer. Never in production.
+# fork_hardfork = "osaka"            # EVM hardfork for spawned anvil forks (anvil's
+#                                    # default lags mainnet; pre-osaka forks break
+#                                    # contracts using newer opcodes)
+# staleness_file = "/path/to/staleness.json"  # optional market-data staleness input
+#                                    # for the policy engine: {"<machine>": {"age_s": 7200}}
+
+# ---------------------------------------------------------------------------
+# LOSS CIRCUIT BREAKER: params live in the machine's mandate.toml
+# ([circuit_breaker] — see docs/mandate.md), not here. The INDEPENDENT
+# watchdog (orbit-watchdog) has its OWN config with a guardian key:
+# see packaging/watchdog.example.toml and docs/operations.md §9.
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Owner confirmation endpoint (write build) — the human approval surface at
+# http://127.0.0.1:<port>/?token=<contents of token_file>. Localhost only,
+# bearer token, no CORS. Deliberately unreachable via MCP: the agent proposes,
+# only the owner approves. Optional, defaults shown.
+# ---------------------------------------------------------------------------
+[owner]
+# enabled = true
+# port = 8437
+# token_file = "~/.orbit/owner-token"   # auto-generated (0600) if absent
+# bind = "localhost"   # or "tailscale": serve on the machine's tailnet IP
+#                      # (100.64.0.0/10) so you can open the page from your
+#                      # laptop/phone on the same tailnet — no SSH forward.
+#                      # Token auth unchanged. NOTE: paths here are absolute;
+#                      # this key is one of the restart-only [owner] settings.
+# wc_project_id = "…"  # WalletConnect project id for the in-page wallet
+#                      # signing UI. PUBLIC client id (not a secret), per-project
+#                      # rate-limited — get a free one at the WalletConnect/Reown
+#                      # dashboard. UNSET: browser-extension wallets still sign;
+#                      # the mobile QR path is off. SET: QR + mobile wallets work
+#                      # (needed to sign from a phone).
+
+# ---------------------------------------------------------------------------
+# Owner-added transfer targets — extra recipients (another Safe, a CEX
+# deposit address) composed into the signed root as fixed-recipient egress
+# leaves. OFF by default: the console hides the field, add_owner_target
+# refuses, compose ignores the store. Governed as increases + a per-recipient
+# mandate cap (caps.per_target) that must exist or execution refuses.
+# ---------------------------------------------------------------------------
+# [owner_targets]
+# enabled = false
+
+# ---------------------------------------------------------------------------
+# Advanced (write build) — dev-target execution and Tenderly simulation.
+# ---------------------------------------------------------------------------
+
+# Execute-time facts-sim fork tuning (write build). The warm anvil fork is
+# the DEFAULT backend for pre-execution flow evidence and works with nothing
+# but an RPC URL; [tenderly] below is an optional accelerator. One anvil
+# process per chain: spawned lazily, kept warm, re-anchored (anvil_reset)
+# before each facts sim. Defaults shown — tuned for high-latency gateways.
+# [fork]
+# timeout_ms = 120000               # spawn-ready wait AND anvil's upstream request timeout
+# retries = 5                       # anvil --retries against the fork source
+# retry_backoff_ms = 1000           # anvil --fork-retry-backoff
+# compute_units_per_second = 300    # self-imposed rate limit (unset = anvil default)
+# anvil_path = "/usr/local/bin/anvil"  # unset: probe $PATH, then ~/.foundry/bin
+# base_anvil_path = "/path/to/base-release/anvil" # Base raw binary; Orbit adds --base.
+# Write releases bundle Base Anvil's native B20 support separately from stock Foundry.
+# Without an explicit path, Orbit uses its bundled orbit-base-anvil, then
+# falls back to the official base-anvil wrapper for unbundled source builds.
+# probe = "auto"                    # health_check fork-readiness probe: "auto"
+#                                   # actively spawn-or-resets the warm fork per
+#                                   # chain (result cached 300s); "off" for
+#                                   # constrained setups (health skips the probe)
+# sim_fallback = true               # DEFAULT. When the fork backend hits an
+#                                   # INFRASTRUCTURE failure (rpc_error, "failed to
+#                                   # get storage", 429, spawn/timeout), simulation
+#                                   # automatically falls back to the next-best
+#                                   # backend — Tenderly if [tenderly] is set, else
+#                                   # eth_call — so a transient fork blip doesn't
+#                                   # silently drop the action. A GENUINE on-chain
+#                                   # revert is NEVER masked (only failures where
+#                                   # the fork could not evaluate the tx fall back),
+#                                   # and the reduced fidelity is flagged on the sim
+#                                   # (eth_call carries no balance-diffs). Execution
+#                                   # is untouched. Set false for strict fork-only.
+# [fork.source_rpc_urls]            # fork from a different endpoint than the read path
+# base = "https://base.gateway.tenderly.co"
+
+# Per-chain RPC URLs for `target: "fork"` practice runs (developer mode only;
+# e.g. a Tenderly virtual testnet or any long-lived fork). When unset, a local
+# anvil fork is spawned.
+# [dev_rpc_urls]
+# mainnet = "https://virtual.mainnet.rpc.tenderly.co/…"
+
+# Tenderly simulation backend (rejected by the read-only build).
+# [tenderly]
+# account = "my-account"
+# project = "my-project"
+# api_key_env = "TENDERLY_API_KEY"   # name of the env var holding the key
+# [tenderly.testnets]
+# mainnet = "<virtual-testnet-id>"
+
+# Marketplace packages. The catalog host is UNTRUSTED for content — every
+# manifest is verified against its curator's EIP-191 signature at fetch time;
+# tampered or wrong-signer manifests are refused with a typed error.
+# The default catalog is the Dialectic feed's, read with your access key
+# (onboarding sets one up; without one nothing is read and nothing is bought).
+# [packages]
+# catalog_url = "https://feed.dialectic.com/v1/catalog"  # or a local path
+# dir = "~/.orbit/packages"  # installed-package registry (default)
+# layer_retirement_date = "2027-01-31"  # optional: when the old packages allow withdrawals only (default: the release's own date, if any)
+# private_beta = true  # early access: setup asks for an access code first (default on in this release)
+# [packages.trusted_curators]          # optional curator-key pins (outrank the shipped defaults)
+# The `dialectic` pin SHIPS COMPILED IN (0x7721a889635da3a720af469e64170e5638005ae0 —
+# the key that signs every published Dialectic package), so you only need this
+# section to pin ADDITIONAL curators or deliberately override a shipped pin.
+# A catalog entry from a curator with no pin anywhere is listed under
+# `unpinned_curators`: its signature proves integrity only, not identity.
+# some_curator = "0x0000000000000000000000000000000000000000"

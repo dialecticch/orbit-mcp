@@ -1,0 +1,777 @@
+{
+  "$comment": "See README.md beside this file. Every sample here is a COMPLETE driver-API payload, valid as-is. Both suites consume this file: the wizard's adapter tests parse these verbatim, and the driver endpoint's tests assert its responses match these shapes. Disagreements are settled HERE, before wiring.",
+  "vocabularies": {
+    "$comment": "Every closed vocabulary on the wire, named. Added 2026-08-26 after policy-35, building their payload type, found `actor` living ONLY inside the two renderers: the samples exercised `user` and `curator`, the README said \"carries actor\" without enumerating, and the third token was unguessable — both plausible guesses (`operator`, and W6's prose \"bug\") are wrong. That is the vocabulary-lives-in-one-consumer failure this file exists to prevent. THIS IS NOT A SECOND DESCRIPTION: both renderer suites assert each list equals the set of values actually exercised by the samples, in BOTH directions. A value declared but never exercised fails (which is how `kit` hid), and a value exercised but not declared fails too. The declaration is for someone reading the file; the data is still the authority.",
+    "actor": [
+      "kit",
+      "user",
+      "curator"
+    ],
+    "$actor_means": "WHAT THE TOKENS MEAN, ruled 2026-08-26 by the CTO and recorded here as data because a list of three tokens with no definitions is the gap that hid `kit`, one level deeper. THE TEST: actor names the party whose move can change the answer — `user` when the reader can act (their config, their file, their provider); `curator` when only the counterparty side can; `kit` when Orbit's own code is the defect. It is a test rather than three examples on purpose: the question that produced it (which actor owns a third-party service failure?) is not answerable by matching against instances, and answering it by matching is how a fourth reader infers a meaning nobody ratified.",
+    "authority": [
+      "auto",
+      "needs_owner_signature"
+    ],
+    "receipt_source": [
+      "verified_on_chain",
+      "from_disk_receipt",
+      "unverified"
+    ],
+    "$payload_namespace": "Names prefixed `payload.` are declared at the ROOT of a payload rather than inside a stage. Added 2026-08-30: every mechanism in this file walked `payload.stages` and nothing else, so EVERY payload-level field — `payment_modes`, `tier`, `safe`, `operator`, `first_swap`, `complete`, `current_stage_id` — was unasserted by the shared contract. One structural absence, and the findings it produced looked unrelated to each other. Both renderer suites derive the key list from this file and route by the prefix; a declared name that nothing extracts FAILS by name rather than being compared against an empty set, which would pass whenever the declaration was also empty. The extractor's rule: a list contributes each entry, a string contributes itself, and `null` or absent contributes NOTHING — absence is a fact this file states in its own sentence, never a token in a closed set.",
+    "payload.payment_modes": [
+      "operator_pays"
+    ],
+    "payload.tier": [
+      "free",
+      "basic",
+      "pro"
+    ],
+    "$payload_tier_and_the_answer_that_is_not_a_tier": "The recorded plan answer, from the closed set the record boundary itself accepts. `null` is NEVER ASKED, which is not a fourth tier and not a token here — the extractor contributes nothing for an absent or null field, and README.md gives that absence its own sentence. Declaring this list is what turned up the gap it was added to close: before `free_tier_default_route` below, the samples exercised `basic` and `pro` only, so the shared contract held NO payload carrying `free` — the North Star's DEFAULT route, the one a user who answers nothing lands on. The vocabulary demanded the sample; that is the mechanism working, and it is the same both-directions rule that caught `kit` living in two renderers and no payload.",
+    "$payload_payment_modes_is_one_token_on_purpose": "ONE token, and adding a second would be wrong rather than thorough. `curator_x402::PaymentMode` has two variants and `payment_modes()` returns only `OperatorPays`; `UserPays` carries the doc 'Not built yet'. Ale ruled 2026-08-29 that user-pays is not built, so no payload can carry it — and because this list is asserted equal to what the samples exercise in BOTH directions, declaring `user_pays` here would fail as declared-but-never-exercised. THAT IS THE MECHANISM WORKING, not a gap to close: it is the same check that caught `kit` living in both renderers' match arms and in no payload anywhere. When user-pays is built, the sample comes first and this list follows it.",
+    "$first_swap_state": "Deliberately NOT listed here either, on the $status_kind precedent: the samples exercise all three states (`available`, `checking`, `unavailable`) plus ABSENCE, and every renderer derives its cases from them. Absence is a fourth thing and not a fourth token — it means THIS BUILD DOES NOT PROBE SWAPS (the quote adapters are write-gated, so a read-only build cannot ask), which every renderer must say in its own words as `not checked in this build`. Never `cannot swap`, which claims a verdict nobody reached, and never a `checking` that no probe backs — a permanent `checking` is a spinner in vocabulary form.",
+    "$status_kind": "Deliberately NOT listed here. The ruled mechanism is that every renderer DERIVES the kind list from the samples, and all seven kinds are exercised — so a declared list would be the second opinion the derivation was ruled in to remove. The kinds are documented in README.md, which is prose for humans rather than a list any suite reads."
+  },
+  "required_facts": {
+    "$comment": "The parity mechanism, ruled by the CTO 2026-08-26. Expected-line-per-kind-per-renderer was REJECTED: 'the machine's facts, never re-worded' is this contract's first principle, and copy owned here would make every wording tweak a countersigned schema change. So the contract fixes the FACTS a rendering must carry, never the sentence carrying them. Each key names a status kind (or a receipt source); each value lists fields whose values must appear in the rendered output. Renderer suites resolve those fields from the samples and assert presence, deriving the kind list from THIS FILE rather than enumerating one locally — so a kind added here fails any renderer that lacks a case for it. `waiting` and its `on` are a Kit-core addition beyond the ruled four, same class as `skipped.reason`: a stop whose stated need is dropped is a stop the reader cannot act on.",
+    "verbatim": {
+      "status.skipped": [
+        "reason"
+      ],
+      "status.failed": [
+        "reason"
+      ],
+      "status.waiting": [
+        "on"
+      ],
+      "status.contradicted": [
+        "receipt_says",
+        "chain_says"
+      ],
+      "receipt.unverified": [
+        "why"
+      ],
+      "status.could_not_observe": [
+        "why"
+      ]
+    },
+    "distinguishable": {
+      "$comment": "RULED 2026-08-26 (contested by Kit-core, countersigned by policy-35). `actor` is not a verbatim fact: the wire token for the reader themselves is `user`, and the only correct rendering of that TO that reader is \"you\". policy-35's class argument is the sharper one — the five verbatim facts are the machine's own WORDS, `actor` is an enum TOKEN, and the same principle that makes free text verbatim is what makes a token not-verbatim. The preserved invariant: render one stage once per enum value, assert N values give N distinct outputs.",
+      "status.failed": [
+        "actor"
+      ],
+      "status.could_not_observe": [
+        "actor"
+      ],
+      "$waiting_removed": "`status.waiting` was here with [actor]. Removed: distinguishability is \"render one stage once per enum value, assert N values give N distinct outputs\", and `waiting.actor` is constant `user` — at N=1 that assertion is satisfied by every renderer ever written. It was a check that could not fail, kept in the block whose whole subject is checks that can. See `anchored.$constant_actors`."
+    },
+    "anchored": {
+      "$comment": "policy-35's addition; Kit-core countersigns the PROPERTY and amends the UNIT. Distinguishability is necessary and not sufficient: a renderer mapping user->\"the curator\" and curator->\"you\" gives N distinct outputs cleanly while confidently telling the reader that somebody else must act. So the reader's own token is anchored — where `actor` is `user`, the rendering must address them in the second person: it matches the word `you` or `your`, case-insensitively, on a word boundary. Other actors stay distinguishable-only. One token, one property, no copy table.",
+      "unit": "THE STAGE'S OWN RENDERED FRAGMENT, never the whole page. Kit-core's amendment, and not pedantry: the text rail's header reads \"Setting up your agent\", so a whole-output anchor is satisfied for every stage of every payload forever, whatever the actor line actually says — a check that cannot fail, wearing the name of one that can. Each renderer declares its unit: for the text rail it is the stage's rail line, for the SPA that stage's own subtree. The NEGATIVE half carries the teeth — a non-`user` actor's fragment must NOT match second person, which is what catches the swapped mapping this entry exists for.",
+      "$unmapped_kind": "An anchored kind a renderer has no case for is a PANIC, not a skipped iteration. The rule lives here rather than only in the suites that embody it, because the failure it prevents is silent by construction: anchor a third status in this file and a renderer that quietly `continue`s past it keeps passing, having rendered nothing — a check that cannot fail, which is the class every entry in this file exists to remove. Loud is the correct direction for an unmapped kind: the contract moved, and the renderer has not.",
+      "payload.payment_modes.operator_pays": "agent_pays_not_the_reader",
+      "$payload_payment_modes_and_why_it_is_anchored_at_all": "D6 — key payment — is a STATEMENT the machine makes, not a question it asks: the agent pays from its keystore. Item 5's defect was that the chat rail parsed `payment_modes` into its state and rendered nothing, so a reader driving this flow with no browser reached the money moment never having been told who buys the credential. `verbatim` is wrong for it on this file's own rule — a wire token is not one of the machine's WORDS, and requiring `operator_pays` to survive rendering would make a renderer print a token at a human, which is what `actor` exists to prevent. `distinguishable` is wrong for it because `payment_modes` is N=1 and permanently so under Ale's 2026-08-29 ruling, and `$waiting_removed` below records a row deleted for exactly that: at N=1 the assertion is satisfied by any output at all. `anchored` is the mechanism that works on a single token, because it asserts a PROPERTY rather than a contrast.",
+      "$payload_payment_modes_unit": "THE RENDERER'S PAYMENT FRAGMENT, never the whole output — `unit`'s rule above, applied to a fact that has no stage of its own to be a fragment of. The text rail's unit is its payment line; the SPA's is the return of `d6Line(modes)`, a pure string function that is the single producer of that sentence on its side. Two renderers, two fragments, the same teeth — deliberately NOT the SPA's parsed model, which holds the token `operator_pays` and cannot be asked whether it says the agent pays. An anchor against a parsed token would assert that a value put in is still there, which is a fact that reaches one front-end and nowhere near the other: item 5's own defect reproduced inside item 5's guard.",
+      "$payload_payment_modes_property": "POSITIVE: the fragment attributes payment to the AGENT. NEGATIVE, and this is where the teeth are: the fragment must not tell the reader THEY are the payer. The discriminator is deliberately not PERSON — the wizard's own correct sentence for operator-pays is second person ('Your agent pays for its data credential from the funds you send it next'), so a second-person test would redden a correct rendering while passing the swapped one. What separates the modes is which subject the verb attaches to: 'your agent pays' against 'you will pay ... from your own wallet'. The negative half is the analogue of the actor anchor's, and catches the same defect arrived at differently — a renderer telling the reader to pay when the operator does.",
+      "status.failed.actor.user": "second_person",
+      "status.waiting.actor.user": "second_person",
+      "status.could_not_observe.actor.user": "second_person",
+      "$bidirectional": "THE SAME RULE `vocabularies` CARRIES, applied here because it was invented for exactly this failure. DECLARED -> EXERCISED: every `status.<kind>.actor.<token>` entry must be exercised by at least one sample — `status.failed.actor.user` was not, so its loop iterated over zero stages and passed, positive half and negative half alike: a check that cannot fail wearing the name of one that can, which is the phrase that amended this block's unit one revision earlier. EXERCISED -> DECLARED: every kind whose samples carry an `actor` must HAVE an entry, so a future kind that gains the field cannot arrive unanchored with nobody noticing. Both directions, because each catches what the other cannot: the first catches an entry with no data, the second catches data with no entry. The fix for a vacuous entry is a SAMPLE, never a deletion — the pair is real (a balance too low to pay gas is a failure whose move is the reader's), and deleting the entry would trade a check that cannot fail for no check at all.",
+      "$constant_actors": "WHERE A NEGATIVE HALF CANNOT EXIST, SAY SO — the treatment the envelope gives `actor_by_outcome`, and it belongs here for the same reason. `waiting` means STOPPED FOR A HUMAN, and the only human in the vocabulary is `user`: `kit` acting is `active`, and the case that would have supplied a `curator` waiting (blocked on the Safe transaction service indexing) is no longer `waiting` at all — it is `StepVerdict::Unknown`, which the eighth kind now renders as `could_not_observe`. So `status.waiting.actor` is constant `user`, declared here rather than left as a check standing where no check can run. A threshold-2 Safe waiting on a SECOND OWNER is a real case with no token (somebody who is neither the reader nor the curator), and if that token is ever added this entry comes out and the negative half becomes required.",
+      "constant": {
+        "status.waiting.actor": "user"
+      }
+    }
+  },
+  "reason_discipline": {
+    "$comment": "A REASON STATES WHY, NEVER RESTATES THE STATUS. Ruled 2026-08-26 after a reason string ending \"…so the mandate ceremony is skipped\": composed into a row whose kind is already `skipped`, it says the status twice and the cause never.",
+    "$criterion": "WHICH KINDS GET THE BAN MECHANISED, and this is the part worth reading before adding a second one. The test is NOT \"can the status word name a cause\" — it is \"CAN A CORRECT REASON CONTAIN THE WORD\". Where a correct reason never can, the word is always a restatement and the ban is honest. Where a correct reason can, the ban fails on correct prose, and a test that fails on correct prose teaches people to edit tests instead of code. Test each new kind against this; do not match it against the entries below.",
+    "$mechanised": "Kind -> {field, word}: which field carries the prose, and the substring it must not contain (lower-cased, plain substring match). BOTH are stated explicitly, and the FIELD half was added after walking straight into the trap policy-35 flagged one layer up: the first version assumed every kind's prose lives in `reason`, which is true of `skipped` and false of `could_not_observe` (it carries `why`). An identity assumption between a key and a field yields a check that reads nothing — or, here, one that panics. The word is likewise stated rather than stemmed from the kind name: deriving \"skip\" from \"skipped\" is a guess, and a guess inside the mechanism that enforces a rule is how the rule starts meaning something nobody ratified. Both suites read this map instead of hardcoding a kind, so adding an entry here is what turns the ban on.",
+    "mechanised": {
+      "skipped": {
+        "field": "reason",
+        "word": "skip"
+      },
+      "could_not_observe": {
+        "field": "why",
+        "word": "observe"
+      }
+    },
+    "$not_mechanised": "`failed` — \"the transaction failed on chain\" is a genuine cause, so the word is not always a restatement. `not_started` — ruled out on the envelope proposal's own argument: the valuable `why` is the one separating \"you have not started\" from \"you started somewhere else\", and a correct reason pointing at a run on another chain contains the word. Both stay writing rules, which is where a rule belongs when it cannot be checked honestly.",
+    "$could_not_observe_verdict": "RULED under the criterion above, and it is the first kind the criterion says YES to — which is worth recording, because a test that only ever excludes is not discriminating. Can a CORRECT `why` for this kind contain \"observe\"? No: every real cause names the thing that failed — no provider configured, the RPC did not answer, the config would not parse — and none of those needs the word. A `why` ending \"…so nothing could be observed\" is the restatement tail, and deleting it costs nothing. Contrast `not_started`, where the word carries real information (a run exists elsewhere) and the ban would fail on correct prose."
+  },
+  "samples": {
+    "every_status_class": {
+      "why": "One payload exercising all EIGHT status kinds, both authority values, all three receipt provenances, `pending` on a stage that needs an owner signature — and the (kind, actor) pairs the anchored entries name. That last one was added after policy-35 measured `status.failed.actor.user` as declared and NEVER exercised: the vocabulary was complete and the CROSS PRODUCT was not, so the anchor loop for that pair ran over zero stages and passed both halves. If a status is added, or a kind gains an actor, it is added here first.",
+      "payload": {
+        "stages": [
+          {
+            "id": "routing",
+            "label": "Which situation am I in?",
+            "status": {
+              "kind": "done"
+            },
+            "authority": "auto",
+            "receipt": {
+              "source": "verified_on_chain",
+              "detail": {
+                "route": "no Safe yet"
+              }
+            }
+          },
+          {
+            "id": "operator_ready",
+            "label": "Create the operator key and fund it",
+            "status": {
+              "kind": "waiting",
+              "on": "Send the operator wallet its starting gas on Base: get_onboarding_status with chain=base gives the exact amount, unit and address (the estimate is live; package or registration charges are quoted separately). Wait for the user to say it is sent, then `run_quick_setup` again; Orbit checks the balance and continues.",
+              "actor": "user"
+            },
+            "authority": "auto",
+            "receipt": {
+              "source": "from_disk_receipt",
+              "detail": {}
+            }
+          },
+          {
+            "id": "safe_deployed",
+            "label": "Create your wallet, controlled by your approval keys",
+            "status": {
+              "kind": "active"
+            },
+            "authority": "auto",
+            "receipt": null
+          },
+          {
+            "id": "module_deployed",
+            "label": "Set up Orbit for your wallet",
+            "status": {
+              "kind": "failed",
+              "reason": "Orbit could not write its receipt file, so the run stopped rather than continue with no record",
+              "actor": "kit"
+            },
+            "authority": "auto",
+            "receipt": null
+          },
+          {
+            "id": "safe_found",
+            "label": "Find the Safe",
+            "status": {
+              "kind": "could_not_observe",
+              "why": "the RPC for chain `base` did not answer, so this step could not be checked against the chain",
+              "actor": "user"
+            },
+            "authority": "auto",
+            "receipt": null
+          },
+          {
+            "id": "proposer_set",
+            "label": "Register the operator as proposer",
+            "status": {
+              "kind": "failed",
+              "reason": "the transaction service has not indexed this Safe yet",
+              "actor": "curator"
+            },
+            "authority": "auto",
+            "receipt": {
+              "source": "unverified",
+              "why": "the tx-service did not answer",
+              "detail": {}
+            }
+          },
+          {
+            "id": "proposer_set_unindexed",
+            "label": "Register the operator as proposer",
+            "status": {
+              "kind": "could_not_observe",
+              "why": "the Safe transaction service has not indexed this Safe, so the delegate list could not be read",
+              "actor": "curator"
+            },
+            "authority": "auto",
+            "receipt": null
+          },
+          {
+            "id": "batch_executed",
+            "label": "Execute the setup batch",
+            "status": {
+              "kind": "pending"
+            },
+            "authority": "needs_owner_signature",
+            "receipt": null
+          },
+          {
+            "id": "ownership_transferred",
+            "label": "Confirm your approval keys control the wallet",
+            "status": {
+              "kind": "failed",
+              "reason": "the operator's balance is below the gas this transaction needs; top it up and re-run",
+              "actor": "user"
+            },
+            "authority": "auto",
+            "receipt": null
+          },
+          {
+            "id": "mandate_signed",
+            "label": "Sign the mandate",
+            "status": {
+              "kind": "skipped",
+              "reason": "a signed global mandate already covers this Safe, so signing again is not needed on this run"
+            },
+            "authority": "needs_owner_signature",
+            "receipt": null
+          },
+          {
+            "id": "safe_contradicted",
+            "label": "Create your wallet, controlled by your approval keys",
+            "status": {
+              "kind": "contradicted",
+              "receipt_says": "0xAAAA000000000000000000000000000000000AAA",
+              "chain_says": "0xBBBB000000000000000000000000000000000BBB"
+            },
+            "authority": "auto",
+            "receipt": null
+          }
+        ],
+        "complete": false,
+        "current_stage_id": "operator_ready",
+        "payment_modes": ["operator_pays"],
+        "operator": "0x7A1cE9b4F2d05Ca38b7e6D1c9f34A0B85eD29dEf",
+        "safe": null,
+        "tier": "basic",
+        "first_swap": { "state": "checking" }
+      }
+    },
+    "mid_rail_entry_shortened": {
+      "why": "An adopted Safe: entered mid-rail, pre-ticked from CHAIN READS, a SHORTER stage list with no ownership transfer, and the stages needing an owner marked as such.",
+      "payload": {
+        "stages": [
+          {
+            "id": "routing",
+            "label": "Which situation am I in?",
+            "status": {
+              "kind": "done"
+            },
+            "authority": "auto",
+            "receipt": {
+              "source": "verified_on_chain",
+              "detail": {
+                "route": "I already have a Safe"
+              }
+            }
+          },
+          {
+            "id": "safe_found",
+            "label": "Find the Safe",
+            "status": {
+              "kind": "done"
+            },
+            "authority": "auto",
+            "receipt": {
+              "source": "verified_on_chain",
+              "detail": {
+                "safe": "0x9000000000000000000000000000000000000012",
+                "owners": "3",
+                "threshold": "2"
+              }
+            }
+          },
+          {
+            "id": "proposer_set",
+            "label": "Register the operator as proposer",
+            "status": {
+              "kind": "waiting",
+              "on": "sign the delegate registration — the operator is not an owner here",
+              "actor": "user"
+            },
+            "authority": "needs_owner_signature",
+            "receipt": null
+          },
+          {
+            "id": "mandate_signed",
+            "label": "Sign the mandate",
+            "status": {
+              "kind": "pending"
+            },
+            "authority": "needs_owner_signature",
+            "receipt": null
+          }
+        ],
+        "complete": false,
+        "current_stage_id": "proposer_set",
+        "payment_modes": ["operator_pays"],
+        "operator": "0x6d4131Ca2c0417D29760D2e860dE62D432C3F5eB",
+        "safe": null,
+        "tier": null,
+        "first_swap": null
+      }
+    },
+    "free_tier_default_route": {
+      "why": "THE DEFAULT ROUTE, and until this sample the shared contract carried no payload on it. `free` is the North Star's default tier — swaps plus the starter kit, no subscription — so it is what a user who answers nothing lands on, and it was the one tier no sample exercised while `basic` and `pro` both did. A contract whose samples skip the default describes the exception and calls it the rule. Deliberately a plain, finished rail: no skip, no failure, nothing unobservable, because the other samples carry those and this one exists to make the ordinary path present.",
+      "payload": {
+        "stages": [
+          {
+            "id": "safe_deployed",
+            "label": "Create your wallet, controlled by your approval keys",
+            "status": {
+              "kind": "done"
+            },
+            "authority": "auto",
+            "receipt": {
+              "source": "verified_on_chain",
+              "detail": {
+                "safe": "0x9F2b7A4d1E8c05Bb3a6D9e1F4c72A85bE0dC3617"
+              }
+            }
+          },
+          {
+            "id": "ownership_transferred",
+            "label": "Confirm your approval keys control the wallet",
+            "status": {
+              "kind": "done"
+            },
+            "authority": "auto",
+            "receipt": {
+              "source": "verified_on_chain",
+              "detail": {
+                "threshold": "1"
+              }
+            }
+          }
+        ],
+        "complete": true,
+        "current_stage_id": null,
+        "payment_modes": [
+          "operator_pays"
+        ],
+        "operator": "0x3B9aCa00c1D4e5F60728a9B3cC1e5D7f80A2b4E6",
+        "safe": "0x9F2b7A4d1E8c05Bb3a6D9e1F4c72A85bE0dC3617",
+        "tier": "free",
+        "first_swap": {
+          "state": "available"
+        }
+      }
+    },
+    "complete_with_a_skip": {
+      "why": "`complete` is the MACHINE's, not `stages.every(done)`. A rail can be finished with a skipped stage in it, and the UI must not decide whether a skip counts.",
+      "payload": {
+        "stages": [
+          {
+            "id": "safe_deployed",
+            "label": "Create your wallet, controlled by your approval keys",
+            "status": {
+              "kind": "done"
+            },
+            "authority": "auto",
+            "receipt": {
+              "source": "verified_on_chain",
+              "detail": {
+                "safe": "0xe599729C1Ac4c6B6B34c6693Ad0Cc9Bc1a9d8E44"
+              }
+            }
+          },
+          {
+            "id": "mandate_signed",
+            "label": "Sign the mandate",
+            "status": {
+              "kind": "skipped",
+              "reason": "a signed global mandate already covers this Safe, so signing again is not needed on this run"
+            },
+            "authority": "needs_owner_signature",
+            "receipt": null
+          }
+        ],
+        "complete": true,
+        "current_stage_id": null,
+        "payment_modes": ["operator_pays"],
+        "operator": "0x7461C4bF0eF0E7Cc0EF4e2b3Fa9d5B6c8A3EdC91",
+        "safe": "0x5Afe000000000000000000000000000000005afe",
+        "tier": "pro",
+        "first_swap": { "state": "available" }
+      }
+    },
+    "every_stage_unobservable": {
+      "why": "THE CANONICAL `could_not_observe` RAIL, and the reason the kind exists. A chain with no provider makes `verdicts_without_provider` return `StepVerdict::Unknown` for EVERY step, so this is not a corner — it is what a whole class of misconfiguration looks like. Before the eighth kind there was nowhere honest to put it: `pending` says not-started, which is the could-not-observe/not-started collapse the envelope's constraint 3 exists to prevent, happening INSIDE the rail; `failed` claims terminality Orbit has not established; `waiting` needs an `on` naming a human move that nobody has identified. The reader's move here is different from all three — fix the provider and ask again — and when the reader's move differs the vocabulary grows rather than borrows.",
+      "payload": {
+        "stages": [
+          {
+            "id": "safe_deployed",
+            "label": "Create your wallet, controlled by your approval keys",
+            "status": {
+              "kind": "could_not_observe",
+              "why": "chain `base` has no RPC provider configured, so nothing could be checked against the chain",
+              "actor": "user"
+            },
+            "authority": "auto",
+            "receipt": null
+          },
+          {
+            "id": "module_deployed",
+            "label": "Set up Orbit for your wallet",
+            "status": {
+              "kind": "could_not_observe",
+              "why": "chain `base` has no RPC provider configured, so nothing could be checked against the chain",
+              "actor": "user"
+            },
+            "authority": "auto",
+            "receipt": null
+          },
+          {
+            "id": "proposer_set",
+            "label": "Register the operator as proposer",
+            "status": {
+              "kind": "could_not_observe",
+              "why": "chain `base` has no RPC provider configured, so nothing could be checked against the chain",
+              "actor": "user"
+            },
+            "authority": "auto",
+            "receipt": null
+          }
+        ],
+        "current_stage_id": "safe_deployed",
+        "payment_modes": ["operator_pays"],
+        "operator": null,
+        "complete": false,
+        "safe": null,
+        "tier": null,
+        "first_swap": {
+          "state": "unavailable",
+          "why": "no RPC provider is configured for this chain, so no quote could be requested"
+        }
+      }
+    }
+  },
+  "must_be_refused": {
+    "$comment": "The wizard REFUSES these rather than repairing them. Each is a place a guess would put a confident wrong thing on screen. The endpoint must never emit them; the adapter must never accept them.",
+    "missing_authority": {
+      "why": "Defaulting to `auto` renders a stage needing an owner's signature as auto-running: the user watches a spinner for a signature nobody asked for, forever.",
+      "payload": {
+        "stages": [
+          {
+            "id": "a",
+            "label": "A",
+            "status": {
+              "kind": "done"
+            }
+          }
+        ],
+        "complete": false,
+        "current_stage_id": null,
+        "payment_modes": ["operator_pays"]
+      }
+    },
+    "skip_without_reason": {
+      "why": "A skip with no reason is the silent no-op the `skipped` status exists to prevent.",
+      "payload": {
+        "stages": [
+          {
+            "id": "a",
+            "label": "A",
+            "status": {
+              "kind": "skipped",
+              "reason": ""
+            },
+            "authority": "auto"
+          }
+        ],
+        "complete": false,
+        "current_stage_id": null,
+        "payment_modes": ["operator_pays"]
+      }
+    },
+    "receipt_without_provenance": {
+      "why": "Without a source the rail ticks a config-derived assumption identically to a verified chain read.",
+      "payload": {
+        "stages": [
+          {
+            "id": "a",
+            "label": "A",
+            "status": {
+              "kind": "done"
+            },
+            "authority": "auto",
+            "receipt": {
+              "detail": {}
+            }
+          }
+        ],
+        "complete": false,
+        "current_stage_id": null,
+        "payment_modes": ["operator_pays"]
+      }
+    },
+    "unverified_without_why": {
+      "why": "`could not check` with no reason is the shape this codebase keeps removing.",
+      "payload": {
+        "stages": [
+          {
+            "id": "a",
+            "label": "A",
+            "status": {
+              "kind": "done"
+            },
+            "authority": "auto",
+            "receipt": {
+              "source": "unverified",
+              "detail": {}
+            }
+          }
+        ],
+        "complete": false,
+        "current_stage_id": null,
+        "payment_modes": ["operator_pays"]
+      }
+    },
+    "empty_rail": {
+      "why": "An empty rail renders as a finished-looking page for a setup that has not started.",
+      "payload": {
+        "stages": [],
+        "complete": false,
+        "current_stage_id": null,
+        "payment_modes": ["operator_pays"]
+      }
+    },
+    "current_stage_not_in_rail": {
+      "why": "The machine and its own stage list disagreeing; the wizard will not pick a side.",
+      "payload": {
+        "stages": [
+          {
+            "id": "a",
+            "label": "A",
+            "status": {
+              "kind": "done"
+            },
+            "authority": "auto"
+          }
+        ],
+        "complete": false,
+        "current_stage_id": "ghost",
+        "payment_modes": ["operator_pays"]
+      }
+    },
+    "contradicted_missing_a_side": {
+      "why": "A contradiction with one side blank reads as `unverified` — the precise meaning this kind exists to separate. Both facts or neither.",
+      "payload": {
+        "stages": [
+          {
+            "id": "safe_deployed",
+            "label": "Create your wallet, controlled by your approval keys",
+            "status": {
+              "kind": "contradicted",
+              "receipt_says": "0xAAAA000000000000000000000000000000000AAA"
+            },
+            "authority": "auto"
+          }
+        ],
+        "complete": false,
+        "current_stage_id": null,
+        "payment_modes": ["operator_pays"]
+      }
+    },
+    "failed_without_a_reason": {
+      "why": "A failure with nothing to read is a dead end: the reader has no next move and no search term.",
+      "payload": {
+        "stages": [
+          {
+            "id": "proposer_set",
+            "label": "Register the operator as proposer",
+            "status": {
+              "kind": "failed",
+              "actor": "curator"
+            },
+            "authority": "auto"
+          }
+        ],
+        "complete": false,
+        "current_stage_id": null,
+        "payment_modes": ["operator_pays"]
+      }
+    },
+    "failed_without_an_actor": {
+      "why": "`failed` without an actor sends everyone to read logs — the README's own argument for why the field exists.",
+      "payload": {
+        "stages": [
+          {
+            "id": "proposer_set",
+            "label": "Register the operator as proposer",
+            "status": {
+              "kind": "failed",
+              "reason": "the transaction service has not indexed this Safe yet"
+            },
+            "authority": "auto"
+          }
+        ],
+        "complete": false,
+        "current_stage_id": null,
+        "payment_modes": ["operator_pays"]
+      }
+    },
+    "could_not_observe_stage_without_a_why": {
+      "why": "REPAIR PREVENTED: a silent could-not-check. `could not check` with no reason is the shape this codebase keeps removing, and it is worse on this kind than on `unverified`: this one occupies a whole row of the rail. Note the `why` is present and EMPTY, not absent — presence-shaped absence is the half a type system does not catch.",
+      "payload": {
+        "stages": [
+          {
+            "id": "safe_deployed",
+            "label": "Create your wallet, controlled by your approval keys",
+            "status": {
+              "kind": "could_not_observe",
+              "why": "",
+              "actor": "user"
+            },
+            "authority": "auto"
+          }
+        ],
+        "complete": false,
+        "current_stage_id": null,
+        "payment_modes": ["operator_pays"]
+      }
+    },
+    "could_not_observe_stage_without_an_actor": {
+      "why": "REPAIR PREVENTED: defaulting the actor. Same argument as `failed_without_an_actor` and it matters more here: a stage nobody could read, with nobody named to fix it, is a row the reader can neither act on nor dismiss.",
+      "payload": {
+        "stages": [
+          {
+            "id": "safe_deployed",
+            "label": "Create your wallet, controlled by your approval keys",
+            "status": {
+              "kind": "could_not_observe",
+              "why": "the RPC did not answer"
+            },
+            "authority": "auto"
+          }
+        ],
+        "complete": false,
+        "current_stage_id": null,
+        "payment_modes": ["operator_pays"]
+      }
+    },
+    "funding_stop_without_a_wallet": {
+      "why": "REPAIR PREVENTED: rendering the funding ask with a gap where the address belongs. A stage stopping the user to fund the operator, on a rail whose `operator` is null, is emittable with both halves individually valid — and every renderer can only show the ellipsis this field was added to kill. Refused as a rail, not patched per-screen.",
+      "payload": {
+        "stages": [
+          {
+            "id": "operator_ready",
+            "label": "Create the operator key and fund it",
+            "status": {
+              "kind": "waiting",
+              "on": "Send the operator wallet its starting gas on Base: get_onboarding_status with chain=base gives the exact amount, unit and address (the estimate is live; package or registration charges are quoted separately). Wait for the user to say it is sent, then `run_quick_setup` again; Orbit checks the balance and continues.",
+              "actor": "user"
+            },
+            "authority": "auto",
+            "receipt": null
+          }
+        ],
+        "complete": false,
+        "current_stage_id": "operator_ready",
+        "payment_modes": ["operator_pays"],
+        "operator": null
+      }
+    },
+    "operator_malformed": {
+      "why": "REPAIR PREVENTED: rendering or truncating a malformed operator. The funding stop names this address as the place to send money; a value that is not a full 42-character address must be refused, never repaired into one or silently dropped to null — a wrong wallet rendered confidently is the most expensive mistake this surface can make.",
+      "payload": {
+        "stages": [
+          {
+            "id": "safe_deployed",
+            "label": "Create your wallet, controlled by your approval keys",
+            "status": { "kind": "done" },
+            "authority": "auto",
+            "receipt": null
+          }
+        ],
+        "complete": false,
+        "current_stage_id": null,
+        "payment_modes": ["operator_pays"],
+        "operator": "0x123"
+      }
+    },
+    "safe_malformed": {
+      "why": "REPAIR PREVENTED, on `operator_malformed`'s own argument one step more expensive: the completion screen names `safe` as the DEPOSIT address. A value that is not a full 42-character address must be refused, never repaired, padded, or dropped to null. The rail is complete here, so the ONLY thing wrong is the address shape.",
+      "payload": {
+        "stages": [
+          {
+            "id": "safe_deployed",
+            "label": "Create your wallet, controlled by your approval keys",
+            "status": { "kind": "done" },
+            "authority": "auto",
+            "receipt": null
+          }
+        ],
+        "complete": true,
+        "current_stage_id": null,
+        "payment_modes": ["operator_pays"],
+        "safe": "0x5afe"
+      }
+    },
+    "safe_named_before_the_rail_is_complete": {
+      "why": "The deposit address is a COMPLETION fact. Mid-run the Safe may exist and not yet be the user's — the operator can still be its sole owner — so naming it early invites funds into a Safe the reader does not control yet. The address here is well-formed; the ONLY thing wrong is that the rail is not complete.",
+      "payload": {
+        "stages": [
+          {
+            "id": "safe_deployed",
+            "label": "Create your wallet, controlled by your approval keys",
+            "status": { "kind": "done" },
+            "authority": "auto",
+            "receipt": null
+          }
+        ],
+        "complete": false,
+        "current_stage_id": null,
+        "payment_modes": ["operator_pays"],
+        "safe": "0x5Afe000000000000000000000000000000005afe"
+      }
+    },
+    "tier_outside_the_recorded_set": {
+      "why": "`tier` is the recorded D4 answer, verbatim. The record boundary accepts `free`, `basic`, `pro` and nothing else, so a wire carrying anything else describes an answer no tool could have recorded — invented, not observed. Refused rather than passed through for a renderer to print.",
+      "payload": {
+        "stages": [
+          {
+            "id": "safe_deployed",
+            "label": "Create your wallet, controlled by your approval keys",
+            "status": { "kind": "done" },
+            "authority": "auto",
+            "receipt": null
+          }
+        ],
+        "complete": false,
+        "current_stage_id": null,
+        "payment_modes": ["operator_pays"],
+        "tier": "enterprise"
+      }
+    },
+    "first_swap_unavailable_without_a_why": {
+      "why": "`could not, with no reason` is the shape this contract removes everywhere — the same rule as `skip_without_reason` and `unverified_without_why`, and blank counts as missing. `unavailable` is a retryable fact about the market or the RPC, and the reason is the whole difference between that and a reader concluding Orbit is broken.",
+      "payload": {
+        "stages": [
+          {
+            "id": "safe_deployed",
+            "label": "Create your wallet, controlled by your approval keys",
+            "status": { "kind": "done" },
+            "authority": "auto",
+            "receipt": null
+          }
+        ],
+        "complete": false,
+        "current_stage_id": null,
+        "payment_modes": ["operator_pays"],
+        "first_swap": { "state": "unavailable", "why": "" }
+      }
+    },
+    "first_swap_outside_the_vocabulary": {
+      "why": "A closed vocabulary of three states. An unknown token is refused, never rendered raw and never smoothed into a neighbour — `quoting` looks like `checking` to a guesser, and guessing which one the machine meant is how a surface starts reporting a state nobody implemented.",
+      "payload": {
+        "stages": [
+          {
+            "id": "safe_deployed",
+            "label": "Create your wallet, controlled by your approval keys",
+            "status": { "kind": "done" },
+            "authority": "auto",
+            "receipt": null
+          }
+        ],
+        "complete": false,
+        "current_stage_id": null,
+        "payment_modes": ["operator_pays"],
+        "first_swap": { "state": "quoting" }
+      }
+    }
+  }
+}

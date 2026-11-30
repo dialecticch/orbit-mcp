@@ -1,0 +1,75 @@
+# REDACTED COPY of the user's G1 v6 baseline for fixtures: Safe, owner and hash values replaced; every cap, cadence, review, scope, staleness and breaker value is verbatim.
+[mandate]
+schema = "g1"
+version = 6
+safes = [
+    "base-safe",
+    "hyperevm-safe",
+    "mainnet-safe",
+]
+activated_at = "2026-09-16T07:21:24.413650227+00:00"
+activated_by = "0x0000000000000000000000000000000000001000"
+activation_keccak = "0xabababababababababababababababababababababababababababababababab"
+
+[global]
+circuit_breaker_enabled = true
+
+[global.caps]
+per_tx = "500.00"
+daily_deployment = "1000.00"
+exit_capacity_pct = 20
+
+[global.caps.per_token]
+
+[global.caps.per_target]
+
+[global.caps.per_target_daily]
+
+[global.cadence]
+max_actions_per_hour = 36
+max_actions_per_day = 60
+
+[global.review]
+mode = "veto_window"
+above_per_tx = "250.00"
+above_daily = "500.00"
+window_s = 1800
+expiry_multiplier = 3
+
+[global.scope]
+allow_debt_positions = true
+denied_position_ids = []
+
+[global.staleness]
+l1_after_s = 1800
+l2_after_s = 7200
+l2_policy = "hold"
+require_market_data = false
+
+[global.circuit_breaker]
+bleed_threshold = 0.7
+window_cooldown_multiple = 6
+max_bleeding_actions = 5
+max_window_loss_bps_of_nav = 100
+retrip_escalation_window_s = 43200
+
+[overlay_scope]
+version = 1
+
+[overlay_scope.safes.base-safe]
+chain = "base"
+chain_id = 8453
+safe = "0x0000000000000000000000000000000000001002"
+
+[overlay_scope.safes.hyperevm-safe]
+chain = "hyperevm"
+chain_id = 999
+safe = "0x0000000000000000000000000000000000001002"
+
+[overlay_scope.safes.mainnet-safe]
+chain = "mainnet"
+chain_id = 1
+safe = "0x0000000000000000000000000000000000001002"
+
+[chains.base]
+max_nav_allocation_pct = 100

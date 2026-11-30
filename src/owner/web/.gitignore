@@ -1,0 +1,4 @@
+node_modules/
+tsconfig.tsbuildinfo
+# dist/ is COMMITTED on purpose (embedded via include_str!); CI guards staleness.
+.design-run/

@@ -1,0 +1,21 @@
+{
+  "_source": "the orbit-free 0.1.5 draft manifest (unsigned): the two merkl positions, verbatim",
+  "8453": {
+    "asset_class": "tool",
+    "groupId": "0",
+    "instructionKey": "merkl",
+    "positionId": "1290",
+    "vars": {
+      "label": "Merkl rewards claim"
+    }
+  },
+  "1": {
+    "asset_class": "tool",
+    "groupId": "0",
+    "instructionKey": "merkl",
+    "positionId": "1390",
+    "vars": {
+      "label": "Merkl rewards claim"
+    }
+  }
+}

@@ -1,0 +1,102 @@
+import {describe,it,expect,vi} from 'vitest';
+import {createSetupTransports,setupScope,setupIdentity} from './productionSetupTransport';
+import type {SetupContext,GuardianFundingPlan} from './setupIntegration';
+const source={safe:'base',chain:'base',chainId:8453,address:'0x'+'1'.repeat(40)};
+const dest={safe:'eth',chain:'mainnet',chainId:1,address:'0x'+'2'.repeat(40)};
+const context:SetupContext={chain:'mainnet',chainId:1,destination:dest,source,contextRevision:'reviewed-context',returnTo:'manage_networks'};
+const scope={chain:'mainnet',chain_id:1,safe:'eth',address:dest.address,module:'0x'+'3'.repeat(40),source_safe:'base',source_address:source.address,source_chain_id:8453};
+const id={safe:dest.safe,expected_safe:dest.address,expected_chain_id:1,safe_tx_hash:'0x'+'a'.repeat(64)};
+const answer=(value:unknown)=>new Response(JSON.stringify(value),{status:200,headers:{'Content-Type':'application/json'}});
+describe('production scoped setup transport',()=>{
+ it('parses scoped rail outcomes and rejects foreign or unexplained fields',async()=>{
+  const inner={outcome:'not_started',chain:'mainnet',why:'No setup yet'};
+  const request=vi.fn().mockResolvedValue(answer({...inner,setup_scope:scope}));
+  const {transport}=createSetupTransports('test',request);
+  expect(await transport.readRail(context,new AbortController().signal)).toEqual(inner);
+  for(const response of [{...inner,setup_scope:{...scope,address:source.address}},{...inner,setup_scope:{...scope,source_address:dest.address}},{...inner,setup_scope:scope,unexpected:true},{...inner,setup_scope:{...scope,unexpected:true}},{...inner}]) {
+   request.mockResolvedValue(answer(response));
+   await expect(transport.readRail(context,new AbortController().signal)).rejects.toThrow();
+  }
+ });
+ // With no network connection for the chain, Orbit answers 422 not_addressable before any wallet is read (so with no
+ // setup_scope). That answer is the network's, shown as is, not a failure ("Could not check").
+ it('passes on Orbit\'s not_addressable answer for this network',async()=>{
+  const why='Orbit has no network connection set for Ethereum yet, so it can\'t check it. Choose how Orbit connects to Ethereum, then continue.';
+  const request=vi.fn().mockResolvedValue(new Response(JSON.stringify({outcome:'not_addressable',chain:'mainnet',why,actor:'user'}),{status:422}));
+  const {transport}=createSetupTransports('test',request);
+  expect(await transport.readRail(context,new AbortController().signal)).toEqual({outcome:'not_addressable',chain:'mainnet',why,actor:'user'});
+  request.mockResolvedValue(new Response(JSON.stringify({outcome:'not_addressable',chain:'base',why,actor:'user'}),{status:422}));
+  await expect(transport.readRail(context,new AbortController().signal)).rejects.toThrow();
+  request.mockResolvedValue(new Response(JSON.stringify({outcome:'could_not_observe',chain:'mainnet',why:'x',actor:'kit'}),{status:422}));
+  await expect(transport.readRail(context,new AbortController().signal)).rejects.toThrow();
+ });
+ // Setup-scope refusals carry owner_words; those are the words a screen shows, never the technical ones.
+ it('a scope refusal reads in Orbit\'s owner words',async()=>{
+  const request=vi.fn().mockResolvedValue(new Response(JSON.stringify({error:'Adding Ethereum needs the explicit source Safe: pass source_safe',data:{code:'source_safe_required',owner_words:'Pick the wallet you\'re adding this network to, then continue. Nothing was changed.'}}),{status:400}));
+  const {transport}=createSetupTransports('test',request);
+  await expect(transport.readLastRun(context)).rejects.toThrow('Pick the wallet you\'re adding this network to, then continue. Nothing was changed.');
+ });
+ it('sends nested guarded scope and authenticates no-store reads; rejects foreign responses',async()=>{
+  const request=vi.fn().mockResolvedValue(answer({chain:'mainnet',exists:false,setup_scope:scope}));
+  const {transport}=createSetupTransports('test',request);
+  expect((await transport.readLastRun(context)).exists).toBe(false);
+  const [url,options]=request.mock.calls[0];
+  expect(JSON.parse(new URL(url,'http://localhost').searchParams.get('setup_scope')!)).toEqual(setupScope(context));
+  expect(options.cache).toBe('no-store');expect(options.headers.Authorization).toBe('Bearer test');
+  request.mockResolvedValue(answer({chain:'mainnet',exists:false,setup_scope:{...scope,address:source.address}}));
+  await expect(transport.readLastRun(context)).rejects.toThrow('another wallet');
+ });
+ it('never writes RPC settings for an invalid or stale-missing source context',async()=>{
+  const request=vi.fn(),{transport}=createSetupTransports('test',request);
+  await expect(transport.recordInputs({...context,contextRevision:undefined},{rpcProfile:'public'} as any)).rejects.toThrow('Refresh');
+  expect(request).not.toHaveBeenCalled();
+ });
+ // A mismatch with the source wallet's owners stops recording until the user confirms; once they do, the same answer goes through
+ // (Orbit still compares on every record).
+ it('throws on an owners mismatch unless the owner confirmed these wallets',async()=>{
+  const setup_context={revision:'r2',source:{machine:source.safe,safe:source.address,chain_id:source.chainId},destination:{chain:'mainnet',chain_id:1,machine:dest.safe,safe:dest.address},return_to:{page:'manage_networks'}};
+  const mismatch={owners_match_source:false,source_owners:{chain:'base',signers:['0x'+'5'.repeat(40)],threshold:1}};
+  const request=vi.fn(async(url:string)=>url.includes('record_rpc_profile')?answer({setup_context}):answer(mismatch));
+  const {transport}=createSetupTransports('test',request as never);
+  const input={rpcProfile:'public',rpcUrl:'',signers:['0x'+'4'.repeat(40)],threshold:1,tier:'free',preset:'',balanceAnchor:'',hasSafe:false,safeAddress:''};
+  await expect(transport.recordInputs(context,input as any)).rejects.toThrow('differ');
+  await expect(transport.recordInputs(context,{...input,ownersConfirmed:true} as any)).resolves.toBeUndefined();
+ });
+ it('keeps reviewed feature revisions and context on the actual runner request',async()=>{
+  const request=vi.fn().mockResolvedValue(answer({stopped:'approval'})),{transport}=createSetupTransports('test',request);
+  await transport.run(context,{gas_top_up_revision:'gas',erc20_allowlist_revision:'erc'});
+  expect(request.mock.calls[0][0]).toBe('/api/console/run_quick_setup');
+  expect(JSON.parse(request.mock.calls[0][1].body)).toEqual({chain:'mainnet',...setupIdentity(context),gas_top_up_revision:'gas',erc20_allowlist_revision:'erc'});
+ });
+ it('recovers byte-exact artifacts without composing, exporting or regenerating',async()=>{
+  const json='{\n "chainId": "1", "transactions": []\n}';
+  const artifact={identity:id,json,body:{reviewed_batch:id,tx_builder_json:JSON.parse(json)}};
+  const request=vi.fn().mockResolvedValue(answer({setup_scope:scope,artifact})),{transport}=createSetupTransports('test',request);
+  expect((await transport.recoverBatch(context,id))?.json).toBe(json);
+  expect(request).toHaveBeenCalledTimes(1);expect(request.mock.calls[0][1].method).toBe('GET');
+  await expect(transport.recoverBatch(context,{...id,expected_chain_id:8453})).rejects.toThrow('another wallet');expect(request).toHaveBeenCalledTimes(1);
+ });
+ it('does not treat a successful finalization response with inactive local root as completion',async()=>{
+  const result=(finalized:boolean)=>answer({content:[{type:'text',text:JSON.stringify({finalization:{finalized}})}]});
+  const request=vi.fn().mockResolvedValue(result(false)),{transport}=createSetupTransports('test',request);
+  await expect(transport.finalize(context,id)).rejects.toThrow('not yet active');
+  request.mockResolvedValue(result(true));await transport.finalize(context,id);
+  expect(request.mock.calls.every(([url])=>url==='/api/onboarding/finalize')).toBe(true);
+ });
+ it('uses the exact protection revision and preserves an uncertain response for passive reconciliation',async()=>{
+  const plan:GuardianFundingPlan={scope:dest,revision:id.safe_tx_hash,available:true,reason:'Reviewed',route:'operator_native',sourceAddress:source.address,guardianAddress:'0x'+'4'.repeat(40),nativeSymbol:'ETH',amountBaseUnits:'10',operatorBalanceBaseUnits:'100',operatorReserveBaseUnits:'50',estimatedFeeBaseUnits:'2'};
+  const request=vi.fn().mockResolvedValue(answer({...plan,available:false,lastEnable:'unknown'})),{protection}=createSetupTransports('test',request);
+  await protection.enable(context,plan);
+  expect(JSON.parse(request.mock.calls[0][1].body)).toEqual({safe:dest.safe,expected_safe:dest.address,expected_chain_id:1,revision:plan.revision});
+  expect(request).toHaveBeenCalledTimes(1);
+ });
+});
+
+it('RPC recovery sends only the scoped profile update and refuses missing source context',async()=>{
+ const request=vi.fn().mockResolvedValue(answer({})),{transport}=createSetupTransports('test',request);
+ await transport.recordRpc!(context,{kind:'private',url:'https://rpc.invalid/test'});
+ expect(request).toHaveBeenCalledTimes(1);expect(request.mock.calls[0][0]).toBe('/api/console/record_rpc_profile');
+ expect(JSON.parse(request.mock.calls[0][1].body)).toEqual({chain:'mainnet',...setupIdentity(context),kind:'private',url:'https://rpc.invalid/test'});
+ await expect(transport.recordRpc!({...context,contextRevision:undefined},{kind:'public'})).rejects.toThrow('Refresh');
+ expect(request).toHaveBeenCalledTimes(1);
+});

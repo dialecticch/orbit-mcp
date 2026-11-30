@@ -1,0 +1,7 @@
+# minimal test template — references config and position vars
+- kind: management
+  target: "${config.caliber_address}"
+  helper: "${config.unsigned_math_helper_address}"
+  label: "${position.label}"
+  asset: "${position.asset_address}"
+  vault: "${position.vault_address}"

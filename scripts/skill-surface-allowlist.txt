@@ -1,0 +1,536 @@
+# Non-tool identifiers the shipped skills legitimately name.
+#
+# The skill-surface guard treats every snake_case token in shipped markdown
+# as a tool reference unless it appears in the binary's live tools/list OR
+# here. This file therefore lists the identifiers that LOOK tool-shaped but
+# are fields, config keys, enum values, or parameters.
+#
+# Adding a line here is a reviewed decision. NEVER add a removed tool to
+# silence the guard — that is exactly the failure the guard exists to catch.
+
+# ── config keys ──
+rpc_urls
+default_context
+deploy_block
+operator_address
+guardian_address
+rootfile_pin
+source_rpc_urls
+wc_project_id
+integrations_dir
+integrations_ref
+integrations_repo
+position_index_db
+audit_log
+catalog_url
+keychain_service
+# Its sibling on the same keystore block, and named on the same line of
+# keystore_wizard.rs. Missed at first because the reset doc cited only
+# SCREAMING_CASE env names (the keystore passphrase variable), which are not
+# tool-shaped; an env-name rename swapped in the lowercase config key and
+# the matcher started seeing it.
+passphrase_env
+data_feed
+private_key
+max_window_loss
+circuit_breaker
+
+# ── tool parameters ──
+package_id
+api_key
+accept_issues
+position_ids
+add_packages
+carry_root
+new_root
+new_module
+allow_unproven_root
+quote_id
+# The field 82c6b0f put in the portfolio skill in place of `confirmed: true`.
+# A parameter of apply_hyperliquid_account_change, not a tool -- and the local
+# guards could not see it, because only this one dumps the binary's live
+# tools/list.
+confirmation_id
+user_message_quote
+fresh
+machine
+safe
+
+# ── response fields / enum values ──
+in_progress
+approval_scope
+# RESPONSE FIELDS and an ENUM VALUE the shipped skills
+# relay, not tools:
+#   owner_summary -> proposal / reviewed-batch answers (checkout_proposal.rs)
+#   signing_link  -> present_proposer_registration (write_tools.rs)
+#   no_route      -> get_oracle_price.price_status (reads/price_status.rs)
+owner_summary
+signing_link
+no_route
+
+# Both are RESPONSE FIELDS, not tools:
+#   configuration_only -> get_onboarding_status.batch_prerequisites
+#                         (onboard_tools.rs: an absent root that is finished,
+#                          not missing — the skill must be able to name it)
+#   not_listed_here    -> list_actions (read_tools.rs: says where swaps and
+#                         bridges are read, since they are not rooted actions)
+configuration_only
+not_listed_here
+# Browser capability decision returned by get_onboarding_status.
+onboarding_access
+# Per-network capability fields returned by get_onboarding_status.networks.
+quick_setup
+setup_requirements
+# Mint / curator_credential speech. Host speaks these; they are not tools.
+say_before
+say_after
+ask_first
+never_owner_serve
+first_sitting_incomplete
+install_corridor_packages
+paid_later
+owner_execute
+propose_batch
+rail_step
+root_matches
+fork_readiness
+tx_builder_json
+cross_check
+not_in_rootfile
+ungoverned_rootfile
+package_warnings
+recommended_mandates
+nav_pct
+update_available
+strategy_type
+content_only
+mandate_version
+policy_is_primary
+operating_mode
+valuation_source
+accounting_instruction
+receipt_token_balance
+data_age_seconds
+exposure_groups
+fork_state
+dev_contaminated
+attached_dev_endpoint
+fork_state_note
+sim_backend_fallback_from
+fidelity_note
+pending_reviews
+veto_window
+explicit_approval
+target_note
+risk_status
+deposit_open
+exit_capacity_24h
+risk_score
+self_issued
+net_of_fees
+feed_age_seconds
+package_feeds
+content_only_packages
+ungoverned_positions
+require_market_data
+withdraw_open
+notify_count
+manual_check_required
+send_unconfirmed
+never_broadcast
+sim_failed
+rpc_unavailable
+precondition_missing
+policy_denied
+review_expired
+bridges_in_flight
+last_error
+consecutive_failures
+never_beat
+root_diff
+old_root
+rootfile_file
+instruction_type
+is_debt
+omitted_or_coordination
+nothing_to_do
+swapper_not_configured
+swapper_id
+already_registered
+not_registered_in_scanned_ids
+scan_unverified
+swapper_not_registered
+price_feed_stale
+fork_execution_reverted
+min_out
+state_bitmap
+response_not_serializable
+fork_out_of_gas
+setup_incomplete
+tx_builder_refused
+recipient_already_whitelisted
+allow_mainnet_writes
+execution_available
+sim_receipt
+mandate_active
+blocking_reason
+next_action
+# orbit-portfolio SKILL.md: "relay its `status_for_the_user` as it stands" —
+# the message field on a failed simulation/execution's `refusal` object, not
+# a tool.
+status_for_the_user
+feed1
+age1
+feed2
+age2
+
+# ── on-chain / RPC identifiers (cast reads the skills teach; camelCase ABI
+# names never match the guard's token shape and need no entries) ──
+eth_call
+destination_chain
+
+# ── stage labels (get_onboarding_status vocabulary) ──
+chains_selected
+identity_ok
+keys_ready
+# A quick-setup stage, cited in a skill for the first time. Its siblings
+# above have been here since the vocabulary was written; this one had simply
+# never been named in prose. Consistency, not a new exemption.
+proposer_set
+scope_selected
+curator_auth
+packages_ready
+feed_live
+mandate_drafted
+mandate_signed
+batch_executed
+intended_deposit
+# The profile's FIFTH question. A field, not a tool — and it is
+# named in both shipped skills because an agent that omits it builds a profile
+# Orbit refuses.
+allow_debt
+
+# ── manifest / feed schema fields the references quote ──
+manifest_url
+manifest_sha256
+feed_route
+severity_poll_s
+feed_poll_s
+max_age_s
+last_usable_data_age_s
+last_contact_age_s
+spot_7d_avg
+realized_30d
+installed_on
+bridge_intents
+bridge_loss_cap_bps
+bridge_encoder
+safe_owner
+safe_source
+machine_source
+attested_by
+affected_tokens
+position_tokens
+suggested_id
+conflicts_with
+conflicting_declarations
+advisory_field_omitted
+accept_inoperable
+partially_verified
+manifest_only_missing
+presence_only_mismatch
+default_unverified
+unverified_tolerance
+live_only
+item_stale
+feed_only
+library_root
+preflight_evidence
+
+# ── error / warning codes the references quote ──
+unknown_key
+evm_revert
+gas_used
+gas_estimate
+gas_budget
+venue_bricked
+price_feed_route_not_registered
+mcp_stdio_watchdog
+
+# ── Orbit internals the references name (functions, regression tests) ──
+fetch_onchain_root
+root_matches_local_rootfile
+position_tokens_never_gate_execution
+suspect_vault_share_route_is_loud_but_never_blocking
+
+# ── CLI / misc identifiers the skills name ──
+owner_url
+# `server_info` is deliberately NOT listed: it is a handshake field the agent
+# cannot reach, so a skill naming it as a thing to invoke should FAIL
+# this guard — the agent-reachable identity surface is health_check.version.
+
+# Signed template kinds and permission input/status fields (not tool names).
+gas_fixed_recipients_v1
+hyperliquid_native_perps_v1
+market_binding_supported
+baseline_root
+gas_top_up_revision
+erc20_allowlist_revision
+perp_market_revision
+
+# ── get_onboarding_status.networks[] fields (RC28 Base-only first setup) ──
+initial_setup_available
+initial_setup_note
+
+# ── R28-05/R28-09 result fields the portfolio skill names ──
+core_order_unverified
+core_order
+status_line
+# ── 0.1.2 result fields the skills name ──
+in_words
+restatement_verdict
+amount_raw
+value_note
+preview_id
+partly_placed
+
+# ── prepare_perp_order arguments ──
+size_usd
+slippage_bps
+close_position
+
+# ── the one Safe identity shape (fields, not tools) ──
+source_safe
+context_revision
+use_instead
+
+# ── settings consent in the batch answer (fields and a code, not tools) ──
+settings_review
+owner_text
+owner_settings_summary
+# The batch-preparation refusal code (settings_consent::CHANGED_AFTER_COMPOSE_CODE).
+settings_changed_after_compose
+
+# ── the perps signer choice (a response field, its object and an argument; not tools) ──
+signer_choice
+signer_step
+with_signer
+# ── the module-wait question (a refusal code, its field and an argument; not tools) ──
+module_cooldown_choice_needed
+module_cooldown_seconds
+options_seconds
+# ── get_perp_market_data arguments (not tools) ──
+history_hours
+candle_interval
+# ── 0.1.4 guides pass: response fields, codes and an argument (not tools) ──
+# get_billing_status plan block fields and its not_this_safe state
+paid_until
+next_payment_due
+not_this_safe
+# run_quick_setup / onboarding status field
+predicted_safe
+# get_portfolio / health_check field
+protection_note
+# get_plan_layout field and submit_plan_move_signature stage
+layout_move
+plan_change_needed
+# the owner-signature answers (owner_chat_steps): a relay field, a refusal code, an argument
+tell_the_user
+no_common_owner
+reset_loss_breaker
+
+# ── 0.1.4 pre-stable guide lines ──
+module_wait
+# 0.1.8: get_onboarding_status.batch_prerequisites.module_wait field
+chosen_seconds
+feed_routes
+feed_route_findings
+watchdog_live
+stop_market_slippage_bps
+
+# ── 0.1.4 agent-contract audit (M4): get_swap_quote result fields the portfolio skill names ──
+expected_out
+# (M5): execute_action result field the portfolio skill names
+min_out_changed
+# (M7): identity arguments and the list_safes field the portfolio skill names
+expected_safe
+expected_chain_id
+chain_id
+
+# ── 0.1.5: refusal codes and answer fields the guides name ──
+identity_shape_removed
+add_chain_revision_outdated
+onboarding_complete
+reviewed_by_orbit
+proposal_id
+# The state get_reviewed_batch_status answers for a hash that belongs to a
+# different Safe (unsaved_batch.rs), not a tool.
+other_safe
+
+# ── 0.1.5: the refusal code a send gets while its network is paused ──
+# (error.rs / write_tools.rs `code: "network_paused"`); the guide names it so
+# the agent knows when to call recheck_network_pause. A code, not a tool.
+network_paused
+
+# ── 0.1.6: refusal codes and answer fields the 0.1.5 guide lines name ──
+# (fields and codes, not tools)
+kept_existing_name
+relabeled
+no_longer_offered
+unlisted_in_use_bps
+market_not_covered
+signer_removal_pending
+signer_removal_unreadable
+discard_prepared_removal
+approvals_unreadable
+ready_to_run
+min_tier
+mandate_required
+network_busy
+facts_unconfirmed
+mainnet_mandate_required
+confirmed_in_chat
+
+# ── 0.1.7 B9/B10/B11 guide lines (orbit-operations): intent fields, refusal codes, an argument and a step field (not tools) ──
+permission_root
+remove_package_ids
+confirm_positions_with_value
+confirm_changed_positions
+positions_hold_value
+positions_changed
+removal_needs_no_signature
+based_on_proposal
+reason_code
+
+# ── 0.1.8: bridge-claim answer fields the orbit-operations guide names (not tools) ──
+claimed_by_words
+run_state
+settling_reason
+
+# ── 0.1.8: gas top-up answer fields the orbit-portfolio guide names (not tools) ──
+agent_next
+source_note
+# ── 0.1.8: fields and a param the orbit-portfolio guide names (not tools) ──
+amount_to_deposit
+amount_units
+has_balance
+mgmt_params
+no_identity_check
+not_run
+ready_to_execute
+hard_issues
+audit_state
+# ── 0.1.8: supervised restart_watchdog answer field the orbit-operations guide names (not a tool) ──
+config_refreshed
+restart_pending
+restart_pending_note
+# ── 0.1.8: get_protection_plan answer field the orbit-onboarding guide names (not a tool) ──
+already_approved_by
+
+# ── 0.1.8: the funding figure's package-access row and field the orbit-onboarding guide names (not tools) ──
+package_access
+package_access_included_wei
+
+# ── 0.1.8: rewards-claim fields the orbit-portfolio guide names (not tools) ──
+claims_rewards
+nothing_to_claim
+
+# ── 0.1.8: get_funding_plan refusal codes the orbit-portfolio guide names (not tools) ──
+source_gas_short
+source_reserve_short
+gas_price_unavailable
+gas_route_refused
+
+# ── 0.1.8: response and argument fields the orbit-portfolio guide names (not tools) ──
+bps_to_redeem
+dest_chain
+min_output
+bridge_transfers
+as_of
+apr_stats
+input_token
+output_token
+bridge_id
+
+# ── 0.1.8: the spot-sale action and its price input the orbit-hyperliquid-perps guide names (not tools) ──
+sell_spot
+limit_px
+
+# ── 0.1.8 stable: mandate fields, reply fields and package action/param names the guides name (not tools) ──
+core_accounts
+daily_deployment
+funding_paid_usd
+max_group_leverage
+max_perp_leverage
+max_position_concentration_pct
+max_protocol_concentration_pct
+module_enabled
+onchain_root
+per_tx
+qualified_name
+reduce_only
+root_state
+transfer_usdc_perp_to_spot
+usdc_amount
+withdraw_amount_wei
+withdraw_usdc_to_evm
+fee_on_top_of_loss_limit
+swap_fee_line
+swap_fee_note
+swap_fee_rate_pct
+# The access-code stage, its field and refusal code.
+access_code
+access_code_needed
+combined_not_available
+combined_too_long
+# ── 0.1.8 VAT D2-D4: checkout answer states and fields, Terms reply argument, receipt/invoice argument (not tools) ──
+billing_address
+closed_market
+final_question
+market_closed
+needs_address
+owner_words
+retry_after_s
+terms_reply
+try_later
+# ── 0.1.11: the access code as the Terms acceptance; argument of record_access_code (not a tool) ──
+shown_terms_hash
+# ── 0.1.11: automatic renewal offered at the first purchase; states and a field of
+# start_checkout / record_renewal_choice answers (not tools) ──
+renewal_offer
+sign_renewal
+when_signed
+tx_hash
+# ── 0.1.8 gate fix: the checkout question binding and country fields (not tools) ──
+prefill_country
+question_id
+reply_outdated
+user_reply
+# ── 0.1.8 gate fix 2: the Subscribe reply as payment consent (not tools) ──
+terms_changed
+no_plan
+# ── 0.1.8 ready fix: Terms for existing installs, billing unset (not tools) ──
+terms_needed
+terms_pending
+chat_ask
+paid_unavailable
+not_available
+# ── 0.1.8 stable: running unattended and chat setup answer fields (not tools) ──
+proposer_approval
+default_package_ids
+setup_plan
+needs_owner
+renewal_funds
+# ── 0.1.9: the billing status block that shows changed plan terms (not a tool) ──
+terms_change
+# ── 0.1.9: the HYPE spot buy action and the refusal that names it, in the orbit-hyperliquid-perps guide (not tools) ──
+buy_spot
+core_hype_missing
+# ── 0.1.9: checkout answer fields the billing guide names (not tools) ──
+reply_needed
+too_long
+# ── 0.1.9: the country refusal at setup and the checkout refusal reason, in the onboarding and billing guides (not tools) ──
+country_not_supported
+excluded_market
+# ── 0.1.9: the note on record_quick_setup_inputs when the defaults are recorded before the catalog can be read, in the onboarding guide (not a tool) ──
+default_packages_note

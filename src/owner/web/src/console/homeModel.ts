@@ -1,0 +1,135 @@
+import {openSetupStep} from './setupDone';
+// What Home says, derived from reads the page already makes. Pure, so every sentence is tested without a server.
+import type {AgentRunState,BillingStatus,OnboardingStatus} from '../api';
+import {chainName} from './ChainIcon';
+import {globalPortfolioModel,money,partialPortfolio,visibleHoldingGroups,type GlobalPortfolioSnapshot} from './portfolioModel';
+import {waitingRootUpdate} from './PendingRootUpdate';
+import {unpricedCount} from './purposeModel';
+import type {SafeScope} from './ownerNavigation';
+
+/** The Portfolio card. `approximate` when some holdings could not be priced. */
+export interface PortfolioHeadline {value:string|null;approximate:boolean;unpriced:number}
+export function portfolioHeadline(doc:GlobalPortfolioSnapshot|null):PortfolioHeadline {
+ if(!doc)return {value:null,approximate:false,unpriced:0};
+ const model=globalPortfolioModel(doc);
+ const unpriced=unpricedCount(model.rows);
+ if(model.nav!==null)return {value:money(model.nav,'USD'),approximate:false,unpriced};
+ const partial=partialPortfolio(model.rows,'USD');
+ return {value:partial.net===null?null:money(partial.net,'USD'),approximate:partial.net!==null,unpriced};
+}
+
+/** One Holdings line: what it is, its value, and a small network tag. */
+export interface HoldingLine {id:string;name:string;value:string;network:string|null}
+export function topHoldings(doc:GlobalPortfolioSnapshot|null,limit=4):HoldingLine[] {
+ if(!doc)return [];
+ const model=globalPortfolioModel(doc);
+ return visibleHoldingGroups(model.rows,'USD').filter(g=>g.value!==null).slice(0,limit).map(g=>{
+  const chain=g.rows[0]?.chain??null,network=chain?chainName(chain):null;
+  // The all-Safes model appends " · <network>" to a holding's name; the tag says it instead.
+  const name=network&&g.name.endsWith(` · ${network}`)?g.name.slice(0,-(network.length+3)):g.name;
+  return {id:g.id,name,value:money(g.value,'USD'),network};
+ });
+}
+
+/** The plan line: "Pro until 28 Oct" (the end of the period paid for), "Free plan", or nothing when it could not be checked. */
+export function planLine(status:BillingStatus|null):string|null {
+ if(!status||!Array.isArray(status.curators))return null;
+ const verified=status.curators.filter(c=>c.read==='reported'&&c.safe_binding?.matches===true&&c.package_access?.status==='verified'&&Array.isArray(c.billing?.layers));
+ if(!verified.length)return status.curators.length?null:'Free plan';
+ const paid=verified.flatMap(c=>(c.billing?.layers??[]).filter(l=>(l.state==='current'||l.state==='due')&&l.tier&&l.tier!=='free'));
+ if(!paid.length){
+  // A tier granted by an access code has no paid layer; it is still that plan, never "Free".
+  const granted=verified.map(c=>c.billing?.effective_tier).find(t=>(t?.granted_rank??0)>0&&t?.id&&t.id!=='free');
+  return granted?`${granted.id!.charAt(0).toUpperCase()+granted.id!.slice(1)} plan`:'Free plan';
+ }
+ const best=paid.reduce((a,b)=>(b.rank??0)>(a.rank??0)?b:a);
+ const tier=best.tier!.charAt(0).toUpperCase()+best.tier!.slice(1);
+ const until=typeof best.next_payment_due==='string'&&Number.isFinite(Date.parse(best.next_payment_due))?new Date(best.next_payment_due).toLocaleDateString([], {day:'numeric',month:'short'}):null;
+ return until?`${tier} until ${until}`:`${tier} plan`;
+}
+
+/** Protection across every Safe: on only when each one says so. */
+export type ProtectionWord='on'|'off'|null;
+export function protectionWord(statuses:(OnboardingStatus|null)[]):ProtectionWord {
+ if(!statuses.length||statuses.some(s=>!s||!s.protection))return null;
+ // Orbit couldn't check (e.g. the network refused a read): neither on nor off. Never "Protection off" for that.
+ if(statuses.some(s=>s!.protection!.status==='unknown'))return null;
+ return statuses.every(s=>s!.protection!.ready===true)?'on':'off';
+}
+
+export function agentWord(state:AgentRunState|null):string|null {
+ return state==='running'?'Running':state==='paused'?'Paused':null;
+}
+
+/** One Needs-you entry. `action` is what the button does; the page maps it to a route. */
+export type NeedsYouAction={kind:'proposal';id:string}|{kind:'root-update';scope:SafeScope}|{kind:'setup';scope?:SafeScope}
+ /** Renew a due plan (Change plan, with that plan picked). */
+ |{kind:'renew';tier:'basic'|'pro'}
+ |{kind:'open';to:'billing'|'wallets'|'connections'|'protection'|'layout'|'changes'|'recovery';safe?:string|null;scope?:SafeScope};
+export interface NeedsYouItem {id:string;title:string;detail?:string;action?:{label:string;to:NeedsYouAction}}
+
+/** A due plan, in Billing's words: "Your Pro plan needs renewing. Payment was due on 22 November 2026." The date is
+ * the end of the period paid for; no later date is ever shown. */
+export function dueWords(plan:string,nextDue:string|null|undefined):string {
+ const d=nextDue?new Date(nextDue):null;
+ const due=d&&!Number.isNaN(d.getTime())?d.toLocaleDateString('en-GB',{day:'numeric',month:'long',year:'numeric',timeZone:'UTC'}):null;
+ return due?`Your ${plan} plan needs renewing. Payment was due on ${due}.`:`Your ${plan} plan needs renewing.`;
+}
+/**
+ * A paid plan whose payment is due (its payment date has passed and it is still on) is one Needs-you item, with the same action as
+ * Billing: Renew. Read from the plan's own state in the billing read (`plan.status`, the word rules_read's
+ * `billing()` turns into "A payment is due"), from the first curator that reports a plan, as Billing does. None
+ * when Orbit's own renewal notice is already listed (it opens Billing, where the same Renew is), so it is never
+ * listed twice.
+ */
+export function planDueNeeds(status:BillingStatus|null,server:readonly {id:string}[]|null=null):NeedsYouItem[] {
+ if(!status||!Array.isArray(status.curators))return [];
+ if(server?.some(n=>n.id.startsWith('renewal:')))return [];
+ const entry=status.curators.find(c=>typeof c.plan?.tier==='string')??status.curators[0];
+ const plan=entry?.plan,tier=plan?.tier;
+ if(plan?.status!=='due'||(tier!=='basic'&&tier!=='pro'))return [];
+ const name=tier==='pro'?'Pro':'Basic';
+ const [title,detail]=dueWords(name,plan.next_payment_due).split('. ');
+ return [{id:'plan-due',title:title.replace(/\.$/,''),...(detail?{detail}:{}),action:{label:`Renew ${name}`,to:{kind:'renew',tier}}}];
+}
+export interface NeedsYouInput {
+ scopes:SafeScope[];
+ /** get_onboarding_status per scope, same order; null = not read. */
+ statuses:(OnboardingStatus|null)[];
+ /** Per scope, same order: is setup finished there? */
+ setupDone:boolean[];
+ /** No Safe is set up at all. */
+ noSafes:boolean;
+}
+/** The Needs-you items only the page can see: each Safe's setup status. Reviews,
+ * signatures and notices come from the server's list. */
+export function pageNeeds({scopes,statuses,setupDone,noSafes}:NeedsYouInput):NeedsYouItem[] {
+ const items:NeedsYouItem[]=[];
+ if(noSafes)items.push({id:'setup',title:'Finish setting up your agent',detail:'A few steps, then your agent can start.',action:{label:'Continue setup',to:{kind:'setup'}}});
+ scopes.forEach((scope,i)=>{
+  const network=chainName(scope.chain);
+  if(waitingRootUpdate(statuses[i]??null,scope.safe))items.push({id:`root:${scope.safe}`,title:`Approve a permissions update on ${network}`,detail:'Your agent prepared it. Nothing changes until you approve it.',action:{label:'Review',to:{kind:'root-update',scope}}});
+  else if(protectionNeeds([scope],[statuses[i]??null]).length)items.push(...protectionNeeds([scope],[statuses[i]??null]));
+  else if(statuses[i]&&!setupDone[i]){
+   // A finished setup with only the backup unsaved asks for the backup, never to finish setting up.
+   if(openSetupStep(statuses[i]??null,scope)==='backup')items.push({id:`backup:${scope.safe}`,title:'Save your backup',detail:'It’s the only way to recover your agent’s wallet and the funds on it.',action:{label:'Save your backup',to:{kind:'open',to:'recovery',scope}}});
+   else items.push({id:`setup:${scope.safe}`,title:`Finish setting up ${network}`,action:{label:'Continue setup',to:{kind:'setup',scope}}});
+  }
+ });
+ return items;
+}
+
+/** Protection that isn't running or can't pay, from the setup status the
+ * page already reads. Only for a Safe that is otherwise set up. */
+export function protectionNeeds(scopes:SafeScope[],statuses:(OnboardingStatus|null)[]):NeedsYouItem[] {
+ const out:NeedsYouItem[]=[];
+ scopes.forEach((scope,i)=>{
+  const p=statuses[i]?.protection;if(!p||p.ready||p.chain!==scope.chain)return;
+  const network=chainName(scope.chain);
+  const to={kind:'open' as const,to:'protection' as const,scope};
+  if(p.status==='needs_funding')out.push({id:`protection:${scope.safe}`,title:`Protection on ${network} needs network fees`,detail:'Its key can’t pay for an emergency pause right now. Your agent can top it up.',action:{label:'Open protection',to}});
+  // `watchdog_unverified` is a check that hasn't reported yet, not a stopped one; no card for it.
+  else if(p.status==='needs_watchdog')out.push({id:`protection:${scope.safe}`,title:`Protection isn’t running on ${network}`,detail:'The check that watches your wallet isn’t running on this computer.',action:{label:'Open protection',to}});
+ });
+ return out;
+}

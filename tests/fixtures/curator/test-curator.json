@@ -1,0 +1,5 @@
+{
+  "address": "0x30595dc96dae0e1dbbc1c79abc4e4f69f4cf0b43",
+  "curator_id": "dialectic",
+  "use": "TEST ONLY. Pin under [packages.trusted_curators] in a disposable config. The private key was never written down; re-run scripts/resign-fixtures.sh to re-sign."
+}

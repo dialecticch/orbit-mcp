@@ -1,0 +1,505 @@
+import {act,create,type ReactTestRenderer} from 'react-test-renderer';
+import {describe,it,expect,vi} from 'vitest';
+import {consoleCall,consoleCallRaw,getReviewedBatchStatus,type ReviewedBatchStatus,recordOwnerExport} from '../api';
+import {SetupReview,rememberArtifact,SETUP_ROUTE_WAIT_MS,UPDATE_WAITING} from './SetupReview';
+import actual from '../console/fixtures/setup-review18.json';
+import emitted from '../console/fixtures/setup-review19-effects.json';
+import type {ScopedSetupTransport,SetupArtifact} from './setupIntegration';
+import type {LiveSetupContext} from './setupIntegration';
+vi.mock('wagmi',()=>({useSignMessage:()=>({signMessageAsync:vi.fn()}),useAccount:()=>({isConnected:false}),useSignTypedData:()=>({signTypedDataAsync:vi.fn()}),useSwitchChain:()=>({switchChainAsync:vi.fn()})}));
+vi.mock('@rainbow-me/rainbowkit',()=>({ConnectButton:()=>null,useConnectModal:()=>({openConnectModal:vi.fn()})}));
+vi.mock('../api',async original=>({...await original<typeof import('../api')>(),getReviewedBatchStatus:vi.fn(),consoleCall:vi.fn(),consoleCallRaw:vi.fn(),recordOwnerExport:vi.fn(async()=>({recorded:true}))}));
+const address='0x'+'1'.repeat(40),hash='0x'+'a'.repeat(64);
+const scope={safe:'example',chain:'mainnet',chainId:1,address};
+const identity={safe:scope.safe,expected_safe:address,expected_chain_id:1,safe_tx_hash:hash};
+const confirmed:ReviewedBatchStatus={safe:scope.safe,safe_address:address,chain:'mainnet',chain_id:1,module:address,safe_tx_hash:hash,reviewed_nonce:1,reviewed_root:hash,execution_status:'confirmed',execution:{transaction_hash:hash,block_number:1,block_hash:hash},postconditions:{root_matches:false,module_enabled:true,operator_active:true},execution_postconditions_met:false,local_root_active:false,next:'This batch executed, but required current state is absent.'};
+describe('executed setup history',()=>{
+ it('removes signing guidance and CTAs while retaining truthful current-state recovery',async()=>{
+  vi.stubGlobal('sessionStorage',{getItem:()=>null});
+  vi.mocked(getReviewedBatchStatus).mockResolvedValue(confirmed);
+  const live={readiness:{proposal_transport:'owner_export'},recheck:vi.fn()} as unknown as LiveSetupContext;
+  let view!:ReactTestRenderer;
+  try{
+   await act(async()=>{view=create(<SetupReview context={{chain:'mainnet',chainId:1,destination:scope}} identity={identity} live={live} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+   const text=JSON.stringify(view.toJSON());
+   expect(text).toContain('Setup transaction history');
+   expect(text).not.toContain(confirmed.next); // the agent's next step is not owner copy
+   expect(text).toContain('Check the current setup in the console.');
+   expect(text).toContain('Check current state');
+   // Recovering the saved file shows only after an error.
+   expect(text).not.toContain('Recover reviewed transaction');
+   for(const stale of ['Review and approve','Download wallet batch','Propose to the Safe app','Open this Safe for owner approval','Collect the required owner signatures','execute once','Activate reviewed instructions','Continue to Safe funding'])expect(text).not.toContain(stale);
+  }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
+ });
+});
+
+
+describe('actual saved setup review',()=>{
+ const artifact={identity:actual.body.reviewed_batch,json:JSON.stringify(actual.body.tx_builder_json),body:{...actual.body,effect_review:emitted}} as unknown as SetupArtifact;
+ const destination={safe:artifact.identity.safe,chain:'base',chainId:8453,address:artifact.identity.expected_safe};
+ const pendingStatus={...confirmed,safe:destination.safe,safe_address:destination.address,chain:'base',chain_id:8453,safe_tx_hash:artifact.identity.safe_tx_hash,execution_status:'pending',execution:null,nonce_matches:true} as ReviewedBatchStatus;
+ const buttons=(view:ReactTestRenderer)=>view.root.findAllByType('button');
+ const label=(node:{children:unknown[]})=>node.children.join('');
+ it.each(['safe_service','owner_export'])('blocks incomplete selected requirements through %s',async proposal_transport=>{
+  vi.stubGlobal('sessionStorage',{getItem:()=>null});
+  const incompleteId={...artifact.identity,safe_tx_hash:'0x'+'d'.repeat(64)};
+  const incomplete={...artifact,identity:incompleteId,body:{...artifact.body,reviewed_batch:incompleteId,requirements_dropped:['Selected recipient is missing']}};
+  rememberArtifact(incomplete);
+  vi.mocked(getReviewedBatchStatus).mockResolvedValue({...pendingStatus,safe_tx_hash:incomplete.identity.safe_tx_hash});
+  vi.mocked(consoleCall).mockClear();
+  let view!:ReactTestRenderer;
+  try{
+   await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={incomplete.identity} live={{readiness:{proposal_transport},recheck:vi.fn()} as unknown as LiveSetupContext} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+   expect(JSON.stringify(view.toJSON())).toContain('Not included in this approval');
+   const action=buttons(view).find(n=>n.props.className==='wz-primary')!;
+   expect(action.props.disabled).toBe(true);
+   await act(async()=>{await action.props.onClick();});
+   expect(vi.mocked(consoleCall)).not.toHaveBeenCalled();
+  }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
+ });
+ // Before the readiness read lands, the plan's route is unknown. The review must not offer the Safe-service send in that
+ // window (an owner-export plan has no proposer), and it swaps straight to the right action once known.
+ it('offers no Safe-service send until the plan route is known',async()=>{
+  vi.stubGlobal('sessionStorage',{getItem:()=>null,setItem:vi.fn(),removeItem:vi.fn()});
+  vi.mocked(getReviewedBatchStatus).mockResolvedValue(pendingStatus);
+  vi.mocked(consoleCall).mockClear();
+  rememberArtifact(artifact);
+  const render=(readiness:unknown)=><SetupReview context={{chain:'base',chainId:8453,destination}} identity={artifact.identity} live={{readiness,recheck:vi.fn()} as unknown as LiveSetupContext} onIdentity={vi.fn()} onVerified={vi.fn()}/>;
+  let view!:ReactTestRenderer;
+  try{
+   await act(async()=>{view=create(render(null));});
+   const text=JSON.stringify(view.toJSON());
+   expect(text).not.toContain('Send to your Safe app instead');
+   expect(buttons(view).filter(n=>n.props.className==='wz-primary')).toHaveLength(0);
+   for(const b of buttons(view).filter(n=>['wz-primary','wz-ghost'].includes(n.props.className)))await act(async()=>{await b.props.onClick?.();});
+   expect(vi.mocked(consoleCall).mock.calls.map(c=>c[0])).not.toContain('propose_onboarding_batch');
+   expect(vi.mocked(consoleCall).mock.calls.map(c=>c[0])).not.toContain('propose_reviewed_batch');
+   await act(async()=>{view.update(render({proposal_transport:'owner_export'}));});
+   expect(buttons(view).filter(n=>n.props.className==='wz-primary').map(label)).toEqual(['Download for your Safe app']);
+   expect(JSON.stringify(view.toJSON())).not.toContain('Send to your Safe app instead');
+  }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
+ });
+ // If the route never arrives, the review does not wait silently.
+ it('after a bound without a known route, says so plainly and offers a way forward',async()=>{
+  vi.stubGlobal('sessionStorage',{getItem:()=>null,setItem:vi.fn(),removeItem:vi.fn()});
+  vi.mocked(getReviewedBatchStatus).mockResolvedValue(pendingStatus);
+  vi.mocked(consoleCall).mockClear();
+  rememberArtifact(artifact);
+  vi.useFakeTimers();
+  const recheck=vi.fn();
+  let view!:ReactTestRenderer;
+  try{
+   await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={artifact.identity} live={{readiness:null,recheck} as unknown as LiveSetupContext} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+   expect(JSON.stringify(view.toJSON())).not.toContain('We couldn’t confirm how you approve.');
+   await act(async()=>{vi.advanceTimersByTime(SETUP_ROUTE_WAIT_MS+1);});
+   expect(JSON.stringify(view.toJSON())).toContain('We couldn’t confirm how you approve.');
+   expect(buttons(view).filter(n=>n.props.className==='wz-primary').map(label)).toEqual(['Check again']);
+   await act(async()=>{buttons(view).find(n=>n.props.className==='wz-primary')!.props.onClick();});
+   expect(recheck).toHaveBeenCalled();
+   // The download works whatever the route; it never uses the Safe service.
+   expect(buttons(view).map(label)).toContain('Download for your Safe app instead');
+   expect(JSON.stringify(view.toJSON())).not.toContain('Send to your Safe app instead');
+   expect(vi.mocked(consoleCall).mock.calls.map(c=>c[0])).not.toContain('propose_onboarding_batch');
+   expect(vi.mocked(consoleCall).mock.calls.map(c=>c[0])).not.toContain('propose_reviewed_batch');
+  }finally{vi.useRealTimers();await act(async()=>view?.unmount());vi.unstubAllGlobals();}
+ });
+ it('shows emitted packages and exact effects, then separates proposal from owner approval and execution',async()=>{
+  const storage=new Map<string,string>();
+  vi.stubGlobal('sessionStorage',{getItem:(key:string)=>storage.get(key)??null,setItem:(key:string,value:string)=>storage.set(key,value),removeItem:(key:string)=>storage.delete(key)});
+  vi.mocked(getReviewedBatchStatus).mockResolvedValue(pendingStatus);
+  vi.mocked(consoleCall).mockResolvedValue({outcome:'proposed',safe_tx_hash:artifact.identity.safe_tx_hash});
+  rememberArtifact(artifact);
+  const onVerified=vi.fn();
+  const live={readiness:{proposal_transport:'safe_service'},recheck:vi.fn()} as unknown as LiveSetupContext;
+  let view!:ReactTestRenderer;
+  try{
+   await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={artifact.identity} live={live} onIdentity={vi.fn()} onVerified={onVerified}/>);});
+   let text=JSON.stringify(view.toJSON());
+   for(const value of ['Starter Kit','0.9.4','Gas Top Up','0.1.3','Configure a swap router','Circle CCTP v2 loss cap','Instruction permissions','Any amount per call','Orbit couldn’t test-run this transaction just now.'])expect(text).toContain(value);
+   expect(view.root.findAllByType('a').filter(n=>n.props.className==='wz-primary')).toHaveLength(0);
+   // Approving with the owner's wallet is the one main action; the Safe app routes sit under "Other ways to approve".
+   expect(buttons(view).filter(n=>String(n.props.className).startsWith('wz-primary')).map(label)).toEqual(['Approve with your wallet']);
+   expect(view.root.findAll(n=>n.type==='summary').map(n=>n.children.join(''))).toContain('Other ways to approve');
+   await act(async()=>{buttons(view).find(n=>label(n)==='Send to your Safe app instead')!.props.onClick();});
+   expect(vi.mocked(consoleCall).mock.calls[vi.mocked(consoleCall).mock.calls.length-1]?.[1]).toEqual({safe:destination.safe,safe_tx_hash:artifact.identity.safe_tx_hash});
+   expect(buttons(view).filter(n=>n.props.className==='wz-primary')).toHaveLength(0);
+   expect(view.root.findAllByType('a').filter(n=>n.props.className==='wz-primary')).toHaveLength(1);
+   expect(JSON.stringify(view.toJSON())).not.toContain('Send to your Safe app instead');expect(JSON.stringify(view.toJSON())).toContain('Waiting for you.');
+   // No file while a proposal is pending.
+   expect(buttons(view).map(label)).not.toContain('Download for your Safe app instead');
+   expect(onVerified).not.toHaveBeenCalled();
+   vi.mocked(getReviewedBatchStatus).mockResolvedValue({...pendingStatus,execution_status:'confirmed',execution:confirmed.execution,postconditions:{root_matches:true,module_enabled:true,operator_active:true},execution_postconditions_met:true,local_root_active:true});
+   await act(async()=>{buttons(view).find(n=>label(n)==='Check again')!.props.onClick();});
+   expect(onVerified).toHaveBeenCalledOnce();
+   text=JSON.stringify(view.toJSON());expect(text).toContain('Your setup is active.');expect(text).not.toContain('Continue to Safe funding');expect(text).not.toContain('Open your wallet');
+  }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
+ });
+ it('shows the engine’s owner_summary and offers the file only when export is allowed',async()=>{
+  for(const [code,summary,exportAllowed] of [['queue_occupied','Another change is already waiting in your Safe app. Approve or reject it first.',false],['proposer_missing','Orbit isn’t approved to send changes to your Safe app yet.',true]] as [string,string,boolean][]){
+   const storage=new Map<string,string>();
+   vi.stubGlobal('sessionStorage',{getItem:(key:string)=>storage.get(key)??null,setItem:(key:string,value:string)=>storage.set(key,value),removeItem:(key:string)=>storage.delete(key)});
+   vi.mocked(getReviewedBatchStatus).mockResolvedValue(pendingStatus);
+   vi.mocked(consoleCall).mockResolvedValue({outcome:'refused',reason_code:code,owner_summary:summary,export_allowed:exportAllowed,safe_tx_hash:artifact.identity.safe_tx_hash});
+   rememberArtifact(artifact);
+   const live={readiness:{proposal_transport:'safe_service'},recheck:vi.fn()} as unknown as LiveSetupContext;
+   let view!:ReactTestRenderer;
+   try{
+    await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={artifact.identity} live={live} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+    await act(async()=>{buttons(view).find(n=>label(n)==='Send to your Safe app instead')!.props.onClick();});
+    expect(JSON.stringify(view.toJSON()),code).toContain(summary);
+    expect(buttons(view).map(label).includes('Download for your Safe app'),code).toBe(exportAllowed);
+   }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
+  }
+ });
+ it('advances owner export only after downloading the saved bytes',async()=>{
+  vi.stubGlobal('sessionStorage',{getItem:()=>null});
+  const click=vi.fn();vi.stubGlobal('document',{createElement:()=>({click,href:'',download:''})});
+  const objectUrl=vi.spyOn(URL,'createObjectURL').mockReturnValue('blob:test');
+  vi.mocked(getReviewedBatchStatus).mockResolvedValue(pendingStatus);rememberArtifact(artifact);
+  let view!:ReactTestRenderer;
+  try{
+   await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={artifact.identity} live={{readiness:{proposal_transport:'owner_export'},recheck:vi.fn()} as unknown as LiveSetupContext} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+   expect(buttons(view).filter(n=>n.props.className==='wz-primary').map(label)).toEqual(['Download for your Safe app']);
+   expect(view.root.findAllByType('a').filter(n=>n.props.className==='wz-primary')).toHaveLength(0);
+   await act(async()=>{buttons(view).find(n=>label(n)==='Download for your Safe app')!.props.onClick();});
+   expect(click).toHaveBeenCalledOnce();
+   const builder=view.root.findAllByType('a').find(n=>n.props.className==='wz-primary')!;
+   expect(new URL(builder.props.href).pathname).toBe('/apps/open');
+   expect(new URL(builder.props.href).searchParams.get('appUrl')).toBe('https://apps-portal.safe.global/tx-builder');
+   expect(await (objectUrl.mock.calls[0][0] as Blob).text()).toBe(artifact.json);
+   expect(buttons(view).filter(n=>n.props.className==='wz-primary')).toHaveLength(0);
+   expect(view.root.findAllByType('a').filter(n=>n.props.className==='wz-primary')).toHaveLength(1);
+  }finally{await act(async()=>view?.unmount());objectUrl.mockRestore();vi.unstubAllGlobals();}
+ });
+ // A downloaded file is remembered server-side, so a reloaded page does not offer the Safe-app route for that change again.
+ it('records the download and, after a reload, no longer offers the Safe-app route',async()=>{
+  vi.stubGlobal('sessionStorage',{getItem:()=>null});
+  const click=vi.fn();vi.stubGlobal('document',{createElement:()=>({click,href:'',download:''})});
+  const objectUrl=vi.spyOn(URL,'createObjectURL').mockReturnValue('blob:test');
+  vi.mocked(getReviewedBatchStatus).mockResolvedValue(pendingStatus);rememberArtifact(artifact);
+  vi.mocked(consoleCall).mockReset().mockResolvedValue({recorded:true});
+  const live={readiness:{proposal_transport:'owner_export'},recheck:vi.fn()} as unknown as LiveSetupContext;
+  let view!:ReactTestRenderer;
+  try{
+   await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={artifact.identity} live={live} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+   expect(JSON.stringify(view.toJSON())).toContain('Approve Orbit’s proposal key once with your approval key');
+   // Plain owner words; the queue first, the file as the fallback.
+   const offer=JSON.stringify(view.toJSON());
+   expect(offer).toContain('a Safe smart wallet that you control');
+   expect(offer).toContain('the file stays available');
+   for(const gone of ['agent once','operator','co-owner','delegate'])expect(offer).not.toContain(gone);
+   await act(async()=>{buttons(view).find(n=>label(n)==='Download for your Safe app')!.props.onClick();});
+   expect(vi.mocked(recordOwnerExport)).toHaveBeenCalledWith({safe:destination.safe,safe_tx_hash:artifact.identity.safe_tx_hash});
+   expect(vi.mocked(consoleCall).mock.calls.map(c=>c[0])).not.toContain('record_owner_export');
+  }finally{await act(async()=>view?.unmount());}
+  vi.mocked(getReviewedBatchStatus).mockResolvedValue({...pendingStatus,owner_exported:true});
+  try{
+   await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={artifact.identity} live={live} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+   expect(JSON.stringify(view.toJSON())).not.toContain('Approve Orbit’s proposal key once with your approval key');
+  }finally{await act(async()=>view?.unmount());objectUrl.mockRestore();vi.unstubAllGlobals();}
+ });
+ it('does not carry an export choice into another Safe',async()=>{
+  vi.stubGlobal('sessionStorage',{getItem:()=>null});
+  vi.mocked(getReviewedBatchStatus).mockResolvedValue(pendingStatus);rememberArtifact(artifact);
+  const live={readiness:{proposal_transport:'safe_service'},recheck:vi.fn()} as unknown as LiveSetupContext;
+  let view!:ReactTestRenderer;
+  try{
+   await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={artifact.identity} live={live} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+   await act(async()=>{buttons(view).find(n=>label(n)==='Download for your Safe app')!.props.onClick();});
+   // Export mode is on for this Safe: the Transaction Builder instructions show.
+   expect(JSON.stringify(view.toJSON())).toContain('Transaction Builder');
+   const other={safe:'other-safe',chain:'base',chainId:8453,address:'0x'+'9'.repeat(40)};
+   const otherId={...artifact.identity,safe:other.safe,expected_safe:other.address};
+   vi.mocked(getReviewedBatchStatus).mockResolvedValue({...pendingStatus,safe:other.safe,safe_address:other.address});
+   await act(async()=>{view.update(<SetupReview context={{chain:'base',chainId:8453,destination:other}} identity={otherId} live={live} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+   // …and is not carried into another Safe.
+   expect(JSON.stringify(view.toJSON())).not.toContain('Transaction Builder');
+   expect(buttons(view).find(n=>label(n)==='Send to your Safe app instead')?.props.disabled).toBe(true);
+   expect(JSON.stringify(view.toJSON())).toContain('The reviewed transaction is on record, but its export file is unavailable.');
+  }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
+ });
+ it.each(['verified','unverified','wrong_hash'] as const)('retries only the saved simulation and labels historical evidence: %s',async outcome=>{
+  vi.stubGlobal('sessionStorage',{getItem:()=>null});
+  const original=JSON.stringify(artifact);
+  const evidence={status:outcome==='unverified'?'unverified':'verified',safe:destination.safe,safe_address:destination.address,chain_id:8453,safe_tx_hash:outcome==='wrong_hash'?'0x'+'8'.repeat(64):artifact.identity.safe_tx_hash,historical:true,block_number:123456,reason:outcome==='unverified'?'Simulator unavailable':null};
+  vi.mocked(getReviewedBatchStatus).mockResolvedValue(pendingStatus);
+  vi.mocked(consoleCall).mockResolvedValue(evidence);rememberArtifact(artifact);
+  const onVerified=vi.fn();let view!:ReactTestRenderer;
+  const before=vi.mocked(consoleCall).mock.calls.length;
+  try{
+   await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={artifact.identity} live={{readiness:{proposal_transport:'safe_service'},recheck:vi.fn()} as unknown as LiveSetupContext} onIdentity={vi.fn()} onVerified={onVerified}/>);});
+   vi.mocked(getReviewedBatchStatus).mockResolvedValue({...pendingStatus,simulation:evidence} as ReviewedBatchStatus);
+   await act(async()=>{buttons(view).find(n=>label(n)==='Test-run again')!.props.onClick();});
+   expect(vi.mocked(consoleCall).mock.calls.slice(before)).toEqual([['simulate_reviewed_setup',artifact.identity]]);
+   expect(JSON.stringify(artifact)).toBe(original);expect(onVerified).not.toHaveBeenCalled();
+   const text=JSON.stringify(view.toJSON());
+   // A passed test-run needs no line; only an unverified one says so, with a way to check again.
+   if(outcome==='verified'){expect(text).not.toContain('Historical simulation');expect(text).not.toContain('Orbit couldn’t test-run this transaction just now.');}
+   else {expect(text).not.toContain('Historical simulation');expect(text).toContain(outcome==='wrong_hash'?'That step did not complete. Nothing was sent twice.':'Orbit couldn’t test-run this transaction just now.');}
+  }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
+ });
+ // A proposal whose outcome is unknown may already be in the Safe queue, so the file is not offered at all; nothing is sent.
+ it('preserves an unknown submission and offers no file while it is unknown',async()=>{
+  const marker=JSON.stringify({outcome:'unknown'});
+  const getItem=vi.fn(()=>marker);vi.stubGlobal('sessionStorage',{getItem});
+  vi.mocked(getReviewedBatchStatus).mockResolvedValue(pendingStatus);rememberArtifact(artifact);
+  const priorRequests=vi.mocked(consoleCall).mock.calls.length;
+  let view!:ReactTestRenderer;
+  try{
+   await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={artifact.identity} live={{readiness:{proposal_transport:'safe_service'},recheck:vi.fn()} as unknown as LiveSetupContext} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+   expect(JSON.stringify(view.toJSON())).toContain('proposal outcome is unknown');
+   expect(buttons(view).some(n=>label(n)==='Send to your Safe app instead')).toBe(false);
+   expect(buttons(view).map(label)).not.toContain('Download for your Safe app instead');
+   expect(vi.mocked(consoleCall).mock.calls.length).toBe(priorRequests);
+   expect(getItem()).toBe(marker);
+  }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
+ });
+ // An unknown send can be checked again from the page. The engine checks by hash first and never sends at another nonce;
+ // its answer (owner_summary) replaces the unknown state.
+ it('checks an unknown send again with the SAVED hash and shows the answer',async()=>{
+  // The saved hash differs from the review on screen: the recheck must use the one the unknown send was made with.
+  const saved='0x'+'c'.repeat(64);
+  const storage=new Map<string,string>([[`makinax:onboarding-proposal:base:${destination.address.toLowerCase()}`,JSON.stringify({outcome:'unknown',safe_tx_hash:saved})]]);
+  vi.stubGlobal('sessionStorage',{getItem:(k:string)=>storage.get(k)??null,setItem:(k:string,v:string)=>storage.set(k,v),removeItem:(k:string)=>storage.delete(k)});
+  vi.mocked(getReviewedBatchStatus).mockResolvedValue(pendingStatus);rememberArtifact(artifact);
+  vi.mocked(consoleCall).mockReset().mockResolvedValue({outcome:'proposed',reason_code:'already_proposed',owner_summary:'Your change is waiting in your Safe app for you to approve.',export_allowed:false,safe_tx_hash:saved});
+  let view!:ReactTestRenderer;
+  try{
+   await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={artifact.identity} live={{readiness:{proposal_transport:'safe_service'},recheck:vi.fn()} as unknown as LiveSetupContext} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+   expect(JSON.stringify(view.toJSON())).toContain('proposal outcome is unknown');
+   await act(async()=>{buttons(view).find(n=>label(n)==='Check and finish sending')!.props.onClick();});
+   expect(vi.mocked(consoleCall).mock.calls[vi.mocked(consoleCall).mock.calls.length-1]).toEqual(['propose_reviewed_batch',{safe:destination.safe,safe_tx_hash:saved}]);
+   const text=JSON.stringify(view.toJSON());
+   expect(text).toContain('Your change is waiting in your Safe app for you to approve.');
+   expect(text).not.toContain('proposal outcome is unknown');
+  }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
+ });
+ it('refuses to recheck an unknown send whose hash was not saved',async()=>{
+  const storage=new Map<string,string>([[`makinax:onboarding-proposal:base:${destination.address.toLowerCase()}`,JSON.stringify({outcome:'unknown'})]]);
+  vi.stubGlobal('sessionStorage',{getItem:(k:string)=>storage.get(k)??null,setItem:(k:string,v:string)=>storage.set(k,v),removeItem:(k:string)=>storage.delete(k)});
+  vi.mocked(getReviewedBatchStatus).mockResolvedValue(pendingStatus);rememberArtifact(artifact);
+  vi.mocked(consoleCall).mockReset();
+  let view!:ReactTestRenderer;
+  try{
+   await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={artifact.identity} live={{readiness:{proposal_transport:'safe_service'},recheck:vi.fn()} as unknown as LiveSetupContext} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+   await act(async()=>{buttons(view).find(n=>label(n)==='Check and finish sending')!.props.onClick();});
+   expect(vi.mocked(consoleCall)).not.toHaveBeenCalled();
+  }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
+ });
+ // The download guards (exact Safe, exact transaction, the Safe still waiting at this nonce), pinned on a route that offers the file.
+ it.each(['pending','nonce_unknown','nonce_changed','advanced','wrong_safe','wrong_hash'] as const)('guards the exact file on the owner-export route: %s',async outcome=>{
+  vi.stubGlobal('sessionStorage',{getItem:()=>null});
+  const click=vi.fn();vi.stubGlobal('document',{createElement:()=>({click,href:'',download:''})});
+  const objectUrl=vi.spyOn(URL,'createObjectURL').mockReturnValue('blob:test');
+  vi.mocked(getReviewedBatchStatus).mockResolvedValue(pendingStatus);rememberArtifact(artifact);
+  const priorRequests=vi.mocked(consoleCall).mock.calls.length;
+  let view!:ReactTestRenderer;
+  try{
+   await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={artifact.identity} live={{readiness:{proposal_transport:'owner_export'},recheck:vi.fn()} as unknown as LiveSetupContext} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+   const observed={...pendingStatus};
+   if(outcome==='nonce_unknown')delete observed.nonce_matches;
+   if(outcome==='nonce_changed')observed.nonce_matches=false;
+   if(outcome==='advanced'){observed.execution_status='not_observed';observed.nonce_matches=false;}
+   if(outcome==='wrong_safe')observed.safe_address='0x'+'9'.repeat(40);
+   if(outcome==='wrong_hash')observed.safe_tx_hash='0x'+'9'.repeat(64);
+   vi.mocked(getReviewedBatchStatus).mockResolvedValue(observed);
+   await act(async()=>{buttons(view).find(n=>label(n)==='Download for your Safe app')!.props.onClick();});
+   // Nothing is sent; only the download itself is remembered.
+   expect(vi.mocked(consoleCall).mock.calls.length).toBe(priorRequests);
+   if(outcome==='pending'){
+    expect(click).toHaveBeenCalledOnce();
+    expect(await (objectUrl.mock.calls[0][0] as Blob).text()).toBe(artifact.json);
+   }else expect(click).not.toHaveBeenCalled();
+  }finally{await act(async()=>view?.unmount());objectUrl.mockRestore();vi.unstubAllGlobals();}
+ });
+ // A new review never inherits the last review's answer.
+ it('forgets the last answer when the review changes',async()=>{
+  const storage=new Map<string,string>();
+  vi.stubGlobal('sessionStorage',{getItem:(key:string)=>storage.get(key)??null,setItem:(key:string,value:string)=>storage.set(key,value),removeItem:(key:string)=>storage.delete(key)});
+  vi.mocked(getReviewedBatchStatus).mockImplementation(async(id:{safe_tx_hash:string})=>({...pendingStatus,safe_tx_hash:id.safe_tx_hash}));
+  vi.mocked(consoleCall).mockResolvedValue({outcome:'refused',reason_code:'stale_nonce',owner_summary:'Your Safe has moved on, so this change can no longer go through.',export_allowed:false,safe_tx_hash:artifact.identity.safe_tx_hash});
+  rememberArtifact(artifact);
+  const next={...artifact,identity:{...artifact.identity,safe_tx_hash:'0x'+'c'.repeat(64)}} as SetupArtifact;
+  rememberArtifact(next);
+  const live={readiness:{proposal_transport:'safe_service'},recheck:vi.fn()} as unknown as LiveSetupContext;
+  let view!:ReactTestRenderer;
+  try{
+   await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={artifact.identity} live={live} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+   await act(async()=>{buttons(view).find(n=>label(n)==='Send to your Safe app instead')!.props.onClick();});
+   expect(JSON.stringify(view.toJSON())).toContain('can no longer go through');
+   await act(async()=>{view.update(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={next.identity} live={live} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+   expect(JSON.stringify(view.toJSON())).not.toContain('can no longer go through');
+  }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
+ });
+ // After a reload the engine's last answer still rules: the saved answer is shown; only an attempt that may be
+ // pending (file_blocked) keeps the file hidden, so a stale refusal never does.
+ it('shows the saved answer after a reload and hides the file only while an attempt may be pending',async()=>{
+  vi.stubGlobal('sessionStorage',{getItem:()=>null,setItem:vi.fn(),removeItem:vi.fn()});
+  vi.mocked(getReviewedBatchStatus).mockResolvedValue({...pendingStatus,proposal_answer:{outcome:'refused',reason_code:'queue_occupied',owner_summary:'Another change is already waiting in your Safe app. Approve or reject it first.',export_allowed:false,file_blocked:false}});
+  rememberArtifact(artifact);
+  let first!:ReactTestRenderer;
+  try{
+   await act(async()=>{first=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={artifact.identity} live={{readiness:{proposal_transport:'safe_service'},recheck:vi.fn()} as unknown as LiveSetupContext} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+   expect(JSON.stringify(first.toJSON())).toContain('Another change is already waiting in your Safe app.');
+   expect(buttons(first).map(label)).toContain('Download for your Safe app');
+  }finally{await act(async()=>first?.unmount());}
+  vi.mocked(getReviewedBatchStatus).mockResolvedValue({...pendingStatus,proposal_answer:{outcome:'unknown',reason_code:'outcome_unknown',owner_summary:'Orbit can’t tell yet whether your change reached your Safe app.',export_allowed:false,file_blocked:true}});
+  rememberArtifact(artifact);
+  let view!:ReactTestRenderer;
+  try{
+   await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={artifact.identity} live={{readiness:{proposal_transport:'safe_service'},recheck:vi.fn()} as unknown as LiveSetupContext} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+   expect(JSON.stringify(view.toJSON())).toContain('Orbit can’t tell yet whether your change reached your Safe app.');
+   expect(buttons(view).map(label)).not.toContain('Download for your Safe app instead');
+  }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
+ });
+});
+
+describe('review saved while generation is in flight',()=>{
+ it.each(['valid','missing','wrong-safe','wrong-reference','failed'])('recovers once or preserves the original refusal: %s',async(mode)=>{
+  vi.stubGlobal('sessionStorage',{getItem:()=>null});
+  const id=actual.body.reviewed_batch;
+  const destination={safe:id.safe,chain:'base',chainId:8453,address:id.expected_safe};
+  const saved={identity:id,json:JSON.stringify(actual.body.tx_builder_json),body:{...actual.body,sim:'NOT verified: fork unavailable'}} as unknown as SetupArtifact;
+  const original='This exact review already exists; recover its original artifact instead of regenerating it';
+  vi.mocked(consoleCallRaw).mockReset().mockRejectedValue(new Error(original));
+  const recoverBatch=vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+  if(mode==='failed')recoverBatch.mockRejectedValueOnce(new Error('recovery unavailable'));
+  else recoverBatch.mockResolvedValueOnce(mode==='missing'?null:mode==='wrong-safe'?{...saved,identity:{...id,expected_safe:address}}:mode==='wrong-reference'?{...saved,identity:{...id,safe_tx_hash:hash}}:saved);
+  const onIdentity=vi.fn(),onVerified=vi.fn();
+  const transport={recoverBatch} as unknown as import('./setupIntegration').ScopedSetupTransport;
+  const live={readiness:{can_generate:true},backToPackages:vi.fn(),recheck:vi.fn()} as unknown as LiveSetupContext;
+  let view!:ReactTestRenderer;
+  try{
+   await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={null} live={live} transport={transport} onIdentity={onIdentity} onVerified={onVerified}/>);});
+   // Generation runs by itself once the existing-review check has answered.
+   expect(consoleCallRaw).toHaveBeenCalledExactlyOnceWith('generate_onboarding_batch',{safe:id.safe});
+   expect(recoverBatch).toHaveBeenCalledTimes(3);
+   expect(onVerified).not.toHaveBeenCalled();
+   const text=JSON.stringify(view.toJSON());
+   if(mode==='valid'){
+    expect(onIdentity).toHaveBeenCalledExactlyOnceWith(id);
+    expect(text).toContain('Orbit couldn’t test-run this transaction just now.');
+    expect(text).not.toContain(original);
+   }else{
+    expect(onIdentity).not.toHaveBeenCalled();
+    expect(text).toContain('That step did not complete. Nothing was sent twice.');expect(text).not.toContain(original);
+   }
+  }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
+ });
+});
+
+
+it('retains exact review and activation retry after local activation fails',async()=>{
+ vi.stubGlobal('sessionStorage',{getItem:()=>null});
+ vi.mocked(getReviewedBatchStatus).mockResolvedValue({...confirmed,postconditions:{root_matches:true,module_enabled:true,operator_active:true},execution_postconditions_met:true});
+ const finalize=vi.fn().mockRejectedValue(new Error('Local activation failed'));
+ const transport={finalize,recoverBatch:vi.fn().mockResolvedValue(null)} as unknown as ScopedSetupTransport;
+ const onVerified=vi.fn();let view!:ReactTestRenderer;
+ try{
+  await act(async()=>{view=create(<SetupReview context={{chain:'mainnet',chainId:1,destination:scope}} identity={identity} live={{readiness:{proposal_transport:'owner_export'},recheck:vi.fn()} as unknown as LiveSetupContext} transport={transport} onIdentity={vi.fn()} onVerified={onVerified}/>);});
+  // Activation ran by itself on arrival and failed; Finish is the explicit retry.
+  expect(finalize).toHaveBeenCalledExactlyOnceWith({chain:'mainnet',chainId:1,destination:scope},identity);
+  expect(JSON.stringify(view.toJSON())).toContain('That step did not complete. Nothing was sent twice.');
+  expect(JSON.stringify(view.toJSON())).toContain('Approved. Finishing up.');
+  await act(async()=>{view.root.findAllByType('button').find(n=>n.children.join('')==='Finish')!.props.onClick();});
+  expect(finalize).toHaveBeenCalledTimes(2);
+  expect(JSON.stringify(view.toJSON())).toContain('Finish');
+  expect(JSON.stringify(view.toJSON())).not.toContain('Continue to Safe funding');
+  expect(onVerified).not.toHaveBeenCalled();
+ }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
+});
+
+
+it.each([false,true])('offers explicit pre-artifact owner-export repair and preserves refusal (%s)',async fail=>{
+ vi.stubGlobal('sessionStorage',{getItem:()=>null});
+ const selectTransport=fail?vi.fn().mockRejectedValue(new Error('Pending packages differ')):vi.fn().mockResolvedValue(undefined);
+ const transport={selectTransport,recoverBatch:vi.fn().mockResolvedValue(null)} as unknown as ScopedSetupTransport;
+ const recheck=vi.fn(),onVerified=vi.fn(),prepare=vi.fn();let view!:ReactTestRenderer;
+ const context={chain:'mainnet',chainId:1,destination:scope};
+ try{
+  await act(async()=>{view=create(<SetupReview context={context} identity={null} live={{readiness:{proposal_transport:'owner_export',can_generate:false},registrationUnknown:false,recheck,run:prepare} as unknown as LiveSetupContext} transport={transport} onIdentity={vi.fn()} onVerified={onVerified}/>);});
+  expect(selectTransport).not.toHaveBeenCalled();
+  await act(async()=>{view.root.findAllByType('button').find(n=>n.children.join('')==='Refresh owner-export setup')!.props.onClick();});
+  expect(selectTransport).toHaveBeenCalledExactlyOnceWith(context,'owner_export');
+  expect(recheck).toHaveBeenCalledTimes(fail?0:1);expect(onVerified).not.toHaveBeenCalled();expect(prepare).not.toHaveBeenCalled();
+  if(fail)expect(JSON.stringify(view.toJSON())).toContain('That step did not complete. Nothing was sent twice.');
+ }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
+});
+
+// A network with no Safe transaction service skips the proposer stage with one sentence; the review, in export mode,
+// says it once. In service mode a skipped stage is not the review's business.
+describe('proposer stage skipped for a network without a Safe service',()=>{
+ const reason='Owner export required: this network has no Safe transaction service, so the owners execute the exported setup batch.';
+ it.each([['owner_export',true],['safe_service',false]] as const)('shows the skipped reason once in %s mode: %s',async(transport,shown)=>{
+  vi.stubGlobal('sessionStorage',{getItem:()=>null});
+  vi.mocked(getReviewedBatchStatus).mockResolvedValue(null as never);
+  const live={readiness:{proposal_transport:transport,can_generate:false},registrationUnknown:false,rail:{stages:[{id:'proposer_set',label:'Register proposer',authority:'auto',status:{kind:'skipped',reason}}]},recheck:vi.fn(),run:vi.fn()} as unknown as LiveSetupContext;
+  let view!:ReactTestRenderer;
+  try{
+   await act(async()=>{view=create(<SetupReview context={{chain:'hyperevm',chainId:999,destination:{...scope,chain:'hyperevm',chainId:999}}} identity={null} live={live} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+   const text=JSON.stringify(view.toJSON());
+   expect(text.split(reason)).toHaveLength(shown?2:1);
+   expect(text).not.toContain('tx-service slug');
+  }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
+ });
+});
+
+// Setup stops at one plain question until the owner chooses the wait between actions, then prepares again with it.
+describe('wait between actions',()=>{
+ it('stops on the question, saves the pick through the owner route, then prepares again',async()=>{
+  vi.stubGlobal('sessionStorage',{getItem:()=>null});
+  const fetchMock=vi.fn().mockResolvedValue({ok:true,status:200,json:async()=>({saved:true,seconds:600})});
+  vi.stubGlobal('fetch',fetchMock);
+  const id=actual.body.reviewed_batch;
+  const destination={safe:id.safe,chain:'base',chainId:8453,address:id.expected_safe};
+  const saved={identity:id,json:JSON.stringify(actual.body.tx_builder_json),body:{...actual.body}} as unknown as SetupArtifact;
+  const stop=Object.assign(new Error('How long should your agent wait between actions of the same kind?'),{status:400,data:{code:'module_cooldown_choice_needed'}});
+  vi.mocked(consoleCallRaw).mockReset().mockRejectedValueOnce(stop).mockRejectedValueOnce(new Error('unreachable'));
+  const recoverBatch=vi.fn().mockResolvedValue(null);
+  const transport={recoverBatch} as unknown as import('./setupIntegration').ScopedSetupTransport;
+  const live={readiness:{can_generate:true},backToPackages:vi.fn(),recheck:vi.fn()} as unknown as LiveSetupContext;
+  let view!:ReactTestRenderer;
+  try{
+   await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={null} live={live} transport={transport} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+   const text=JSON.stringify(view.toJSON());
+   expect(text).toContain('One choice before you approve.');
+   expect(text).not.toContain('That step did not complete');
+   const radios=view.root.findAllByType('input');
+   expect(radios.every(r=>r.props.checked===false)).toBe(true);
+   expect(consoleCallRaw).toHaveBeenCalledTimes(1);
+   // The page never prepares again on its own while the question is open.
+   vi.mocked(consoleCallRaw).mockReset().mockResolvedValue({text:'{}',body:{}});
+   await act(async()=>radios[2].props.onChange());
+   const use=view.root.findAllByType('button').find(b=>b.children.join('').includes('Use this wait'))!;
+   recoverBatch.mockResolvedValue(saved);
+   await act(async()=>{await use.props.onClick();for(let i=0;i<6;i++)await Promise.resolve();});
+   expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({chain_id:8453,seconds:600});
+   expect(JSON.stringify(view.toJSON())).not.toContain('One choice before you approve.');
+  }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
+ });
+});
+
+// A reviewed update already waits for approval, so the review says so in plain words and offers
+// nothing to prepare again; any other not-ready state keeps its own line and buttons.
+it('a prepared update waiting for approval says so plainly, with no Prepare review',async()=>{
+ vi.stubGlobal('sessionStorage',{getItem:()=>null});
+ const transport={selectTransport:vi.fn(),recoverBatch:vi.fn().mockResolvedValue(null)} as unknown as ScopedSetupTransport;
+ const checkRequestStatus=vi.fn(),run=vi.fn();let view!:ReactTestRenderer;
+ const context={chain:'mainnet',chainId:1,destination:scope};
+ const render=(owner_batch_ready:boolean)=>create(<SetupReview context={context} identity={null} live={{readiness:{can_generate:false,owner_batch_ready},registrationUnknown:false,recheck:vi.fn(),run,checkRequestStatus,canRun:true} as unknown as LiveSetupContext} transport={transport} onIdentity={vi.fn()} onVerified={vi.fn()}/>);
+ try{
+  await act(async()=>{view=render(true);});
+  const json=JSON.stringify(view.toJSON()),labels=view.root.findAllByType('button').map(b=>b.children.join(''));
+  expect(json).toContain(UPDATE_WAITING);
+  expect(UPDATE_WAITING).toMatch(/^Your update is ready and waiting for your approval in your Safe app\./);
+  expect(json).not.toContain('Checking the required setup preparation');
+  expect(labels).not.toContain('Prepare review');
+  await act(async()=>{view.root.findAllByType('button').find(b=>b.children.join('')==='Check again')!.props.onClick();});
+  expect(checkRequestStatus).toHaveBeenCalledTimes(1);expect(run).not.toHaveBeenCalled();
+  await act(async()=>view.unmount());
+  await act(async()=>{view=render(false);});
+  // Nothing waiting and a run that can start: preparing runs by itself as a list.
+  expect(JSON.stringify(view.toJSON())).toContain('Preparing your setup.');expect(run).toHaveBeenCalledOnce();
+  expect(JSON.stringify(view.toJSON())).not.toContain(UPDATE_WAITING);
+ }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
+});

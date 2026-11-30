@@ -1,0 +1,286 @@
+{
+  "changed_in_published_files": [
+    "curator/pubkey",
+    "verification/manifest_sig"
+  ],
+  "files": [
+    {
+      "file": "packages/dialectic/basic-ops-subscribe/0.2.4/manifest.json",
+      "kind": "published",
+      "package_id": "dialectic/basic-ops-subscribe",
+      "sha256": "d38b8a50ce9663b1c46799c50db329b86d4f87011f970464fa7fd25543948803",
+      "source": "packages/dialectic/basic-ops-subscribe/0.2.4/manifest.json",
+      "source_content_hash": "0x18de7a46632111ae27723c1c845323e1a70510fb0ead5f24aa613593da0aae5b",
+      "source_curator_pubkey": "0xb9ff46b9f0060fb8d6f8d1eae15cdc4560f35175",
+      "source_sha256": "df605cf03b11932312008eb8d52c605a4367b904326aa05706c4f9f147cdfec7",
+      "version": "0.2.4"
+    },
+    {
+      "file": "packages/dialectic/borrow/0.11.10/manifest.json",
+      "kind": "published",
+      "package_id": "dialectic/borrow",
+      "sha256": "5a25d3b915611a7f0d586006076a415e575885ef8847acbe654b8c5aa4f9c373",
+      "source": "packages/dialectic/borrow/0.11.10/manifest.json",
+      "source_content_hash": "0x22a2794a4599874d301715596ca8ffdc1b7f2ef9747e6680727c11d0bc954616",
+      "source_curator_pubkey": "0xb9ff46b9f0060fb8d6f8d1eae15cdc4560f35175",
+      "source_sha256": "0a9f3bfc1addddc7739d8c796cc08643adf2bc9c971fbfd6d936d904988fae63",
+      "version": "0.11.10"
+    },
+    {
+      "file": "packages/dialectic/btc-yield/0.10.1/manifest.json",
+      "kind": "published",
+      "package_id": "dialectic/btc-yield",
+      "sha256": "28272b71beddd5c0e3ecd399cf7fdbecd7d97555dc6c1b94822107b145256435",
+      "source": "packages/dialectic/btc-yield/0.10.1/manifest.json",
+      "source_content_hash": "0x6936eae15da71ff784b3001bfa2c7e7f01e404136f6c7e902d2ad64718065c9b",
+      "source_curator_pubkey": "0xb9ff46b9f0060fb8d6f8d1eae15cdc4560f35175",
+      "source_sha256": "17212892685112ec9341708c897bbcd8383ff189f5fe8d68e8e644f679ede3d8",
+      "version": "0.10.1"
+    },
+    {
+      "file": "packages/dialectic/erc20-transfers/0.1.2/manifest.json",
+      "kind": "published",
+      "package_id": "dialectic/erc20-transfers",
+      "sha256": "967a69e22dea8294bbeb5e4d06da5420c05520a95b2519590b03a00cda85fd1e",
+      "source": "packages/dialectic/erc20-transfers/0.1.2/manifest.json",
+      "source_content_hash": "0x288a61dd1f3d2ba64c69c64a7cc20e4f698b5a6c823cafdcc7ca2314b246f322",
+      "source_curator_pubkey": "0xb9ff46b9f0060fb8d6f8d1eae15cdc4560f35175",
+      "source_sha256": "4656ebbd5fbe304053bdd9266eb4cce80ee4b7bc93e2033ef1239e2b5b29ee2e",
+      "version": "0.1.2"
+    },
+    {
+      "file": "packages/dialectic/eth-yield/0.10.0/manifest.json",
+      "kind": "published",
+      "package_id": "dialectic/eth-yield",
+      "sha256": "88a9f5adab8342bcaa575b70cbf28af669e46d83e471cbab5e6e57cc6d962af2",
+      "source": "packages/dialectic/eth-yield/0.10.0/manifest.json",
+      "source_content_hash": "0x86ee02322e5b773ebf8d8625c5eb3d0b4199db72682450902e8cd7ae6f2d7a1f",
+      "source_curator_pubkey": "0xb9ff46b9f0060fb8d6f8d1eae15cdc4560f35175",
+      "source_sha256": "fe81afe4b6066b2f10db0b61370e1630074b55dff1e035841a676946b2eb6d36",
+      "version": "0.10.0"
+    },
+    {
+      "file": "packages/dialectic/gas-top-up/0.1.4/manifest.json",
+      "kind": "published",
+      "package_id": "dialectic/gas-top-up",
+      "sha256": "a197fbee8f9ae3581fd0fc58a61922bb56f37452d647ab67f7150337343c0b34",
+      "source": "packages/dialectic/gas-top-up/0.1.4/manifest.json",
+      "source_content_hash": "0x527299c9a1be7675cab4ce340002a085dc2ab19d717a198fcb6bd480b82d019a",
+      "source_curator_pubkey": "0xb9ff46b9f0060fb8d6f8d1eae15cdc4560f35175",
+      "source_sha256": "58a53badaee711ed641e5777143a95499b0e1036073b912bb82d9d26c38143a2",
+      "version": "0.1.4"
+    },
+    {
+      "file": "packages/dialectic/hyperliquid-perps/0.1.4/manifest.json",
+      "kind": "published",
+      "package_id": "dialectic/hyperliquid-perps",
+      "sha256": "3e15d2deffe97d0abee712932754786a942e0062e852fd56fb33ddf03ef3a296",
+      "source": "packages/dialectic/hyperliquid-perps/0.1.4/manifest.json",
+      "source_content_hash": "0x3defa33df33d53cd5551c1f35b45babe6c76b1caa29aabe0523b33e728459a3e",
+      "source_curator_pubkey": "0xb9ff46b9f0060fb8d6f8d1eae15cdc4560f35175",
+      "source_sha256": "bc299ad6004fd7b6809be5dcafebc4e1971a832e1a23f9f0e548361e536064d0",
+      "version": "0.1.4"
+    },
+    {
+      "file": "packages/dialectic/starter-kit/0.10.1/manifest.json",
+      "kind": "published",
+      "package_id": "dialectic/starter-kit",
+      "sha256": "f9a426d480969728916b66b84df08be9323e77523443ed0e20d375fa35b8d6dc",
+      "source": "packages/dialectic/starter-kit/0.10.1/manifest.json",
+      "source_content_hash": "0xde921f6928cf6734d3abed4492966c336fd852aade55e3095d8a976b444ad4a7",
+      "source_curator_pubkey": "0xb9ff46b9f0060fb8d6f8d1eae15cdc4560f35175",
+      "source_sha256": "c0bbeaccd6715352cff2c82f6682a7bfab3836e16e8342098ba9d272a261a630",
+      "version": "0.10.1"
+    },
+    {
+      "file": "packages/dialectic/tokenized-stocks/0.2.0/manifest.json",
+      "kind": "published",
+      "package_id": "dialectic/tokenized-stocks",
+      "sha256": "1a40ed958776627fecb7dbb3f75f4731f7cf04f3066109c4cf3a60d4dc69fc81",
+      "source": "packages/dialectic/tokenized-stocks/0.2.0/manifest.json",
+      "source_content_hash": "0x1b43c5109c2c6f988e9bec58b43013f4622e91eb7987b4c7af71c6e01293408b",
+      "source_curator_pubkey": "0xb9ff46b9f0060fb8d6f8d1eae15cdc4560f35175",
+      "source_sha256": "ba97930b5d9d8333b24a6c3c719cff4c502d0b45ce0170cdad7613d4566e2f58",
+      "version": "0.2.0"
+    },
+    {
+      "file": "packages/dialectic/usd-yield/0.12.1/manifest.json",
+      "kind": "published",
+      "package_id": "dialectic/usd-yield",
+      "sha256": "4e17cc2bca523d358a730f4a6afe2511c18e5863e395bbce29c02b222ee114e5",
+      "source": "packages/dialectic/usd-yield/0.12.1/manifest.json",
+      "source_content_hash": "0xc8a1dffafb5853c2c0147201f0ab01906a75fa728849f8c12d5e4cccf66f1f2a",
+      "source_curator_pubkey": "0xb9ff46b9f0060fb8d6f8d1eae15cdc4560f35175",
+      "source_sha256": "4889a2ea09aaf37e5fd4ef8fb0cc44b1fea93c195e4ea257df0aa3497a3ab1d1",
+      "version": "0.12.1"
+    },
+    {
+      "base_file": "packages/dialectic/hyperliquid-perps/0.1.4/manifest.json",
+      "delta": [
+        {
+          "base": "0.1.4",
+          "path": "version",
+          "value": "0.1.5"
+        },
+        {
+          "base": null,
+          "path": "chains/999/core_quote",
+          "value": {
+            "core_token": 0,
+            "evm_decimals": 6,
+            "price_reference": "0xb88339cb7199b77e23db6e890353e22632ba630f"
+          }
+        },
+        {
+          "base": [],
+          "path": "chains/999/runtime_requirements",
+          "value": [
+            {
+              "check": {
+                "args": [
+                  "0xb88339cb7199b77e23db6e890353e22632ba630f"
+                ],
+                "expect": "true",
+                "fn": "isFeedRouteRegistered(address)"
+              },
+              "set": {
+                "args": [
+                  "0xb88339cb7199b77e23db6e890353e22632ba630f",
+                  "0xa0adc43ce7afe3ee7d7eac3c994e178d0620223b",
+                  "108000",
+                  "0x0000000000000000000000000000000000000000",
+                  "0"
+                ],
+                "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+              },
+              "type": "feed_route",
+              "who": "safe_owner"
+            }
+          ]
+        }
+      ],
+      "file": "packages/dialectic/hyperliquid-perps/0.1.5/manifest.json",
+      "kind": "derived_draft",
+      "package_id": "dialectic/hyperliquid-perps",
+      "sha256": "6661e8352b1eda0ce9d6557ea5499630641794709b8fa49528585e1a6c682a89",
+      "version": "0.1.5",
+      "why": "0.1.5 is held in Studio until after the v0.1.1 tag (012-decisions Q10). Delta per the 0.1.5 readiness review; the feed route is copied from the published starter-kit's HyperEVM USDC route."
+    },
+    {
+      "base_file": "packages/dialectic/hyperliquid-perps/0.1.5/manifest.json",
+      "delta": [
+        {
+          "base": "0.1.5",
+          "path": "version",
+          "value": "0.1.6"
+        },
+        {
+          "base": null,
+          "path": "chains/999/protective_orders",
+          "value": {
+            "grouping": "positionTpsl",
+            "kinds": [
+              "tp",
+              "sl"
+            ],
+            "market_slippage_bps": 500,
+            "reduce_only": true
+          }
+        }
+      ],
+      "file": "variants/hyperliquid-perps/0.1.6-market/manifest.json",
+      "kind": "derived_draft",
+      "package_id": "dialectic/hyperliquid-perps",
+      "sha256": "668b0325e8c06d6a8d21b5922b23d0a2377b184d570a8f79ec7f6321a564cbcf",
+      "variant": "market",
+      "version": "0.1.6",
+      "why": "The 0.1.6 schema draft; market_slippage_bps 500 is the schema's fixture placeholder, not a curator number."
+    },
+    {
+      "base_file": "packages/dialectic/hyperliquid-perps/0.1.5/manifest.json",
+      "delta": [
+        {
+          "base": "0.1.5",
+          "path": "version",
+          "value": "0.1.6"
+        },
+        {
+          "base": null,
+          "path": "chains/999/protective_orders",
+          "value": {
+            "grouping": "positionTpsl",
+            "kinds": [
+              "tp",
+              "sl"
+            ],
+            "reduce_only": true
+          }
+        }
+      ],
+      "file": "variants/hyperliquid-perps/0.1.6-limit/manifest.json",
+      "kind": "derived_draft",
+      "package_id": "dialectic/hyperliquid-perps",
+      "sha256": "513e4fc64ec8100eca37fb3940f09c7d61d9cbe67bfd33fab7a056a853a3c3fe",
+      "variant": "limit",
+      "version": "0.1.6",
+      "why": "The 0.1.6 schema draft; market_slippage_bps 500 is the schema's fixture placeholder, not a curator number."
+    },
+    {
+      "base_file": "packages/dialectic/hyperliquid-perps/0.1.5/manifest.json",
+      "delta": [
+        {
+          "base": "0.1.5",
+          "path": "version",
+          "value": "0.1.6"
+        },
+        {
+          "base": null,
+          "path": "chains/999/protective_orders",
+          "value": {
+            "grouping": "positionTpsl",
+            "kinds": [
+              "tp",
+              "sl"
+            ],
+            "market_slippage_bps": 500,
+            "reduce_only": false
+          }
+        }
+      ],
+      "file": "variants/hyperliquid-perps/0.1.6-negative-reduce-only-false/manifest.json",
+      "kind": "derived_draft",
+      "package_id": "dialectic/hyperliquid-perps",
+      "sha256": "235f1c9c98d9275f49343c9ab4c1b31fc7f48f8aab9a76fb5ee9a246d0451eea",
+      "variant": "negative-reduce-only-false",
+      "version": "0.1.6",
+      "why": "The 0.1.6 schema draft; market_slippage_bps 500 is the schema's fixture placeholder, not a curator number."
+    },
+    {
+      "file": "legacy/dialectic-eth-yield-0.6.1.manifest.json",
+      "kind": "published",
+      "package_id": "dialectic/eth-yield",
+      "sha256": "11667f1e78c403a7e2d8dad4db3c15fd8c14a81fc4fe8d50be4e0073bfa65436",
+      "source": "packages/dialectic/eth-yield/0.6.1/manifest.json",
+      "source_content_hash": "0x2b321286884012d78eedd95af6125335a96634f332a6ee5c08b11eb71bc16f97",
+      "source_curator_pubkey": "0x7721a889635da3a720af469e64170e5638005ae0",
+      "source_sha256": "191463f4f60573d745fbdebf3d16d89fedb167636de99ad288bd9a07d0522574",
+      "version": "0.6.1"
+    },
+    {
+      "file": "legacy/dialectic-usd-yield-0.6.1.manifest.json",
+      "kind": "published",
+      "package_id": "dialectic/usd-yield",
+      "sha256": "83ea772f65e669923c2aeb3f3f281ca6e8eb4ea0ff6eb4dd567e382f81f8fdf7",
+      "source": "packages/dialectic/usd-yield/0.6.1/manifest.json",
+      "source_content_hash": "0x06f9cc788999e190dd5962e35d1e6b22c40b68247fe7b26fd65731b976ff7354",
+      "source_curator_pubkey": "0x7721a889635da3a720af469e64170e5638005ae0",
+      "source_sha256": "e0b143ce96859cff4a4af5c205d597137522a9fbd3570a71d1f3eb0990cbb650",
+      "version": "0.6.1"
+    }
+  ],
+  "source_catalog_generated_at": "2026-11-27T16:06:04Z",
+  "source_commit": "unknown",
+  "source_curator_pubkey": "0xb9ff46b9f0060fb8d6f8d1eae15cdc4560f35175",
+  "source_repo": "Dialectic's catalog source",
+  "test_curator": "0x30595dc96dae0e1dbbc1c79abc4e4f69f4cf0b43"
+}

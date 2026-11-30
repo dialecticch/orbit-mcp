@@ -1,0 +1,43 @@
+{
+  "_what": "The answers the release smoke gives `orbit-mcp onboard`, ADDRESSED BY QUESTION rather than by position.",
+  "_why": [
+    "A pipe encodes an ORDER, and an order is the thing that drifts. #338 added a new",
+    "FIRST question and did not touch the smoke, so every scripted answer shifted by one:",
+    "the product read a Safe address as an answer to `Which describes you?`, refused it",
+    "correctly, ran out of stdin and exited 2. That broke the rc.10 cut.",
+    "",
+    "The class is RELEASE-ONLY *AND* POSITIONAL. release.yml fires only on `v*` tags, so",
+    "the script had not run on any of the 27 merges in between (that half is fixed by",
+    "tests/install_smoke_answers.rs, which drives this same map on every PR). The other",
+    "half is this file: `scripts/answer-prompts.py` matches each prompt the product",
+    "PRINTS against `match` below and replies with `answer`. Adding, removing or",
+    "reordering a question can no longer shift an answer into the wrong slot — a prompt",
+    "with no entry FAILS BY NAME, and an entry no prompt used fails too.",
+    "",
+    "ONE PRODUCER: the driver and the PR-time test both read THIS file. A second copy",
+    "would drift from the first exactly as the first drifted from the product.",
+    "",
+    "rc.14: blank-slate onboard asks wizard vs chat, then writes the starter. An",
+    "existing Safe is `orbit-mcp onboard` / configure_safe later — not a first question."
+  ],
+  "_answering": "orbit-mcp onboard, on a blank slate, offline",
+  "_accepted_exit_codes_why": [
+    "What the walk may EXIT with, beside what it may be ASKED. Both consumers read",
+    "this list — install-smoke.sh and tests/install_smoke_answers.rs — because a",
+    "restated `0|3` in the script and a restated `0 | 3` in the test is unguarded",
+    "duplication: nothing fails if one moves. Duplication is not the defect;",
+    "UNGUARDED duplication is.",
+    "",
+    "0 = the walk finished. 3 = it rendered the state machine and stopped at a stage",
+    "needing a human or a chain — the expected offline outcome, and NOT a failure.",
+    "9 is never here: it is the prompt driver's own 'these answers are stale'."
+  ],
+  "accepted_exit_codes": [0, 3],
+  "prompts": [
+    {
+      "match": "Your answer [1 or 2]",
+      "answer": "2",
+      "why": "The surface question (wizard vs chat). Its MENU is printed as whole lines; the prompt the driver sees is the answer line that follows it. `2` = chat: this smoke stays in the CLI walk and does not start owner-serve."
+    }
+  ]
+}

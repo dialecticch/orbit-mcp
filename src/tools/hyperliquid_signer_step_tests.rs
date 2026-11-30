@@ -1,0 +1,819 @@
+//! The Hyperliquid route with the package step.
+use super::*;
+use crate::activation::store::Status;
+
+const OP: Address = alloy::primitives::address!("1111111111111111111111111111111111111111");
+const OWNER: Address = alloy::primitives::address!("0101010101010101010101010101010101010101");
+
+fn listed(addresses: &[(Address, &str)]) -> Vec<route::Signer> {
+    addresses
+        .iter()
+        .map(|(a, n)| route::Signer {
+            address: *a,
+            name: (*n).into(),
+        })
+        .collect()
+}
+
+fn standing() -> Standing {
+    Standing {
+        lapsed: vec![],
+        operator: Some(OP),
+        stopped: false,
+        everyone: false,
+    }
+}
+
+fn step(status: Status, sent_at_ms: Option<u64>, ignored: bool) -> StepFacts {
+    StepFacts {
+        status,
+        sent_at_ms,
+        ignored_for_no_account: ignored,
+    }
+}
+
+fn status(
+    list: Option<&[route::Signer]>,
+    facts: Option<&StepFacts>,
+    now_ms: u64,
+) -> (String, Vec<Value>, String) {
+    let decided = decide_with(list, &[OWNER], None, now_ms, false, &standing());
+    with_step(decided, facts, Some(OP), list, now_ms)
+}
+
+#[test]
+fn a_sent_step_reads_like_an_executed_batch_until_hyperliquid_lists_it() {
+    let none = listed(&[]);
+    let sent = step(Status::Sent, Some(1_000), false);
+    let (state, rows, summary) = status(Some(&none), Some(&sent), 2_000);
+    assert_eq!(state, "approved_waiting");
+    assert_eq!(summary, route::STEP_SENT);
+    assert_eq!(rows[0]["address"], json!(OP));
+    assert_eq!(rows[0]["name"], route::OPERATOR_NAME);
+    assert_eq!(rows[0]["state"], "approved_waiting");
+    // Not listed after the long wait: the plain sentence, nothing resent.
+    let (state, _, summary) = status(Some(&none), Some(&sent), 1_000 + WAITING_LONG_MS + 1);
+    assert_eq!(state, "approved_waiting");
+    assert_eq!(summary, route::STEP_NOT_CONFIRMED);
+    // Listed: the only source of "registered".
+    let on = listed(&[(OP, route::OPERATOR_NAME)]);
+    let (state, _, summary) = status(Some(&on), Some(&sent), 2_000);
+    assert_eq!(state, "registered");
+    assert_eq!(summary, route::STEP_ACTIVE);
+    // A failed read never upgrades a sent step.
+    let (state, _, _) = status(None, Some(&sent), 2_000);
+    assert_eq!(state, "read_failed");
+}
+
+#[test]
+fn a_waiting_or_dropped_step_says_it_waits_for_the_deposit() {
+    let none = listed(&[]);
+    let waiting = step(Status::WaitingForPrecondition, None, false);
+    let (state, _, summary) = status(Some(&none), Some(&waiting), 0);
+    assert_eq!(state, "approved_waiting");
+    assert_eq!(summary, route::STEP_WAITING_DEPOSIT);
+    // Sent while the account did not exist: dropped, waits again.
+    let dropped = step(Status::Sent, Some(1_000), true);
+    let (_, _, summary) = status(Some(&none), Some(&dropped), 2_000);
+    assert_eq!(summary, route::STEP_WAITING_DEPOSIT);
+    // A failed or gas-short step keeps the default answer.
+    for s in [Status::Failed, Status::WaitingForGas] {
+        let (state, _, _) = status(Some(&none), Some(&step(s, None, false)), 0);
+        assert_eq!(state, "not_registered");
+    }
+    // No step: unchanged.
+    let (state, _, summary) = status(Some(&none), None, 0);
+    assert_eq!(state, "not_registered");
+    assert!(summary.starts_with("No signer yet."));
+}
+
+#[test]
+fn an_owner_wallet_listed_beside_orbit_keeps_its_own_summary() {
+    let both = listed(&[(OP, route::OPERATOR_NAME), (OWNER, "dialectic-safe")]);
+    let (state, _, summary) = status(Some(&both), Some(&step(Status::Sent, Some(1), false)), 2);
+    assert_eq!(state, "registered");
+    assert!(summary.starts_with("Registered:"), "{summary}");
+}
+
+#[test]
+fn the_account_is_read_at_the_block_before_the_send_landed() {
+    assert_eq!(account_check_block(101), 100);
+    assert_eq!(account_check_block(0), 0);
+}
+
+#[test]
+fn the_operator_name_is_reserved_and_fits_hypercore() {
+    assert!(route::valid_name(route::OPERATOR_NAME));
+    assert_eq!(route::OPERATOR_NAME.len(), 13);
+    assert!(route::is_reserved("Safe-Operator"));
+    assert!(!route::is_reserved(route::DEFAULT_NAME));
+    for name in route::signer_names(route::DEFAULT_NAME, 9) {
+        assert!(!route::is_reserved(&name), "{name}");
+    }
+}
+
+fn names(n: &[&str]) -> Vec<String> {
+    n.iter().map(|s| s.to_string()).collect()
+}
+
+/// The (agent, name) pairs a batch of CoreWriter calls approves. Not
+/// `verify_route`: that refuses the zero address, which is no registration.
+fn decoded(calls: &[crate::owner_tx::ValueCall]) -> Vec<route::Signer> {
+    use alloy::sol_types::{SolCall, SolValue};
+    calls
+        .iter()
+        .map(|c| {
+            assert_eq!(c.to, route::CORE_WRITER);
+            assert!(c.value.is_zero());
+            let raw = route::sendRawActionCall::abi_decode(&c.data).unwrap().data;
+            assert_eq!(&raw[..4], &route::ACTION_PREFIX);
+            let (address, name) = <(Address, String)>::abi_decode_params(&raw[4..]).unwrap();
+            route::Signer { address, name }
+        })
+        .collect()
+}
+
+/// A Safe that registered Orbit's wallet as `dialectic-safe`: the removal removes exactly
+/// that name, and never touches `safe-operator`.
+#[test]
+fn a_0_1_2_registration_is_removed_under_its_own_name() {
+    let listed = listed(&[(OP, "dialectic-safe"), (OWNER, "dialectic-safe-2")]);
+    let ours = route::listed_names(&listed, OP);
+    assert_eq!(ours, names(&["dialectic-safe"]));
+    let calls = route::removal_calls(&ours).unwrap();
+    assert_eq!(
+        decoded(&calls),
+        vec![route::Signer {
+            address: route::REMOVED_AGENT,
+            name: "dialectic-safe".into()
+        }]
+    );
+    assert!(
+        !decoded(&calls)
+            .iter()
+            .any(|s| s.name == route::OPERATOR_NAME),
+        "a name that isn't listed is never touched"
+    );
+    route::verify_removal(&calls, &ours).unwrap();
+    // The removal for another name set is refused.
+    assert!(route::verify_removal(&calls, &names(&[route::OPERATOR_NAME])).is_err());
+}
+
+/// An operator listed under two names gets both removed, in order.
+#[test]
+fn every_name_listed_for_the_operator_is_removed() {
+    let listed = listed(&[(OP, "dialectic-safe-2"), (OP, route::OPERATOR_NAME)]);
+    let ours = route::listed_names(&listed, OP);
+    let calls = route::removal_calls(&ours).unwrap();
+    assert_eq!(
+        decoded(&calls)
+            .into_iter()
+            .map(|s| (s.address, s.name))
+            .collect::<Vec<_>>(),
+        vec![
+            (route::REMOVED_AGENT, "dialectic-safe-2".to_string()),
+            (route::REMOVED_AGENT, route::OPERATOR_NAME.to_string()),
+        ]
+    );
+    route::verify_removal(&calls, &ours).unwrap();
+    // One call short, an extra call, any value, a reordering: refused.
+    assert!(route::verify_removal(&calls[..1], &ours).is_err());
+    let mut extra = calls.clone();
+    extra.push(calls[0].clone());
+    assert!(route::verify_removal(&extra, &ours).is_err());
+    let mut valued = calls.clone();
+    valued[1].value = U256::from(1);
+    assert!(route::verify_removal(&valued, &ours).is_err());
+    let reordered = vec![calls[1].clone(), calls[0].clone()];
+    assert!(route::verify_removal(&reordered, &ours).is_err());
+    // The owner-batch form encodes the same bytes, in the same order.
+    let owner = route::removal_owner_calls(&ours).unwrap();
+    for (o, c) in owner.iter().zip(&calls) {
+        assert_eq!(o.to, route::CORE_WRITER);
+        assert_eq!(
+            crate::setup::dyn_call::encode_call(&o.sig, &o.args).unwrap(),
+            c.data
+        );
+    }
+    // The update batch must start with exactly these calls.
+    let batch = json!({"transactions": calls.iter().map(|c| json!({"to": format!("{:#x}", c.to), "value": "0", "data": format!("0x{}", alloy::hex::encode(&c.data))})).chain(std::iter::once(json!({"to": "0x0000000000000000000000000000000000000001", "value": "0", "data": "0x"}))).collect::<Vec<_>>()});
+    assert!(batch_starts_with_removal(&batch, &ours));
+    assert!(!batch_starts_with_removal(
+        &batch,
+        &names(&["dialectic-safe"])
+    ));
+    let mut tampered = batch.clone();
+    tampered["transactions"][0]["value"] = json!("1");
+    assert!(!batch_starts_with_removal(&tampered, &ours));
+}
+
+#[test]
+fn a_removal_never_names_nothing_or_a_name_hypercore_refuses() {
+    assert!(route::removal_calls(&[]).is_err());
+    assert!(
+        route::removal_calls(&names(&[""])).is_err(),
+        "the main agent"
+    );
+    assert!(route::removal_calls(&names(&["dialectic-safe", "Dialectic-Safe"])).is_err());
+    assert!(route::listed_names(&listed(&[(OWNER, "dialectic-safe")]), OP).is_empty());
+}
+
+/// "Removed" only once Hyperliquid's list no longer shows Orbit's wallet; still listed after
+/// execution says so plainly.
+#[test]
+fn removed_is_said_only_once_hyperliquid_no_longer_lists_the_operator() {
+    assert_eq!(
+        removal_summary("awaiting_owner_execution", true, true, false),
+        None
+    );
+    assert_eq!(
+        removal_summary("executed", true, true, true),
+        Some(route::REMOVAL_STILL_LISTED)
+    );
+    assert_eq!(
+        removal_summary("executed", true, true, false),
+        Some(route::REMOVED)
+    );
+    assert_eq!(
+        removal_summary("executed", true, false, false),
+        None,
+        "unread list"
+    );
+    assert_eq!(
+        removal_summary("executed", false, true, false),
+        None,
+        "nothing was listed"
+    );
+    // Still listed after execution: the status reads stopped, not registered.
+    let on = listed(&[(OP, "dialectic-safe")]);
+    let stopped = Standing {
+        stopped: true,
+        ..standing()
+    };
+    let (state, _, _) = decide_with(Some(&on), &[OWNER], None, 0, false, &stopped);
+    assert_eq!(state, "stopped");
+    // And the prepare answer never claims "removed" before execution.
+    assert!(!route::REMOVAL_PREPARED.starts_with("Orbit's signer is removed"));
+    assert!(route::REMOVAL_PREPARED.starts_with("Once you approve"));
+}
+
+#[test]
+fn a_removed_operator_is_never_offered_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let on = listed(&[(OP, route::OPERATOR_NAME)]);
+    route::record_seen(dir.path(), "hyper", &on, 1).unwrap();
+    assert!(route::deregistered(&route::load_seen(dir.path(), "hyper"), &on).is_empty());
+    route::record_removed(dir.path(), "hyper", OP, 2).unwrap();
+    route::record_removed(dir.path(), "hyper", OP, 3).unwrap();
+    route::record_removed(dir.path(), "hyper", OP, 1).unwrap();
+    let seen = route::load_seen(dir.path(), "hyper");
+    assert_eq!(seen.removed[&OP], 3, "the newest execution is kept");
+    // Deregistered even while Hyperliquid still lists it.
+    assert_eq!(route::deregistered(&seen, &on), vec![OP]);
+}
+
+#[test]
+fn a_removal_record_round_trips_and_is_never_read_as_a_registration() {
+    let dir = tempfile::tempdir().unwrap();
+    let removal = route::Removal {
+        machine: "hyper".into(),
+        safe: Address::repeat_byte(9),
+        operator: OP,
+        names: vec!["dialectic-safe".into()],
+        root: Some(alloy::primitives::B256::repeat_byte(3)),
+        batch: None,
+        created_at_ms: 1,
+        agent: Some(route::REMOVED_AGENT),
+    };
+    route::save_removal(dir.path(), &removal).unwrap();
+    assert_eq!(route::load_removal(dir.path(), "hyper"), Some(removal));
+    assert_eq!(route::load_removal(dir.path(), "other"), None);
+    assert!(route::load_all(dir.path(), "hyper").is_empty());
+}
+
+/// Removal is permanent for that wallet, and the words say so.
+#[test]
+fn the_removed_sentence_promises_no_way_back() {
+    assert!(!route::REMOVED.contains("until you add it again"));
+    assert!(route::REMOVED.ends_with("anymore."));
+}
+
+#[test]
+fn the_owner_sentences_are_plain() {
+    for s in [
+        route::OPTION_B_SENTENCE,
+        route::STEP_WAITING_DEPOSIT,
+        route::STEP_SENT,
+        route::STEP_ACTIVE,
+        route::STEP_NOT_CONFIRMED,
+        route::REMOVED,
+        route::REMOVAL_PREPARED,
+        route::REMOVAL_PREPARED_STEP_ONLY,
+        route::REMOVAL_STILL_LISTED,
+        route::REMOVAL_STALE,
+        route::REMOVAL_REDO,
+        route::DECLINED,
+        route::DECLINE_NOT_APPROVED,
+        route::REMOVAL_PENDING,
+        route::REMOVAL_DISCARDED,
+        route::REMOVAL_SET_ASIDE,
+        route::REMOVAL_UNREADABLE,
+        crate::perp_markets::WITH_SIGNER_CHOICE,
+        crate::perp_markets::WITHOUT_SIGNER_CHOICE,
+    ] {
+        let lower = s.to_lowercase();
+        for banned in ["co-owner", "0x", "api wallet", "corewriter"] {
+            assert!(!lower.contains(banned), "{banned} in {s}");
+        }
+    }
+}
+
+/// A step was sent and a stale read of Hyperliquid's list shows nothing yet: a decline that only
+/// dropped the step would leave the registration that lands later, so the compose is refused.
+#[test]
+fn a_decline_after_the_step_was_sent_waits_for_hyperliquid_to_list_it() {
+    let now = 50 * WAITING_LONG_MS;
+    let sent = Some(Some(now - 1_000));
+    assert_eq!(
+        decline_plan(vec![], sent, now),
+        Err(route::STILL_BEING_ADDED)
+    );
+    // A send whose time isn't recorded waits too.
+    assert_eq!(
+        decline_plan(vec![], Some(None), now),
+        Err(route::STILL_BEING_ADDED)
+    );
+    // Listed: the same batch removes the names.
+    assert_eq!(
+        decline_plan(names(&[route::OPERATOR_NAME]), sent, now),
+        Ok(Some(names(&[route::OPERATOR_NAME])))
+    );
+    // Never sent and not listed: dropping the step is the whole change.
+    assert_eq!(decline_plan(vec![], None, now), Ok(None));
+}
+
+/// Hyperliquid can drop a sent step silently. The decline waits only as long as the status calls
+/// the step unconfirmed, then goes ahead; a registration that lands after all is caught by the
+/// safety net (stopped, removal offered).
+#[test]
+fn a_decline_waits_for_a_dropped_step_only_for_a_bounded_time() {
+    let now = 50 * WAITING_LONG_MS;
+    assert_eq!(
+        decline_plan(vec![], Some(Some(now - WAITING_LONG_MS)), now),
+        Err(route::STILL_BEING_ADDED),
+        "at the bound it still waits"
+    );
+    assert_eq!(
+        decline_plan(vec![], Some(Some(now - WAITING_LONG_MS - 1)), now),
+        Ok(None),
+        "past it, dropping the step goes ahead"
+    );
+    // Listed late, after the step left the permissions: the safety net.
+    assert!(declined_still_listed(true, true, false));
+    // A send recorded in the future (clock skew) waits; never panics.
+    assert_eq!(
+        decline_plan(vec![], Some(Some(now + 5)), now),
+        Err(route::STILL_BEING_ADDED)
+    );
+}
+
+/// A prepared removal that never executed can be discarded, which releases the signer step it
+/// held; nothing else is touched.
+#[test]
+fn a_prepared_removal_can_be_discarded_and_then_holds_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let removal = route::Removal {
+        machine: "hyper".into(),
+        safe: Address::repeat_byte(9),
+        operator: OP,
+        names: names(&[route::OPERATOR_NAME]),
+        root: Some(alloy::primitives::B256::repeat_byte(3)),
+        batch: None,
+        created_at_ms: 1,
+        agent: Some(route::REMOVED_AGENT),
+    };
+    route::save_removal(dir.path(), &removal).unwrap();
+    assert!(signer_step_held(
+        false,
+        false,
+        route::load_removal(dir.path(), "hyper").is_some()
+    ));
+    route::discard_removal(dir.path(), "hyper").unwrap();
+    assert_eq!(route::load_removal(dir.path(), "hyper"), None);
+    assert!(!signer_step_held(
+        false,
+        false,
+        route::load_removal(dir.path(), "hyper").is_some()
+    ));
+    // Discarding what isn't there is fine; another Safe's record stays.
+    route::discard_removal(dir.path(), "hyper").unwrap();
+    let mut other = removal.clone();
+    other.machine = "other".into();
+    route::save_removal(dir.path(), &other).unwrap();
+    route::discard_removal(dir.path(), "hyper").unwrap();
+    assert_eq!(route::load_removal(dir.path(), "other"), Some(other));
+}
+
+/// The new flag is an opt-in that defaults off.
+#[test]
+fn discarding_a_removal_is_never_the_default() {
+    let args: PrepareHyperliquidSignerArgs = serde_json::from_value(json!({
+        "safe": "hyper",
+        "expected_safe": format!("{:#x}", Address::repeat_byte(9)),
+        "expected_chain_id": 999,
+        "wallets": [format!("{OP:#x}")],
+    }))
+    .unwrap();
+    assert!(!args.discard_prepared_removal);
+}
+
+/// The owner declines before the first deposit; while that update waits for execution the step
+/// stays in the live root, but the runner, `activation_next` and the status never take it.
+#[test]
+fn a_decline_before_the_first_deposit_holds_the_step_while_the_update_waits() {
+    assert!(signer_step_held(false, true, false), "declined");
+    assert!(signer_step_held(false, false, true), "removal prepared");
+    assert!(signer_step_held(true, false, false), "owner's stop");
+    assert!(!signer_step_held(false, false, false));
+    // After the update ran, a registration that slipped through is
+    // stopped and offered for removal; with the step still live it isn't.
+    assert!(declined_still_listed(true, true, false));
+    assert!(!declined_still_listed(true, true, true));
+    assert!(!declined_still_listed(true, false, false));
+    assert!(!declined_still_listed(false, true, false));
+    assert!(route::DECLINED_STILL_LISTED.contains("still lists"));
+}
+
+/// An execution recorded for an earlier removal never marks a later one as executed.
+#[test]
+fn a_second_removal_is_not_executed_before_it_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let removal = |at| route::Removal {
+        machine: "hyper".into(),
+        safe: Address::repeat_byte(9),
+        operator: OP,
+        names: names(&[route::OPERATOR_NAME]),
+        root: None,
+        batch: None,
+        created_at_ms: at,
+        agent: Some(route::REMOVED_AGENT),
+    };
+    route::record_removed(dir.path(), "hyper", OP, 100).unwrap();
+    assert!(removal_seen_executed(dir.path(), "hyper", &removal(50)));
+    assert!(!removal_seen_executed(dir.path(), "hyper", &removal(200)));
+    route::record_removed(dir.path(), "hyper", OP, 250).unwrap();
+    assert!(removal_seen_executed(dir.path(), "hyper", &removal(200)));
+}
+
+/// Hyperliquid removes a named API wallet when the zero address is approved under that name;
+/// 0x…dEaD is an existing Hyperliquid user and is refused by HyperCore.
+#[test]
+fn a_removal_approves_the_zero_address_under_each_listed_name() {
+    assert_eq!(route::REMOVED_AGENT, Address::ZERO);
+    let ours = names(&[route::OPERATOR_NAME]);
+    let calls = route::removal_calls(&ours).unwrap();
+    assert_eq!(calls.len(), 1, "one call per listed name");
+    // sendRawAction(bytes) over 0x01000009 ‖ abi.encode(address(0),
+    // "safe-operator"): selector, offset, length 0x84, then the raw action.
+    let raw = "01000009\
+               0000000000000000000000000000000000000000000000000000000000000000\
+               0000000000000000000000000000000000000000000000000000000000000040\
+               000000000000000000000000000000000000000000000000000000000000000d\
+               736166652d6f70657261746f7200000000000000000000000000000000000000";
+    assert_eq!(
+        alloy::hex::encode(&calls[0].data),
+        format!(
+            "17938e13\
+             0000000000000000000000000000000000000000000000000000000000000020\
+             0000000000000000000000000000000000000000000000000000000000000084\
+             {raw}{}",
+            "0".repeat(56)
+        )
+    );
+    // Three listed names: three calls, each the zero address under its name.
+    let three = names(&["dialectic-safe", "dialectic-safe-2", route::OPERATOR_NAME]);
+    let calls = route::removal_calls(&three).unwrap();
+    assert_eq!(
+        decoded(&calls)
+            .into_iter()
+            .map(|s| (s.address, s.name))
+            .collect::<Vec<_>>(),
+        three
+            .iter()
+            .map(|n| (Address::ZERO, n.clone()))
+            .collect::<Vec<_>>()
+    );
+    // The owner-batch form (the permissions update path) carries the same zero-address bytes.
+    for (o, c) in route::removal_owner_calls(&three)
+        .unwrap()
+        .iter()
+        .zip(&calls)
+    {
+        assert_eq!(
+            crate::setup::dyn_call::encode_call(&o.sig, &o.args).unwrap(),
+            c.data
+        );
+    }
+}
+
+#[test]
+fn verify_removal_accepts_the_zero_address_and_refuses_dead() {
+    let ours = names(&[route::OPERATOR_NAME]);
+    let calls = route::removal_calls(&ours).unwrap();
+    route::verify_removal(&calls, &ours).unwrap();
+    // A batch approving 0x…dEaD: refused.
+    use alloy::sol_types::SolCall;
+    let dead = alloy::primitives::address!("000000000000000000000000000000000000dEaD");
+    let rc1 = vec![crate::owner_tx::ValueCall {
+        to: route::CORE_WRITER,
+        value: U256::ZERO,
+        data: route::sendRawActionCall {
+            data: route::action_bytes(&route::Signer {
+                address: dead,
+                name: route::OPERATOR_NAME.into(),
+            })
+            .into(),
+        }
+        .abi_encode(),
+        summary: String::new(),
+    }];
+    assert!(route::verify_removal(&rc1, &ours).is_err());
+    // And a permissions update starting with it is not a removal.
+    let batch = |calls: &[crate::owner_tx::ValueCall]| json!({"transactions": calls.iter().map(|c| json!({"to": format!("{:#x}", c.to), "value": "0", "data": format!("0x{}", alloy::hex::encode(&c.data))})).chain(std::iter::once(json!({"to": "0x0000000000000000000000000000000000000001", "value": "0", "data": "0x"}))).collect::<Vec<_>>()});
+    assert!(batch_starts_with_removal(&batch(&calls), &ours));
+    assert!(!batch_starts_with_removal(&batch(&rc1), &ours));
+}
+
+/// Approving the zero address is never a registration: the signer route refuses it, and it is
+/// never listed or remembered as a signer.
+#[test]
+fn the_zero_address_is_never_a_signer() {
+    let calls = route::removal_calls(&names(&[route::OPERATOR_NAME])).unwrap();
+    assert!(route::verify_route(&calls).is_err());
+    assert!(
+        route::route_calls(&[route::Signer {
+            address: Address::ZERO,
+            name: "dialectic-safe".into(),
+        }])
+        .is_err()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let with_zero = listed(&[
+        (OP, route::OPERATOR_NAME),
+        (Address::ZERO, "dialectic-safe"),
+    ]);
+    route::record_seen(dir.path(), "hyper", &with_zero, 1).unwrap();
+    let seen = route::load_seen(dir.path(), "hyper");
+    assert!(!seen.agents.contains_key(&Address::ZERO));
+    let gone = route::record_seen(dir.path(), "hyper", &[], 2).unwrap();
+    assert_eq!(gone, vec![OP]);
+    assert!(route::record_removed(dir.path(), "hyper", Address::ZERO, 3).is_err());
+    let seen = route::load_seen(dir.path(), "hyper");
+    assert!(!seen.removed.contains_key(&Address::ZERO));
+    assert_eq!(route::deregistered(&seen, &[]), vec![OP]);
+}
+
+/// After an executed removal that Hyperliquid no longer lists, the state agrees with the
+/// "removed" summary rather than staying at `approved_waiting`.
+#[test]
+fn the_status_after_a_removal_is_no_longer_listed_and_stopped() {
+    let registration = route::Artifact {
+        machine: "hyper".into(),
+        chain: "hyperevm".into(),
+        chain_id: 999,
+        safe: Address::repeat_byte(9),
+        signers: listed(&[(OP, route::OPERATOR_NAME)]),
+        preimage: crate::onboard::batch_show::BatchPreimage {
+            safe: Address::repeat_byte(9),
+            chain_id: 999,
+            nonce: 4,
+            calls: vec![],
+            value_route: false,
+        },
+        safe_tx_hash: Default::default(),
+        tx_builder_json: "{}".into(),
+        from_block: 0,
+        created_at_ms: 0,
+        simulation: String::new(),
+    };
+    let none = listed(&[]);
+    let stopped = Standing {
+        stopped: true,
+        ..standing()
+    };
+    let decided = decide_with(
+        Some(&none),
+        &[OWNER],
+        Some((&registration, "executed", Some(1))),
+        2,
+        false,
+        &stopped,
+    );
+    assert_eq!(decided.0, "approved_waiting", "the defect");
+    let sentence = removal_summary("executed", true, true, false).unwrap();
+    let (state, rows, summary) = with_removal(decided, sentence, OP);
+    assert_eq!(state, "stopped");
+    assert_eq!(summary, route::REMOVED);
+    assert!(
+        rows.is_empty(),
+        "Orbit's signer is not shown as waiting: {rows:?}"
+    );
+    // Through the package step (no registration batch): not_registered
+    // becomes stopped too.
+    let (state, _, summary) = with_removal(
+        decide_with(Some(&none), &[OWNER], None, 2, false, &stopped),
+        sentence,
+        OP,
+    );
+    assert_eq!(
+        (state.as_str(), summary.as_str()),
+        ("stopped", route::REMOVED)
+    );
+    // An owner wallet still listed keeps `registered`.
+    let owner_on = listed(&[(OWNER, "dialectic-safe")]);
+    let (state, rows, _) = with_removal(
+        decide_with(Some(&owner_on), &[OWNER], None, 2, false, &stopped),
+        sentence,
+        OP,
+    );
+    assert_eq!(state, "registered");
+    assert_eq!(rows.len(), 1);
+    // Still listed after execution: the sentence says so, the state is
+    // left as decided (stopped).
+    let on = listed(&[(OP, route::OPERATOR_NAME)]);
+    let still = removal_summary("executed", true, true, true).unwrap();
+    let (state, rows, summary) = with_removal(
+        decide_with(Some(&on), &[OWNER], None, 2, false, &stopped),
+        still,
+        OP,
+    );
+    assert_eq!(state, "stopped");
+    assert_eq!(summary, route::REMOVAL_STILL_LISTED);
+    assert_eq!(rows.len(), 1);
+}
+
+/// A plain removal record whose batch carries `calls`, as prepare saves it.
+fn plain_removal(
+    names_: &[&str],
+    calls: &[crate::owner_tx::ValueCall],
+    agent: Option<Address>,
+) -> route::Removal {
+    let (batch, _) = crate::owner_tx::build_value_batch(
+        "makina-hyperliquid-signer-removal",
+        "Remove Orbit's signer from the Safe's Hyperliquid account",
+        999,
+        Address::repeat_byte(9),
+        1,
+        calls,
+    )
+    .unwrap();
+    route::Removal {
+        machine: "hyper".into(),
+        safe: Address::repeat_byte(9),
+        operator: OP,
+        names: names(names_),
+        root: None,
+        batch: Some(route::Artifact {
+            machine: "hyper".into(),
+            chain: "hyperevm".into(),
+            chain_id: 999,
+            safe: Address::repeat_byte(9),
+            signers: vec![],
+            preimage: crate::onboard::batch_show::BatchPreimage {
+                safe: Address::repeat_byte(9),
+                chain_id: 999,
+                nonce: 4,
+                calls: vec![],
+                value_route: false,
+            },
+            safe_tx_hash: Default::default(),
+            tx_builder_json: serde_json::to_string(&batch).unwrap(),
+            from_block: 1,
+            created_at_ms: 1,
+            simulation: String::new(),
+        }),
+        created_at_ms: 1,
+        agent,
+    }
+}
+
+fn dead_calls(names_: &[&str]) -> Vec<crate::owner_tx::ValueCall> {
+    use alloy::sol_types::SolCall;
+    let dead = alloy::primitives::address!("000000000000000000000000000000000000dEaD");
+    names_
+        .iter()
+        .map(|n| crate::owner_tx::ValueCall {
+            to: route::CORE_WRITER,
+            value: U256::ZERO,
+            data: route::sendRawActionCall {
+                data: route::action_bytes(&route::Signer {
+                    address: dead,
+                    name: (*n).into(),
+                })
+                .into(),
+            }
+            .abi_encode(),
+            summary: String::new(),
+        })
+        .collect()
+}
+
+/// A removal record carrying 0x…dEaD is stale. Only the zero-address removal is current.
+#[test]
+fn only_a_zero_address_removal_record_is_current() {
+    let op = [route::OPERATOR_NAME];
+    let zero = route::removal_calls(&names(&op)).unwrap();
+    // Plain batch: decided by its bytes, whatever the record says.
+    assert!(route::removal_is_current(&plain_removal(&op, &zero, None)));
+    assert!(!route::removal_is_current(&plain_removal(
+        &op,
+        &dead_calls(&op),
+        Some(route::REMOVED_AGENT)
+    )));
+    // Calls for other names, or one call short: not this removal.
+    let two = ["dialectic-safe", route::OPERATOR_NAME];
+    assert!(!route::removal_is_current(&plain_removal(
+        &two, &zero, None
+    )));
+    // Permissions update: decided by the agent recorded with it; an older record has none.
+    let update = |agent| route::Removal {
+        machine: "hyper".into(),
+        safe: Address::repeat_byte(9),
+        operator: OP,
+        names: names(&op),
+        root: Some(alloy::primitives::B256::repeat_byte(3)),
+        batch: None,
+        created_at_ms: 1,
+        agent,
+    };
+    assert!(route::removal_is_current(&update(Some(Address::ZERO))));
+    assert!(!route::removal_is_current(&update(None)));
+    // Dropping only the step is never stale.
+    let step_only = route::Removal {
+        names: vec![],
+        ..update(None)
+    };
+    assert!(route::removal_is_current(&step_only));
+    // A removal.json without `agent` still loads, as stale.
+    let dir = tempfile::tempdir().unwrap();
+    let mut rc1 = serde_json::to_value(update(None)).unwrap();
+    rc1.as_object_mut().unwrap().remove("agent");
+    std::fs::create_dir_all(route::removal_path(dir.path(), "hyper").parent().unwrap()).unwrap();
+    std::fs::write(
+        route::removal_path(dir.path(), "hyper"),
+        serde_json::to_vec(&rc1).unwrap(),
+    )
+    .unwrap();
+    let loaded = route::load_removal(dir.path(), "hyper").unwrap();
+    assert_eq!(loaded.agent, None);
+    assert!(!route::removal_is_current(&loaded));
+}
+
+/// A stale removal not yet approved is never handed on: the owner is told not to approve it,
+/// and the agent to prepare it again.
+#[test]
+fn a_stale_removal_is_prepared_again_not_approved() {
+    assert_eq!(
+        removal_summary("stale", true, true, true),
+        Some(route::REMOVAL_STALE)
+    );
+    assert_eq!(
+        removal_summary("stale", true, false, false),
+        Some(route::REMOVAL_STALE),
+        "whatever Hyperliquid answers"
+    );
+    let message = removal_redo("stale", false, true, true).unwrap();
+    assert!(message.contains("prepare_hyperliquid_signer_removal"));
+    assert!(message.contains("Don't give it to the owner"));
+    assert!(route::REMOVAL_STALE.contains("don't approve it"));
+    // The sentence adds no "removed" claim, and the state is left alone.
+    let none = listed(&[]);
+    let decided = decide_with(Some(&none), &[OWNER], None, 2, false, &standing());
+    let (state, _, summary) = with_removal(decided, route::REMOVAL_STALE, OP);
+    assert_eq!(state, "not_registered");
+    assert_eq!(summary, route::REMOVAL_STALE);
+}
+
+/// A stale removal that ran while Hyperliquid still lists the signer keeps the honest "still
+/// lists" status and points to a fresh removal. A current removal still listed sends nothing twice.
+#[test]
+fn an_executed_rc1_removal_still_listed_points_to_a_fresh_one() {
+    assert_eq!(
+        removal_summary("executed", true, true, true),
+        Some(route::REMOVAL_STILL_LISTED)
+    );
+    let message = removal_redo("executed", false, true, true).unwrap();
+    assert!(message.contains("prepare_hyperliquid_signer_removal"));
+    assert!(route::REMOVAL_REDO.contains("still lists"));
+    assert!(!route::REMOVAL_REDO.contains("nothing needs to be sent twice"));
+    // Current removal, still listed: no redo.
+    assert_eq!(removal_redo("executed", true, true, true), None);
+    // Not listed any more, or the list unread: no redo.
+    assert_eq!(removal_redo("executed", false, true, false), None);
+    assert_eq!(removal_redo("executed", false, false, true), None);
+    // Waiting for the owner on a current batch: nothing to redo.
+    assert_eq!(
+        removal_redo("awaiting_owner_execution", true, true, true),
+        None
+    );
+}

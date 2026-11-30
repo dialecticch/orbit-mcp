@@ -1,0 +1,112 @@
+import {act,create,type ReactTestRenderer} from 'react-test-renderer';
+import {renderToStaticMarkup} from 'react-dom/server';
+import {afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
+import {consoleCall} from '../api';
+import {HyperliquidSigner,consentLine,pickerModel,signerNames,troubleFor,validSignerName,type SignerStatus} from './HyperliquidSigner';
+import {PerpPermissionsPanel} from './PerpPermissionsPanel';
+
+vi.mock('wagmi',()=>({useSignMessage:()=>({signMessageAsync:vi.fn()}),useAccount:()=>({address:undefined,isConnected:false}),useSignTypedData:()=>({signTypedDataAsync:vi.fn(),isPending:false})}));
+vi.mock('../api',async importOriginal=>({...await importOriginal<typeof import('../api')>(),consoleCall:vi.fn()}));
+const call=consoleCall as unknown as ReturnType<typeof vi.fn>;
+beforeEach(()=>{vi.clearAllMocks();});
+afterEach(()=>{vi.useRealTimers();});
+
+const safe='0x'+'9'.repeat(40);
+const owner1='0x'+'1'.repeat(40),owner2='0x'+'2'.repeat(40);
+function status(over:Partial<SignerStatus>={}):SignerStatus {
+ return {route:'hyperliquid_signer',safe:'hyper',safe_address:safe,chain:'hyperevm',chain_id:999,route_available:true,safe_url:'https://app.safe.global/x',import_hint:'Import the batch file in your Safe app.',default_name:'dialectic-safe',consent_second_line:"Hyperliquid attributes what it does to the Safe; the wallet never holds the Safe's funds.",
+  owners:[owner1],threshold:1,hyperliquid:{source:'fresh',observed_at_ms:1,agents:[]},deregistered:[],batch:null,batch_status:'none',state:'not_registered',signers:[],summary:'No signer yet. Register an owner wallet so it can adjust leverage and margin for this Safe.',...over};
+}
+const batch=()=>({safe_tx_hash:'0xabc',nonce:4,signers:[{address:owner1,name:'dialectic-safe'}],items:['Register dialectic-safe as Hyperliquid signer for this Safe'],calls:['sendRawAction'],tx_builder_json:'{}',simulation:'verified on a fork',created_at_ms:1});
+const flat=(r:ReactTestRenderer)=>JSON.stringify(r.toJSON());
+async function mount(first:SignerStatus){call.mockResolvedValueOnce(first);let r!:ReactTestRenderer;await act(async()=>{r=create(<HyperliquidSigner safe="hyper" safeAddress={safe} chainId={999} chainLabel="HyperEVM"/>);});return r;}
+const click=async(r:ReactTestRenderer,label:string)=>{const node=r.root.findAll(n=>n.type==='button'&&n.children.join('')===label)[0];expect(node,label).toBeTruthy();await act(async()=>{node.props.onClick();});};
+
+describe('Spec 2 picker and consent models',()=>{
+ it('pre-selects the sole owner of a 1-of-1 Safe and needs nothing else',()=>{
+  const m=pickerModel(status(),[]);
+  expect(m.sole).toBe(true);expect(m.rows[0].checked).toBe(true);expect(m.chosen).toEqual([owner1]);expect(m.canContinue).toBe(true);
+ });
+ it('lets several owners be chosen one or several, tags you and already-registered, and blocks a listed wallet from a new batch',()=>{
+  const s=status({owners:[owner1,owner2],threshold:2,hyperliquid:{source:'fresh',agents:[{address:owner2,name:'dialectic-safe'}]}});
+  const none=pickerModel(s,[],owner1);
+  expect(none.sole).toBe(false);expect(none.canContinue).toBe(false);expect(none.rows[0].you).toBe(true);expect(none.rows[1].registered).toBe(true);expect(none.rows[1].disabled).toBe(true);
+  const both=pickerModel(s,[owner1,owner2],owner1);
+  expect(both.chosen).toEqual([owner1]);
+  expect(pickerModel(status({owners:[owner1,owner2]}),[owner1,owner2]).chosen).toEqual([owner1,owner2]);
+ });
+ it('suffixes names, validates them, and pins the consent sentence',()=>{
+  expect(signerNames('dialectic-safe',3)).toEqual(['dialectic-safe','dialectic-safe-2','dialectic-safe-3']);
+  expect(validSignerName('dialectic-safe')).toBe(true);expect(validSignerName('-x')).toBe(false);expect(validSignerName('a b')).toBe(false);
+  // HyperCore's real limit is 16: CoreWriter is fire-and-forget, so a longer name succeeds on the Safe and the action
+  // is dropped silently.
+  expect(validSignerName('dialectic-safe-signer')).toBe(false);
+  expect(signerNames('dialectic-safe',9).every(validSignerName)).toBe(true);
+  expect(consentLine(owner1)).toBe(`Once you approve, ${owner1} can place and close trades and change settings on this wallet's Hyperliquid account directly, without the agent's mandate limits. Anything it does is on you.`);
+ });
+ it('maps every refusal to one sentence and one primary',()=>{
+  expect(troubleFor("That wallet isn't an owner of this Safe any more. Pick a current owner. (0x1111…1111)")).toEqual({sentence:"That wallet isn't an owner of this Safe any more. Pick a current owner.",primary:'picker',raw:'0x1111…1111'});
+  expect(troubleFor("The registration couldn't be prepared. Nothing was sent. (revert)").primary).toBe('retry');
+  expect(troubleFor("This wallet was a signer before and was removed; Hyperliquid can't reuse it. Pick another owner wallet. (0x2222…2222)").primary).toBe('back');
+  expect(troubleFor('A signer with this name already exists. Choose another name. (dialectic-safe)').primary).toBe('back');
+  expect(troubleFor("Approved on-chain, but Hyperliquid hasn't listed the signer yet. Check again in a few minutes; nothing needs to be sent twice.").primary).toBe('check');
+  expect(troubleFor('boom').sentence).toBe("The registration couldn't be prepared. Nothing was sent.");
+ });
+});
+
+describe('Spec 2 section states',()=>{
+ it('walks not registered → picker (sole owner checked) → consent (verbatim sentence) → prepare → registering with the batch item, and never says Registered before Hyperliquid lists the wallet',async()=>{
+  const r=await mount(status());
+  expect(flat(r)).toContain('No signer yet. Register an owner wallet');
+  await click(r,'Register a signer');
+  expect(flat(r)).toContain('hl-signer-pick');expect(flat(r)).toContain('Who signs for this wallet on Hyperliquid?');
+  expect(r.root.findAll(n=>n.type==='input'&&n.props.type==='radio')[0].props.checked).toBe(true);
+  await click(r,'Continue');
+  expect(flat(r)).toContain('hl-signer-consent');expect(flat(r)).toContain(consentLine(owner1));expect(flat(r)).toContain("Let this approval key trade your wallet's Hyperliquid account.");
+  call.mockResolvedValueOnce(status({state:'registering',batch:batch(),batch_status:'awaiting_owner_execution',signers:[{address:owner1,name:'dialectic-safe',owner:true,state:'registering'}],summary:'Registering dialectic-safe. Import the batch in your Safe app and have your owners execute it; this page updates by itself.',prepared:true,consent_line:[consentLine(owner1)]}));
+  await click(r,'Prepare owner approval');
+  expect(call).toHaveBeenLastCalledWith('prepare_hyperliquid_signer',{safe:'hyper',expected_safe:safe,expected_chain_id:999,wallets:[owner1],name:'dialectic-safe'});
+  const html=flat(r);
+  expect(html).toContain('Registering dialectic-safe.');expect(html).toContain('Register dialectic-safe as Hyperliquid signer for this Safe');
+  expect(html).toContain('Open your wallet');expect(html).toContain('"Download batch"');expect(html).toContain('Check again');
+  expect(r.root.findAll(n=>n.type==='button'&&n.props.className==='wz-primary').map(n=>n.children.join(''))).toEqual(['Download batch']);
+  expect(html).not.toMatch(/"Registered"/);
+ });
+ it('approved-waiting shows the waiting line with Check again and no Registered pill; registered shows the pill and Add another signer',async()=>{
+  const waiting=await mount(status({state:'approved_waiting',batch:batch(),batch_status:'executed',signers:[{address:owner1,name:'dialectic-safe',owner:true,state:'approved_waiting'}],summary:'Approved. Waiting for Hyperliquid to list the signer.'}));
+  expect(flat(waiting)).toContain('Approved. Waiting for Hyperliquid to list the signer.');expect(flat(waiting)).not.toContain('"registered"');expect(flat(waiting)).toContain('Check again');
+  const done=await mount(status({state:'registered',hyperliquid:{source:'fresh',agents:[{address:owner1,name:'dialectic-safe'}]},signers:[{address:owner1,name:'dialectic-safe',owner:true,state:'registered'}],summary:'Registered: dialectic-safe · 0x1111…1111 (owner wallet).'}));
+  const html=flat(done);
+  expect(html).toContain('"data-pill":"registered"');expect(html).toContain('Registered: dialectic-safe · 0x1111…1111 (owner wallet).');expect(html).toContain('Add another signer');
+  // Idempotent: opening the picker shows the listed wallet as Already registered and Continue stays disabled.
+  await click(done,'Add another signer');
+  expect(flat(done)).toContain('Already registered');
+  expect(done.root.findAll(n=>n.type==='button'&&n.children.join('')==='Continue')[0].props.disabled).toBe(true);
+ });
+ it('expired offers the register action; stopped says so and offers none (#79)',async()=>{
+  const e=await mount(status({state:'expired',summary:'The Hyperliquid signer registration has expired, so changes can\'t be made. Register a signer again to restore it.'}));
+  expect(flat(e)).toContain('has expired');expect(flat(e)).toContain('Register a signer');
+  const st=await mount(status({state:'stopped',summary:'You told Orbit to stop using its Hyperliquid signer for this Safe, so it won\'t make changes until you ask your assistant to let it act again.'}));
+  expect(flat(st)).toContain('stop using its Hyperliquid signer');expect(flat(st)).not.toContain('Register a signer');
+ });
+ it('a busy read shows the busy line with Check again; a refusal shows the shared card with one primary',async()=>{
+  const busy=await mount(status({state:'read_failed',hyperliquid:{source:'unavailable',agents:[]},summary:'Hyperliquid is busy right now; the signer status will update when it answers.'}));
+  expect(flat(busy)).toContain('Hyperliquid is busy right now; the signer status will update when it answers.');expect(flat(busy)).toContain('Check again');
+  const r=await mount(status());
+  await click(r,'Register a signer');await click(r,'Continue');
+  call.mockRejectedValueOnce(new Error("This wallet was a signer before and was removed; Hyperliquid can't reuse it. Pick another owner wallet. (0x1111…1111)"));
+  await click(r,'Prepare owner approval');
+  const html=flat(r);
+  expect(html).toContain("This wallet was a signer before and was removed; Hyperliquid can't reuse it. Pick another owner wallet.");
+  expect(r.root.findAll(n=>n.type==='button'&&n.props.className==='wz-primary')).toHaveLength(1);
+  await click(r,'Back');
+  expect(flat(r)).toContain('hl-signer-pick');
+ });
+ it('sits above the markets list in the Perp markets panel only for a HyperEVM Safe',()=>{
+  call.mockResolvedValue(new Promise(()=>{}));
+  const on=renderToStaticMarkup(<PerpPermissionsPanel safe="hyper" safeAddress={safe} chainId={999} chainLabel="HyperEVM" onPackages={()=>{}}/>);
+  expect(on.indexOf('Hyperliquid signer')).toBeGreaterThan(-1);expect(on.indexOf('Hyperliquid signer')).toBeLessThan(on.indexOf('Markets your agent may trade.'));
+  const off=renderToStaticMarkup(<PerpPermissionsPanel safe="base" safeAddress={safe} chainId={8453} onPackages={()=>{}}/>);
+  expect(off).not.toContain('Hyperliquid signer');
+ });
+});

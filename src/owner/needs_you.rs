@@ -1,0 +1,468 @@
+//! "Needs you": the one list of everything waiting for the owner, built on
+//! the server from Orbit's own records: action reviews (approved or rejected
+//! through the `/api/confirmations/{id}/approve|reject` routes), new limits
+//! waiting for a signature, and a loss limit that paused new positions.
+//!
+//! Every title and line is in the owner's words ([`super::plain_words`]); the
+//! record as Orbit keeps it travels as `technical`, which the page shows only
+//! behind "details". Per-Safe setup steps and permission updates are read by
+//! the page from each Safe's setup status and merged in there.
+
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use super::plain_words;
+use crate::indexer::{IndexerStore, MandateProposal, PendingConfirmation};
+
+/// How a review resolves, for the page's timing line.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ReviewTiming {
+    pub id: String,
+    /// `veto_window`: goes ahead at `resolve_after` unless rejected.
+    /// `explicit_approval`: waits for the owner until `expires_unix`.
+    pub mode: String,
+    pub resolve_after: Option<i64>,
+    pub expires_unix: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NeedItem {
+    pub id: String,
+    /// `review` | `signature` | `notice`.
+    pub kind: &'static str,
+    pub title: String,
+    pub detail: Option<String>,
+    /// The network's key (`base`); the page shows its name as a small tag.
+    pub network: Option<String>,
+    pub since: i64,
+    pub review: Option<ReviewTiming>,
+    pub proposal_id: Option<String>,
+    /// The Safe whose loss limit can be reset (`notice` items only).
+    pub reset_safe: Option<String>,
+    /// A change for the owner's Safe app: `{file_name, tx_builder_json, safe_app_url}`.
+    pub batch: Option<Value>,
+    /// Where the page's button goes: `billing`, `wallets`, `connections`,
+    /// `protection` or `layout` (the last four for `open_safe`), or
+    /// `changes` (the Changes-to-approve tray, for `open_safe`).
+    pub open: Option<&'static str>,
+    pub open_safe: Option<String>,
+    /// Orbit's own record, for "details". Never the primary text.
+    pub technical: Value,
+}
+
+/// What the review builder needs to know about the world.
+pub trait Lookup {
+    /// `"300 USDC"` for a raw amount of a token, when its symbol and decimals are known.
+    fn amount(&self, chain: &str, token: &str, raw: &str) -> Option<String>;
+    /// The symbol of a token, when known.
+    fn symbol(&self, chain: &str, token: &str) -> Option<String>;
+    /// The library action's verb and token (`("deposit", "USDC")`).
+    fn action(&self, machine: &str, name: &str) -> Option<(String, String)>;
+    /// The protocol a library action belongs to (`"aavev3"`).
+    fn protocol(&self, _machine: &str, _name: &str) -> Option<String> {
+        None
+    }
+    /// `"300 USDC"` for a raw amount of a token named by symbol.
+    fn amount_of_symbol(&self, _chain: &str, _symbol: &str, _raw: &str) -> Option<String> {
+        None
+    }
+}
+
+/// The parameter names the instruction templates count in the
+/// action's own token (`aavev3.add_collateral.USDC` takes `amount_to_deposit`
+/// in USDC). Any other amount-like key is shown raw.
+const ACTION_TOKEN_AMOUNTS: &[&str] = &[
+    "amount",
+    "amount_to_deposit",
+    "amount_to_withdraw",
+    "amount_to_repay",
+    "amount_to_borrow",
+    "amount_to_supply",
+];
+
+/// Why an action can't be offered for a chat signature.
+pub const NOT_FULLY_SHOWN: &str = "This action can't be approved from chat, because Orbit can't show all of it for you to sign. Nothing was changed. Approve it on your owner page, or adjust your limits so it no longer needs your approval.";
+
+/// An action waiting for review, in the owner's words, decoded from the
+/// STORED CALL itself (never from agent text), one labelled line per field:
+/// every field of the call is shown, or `Err` and Orbit offers no signature
+/// for it. Plus the signed limit it is above and by how much.
+pub fn review_terms(
+    c: &PendingConfirmation,
+    chain: &str,
+    look: &dyn Lookup,
+) -> Result<Vec<String>, &'static str> {
+    let call: Value = serde_json::from_str(&c.call_spec_json).map_err(|_| NOT_FULLY_SHOWN)?;
+    let plain = |v: &Value| match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let label = |k: &str| k.replace('_', " ");
+    // An amount names its units only when the token is known; else it is
+    // shown raw and said to be raw.
+    let amount_on = |on: &str, token: Option<&str>, raw: &str| {
+        token
+            .and_then(|t| {
+                look.amount(on, t, raw)
+                    .or_else(|| look.amount_of_symbol(on, t, raw))
+            })
+            .unwrap_or_else(|| format!("{raw} (raw value)"))
+    };
+    let amount = |token: Option<&str>, raw: &str| amount_on(chain, token, raw);
+    let fields = |prefix: &str, obj: &Value, token: Option<&str>| -> Vec<String> {
+        obj.as_object()
+            .into_iter()
+            .flatten()
+            .map(|(k, v)| {
+                // Only a key known to be counted in the action's own
+                // token gets its units; any other amount is shown raw.
+                let value = if ACTION_TOKEN_AMOUNTS.contains(&k.as_str()) {
+                    amount(token, &plain(v))
+                } else if k.contains("amount") {
+                    format!("{} (raw value)", plain(v))
+                } else {
+                    plain(v)
+                };
+                format!("{prefix}{}: {value}", label(k))
+            })
+            .collect()
+    };
+    // Every key of a swap order, or refuse: swapper calldata Orbit can't
+    // decode, or a key it doesn't know, can't be shown.
+    let swap_order = |n: usize, o: &Value| -> Result<Vec<String>, &'static str> {
+        let obj = o.as_object().ok_or(NOT_FULLY_SHOWN)?;
+        let input = o["input_token"].as_str();
+        let output = o["output_token"].as_str();
+        let mut out = Vec::new();
+        for (k, v) in obj {
+            let value = match k.as_str() {
+                "swapper_id" => format!("route (swapper id) {}", plain(v)),
+                "input_token" => format!("gives token {}", plain(v)),
+                "output_token" => format!("receives token {}", plain(v)),
+                "input_amount" => format!("gives {}", amount(input, &plain(v))),
+                "min_output_amount" => {
+                    format!("receives at least {}", amount(output, &plain(v)))
+                }
+                "data" if matches!(v.as_str(), Some("" | "0x")) => continue,
+                _ => return Err(NOT_FULLY_SHOWN),
+            };
+            out.push(format!("Swap {n}: {value}"));
+        }
+        Ok(out)
+    };
+    let mut lines = Vec::new();
+    match call["kind"].as_str() {
+        Some(kind @ ("manage_position" | "harvest")) => {
+            let name = call["mgmt_action"]
+                .as_str()
+                .or_else(|| call["action"].as_str())
+                .ok_or(NOT_FULLY_SHOWN)?;
+            // The library's own words, else the qualified name's parts
+            // ("aavev3.supply.USDC").
+            let (verb, token) = look.action(&c.machine, name).unwrap_or_else(|| {
+                let parts: Vec<&str> = name.split('.').collect();
+                match parts.as_slice() {
+                    [_, verb, token] => (verb.replace('_', " "), token.to_string()),
+                    _ => (name.to_string(), "?".to_string()),
+                }
+            });
+            let protocol = look
+                .protocol(&c.machine, name)
+                .unwrap_or_else(|| name.split('.').next().unwrap_or("?").to_string());
+            lines.push(format!("Protocol: {protocol}"));
+            lines.push(format!("Action: {verb} {token} ({name})"));
+            let token = Some(token.as_str()).filter(|t| *t != "?");
+            if kind == "manage_position" {
+                lines.extend(fields("", &call["mgmt_params"], token));
+                lines.push(format!(
+                    "Accounting action: {}",
+                    call["acct_action"].as_str().unwrap_or("the position's own")
+                ));
+                lines.extend(fields("Accounting ", &call["acct_params"], token));
+            } else {
+                lines.extend(fields("", &call["params"], token));
+                for (i, o) in call["swap_orders"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                {
+                    lines.extend(swap_order(i + 1, o)?);
+                }
+            }
+        }
+        Some("swap") => {
+            // A quote reference alone can't be shown: refuse.
+            let o = call["order"].as_object().ok_or(NOT_FULLY_SHOWN)?;
+            lines.extend(swap_order(1, &Value::Object(o.clone()))?);
+            lines.push(format!("Received by: your wallet \"{}\"", c.machine));
+        }
+        Some("bridge") => {
+            let o = &call["order"];
+            if !o.is_object() {
+                return Err(NOT_FULLY_SHOWN);
+            }
+            lines.push("Action: bridge".into());
+            let input = o["input_token"].as_str();
+            let output = o["output_token"].as_str();
+            // The minimum out is counted in the output token, on the
+            // destination network.
+            let dest = o["dest_chain"].as_str().unwrap_or_default();
+            let symbol_units = |on: &str, token: Option<&str>, units: &str| {
+                token
+                    .map(|t| look.symbol(on, t).unwrap_or_else(|| t.to_string()))
+                    .map(|t| format!("{units} {t}"))
+                    .unwrap_or_else(|| format!("{units} (token units)"))
+            };
+            for (k, v) in o.as_object().into_iter().flatten() {
+                let value = match k.as_str() {
+                    "input_amount" | "amount_raw" => amount(input, &plain(v)),
+                    "min_output_amount" | "min_output_raw" => amount_on(dest, output, &plain(v)),
+                    "amount" => symbol_units(chain, input, &plain(v)),
+                    "min_output" => symbol_units(dest, output, &plain(v)),
+                    _ if v.is_null() => "default".into(),
+                    _ => plain(v),
+                };
+                lines.push(format!("{}: {value}", label(k)));
+            }
+        }
+        Some("raw") => {
+            // Orbit decodes no raw calldata against a reviewed ABI here, so
+            // only a plain value transfer is fully shown.
+            let data = call["data"].as_str().unwrap_or("?");
+            if !matches!(data, "" | "0x") {
+                return Err(NOT_FULLY_SHOWN);
+            }
+            lines.push("Action: send the network's coin".into());
+            lines.push(format!(
+                "To: {}",
+                call["to"].as_str().ok_or(NOT_FULLY_SHOWN)?
+            ));
+            lines.push(format!(
+                "Value: {} wei",
+                call["value"].as_str().unwrap_or("0")
+            ));
+        }
+        _ => return Err(NOT_FULLY_SHOWN),
+    }
+    lines.push(format!("Limit: {}", plain_words::review_excess(&c.reason)));
+    Ok(lines)
+}
+
+/// One review in the owner's words.
+pub fn review_item(c: &PendingConfirmation, chain: &str, look: &dyn Lookup) -> NeedItem {
+    let summary: Value = serde_json::from_str(&c.summary_json).unwrap_or_default();
+    let title = match summary["kind"].as_str() {
+        Some("swap") => {
+            let o = &summary["order"];
+            let input = o["input_token"]
+                .as_str()
+                .zip(o["input_amount"].as_str())
+                .and_then(|(t, a)| look.amount(chain, t, a));
+            let output = o["output_token"]
+                .as_str()
+                .and_then(|t| look.symbol(chain, t));
+            plain_words::swap_title(input, output)
+        }
+        Some(kind @ ("manage_position" | "harvest")) => {
+            let name = summary["mgmt_action"]
+                .as_str()
+                .or_else(|| summary["action"].as_str());
+            let (verb, token) = name
+                .and_then(|n| look.action(&c.machine, n))
+                .map(|(v, t)| (Some(v), Some(t)))
+                .unwrap_or((name.map(str::to_string), None));
+            plain_words::action_title(Some(kind), verb.as_deref(), token.as_deref())
+        }
+        other => plain_words::action_title(other, None, None),
+    };
+    NeedItem {
+        id: format!("review:{}", c.id),
+        kind: "review",
+        title,
+        detail: Some(plain_words::review_why(&c.reason)),
+        network: Some(chain.to_string()).filter(|c| !c.is_empty()),
+        since: c.created_unix,
+        review: Some(ReviewTiming {
+            id: c.id.clone(),
+            mode: c.mode.clone(),
+            resolve_after: c.resolve_after,
+            expires_unix: c.expires_unix,
+        }),
+        proposal_id: None,
+        reset_safe: None,
+        batch: None,
+        open: None,
+        open_safe: None,
+        technical: json!({
+            "review": c.id,
+            "safe": c.machine,
+            "reason": c.reason,
+            "action": summary,
+            "requested_by": c.initiator,
+        }),
+    }
+}
+
+/// New limits waiting for the owner's signature.
+pub fn proposal_item(p: &MandateProposal) -> NeedItem {
+    NeedItem {
+        id: format!("proposal:{}", p.id),
+        kind: "signature",
+        title: "Approve your agent’s new limits".into(),
+        detail: Some("Waiting for your signature. Nothing changes until you sign.".into()),
+        network: None,
+        since: p.created_unix,
+        review: None,
+        proposal_id: Some(p.id.clone()),
+        reset_safe: None,
+        batch: None,
+        open: None,
+        open_safe: None,
+        technical: json!({"proposal": p.id, "safe": p.machine}),
+    }
+}
+
+/// A loss limit that paused new positions on one Safe.
+pub fn breaker_item(
+    machine: &str,
+    chain: &str,
+    tripped_unix: i64,
+    escalated: bool,
+    reason: &str,
+) -> NeedItem {
+    NeedItem {
+        id: format!("breaker:{machine}"),
+        kind: "notice",
+        title: "Your loss limit paused new positions".into(),
+        detail: Some(if escalated {
+            "Closing positions still works. It won’t restart by itself this time: look at what happened, then restart it.".into()
+        } else {
+            "Closing positions still works. It restarts by itself when the losses age out, or you can restart it now.".into()
+        }),
+        network: Some(chain.to_string()).filter(|c| !c.is_empty()),
+        since: tripped_unix,
+        review: None,
+        proposal_id: None,
+        reset_safe: Some(machine.to_string()),
+        batch: None,
+        open: None,
+        open_safe: None,
+        technical: json!({"safe": machine, "reason": reason, "escalated": escalated}),
+    }
+}
+
+/// Order: reviews first (they can go ahead on their own), soonest first;
+/// then signatures; then notices.
+pub fn order(items: &mut [NeedItem]) {
+    let rank = |k: &str| match k {
+        "review" => 0,
+        "signature" => 1,
+        _ => 2,
+    };
+    items.sort_by_key(|i| {
+        let due = i
+            .review
+            .as_ref()
+            .map(|r| r.resolve_after.unwrap_or(r.expires_unix))
+            .unwrap_or(i.since);
+        (rank(i.kind), due, i.id.clone())
+    });
+}
+
+/// The list from the store. `chains` maps a Safe's name to its network key.
+pub fn collect(
+    store: &std::sync::Mutex<IndexerStore>,
+    state: &std::path::Path,
+    chains: &std::collections::BTreeMap<String, String>,
+    look: &dyn Lookup,
+    now: i64,
+) -> crate::error::Result<Vec<NeedItem>> {
+    let (reviews, proposals) = {
+        let guard = store
+            .lock()
+            .map_err(|_| crate::error::Error::Internal(eyre::eyre!("state store busy")))?;
+        (guard.list_pending(None, now)?, guard.list_proposals(now)?)
+    };
+    let chain = |m: &str| chains.get(m).cloned().unwrap_or_default();
+    let mut items: Vec<NeedItem> = reviews
+        .iter()
+        // A practice run never waits for the owner.
+        .filter(|c| c.target != "dev")
+        .map(|c| review_item(c, &chain(&c.machine), look))
+        .collect();
+    items.extend(proposals.iter().map(proposal_item));
+    for machine in chains.keys() {
+        let trip = store
+            .lock()
+            .ok()
+            .and_then(|g| g.latest_breaker_trip(machine).ok().flatten());
+        if let Some(t) = trip
+            && t.cleared_unix.is_none()
+        {
+            items.push(breaker_item(
+                machine,
+                &chain(machine),
+                t.tripped_unix,
+                t.escalated,
+                &t.reason,
+            ));
+        }
+    }
+    items.extend(
+        super::onchain_pause::waiting(state)
+            .iter()
+            .map(super::onchain_pause::need_item),
+    );
+    order(&mut items);
+    Ok(items)
+}
+
+/// The production lookup: token metadata from the indexer, actions from each
+/// Safe's instruction library.
+pub struct CtxLookup<'a>(pub &'a crate::pipeline::PipelineCtx);
+impl Lookup for CtxLookup<'_> {
+    fn amount(&self, chain: &str, token: &str, raw: &str) -> Option<String> {
+        let (symbol, decimals) = self
+            .0
+            .indexer
+            .lock()
+            .ok()?
+            .get_token_meta(chain, token)
+            .ok()??;
+        let (symbol, decimals) = (symbol?, decimals?);
+        let v = raw.parse::<alloy::primitives::U256>().ok()?;
+        Some(format!(
+            "{} {symbol}",
+            crate::portfolio::humanize_u256(v, decimals)
+        ))
+    }
+    fn symbol(&self, chain: &str, token: &str) -> Option<String> {
+        self.0
+            .indexer
+            .lock()
+            .ok()?
+            .get_token_meta(chain, token)
+            .ok()??
+            .0
+    }
+    fn action(&self, machine: &str, name: &str) -> Option<(String, String)> {
+        let a = self.0.libraries.get(machine)?.get(name).ok()?;
+        Some((a.action.to_string(), a.token.to_string()))
+    }
+    fn protocol(&self, machine: &str, name: &str) -> Option<String> {
+        let a = self.0.libraries.get(machine)?.get(name).ok()?;
+        Some(a.protocol.to_string())
+    }
+    fn amount_of_symbol(&self, chain: &str, symbol: &str, raw: &str) -> Option<String> {
+        let chain_id = crate::chain::chain_id_for(chain)?;
+        let (address, _) = crate::erc20_allowlist::known_tokens(chain_id)
+            .into_iter()
+            .find(|(_, s)| s.eq_ignore_ascii_case(symbol))?;
+        self.amount(chain, &format!("{address:?}"), raw)
+    }
+}
+
+#[cfg(test)]
+#[path = "needs_you_tests.rs"]
+mod tests;

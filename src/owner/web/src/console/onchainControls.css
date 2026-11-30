@@ -1,0 +1,9 @@
+[data-console-root] .onchain-panel code{overflow-wrap:anywhere}
+[data-console-root] .onchain-panel .onchain-fieldset{min-width:0;border:0;padding:0;margin:0}
+[data-console-root] .onchain-inspect{display:flex;align-items:end;gap:12px;margin-top:20px}
+[data-console-root] .onchain-inspect label{display:grid;gap:8px;min-width:0}
+[data-console-root] .onchain-inspect input{font:inherit;color:var(--op-text);background:var(--op-bg);border:1px solid var(--op-line);border-radius:8px;padding:10px 12px;width:160px;min-height:44px}
+[data-console-root] .onchain-saved{margin-top:28px}
+[data-console-root] .onchain-saved button{display:block;margin-top:12px}
+[data-console-root] .module-controls-review{margin-top:32px;padding-top:24px;border-top:1px solid var(--op-line)}
+@media(max-width:600px){[data-console-root] .onchain-inspect{align-items:start;flex-direction:column}}

@@ -1,0 +1,390 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A newer push to the same PR makes the older run moot: cancel it (pushes to
+# main always run to completion).
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+# GitHub-hosted runners only: the five compile-heavy jobs run on arm
+# (ubuntu-24.04-arm), the light ones on x86 (ubuntu-latest).
+jobs:
+  # Links resolve, versions agree with Cargo.toml, no stale domain. Offline;
+  # the network `--urls` leg runs before a tag, not here.
+  docs-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/docs-lint.sh
+
+  # The owner page is a committed single-file Vite bundle embedded in the RW
+  # binary. Rebuilding it must reproduce the committed dist, or the job fails.
+  owner-page:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: pnpm -C src/owner/web install --frozen-lockfile
+      # The adapter refuses malformed driver payloads rather than repairing
+      # them; this exercises that logic before the build.
+      - run: pnpm -C src/owner/web test
+      # Vitest does not typecheck, so `tsc` runs separately.
+      - run: pnpm -C src/owner/web exec tsc --noEmit
+      - run: pnpm -C src/owner/web build
+      - name: committed owner-page bundle must match a fresh build
+        run: |
+          if ! git diff --exit-code -- src/owner/web/dist; then
+            echo "::error::src/owner/web/dist is stale — run scripts/build-owner-page.sh and commit the result"
+            exit 1
+          fi
+
+  test-readwrite:
+    runs-on: ubuntu-24.04-arm
+    # The heaviest job: four rustc peak near 15 GB, too close to the hosted
+    # runner's 16 GB, so it runs three.
+    env:
+      CARGO_BUILD_JOBS: "3"
+    steps:
+      - uses: actions/checkout@v4
+      # Linking every debug test binary exhausts the default runner disk;
+      # drop preinstalled toolchains this job never uses.
+      - name: Free disk space (the debug test build needs it)
+        if: runner.environment == 'github-hosted'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          df -h /
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 27 Nov 2026
+        with:
+          toolchain: "1.97.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # -D warnings turns warn-by-default lints (duplicate attributes, dead
+      # code) into failures.
+      - run: cargo test --workspace --all-targets --no-fail-fast
+        env:
+          RUSTFLAGS: "-D warnings"
+          CARGO_INCREMENTAL: "0"
+      - name: Disk usage after the test build
+        if: always()
+        run: df -h /
+      # Runs with the same RUSTFLAGS and CARGO_INCREMENTAL as the test step so
+      # cargo reuses its lib test binary. Fails if a test resolves paths into
+      # the real `~/.orbit`.
+      - name: The test suite does not touch the real state dir
+        run: ./scripts/state-dir-isolation.sh
+        env:
+          RUSTFLAGS: "-D warnings"
+          CARGO_INCREMENTAL: "0"
+
+  # Clippy gate; RUSTFLAGS=-D warnings on the test jobs covers rustc.
+  fmt-clippy:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      # No explicit channel: dtolnay/rust-toolchain reads rust-toolchain.toml.
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 27 Nov 2026
+        with:
+          toolchain: "1.97.0"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo fmt --all --check
+      # Every feature except the test-only acceptance-fixtures
+      # (scripts/test-features.sh), never --all-features.
+      - run: |
+          TF="$(./scripts/test-features.sh)"
+          cargo clippy --workspace --all-targets --features "$TF" -- -D warnings
+      # The acceptance-fixtures code must also compile and lint.
+      - run: |
+          TF="$(./scripts/test-features.sh)"
+          cargo clippy --workspace --all-targets --features "$TF,acceptance-fixtures" -- -D warnings
+      - run: cargo clippy --all-targets --no-default-features --workspace -- -D warnings
+
+  test-readonly:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 27 Nov 2026
+        with:
+          toolchain: "1.97.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo test --workspace --all-targets --no-default-features --no-fail-fast
+        env:
+          RUSTFLAGS: "-D warnings"
+
+  # Builds both release binaries and runs the payload check. release.yml runs
+  # the same check on the real tarball bytes and stays authoritative. Skipped
+  # on a PR whose every changed file is plainly docs/process (a deny-list).
+  payload-gate:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: decide
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "not a pull_request (push to main): assert-readonly-binary runs"
+            exit 0
+          fi
+          # Deny-list: skip only when every changed file is plainly docs/process.
+          # Any other path, including unknown file types, runs the check.
+          # skills/*.md is compiled into the binary (`include_str!`), so the
+          # "any .md" rule is anchored to the repo root. docs/mandate.md and
+          # README.md are also embedded and are carved out of the skip.
+          # Find embedded docs with:
+          #   grep -rn 'include_str!\|include_bytes!' --include='*.rs' . \
+          #     | grep -iE '\.md"'
+          DOCS_ONLY='^([^/]+\.md|docs/.*|LICENSE)$'
+          EMBEDDED_MD='^(README\.md|docs/mandate\.md)$'
+          CHANGED=$(git diff --name-only "${BASE_SHA}...HEAD")
+          if printf '%s\n' "$CHANGED" | grep -Ev "$DOCS_ONLY" | grep -q . \
+             || printf '%s\n' "$CHANGED" | grep -Eq "$EMBEDDED_MD"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "at least one non-docs (or embedded-doc) file changed: assert-readonly-binary runs"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "every changed file is docs/process-only and none is embedded in the binary: assert-readonly-binary skipped"
+          fi
+
+  assert-readonly-binary:
+    needs: payload-gate
+    if: needs.payload-gate.outputs.run == 'true'
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 27 Nov 2026
+        with:
+          toolchain: "1.97.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # No pre-build: the script builds read-only into its own target dir
+      # (target/readonly-assert).
+      - run: scripts/assert-readonly.sh
+      # The release binaries are public; no private repository may show in them. Builds
+      # both variants as release.yml does (--locked, private-dep remap) and
+      # runs the release payload check on them.
+      - name: Release binaries name no private repository
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          RUSTFLAGS="$(./scripts/private-dep-remap.sh Cargo.lock)"
+          export RUSTFLAGS
+          mkdir -p payload-check
+          cargo build --release --locked --target-dir target/payload-check
+          cp target/payload-check/release/orbit-mcp payload-check/orbit-mcp
+          cp target/payload-check/release/orbit-watchdog payload-check/orbit-watchdog
+          cargo build --release --locked --no-default-features --target-dir target/payload-check
+          cp target/payload-check/release/orbit-mcp payload-check/orbit-mcp-readonly
+          ./scripts/assert-public-payload.sh payload-check
+      # Release-shaped builds never carry the test-only `acceptance-fixtures`
+      # feature.
+      - name: Release binaries lack acceptance-fixtures
+        run: ./scripts/assert-no-acceptance-fixtures.sh payload-check/orbit-mcp payload-check/orbit-watchdog payload-check/orbit-mcp-readonly
+
+  # Recorded chain constants must still be real on their declared chain.
+  # HELPER_DEFAULTS and MEASURED_FACTORIES both gate (public endpoints by
+  # default; HELPER_GUARD_RPC_<chain> / FACTORY_GUARD_RPC_<chain> override).
+  # helper_code_guard fails on an unreachable RPC. module_factory_guard retries
+  # a non-answer (429, timeout, connection) once after 2 s, then reports
+  # "couldn't check"; a wrong answer always fails. ORBIT_STRICT_LIVE_CHECKS=1
+  # makes "couldn't check" fail too.
+  helper-code-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 27 Nov 2026
+        with:
+          toolchain: "1.97.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo test --test helper_code_guard
+        env:
+          RUSTFLAGS: "-D warnings"
+      # Re-measures every MEASURED_FACTORIES row: chain id first, then code,
+      # registry, moduleImplementation, freeDeployment, and an eth_call
+      # simulation of createModuleFree.
+      - run: cargo test --test module_factory_guard
+        env:
+          RUSTFLAGS: "-D warnings"
+
+  # The package manifest schema lives in this repository. An accidental edit to
+  # the schema body fails `the_contract_body_matches_its_pin`; a deliberate one
+  # updates the pin in the same commit.
+  contract-integrity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 27 Nov 2026
+        with:
+          toolchain: "1.97.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: The schema body matches its pin
+        env:
+          RUSTFLAGS: "-D warnings"
+        # One `--exact` filter, and the test must be named in the output: a
+        # filter matching nothing exits 0.
+        run: |
+          set -euo pipefail
+          t=the_contract_body_matches_its_pin
+          echo "== $t"
+          out="$(cargo test --test release_plumbing -- --exact "$t" --nocapture 2>&1)"
+          echo "$out"
+          grep -q "^test ${t} \.\.\. ok" <<<"$out" || {
+            echo "::error::${t} did not run (or did not pass) — a filter that matches nothing exits 0 and reports a green that proves nothing" >&2
+            exit 1
+          }
+
+  # Runs the shipped-skills guard on both variants (rw and ro) and prints which
+  # one each leg ran. Debug builds and a hand-assembled share/ tree; release.yml
+  # runs the guard on the real tarball.
+  skill-surface:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      # Builds the mcp binary twice (rw and ro, debug, separate target dirs);
+      # drop preinstalled toolchains this job never uses.
+      - name: Free disk space (two debug builds need it)
+        if: runner.environment == 'github-hosted'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          df -h /
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 27 Nov 2026
+        with:
+          toolchain: "1.97.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # Separate target dirs: building the read-only variant into the same
+      # directory overwrites the read-write binary.
+      - name: Build both variants into separate target dirs
+        run: |
+          CARGO_TARGET_DIR=target/rw cargo build --bin orbit-mcp
+          CARGO_TARGET_DIR=target/ro cargo build --bin orbit-mcp \
+            --no-default-features -p orbit-mcp
+      # Mirrors release.yml's share/ layout: the skills cite `docs/<name>.md`
+      # and the guard fails any citation that does not resolve inside the tree.
+      - name: Assemble both artifact trees
+        run: |
+          for v in rw ro; do
+            mkdir -p "art-$v/share/docs"
+            # The RO binary is named `orbit-mcp-readonly` as in the release
+            # tarball; the guard resolves `orbit-mcp` first and falls back to
+            # `orbit-mcp-readonly`.
+            name=orbit-mcp
+            [ "$v" = ro ] && name=orbit-mcp-readonly
+            cp "target/$v/debug/orbit-mcp" "art-$v/$name"
+            cp -R skills "art-$v/share/"
+            cp docs/BEHAVIOR-CHANGELOG.md docs/BRIDGING.md docs/operations.md \
+               docs/mandate.md docs/bridge-setup-runbook.md docs/owner-browser-access.md docs/portfolio-read-model.md \
+             docs/CANONICAL.md docs/swapper-runbook.md docs/TESTING.md "art-$v/share/docs/"
+          done
+      - name: Skill-surface guard — read-write leg
+        run: |
+          echo "leg binary: $(./art-rw/orbit-mcp --version)"
+          ./art-rw/orbit-mcp --version | grep -q '\[read-write\]' || {
+            echo "::error::the read-write leg is not a read-write binary"; exit 1; }
+          ./scripts/skill-surface-guard.sh art-rw
+      - name: Skill-surface guard — read-only leg
+        run: |
+          echo "leg binary: $(./art-ro/orbit-mcp-readonly --version)"
+          ./art-ro/orbit-mcp-readonly --version | grep -q '\[read-only\]' || {
+            echo "::error::the read-only leg is not a read-only binary"; exit 1; }
+          # The tree must not also carry a plain `orbit-mcp`, or the guard
+          # resolves that instead of the read-only binary.
+          if [ -e art-ro/orbit-mcp ]; then
+            echo "::error::art-ro carries a plain orbit-mcp, which the guard resolves first — this leg would never exercise the readonly branch"
+            exit 1
+          fi
+          ./scripts/skill-surface-guard.sh art-ro
+      - name: Record immutable read-only compiler provenance
+        run: |
+          cp Cargo.lock art-ro/Cargo.lock
+          printf '%s\n' '${{ github.event.pull_request.head.sha || github.sha }}' > art-ro/SOURCE_COMMIT
+          printf '%s\n' 'cargo build --bin orbit-mcp --no-default-features; ubuntu-latest; debug' > art-ro/BUILD_FLAGS
+          (cd art-ro && sha256sum orbit-mcp-readonly > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: readonly-compiler-${{ github.event.pull_request.head.sha || github.sha }}
+          path: art-ro/
+          retention-days: 14
+
+  # Regression suite for E2E findings. Non-ignored `e2e_findings` and
+  # `tool_surface` run in `test-readwrite`; this job runs the ignored
+  # fork/anvil tests and builds the watchdog.
+  findings-suite:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      # Links several ignored-test debug binaries plus the watchdog (twice);
+      # drop preinstalled toolchains this job never uses.
+      - name: Free disk space (several debug test binaries need it)
+        if: runner.environment == 'github-hosted'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          df -h /
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 27 Nov 2026
+        with:
+          toolchain: "1.97.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1
+        # Pinned: foundry "stable" changes can break snapshot/revert fork tests.
+        with:
+          version: v1.9.0
+      - run: cargo test --test fork_lifecycle -- --ignored
+      # Both one_shot_teardown tests are `#[ignore]`d and run here, where
+      # foundry exists; a missing anvil is a hard failure.
+      - run: cargo test --test one_shot_teardown -- --ignored
+      # Money-path tests that need only a local anvil (no network): the
+      # mainnet-authorization gate, RPC failover on the execute path, and
+      # dropped-send resolution over a real RPC.
+      - run: cargo test --test e2e_fork_execution mainnet_authorized_by_mandate_and_non_dev_signer_no_flag -- --ignored --exact
+      - run: cargo test --test e2e_fork_execution rpc_failover_uses_second_endpoint_when_first_is_dead -- --ignored --exact
+      # The generic owner change, end to end over the MCP wire on an anvil fork
+      # of Base (same pinned block and source as makinax's fork_walk): a change
+      # that reverts as the Safe registers nothing, and a simulated change is
+      # registered and reported pending by get_reviewed_batch_status under the
+      # same Safe transaction hash. Stock Foundry only: the fork answers under
+      # chain id 1. An unreachable source fails here.
+      - run: cargo test --test owner_change -- --ignored --nocapture
+      # execute() itself, end to end through the hooked Executor on a LOCAL
+      # anvil: a mined send spends its admission, and a send whose admission
+      # is gone is refused before signing and recorded never_broadcast.
+      - run: cargo test --test e2e_fork_execution local_anvil_execute_mines_through_the_hooked_executor -- --ignored --exact
+      - run: cargo test --test e2e_fork_execution local_anvil_a_send_without_an_admission_is_refused_and_never_broadcast -- --ignored --exact
+      - run: cargo test --lib bridges::resolve::tests::resolve_marks_dropped_send_failed_via_real_rpc -- --ignored --exact
+      # health_check's fork readiness passes exactly when a simulation's own
+      # fork path does, on a slow source.
+      - run: cargo test --lib writes::fork_readiness::tests::the_probe_agrees_with_the_simulation_on_a_slow_source -- --ignored --exact
+      # The confirmation wait on chains that do not answer instantly. Needs only
+      # a local anvil: the Safe contracts are planted with `anvil_setCode` from
+      # a committed fixture.
+      # `--exact` takes the full path; a prefix runs 0 tests and exits 0.
+      - run: cargo test --lib onboard::executor::tests::the_broadcast_wait_waits_for_a_late_receipt_and_gives_up_on_one_that_never_comes -- --ignored --exact --nocapture
+      - run: cargo test --test e2e_quick_setup slow_chain -- --ignored --nocapture
+      # The watchdog must build with the write feature and be absent from the
+      # read-only build.
+      - run: cargo build --bin orbit-watchdog
+      - name: watchdog is write-only
+        run: |
+          if cargo build --bin orbit-watchdog --no-default-features 2>/dev/null; then
+            echo "watchdog must not build without the write feature"; exit 1
+          fi

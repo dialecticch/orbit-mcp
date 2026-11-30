@@ -1,0 +1,710 @@
+//! Protection consent refresh and the guardian's two levels at completion. A child of
+//! `protection_recovery_tests`, so it reuses that module's fixture.
+use super::*;
+
+/// A plan the owner approved keeps that approval when gas rises within its disclosed funding
+/// cap: enabling the same revision refreshes the plan and goes ahead. (Execution is paused here
+/// so the run stops just before signing.)
+#[tokio::test]
+async fn a_refresh_within_the_disclosed_cap_keeps_the_owners_approval() {
+    let mut f = fixture().await;
+    f.rpc.lock().unwrap().root = B256::ZERO;
+    let plan = f.service.protection_plan(f.identity.clone()).await.unwrap();
+    assert_eq!(plan["route"], "operator_native", "{plan}");
+    let approved: B256 = serde_json::from_value(plan["revision"].clone()).unwrap();
+    let reserve = crate::setup::gas_floor_wei(crate::setup::GasRole::Guardian, 1_000_000_000);
+    // The cap is the same reserve priced at the reviewed ceiling (twice the plan price); the plan
+    // funds to it, so the guardian has headroom over today's reserve.
+    let cap = crate::setup::gas_floor_wei(crate::setup::GasRole::Guardian, 2_000_000_000);
+    assert_eq!(plan["amountBaseUnits"], json!(cap.to_string()));
+    assert_eq!(plan["fundingCapBaseUnits"], json!(cap.to_string()));
+    assert_eq!(plan["approved"], false);
+
+    // Gas rises half way to the ceiling before the owner's approval runs.
+    f.rpc.lock().unwrap().gas_price = 1_500_000_000;
+    f.ctx.settings.mcp.execution_paused = true;
+    f.apply_context();
+    let answer = f.recover(approved).await.unwrap();
+    assert_eq!(answer["revision"], json!(approved), "{answer}");
+    assert_eq!(answer["approved"], true, "{answer}");
+    let reason = answer["reason"].as_str().unwrap();
+    assert!(!reason.contains("increased"), "{reason}");
+    assert!(
+        reason.contains("unpaused"),
+        "it reached the send step: {reason}"
+    );
+    let (current, record) = latest(&f.ctx, &f.identity).unwrap().unwrap();
+    assert_ne!(current, approved, "the plan was refreshed");
+    assert_eq!(consent_revision(&record).unwrap(), approved);
+    assert!(record.review.amount > reserve && record.review.amount <= cap);
+    assert!(f.rpc.lock().unwrap().sends.is_empty());
+}
+
+/// Past the disclosed cap, the refreshed plan is a new review: a new revision, not approved,
+/// sends nothing, and the old revision no longer enables.
+#[tokio::test]
+async fn a_refresh_beyond_the_disclosed_cap_asks_again() {
+    let f = fixture().await;
+    f.rpc.lock().unwrap().root = B256::ZERO;
+    let plan = f.service.protection_plan(f.identity.clone()).await.unwrap();
+    let approved: B256 = serde_json::from_value(plan["revision"].clone()).unwrap();
+    f.rpc.lock().unwrap().gas_price = 3_000_000_000;
+    let answer = f.recover(approved).await.unwrap();
+    assert_ne!(answer["revision"], json!(approved), "{answer}");
+    assert_eq!(answer["approved"], false);
+    assert_eq!(answer["available"], true);
+    assert!(
+        answer["next"]
+            .as_str()
+            .unwrap()
+            .contains("after they approve it"),
+        "{answer}"
+    );
+    assert!(f.rpc.lock().unwrap().sends.is_empty());
+    let again = f.recover(approved).await.unwrap_err();
+    assert!(again.contains("get_protection_plan"), "{again}");
+    assert!(f.rpc.lock().unwrap().sends.is_empty());
+}
+
+/// The consent rule itself: the funding cap, the fee budget and the gas
+/// ceiling are each enforced; a plan that sends nothing always fits; a
+/// change of source or scope never does.
+#[test]
+fn the_consent_holds_only_within_every_disclosed_limit() {
+    let review = |amount: u64, fee: u64, price: u128, bid: u128| Review {
+        identity: Identity {
+            safe: "demo".into(),
+            expected_safe: Address::repeat_byte(1),
+            expected_chain_id: 1,
+        },
+        module: Address::repeat_byte(2),
+        chain: "mainnet".into(),
+        operator: Address::repeat_byte(4),
+        guardian: Address::repeat_byte(3),
+        native_symbol: "ETH".into(),
+        source: Source::OperatorNative {
+            plan_id: B256::repeat_byte(amount as u8),
+        },
+        amount: U256::from(amount),
+        operator_balance: U256::from(10u64.pow(18)),
+        reserve: U256::from(1u64),
+        shortfall: U256::ZERO,
+        fee: U256::from(fee),
+        gas_price: price,
+        gas_bid: Some(bid),
+        steps: vec![],
+        issued_at: 1,
+        expires_at: 2,
+        reason: String::new(),
+        amount_cap: Some(U256::from(amount * 2)),
+    };
+    let original = review(100, 10, 2, 1);
+    assert!(within_consent(&original, &review(200, 10, 2, 2)));
+    assert!(!within_consent(&original, &review(201, 10, 2, 2)), "cap");
+    assert!(!within_consent(&original, &review(150, 11, 2, 2)), "fee");
+    assert!(
+        !within_consent(&original, &review(150, 10, 3, 2)),
+        "ceiling"
+    );
+    assert!(!within_consent(&original, &review(150, 10, 2, 3)), "bid");
+    // What changed is named: fees before the amount (gas past the ceiling also raises the amount;
+    // the fees are the cause).
+    let gap = |r: &Review| consent_gap(&original, r);
+    assert_eq!(gap(&review(201, 10, 2, 2)), Some(ConsentGap::Amount));
+    assert_eq!(gap(&review(150, 11, 2, 2)), Some(ConsentGap::Fees));
+    assert_eq!(gap(&review(300, 10, 3, 2)), Some(ConsentGap::Fees));
+    assert_eq!(gap(&review(150, 10, 2, 3)), Some(ConsentGap::Fees));
+    assert!(new_approval_next(Some(ConsentGap::Fees)).starts_with("Network fees moved"));
+    assert!(new_approval_next(Some(ConsentGap::Amount)).contains("funding cap"));
+    for g in [
+        None,
+        Some(ConsentGap::Changed),
+        Some(ConsentGap::Fees),
+        Some(ConsentGap::Amount),
+    ] {
+        assert!(new_approval_next(g).ends_with(NEEDS_NEW_APPROVAL_NEXT));
+    }
+    let mut funded = review(0, 0, 2, 1);
+    funded.source = Source::AlreadyFunded;
+    assert!(within_consent(&original, &funded));
+    let mut moved = review(150, 10, 2, 2);
+    moved.guardian = Address::repeat_byte(9);
+    assert!(!within_consent(&original, &moved));
+    let mut safe = review(150, 10, 2, 2);
+    safe.source = Source::SafePermission {
+        root: B256::ZERO,
+        action: "a".into(),
+        wrapped: Address::ZERO,
+        amount: U256::from(150),
+        conversion: None,
+    };
+    assert!(!within_consent(&original, &safe));
+    // An already-funded original discloses no cap: any send needs consent.
+    let mut nothing = review(0, 0, 2, 1);
+    nothing.source = Source::AlreadyFunded;
+    nothing.amount_cap = None;
+    assert!(!within_consent(&nothing, &review(1, 0, 2, 1)));
+}
+
+/// At completion, a guardian that can still pay for a pause after a gas rise is funded (below
+/// its reserve is an advisory), so the funded review waits for the watchdog instead of asking for gas again.
+#[tokio::test]
+async fn a_guardian_below_its_reserve_but_able_to_pause_is_not_asked_for_gas_again() {
+    let f = fixture().await;
+    let one = crate::setup::one_pause_wei(1_000_000_000);
+    f.rpc.lock().unwrap().guardian_balance = Some(one * U256::from(2u64));
+    let revision = f.seed(&f.record(Source::AlreadyFunded, vec![], "funded"));
+    let answer = f.recover(revision).await.unwrap();
+    let reason = answer["reason"].as_str().unwrap();
+    assert!(!reason.contains("needs a little more gas"), "{reason}");
+    assert!(reason.contains("Try again in a minute"), "{reason}");
+    // One wei short of one pause is the real alert.
+    f.rpc.lock().unwrap().guardian_balance = Some(one - U256::from(1u64));
+    let revision = f.seed(&f.record(Source::AlreadyFunded, vec![], "funded"));
+    let answer = f.recover(revision).await.unwrap();
+    assert!(
+        answer["reason"]
+            .as_str()
+            .unwrap()
+            .contains("needs a little more gas"),
+        "{answer}"
+    );
+    assert!(f.rpc.lock().unwrap().sends.is_empty());
+}
+
+const GWEI: u128 = 1_000_000_000;
+
+fn reserve_at(price: u128) -> U256 {
+    crate::setup::gas_floor_wei(crate::setup::GasRole::Guardian, price)
+}
+
+async fn fresh_plan(f: &Fixture) -> B256 {
+    let plan = f.service.protection_plan(f.identity.clone()).await.unwrap();
+    assert_eq!(plan["route"], "operator_native", "{plan}");
+    serde_json::from_value(plan["revision"].clone()).unwrap()
+}
+
+/// Re-save the latest record with its quote already expired, as if the
+/// owner waited. Its consent (if any) is kept; returns the new record id.
+fn expire_latest(f: &Fixture) -> B256 {
+    let (_, mut record) = latest(&f.ctx, &f.identity).unwrap().unwrap();
+    record.review.issued_at -= 600;
+    record.review.expires_at -= 600;
+    f.seed(&record)
+}
+
+fn latest_review(f: &Fixture) -> Review {
+    latest(&f.ctx, &f.identity).unwrap().unwrap().1.review
+}
+
+/// A plan that can never carry consent (here an expired Safe top-up review) is rebuilt at its
+/// usual ceiling of twice the current price, not the old review's ceiling.
+#[tokio::test]
+async fn an_expired_safe_route_plan_is_rebuilt_at_its_usual_ceiling() {
+    let f = fixture().await;
+    let mut safe = f.record(f.source(), vec![f.step(0x11)], "prepared");
+    safe.review.issued_at -= 600;
+    safe.review.expires_at -= 600;
+    let old = f.seed(&safe);
+    assert_eq!(safe.review.gas_price, 2 * GWEI);
+    {
+        let mut rpc = f.rpc.lock().unwrap();
+        rpc.root = B256::ZERO;
+        rpc.gas_price = 19 * GWEI / 10;
+    }
+    let plan = f.service.protection_plan(f.identity.clone()).await.unwrap();
+    assert_ne!(plan["revision"], json!(old), "{plan}");
+    assert_eq!(plan["approved"], false);
+    assert_eq!(latest_review(&f).gas_price, 2 * 19 * GWEI / 10);
+    assert!(f.rpc.lock().unwrap().sends.is_empty());
+}
+
+/// Unpaused, a refresh within the cap gets past the strict pre-send check and sends exactly one
+/// transfer, of the refreshed amount, within the cap. (The fixture mines it as reverted so the
+/// run stops there.)
+#[tokio::test]
+async fn an_in_cap_refresh_sends_exactly_one_transfer_within_the_cap() {
+    let f = fixture().await;
+    f.rpc.lock().unwrap().root = B256::ZERO;
+    let approved = fresh_plan(&f).await;
+    {
+        let mut rpc = f.rpc.lock().unwrap();
+        rpc.gas_price = 3 * GWEI / 2;
+        rpc.revert_sends = true;
+    }
+    let answer = f.recover(approved).await.unwrap();
+    assert_eq!(answer["revision"], json!(approved), "{answer}");
+    let sends = f.rpc.lock().unwrap().sends.clone();
+    assert_eq!(sends.len(), 1, "{answer}");
+    use alloy::eips::Decodable2718 as _;
+    let tx = alloy::consensus::TxEnvelope::decode_2718(&mut sends[0].as_ref()).unwrap();
+    // The headroom target at the kept ceiling, not today's reserve.
+    assert_eq!(tx.value(), reserve_at(2 * GWEI));
+    assert!(tx.value() > reserve_at(GWEI) && tx.value() <= reserve_at(2 * GWEI));
+    assert_eq!(tx.gas_price(), Some(3 * GWEI / 2), "signed at the bid");
+    assert!(
+        answer["reason"].as_str().unwrap().contains("reverted"),
+        "{answer}"
+    );
+}
+
+/// A refresh from get_protection_plan keeps the approved revision and shows the original cap;
+/// every later refresh is judged against that original cap, not the previous refresh's own, and
+/// once outside it is rebuilt at its usual ceiling. The plan funds to its cap, so the
+/// guardian's balance is what moves the amount.
+#[tokio::test]
+async fn refreshes_chain_against_the_original_cap_only() {
+    let f = fixture().await;
+    let held = U256::from(10u64.pow(14));
+    let step = U256::from(10u64.pow(13));
+    {
+        let mut rpc = f.rpc.lock().unwrap();
+        rpc.root = B256::ZERO;
+        rpc.guardian_balance = Some(held);
+    }
+    fresh_plan(&f).await;
+    let approved = expire_latest(&f);
+    let cap0 = reserve_at(2 * GWEI) - held;
+    assert_eq!(latest_review(&f).amount, cap0);
+
+    // The guardian gains a little; gas is unchanged. The refresh needs less, keeps the revision
+    // and shows the cap it really uses, with the approved one beside it.
+    f.rpc.lock().unwrap().guardian_balance = Some(held + step);
+    let first = f.service.protection_plan(f.identity.clone()).await.unwrap();
+    assert_eq!(first["revision"], json!(approved), "{first}");
+    assert_eq!(
+        first["fundingCapBaseUnits"],
+        json!((cap0 - step).to_string())
+    );
+    assert_eq!(first["approvedCapBaseUnits"], json!(cap0.to_string()));
+    let r1 = latest_review(&f);
+    assert_eq!(r1.amount, cap0 - step);
+    assert!(
+        r1.amount_cap.unwrap() < cap0,
+        "the refresh's own cap is smaller"
+    );
+
+    // Back where it was, with gas higher but under the ceiling: past the
+    // first refresh's own cap, within the original. Still the same approval.
+    expire_latest(&f);
+    {
+        let mut rpc = f.rpc.lock().unwrap();
+        rpc.guardian_balance = Some(held);
+        rpc.gas_price = 19 * GWEI / 10;
+    }
+    let second = f.service.protection_plan(f.identity.clone()).await.unwrap();
+    assert_eq!(second["revision"], json!(approved), "{second}");
+    assert_eq!(latest_review(&f).amount, cap0);
+
+    // The guardian spends: past the original cap. A new review, at its
+    // usual ceiling, not approved, nothing sent.
+    expire_latest(&f);
+    f.rpc.lock().unwrap().guardian_balance = Some(held - step);
+    let third = f.service.protection_plan(f.identity.clone()).await.unwrap();
+    let r3 = latest_review(&f);
+    assert!(r3.amount > cap0);
+    assert_ne!(third["revision"], json!(approved), "{third}");
+    assert_eq!(third["approved"], false);
+    assert_eq!(r3.gas_price, 2 * 19 * GWEI / 10);
+    assert!(f.rpc.lock().unwrap().sends.is_empty());
+}
+
+/// The fixture on Base, where the fee includes the data fee the fee oracle
+/// reports (doubled in a plan's budget) and that fee moves every block.
+async fn base_fixture(l1_fee: U256) -> Fixture {
+    let mut f = fixture().await;
+    let url = f.ctx.settings.rpc_urls["mainnet"].clone();
+    f.ctx.settings.rpc_urls.insert("base".into(), url);
+    f.ctx.settings.machines.get_mut("demo").unwrap().chain = "base".into();
+    f.ctx.providers = crate::chain::Providers::from_settings(&f.ctx.settings)
+        .await
+        .unwrap();
+    f.identity.expected_chain_id = 8453;
+    {
+        let mut rpc = f.rpc.lock().unwrap();
+        rpc.chain_id = 8453;
+        rpc.root = B256::ZERO;
+        rpc.l1_fee = l1_fee;
+    }
+    f.apply_context();
+    f
+}
+
+/// Approved, then 58 s later the gas price was 0.16 % higher and Base's data fee a little
+/// higher: under the same approval the refresh keeps the reviewed gas ceiling and fee budget, so
+/// it goes ahead: the same revision, one transfer, within the disclosed cap.
+#[tokio::test]
+async fn a_small_gas_and_data_fee_rise_on_base_keeps_the_approval() {
+    let l1 = U256::from(10u64.pow(9));
+    let f = base_fixture(l1).await;
+    let approved = fresh_plan(&f).await;
+    let reviewed = latest_review(&f);
+    let cap = reviewed.amount_cap.unwrap();
+    assert_eq!(reviewed.chain, "base");
+    assert_eq!(
+        reviewed.fee,
+        U256::from(21_000u64) * U256::from(2 * GWEI) + l1 * U256::from(2u64),
+        "the budget doubles the data fee"
+    );
+    {
+        let mut rpc = f.rpc.lock().unwrap();
+        rpc.gas_price = GWEI + GWEI * 16 / 10_000;
+        rpc.l1_fee = l1 + l1 / U256::from(100u64);
+        rpc.revert_sends = true;
+    }
+    let answer = f.recover(approved).await.unwrap();
+    assert_eq!(answer["revision"], json!(approved), "{answer}");
+    let sends = f.rpc.lock().unwrap().sends.clone();
+    assert_eq!(sends.len(), 1, "{answer}");
+    use alloy::eips::Decodable2718 as _;
+    let tx = alloy::consensus::TxEnvelope::decode_2718(&mut sends[0].as_ref()).unwrap();
+    assert!(tx.value() <= cap, "never above the disclosed cap");
+    assert_eq!(tx.gas_price(), Some(GWEI + GWEI * 16 / 10_000));
+}
+
+/// Re-approved, then the price ticked up 0.16 % while the guardian's need fell (it now holds a
+/// little), and Base's data fee rose a little. The refresh stays under the same approval: the
+/// amount is lower, and the fee budget is the reviewed one.
+#[tokio::test]
+async fn a_price_tick_with_a_lower_amount_stays_under_the_approval() {
+    let l1 = U256::from(10u64.pow(9));
+    let mut f = base_fixture(l1).await;
+    let approved = fresh_plan(&f).await;
+    let reviewed = latest_review(&f);
+    let held = U256::from(10u64.pow(12));
+    {
+        let mut rpc = f.rpc.lock().unwrap();
+        rpc.gas_price = GWEI + GWEI * 16 / 10_000;
+        rpc.guardian_balance = Some(held);
+        rpc.l1_fee = l1 + l1 / U256::from(100u64);
+    }
+    f.ctx.settings.mcp.execution_paused = true;
+    f.apply_context();
+    let answer = f.recover(approved).await.unwrap();
+    assert_eq!(answer["revision"], json!(approved), "{answer}");
+    assert_eq!(answer["approved"], true, "{answer}");
+    let reason = answer["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("unpaused"),
+        "reached the send step: {reason}"
+    );
+    let (_, record) = latest(&f.ctx, &f.identity).unwrap().unwrap();
+    assert_eq!(consent_revision(&record).unwrap(), approved);
+    assert!(record.review.amount < reviewed.amount);
+    assert!(record.review.amount <= reviewed.amount_cap.unwrap());
+    assert_eq!(
+        record.review.gas_price, reviewed.gas_price,
+        "the reviewed ceiling"
+    );
+    assert!(
+        record.review.fee <= reviewed.fee,
+        "within the reviewed budget"
+    );
+    assert!(f.rpc.lock().unwrap().sends.is_empty());
+}
+
+/// Base's data fee past the whole reviewed budget is a real fee rise: a new
+/// review, nothing sent, and the agent is told the fees moved.
+#[tokio::test]
+async fn a_data_fee_past_the_reviewed_budget_asks_again_and_says_fees_moved() {
+    let l1 = U256::from(10u64.pow(9));
+    let f = base_fixture(l1).await;
+    let approved = fresh_plan(&f).await;
+    let reviewed = latest_review(&f);
+    // Today's fee, counted once, is one wei over the reviewed budget.
+    let execution = U256::from(21_000u64) * U256::from(2 * GWEI);
+    f.rpc.lock().unwrap().l1_fee = reviewed.fee - execution + U256::from(1u64);
+    let answer = f.recover(approved).await.unwrap();
+    assert_ne!(answer["revision"], json!(approved), "{answer}");
+    assert_eq!(answer["approved"], false);
+    let next = answer["next"].as_str().unwrap();
+    assert!(
+        next.starts_with("Network fees moved beyond what the user approved"),
+        "{next}"
+    );
+    assert!(next.contains("after they approve it"), "{next}");
+    assert!(f.rpc.lock().unwrap().sends.is_empty());
+}
+
+/// Gas past the reviewed ceiling still needs a new approval, says the fees
+/// moved, and the new plan is priced at its usual ceiling.
+#[tokio::test]
+async fn gas_past_the_reviewed_ceiling_asks_again_and_says_fees_moved() {
+    let f = base_fixture(U256::from(10u64.pow(9))).await;
+    let approved = fresh_plan(&f).await;
+    let reviewed = latest_review(&f);
+    f.rpc.lock().unwrap().gas_price = reviewed.gas_price + 1;
+    let answer = f.recover(approved).await.unwrap();
+    assert_ne!(answer["revision"], json!(approved), "{answer}");
+    assert_eq!(answer["approved"], false);
+    assert!(
+        answer["next"]
+            .as_str()
+            .unwrap()
+            .starts_with("Network fees moved"),
+        "{answer}"
+    );
+    assert_eq!(latest_review(&f).gas_price, 2 * (reviewed.gas_price + 1));
+    assert!(f.rpc.lock().unwrap().sends.is_empty());
+}
+
+/// Through enable, a fee budget above the original's asks again.
+#[tokio::test]
+async fn a_higher_fee_budget_asks_again_through_enable() {
+    let f = fixture().await;
+    f.rpc.lock().unwrap().root = B256::ZERO;
+    fresh_plan(&f).await;
+    let (_, mut record) = latest(&f.ctx, &f.identity).unwrap().unwrap();
+    record.review.fee -= U256::from(1u64);
+    let approved = f.seed(&record);
+    f.rpc.lock().unwrap().gas_price = 3 * GWEI / 2;
+    let answer = f.recover(approved).await.unwrap();
+    assert_ne!(answer["revision"], json!(approved), "{answer}");
+    assert_eq!(answer["approved"], false);
+    assert!(
+        answer["next"]
+            .as_str()
+            .unwrap()
+            .contains("after they approve it"),
+        "{answer}"
+    );
+    assert!(f.rpc.lock().unwrap().sends.is_empty());
+}
+
+/// Through enable, a guardian balance drop that pushes the amount past the original cap asks
+/// again, and the new review is priced at its usual ceiling rather than the old one.
+#[tokio::test]
+async fn a_balance_drop_past_the_cap_asks_again_at_the_usual_ceiling() {
+    let f = fixture().await;
+    let held = U256::from(2 * 10u64.pow(14));
+    {
+        let mut rpc = f.rpc.lock().unwrap();
+        rpc.root = B256::ZERO;
+        rpc.guardian_balance = Some(held);
+    }
+    let approved = fresh_plan(&f).await;
+    {
+        let mut rpc = f.rpc.lock().unwrap();
+        rpc.guardian_balance = None;
+        rpc.gas_price = 19 * GWEI / 10;
+    }
+    // With the balance kept this would fit: reserve at 1.9 gwei less the
+    // balance is under the cap. Without it, it does not.
+    assert!(reserve_at(19 * GWEI / 10) - held <= reserve_at(2 * GWEI) - held);
+    assert!(reserve_at(19 * GWEI / 10) > reserve_at(2 * GWEI) - held);
+    let answer = f.recover(approved).await.unwrap();
+    assert_ne!(answer["revision"], json!(approved), "{answer}");
+    assert_eq!(answer["approved"], false);
+    assert!(
+        answer["next"]
+            .as_str()
+            .unwrap()
+            .starts_with("The guardian now needs more than the funding cap"),
+        "gas was within the ceiling; the guardian's need moved: {answer}"
+    );
+    assert_eq!(latest_review(&f).gas_price, 2 * 19 * GWEI / 10);
+    assert!(f.rpc.lock().unwrap().sends.is_empty());
+}
+
+/// The plan was reviewed at the headroom amount, then the agent wallet spent a little. One wei
+/// short of paying it, its fee and its own reserve, enabling refreshes under the same approval
+/// to plain funding and sends that; it never asks the owner to fund the agent wallet.
+#[tokio::test]
+async fn an_agent_wallet_one_wei_short_falls_back_and_never_asks_the_owner() {
+    let f = fixture().await;
+    f.rpc.lock().unwrap().root = B256::ZERO;
+    let approved = fresh_plan(&f).await;
+    let review = latest_review(&f);
+    assert_eq!(
+        review.amount,
+        reserve_at(2 * GWEI),
+        "reviewed with headroom"
+    );
+    let operator_reserve = crate::setup::gas_floor_wei(crate::setup::GasRole::Operator, GWEI);
+    {
+        let mut rpc = f.rpc.lock().unwrap();
+        rpc.operator_balance =
+            Some(review.amount + review.fee + operator_reserve - U256::from(1u64));
+        rpc.revert_sends = true;
+    }
+    let answer = f.recover(approved).await.unwrap();
+    assert!(
+        !answer.to_string().contains("Fund the operator"),
+        "{answer}"
+    );
+    assert_eq!(
+        answer["revision"],
+        json!(approved),
+        "same approval: {answer}"
+    );
+    let sends = f.rpc.lock().unwrap().sends.clone();
+    assert_eq!(sends.len(), 1, "{answer}");
+    use alloy::eips::Decodable2718 as _;
+    let tx = alloy::consensus::TxEnvelope::decode_2718(&mut sends[0].as_ref()).unwrap();
+    assert_eq!(
+        tx.value(),
+        reserve_at(GWEI),
+        "plain funding, within the approval"
+    );
+}
+
+/// A cap from a review at a much higher price: under the same approval the cap follows gas down
+/// to the reserve at twice today's price, shown with the approved cap beside it; gas rising
+/// again brings it back to, never past, the approved cap; and past the approved ceiling it
+/// needs a new approval. Nothing is sent.
+#[tokio::test]
+async fn the_cap_falls_with_gas_and_never_rises_past_the_approved_one() {
+    let f = fixture().await;
+    f.rpc.lock().unwrap().root = B256::ZERO;
+    fresh_plan(&f).await;
+    let approved = expire_latest(&f);
+    let cap0 = reserve_at(2 * GWEI);
+    assert_eq!(latest_review(&f).amount_cap, Some(cap0));
+
+    // Gas falls to a quarter: the cap is the reserve at twice today's price.
+    f.rpc.lock().unwrap().gas_price = GWEI / 4;
+    let low = f.service.protection_plan(f.identity.clone()).await.unwrap();
+    assert_eq!(low["revision"], json!(approved), "same approval: {low}");
+    let cap_low = reserve_at(GWEI / 2);
+    assert!(cap_low < cap0);
+    assert_eq!(
+        low["fundingCapBaseUnits"],
+        json!(cap_low.to_string()),
+        "{low}"
+    );
+    assert_eq!(
+        low["approvedCapBaseUnits"],
+        json!(cap0.to_string()),
+        "{low}"
+    );
+    let r = latest_review(&f);
+    assert_eq!(r.gas_price, GWEI / 2, "the ceiling fell with gas");
+    assert!(r.amount <= cap_low);
+
+    // Gas rises again within the approved ceiling: back to the approved
+    // cap, never above it, and no second figure.
+    expire_latest(&f);
+    f.rpc.lock().unwrap().gas_price = 19 * GWEI / 10;
+    let back = f.service.protection_plan(f.identity.clone()).await.unwrap();
+    assert_eq!(back["revision"], json!(approved), "{back}");
+    assert_eq!(back["fundingCapBaseUnits"], json!(cap0.to_string()));
+    assert!(back.get("approvedCapBaseUnits").is_none(), "{back}");
+    assert_eq!(
+        latest_review(&f).gas_price,
+        2 * GWEI,
+        "never past the approved ceiling"
+    );
+
+    // Past the approved ceiling: a new review that needs a new approval.
+    expire_latest(&f);
+    f.rpc.lock().unwrap().gas_price = 5 * GWEI / 2;
+    let high = f.service.protection_plan(f.identity.clone()).await.unwrap();
+    assert_ne!(high["revision"], json!(approved), "{high}");
+    assert_eq!(high["approved"], false);
+    assert!(high.get("approvedCapBaseUnits").is_none(), "{high}");
+    assert_eq!(latest_review(&f).gas_price, 5 * GWEI);
+    assert!(f.rpc.lock().unwrap().sends.is_empty());
+}
+
+/// Through enable, after gas fell, the refresh stays under the approval and sends one transfer
+/// within the lower cap, signed at today's bid; never more than the approved cap.
+#[tokio::test]
+async fn after_gas_falls_enable_sends_within_the_lower_cap() {
+    let f = fixture().await;
+    f.rpc.lock().unwrap().root = B256::ZERO;
+    let approved = fresh_plan(&f).await;
+    {
+        let mut rpc = f.rpc.lock().unwrap();
+        rpc.gas_price = GWEI / 4;
+        rpc.revert_sends = true;
+    }
+    let answer = f.recover(approved).await.unwrap();
+    assert_eq!(answer["revision"], json!(approved), "{answer}");
+    let sends = f.rpc.lock().unwrap().sends.clone();
+    assert_eq!(sends.len(), 1, "{answer}");
+    use alloy::eips::Decodable2718 as _;
+    let tx = alloy::consensus::TxEnvelope::decode_2718(&mut sends[0].as_ref()).unwrap();
+    assert!(tx.value() <= reserve_at(GWEI / 2), "within the lower cap");
+    assert!(tx.value() < reserve_at(2 * GWEI));
+    assert_eq!(tx.gas_price(), Some(GWEI / 4), "signed at the bid");
+}
+
+/// The disclosed cap is the cap a refresh really uses, never above the approved one; with
+/// nothing of its own to send it is the approved one.
+#[test]
+fn the_effective_cap_never_exceeds_the_approved_cap() {
+    let mut original = latest_review_stub();
+    original.amount_cap = Some(U256::from(100u64));
+    let o = Some(&original);
+    assert_eq!(
+        effective_cap(o, Some(U256::from(40u64))),
+        Some(U256::from(40u64))
+    );
+    assert_eq!(
+        effective_cap(o, Some(U256::from(100u64))),
+        Some(U256::from(100u64))
+    );
+    assert_eq!(
+        effective_cap(o, Some(U256::from(101u64))),
+        Some(U256::from(100u64))
+    );
+    assert_eq!(effective_cap(o, None), Some(U256::from(100u64)));
+    assert_eq!(
+        effective_cap(None, Some(U256::from(7u64))),
+        Some(U256::from(7u64))
+    );
+    assert_eq!(effective_cap(None, None), None);
+}
+
+fn latest_review_stub() -> Review {
+    Review {
+        identity: Identity {
+            safe: "demo".into(),
+            expected_safe: Address::repeat_byte(1),
+            expected_chain_id: 1,
+        },
+        module: Address::repeat_byte(2),
+        chain: "mainnet".into(),
+        operator: Address::repeat_byte(4),
+        guardian: Address::repeat_byte(3),
+        native_symbol: "ETH".into(),
+        source: Source::OperatorNative {
+            plan_id: B256::repeat_byte(1),
+        },
+        amount: U256::from(1u64),
+        operator_balance: U256::from(10u64.pow(18)),
+        reserve: U256::from(1u64),
+        shortfall: U256::ZERO,
+        fee: U256::from(1u64),
+        gas_price: 2,
+        gas_bid: Some(1),
+        steps: vec![],
+        issued_at: 1,
+        expires_at: 2,
+        reason: String::new(),
+        amount_cap: None,
+    }
+}
+
+/// An unreadable gas price (here zero) never sizes a cap: the refresh fails closed, the
+/// approved plan and its cap stand, and enable sends nothing.
+#[tokio::test]
+async fn an_unreadable_gas_price_keeps_the_approved_cap() {
+    let f = fixture().await;
+    f.rpc.lock().unwrap().root = B256::ZERO;
+    fresh_plan(&f).await;
+    let approved = expire_latest(&f);
+    let cap0 = reserve_at(2 * GWEI);
+    f.rpc.lock().unwrap().gas_price = 0;
+    let why = f
+        .service
+        .protection_plan(f.identity.clone())
+        .await
+        .unwrap_err();
+    assert!(why.contains("gas price"), "{why}");
+    let (current, record) = latest(&f.ctx, &f.identity).unwrap().unwrap();
+    assert_eq!(current, approved, "the approved plan stands");
+    assert_eq!(record.review.amount_cap, Some(cap0));
+    assert!(f.recover(approved).await.is_err());
+    assert!(f.rpc.lock().unwrap().sends.is_empty());
+}

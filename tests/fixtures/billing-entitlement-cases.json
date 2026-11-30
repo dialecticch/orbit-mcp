@@ -1,0 +1,334 @@
+{
+  "status": "prepared_not_run",
+  "source_contract": "CURATOR-BILLING-CONTRACT.md",
+  "fixture_classification": "Synthetic issuer-response fixtures matching inspected response shape; no authentic key/payment/grant issuance",
+  "expected_safe": "0x0000000000000000000000000000000000000033",
+  "cases": [
+    {
+      "id": "grant_only_pro_null_index",
+      "fresh_billing_response": {
+        "subscriber": "disposable-review",
+        "mode": "onchain",
+        "payment_judging": null,
+        "safe": "0x0000000000000000000000000000000000000033",
+        "indexed_as_of": null,
+        "effective_tier": {
+          "id": "pro",
+          "rank": 2,
+          "paid_rank": null,
+          "granted_rank": 2
+        },
+        "layers": []
+      },
+      "required_tier": "pro",
+      "expected_entitled": true,
+      "known_pending_payment": false,
+      "assert": "Fresh authenticated Safe-bound GET permits grant access; no paid-settlement claim or charge prompt."
+    },
+    {
+      "id": "expired_grant_fresh_get",
+      "fresh_billing_response": {
+        "subscriber": "disposable-review",
+        "mode": "onchain",
+        "payment_judging": null,
+        "safe": "0x0000000000000000000000000000000000000033",
+        "indexed_as_of": null,
+        "effective_tier": {
+          "id": "free",
+          "rank": 0,
+          "paid_rank": null,
+          "granted_rank": 0
+        },
+        "layers": []
+      },
+      "required_tier": "pro",
+      "expected_entitled": false,
+      "known_pending_payment": false,
+      "assert": "Install fetch must replace earlier grant UI picture; grant expiry evaluated server-side, not cached through expiry."
+    },
+    {
+      "id": "lag_retained_paid",
+      "fresh_billing_response": {
+        "subscriber": "disposable-review",
+        "mode": "onchain",
+        "payment_judging": true,
+        "safe": "0x0000000000000000000000000000000000000033",
+        "indexed_as_of": "2026-08-07T00:00:00Z",
+        "effective_tier": {
+          "id": "pro",
+          "rank": 2,
+          "paid_rank": 2,
+          "granted_rank": 0
+        },
+        "layers": [
+          {
+            "tier": "pro",
+            "rank": 2,
+            "state": "lapsed",
+            "entitled": true,
+            "last_payment_at": "2026-07-01T00:00:00Z",
+            "next_payment_due": "2026-08-01T00:00:00Z",
+            "paid_until": "2026-08-08T00:00:00Z",
+            "paid_terms": {
+              "amount": "1000000",
+              "currency": "USDC",
+              "chain_id": 8453,
+              "receiver": "0x0000000000000000000000000000000000000044",
+              "period_s": 2678400,
+              "grace_s": 604800
+            }
+          }
+        ]
+      },
+      "required_tier": "pro",
+      "expected_entitled": true,
+      "known_pending_payment": false,
+      "assert": "Old index precedes deadline; explicit entitled=true retains access. No generic index TTL and no new-payment settlement claim."
+    },
+    {
+      "id": "fully_lapsed",
+      "fresh_billing_response": {
+        "subscriber": "disposable-review",
+        "mode": "onchain",
+        "payment_judging": true,
+        "safe": "0x0000000000000000000000000000000000000033",
+        "indexed_as_of": "2026-09-12T00:00:00Z",
+        "effective_tier": {
+          "id": "free",
+          "rank": 0,
+          "paid_rank": null,
+          "granted_rank": 0
+        },
+        "layers": [
+          {
+            "tier": "pro",
+            "rank": 2,
+            "state": "lapsed",
+            "entitled": false,
+            "last_payment_at": "2026-07-01T00:00:00Z",
+            "next_payment_due": "2026-08-01T00:00:00Z",
+            "paid_until": "2026-08-08T00:00:00Z",
+            "paid_terms": {
+              "amount": "1000000",
+              "currency": "USDC",
+              "chain_id": 8453,
+              "receiver": "0x0000000000000000000000000000000000000044",
+              "period_s": 2678400,
+              "grace_s": 604800
+            }
+          }
+        ]
+      },
+      "required_tier": "pro",
+      "expected_entitled": false,
+      "known_pending_payment": false,
+      "assert": "Fresh valid below-tier result; absence of access distinct from failed read."
+    },
+    {
+      "id": "lapsed_with_known_pending_payment",
+      "fresh_billing_response": {
+        "subscriber": "disposable-review",
+        "mode": "onchain",
+        "payment_judging": true,
+        "safe": "0x0000000000000000000000000000000000000033",
+        "indexed_as_of": "2026-09-12T00:00:00Z",
+        "effective_tier": {
+          "id": "free",
+          "rank": 0,
+          "paid_rank": null,
+          "granted_rank": 0
+        },
+        "layers": [
+          {
+            "tier": "pro",
+            "rank": 2,
+            "state": "lapsed",
+            "entitled": false,
+            "last_payment_at": "2026-07-01T00:00:00Z",
+            "next_payment_due": "2026-08-01T00:00:00Z",
+            "paid_until": "2026-08-08T00:00:00Z",
+            "paid_terms": {
+              "amount": "1000000",
+              "currency": "USDC",
+              "chain_id": 8453,
+              "receiver": "0x0000000000000000000000000000000000000044",
+              "period_s": 2678400,
+              "grace_s": 604800
+            }
+          }
+        ]
+      },
+      "required_tier": "pro",
+      "expected_entitled": false,
+      "known_pending_payment": true,
+      "assert": "Reconcile known transaction/collection before any repayment prompt; status navigation never collects."
+    },
+    {
+      "id": "basic_not_pro",
+      "fresh_billing_response": {
+        "subscriber": "disposable-review",
+        "mode": "onchain",
+        "payment_judging": true,
+        "safe": "0x0000000000000000000000000000000000000033",
+        "indexed_as_of": null,
+        "effective_tier": {
+          "id": "basic",
+          "rank": 1,
+          "paid_rank": 1,
+          "granted_rank": 0
+        },
+        "layers": [
+          {
+            "tier": "basic",
+            "rank": 1,
+            "state": "current",
+            "entitled": true,
+            "last_payment_at": "2026-07-01T00:00:00Z",
+            "next_payment_due": "2026-08-01T00:00:00Z",
+            "paid_until": "2026-08-08T00:00:00Z",
+            "paid_terms": {
+              "amount": "1000000",
+              "currency": "USDC",
+              "chain_id": 8453,
+              "receiver": "0x0000000000000000000000000000000000000044",
+              "period_s": 2678400,
+              "grace_s": 604800
+            }
+          }
+        ]
+      },
+      "required_tier": "pro",
+      "expected_entitled": false,
+      "known_pending_payment": false,
+      "assert": "Current Basic cannot satisfy required Pro."
+    },
+    {
+      "id": "wrong_safe",
+      "fresh_billing_response": {
+        "subscriber": "disposable-review",
+        "mode": "onchain",
+        "payment_judging": null,
+        "safe": "0x0000000000000000000000000000000000000044",
+        "indexed_as_of": null,
+        "effective_tier": {
+          "id": "pro",
+          "rank": 2,
+          "paid_rank": null,
+          "granted_rank": 2
+        },
+        "layers": []
+      },
+      "required_tier": "pro",
+      "expected_entitled": false,
+      "known_pending_payment": false,
+      "assert": "Refuse/unverified; malformed modern metadata cannot fall back to legacy layer-only acceptance."
+    },
+    {
+      "id": "null_safe",
+      "fresh_billing_response": {
+        "subscriber": "disposable-review",
+        "mode": "onchain",
+        "payment_judging": null,
+        "safe": null,
+        "indexed_as_of": null,
+        "effective_tier": {
+          "id": "pro",
+          "rank": 2,
+          "paid_rank": null,
+          "granted_rank": 2
+        },
+        "layers": []
+      },
+      "required_tier": "pro",
+      "expected_entitled": false,
+      "known_pending_payment": false,
+      "assert": "Refuse/unverified; malformed modern metadata cannot fall back to legacy layer-only acceptance."
+    },
+    {
+      "id": "id_rank_mismatch",
+      "fresh_billing_response": {
+        "subscriber": "disposable-review",
+        "mode": "onchain",
+        "payment_judging": null,
+        "safe": "0x0000000000000000000000000000000000000033",
+        "indexed_as_of": null,
+        "effective_tier": {
+          "id": "basic",
+          "rank": 2,
+          "paid_rank": null,
+          "granted_rank": 2
+        },
+        "layers": []
+      },
+      "required_tier": "pro",
+      "expected_entitled": false,
+      "known_pending_payment": false,
+      "assert": "Refuse/unverified; malformed modern metadata cannot fall back to legacy layer-only acceptance."
+    },
+    {
+      "id": "split_mismatch",
+      "fresh_billing_response": {
+        "subscriber": "disposable-review",
+        "mode": "onchain",
+        "payment_judging": null,
+        "safe": "0x0000000000000000000000000000000000000033",
+        "indexed_as_of": null,
+        "effective_tier": {
+          "id": "pro",
+          "rank": 2,
+          "paid_rank": null,
+          "granted_rank": 0
+        },
+        "layers": []
+      },
+      "required_tier": "pro",
+      "expected_entitled": false,
+      "known_pending_payment": false,
+      "assert": "Refuse/unverified; malformed modern metadata cannot fall back to legacy layer-only acceptance."
+    },
+    {
+      "id": "malformed_modern",
+      "fresh_billing_response": {
+        "subscriber": "disposable-review",
+        "mode": "onchain",
+        "payment_judging": null,
+        "safe": "0x0000000000000000000000000000000000000033",
+        "indexed_as_of": null,
+        "effective_tier": "pro",
+        "layers": []
+      },
+      "required_tier": "pro",
+      "expected_entitled": false,
+      "known_pending_payment": false,
+      "assert": "Refuse/unverified; malformed modern metadata cannot fall back to legacy layer-only acceptance."
+    },
+    {
+      "id": "paid_rank_without_entitled_layer",
+      "fresh_billing_response": {
+        "subscriber": "disposable-review",
+        "mode": "onchain",
+        "payment_judging": null,
+        "safe": "0x0000000000000000000000000000000000000033",
+        "indexed_as_of": null,
+        "effective_tier": {
+          "id": "pro",
+          "rank": 2,
+          "paid_rank": 2,
+          "granted_rank": 0
+        },
+        "layers": []
+      },
+      "required_tier": "pro",
+      "expected_entitled": false,
+      "known_pending_payment": false,
+      "assert": "Reported paid rank must agree with layer entitlement evidence."
+    }
+  ],
+  "transport_cases": [
+    "Fresh mutation-time issuer-authenticated GET, not prior UI cache, authorizes install",
+    "Failed/nonJSON/missing read => unverified, never unpaid",
+    "Free package is not gated on obtaining paid billing picture",
+    "Pending collection response/transaction reconciled separately from entitlement; no repeat collect from GET/navigation"
+  ],
+  "unit_limit": "Shared predicate checks can use these fixtures; mutation-time fresh GET and frontend states need integration coverage after fixed candidate. No generic indexed_as_of TTL; access does not prove payment settlement."
+}

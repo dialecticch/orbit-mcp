@@ -1,0 +1,220 @@
+{
+  "$comment": "PROPOSED, NOT RATIFIED. policy-35, 2026-08-26, against Kit-core's five pre-stated countersign constraints. Lands as `testdata/wizard-driver-contract/envelope.json`, a SIBLING of samples.json — see `$why_a_sibling_file` below. samples.json says what a RAIL looks like. This file says what the ENDPOINT ANSWERS, and that is a different question: an endpoint has true answers a rail has no way to express ('nothing has started on this chain', 'I could not look'), and a consumer has outcomes the endpoint can never send ('you did not reach me'). Ratification is field by field: Kit-core countersigns or contests, the CTO arbitrates.",
+
+  "$why_a_sibling_file": "Two reasons, and the second is mechanical. (1) samples.json is already ratified and consumed at a pinned head by three suites; a new block inside it re-opens a settled file for an unsettled question. (2) samples.json's kind-derivation scans RECURSIVELY for the key `kind` and PANICS on one it has no variant for. An envelope tagged `kind` inside that file would be collected as a status kind and panic the very suite whose job is to notice the contract moving — a true alarm about a false fact. This file therefore tags on `outcome`, never `kind`, so `kind` keeps meaning exactly one thing across the whole contract. That is not fastidiousness: it is the same rule that renamed `active_stage_id` to `current_stage_id` because it shared a word with `status.kind: \"active\"` and meant something else.",
+
+  "endpoint": {
+    "$comment": "THE PATH IS CONTRACT, NOT CONFIGURATION (Kit-core's constraint 5). The reason is that two of this file's six outcomes are statements about REACHING Orbit, and those statements are only meaningful if there is exactly one right place to ask. If the path were configurable, the honest reading of `malformed` would always be 'Orbit is broken OR you are asking the wrong door', and a reader's first move would be to doubt their config rather than Orbit — at which point the outcome distinguishes nothing and Orbit's real bug hides behind a shrug. One path, declared here, asserted by the endpoint's own route test and by the adapter's fetch.",
+    "method": "GET",
+    "path": "/api/onboarding/rail",
+    "$path_placement": "Under `/api/` beside the console's other JSON reads, and mounted from the owner server's ROUTES table (`src/owner/mod.rs`), which panics on a route with no handler and whose exposure test walks every row. A route that is not in that table cannot exist, so the path declared here and the path served are the same fact rather than two.",
+    "query": {
+      "chain": "REQUIRED. The config's chain key (`base`, `ethereum`), not a chain id — receipts are stored under `<state_dir>/quick-setup/<chain>/<state>.json`, so the chain NAME is the key the rail is actually built from."
+    },
+    "$why_chain_is_required_and_not_defaulted": "A rail that silently picks its own chain is this project's own worst defect, already observed once: onboarding recommended quick-setup for an existing Safe, and on Base it SUCCEEDED SILENTLY and made a second operator-owned Safe. A wizard that renders a Base rail while the reader believes they are looking at Ethereum is the same failure with a nicer font. The caller names the chain, and — separately and always — the answer states which chain it is about, so the two can be compared instead of assumed.",
+    "$a_request_naming_no_chain": "RULED BY KIT-CORE 2026-08-26, recorded here so the hole is a decision rather than an oversight. A request that names no chain is answered HTTP 400 with a body that deliberately does NOT parse as an envelope, so the envelope vocabulary cannot express \"you named no chain\" at all. That is a genuine gap and it stays one. THE REASON: this file's subject is ANSWERS ABOUT A SETUP, and a request with no chain is not a wrong answer — it is a malformed QUESTION. Giving it an outcome would put a token in a closed vocabulary that no reader can act on and that no consumer can produce (every consumer sends a chain; the SPA's is in the URL it was opened with), which is a check that cannot fail one layer up from the block that keeps removing them. The boundary between \"malformed question\" and \"honest answer\" is HTTP's, and it is left there on purpose. If a caller ever legitimately cannot name a chain, this is a post-tag round and the outcome gets proposed with the case that needs it — not before.",
+    "exposure": "token_gated",
+    "$why_token_gated": "It reads privileged state: Safe addresses, the operator address, receipt detail, the state-dir path. The owner server's table defaults a new route to token-gated until someone declares otherwise AND the exposure test agrees, and nothing here argues for an exception.",
+    "success_status": 200,
+    "$why_always_200": "Every envelope the endpoint composes is a SUCCESSFUL answer about the setup's state — including `could_not_observe`, which is Orbit successfully reporting that it looked and could not see. If `could_not_observe` were a 503, then a 503 from an intervening proxy would be indistinguishable from Orbit's own considered answer, and the wizard would tell the reader 'retry' on behalf of an Orbit that never spoke. That is an accurate measurement of an adjacent thing presented as the answer, which is the failure this whole contract exists to remove.",
+    "$non_200_is_unreachable": "Any status other than 200 means the endpoint was not reached — something else answered. The consumer synthesizes `unreachable` and puts the status in `why`. This includes 404, which is the honest reading of a path that has moved: nothing at the contract's door.",
+    "$parse_failure_on_200_is_malformed": "A 200 whose body is not a valid envelope is `malformed`. The common real case is a dev server's SPA fallback returning index.html at an unmatched path, and the outcome is correct for it: something answered at this path and it was not Orbit."
+  },
+
+  "emitted_by": {
+    "$comment": "WHICH SIDE CAN PRODUCE WHICH OUTCOME. This block is not documentation; it is the mechanism behind Kit-core's constraint 1, and it is also this file's enumeration of the outcome vocabulary — one list doing both jobs, so there is no second description to drift. Both consumers assert that the union of these two lists EQUALS the set of `outcome` values exercised under `samples` below, in BOTH directions: an outcome declared but never exercised fails (which is exactly how `actor: kit` stayed invisible in samples.json), and one exercised but never declared fails too. The scan reads `samples` only, never `must_be_refused` — the refusals deliberately carry outcomes that must never be legal.",
+    "endpoint": [
+      "rail",
+      "not_started",
+      "could_not_observe",
+      "not_addressable",
+      "invalid_rail"
+    ],
+    "consumer_only": [
+      "unreachable",
+      "malformed"
+    ],
+    "$why_the_split_is_load_bearing": "`unreachable` and `malformed` are statements a thing cannot truthfully make about itself: a server that answers is not unreachable, and a machine cannot verdict its own unreadable output. Kit-core's ruling names `malformed` as honestly envelope-only for exactly that reason — no false symmetry. Left as prose, this would be a convention; as two lists it is checkable in three places. The endpoint's own suite asserts it can never emit a `consumer_only` outcome. The adapter asserts a `consumer_only` outcome ARRIVING OVER THE WIRE is refused (see `consumer_only_outcome_on_the_wire`). And both derive their switch from the union, so an outcome added here fails any consumer without a case for it.",
+    "$one_type_for_both_halves": "The split is about who may PRODUCE an outcome, never about who may RENDER one. All six are one closed vocabulary and one render switch, so the wizard has a single place that decides what the reader sees. Two types would give the surface two dialects for one idea and put the 'which kind of nothing is this' decision in the UI."
+  },
+
+  "$status_kind_and_outcome_are_different_words": "Deliberately. `status.kind` describes ONE STAGE inside a rail; `outcome` describes WHETHER THERE IS A RAIL AT ALL. They never nest ambiguously and they never share a token. Note in particular that `outcome: not_started` is not a louder `status.kind: pending`: `pending` is a stage inside a rail that exists, `not_started` is the answer that there is no rail on this chain yet.",
+
+  "$actor_is_samples_json_s_vocabulary_unchanged": "`kit | user | curator`, as declared in samples.json's `vocabularies.actor`. It is NOT re-declared here — a second copy of a closed vocabulary is precisely the two-producers-of-one-fact shape this contract keeps removing. Consumers assert instead that the actors exercised in this file are a SUBSET of that declaration, and that the set is non-empty. Subset, not equality, and that choice is now load-bearing rather than cautious: `curator` is declared in samples.json and is legitimately NOT exercised here, because when a rail cannot be built at all the counterparty is not yet involved in anything.",
+
+  "$the_actor_test": "RULED 2026-08-26, and recorded as the TEST rather than as its instances, because two worked examples are what a reader has to generalise from and generalising is where this vocabulary has already gone wrong once. **`actor` names the party whose move can change the answer.** `user` when the reader can act — their config, their file, their provider. `curator` when only the counterparty side can — the Safe transaction service has not indexed a Safe, and neither the reader nor Orbit can make it. `kit` when Orbit's own code is the defect. This is the principle the field was admitted under in the first place ('an error without an actor sends everyone to read logs'), and it is what `error_without_an_actor` below is protecting.",
+
+  "actor_by_outcome": {
+    "$comment": "WHICH ERROR OUTCOMES HAVE A CONSTANT ACTOR AND WHICH MEASURE ONE. A named actor here is a constant, said out loud rather than left to pass for an observation; consumers assert each such sample's `actor` equals its entry. A `null` entry means the actor is a REAL MEASUREMENT for that outcome, the assertion does not apply, and the samples must exercise it more than once — which is the point at which the field earns its place. Kit-core's contest is what put `malformed` in the second group: I had called it constant `kit`, and the counter-example was one block away in my own text (`$parse_failure_on_200_is_malformed` says the common case is a dev-server fallback — 'something answered and it was not Orbit', which under the ruled test is the reader's wrong door and the reader's move). Attributing that to `kit` sends someone to file an Orbit bug for a misconfigured port.",
+    "could_not_observe": "user",
+    "not_addressable": "user",
+    "invalid_rail": "kit",
+    "unreachable": "user",
+    "malformed": null,
+    "$malformed_is_measured_from_the_body_never_guessed": "Required by the CTO alongside the ruling, and it is the rule that keeps the measurement honest: each `malformed` sample's `why` must name the OBSERVABLE that grounds its actor. HTML served at an `/api/` path grounds `user` — something that is not Orbit answered. A JSON body missing `outcome` grounds `kit` — Orbit's own surface moved. The consumer assigns the actor from evidence it actually holds, never from a guess about whose fault it probably was.",
+    "$why_the_field_is_still_on_the_wire": "One outcome measures its actor and four do not, so the field is no longer derivable from the tag and the question I raised in the first draft — whether to drop it — is answered by the data rather than by preference. Carrying it uniformly also means the SPA has ONE error component reading one 'whose move' field instead of a per-outcome lookup each new consumer re-implements. The four constants stay declared above so nobody reads them as observations.",
+    "$why_no_curator_entry": "There is no envelope-level error whose move belongs to the counterparty: when a rail cannot be built at all, the Safe transaction service has not been asked for anything yet. `curator` is honest one layer DOWN, on a stage that genuinely stalls on that service — see `$could_not_observe_is_narrower_than_it_looks`. NOTE FOR THE RE-COUNTERSIGN: the first draft exercised `curator` here and this one does not, so the mechanical check 'all three actors used' will now read two of three. That is the SUBSET assertion doing its job rather than a regression, and it is why the assertion is a subset and not an equality — a choice that was cautious when I made it and is load-bearing now."
+  },
+
+  "$mirroring_stepverdict": "Ruled pre-draft and implemented here rather than invented: `could_not_observe` is StepVerdict::Unknown (we could not see; asking again may change the answer) and `not_started` is StepVerdict::NotDone (we saw, and nothing has happened; asking again will not change it — doing something will). These are the same pair at both layers and they get the same meaning. `not_addressable` mirrors the machine's OTHER existing word, `ChainSays::NotAddressable` — there is nothing here to ask — which is why restoring it costs no new vocabulary. `Contradicted` is deliberately NOT imported: at this layer there is no receipt and no chain to disagree, so the word would be borrowed for its shape and not its meaning. `malformed` has no analogue and honestly cannot: it is a statement about an envelope's own bytes, never a judgment about stage content.",
+
+  "$the_rail_bytes_are_never_restated": "Wherever a sample here needs a rail, it NAMES one in samples.json via `$rail_from: \"<block>/<name>\"` and the consumer resolves it before parsing. A copied rail would be a second copy of a ratified fact and would drift on the first edit to samples.json — the exact divergence the single-artifact rule exists to prevent. Resolution also proves the property the envelope must have: any samples.json payload embeds VERBATIM, byte for byte, so wrapping a rail cannot change it. Note `receipt: null` stays an explicit null inside the embedded rail, unchanged; see `$rail_is_a_variant_payload_not_a_field` for why the envelope's own `rail` key does not follow that rule.",
+
+  "$rail_is_a_variant_payload_not_a_field": "On outcomes other than `rail`, the `rail` key is ABSENT — not null. This looks like it contradicts the rail's own rule that `receipt` must be an explicit `null` and never an absent key, and it does not, for a reason worth stating rather than assuming. `receipt` is a field EVERY stage has, so an absent key makes 'no evidence yet' indistinguishable from 'this field does not exist'. `rail` is the payload OF A VARIANT: `outcome` has already said whether there is a rail, so a `null` beside `not_started` would be a second, weaker statement of a fact the tag already carries — and `not_started_carrying_a_rail` is a refusal precisely because two statements about one fact is the shape that lets a consumer pick the wrong one.",
+
+  "$could_not_observe_is_narrower_than_it_looks": "MEASURED AGAINST THE MACHINE, and it corrected my first draft, so the correction is recorded rather than quietly applied. I originally justified this outcome with an RPC timeout, a silent Safe transaction service, and an unreadable receipt file. **None of the three belongs here.** The gatherer already absorbs every one of them PER STAGE: an unreadable receipt becomes `StepVerdict::Unknown` for that stage and the loop continues, a chain with no provider produces a full rail of `Unknown` stages via `verdicts_without_provider`, and a tx-service that has not indexed a Safe becomes `ChainSays::Unreadable` for `proposer_set` alone. In all three cases a rail STILL BUILDS, and it carries the stage labels, the recorded inputs and the reader's own receipts. Promoting any of them to an envelope-level `could_not_observe` would replace a rail full of information with a one-line shrug — an accurate statement about one stage, presented as the answer about the whole setup, which is the failure this contract exists to remove. So the outcome is reserved for what genuinely precedes a rail: Orbit could not get far enough to build one. That is narrow, and narrow is correct. It is NOT vacuous — a config that will not parse reaches it — and it must not become vacuous, because the alternative for that case is a 500, read by the consumer as `unreachable`, telling a reader to restart a healthy server over a broken TOML.",
+
+  "samples": {
+    "rail_mid_run": {
+      "why": "The ordinary case: there is a rail, and the envelope adds exactly two things to it — which chain it is about, and the fact that this is a rail rather than one of the other five answers. Uses the adopted-Safe rail so that the embedding property is exercised against a SHORTENED stage list, not the maximal one.",
+      "payload": {
+        "outcome": "rail",
+        "chain": "base",
+        "$rail_from": "samples/mid_rail_entry_shortened"
+      }
+    },
+    "not_started_on_this_chain": {
+      "why": "StepVerdict::NotDone at the envelope layer, and the reason an empty rail is a REFUSAL one layer down: `stages: []` renders as a finished-looking page for a setup that has not started, so the endpoint may not say 'nothing yet' in the rail's own vocabulary. It says it here instead. `why` is mandatory because the machine knows something the wizard cannot guess — that it looked on THIS chain and found nothing — and that sentence is what separates 'you have not started' from 'you started somewhere else'.",
+      "payload": {
+        "outcome": "not_started",
+        "chain": "ethereum",
+        "why": "no quick-setup receipt exists for chain `ethereum` under Orbit's state directory, and no run is in flight"
+      }
+    },
+    "could_not_observe_config_unreadable": {
+      "why": "StepVerdict::Unknown at the envelope layer: Orbit could not get far enough to build a rail at all, so asking again after a fix may genuinely answer differently. Distinct from `not_started` in the one way that matters to a reader — one says do something, the other says the question could not be reached — and collapsing them would tell someone to start a setup that may already be half-built. Actor is `user` by the ruled test: it is their file, and only they can change the answer.",
+      "payload": {
+        "outcome": "could_not_observe",
+        "chain": "base",
+        "why": "Orbit's config could not be read, so no chain, operator or state directory could be resolved and no rail could be built: expected `=` after key at line 12",
+        "actor": "user"
+      }
+    },
+    "not_addressable_chain_not_configured": {
+      "why": "RESTORED after Kit-core's contest 2, which caught my stated fallback contradicting the definition it fell back to: I define `could_not_observe` twice as 'asking again may genuinely answer differently', and for a chain Orbit has never heard of, asking again NEVER answers differently. That is constraint 3's own boundary collapsing on the one case I had flagged as uncertain. The word is not invented — `ChainSays::NotAddressable` already exists in the machine and already means exactly this: there is nothing here to ask. Note what makes this a genuinely new answer rather than a fifth flavour of the same one: the endpoint gained a PARAMETER the in-process surface never had, so a caller can now name something that is not a thing here — a case the machine could not previously be asked. Distinct from `not_started` (a configured chain with no run yet: start it) and from `could_not_observe` (a configured chain Orbit could not look at: try again).",
+      "payload": {
+        "outcome": "not_addressable",
+        "chain": "polygon",
+        "why": "Orbit has no `[chains.polygon]`, so there is no chain to build a rail for — configure it and ask again",
+        "actor": "user"
+      }
+    },
+    "invalid_rail_caught_before_the_wire": {
+      "why": "Orbit built a rail and its own pre-emit check refused it. This outcome exists because of what happens WITHOUT it: the endpoint would 500, the consumer would read a non-200 as `unreachable`, and an Orbit bug would be reported to the reader as 'Orbit is not running' — sending them to restart a server that is working fine while the real defect goes unnamed. It is the honest counterpart to `malformed`, and the asymmetry is the point: one is a bad payload caught by its author before sending, the other is one caught by its reader after. `why` carries the refusal verbatim, which already names the stage and the field.",
+      "payload": {
+        "outcome": "invalid_rail",
+        "chain": "base",
+        "why": "stage `mandate_signed` carries an empty `reason` — a mandatory fact that is present and blank is as useless to a reader as one that is missing",
+        "actor": "kit"
+      }
+    },
+    "unreachable_nothing_answered": {
+      "why": "Synthesized by the consumer; the endpoint can never send it. Kept in the SAME vocabulary as the wire outcomes so the wizard has one render switch and the reader gets one voice — the alternative is a separate transport-error path that renders in a different style at the worst moment. `actor` is `user` because this is the one failure whose fix is only in the reader's hands: nobody but them can start Orbit.",
+      "payload": {
+        "outcome": "unreachable",
+        "chain": "base",
+        "why": "no answer from Orbit at http://127.0.0.1:8437/api/onboarding/rail (connection refused) — the server is not running, or not on this port",
+        "actor": "user"
+      }
+    },
+    "malformed_the_kits_own_surface_moved": {
+      "why": "Something answered 200 at the contract's path with JSON that is not a driver envelope. Honestly envelope-only: a machine cannot verdict its own unreadable output, so this outcome has no wire form and no StepVerdict analogue. The OBSERVABLE grounding `kit` is stated in `why` and is the whole basis for the attribution — a JSON body with no `outcome` field is Orbit's own surface having moved, not somebody else's server answering.",
+      "payload": {
+        "outcome": "malformed",
+        "chain": "base",
+        "why": "the response at /api/onboarding/rail was HTTP 200 with a JSON body carrying no `outcome` field — the shape is Orbit's and the field is missing",
+        "actor": "kit"
+      }
+    },
+    "malformed_something_else_answered": {
+      "why": "Kit-core's contest 1, and the counter-example was one block away in my own text: `$parse_failure_on_200_is_malformed` already said the common real case is a dev server's SPA fallback — 'something answered at this path and it was not Orbit'. Under the ruled whose-move test that is the reader pointed at the wrong door, and their move to fix. Calling it `kit` would send someone to file an Orbit bug for a misconfigured port. The OBSERVABLE grounding `user` is HTML arriving at an `/api/` path: no Orbit surface serves that, so whatever answered is not Orbit.",
+      "payload": {
+        "outcome": "malformed",
+        "chain": "base",
+        "why": "the response at /api/onboarding/rail was HTTP 200 with an HTML body (`<!doctype html>`) — no Orbit surface serves HTML at an /api/ path, so something other than Orbit answered here",
+        "actor": "user"
+      }
+    }
+  },
+
+  "must_be_refused": {
+    "$comment": "As in samples.json: not edge cases to handle gracefully. Each is a place where a silent repair would put a confident wrong thing on screen, and each catches a DIFFERENT repair — the standard is what a refusal catches, not how many there are. Listed with the repair it prevents, because a refusal whose repair nobody can name is a refusal nobody will keep.",
+    "rail_outcome_with_no_rail": {
+      "why": "REPAIR PREVENTED: rendering an empty or loading rail. The envelope says a rail exists and carries none; a consumer that fills the gap shows a setup page built from nothing, and the reader cannot tell it from a real rail that is still short.",
+      "payload": {
+        "outcome": "rail",
+        "chain": "base"
+      }
+    },
+    "rail_outcome_carrying_a_refused_rail": {
+      "why": "REPAIR PREVENTED: laundering. Every refusal in samples.json must remain a refusal INSIDE an envelope — otherwise the envelope is a hole in the rail contract, and the nine payloads every surface must refuse become nine payloads every surface must refuse unless they arrive wrapped. This case carries `empty_rail`, but the rule is general and the consumers assert it over EVERY entry in samples.json's `must_be_refused`, not just this one.",
+      "payload": {
+        "outcome": "rail",
+        "chain": "base",
+        "$rail_from": "must_be_refused/empty_rail"
+      }
+    },
+    "not_started_carrying_a_rail": {
+      "why": "REPAIR PREVENTED: picking a side. The envelope says nothing has started and hands over stages anyway; a consumer that prefers either one is choosing between two contradictory statements from the same machine, which is the same argument that makes `current_stage_not_in_rail` a refusal one layer down.",
+      "payload": {
+        "outcome": "not_started",
+        "chain": "base",
+        "why": "no quick-setup receipt exists for chain `base`",
+        "$rail_from": "samples/complete_with_a_skip"
+      }
+    },
+    "error_without_an_actor": {
+      "why": "REPAIR PREVENTED: defaulting the actor. Kit-core's constraint 2 made mechanical. The argument is samples.json's own, one layer up — an error without an actor sends everyone to read logs — and it is worth more here, not less, because at this layer the reader has no rail at all to reason from.",
+      "payload": {
+        "outcome": "could_not_observe",
+        "chain": "base",
+        "why": "the RPC for chain `base` did not answer"
+      }
+    },
+    "could_not_observe_with_a_blank_why": {
+      "why": "REPAIR PREVENTED: a silent could-not-check. Distinct from the case above — that one is missing WHO, this one is missing WHAT HAPPENED — and note the `why` is present and EMPTY rather than absent. That is deliberate: an empty string is presence-shaped absence, a mandatory fact that is present and blank is exactly as useless to a reader as one that is missing, and only one of the two is something a type system will catch. The refusal set has to contain both shapes or it only tests the compiler.",
+      "payload": {
+        "outcome": "could_not_observe",
+        "chain": "base",
+        "why": "",
+        "actor": "user"
+      }
+    },
+    "unknown_outcome": {
+      "why": "REPAIR PREVENTED: quietly ignoring an outcome you do not know. samples.json's `$unmapped_kind` rule at this layer, and the same argument: a consumer that skips an unrecognised outcome renders nothing and keeps passing, having produced a start screen for a state Orbit was busy describing. Loud is the correct direction — the contract moved and the consumer has not.",
+      "payload": {
+        "outcome": "in_progress",
+        "chain": "base"
+      }
+    },
+    "envelope_without_a_chain": {
+      "why": "REPAIR PREVENTED: assuming the configured chain. An answer that does not say what it is about can only be checked against what the caller believed, and this project has already shipped the failure that makes concrete — a route that silently succeeded on the wrong chain and left a second operator-owned Safe behind. The chain is on every outcome including the errors, because 'I could not look' is only actionable when it says where it could not look.",
+      "payload": {
+        "outcome": "rail",
+        "$rail_from": "samples/complete_with_a_skip"
+      }
+    },
+    "consumer_only_outcome_on_the_wire": {
+      "received_from": "the endpoint, over HTTP, with status 200",
+      "why": "REPAIR PREVENTED: believing a server that says it is unreachable. THIS IS THE ONLY CASE IN EITHER FILE WHERE THE SAME BYTES ARE VALID IN ONE DIRECTION AND BANNED IN THE OTHER — byte-identical to the `unreachable_nothing_answered` sample, and refused here purely by PROVENANCE. That is not a technicality: a reachable thing claiming to be unreachable is a contradiction in terms, and accepting it would let any buggy or intervening server suppress a real rail by describing the reader's own connection back to them. The check therefore cannot be a shape check; it belongs at the point of receipt, and each consumer must assert it there.",
+      "payload": {
+        "outcome": "unreachable",
+        "chain": "base",
+        "why": "no answer from Orbit at http://127.0.0.1:8437/api/onboarding/rail (connection refused) — the server is not running, or not on this port",
+        "actor": "user"
+      }
+    }
+  },
+
+  "$open_questions": {
+    "$comment": "Named rather than decided, because guessing here is how a vocabulary ends up living in one consumer's head — which is how `actor: kit` hid until someone had to build a fourth reader. Each names what I would do absent an answer, so silence still lands somewhere stated.",
+    "$resolved_actor_for_a_third_party_service": "ANSWERED 2026-08-26, and neither of the two readings I offered was right — the test is whose move can change the answer, now recorded as `$the_actor_test` above. Kept here as the record that this question was ASKED rather than modelled: both of my candidate readings were wrong, which is the second time running that this vocabulary has been unguessable from the samples alone. Applying the ruling is also what exposed `$could_not_observe_is_narrower_than_it_looks`, so the correction earned more than it cost.",
+    "should_actor_be_on_the_envelope_at_all": "OPEN, and it is the one I most want ruled. Applying the actor test honestly makes `actor` a pure function of `outcome` at this layer — four outcomes, four constants — which is the definition of a field a consumer could compute. This contract admits `authority` precisely BECAUSE the browser cannot compute it, and refuses second statements of one fact elsewhere. I propose keeping the field with the declared `actor_by_outcome` mapping and an assertion that they agree, which makes the constancy checked instead of hidden. Dropping it entirely is a defensible reading of the same evidence and I would not fight it. ABSENT AN ANSWER: it stays, with the mapping.",
+    "$resolved_the_rejected_fifth_outcome_is_restored": "CLOSED by Kit-core's contest 2, upheld. My reason for omitting it was that `actor` already carries whose move it is — and that argument dies on its own evidence: an unconfigured chain and an unreadable config are BOTH `actor: user`, with opposite retry semantics. So `actor` demonstrably does not carry retryability, and the fifth outcome is restored as `not_addressable`. What I got wrong is worth naming: I rejected it by importing the rail layer's habit (`failed` carries no retryability there) without noticing the layers are answering different questions. The rail layer's kinds sit INSIDE a rail that exists; these outcomes decide whether there is anything to look at, which is exactly when 'should I ask again' is the reader's whole decision.",
+    "polling": "Nothing here says how often to re-ask, and progress-publishing will change the answer. I propose leaving it out of the contract until the publishing change lands, rather than ratifying a number that is about to be wrong. AGREED by both reviewers.",
+    "$resolved_no_ban_for_not_started": "CLOSED by Kit-core, backed by the CTO: NO ban, and their criterion is better than the one I was carrying. Not 'can the status word name a cause' but **'can a CORRECT reason contain the word'**. `skipped` passes it (no correct skip reason contains 'skip'); `failed` fails it ('the transaction failed on chain' is a real cause); and `not_started` fails it too — on my own sample's argument, since a correct `why` pointing at a run on another chain naturally contains 'started'. One criterion, three verdicts, no pattern-copying. It gets recorded beside the `skipped` ban in samples.json so the next kind is tested rather than matched.",
+    "unknown_has_no_status_kind_one_layer_down": "FOUND WHILE MEASURING THIS, NOT PART OF THE ENVELOPE, and raised here because it is the same distinction one layer down and nobody has had to answer it yet. `StepVerdict::Unknown` — 'the chain could not be read, so whether this step already happened is unknown (NOT it did not)' — has NO `status.kind` to render as. The rail's seven kinds are pending/active/waiting/done/skipped/failed/contradicted. `pending` says not-started, which is the could-not-observe/not-started collapse constraint 3 exists to prevent, happening INSIDE the rail. `failed` says terminal. `waiting` needs an `on` naming a human. This matters immediately: a chain with no provider produces a rail where EVERY stage is `Unknown`, so this is not a corner. It needs its own round — an eighth kind, or a ruled mapping onto `failed` plus an `unverified` receipt carrying the why — and I would rather it be decided in the contract than settled by whatever the first endpoint composer happens to write."
+  },
+
+  "$active_is_still_not_observable_mid_run": "Unchanged by this file, and stated so nobody reads an envelope as the fix. `run_quick_setup` is one blocking call that publishes nothing, so a rail queried in flight still reports the running stage as `pending`. Nothing in this envelope makes `active` real; the runner publishing progress as each step BEGINS does, and it is a separate change."
+}

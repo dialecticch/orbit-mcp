@@ -1,0 +1,361 @@
+//! The rest of Needs you, from records Orbit already holds: a renewal that
+//! needs attention, a Safe whose past-activity record is stuck, and wallets
+//! to confirm. Protection and gas come from each Safe's setup status, which
+//! the page reads itself.
+
+use serde_json::json;
+
+use super::needs_you::NeedItem;
+use super::onchain_pause::network_name;
+use crate::pipeline::PipelineCtx;
+
+fn item(
+    id: String,
+    title: String,
+    detail: &str,
+    network: Option<String>,
+    open: &'static str,
+    safe: Option<String>,
+    since: i64,
+) -> NeedItem {
+    NeedItem {
+        id,
+        kind: "notice",
+        title,
+        detail: Some(detail.to_string()),
+        network,
+        since,
+        review: None,
+        proposal_id: None,
+        reset_safe: None,
+        batch: None,
+        open: Some(open),
+        open_safe: safe,
+        technical: json!({}),
+    }
+}
+
+/// A due renewal that needs the owner, one line for the plan.
+pub fn renewal(
+    decisions: &std::collections::BTreeMap<String, (Option<String>, i64)>,
+) -> Vec<NeedItem> {
+    renewal_with_cause(
+        &decisions
+            .iter()
+            .map(|(safe, (n, at))| (safe.clone(), (n.clone(), *at, String::new())))
+            .collect(),
+    )
+}
+
+/// [`renewal`], with the decision's status (`no_consent`, `funds_short`, …)
+/// kept in the item's `technical.cause`, so Billing can tell a stale "renewal
+/// isn't turned on" from a notice about something else.
+fn renewal_with_cause(
+    decisions: &std::collections::BTreeMap<String, (Option<String>, i64, String)>,
+) -> Vec<NeedItem> {
+    let mut notices: Vec<(&str, i64, &str)> = decisions
+        .values()
+        .filter_map(|(n, at, cause)| n.as_deref().map(|n| (n, *at, cause.as_str())))
+        .collect();
+    notices.sort();
+    notices.dedup_by(|a, b| a.0 == b.0);
+    notices
+        .into_iter()
+        .enumerate()
+        .map(|(i, (notice, at, cause))| {
+            let mut it = item(
+                format!("renewal:{i}"),
+                "Your plan needs you".into(),
+                notice,
+                None,
+                "billing",
+                None,
+                at,
+            );
+            if !cause.is_empty() {
+                it.technical = json!({"cause": cause});
+            }
+            it
+        })
+        .collect()
+}
+
+/// "Your plan has a new layout", once per Safe that still has a
+/// retired package installed, while a retirement date is set.
+pub fn layout_from_ctx(ctx: &PipelineCtx, now: i64) -> Vec<NeedItem> {
+    let Some(date) = crate::onboard::layer_migration::retirement_date(&ctx.settings) else {
+        return Vec::new();
+    };
+    let registry = crate::packages::registry::PackageRegistry::new(ctx.settings.registry_dir());
+    ctx.settings
+        .machines
+        .iter()
+        .filter_map(|(machine, cfg)| {
+            let ids: Vec<String> = registry
+                .list(machine)
+                .ok()?
+                .into_iter()
+                .map(|p| p.package_id)
+                .collect();
+            crate::onboard::layer_migration::notice(machine, &cfg.chain, &ids, date, now)
+        })
+        .collect()
+}
+
+pub fn renewal_from_state(state: &std::path::Path) -> Vec<NeedItem> {
+    renewal_from_state_with(state, |_| false)
+}
+
+/// The saved decisions, read the same way as Billing's "Renew automatically"
+/// toggle. A Safe whose signed renewal is on (`renewal_on`) drops a saved
+/// "renewal isn't turned on" decision; any other notice stays until the next
+/// check clears it.
+pub fn renewal_from_state_with(
+    state: &std::path::Path,
+    renewal_on: impl Fn(&str) -> bool,
+) -> Vec<NeedItem> {
+    let watch = crate::tools::renewal_watch::load(state);
+    let decisions = watch
+        .safes
+        .iter()
+        .filter(|(safe, d)| !(d.status == "no_consent" && renewal_on(safe)))
+        .map(|(safe, d)| {
+            (
+                safe.clone(),
+                (d.owner_notice.clone(), d.at_unix, d.status.clone()),
+            )
+        })
+        .collect();
+    renewal_with_cause(&decisions)
+}
+
+/// The activity record of one Safe stopped at a gap in its connection.
+pub fn stuck(machine: &str, chain: &str, since_unix: i64) -> NeedItem {
+    let network = network_name(chain);
+    item(
+        format!("stuck:{machine}"),
+        format!("Orbit’s record of past activity on {network} is behind"),
+        "Balances and positions are up to date. A network connection that keeps older activity fixes this.",
+        Some(crate::kit_chain::canonicalize(chain)),
+        "connections",
+        Some(machine.to_string()),
+        since_unix,
+    )
+}
+
+pub fn stuck_from_store(ctx: &PipelineCtx) -> Vec<NeedItem> {
+    let Ok(store) = ctx.indexer.lock() else {
+        return Vec::new();
+    };
+    ctx.settings
+        .machines
+        .iter()
+        .filter_map(|(m, cfg)| {
+            crate::indexer::sync_stuck::current(&store, m)
+                .map(|r| stuck(m, &cfg.chain, r.since_unix))
+        })
+        .collect()
+}
+
+/// The wallets that control this Safe are not the confirmed record:
+/// they changed (`changed`), or none was recorded yet.
+pub fn wallets(machine: &str, chain: &str, changed: bool, now: i64) -> NeedItem {
+    let network = network_name(chain);
+    item(
+        format!("wallets:{machine}"),
+        format!("Confirm the approval keys that control your wallet on {network}"),
+        if changed {
+            "They changed since you last confirmed them. Orbit checks them before it prepares anything for you to sign."
+        } else {
+            "Orbit hasn’t recorded them yet. It checks them before it prepares anything for you to sign."
+        },
+        Some(crate::kit_chain::canonicalize(chain)),
+        "wallets",
+        Some(machine.to_string()),
+        now,
+    )
+}
+
+/// How long a wallet check is reused (about 5 min).
+pub const WALLET_CHECK_TTL_S: i64 = 300;
+
+type WalletCache = std::sync::Mutex<Option<(i64, String, Vec<NeedItem>)>>;
+static WALLET_CACHE: std::sync::OnceLock<WalletCache> = std::sync::OnceLock::new();
+
+/// A cached answer is reused while it is younger than the TTL and was taken
+/// for the same Safes.
+pub fn cache_fresh(taken_at: i64, now: i64, key: &str, current_key: &str) -> bool {
+    key == current_key && now >= taken_at && now - taken_at < WALLET_CHECK_TTL_S
+}
+
+fn safes_key(ctx: &PipelineCtx) -> String {
+    ctx.settings
+        .machines
+        .iter()
+        .map(|(n, c)| format!("{n}:{}:{:?}", c.chain, c.safe))
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+/// [`wallets_read`], reused for [`WALLET_CHECK_TTL_S`]: Home asks every 30 s.
+pub async fn wallets_live(ctx: &PipelineCtx, now: i64) -> Vec<NeedItem> {
+    let key = safes_key(ctx);
+    let cache = WALLET_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((at, k, items)) = guard.as_ref()
+        && cache_fresh(*at, now, k, &key)
+    {
+        return items.clone();
+    }
+    let items = wallets_read(ctx, now).await;
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((now, key, items.clone()));
+    }
+    items
+}
+
+/// How long one Safe's owner read (or one earlier
+/// address's money check) may take on Home. One that doesn't answer in time
+/// says nothing, like one that fails.
+pub const OWNER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// One owners-and-threshold read per Safe, judged against its record. A read
+/// that fails or doesn't answer in time says nothing (no item), never
+/// "confirm". The Safes are read together, not one after another.
+pub async fn wallets_read(ctx: &PipelineCtx, now: i64) -> Vec<NeedItem> {
+    use crate::onboard::owner_pin;
+    let state = ctx.settings.state_dir();
+    let reads = ctx.settings.machines.iter().filter_map(|(name, cfg)| {
+        if cfg.safe.is_zero() || cfg.module.is_zero() {
+            return None;
+        }
+        let (Ok(provider), Some(chain_id)) = (
+            ctx.providers.get(&cfg.chain),
+            crate::chain::chain_id_for(&cfg.chain),
+        ) else {
+            return None;
+        };
+        let state = &state;
+        Some(async move {
+            let Ok(Ok((owners, threshold))) =
+                tokio::time::timeout(OWNER_READ_TIMEOUT, owner_pin::read_live(provider, cfg.safe))
+                    .await
+            else {
+                return None;
+            };
+            let pin = owner_pin::trusted(
+                state,
+                &owner_pin::quick_setup_chain_key(&cfg.chain),
+                chain_id,
+                cfg.safe,
+            );
+            match owner_pin::judge(pin, &owners, threshold) {
+                Err(owner_pin::PinVerdict::Changed) => Some(wallets(name, &cfg.chain, true, now)),
+                Err(owner_pin::PinVerdict::NotRecorded) => {
+                    Some(wallets(name, &cfg.chain, false, now))
+                }
+                _ => None,
+            }
+        })
+    });
+    futures::future::join_all(reads)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// Money at an address shown earlier for wallets that have since
+/// changed. It stays the owner's (only those wallets can ever own that
+/// Safe), and this says so under Needs you.
+pub fn earlier_address(entry: &crate::onboard::predicted_safe::ShownAddress, now: i64) -> NeedItem {
+    let short = |a: &alloy::primitives::Address| {
+        let s = format!("{a:?}");
+        format!("{}…{}", &s[..6], &s[s.len() - 4..])
+    };
+    let wallets = entry
+        .owners
+        .iter()
+        .map(short)
+        .collect::<Vec<_>>()
+        .join(", ");
+    item(
+        format!("earlier_address:{}:{:?}", entry.chain, entry.address),
+        "Money arrived at an earlier address".to_string(),
+        &format!(
+            "It's controlled by the approval keys you set then ({wallets}). Nothing is lost: that wallet can \
+             still be created for those approval keys."
+        ),
+        Some(network_name(&entry.chain).to_string()),
+        "settings",
+        None,
+        now,
+    )
+}
+
+type EarlierCache = std::sync::Mutex<Option<(i64, Vec<NeedItem>)>>;
+static EARLIER_CACHE: std::sync::OnceLock<EarlierCache> = std::sync::OnceLock::new();
+
+/// The earlier addresses with money at them, reused for
+/// [`WALLET_CHECK_TTL_S`] like the wallet checks.
+pub async fn earlier_addresses_live(ctx: &PipelineCtx, now: i64) -> Vec<NeedItem> {
+    let cache = EARLIER_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((at, items)) = guard.as_ref()
+        && now >= *at
+        && now - *at < WALLET_CHECK_TTL_S
+    {
+        return items.clone();
+    }
+    let items = earlier_addresses_read(ctx, now).await;
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((now, items.clone()));
+    }
+    items
+}
+
+/// Every shown address that isn't for the current wallets, checked for
+/// money. A read that fails says nothing for that address.
+pub async fn earlier_addresses_read(ctx: &PipelineCtx, now: i64) -> Vec<NeedItem> {
+    let state = ctx.settings.state_dir();
+    let Ok(all) = crate::onboard::predicted_safe::shown(&state) else {
+        return Vec::new();
+    };
+    let store = crate::onboard::quick_setup::Store::new(state.join("quick-setup"));
+    let checks = all.iter().filter_map(|entry| {
+        let current =
+            crate::onboard::quick_setup::recorded_seed(&store, &entry.chain, entry.operator)
+                .ok()
+                .flatten();
+        if current.as_ref().is_some_and(|seed| entry.is_for(seed)) {
+            return None;
+        }
+        let (Ok(provider), Some(chain_id)) = (
+            ctx.providers.get(&entry.chain),
+            crate::chain::chain_id_for(&entry.chain),
+        ) else {
+            return None;
+        };
+        Some(async move {
+            let there = tokio::time::timeout(
+                OWNER_READ_TIMEOUT,
+                crate::onboard::predicted_safe::money_may_be_there(
+                    provider,
+                    chain_id,
+                    entry.address,
+                ),
+            )
+            .await;
+            (there == Ok(Ok(true))).then(|| earlier_address(entry, now))
+        })
+    });
+    futures::future::join_all(checks)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+#[cfg(test)]
+#[path = "needs_sources_tests.rs"]
+mod tests;

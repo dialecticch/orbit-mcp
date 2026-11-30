@@ -1,0 +1,58 @@
+import {act,create,type ReactTestRenderer} from 'react-test-renderer';
+import {afterEach,expect,it,vi} from 'vitest';
+import {QuietChecking,QUIET_CHECK_MS} from './QuietChecking';
+import {consoleCall} from '../api';
+vi.mock('../api',()=>({consoleCall:vi.fn()}));
+// Adding a network can sit on "Checking your setup…" while the spending plan's gas is on its way. After a short quiet moment
+// the screen says what is pending, in plain words, with a way to check now.
+let view:ReactTestRenderer;
+afterEach(()=>{act(()=>view?.unmount());vi.useRealTimers();vi.clearAllMocks();});
+const text=()=>JSON.stringify(view.toJSON());
+const plan=(state:string)=>({status:'active',approved:true,networks:[{chain:'mainnet',name:'Ethereum',lines:[{id:'g',kind:'gas_route',words:'0.002 ETH from Base to your agent on Ethereum',state:{state}}]}]});
+it('stays one quiet line at first, then names the gas still on its way',async()=>{
+ vi.useFakeTimers();
+ vi.mocked(consoleCall).mockResolvedValue(plan('attempted'));
+ const onCheck=vi.fn();
+ await act(async()=>{view=create(<QuietChecking chain="mainnet" onCheck={onCheck}/>);});
+ expect(text()).toContain('Checking your setup…');expect(text()).not.toContain('Waiting for gas');
+ await act(async()=>{vi.advanceTimersByTime(QUIET_CHECK_MS);});
+ await act(async()=>{await Promise.resolve();});
+ expect(text()).toContain('Waiting for network fees to arrive on Ethereum.');
+ expect(text()).toContain('0.002 ETH from Base to your agent on Ethereum');
+ const b=view.root.findAllByType('button').find(x=>[x.props.children].flat().join('')==='Check now')!;
+ await act(async()=>{b.props.onClick();});
+ expect(onCheck).toHaveBeenCalled();
+});
+it('says plainly that Orbit is slow when nothing is on its way',async()=>{
+ vi.useFakeTimers();
+ vi.mocked(consoleCall).mockResolvedValue(plan('sent'));
+ await act(async()=>{view=create(<QuietChecking chain="mainnet" onCheck={()=>{}}/>);});
+ await act(async()=>{vi.advanceTimersByTime(QUIET_CHECK_MS);});
+ await act(async()=>{await Promise.resolve();});
+ expect(text()).toContain('Still checking your setup.');
+ expect(text()).not.toContain('Waiting for gas');
+});
+// With the RPC frozen, "Preparing your setup." turns into "Still checking your setup…" with Check now after the same quiet moment.
+it('a working line turns into Still checking with Check now after a quiet moment',async()=>{
+ const {LateLine}=await import('./QuietChecking');
+ vi.useFakeTimers();
+ const onCheck=vi.fn();
+ await act(async()=>{view=create(<LateLine normal="Nothing for you to do." onCheck={onCheck}/>);});
+ expect(text()).toContain('Nothing for you to do.');
+ await act(async()=>{vi.advanceTimersByTime(QUIET_CHECK_MS);});
+ expect(text()).toContain('Still checking your setup…');
+ const b=view.root.findAllByType('button').find(x=>[x.props.children].flat().join('')==='Check now')!;
+ await act(async()=>{b.props.onClick();});
+ expect(onCheck).toHaveBeenCalled();
+});
+
+// A lone "Checking your setup…" line is still there for a slow read, but fades in only after a moment,
+// so a read that lands at once shows no flash.
+it('the quiet line waits a moment before it shows',async()=>{
+ const {readFileSync}=await import('node:fs');
+ const {renderToStaticMarkup}=await import('react-dom/server');
+ const {QuietChecking}=await import('./QuietChecking');
+ expect(renderToStaticMarkup(<QuietChecking chain="base"/>)).toContain('class="wz-small wz-muted wz-quiet-later" role="status">Checking your setup…');
+ const css=readFileSync(new URL('../quiet.css',import.meta.url),'utf8');
+ expect(css).toMatch(/\.wz-quiet-later \{ animation: wz-quiet-later [^;]* \.8s both; \}/);
+});

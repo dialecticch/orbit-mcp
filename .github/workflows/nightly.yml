@@ -1,0 +1,65 @@
+name: nightly
+# Builds and tests Orbit against makinax `main` instead of the pinned revision.
+# It rewrites the makinax dependencies (pinned by `rev` or `tag`) to
+# `branch = "main"` in a temporary copy of the checkout; the committed
+# Cargo.toml and Cargo.lock are never touched.
+# Started by hand only.
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  makinax-main:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space (two debug test builds need it)
+        if: runner.environment == 'github-hosted'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          df -h /
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 27 Nov 2026
+        with:
+          toolchain: "1.97.0"
+          components: clippy
+      - name: Point makinax at main in a temporary copy
+        id: point
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/orbit-on-makinax-main"
+          rm -rf "$WORK"
+          cp -R "$GITHUB_WORKSPACE" "$WORK"
+          cd "$WORK"
+          # Accepts a `rev = "<sha>"` or a `tag = "v…"` pin; refuses unless it
+          # rewrites exactly the two makinax-mcp dependencies.
+          ./scripts/makinax-on-main.sh Cargo.toml
+          cargo update -p makinax -p makinax-mcp
+          echo "makinax resolved to: $(grep -A2 '^name = "makinax"$' Cargo.lock | grep source)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "WORK=$WORK" >> "$GITHUB_ENV"
+      - name: Clippy (read-write and read-only)
+        working-directory: ${{ env.WORK }}
+        run: |
+          TF="$(./scripts/test-features.sh)"   # not --all-features
+          cargo clippy --workspace --all-targets --features "$TF" -- -D warnings
+          cargo clippy --workspace --all-targets --no-default-features -- -D warnings
+      - name: Full suite, read-write
+        if: ${{ !cancelled() && steps.point.outcome == 'success' }}
+        working-directory: ${{ env.WORK }}
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: cargo test --workspace --all-targets --no-fail-fast
+      - name: Full suite, read-only
+        if: ${{ !cancelled() && steps.point.outcome == 'success' }}
+        working-directory: ${{ env.WORK }}
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: cargo test --workspace --all-targets --no-default-features --no-fail-fast
+      - name: Report
+        if: failure()
+        run: |
+          echo "::error::Orbit fails against makinax main. The shipped pin is unaffected; re-pin only after this is green."
+          echo "Orbit fails against makinax \`main\` (see the steps above). The pinned build is unaffected." >> "$GITHUB_STEP_SUMMARY"

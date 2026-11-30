@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Makina — sign proposed mandate</title>
+<style>
+  body { font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+         max-width: 46rem; margin: 2rem auto; padding: 0 1rem; color: #16181d; background: #fafafa; }
+  h1 { font-size: 1.3rem; } h2 { font-size: 1.05rem; margin-top: 1.6rem; }
+  pre { background: #f0f1f3; border: 1px solid #d9dbe0; border-radius: 6px;
+        padding: .8rem; overflow-x: auto; white-space: pre-wrap; word-break: break-word; }
+  .card { background: #fff; border: 1px solid #d9dbe0; border-radius: 8px;
+          padding: 1rem 1.2rem; margin: 1rem 0; }
+  .muted { color: #5b616e; font-size: .88rem; }
+  button { font: inherit; padding: .45rem .9rem; border-radius: 6px; border: 1px solid #2b6cb0;
+           background: #2b6cb0; color: #fff; cursor: pointer; margin-right: .5rem; }
+  button.secondary { background: #fff; color: #2b6cb0; }
+  input { font: inherit; width: 100%; padding: .4rem; border: 1px solid #d9dbe0; border-radius: 6px; }
+  .ok { color: #1a7f37; } .err { color: #b42318; }
+  details { margin: .5rem 0; }
+  table.rows { border-collapse: collapse; width: 100%; margin: .6rem 0 1rem; }
+  table.rows th, table.rows td { text-align: left; vertical-align: top;
+        padding: .35rem .6rem; border-bottom: 1px solid #e7e8ec; font-size: .95rem; }
+  table.rows th { width: 45%; font-weight: 600; color: #3d434f; }
+  table.rows td { font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<h1>Sign a proposed mandate</h1>
+<p class="muted">This page holds no secret: everything it can do requires an
+EIP-191 signature from a Safe owner's key. Signing happens in your wallet;
+this page only shows you the exact message and posts your signature back.</p>
+<div id="list"><p class="muted">Loading proposals…</p></div>
+<script>
+async function load() {
+  const el = document.getElementById('list');
+  let data;
+  try {
+    const r = await fetch('/api/proposed_mandate');
+    data = await r.json();
+  } catch (e) {
+    el.innerHTML = '<p class="err">Could not load proposals: ' + esc(String(e)) + '</p>';
+    return;
+  }
+  const pending = (data.proposals || []).filter(p => p.status === 'pending');
+  if (!pending.length) {
+    el.innerHTML = '<p>No pending mandate proposal. Ask the agent to propose one, then reload.</p>';
+    return;
+  }
+  el.innerHTML = '';
+  for (const p of pending) {
+    const card = document.createElement('div');
+    card.className = 'card';
+    // Everything the server sent is escaped before it becomes markup: text with
+    // `esc`, attribute values with `attr` (the id is repeated in attributes).
+    const id = attr(p.id);
+    const scope = p.schema === 'g1' ? 'GLOBAL (whole fleet)' : ('machine: ' + esc(p.machine));
+    card.innerHTML =
+      '<h2>Proposal ' + esc(p.id) + ' — ' + scope + '</h2>' +
+      '<p class="muted">What you are authorising:</p>' +
+      rowsHtml(p) +
+      (p.message_to_sign
+        ? '<p>Message your wallet will sign (verify it matches what you expect):</p><pre>' +
+          esc(p.message_to_sign) + '</pre>'
+        : '<p class="err">This proposal cannot be signed: ' + esc(p.message_error || 'no message') + '</p>') +
+      '<details><summary>Full mandate TOML</summary><pre>' + esc(p.mandate_toml || '') + '</pre></details>' +
+      (p.message_to_sign
+        ? '<p><button data-id="' + id + '" data-msg-id="' + id + '" class="signbtn">Sign with browser wallet</button></p>' +
+          '<p class="muted">No browser wallet? Sign the message above with your Safe owner key ' +
+          '(EIP-191 personal_sign) and paste the 0x signature:</p>' +
+          '<p><input id="sig-' + id + '" placeholder="0x…signature"></p>' +
+          '<p><input id="addr-' + id + '" placeholder="signer address (only for EIP-1271 contract signers)"></p>' +
+          '<p><button class="secondary pastebtn" data-id="' + id + '">Submit pasted signature</button></p>'
+        : '') +
+      '<div id="out-' + id + '"></div>';
+    el.appendChild(card);
+    card.dataset.msg = p.message_to_sign || '';
+  }
+  for (const b of document.querySelectorAll('.signbtn'))
+    b.onclick = () => walletSign(b.dataset.id, b.closest('.card').dataset.msg);
+  for (const b of document.querySelectorAll('.pastebtn'))
+    b.onclick = () => submitSig(b.dataset.id,
+      document.getElementById('sig-' + b.dataset.id).value.trim(),
+      document.getElementById('addr-' + b.dataset.id).value.trim() || null);
+}
+function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+function attr(s) { return esc(s).replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
+// The plain-language rows come from the SERVER, rendered by src/owner/rows.rs
+// through the policy engine's own mandate types. This page deliberately does
+// NOT parse the TOML: a second reader of the policy document is what once hid
+// a global mandate's caps from the owner who signed them, and the browser
+// having no TOML parser at all is what keeps that from coming back.
+//
+// These rows are a DISPLAY. Nothing here feeds a signature: `walletSign` signs
+// `card.dataset.msg`, which is the server-served `message_to_sign`, and it is
+// read from the proposal, never from this table.
+function rowsHtml(p) {
+  if (p.rows_error)
+    return '<p class="err">This mandate could not be explained in plain language: ' +
+      esc(p.rows_error) + '</p><p class="muted">Do not sign something you cannot read. ' +
+      'Report this — the full TOML is below, but a signing page that cannot explain ' +
+      'what it is asking for is a bug, not a formality.</p>';
+  const rows = p.rows || [];
+  if (!rows.length) return '<p class="err">No terms were rendered for this proposal.</p>';
+  return '<table class="rows"><tbody>' + rows.map(r =>
+    '<tr><th>' + esc(r.label) + '</th><td>' + esc(r.value) + '</td></tr>').join('') +
+    '</tbody></table>';
+}
+async function walletSign(id, msg) {
+  const out = document.getElementById('out-' + id);
+  if (!window.ethereum) {
+    out.innerHTML = '<p class="err">No browser wallet detected — use the paste field below.</p>';
+    return;
+  }
+  try {
+    const [account] = await window.ethereum.request({ method: 'eth_requestAccounts' });
+    const hex = '0x' + Array.from(new TextEncoder().encode(msg))
+      .map(b => b.toString(16).padStart(2, '0')).join('');
+    const sig = await window.ethereum.request({ method: 'personal_sign', params: [hex, account] });
+    await submitSig(id, sig, null);
+  } catch (e) {
+    out.innerHTML = '<p class="err">Wallet signing failed: ' + esc(e.message || String(e)) + '</p>';
+  }
+}
+async function submitSig(id, signature, signer_address) {
+  const out = document.getElementById('out-' + id);
+  if (!signature) { out.innerHTML = '<p class="err">No signature.</p>'; return; }
+  const body = { signature };
+  if (signer_address) body.signer_address = signer_address;
+  const r = await fetch('/api/proposals/' + encodeURIComponent(id) + '/approve',
+    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  out.innerHTML = j.approved
+    ? '<p class="ok">ACTIVATED — the mandate is live. You can close this page.</p>'
+    : '<p class="err">Not activated: ' + esc(j.error || ('HTTP ' + r.status)) + '</p>' +
+      (j.explanation ? '<p class="muted">' + esc(j.explanation) + '</p>' : '');
+}
+load();
+</script>
+</body>
+</html>

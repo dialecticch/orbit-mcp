@@ -1,0 +1,4260 @@
+{
+ "GET /api/config ": {
+  "networks": [
+   {
+    "chain": "mainnet",
+    "chain_id": 1,
+    "coming_soon": false,
+    "environment": "mainnet",
+    "existing_safe_config": true,
+    "existing_safe_manage": true,
+    "initial_setup_available": false,
+    "initial_setup_note": "Ethereum can be added after onboarding. Initial setup runs on Base.",
+    "native_symbol": "ETH",
+    "new_setup_available": true,
+    "note": "New-Safe setup remains subject to live prerequisites and owner signatures.",
+    "proposal_transports": [
+     "safe_service",
+     "owner_export"
+    ],
+    "quick_setup": true,
+    "requires_setup_plan": false,
+    "safe_app_prefix": "eth",
+    "setup_requirements": null,
+    "setup_retired": false,
+    "x402_network": null
+   },
+   {
+    "chain": "base",
+    "chain_id": 8453,
+    "coming_soon": false,
+    "environment": "mainnet",
+    "existing_safe_config": true,
+    "existing_safe_manage": true,
+    "initial_setup_available": true,
+    "initial_setup_note": null,
+    "native_symbol": "ETH",
+    "new_setup_available": true,
+    "note": "New-Safe setup remains subject to live prerequisites and owner signatures.",
+    "proposal_transports": [
+     "safe_service",
+     "owner_export"
+    ],
+    "quick_setup": true,
+    "requires_setup_plan": false,
+    "safe_app_prefix": "base",
+    "setup_requirements": null,
+    "setup_retired": false,
+    "x402_network": "base"
+   },
+   {
+    "chain": "optimism",
+    "chain_id": 10,
+    "coming_soon": false,
+    "environment": "mainnet",
+    "existing_safe_config": false,
+    "existing_safe_manage": true,
+    "initial_setup_available": false,
+    "initial_setup_note": "Optimism can be added after onboarding. Initial setup runs on Base.",
+    "native_symbol": "ETH",
+    "new_setup_available": false,
+    "note": "Optimism is not available in this release: no new setup, add-chain or quote. Existing Safes on it remain readable in Manage.",
+    "proposal_transports": [
+     "owner_export"
+    ],
+    "quick_setup": false,
+    "requires_setup_plan": false,
+    "safe_app_prefix": null,
+    "setup_requirements": null,
+    "setup_retired": true,
+    "x402_network": null
+   },
+   {
+    "chain": "hyperevm",
+    "chain_id": 999,
+    "coming_soon": false,
+    "environment": "mainnet",
+    "existing_safe_config": true,
+    "existing_safe_manage": true,
+    "initial_setup_available": false,
+    "initial_setup_note": "HyperEVM can be added after onboarding. Initial setup runs on Base.",
+    "native_symbol": "HYPE",
+    "new_setup_available": true,
+    "note": "Create a Safe with explicitly selected signed packages, approved in the owner's Safe app. Factory availability is checked on your network connection before deployment; feed credentials and package access are verified separately.",
+    "proposal_transports": [
+     "safe_service",
+     "owner_export"
+    ],
+    "quick_setup": true,
+    "requires_setup_plan": true,
+    "safe_app_prefix": "hyper-evm",
+    "setup_requirements": "For `hyperevm`, choose signed packages with a matching chain section; proposal_transport may be omitted: it defaults to safe_service (the owner's Safe app queue; this chain's Safe Transaction Service is verified), and owner_export stays the fallback. Pass setup_plan with package_ids to record_quick_setup_inputs. Register a curator credential privately if catalog or selected feed access requires it; credentials from another Safe do not establish this Safe's entitlement. The owner reviews and approves the setup batch in their Safe app. The runtime checks the factory on the configured network connection before creating a Safe.",
+    "setup_retired": false,
+    "x402_network": null
+   },
+   {
+    "chain": "robinhood",
+    "chain_id": 4663,
+    "coming_soon": false,
+    "environment": "mainnet",
+    "existing_safe_config": false,
+    "existing_safe_manage": true,
+    "initial_setup_available": false,
+    "initial_setup_note": "Robinhood Chain can be added after onboarding. Initial setup runs on Base.",
+    "native_symbol": "ETH",
+    "new_setup_available": false,
+    "note": "Robinhood Chain is not available in this release: no new setup, add-chain or quote. Existing Safes on it remain readable in Manage.",
+    "proposal_transports": [
+     "owner_export"
+    ],
+    "quick_setup": false,
+    "requires_setup_plan": false,
+    "safe_app_prefix": null,
+    "setup_requirements": null,
+    "setup_retired": true,
+    "x402_network": null
+   }
+  ],
+  "onboarding_chain": "base",
+  "page": "spa",
+  "presets": {
+   "money_unit": "bps_of_intended_deposit",
+   "spec_revision": "PRESETS-SPEC-2026-10-09",
+   "tiers": [
+    {
+     "id": "cautious",
+     "values": {
+      "global.cadence.max_actions_per_day": "10",
+      "global.cadence.max_actions_per_hour": "2",
+      "global.caps.daily_deployment": {
+       "bps": 2500
+      },
+      "global.caps.exit_capacity_pct": "5",
+      "global.caps.max_group_leverage": "1",
+      "global.caps.max_perp_leverage": "1.00",
+      "global.caps.max_position_concentration_pct": "20",
+      "global.caps.max_protocol_concentration_pct": "30",
+      "global.caps.per_tx": {
+       "bps": 1000
+      },
+      "global.circuit_breaker.bleed_threshold": "0.3",
+      "global.circuit_breaker.enabled": "yes",
+      "global.circuit_breaker.max_bleeding_actions": "2",
+      "global.circuit_breaker.max_window_loss_bps_of_nav": "25",
+      "global.circuit_breaker.retrip_escalation_window_s": "172800",
+      "global.circuit_breaker.window_cooldown_multiple": "4",
+      "global.review.above_daily": {
+       "bps": 1000
+      },
+      "global.review.above_per_tx": {
+       "bps": 500
+      },
+      "global.review.expiry_multiplier": "3",
+      "global.review.mode": "explicit_approval",
+      "global.review.window_s": "7200",
+      "global.scope.allow_debt_positions": "no",
+      "global.staleness.l1_after_s": "600",
+      "global.staleness.l2_after_s": "1800",
+      "global.staleness.l2_policy": "exit_only",
+      "global.staleness.require_market_data": "yes"
+     }
+    },
+    {
+     "id": "balanced",
+     "values": {
+      "global.cadence.max_actions_per_day": "30",
+      "global.cadence.max_actions_per_hour": "6",
+      "global.caps.daily_deployment": {
+       "bps": 5000
+      },
+      "global.caps.exit_capacity_pct": "10",
+      "global.caps.max_group_leverage": "2",
+      "global.caps.max_perp_leverage": "2.00",
+      "global.caps.max_position_concentration_pct": "35",
+      "global.caps.max_protocol_concentration_pct": "50",
+      "global.caps.per_tx": {
+       "bps": 2500
+      },
+      "global.circuit_breaker.bleed_threshold": "0.5",
+      "global.circuit_breaker.enabled": "yes",
+      "global.circuit_breaker.max_bleeding_actions": "3",
+      "global.circuit_breaker.max_window_loss_bps_of_nav": "50",
+      "global.circuit_breaker.retrip_escalation_window_s": "86400",
+      "global.circuit_breaker.window_cooldown_multiple": "4",
+      "global.review.above_daily": {
+       "bps": 2500
+      },
+      "global.review.above_per_tx": {
+       "bps": 1000
+      },
+      "global.review.expiry_multiplier": "3",
+      "global.review.mode": "veto_window",
+      "global.review.window_s": "3600",
+      "global.scope.allow_debt_positions": "no",
+      "global.staleness.l1_after_s": "900",
+      "global.staleness.l2_after_s": "3600",
+      "global.staleness.l2_policy": "exit_only",
+      "global.staleness.require_market_data": "no"
+     }
+    },
+    {
+     "id": "active",
+     "values": {
+      "global.cadence.max_actions_per_day": "60",
+      "global.cadence.max_actions_per_hour": "12",
+      "global.caps.daily_deployment": {
+       "bps": 10000
+      },
+      "global.caps.exit_capacity_pct": "20",
+      "global.caps.max_group_leverage": "3",
+      "global.caps.max_perp_leverage": "5.00",
+      "global.caps.max_position_concentration_pct": "50",
+      "global.caps.max_protocol_concentration_pct": "70",
+      "global.caps.per_tx": {
+       "bps": 5000
+      },
+      "global.circuit_breaker.bleed_threshold": "0.7",
+      "global.circuit_breaker.enabled": "yes",
+      "global.circuit_breaker.max_bleeding_actions": "5",
+      "global.circuit_breaker.max_window_loss_bps_of_nav": "100",
+      "global.circuit_breaker.retrip_escalation_window_s": "43200",
+      "global.circuit_breaker.window_cooldown_multiple": "6",
+      "global.review.above_daily": {
+       "bps": 5000
+      },
+      "global.review.above_per_tx": {
+       "bps": 2500
+      },
+      "global.review.expiry_multiplier": "3",
+      "global.review.mode": "veto_window",
+      "global.review.window_s": "1800",
+      "global.scope.allow_debt_positions": "yes",
+      "global.staleness.l1_after_s": "1800",
+      "global.staleness.l2_after_s": "7200",
+      "global.staleness.l2_policy": "hold",
+      "global.staleness.require_market_data": "no"
+     }
+    }
+   ]
+  },
+  "wc_project_id": null
+ },
+ "GET /api/global-mandate ": {
+  "activated_at": "2026-10-18T13:20:22.318515+00:00",
+  "activated_by": "0xfa4e000b00000000000000000000000000000000",
+  "active": true,
+  "caps": {
+   "daily_deployment": "250.00",
+   "exit_capacity_pct": 20,
+   "max_group_leverage": "3",
+   "max_perp_leverage": "5.00",
+   "max_position_concentration_pct": 50,
+   "max_protocol_concentration_pct": 70,
+   "per_target": {},
+   "per_target_daily": {},
+   "per_token": {},
+   "per_tx": "125.00"
+  },
+  "coverage": {
+   "safes": [
+    {
+     "address": "0xfa4e000300000000000000000000000000000000",
+     "chain": "base",
+     "chain_id": 8453,
+     "safe": "base-safe",
+     "status": "covered"
+    },
+    {
+     "address": "0xfa4e000300000000000000000000000000000000",
+     "chain": "hyperevm",
+     "chain_id": 999,
+     "safe": "hyperevm-safe",
+     "status": "covered"
+    }
+   ],
+   "status": "covered",
+   "uncovered_safes": [],
+   "verification": "active_signed_scope"
+  },
+  "deactivation_message_to_sign": "makinaX GLOBAL mandate DEACTIVATION\nsafes: base-safe,hyperevm-safe\nmandate_keccak: 0xfa4e001300000000000000000000000000000000000000000000000000000000",
+  "note": "rolling back removes EVERY global-NAV cap and returns each safe to its own per-chain mandate. That is a loosening, so it requires a Safe-owner signature over its own domain — an activation signature will not verify here.",
+  "rows": [
+   {
+    "label": "Schema",
+    "value": "G1 — caps measured against GLOBAL NAV, not one safe's"
+   },
+   {
+    "label": "Mandate version",
+    "value": "1"
+   },
+   {
+    "label": "Governs",
+    "value": "base-safe, hyperevm-safe"
+   },
+   {
+    "label": "Per-action cap",
+    "value": "$125.00"
+   },
+   {
+    "label": "Daily deployment (whole portfolio)",
+    "value": "$250.00"
+   },
+   {
+    "label": "Max position concentration",
+    "value": "50% of GLOBAL NAV"
+   },
+   {
+    "label": "Max protocol concentration",
+    "value": "70% of GLOBAL NAV"
+   },
+   {
+    "label": "Max group leverage",
+    "value": "3× (gross ÷ net)"
+   },
+   {
+    "label": "Exit-capacity limit",
+    "value": "20% of the curator's 24h exit estimate"
+   },
+   {
+    "label": "Perpetuals (HyperCore) · Max perp leverage",
+    "value": "5.00×"
+   },
+   {
+    "label": "Perpetuals (HyperCore) · How it is measured",
+    "value": "Gross open notional plus resting orders, divided by the verified equity of the same margin account. Measured after the order the agent proposes, at the moment it proposes it."
+   },
+   {
+    "label": "Perpetuals (HyperCore) · Counts",
+    "value": "Open positions and resting orders (reduce-only orders excluded)"
+   },
+   {
+    "label": "Perpetuals (HyperCore) · Equity source",
+    "value": "Verified Core margin account at the order's block. Orbit refuses orders when Core equity is stale, missing, negative or in an unsupported account mode."
+   },
+   {
+    "label": "Perpetuals (HyperCore) · Scope",
+    "value": "HyperEVM · Hyperliquid native DEX · Safe's Core account"
+   },
+   {
+    "label": "Perpetuals (HyperCore) · Modes allowed",
+    "value": "Cross only. Isolated and other modes are refused."
+   },
+   {
+    "label": "Perpetuals (HyperCore) · Interaction with concentration caps",
+    "value": "Position 50% of GLOBAL NAV · Protocol 70% of GLOBAL NAV still apply, on combined Core + EVM value"
+   },
+   {
+    "label": "Review mode",
+    "value": "veto_window"
+   },
+   {
+    "label": "Review above (per action)",
+    "value": "$62.50"
+   },
+   {
+    "label": "Review above (daily)",
+    "value": "$125.00"
+   },
+   {
+    "label": "Objection window",
+    "value": "1800s"
+   },
+   {
+    "label": "Unanswered items expire after",
+    "value": "3× the window"
+   },
+   {
+    "label": "Loss circuit breaker",
+    "value": "On"
+   },
+   {
+    "label": "Breaker: bleed threshold",
+    "value": "0.7 of allowed per-action loss"
+   },
+   {
+    "label": "Breaker: max bleeding actions",
+    "value": "5 within the window"
+   },
+   {
+    "label": "Breaker: window loss cap",
+    "value": "100 bps of NAV"
+   },
+   {
+    "label": "Breaker: window",
+    "value": "6× the on-chain cooldown"
+   },
+   {
+    "label": "Market-data L1 (no increases) after",
+    "value": "1800s"
+   },
+   {
+    "label": "Market-data L2 (defensive) after",
+    "value": "7200s"
+   },
+   {
+    "label": "L2 policy",
+    "value": "hold (same L2 effect: no increases; exits still run)"
+   },
+   {
+    "label": "Governed feed never polled counts as",
+    "value": "L2 stale — no increases; exits still run (fail-closed, even if require_market_data is no)"
+   },
+   {
+    "label": "Ungoverned position with no feed counts as",
+    "value": "inert (no curator governs this position)"
+   },
+   {
+    "label": "Debt positions (portfolio-wide)",
+    "value": "allowed"
+   },
+   {
+    "label": "Chain scope — base-safe",
+    "value": "base (8453) · 0xfa4e000300000000000000000000000000000000"
+   },
+   {
+    "label": "Chain scope — hyperevm-safe",
+    "value": "hyperevm (999) · 0xfa4e000300000000000000000000000000000000"
+   },
+   {
+    "label": "Overlay — base",
+    "value": "at most 100% of global NAV here"
+   },
+   {
+    "label": "Overlay — hyperevm",
+    "value": "at most 100% of global NAV here"
+   }
+  ],
+  "safes": [
+   "base-safe",
+   "hyperevm-safe"
+  ],
+  "schema": "g1",
+  "source": "active signed global mandate",
+  "version": 1
+ },
+ "GET /api/onboarding/last-run?chain=base&setup_scope=%7B%22expected_destination_chain_id%22%3A8453%2C%22destination_safe%22%3A%22base-safe%22%2C%22expected_destination_safe%22%3A%220xfa4e000300000000000000000000000000000000%22%7D ": {
+  "at_unix": 1792245143,
+  "broadcast": null,
+  "chain": "base",
+  "complete": false,
+  "exists": true,
+  "lines": [
+   "review the setup batch, then approve and execute it in your Safe app. Use the configured Safe-service or owner-export submission route; setup is not executed here"
+  ],
+  "reached": "mandate_signed",
+  "send_dropped": null,
+  "send_pending": null,
+  "send_replaced": false,
+  "setup_scope": {
+   "address": "0xfa4e000300000000000000000000000000000000",
+   "chain": "base",
+   "chain_id": 8453,
+   "module": "0xfa4e000200000000000000000000000000000000",
+   "safe": "base-safe",
+   "source_address": null,
+   "source_chain_id": null,
+   "source_safe": null
+  },
+  "stopped": "review the setup batch, then approve and execute it in your Safe app. Use the configured Safe-service or owner-export submission route; setup is not executed here",
+  "stopped_code": null,
+  "stopped_state": "batch_proposed"
+ },
+ "GET /api/onboarding/rail?chain=base&setup_scope=%7B%22expected_destination_chain_id%22%3A8453%2C%22destination_safe%22%3A%22base-safe%22%2C%22expected_destination_safe%22%3A%220xfa4e000300000000000000000000000000000000%22%7D ": {
+  "chain": "base",
+  "outcome": "rail",
+  "rail": {
+   "complete": true,
+   "current_stage_id": null,
+   "first_swap": {
+    "state": "available"
+   },
+   "operator": "0xfa4e000500000000000000000000000000000000",
+   "payment_modes": [
+    "operator_pays"
+   ],
+   "safe": "0xfa4e000300000000000000000000000000000000",
+   "stages": [
+    {
+     "authority": "auto",
+     "id": "collect_inputs",
+     "label": "Record your approval keys and threshold",
+     "receipt": {
+      "detail": {},
+      "source": "from_disk_receipt"
+     },
+     "status": {
+      "kind": "done"
+     }
+    },
+    {
+     "authority": "auto",
+     "id": "operator_ready",
+     "label": "Create the operator key and fund it",
+     "receipt": {
+      "detail": {},
+      "source": "from_disk_receipt"
+     },
+     "status": {
+      "kind": "done"
+     }
+    },
+    {
+     "authority": "auto",
+     "id": "safe_deployed",
+     "label": "Create your wallet, controlled by your approval keys",
+     "receipt": {
+      "detail": {},
+      "source": "verified_on_chain"
+     },
+     "status": {
+      "kind": "done"
+     }
+    },
+    {
+     "authority": "auto",
+     "id": "module_deployed",
+     "label": "Set up Orbit for your wallet",
+     "receipt": {
+      "detail": {},
+      "source": "verified_on_chain"
+     },
+     "status": {
+      "kind": "done"
+     }
+    },
+    {
+     "authority": "auto",
+     "id": "ownership_transferred",
+     "label": "Confirm your approval keys control the wallet",
+     "receipt": {
+      "detail": {},
+      "source": "verified_on_chain"
+     },
+     "status": {
+      "kind": "done"
+     }
+    },
+    {
+     "authority": "auto",
+     "id": "proposer_set",
+     "label": "Register the operator as proposer",
+     "receipt": null,
+     "status": {
+      "kind": "skipped",
+      "reason": "You approve your setup with a file in your Safe app, so Orbit's proposal key isn't needed."
+     }
+    },
+    {
+     "authority": "needs_owner_signature",
+     "id": "mandate_signed",
+     "label": "Sign the mandate",
+     "receipt": null,
+     "status": {
+      "kind": "skipped",
+      "reason": "a signed global mandate already covers this Safe, so signing again is not needed on this run"
+     }
+    },
+    {
+     "authority": "needs_owner_signature",
+     "id": "batch_proposed",
+     "label": "Execute the setup batch",
+     "receipt": {
+      "detail": {},
+      "source": "from_disk_receipt"
+     },
+     "status": {
+      "kind": "done"
+     }
+    }
+   ],
+   "tier": null
+  },
+  "setup_scope": {
+   "address": "0xfa4e000300000000000000000000000000000000",
+   "chain": "base",
+   "chain_id": 8453,
+   "module": "0xfa4e000200000000000000000000000000000000",
+   "safe": "base-safe",
+   "source_address": null,
+   "source_chain_id": null,
+   "source_safe": null
+  }
+ },
+ "GET /api/owner/activity?days=7 ": {
+  "complete": true,
+  "entries": [],
+  "from": 1793277111,
+  "to": 1793881911
+ },
+ "GET /api/owner/agent ": {
+  "actions_today": {
+   "limit": 60,
+   "used": 0
+  },
+  "limits": {
+   "actions_per_day": 60,
+   "ask_above": "62.50",
+   "loss_limit_pct": "1",
+   "per_action": "125.00",
+   "per_day": "250.00"
+  },
+  "state": "running"
+ },
+ "GET /api/owner/agent/onchain ": {
+  "networks": [
+   {
+    "network": "base",
+    "safe": "base-safe",
+    "sentence": "Base: running.",
+    "state": "running"
+   },
+   {
+    "network": "hyperevm",
+    "safe": "hyperevm-safe",
+    "sentence": "HyperEVM: running.",
+    "state": "running"
+   }
+  ]
+ },
+ "GET /api/owner/billing?safe=base-safe ": {
+  "auto_renew": {
+   "on": false,
+   "words": "Off: you approve each renewal."
+  },
+  "next_payment_due": "2026-10-20T13:36:07Z",
+  "notices": [
+   {
+    "detail": "Your plan's next payment is due soon. Automatic renewal isn't turned on, so this renewal needs your approval. Your agent can show you the price.",
+    "title": "Your plan needs you"
+   }
+  ],
+  "plan": "Pro",
+  "state": "ended",
+  "state_words": "Ended",
+  "status_line": "Your paid plan has ended. Renew to get paid access back."
+ },
+ "GET /api/owner/home ": {
+  "activity": [],
+  "agent": {
+   "actions_today": {
+    "limit": 60,
+    "used": 0
+   },
+   "limits": {
+    "actions_per_day": 60,
+    "ask_above": "62.50",
+    "loss_limit_pct": "1",
+    "per_action": "125.00",
+    "per_day": "250.00"
+   },
+   "state": "running"
+  },
+  "needs_you": [
+   {
+    "batch": null,
+    "detail": "Your plan's next payment is due soon. Automatic renewal isn't turned on, so this renewal needs your approval. Your agent can show you the price.",
+    "id": "renewal:0",
+    "kind": "notice",
+    "network": null,
+    "open": "billing",
+    "open_safe": null,
+    "proposal_id": null,
+    "reset_safe": null,
+    "review": null,
+    "since": 1793029898,
+    "technical": {},
+    "title": "Your plan needs you"
+   }
+  ],
+  "portfolio": {
+   "core_accounts": [
+    {
+     "accounts": [
+      {
+       "account": {
+        "address": "0xfa4e000300000000000000000000000000000000",
+        "kind": "master"
+       },
+       "aggregation_status": "mode_or_open_positions_require_separate_accounting",
+       "combined_nav_usd": null,
+       "mode": "default",
+       "mode_issues": [],
+       "mode_provenance": {
+        "endpoint": "userAbstraction",
+        "freshness": "fresh",
+        "observed_at_ms": 1793881859104,
+        "source_time_ms": null
+       },
+       "native_perps": {
+        "account_leverage": "0.00",
+        "counts_toward_nav": true,
+        "equity_check": {
+         "block": 50452158,
+         "precompile_usd": "14.992438",
+         "status": "agrees"
+        },
+        "funding_paid_usd": null,
+        "gross_notional_usd": "0.0",
+        "margin_used_usd": "0.0",
+        "overlap_reason": null,
+        "positions": {
+         "complete": true,
+         "issues": [],
+         "provenance": {
+          "endpoint": "clearinghouseState",
+          "freshness": "fresh",
+          "observed_at_ms": 1793881859104,
+          "source_time_ms": 1793881858764
+         },
+         "rows": [],
+         "source": "fresh"
+        },
+        "positions_observed_at_ms": 1793881859104,
+        "positions_source": "fresh",
+        "rate_limited_until_ms": null,
+        "reported_equity_usd": "14.992438",
+        "withdrawable_usd": "14.992438"
+       },
+       "open_orders": {
+        "complete": true,
+        "issues": [],
+        "provenance": {
+         "endpoint": "frontendOpenOrders",
+         "freshness": "fresh",
+         "observed_at_ms": 1793881860234,
+         "source_time_ms": null
+        },
+        "rows": [],
+        "source": "fresh"
+       },
+       "quote_usd": {
+        "basis": "package_declared_reference",
+        "block": 50452158,
+        "block_hash": "0xfa4e001200000000000000000000000000000000000000000000000000000000",
+        "module": "0xfa4e000200000000000000000000000000000000",
+        "observed_at_ms": 1793881860675,
+        "quote_contract": "0xfa4e000a00000000000000000000000000000000",
+        "quote_token": 0,
+        "quote_token_id": "0xfa4e0000000000000000000000000000",
+        "source": "configured_module_oracle_reference_usd",
+        "usd_per_quote_unit": "0.99982781"
+       },
+       "spot": {
+        "complete": true,
+        "issues": [],
+        "provenance": {
+         "endpoint": "spotClearinghouseState",
+         "freshness": "fresh",
+         "observed_at_ms": 1793881859104,
+         "source_time_ms": null
+        },
+        "rows": [],
+        "source": "fresh"
+       },
+       "spot_subtotal_usd": "0"
+      }
+     ],
+     "chain_id": 999,
+     "issues": [
+      "core_linked_decimals_unavailable"
+     ],
+     "ownership_basis": "configured_safe_corewriter_account_and_verified_subaccount_master",
+     "safe": "hyperevm-safe",
+     "safe_address": "0xfa4e000300000000000000000000000000000000",
+     "source": "https://example.invalid/",
+     "token_issues": [
+      {
+       "coin": "USDC",
+       "issue": "core_linked_decimals_unavailable",
+       "token": 0
+      }
+     ],
+     "transfer_observations": [
+      {
+       "account": "0xfa4e000300000000000000000000000000000000",
+       "coverage": "bounded_window",
+       "end_time_ms": 1793881858827,
+       "endpoint": "userNonFundingLedgerUpdates",
+       "issues": [],
+       "observed_at_ms": 1793881859096,
+       "reconciliation": "evm_counterpart_unverified_not_added_to_nav",
+       "rows": [],
+       "start_time_ms": 1793795458827
+      }
+     ]
+    }
+   ],
+   "global": {
+    "chain_allocation": {
+     "chains": [],
+     "currency": "USD",
+     "reason": "Refresh all Safes to calculate chain allocation.",
+     "scope": "all_configured_safes",
+     "status": "unavailable"
+    },
+    "core": {
+     "accounts": 1,
+     "cached": false,
+     "counted_usd": "14.992438",
+     "note": "Counted inside nav.amount and sleeves: spot we can price plus perp account equity; positions are exposure, not value.",
+     "partial": true
+    },
+    "currency": {
+     "basis": "summed over HUMANIZED accounting values at 18dp: rendering already divided out each safe's token decimals, so same-currency safes are directly comparable regardless of whether their accounting token uses 6 or 18 decimals",
+     "currency": "USD (oracle reference)",
+     "per_safe": [
+      [
+       "base-safe",
+       "USD (oracle reference)"
+      ],
+      [
+       "hyperevm-safe",
+       "USD (oracle reference)"
+      ]
+     ]
+    },
+    "deployments": [],
+    "enforced": true,
+    "governance": {
+     "activated_by": "0xfa4e000b00000000000000000000000000000000",
+     "activation_keccak": "0xfa4e000c00000000000000000000000000000000000000000000000000000000",
+     "enforced": true,
+     "provenance": "signed by 0xfa4e000b00000000000000000000000000000000 (activation message 0xfa4e000c00000000000000000000000000000000000000000000000000000000)",
+     "schema": "g1",
+     "version": 1
+    },
+    "nav": {
+     "amount": "29.9698516078",
+     "conservative": "14.9774136078",
+     "core_included": true,
+     "evm_amount": "14.9774136078",
+     "in_flight_double_count_risk": {
+      "amount": "0.00",
+      "note": "in-flight value is credited to the SENDING safe's NAV until its bridge op reaches a terminal state. When the destination is another safe in this sum, the same funds appear twice for the window between the destination crediting them as balances and the resolver observing the fill. `conservative` excludes this; `amount` does not.",
+      "ops": []
+     },
+     "partial": true,
+     "per_safe": [
+      {
+       "block": 53546231,
+       "chain": "base",
+       "currency": "USD (oracle reference)",
+       "data_age_seconds": 47,
+       "evm_nav": "9.9782745578",
+       "nav": "9.9782745578",
+       "safe": "base-safe"
+      },
+      {
+       "block": 50449770,
+       "chain": "hyperevm",
+       "currency": "USD (oracle reference)",
+       "data_age_seconds": 2348,
+       "evm_nav": "4.99913905",
+       "nav": "19.99157705",
+       "safe": "hyperevm-safe"
+      }
+     ]
+    },
+    "protection_note": "Protection isn't running (it doesn't start again by itself after this computer restarts), so actions aren't watched for loss. Start it again with prepare_watchdog for each Safe.",
+    "protocols": [],
+    "sleeves": {
+     "bridges_usd": "0.00",
+     "cached": false,
+     "defi_usd": "0.00",
+     "partial": true,
+     "perps_equity_usd": "14.992438",
+     "rule": "Portfolio value = DeFi positions + spot balances we can price + perp account equity. Perp position sizes are exposure and are not added.",
+     "spot_usd": "14.9774136078",
+     "total_usd": "29.9698516078",
+     "unverified": []
+    },
+    "summary": [
+     "Your portfolio is about $29.97: $0.00 in DeFi, $14.98 in spot and no open perp positions; $14.99 sits as perp margin."
+    ],
+    "value_note": "Part of this total is an estimate: some Hyperliquid figures could not be priced exactly or come from an earlier read.",
+    "warnings": null
+   },
+   "safes": [
+    {
+     "accounting_basis": "oracle_reference_usd",
+     "aliases": [
+      "base-safe"
+     ],
+     "as_of": "2026-11-05T12:30:11Z",
+     "block": 53546231,
+     "bridges_in_flight": [],
+     "chain": "base",
+     "chain_id": 8453,
+     "data_age_seconds": 47,
+     "display_name": null,
+     "guardrails": {
+      "instr_cooldown_s": 30,
+      "max_pos_decrease_loss_bps": 50,
+      "max_pos_increase_loss_bps": 50,
+      "max_swap_loss_bps": 50,
+      "operating_mode": "WALLED",
+      "paused": false,
+      "root": "0xfa4e000100000000000000000000000000000000000000000000000000000000",
+      "root_matches_local_rootfile": true,
+      "suspended": false
+     },
+     "idle_balances": [
+      {
+       "address": "0xfa4e000600000000000000000000000000000000",
+       "amount": "9.98",
+       "quantity_unit": "USDC",
+       "registered_in": "both",
+       "token": "USDC",
+       "value": "9.9782745578"
+      }
+     ],
+     "machine": "base-safe",
+     "nav": {
+      "amount": "9.9782745578",
+      "core_included": false,
+      "currency": "USD (oracle reference)",
+      "decimals": 18,
+      "evm_amount": "9.9782745578",
+      "partial": false
+     },
+     "policy": {
+      "active": true,
+      "derived": {
+       "breaker": {
+        "state": "ok"
+       },
+       "budget_reset_unix": null,
+       "cadence": {
+        "day_max": 60,
+        "day_used": 0,
+        "hour_max": 12,
+        "hour_used": 0
+       },
+       "staleness_transition": null,
+       "warnings": []
+      },
+      "enforced": true,
+      "governance": {
+       "activated_by": "0xfa4e000b00000000000000000000000000000000",
+       "activation_keccak": "0xfa4e000c00000000000000000000000000000000000000000000000000000000",
+       "enforced": true,
+       "provenance": "signed by 0xfa4e000b00000000000000000000000000000000 (activation message 0xfa4e000c00000000000000000000000000000000000000000000000000000000)",
+       "schema": "g1",
+       "version": 1
+      },
+      "mandate_version": 1,
+      "pending_confirmations": 0,
+      "pending_reviews": [],
+      "policy_is_primary": false,
+      "provenance": "signed by 0xfa4e000b00000000000000000000000000000000 (activation message 0xfa4e000c00000000000000000000000000000000000000000000000000000000)",
+      "remaining_daily_budget": "250.00",
+      "schema": "g1",
+      "staleness_tier": "none"
+     },
+     "positions": [],
+     "safe_address": "0xfa4e000300000000000000000000000000000000",
+     "warnings": []
+    },
+    {
+     "accounting_basis": "oracle_reference_usd",
+     "aliases": [
+      "hyperevm-safe"
+     ],
+     "as_of": "2026-11-05T11:51:50Z",
+     "block": 50449770,
+     "bridges_in_flight": [],
+     "chain": "hyperevm",
+     "chain_id": 999,
+     "data_age_seconds": 2348,
+     "display_name": null,
+     "guardrails": {
+      "instr_cooldown_s": 0,
+      "max_pos_decrease_loss_bps": 50,
+      "max_pos_increase_loss_bps": 50,
+      "max_swap_loss_bps": 50,
+      "operating_mode": "WALLED",
+      "paused": false,
+      "root": "0xfa4e000400000000000000000000000000000000000000000000000000000000",
+      "root_matches_local_rootfile": true,
+      "suspended": false
+     },
+     "idle_balances": [
+      {
+       "address": "0xfa4e000a00000000000000000000000000000000",
+       "amount": "5.00",
+       "quantity_unit": "USDC",
+       "registered_in": "both",
+       "token": "USDC",
+       "value": "4.99913905"
+      }
+     ],
+     "machine": "hyperevm-safe",
+     "nav": {
+      "amount": "19.99157705",
+      "core_included": true,
+      "currency": "USD (oracle reference)",
+      "decimals": 18,
+      "evm_amount": "4.99913905",
+      "partial": true
+     },
+     "policy": {
+      "active": true,
+      "derived": {
+       "breaker": {
+        "state": "ok"
+       },
+       "budget_reset_unix": null,
+       "cadence": {
+        "day_max": 60,
+        "day_used": 0,
+        "hour_max": 12,
+        "hour_used": 0
+       },
+       "staleness_transition": null,
+       "warnings": []
+      },
+      "enforced": true,
+      "governance": {
+       "activated_by": "0xfa4e000b00000000000000000000000000000000",
+       "activation_keccak": "0xfa4e000c00000000000000000000000000000000000000000000000000000000",
+       "enforced": true,
+       "provenance": "signed by 0xfa4e000b00000000000000000000000000000000 (activation message 0xfa4e000c00000000000000000000000000000000000000000000000000000000)",
+       "schema": "g1",
+       "version": 1
+      },
+      "mandate_version": 1,
+      "pending_confirmations": 0,
+      "pending_reviews": [],
+      "policy_is_primary": false,
+      "provenance": "signed by 0xfa4e000b00000000000000000000000000000000 (activation message 0xfa4e000c00000000000000000000000000000000000000000000000000000000)",
+      "remaining_daily_budget": "250.00",
+      "schema": "g1",
+      "staleness_tier": "none"
+     },
+     "positions": [],
+     "safe_address": "0xfa4e000300000000000000000000000000000000",
+     "value_note": "Part of this total is an estimate: some Hyperliquid figures could not be priced exactly or come from an earlier read.",
+     "warnings": [
+      "Your balances were last updated 39 minutes ago.",
+      "technical: accounting data is 2348s old (poll interval 60s); pass fresh=true for a live read"
+     ]
+    }
+   ]
+  }
+ },
+ "GET /api/owner/plan-layout?safe=base-safe ": {
+  "current_tier": "free",
+  "current_words": "Free",
+  "layout_move": {
+   "adds": null
+  },
+  "safe": "base-safe",
+  "smaller_plan": null,
+  "style": null,
+  "style_needed": true,
+  "upgrade": {
+   "adds": null
+  }
+ },
+ "GET /api/owner/rules?safe=base-safe ": {
+  "limits": {
+   "actions_per_day": 60,
+   "ask_above": "62.50",
+   "loss_limit_pct": "1",
+   "per_action": "125.00",
+   "per_day": "250.00"
+  },
+  "network": "Base",
+  "pending": {
+   "count": 1,
+   "lines": [
+    "Let your agent use Subscription Payment Rail, Starter Kit"
+   ]
+  },
+  "perp_markets": {
+   "markets": [
+    "BTC",
+    "ETH",
+    "HYPE"
+   ],
+   "state": "chosen"
+  },
+  "safe": "base-safe",
+  "style": null,
+  "transfer_destinations": {
+   "enabled": false,
+   "labels": []
+  },
+  "uses": [
+   {
+    "name": "Subscription Payment Rail",
+    "purpose": null
+   },
+   {
+    "name": "Starter Kit",
+    "purpose": "Prices"
+   }
+  ],
+  "wait_between_trades": "30 seconds"
+ },
+ "GET /api/pending ": {
+  "breaker_holds": [],
+  "breaker_trips": [],
+  "confirmations": [],
+  "proposals": []
+ },
+ "GET /api/self-update ": {
+  "version": "0.1.4-rc.2"
+ },
+ "GET /api/settings/module/base-safe ": {
+  "local_swappers": {
+   "kyber": 1
+  },
+  "machine": "base-safe",
+  "reviews": [],
+  "safe_url": "https://app.safe.global/",
+  "snapshot": {
+   "block": 53546404,
+   "chain": "base",
+   "chain_id": 8453,
+   "inventory_complete": false,
+   "inventory_note": "Known active feeds only: full deployment history could not be verified within the read limit. Bridge entries remain candidate-based.",
+   "machine": "base-safe",
+   "module": "0xfa4e000200000000000000000000000000000000",
+   "safe": "0xfa4e000300000000000000000000000000000000",
+   "state": {
+    "accounting_currency": "0x0000000000000000000000000000000000000000",
+    "controls": {
+     "bridge_loss_bps": {},
+     "bridge_recipients": [],
+     "values": {
+      "bridge_cooldown_seconds": "0",
+      "instruction_cooldown_seconds": "30",
+      "position_decrease_loss_bps": "50",
+      "position_increase_loss_bps": "50",
+      "swap_cooldown_seconds": "30",
+      "swap_loss_bps": "50"
+     }
+    },
+    "feed_thresholds_seconds": {
+     "0xfa4e001400000000000000000000000000000000": "108000",
+     "0xfa4e001600000000000000000000000000000000": "4500",
+     "0xfa4e001800000000000000000000000000000000": "4500",
+     "0xfa4e001a00000000000000000000000000000000": "4500",
+     "0xfa4e001c00000000000000000000000000000000": "108000"
+    },
+    "feeds": {
+     "0xfa4e000600000000000000000000000000000000": {
+      "first": "0xfa4e001400000000000000000000000000000000",
+      "registered": true,
+      "second": "0x0000000000000000000000000000000000000000"
+     },
+     "0xfa4e001500000000000000000000000000000000": {
+      "first": "0xfa4e001600000000000000000000000000000000",
+      "registered": true,
+      "second": "0x0000000000000000000000000000000000000000"
+     },
+     "0xfa4e001700000000000000000000000000000000": {
+      "first": "0xfa4e001800000000000000000000000000000000",
+      "registered": true,
+      "second": "0x0000000000000000000000000000000000000000"
+     },
+     "0xfa4e001900000000000000000000000000000000": {
+      "first": "0xfa4e001a00000000000000000000000000000000",
+      "registered": true,
+      "second": "0x0000000000000000000000000000000000000000"
+     },
+     "0xfa4e001b00000000000000000000000000000000": {
+      "first": "0xfa4e001c00000000000000000000000000000000",
+      "registered": true,
+      "second": "0xfa4e001600000000000000000000000000000000"
+     }
+    },
+    "mode": 2,
+    "module_code_hash": "0xfa4e003500000000000000000000000000000000000000000000000000000000",
+    "owners": [
+     "0xfa4e000b00000000000000000000000000000000"
+    ],
+    "root": "0xfa4e000100000000000000000000000000000000000000000000000000000000",
+    "swappers": {
+     "0": {
+      "approval": "0x0000000000000000000000000000000000000000",
+      "execution": "0x0000000000000000000000000000000000000000"
+     },
+     "1": {
+      "approval": "0xfa4e001d00000000000000000000000000000000",
+      "execution": "0xfa4e001d00000000000000000000000000000000"
+     },
+     "2": {
+      "approval": "0x0000000000000000000000000000000000000000",
+      "execution": "0x0000000000000000000000000000000000000000"
+     },
+     "3": {
+      "approval": "0x0000000000000000000000000000000000000000",
+      "execution": "0x0000000000000000000000000000000000000000"
+     },
+     "4": {
+      "approval": "0x0000000000000000000000000000000000000000",
+      "execution": "0x0000000000000000000000000000000000000000"
+     },
+     "5": {
+      "approval": "0x0000000000000000000000000000000000000000",
+      "execution": "0x0000000000000000000000000000000000000000"
+     },
+     "6": {
+      "approval": "0x0000000000000000000000000000000000000000",
+      "execution": "0x0000000000000000000000000000000000000000"
+     },
+     "7": {
+      "approval": "0x0000000000000000000000000000000000000000",
+      "execution": "0x0000000000000000000000000000000000000000"
+     },
+     "8": {
+      "approval": "0x0000000000000000000000000000000000000000",
+      "execution": "0x0000000000000000000000000000000000000000"
+     }
+    },
+    "threshold": "1"
+   }
+  },
+  "snapshot_error": null,
+  "token_metadata": {
+   "0xfa4e000600000000000000000000000000000000": {
+    "name": null,
+    "source": "indexed_token_metadata",
+    "symbol": "USDC"
+   },
+   "0xfa4e001500000000000000000000000000000000": {
+    "name": null,
+    "source": "indexed_token_metadata",
+    "symbol": "WETH"
+   },
+   "0xfa4e001700000000000000000000000000000000": {
+    "name": null,
+    "source": "indexed_token_metadata",
+    "symbol": "cbBTC"
+   },
+   "0xfa4e001900000000000000000000000000000000": {
+    "name": null,
+    "source": "indexed_token_metadata",
+    "symbol": "cbETH"
+   },
+   "0xfa4e001b00000000000000000000000000000000": {
+    "name": null,
+    "source": "indexed_token_metadata",
+    "symbol": "wstETH"
+   }
+  }
+ },
+ "GET /api/settings/rpcs ": {
+  "environment_managed": false,
+  "revision": "fa4e000000000000000000000000000000000000000000000000000000000000",
+  "rows": [
+   {
+    "activation_pending": false,
+    "active_endpoints": [
+     "HTTPS endpoint 1 (hidden)",
+     "HTTPS endpoint 2 (hidden)",
+     "HTTPS endpoint 3 (hidden)"
+    ],
+    "chain": "base",
+    "chain_id": 8453,
+    "editable": true,
+    "reachable": null,
+    "saved_endpoints": [
+     "HTTPS endpoint 1 (hidden)",
+     "HTTPS endpoint 2 (hidden)",
+     "HTTPS endpoint 3 (hidden)"
+    ]
+   },
+   {
+    "activation_pending": false,
+    "active_endpoints": [
+     "HTTPS endpoint 1 (hidden)",
+     "HTTPS endpoint 2 (hidden)"
+    ],
+    "chain": "hyperevm",
+    "chain_id": 999,
+    "editable": true,
+    "reachable": null,
+    "saved_endpoints": [
+     "HTTPS endpoint 1 (hidden)",
+     "HTTPS endpoint 2 (hidden)"
+    ]
+   },
+   {
+    "activation_pending": false,
+    "active_endpoints": [
+     "HTTPS endpoint 1 (hidden)"
+    ],
+    "chain": "mainnet",
+    "chain_id": 1,
+    "editable": true,
+    "reachable": null,
+    "saved_endpoints": [
+     "HTTPS endpoint 1 (hidden)"
+    ]
+   }
+  ]
+ },
+ "GET /api/settings/safe-service ": {
+  "configured": false,
+  "editable": true,
+  "origin": null,
+  "revision": "absent",
+  "source": "none",
+  "verification": "not_checked"
+ },
+ "GET /api/settings/safe/base-safe?offset=0 ": {
+  "chain": "base",
+  "chain_id": 8453,
+  "display_name": null,
+  "explorer_url": "https://basescan.org/",
+  "kit_version": "0.1.4-rc.2",
+  "machine": "base-safe",
+  "module": "0xfa4e000200000000000000000000000000000000",
+  "native_symbol": "ETH",
+  "observed_at": "2026-11-05T12:35:06.481966+00:00",
+  "onchain": {
+   "block": 53546379,
+   "guardian": {
+    "address": "0xfa4e000e00000000000000000000000000000000",
+    "native_balance_wei": {
+     "reason": null,
+     "status": "observed",
+     "value": "4500000000000"
+    },
+    "registered": {
+     "reason": null,
+     "status": "observed",
+     "value": true
+    }
+   },
+   "module_enabled": {
+    "reason": null,
+    "status": "observed",
+    "value": true
+   },
+   "operator": {
+    "address": "0xfa4e000500000000000000000000000000000000",
+    "native_balance_wei": {
+     "reason": null,
+     "status": "observed",
+     "value": "788573511008077"
+    },
+    "registered": {
+     "reason": null,
+     "status": "observed",
+     "value": true
+    }
+   },
+   "owners": {
+    "reason": null,
+    "status": "observed",
+    "value": [
+     "0xfa4e000b00000000000000000000000000000000"
+    ]
+   },
+   "threshold": {
+    "reason": null,
+    "status": "observed",
+    "value": 1
+   }
+  },
+  "owners_record": "confirmed",
+  "proposer_owner_check": "current_owners_verified",
+  "proposers": {
+   "complete": true,
+   "next_offset": null,
+   "offset": 0,
+   "reason": null,
+   "rows": [],
+   "status": "observed",
+   "total": 0
+  },
+  "queried_delegator": null,
+  "safe": "0xfa4e000300000000000000000000000000000000",
+  "safe_url": "https://app.safe.global/",
+  "settings_url": "https://app.safe.global/",
+  "watchdog": {
+   "reason": "No recent healthy watchdog cycle verified for this Safe",
+   "status": "unknown",
+   "value": null
+  }
+ },
+ "GET /api/settings/watchdog?safe=base-safe&expected_safe=0xfa4e000300000000000000000000000000000000&expected_chain_id=8453 ": {
+  "application": "unverified",
+  "applied_revision": null,
+  "configured": true,
+  "continuity": "Saved observations and cursors survive local apply and restart. New scopes start with their first verified cycle.",
+  "covered_safes": [
+   {
+    "chain": "base",
+    "module": "0xfa4e000200000000000000000000000000000000",
+    "name": "base-safe",
+    "safe": "0xfa4e000300000000000000000000000000000000"
+   },
+   {
+    "chain": "hyperevm",
+    "module": "0xfa4e000200000000000000000000000000000000",
+    "name": "hyperevm-safe",
+    "safe": "0xfa4e000300000000000000000000000000000000"
+   }
+  ],
+  "cycle": {
+   "config_digest": "fa4e000000000000000000000000000000000000000000000000000000000000",
+   "error": null,
+   "healthy": true,
+   "healthy_scopes": [
+    {
+     "chain_id": 8453,
+     "guardian": "0xfa4e000e00000000000000000000000000000000",
+     "module": "0xfa4e000200000000000000000000000000000000",
+     "safe": "0xfa4e000300000000000000000000000000000000"
+    },
+    {
+     "chain_id": 999,
+     "guardian": "0xfa4e000e00000000000000000000000000000000",
+     "module": "0xfa4e000200000000000000000000000000000000",
+     "safe": "0xfa4e000300000000000000000000000000000000"
+    }
+   ],
+   "local_settings_version": 1,
+   "observed_unix": 1792382835,
+   "pid": 97482,
+   "process_start": "Sat Oct 17 15:59:40 2026",
+   "scope_reload_version": 1,
+   "scopes": [
+    {
+     "chain_id": 8453,
+     "guardian": "0xfa4e000e00000000000000000000000000000000",
+     "module": "0xfa4e000200000000000000000000000000000000",
+     "safe": "0xfa4e000300000000000000000000000000000000"
+    },
+    {
+     "chain_id": 999,
+     "guardian": "0xfa4e000e00000000000000000000000000000000",
+     "module": "0xfa4e000200000000000000000000000000000000",
+     "safe": "0xfa4e000300000000000000000000000000000000"
+    }
+   ],
+   "unmeasured": [
+    {
+     "count": 0,
+     "note": "",
+     "scope": {
+      "chain_id": 8453,
+      "guardian": "0xfa4e000e00000000000000000000000000000000",
+      "module": "0xfa4e000200000000000000000000000000000000",
+      "safe": "0xfa4e000300000000000000000000000000000000"
+     }
+    },
+    {
+     "count": 0,
+     "note": "This network connection can't read past blocks, so Orbit relies on your Safe's module for some checks, and others wait until they can be made.",
+     "scope": {
+      "chain_id": 999,
+      "guardian": "0xfa4e000e00000000000000000000000000000000",
+      "module": "0xfa4e000200000000000000000000000000000000",
+      "safe": "0xfa4e000300000000000000000000000000000000"
+     }
+    }
+   ]
+  },
+  "cycle_healthy": false,
+  "desired_revision": "fa4e000000000000000000000000000000000000000000000000000000000000",
+  "healthy": false,
+  "identity": {
+   "expected_chain_id": 8453,
+   "expected_safe": "0xfa4e000300000000000000000000000000000000",
+   "safe": "base-safe"
+  },
+  "next": "Verify guardian funding and prepare_watchdog for this exact Safe. Saved settings are not protection.",
+  "policy_scope": "These process settings apply to every covered Safe. They do not change the signed mandate or on-chain controls. Absolute loss amounts use each Safe's accounting currency.",
+  "process": "stopped",
+  "restart": {
+   "available": false,
+   "reason": "Watchdog process, applied configuration or exact coverage is unverified; refresh before restarting",
+   "review": null
+  },
+  "restart_on_host_reboot": false,
+  "rpc_settings": {
+   "affected_chains": [
+    "base",
+    "hyperevm"
+   ],
+   "current_revision": "fa4e000000000000000000000000000000000000000000000000000000000000",
+   "status": "restart_required"
+  },
+  "scope": {
+   "chain_id": 8453,
+   "guardian": "0xfa4e000e00000000000000000000000000000000",
+   "module": "0xfa4e000200000000000000000000000000000000",
+   "safe": "0xfa4e000300000000000000000000000000000000"
+  },
+  "scope_configured": true,
+  "settings": {
+   "bleed_threshold": 0.5,
+   "max_bleeding_actions": 3,
+   "max_window_loss": null,
+   "poll_interval_s": 15,
+   "window_cooldown_multiple": 20
+  }
+ },
+ "POST /api/console/get_balances {\"safe\":\"base-safe\",\"fresh\":true}": {
+  "accounting_currency": "USD (oracle reference)",
+  "accounting_decimals": 18,
+  "balances": [
+   {
+    "address": "0xfa4e001900000000000000000000000000000000",
+    "amount": "0.00",
+    "decimals": 18,
+    "raw": "0",
+    "registered_in": "feed_only",
+    "symbol": "cbETH",
+    "value": "0.00"
+   },
+   {
+    "address": "0xfa4e001500000000000000000000000000000000",
+    "amount": "0.00",
+    "decimals": 18,
+    "raw": "0",
+    "registered_in": "feed_only",
+    "symbol": "WETH",
+    "value": "0.00"
+   },
+   {
+    "address": "0xfa4e000600000000000000000000000000000000",
+    "amount": "9.98",
+    "decimals": 6,
+    "raw": "9980000",
+    "registered_in": "both",
+    "symbol": "USDC",
+    "value": "9.9782745578",
+    "verified_display_price": {
+     "block": 53546403,
+     "identity": {
+      "chain": "base",
+      "currency": "0x0000000000000000000000000000000000000000",
+      "currency_decimals": 18,
+      "module": "0xfa4e000200000000000000000000000000000000",
+      "safe": "0xfa4e000300000000000000000000000000000000",
+      "token": "0xfa4e000600000000000000000000000000000000",
+      "token_decimals": 6
+     },
+     "observed_unix": 1793882154,
+     "raw": "0xde01975905afc00"
+    }
+   },
+   {
+    "address": "0xfa4e001b00000000000000000000000000000000",
+    "amount": "0.00",
+    "decimals": 18,
+    "raw": "0",
+    "registered_in": "feed_only",
+    "symbol": "wstETH",
+    "value": "0.00"
+   },
+   {
+    "address": "0xfa4e001700000000000000000000000000000000",
+    "amount": "0.00",
+    "decimals": 8,
+    "raw": "0",
+    "registered_in": "feed_only",
+    "symbol": "cbBTC",
+    "value": "0.00"
+   }
+  ],
+  "block": 53546403,
+  "data_age_seconds": 0,
+  "safe": "base-safe",
+  "safe_source": "explicit",
+  "warnings": []
+ },
+ "POST /api/console/get_billing_status {\"safe\":\"base-safe\"}": {
+  "curators": [
+   {
+    "billing": {
+     "effective_tier": {
+      "granted_rank": 0,
+      "id": "free",
+      "paid_rank": null,
+      "rank": 0
+     },
+     "indexed_as_of": "2026-11-05T12:35:33Z",
+     "layers": [
+      {
+       "entitled": false,
+       "last_payment_at": "2026-10-18T13:36:07Z",
+       "next_payment_due": "2026-10-20T13:36:07Z",
+       "paid_terms": {
+        "amount": "0.0200",
+        "chain_id": 8453,
+        "currency": "0xfa4e000600000000000000000000000000000000",
+        "period_s": 172800,
+        "receiver": "0xfa4e000700000000000000000000000000000000"
+       },
+       "rank": 2,
+       "renewal": {
+        "amount": "0.0200",
+        "chain_id": 8453,
+        "currency": "0xfa4e000600000000000000000000000000000000",
+        "receiver": "0xfa4e000700000000000000000000000000000000",
+        "tier": "pro"
+       },
+       "state": "lapsed",
+       "tier": "pro"
+      }
+     ],
+     "mode": "onchain",
+     "payment_judging": true,
+     "safe": "0xfa4e000300000000000000000000000000000000",
+     "subscriber": "self-registered:0xfa4e000300000000000000000000000000000000"
+    },
+    "curator": "dialectic",
+    "endpoint": "https://example.invalid/",
+    "in_progress": true,
+    "key_scope": "issued by the curator AGAINST THIS SAFE — the picture below is this safe's",
+    "key_source": "curator_store",
+    "package_access": {
+     "rank": 0,
+     "status": "verified"
+    },
+    "package_id": "dialectic/basic-ops-subscribe",
+    "payment_progress": {
+     "indexed_as_of": "2026-11-05T12:35:33Z",
+     "next": "Read get_billing_status and reconcile the existing payment with the curator/indexer. Do not re-approve or call check_now to pay again while its outcome or current entitlement is unresolved. Renewal balance and allowance do not establish whether the paid period is valid.",
+     "state": "expired",
+     "tx_hash": "0xfa4e000800000000000000000000000000000000000000000000000000000000"
+    },
+    "plan": {
+     "next_payment_due": "2026-10-20T13:36:07Z",
+     "status": "ended",
+     "tier": "pro"
+    },
+    "read": "reported",
+    "renewal": {
+     "auto_renew": null,
+     "due": true,
+     "next": "Renewal is due. Ask the owner whether to renew. To stop asking each period, the owner can add automatic renewal to the mandate (global.auto_renew).",
+     "next_payment_due": 1792503367,
+     "tier": "pro"
+    },
+    "safe_binding": {
+     "curator_says": "0xfa4e000300000000000000000000000000000000",
+     "matches": true
+    },
+    "status_line": "Your paid plan has ended. Renew to get paid access back."
+   }
+  ],
+  "in_progress": true,
+  "observed_at": "2026-11-05T12:36:30.054184+00:00",
+  "payment_history_coverage": "Billing layers report the latest payment and entitlement only. Complete historical payment receipts are not available from this contract; local collection observations are not independently verified receipts.",
+  "refresh_index": true,
+  "safe": "base-safe",
+  "safe_address": "0xfa4e000300000000000000000000000000000000",
+  "safe_source": "explicit",
+  "status_line": "Your paid plan has ended. Renew to get paid access back."
+ },
+ "POST /api/console/get_checkout_draft {\"safe\":\"base-safe\",\"expected_safe\":\"0xfa4e000300000000000000000000000000000000\",\"expected_chain_id\":8453,\"expected_module\":\"0xfa4e000200000000000000000000000000000000\"}": {
+  "digest": "fa4e000000000000000000000000000000000000000000000000000000000000",
+  "guardian": "0xfa4e000e00000000000000000000000000000000",
+  "items": [
+   {
+    "id": "fa4e000000000000000000000000000000000000000000000000000000000000",
+    "intent": {
+     "erc20_allowlist_revision": null,
+     "gas_top_up_revision": null,
+     "kind": "permission_root",
+     "package_ids": [
+      "dialectic/basic-ops-subscribe",
+      "dialectic/starter-kit"
+     ]
+    }
+   }
+  ],
+  "mandate_pending_signature": false,
+  "mandate_required": false,
+  "operator": "0xfa4e000500000000000000000000000000000000",
+  "revision": 1,
+  "schema_version": 1,
+  "scope": {
+   "expected_chain_id": 8453,
+   "expected_safe": "0xfa4e000300000000000000000000000000000000",
+   "module": "0xfa4e000200000000000000000000000000000000",
+   "safe": "base-safe"
+  }
+ },
+ "POST /api/console/get_checkout_review {\"safe\":\"base-safe\",\"expected_safe\":\"0xfa4e000300000000000000000000000000000000\",\"expected_chain_id\":8453,\"expected_module\":\"0xfa4e000200000000000000000000000000000000\",\"id\":\"0xfa4e003600000000000000000000000000000000000000000000000000000000\"}": {
+  "recovery": "found",
+  "review": {
+   "authority_changes": [
+    "Changes a risk limit for your agent (2 changes)."
+   ],
+   "calls": [
+    "[1] to=0xfa4e000200000000000000000000000000000000: setSwapCooldownDuration(uint256) — swap wait → 30 s — source: the owner's choice",
+    "[2] to=0xfa4e000200000000000000000000000000000000: setInstrCooldownDuration(uint256) — instruction wait → 30 s — source: the owner's choice"
+   ],
+   "changes": [
+    {
+     "before": "0",
+     "field": "controls.values.instruction_cooldown_seconds",
+     "requested": "30"
+    },
+    {
+     "before": "0",
+     "field": "controls.values.swap_cooldown_seconds",
+     "requested": "30"
+    }
+   ],
+   "created_at": 1792691423,
+   "draft_digest": "fa4e000000000000000000000000000000000000000000000000000000000000",
+   "draft_revision": 1,
+   "expires_at": 1792692323,
+   "id": "0xfa4e003600000000000000000000000000000000000000000000000000000000",
+   "json": "{\n  \"version\": \"1.0\",\n  \"chainId\": \"8453\",\n  \"createdAt\": 1792691372311,\n  \"meta\": {\n    \"name\": \"makina-pending-changes\",\n    \"description\": \"Reviewed module configuration changes\",\n    \"txBuilderVersion\": \"1.16.5\",\n    \"createdFromSafeAddress\": \"0xfa4e000300000000000000000000000000000000\"\n  },\n  \"transactions\": [\n    {\n      \"to\": \"0xfa4e000200000000000000000000000000000000\",\n      \"value\": \"0\",\n      \"data\": \"0xfa4e0037000000000000000000000000000000000000000000000000000000000000001e\"\n    },\n    {\n      \"to\": \"0xfa4e000200000000000000000000000000000000\",\n      \"value\": \"0\",\n      \"data\": \"0xfa4e0038000000000000000000000000000000000000000000000000000000000000001e\"\n    }\n  ]\n}",
+   "labels": {},
+   "module_code_hash": "0xfa4e003500000000000000000000000000000000000000000000000000000000",
+   "module_postconditions": {
+    "after": {
+     "accounting_currency": "0x0000000000000000000000000000000000000000",
+     "controls": {
+      "bridge_loss_bps": {},
+      "bridge_recipients": [],
+      "values": {
+       "bridge_cooldown_seconds": "0",
+       "instruction_cooldown_seconds": "30",
+       "position_decrease_loss_bps": "50",
+       "position_increase_loss_bps": "50",
+       "swap_cooldown_seconds": "30",
+       "swap_loss_bps": "50"
+      }
+     },
+     "feed_thresholds_seconds": {
+      "0xfa4e001400000000000000000000000000000000": "108000",
+      "0xfa4e001600000000000000000000000000000000": "4500",
+      "0xfa4e001800000000000000000000000000000000": "4500",
+      "0xfa4e001a00000000000000000000000000000000": "4500",
+      "0xfa4e001c00000000000000000000000000000000": "108000"
+     },
+     "feeds": {
+      "0xfa4e000600000000000000000000000000000000": {
+       "first": "0xfa4e001400000000000000000000000000000000",
+       "registered": true,
+       "second": "0x0000000000000000000000000000000000000000"
+      },
+      "0xfa4e001500000000000000000000000000000000": {
+       "first": "0xfa4e001600000000000000000000000000000000",
+       "registered": true,
+       "second": "0x0000000000000000000000000000000000000000"
+      },
+      "0xfa4e001700000000000000000000000000000000": {
+       "first": "0xfa4e001800000000000000000000000000000000",
+       "registered": true,
+       "second": "0x0000000000000000000000000000000000000000"
+      },
+      "0xfa4e001900000000000000000000000000000000": {
+       "first": "0xfa4e001a00000000000000000000000000000000",
+       "registered": true,
+       "second": "0x0000000000000000000000000000000000000000"
+      },
+      "0xfa4e001b00000000000000000000000000000000": {
+       "first": "0xfa4e001c00000000000000000000000000000000",
+       "registered": true,
+       "second": "0xfa4e001600000000000000000000000000000000"
+      }
+     },
+     "mode": 2,
+     "module_code_hash": "0xfa4e003500000000000000000000000000000000000000000000000000000000",
+     "owners": [
+      "0xfa4e000b00000000000000000000000000000000"
+     ],
+     "root": "0xfa4e000100000000000000000000000000000000000000000000000000000000",
+     "swappers": {
+      "0": {
+       "approval": "0x0000000000000000000000000000000000000000",
+       "execution": "0x0000000000000000000000000000000000000000"
+      },
+      "1": {
+       "approval": "0xfa4e001d00000000000000000000000000000000",
+       "execution": "0xfa4e001d00000000000000000000000000000000"
+      },
+      "2": {
+       "approval": "0x0000000000000000000000000000000000000000",
+       "execution": "0x0000000000000000000000000000000000000000"
+      },
+      "3": {
+       "approval": "0x0000000000000000000000000000000000000000",
+       "execution": "0x0000000000000000000000000000000000000000"
+      },
+      "4": {
+       "approval": "0x0000000000000000000000000000000000000000",
+       "execution": "0x0000000000000000000000000000000000000000"
+      },
+      "5": {
+       "approval": "0x0000000000000000000000000000000000000000",
+       "execution": "0x0000000000000000000000000000000000000000"
+      },
+      "6": {
+       "approval": "0x0000000000000000000000000000000000000000",
+       "execution": "0x0000000000000000000000000000000000000000"
+      },
+      "7": {
+       "approval": "0x0000000000000000000000000000000000000000",
+       "execution": "0x0000000000000000000000000000000000000000"
+      },
+      "8": {
+       "approval": "0x0000000000000000000000000000000000000000",
+       "execution": "0x0000000000000000000000000000000000000000"
+      }
+     },
+     "threshold": "1"
+    },
+    "before": {
+     "block": 52951000,
+     "chain": "base",
+     "chain_id": 8453,
+     "inventory_complete": false,
+     "inventory_note": "Known active feeds only: full deployment history could not be verified within the read limit. Bridge entries remain candidate-based.",
+     "machine": "base-safe",
+     "module": "0xfa4e000200000000000000000000000000000000",
+     "safe": "0xfa4e000300000000000000000000000000000000",
+     "state": {
+      "accounting_currency": "0x0000000000000000000000000000000000000000",
+      "controls": {
+       "bridge_loss_bps": {},
+       "bridge_recipients": [],
+       "values": {
+        "bridge_cooldown_seconds": "0",
+        "instruction_cooldown_seconds": "0",
+        "position_decrease_loss_bps": "50",
+        "position_increase_loss_bps": "50",
+        "swap_cooldown_seconds": "0",
+        "swap_loss_bps": "50"
+       }
+      },
+      "feed_thresholds_seconds": {
+       "0xfa4e001400000000000000000000000000000000": "108000",
+       "0xfa4e001600000000000000000000000000000000": "4500",
+       "0xfa4e001800000000000000000000000000000000": "4500",
+       "0xfa4e001a00000000000000000000000000000000": "4500",
+       "0xfa4e001c00000000000000000000000000000000": "108000"
+      },
+      "feeds": {
+       "0xfa4e000600000000000000000000000000000000": {
+        "first": "0xfa4e001400000000000000000000000000000000",
+        "registered": true,
+        "second": "0x0000000000000000000000000000000000000000"
+       },
+       "0xfa4e001500000000000000000000000000000000": {
+        "first": "0xfa4e001600000000000000000000000000000000",
+        "registered": true,
+        "second": "0x0000000000000000000000000000000000000000"
+       },
+       "0xfa4e001700000000000000000000000000000000": {
+        "first": "0xfa4e001800000000000000000000000000000000",
+        "registered": true,
+        "second": "0x0000000000000000000000000000000000000000"
+       },
+       "0xfa4e001900000000000000000000000000000000": {
+        "first": "0xfa4e001a00000000000000000000000000000000",
+        "registered": true,
+        "second": "0x0000000000000000000000000000000000000000"
+       },
+       "0xfa4e001b00000000000000000000000000000000": {
+        "first": "0xfa4e001c00000000000000000000000000000000",
+        "registered": true,
+        "second": "0xfa4e001600000000000000000000000000000000"
+       }
+      },
+      "mode": 2,
+      "module_code_hash": "0xfa4e003500000000000000000000000000000000000000000000000000000000",
+      "owners": [
+       "0xfa4e000b00000000000000000000000000000000"
+      ],
+      "root": "0xfa4e000100000000000000000000000000000000000000000000000000000000",
+      "swappers": {
+       "0": {
+        "approval": "0x0000000000000000000000000000000000000000",
+        "execution": "0x0000000000000000000000000000000000000000"
+       },
+       "1": {
+        "approval": "0xfa4e001d00000000000000000000000000000000",
+        "execution": "0xfa4e001d00000000000000000000000000000000"
+       },
+       "2": {
+        "approval": "0x0000000000000000000000000000000000000000",
+        "execution": "0x0000000000000000000000000000000000000000"
+       },
+       "3": {
+        "approval": "0x0000000000000000000000000000000000000000",
+        "execution": "0x0000000000000000000000000000000000000000"
+       },
+       "4": {
+        "approval": "0x0000000000000000000000000000000000000000",
+        "execution": "0x0000000000000000000000000000000000000000"
+       },
+       "5": {
+        "approval": "0x0000000000000000000000000000000000000000",
+        "execution": "0x0000000000000000000000000000000000000000"
+       },
+       "6": {
+        "approval": "0x0000000000000000000000000000000000000000",
+        "execution": "0x0000000000000000000000000000000000000000"
+       },
+       "7": {
+        "approval": "0x0000000000000000000000000000000000000000",
+        "execution": "0x0000000000000000000000000000000000000000"
+       },
+       "8": {
+        "approval": "0x0000000000000000000000000000000000000000",
+        "execution": "0x0000000000000000000000000000000000000000"
+       }
+      },
+      "threshold": "1"
+     }
+    },
+    "changed_feed_tokens": [],
+    "extra_feeds": [
+     "0xfa4e001800000000000000000000000000000000",
+     "0xfa4e001c00000000000000000000000000000000",
+     "0xfa4e001600000000000000000000000000000000",
+     "0xfa4e001400000000000000000000000000000000",
+     "0xfa4e001a00000000000000000000000000000000"
+    ],
+    "roles_after": [],
+    "roles_before": [],
+    "selection": {
+     "swapper_ids": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
+     ],
+     "tokens": [
+      "0xfa4e001900000000000000000000000000000000",
+      "0xfa4e001500000000000000000000000000000000",
+      "0xfa4e000600000000000000000000000000000000",
+      "0xfa4e001b00000000000000000000000000000000",
+      "0xfa4e001700000000000000000000000000000000"
+     ]
+    }
+   },
+   "owners": [
+    "0xfa4e000b00000000000000000000000000000000"
+   ],
+   "packages": [
+    {
+     "content_hash": "0xfa4e003900000000000000000000000000000000000000000000000000000000",
+     "id": "dialectic/basic-ops-subscribe",
+     "manifest_digest": "0xfa4e003a00000000000000000000000000000000000000000000000000000000",
+     "version": "0.2.4"
+    },
+    {
+     "content_hash": "0xfa4e003b00000000000000000000000000000000000000000000000000000000",
+     "id": "dialectic/starter-kit",
+     "manifest_digest": "0xfa4e003c00000000000000000000000000000000000000000000000000000000",
+     "version": "0.9.4"
+    }
+   ],
+   "permission_review": null,
+   "preimage": {
+    "calls": [
+     {
+      "data": "0xfa4e0037000000000000000000000000000000000000000000000000000000000000001e",
+      "to": "0xfa4e000200000000000000000000000000000000"
+     },
+     {
+      "data": "0xfa4e0038000000000000000000000000000000000000000000000000000000000000001e",
+      "to": "0xfa4e000200000000000000000000000000000000"
+     }
+    ],
+    "chain_id": 8453,
+    "nonce": 3,
+    "safe": "0xfa4e000300000000000000000000000000000000"
+   },
+   "root": null,
+   "safe_code_hash": "0xfa4e003d00000000000000000000000000000000000000000000000000000000",
+   "safe_tx": {
+    "baseGas": "0",
+    "data": "0xfa4e003e000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000f2006cd9380e2c6d52fae83c36c881158d4a9a1bb60000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000024750e6bbb000000000000000000000000000000000000000000000000000000000000001e006cd9380e2c6d52fae83c36c881158d4a9a1bb60000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000024e875e93b000000000000000000000000000000000000000000000000000000000000001e0000000000000000000000000000",
+    "gasPrice": "0",
+    "gasToken": "0x0000000000000000000000000000000000000000",
+    "nonce": "3",
+    "operation": 1,
+    "refundReceiver": "0x0000000000000000000000000000000000000000",
+    "safeTxGas": "0",
+    "to": "0xfa4e003f00000000000000000000000000000000",
+    "value": "0"
+   },
+   "safe_tx_hash": "0xfa4e004000000000000000000000000000000000000000000000000000000000",
+   "scope": {
+    "expected_chain_id": 8453,
+    "expected_safe": "0xfa4e000300000000000000000000000000000000",
+    "module": "0xfa4e000200000000000000000000000000000000",
+    "safe": "base-safe"
+   },
+   "settings_review": {
+    "digest": "0xfa4e004100000000000000000000000000000000000000000000000000000000",
+    "entries": [],
+    "owner_text": {
+     "heading": "Settings you approve with this transaction",
+     "lead": "When you sign this transaction in your Safe, a Safe smart wallet that you control, you also approve the settings below. You won't be asked to confirm them separately.",
+     "sections": [
+      {
+       "kind": "module_cooldowns",
+       "note": "You chose this wait. Your signature turns it on.",
+       "rows": [
+        {
+         "status": "added",
+         "text": "At most one swap every 30 seconds, and the same action on the same position at most once every 30 seconds. Steps inside one action aren't slowed."
+        }
+       ],
+       "title": "Wait between actions"
+      }
+     ]
+    },
+    "relay": "Show owner_text to the user with this batch, word for word. Signing this batch approves these settings; don't ask for a separate confirmation.",
+    "root": "0xfa4e004200000000000000000000000000000000000000000000000000000000"
+   },
+   "simulation": {
+    "verified": true
+   },
+   "subscription": null,
+   "threshold": "1",
+   "typed_calls": [
+    {
+     "args": [
+      "30"
+     ],
+     "sig": "setSwapCooldownDuration(uint256)",
+     "summary": "setSwapCooldownDuration(uint256) — swap wait → 30 s — source: the owner's choice",
+     "to": "0xfa4e000200000000000000000000000000000000"
+    },
+    {
+     "args": [
+      "30"
+     ],
+     "sig": "setInstrCooldownDuration(uint256)",
+     "summary": "setInstrCooldownDuration(uint256) — instruction wait → 30 s — source: the owner's choice",
+     "to": "0xfa4e000200000000000000000000000000000000"
+    }
+   ]
+  }
+ },
+ "POST /api/console/get_checkout_review {\"safe\":\"base-safe\",\"expected_safe\":\"0xfa4e000300000000000000000000000000000000\",\"expected_chain_id\":8453,\"expected_module\":\"0xfa4e000200000000000000000000000000000000\",\"id\":null}": {
+  "recovery": "found",
+  "review": {
+   "authority_changes": [
+    "Changes a risk limit for your agent (2 changes)."
+   ],
+   "calls": [
+    "[1] to=0xfa4e000200000000000000000000000000000000: setSwapCooldownDuration(uint256) — swap wait → 30 s — source: the owner's choice",
+    "[2] to=0xfa4e000200000000000000000000000000000000: setInstrCooldownDuration(uint256) — instruction wait → 30 s — source: the owner's choice"
+   ],
+   "changes": [
+    {
+     "before": "0",
+     "field": "controls.values.instruction_cooldown_seconds",
+     "requested": "30"
+    },
+    {
+     "before": "0",
+     "field": "controls.values.swap_cooldown_seconds",
+     "requested": "30"
+    }
+   ],
+   "created_at": 1792691423,
+   "draft_digest": "fa4e000000000000000000000000000000000000000000000000000000000000",
+   "draft_revision": 1,
+   "expires_at": 1792692323,
+   "id": "0xfa4e003600000000000000000000000000000000000000000000000000000000",
+   "json": "{\n  \"version\": \"1.0\",\n  \"chainId\": \"8453\",\n  \"createdAt\": 1792691372311,\n  \"meta\": {\n    \"name\": \"makina-pending-changes\",\n    \"description\": \"Reviewed module configuration changes\",\n    \"txBuilderVersion\": \"1.16.5\",\n    \"createdFromSafeAddress\": \"0xfa4e000300000000000000000000000000000000\"\n  },\n  \"transactions\": [\n    {\n      \"to\": \"0xfa4e000200000000000000000000000000000000\",\n      \"value\": \"0\",\n      \"data\": \"0xfa4e0037000000000000000000000000000000000000000000000000000000000000001e\"\n    },\n    {\n      \"to\": \"0xfa4e000200000000000000000000000000000000\",\n      \"value\": \"0\",\n      \"data\": \"0xfa4e0038000000000000000000000000000000000000000000000000000000000000001e\"\n    }\n  ]\n}",
+   "labels": {},
+   "module_code_hash": "0xfa4e003500000000000000000000000000000000000000000000000000000000",
+   "module_postconditions": {
+    "after": {
+     "accounting_currency": "0x0000000000000000000000000000000000000000",
+     "controls": {
+      "bridge_loss_bps": {},
+      "bridge_recipients": [],
+      "values": {
+       "bridge_cooldown_seconds": "0",
+       "instruction_cooldown_seconds": "30",
+       "position_decrease_loss_bps": "50",
+       "position_increase_loss_bps": "50",
+       "swap_cooldown_seconds": "30",
+       "swap_loss_bps": "50"
+      }
+     },
+     "feed_thresholds_seconds": {
+      "0xfa4e001400000000000000000000000000000000": "108000",
+      "0xfa4e001600000000000000000000000000000000": "4500",
+      "0xfa4e001800000000000000000000000000000000": "4500",
+      "0xfa4e001a00000000000000000000000000000000": "4500",
+      "0xfa4e001c00000000000000000000000000000000": "108000"
+     },
+     "feeds": {
+      "0xfa4e000600000000000000000000000000000000": {
+       "first": "0xfa4e001400000000000000000000000000000000",
+       "registered": true,
+       "second": "0x0000000000000000000000000000000000000000"
+      },
+      "0xfa4e001500000000000000000000000000000000": {
+       "first": "0xfa4e001600000000000000000000000000000000",
+       "registered": true,
+       "second": "0x0000000000000000000000000000000000000000"
+      },
+      "0xfa4e001700000000000000000000000000000000": {
+       "first": "0xfa4e001800000000000000000000000000000000",
+       "registered": true,
+       "second": "0x0000000000000000000000000000000000000000"
+      },
+      "0xfa4e001900000000000000000000000000000000": {
+       "first": "0xfa4e001a00000000000000000000000000000000",
+       "registered": true,
+       "second": "0x0000000000000000000000000000000000000000"
+      },
+      "0xfa4e001b00000000000000000000000000000000": {
+       "first": "0xfa4e001c00000000000000000000000000000000",
+       "registered": true,
+       "second": "0xfa4e001600000000000000000000000000000000"
+      }
+     },
+     "mode": 2,
+     "module_code_hash": "0xfa4e003500000000000000000000000000000000000000000000000000000000",
+     "owners": [
+      "0xfa4e000b00000000000000000000000000000000"
+     ],
+     "root": "0xfa4e000100000000000000000000000000000000000000000000000000000000",
+     "swappers": {
+      "0": {
+       "approval": "0x0000000000000000000000000000000000000000",
+       "execution": "0x0000000000000000000000000000000000000000"
+      },
+      "1": {
+       "approval": "0xfa4e001d00000000000000000000000000000000",
+       "execution": "0xfa4e001d00000000000000000000000000000000"
+      },
+      "2": {
+       "approval": "0x0000000000000000000000000000000000000000",
+       "execution": "0x0000000000000000000000000000000000000000"
+      },
+      "3": {
+       "approval": "0x0000000000000000000000000000000000000000",
+       "execution": "0x0000000000000000000000000000000000000000"
+      },
+      "4": {
+       "approval": "0x0000000000000000000000000000000000000000",
+       "execution": "0x0000000000000000000000000000000000000000"
+      },
+      "5": {
+       "approval": "0x0000000000000000000000000000000000000000",
+       "execution": "0x0000000000000000000000000000000000000000"
+      },
+      "6": {
+       "approval": "0x0000000000000000000000000000000000000000",
+       "execution": "0x0000000000000000000000000000000000000000"
+      },
+      "7": {
+       "approval": "0x0000000000000000000000000000000000000000",
+       "execution": "0x0000000000000000000000000000000000000000"
+      },
+      "8": {
+       "approval": "0x0000000000000000000000000000000000000000",
+       "execution": "0x0000000000000000000000000000000000000000"
+      }
+     },
+     "threshold": "1"
+    },
+    "before": {
+     "block": 52951000,
+     "chain": "base",
+     "chain_id": 8453,
+     "inventory_complete": false,
+     "inventory_note": "Known active feeds only: full deployment history could not be verified within the read limit. Bridge entries remain candidate-based.",
+     "machine": "base-safe",
+     "module": "0xfa4e000200000000000000000000000000000000",
+     "safe": "0xfa4e000300000000000000000000000000000000",
+     "state": {
+      "accounting_currency": "0x0000000000000000000000000000000000000000",
+      "controls": {
+       "bridge_loss_bps": {},
+       "bridge_recipients": [],
+       "values": {
+        "bridge_cooldown_seconds": "0",
+        "instruction_cooldown_seconds": "0",
+        "position_decrease_loss_bps": "50",
+        "position_increase_loss_bps": "50",
+        "swap_cooldown_seconds": "0",
+        "swap_loss_bps": "50"
+       }
+      },
+      "feed_thresholds_seconds": {
+       "0xfa4e001400000000000000000000000000000000": "108000",
+       "0xfa4e001600000000000000000000000000000000": "4500",
+       "0xfa4e001800000000000000000000000000000000": "4500",
+       "0xfa4e001a00000000000000000000000000000000": "4500",
+       "0xfa4e001c00000000000000000000000000000000": "108000"
+      },
+      "feeds": {
+       "0xfa4e000600000000000000000000000000000000": {
+        "first": "0xfa4e001400000000000000000000000000000000",
+        "registered": true,
+        "second": "0x0000000000000000000000000000000000000000"
+       },
+       "0xfa4e001500000000000000000000000000000000": {
+        "first": "0xfa4e001600000000000000000000000000000000",
+        "registered": true,
+        "second": "0x0000000000000000000000000000000000000000"
+       },
+       "0xfa4e001700000000000000000000000000000000": {
+        "first": "0xfa4e001800000000000000000000000000000000",
+        "registered": true,
+        "second": "0x0000000000000000000000000000000000000000"
+       },
+       "0xfa4e001900000000000000000000000000000000": {
+        "first": "0xfa4e001a00000000000000000000000000000000",
+        "registered": true,
+        "second": "0x0000000000000000000000000000000000000000"
+       },
+       "0xfa4e001b00000000000000000000000000000000": {
+        "first": "0xfa4e001c00000000000000000000000000000000",
+        "registered": true,
+        "second": "0xfa4e001600000000000000000000000000000000"
+       }
+      },
+      "mode": 2,
+      "module_code_hash": "0xfa4e003500000000000000000000000000000000000000000000000000000000",
+      "owners": [
+       "0xfa4e000b00000000000000000000000000000000"
+      ],
+      "root": "0xfa4e000100000000000000000000000000000000000000000000000000000000",
+      "swappers": {
+       "0": {
+        "approval": "0x0000000000000000000000000000000000000000",
+        "execution": "0x0000000000000000000000000000000000000000"
+       },
+       "1": {
+        "approval": "0xfa4e001d00000000000000000000000000000000",
+        "execution": "0xfa4e001d00000000000000000000000000000000"
+       },
+       "2": {
+        "approval": "0x0000000000000000000000000000000000000000",
+        "execution": "0x0000000000000000000000000000000000000000"
+       },
+       "3": {
+        "approval": "0x0000000000000000000000000000000000000000",
+        "execution": "0x0000000000000000000000000000000000000000"
+       },
+       "4": {
+        "approval": "0x0000000000000000000000000000000000000000",
+        "execution": "0x0000000000000000000000000000000000000000"
+       },
+       "5": {
+        "approval": "0x0000000000000000000000000000000000000000",
+        "execution": "0x0000000000000000000000000000000000000000"
+       },
+       "6": {
+        "approval": "0x0000000000000000000000000000000000000000",
+        "execution": "0x0000000000000000000000000000000000000000"
+       },
+       "7": {
+        "approval": "0x0000000000000000000000000000000000000000",
+        "execution": "0x0000000000000000000000000000000000000000"
+       },
+       "8": {
+        "approval": "0x0000000000000000000000000000000000000000",
+        "execution": "0x0000000000000000000000000000000000000000"
+       }
+      },
+      "threshold": "1"
+     }
+    },
+    "changed_feed_tokens": [],
+    "extra_feeds": [
+     "0xfa4e001800000000000000000000000000000000",
+     "0xfa4e001c00000000000000000000000000000000",
+     "0xfa4e001600000000000000000000000000000000",
+     "0xfa4e001400000000000000000000000000000000",
+     "0xfa4e001a00000000000000000000000000000000"
+    ],
+    "roles_after": [],
+    "roles_before": [],
+    "selection": {
+     "swapper_ids": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
+     ],
+     "tokens": [
+      "0xfa4e001900000000000000000000000000000000",
+      "0xfa4e001500000000000000000000000000000000",
+      "0xfa4e000600000000000000000000000000000000",
+      "0xfa4e001b00000000000000000000000000000000",
+      "0xfa4e001700000000000000000000000000000000"
+     ]
+    }
+   },
+   "owners": [
+    "0xfa4e000b00000000000000000000000000000000"
+   ],
+   "packages": [
+    {
+     "content_hash": "0xfa4e003900000000000000000000000000000000000000000000000000000000",
+     "id": "dialectic/basic-ops-subscribe",
+     "manifest_digest": "0xfa4e003a00000000000000000000000000000000000000000000000000000000",
+     "version": "0.2.4"
+    },
+    {
+     "content_hash": "0xfa4e003b00000000000000000000000000000000000000000000000000000000",
+     "id": "dialectic/starter-kit",
+     "manifest_digest": "0xfa4e003c00000000000000000000000000000000000000000000000000000000",
+     "version": "0.9.4"
+    }
+   ],
+   "permission_review": null,
+   "preimage": {
+    "calls": [
+     {
+      "data": "0xfa4e0037000000000000000000000000000000000000000000000000000000000000001e",
+      "to": "0xfa4e000200000000000000000000000000000000"
+     },
+     {
+      "data": "0xfa4e0038000000000000000000000000000000000000000000000000000000000000001e",
+      "to": "0xfa4e000200000000000000000000000000000000"
+     }
+    ],
+    "chain_id": 8453,
+    "nonce": 3,
+    "safe": "0xfa4e000300000000000000000000000000000000"
+   },
+   "root": null,
+   "safe_code_hash": "0xfa4e003d00000000000000000000000000000000000000000000000000000000",
+   "safe_tx": {
+    "baseGas": "0",
+    "data": "0xfa4e003e000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000f2006cd9380e2c6d52fae83c36c881158d4a9a1bb60000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000024750e6bbb000000000000000000000000000000000000000000000000000000000000001e006cd9380e2c6d52fae83c36c881158d4a9a1bb60000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000024e875e93b000000000000000000000000000000000000000000000000000000000000001e0000000000000000000000000000",
+    "gasPrice": "0",
+    "gasToken": "0x0000000000000000000000000000000000000000",
+    "nonce": "3",
+    "operation": 1,
+    "refundReceiver": "0x0000000000000000000000000000000000000000",
+    "safeTxGas": "0",
+    "to": "0xfa4e003f00000000000000000000000000000000",
+    "value": "0"
+   },
+   "safe_tx_hash": "0xfa4e004000000000000000000000000000000000000000000000000000000000",
+   "scope": {
+    "expected_chain_id": 8453,
+    "expected_safe": "0xfa4e000300000000000000000000000000000000",
+    "module": "0xfa4e000200000000000000000000000000000000",
+    "safe": "base-safe"
+   },
+   "settings_review": {
+    "digest": "0xfa4e004100000000000000000000000000000000000000000000000000000000",
+    "entries": [],
+    "owner_text": {
+     "heading": "Settings you approve with this transaction",
+     "lead": "When you sign this transaction in your Safe, a Safe smart wallet that you control, you also approve the settings below. You won't be asked to confirm them separately.",
+     "sections": [
+      {
+       "kind": "module_cooldowns",
+       "note": "You chose this wait. Your signature turns it on.",
+       "rows": [
+        {
+         "status": "added",
+         "text": "At most one swap every 30 seconds, and the same action on the same position at most once every 30 seconds. Steps inside one action aren't slowed."
+        }
+       ],
+       "title": "Wait between actions"
+      }
+     ]
+    },
+    "relay": "Show owner_text to the user with this batch, word for word. Signing this batch approves these settings; don't ask for a separate confirmation.",
+    "root": "0xfa4e004200000000000000000000000000000000000000000000000000000000"
+   },
+   "simulation": {
+    "verified": true
+   },
+   "subscription": null,
+   "threshold": "1",
+   "typed_calls": [
+    {
+     "args": [
+      "30"
+     ],
+     "sig": "setSwapCooldownDuration(uint256)",
+     "summary": "setSwapCooldownDuration(uint256) — swap wait → 30 s — source: the owner's choice",
+     "to": "0xfa4e000200000000000000000000000000000000"
+    },
+    {
+     "args": [
+      "30"
+     ],
+     "sig": "setInstrCooldownDuration(uint256)",
+     "summary": "setInstrCooldownDuration(uint256) — instruction wait → 30 s — source: the owner's choice",
+     "to": "0xfa4e000200000000000000000000000000000000"
+    }
+   ]
+  }
+ },
+ "POST /api/console/get_erc20_allowlist {\"chain\":\"base\",\"safe\":\"base-safe\"}": {
+  "active": {
+   "library_root": "0xfa4e000100000000000000000000000000000000000000000000000000000000",
+   "other_package_permissions": [],
+   "permissions": [],
+   "scope": "Single-call token transfer permissions in matching root; not transaction executability or token contract verification",
+   "status": "absent",
+   "unverified_candidates": []
+  },
+  "amount_policy": "operator_selected_repeatable",
+  "approval": {
+   "root": null,
+   "safe_tx_hash": null,
+   "sentence": null,
+   "state": "not_saved"
+  },
+  "chain": "base",
+  "composition_supported": false,
+  "confirmed": false,
+  "diff": {
+   "added": [],
+   "removed": []
+  },
+  "draft": {
+   "chain": "base",
+   "confirmed": null,
+   "entries": [],
+   "revision": "0xfa4e002f00000000000000000000000000000000000000000000000000000000",
+   "safe_address": "0xfa4e000300000000000000000000000000000000",
+   "skipped": false
+  },
+  "draft_origin": "defaults",
+  "known_tokens": [
+   {
+    "symbol": "USDC",
+    "token_address": "0xfa4e000600000000000000000000000000000000"
+   },
+   {
+    "symbol": "WETH",
+    "token_address": "0xfa4e001500000000000000000000000000000000"
+   }
+  ],
+  "next": "Save the values and show them to the user, then compose. The user approves them when they sign the batch. Optional: skip instead. Amounts are operator-selected and repeatable, not capped. Pending edits do not alter active permissions.",
+  "package_installed": false,
+  "package_status": "not_installed",
+  "safe": "base-safe",
+  "safe_address": "0xfa4e000300000000000000000000000000000000",
+  "scope": {
+   "chain": "base",
+   "chain_id": 8453,
+   "draft_editable": true,
+   "draft_scope": "safe",
+   "module": "0xfa4e000200000000000000000000000000000000",
+   "safe": "base-safe",
+   "safe_address": "0xfa4e000300000000000000000000000000000000"
+  },
+  "token_lookalikes": {},
+  "token_symbol_sources": {},
+  "token_symbols": {}
+ },
+ "POST /api/console/get_gas_top_up {\"chain\":\"base\",\"safe\":\"base-safe\"}": {
+  "active": null,
+  "active_permission": {
+   "library_root": "0xfa4e000100000000000000000000000000000000000000000000000000000000",
+   "other_package_permissions": [],
+   "permissions": [],
+   "scope": "Exact fixed two-call native-transfer permissions in the matching loaded root; availability is not transaction executability",
+   "status": "absent",
+   "unverified_candidates": []
+  },
+  "active_verified": false,
+  "approval": {
+   "root": null,
+   "safe_tx_hash": null,
+   "sentence": null,
+   "state": "not_saved"
+  },
+  "chain": "base",
+  "confirmed_for_current_recipients": false,
+  "draft": {
+   "chain": "base",
+   "confirmed": null,
+   "revision": "0xfa4e003000000000000000000000000000000000000000000000000000000000",
+   "safe_address": "0xfa4e000300000000000000000000000000000000",
+   "skipped": false,
+   "values": {
+    "guardian_amount": "0.00025",
+    "operator_amount": "0.0005",
+    "unit": "ETH"
+   }
+  },
+  "draft_origin": "defaults",
+  "guardian_address": "0xfa4e000e00000000000000000000000000000000",
+  "guardian_identity": {
+   "onchain_authorized": null,
+   "source": "keystore",
+   "state": "authority_unverified"
+  },
+  "legacy_amounts_not_sent": [],
+  "next": "Save the values and show them to the user, then compose. The user approves them when they sign the batch. Optional: skip instead. Only a composed root approved and executed in the user's Safe grants authority. Each fixed amount is per call, repeatable, and is not a cumulative spending cap.",
+  "operator_address": "0xfa4e000500000000000000000000000000000000",
+  "package_installed": false,
+  "package_status": "not_installed",
+  "recipient_binding_supported": false,
+  "recipient_role_effect": "Receiving a top-up grants no operator, guardian or module role",
+  "safe": "base-safe",
+  "safe_address": "0xfa4e000300000000000000000000000000000000",
+  "scope": {
+   "chain": "base",
+   "chain_id": 8453,
+   "draft_editable": true,
+   "draft_scope": "safe",
+   "module": "0xfa4e000200000000000000000000000000000000",
+   "safe": "base-safe",
+   "safe_address": "0xfa4e000300000000000000000000000000000000"
+  }
+ },
+ "POST /api/console/get_onboarding_status {\"safe\":\"base-safe\"}": {
+  "add_chain_in_progress": [],
+  "batch_prerequisites": {
+   "add_chain_source": null,
+   "can_generate": true,
+   "catalog_access_available": true,
+   "chain": "base",
+   "composition_available": true,
+   "configuration_only": false,
+   "credential": {
+    "checked_safe": "0xfa4e000300000000000000000000000000000000",
+    "curator": "dialectic",
+    "issuance_unavailable": null,
+    "scope": "exact",
+    "state": "available",
+    "unreadable_reason": null
+   },
+   "credential_payment": {
+    "identity": {
+     "expected_chain_id": 8453,
+     "expected_safe": "0xfa4e000300000000000000000000000000000000",
+     "safe": "base-safe"
+    },
+    "notice": null,
+    "revision": "0xfa4e000d00000000000000000000000000000000000000000000000000000000",
+    "settlement": "settled"
+   },
+   "credential_saved": true,
+   "execution_confirmed": true,
+   "first_selection_open": false,
+   "handoff": {
+    "human_owner_count": 1,
+    "observed_at_unix": null,
+    "operator_is_owner": false,
+    "state": "confirmed",
+    "tx_hash": null
+   },
+   "local_root_active": true,
+   "machine": "base-safe",
+   "machine_source": "setup_target",
+   "mandate_why": null,
+   "missing_packages": [],
+   "next": "This Safe's first setup is complete; nothing from it is left to run. To add a package, compose_root and hand the owner its reviewed batch, then finalize_root_update, then verify_setup.",
+   "package_selection_confirmed": true,
+   "packages_ready": true,
+   "proposal_transport": "owner_export",
+   "required_package_ids": [
+    "dialectic/starter-kit",
+    "dialectic/basic-ops-subscribe"
+   ],
+   "safe_address": "0xfa4e000300000000000000000000000000000000",
+   "selection_error": null,
+   "setup_plan": {
+    "package_ids": [
+     "dialectic/starter-kit",
+     "dialectic/basic-ops-subscribe"
+    ],
+    "proposal_transport": "owner_export"
+   },
+   "unselected_required_packages": [],
+   "unsupported_packages": []
+  },
+  "current": "selected_package_setup_complete",
+  "current_stage_id": null,
+  "disposition": "incomplete",
+  "first_swap": {
+   "base": {
+    "state": "available"
+   },
+   "hyperevm": {
+    "detail": "no canonical probe pair for chain id 999 — Orbit does not know a typical swap to ask about here, which says nothing about whether swaps work",
+    "state": "unavailable",
+    "why": "Orbit can't prepare a swap for this Safe yet."
+   }
+  },
+  "initial_chain": "base",
+  "initial_chain_can_change": false,
+  "initial_corridor": true,
+  "initial_setup": false,
+  "networks": [
+   {
+    "chain": "mainnet",
+    "chain_id": 1,
+    "coming_soon": false,
+    "environment": "mainnet",
+    "existing_safe_config": true,
+    "existing_safe_manage": true,
+    "initial_setup_available": false,
+    "initial_setup_note": "Ethereum can be added after onboarding. Initial setup runs on Base.",
+    "native_symbol": "ETH",
+    "new_setup_available": true,
+    "note": "New-Safe setup remains subject to live prerequisites and owner signatures.",
+    "proposal_transports": [
+     "safe_service",
+     "owner_export"
+    ],
+    "quick_setup": true,
+    "requires_setup_plan": false,
+    "safe_app_prefix": "eth",
+    "setup_requirements": null,
+    "setup_retired": false,
+    "x402_network": null
+   },
+   {
+    "chain": "base",
+    "chain_id": 8453,
+    "coming_soon": false,
+    "environment": "mainnet",
+    "existing_safe_config": true,
+    "existing_safe_manage": true,
+    "initial_setup_available": true,
+    "initial_setup_note": null,
+    "native_symbol": "ETH",
+    "new_setup_available": true,
+    "note": "New-Safe setup remains subject to live prerequisites and owner signatures.",
+    "proposal_transports": [
+     "safe_service",
+     "owner_export"
+    ],
+    "quick_setup": true,
+    "requires_setup_plan": false,
+    "safe_app_prefix": "base",
+    "setup_requirements": null,
+    "setup_retired": false,
+    "x402_network": "base"
+   },
+   {
+    "chain": "optimism",
+    "chain_id": 10,
+    "coming_soon": false,
+    "environment": "mainnet",
+    "existing_safe_config": false,
+    "existing_safe_manage": true,
+    "initial_setup_available": false,
+    "initial_setup_note": "Optimism can be added after onboarding. Initial setup runs on Base.",
+    "native_symbol": "ETH",
+    "new_setup_available": false,
+    "note": "Optimism is not available in this release: no new setup, add-chain or quote. Existing Safes on it remain readable in Manage.",
+    "proposal_transports": [
+     "owner_export"
+    ],
+    "quick_setup": false,
+    "requires_setup_plan": false,
+    "safe_app_prefix": null,
+    "setup_requirements": null,
+    "setup_retired": true,
+    "x402_network": null
+   },
+   {
+    "chain": "hyperevm",
+    "chain_id": 999,
+    "coming_soon": false,
+    "environment": "mainnet",
+    "existing_safe_config": true,
+    "existing_safe_manage": true,
+    "initial_setup_available": false,
+    "initial_setup_note": "HyperEVM can be added after onboarding. Initial setup runs on Base.",
+    "native_symbol": "HYPE",
+    "new_setup_available": true,
+    "note": "Create a Safe with explicitly selected signed packages, approved in the owner's Safe app. Factory availability is checked on your network connection before deployment; feed credentials and package access are verified separately.",
+    "proposal_transports": [
+     "safe_service",
+     "owner_export"
+    ],
+    "quick_setup": true,
+    "requires_setup_plan": true,
+    "safe_app_prefix": "hyper-evm",
+    "setup_requirements": "For `hyperevm`, choose signed packages with a matching chain section; proposal_transport may be omitted: it defaults to safe_service (the owner's Safe app queue; this chain's Safe Transaction Service is verified), and owner_export stays the fallback. Pass setup_plan with package_ids to record_quick_setup_inputs. Register a curator credential privately if catalog or selected feed access requires it; credentials from another Safe do not establish this Safe's entitlement. The owner reviews and approves the setup batch in their Safe app. The runtime checks the factory on the configured network connection before creating a Safe.",
+    "setup_retired": false,
+    "x402_network": null
+   },
+   {
+    "chain": "robinhood",
+    "chain_id": 4663,
+    "coming_soon": false,
+    "environment": "mainnet",
+    "existing_safe_config": false,
+    "existing_safe_manage": true,
+    "initial_setup_available": false,
+    "initial_setup_note": "Robinhood Chain can be added after onboarding. Initial setup runs on Base.",
+    "native_symbol": "ETH",
+    "new_setup_available": false,
+    "note": "Robinhood Chain is not available in this release: no new setup, add-chain or quote. Existing Safes on it remain readable in Manage.",
+    "proposal_transports": [
+     "owner_export"
+    ],
+    "quick_setup": false,
+    "requires_setup_plan": false,
+    "safe_app_prefix": null,
+    "setup_requirements": null,
+    "setup_retired": true,
+    "x402_network": null
+   }
+  ],
+  "next": "Selected-package setup is confirmed on chain. Review the package's action and risk requirements before execution; this does not assert off-chain settlement or trading readiness.",
+  "onboarding_access": {
+   "owner_browser": "unknown",
+   "reason": "On a remote host or VM, the browser link may need a private connection. If it does not open, continue in chat; setup progress is saved.",
+   "secure_file_download": false,
+   "source": "unknown",
+   "wizard_available": true
+  },
+  "onboarding_surface": "chat",
+  "operator_signer": {
+   "state": "live"
+  },
+  "paid_plan": {
+   "confirmed": false,
+   "kind": "upgrade",
+   "next": "PAID UPGRADE — not first sitting. present_subscription_quote names every requested package with price, frequency, token and spender. Then confirm_subscription. This is a consent gate — do not approve Safe USDC and do not call check_now until the human confirms. Do not invent amounts. Resume from get_onboarding_status.paid_plan.next whenever they ask to upgrade; do not start this rail because the free working kit finished.",
+   "not_part_of_first_sitting": true,
+   "resume_when": "the human asks to upgrade to Basic or Pro (paid yield/borrow). Do not start this rail during free onboarding or because the working kit finished.",
+   "step": "quote",
+   "tier": null
+  },
+  "payment": {
+   "payment_modes": [
+    "operator_pays"
+   ],
+   "who_pays": "The API key is free: the agent pays nothing for it and sets it up by itself — no card, no checkout."
+  },
+  "protection": {
+   "chain": "base",
+   "check_action": {
+    "args": {
+     "chain": "base"
+    },
+    "tool": "get_onboarding_status"
+   },
+   "cycle": {
+    "config_digest": "fa4e000000000000000000000000000000000000000000000000000000000000",
+    "error": null,
+    "healthy": true,
+    "healthy_scopes": [
+     {
+      "chain_id": 8453,
+      "guardian": "0xfa4e000e00000000000000000000000000000000",
+      "module": "0xfa4e000200000000000000000000000000000000",
+      "safe": "0xfa4e000300000000000000000000000000000000"
+     },
+     {
+      "chain_id": 999,
+      "guardian": "0xfa4e000e00000000000000000000000000000000",
+      "module": "0xfa4e000200000000000000000000000000000000",
+      "safe": "0xfa4e000300000000000000000000000000000000"
+     }
+    ],
+    "local_settings_version": 1,
+    "observed_unix": 1792382835,
+    "pid": 97482,
+    "process_start": "Sat Oct 17 15:59:40 2026",
+    "scope_reload_version": 1,
+    "scopes": [
+     {
+      "chain_id": 8453,
+      "guardian": "0xfa4e000e00000000000000000000000000000000",
+      "module": "0xfa4e000200000000000000000000000000000000",
+      "safe": "0xfa4e000300000000000000000000000000000000"
+     },
+     {
+      "chain_id": 999,
+      "guardian": "0xfa4e000e00000000000000000000000000000000",
+      "module": "0xfa4e000200000000000000000000000000000000",
+      "safe": "0xfa4e000300000000000000000000000000000000"
+     }
+    ],
+    "unmeasured": [
+     {
+      "count": 0,
+      "note": "",
+      "scope": {
+       "chain_id": 8453,
+       "guardian": "0xfa4e000e00000000000000000000000000000000",
+       "module": "0xfa4e000200000000000000000000000000000000",
+       "safe": "0xfa4e000300000000000000000000000000000000"
+      }
+     },
+     {
+      "count": 0,
+      "note": "This network connection can't read past blocks, so Orbit relies on your Safe's module for some checks, and others wait until they can be made.",
+      "scope": {
+       "chain_id": 999,
+       "guardian": "0xfa4e000e00000000000000000000000000000000",
+       "module": "0xfa4e000200000000000000000000000000000000",
+       "safe": "0xfa4e000300000000000000000000000000000000"
+      }
+     }
+    ]
+   },
+   "guardian": {
+    "action": null,
+    "address": "0xfa4e000e00000000000000000000000000000000",
+    "balance_base_units": "4500000000000",
+    "error": null,
+    "floor_base_units": "4500000000000",
+    "low": false,
+    "reserve_advisory": null,
+    "sufficient": true,
+    "threshold_basis": "Guardian: sufficient means it can pay for one pause at the observed gas price; floor_base_units is its full reserve, and under it reserve_advisory advises a top-up. Not the approved refill amount or a spending cap"
+   },
+   "native_unit": "ETH",
+   "next_action": {
+    "args": {
+     "chain": "base"
+    },
+    "tool": "run_quick_setup"
+   },
+   "operator": {
+    "action": null,
+    "address": "0xfa4e000500000000000000000000000000000000",
+    "balance_base_units": "788573511008077",
+    "error": null,
+    "floor_base_units": "21600000000000",
+    "low": false,
+    "reserve_advisory": null,
+    "sufficient": true,
+    "threshold_basis": "Existing Orbit role gas reserve at observed gas price; not the approved refill amount or a spending cap"
+   },
+   "ready": false,
+   "reason": "Protection stopped, for example after this computer restarted, and isn't watching this Safe. It doesn't start again by itself. Start it again here.",
+   "safe": "base-safe",
+   "safe_address": "0xfa4e000300000000000000000000000000000000",
+   "status": "needs_watchdog"
+  },
+  "quick_setup": {
+   "base": {
+    "chain": "base",
+    "factory_measured": true,
+    "next": {
+     "actor": "nobody",
+     "kind": "complete",
+     "next_action": "nobody: every step is done — verify_setup(<safe>) is the next surface"
+    },
+    "not_needed": "`base` already has a Safe and module configured: [safes.base-safe] = 0xfa4e000300000000000000000000000000000000. Quick setup deploys a NEW Safe, so it is not a step on this chain.",
+    "operator": "0xfa4e000500000000000000000000000000000000",
+    "reached": "complete",
+    "steps": [
+     {
+      "irreversible": false,
+      "receipt": {
+       "chain": "base",
+       "detail": {},
+       "inputs": {
+        "signers": [
+         "0xfa4e000b00000000000000000000000000000000"
+        ],
+        "threshold": 1
+       },
+       "state": "collect_inputs"
+      },
+      "state": "collect_inputs",
+      "verdict": "done"
+     },
+     {
+      "irreversible": false,
+      "receipt": {
+       "chain": "base",
+       "detail": {},
+       "state": "operator_ready"
+      },
+      "state": "operator_ready",
+      "verdict": "done"
+     },
+     {
+      "irreversible": true,
+      "receipt": {
+       "actual": "0xfa4e000300000000000000000000000000000000",
+       "chain": "base",
+       "detail": {},
+       "predicted": "0xfa4e000300000000000000000000000000000000",
+       "state": "safe_deployed"
+      },
+      "state": "safe_deployed",
+      "verdict": "done"
+     },
+     {
+      "irreversible": true,
+      "receipt": {
+       "actual": "0xfa4e000200000000000000000000000000000000",
+       "chain": "base",
+       "detail": {
+        "required_operating_mode": "WALLED"
+       },
+       "predicted": "0xfa4e000200000000000000000000000000000000",
+       "state": "module_deployed"
+      },
+      "state": "module_deployed",
+      "verdict": "done"
+     },
+     {
+      "irreversible": true,
+      "receipt": {
+       "chain": "base",
+       "detail": {},
+       "expected_owners": {
+        "operator": "0xfa4e000500000000000000000000000000000000",
+        "signers": [
+         "0xfa4e000b00000000000000000000000000000000"
+        ],
+        "threshold": 1
+       },
+       "state": "ownership_transferred"
+      },
+      "state": "ownership_transferred",
+      "verdict": "done"
+     },
+     {
+      "detail": "You approve your setup with a file in your Safe app, so Orbit's proposal key isn't needed.",
+      "irreversible": false,
+      "state": "proposer_set",
+      "verdict": "skipped"
+     },
+     {
+      "detail": "a signed global mandate already covers this Safe, so signing again is not needed on this run",
+      "irreversible": false,
+      "receipt": {
+       "chain": "base",
+       "detail": {},
+       "state": "mandate_signed"
+      },
+      "state": "mandate_signed",
+      "verdict": "skipped"
+     },
+     {
+      "irreversible": false,
+      "receipt": {
+       "chain": "base",
+       "detail": {},
+       "state": "batch_proposed"
+      },
+      "state": "batch_proposed",
+      "verdict": "done"
+     },
+     {
+      "irreversible": false,
+      "state": "complete",
+      "verdict": "done"
+     }
+    ]
+   },
+   "hyperevm": {
+    "chain": "hyperevm",
+    "factory_measured": true,
+    "next": {
+     "actor": "nobody",
+     "command": "call `run_quick_setup` on the acting session, or choose Continue setup in the owner-page wizard after inputs and the operator key exist. Shell alternative: `orbit-mcp quick-setup --chain hyperevm --signers 0xfa4e000b00000000000000000000000000000000 --threshold 1`. The owner page (owner-serve) and CLI share a transaction lock; use one active setup action at a time. Check the current status before resuming an interrupted action.",
+     "kind": "wait",
+     "next_action": "nobody: ownership_transferred could not be determined, so it is NOT being run: the chain could not be read, so whether this step already happened is unknown (NOT 'it did not'): the endpoint answering for this chain is behind: it offers block 50452442 to judge who owns this Safe, but block 50452484 has already been seen on this chain, so that answer describes the past. Read again, or change the endpoint: ask your agent, or use Settings, Wallet, Connection endpoints on the owner page — re-run to check (call `run_quick_setup` on the acting session, or choose Continue setup in the owner-page wizard after inputs and the operator key exist. Shell alternative: `orbit-mcp quick-setup --chain hyperevm --signers 0xfa4e000b00000000000000000000000000000000 --threshold 1`. The owner page (owner-serve) and CLI share a transaction lock; use one active setup action at a time. Check the current status before resuming an interrupted action. resumes from the receipts; nothing is redone)",
+     "state": "ownership_transferred",
+     "why": "ownership_transferred could not be determined, so it is NOT being run: the chain could not be read, so whether this step already happened is unknown (NOT 'it did not'): the endpoint answering for this chain is behind: it offers block 50452442 to judge who owns this Safe, but block 50452484 has already been seen on this chain, so that answer describes the past. Read again, or change the endpoint: ask your agent, or use Settings, Wallet, Connection endpoints on the owner page"
+    },
+    "not_needed": "`hyperevm` already has a Safe and module configured: [safes.hyperevm-safe] = 0xfa4e000300000000000000000000000000000000. Quick setup deploys a NEW Safe, so it is not a step on this chain.",
+    "operator": "0xfa4e000500000000000000000000000000000000",
+    "reached": "module_deployed",
+    "steps": [
+     {
+      "irreversible": false,
+      "receipt": {
+       "chain": "hyperevm",
+       "detail": {},
+       "inputs": {
+        "signers": [
+         "0xfa4e000b00000000000000000000000000000000"
+        ],
+        "threshold": 1
+       },
+       "state": "collect_inputs"
+      },
+      "state": "collect_inputs",
+      "verdict": "done"
+     },
+     {
+      "irreversible": false,
+      "receipt": {
+       "chain": "hyperevm",
+       "detail": {},
+       "state": "operator_ready"
+      },
+      "state": "operator_ready",
+      "verdict": "done"
+     },
+     {
+      "irreversible": true,
+      "receipt": {
+       "actual": "0xfa4e000300000000000000000000000000000000",
+       "chain": "hyperevm",
+       "detail": {},
+       "predicted": "0xfa4e000300000000000000000000000000000000",
+       "state": "safe_deployed"
+      },
+      "state": "safe_deployed",
+      "verdict": "done"
+     },
+     {
+      "irreversible": true,
+      "receipt": {
+       "actual": "0xfa4e000200000000000000000000000000000000",
+       "chain": "hyperevm",
+       "detail": {
+        "deploy_block": "48873937",
+        "required_operating_mode": "WALLED"
+       },
+       "predicted": "0xfa4e000200000000000000000000000000000000",
+       "state": "module_deployed"
+      },
+      "state": "module_deployed",
+      "verdict": "done"
+     },
+     {
+      "detail": "the chain could not be read, so whether this step already happened is unknown (NOT 'it did not'): the endpoint answering for this chain is behind: it offers block 50452442 to judge who owns this Safe, but block 50452484 has already been seen on this chain, so that answer describes the past. Read again, or change the endpoint: ask your agent, or use Settings, Wallet, Connection endpoints on the owner page",
+      "irreversible": true,
+      "receipt": {
+       "chain": "hyperevm",
+       "detail": {},
+       "expected_owners": {
+        "operator": "0xfa4e000500000000000000000000000000000000",
+        "signers": [
+         "0xfa4e000b00000000000000000000000000000000"
+        ],
+        "threshold": 1
+       },
+       "state": "ownership_transferred"
+      },
+      "state": "ownership_transferred",
+      "verdict": "unknown"
+     },
+     {
+      "detail": "You approve your setup with a file in your Safe app, so Orbit's proposal key isn't needed.",
+      "irreversible": false,
+      "state": "proposer_set",
+      "verdict": "skipped"
+     },
+     {
+      "detail": "a signed global mandate already covers this Safe, so signing again is not needed on this run",
+      "irreversible": false,
+      "receipt": {
+       "chain": "hyperevm",
+       "detail": {},
+       "state": "mandate_signed"
+      },
+      "state": "mandate_signed",
+      "verdict": "skipped"
+     },
+     {
+      "irreversible": false,
+      "receipt": {
+       "chain": "hyperevm",
+       "detail": {},
+       "state": "batch_proposed"
+      },
+      "state": "batch_proposed",
+      "verdict": "done"
+     },
+     {
+      "detail": "the state after the last step; it is done when the driver says complete",
+      "irreversible": false,
+      "state": "complete",
+      "verdict": "not_evaluated"
+     }
+    ],
+    "stopped_because": "ownership_transferred is unknown: the chain could not be read, so whether this step already happened is unknown (NOT 'it did not'): the endpoint answering for this chain is behind: it offers block 50452442 to judge who owns this Safe, but block 50452484 has already been seen on this chain, so that answer describes the past. Read again, or change the endpoint: ask your agent, or use Settings, Wallet, Connection endpoints on the owner page"
+   }
+  },
+  "rail": {
+   "never_owner_serve": true,
+   "step": "prepare_watchdog",
+   "surface": "chat"
+  },
+  "readiness_detail": "verify_setup has not run for this safe, so readiness is not established. Run verify_setup for the full verdict — the stages here cover funding, the mandate, the root and the feed — paused/suspended state, the three position loss caps, operator authorization, feed and swapper routes, and watchdog liveness are checked ONLY by verify_setup",
+  "readiness_note": "Orbit hasn't finished its full check of this Safe yet.",
+  "ready": false,
+  "recovery_backup": {
+   "acknowledgement": "user attestation; Orbit cannot inspect the user's offline storage",
+   "can_defer": false,
+   "deferred": false,
+   "deferred_unix": null,
+   "delivery": "private_browser_or_terminal",
+   "keys": [
+    {
+     "address": "0xfa4e000500000000000000000000000000000000",
+     "keystore_sha256": "fa4e000000000000000000000000000000000000000000000000000000000000",
+     "role": "operator"
+    },
+    {
+     "address": "0xfa4e000e00000000000000000000000000000000",
+     "keystore_sha256": "fa4e000000000000000000000000000000000000000000000000000000000000",
+     "role": "guardian"
+    }
+   ],
+   "next": "The recovery backup is saved; nothing more to ask.",
+   "required": true,
+   "saved_by_user": true,
+   "tell_the_user": "Your recovery backup is saved."
+  },
+  "requested_onboarding_surface": "chat",
+  "rpc_reachable": {
+   "chain": "base",
+   "reachable": true
+  },
+  "safe": "base-safe",
+  "stages": [
+   {
+    "actor": "user",
+    "label": "chains_selected",
+    "next_action": "run `orbit-mcp onboard` and choose your chains (multi-select)",
+    "stage": "chains_selected",
+    "state": "done",
+    "what": "choose which chains this Safe operates on"
+   },
+   {
+    "actor": "kit",
+    "label": "identity_ok",
+    "next_action": "`orbit-mcp discover-module --safe <addr> --chain <name>` per chain",
+    "stage": "identity_ok",
+    "state": "done",
+    "what": "verify the same Safe and module exist on every selected chain"
+   },
+   {
+    "actor": "kit",
+    "label": "keys_ready",
+    "next_action": "create_operator_keystore (recommended — the agent generates it) or `orbit-mcp keystore-create --role operator` in the user's terminal",
+    "stage": "keys_ready",
+    "state": "done",
+    "what": "create the operator and guardian keystores"
+   },
+   {
+    "actor": "kit",
+    "label": "discovered",
+    "next_action": "`orbit-mcp verify_setup` — holdings are enumerated from the position index",
+    "stage": "discovered",
+    "state": "done",
+    "what": "enumerate existing positions and idle balances"
+   },
+   {
+    "actor": "kit",
+    "label": "scope_selected",
+    "next_action": "nothing — Orbit derives the managed set from discovery. To manage LESS, compose fewer positions",
+    "stage": "scope_selected",
+    "state": "done",
+    "what": "derive the managed set from discovery (narrow it by composing fewer positions)"
+   },
+   {
+    "actor": "user",
+    "label": "curator_auth",
+    "next_action": "For the configured Safe and selected chain, call get_credential_quote with the Safe's configured name as safe (expected_safe and expected_chain_id are optional checks); reuse an existing credential when available. Show the credential quote's payer, recipient, WETH amount, wrapping/allowance, fees, reserve, revision and expiry. Only after explicit approval call acquire_credential for that same safe and revision. Resume a pending or unknown acquisition only with its existing revision; never repeat a completed payment. Orbit stores the credential internally. Then install_package for the confirmed selection; install_package never purchases a credential. Do not request a key or payment proof in chat. An existing key can be registered by the user in their private local register-api-key prompt.",
+    "stage": "curator_auth",
+    "state": "done",
+    "what": "register the curator's feed credential locally, BEFORE installing packages"
+   },
+   {
+    "actor": "kit",
+    "label": "packages_ready",
+    "next_action": "install_package for every package in the confirmed setup selection for this chain",
+    "stage": "packages_ready",
+    "state": "done",
+    "what": "install the selected packages and authenticate their feeds"
+   },
+   {
+    "actor": "kit",
+    "label": "feed_live",
+    "next_action": "Use package_health to distinguish credential rejection from a feed not yet serving this Safe. Call get_credential_quote for the exact Safe and selected chain to check existing access. Resume any pending acquisition only through acquire_credential with its original approved revision; do not repeat a completed payment. Fresh acquisition terms require explicit approval. Retry authenticated catalog reads after access is restored, then install_package; install_package never purchases or repairs an unknown payment. Never request a key in chat.",
+    "stage": "feed_live",
+    "state": "done",
+    "what": "confirm the curator feed is serving fresh data"
+   },
+   {
+    "actor": "user",
+    "label": "mandate_drafted",
+    "next_action": "answer the profile, then `propose_global_mandate`",
+    "stage": "mandate_drafted",
+    "state": "done",
+    "what": "answer the profile and derive the mandate"
+   },
+   {
+    "actor": "kit",
+    "label": "composed",
+    "next_action": "`orbit-mcp compose_root`",
+    "stage": "composed",
+    "state": "done",
+    "what": "compose the instruction root"
+   },
+   {
+    "actor": "owner",
+    "label": "mandate_signed",
+    "next_action": "present_mandate_for_signing then submit_mandate_signature (EIP-191). Chat never starts owner-serve",
+    "stage": "mandate_signed",
+    "state": "done",
+    "what": "sign the mandate (EIP-191, owner page)"
+   },
+   {
+    "actor": "owner",
+    "label": "batch_executed",
+    "next_action": "the Safe OWNER executes the generated batch in the Safe app",
+    "stage": "batch_executed",
+    "state": "done",
+    "what": "execute the single owner batch"
+   },
+   {
+    "actor": "user",
+    "label": "funded",
+    "next_action": "deposit into the Safe (assets) — last, so the module is inert until proven. SEPARATELY, fund the operator (and guardian) EOAs with native gas on each selected chain: the operator pays gas for every execution, the guardian for pause. Their addresses are in [signer]/[guardian]; `health_check` shows the operator address.",
+    "stage": "funded",
+    "state": "done",
+    "what": "fund the Safe AND the operator/guardian gas, and confirm the portfolio agrees"
+   }
+  ],
+  "summary": "Next: turn on protection.",
+  "targets": [
+   {
+    "chain": "base",
+    "declared_at_unix": null,
+    "declared_route": null,
+    "module": "0xfa4e000200000000000000000000000000000000",
+    "name": "base-safe",
+    "notes": [],
+    "safe": "0xfa4e000300000000000000000000000000000000"
+   },
+   {
+    "chain": "hyperevm",
+    "declared_at_unix": null,
+    "declared_route": null,
+    "module": "0xfa4e000200000000000000000000000000000000",
+    "name": "hyperevm-safe",
+    "notes": [],
+    "safe": "0xfa4e000300000000000000000000000000000000"
+   }
+  ]
+ },
+ "POST /api/console/get_perp_permissions {\"safe\":\"base-safe\"}": {
+  "active": {
+   "actions": [],
+   "market_position_ids": [],
+   "markets": [],
+   "root": "0xfa4e000100000000000000000000000000000000000000000000000000000000",
+   "status": "verified"
+  },
+  "approval": null,
+  "can_review": false,
+  "chain": "base",
+  "compiler_check": "Market changes must pass normal root compilation and preservation checks before owner review.",
+  "draft": null,
+  "market_binding_supported": false,
+  "markets": [],
+  "next": "Save the values and show them to the user, then compose. The user approves them when they sign the batch.",
+  "package_installed": false,
+  "package_version": null,
+  "safe": "base-safe",
+  "signer_step": {
+   "declared": false,
+   "with": "With Orbit's signer: Orbit can set stop-loss and take-profit orders for you. Its signer can place and close trades and move funds into a trading pool someone else runs, but it can't withdraw to another wallet, so keep only what you're ready to risk on Hyperliquid.",
+   "without": "Without Orbit's signer: Orbit can't set stop-loss or take-profit orders for you.",
+   "without_signer": false
+  },
+  "source_issue": null,
+  "unsupported_market_positions": []
+ },
+ "POST /api/console/get_reviewed_batch_status {\"expected_chain_id\":8453,\"expected_safe\":\"0xfa4e000300000000000000000000000000000000\",\"safe\":\"base-safe\",\"safe_tx_hash\":\"0xfa4e001f00000000000000000000000000000000000000000000000000000000\"}": {
+  "chain": "base",
+  "chain_id": 8453,
+  "execution": {
+   "block_hash": "0xfa4e003100000000000000000000000000000000000000000000000000000000",
+   "block_number": 52728019,
+   "transaction_hash": "0xfa4e003200000000000000000000000000000000000000000000000000000000"
+  },
+  "execution_postconditions_met": true,
+  "execution_status": "confirmed",
+  "local_root_active": true,
+  "module": "0xfa4e000200000000000000000000000000000000",
+  "next": "This reviewed root is active locally. Check funding and protection.",
+  "nonce_matches": false,
+  "owner_exported": false,
+  "postconditions": {
+   "module_enabled": true,
+   "observed_at_block": 53546297,
+   "operator_active": true,
+   "root_matches": true
+  },
+  "proposal_answer": null,
+  "reviewed_nonce": 2,
+  "reviewed_root": "0xfa4e000100000000000000000000000000000000000000000000000000000000",
+  "safe": "base-safe",
+  "safe_address": "0xfa4e000300000000000000000000000000000000",
+  "safe_tx_hash": "0xfa4e001f00000000000000000000000000000000000000000000000000000000",
+  "settings": null,
+  "simulation": null
+ },
+ "POST /api/console/get_reviewed_batch_status {\"safe\":\"base-safe\",\"expected_safe\":\"0xfa4e000300000000000000000000000000000000\",\"expected_chain_id\":8453,\"safe_tx_hash\":\"0xfa4e001f00000000000000000000000000000000000000000000000000000000\"}": {
+  "chain": "base",
+  "chain_id": 8453,
+  "execution": {
+   "block_hash": "0xfa4e003100000000000000000000000000000000000000000000000000000000",
+   "block_number": 52728019,
+   "transaction_hash": "0xfa4e003200000000000000000000000000000000000000000000000000000000"
+  },
+  "execution_postconditions_met": true,
+  "execution_status": "confirmed",
+  "local_root_active": true,
+  "module": "0xfa4e000200000000000000000000000000000000",
+  "next": "This reviewed root is active locally. Check funding and protection.",
+  "nonce_matches": false,
+  "owner_exported": false,
+  "postconditions": {
+   "module_enabled": true,
+   "observed_at_block": 53546299,
+   "operator_active": true,
+   "root_matches": true
+  },
+  "proposal_answer": null,
+  "reviewed_nonce": 2,
+  "reviewed_root": "0xfa4e000100000000000000000000000000000000000000000000000000000000",
+  "safe": "base-safe",
+  "safe_address": "0xfa4e000300000000000000000000000000000000",
+  "safe_tx_hash": "0xfa4e001f00000000000000000000000000000000000000000000000000000000",
+  "settings": null,
+  "simulation": null
+ },
+ "POST /api/console/get_setup_funding_balances {\"safe\":\"base-safe\",\"expected_safe\":\"0xfa4e000300000000000000000000000000000000\",\"expected_chain_id\":8453}": {
+  "balance_observation": {
+   "complete_for_requested_tokens": true,
+   "status": "observed",
+   "universe": "known_active_feeds_and_root_tokens"
+  },
+  "balances": [
+   {
+    "address": "0xfa4e001900000000000000000000000000000000",
+    "amount": "0.00",
+    "decimals": 18,
+    "raw": "0",
+    "registered_in": "feed_only",
+    "symbol": "cbETH"
+   },
+   {
+    "address": "0xfa4e001500000000000000000000000000000000",
+    "amount": "0.00",
+    "decimals": 18,
+    "raw": "0",
+    "registered_in": "feed_only",
+    "symbol": "WETH"
+   },
+   {
+    "address": "0xfa4e000600000000000000000000000000000000",
+    "amount": "9.98",
+    "decimals": 6,
+    "raw": "9980000",
+    "registered_in": "both",
+    "symbol": "USDC"
+   },
+   {
+    "address": "0xfa4e001b00000000000000000000000000000000",
+    "amount": "0.00",
+    "decimals": 18,
+    "raw": "0",
+    "registered_in": "feed_only",
+    "symbol": "wstETH"
+   },
+   {
+    "address": "0xfa4e001700000000000000000000000000000000",
+    "amount": "0.00",
+    "decimals": 8,
+    "raw": "0",
+    "registered_in": "feed_only",
+    "symbol": "cbBTC"
+   }
+  ],
+  "block": 53546298,
+  "block_hash": "0xfa4e003300000000000000000000000000000000000000000000000000000000",
+  "chain": "base",
+  "chain_id": 8453,
+  "data_age_seconds": 0,
+  "feed_inventory": {
+   "complete": false,
+   "note": "Known active feeds only: full deployment history could not be verified within the read limit. Bridge entries remain candidate-based."
+  },
+  "feeds": [
+   {
+    "address": "0xfa4e001900000000000000000000000000000000",
+    "symbol": "cbETH"
+   },
+   {
+    "address": "0xfa4e001500000000000000000000000000000000",
+    "symbol": "WETH"
+   },
+   {
+    "address": "0xfa4e000600000000000000000000000000000000",
+    "symbol": "USDC"
+   },
+   {
+    "address": "0xfa4e001b00000000000000000000000000000000",
+    "symbol": "wstETH"
+   },
+   {
+    "address": "0xfa4e001700000000000000000000000000000000",
+    "symbol": "cbBTC"
+   }
+  ],
+  "module": "0xfa4e000200000000000000000000000000000000",
+  "observed_at": "2026-11-05T12:32:41.506324+00:00",
+  "safe": "base-safe",
+  "safe_address": "0xfa4e000300000000000000000000000000000000",
+  "scope": {
+   "expected_chain_id": 8453,
+   "expected_safe": "0xfa4e000300000000000000000000000000000000",
+   "module": "0xfa4e000200000000000000000000000000000000",
+   "safe": "base-safe"
+  }
+ },
+ "POST /api/console/health_check {}": {
+  "anvil_path": "/opt/homebrew/bin/anvil",
+  "blocking": [
+   {
+    "consequence": "Protection isn't running, so actions aren't watched for loss and nothing can pause a Safe in an emergency. It doesn't start again by itself after this computer restarts.",
+    "last_cycle_unix": 1792382835,
+    "remedy": "call prepare_watchdog for each Safe; it starts the watchdog again",
+    "status": "stopped",
+    "what": "watchdog"
+   },
+   {
+    "chain": "hyperevm",
+    "consequence": "Orbit can't read your Safe's past activity on HyperEVM through its current network connection, so its balances can't catch up. Their value may be out of date, and increases that need your total value may wait until they are read.",
+    "remedy": "Add your own private connection (from a provider like Alchemy or Infura): record_rpc_profile with chain=hyperevm, kind=private and its address. Orbit's free connections for HyperEVM don't keep past activity, so a private connection is needed. Your Safe and setup stay as they are.",
+    "status": "blocking",
+    "what": "network_connection"
+   }
+  ],
+  "build": "read-write",
+  "compose": {
+   "assets_present": false,
+   "detail": "no [compose] section, which is normal — Orbit stages https://example.invalid/ at its reviewed ref into the state dir the first time it composes. Set [compose] only to pin a different ref or point at your own checkout.",
+   "in_process_transpiler": true,
+   "integrations_dir": null,
+   "integrations_ref": null,
+   "transpiler_rev": "fa4e000000000000000000000000000000000000"
+  },
+  "feeds": [],
+  "fork_backend": [
+   {
+    "chain": "base",
+    "simulator": "Base Anvil",
+    "status": "ok"
+   },
+   {
+    "chain": "hyperevm",
+    "simulator": "anvil",
+    "status": "ok"
+   }
+  ],
+  "instance": {
+   "acting_pid": null,
+   "role": "none",
+   "this_pid": 30618
+  },
+  "machines": [
+   {
+    "chain": "base",
+    "dev_rpc_configured": false,
+    "facts_backend": "fork",
+    "fork": {
+     "dev_writes": 0,
+     "fallbacks": 0,
+     "last_reset_ms": 244,
+     "last_spawn_ms": 564,
+     "respawns": 0
+    },
+    "fork_readiness": {
+     "age_s": 262,
+     "cached": true,
+     "checked_at": "2026-11-05T12:32:07Z",
+     "latency_ms": 991,
+     "status": "pass"
+    },
+    "gas_status": {
+     "active_erc20_transfer_permissions": {
+      "library_root": "0xfa4e000100000000000000000000000000000000000000000000000000000000",
+      "permissions": [],
+      "scope": "Single-call token transfer permissions in matching root; not transaction executability or token contract verification",
+      "status": "absent",
+      "unverified_candidates": []
+     },
+     "active_top_up_permission": {
+      "library_root": "0xfa4e000100000000000000000000000000000000000000000000000000000000",
+      "permissions": [],
+      "scope": "Exact fixed two-call native-transfer permissions in the matching loaded root; availability is not transaction executability",
+      "status": "absent",
+      "unverified_candidates": []
+     },
+     "block": 53546421,
+     "chain": "base",
+     "gas_price_base_units": "6000000",
+     "guardian": {
+      "action": null,
+      "address": "0xfa4e000e00000000000000000000000000000000",
+      "balance_base_units": "4500000000000",
+      "error": null,
+      "floor_base_units": "4500000000000",
+      "low": false,
+      "reserve_advisory": null,
+      "sufficient": true,
+      "threshold_basis": "Guardian: sufficient means it can pay for one pause at the observed gas price; floor_base_units is its full reserve, and under it reserve_advisory advises a top-up. Not the approved refill amount or a spending cap"
+     },
+     "native_decimals": 18,
+     "native_unit": "ETH",
+     "observed_at": "2026-11-05T12:36:30.068168+00:00",
+     "operator": {
+      "action": null,
+      "address": "0xfa4e000500000000000000000000000000000000",
+      "balance_base_units": "788573511008077",
+      "error": null,
+      "floor_base_units": "21600000000000",
+      "low": false,
+      "reserve_advisory": null,
+      "sufficient": true,
+      "threshold_basis": "Existing Orbit role gas reserve at observed gas price; not the approved refill amount or a spending cap"
+     },
+     "read_consistency": "Latest RPC reads during this observation; not an atomic block-pinned snapshot",
+     "refill_affordability": [],
+     "safe_wrapped_native": []
+    },
+    "interface_detection": {
+     "chain": "base",
+     "cooldown_selector_available": true,
+     "detected_unix": 1793882154,
+     "machine": "base-safe",
+     "mode_selector": "operatingMode",
+     "module": "0xfa4e000200000000000000000000000000000000"
+    },
+    "library_root": "0xfa4e000100000000000000000000000000000000000000000000000000000000",
+    "module_enabled": true,
+    "name": "base-safe",
+    "onchain_root": "0xfa4e000100000000000000000000000000000000000000000000000000000000",
+    "past_activity": "readable",
+    "root_matches": true,
+    "root_state": "matched",
+    "root_state_note": "Instructions active.",
+    "rpc_configured": true,
+    "rpc_endpoint_count": 3
+   },
+   {
+    "chain": "hyperevm",
+    "core_precompile_probe": {
+     "block": 50452441,
+     "endpoints": [
+      {
+       "endpoint": 1,
+       "ok": true,
+       "status": "ok"
+      },
+      {
+       "endpoint": 2,
+       "ok": true,
+       "status": "ok"
+      }
+     ]
+    },
+    "dev_rpc_configured": false,
+    "facts_backend": "fork",
+    "fork": {
+     "dev_writes": 0,
+     "fallbacks": 0,
+     "last_reset_ms": 451,
+     "last_spawn_ms": 482,
+     "respawns": 0
+    },
+    "fork_readiness": {
+     "age_s": 262,
+     "cached": true,
+     "checked_at": "2026-11-05T12:32:07Z",
+     "latency_ms": 1115,
+     "status": "pass"
+    },
+    "gas_status": {
+     "active_erc20_transfer_permissions": {
+      "library_root": "0xfa4e000400000000000000000000000000000000000000000000000000000000",
+      "permissions": [],
+      "scope": "Single-call token transfer permissions in matching root; not transaction executability or token contract verification",
+      "status": "absent",
+      "unverified_candidates": []
+     },
+     "active_top_up_permission": {
+      "library_root": "0xfa4e000400000000000000000000000000000000000000000000000000000000",
+      "permissions": [],
+      "scope": "Exact fixed two-call native-transfer permissions in the matching loaded root; availability is not transaction executability",
+      "status": "absent",
+      "unverified_candidates": []
+     },
+     "block": 50452441,
+     "chain": "hyperevm",
+     "gas_price_base_units": "1227934237",
+     "guardian": {
+      "action": "User funding may be required; an operator needs native gas to submit a top-up, and no top-up authority is established by this balance check",
+      "address": "0xfa4e000e00000000000000000000000000000000",
+      "balance_base_units": "145963254750000",
+      "error": null,
+      "floor_base_units": "920950677750000",
+      "low": true,
+      "reserve_advisory": null,
+      "sufficient": false,
+      "threshold_basis": "Guardian: sufficient means it can pay for one pause at the observed gas price; floor_base_units is its full reserve, and under it reserve_advisory advises a top-up. Not the approved refill amount or a spending cap"
+     },
+     "native_decimals": 18,
+     "native_unit": "HYPE",
+     "observed_at": "2026-11-05T12:36:30.574209+00:00",
+     "operator": {
+      "action": "User funding may be required; an operator needs native gas to submit a top-up, and no top-up authority is established by this balance check",
+      "address": "0xfa4e000500000000000000000000000000000000",
+      "balance_base_units": "574283498432468",
+      "error": null,
+      "floor_base_units": "4420563253200000",
+      "low": true,
+      "reserve_advisory": null,
+      "sufficient": false,
+      "threshold_basis": "Existing Orbit role gas reserve at observed gas price; not the approved refill amount or a spending cap"
+     },
+     "read_consistency": "Latest RPC reads during this observation; not an atomic block-pinned snapshot",
+     "refill_affordability": [],
+     "safe_wrapped_native": []
+    },
+    "interface_detection": {
+     "chain": "hyperevm",
+     "cooldown_selector_available": true,
+     "detected_unix": 1793879510,
+     "machine": "hyperevm-safe",
+     "mode_selector": "operatingMode",
+     "module": "0xfa4e000200000000000000000000000000000000"
+    },
+    "library_root": "0xfa4e000400000000000000000000000000000000000000000000000000000000",
+    "module_enabled": true,
+    "name": "hyperevm-safe",
+    "onchain_root": "0xfa4e000400000000000000000000000000000000000000000000000000000000",
+    "past_activity": "refused",
+    "root_matches": true,
+    "root_state": "matched",
+    "root_state_note": "Instructions active.",
+    "rpc_configured": true,
+    "rpc_endpoint_count": 2
+   }
+  ],
+  "mode": "ReadWrite",
+  "reliability": {
+   "heartbeat_stale_after_s": 180,
+   "heartbeats": [
+    {
+     "age_s": 2709,
+     "consecutive_failures": null,
+     "last_error": null,
+     "service": "mcp",
+     "stale": true,
+     "status": "stale"
+    },
+    {
+     "age_s": 1499355,
+     "consecutive_failures": null,
+     "last_error": null,
+     "service": "watchdog",
+     "stale": true,
+     "status": "stale"
+    }
+   ],
+   "incomplete_operations": 0,
+   "loss_check": [
+    {
+     "note": null,
+     "orbit_unchecked": 0,
+     "safe": "base-safe",
+     "watchdog_unchecked": 0
+    },
+    {
+     "note": "This network connection can't read past blocks, so Orbit relies on your Safe's module for some checks, and others wait until they can be made.",
+     "orbit_unchecked": 0,
+     "safe": "hyperevm-safe",
+     "watchdog_unchecked": 0
+    }
+   ],
+   "operations_by_status": {
+    "executed": 11
+   },
+   "unclaimed_cctp_burns": []
+  },
+  "renewal": {
+   "last_check": "2026-10-26T15:51:39+00:00",
+   "next_check": "2026-10-26T22:00:21+00:00",
+   "owner_notice": "Your plan's next payment is due soon. Automatic renewal isn't turned on, so this renewal needs your approval. Your agent can show you the price.",
+   "safes": [
+    {
+     "at": "2026-10-26T15:51:38+00:00",
+     "decision": "blocked",
+     "reason": "renewal is due and the mandate has no automatic-renewal consent",
+     "safe": "base-safe",
+     "status": "no_consent"
+    }
+   ]
+  },
+  "signer": {
+   "configured": true,
+   "kind": "keystore",
+   "note": "keystore at /home/owner/.orbit/…",
+   "operator_address": "0xfa4e000500000000000000000000000000000000",
+   "wallet_built": true
+  },
+  "tenderly_client_ready": false,
+  "tenderly_configured": false,
+  "version": "0.1.4-rc.2+913a64291bf2"
+ },
+ "POST /api/console/list_owner_targets {\"safe\":\"base-safe\"}": {
+  "count": 0,
+  "egress_verbs": [
+   "transfer_to_address",
+   "unwrap_and_transfer_native",
+   "unwrap_and_transfer_native_fixed"
+  ],
+  "enabled": false,
+  "flag_note": "owner targets are DISABLED ([owner_targets] enabled = false): the store can be read, add_owner_target refuses, and compose_root does not read it — nothing here reaches a root until the flag is on",
+  "note": "inert until signed: a target becomes a leaf only when compose_root (flag on) emits it and the OWNER signs the resulting root batch; the batch review shows every owner target under 'MONEY LEAVING THE SAFE — targets you added' with the address in full",
+  "safe": "base-safe",
+  "safe_source": "explicit",
+  "section": "MONEY LEAVING THE SAFE — targets you added",
+  "targets": []
+ },
+ "POST /api/console/list_packages {\"chain\":8453}": {
+  "catalog": "https://example.invalid/",
+  "needs_recheck": [],
+  "note": "signatures verified against each manifest's curator key, and the key against its pin (config [packages.trusted_curators] outranks the shipped pins). Entries under `unpinned_curators` verified in INTEGRITY only — no pin exists for their curator, so identity is unproven. A newer version is only ever SURFACED — adopting it requires re-composition and an owner-signed root",
+  "packages": [
+   {
+    "access_min_tier": "free",
+    "asset_universe": [
+     "USDC"
+    ],
+    "chains": [
+     8453
+    ],
+    "content_only": false,
+    "curator": {
+     "id": "dialectic",
+     "pubkey": "0xfa4e003400000000000000000000000000000000"
+    },
+    "description": "Approve the curator's tier receivers for the exact subscription price, and revoke. Two fully-pinned approvals — the root authorizes exactly USDC.approve(receiver, price) per tier and the agent supplies nothing.",
+    "installed_on": [
+     "base-safe"
+    ],
+    "integrations_ref": "MakinaHQ/makina-test-integrations@fa4e000000000000000000000000000000000000",
+    "name": "Subscription Payment Rail",
+    "needs_recheck_on": [],
+    "package_id": "dialectic/basic-ops-subscribe",
+    "requires_paid_entitlement": false,
+    "risk_profile": "conservative",
+    "strategy_type": "ops",
+    "tier": "free",
+    "update_available": false,
+    "version": "0.2.4"
+   },
+   {
+    "access_min_tier": "pro",
+    "asset_universe": [
+     "DAI",
+     "ETH",
+     "GHO",
+     "PRIME",
+     "PYUSD",
+     "RLUSD",
+     "USDC",
+     "USDT",
+     "WBTC",
+     "WETH",
+     "cbBTC",
+     "cbETH",
+     "ezETH",
+     "kBTC",
+     "sUSDe",
+     "weETH",
+     "wstETH"
+    ],
+    "chains": [
+     1,
+     8453
+    ],
+    "content_only": false,
+    "curator": {
+     "id": "dialectic",
+     "pubkey": "0xfa4e003400000000000000000000000000000000"
+    },
+    "description": "Curated borrow toolkit: Morpho Blue collateral/debt market pairs plus Aave v3 supply/borrow legs on mainnet.",
+    "installed_on": [],
+    "integrations_ref": null,
+    "name": "Borrow",
+    "needs_recheck_on": [],
+    "package_id": "dialectic/borrow",
+    "requires_paid_entitlement": true,
+    "risk_profile": "moderate",
+    "strategy_type": "borrow",
+    "tier": "paid",
+    "update_available": false,
+    "version": "0.11.10"
+   },
+   {
+    "access_min_tier": "basic",
+    "asset_universe": [
+     "WBTC",
+     "cbBTC",
+     "tBTC"
+    ],
+    "chains": [
+     1,
+     8453
+    ],
+    "content_only": false,
+    "curator": {
+     "id": "dialectic",
+     "pubkey": "0xfa4e003400000000000000000000000000000000"
+    },
+    "description": "Curated BTC yield: Aave v3 supply positions for WBTC, cbBTC and tBTC on mainnet.",
+    "installed_on": [],
+    "integrations_ref": null,
+    "name": "BTC Yield",
+    "needs_recheck_on": [],
+    "package_id": "dialectic/btc-yield",
+    "requires_paid_entitlement": true,
+    "risk_profile": "conservative",
+    "strategy_type": "yield",
+    "tier": "paid",
+    "update_available": false,
+    "version": "0.10.1"
+   },
+   {
+    "access_min_tier": "free",
+    "asset_universe": [],
+    "chains": [
+     1,
+     999,
+     8453
+    ],
+    "content_only": true,
+    "curator": {
+     "id": "dialectic",
+     "pubkey": "0xfa4e003400000000000000000000000000000000"
+    },
+    "description": "Token and recipient allowlist, configured and confirmed by the owner at composition. Transfer amounts are operator-chosen, repeatable and uncapped.",
+    "installed_on": [],
+    "integrations_ref": "MakinaHQ/makina-test-integrations@fa4e000000000000000000000000000000000000",
+    "name": "Token Transfers",
+    "needs_recheck_on": [],
+    "package_id": "dialectic/erc20-transfers",
+    "requires_paid_entitlement": false,
+    "risk_profile": "conservative",
+    "strategy_type": "ops",
+    "tier": "free",
+    "update_available": false,
+    "version": "0.1.2"
+   },
+   {
+    "access_min_tier": "basic",
+    "asset_universe": [
+     "WETH"
+    ],
+    "chains": [
+     1,
+     8453
+    ],
+    "content_only": false,
+    "curator": {
+     "id": "dialectic",
+     "pubkey": "0xfa4e003400000000000000000000000000000000"
+    },
+    "description": "Curated ETH yield: mainnet Morpho WETH vaults from established curators, freshness-gated and athena-reviewed.",
+    "installed_on": [],
+    "integrations_ref": null,
+    "name": "ETH Yield",
+    "needs_recheck_on": [],
+    "package_id": "dialectic/eth-yield",
+    "requires_paid_entitlement": true,
+    "risk_profile": "moderate",
+    "strategy_type": "yield",
+    "tier": "paid",
+    "update_available": false,
+    "version": "0.10.0"
+   },
+   {
+    "access_min_tier": "free",
+    "asset_universe": [
+     "WETH",
+     "WHYPE"
+    ],
+    "chains": [
+     1,
+     999,
+     8453
+    ],
+    "content_only": false,
+    "curator": {
+     "id": "dialectic",
+     "pubkey": "0xfa4e003400000000000000000000000000000000"
+    },
+    "description": "Gas top-ups with fixed recipient amounts. Additional recipients require explicit owner confirmation and an approved root update.",
+    "installed_on": [],
+    "integrations_ref": "MakinaHQ/makina-test-integrations@fa4e000000000000000000000000000000000000",
+    "name": "Gas Top Up",
+    "needs_recheck_on": [],
+    "package_id": "dialectic/gas-top-up",
+    "requires_paid_entitlement": false,
+    "risk_profile": "conservative",
+    "strategy_type": "ops",
+    "tier": "free",
+    "update_available": false,
+    "version": "0.1.4"
+   },
+   {
+    "access_min_tier": "basic",
+    "asset_universe": [
+     "AAPLc",
+     "AMZNc",
+     "AUSD",
+     "COINc",
+     "CRCLc",
+     "DAI",
+     "GOOGLc",
+     "GOOGLx",
+     "INTCc",
+     "METAc",
+     "MSFTc",
+     "MSTRc",
+     "NVDAc",
+     "NVDAx",
+     "PYUSD",
+     "QQQx",
+     "RLUSD",
+     "SNDKc",
+     "SPCXc",
+     "SPCXx",
+     "SPYx",
+     "TSLAc",
+     "TSLAx",
+     "USDC",
+     "USDT",
+     "USDe",
+     "WBTC",
+     "WETH",
+     "cbBTC",
+     "cbETH",
+     "sUSDe",
+     "tBTC",
+     "weETH",
+     "wstETH"
+    ],
+    "chains": [
+     1,
+     8453
+    ],
+    "content_only": false,
+    "curator": {
+     "id": "dialectic",
+     "pubkey": "0xfa4e003400000000000000000000000000000000"
+    },
+    "description": "Basic tier layer: the main venues. Aave v3 supply for dollars, ETH and BTC, Morpho vaults curated by Steakhouse and Gauntlet, and Morpho lending markets, plus price feeds for directly held stock tokens.",
+    "installed_on": [],
+    "integrations_ref": null,
+    "name": "Orbit Basic",
+    "needs_recheck_on": [],
+    "package_id": "dialectic/orbit-basic",
+    "requires_paid_entitlement": true,
+    "risk_profile": "conservative",
+    "strategy_type": "yield",
+    "tier": "paid",
+    "update_available": false,
+    "version": "0.1.0"
+   },
+   {
+    "access_min_tier": "free",
+    "asset_universe": [
+     "AAPLc",
+     "AMZNc",
+     "DAI",
+     "GOOGLc",
+     "METAc",
+     "MSFTc",
+     "NVDAc",
+     "TSLAc",
+     "USDC",
+     "USDT",
+     "WBTC",
+     "WETH",
+     "cbBTC",
+     "wstETH"
+    ],
+    "chains": [
+     1,
+     8453
+    ],
+    "content_only": false,
+    "curator": {
+     "id": "dialectic",
+     "pubkey": "0xfa4e003400000000000000000000000000000000"
+    },
+    "description": "Free tier layer: Dialectic's own Makina vaults (the dollar, ETH and BTC vaults on Ethereum and the seven stock vaults on Base), plus price feeds for stablecoins and main tokens.",
+    "installed_on": [],
+    "integrations_ref": null,
+    "name": "Orbit Free",
+    "needs_recheck_on": [],
+    "package_id": "dialectic/orbit-free",
+    "requires_paid_entitlement": false,
+    "risk_profile": "conservative",
+    "strategy_type": "yield",
+    "tier": "free",
+    "update_available": false,
+    "version": "0.1.1"
+   },
+   {
+    "access_min_tier": "pro",
+    "asset_universe": [
+     "AUSD",
+     "PYUSD",
+     "RLUSD",
+     "USDC",
+     "USDS",
+     "USDT",
+     "WETH",
+     "crvUSD"
+    ],
+    "chains": [
+     1,
+     8453
+    ],
+    "content_only": false,
+    "curator": {
+     "id": "dialectic",
+     "pubkey": "0xfa4e003400000000000000000000000000000000"
+    },
+    "description": "Pro tier layer: every other venue. Morpho vaults curated by Sentora, Smokehouse, Yearn OG, Vault Bridge, Moonwell and others, plus Curve and Convex-Curve pools.",
+    "installed_on": [],
+    "integrations_ref": null,
+    "name": "Orbit Pro",
+    "needs_recheck_on": [],
+    "package_id": "dialectic/orbit-pro",
+    "requires_paid_entitlement": true,
+    "risk_profile": "moderate",
+    "strategy_type": "yield",
+    "tier": "paid",
+    "update_available": false,
+    "version": "0.1.0"
+   },
+   {
+    "access_min_tier": "pro",
+    "asset_universe": [
+     "DAI",
+     "ETH",
+     "GHO",
+     "PRIME",
+     "PYUSD",
+     "RLUSD",
+     "USDC",
+     "USDT",
+     "WBTC",
+     "WETH",
+     "cbBTC",
+     "cbETH",
+     "ezETH",
+     "kBTC",
+     "sUSDe",
+     "weETH",
+     "wstETH"
+    ],
+    "chains": [
+     1,
+     8453
+    ],
+    "content_only": false,
+    "curator": {
+     "id": "dialectic",
+     "pubkey": "0xfa4e003400000000000000000000000000000000"
+    },
+    "description": "Pro tier trading tools: borrowing on Morpho Blue markets (collateral and debt legs) and Aave v3 borrowing. Supply legs come from the Basic layer.",
+    "installed_on": [],
+    "integrations_ref": null,
+    "name": "Orbit Pro Trading",
+    "needs_recheck_on": [],
+    "package_id": "dialectic/orbit-pro-trading",
+    "requires_paid_entitlement": true,
+    "risk_profile": "moderate",
+    "strategy_type": "borrow",
+    "tier": "paid",
+    "update_available": false,
+    "version": "0.1.0"
+   },
+   {
+    "access_min_tier": "free",
+    "asset_universe": [
+     "AUSD",
+     "USDC",
+     "USDT",
+     "USDT0",
+     "USDe",
+     "WBTC",
+     "WETH",
+     "WHYPE",
+     "cbBTC",
+     "cbETH",
+     "weETH",
+     "wstETH"
+    ],
+    "chains": [
+     1,
+     999,
+     8453
+    ],
+    "content_only": true,
+    "curator": {
+     "id": "dialectic",
+     "pubkey": "0xfa4e003400000000000000000000000000000000"
+    },
+    "description": "Setup starter pack: verified Chainlink oracle routes for common tokens on mainnet + Base, a Kyber swapper requirement, and Across/CCTP bridge lanes. No curator feed — your Kit reads the oracles directly.",
+    "installed_on": [
+     "base-safe",
+     "hyperevm-safe"
+    ],
+    "integrations_ref": null,
+    "name": "Starter Kit",
+    "needs_recheck_on": [],
+    "package_id": "dialectic/starter-kit",
+    "requires_paid_entitlement": false,
+    "risk_profile": "conservative",
+    "strategy_type": "feeds",
+    "tier": "free",
+    "update_available": false,
+    "version": "0.9.4"
+   },
+   {
+    "access_min_tier": "free",
+    "asset_universe": [
+     "AAPLc",
+     "AMZNc",
+     "COINc",
+     "CRCLc",
+     "GOOGLc",
+     "GOOGLx",
+     "INTCc",
+     "METAc",
+     "MSFTc",
+     "MSTRc",
+     "NVDAc",
+     "NVDAx",
+     "QQQx",
+     "SNDKc",
+     "SPCXc",
+     "SPCXx",
+     "SPYx",
+     "TSLAc",
+     "TSLAx"
+    ],
+    "chains": [
+     1,
+     8453
+    ],
+    "content_only": false,
+    "curator": {
+     "id": "dialectic",
+     "pubkey": "0xfa4e003400000000000000000000000000000000"
+    },
+    "description": null,
+    "installed_on": [],
+    "integrations_ref": null,
+    "name": "Tokenized Stocks",
+    "needs_recheck_on": [],
+    "package_id": "dialectic/tokenized-stocks",
+    "requires_paid_entitlement": false,
+    "risk_profile": "moderate",
+    "strategy_type": "feeds",
+    "tier": "free",
+    "update_available": false,
+    "version": "0.2.0"
+   },
+   {
+    "access_min_tier": "basic",
+    "asset_universe": [
+     "USDC",
+     "AUSD",
+     "PYUSD",
+     "RLUSD",
+     "USDS",
+     "USDT",
+     "USDe",
+     "crvUSD",
+     "sUSDe"
+    ],
+    "chains": [
+     1,
+     8453
+    ],
+    "content_only": false,
+    "curator": {
+     "id": "dialectic",
+     "pubkey": "0xfa4e003400000000000000000000000000000000"
+    },
+    "description": "Curated USD yield: blue-chip Morpho USDC vaults on mainnet and Base, layer-3 freshness-gated and athena-reviewed.",
+    "installed_on": [],
+    "integrations_ref": null,
+    "name": "USD Yield",
+    "needs_recheck_on": [],
+    "package_id": "dialectic/usd-yield",
+    "requires_paid_entitlement": true,
+    "risk_profile": "conservative",
+    "strategy_type": "yield",
+    "tier": "paid",
+    "update_available": false,
+    "version": "0.12.1"
+   }
+  ],
+  "rejected": [],
+  "unpinned_curators": []
+ },
+ "POST /api/console/list_safes {}": [
+  {
+   "action_count": 6,
+   "chain": "base",
+   "default_context": true,
+   "display_name": null,
+   "library_root": "0xfa4e000100000000000000000000000000000000000000000000000000000000",
+   "module": "0xfa4e000200000000000000000000000000000000",
+   "name": "base-safe",
+   "rootfile_source": "Local(\"/home/owner/.orbit/…\")",
+   "safe": "0xfa4e000300000000000000000000000000000000"
+  },
+  {
+   "action_count": 16,
+   "chain": "hyperevm",
+   "default_context": false,
+   "display_name": null,
+   "library_root": "0xfa4e000400000000000000000000000000000000000000000000000000000000",
+   "module": "0xfa4e000200000000000000000000000000000000",
+   "name": "hyperevm-safe",
+   "rootfile_source": "Local(\"/home/owner/.orbit/…\")",
+   "safe": "0xfa4e000300000000000000000000000000000000"
+  }
+ ]
+}

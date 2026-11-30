@@ -1,0 +1,7 @@
+# `Error` deliberately carries remediation payloads, so it exceeds clippy's
+# 128-byte default. This pins its size as a ceiling: the lint stays live and
+# growing `Error` fails CI.
+#
+# 177 = `size_of::<Error>()` (176) + 1; the lint fires on `>=`. Calibrate with
+# `cargo clippy --all-targets --all-features`, which is what CI runs.
+large-error-threshold = 177

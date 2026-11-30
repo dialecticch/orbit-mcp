@@ -1,0 +1,126 @@
+{
+  "status": 200,
+  "response": {
+    "core_accounts": [],
+    "global": {
+      "chain_allocation": {
+        "chains": [],
+        "currency": "USD",
+        "reason": "Some holdings data is incomplete.",
+        "scope": "all_configured_safes",
+        "status": "unavailable"
+      },
+      "currency": {
+        "basis": "summed over HUMANIZED accounting values at 18dp: rendering already divided out each safe's token decimals, so same-currency safes are directly comparable regardless of whether their accounting token uses 6 or 18 decimals",
+        "currency": "USD (oracle reference)",
+        "per_safe": [
+          [
+            "base-safe",
+            "USD (oracle reference)"
+          ]
+        ]
+      },
+      "deployments": [],
+      "enforced": false,
+      "nav": {
+        "amount": "unverifiable",
+        "conservative": "unverifiable",
+        "in_flight_double_count_risk": {
+          "amount": "0.00",
+          "note": "in-flight value is credited to the SENDING safe's NAV until its bridge op reaches a terminal state. When the destination is another safe in this sum, the same funds appear twice for the window between the destination crediting them as balances and the resolver observing the fill. `conservative` excludes this; `amount` does not.",
+          "ops": []
+        },
+        "per_safe": [
+          {
+            "block": 51306649,
+            "chain": "base",
+            "currency": "USD (oracle reference)",
+            "data_age_seconds": 0,
+            "nav": "unverifiable",
+            "safe": "base-safe"
+          }
+        ]
+      },
+      "protocols": [],
+      "warnings": [
+        "safe base-safe NAV `unverifiable` not addable at 18dp (invalid params: invalid amount `unverifiable`); global NAV unverifiable"
+      ]
+    },
+    "safes": [
+      {
+        "accounting_basis": "oracle_reference_usd",
+        "aliases": [
+          "base-safe"
+        ],
+        "as_of": "2026-09-14T17:05:36Z",
+        "block": 51306649,
+        "bridges_in_flight": [],
+        "chain": "base",
+        "chain_id": 8453,
+        "data_age_seconds": 0,
+        "display_name": null,
+        "guardrails": {
+          "instr_cooldown_s": 0,
+          "max_pos_decrease_loss_bps": 0,
+          "max_pos_increase_loss_bps": 0,
+          "max_swap_loss_bps": 0,
+          "operating_mode": "WALLED",
+          "paused": false,
+          "root": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "root_matches_local_rootfile": false,
+          "suspended": false
+        },
+        "idle_balances": [
+          {
+            "address": "0xb2000000000000000000002d0ba3164cc74f58b7",
+            "amount": "0.01",
+            "indicative_value": {
+              "age_seconds": 303,
+              "amount": "3.4524",
+              "price": {
+                "block": 51306648,
+                "identity": {
+                  "chain": "base",
+                  "currency": "0x0000000000000000000000000000000000000000",
+                  "currency_decimals": 18,
+                  "module": "0x9000000000000000000000000000000000000007",
+                  "safe": "0x9000000000000000000000000000000000000008",
+                  "token": "0xb2000000000000000000002d0ba3164cc74f58b7",
+                  "token_decimals": 8
+                },
+                "observed_unix": 1789405233,
+                "raw": "0x12b72aded70fdc0000"
+              },
+              "source": "last_good_module_oracle_display_only"
+            },
+            "pricing_issue": {
+              "code": "stale_oracle",
+              "reason": "The oracle feed has not updated within its staleness threshold."
+            },
+            "quantity_unit": "GOOGLc",
+            "registered_in": "feed_only",
+            "token": "GOOGLc"
+          }
+        ],
+        "machine": "base-safe",
+        "nav": {
+          "amount": "unverifiable",
+          "currency": "USD (oracle reference)",
+          "decimals": 18
+        },
+        "policy": {
+          "active": false,
+          "enforced": false,
+          "governance": null
+        },
+        "positions": [],
+        "safe_address": "0x9000000000000000000000000000000000000008",
+        "warnings": [
+          "neither the local rootfile nor the on-chain module has a root set (both are 0x0000000000000000000000000000000000000000000000000000000000000000): this Safe authorizes NO instructions and is not configured, which is not the same as being in agreement",
+          "idle balances excluded from NAV (pricing unavailable; see each holding\u2019s pricing_issue): GOOGLc",
+          "NAV is unverifiable because one or more holdings lack a current accounting-currency value."
+        ]
+      }
+    ]
+  }
+}

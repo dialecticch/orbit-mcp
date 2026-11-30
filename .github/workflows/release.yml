@@ -1,0 +1,518 @@
+name: release
+# Tagged releases with prebuilt binaries. Tag `vX.Y.Z` (or `vX.Y.Z-rc.N` for
+# a prerelease). Artifacts follow the Homebrew tap convention:
+#   <name>-<target-triple>.tar.xz + one SHA256SUMS file covering every triple.
+#
+# Fast-forward main to the tag commit; never squash or rebase the release
+# commit. The gate below only accepts a `ci` run on the exact tagged SHA.
+#
+# The fork corridor walk (`./scripts/prerelease-corridor.sh`) runs in the
+# nightly workflows, not here. release-smoke.sh runs below against the built
+# artifact.
+#
+# Linux target: the packages publish gate invokes Orbit itself and runs on
+# Linux. Its artifact is the read-only Linux binary: `audit_package` and
+# `compose_root` are on the read-only tool surface, and that build cannot sign
+# or execute (the write feature is compiled out). The write variant ships for
+# Linux too (watchdog included); the gate must not use it.
+#
+# gnu, not musl: the dependency tree has no OpenSSL (reqwest is rustls) and
+# sqlite is bundled, so glibc is the only dynamic link. A binary built on
+# ubuntu-24.04 (glibc 2.39) will not run on older images such as ubuntu-22.04.
+#
+# aarch64-linux is not built.
+#
+# DIST_REPO_TOKEN is a secret of the `release` environment, so only the jobs
+# that run in that environment (gate and publish) can read it.
+on:
+  push:
+    tags: ["v*"]
+
+# Read-only by default; each job widens only what it needs.
+permissions:
+  contents: read
+
+jobs:
+  # The tagged commit must be an ancestor of main and have a successful ci run
+  # (the push-to-main ci fires concurrently, so wait for it).
+  gate:
+    runs-on: ubuntu-24.04
+    # The readiness check below reads DIST_REPO_TOKEN.
+    environment: release
+    # A `permissions:` block makes every unlisted scope `none`. The gate reads
+    # workflow runs to prove ci is green on the tagged commit, which needs
+    # `actions: read`.
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Tagged commit is an ancestor of main
+        run: |
+          set -euo pipefail
+          git fetch origin main --quiet
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::tag $GITHUB_REF_NAME points at $GITHUB_SHA, which is NOT on main — refusing to release untested bytes" >&2
+            exit 1
+          fi
+      - name: Wait for a green ci run on the tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # "ci is not green yet" and "not allowed to look at ci" are different
+          # failures: an API error is fatal and immediate; only an absent or
+          # unfinished run is waited on. The exact tagged SHA is always used.
+          #
+          # 240 attempts * 30s = 120 minutes: ci's slowest job takes ~60 min,
+          # and pushing main to the tag starts a fresh ci run on the same SHA.
+          # An already-green ci run on this exact SHA, from any event, counts at
+          # once; otherwise the newest run decides.
+          for i in $(seq 1 240); do
+            if ! RUNS=$(gh run list --workflow=ci.yml --commit "$GITHUB_SHA" \
+                          --json conclusion,status,databaseId,url 2>&1); then
+              echo "::error::cannot READ ci runs for $GITHUB_SHA — this is an API/permissions failure, NOT a red ci. The workflow needs 'actions: read'. gh said: ${RUNS}" >&2
+              exit 1
+            fi
+            CONCLUSION=$(printf '%s' "$RUNS" | jq -r '
+              if any(.[]; .status == "completed" and .conclusion == "success") then "success"
+              else .[0] | if . == null then "absent"
+                     elif .status == "completed" then (.conclusion // "empty")
+                     else "pending" end end')
+            case "$CONCLUSION" in
+              success) echo "ci is green on $GITHUB_SHA"; exit 0 ;;
+              failure|cancelled|timed_out) echo "::error::ci concluded '$CONCLUSION' on $GITHUB_SHA — refusing to release" >&2; exit 1 ;;
+              absent) echo "ci on $GITHUB_SHA: absent — no run has started yet (waiting, $i/240)" ;;
+              pending|empty)
+                RUN_URL=$(printf '%s' "$RUNS" | jq -r '.[0].url // "unknown"')
+                echo "ci on $GITHUB_SHA: pending — waiting for $RUN_URL to finish (waiting, $i/240)"
+                ;;
+              *) echo "::error::unhandled ci state '$CONCLUSION' on $GITHUB_SHA — refusing to guess" >&2; exit 1 ;;
+            esac
+            sleep 30
+          done
+          echo "::error::ci was reachable but no run reached 'success' for $GITHUB_SHA within 40 minutes (last state: ${CONCLUSION})" >&2
+          exit 1
+      # Pre-tag half of docs-lint: ci.yml's docs-lint job runs the offline checks;
+      # this network leg checks every shipped URL resolves. docs-lint.sh retries
+      # each URL once and names the failure.
+      - name: Docs and link lint (versions, links, no stale domain, URLs resolve)
+        run: ./scripts/docs-lint.sh --urls
+      # Before anything is published: the public distribution repo must exist,
+      # have a commit on its default branch (GitHub cannot create a tag or release
+      # in an empty repository), and be writable with DIST_REPO_TOKEN.
+      - name: The public distribution repo is ready
+        env:
+          DIST_REPO_TOKEN: ${{ secrets.DIST_REPO_TOKEN }}
+          DIST_REPO: dialecticch/homebrew-orbit
+        run: |
+          set -euo pipefail
+          if [ -z "${DIST_REPO_TOKEN:-}" ]; then
+            echo "::error::DIST_REPO_TOKEN is not set. Create a fine-grained PAT with contents:write on ${DIST_REPO} and add it as the DIST_REPO_TOKEN secret of the release environment. Nothing was published." >&2
+            exit 1
+          fi
+          export GH_TOKEN="$DIST_REPO_TOKEN"
+          if ! PUSH=$(gh api "repos/${DIST_REPO}" --jq '.permissions.push' 2>&1); then
+            echo "::error::cannot read ${DIST_REPO} with DIST_REPO_TOKEN: the repository is missing or the token has no access to it. Nothing was published. gh said: ${PUSH}" >&2
+            exit 1
+          fi
+          if [ "$PUSH" != "true" ]; then
+            echo "::error::DIST_REPO_TOKEN cannot write to ${DIST_REPO}; it needs contents:write on that repository. Nothing was published." >&2
+            exit 1
+          fi
+          if ! HEAD=$(gh api "repos/${DIST_REPO}/commits?per_page=1" --jq '.[0].sha' 2>&1) \
+             || [ -z "$HEAD" ] || [ "$HEAD" = "null" ]; then
+            echo "::error::${DIST_REPO} has no commit on its default branch, so GitHub cannot create a release there. Seed it with one commit first. Nothing was published. gh said: ${HEAD:-nothing}" >&2
+            exit 1
+          fi
+          echo "${DIST_REPO} is ready: writable, default branch at ${HEAD}"
+
+  build:
+    needs: gate
+    strategy:
+      matrix:
+        include:
+          - os: macos-15 # Apple Silicon (macos-14 was retired by GitHub on 2026-11-02)
+            triple: aarch64-apple-darwin
+          - os: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      # Pinned, not floating stable: shipped bytes come from the compiler every
+      # gate ran (rust-toolchain.toml and CI pin 1.97.0).
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 27 Nov 2026
+        with:
+          toolchain: "1.97.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      # --locked: the release resolves exactly the committed Cargo.lock.
+      #
+      # rustc embeds each dependency's source path in the binary;
+      # private-dep-remap.sh remaps the makinax checkout to a neutral prefix.
+      # The payload check after Package verifies it.
+      - name: Build both variants (release)
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          RUSTFLAGS="$(./scripts/private-dep-remap.sh Cargo.lock)"
+          export RUSTFLAGS
+          cargo build --release --locked   # server + watchdog (write feature)
+          cp target/release/orbit-mcp orbit-mcp
+          cp target/release/orbit-watchdog orbit-watchdog
+          cargo build --release --locked --no-default-features
+          cp target/release/orbit-mcp orbit-mcp-readonly
+
+      # The no-signing-code proof runs against the exact bytes being shipped.
+      - name: Assert the shipped read-only binary links no signing code
+        run: ./scripts/assert-readonly.sh ./orbit-mcp-readonly
+
+      # The test-only `acceptance-fixtures` feature (loopback fixture curator)
+      # must never reach a release artifact; checked on every shipped binary.
+      - name: Assert no shipped binary was built with acceptance-fixtures
+        run: ./scripts/assert-no-acceptance-fixtures.sh ./orbit-mcp ./orbit-watchdog ./orbit-mcp-readonly
+
+      - name: Verify variants and version
+        run: |
+          set -euo pipefail
+          RW="$(./orbit-mcp --version)"
+          RO="$(./orbit-mcp-readonly --version)"
+          echo "$RW"; echo "$RO"
+          grep -q "\[read-write\]" <<<"$RW"
+          grep -q "\[read-only\]"  <<<"$RO"
+          # The binary's version must match the tag exactly, prerelease suffix
+          # included: `v0.5.2-rc.1` must build a binary reporting 0.5.2-rc.1. The
+          # Homebrew formula URL is built from the crate version, so crate, tag
+          # and release must agree.
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          grep -q "orbit-mcp (Dialectic Orbit) ${TAG_VER} " <<<"$RW"
+          # Both variants carry the same claim.
+          grep -q "orbit-mcp (Dialectic Orbit) ${TAG_VER} " <<<"$RO"
+          # A commit of "unknown" (build.rs swallows git failure) would make
+          # every later self-update abort at its commit check.
+          if grep -q "(unknown)" <<<"$RW$RO"; then
+            echo "::error::binary reports commit 'unknown' — the release must embed the real short SHA"
+            exit 1
+          fi
+          # Every shipped binary must embed exactly the tagged commit: BUILD-INFO
+          # publishes it and self-update compares the staged binary against it.
+          # Exact strings, not a substring match.
+          SHA="$(git rev-parse --short=12 HEAD)"
+          WD="$(./orbit-watchdog --version)"
+          echo "$WD"
+          [ "$RW" = "orbit-mcp (Dialectic Orbit) ${TAG_VER} (${SHA}) [read-write]" ] || {
+            echo "::error::read-write binary reports '$RW', expected 'orbit-mcp (Dialectic Orbit) ${TAG_VER} (${SHA}) [read-write]'"; exit 1; }
+          [ "$RO" = "orbit-mcp (Dialectic Orbit) ${TAG_VER} (${SHA}) [read-only]" ] || {
+            echo "::error::read-only binary reports '$RO', expected 'orbit-mcp (Dialectic Orbit) ${TAG_VER} (${SHA}) [read-only]'"; exit 1; }
+          [ "$WD" = "orbit-watchdog (Dialectic Orbit) ${TAG_VER} (${SHA})" ] || {
+            echo "::error::watchdog reports '$WD', expected 'orbit-watchdog (Dialectic Orbit) ${TAG_VER} (${SHA})'"; exit 1; }
+
+      # Runs `release-smoke.sh` on the read-only binary (the artifact the publish
+      # gate consumes): `--version` plus a real `audit_package` over stdio against
+      # the shipped fixture manifest via a file:// catalog. Fully offline (dead-port
+      # RPC, fork probe off, no foundry). A script so the same check runs locally.
+      - name: Smoke-run the read-only binary
+        run: ./scripts/release-smoke.sh ./orbit-mcp-readonly
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          TRIPLE=${{ matrix.triple }}
+          mkdir -p dist
+          # The files the product points at must travel with it: the config
+          # template, the skills and the watchdog example are cited by name.
+          mkdir -p share
+          # The license travels with every download.
+          cp example.config.toml README.md LICENSE share/
+          cp packaging/watchdog.example.toml share/
+          # The skills cite this by name.
+          cp docs/BEHAVIOR-CHANGELOG.md share/
+          # The skills cite `docs/<name>.md` paths; the skill-surface guard fails
+          # the release on any cited path that does not resolve under share/.
+          mkdir -p share/docs
+          cp docs/BEHAVIOR-CHANGELOG.md docs/BRIDGING.md docs/operations.md \
+             docs/mandate.md docs/bridge-setup-runbook.md docs/owner-browser-access.md docs/portfolio-read-model.md \
+             docs/CANONICAL.md docs/swapper-runbook.md docs/TESTING.md share/docs/
+          # The manifest schema is cited as normative.
+          cp docs/package-manifest-schema.md share/
+          cp -R skills share/skills
+          # The skill version identifies the bundle it accompanies.
+          python3 scripts/stamp-skill-version.py share/skills "${GITHUB_REF_NAME#v}"
+          # `orbit-mcp` is both the CLI and the MCP server, so the tarballs carry no
+          # second command name. Both tarballs carry share/.
+          # The read-only tarball keeps the distinct binary name `orbit-mcp-readonly`
+          # so the variant shows in the filename; the formula installs it as
+          # `orbit-mcp`, and self-update accepts either layout.
+          # Each tarball carries BUILD-INFO (release, commit, variant) so self-update
+          # can check a verified download without running it.
+          write_build_info() {
+            printf 'tag=%s\nversion=%s\ncommit=%s\nvariant=%s\ntriple=%s\n' \
+              "$GITHUB_REF_NAME" "${GITHUB_REF_NAME#v}" "$(git rev-parse --short=12 HEAD)" \
+              "$1" "$TRIPLE" > BUILD-INFO
+          }
+          write_build_info read-only
+          tar -cJf "dist/orbit-mcp-readonly-${TRIPLE}.tar.xz" orbit-mcp-readonly share BUILD-INFO
+          # Base-native execution is a separate, pinned runtime dependency, staged
+          # after the read-only archive so that variant stays lean.
+          ./scripts/stage-base-anvil.sh "$PWD" "$TRIPLE"
+          # Linux write users simulate Ethereum and HyperEVM without installing
+          # Foundry; macOS uses stock anvil from the user's Foundry.
+          if [ "$TRIPLE" = "x86_64-unknown-linux-gnu" ]; then
+            ./scripts/stage-stock-anvil.sh "$PWD" "$TRIPLE"
+          fi
+          write_build_info read-write
+          tar -cJf "dist/orbit-mcp-${TRIPLE}.tar.xz" orbit-mcp orbit-watchdog share BUILD-INFO
+
+      # The tarballs are public: no file in either payload, binaries included,
+      # may name a private repository.
+      - name: Assert the public tarballs name no private repository
+        run: |
+          ./scripts/assert-public-payload.sh "dist/orbit-mcp-${{ matrix.triple }}.tar.xz"
+          ./scripts/assert-public-payload.sh "dist/orbit-mcp-readonly-${{ matrix.triple }}.tar.xz"
+
+      # The shipped skills must describe the product that ships beside them. The
+      # guard dumps the tool schema from the artifact's own binary and checks every
+      # tool-shaped reference and cited path in the shipped skills. Both variants,
+      # both platforms.
+      - name: Skill-surface guard (both variants)
+        run: |
+          ./scripts/skill-surface-guard.sh "dist/orbit-mcp-${{ matrix.triple }}.tar.xz"
+          ./scripts/skill-surface-guard.sh "dist/orbit-mcp-readonly-${{ matrix.triple }}.tar.xz"
+          python3 scripts/onboarding-guidance-guard.py "dist/orbit-mcp-${{ matrix.triple }}.tar.xz"
+          python3 scripts/onboarding-guidance-guard.py "dist/orbit-mcp-readonly-${{ matrix.triple }}.tar.xz"
+
+      # Installs the formula against the just-built tarball into the runner's clean
+      # prefix and runs the documented first command; the e2e gate drives tools
+      # in-process, so this is the only place the installed product is executed. A
+      # script so the same check runs locally. Keyed on runner.os, not the runner
+      # name; the read-only formula is smoked too.
+      - name: Install-smoke the packaged formulas (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          ./scripts/install-smoke.sh "dist/orbit-mcp-${{ matrix.triple }}.tar.xz" packaging/homebrew/orbit-mcp.rb
+          ./scripts/install-smoke.sh "dist/orbit-mcp-readonly-${{ matrix.triple }}.tar.xz" packaging/homebrew/orbit-mcp-readonly.rb
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.triple }}
+          path: dist/*.tar.xz
+          retention-days: 3
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment: release
+    # Creates this repository's release and uploads its assets.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      # One SHA256SUMS across every triple, so a consumer checks whichever tarball
+      # they fetched against the same file.
+      - name: Checksums + build info
+        run: |
+          set -euo pipefail
+          ls -l dist/
+          # Four tarballs: {rw,readonly} x {darwin-arm64, linux-x86_64}.
+          [ "$(ls dist/*.tar.xz | wc -l)" -eq 4 ]
+          (cd dist && sha256sum *.tar.xz > SHA256SUMS)
+          # The dist repo holds artifacts, not source, so the build commit is
+          # published as data alongside the checksums; the updater verifies the
+          # staged binary against it and says so when it is absent.
+          printf 'commit=%s\ntag=%s\n' "$GITHUB_SHA" "$GITHUB_REF_NAME" > dist/BUILD-INFO
+          cat dist/SHA256SUMS dist/BUILD-INFO
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          PRERELEASE=""
+          [[ "$GITHUB_REF_NAME" == *-* ]] && PRERELEASE="--prerelease"
+          # Idempotent: a re-run of a failed release tolerates an existing release
+          # and only that (gh-release-create.sh). Assets upload with --clobber so a
+          # re-cut tag never leaves two different binaries under one version.
+          ./scripts/gh-release-create.sh "$GITHUB_REF_NAME" \
+            $PRERELEASE \
+            --title "$GITHUB_REF_NAME" \
+            --notes "Prebuilt binaries (macOS arm64 + Linux x86_64). Verify: \`shasum -a 256 -c SHA256SUMS\` (or \`sha256sum -c\`). \`orbit-mcp --version\` prints variant + commit. CI consumers (the packages publish gate) use \`orbit-mcp-readonly-x86_64-unknown-linux-gnu.tar.xz\` — it cannot sign or execute by construction."
+          gh release upload "$GITHUB_REF_NAME" --clobber dist/*
+
+      # PUBLIC distribution
+      #
+      # Binaries also go to the public repo dialecticch/homebrew-orbit, which
+      # carries no source and is the Homebrew tap: the formulas and self-update
+      # download from there. The tap serves macOS only;
+      # Linux consumers fetch the release asset directly by URL.
+      #
+      # DIST_REPO_TOKEN must be a fine-grained PAT (or GitHub App installation
+      # token) with `contents: write` on that repo and nothing else; the built-in
+      # GITHUB_TOKEN cannot write to another repo. This step fails the release
+      # when the token is missing or unauthorised.
+      - name: Publish binaries to the public distribution repo
+        env:
+          DIST_REPO_TOKEN: ${{ secrets.DIST_REPO_TOKEN }}
+          DIST_REPO: dialecticch/homebrew-orbit
+        run: |
+          set -euo pipefail
+          if [ -z "${DIST_REPO_TOKEN:-}" ]; then
+            echo "::error::DIST_REPO_TOKEN is not set. Binaries would exist only in this repository, where brew install and self-update do not look. Create a fine-grained PAT with contents:write on ${DIST_REPO} and add it as the DIST_REPO_TOKEN secret of the release environment. Refusing to publish a release nobody can install." >&2
+            exit 1
+          fi
+          export GH_TOKEN="$DIST_REPO_TOKEN"
+          # Fail on a token that exists but cannot write, rather than at the
+          # upload.
+          if ! gh api "repos/${DIST_REPO}" --jq '.permissions.push' | grep -q true; then
+            echo "::error::DIST_REPO_TOKEN cannot write to ${DIST_REPO}. It needs contents:write on that repo." >&2
+            exit 1
+          fi
+          PRERELEASE=""
+          [[ "$GITHUB_REF_NAME" == *-* ]] && PRERELEASE="--prerelease"
+          # The dist repo has no matching commit, so the release is created against
+          # its default branch and identified by tag alone.
+          # Notes go through a file; multi-line prose in a `run: |` block must stay
+          # indented past the block scalar.
+          # macOS routing: Homebrew for stable tags; a prerelease is downloaded from
+          # this page, and its notes say so.
+          # Notes are built in appends so every line carries the same 10-space YAML
+          # indent, which the single `sed` below strips.
+          cat > /tmp/dist-notes.md <<NOTES
+          Prebuilt Dialectic Orbit binaries (macOS arm64 + Linux
+          x86_64), built from source at \`${GITHUB_SHA}\`.
+
+          macOS:
+          NOTES
+          if [ -n "$PRERELEASE" ]; then
+          cat >> /tmp/dist-notes.md <<NOTES
+
+          This is a PRERELEASE. The Homebrew tap stays on the latest stable
+          release, so brew does not install it. To try it, download it here:
+
+              mkdir -p ~/orbit-rc && cd ~/orbit-rc
+              curl -fLO https://github.com/dialecticch/homebrew-orbit/releases/download/${GITHUB_REF_NAME}/orbit-mcp-aarch64-apple-darwin.tar.xz
+              curl -fLO https://github.com/dialecticch/homebrew-orbit/releases/download/${GITHUB_REF_NAME}/SHA256SUMS
+              grep orbit-mcp-aarch64-apple-darwin.tar.xz SHA256SUMS | shasum -a 256 -c -
+              tar -xJf orbit-mcp-aarch64-apple-darwin.tar.xz
+              ./orbit-mcp --version
+
+          Then point your agent app at this copy, for example in Claude Code:
+
+              claude mcp remove --scope user orbit
+              claude mcp add --scope user orbit -- ~/orbit-rc/orbit-mcp
+
+          Restart the agent. To go back to the stable build, register orbit-mcp
+          again the same way.
+          NOTES
+          else
+          cat >> /tmp/dist-notes.md <<NOTES
+
+              brew tap dialecticch/orbit
+              brew trust --formula dialecticch/orbit/orbit-mcp # omit on older Homebrew without trust
+              brew install dialecticch/orbit/orbit-mcp
+          NOTES
+          fi
+          cat >> /tmp/dist-notes.md <<NOTES
+
+          Linux (CI / servers): download the tarball directly — the publish
+          gate uses \`orbit-mcp-readonly-x86_64-unknown-linux-gnu.tar.xz\`,
+          which cannot sign or execute by construction. Built on ubuntu-24.04
+          (glibc 2.39); older images will fail with a GLIBC version error.
+
+          Verify: \`shasum -a 256 -c SHA256SUMS\` (or \`sha256sum -c\`).
+          \`orbit-mcp --version\` prints variant + commit.
+
+          Not signed or notarized — first macOS launch may need Gatekeeper
+          approval.
+          NOTES
+          # Strip the YAML-safe indentation before publishing.
+          sed -i'' -e 's/^          //' /tmp/dist-notes.md
+          # Only an already-existing release (a re-run) is tolerated; any other
+          # failure, such as an empty dist repo, fails here, before the upload.
+          ./scripts/gh-release-create.sh "$GITHUB_REF_NAME" \
+            --repo "$DIST_REPO" \
+            $PRERELEASE \
+            --notes-file /tmp/dist-notes.md \
+            --title "$GITHUB_REF_NAME"
+          # --clobber: a re-cut tag must not leave two different binaries under one
+          # version.
+          gh release upload "$GITHUB_REF_NAME" --repo "$DIST_REPO" --clobber \
+            dist/orbit-mcp-*.tar.xz dist/SHA256SUMS dist/BUILD-INFO
+
+      # Generate the synced formulas from the checksums this job just published
+      # and commit them into the tap (the same public repo).
+      #
+      # sync-tap.sh selects checksums from SHA256SUMS by exact asset name, so the
+      # Linux lines are ignored and the formulas describe the macOS tarballs only.
+      #
+      # The tap follows stable tags only: `brew upgrade` reads Formula/ from the
+      # tap's default branch. A prerelease still renders both formulas from its own
+      # SHA256SUMS and checks their urls, then stops before publishing to the tap.
+      # The predicate lives in `run:` so a test executes it (release_plumbing.rs).
+      - name: Sync the Homebrew tap
+        env:
+          DIST_REPO_TOKEN: ${{ secrets.DIST_REPO_TOKEN }}
+          DIST_REPO: dialecticch/homebrew-orbit
+        run: |
+          set -euo pipefail
+          # Read the checksums from the public release: the formula's sha256 must
+          # describe the bytes at the formula's URL.
+          export GH_TOKEN="$DIST_REPO_TOKEN"
+          ORBIT_REPO="$DIST_REPO" ./packaging/homebrew/sync-tap.sh "$GITHUB_REF_NAME"
+          # A surviving placeholder means sync-tap.sh no-op'd.
+          if grep -q 'sha256 "0\{64\}"' packaging/homebrew/*.rb; then
+            echo "::error::a formula still carries the placeholder checksum after syncing" >&2
+            exit 1
+          fi
+          # Every url in both formulas must be this tag's asset on the public dist
+          # repo (an allowlist).
+          ./scripts/check-formula-urls.sh "$DIST_REPO" "$GITHUB_REF_NAME" \
+            packaging/homebrew/orbit-mcp.rb packaging/homebrew/orbit-mcp-readonly.rb
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            {
+              echo "### Homebrew tap not moved: ${GITHUB_REF_NAME} is a prerelease"
+              echo
+              echo "The tap follows stable releases only, so testers on Homebrew stay on"
+              echo "the latest stable build. Prerelease testers download this build from"
+              echo "the release page. Both formulas were rendered for this tag and their"
+              echo "urls checked; nothing was published to the tap."
+            } | tee -a "${GITHUB_STEP_SUMMARY:-/dev/stdout}"
+            exit 0
+          fi
+          gh release upload "$GITHUB_REF_NAME" --repo "$DIST_REPO" --clobber \
+            packaging/homebrew/orbit-mcp.rb \
+            packaging/homebrew/orbit-mcp-readonly.rb
+          # Commit into the tap itself: `brew tap` reads Formula/ from the default
+          # branch, not from release assets.
+          # The dist repo is public: clone anonymously so the token never lands in
+          # argv or /tmp/tap/.git/config. The push authenticates via GIT_ASKPASS
+          # reading the token from the environment only.
+          # The clone path is an env seam so a test can run this text; CI never sets it.
+          TAP="${TAP_CLONE_DIR:-/tmp/tap}"
+          git clone --depth 1 "https://github.com/${DIST_REPO}.git" "$TAP"
+          printf '#!/bin/sh\ncase "$1" in *Username*) echo x-access-token ;; *) echo "$DIST_REPO_TOKEN" ;; esac\n' > /tmp/git-askpass.sh
+          chmod 700 /tmp/git-askpass.sh
+          mkdir -p "$TAP/Formula"
+          cp packaging/homebrew/orbit-mcp.rb packaging/homebrew/orbit-mcp-readonly.rb "$TAP/Formula/"
+          # The tap's public README rides the same path as the formulas.
+          cp packaging/homebrew/TAP-README.md "$TAP/README.md"
+          cd "$TAP"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # `git add Formula` stages only that directory, so a README at the tap
+          # root needs its own path; both are named.
+          git add Formula README.md
+          if git diff --cached --quiet; then
+            echo "tap already current for ${GITHUB_REF_NAME}"
+          else
+            git commit -m "orbit-mcp ${GITHUB_REF_NAME}"
+            GIT_ASKPASS=/tmp/git-askpass.sh git push origin HEAD
+          fi

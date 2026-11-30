@@ -1,0 +1,8 @@
+# Fixture: the same shape declaring the OPPOSITE, so a check that always
+# answered "debt" cannot pass.
+- is_debt: false
+  instruction_type: "MANAGEMENT"
+  instruction:
+    label: ${position.label}
+    inputs:
+      asset: ${position.asset_address}

@@ -1,0 +1,888 @@
+{
+  "schema_version": "5",
+  "package_id": "dialectic/starter-kit",
+  "version": "0.9.1",
+  "curator": {
+    "id": "dialectic",
+    "pubkey": "0xb9ff46b9f0060fb8d6f8d1eae15cdc4560f35175",
+    "url": "https://dialectic.ch"
+  },
+  "metadata": {
+    "name": "Starter Kit",
+    "strategy_type": "feeds",
+    "asset_universe": [
+      "WETH",
+      "wstETH",
+      "weETH",
+      "USDC",
+      "USDT",
+      "AUSD",
+      "WBTC",
+      "cbBTC",
+      "cbETH"
+    ],
+    "chains": [
+      1,
+      999,
+      8453
+    ],
+    "risk_profile": "conservative",
+    "tier": "free",
+    "description": "Setup starter pack: verified Chainlink oracle routes for common tokens on mainnet + Base, a Kyber swapper requirement, and Across/CCTP bridge lanes. No curator feed \u2014 your Kit reads the oracles directly."
+  },
+  "chains": {
+    "1": {
+      "runtime_requirements": [
+        {
+          "type": "feed_route",
+          "who": "safe_owner",
+          "check": {
+            "fn": "isFeedRouteRegistered(address)",
+            "args": [
+              "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+            ],
+            "expect": "true"
+          },
+          "set": {
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)",
+            "args": [
+              "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+              "0x5f4ec3df9cbd43714fe2740f5e3616155c5b8419",
+              "4500",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ]
+          }
+        },
+        {
+          "type": "feed_route",
+          "who": "safe_owner",
+          "check": {
+            "fn": "isFeedRouteRegistered(address)",
+            "args": [
+              "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0"
+            ],
+            "expect": "true"
+          },
+          "set": {
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)",
+            "args": [
+              "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0",
+              "0x164b276057258d81941e97b0a900d4c7b358bce0",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ]
+          }
+        },
+        {
+          "type": "feed_route",
+          "who": "safe_owner",
+          "check": {
+            "fn": "isFeedRouteRegistered(address)",
+            "args": [
+              "0xcd5fe23c85820f7b72d0926fc9b05b43e359b7ee"
+            ],
+            "expect": "true"
+          },
+          "set": {
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)",
+            "args": [
+              "0xcd5fe23c85820f7b72d0926fc9b05b43e359b7ee",
+              "0x5c9c449bbc9a6075a2c061df312a35fd1e05ff22",
+              "108000",
+              "0x5f4ec3df9cbd43714fe2740f5e3616155c5b8419",
+              "4500"
+            ]
+          }
+        },
+        {
+          "type": "feed_route",
+          "who": "safe_owner",
+          "check": {
+            "fn": "isFeedRouteRegistered(address)",
+            "args": [
+              "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+            ],
+            "expect": "true"
+          },
+          "set": {
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)",
+            "args": [
+              "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+              "0x8fffffd4afb6115b954bd326cbe7b4ba576818f6",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ]
+          }
+        },
+        {
+          "type": "feed_route",
+          "who": "safe_owner",
+          "check": {
+            "fn": "isFeedRouteRegistered(address)",
+            "args": [
+              "0xdac17f958d2ee523a2206206994597c13d831ec7"
+            ],
+            "expect": "true"
+          },
+          "set": {
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)",
+            "args": [
+              "0xdac17f958d2ee523a2206206994597c13d831ec7",
+              "0x3e7d1eab13ad0104d2750b8863b489d65364e32d",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ]
+          }
+        },
+        {
+          "type": "feed_route",
+          "who": "safe_owner",
+          "check": {
+            "fn": "isFeedRouteRegistered(address)",
+            "args": [
+              "0x00000000efe302beaa2b3e6e1b18d08d69a9012a"
+            ],
+            "expect": "true"
+          },
+          "set": {
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)",
+            "args": [
+              "0x00000000efe302beaa2b3e6e1b18d08d69a9012a",
+              "0xb00341502dfea6ced8a5786b4059d29da5e4d1fd",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ]
+          }
+        },
+        {
+          "type": "feed_route",
+          "who": "safe_owner",
+          "check": {
+            "fn": "isFeedRouteRegistered(address)",
+            "args": [
+              "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599"
+            ],
+            "expect": "true"
+          },
+          "set": {
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)",
+            "args": [
+              "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599",
+              "0xfdfd9c85ad200c506cf9e21f1fd8dd01932fbb23",
+              "108000",
+              "0xf4030086522a5beea4988f8ca5b36dbc97bee88c",
+              "4500"
+            ]
+          }
+        },
+        {
+          "type": "feed_route",
+          "who": "safe_owner",
+          "check": {
+            "fn": "isFeedRouteRegistered(address)",
+            "args": [
+              "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"
+            ],
+            "expect": "true"
+          },
+          "set": {
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)",
+            "args": [
+              "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf",
+              "0x2665701293fcbeb223d11a08d826563edcce423a",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ]
+          }
+        },
+        {
+          "type": "swapper",
+          "who": "safe_owner",
+          "check": {
+            "fn": "getSwapperTargets(uint16)",
+            "args": [
+              "1"
+            ],
+            "expect": "nonzero"
+          },
+          "set": {
+            "fn": "setSwapperTargets(uint16,address,address)",
+            "args": [
+              "1",
+              "0x6131b5fae19ea4f9d964eac0408e4408b66337b5",
+              "0x6131b5fae19ea4f9d964eac0408e4408b66337b5"
+            ]
+          }
+        }
+      ]
+    },
+    "8453": {
+      "runtime_requirements": [
+        {
+          "type": "feed_route",
+          "who": "safe_owner",
+          "check": {
+            "fn": "isFeedRouteRegistered(address)",
+            "args": [
+              "0x4200000000000000000000000000000000000006"
+            ],
+            "expect": "true"
+          },
+          "set": {
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)",
+            "args": [
+              "0x4200000000000000000000000000000000000006",
+              "0x71041dddad3595f9ced3dccfbe3d1f4b0a16bb70",
+              "4500",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ]
+          }
+        },
+        {
+          "type": "feed_route",
+          "who": "safe_owner",
+          "check": {
+            "fn": "isFeedRouteRegistered(address)",
+            "args": [
+              "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+            ],
+            "expect": "true"
+          },
+          "set": {
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)",
+            "args": [
+              "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+              "0x7e860098f58bbfc8648a4311b374b1d669a2bc6b",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ]
+          }
+        },
+        {
+          "type": "feed_route",
+          "who": "safe_owner",
+          "check": {
+            "fn": "isFeedRouteRegistered(address)",
+            "args": [
+              "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"
+            ],
+            "expect": "true"
+          },
+          "set": {
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)",
+            "args": [
+              "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf",
+              "0x07da0e54543a844a80abe69c8a12f22b3aa59f9d",
+              "4500",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ]
+          }
+        },
+        {
+          "type": "feed_route",
+          "who": "safe_owner",
+          "check": {
+            "fn": "isFeedRouteRegistered(address)",
+            "args": [
+              "0x2ae3f1ec7f1f5012cfeab0185bfc7aa3cf0dec22"
+            ],
+            "expect": "true"
+          },
+          "set": {
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)",
+            "args": [
+              "0x2ae3f1ec7f1f5012cfeab0185bfc7aa3cf0dec22",
+              "0xd7818272b9e248357d13057aab0b417af31e817d",
+              "4500",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ]
+          }
+        },
+        {
+          "type": "feed_route",
+          "who": "safe_owner",
+          "check": {
+            "fn": "isFeedRouteRegistered(address)",
+            "args": [
+              "0xc1cba3fcea344f92d9239c08c0568f6f2f0ee452"
+            ],
+            "expect": "true"
+          },
+          "set": {
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)",
+            "args": [
+              "0xc1cba3fcea344f92d9239c08c0568f6f2f0ee452",
+              "0x43a5c292a453a3bf3606fa856197f09d7b74251a",
+              "108000",
+              "0x71041dddad3595f9ced3dccfbe3d1f4b0a16bb70",
+              "4500"
+            ]
+          }
+        },
+        {
+          "type": "swapper",
+          "who": "safe_owner",
+          "check": {
+            "fn": "getSwapperTargets(uint16)",
+            "args": [
+              "1"
+            ],
+            "expect": "nonzero"
+          },
+          "set": {
+            "fn": "setSwapperTargets(uint16,address,address)",
+            "args": [
+              "1",
+              "0x6131b5fae19ea4f9d964eac0408e4408b66337b5",
+              "0x6131b5fae19ea4f9d964eac0408e4408b66337b5"
+            ]
+          }
+        }
+      ]
+    },
+    "999": {
+      "runtime_requirements": []
+    }
+  },
+  "verification": {},
+  "bridge_configuration": {
+    "version": 1,
+    "protocol": "cctp-v2",
+    "deployments": {
+      "1": {
+        "domain": 0,
+        "usdc": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "token_messenger": "0x28b5a0e9c621a5badaa536219b3a228c8168cf5d",
+        "message_transmitter": "0x81d40f21f12a8f0e3252bccb954d722d4c464b64",
+        "registry": "0xd91567af9d2792cb5760a73a7fc526c7c634876a",
+        "encoder": "0x97430094da8c0e37830834cf77e5d29babb2347f",
+        "bridge_id": 3,
+        "capabilities": {
+          "standard": true,
+          "fast": true
+        }
+      },
+      "8453": {
+        "domain": 6,
+        "usdc": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+        "token_messenger": "0x28b5a0e9c621a5badaa536219b3a228c8168cf5d",
+        "message_transmitter": "0x81d40f21f12a8f0e3252bccb954d722d4c464b64",
+        "registry": "0xd91567af9d2792cb5760a73a7fc526c7c634876a",
+        "encoder": "0x97430094da8c0e37830834cf77e5d29babb2347f",
+        "bridge_id": 3,
+        "capabilities": {
+          "standard": true,
+          "fast": true
+        }
+      },
+      "999": {
+        "domain": 19,
+        "usdc": "0xb88339cb7199b77e23db6e890353e22632ba630f",
+        "token_messenger": "0x28b5a0e9c621a5badaa536219b3a228c8168cf5d",
+        "message_transmitter": "0x81d40f21f12a8f0e3252bccb954d722d4c464b64",
+        "registry": "0xd91567af9d2792cb5760a73a7fc526c7c634876a",
+        "encoder": "0x97430094da8c0e37830834cf77e5d29babb2347f",
+        "bridge_id": 3,
+        "capabilities": {
+          "standard": true,
+          "fast": false
+        }
+      }
+    },
+    "paths": [
+      {
+        "from_chain": 1,
+        "to_chain": 8453,
+        "enabled": true,
+        "finality": "standard"
+      },
+      {
+        "from_chain": 8453,
+        "to_chain": 1,
+        "enabled": true,
+        "finality": "standard"
+      },
+      {
+        "from_chain": 1,
+        "to_chain": 999,
+        "enabled": true,
+        "finality": "standard"
+      },
+      {
+        "from_chain": 8453,
+        "to_chain": 999,
+        "enabled": true,
+        "finality": "standard"
+      },
+      {
+        "from_chain": 999,
+        "to_chain": 1,
+        "enabled": true,
+        "finality": "standard"
+      },
+      {
+        "from_chain": 999,
+        "to_chain": 8453,
+        "enabled": true,
+        "finality": "standard"
+      }
+    ]
+  },
+  "bridges": [
+    {
+      "bridgeId": 1,
+      "protocol": "across-v4",
+      "from_chain": 1,
+      "to_chain": 8453,
+      "token": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+      "requirements": [
+        {
+          "type": "bridge_encoder",
+          "who": "makina",
+          "check": {
+            "target": "0xd91567af9d2792cb5760a73a7fc526c7c634876a",
+            "fn": "getBridgeEncoder(uint16)",
+            "args": [
+              "1"
+            ],
+            "expect": "nonzero"
+          }
+        },
+        {
+          "type": "encoder_route",
+          "who": "makina",
+          "check": {
+            "target": "0x2fb97323511e50ea6a62f2bf30be9b254517d586",
+            "fn": "isRouteRegistered(address,uint256,address)",
+            "args": [
+              "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+              "8453",
+              "0x4200000000000000000000000000000000000006"
+            ],
+            "expect": "true"
+          },
+          "set": {
+            "target": "0x2fb97323511e50ea6a62f2bf30be9b254517d586",
+            "fn": "addRoute(address,uint256,address)",
+            "args": [
+              "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+              "8453",
+              "0x4200000000000000000000000000000000000006"
+            ]
+          }
+        },
+        {
+          "type": "bridge_loss_cap",
+          "who": "safe_owner",
+          "check": {
+            "fn": "getMaxBridgeLossBps(uint16)",
+            "args": [
+              "1"
+            ],
+            "expect": "nonzero"
+          },
+          "suggested": {
+            "bps": 3,
+            "min_amount": "2",
+            "rationale": "Across does not quote: the relayer takes whatever sits between the input amount and the minOutput floor, and fills price at roughly $1-2 flat. 3 bps is honest at or above ~2 WETH (~$5k) and becomes a silent wall below it, where the flat fill cost dominates the rate."
+          }
+        }
+      ]
+    },
+    {
+      "bridgeId": 1,
+      "protocol": "across-v4",
+      "from_chain": 8453,
+      "to_chain": 1,
+      "token": "0x4200000000000000000000000000000000000006",
+      "requirements": [
+        {
+          "type": "bridge_encoder",
+          "who": "makina",
+          "check": {
+            "target": "0xd91567af9d2792cb5760a73a7fc526c7c634876a",
+            "fn": "getBridgeEncoder(uint16)",
+            "args": [
+              "1"
+            ],
+            "expect": "nonzero"
+          }
+        },
+        {
+          "type": "encoder_route",
+          "who": "makina",
+          "check": {
+            "target": "0x2fb97323511e50ea6a62f2bf30be9b254517d586",
+            "fn": "isRouteRegistered(address,uint256,address)",
+            "args": [
+              "0x4200000000000000000000000000000000000006",
+              "1",
+              "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+            ],
+            "expect": "true"
+          },
+          "set": {
+            "target": "0x2fb97323511e50ea6a62f2bf30be9b254517d586",
+            "fn": "addRoute(address,uint256,address)",
+            "args": [
+              "0x4200000000000000000000000000000000000006",
+              "1",
+              "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+            ]
+          }
+        },
+        {
+          "type": "bridge_loss_cap",
+          "who": "safe_owner",
+          "check": {
+            "fn": "getMaxBridgeLossBps(uint16)",
+            "args": [
+              "1"
+            ],
+            "expect": "nonzero"
+          },
+          "suggested": {
+            "bps": 3,
+            "min_amount": "2",
+            "rationale": "Across does not quote: the relayer takes whatever sits between the input amount and the minOutput floor, and fills price at roughly $1-2 flat. 3 bps is honest at or above ~2 WETH (~$5k) and becomes a silent wall below it, where the flat fill cost dominates the rate."
+          }
+        }
+      ]
+    },
+    {
+      "bridgeId": 3,
+      "protocol": "cctp-v2",
+      "from_chain": 1,
+      "to_chain": 8453,
+      "token": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "requirements": [
+        {
+          "type": "bridge_encoder",
+          "who": "makina",
+          "check": {
+            "target": "0xd91567af9d2792cb5760a73a7fc526c7c634876a",
+            "fn": "getBridgeEncoder(uint16)",
+            "args": [
+              "3"
+            ],
+            "expect": "nonzero"
+          }
+        },
+        {
+          "type": "encoder_route",
+          "who": "makina",
+          "check": {
+            "target": "0x97430094da8c0e37830834cf77e5d29babb2347f",
+            "fn": "getCctpDomain(uint256)",
+            "args": [
+              "8453"
+            ],
+            "expect": "6"
+          },
+          "set": {
+            "target": "0x97430094da8c0e37830834cf77e5d29babb2347f",
+            "fn": "setCctpDomain(uint256,uint32)",
+            "args": [
+              "8453",
+              "6"
+            ]
+          }
+        },
+        {
+          "type": "bridge_loss_cap",
+          "who": "safe_owner",
+          "check": {
+            "fn": "getMaxBridgeLossBps(uint16)",
+            "args": [
+              "3"
+            ],
+            "expect": "nonzero"
+          },
+          "suggested": {
+            "bps": 1,
+            "min_amount": "1000",
+            "rationale": "maxFee = inputAmount - minOutputAmount, so this cap alone selects the path. At Standard finality Circle's minimumFee is 0 (measured 2026-08-01), so a 0 cap is genuinely 1:1 on token and the owner self-claims - permissionless, since destinationCaller is bytes32(0) and the recipient is fixed in the attested message. Any non-zero cap only buys Circle's forwarding, which is a FLAT fee ($0.053 mainnet->Base, $0.787 Base->mainnet). 1 bps is $0.10 at the 1000 USDC floor: it affords forwarding on the cheap lane and forces self-claim on the expensive one, which is the right default at the sizes where a flat fee is worst value."
+          }
+        }
+      ]
+    },
+    {
+      "bridgeId": 3,
+      "protocol": "cctp-v2",
+      "from_chain": 8453,
+      "to_chain": 1,
+      "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+      "requirements": [
+        {
+          "type": "bridge_encoder",
+          "who": "makina",
+          "check": {
+            "target": "0xd91567af9d2792cb5760a73a7fc526c7c634876a",
+            "fn": "getBridgeEncoder(uint16)",
+            "args": [
+              "3"
+            ],
+            "expect": "nonzero"
+          }
+        },
+        {
+          "type": "encoder_route",
+          "who": "makina",
+          "check": {
+            "target": "0x97430094da8c0e37830834cf77e5d29babb2347f",
+            "fn": "getCctpDomain(uint256)",
+            "args": [
+              "1"
+            ],
+            "expect": "0"
+          },
+          "set": {
+            "target": "0x97430094da8c0e37830834cf77e5d29babb2347f",
+            "fn": "setCctpDomain(uint256,uint32)",
+            "args": [
+              "1",
+              "0"
+            ]
+          }
+        },
+        {
+          "type": "bridge_loss_cap",
+          "who": "safe_owner",
+          "check": {
+            "fn": "getMaxBridgeLossBps(uint16)",
+            "args": [
+              "3"
+            ],
+            "expect": "nonzero"
+          },
+          "suggested": {
+            "bps": 1,
+            "min_amount": "1000",
+            "rationale": "maxFee = inputAmount - minOutputAmount, so this cap alone selects the path. At Standard finality Circle's minimumFee is 0 (measured 2026-08-01), so a 0 cap is genuinely 1:1 on token and the owner self-claims - permissionless, since destinationCaller is bytes32(0) and the recipient is fixed in the attested message. Any non-zero cap only buys Circle's forwarding, which is a FLAT fee ($0.053 mainnet->Base, $0.787 Base->mainnet). 1 bps is $0.10 at the 1000 USDC floor: it affords forwarding on the cheap lane and forces self-claim on the expensive one, which is the right default at the sizes where a flat fee is worst value."
+          }
+        }
+      ]
+    },
+    {
+      "bridgeId": 3,
+      "protocol": "cctp-v2",
+      "from_chain": 1,
+      "to_chain": 999,
+      "token": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "requirements": [
+        {
+          "type": "bridge_encoder",
+          "who": "makina",
+          "check": {
+            "target": "0xd91567af9d2792cb5760a73a7fc526c7c634876a",
+            "fn": "getBridgeEncoder(uint16)",
+            "args": [
+              "3"
+            ],
+            "expect": "nonzero"
+          }
+        },
+        {
+          "type": "encoder_route",
+          "who": "makina",
+          "check": {
+            "target": "0x97430094da8c0e37830834cf77e5d29babb2347f",
+            "fn": "getCctpDomain(uint256)",
+            "args": [
+              "999"
+            ],
+            "expect": "19"
+          },
+          "set": {
+            "target": "0x97430094da8c0e37830834cf77e5d29babb2347f",
+            "fn": "setCctpDomain(uint256,uint32)",
+            "args": [
+              "999",
+              "19"
+            ]
+          }
+        },
+        {
+          "type": "bridge_loss_cap",
+          "who": "safe_owner",
+          "check": {
+            "fn": "getMaxBridgeLossBps(uint16)",
+            "args": [
+              "3"
+            ],
+            "expect": "nonzero"
+          }
+        }
+      ]
+    },
+    {
+      "bridgeId": 3,
+      "protocol": "cctp-v2",
+      "from_chain": 8453,
+      "to_chain": 999,
+      "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+      "requirements": [
+        {
+          "type": "bridge_encoder",
+          "who": "makina",
+          "check": {
+            "target": "0xd91567af9d2792cb5760a73a7fc526c7c634876a",
+            "fn": "getBridgeEncoder(uint16)",
+            "args": [
+              "3"
+            ],
+            "expect": "nonzero"
+          }
+        },
+        {
+          "type": "encoder_route",
+          "who": "makina",
+          "check": {
+            "target": "0x97430094da8c0e37830834cf77e5d29babb2347f",
+            "fn": "getCctpDomain(uint256)",
+            "args": [
+              "999"
+            ],
+            "expect": "19"
+          },
+          "set": {
+            "target": "0x97430094da8c0e37830834cf77e5d29babb2347f",
+            "fn": "setCctpDomain(uint256,uint32)",
+            "args": [
+              "999",
+              "19"
+            ]
+          }
+        },
+        {
+          "type": "bridge_loss_cap",
+          "who": "safe_owner",
+          "check": {
+            "fn": "getMaxBridgeLossBps(uint16)",
+            "args": [
+              "3"
+            ],
+            "expect": "nonzero"
+          }
+        }
+      ]
+    },
+    {
+      "bridgeId": 3,
+      "protocol": "cctp-v2",
+      "from_chain": 999,
+      "to_chain": 1,
+      "token": "0xb88339cb7199b77e23db6e890353e22632ba630f",
+      "requirements": [
+        {
+          "type": "bridge_encoder",
+          "who": "makina",
+          "check": {
+            "target": "0xd91567af9d2792cb5760a73a7fc526c7c634876a",
+            "fn": "getBridgeEncoder(uint16)",
+            "args": [
+              "3"
+            ],
+            "expect": "nonzero"
+          }
+        },
+        {
+          "type": "encoder_route",
+          "who": "makina",
+          "check": {
+            "target": "0x97430094da8c0e37830834cf77e5d29babb2347f",
+            "fn": "getCctpDomain(uint256)",
+            "args": [
+              "1"
+            ],
+            "expect": "0"
+          },
+          "set": {
+            "target": "0x97430094da8c0e37830834cf77e5d29babb2347f",
+            "fn": "setCctpDomain(uint256,uint32)",
+            "args": [
+              "1",
+              "0"
+            ]
+          }
+        },
+        {
+          "type": "bridge_loss_cap",
+          "who": "safe_owner",
+          "check": {
+            "fn": "getMaxBridgeLossBps(uint16)",
+            "args": [
+              "3"
+            ],
+            "expect": "nonzero"
+          }
+        }
+      ]
+    },
+    {
+      "bridgeId": 3,
+      "protocol": "cctp-v2",
+      "from_chain": 999,
+      "to_chain": 8453,
+      "token": "0xb88339cb7199b77e23db6e890353e22632ba630f",
+      "requirements": [
+        {
+          "type": "bridge_encoder",
+          "who": "makina",
+          "check": {
+            "target": "0xd91567af9d2792cb5760a73a7fc526c7c634876a",
+            "fn": "getBridgeEncoder(uint16)",
+            "args": [
+              "3"
+            ],
+            "expect": "nonzero"
+          }
+        },
+        {
+          "type": "encoder_route",
+          "who": "makina",
+          "check": {
+            "target": "0x97430094da8c0e37830834cf77e5d29babb2347f",
+            "fn": "getCctpDomain(uint256)",
+            "args": [
+              "8453"
+            ],
+            "expect": "6"
+          },
+          "set": {
+            "target": "0x97430094da8c0e37830834cf77e5d29babb2347f",
+            "fn": "setCctpDomain(uint256,uint32)",
+            "args": [
+              "8453",
+              "6"
+            ]
+          }
+        },
+        {
+          "type": "bridge_loss_cap",
+          "who": "safe_owner",
+          "check": {
+            "fn": "getMaxBridgeLossBps(uint16)",
+            "args": [
+              "3"
+            ],
+            "expect": "nonzero"
+          }
+        }
+      ]
+    }
+  ],
+  "access": {
+    "min_tier": "free"
+  }
+}

@@ -1,0 +1,245 @@
+{
+  "canonicalization": "JCS (RFC 8785) over the payload with the `signature` member REMOVED",
+  "description": "Interop vectors for the Makina Data Feed v1 (2026-07-22 contract: risk_status/risk_score, /v1/status, status domain). Verify: recover the EIP-191 signer of `signing_message` and compare to `signer_address`. Re-derive: strip `signature` from `payload`, JCS-canonicalize, prepend `domain` + \"\n\".",
+  "signature_scheme": "EIP-191 personal_sign (65 bytes, v in {27,28})",
+  "signer_address": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+  "signer_note": "anvil account #0 — publicly known by design; these vectors contain no secret.",
+  "signer_private_key": "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+  "spec_version": "1",
+  "vectors": [
+    {
+      "canonical_jcs": "{\"apr\":{\"base_bps\":610,\"methodology\":\"spot_7d_avg\",\"net_of_fees\":true,\"reward_bps\":220,\"total_bps\":830},\"as_of\":\"2026-07-09T12:00:00Z\",\"capacity\":{\"deposit_open\":true,\"max_deposit\":\"2500000\",\"max_withdraw\":null,\"withdraw_open\":true},\"chain_id\":8453,\"liquidity\":{\"currency\":\"USD\",\"exit_capacity_24h\":\"9000000\"},\"position_id\":\"124950897666043067778490963210168271104\",\"risk_factors\":[{\"key\":\"utilization\",\"value\":\"0.87\"},{\"key\":\"oracle_deviation_bps\",\"value\":\"4\"}],\"risk_score\":23,\"risk_status\":\"normal\",\"schema_version\":\"1\",\"self_issued\":false,\"ttl_s\":300,\"tvl\":{\"amount\":\"182000000\",\"currency\":\"USD\"}}",
+      "domain": "makina-data-feed/1/position",
+      "name": "normal",
+      "note": "healthy position, all optional blocks present",
+      "payload": {
+        "apr": {
+          "base_bps": 610,
+          "methodology": "spot_7d_avg",
+          "net_of_fees": true,
+          "reward_bps": 220,
+          "total_bps": 830
+        },
+        "as_of": "2026-07-09T12:00:00Z",
+        "capacity": {
+          "deposit_open": true,
+          "max_deposit": "2500000",
+          "max_withdraw": null,
+          "withdraw_open": true
+        },
+        "chain_id": 8453,
+        "liquidity": {
+          "currency": "USD",
+          "exit_capacity_24h": "9000000"
+        },
+        "position_id": "124950897666043067778490963210168271104",
+        "risk_factors": [
+          {
+            "key": "utilization",
+            "value": "0.87"
+          },
+          {
+            "key": "oracle_deviation_bps",
+            "value": "4"
+          }
+        ],
+        "risk_score": 23,
+        "risk_status": "normal",
+        "schema_version": "1",
+        "self_issued": false,
+        "signature": "0x28afc58d10bd4e9db0afea30c684e6d9abb5cec39df901dfa7a038f3420c1a9e0f73cf99b97d5446fd6c583fc6c8dbba8d22f965bb94edde4d41899762ba6be11b",
+        "ttl_s": 300,
+        "tvl": {
+          "amount": "182000000",
+          "currency": "USD"
+        }
+      },
+      "signature": "0x28afc58d10bd4e9db0afea30c684e6d9abb5cec39df901dfa7a038f3420c1a9e0f73cf99b97d5446fd6c583fc6c8dbba8d22f965bb94edde4d41899762ba6be11b",
+      "signing_message": "makina-data-feed/1/position\n{\"apr\":{\"base_bps\":610,\"methodology\":\"spot_7d_avg\",\"net_of_fees\":true,\"reward_bps\":220,\"total_bps\":830},\"as_of\":\"2026-07-09T12:00:00Z\",\"capacity\":{\"deposit_open\":true,\"max_deposit\":\"2500000\",\"max_withdraw\":null,\"withdraw_open\":true},\"chain_id\":8453,\"liquidity\":{\"currency\":\"USD\",\"exit_capacity_24h\":\"9000000\"},\"position_id\":\"124950897666043067778490963210168271104\",\"risk_factors\":[{\"key\":\"utilization\",\"value\":\"0.87\"},{\"key\":\"oracle_deviation_bps\",\"value\":\"4\"}],\"risk_score\":23,\"risk_status\":\"normal\",\"schema_version\":\"1\",\"self_issued\":false,\"ttl_s\":300,\"tvl\":{\"amount\":\"182000000\",\"currency\":\"USD\"}}"
+    },
+    {
+      "canonical_jcs": "{\"as_of\":\"2026-07-09T12:05:00Z\",\"capacity\":{\"deposit_open\":false,\"max_deposit\":\"0\",\"max_withdraw\":null,\"withdraw_open\":true},\"chain_id\":8453,\"liquidity\":{\"currency\":\"USD\",\"exit_capacity_24h\":null},\"position_id\":\"139413950872178327618780794029720272648\",\"risk_factors\":[{\"key\":\"incident\",\"value\":\"oracle_manipulation_suspected\"}],\"risk_status\":\"blacklist\",\"schema_version\":\"1\",\"self_issued\":false,\"ttl_s\":300}",
+      "domain": "makina-data-feed/1/position",
+      "name": "blacklist",
+      "note": "binding stop; optional APR/TVL omitted; max_deposit \"0\" with deposit_open false",
+      "payload": {
+        "as_of": "2026-07-09T12:05:00Z",
+        "capacity": {
+          "deposit_open": false,
+          "max_deposit": "0",
+          "max_withdraw": null,
+          "withdraw_open": true
+        },
+        "chain_id": 8453,
+        "liquidity": {
+          "currency": "USD",
+          "exit_capacity_24h": null
+        },
+        "position_id": "139413950872178327618780794029720272648",
+        "risk_factors": [
+          {
+            "key": "incident",
+            "value": "oracle_manipulation_suspected"
+          }
+        ],
+        "risk_status": "blacklist",
+        "schema_version": "1",
+        "self_issued": false,
+        "signature": "0x67e0aab21950f5aa62134e500d4457e4b1511af46d136fdab7047784ef059bb44ed75d7d6e58fdc777976a20e79cf0a77b76d993b281e785b5ee0af314da14581c",
+        "ttl_s": 300
+      },
+      "signature": "0x67e0aab21950f5aa62134e500d4457e4b1511af46d136fdab7047784ef059bb44ed75d7d6e58fdc777976a20e79cf0a77b76d993b281e785b5ee0af314da14581c",
+      "signing_message": "makina-data-feed/1/position\n{\"as_of\":\"2026-07-09T12:05:00Z\",\"capacity\":{\"deposit_open\":false,\"max_deposit\":\"0\",\"max_withdraw\":null,\"withdraw_open\":true},\"chain_id\":8453,\"liquidity\":{\"currency\":\"USD\",\"exit_capacity_24h\":null},\"position_id\":\"139413950872178327618780794029720272648\",\"risk_factors\":[{\"key\":\"incident\",\"value\":\"oracle_manipulation_suspected\"}],\"risk_status\":\"blacklist\",\"schema_version\":\"1\",\"self_issued\":false,\"ttl_s\":300}"
+    },
+    {
+      "canonical_jcs": "{\"apr\":{\"methodology\":\"spot\",\"methodology_url\":\"https://curator.example/m?q=a&b=c\",\"net_of_fees\":false,\"total_bps\":500},\"as_of\":\"2026-07-09T12:00:00Z\",\"chain_id\":1,\"position_id\":\"1\",\"risk_factors\":[{\"key\":\"note\",\"value\":\"vault \\\"Ünïcøde\\\" — naïve façade\\u0001\"},{\"key\":\"😀\",\"value\":\"emoji key sorts before U+FFFF\"},{\"key\":\"￿\",\"value\":\"noncharacter\"}],\"risk_status\":\"caution\",\"schema_version\":\"1\",\"self_issued\":true,\"ttl_s\":300,\"tvl\":{\"amount\":\"1000\",\"currency\":\"€UR\"}}",
+      "domain": "makina-data-feed/1/position",
+      "name": "unicode",
+      "note": "JCS: UTF-16 code-unit key ordering (U+1F600 before U+FFFF), minimal escaping, control char as \\u0001",
+      "payload": {
+        "apr": {
+          "methodology": "spot",
+          "methodology_url": "https://curator.example/m?q=a&b=c",
+          "net_of_fees": false,
+          "total_bps": 500
+        },
+        "as_of": "2026-07-09T12:00:00Z",
+        "chain_id": 1,
+        "position_id": "1",
+        "risk_factors": [
+          {
+            "key": "note",
+            "value": "vault \"Ünïcøde\" — naïve façade\u0001"
+          },
+          {
+            "key": "😀",
+            "value": "emoji key sorts before U+FFFF"
+          },
+          {
+            "key": "￿",
+            "value": "noncharacter"
+          }
+        ],
+        "risk_status": "caution",
+        "schema_version": "1",
+        "self_issued": true,
+        "signature": "0xfd64a3cb683a13547e39f15d5181d973e80b7c926dc8703ee8034c2640fae4311c52fa4780f81f28278df8bd10058032ed7151df9e96174517a4c0cbddbe91491b",
+        "ttl_s": 300,
+        "tvl": {
+          "amount": "1000",
+          "currency": "€UR"
+        }
+      },
+      "signature": "0xfd64a3cb683a13547e39f15d5181d973e80b7c926dc8703ee8034c2640fae4311c52fa4780f81f28278df8bd10058032ed7151df9e96174517a4c0cbddbe91491b",
+      "signing_message": "makina-data-feed/1/position\n{\"apr\":{\"methodology\":\"spot\",\"methodology_url\":\"https://curator.example/m?q=a&b=c\",\"net_of_fees\":false,\"total_bps\":500},\"as_of\":\"2026-07-09T12:00:00Z\",\"chain_id\":1,\"position_id\":\"1\",\"risk_factors\":[{\"key\":\"note\",\"value\":\"vault \\\"Ünïcøde\\\" — naïve façade\\u0001\"},{\"key\":\"😀\",\"value\":\"emoji key sorts before U+FFFF\"},{\"key\":\"￿\",\"value\":\"noncharacter\"}],\"risk_status\":\"caution\",\"schema_version\":\"1\",\"self_issued\":true,\"ttl_s\":300,\"tvl\":{\"amount\":\"1000\",\"currency\":\"€UR\"}}"
+    },
+    {
+      "canonical_jcs": "{\"as_of\":\"2026-07-09T12:00:00Z\",\"capacity\":{\"deposit_open\":false,\"max_deposit\":\"0\",\"max_withdraw\":null,\"withdraw_open\":true},\"chain_id\":1,\"liquidity\":{\"currency\":\"USD\",\"exit_capacity_24h\":\"0\"},\"position_id\":\"190354774460700706313461980309120708444\",\"risk_status\":\"normal\",\"schema_version\":\"1\",\"self_issued\":false,\"ttl_s\":300,\"tvl\":{\"amount\":\"0\",\"currency\":\"USD\"}}",
+      "domain": "makina-data-feed/1/position",
+      "name": "null_vs_zero",
+      "note": "null (unknown/unbounded) vs \"0\" (genuinely zero) must produce different canonical forms",
+      "payload": {
+        "as_of": "2026-07-09T12:00:00Z",
+        "capacity": {
+          "deposit_open": false,
+          "max_deposit": "0",
+          "max_withdraw": null,
+          "withdraw_open": true
+        },
+        "chain_id": 1,
+        "liquidity": {
+          "currency": "USD",
+          "exit_capacity_24h": "0"
+        },
+        "position_id": "190354774460700706313461980309120708444",
+        "risk_status": "normal",
+        "schema_version": "1",
+        "self_issued": false,
+        "signature": "0x2abc8989f25d5afc3822bcb2fd40bfaf46f3c7b07f6b53061a1d3eca6d0268c535e3b5c399db6c5cebda801e257ddc03a0e7b3b60eac4f3508b58955c94e56651b",
+        "ttl_s": 300,
+        "tvl": {
+          "amount": "0",
+          "currency": "USD"
+        }
+      },
+      "signature": "0x2abc8989f25d5afc3822bcb2fd40bfaf46f3c7b07f6b53061a1d3eca6d0268c535e3b5c399db6c5cebda801e257ddc03a0e7b3b60eac4f3508b58955c94e56651b",
+      "signing_message": "makina-data-feed/1/position\n{\"as_of\":\"2026-07-09T12:00:00Z\",\"capacity\":{\"deposit_open\":false,\"max_deposit\":\"0\",\"max_withdraw\":null,\"withdraw_open\":true},\"chain_id\":1,\"liquidity\":{\"currency\":\"USD\",\"exit_capacity_24h\":\"0\"},\"position_id\":\"190354774460700706313461980309120708444\",\"risk_status\":\"normal\",\"schema_version\":\"1\",\"self_issued\":false,\"ttl_s\":300,\"tvl\":{\"amount\":\"0\",\"currency\":\"USD\"}}"
+    },
+    {
+      "canonical_jcs": "{\"as_of\":\"2026-07-09T12:00:30Z\",\"chain_id\":8453,\"position_id\":\"124950897666043067778490963210168271104\",\"risk_score\":71,\"risk_status\":\"blacklist\",\"schema_version\":\"1\",\"ttl_s\":60}",
+      "domain": "makina-data-feed/1/status",
+      "name": "status_object",
+      "note": "fast-path status object (/v1/status, renamed from /v1/severity) — carries risk_status + the latest advisory risk_score, signed under the status domain",
+      "payload": {
+        "as_of": "2026-07-09T12:00:30Z",
+        "chain_id": 8453,
+        "position_id": "124950897666043067778490963210168271104",
+        "risk_score": 71,
+        "risk_status": "blacklist",
+        "schema_version": "1",
+        "signature": "0xaf386d36cedea7ad0be106fb982529b47e9d452b7a3a8a45eae6f3f7479e1e03191a5bf8ecee83b0bbe189c6f0f7330ccee708d41d5d086a08f16136601d1fc21b",
+        "ttl_s": 60
+      },
+      "signature": "0xaf386d36cedea7ad0be106fb982529b47e9d452b7a3a8a45eae6f3f7479e1e03191a5bf8ecee83b0bbe189c6f0f7330ccee708d41d5d086a08f16136601d1fc21b",
+      "signing_message": "makina-data-feed/1/status\n{\"as_of\":\"2026-07-09T12:00:30Z\",\"chain_id\":8453,\"position_id\":\"124950897666043067778490963210168271104\",\"risk_score\":71,\"risk_status\":\"blacklist\",\"schema_version\":\"1\",\"ttl_s\":60}"
+    },
+    {
+      "canonical_jcs": "{\"apr\":{\"methodology\":\"spot\",\"net_of_fees\":true,\"total_bps\":808},\"apr_stats\":{\"methodology\":\"Statistics of this venue's spot APR (net of fees) sampled about every 30 minutes over each trailing window; as_of is when the window was computed. Advisory, not a forecast.\",\"windows\":{\"24h\":{\"as_of\":\"2026-11-16T17:37:31Z\",\"max_bps\":822,\"mean_bps\":492,\"min_bps\":467,\"n_samples\":48,\"p25_bps\":478,\"p50_bps\":483,\"p75_bps\":489},\"7d\":{\"as_of\":\"2026-11-16T17:37:31Z\",\"max_bps\":822,\"mean_bps\":493,\"min_bps\":363,\"n_samples\":334,\"p25_bps\":461,\"p50_bps\":484,\"p75_bps\":537}}},\"as_of\":\"2026-11-16T18:01:00Z\",\"chain_id\":8453,\"fresh\":true,\"leg_kind\":\"supply\",\"liquidity\":{\"currency\":\"USD\",\"exit_capacity_24h\":\"9514486.36\"},\"position_id\":\"124950897666043067\",\"risk_score\":12,\"risk_status\":\"normal\",\"schema_version\":\"1\",\"self_issued\":false,\"ttl_s\":300,\"tvl\":{\"amount\":\"180338781.35\",\"currency\":\"USD\"}}",
+      "domain": "makina-data-feed/1/position",
+      "name": "position_fresh_pro_apr_stats",
+      "payload": {
+        "apr": {
+          "methodology": "spot",
+          "net_of_fees": true,
+          "total_bps": 808
+        },
+        "apr_stats": {
+          "methodology": "Statistics of this venue's spot APR (net of fees) sampled about every 30 minutes over each trailing window; as_of is when the window was computed. Advisory, not a forecast.",
+          "windows": {
+            "24h": {
+              "as_of": "2026-11-16T17:37:31Z",
+              "max_bps": 822,
+              "mean_bps": 492,
+              "min_bps": 467,
+              "n_samples": 48,
+              "p25_bps": 478,
+              "p50_bps": 483,
+              "p75_bps": 489
+            },
+            "7d": {
+              "as_of": "2026-11-16T17:37:31Z",
+              "max_bps": 822,
+              "mean_bps": 493,
+              "min_bps": 363,
+              "n_samples": 334,
+              "p25_bps": 461,
+              "p50_bps": 484,
+              "p75_bps": 537
+            }
+          }
+        },
+        "as_of": "2026-11-16T18:01:00Z",
+        "chain_id": 8453,
+        "fresh": true,
+        "leg_kind": "supply",
+        "liquidity": {
+          "currency": "USD",
+          "exit_capacity_24h": "9514486.36"
+        },
+        "position_id": "124950897666043067",
+        "risk_score": 12,
+        "risk_status": "normal",
+        "schema_version": "1",
+        "self_issued": false,
+        "signature": "0x9ee35595873f6ae2d6d975e474935bff6b24fe87c1f58031628eed624e4d83c6077512b6038e1f630456c1b2fc152da165f481fd3271444bed5aa91e8df951301c",
+        "ttl_s": 300,
+        "tvl": {
+          "amount": "180338781.35",
+          "currency": "USD"
+        }
+      },
+      "signature": "0x9ee35595873f6ae2d6d975e474935bff6b24fe87c1f58031628eed624e4d83c6077512b6038e1f630456c1b2fc152da165f481fd3271444bed5aa91e8df951301c",
+      "signing_message": "makina-data-feed/1/position\n{\"apr\":{\"methodology\":\"spot\",\"net_of_fees\":true,\"total_bps\":808},\"apr_stats\":{\"methodology\":\"Statistics of this venue's spot APR (net of fees) sampled about every 30 minutes over each trailing window; as_of is when the window was computed. Advisory, not a forecast.\",\"windows\":{\"24h\":{\"as_of\":\"2026-11-16T17:37:31Z\",\"max_bps\":822,\"mean_bps\":492,\"min_bps\":467,\"n_samples\":48,\"p25_bps\":478,\"p50_bps\":483,\"p75_bps\":489},\"7d\":{\"as_of\":\"2026-11-16T17:37:31Z\",\"max_bps\":822,\"mean_bps\":493,\"min_bps\":363,\"n_samples\":334,\"p25_bps\":461,\"p50_bps\":484,\"p75_bps\":537}}},\"as_of\":\"2026-11-16T18:01:00Z\",\"chain_id\":8453,\"fresh\":true,\"leg_kind\":\"supply\",\"liquidity\":{\"currency\":\"USD\",\"exit_capacity_24h\":\"9514486.36\"},\"position_id\":\"124950897666043067\",\"risk_score\":12,\"risk_status\":\"normal\",\"schema_version\":\"1\",\"self_issued\":false,\"ttl_s\":300,\"tvl\":{\"amount\":\"180338781.35\",\"currency\":\"USD\"}}"
+    }
+  ]
+}

@@ -1,0 +1,62 @@
+// The guardian ran out of gas. Orbit's prepare_watchdog answers `needs_gas` with its own words
+// and the protection plan. Settings › Protection shows those words, the plan's amount and fee (Orbit's plain figures,
+// never a page guess) and one "Approve and turn on protection". The click is the consent: it sends exactly the plan's
+// revision (enable_guardian_protection), then starts the watchdog again (prepare_watchdog). Nothing is sent before it,
+// and never over a request still being confirmed.
+import {useEffect,useRef,useState} from 'react';
+import {consoleCall,type WatchdogIdentity} from '../api';
+
+export interface TopUpPlan {revision:string;available:boolean;route?:string;lastEnable?:string;plain?:{amount?:string|null;estimatedFee?:string|null}|null}
+const refusalWords=(e:unknown):string=>{
+ const x=e as {status?:number;data?:{owner_words?:unknown};body?:{data?:{owner_words?:unknown}}}|null;
+ const w=x?.body?.data?.owner_words??x?.data?.owner_words;
+ return typeof w==='string'&&w.trim()?w.trim():'Protection wasn’t turned on. Check the amount again; nothing was sent twice.';
+};
+
+export function ProtectionTopUp({identity,words,plan,onDone,onCheck}:{identity:WatchdogIdentity;words:string;plan:TopUpPlan|null;onDone:()=>void;
+ /** Asks Orbit for the plan again (it rebuilds when the guardian's balance changes); nothing is kept. */ onCheck?:()=>void}){
+ const [busy,setBusy]=useState(false),[line,setLine]=useState<string|null>(null);
+ const sending=useRef(false);
+ const inFlight=plan?.lastEnable==='pending'||plan?.lastEnable==='unknown';
+ const approve=async()=>{
+  if(!plan||!plan.available||inFlight||sending.current)return;
+  sending.current=true;setBusy(true);setLine(null);
+  try{
+   await consoleCall('enable_guardian_protection',{...identity,revision:plan.revision});
+   await consoleCall('prepare_watchdog',identity);
+   onDone();
+  }catch(e){setLine(refusalWords(e));}
+  finally{sending.current=false;setBusy(false);}
+ };
+ const amount=plan?.plain?.amount,fee=plan?.plain?.estimatedFee;
+ return <div className="protection-topup" data-protection-topup="">
+  <p role="status">{words}</p>
+  {(amount||fee)&&<dl className="readable-details">{amount&&<div><dt>For your protection wallet</dt><dd>{amount}</dd></div>}{fee&&<div><dt>Estimated network fee</dt><dd>{fee}</dd></div>}</dl>}
+  {inFlight?<p className="small muted">Your last request to turn on protection is still being confirmed. This usually takes under a minute.</p>
+   :plan&&<div className="actions"><button type="button" className="primary" disabled={busy||!plan.available} onClick={()=>void approve()}>{busy?'Turning on protection…':plan.route==='already_funded'?'Turn on protection':'Approve and turn on protection'}</button></div>}
+  {line&&<p className="small" role="status">{line}</p>}
+  {onCheck&&<p className="small muted"><button type="button" className="v-link" disabled={busy} onClick={()=>{setLine(null);onCheck();}}>Check again</button></p>}
+ </div>;
+}
+
+/** The words for a wallet whose protection is off, from the plan's own figure (Orbit's sentence shape for needs_gas). */
+export function protectionOffWords(network:string,plan:TopUpPlan|null):string{
+ const amount=plan?.plain?.amount;
+ if(plan?.route==='already_funded')return `Protection is off on ${network}. Its protection wallet has enough; turn it on to keep watching your wallet.`;
+ return amount?`Your protection wallet on ${network} needs network fees to keep protecting your wallet: ${amount}. Approve the top-up to turn protection back on.`
+  :`Your protection wallet on ${network} needs network fees to keep protecting your wallet.`;
+}
+
+/** Settings › Protection for a wallet whose protection is off: Orbit's plan read here, its top-up approved here. A plan
+ *  this page can't send (the spending plan pays it, or the agent wallet itself is short) goes to the setup step. */
+export function ProtectionOffCard({identity,network,onSetup,onChanged}:{identity:WatchdogIdentity;network:string;onSetup:()=>void;onChanged:()=>void}){
+ const [plan,setPlan]=useState<(TopUpPlan&{already_approved_by?:string|null})|null>(null),[state,setState]=useState<'reading'|'read'|'failed'>('reading'),[tick,setTick]=useState(0);
+ useEffect(()=>{let alive=true;setState('reading');
+  consoleCall<TopUpPlan&{already_approved_by?:string|null}>('get_protection_plan',identity).then(p=>{if(alive){setPlan(p&&typeof p.revision==='string'?p:null);setState(p&&typeof p.revision==='string'?'read':'failed');}},()=>{if(alive)setState('failed');});
+  return()=>{alive=false;};
+ },[identity.safe,identity.expected_chain_id,tick]); // eslint-disable-line react-hooks/exhaustive-deps
+ if(state==='reading'&&!plan)return <p className="small muted" role="status">Checking protection…</p>;
+ const viaSetup=state==='failed'||!plan||plan.already_approved_by==='spending_plan'||plan.route==='operator_recovery';
+ if(viaSetup)return <div data-protection-setup-off=""><p role="status">{protectionOffWords(network,plan)}</p><div className="actions"><button type="button" className="primary" onClick={onSetup}>Turn on protection</button></div></div>;
+ return <ProtectionTopUp key={plan.revision} identity={identity} words={protectionOffWords(network,plan)} plan={plan} onDone={()=>{setTick(n=>n+1);onChanged();}} onCheck={()=>{setPlan(null);setTick(n=>n+1);}}/>;
+}

@@ -1,0 +1,426 @@
+//! A Safe whose module is still in the owner's setup batch has no module code
+//! until the owner executes that batch. The owner page's reads answer "not yet"
+//! and never fail; a module recorded any other way with no code still fails
+//! loudly.
+use crate::onboard::quick_setup::{
+    QuickSetupState, Receipt, Store, module_in_owner_batch, module_in_owner_batch_receipt,
+    module_pending_in_owner_batch,
+};
+use crate::tools::{EmptyArgs, Service};
+use alloy::primitives::Address;
+use alloy::providers::{ProviderBuilder, mock::Asserter};
+use rmcp::handler::server::wrapper::Parameters;
+
+const PENDING_SAFE: Address = Address::repeat_byte(0x5a);
+const PENDING_MODULE: Address = Address::repeat_byte(0x41);
+const DEPLOYED_SAFE: Address = Address::repeat_byte(0x5b);
+const DEPLOYED_MODULE: Address = Address::repeat_byte(0x42);
+
+/// The receipt quick setup writes for a module the owner batch creates
+/// (`runner.rs`), on `base`.
+fn record_pending(dir: &std::path::Path) {
+    Store::new(dir.join("quick-setup"))
+        .put(&module_in_owner_batch_receipt(
+            "base",
+            PENDING_MODULE,
+            Some(100),
+        ))
+        .unwrap();
+}
+
+/// A module recorded as deployed the ordinary way (no owner-batch mark), on
+/// `mainnet`.
+fn record_deployed(dir: &std::path::Path) {
+    Store::new(dir.join("quick-setup"))
+        .put(&Receipt {
+            state: QuickSetupState::ModuleDeployed,
+            chain: "mainnet".into(),
+            predicted: Some(DEPLOYED_MODULE),
+            actual: Some(DEPLOYED_MODULE),
+            detail: Default::default(),
+            expected_owners: None,
+            inputs: None,
+        })
+        .unwrap();
+}
+
+async fn service(dir: &std::path::Path) -> Service {
+    let mut settings: crate::settings::Settings = toml::from_str(&format!(
+        "[mcp]\nposition_index_db = {:?}\naudit_log = {:?}\n\
+         [rpc_urls]\nbase = \"http://127.0.0.1:1\"\nmainnet = \"http://127.0.0.1:1\"\n\
+         [safes.qwen]\nchain = \"base\"\nsafe = \"{PENDING_SAFE:?}\"\nmodule = \"{PENDING_MODULE:?}\"\n\
+         [safes.older]\nchain = \"mainnet\"\nsafe = \"{DEPLOYED_SAFE:?}\"\nmodule = \"{DEPLOYED_MODULE:?}\"\n",
+        dir.join("t.db"),
+        dir.join("audit.jsonl")
+    ))
+    .unwrap();
+    settings.state_dir = Some(dir.to_path_buf());
+    settings.owner.token_file = dir.join("owner-token");
+    settings.config_path = Some(dir.join("config.toml"));
+    Service::new(settings).await.unwrap()
+}
+
+const FALSE: &str = "0x0000000000000000000000000000000000000000000000000000000000000000";
+const TRUE: &str = "0x0000000000000000000000000000000000000000000000000000000000000001";
+
+/// Before the owner batch runs: the Safe has not enabled the module
+/// (`isModuleEnabled` false) and there is no code there (`eth_getCode` "0x").
+fn not_enabled_no_code() -> Asserter {
+    let a = Asserter::new();
+    a.push_success(&FALSE);
+    a.push_success(&"0x");
+    a
+}
+
+fn mocked(a: Asserter) -> impl alloy::providers::Provider<alloy::network::Ethereum> {
+    ProviderBuilder::new().connect_mocked_client(a)
+}
+
+#[test]
+fn only_a_module_recorded_in_the_owner_batch_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(!module_in_owner_batch(dir.path(), "base", PENDING_MODULE));
+    record_pending(dir.path());
+    record_deployed(dir.path());
+    assert!(module_in_owner_batch(dir.path(), "base", PENDING_MODULE));
+    // Another address on the same chain, or a module deployed the ordinary
+    // way, is not pending.
+    assert!(!module_in_owner_batch(dir.path(), "base", DEPLOYED_MODULE));
+    assert!(!module_in_owner_batch(
+        dir.path(),
+        "mainnet",
+        DEPLOYED_MODULE
+    ));
+}
+
+#[tokio::test]
+async fn pending_needs_a_disabled_module_and_a_code_read_that_found_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    record_pending(dir.path());
+    record_deployed(dir.path());
+    let pending = |a: Asserter, chain: &'static str, module: Address| {
+        let dir = dir.path().to_path_buf();
+        async move {
+            module_pending_in_owner_batch(&mocked(a), &dir, chain, PENDING_SAFE, module, None).await
+        }
+    };
+    assert!(pending(not_enabled_no_code(), "base", PENDING_MODULE).await);
+    // After the owner executes the batch the module has code: runs as today.
+    let a = Asserter::new();
+    a.push_success(&FALSE);
+    a.push_success(&"0x6080");
+    assert!(!pending(a, "base", PENDING_MODULE).await);
+    // A code read that failed settles nothing.
+    let a = Asserter::new();
+    a.push_success(&FALSE);
+    a.push_failure_msg("boom");
+    assert!(!pending(a, "base", PENDING_MODULE).await);
+    // The Safe enabled the module (the batch ran) but there is no code there: a
+    // wrong recorded address, a real fault, never pending.
+    let a = Asserter::new();
+    a.push_success(&TRUE);
+    a.push_success(&"0x");
+    assert!(!pending(a, "base", PENDING_MODULE).await);
+    // An enablement read that failed settles nothing.
+    let a = Asserter::new();
+    a.push_failure_msg("boom");
+    assert!(!pending(a, "base", PENDING_MODULE).await);
+    // A module recorded as deployed with no code is never "pending".
+    assert!(!pending(not_enabled_no_code(), "mainnet", DEPLOYED_MODULE).await);
+}
+
+/// list_safes answers with the Safe, its module marked as not created yet, and
+/// no error; a module recorded as deployed is not marked.
+#[tokio::test]
+async fn list_safes_answers_with_the_pending_module_marked() {
+    let dir = tempfile::tempdir().unwrap();
+    record_pending(dir.path());
+    record_deployed(dir.path());
+    let svc = service(dir.path()).await;
+    let r = svc.list_safes(Parameters(EmptyArgs {})).await.unwrap();
+    let text = &r.content[0].as_text().unwrap().text;
+    let rows: Vec<serde_json::Value> = serde_json::from_str(text).unwrap();
+    let row = |name: &str| rows.iter().find(|r| r["name"] == name).unwrap().clone();
+    let qwen = row("qwen");
+    assert_eq!(qwen["module"], format!("{PENDING_MODULE:?}"), "{qwen}");
+    assert_eq!(qwen["module_pending_in_owner_batch"], true, "{qwen}");
+    assert_eq!(row("older")["module_pending_in_owner_batch"], false);
+    // Once Orbit has read the module (its deploy block found), it is no
+    // longer marked.
+    svc.inner
+        .indexer
+        .lock()
+        .unwrap()
+        .set_flag("deploy_block:qwen", "120")
+        .unwrap();
+    let r = svc.list_safes(Parameters(EmptyArgs {})).await.unwrap();
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(&r.content[0].as_text().unwrap().text).unwrap();
+    let qwen = rows.iter().find(|r| r["name"] == "qwen").unwrap();
+    assert_eq!(qwen["module_pending_in_owner_batch"], false, "{qwen}");
+}
+
+/// The reviewed setup batch's status (the owner page's review route, read on
+/// reload) answers operator_active=false for a module still in that batch
+/// instead of failing; a module recorded as deployed with no code still
+/// fails, and a module with code reads as today.
+#[cfg(feature = "write")]
+#[tokio::test]
+async fn reviewed_batch_operator_check_answers_not_yet_for_a_pending_module() {
+    use crate::tools::finalize_setup::operator_active_at;
+    let dir = tempfile::tempdir().unwrap();
+    record_pending(dir.path());
+    record_deployed(dir.path());
+    let operator = Address::repeat_byte(0x0b);
+    let check = |a: Asserter, chain: &'static str, module: Address, batch_pending: bool| {
+        let dir = dir.path().to_path_buf();
+        async move {
+            operator_active_at(
+                &mocked(a),
+                &dir,
+                chain,
+                PENDING_SAFE,
+                module,
+                operator,
+                200,
+                batch_pending,
+            )
+            .await
+        }
+    };
+    // isOperator against no code: the call answers empty bytes, which do
+    // not decode; then the Safe has not enabled it and there is no code.
+    let a = Asserter::new();
+    a.push_success(&"0x");
+    a.push_success(&FALSE);
+    a.push_success(&"0x");
+    assert!(!check(a, "base", PENDING_MODULE, true).await.unwrap());
+    // Negative: a module recorded as deployed (not in the owner batch) with
+    // no code fails loudly, as before.
+    let a = Asserter::new();
+    a.push_success(&"0x");
+    assert!(check(a, "mainnet", DEPLOYED_MODULE, true).await.is_err());
+    // A pending module whose code read fails also fails.
+    let a = Asserter::new();
+    a.push_success(&"0x");
+    a.push_success(&FALSE);
+    a.push_failure_msg("boom");
+    assert!(check(a, "base", PENDING_MODULE, true).await.is_err());
+    // With code (after execution) the answer is the module's own.
+    let a = Asserter::new();
+    a.push_success(&TRUE);
+    assert!(check(a, "base", PENDING_MODULE, false).await.unwrap());
+}
+
+/// Right after the owner executed the batch, a lagging endpoint at `at` still
+/// sees no module (not enabled, no code). The batch has run (the Safe's nonce
+/// advanced), so this is the earlier retryable failure, never
+/// operator_active=false (which would read "executed, but its required current
+/// state is not present").
+#[cfg(feature = "write")]
+#[tokio::test]
+async fn a_lagging_read_after_execution_is_retryable_not_a_missing_state() {
+    use crate::tools::finalize_setup::operator_active_at;
+    let dir = tempfile::tempdir().unwrap();
+    record_pending(dir.path());
+    let a = Asserter::new();
+    a.push_success(&"0x");
+    a.push_success(&FALSE);
+    a.push_success(&"0x");
+    let answer = operator_active_at(
+        &mocked(a),
+        dir.path(),
+        "base",
+        PENDING_SAFE,
+        PENDING_MODULE,
+        Address::repeat_byte(0x0b),
+        200,
+        false,
+    )
+    .await;
+    assert!(answer.is_err(), "{answer:?}");
+}
+
+/// The owner rejected the setup batch in the Safe app (another transaction took
+/// its nonce, or it ran and reverted). The module that batch would have created
+/// never exists, so the review's operator check answers "not yet" instead of
+/// failing: the status read answers, and the page can offer "Prepare again".
+/// Only a batch still pending, or one proven never to have run or to have
+/// reverted, counts; an executed batch or an unknown outcome keeps the loud
+/// failure.
+#[cfg(feature = "write")]
+#[test]
+fn a_rejected_setup_batch_never_created_its_module() {
+    use crate::tools::finalize_setup::{Observed, batch_left_module_uncreated};
+    assert!(batch_left_module_uncreated(&Observed::Pending));
+    assert!(batch_left_module_uncreated(&Observed::NeverRan));
+    assert!(!batch_left_module_uncreated(&Observed::Unknown {
+        why: "x".into(),
+        detail: None
+    }));
+}
+
+/// With the batch rejected, the module check answers not-yet (the same chain
+/// answers as before execution: no code, not enabled).
+#[cfg(feature = "write")]
+#[tokio::test]
+async fn a_rejected_setup_batch_reads_operator_not_yet() {
+    use crate::tools::finalize_setup::{Observed, batch_left_module_uncreated, operator_active_at};
+    let dir = tempfile::tempdir().unwrap();
+    record_pending(dir.path());
+    let a = Asserter::new();
+    a.push_success(&"0x");
+    a.push_success(&FALSE);
+    a.push_success(&"0x");
+    let answer = operator_active_at(
+        &mocked(a),
+        dir.path(),
+        "base",
+        PENDING_SAFE,
+        PENDING_MODULE,
+        Address::repeat_byte(0x0b),
+        200,
+        batch_left_module_uncreated(&Observed::NeverRan),
+    )
+    .await;
+    assert!(!answer.unwrap());
+}
+
+/// The batch ran and the Safe enabled the recorded module, but no code is there
+/// (a wrong recorded address): the review check fails loudly.
+#[cfg(feature = "write")]
+#[tokio::test]
+async fn an_enabled_module_with_no_code_fails_the_review_check() {
+    use crate::tools::finalize_setup::operator_active_at;
+    let dir = tempfile::tempdir().unwrap();
+    record_pending(dir.path());
+    let a = Asserter::new();
+    a.push_success(&"0x");
+    a.push_success(&TRUE);
+    a.push_success(&"0x");
+    let answer = operator_active_at(
+        &mocked(a),
+        dir.path(),
+        "base",
+        PENDING_SAFE,
+        PENDING_MODULE,
+        Address::repeat_byte(0x0b),
+        200,
+        true,
+    )
+    .await;
+    assert!(answer.is_err(), "{answer:?}");
+}
+
+const NO_CODE_FAILURE: &str = "Portfolio token inventory could not be synchronized: rpc: no code at \
+     0x4141414141414141414141414141414141414141 at head block 100 — deploy-block \
+     auto-discovery could not complete. Verify the configured chain and module \
+     address; the RPC returned no module code at the current head.";
+
+/// One failed background reading of `machine` with the chain answering `a`;
+/// the chains whose network is then paused (health_check's blocking
+/// network_check rows).
+async fn paused_after_failed_reading(
+    a: Asserter,
+    machine: &str,
+    seen_before: bool,
+) -> Vec<serde_json::Value> {
+    let dir = tempfile::tempdir().unwrap();
+    record_pending(dir.path());
+    record_deployed(dir.path());
+    let svc = service(dir.path()).await;
+    if seen_before {
+        svc.inner
+            .indexer
+            .lock()
+            .unwrap()
+            .set_flag(&format!("deploy_block:{machine}"), "120")
+            .unwrap();
+    }
+    let settings = svc.settings();
+    crate::portfolio::poller::record_failed_reading(
+        &mocked(a),
+        dir.path(),
+        &svc.inner.indexer,
+        machine,
+        &settings.machines[machine],
+        &crate::onboard::reference_rpc::SpotOutcome::Agreed,
+        NO_CODE_FAILURE,
+    )
+    .await;
+    crate::tools::setup_tools::network_pause_report(&settings)
+}
+
+/// The background reading of a Safe whose module is in the owner batch fails on
+/// "no code at <module>"; nothing is recorded for it, so health_check does not
+/// list it as blocking. The same failure for a module recorded as deployed
+/// still pauses and blocks.
+#[tokio::test]
+async fn a_failed_reading_of_a_pending_module_pauses_nothing() {
+    let blocking = paused_after_failed_reading(not_enabled_no_code(), "qwen", false).await;
+    assert!(blocking.is_empty(), "{blocking:?}");
+    // Negative: the module recorded as deployed, no code there: still a
+    // blocking entry naming the failed read.
+    let blocking = paused_after_failed_reading(not_enabled_no_code(), "older", false).await;
+    assert_eq!(blocking.len(), 1, "{blocking:?}");
+    assert_eq!(blocking[0]["status"], "blocking");
+    assert_eq!(blocking[0]["chain"], "mainnet");
+}
+
+/// A module Orbit has read before is never pending again, and one the Safe has
+/// enabled with no code there (a wrong recorded address after the batch ran) is
+/// a real fault: both still pause.
+#[tokio::test]
+async fn a_module_seen_before_or_enabled_without_code_still_pauses() {
+    let blocking = paused_after_failed_reading(not_enabled_no_code(), "qwen", true).await;
+    assert_eq!(blocking.len(), 1, "{blocking:?}");
+    assert_eq!(blocking[0]["chain"], "base");
+    let a = Asserter::new();
+    a.push_success(&TRUE);
+    a.push_success(&"0x");
+    let blocking = paused_after_failed_reading(a, "qwen", false).await;
+    assert_eq!(blocking.len(), 1, "{blocking:?}");
+    assert_eq!(blocking[0]["chain"], "base");
+}
+
+/// Before the owner's setup batch runs, a module still in the owner batch has
+/// no operator yet: the setup status answers "not yet" instead of reporting the
+/// whole setup as unreadable, the same rule as the review's
+/// `operator_active_at`.
+#[tokio::test]
+async fn the_status_reads_no_operator_yet_on_a_module_in_the_owner_batch() {
+    use crate::onboard::quick_setup::operator_now_or_not_yet;
+    let dir = tempfile::tempdir().unwrap();
+    record_pending(dir.path());
+    let a = Asserter::new();
+    a.push_success(&"0x");
+    a.push_success(&FALSE);
+    a.push_success(&"0x");
+    let answer = operator_now_or_not_yet(
+        &mocked(a),
+        dir.path(),
+        "base",
+        PENDING_SAFE,
+        PENDING_MODULE,
+        Address::repeat_byte(0x0b),
+    )
+    .await;
+    assert!(!answer.unwrap());
+    // A module recorded any other way keeps the failed read: unread, never "no".
+    let other = tempfile::tempdir().unwrap();
+    record_deployed(other.path());
+    let a = Asserter::new();
+    a.push_success(&"0x");
+    a.push_success(&FALSE);
+    a.push_success(&"0x");
+    let answer = operator_now_or_not_yet(
+        &mocked(a),
+        other.path(),
+        "mainnet",
+        DEPLOYED_SAFE,
+        DEPLOYED_MODULE,
+        Address::repeat_byte(0x0b),
+    )
+    .await;
+    assert!(answer.is_err());
+}

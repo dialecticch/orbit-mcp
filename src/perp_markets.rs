@@ -1,0 +1,1584 @@
+//! Reviewed Hyperliquid market identities. Discovery is not root authority.
+use crate::{Error, Result, compose::CaliberPosition};
+use alloy::primitives::{Address, B256, U256, keccak256};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+pub const PACKAGE: &str = "dialectic/hyperliquid-perps";
+pub const SOURCE: &str = "package:dialectic/hyperliquid-perps";
+/// The Pro perps layer package id.
+pub const ORBIT_PRO_PERPS: &str = "dialectic/orbit-pro-perps";
+/// The package ids the reviewed Hyperliquid perps template may come under.
+/// An AND with every template check (curator pin, reviewed source, template
+/// shape, market review, signer scope), never a substitute.
+pub const PERP_TEMPLATE_PACKAGES: [&str; 2] = [PACKAGE, ORBIT_PRO_PERPS];
+
+/// Whether `id` is one of the perps template's package ids (exact).
+pub fn is_template_package(id: &str) -> bool {
+    PERP_TEMPLATE_PACKAGES.contains(&id)
+}
+
+/// Whether a composed position came from a perps template package.
+pub fn is_template_source(source: &str) -> bool {
+    source
+        .strip_prefix("package:")
+        .is_some_and(is_template_package)
+}
+pub const REVIEWED_SOURCE: &str =
+    "Meph1587/hypercore-integrations@b8a2b679b02438a0a151d63a5636fa99e83df500";
+/// Existing signed templates keep their exact reviewed source; later sources
+/// differ only by separately reviewed blueprints.
+pub const REVIEWED_SOURCES: [&str; 3] = [
+    REVIEWED_SOURCE,
+    "Meph1587/hypercore-integrations@46beab229b6a1ddc991702fc9b0f396fdf7027eb",
+    // USDC withdraw to HyperEVM: its one input is declared in HyperCore's
+    // 8-decimal USDC units. 46beab2 stays so installed packages keep working.
+    "Meph1587/hypercore-integrations@d5da29b5ae72ed621e64cf6ec7f2cf6c4a39df68",
+];
+/// Reviewed sources whose tree adds the operator-signer prototype
+/// (`blueprints-x/hyperliquid/agent.yaml`, `instructions-x/hyperliquid-signer.yaml`,
+/// no input slots). Empty until that template commit is reviewed and pinned;
+/// until then no package can declare the step.
+pub const SIGNER_STEP_SOURCES: [&str; 0] = [];
+/// A stand-in source the unit tests use for a manifest that declares the step.
+#[cfg(test)]
+pub const TEST_SIGNER_STEP_SOURCE: &str =
+    "Meph1587/hypercore-integrations@5165765f5165765f5165765f5165765f5165765f";
+/// The signer prototype's instruction key and its one action.
+pub const SIGNER_KEY: &str = "hyperliquid-signer";
+pub const SIGNER_VERB: &str = "add_api_wallet";
+
+/// Does this source carry the reviewed signer prototype?
+pub fn is_signer_step_source(source: &str) -> bool {
+    #[cfg(test)]
+    if source == TEST_SIGNER_STEP_SOURCE {
+        return true;
+    }
+    SIGNER_STEP_SOURCES.contains(&source)
+}
+
+/// Reviewed sources whose tree adds the sell-only spot sale
+/// (`instructions-x/hyperliquid-spot-sale.yaml`, the `sell_spot` action in
+/// `blueprints-x/hyperliquid/order.yaml`). Every other instruction in the tree
+/// is byte-identical to `d5da29b`, so a template on this source is the
+/// reviewed perps template plus, optionally, the one spot-sale prototype.
+/// `422659a` (the buy's tree, [`SPOT_BUY_SOURCES`]) only adds the buy on top of
+/// `0a6fd23`, so it carries the sale unchanged.
+pub const SPOT_SALE_SOURCES: [&str; 2] = [
+    "Meph1587/hypercore-integrations@0a6fd239cac28903dfa01a43eb8e044be8c23cf9",
+    "Meph1587/hypercore-integrations@422659a89409b562b7ce795845021bddd552f5a0",
+];
+/// The spot-sale instruction key and its one action, declared `decrease`.
+pub const SPOT_SALE_KEY: &str = "hyperliquid-spot-sale";
+pub const SPOT_SALE_VERB: &str = "sell_spot";
+
+/// The reviewed template's order slots: 0 main, 1 stop-loss, 2 take-profit.
+/// Its helper reverts on any other.
+pub const ORDER_SLOTS: [u8; 3] = [0, 1, 2];
+
+/// [`check_cancel_slot`] over an action's params, for preview_action and every build alike.
+pub fn check_cancel_params(
+    action: &crate::instructions::Action,
+    params: &crate::instructions::builder::ParamMap,
+) -> std::result::Result<(), String> {
+    use crate::instructions::builder::ParamValue;
+    let slot = params.get("slot").map(|v| match v {
+        ParamValue::Str(s) => s.clone(),
+        ParamValue::Num(n) => n.to_string(),
+        ParamValue::Bool(b) => b.to_string(),
+    });
+    check_cancel_slot(&action.protocol, &action.action, slot.as_deref())
+}
+
+/// A reviewed Hyperliquid `cancel_order` names one of the
+/// template's slots; anything else is refused before it is encoded.
+pub fn check_cancel_slot(
+    protocol: &str,
+    verb: &str,
+    slot: Option<&str>,
+) -> std::result::Result<(), String> {
+    if protocol != "hyperliquid" || verb != "cancel_order" {
+        return Ok(());
+    }
+    match slot.map(str::trim).and_then(|s| s.parse::<u8>().ok()) {
+        Some(s) if ORDER_SLOTS.contains(&s) => Ok(()),
+        _ => Err(
+            "The order slot to cancel must be 0, 1 or 2 (the slot prepare_perp_order gave the \
+             order). Nothing was prepared."
+                .into(),
+        ),
+    }
+}
+pub const SPOT_SALE_DIRECTION: &str = "decrease";
+/// The reviewed spot-sale markets, as the prototype's `(asset,
+/// sz_scale_factor)` vars: the spot pair index + 10000, and
+/// `10^(8 - szDecimals)` of its base token. HYPE/USDC is spot pair 107, HYPE
+/// (token 150) has szDecimals 2.
+pub const SPOT_SALE_MARKETS: [(&str, &str); 1] = [("10107", "1000000")];
+
+/// Does this source carry the reviewed spot-sale instruction?
+pub fn is_spot_sale_source(source: &str) -> bool {
+    SPOT_SALE_SOURCES.contains(&source)
+}
+
+/// A composed spot-sale position from a perps template package.
+pub fn is_spot_sale_position(p: &CaliberPosition) -> bool {
+    is_template_source(&p.source) && p.instruction_key == SPOT_SALE_KEY
+}
+
+/// Reviewed sources whose tree adds the bounded HYPE spot buy (the `buy_spot`
+/// action, a buy-only IOC on HYPE/USDC with the same agent inputs as the sale,
+/// `limit_px` and `sz`), so an agent can pay the HyperCore gas a Core->EVM
+/// withdraw needs.
+///
+/// `0a6fd23..422659a` is purely additive (the `buy_spot` action in
+/// `blueprints-x/hyperliquid/order.yaml` and the new
+/// `instructions-x/hyperliquid-spot-buy.yaml`; `sell_spot` unchanged), so the
+/// same ref is also a spot-sale source and a reviewed template source: one
+/// manifest can carry the base prototypes, the sale and the buy under its one
+/// `integrations_ref`.
+pub const SPOT_BUY_SOURCES: [&str; 1] =
+    ["Meph1587/hypercore-integrations@422659a89409b562b7ce795845021bddd552f5a0"];
+/// The spot-buy instruction key and its one action, declared `increase` (it
+/// adds a HYPE position, so every cap an increase meets applies).
+pub const SPOT_BUY_KEY: &str = "hyperliquid-spot-buy";
+pub const SPOT_BUY_VERB: &str = "buy_spot";
+pub const SPOT_BUY_DIRECTION: &str = "increase";
+/// The reviewed spot-buy markets, as the prototype's `(asset,
+/// sz_scale_factor)` vars: HYPE/USDC (spot pair 107, HYPE szDecimals 2), as
+/// for the sale.
+pub const SPOT_BUY_MARKETS: [(&str, &str); 1] = [("10107", "1000000")];
+/// Plain decimal text (`"0.50"`, `"10"`) as 8-decimal units; `None` for
+/// anything else (a sign, an exponent, more than 8 decimals, a template).
+pub fn decimal_8(text: &str) -> Option<u64> {
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    if whole.is_empty()
+        || whole.len() > 11
+        || fraction.len() > 8
+        || text.ends_with('.')
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    format!("{whole}{fraction:0<8}").parse().ok()
+}
+
+/// Does this source carry the reviewed spot-buy instruction? Exact match.
+pub fn is_spot_buy_source(source: &str) -> bool {
+    SPOT_BUY_SOURCES.contains(&source)
+}
+
+/// A composed spot-buy position from a perps template package.
+pub fn is_spot_buy_position(p: &CaliberPosition) -> bool {
+    is_template_source(&p.source) && p.instruction_key == SPOT_BUY_KEY
+}
+
+/// The qualified name of the first rooted `buy_spot` action whose position
+/// is a composed spot-buy position, from `(qualified_name, protocol, action,
+/// position_id)` rows. Pure, so the rule is pinned without a library.
+pub fn spot_buy_action_in<'a>(
+    actions: impl IntoIterator<Item = (&'a str, &'a str, &'a str, String)>,
+    composed: &[CaliberPosition],
+) -> Option<String> {
+    actions
+        .into_iter()
+        .find(|(_, protocol, verb, id)| {
+            *protocol == "hyperliquid"
+                && *verb == SPOT_BUY_VERB
+                && composed
+                    .iter()
+                    .any(|p| &p.position_id == id && is_spot_buy_position(p))
+        })
+        .map(|(name, ..)| name.to_owned())
+}
+
+/// The Safe's top-up action, if its loaded library holds one: the library's
+/// actions against the caliber composed for that library's root.
+pub fn spot_buy_action(
+    lib: &crate::instructions::InstructionLibrary,
+    state_dir: &Path,
+    machine: &str,
+) -> Option<String> {
+    let root = format!("{:?}", lib.root());
+    let composed = crate::compose::load_caliber_for_root(state_dir, machine, &root)?
+        .doc
+        .positions;
+    spot_buy_action_in(
+        lib.iter().map(|a| {
+            (
+                a.qualified_name.as_str(),
+                a.protocol.as_str(),
+                a.action.as_str(),
+                a.instruction.position_id.to_string(),
+            )
+        }),
+        &composed,
+    )
+}
+
+/// Does the loaded library hold a position composed from a perps template
+/// package? (gas_health's `safe_core_hype` row applies only then.)
+pub fn holds_template_position(
+    lib: &crate::instructions::InstructionLibrary,
+    state_dir: &Path,
+    machine: &str,
+) -> bool {
+    let root = format!("{:?}", lib.root());
+    let rooted = lib.rooted_position_ids();
+    crate::compose::load_caliber_for_root(state_dir, machine, &root).is_some_and(|c| {
+        c.doc
+            .positions
+            .iter()
+            .any(|p| is_template_source(&p.source) && rooted.contains(&p.position_id))
+    })
+}
+
+/// The one step that gets Core spot HYPE onto the Safe, shared by the
+/// `core_hype_missing` refusal's `next` and gas_health's `safe_core_hype`
+/// row: the agent's own top-up when the Safe has one, otherwise the owner.
+pub fn core_hype_step(top_up: Option<&str>) -> String {
+    match top_up {
+        Some(name) => format!(
+            "Buy a small amount of HYPE with buy_spot: run {name} (simulate_action, then execute_action), paid from the Safe's Hyperliquid spot USDC; no owner step is needed"
+        ),
+        None => "Ask the owner to send HYPE to the Safe's address on Hyperliquid spot".into(),
+    }
+}
+
+/// Is this a reviewed Hyperliquid template source (with or without the
+/// signer prototype, the spot sale or the spot buy)?
+pub fn is_reviewed_source(source: &str) -> bool {
+    REVIEWED_SOURCES.contains(&source)
+        || is_signer_step_source(source)
+        || is_spot_sale_source(source)
+        || is_spot_buy_source(source)
+}
+const INFO: &str = "https://api.hyperliquid.xyz/info";
+const DEPOSIT_WALLET: &str = "0x6b9e773128f453f5c2c60935ee2de2cbc5390a24";
+fn bad(s: impl Into<String>) -> Error {
+    Error::InvalidParams(s.into())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MarketRef {
+    pub environment: String,
+    /// Empty string is the native DEX. Builder DEX names are separate namespaces.
+    pub dex: String,
+    pub asset_id: u32,
+    /// Exact name returned by authoritative metadata, not a token address.
+    pub name: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarketIdentity {
+    pub market: MarketRef,
+    pub dex_index: u32,
+    pub meta_index: u32,
+    pub sz_decimals: u8,
+    pub size_scale_factor: u64,
+    pub collateral_token: u32,
+    pub collateral_contract: String,
+    pub margin_mode: String,
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct Candidate {
+    pub market: MarketRef,
+    pub dex_index: u32,
+    pub meta_index: u32,
+    pub sz_decimals: Option<u8>,
+    pub compatible: bool,
+    pub reason: Option<String>,
+    pub identity: Option<MarketIdentity>,
+}
+pub struct Snapshot {
+    pub digest: String,
+    pub candidates: Vec<Candidate>,
+}
+impl Snapshot {
+    pub fn resolve(&self, reference: &MarketRef) -> Result<MarketIdentity> {
+        let found: Vec<_> = self
+            .candidates
+            .iter()
+            .filter(|c| &c.market == reference)
+            .collect();
+        if found.len() != 1 {
+            return Err(bad(
+                "Unknown or ambiguous market identity; search authoritative metadata again",
+            ));
+        }
+        found[0].identity.clone().ok_or_else(|| {
+            bad(found[0]
+                .reason
+                .clone()
+                .unwrap_or_else(|| "Market is not compatible".into()))
+        })
+    }
+}
+
+/// The reviewed cash actions target native DEX 0 and the canonical USDC
+/// deposit wallet. A uint32 builder asset ID alone does not prove funding fit.
+pub fn parse_snapshot(dex: &str, dexs: &Value, meta: &Value, spot: &Value) -> Result<Snapshot> {
+    let ds = dexs
+        .as_array()
+        .filter(|v| !v.is_empty() && v.len() <= 256)
+        .ok_or_else(|| bad("Invalid DEX metadata"))?;
+    if !ds[0].is_null() {
+        return Err(bad("Native DEX namespace is not verified"));
+    }
+    let dex_index = if dex.is_empty() {
+        0
+    } else {
+        let matches: Vec<_> = ds
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d["name"].as_str() == Some(dex))
+            .collect();
+        if matches.len() != 1 {
+            return Err(bad("Unknown or ambiguous DEX namespace"));
+        }
+        matches[0].0 as u32
+    };
+    let universe = meta["universe"]
+        .as_array()
+        .filter(|v| !v.is_empty() && v.len() <= 10_000)
+        .ok_or_else(|| bad("Invalid perp universe"))?;
+    let collateral = meta["collateralToken"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| bad("Collateral identity is absent"))?;
+    let tokens = spot["tokens"]
+        .as_array()
+        .ok_or_else(|| bad("Collateral token metadata is absent"))?;
+    let tokens: Vec<_> = tokens
+        .iter()
+        .filter(|t| t["index"].as_u64() == Some(u64::from(collateral)))
+        .collect();
+    let collateral_ok = tokens.len() == 1
+        && collateral == 0
+        && tokens[0]["name"] == "USDC"
+        && tokens[0]["isCanonical"] == true
+        && tokens[0]["weiDecimals"] == 8
+        && tokens[0]["evmContract"]["evm_extra_wei_decimals"] == -2
+        && tokens[0]["evmContract"]["address"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(DEPOSIT_WALLET));
+    let mut names = BTreeMap::new();
+    for row in universe {
+        if let Some(name) = row["name"].as_str() {
+            *names.entry(name.to_ascii_lowercase()).or_insert(0usize) += 1;
+        }
+    }
+    let mut candidates = Vec::new();
+    for (index, row) in universe.iter().enumerate() {
+        let name = row["name"]
+            .as_str()
+            .filter(|n| !n.is_empty() && n.len() <= 128)
+            .ok_or_else(|| bad("Malformed market name"))?;
+        let asset_id = if dex_index == 0 {
+            index as u32
+        } else {
+            100_000 + dex_index * 10_000 + index as u32
+        };
+        let sz = row["szDecimals"]
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok());
+        let mode = match row.get("marginMode") {
+            None => "cross",
+            Some(v) => v.as_str().unwrap_or("unknown"),
+        };
+        let reason = if dex_index != 0 {
+            Some(
+                "Builder DEX funding, withdrawal and collateral paths are not supported by this signed capability",
+            )
+        } else if !collateral_ok {
+            Some("Collateral does not match the reviewed native USDC cash path")
+        } else if name.contains(':') || name.starts_with("0x") {
+            Some("Market name does not match the native perp namespace")
+        } else if names.get(&name.to_ascii_lowercase()) != Some(&1) {
+            Some("Ambiguous market name in authoritative metadata")
+        } else if row
+            .get("isDelisted")
+            .is_some_and(|v| v != &Value::Bool(false))
+        {
+            Some("Market is delisted or its status is not verified")
+        } else if row
+            .get("onlyIsolated")
+            .is_some_and(|v| v != &Value::Bool(false))
+            || mode != "cross"
+        {
+            Some("Isolated-only or unknown margin mode is not supported by the current actions")
+        } else if !sz.is_some_and(|n| n <= 6) {
+            Some("Market precision is unsupported")
+        } else {
+            None
+        };
+        let reference = MarketRef {
+            environment: "mainnet".into(),
+            dex: dex.into(),
+            asset_id,
+            name: name.into(),
+        };
+        let identity = if reason.is_none() {
+            Some(MarketIdentity {
+                market: reference.clone(),
+                dex_index,
+                meta_index: index as u32,
+                sz_decimals: sz.unwrap(),
+                size_scale_factor: 10u64.pow(8 - u32::from(sz.unwrap())),
+                collateral_token: collateral,
+                collateral_contract: DEPOSIT_WALLET.into(),
+                margin_mode: mode.into(),
+            })
+        } else {
+            None
+        };
+        candidates.push(Candidate {
+            market: reference,
+            dex_index,
+            meta_index: index as u32,
+            sz_decimals: sz,
+            compatible: identity.is_some(),
+            reason: reason.map(str::to_string),
+            identity,
+        });
+    }
+    let bytes = serde_json::to_vec(
+        &json!({"environment":"mainnet","dex":dex,"dexs":dexs,"meta":meta,"collateral":tokens}),
+    )
+    .map_err(|e| bad(e.to_string()))?;
+    Ok(Snapshot {
+        digest: format!("{:#x}", keccak256(bytes)),
+        candidates,
+    })
+}
+async fn info(client: &reqwest::Client, body: Value) -> Result<Value> {
+    let mut response = client
+        .post(INFO)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| bad(format!("Hyperliquid metadata unavailable: {e}")))?
+        .error_for_status()
+        .map_err(|e| bad(format!("Hyperliquid metadata request refused: {e}")))?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| bad(e.to_string()))? {
+        if bytes.len() + chunk.len() > 8 * 1024 * 1024 {
+            return Err(bad("Hyperliquid metadata exceeds size bound"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|e| bad(format!("Malformed Hyperliquid metadata: {e}")))
+}
+/// The DEX-name check [`fetch`] runs first, for callers that want to refuse
+/// bad input before any other network call.
+pub fn check_dex_name(dex: &str) -> Result<()> {
+    if dex.len() > 64
+        || !dex
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(bad("Invalid DEX name"));
+    }
+    Ok(())
+}
+
+pub async fn fetch(dex: &str) -> Result<Snapshot> {
+    check_dex_name(dex)?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(true)
+        .build()
+        .map_err(|e| bad(e.to_string()))?;
+    let (ds, meta, spot) = tokio::try_join!(
+        info(&client, json!({"type":"perpDexs"})),
+        info(&client, json!({"type":"meta","dex":dex})),
+        info(&client, json!({"type":"spotMeta"}))
+    )?;
+    parse_snapshot(dex, &ds, &meta, &spot)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Draft {
+    pub chain_id: u64,
+    pub safe: Address,
+    pub package_hash: String,
+    pub baseline_root: B256,
+    pub markets: Vec<MarketIdentity>,
+    pub metadata_snapshot_digest: String,
+    pub revision: String,
+    pub confirmed_revision: Option<String>,
+    pub skipped: bool,
+    /// The package is chosen without Orbit's signer. Its
+    /// activation step is then left out of the root, and stop-loss and
+    /// take-profit orders are unavailable. Default (absent): with the signer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub without_signer: bool,
+}
+fn revision(d: &Draft) -> Result<String> {
+    // The choice joins the revision only when made, so drafts without it keep their revision.
+    let bytes = if d.without_signer {
+        serde_json::to_vec(&(
+            "hyperliquid-market-draft-v2",
+            d.chain_id,
+            d.safe,
+            &d.package_hash,
+            &d.markets,
+            &d.metadata_snapshot_digest,
+            d.baseline_root,
+            d.skipped,
+            "without-signer",
+        ))
+    } else {
+        serde_json::to_vec(&(
+            "hyperliquid-market-draft-v1",
+            d.chain_id,
+            d.safe,
+            &d.package_hash,
+            &d.markets,
+            &d.metadata_snapshot_digest,
+            d.baseline_root,
+            d.skipped,
+        ))
+    }
+    .map_err(|e| bad(e.to_string()))?;
+    Ok(format!("{:#x}", keccak256(bytes)))
+}
+/// The packages whose activation steps this draft declines. Generic
+/// composition leaves those steps out (`activation::compose_changes`).
+pub fn declined_step_packages(d: Option<&Draft>) -> BTreeSet<String> {
+    d.filter(|d| d.without_signer && !d.skipped)
+        .map(|_| {
+            PERP_TEMPLATE_PACKAGES
+                .iter()
+                .map(|p| p.to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+/// Plain words for the two signer choices.
+pub const WITH_SIGNER_CHOICE: &str = "With Orbit's signer: Orbit can set stop-loss and take-profit orders for you. Its signer can place and close trades and move funds into a trading pool someone else runs, but it can't withdraw to another wallet, so keep only what you're ready to risk on Hyperliquid.";
+pub const WITHOUT_SIGNER_CHOICE: &str =
+    "Without Orbit's signer: Orbit can't set stop-loss or take-profit orders for you.";
+fn path(state: &Path, safe: Address) -> PathBuf {
+    state
+        .join("perp-market-drafts")
+        .join(format!("999-{safe:x}.json"))
+}
+pub fn load(state: &Path, safe: Address) -> Result<Option<Draft>> {
+    match std::fs::read(path(state, safe)) {
+        Ok(bytes) => {
+            let d: Draft = serde_json::from_slice(&bytes).map_err(|e| bad(e.to_string()))?;
+            if d.chain_id != 999 || d.safe != safe || d.revision != revision(&d)? {
+                return Err(bad("Perp draft identity or revision mismatch"));
+            }
+            Ok(Some(d))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+fn persist(state: &Path, d: &Draft) -> Result<()> {
+    let p = path(state, d.safe);
+    std::fs::create_dir_all(p.parent().unwrap())?;
+    crate::perms::write_private(
+        &p,
+        &serde_json::to_vec_pretty(d).map_err(|e| bad(e.to_string()))?,
+    )?;
+    Ok(())
+}
+pub fn save_at_root(
+    state: &Path,
+    safe: Address,
+    package_hash: String,
+    refs: &[MarketRef],
+    snapshot: &Snapshot,
+    baseline_root: B256,
+    without_signer: bool,
+) -> Result<Draft> {
+    if refs.len() > 64 {
+        return Err(bad("At most 64 perp markets may be selected"));
+    }
+    let mut seen = BTreeSet::new();
+    let mut markets = Vec::new();
+    for r in refs {
+        if !seen.insert((r.environment.clone(), r.dex.clone(), r.asset_id)) {
+            return Err(bad("Duplicate market identity"));
+        }
+        markets.push(snapshot.resolve(r)?);
+    }
+    markets.sort_by_key(|m| m.market.asset_id);
+    let mut d = Draft {
+        chain_id: 999,
+        safe,
+        package_hash,
+        baseline_root,
+        markets,
+        metadata_snapshot_digest: snapshot.digest.clone(),
+        revision: String::new(),
+        confirmed_revision: None,
+        skipped: false,
+        without_signer,
+    };
+    d.revision = revision(&d)?;
+    persist(state, &d)?;
+    Ok(d)
+}
+pub fn require_observed_baseline(expected: B256, observed: B256) -> Result<()> {
+    if expected != observed {
+        return Err(bad(
+            "Active root changed since the displayed selection; refresh active markets before saving",
+        ));
+    }
+    Ok(())
+}
+pub fn require_reviewed_revision(d: &Draft, expected: Option<&str>) -> Result<()> {
+    require_reviewable(d, expected)?;
+    require_confirmed(d)
+}
+/// The market list a batch may carry for approval with its
+/// signature: the exact displayed revision of a saved, non-skipped draft. No
+/// chat confirmation; the baseline and live-metadata checks stay with the
+/// caller (`validate_baseline`, `validate_current`).
+pub fn require_reviewable(d: &Draft, expected: Option<&str>) -> Result<()> {
+    if expected != Some(d.revision.as_str()) {
+        return Err(bad(
+            "Market draft differs from the displayed review; pass its exact perp_market_revision",
+        ));
+    }
+    if d.skipped || d.revision != revision(d)? {
+        return Err(bad("Save the current market list before composing"));
+    }
+    Ok(())
+}
+pub fn initialize_cash(existing: &[CaliberPosition]) -> bool {
+    // A spot-sale position is not the package's cash scope,
+    // so it never stops the cash prototype from coming with the first markets.
+    !existing.iter().any(|p| {
+        is_template_source(&p.source) && !is_spot_sale_position(p) && !is_spot_buy_position(p)
+    })
+}
+
+/// Whether a prototype from the perps template package stays in this
+/// compose's additions. Markets are bound separately (never kept here); the
+/// cash prototype comes only on first use; the spot sale only when perp markets are chosen now or already active, and only on
+/// a compose that names the perps package (never a settings-only one).
+pub fn keep_template_prototype(
+    p: &CaliberPosition,
+    initialize_cash: bool,
+    markets_in_play: bool,
+    names_package: bool,
+) -> bool {
+    if !is_template_source(&p.source) {
+        return true;
+    }
+    match p.instruction_key.as_str() {
+        "hyperliquid-perp" => false,
+        SPOT_SALE_KEY | SPOT_BUY_KEY => markets_in_play && names_package,
+        _ => initialize_cash,
+    }
+}
+pub fn validate_baseline(d: &Draft, root: B256) -> Result<()> {
+    if d.baseline_root != root {
+        return Err(bad(
+            "Active root changed since market review; save and review the complete list again",
+        ));
+    }
+    Ok(())
+}
+/// [`validate_baseline`] for composition, which also reads the active root's
+/// positions. A list saved before the network had any root (baseline `0x0`)
+/// stays valid across a root that carries no perps-package position at all
+/// (such as the add-network setup batch): the perps part of both roots is then
+/// the same (empty). Any perps-package position, or any other root change,
+/// requires the list to be saved and reviewed again.
+pub fn validate_baseline_on(d: &Draft, root: B256, current: &[CaliberPosition]) -> Result<()> {
+    if d.baseline_root == B256::ZERO && !current.iter().any(|p| is_template_source(&p.source)) {
+        return Ok(());
+    }
+    validate_baseline(d, root)
+}
+pub fn validate_current(d: &Draft, hash: &str, snapshot: &Snapshot) -> Result<()> {
+    if d.package_hash != hash || d.revision != revision(d)? {
+        return Err(bad("Package or draft changed; review again"));
+    }
+    for m in &d.markets {
+        if &snapshot.resolve(&m.market)? != m {
+            return Err(bad(
+                "Market precision, identity or collateral changed; save and review again",
+            ));
+        }
+    }
+    Ok(())
+}
+pub fn confirm_at_root(
+    state: &Path,
+    safe: Address,
+    expected: &str,
+    hash: &str,
+    snapshot: &Snapshot,
+    baseline_root: B256,
+) -> Result<Draft> {
+    let mut d = load(state, safe)?.ok_or_else(|| bad("Save and review a market draft first"))?;
+    if d.skipped {
+        return Err(bad("Skipped market draft must be saved and reviewed again"));
+    }
+    validate_baseline(&d, baseline_root)?;
+    if d.revision != expected {
+        return Err(bad("Market draft changed; review its current revision"));
+    }
+    validate_current(&d, hash, snapshot)?;
+    d.confirmed_revision = Some(d.revision.clone());
+    d.skipped = false;
+    persist(state, &d)?;
+    crate::settings_consent::write_ledger(
+        state,
+        safe,
+        crate::settings_consent::Kind::PerpMarkets,
+        CHAIN,
+        &crate::settings_consent::LedgerRow {
+            revision: d.revision.clone(),
+            how: crate::settings_consent::How::ConfirmedInChat,
+            safe_tx_hash: None,
+            root: None,
+            at: chrono::Utc::now().timestamp(),
+            draft_moved_on: false,
+        },
+    )?;
+    Ok(d)
+}
+pub fn skip(state: &Path, safe: Address, package_hash: String) -> Result<()> {
+    let mut d = load(state, safe)?.unwrap_or(Draft {
+        chain_id: 999,
+        safe,
+        package_hash,
+        baseline_root: B256::ZERO,
+        markets: vec![],
+        metadata_snapshot_digest: String::new(),
+        revision: String::new(),
+        confirmed_revision: None,
+        skipped: true,
+        without_signer: false,
+    });
+    d.skipped = true;
+    d.confirmed_revision = None;
+    d.revision = revision(&d)?;
+    persist(state, &d)
+}
+/// The revision of this Safe's market draft when it is confirmed and still
+/// exactly what was confirmed (not skipped, not re-saved since). Setup resumes
+/// on it without a hand-passed revision; the compose step still checks it against the active root, the package and the
+/// live market data, so nothing unconfirmed can bind.
+pub fn confirmed_revision(state: &Path, safe: Address) -> Option<String> {
+    let d = load(state, safe).ok()??;
+    require_confirmed(&d).ok()?;
+    Some(d.revision)
+}
+/// The revision of this Safe's saved, non-skipped market draft. Setup resumes on it without a
+/// hand-passed revision; compose still checks it against the active root, the
+/// package and the live market data, and the owner approves it with the batch.
+pub fn reviewable_revision(state: &Path, safe: Address) -> Option<String> {
+    let d = load(state, safe).ok()??;
+    require_reviewable(&d, Some(&d.revision)).ok()?;
+    Some(d.revision)
+}
+/// The network the market drafts live on.
+pub const CHAIN: &str = "hyperevm";
+/// The canonical values a batch carries for this draft.
+pub fn bound_values(d: &Draft) -> Value {
+    let mut v = json!({
+        "chain_id": d.chain_id,
+        "safe": d.safe,
+        "package_hash": d.package_hash,
+        "baseline_root": d.baseline_root,
+        "markets": d.markets,
+        "metadata_snapshot_digest": d.metadata_snapshot_digest,
+        "revision": d.revision,
+    });
+    // The signer choice is part of what the batch signature approves.
+    if d.without_signer {
+        v["without_signer"] = json!(true);
+    }
+    v
+}
+/// Approval of the composed market list, once that batch's root is live
+/// and only while the draft still has the composed revision. Idempotent.
+pub fn adopt_scoped(
+    state: &Path,
+    entry: &crate::settings_consent::Entry,
+    ctx: &crate::settings_consent::AdoptContext,
+) -> Result<crate::settings_consent::Adoption> {
+    use crate::settings_consent::{AdoptOutcome, Kind, LedgerRow, write_ledger};
+    let _lock = crate::settings_consent::DRAFT_LOCK
+        .lock()
+        .map_err(|_| bad("settings lock poisoned"))?;
+    let row = |draft_moved_on| LedgerRow {
+        revision: entry.revision.clone(),
+        how: ctx.how,
+        safe_tx_hash: ctx.safe_tx_hash,
+        root: Some(ctx.root),
+        at: ctx.at,
+        draft_moved_on,
+    };
+    let Some(mut d) =
+        load(state, entry.safe)?.filter(|d| !d.skipped && d.revision == entry.revision)
+    else {
+        let recorded =
+            write_ledger(state, entry.safe, Kind::PerpMarkets, CHAIN, &row(true)).is_ok();
+        return Ok(crate::settings_consent::Adoption::new(
+            AdoptOutcome::DraftChanged,
+            recorded,
+        ));
+    };
+    if bound_values(&d) != entry.values {
+        return Err(bad(
+            "Bound market values differ from the draft they were composed from",
+        ));
+    }
+    let outcome = if d.confirmed_revision.as_deref() == Some(d.revision.as_str()) {
+        AdoptOutcome::AlreadyAdopted
+    } else {
+        d.confirmed_revision = Some(d.revision.clone());
+        persist(state, &d)?;
+        AdoptOutcome::Adopted
+    };
+    // The values are adopted once persisted; a failed ledger write is flagged, not a failure.
+    let recorded = crate::settings_consent::record_adoption(
+        state,
+        entry.safe,
+        Kind::PerpMarkets,
+        CHAIN,
+        &row(false),
+    )
+    .is_ok();
+    Ok(crate::settings_consent::Adoption::new(outcome, recorded))
+}
+/// Is this a market settings position (not the package's cash actions)?
+pub fn is_market_position(p: &CaliberPosition) -> bool {
+    is_template_source(&p.source) && p.instruction_key == "hyperliquid-perp"
+}
+/// The owner's plain words for trading markets, from the composed positions.
+pub fn rows(
+    before: &[CaliberPosition],
+    after: &[CaliberPosition],
+    ctx: &crate::settings_consent::RowsContext,
+) -> crate::settings_consent::Section {
+    use crate::settings_consent::{Kind, Row, RowStatus, Section};
+    let names: BTreeMap<String, String> = ctx
+        .values
+        .as_ref()
+        .and_then(|v| v["markets"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|m| {
+            Some((
+                m["market"]["asset_id"].as_u64()?.to_string(),
+                m["market"]["name"].as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    let name_of = |p: &CaliberPosition| {
+        let asset = p.vars.get("asset").cloned().unwrap_or_default();
+        names.get(&asset).cloned().unwrap_or_else(|| {
+            p.vars
+                .get("label")
+                .map(|l| l.trim_end_matches(" perpetual (USDC margin)").to_string())
+                .filter(|l| !l.is_empty())
+                .unwrap_or_else(|| format!("market {asset}"))
+        })
+    };
+    let old: Vec<_> = before.iter().filter(|p| is_market_position(p)).collect();
+    let new: Vec<_> = after.iter().filter(|p| is_market_position(p)).collect();
+    let mut rows = Vec::new();
+    for p in &new {
+        let status = match old
+            .iter()
+            .find(|o| o.vars.get("asset") == p.vars.get("asset"))
+        {
+            None => RowStatus::Added,
+            Some(o) if o.vars != p.vars || o.position_id != p.position_id => RowStatus::Changed,
+            Some(_) => RowStatus::Kept,
+        };
+        rows.push(Row {
+            text: format!("{} perpetual, USDC margin", name_of(p)),
+            status,
+            address: None,
+            token: None,
+            detail: None,
+        });
+    }
+    for o in &old {
+        if !new
+            .iter()
+            .any(|p| p.vars.get("asset") == o.vars.get("asset"))
+        {
+            rows.push(Row {
+                text: format!("No more trading in {}.", name_of(o)),
+                status: RowStatus::Removed,
+                address: None,
+                token: None,
+                detail: None,
+            });
+        }
+    }
+    // The signer choice, in plain words, when declined.
+    if ctx
+        .values
+        .as_ref()
+        .is_some_and(|v| v["without_signer"] == json!(true))
+    {
+        rows.push(Row {
+            text: WITHOUT_SIGNER_CHOICE.into(),
+            status: RowStatus::Kept,
+            address: None,
+            token: None,
+            detail: None,
+        });
+    }
+    Section {
+        kind: Kind::PerpMarkets,
+        title: Kind::PerpMarkets.title(&ctx.network()),
+        rows,
+        note: ctx.leverage_sentence.clone(),
+    }
+}
+pub struct PerpStore;
+pub static STORE: PerpStore = PerpStore;
+impl crate::settings_consent::Store for PerpStore {
+    fn kind(&self) -> crate::settings_consent::Kind {
+        crate::settings_consent::Kind::PerpMarkets
+    }
+    fn owns(&self, position: &CaliberPosition) -> bool {
+        is_market_position(position)
+    }
+    fn rows(
+        &self,
+        before: &[CaliberPosition],
+        after: &[CaliberPosition],
+        ctx: &crate::settings_consent::RowsContext,
+    ) -> crate::settings_consent::Section {
+        rows(before, after, ctx)
+    }
+    fn adopt(
+        &self,
+        state: &Path,
+        entry: &crate::settings_consent::Entry,
+        ctx: &crate::settings_consent::AdoptContext,
+    ) -> Result<crate::settings_consent::Adoption> {
+        adopt_scoped(state, entry, ctx)
+    }
+    fn draft_facts(
+        &self,
+        state: &Path,
+        _chain: &str,
+        safe: Address,
+    ) -> Result<crate::settings_consent::DraftFacts> {
+        use crate::settings_consent::DraftFacts;
+        Ok(match load(state, safe)? {
+            None => DraftFacts::NotSaved,
+            Some(d) if d.skipped => DraftFacts::Skipped,
+            Some(d) => DraftFacts::Saved {
+                revision: d.revision,
+            },
+        })
+    }
+}
+pub fn require_confirmed(d: &Draft) -> Result<()> {
+    if d.skipped
+        || d.confirmed_revision.as_deref() != Some(&d.revision)
+        || d.revision != revision(d)?
+    {
+        return Err(bad(
+            "Explicit confirmation of the current market draft is required",
+        ));
+    }
+    Ok(())
+}
+
+pub fn bind(
+    d: &Draft,
+    prototypes: &[CaliberPosition],
+    existing: &[CaliberPosition],
+) -> Result<Vec<CaliberPosition>> {
+    require_reviewable(d, Some(&d.revision))?;
+    let prototype = prototypes
+        .iter()
+        .find(|p| is_template_source(&p.source) && p.instruction_key == "hyperliquid-perp")
+        .ok_or_else(|| bad("Signed market prototype is absent"))?;
+    let mut result = Vec::new();
+    for market in &d.markets {
+        let asset = market.market.asset_id.to_string();
+        let scale = market.size_scale_factor.to_string();
+        let matches = |p: &&CaliberPosition| {
+            is_template_source(&p.source)
+                && p.instruction_key == "hyperliquid-perp"
+                && p.vars.get("asset") == Some(&asset)
+                && p.vars.get("sz_scale_factor") == Some(&scale)
+        };
+        if let Some(p) = existing
+            .iter()
+            .find(matches)
+            .or_else(|| prototypes.iter().find(matches))
+        {
+            result.push(p.clone());
+            continue;
+        }
+        let mut p = prototype.clone();
+        p.position_id = U256::from_be_bytes(
+            keccak256(format!(
+                "hyperliquid-native-market-v1:999:{}:{}",
+                d.safe, asset
+            ))
+            .0,
+        )
+        .to_string();
+        p.description = format!("{} perpetual (USDC margin)", market.market.name);
+        p.vars.insert("label".into(), p.description.clone());
+        p.vars.insert("asset".into(), asset);
+        p.vars.insert("sz_scale_factor".into(), scale);
+        result.push(p);
+    }
+    Ok(result)
+}
+
+/// What Pending changes says when the saved market list is not the
+/// one this change was staged with. It takes no market revision, so it never
+/// asks for one.
+pub const CHECKOUT_MARKETS_CHANGED: &str = "The saved market list is not the one this change was staged with. Compose the update again (it names the saved list) and add it to Pending changes again; nothing was prepared.";
+
+/// Whether this Safe's root already carries exactly the draft's
+/// market list (binding it would add and remove nothing).
+pub fn markets_unchanged(
+    d: &Draft,
+    prototypes: &[CaliberPosition],
+    existing: &[CaliberPosition],
+) -> bool {
+    has_active_markets(existing)
+        && plan_binding(d, prototypes, existing)
+            .is_ok_and(|(add, remove)| add.is_empty() && remove.is_empty())
+}
+
+/// Whether a carried draft still changes the root
+/// through its signer choice (declining a signer step that is live). Then
+/// the draft is part of the review and needs its exact displayed revision.
+pub fn carried_draft_changes_root(d: &Draft, removes_live_step: bool) -> bool {
+    !declined_step_packages(Some(d)).is_empty() && removes_live_step
+}
+
+/// Whether this Safe's root has active perp markets.
+pub fn has_active_markets(existing: &[CaliberPosition]) -> bool {
+    existing
+        .iter()
+        .any(|p| is_template_source(&p.source) && p.instruction_key == "hyperliquid-perp")
+}
+
+/// Preserve exact retained entries, but replace same-ID entries if a newly
+/// reviewed precision changes their fixed compiler inputs.
+pub fn plan_binding(
+    d: &Draft,
+    prototypes: &[CaliberPosition],
+    existing: &[CaliberPosition],
+) -> Result<(Vec<CaliberPosition>, BTreeSet<String>)> {
+    let bound = bind(d, prototypes, existing)?;
+    let old: Vec<_> = existing
+        .iter()
+        .filter(|p| is_template_source(&p.source) && p.instruction_key == "hyperliquid-perp")
+        .collect();
+    let same = |a: &CaliberPosition, b: &CaliberPosition| {
+        a.position_id == b.position_id && a.vars == b.vars
+    };
+    let remove = old
+        .iter()
+        .filter(|p| !bound.iter().any(|b| same(p, b)))
+        .map(|p| p.position_id.clone())
+        .collect();
+    let add = bound
+        .into_iter()
+        .filter(|p| !old.iter().any(|o| same(o, p)))
+        .collect();
+    Ok((add, remove))
+}
+
+#[cfg(test)]
+#[path = "perp_markets_settings_tests.rs"]
+mod settings_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn save(
+        state: &Path,
+        safe: Address,
+        hash: String,
+        refs: &[MarketRef],
+        snapshot: &Snapshot,
+    ) -> Result<Draft> {
+        save_at_root(state, safe, hash, refs, snapshot, B256::ZERO, false)
+    }
+    fn confirm(
+        state: &Path,
+        safe: Address,
+        revision: &str,
+        hash: &str,
+        snapshot: &Snapshot,
+    ) -> Result<Draft> {
+        confirm_at_root(state, safe, revision, hash, snapshot, B256::ZERO)
+    }
+
+    fn metadata() -> (Value, Value, Value) {
+        (
+            serde_json::from_str(include_str!(
+                "../tests/fixtures/hyperliquid-markets/perpDexs.json"
+            ))
+            .unwrap(),
+            serde_json::from_str(include_str!(
+                "../tests/fixtures/hyperliquid-markets/meta.json"
+            ))
+            .unwrap(),
+            serde_json::from_str(include_str!(
+                "../tests/fixtures/hyperliquid-markets/spotMeta.json"
+            ))
+            .unwrap(),
+        )
+    }
+    fn snapshot() -> Snapshot {
+        let (d, m, s) = metadata();
+        parse_snapshot("", &d, &m, &s).unwrap()
+    }
+    fn sol(s: &Snapshot) -> MarketRef {
+        s.candidates
+            .iter()
+            .find(|c| c.market.name == "SOL")
+            .unwrap()
+            .market
+            .clone()
+    }
+    #[test]
+    fn official_snapshot_resolves_beyond_original_markets_and_precision() {
+        let s = snapshot();
+        let m = s.resolve(&sol(&s)).unwrap();
+        assert_eq!(
+            (m.market.asset_id, m.sz_decimals, m.size_scale_factor),
+            (5, 2, 1_000_000)
+        );
+        assert_eq!(m.collateral_token, 0);
+        for (name, id, scale) in [("BTC", 0, 1000), ("ETH", 1, 10000), ("HYPE", 159, 1000000)] {
+            let c = s.candidates.iter().find(|c| c.market.name == name).unwrap();
+            assert_eq!(
+                (
+                    c.market.asset_id,
+                    c.identity.as_ref().unwrap().size_scale_factor
+                ),
+                (id, scale)
+            );
+        }
+        let mut bad = sol(&s);
+        bad.asset_id = 99999;
+        assert!(s.resolve(&bad).is_err());
+        bad = sol(&s);
+        bad.name = "BTC".into();
+        assert!(s.resolve(&bad).is_err());
+        bad = sol(&s);
+        bad.environment = "testnet".into();
+        assert!(s.resolve(&bad).is_err());
+        bad = sol(&s);
+        bad.dex = "xyz".into();
+        assert!(s.resolve(&bad).is_err());
+    }
+    #[test]
+    fn delisted_ambiguous_margin_precision_and_wrong_collateral_fail_closed() {
+        let (d, m, s) = metadata();
+        for (key, value) in [
+            ("isDelisted", json!(true)),
+            ("isDelisted", json!(null)),
+            ("onlyIsolated", json!(true)),
+            ("marginMode", json!(false)),
+            ("marginMode", json!("noCross")),
+            ("szDecimals", json!(7)),
+            ("szDecimals", json!(-1)),
+        ] {
+            let mut bad = m.clone();
+            bad["universe"][5][key] = value;
+            assert!(
+                !parse_snapshot("", &d, &bad, &s).unwrap().candidates[5].compatible,
+                "{key}"
+            );
+        }
+        let mut bad = m.clone();
+        bad["universe"][6]["name"] = json!("sol");
+        assert!(!parse_snapshot("", &d, &bad, &s).unwrap().candidates[5].compatible);
+        let mut wrong = s.clone();
+        wrong["tokens"][0]["evmContract"]["evm_extra_wei_decimals"] = json!(0);
+        assert!(!parse_snapshot("", &d, &m, &wrong).unwrap().candidates[5].compatible);
+        wrong = s.clone();
+        wrong["tokens"][0]["isCanonical"] = json!(false);
+        assert!(!parse_snapshot("", &d, &m, &wrong).unwrap().candidates[5].compatible);
+    }
+    #[test]
+    fn builder_ids_do_not_imply_cash_action_compatibility() {
+        let (_, _, s) = metadata();
+        let ds = json!([null,{"name":"xyz"}]);
+        let m = json!({"collateralToken":0,"universe":[{"name":"xyz:SOL","szDecimals":2}]});
+        let snap = parse_snapshot("xyz", &ds, &m, &s).unwrap();
+        assert_eq!(snap.candidates[0].market.asset_id, 110000);
+        assert!(!snap.candidates[0].compatible);
+        assert!(
+            snap.resolve(&snap.candidates[0].market)
+                .unwrap_err()
+                .to_string()
+                .contains("Builder")
+        );
+        assert!(parse_snapshot("missing", &ds, &m, &s).is_err());
+        assert!(
+            parse_snapshot("xyz", &json!([null,{"name":"xyz"},{"name":"xyz"}]), &m, &s).is_err()
+        );
+    }
+    /// Setup resumes on the confirmed list by itself, and only while
+    /// the saved draft is still exactly what was confirmed.
+    #[test]
+    fn setup_resumes_on_the_confirmed_revision_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let safe = Address::repeat_byte(1);
+        let s = snapshot();
+        let r = sol(&s);
+        assert_eq!(confirmed_revision(dir.path(), safe), None, "no draft");
+        let d = save(
+            dir.path(),
+            safe,
+            "hash".into(),
+            std::slice::from_ref(&r),
+            &s,
+        )
+        .unwrap();
+        assert_eq!(
+            confirmed_revision(dir.path(), safe),
+            None,
+            "saved, not confirmed"
+        );
+        confirm(dir.path(), safe, &d.revision, "hash", &s).unwrap();
+        assert_eq!(
+            confirmed_revision(dir.path(), safe),
+            Some(d.revision.clone())
+        );
+        assert_eq!(
+            confirmed_revision(dir.path(), Address::repeat_byte(2)),
+            None,
+            "other Safe"
+        );
+        // A re-save after confirmation is a new, unconfirmed review.
+        save(dir.path(), safe, "hash".into(), &[], &s).unwrap();
+        assert_eq!(
+            confirmed_revision(dir.path(), safe),
+            None,
+            "changed since review"
+        );
+        skip(dir.path(), safe, "hash".into()).unwrap();
+        assert_eq!(confirmed_revision(dir.path(), safe), None, "skipped");
+    }
+    #[test]
+    fn correction_skip_duplicate_and_metadata_changes_require_new_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let safe = Address::repeat_byte(1);
+        let s = snapshot();
+        let r = sol(&s);
+        let d = save(
+            dir.path(),
+            safe,
+            "hash".into(),
+            std::slice::from_ref(&r),
+            &s,
+        )
+        .unwrap();
+        assert!(require_confirmed(&d).is_err());
+        assert!(save(dir.path(), safe, "hash".into(), &[r.clone(), r], &s).is_err());
+        assert!(confirm(dir.path(), safe, "stale", "hash", &s).is_err());
+        let confirmed = confirm(dir.path(), safe, &d.revision, "hash", &s).unwrap();
+        require_confirmed(&confirmed).unwrap();
+        assert!(require_reviewed_revision(&confirmed, None).is_err());
+        assert!(require_reviewed_revision(&confirmed, Some("different-tab")).is_err());
+        require_reviewed_revision(&confirmed, Some(&confirmed.revision)).unwrap();
+        assert!(require_observed_baseline(B256::ZERO, B256::repeat_byte(1)).is_err());
+        let (dx, mut m, sp) = metadata();
+        m["universe"][5]["szDecimals"] = json!(3);
+        assert!(
+            validate_current(
+                &confirmed,
+                "hash",
+                &parse_snapshot("", &dx, &m, &sp).unwrap()
+            )
+            .is_err()
+        );
+        assert!(validate_current(&confirmed, "new-package", &s).is_err());
+        let empty = save(dir.path(), safe, "hash".into(), &[], &s).unwrap();
+        assert_ne!(empty.revision, d.revision);
+        assert!(confirm(dir.path(), safe, &d.revision, "hash", &s).is_err());
+        skip(dir.path(), safe, "hash".into()).unwrap();
+        assert!(require_confirmed(&load(dir.path(), safe).unwrap().unwrap()).is_err());
+        assert!(confirm(dir.path(), safe, &empty.revision, "hash", &s).is_err());
+        assert!(validate_baseline(&confirmed, B256::repeat_byte(2)).is_err());
+        assert!(load(dir.path(), Address::repeat_byte(2)).unwrap().is_none());
+        skip(dir.path(), Address::repeat_byte(2), "hash".into()).unwrap();
+        assert!(
+            load(dir.path(), Address::repeat_byte(2))
+                .unwrap()
+                .unwrap()
+                .skipped
+        );
+    }
+    /// Through the same production steps compose runs in order: the market list is unchanged (carried), then the
+    /// draft's signer choice goes through activation::compose_changes against
+    /// a live root holding the signer step (the prototype-signer-step
+    /// fixture package and its leaf). Declining the live signer changes the
+    /// root: with no perp_market_revision it is refused, and with its exact
+    /// revision it passes and is bound. A draft that keeps the signer changes
+    /// nothing and is carried with no revision.
+    #[tokio::test]
+    async fn a_carried_list_that_declines_a_live_signer_needs_its_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let safe = Address::repeat_byte(9);
+        let s = snapshot();
+        let p = CaliberPosition {
+            position_id: "1101".into(),
+            group_id: "0".into(),
+            description: "BTC".into(),
+            instruction_key: "hyperliquid-perp".into(),
+            vars: [
+                ("asset".into(), "0".into()),
+                ("sz_scale_factor".into(), "1000".into()),
+                ("label".into(), "BTC".into()),
+            ]
+            .into(),
+            position_tokens: vec![],
+            tags: vec![],
+            source: SOURCE.into(),
+            also_from: Vec::new(),
+        };
+        let btc = s.candidates[0].market.clone();
+        let kept = save(
+            dir.path(),
+            safe,
+            "hash".into(),
+            std::slice::from_ref(&btc),
+            &s,
+        )
+        .unwrap();
+        // The live root: the bound market and Orbit's signer step.
+        let mut live = bind(&kept, std::slice::from_ref(&p), &[]).unwrap();
+        let signer = CaliberPosition {
+            position_id: "1104".into(),
+            group_id: "0".into(),
+            description: "Orbit's signer on your Hyperliquid account".into(),
+            instruction_key: "hyperliquid-signer".into(),
+            vars: Default::default(),
+            position_tokens: vec![],
+            tags: vec![],
+            source: SOURCE.into(),
+            also_from: vec![],
+        };
+        live.push(signer.clone());
+        let manifest: crate::packages::PackageManifest = serde_json::from_str(include_str!(
+            "../tests/fixtures/hyperliquid-markets/prototype-signer-step.json"
+        ))
+        .unwrap();
+        let installed = vec![crate::packages::registry::InstalledPackage {
+            package_id: manifest.package_id.clone(),
+            version: manifest.version.clone(),
+            installed_at_unix: 0,
+            api_key: None,
+            manifest,
+            content_hash: None,
+            signed_manifest: None,
+        }];
+        let rootfile = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            rootfile.path(),
+            r#"
+[instructions.hyperliquid.add_api_wallet.SIGNER]
+position_id = "1104"
+description = "Orbit's signer on your Hyperliquid account"
+is_debt = false
+group_id = "0"
+instruction_type = 2
+affected_tokens = []
+position_tokens = []
+commands = ["0x33dc3f54010001ff00000081694b33ec7ae7f9f402f2b5fc17063c03222f5809"]
+state = ["0x0000000000000000000000001111111111111111111111111111111111111111", "0x0000000000000000000000000000000000000000000000000000000000000040", "0x000000000000000000000000000000000000000000000000000000000000000d736166652d6f70657261746f7200000000000000000000000000000000000000"]
+bitmap = "340282366920938463463374607431768211455"
+inputs_slots = []
+"#,
+        )
+        .unwrap();
+        let lib = crate::instructions::InstructionLibrary::load(
+            &crate::settings::RootfileSource::Local(rootfile.path().to_owned()),
+        )
+        .await
+        .unwrap();
+        // compose's order: carried?, then step changes with the draft's
+        // choice, then the carried-draft check.
+        let decide = |d: &Draft| {
+            assert!(
+                markets_unchanged(d, std::slice::from_ref(&p), &live),
+                "the list is carried"
+            );
+            let changes = crate::activation::compose_changes(
+                dir.path(),
+                safe,
+                999,
+                &installed,
+                &live,
+                &lib,
+                &declined_step_packages(Some(d)),
+            );
+            carried_draft_changes_root(d, !changes.remove.is_empty())
+        };
+        // Signer kept: nothing from the draft changes the root; carried
+        // with no revision.
+        assert!(!decide(&kept));
+        // Signer declined while it is live: the root changes, so the draft
+        // is reviewed. No revision: refused. Its exact revision: allowed.
+        let declined = save_at_root(
+            dir.path(),
+            safe,
+            "hash".into(),
+            std::slice::from_ref(&btc),
+            &s,
+            B256::ZERO,
+            true,
+        )
+        .unwrap();
+        assert!(declined.without_signer);
+        assert!(decide(&declined));
+        assert!(require_reviewable(&declined, None).is_err());
+        assert!(require_reviewable(&declined, Some("another")).is_err());
+        require_reviewable(&declined, Some(&declined.revision)).unwrap();
+    }
+    #[test]
+    fn binding_keeps_retained_positions_and_never_clones_cash_or_roles() {
+        let dir = tempfile::tempdir().unwrap();
+        let safe = Address::repeat_byte(1);
+        let s = snapshot();
+        let mut p = CaliberPosition {
+            position_id: "1101".into(),
+            group_id: "0".into(),
+            description: "BTC".into(),
+            instruction_key: "hyperliquid-perp".into(),
+            vars: [
+                ("asset".into(), "0".into()),
+                ("sz_scale_factor".into(), "1000".into()),
+                ("label".into(), "BTC".into()),
+            ]
+            .into(),
+            position_tokens: vec![],
+            tags: vec![],
+            source: SOURCE.into(),
+            also_from: Vec::new(),
+        };
+        let btc = s.candidates[0].market.clone();
+        let sol = sol(&s);
+        let d = save(dir.path(), safe, "hash".into(), &[btc, sol], &s).unwrap();
+        let d = confirm(dir.path(), safe, &d.revision, "hash", &s).unwrap();
+        let bound = bind(&d, &[p.clone()], &[p.clone()]).unwrap();
+        assert_eq!(
+            serde_json::to_value(&bound[0]).unwrap(),
+            serde_json::to_value(&p).unwrap()
+        );
+        assert_eq!(bound[1].vars["asset"], "5");
+        assert_eq!(bound[1].vars["sz_scale_factor"], "1000000");
+        assert_ne!(bound[1].position_id, "1101");
+        assert_eq!(
+            bind(&d, &[p.clone()], &bound).unwrap()[1].position_id,
+            bound[1].position_id
+        );
+        let (dex, mut meta, spot) = metadata();
+        meta["universe"][5]["szDecimals"] = json!(3);
+        let changed = parse_snapshot("", &dex, &meta, &spot).unwrap();
+        let refs = d
+            .markets
+            .iter()
+            .map(|m| m.market.clone())
+            .collect::<Vec<_>>();
+        let revised = save(dir.path(), safe, "hash".into(), &refs, &changed).unwrap();
+        let revised = confirm(dir.path(), safe, &revised.revision, "hash", &changed).unwrap();
+        let (updates, removals) = plan_binding(&revised, &[p.clone()], &bound).unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].position_id, bound[1].position_id);
+        assert_eq!(updates[0].vars["sz_scale_factor"], "100000");
+        assert!(removals.contains(&bound[1].position_id));
+        assert!(!removals.contains(&bound[0].position_id));
+        // The root already carrying exactly the list is "unchanged"
+        // (carried forward with no re-save); a revised list is not.
+        assert!(has_active_markets(&bound));
+        assert!(!has_active_markets(&[]));
+        assert!(markets_unchanged(&d, &[p.clone()], &bound));
+        assert!(!markets_unchanged(&revised, &[p.clone()], &bound));
+        assert!(!markets_unchanged(&d, &[p.clone()], &[]));
+        // A carried draft with the signer kept never changes the root; one
+        // that declines a live signer step does, and needs its revision.
+        assert!(!carried_draft_changes_root(&d, true));
+        let mut declined = d.clone();
+        declined.without_signer = true;
+        assert!(carried_draft_changes_root(&declined, true));
+        assert!(!carried_draft_changes_root(&declined, false));
+        assert!(require_reviewable(&declined, None).is_err());
+        let empty = save(dir.path(), safe, "hash".into(), &[], &s).unwrap();
+        let empty = confirm(dir.path(), safe, &empty.revision, "hash", &s).unwrap();
+        assert!(bind(&empty, &[p.clone()], &bound).unwrap().is_empty());
+        assert!(!initialize_cash(&bound));
+        assert!(!initialize_cash(&[p.clone()]));
+        p.source = "unrelated".into();
+        assert!(initialize_cash(&[p.clone()]));
+        assert!(initialize_cash(&[]));
+        assert!(bind(&d, &[p], &[]).is_err());
+    }
+}
+
+#[cfg(test)]
+#[path = "perp_markets_layer_id_tests.rs"]
+mod layer_id_tests;
+
+#[cfg(test)]
+#[path = "perp_markets_withdraw_units_tests.rs"]
+mod withdraw_units_tests;
+
+#[cfg(test)]
+#[path = "perp_markets_spot_sale_compose_tests.rs"]
+mod spot_sale_compose_tests;
+
+#[cfg(test)]
+#[path = "perp_markets_spot_buy_tests.rs"]
+mod spot_buy_tests;
+
+#[cfg(test)]
+mod cancel_slot_tests {
+    /// `slot: "7"` on cancel_order is refused before it is
+    /// encoded; the template's slots pass; other actions are not touched.
+    #[test]
+    fn a_cancel_slot_outside_the_template_is_refused() {
+        use super::check_cancel_slot as check;
+        for ok in ["0", "1", "2", " 2 "] {
+            assert!(
+                check("hyperliquid", "cancel_order", Some(ok)).is_ok(),
+                "{ok}"
+            );
+        }
+        for bad in [Some("7"), Some("3"), Some("-1"), Some("x"), None] {
+            let e = check("hyperliquid", "cancel_order", bad).unwrap_err();
+            assert!(
+                e.contains("0, 1 or 2") && e.contains("Nothing was prepared"),
+                "{e}"
+            );
+        }
+        assert!(check("hyperliquid", "place_limit_order", Some("7")).is_ok());
+        assert!(check("other", "cancel_order", Some("7")).is_ok());
+    }
+}

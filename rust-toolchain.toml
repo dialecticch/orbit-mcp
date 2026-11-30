@@ -1,0 +1,4 @@
+# Pinned so `-D warnings` is reproducible; bump deliberately and fix new lints.
+[toolchain]
+channel = "1.97.0"
+components = ["rustfmt", "clippy"]

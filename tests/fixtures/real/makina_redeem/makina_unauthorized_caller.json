@@ -1,0 +1,10 @@
+{
+  "_provenance": "Live-captured read-only this session via eth_call over base-rpc.publicnode.com against a real, public Makina 'Machine' beacon proxy (0x073d562A17815e0266be74CAF15FbBD9D0f9B9a1 on Base; beacon 0x27637175e624938adba174c1d88f10b880938382, implementation 0x9117Aaf6759d5bc160553c9887E826Bd8fc5dEAe, verified on Basescan as 'Machine'). Called redeem(uint256,address,uint256) with a tiny amount (1 wei of shares) from a real, unrelated public depositor address found via that machine's own share-token Transfer logs (the depositor is NOT the product owner's Safe, and is not named here — only the revert matters). The call reverted the same way regardless of caller balance, confirming this is an access-control gate (redeem() is not callable directly by holders on this Machine version), not an amount check. CORRECTION (found by tests/replay_makina_revert.rs, not assumed going in): this was captured expecting a second UNDECLARED-selector example, but `UnauthorizedCaller()`'s 4-byte selector (0x5c427cd9) coincidentally collides with a REAL error IMakinaXErrors (Orbit's own module ABI) declares for its own operator/guardian-gated calls. decode_revert therefore correctly reports this as KNOWN — an accepted ambiguity of 4-byte selectors, not a bug, and not evidence that this Machine's own revert is actually an Orbit module error. See the test for the full explanation.",
+  "function_signature": "redeem(uint256 shares, address receiver, uint256 minAssets)",
+  "function_selector": "0xd8780161",
+  "target_contract": "0x073d562A17815e0266be74CAF15FbBD9D0f9B9a1",
+  "chain": "base",
+  "revert_selector": "0x5c427cd9",
+  "revert_name_from_cast": "UnauthorizedCaller()",
+  "revert_data": "0x5c427cd9"
+}

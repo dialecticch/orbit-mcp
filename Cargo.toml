@@ -1,0 +1,373 @@
+# A workspace of one: stops cargo walking up into an enclosing directory's
+# manifest. makinax and its MCP server come in as git dependencies.
+[workspace]
+resolver = "3"
+
+# Lint classes denied repo-wide, with the reason they are here.
+#
+# These guard against a guard held across a suspension point; lock re-entrancy
+# is covered by `tests/lock_discipline.rs`.
+[lints.clippy]
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+
+[package]
+name = "orbit-mcp"
+version = "0.1.12"
+edition = "2024"
+authors = ["Dialectic Atelier AG"]
+description = "Dialectic Orbit — MCP server exposing operator-callable functions on the makinaX module to agents"
+license = "BUSL-1.1"
+
+[[bin]]
+name = "orbit-mcp"
+path = "src/main.rs"
+
+[features]
+default = ["write"]
+# Write capability: signer construction (local + GCP KMS), Tenderly simulation,
+# and the manage_position/swap/harvest MCP tools. The shipped read-only build
+# is `--no-default-features`: all of this is compiled OUT, not runtime-gated.
+write = [
+    "alloy/full",
+    "alloy/eip712",
+    "alloy/getrandom",
+    "alloy/signer-gcp",
+    "alloy/signer-keystore",
+    "alloy/node-bindings",
+    "alloy/json-rpc",
+    "dep:gcloud-sdk",
+    "dep:rand",
+    "dep:axum",
+    "dep:if-addrs",
+    "dep:age",
+    "makinax/write",
+    "makinax/tenderly",
+    "makinax/fetch-kyber",
+    "makinax-mcp-server/write",
+]
+# Test only, never in a release artifact. Lets a paid package's issuer be the
+# loopback (127.0.0.1 / ::1) http fixture curator, so a release-shaped binary
+# can run the acceptance rows that need paid or perps packages. The binary says
+# so on stderr at startup and in `--version`; release.yml and CI refuse any
+# artifact that carries its marker (scripts/assert-no-acceptance-fixtures.sh).
+acceptance-fixtures = []
+# Test only, off by default. Turns on the release-gate tests that refuse
+# placeholder values a stable cut must not ship (the Terms URL on
+# `example.invalid`): `cargo test --lib --features release-gate release_gate`.
+release-gate = []
+
+[[bin]]
+name = "orbit-watchdog"
+path = "src/bin/watchdog.rs"
+required-features = ["write"]
+
+[dependencies]
+age = { version = "=0.12.1", default-features = false, optional = true }
+libc = "0.2"
+# `fetch-cctp` in both builds: CCTP settlement tracking (bridges::iris) is
+# `fetch-merkl`: the Safe's claimable Merkl rewards for a `MerklClaimData`
+# harvest leaf. Only the write build calls it; the read-only build compiles it
+# unused.
+#
+# makinax and its MCP server (package `makinax-mcp`) come from Makina's public
+# repository, pinned to one commit. Cargo.lock records the
+# same commit, so `--locked` refuses any other. To move to another commit,
+# change the two `rev = "…"` fragments below, then
+# `cargo update -p makinax -p makinax-mcp`.
+makinax = { git = "https://github.com/MakinaHQ/makinax-mcp.git", rev = "25f5b1bf9b5eeba018f91fad4fd341e6a084f6ba", default-features = false, features = ["schemars", "fetch-cctp", "fetch-merkl", "mcp"] }
+# The neutral makinaX MCP server, as a library: the product re-serves a
+# reviewed allowlist of its tools (src/tools/makinax_surface.rs). Its `write`
+# feature follows the root's, so the read-only product links the read-only
+# server. The package is `makinax-mcp` (library `makinax_mcp`); the dependency
+# key renames it, so product code imports it as `makinax_mcp_server`.
+makinax-mcp-server = { git = "https://github.com/MakinaHQ/makinax-mcp.git", rev = "25f5b1bf9b5eeba018f91fad4fd341e6a084f6ba", package = "makinax-mcp", default-features = false }
+# MCP transport
+rmcp = { version = "=1.6", features = ["server", "transport-io", "macros", "schemars"] }
+
+# EVM interaction. Base features cover reads only (eth_call via HTTP provider);
+# signing/wallet features come in via the `write` cargo feature above.
+alloy = { version = "1.1", default-features = false, features = [
+    "contract",
+    "network",
+    "providers",
+    "provider-http",
+    "rpc-types",
+    "json-rpc",
+    "reqwest-rustls-tls",
+    # Signature recovery (ecrecover) for the data feed: read-class, so it must
+    # exist in the read-only build too. Signing stays behind `write`.
+    "k256",
+] }
+alloy-chains = { version = "0.2", features = ["serde"] }
+
+# Data-feed canonicalization (RFC 8785) — read-class, both build variants.
+serde_jcs = "0.2"
+# SHA-256: the support bundle's MANIFEST.sha256 and the vendored-fields pin in
+# tests.
+sha2 = "0.10"
+
+# Rootfile types used directly by the product (compose, pipeline, gas_health, …);
+# the instruction library and merkle tree live in makinax, pinned to the same rev.
+transpiler = { git = "https://github.com/MakinaHQ/transpiler.git", rev = "77c13183bbf227231578816aa27db2662de707bc" }
+
+# Async / runtime
+tokio = { version = "1.44", features = ["full"] }
+async-trait = "0.1"
+futures = "0.3"
+# The provider's own transport layer (src/chain/hedge.rs) is a tower Service,
+# the trait alloy's transports implement; the version is the one alloy pins.
+tower = "0.5"
+
+# HTTP. Used by the Tenderly client (write feature) and by the transpiler
+# dependency, which relies on these feature flags via cargo feature
+# unification — keep non-optional even though read-only code doesn't call it.
+reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
+
+# Feature-unification shim, not used directly: the transpiler crate calls
+# `.query()`/`.json()` on alloy's re-exported reqwest 0.13 without enabling
+# those features itself. Full builds get them transitively via gcloud-sdk
+# (alloy/signer-gcp); the read-only build must supply them explicitly or
+# transpiler fails to compile.
+reqwest-013 = { package = "reqwest", version = "0.13", default-features = false, features = ["query", "json"] }
+
+# Storage
+rusqlite = { version = "0.31", features = ["bundled", "chrono"] }
+
+# Serde
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["raw_value"] }
+toml = "0.8"
+toml_edit = "0.22"
+schemars = "1.0"
+
+# Config
+config = { version = "0.15", features = ["toml"] }
+
+# Errors
+thiserror = "2"
+eyre = "0.6"
+
+# Logging — IMPORTANT: route to stderr only (rmcp stdio transport owns stdout)
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# Owner confirmation endpoint (already in the dep graph via gcloud-sdk/tonic).
+# `query` serves the wizard's rail (`GET /api/onboarding/rail?chain=`).
+axum = { version = "0.8", optional = true, default-features = false, features = ["http1", "json", "tokio", "query", "matched-path"] }
+if-addrs = { version = "0.13", optional = true }
+
+# Write-feature deps: KMS client types (re-used from alloy/signer-gcp's graph),
+# keystore wizard RNG + passphrase prompt.
+# default-features off: gcloud-sdk's default `tls-roots` conflicts with the
+# `tls-webpki-roots` alloy-signer-gcp enables (duplicate init_tls_config).
+gcloud-sdk = { version = "0.29", optional = true, default-features = false, features = [
+    "google-cloud-kms-v1",
+    "google-longrunning",
+    "tls-webpki-roots",
+] }
+rand = { version = "0.8", optional = true }
+# Echo-off terminal reads. Not optional: the read-only build also needs
+# `register-api-key`, and a credential prompt must not echo.
+rpassword = "7"
+
+# Misc
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+hex = "0.4"
+# x402's `X-PAYMENT` payload is base64 of a JSON object. Needed in both builds:
+# the payload encoder is feature-free so the read-only leg can test what goes on
+# the wire without holding a key.
+base64 = "0.22"
+# The signing-page message allowlist (Unicode general categories); already
+# in the lockfile through other crates.
+regex = "1"
+# The endpoint redactor parses every candidate URL strictly (crate::redact);
+# already in the lockfile through reqwest.
+url = "2"
+dirs = "5"
+# Exclusive-create unpredictable 0700 staging dirs (self-update, audit-dry
+# staging) — the predictable-/tmp-path + create_dir_all + symlink-following
+# write combination is a local-attacker code-exec primitive.
+tempfile = "3"
+
+[dev-dependencies]
+# Loopback RPC fixtures exercise shared reads in both feature variants.
+# This does not enable the owner HTTP server in production read-only builds.
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query", "matched-path"] }
+tokio = { version = "1.44", features = ["full", "test-util"] }
+tempfile = "3"
+serde_json = "1.0"
+filetime = "0.2"
+# anvil bindings for fork tests in BOTH build variants (the read-only variant
+# tests the operator-gated accounting READ path on a fork; node-bindings is
+# otherwise only pulled in by the write feature)
+alloy = { version = "1.1", default-features = false, features = [
+    "node-bindings",
+    # In-test signing of package-manifest fixtures (both build variants sign
+    # test manifests with the spec vectors key; production read-only builds
+    # still only RECOVER signatures).
+    "signer-local",
+] }
+
+# Write-only integration tests. `#![cfg(feature = "write")]` still leaves an
+# empty binary for `--no-default-features --all-targets` to link; required-
+# features skips the target entirely on the read-only CI leg.
+# Keep this list in lockstep with the crate-level `cfg` in each file.
+[[test]]
+name = "catalog_default"
+path = "tests/catalog_default.rs"
+required-features = ["write"]
+
+[[test]]
+name = "compose_probe_stability"
+path = "tests/compose_probe_stability.rs"
+required-features = ["write"]
+
+[[test]]
+name = "console_parity"
+path = "tests/console_parity.rs"
+required-features = ["write"]
+
+[[test]]
+name = "e2e_breaker"
+path = "tests/e2e_breaker.rs"
+required-features = ["write"]
+
+[[test]]
+name = "e2e_bridge"
+path = "tests/e2e_bridge.rs"
+required-features = ["write"]
+
+[[test]]
+name = "e2e_cctp_discover"
+path = "tests/e2e_cctp_discover.rs"
+required-features = ["write"]
+
+[[test]]
+name = "e2e_cctp_send"
+path = "tests/e2e_cctp_send.rs"
+required-features = ["write"]
+
+[[test]]
+name = "e2e_data_feed"
+path = "tests/e2e_data_feed.rs"
+required-features = ["write"]
+
+[[test]]
+name = "e2e_findings"
+path = "tests/e2e_findings.rs"
+required-features = ["write"]
+
+[[test]]
+name = "e2e_fork_execution"
+path = "tests/e2e_fork_execution.rs"
+required-features = ["write"]
+
+[[test]]
+name = "e2e_fork_skip_txservice"
+path = "tests/e2e_fork_skip_txservice.rs"
+required-features = ["write"]
+
+[[test]]
+name = "e2e_gas_budget"
+path = "tests/e2e_gas_budget.rs"
+required-features = ["write"]
+
+[[test]]
+name = "e2e_migration"
+path = "tests/e2e_migration.rs"
+required-features = ["write"]
+
+[[test]]
+name = "e2e_north_star_corridor"
+path = "tests/e2e_north_star_corridor.rs"
+required-features = ["write"]
+
+[[test]]
+name = "e2e_onboard_batch"
+path = "tests/e2e_onboard_batch.rs"
+required-features = ["write"]
+
+[[test]]
+name = "e2e_onboarding"
+path = "tests/e2e_onboarding.rs"
+required-features = ["write"]
+
+[[test]]
+name = "e2e_policy"
+path = "tests/e2e_policy.rs"
+required-features = ["write"]
+
+[[test]]
+name = "e2e_quick_setup"
+path = "tests/e2e_quick_setup/main.rs"
+required-features = ["write"]
+
+[[test]]
+name = "e2e_swap"
+path = "tests/e2e_swap.rs"
+required-features = ["write"]
+
+[[test]]
+name = "e2e_verify_setup"
+path = "tests/e2e_verify_setup.rs"
+required-features = ["write"]
+
+[[test]]
+name = "e2e_watchdog"
+path = "tests/e2e_watchdog.rs"
+required-features = ["write"]
+
+[[test]]
+name = "fork_lifecycle"
+path = "tests/fork_lifecycle.rs"
+required-features = ["write"]
+
+[[test]]
+name = "owner_endpoint"
+path = "tests/owner_endpoint.rs"
+required-features = ["write"]
+
+[[test]]
+name = "owner_page_follows_promotion"
+path = "tests/owner_page_follows_promotion.rs"
+required-features = ["write"]
+
+[[test]]
+name = "owner_lifecycle"
+path = "tests/owner_lifecycle.rs"
+required-features = ["write"]
+
+[[test]]
+name = "owner_url_readiness"
+path = "tests/owner_url_readiness.rs"
+required-features = ["write"]
+
+[[test]]
+name = "spec_of_record"
+path = "tests/spec_of_record.rs"
+required-features = ["write"]
+
+[[test]]
+name = "version_identity"
+path = "tests/version_identity.rs"
+required-features = ["write"]
+
+# ── Local iteration cost ────────────────────────────────────────────────────
+#
+# Full debuginfo (the dev/test default) makes the many integration targets, each
+# statically linking alloy + tokio, very slow to check and lint.
+# `line-tables-only` keeps file/line in panics and backtraces and drops the
+# type/variable DWARF. `unpacked` skips the dsymutil packaging step on macOS.
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
+# Tests inherit dev, but spell it out: this is the profile that builds them.
+[profile.test]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
+[profile.release]
+lto = "thin"
+strip = true

@@ -1,0 +1,215 @@
+{
+ "comment": "Shared by src/signing_page.rs and the landing page's test/sign.test.js. A message is signable only when both agree. Keep the two copies identical.",
+ "vectors": [
+  {
+   "name": "plain text",
+   "fragment": "#v=1&kind=message&text=T3JiaXQgbWFuZGF0ZSBhY3RpdmF0aW9uIGFuZCB0aGlzIGlzIGxvbmcgZW5vdWdoIHRvIG5ldmVyIGJlIDMyIGJ5dGVz",
+   "signable": true
+  },
+  {
+   "name": "line breaks and tabs",
+   "fragment": "#v=1&kind=message&text=bGluZSBvbmUKbGluZSB0d28KCWluZGVudGVkIGFuZCB0aGlzIGlzIGxvbmcgZW5vdWdoIHRvIG5ldmVyIGJlIDMyIGJ5dGVz",
+   "signable": true
+  },
+  {
+   "name": "letters, marks, digits, punctuation, symbols",
+   "fragment": "#v=1&kind=message&text=Y2Fmw6kg5pel5pysIOKchSAxMDAlIOKAlCDigJxxdW90ZWTigJ0g4oKsNSBhbmQgdGhpcyBpcyBsb25nIGVub3VnaCB0byBuZXZlciBiZSAzMiBieXRlcw",
+   "signable": true
+  },
+  {
+   "name": "exactly 32 ASCII bytes",
+   "fragment": "#v=1&kind=message&text=YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE",
+   "signable": false
+  },
+  {
+   "name": "exactly 32 UTF-8 bytes",
+   "fragment": "#v=1&kind=message&text=w6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6k",
+   "signable": false
+  },
+  {
+   "name": "31 bytes is fine",
+   "fragment": "#v=1&kind=message&text=YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQ",
+   "signable": true
+  },
+  {
+   "name": "NUL",
+   "fragment": "#v=1&kind=message&text=cGF5IABib2IgYW5kIHRoaXMgaXMgbG9uZyBlbm91Z2ggdG8gbmV2ZXIgYmUgMzIgYnl0ZXM",
+   "signable": false
+  },
+  {
+   "name": "BEL",
+   "fragment": "#v=1&kind=message&text=cGF5IAdib2IgYW5kIHRoaXMgaXMgbG9uZyBlbm91Z2ggdG8gbmV2ZXIgYmUgMzIgYnl0ZXM",
+   "signable": false
+  },
+  {
+   "name": "carriage return",
+   "fragment": "#v=1&kind=message&text=cGF5IA1ib2IgYW5kIHRoaXMgaXMgbG9uZyBlbm91Z2ggdG8gbmV2ZXIgYmUgMzIgYnl0ZXM",
+   "signable": false
+  },
+  {
+   "name": "vertical tab",
+   "fragment": "#v=1&kind=message&text=cGF5IAtib2IgYW5kIHRoaXMgaXMgbG9uZyBlbm91Z2ggdG8gbmV2ZXIgYmUgMzIgYnl0ZXM",
+   "signable": false
+  },
+  {
+   "name": "DEL",
+   "fragment": "#v=1&kind=message&text=cGF5IH9ib2IgYW5kIHRoaXMgaXMgbG9uZyBlbm91Z2ggdG8gbmV2ZXIgYmUgMzIgYnl0ZXM",
+   "signable": false
+  },
+  {
+   "name": "C1 NEL",
+   "fragment": "#v=1&kind=message&text=cGF5IMKFYm9iIGFuZCB0aGlzIGlzIGxvbmcgZW5vdWdoIHRvIG5ldmVyIGJlIDMyIGJ5dGVz",
+   "signable": false
+  },
+  {
+   "name": "soft hyphen (Cf)",
+   "fragment": "#v=1&kind=message&text=cGF5IMKtYm9iIGFuZCB0aGlzIGlzIGxvbmcgZW5vdWdoIHRvIG5ldmVyIGJlIDMyIGJ5dGVz",
+   "signable": false
+  },
+  {
+   "name": "zero width space",
+   "fragment": "#v=1&kind=message&text=cGF5IOKAi2JvYiBhbmQgdGhpcyBpcyBsb25nIGVub3VnaCB0byBuZXZlciBiZSAzMiBieXRlcw",
+   "signable": false
+  },
+  {
+   "name": "ZWNJ",
+   "fragment": "#v=1&kind=message&text=cGF5IOKAjGJvYiBhbmQgdGhpcyBpcyBsb25nIGVub3VnaCB0byBuZXZlciBiZSAzMiBieXRlcw",
+   "signable": false
+  },
+  {
+   "name": "ZWJ",
+   "fragment": "#v=1&kind=message&text=cGF5IOKAjWJvYiBhbmQgdGhpcyBpcyBsb25nIGVub3VnaCB0byBuZXZlciBiZSAzMiBieXRlcw",
+   "signable": false
+  },
+  {
+   "name": "LRM",
+   "fragment": "#v=1&kind=message&text=cGF5IOKAjmJvYiBhbmQgdGhpcyBpcyBsb25nIGVub3VnaCB0byBuZXZlciBiZSAzMiBieXRlcw",
+   "signable": false
+  },
+  {
+   "name": "RLM",
+   "fragment": "#v=1&kind=message&text=cGF5IOKAj2JvYiBhbmQgdGhpcyBpcyBsb25nIGVub3VnaCB0byBuZXZlciBiZSAzMiBieXRlcw",
+   "signable": false
+  },
+  {
+   "name": "BOM",
+   "fragment": "#v=1&kind=message&text=cGF5IO-7v2JvYiBhbmQgdGhpcyBpcyBsb25nIGVub3VnaCB0byBuZXZlciBiZSAzMiBieXRlcw",
+   "signable": false
+  },
+  {
+   "name": "line separator",
+   "fragment": "#v=1&kind=message&text=cGF5IOKAqGJvYiBhbmQgdGhpcyBpcyBsb25nIGVub3VnaCB0byBuZXZlciBiZSAzMiBieXRlcw",
+   "signable": false
+  },
+  {
+   "name": "paragraph separator",
+   "fragment": "#v=1&kind=message&text=cGF5IOKAqWJvYiBhbmQgdGhpcyBpcyBsb25nIGVub3VnaCB0byBuZXZlciBiZSAzMiBieXRlcw",
+   "signable": false
+  },
+  {
+   "name": "no-break space (Zs) is fine",
+   "fragment": "#v=1&kind=message&text=cGF5IMKgYm9iIGFuZCB0aGlzIGlzIGxvbmcgZW5vdWdoIHRvIG5ldmVyIGJlIDMyIGJ5dGVz",
+   "signable": true
+  },
+  {
+   "name": "bidi U+202A",
+   "fragment": "#v=1&kind=message&text=cGF5IOKAqmJvYiBhbmQgdGhpcyBpcyBsb25nIGVub3VnaCB0byBuZXZlciBiZSAzMiBieXRlcw",
+   "signable": false
+  },
+  {
+   "name": "bidi U+202B",
+   "fragment": "#v=1&kind=message&text=cGF5IOKAq2JvYiBhbmQgdGhpcyBpcyBsb25nIGVub3VnaCB0byBuZXZlciBiZSAzMiBieXRlcw",
+   "signable": false
+  },
+  {
+   "name": "bidi U+202C",
+   "fragment": "#v=1&kind=message&text=cGF5IOKArGJvYiBhbmQgdGhpcyBpcyBsb25nIGVub3VnaCB0byBuZXZlciBiZSAzMiBieXRlcw",
+   "signable": false
+  },
+  {
+   "name": "bidi U+202D",
+   "fragment": "#v=1&kind=message&text=cGF5IOKArWJvYiBhbmQgdGhpcyBpcyBsb25nIGVub3VnaCB0byBuZXZlciBiZSAzMiBieXRlcw",
+   "signable": false
+  },
+  {
+   "name": "bidi U+202E",
+   "fragment": "#v=1&kind=message&text=cGF5IOKArmJvYiBhbmQgdGhpcyBpcyBsb25nIGVub3VnaCB0byBuZXZlciBiZSAzMiBieXRlcw",
+   "signable": false
+  },
+  {
+   "name": "bidi U+2066",
+   "fragment": "#v=1&kind=message&text=cGF5IOKBpmJvYiBhbmQgdGhpcyBpcyBsb25nIGVub3VnaCB0byBuZXZlciBiZSAzMiBieXRlcw",
+   "signable": false
+  },
+  {
+   "name": "bidi U+2067",
+   "fragment": "#v=1&kind=message&text=cGF5IOKBp2JvYiBhbmQgdGhpcyBpcyBsb25nIGVub3VnaCB0byBuZXZlciBiZSAzMiBieXRlcw",
+   "signable": false
+  },
+  {
+   "name": "bidi U+2068",
+   "fragment": "#v=1&kind=message&text=cGF5IOKBqGJvYiBhbmQgdGhpcyBpcyBsb25nIGVub3VnaCB0byBuZXZlciBiZSAzMiBieXRlcw",
+   "signable": false
+  },
+  {
+   "name": "bidi U+2069",
+   "fragment": "#v=1&kind=message&text=cGF5IOKBqWJvYiBhbmQgdGhpcyBpcyBsb25nIGVub3VnaCB0byBuZXZlciBiZSAzMiBieXRlcw",
+   "signable": false
+  },
+  {
+   "name": "invalid UTF-8",
+   "fragment": "#v=1&kind=message&text=__4gYWJjIGFuZCB0aGlzIGlzIGxvbmcgZW5vdWdoIHRvIG5ldmVyIGJlIDMyIGJ5dGVz",
+   "signable": false
+  },
+  {
+   "name": "percent-encoded text is refused, not decoded",
+   "fragment": "#v=1&kind=message&text=%41YmMgYW5kIHRoaXMgaXMgbG9uZyBlbm91Z2ggdG8gbmV2ZXIgYmUgMzIgYnl0ZXM",
+   "signable": false
+  },
+  {
+   "name": "plus in text",
+   "fragment": "#v=1&kind=message&text=a+bIGFuZCB0aGlzIGlzIGxvbmcgZW5vdWdoIHRvIG5ldmVyIGJlIDMyIGJ5dGVz",
+   "signable": false
+  },
+  {
+   "name": "padding in text",
+   "fragment": "#v=1&kind=message&text=eCBhbmQgdGhpcyBpcyBsb25nIGVub3VnaCB0byBuZXZlciBiZSAzMiBieXRlcw=",
+   "signable": false
+  },
+  {
+   "name": "duplicate text parameter",
+   "fragment": "#v=1&kind=message&text=Zmlyc3QgYW5kIHRoaXMgaXMgbG9uZyBlbm91Z2ggdG8gbmV2ZXIgYmUgMzIgYnl0ZXM&text=c2Vjb25kIGFuZCB0aGlzIGlzIGxvbmcgZW5vdWdoIHRvIG5ldmVyIGJlIDMyIGJ5dGVz",
+   "signable": false
+  },
+  {
+   "name": "empty text",
+   "fragment": "#v=1&kind=message&text=",
+   "signable": false
+  },
+  {
+   "name": "wrong version",
+   "fragment": "#v=2&kind=message&text=eCBhbmQgdGhpcyBpcyBsb25nIGVub3VnaCB0byBuZXZlciBiZSAzMiBieXRlcw",
+   "signable": false
+  },
+  {
+   "name": "unknown kind",
+   "fragment": "#v=1&kind=transaction&text=eCBhbmQgdGhpcyBpcyBsb25nIGVub3VnaCB0byBuZXZlciBiZSAzMiBieXRlcw",
+   "signable": false
+  },
+  {
+   "name": "a leading byte order mark",
+   "fragment": "#v=1&kind=message&text=77u_T3JiaXQgbWFuZGF0ZSBhY3RpdmF0aW9uLCBsb25nIGVub3VnaCB0byBuZXZlciBiZSAzMiBieXRlcw",
+   "signable": false
+  },
+  {
+   "name": "non-canonical trailing bits",
+   "fragment": "#v=1&kind=message&text=T3JiaXQgbWFuZGF0ZSBhY3RpdmF0aW9uIGFuZCBsb25nIGVub3VnaCB0byBuZXZlciBiZSAzMiBieXRlcyF",
+   "signable": false
+  },
+  {
+   "name": "the canonical form of the same text",
+   "fragment": "#v=1&kind=message&text=T3JiaXQgbWFuZGF0ZSBhY3RpdmF0aW9uIGFuZCBsb25nIGVub3VnaCB0byBuZXZlciBiZSAzMiBieXRlcyE",
+   "signable": true
+  }
+ ]
+}

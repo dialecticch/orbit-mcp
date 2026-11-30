@@ -1,0 +1,608 @@
+{
+  "access": {
+    "min_tier": "free"
+  },
+  "async_actions": {
+    "makina": [
+      {
+        "collect": "claim_assets",
+        "request": [
+          "request_redeem",
+          "request_redeem_relative"
+        ]
+      }
+    ]
+  },
+  "chains": {
+    "1": {
+      "runtime_requirements": [
+        {
+          "check": {
+            "args": [
+              "0x90a2a4c76b5d8c0bc892a69ea28aa775a8f2dd48"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x90a2a4c76b5d8c0bc892a69ea28aa775a8f2dd48",
+              "0x25efba0d9b115d233cfa849f16ba743e8ffba2a1",
+              "432000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0xc845b2894dbddd03858fd2d643b4ef725fe0849d"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xc845b2894dbddd03858fd2d643b4ef725fe0849d",
+              "0x2c47b8cd75c818969b398911b70c633e280552d4",
+              "432000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0x68fa48b1c2fe52b3d776e1953e0e782b5044ce28"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x68fa48b1c2fe52b3d776e1953e0e782b5044ce28",
+              "0xa4f8f863a192fb028c81e242740a48fff89883aa",
+              "432000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0x8ad3c73f833d3f9a523ab01476625f269aeb7cf0"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x8ad3c73f833d3f9a523ab01476625f269aeb7cf0",
+              "0xb204328559e17f84ee7a285036aa0d47124f85d5",
+              "432000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0xe92f673ca36c5e2efd2de7628f815f84807e803f"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xe92f673ca36c5e2efd2de7628f815f84807e803f",
+              "0x4720bcc6f940d709d7e2f510936e611db07c240e",
+              "432000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0xa753a7395cae905cd615da0b82a53e0560f250af"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xa753a7395cae905cd615da0b82a53e0560f250af",
+              "0xa1d955b4e582c784583df7071b8a3fb6d4bcac42",
+              "432000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        }
+      ]
+    },
+    "8453": {
+      "config": {
+        "boolean_helper_address": "0x8dc60173f37b34998fd5b2aef47dd68c68cc22c4",
+        "caliber_helper_address": "0xc62d6fdc4e77c4d006784bc4805703b37ffcc4b7",
+        "key_value_store_address": "0x50d3e87133533ce8d142a6d09eb635d0ea98433e",
+        "unsigned_math_helper_address": "0x3d623b199e290358416415ea7e05b635e442e3c0"
+      },
+      "positions": [
+        {
+          "groupId": "0",
+          "instructionKey": "makina",
+          "positionId": "1201",
+          "positionTokens": [
+            "0x91faa9a75aed4ccf3e96f84c50bb9c2a5f3e6d1d"
+          ],
+          "vars": {
+            "accounting_token": "0xb200000000000000000000c2e324d24d7eecd1fb",
+            "depositor": "0x26bdb065602da3525b3a98b2c598650b97c8ab60",
+            "label": "Apple",
+            "machine": "0x2ad7de46614fefee6702b626daca480538132510",
+            "machine_token": "0x91faa9a75aed4ccf3e96f84c50bb9c2a5f3e6d1d",
+            "pending_redemption_share_amount_key": "0xd85d2d92a91720c34e8c251530723843cd0b3d9fe2a18791c594ad887e1c971d",
+            "redeemer": "0x2a996c09fc5cd48e0688a234f41177875e0b6c51",
+            "redemption_request_id_key": "0x6e124d4feadef803ccf4b2b0e3d25528b94edb3669ac29323c0c5b99c47d75e4"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "makina",
+          "positionId": "1202",
+          "positionTokens": [
+            "0x2864e4da1e818aae5982c2d9b7634e459c4e2e86"
+          ],
+          "vars": {
+            "accounting_token": "0xb200000000000000000000d9192b6b456483c2e8",
+            "depositor": "0xd91e7e63dca7899c72646a6d0fb145c167cdd18b",
+            "label": "Amazon",
+            "machine": "0x55f1b3cb53d2bfbc67f7cb01d3d84d240af7c2c4",
+            "machine_token": "0x2864e4da1e818aae5982c2d9b7634e459c4e2e86",
+            "pending_redemption_share_amount_key": "0x0c9e08d4c9be8125093e03790c64d315509c25a7562e8c1491ebd939c1082738",
+            "redeemer": "0x21d6569a214646c3267d089d806d570f2168eb50",
+            "redemption_request_id_key": "0x319aa7bb4c31ba31047c92adecc2d88086dcafe9d253232ad485b98ba8ef21db"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "makina",
+          "positionId": "1203",
+          "positionTokens": [
+            "0x4face8a423fc7c99e10c0dfe92fbd9633aa863fd"
+          ],
+          "vars": {
+            "accounting_token": "0xb2000000000000000000002d0ba3164cc74f58b7",
+            "depositor": "0x26b50023bd7e3618020a18bc7f9c6d2a777418ad",
+            "label": "Alphabet",
+            "machine": "0x82fc5772a6fd76d308444963359c796954ff3651",
+            "machine_token": "0x4face8a423fc7c99e10c0dfe92fbd9633aa863fd",
+            "pending_redemption_share_amount_key": "0xbbe64c94a1885be8a3f2bcfc3689215830d7367b1bb267eb6c4bce6e70ffcae3",
+            "redeemer": "0x2c42830da2ef0c240ce599381d5d5483ae1327a6",
+            "redemption_request_id_key": "0xcbe41d1f4f0ac1e493b9670578776837663734af656450e705938c56a499f959"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "makina",
+          "positionId": "1204",
+          "positionTokens": [
+            "0x34ee32b53e8f167240a16b771b54f4d96d454acd"
+          ],
+          "vars": {
+            "accounting_token": "0xb2000000000000000000008bc8786b856e61707c",
+            "depositor": "0x06cc7569b7708d3557b9af9a5e752decb1ae7bf0",
+            "label": "Meta",
+            "machine": "0xc4ad7a9146bfec1e0ce71345199172ca8824a220",
+            "machine_token": "0x34ee32b53e8f167240a16b771b54f4d96d454acd",
+            "pending_redemption_share_amount_key": "0x9323f99d7bc5383bdc662162153109bc805bfd9423ea0381947454d6a2302126",
+            "redeemer": "0xac2c363d5bbd9b3c00a3af013db89aa1c8322f8c",
+            "redemption_request_id_key": "0x2990dfdc46f2120d10e9c174c7dd4245b7b57727d75fda3e3e4a46c7d339456d"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "makina",
+          "positionId": "1205",
+          "positionTokens": [
+            "0xaa27e79974efa53276a866697fff626f1cd0c7b4"
+          ],
+          "vars": {
+            "accounting_token": "0xb200000000000000000000ab99cfa739e253872b",
+            "depositor": "0xd72db733a9d4b90cf71060a45c2b87ab61400b04",
+            "label": "Microsoft",
+            "machine": "0x073d562a17815e0266be74caf15fbbd9d0f9b9a1",
+            "machine_token": "0xaa27e79974efa53276a866697fff626f1cd0c7b4",
+            "pending_redemption_share_amount_key": "0x846e2a70a12f4c421122eca569a0de82585e9086a1db03f8d20806bb7edd3800",
+            "redeemer": "0xe547f9f14af41f25c2cb705404adce1a8061f3ba",
+            "redemption_request_id_key": "0x657f9fabd3d3a73f9c41bb6ff37b43ad10cdb4165b699e390f1b541f48aafc04"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "makina",
+          "positionId": "1206",
+          "positionTokens": [
+            "0xb862067aa005be1530cb0cedfdf33658f9bb1e01"
+          ],
+          "vars": {
+            "accounting_token": "0xb20000000000000000000078ee7ce2fe4908108c",
+            "depositor": "0xc35dc5e4a2bef3295e8c7d7b62be12306000a3f8",
+            "label": "NVIDIA",
+            "machine": "0x473ad980f67487c03a8cf2a50c2a501c488bf9a3",
+            "machine_token": "0xb862067aa005be1530cb0cedfdf33658f9bb1e01",
+            "pending_redemption_share_amount_key": "0x3740e140aca9ecb43f3e431aff9226e9cc2c075344e336617b9e7bea4af580b7",
+            "redeemer": "0x4026e6fbab698f338046ef86007ae5936adda1a7",
+            "redemption_request_id_key": "0x9c046ace0c0d529fda369c971af3896117980ff857a8a2e58ed2a20d83eab393"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "makina",
+          "positionId": "1207",
+          "positionTokens": [
+            "0x0de17a4ec93e389a501925139e5feef30be3d368"
+          ],
+          "vars": {
+            "accounting_token": "0xb2000000000000000000001e800a7f5189430cd0",
+            "depositor": "0x5611666e40798cf7046adf01d7a60f89299aaf57",
+            "label": "Tesla",
+            "machine": "0x584bec800e3c0ae5b12fc329c9bcb30fd424f758",
+            "machine_token": "0x0de17a4ec93e389a501925139e5feef30be3d368",
+            "pending_redemption_share_amount_key": "0xa7a40f0a4c8a5bf82ed4949f59ec46f7992cbac6fb2dff7ca1a133662d260a44",
+            "redeemer": "0x3f5666d4d73a4d300bf85aa52c51aa2243511e0b",
+            "redemption_request_id_key": "0x24ef464f51ba9089ff39ee77329ab95aad8664b393b72d882f56a86d7affcd61"
+          }
+        }
+      ],
+      "runtime_requirements": [
+        {
+          "check": {
+            "args": [
+              "0xb200000000000000000000c2e324d24d7eecd1fb"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xb200000000000000000000c2e324d24d7eecd1fb",
+              "0x787f13dea48db0897cbcdd985de77809d837f988",
+              "432000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0xb200000000000000000000d9192b6b456483c2e8"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xb200000000000000000000d9192b6b456483c2e8",
+              "0x06a8e4b3abb3b7543d8396fb2b763d22820cb295",
+              "432000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0xb2000000000000000000002d0ba3164cc74f58b7"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xb2000000000000000000002d0ba3164cc74f58b7",
+              "0x5bf49e0ffa937ce2fff033c739ad7c634c4d34f2",
+              "432000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0xb2000000000000000000008bc8786b856e61707c"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xb2000000000000000000008bc8786b856e61707c",
+              "0x6526ae6797a76123638b863aee4dd27ba4e4b27d",
+              "432000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0xb200000000000000000000ab99cfa739e253872b"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xb200000000000000000000ab99cfa739e253872b",
+              "0xeb10a6c9aa7e537aed766c08c35dae35b321b18c",
+              "432000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0xb20000000000000000000078ee7ce2fe4908108c"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xb20000000000000000000078ee7ce2fe4908108c",
+              "0x04689a41629776563e6822f76f2e57d148d28513",
+              "432000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0xb2000000000000000000001e800a7f5189430cd0"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xb2000000000000000000001e800a7f5189430cd0",
+              "0xfaf869185383a24f8cb00e27bda6b63b9905dcb4",
+              "432000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0xb200000000000000000000c85a31389d71f3ecfb"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xb200000000000000000000c85a31389d71f3ecfb",
+              "0x408e44f504a7371a345f03a73ddc96a4b48e8aa7",
+              "432000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0xb20000000000000000000019f6e7c675b73c2e4d"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xb20000000000000000000019f6e7c675b73c2e4d",
+              "0x0231cf2635d1e17bb5c2462cc7504ba1fbd61f33",
+              "432000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0xb2000000000000000000004aff16039ba04bdfbc"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xb2000000000000000000004aff16039ba04bdfbc",
+              "0xab657c39bac0d5886250d70849e2e3e008f2eecb",
+              "432000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0xb2000000000000000000004884b426556b92883d"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xb2000000000000000000004884b426556b92883d",
+              "0xb3ce282cd188b35da0e38d8bc7d58e33173d202a",
+              "432000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0xb200000000000000000000397293cb8cda9a10c5"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xb200000000000000000000397293cb8cda9a10c5",
+              "0x388b0dc46c0fb05a74bee0994fa5b02c6fcca2ea",
+              "432000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0xb2000000000000000000007b9fcbd005511acbd5"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xb2000000000000000000007b9fcbd005511acbd5",
+              "0x6a634b235903c4ad6376892180d6ff8612e3fa68",
+              "432000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        }
+      ]
+    }
+  },
+  "curator": {
+    "id": "dialectic",
+    "pubkey": "0x30595dc96dae0e1dbbc1c79abc4e4f69f4cf0b43",
+    "url": "https://dialectic.ch"
+  },
+  "directions": {
+    "account": "neutral",
+    "claim_assets": "decrease",
+    "deposit": "increase",
+    "request_redeem": "neutral",
+    "request_redeem_relative": "neutral"
+  },
+  "metadata": {
+    "asset_universe": [
+      "AAPLc",
+      "AMZNc",
+      "COINc",
+      "CRCLc",
+      "GOOGLc",
+      "GOOGLx",
+      "INTCc",
+      "METAc",
+      "MSFTc",
+      "MSTRc",
+      "NVDAc",
+      "NVDAx",
+      "QQQx",
+      "SNDKc",
+      "SPCXc",
+      "SPCXx",
+      "SPYx",
+      "TSLAc",
+      "TSLAx"
+    ],
+    "chains": [
+      1,
+      8453
+    ],
+    "name": "Tokenized Stocks",
+    "risk_profile": "moderate",
+    "strategy_type": "feeds",
+    "tier": "free"
+  },
+  "package_id": "dialectic/tokenized-stocks",
+  "schema_version": "4",
+  "verification": {
+    "manifest_sig": "0x3223a868ce945b0aff02db396a25f17f042a6ab1c0f4397a3b1219f21c15949d13e93f0eb12513bf726a1df4713fc0552070003c6c338d91f7cd739d003407b11b"
+  },
+  "version": "0.2.0"
+}

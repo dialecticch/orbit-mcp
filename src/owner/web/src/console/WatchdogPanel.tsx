@@ -1,0 +1,223 @@
+import {Address} from '../wizard/Address';
+import {ProtectionTopUp,type TopUpPlan} from './ProtectionTopUp';
+import {chainName} from './ChainIcon';
+import {useEffect,useRef,useState,type ReactNode} from 'react';
+import {Trouble} from '../wizard/Trouble';
+import {applyWatchdogSettings,consoleCall,getWatchdogSettings,type WatchdogIdentity,type WatchdogLocalSettings,type WatchdogSettings} from '../api';
+import {ScopedOperation} from './scopedOperation';
+
+export interface WatchdogRestartArgs {identity:WatchdogIdentity;expected_revision:string;expected_rpc_revision:string;expected_instance_id:string}
+interface RuntimeScope {chain_id:number;safe:string;module:string;guardian:string}
+export type ControlledWatchdogSettings=Omit<WatchdogSettings,'cycle'>&{
+ cycle:(NonNullable<WatchdogSettings['cycle']>&{scopes?:RuntimeScope[]})|null;
+ rpc_settings?:{status:'matches'|'restart_required'|'unavailable';affected_chains:string[];current_revision:string|null};
+ // `call_args` is the same review in the flat form an agent passes; the page keeps the nested
+ // `review` (it checks and stores the identity) and sends restartCallArgs(review), which equals it.
+ restart?:{available:boolean;reason:string|null;review:WatchdogRestartArgs|null;call_args?:Record<string,unknown>|null;resuming?:boolean};
+};
+export interface RestartReview {
+ version:1;args:WatchdogRestartArgs;scope:RuntimeScope;coverage:WatchdogSettings['covered_safes'];settings:WatchdogLocalSettings;
+ scopes:RuntimeScope[];oldProcess:{pid:number;start:string};oldCycleUnix:number;affectedChains:string[];
+ attempted:boolean;phase:'review'|'unknown'|'stop_pending'|'checking'|'verified';
+ target?:{pid:number;start?:string;digest?:string};
+}
+type RestartResult={status?:string;completion_confirmed?:boolean;identity?:WatchdogIdentity;pid?:number;scope?:RuntimeScope;cycle?:{pid:number;process_start:string|null;config_digest:string}};
+const sameIdentity=(a:WatchdogIdentity,b:WatchdogIdentity)=>a.safe===b.safe&&a.expected_chain_id===b.expected_chain_id&&a.expected_safe.toLowerCase()===b.expected_safe.toLowerCase();
+const sameRuntime=(a:RuntimeScope,b:RuntimeScope)=>a.chain_id===b.chain_id&&a.safe.toLowerCase()===b.safe.toLowerCase()&&a.module.toLowerCase()===b.module.toLowerCase()&&a.guardian.toLowerCase()===b.guardian.toLowerCase();
+const coveredKey=(rows:WatchdogSettings['covered_safes'])=>JSON.stringify(rows.map(r=>[r.name,r.chain,r.safe.toLowerCase(),r.module.toLowerCase()]).sort());
+const runtimeKey=(rows:RuntimeScope[])=>JSON.stringify(rows.map(r=>[r.chain_id,r.safe.toLowerCase(),r.module.toLowerCase(),r.guardian.toLowerCase()]).sort());
+const settingsKey=(s:WatchdogLocalSettings|null)=>s?JSON.stringify([s.poll_interval_s,s.bleed_threshold,s.window_cooldown_multiple,s.max_bleeding_actions,s.max_window_loss]):'';
+const opaqueDigest=(s:unknown):s is string=>typeof s==='string'&&/^(0x)?[0-9a-f]{64}$/i.test(s);
+const safeChain=(s:string)=>/^[a-z][a-z0-9_-]{0,63}$/.test(s);
+export const safeWatchdogText=(s:string)=>s.replace(/https?:\/\/[^\s"'<>]+/gi,'[endpoint hidden]');
+export function matchesWatchdogScope(value:WatchdogSettings,identity:WatchdogIdentity):boolean {
+ return sameIdentity(value.identity,identity)&&value.scope.chain_id===identity.expected_chain_id&&value.scope.safe.toLowerCase()===identity.expected_safe.toLowerCase();
+}
+export function sameRestartArgs(a:WatchdogRestartArgs,b:WatchdogRestartArgs):boolean {return sameIdentity(a.identity,b.identity)&&a.expected_revision===b.expected_revision&&a.expected_rpc_revision===b.expected_rpc_revision&&a.expected_instance_id===b.expected_instance_id;}
+/** restart_watchdog in the one identity shape. The review keeps its
+ * nested identity (the page checks and stores it); only the call is flat. */
+export function restartCallArgs(args:WatchdogRestartArgs){return {...args.identity,expected_revision:args.expected_revision,expected_rpc_revision:args.expected_rpc_revision,expected_instance_id:args.expected_instance_id};}
+export function validRestartArgs(args:WatchdogRestartArgs,identity:WatchdogIdentity):boolean {return sameIdentity(args.identity,identity)&&opaqueDigest(args.expected_revision)&&opaqueDigest(args.expected_rpc_revision)&&/^[0-9a-f]{32}$/i.test(args.expected_instance_id);}
+export function watchdogHealthy(value:ControlledWatchdogSettings|null,identity:WatchdogIdentity):boolean {
+ if(!value||!matchesWatchdogScope(value,identity)||!value.configured||!value.scope_configured||!value.healthy||value.process!=='live'||value.application!=='applied'||!value.desired_revision||value.desired_revision!==value.applied_revision)return false;
+ const c=value.cycle;
+ return !!c&&c.healthy&&!c.error&&!!c.process_start&&c.pid>0&&c.config_digest===value.desired_revision&&!!c.scopes?.some(s=>sameRuntime(s,value.scope));
+}
+export function watchdogStatus(value:ControlledWatchdogSettings|null,identity:WatchdogIdentity):string {
+ if(watchdogHealthy(value,identity))return 'Healthy cycle verified';
+ if(value&&matchesWatchdogScope(value,identity)&&value.cycle_healthy&&value.process==='live')return 'Healthy cycle observed · Saved settings unverified';
+ return value?.process==='stopped'?'Process stopped · Protection unverified':'Protection unverified';
+}
+export type ProtectionState='on'|'restart'|'off'|'unverified';
+/** Plain relative time for the last check. */
+export function timeAgo(unix:number,nowMs=Date.now()):string {
+ const s=Math.max(0,Math.round(nowMs/1000-unix));
+ if(s<60)return 'just now';const m=Math.round(s/60);if(m<60)return `${m} minute${m===1?'':'s'} ago`;const h=Math.round(m/60);if(h<48)return `${h} hour${h===1?'':'s'} ago`;return new Date(unix*1000).toLocaleDateString();
+}
+/** X3: on / on-but-restart / off / unverified. Health stays the strict watchdogHealthy() verdict; nothing is inferred from a file. */
+export function protectionState(value:ControlledWatchdogSettings|null,identity:WatchdogIdentity):ProtectionState {
+ if(!value||!matchesWatchdogScope(value,identity))return 'unverified';
+ if(value.process==='live'&&(value.rpc_settings?.status==='restart_required'||!!value.restart?.resuming||(value.configured&&value.application!=='applied')))return 'restart';
+ if(watchdogHealthy(value,identity))return 'on';
+ if(value.process==='stopped')return 'off';
+ return 'unverified';
+}
+export function protectionLine(state:ProtectionState,value:ControlledWatchdogSettings|null,nowMs=Date.now()):string {
+ switch(state){
+  case 'on':return `Protection is on. Last check ${value?.cycle?timeAgo(value.cycle.observed_unix,nowMs):'unavailable'}.`;
+  case 'restart':return 'Protection is on, but settings changed; restart to apply.';
+  case 'off':return 'Protection is off.';
+  default:return 'Protection couldn’t be verified.';
+ }
+}
+/** The reason shown next to protection actions that wait for a fresh status. */
+export const WAITING_FOR_FRESH_STATUS='Waiting for a fresh protection status.';
+export function protectionPrimary(state:ProtectionState):string|null {
+ return state==='restart'?'Restart protection':state==='off'?'Turn on protection':state==='unverified'?'Check again':null;
+}
+export function makeRestartReview(value:ControlledWatchdogSettings,identity:WatchdogIdentity):RestartReview {
+ const args=value.restart?.review,c=value.cycle,rpc=value.rpc_settings;
+ if(!matchesWatchdogScope(value,identity)||!value.restart?.available||!args||!validRestartArgs(args,identity)||!rpc||rpc.status==='unavailable'||rpc.current_revision!==args.expected_rpc_revision||!value.settings||!c?.process_start||!c.scopes?.some(s=>sameRuntime(s,value.scope))||!value.covered_safes.some(s=>s.name===identity.safe&&s.safe.toLowerCase()===identity.expected_safe.toLowerCase()&&s.module.toLowerCase()===value.scope.module.toLowerCase()))throw new Error('The exact restart review is unavailable. Refresh current process and scope evidence.');
+ if(!value.restart.resuming&&value.desired_revision!==args.expected_revision)throw new Error('Saved settings changed. Refresh before reviewing restart.');
+ return structuredClone({version:1,args,scope:value.scope,coverage:value.covered_safes,settings:value.settings,scopes:c.scopes,oldProcess:{pid:c.pid,start:c.process_start},oldCycleUnix:c.observed_unix,affectedChains:rpc.affected_chains.filter(safeChain),attempted:!!value.restart.resuming,phase:value.restart.resuming?'unknown':'review'});
+}
+export function restartVerified(value:ControlledWatchdogSettings|null,review:RestartReview):boolean {
+ if(!review.attempted||!watchdogHealthy(value,review.args.identity)||!value||!sameRuntime(value.scope,review.scope)||coveredKey(value.covered_safes)!==coveredKey(review.coverage)||settingsKey(value.settings)!==settingsKey(review.settings)||runtimeKey(value.cycle!.scopes!)!==runtimeKey(review.scopes)||value.rpc_settings?.status!=='matches'||value.rpc_settings.current_revision!==review.args.expected_rpc_revision)return false;
+ const c=value.cycle!;
+ if(c.pid===review.oldProcess.pid&&c.process_start===review.oldProcess.start||c.observed_unix<review.oldCycleUnix)return false;
+ return !review.target||(c.pid===review.target.pid&&(!review.target.start||c.process_start===review.target.start)&&(!review.target.digest||c.config_digest===review.target.digest));
+}
+export const restartStorageKey=(identity:WatchdogIdentity)=>`orbit:watchdog-restart:${encodeURIComponent(identity.safe)}:${identity.expected_chain_id}:${identity.expected_safe.toLowerCase()}`;
+export function readRestartReview(storage:Pick<Storage,'getItem'>,identity:WatchdogIdentity):RestartReview|null {
+ const raw=storage.getItem(restartStorageKey(identity));if(!raw)return null;
+ try{const r=JSON.parse(raw) as RestartReview;if(r.version!==1||!r.attempted||!validRestartArgs(r.args,identity)||r.scope.safe.toLowerCase()!==identity.expected_safe.toLowerCase()||r.scope.chain_id!==identity.expected_chain_id||!Array.isArray(r.coverage)||!r.coverage.length||!Array.isArray(r.scopes)||!r.scopes.some(s=>sameRuntime(s,r.scope))||!r.settings||!r.oldProcess.start||!Number.isInteger(r.oldProcess.pid)||r.oldProcess.pid<=0||!Number.isFinite(r.oldCycleUnix)||!['unknown','stop_pending','checking'].includes(r.phase)||!Array.isArray(r.affectedChains))throw new Error('invalid');return r;}catch{throw new Error('The saved restart reference could not be verified. Refresh status before choosing recovery.');}
+}
+export function persistRestartReview(storage:Pick<Storage,'setItem'>,review:RestartReview):void {
+ // Only reviewed identities, hashes, public scopes and local numeric settings; no endpoints or key material.
+ storage.setItem(restartStorageKey(review.args.identity),JSON.stringify(review));
+}
+async function readWatchdog(identity:WatchdogIdentity):Promise<ControlledWatchdogSettings> {const value=await getWatchdogSettings(identity) as ControlledWatchdogSettings;if(!matchesWatchdogScope(value,identity))throw new Error('Watchdog scope changed. Refresh the selected wallet.');return value;}
+export function requireRestartPreflight(value:ControlledWatchdogSettings,review:RestartReview):void {
+ if(!matchesWatchdogScope(value,review.args.identity)||!sameRuntime(value.scope,review.scope)||coveredKey(value.covered_safes)!==coveredKey(review.coverage)||settingsKey(value.settings)!==settingsKey(review.settings)||value.rpc_settings?.current_revision!==review.args.expected_rpc_revision||value.rpc_settings.status==='unavailable')throw new Error('Scope, monitoring settings or network connection settings changed. Review the current state before continuing.');
+ if(!review.attempted&&(!value.restart?.available||!value.restart.review||!sameRestartArgs(value.restart.review,review.args)))throw new Error('The process or saved revision changed since review. Open a new restart review.');
+ // After dispatch keep the original args even if the replacement now exposes a new instance.
+}
+export async function sendReviewedRestart(review:RestartReview,beforeSend:(attempt:RestartReview)=>void,valid=()=>true):Promise<{review:RestartReview;current?:ControlledWatchdogSettings}> {
+ const fresh=await readWatchdog(review.args.identity);if(!valid())throw new Error('The selected wallet changed.');
+ if(restartVerified(fresh,review))return {review:{...review,phase:'verified'},current:fresh};
+ requireRestartPreflight(fresh,review);
+ const attempted:RestartReview={...review,attempted:true,phase:'unknown'};beforeSend(attempted);if(!valid())throw new Error('The selected wallet changed.');
+ const result=await consoleCall<RestartResult>('restart_watchdog',restartCallArgs(review.args));if(!valid())throw new Error('The selected wallet changed.');
+ if(result.identity&&!sameIdentity(result.identity,review.args.identity)||result.scope&&!sameRuntime(result.scope,review.scope))throw new Error('The restart response belongs to another scope. Keep the original reference and check status.');
+ if(result.status==='stop_pending'){
+  if(result.completion_confirmed!==false)throw new Error('The pending restart response is inconsistent. Check status before continuing.');
+  return {review:{...attempted,phase:'stop_pending'}};
+ }
+ const c=result.cycle;
+ const target=c&&Number.isInteger(c.pid)&&c.pid>0&&c.process_start&&opaqueDigest(c.config_digest)?{pid:c.pid,start:c.process_start,digest:c.config_digest}:Number.isInteger(result.pid)&&result.pid!>0?{pid:result.pid!}:review.target;
+ return {review:{...attempted,phase:'checking',...(target?{target}:{})}};
+}
+export function recoveryStillMatches(fresh:ControlledWatchdogSettings,reviewed:ControlledWatchdogSettings,identity:WatchdogIdentity):boolean {
+ return matchesWatchdogScope(fresh,identity)&&fresh.process==='stopped'&&fresh.restart?.available===false&&sameRuntime(fresh.scope,reviewed.scope)&&fresh.desired_revision===reviewed.desired_revision&&fresh.rpc_settings?.current_revision===reviewed.rpc_settings?.current_revision&&coveredKey(fresh.covered_safes)===coveredKey(reviewed.covered_safes)&&settingsKey(fresh.settings)===settingsKey(reviewed.settings);
+}
+export function RestartReviewView({review,current,busy,onRestart,onRefresh,onClose,onRecovery}:{review:RestartReview;current:ControlledWatchdogSettings|null;busy:boolean;onRestart:()=>void;onRefresh:()=>void;onClose:()=>void;onRecovery?:()=>void}) {
+ const verified=restartVerified(current,review),canRecover=current?.process==='stopped'&&current.restart?.available===false;
+ const waiting=review.attempted&&!verified;
+ return <section className="card" data-restart-review>
+  <h4>{verified?'Protection restarted.':waiting?'Restarting…':'Restart protection?'}</h4>
+  <p>{verified?'The new settings are in force for all covered wallets.':'Restarting applies the new network settings to all covered wallets. Your history is kept.'}</p>
+  {waiting&&<p role="status">{review.phase==='stop_pending'?'The old process is finishing what it was doing. This can take a moment.':review.phase==='unknown'?'We couldn’t tell whether the restart went through. Check again before retrying.':'Waiting for the new process to report its first check.'}</p>}
+  <div className="actions">{!verified&&<button className="primary" disabled={busy} onClick={onRestart}>{review.attempted?'Retry':'Restart'}</button>}{(!review.attempted||verified)&&<button disabled={busy} onClick={onClose}>{verified?'Close':'Cancel'}</button>}{waiting&&<button disabled={busy} onClick={onRefresh}>Check again</button>}{canRecover&&onRecovery&&<button disabled={busy} onClick={onRecovery}>Turn on protection instead</button>}</div>
+  <section aria-label="Affected wallets">
+   <ul>{review.coverage.map(s=><li key={`${s.name}:${s.chain}:${s.safe}`}><strong>{s.name}</strong> · {chainName(s.chain)}<Address value={s.safe} label="Wallet" chain={s.chain}/></li>)}</ul>
+   <p>Network settings that change: {review.affectedChains.length?review.affectedChains.filter(safeChain).map(chainName).join(', '):'none'}.</p>
+  </section>
+ </section>;
+}
+export function WatchdogPanel({identity,signedPolicy}:{identity:WatchdogIdentity;signedPolicy?:ReactNode}) {
+ return <WatchdogSession key={`${identity.safe}:${identity.expected_chain_id}:${identity.expected_safe.toLowerCase()}`} identity={identity} signedPolicy={signedPolicy}/>;
+}
+function WatchdogSession({identity,signedPolicy}:{identity:WatchdogIdentity;signedPolicy?:ReactNode}) {
+ // M8 (16 Nov review): a failed background read keeps the last good status (and the form being edited); a good read clears it.
+ const [pollFailed,setPollFailed]=useState(false);
+ const [status,setStatus]=useState<ControlledWatchdogSettings|null>(null),[draft,setDraft]=useState<WatchdogLocalSettings|null>(null),[error,setError]=useState<string|null>(null),[busy,setBusy]=useState(false),[refresh,setRefresh]=useState(0),[restart,setRestart]=useState<RestartReview|null>(null),[storageBlocked,setStorageBlocked]=useState(false),[recovery,setRecovery]=useState<ControlledWatchdogSettings|null>(null);
+ const operation=useRef(new ScopedOperation()).current;operation.select(restartStorageKey(identity));
+ const alive=useRef(true),readSequence=useRef(0),restartRef=useRef<RestartReview|null>(null);
+ useEffect(()=>{alive.current=true;return()=>{alive.current=false;readSequence.current++;operation.invalidate();};},[operation]);
+ const remember=(value:RestartReview|null,persist=false)=>{
+  if(persist&&value)persistRestartReview(sessionStorage,value);
+  restartRef.current=value;setRestart(value);
+ };
+ const adopt=(value:ControlledWatchdogSettings)=>{
+  setStatus(value);const saved=restartRef.current;
+  if(saved&&restartVerified(value,saved)){sessionStorage.removeItem(restartStorageKey(identity));remember({...saved,phase:'verified'});}
+  else if(!saved&&value.restart?.resuming){try{remember(makeRestartReview(value,identity));}catch{/* Render unavailable status; no inferred restart. */}}
+ };
+ const refreshStatus=async()=>{const sequence=++readSequence.current;const value=await readWatchdog(identity);if(alive.current&&sequence===readSequence.current)adopt(value);return value;};
+ useEffect(()=>{try{remember(readRestartReview(sessionStorage,identity));}catch(e){setStorageBlocked(true);setError((e as Error).message);}},[]);
+ useEffect(()=>{let stopped=false,timer:ReturnType<typeof setTimeout>;const tick=async()=>{try{await refreshStatus();if(!stopped&&alive.current)setPollFailed(false);}catch{if(!stopped&&alive.current)setPollFailed(true);}if(!stopped)timer=setTimeout(()=>void tick(),5000);};void tick();return()=>{stopped=true;clearTimeout(timer);readSequence.current++;};},[refresh]);
+ const [needsGas,setNeedsGas]=useState<{words:string;plan:TopUpPlan|null}|null>(null);
+ const current=status&&matchesWatchdogScope(status,identity)?status:null,pending=!!restart?.attempted&&restart.phase!=='verified';
+ const run=async(task:(valid:()=>boolean)=>Promise<void>)=>{const ticket=operation.begin();if(!ticket)return;setBusy(true);setError(null);try{await task(()=>alive.current&&operation.valid(ticket));}catch(e){if(operation.valid(ticket))setError(safeWatchdogText((e as Error).message));}finally{if(operation.finish(ticket))setBusy(false);}};
+ const act=(kind:'apply'|'prepare')=>run(async valid=>{
+  if(!current||pollFailed||pending||storageBlocked)return;
+  if(kind==='apply'){
+   if(!draft||!current.desired_revision)throw new Error('Settings changed. Refresh before applying.');
+   const value=await applyWatchdogSettings(identity,current.desired_revision,draft);if(!valid())return;
+   if(!matchesWatchdogScope(value,identity))throw new Error('Watchdog scope changed. Refresh before continuing.');setDraft(null);setStatus(null);
+  }else{
+   const answer=await consoleCall<{status?:string;owner_words?:string;protection_plan?:TopUpPlan|null}>('prepare_watchdog',identity);if(!valid())return;
+   // Final server L2: the guardian needs gas. Orbit's words and its plan's top-up, approved here; nothing was started.
+   if(answer?.status==='needs_gas'&&typeof answer.owner_words==='string'){setNeedsGas({words:answer.owner_words,plan:answer.protection_plan??null});return;}
+   setNeedsGas(null);setStatus(null);
+  }
+  await refreshStatus();
+ });
+ const restartAction=()=>run(async valid=>{
+  const original=restartRef.current;if(!original||storageBlocked||pollFailed)return;
+  const result=await sendReviewedRestart(original,value=>remember(value,true),valid);if(!valid())return;
+  if(result.review.phase==='verified'){sessionStorage.removeItem(restartStorageKey(identity));remember(result.review);if(result.current)adopt(result.current);}
+  else{remember(result.review,true);await refreshStatus();}
+ });
+ const openRestart=()=>{try{if(!current)return;remember(makeRestartReview(current,identity));setDraft(null);setError(null);}catch(e){setError((e as Error).message);}};
+ const recover=()=>run(async valid=>{
+  if(!recovery)return;const fresh=await readWatchdog(identity);if(!valid())return;
+  if(!recoveryStillMatches(fresh,recovery,identity))throw new Error('Stopped-process recovery changed. Review the current settings again.');
+  // Explicit recovery supersedes an obsolete restart only after a positively stopped read.
+  sessionStorage.removeItem(restartStorageKey(identity));remember(null);setStorageBlocked(false);setRecovery(null);
+  await consoleCall('prepare_watchdog',identity);if(valid()){setStatus(null);await refreshStatus();}
+ });
+ // While reads fail (including the very first one) the one primary is "Check again", always enabled; the
+ // last status's own action (Restart / Turn on) never shows over a status that can't be verified.
+ const state=protectionState(current,identity),primary=!restart&&!recovery&&!storageBlocked&&(current||error||pollFailed)?protectionPrimary(current&&!pollFailed?state:'unverified'):null;
+ const onPrimary=()=>{if(!current||pollFailed){setRefresh(n=>n+1);return;}if(state==='restart')openRestart();else void act('prepare');};
+ const primaryEnabled=!busy&&(pollFailed||((state!=='restart'||!!current?.restart?.available)&&!pending));
+ // Actions that change protection wait for a fresh status, and say so; no silent dead buttons.
+ const waitingNote=pollFailed?<p className="small muted" data-waiting-fresh>{WAITING_FOR_FRESH_STATUS}</p>:null;
+ return <section className="network-settings">{/* Final run C4: the card above already names the wallet and its network; no second heading or internal name. */}
+  <div className="pr-head"><button disabled={busy} onClick={()=>setRefresh(n=>n+1)}>Refresh</button></div>{/* M8 (security review): a failed refresh never leaves the last status reading as current; the form stays editable. */}
+  <p role="status">{current&&!pollFailed?protectionLine(state,current):error||pollFailed?protectionLine('unverified',null):'Reading protection status…'}</p>
+  {(error||pollFailed)&&<Trouble sentence="Something didn’t go through. Check again."/>}
+  {needsGas?<ProtectionTopUp key={needsGas.plan?.revision??'none'} identity={identity} words={needsGas.words} plan={needsGas.plan} onDone={()=>{setNeedsGas(null);setStatus(null);setRefresh(n=>n+1);}} onCheck={()=>void act('prepare')}/>
+   :primary&&<div className="actions"><button className="primary" disabled={!primaryEnabled} onClick={onPrimary}>{busy?'Checking…':primary}</button></div>}
+  {current&&<>
+   {state==='restart'&&!current.restart?.available&&current.restart?.reason&&<p className="small muted">{safeWatchdogText(current.restart.reason)}</p>}
+   {restart&&waitingNote}{restart&&<RestartReviewView review={restart} current={current} busy={busy||storageBlocked||pollFailed} onRestart={()=>void restartAction()} onRefresh={()=>setRefresh(n=>n+1)} onClose={()=>remember(null)} onRecovery={()=>setRecovery(current)}/>}
+   {storageBlocked&&current.process==='stopped'&&current.restart?.available===false&&!recovery&&<div className="actions"><button className="primary" disabled={busy} onClick={()=>setRecovery(current)}>Turn on protection</button></div>}
+   {recovery&&<section className="card" data-recovery-review><h4>Turn protection back on?</h4><p>The previous process has stopped. Starting again uses the current settings for all covered wallets. Your history is kept.</p><div className="actions"><button className="primary" disabled={busy} onClick={()=>void recover()}>Turn on protection</button><button disabled={busy} onClick={()=>setRecovery(null)}>Cancel</button></div><section aria-label="Affected wallets"><ul>{recovery.covered_safes.map(s=><li key={`${s.name}:${s.chain}`}><strong>{s.name}</strong> · {chainName(s.chain)}<Address value={s.safe} label="Wallet" chain={s.chain}/></li>)}</ul><p>Network settings that change: {recovery.rpc_settings?.affected_chains.filter(safeChain).map(chainName).join(', ')||'none'}. Protection counts as on only after a fresh matching check.</p></section></section>}
+   {/* rc.30 (Product): this is the page whose job is telling someone whether
+       they are protected, and this card had no control and no consequence —
+       only a sentence and the raw text. Both are what the reader needs. */}
+   {/* Final run L2: "stays on" only while protection is on; otherwise the status line above says what it is. */}
+   {current.cycle?.error&&state==='on'&&!pollFailed&&<Trouble sentence="The last check reported a problem. Protection stays on and keeps checking; this one check didn’t complete." primary={{label:'Check again',onClick:()=>setRefresh(n=>n+1)}}/>}
+   <details className="advanced"><summary>Advanced settings</summary><p className="small">Applies to all covered wallets. Signed policy and on-chain controls remain separate.</p>
+    {current.settings&&!draft&&<><dl className="readable-details"><div><dt>Polling interval</dt><dd>{current.settings.poll_interval_s} seconds</dd></div><div><dt>Strike threshold</dt><dd>{current.settings.bleed_threshold} of allowed loss</dd></div><div><dt>Detection window</dt><dd>{current.settings.window_cooldown_multiple} × instruction cooldown</dd></div><div><dt>Strikes to trip</dt><dd>{current.settings.max_bleeding_actions}</dd></div><div><dt>Absolute loss limit</dt><dd>{current.settings.max_window_loss??'No limit; the strike trigger stays active'}</dd></div></dl><button disabled={busy||pending||storageBlocked||pollFailed||!current.scope_configured} onClick={()=>{setDraft({...current.settings!});if(!restart?.attempted)remember(null);}}>Edit</button>{waitingNote}</>}
+    {draft&&<form onSubmit={e=>{e.preventDefault();void act('apply');}}>
+     {([['poll_interval_s','Polling interval (seconds)',1,60,1],['bleed_threshold','Strike threshold',0.0001,1,0.0001],['window_cooldown_multiple','Cooldown multiple',1,4294967295,1],['max_bleeding_actions','Strikes to trip',1,4294967295,1]] as const).map(([field,label,min,max,step])=><label className="field" key={field}><span>{label}</span><input required type="number" min={min} max={max} step={step} disabled={busy} value={draft[field]} onChange={e=>setDraft({...draft,[field]:Number(e.target.value)})}/></label>)}
+     <label className="field"><span>Absolute loss limit (optional)</span><input disabled={busy} inputMode="decimal" value={draft.max_window_loss??''} onChange={e=>setDraft({...draft,max_window_loss:e.target.value||null})}/></label><p className="small muted">Uses each wallet’s accounting currency. Your history is kept; protection counts as on only after a fresh matching check.</p>{waitingNote}<div className="actions"><button className="primary" disabled={busy||pending||storageBlocked||pollFailed} type="submit">{busy?'Applying…':'Apply settings'}</button><button disabled={busy} type="button" onClick={()=>setDraft(null)}>Cancel</button></div>
+    </form>}{!current.settings&&<p>Turn on protection to prepare its settings.</p>}
+   </details>
+
+  </>}{signedPolicy&&<section><h4>Your loss limits</h4>{signedPolicy}</section>}
+ </section>;
+}

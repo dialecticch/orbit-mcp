@@ -1,0 +1,6 @@
+[
+  {"address": "0x1111111111111111111111111111111111111111", "name": "orbit-signer", "validUntil": 1900000000000},
+  {"address": "0x2222222222222222222222222222222222222222", "name": "other-app", "validUntil": 1900000000000},
+  {"address": "0x3333333333333333333333333333333333333333", "name": "never-expires", "validUntil": null},
+  {"address": "0x4444444444444444444444444444444444444444", "name": "quoted-expiry", "validUntil": "1900000000000"}
+]

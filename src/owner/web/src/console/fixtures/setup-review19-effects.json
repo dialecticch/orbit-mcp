@@ -1,0 +1,271 @@
+{
+  "calls": [
+    {
+      "args": [
+        "0x00D01E0000000000000000000000000000000002"
+      ],
+      "sig": "enableModule(address)",
+      "summary": "[1] to=0x5afe000000000000000000000000000000000001: Safe.enableModule(0x00d01e0000000000000000000000000000000002) — activate the module — source: machines.base-safe.module",
+      "to": "0x5afe000000000000000000000000000000000001"
+    },
+    {
+      "args": [
+        "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+        "0x7e860098F58bBFC8648a4311b374B1D669a2bc6B",
+        "108000",
+        "0x0000000000000000000000000000000000000000",
+        "0"
+      ],
+      "sig": "setFeedRoute(address,address,uint256,address,uint256)",
+      "summary": "[2] to=0x00d01e0000000000000000000000000000000002: setFeedRoute(0x833589fcd6edb6e08f4c7c32d4f71b54bda02913, 0x7e860098f58bbfc8648a4311b374b1d669a2bc6b, 108000, 0x0000000000000000000000000000000000000000, 0) on 0x00d01e0000000000000000000000000000000002 — source: package dialectic/basic-ops-subscribe manifest set-call (declared runtime requirement)",
+      "to": "0x00d01e0000000000000000000000000000000002"
+    },
+    {
+      "args": [
+        "0x4200000000000000000000000000000000000006",
+        "0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70",
+        "4500",
+        "0x0000000000000000000000000000000000000000",
+        "0"
+      ],
+      "sig": "setFeedRoute(address,address,uint256,address,uint256)",
+      "summary": "[3] to=0x00d01e0000000000000000000000000000000002: setFeedRoute(0x4200000000000000000000000000000000000006, 0x71041dddad3595f9ced3dccfbe3d1f4b0a16bb70, 4500, 0x0000000000000000000000000000000000000000, 0) on 0x00d01e0000000000000000000000000000000002 — source: package dialectic/starter-kit manifest set-call (declared runtime requirement)",
+      "to": "0x00d01e0000000000000000000000000000000002"
+    },
+    {
+      "args": [
+        "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf",
+        "0x07DA0E54543a844a80ABE69c8A12F22B3aA59f9D",
+        "4500",
+        "0x0000000000000000000000000000000000000000",
+        "0"
+      ],
+      "sig": "setFeedRoute(address,address,uint256,address,uint256)",
+      "summary": "[4] to=0x00d01e0000000000000000000000000000000002: setFeedRoute(0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf, 0x07da0e54543a844a80abe69c8a12f22b3aa59f9d, 4500, 0x0000000000000000000000000000000000000000, 0) on 0x00d01e0000000000000000000000000000000002 — source: package dialectic/starter-kit manifest set-call (declared runtime requirement)",
+      "to": "0x00d01e0000000000000000000000000000000002"
+    },
+    {
+      "args": [
+        "0x2Ae3F1Ec7F1F5012CFEab0185bfc7aa3cf0DEc22",
+        "0xd7818272B9e248357d13057AAb0B417aF31E817d",
+        "4500",
+        "0x0000000000000000000000000000000000000000",
+        "0"
+      ],
+      "sig": "setFeedRoute(address,address,uint256,address,uint256)",
+      "summary": "[5] to=0x00d01e0000000000000000000000000000000002: setFeedRoute(0x2ae3f1ec7f1f5012cfeab0185bfc7aa3cf0dec22, 0xd7818272b9e248357d13057aab0b417af31e817d, 4500, 0x0000000000000000000000000000000000000000, 0) on 0x00d01e0000000000000000000000000000000002 — source: package dialectic/starter-kit manifest set-call (declared runtime requirement)",
+      "to": "0x00d01e0000000000000000000000000000000002"
+    },
+    {
+      "args": [
+        "0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452",
+        "0x43a5C292A453A3bF3606fa856197f09D7B74251a",
+        "108000",
+        "0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70",
+        "4500"
+      ],
+      "sig": "setFeedRoute(address,address,uint256,address,uint256)",
+      "summary": "[6] to=0x00d01e0000000000000000000000000000000002: setFeedRoute(0xc1cba3fcea344f92d9239c08c0568f6f2f0ee452, 0x43a5c292a453a3bf3606fa856197f09d7b74251a, 108000, 0x71041dddad3595f9ced3dccfbe3d1f4b0a16bb70, 4500) on 0x00d01e0000000000000000000000000000000002 — source: package dialectic/starter-kit manifest set-call (declared runtime requirement)",
+      "to": "0x00d01e0000000000000000000000000000000002"
+    },
+    {
+      "args": [
+        "0x0e7A000000000000000000000000000000000003"
+      ],
+      "sig": "addOperator(address)",
+      "summary": "[7] to=0x00d01e0000000000000000000000000000000002: addOperator(0x0e7a000000000000000000000000000000000003) — source: machines.base-safe operator config / signer keystore",
+      "to": "0x00d01e0000000000000000000000000000000002"
+    },
+    {
+      "args": [
+        "0x6a4D000000000000000000000000000000000004"
+      ],
+      "sig": "addGuardian(address)",
+      "summary": "[8] to=0x00d01e0000000000000000000000000000000002: addGuardian(0x6a4d000000000000000000000000000000000004) — source: the public address recorded in Orbit's guardian keystore",
+      "to": "0x00d01e0000000000000000000000000000000002"
+    },
+    {
+      "args": [
+        "1",
+        "0x6131B5fae19EA4f9D964eAc0408E4408b66337b5",
+        "0x6131B5fae19EA4f9D964eAc0408E4408b66337b5"
+      ],
+      "sig": "setSwapperTargets(uint16,address,address)",
+      "summary": "[9] to=0x00d01e0000000000000000000000000000000002: setSwapperTargets(1, 0x6131b5fae19ea4f9d964eac0408e4408b66337b5, 0x6131b5fae19ea4f9d964eac0408e4408b66337b5) on 0x00d01e0000000000000000000000000000000002 — source: package dialectic/starter-kit manifest set-call (declared runtime requirement)",
+      "to": "0x00d01e0000000000000000000000000000000002"
+    },
+    {
+      "args": [
+        "50"
+      ],
+      "sig": "setMaxPositionIncreaseLossBps(uint256)",
+      "summary": "[10] to=0x00d01e0000000000000000000000000000000002: setMaxPositionIncreaseLossBps(uint256) — position_increase loss cap → 50 bps (0.5%). A fresh module ships this at 0, which tolerates no loss and reverts every affected action; compose_root reads it from chain, so it must be set for composition to succeed. REVIEW THIS VALUE before signing — it bounds how much slippage the agent may realize per action.",
+      "to": "0x00d01e0000000000000000000000000000000002"
+    },
+    {
+      "args": [
+        "50"
+      ],
+      "sig": "setMaxPositionDecreaseLossBps(uint256)",
+      "summary": "[11] to=0x00d01e0000000000000000000000000000000002: setMaxPositionDecreaseLossBps(uint256) — position_decrease loss cap → 50 bps (0.5%). A fresh module ships this at 0, which tolerates no loss and reverts every affected action; compose_root reads it from chain, so it must be set for composition to succeed. REVIEW THIS VALUE before signing — it bounds how much slippage the agent may realize per action.",
+      "to": "0x00d01e0000000000000000000000000000000002"
+    },
+    {
+      "args": [
+        "50"
+      ],
+      "sig": "setMaxSwapLossBps(uint256)",
+      "summary": "[12] to=0x00d01e0000000000000000000000000000000002: setMaxSwapLossBps(uint256) — swap loss cap → 50 bps (0.5%). A fresh module ships this at 0, which tolerates no loss and reverts every affected action; compose_root reads it from chain, so it must be set for composition to succeed. REVIEW THIS VALUE before signing — it bounds how much slippage the agent may realize per action.",
+      "to": "0x00d01e0000000000000000000000000000000002"
+    },
+    {
+      "args": [
+        "1",
+        "0x5aFE000000000000000000000000000000000001"
+      ],
+      "sig": "addRecipient(uint256,address)",
+      "summary": "[13] to=0x00d01e0000000000000000000000000000000002: addRecipient(1, 0x5afe000000000000000000000000000000000001) — source: machines.base-safe.bridge_intents or a package bridge lane (recipient resolution: explicit > dest machine safe > own safe). Whitelisting is per DESTINATION, not per bridge — one call serves every bridge to this chain",
+      "to": "0x00d01e0000000000000000000000000000000002"
+    },
+    {
+      "args": [
+        "999",
+        "0x5aFE000000000000000000000000000000000001"
+      ],
+      "sig": "addRecipient(uint256,address)",
+      "summary": "[14] to=0x00d01e0000000000000000000000000000000002: addRecipient(999, 0x5afe000000000000000000000000000000000001) — source: machines.base-safe.bridge_intents or a package bridge lane (recipient resolution: explicit > dest machine safe > own safe). Whitelisting is per DESTINATION, not per bridge — one call serves every bridge to this chain",
+      "to": "0x00d01e0000000000000000000000000000000002"
+    },
+    {
+      "args": [
+        "1",
+        "3"
+      ],
+      "protocol": "Across v4",
+      "sig": "setMaxBridgeLossBps(uint16,uint256)",
+      "summary": "[15] to=0x00d01e0000000000000000000000000000000002: setMaxBridgeLossBps(1, 3) — bridgeId 1 (Across v4) — source: curator_suggested. curator suggests 3bps (0x4200000000000000000000000000000000000006≥2). Sized for bridges at or above 2 0x4200000000000000000000000000000000000006 — SMALLER transfers will be REFUSED by the module, because a bps cap is a rate and bridge costs are largely flat. Override wider before signing (edit the value in the Tx Builder, or ask for a specific cap) if you intend small transfers.",
+      "to": "0x00d01e0000000000000000000000000000000002"
+    },
+    {
+      "args": [
+        "3",
+        "1"
+      ],
+      "protocol": "Circle CCTP v2",
+      "sig": "setMaxBridgeLossBps(uint16,uint256)",
+      "summary": "[16] to=0x00d01e0000000000000000000000000000000002: setMaxBridgeLossBps(3, 1) — bridgeId 3 (Circle CCTP v2) — source: curator_suggested. curator suggests 1bps (0x833589fcd6edb6e08f4c7c32d4f71b54bda02913≥1000). Sized for bridges at or above 1000 0x833589fcd6edb6e08f4c7c32d4f71b54bda02913 — SMALLER transfers will be REFUSED by the module, because a bps cap is a rate and bridge costs are largely flat. Override wider before signing (edit the value in the Tx Builder, or ask for a specific cap) if you intend small transfers.",
+      "to": "0x00d01e0000000000000000000000000000000002"
+    },
+    {
+      "args": [
+        "0xaae3035d1d71100de8e74733b81f62e82758c78d96b35f296953cb58a0a2f63f"
+      ],
+      "sig": "setAllowedInstrRoot(bytes32)",
+      "summary": "[17] to=0x00d01e0000000000000000000000000000000002: setAllowedInstrRoot(0xaae3035d1d71100de8e74733b81f62e82758c78d96b35f296953cb58a0a2f63f) — INSTALL the first instruction root (the on-chain root is zero, so this is installation, not rotation) — source: the composed rootfile. Deliberately the LAST call: everything it authorizes is configured by the calls before it",
+      "to": "0x00d01e0000000000000000000000000000000002"
+    }
+  ],
+  "guardian": "0x6a4d000000000000000000000000000000000004",
+  "operator": "0x0e7a000000000000000000000000000000000003",
+  "packages": [
+    {
+      "id": "dialectic/basic-ops-subscribe",
+      "name": "Subscription Payment Rail",
+      "version": "0.2.4"
+    },
+    {
+      "id": "dialectic/erc20-transfers",
+      "name": "ERC20 Transfers",
+      "version": "0.1.1"
+    },
+    {
+      "id": "dialectic/gas-top-up",
+      "name": "Gas Top Up",
+      "version": "0.1.3"
+    },
+    {
+      "id": "dialectic/starter-kit",
+      "name": "Starter Kit",
+      "version": "0.9.4"
+    }
+  ],
+  "permissions": [
+    {
+      "description": "Subscription — basic",
+      "group_id": "0",
+      "instruction_key": "approve",
+      "position_id": "1001",
+      "position_tokens": [],
+      "source": "package:dialectic/basic-ops-subscribe",
+      "tags": [],
+      "vars": {
+        "amount": "2000",
+        "label": "Subscription — basic",
+        "spender": "0x4f9503ca72a22785832fef0ecc91e8c77770a388",
+        "token_address": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+    },
+    {
+      "description": "Subscription — pro",
+      "group_id": "0",
+      "instruction_key": "approve",
+      "position_id": "1002",
+      "position_tokens": [],
+      "source": "package:dialectic/basic-ops-subscribe",
+      "tags": [],
+      "vars": {
+        "amount": "20000",
+        "label": "Subscription — pro",
+        "spender": "0x542fb86d43a18455578001293f01c8ac22b28463",
+        "token_address": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      }
+    },
+    {
+      "description": "Gas Top Up — operator",
+      "group_id": "0",
+      "instruction_key": "gas-top-up",
+      "position_id": "1101",
+      "position_tokens": [],
+      "source": "package:dialectic/gas-top-up",
+      "tags": [],
+      "vars": {
+        "amount": "500000000000000",
+        "label": "Gas Top Up — operator",
+        "to": "${config.operator_address}",
+        "unwrap_forwarder": "0x99a4a565979d6528ab31c9708e2aba92a69107cf",
+        "wrapped_native_address": "0x4200000000000000000000000000000000000006"
+      }
+    },
+    {
+      "description": "Gas Top Up — guardian",
+      "group_id": "0",
+      "instruction_key": "gas-top-up",
+      "position_id": "1102",
+      "position_tokens": [],
+      "source": "package:dialectic/gas-top-up",
+      "tags": [],
+      "vars": {
+        "amount": "250000000000000",
+        "label": "Gas Top Up — guardian",
+        "to": "${config.guardian_address}",
+        "unwrap_forwarder": "0x99a4a565979d6528ab31c9708e2aba92a69107cf",
+        "wrapped_native_address": "0x4200000000000000000000000000000000000006"
+      }
+    },
+    {
+      "description": "ERC20 transfers: user-confirmed token 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913 → recipient 0xE0a0000000000000000000000000000000000005 on base; operator-selected repeatable amount",
+      "group_id": "58019426396005093199149927757693171293582578334197704962864805195471484944859",
+      "instruction_key": "transfer",
+      "position_id": "58019426396005093199149927757693171293582578334197704962864805195471484944859",
+      "position_tokens": [],
+      "source": "package:dialectic/erc20-transfers",
+      "tags": [],
+      "vars": {
+        "asset_address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+        "label": "erc20-allowlist-9ec75a947c10a77e6337c2b3048ffdf8e2e69bf5adc3c516d47cbfe379ceccf5",
+        "to": "0xE0a0000000000000000000000000000000000005"
+      }
+    }
+  ],
+  "module": "0x00D01E0000000000000000000000000000000002"
+}

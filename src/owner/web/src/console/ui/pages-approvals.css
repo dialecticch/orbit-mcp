@@ -1,0 +1,31 @@
+/* The older Approvals page (console/ApprovalsPage.tsx) in the new look: page head, a notice to "Changes to approve", then white
+   cards on the canvas. The tools inside keep their own markup; this only gives them the new frame. */
+.v15 .v-approvals-page { display: flex; flex-direction: column; gap: 16px; max-width: 1200px; min-width: 0; }
+.v15 .v-approvals-page .v-legacy { min-width: 0; overflow-wrap: anywhere; }
+.v15 .v-approvals-page .v-card-head + .v-card-body.v-legacy { padding-top: 4px; }
+
+/* Section titles inside the hosted tools: sentence case, the card's own size. */
+.v15 .v-approvals-page .v-legacy h2 { margin: 0 0 8px; font-size: 17px; font-weight: 500; letter-spacing: 0; text-transform: none; color: var(--v-text); }
+.v15 .v-approvals-page .v-legacy h3 { margin: 12px 0 6px; font-size: 15px; font-weight: 500; text-transform: none; letter-spacing: 0; }
+.v15 .v-approvals-page .v-legacy p { color: var(--v-text); }
+.v15 .v-approvals-page .v-legacy .muted, .v15 .v-approvals-page .v-legacy .small.muted { color: var(--v-text-2); }
+
+/* The collapsible tools read as a card title row. */
+.v15 .v-approvals-page details.advanced { margin: 0; border: 0; padding: 0; background: none; }
+.v15 .v-approvals-page details.advanced > summary { cursor: pointer; font-size: 17px; font-weight: 500; color: var(--v-text); padding: 4px 0; text-transform: none; letter-spacing: 0; list-style-position: inside; }
+.v15 .v-approvals-page details.advanced[open] > summary { margin-bottom: 12px; }
+
+/* Buttons from the older tools: the new quiet button. Several tools here each mark a primary, so none is red (one red primary
+   per screen); a primary is the strong outlined button instead. */
+.v15 .v-approvals-page .v-legacy button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 36px; padding: 0 14px; border-radius: var(--v-radius-s); border: 1px solid var(--v-line-strong); background: var(--v-surface); color: var(--v-text); font: inherit; font-size: 14px; font-weight: 500; cursor: pointer; }
+.v15 .v-approvals-page .v-legacy button:hover { background: var(--v-hover); }
+.v15 .v-approvals-page .v-legacy button.primary { border-color: var(--v-text); box-shadow: inset 0 0 0 1px var(--v-text); }
+.v15 .v-approvals-page .v-legacy button[disabled] { opacity: 0.5; cursor: default; }
+
+/* Pending proposal rows: hairline-separated rows, the action on the right. */
+.v15 .v-approvals-page .pending-preview-item { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 14px 0; border-top: 1px solid var(--v-line); background: none; border-radius: 0; }
+.v15 .v-approvals-page .pending-item-actions { flex: none; }
+
+@media (max-width: 760px) {
+  .v15 .v-approvals-page .pending-preview-item { flex-direction: column; }
+}

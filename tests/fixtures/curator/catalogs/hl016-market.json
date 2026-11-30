@@ -1,0 +1,236 @@
+{
+  "curator": {
+    "id": "dialectic",
+    "pubkey": "0x30595dc96dae0e1dbbc1c79abc4e4f69f4cf0b43",
+    "url": "https://dialectic.ch"
+  },
+  "facts_contract": "The per-version facts in this catalog (e.g. serves_feed) are a cache for filtering, never an authority. The signed manifest at each entry's manifest_url is authoritative for everything it declares, including access and entitlement. Do not make an entitlement decision from this document without first verifying its signature against a curator public key obtained out of band.",
+  "generated_at": "2026-11-27T16:06:04Z",
+  "packages": [
+    {
+      "latest": "0.2.4",
+      "package_id": "dialectic/basic-ops-subscribe",
+      "versions": [
+        {
+          "manifest_sha256": "d38b8a50ce9663b1c46799c50db329b86d4f87011f970464fa7fd25543948803",
+          "manifest_url": "packages/dialectic/basic-ops-subscribe/0.2.4/manifest.json",
+          "status": "active",
+          "version": "0.2.4"
+        }
+      ]
+    },
+    {
+      "latest": "0.11.10",
+      "package_id": "dialectic/borrow",
+      "versions": [
+        {
+          "manifest_sha256": "5a25d3b915611a7f0d586006076a415e575885ef8847acbe654b8c5aa4f9c373",
+          "manifest_url": "packages/dialectic/borrow/0.11.10/manifest.json",
+          "status": "active",
+          "version": "0.11.10"
+        }
+      ]
+    },
+    {
+      "latest": "0.10.1",
+      "package_id": "dialectic/btc-yield",
+      "versions": [
+        {
+          "manifest_sha256": "28272b71beddd5c0e3ecd399cf7fdbecd7d97555dc6c1b94822107b145256435",
+          "manifest_url": "packages/dialectic/btc-yield/0.10.1/manifest.json",
+          "status": "active",
+          "version": "0.10.1"
+        }
+      ]
+    },
+    {
+      "latest": "0.1.2",
+      "package_id": "dialectic/erc20-transfers",
+      "versions": [
+        {
+          "manifest_sha256": "967a69e22dea8294bbeb5e4d06da5420c05520a95b2519590b03a00cda85fd1e",
+          "manifest_url": "packages/dialectic/erc20-transfers/0.1.2/manifest.json",
+          "status": "active",
+          "version": "0.1.2"
+        }
+      ]
+    },
+    {
+      "latest": "0.10.0",
+      "package_id": "dialectic/eth-yield",
+      "versions": [
+        {
+          "manifest_sha256": "88a9f5adab8342bcaa575b70cbf28af669e46d83e471cbab5e6e57cc6d962af2",
+          "manifest_url": "packages/dialectic/eth-yield/0.10.0/manifest.json",
+          "status": "active",
+          "version": "0.10.0"
+        }
+      ]
+    },
+    {
+      "latest": "0.1.4",
+      "package_id": "dialectic/gas-top-up",
+      "versions": [
+        {
+          "manifest_sha256": "a197fbee8f9ae3581fd0fc58a61922bb56f37452d647ab67f7150337343c0b34",
+          "manifest_url": "packages/dialectic/gas-top-up/0.1.4/manifest.json",
+          "status": "active",
+          "version": "0.1.4"
+        }
+      ]
+    },
+    {
+      "latest": "0.10.1",
+      "package_id": "dialectic/starter-kit",
+      "versions": [
+        {
+          "manifest_sha256": "f9a426d480969728916b66b84df08be9323e77523443ed0e20d375fa35b8d6dc",
+          "manifest_url": "packages/dialectic/starter-kit/0.10.1/manifest.json",
+          "status": "active",
+          "version": "0.10.1"
+        }
+      ]
+    },
+    {
+      "latest": "0.2.0",
+      "package_id": "dialectic/tokenized-stocks",
+      "versions": [
+        {
+          "manifest_sha256": "1a40ed958776627fecb7dbb3f75f4731f7cf04f3066109c4cf3a60d4dc69fc81",
+          "manifest_url": "packages/dialectic/tokenized-stocks/0.2.0/manifest.json",
+          "status": "active",
+          "version": "0.2.0"
+        }
+      ]
+    },
+    {
+      "latest": "0.12.1",
+      "package_id": "dialectic/usd-yield",
+      "versions": [
+        {
+          "manifest_sha256": "4e17cc2bca523d358a730f4a6afe2511c18e5863e395bbce29c02b222ee114e5",
+          "manifest_url": "packages/dialectic/usd-yield/0.12.1/manifest.json",
+          "status": "active",
+          "version": "0.12.1"
+        }
+      ]
+    },
+    {
+      "latest": "0.1.6",
+      "package_id": "dialectic/hyperliquid-perps",
+      "versions": [
+        {
+          "manifest_sha256": "3e15d2deffe97d0abee712932754786a942e0062e852fd56fb33ddf03ef3a296",
+          "manifest_url": "packages/dialectic/hyperliquid-perps/0.1.4/manifest.json",
+          "status": "active",
+          "version": "0.1.4"
+        },
+        {
+          "manifest_sha256": "6661e8352b1eda0ce9d6557ea5499630641794709b8fa49528585e1a6c682a89",
+          "manifest_url": "packages/dialectic/hyperliquid-perps/0.1.5/manifest.json",
+          "status": "active",
+          "version": "0.1.5"
+        },
+        {
+          "manifest_sha256": "668b0325e8c06d6a8d21b5922b23d0a2377b184d570a8f79ec7f6321a564cbcf",
+          "manifest_url": "variants/hyperliquid-perps/0.1.6-market/manifest.json",
+          "status": "active",
+          "version": "0.1.6"
+        }
+      ]
+    }
+  ],
+  "schema_version": "1",
+  "signature": "0xc93e8adad5f6e6a9a19d606d6fde710c279b36268aa7cffb143278a3ab929f7656cd5681ec9f4af5044f9b2e1b173e6307c22fe67c2b2fab5284bf69d2cc25731c",
+  "tiers": [
+    {
+      "id": "free",
+      "perks": [
+        "A selection of USD/ETH/BTC yield opportunities",
+        "Send tokens and keep your wallets topped up with gas",
+        "Swap fee 0.20%"
+      ],
+      "rank": 0
+    },
+    {
+      "currency": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+      "decimals": 6,
+      "hub_chain": 8453,
+      "id": "basic",
+      "perks": [
+        "Everything in Free",
+        "Swap fee 0.05% instead of 0.20%",
+        "More Aave and Morpho markets and other lending venues",
+        "Stock vaults, stock tokens and gold"
+      ],
+      "rank": 1,
+      "terms": [
+        {
+          "amount": "0.0020",
+          "from_ts": 0,
+          "grace_s": 259200,
+          "period_s": 2592000,
+          "receiver": "0xae7f67ee9b8c465ace4a1ec1138faa483d93691a"
+        },
+        {
+          "amount": "0.0020",
+          "from_ts": 1786908818,
+          "grace_s": 172800,
+          "period_s": 172800,
+          "receiver": "0x4f9503ca72a22785832fef0ecc91e8c77770a388"
+        },
+        {
+          "amount": "0.0020",
+          "from_ts": 1795443483,
+          "grace_s": 172800,
+          "period_s": 172800,
+          "receiver": "0x542fb86d43a18455578001293f01c8ac22b28463"
+        },
+        {
+          "amount": "0.0020",
+          "from_ts": 1795457877,
+          "grace_s": 432000,
+          "period_s": 2592000,
+          "receiver": "0x542fb86d43a18455578001293f01c8ac22b28463"
+        }
+      ]
+    },
+    {
+      "currency": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+      "decimals": 6,
+      "hub_chain": 8453,
+      "id": "pro",
+      "perks": [
+        "Everything in Basic",
+        "No swap fee",
+        "Every venue we support, including Curve and more Morpho vaults",
+        "Borrow against your holdings on Aave and Morpho",
+        "Trade BTC, ETH and HYPE on Hyperliquid"
+      ],
+      "rank": 2,
+      "terms": [
+        {
+          "amount": "0.0200",
+          "from_ts": 0,
+          "grace_s": 259200,
+          "period_s": 2592000,
+          "receiver": "0xb7444ccf1236b5df1b7820a551268e9ee420cef4"
+        },
+        {
+          "amount": "0.0200",
+          "from_ts": 1786908818,
+          "grace_s": 172800,
+          "period_s": 172800,
+          "receiver": "0x542fb86d43a18455578001293f01c8ac22b28463"
+        },
+        {
+          "amount": "0.0200",
+          "from_ts": 1795457877,
+          "grace_s": 432000,
+          "period_s": 2592000,
+          "receiver": "0x542fb86d43a18455578001293f01c8ac22b28463"
+        }
+      ]
+    }
+  ]
+}

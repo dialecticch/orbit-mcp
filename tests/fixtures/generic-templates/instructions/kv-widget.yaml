@@ -1,0 +1,6 @@
+# a made-up template that needs a per-caller key-value store, named only by
+# config: the seed answers it on Base only; elsewhere the package must
+# declare its store.
+- kind: management
+  target: "${config.key_value_store_address}"
+  caller: "${config.caliber_address}"

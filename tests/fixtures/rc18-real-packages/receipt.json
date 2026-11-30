@@ -1,0 +1,80 @@
+{
+  "source": "authenticated production distribution API, read-only",
+  "packages": [
+    {
+      "package_id": "dialectic/basic-ops-subscribe",
+      "version": "0.2.0",
+      "signer": "0xb9ff46b9f0060fb8d6f8d1eae15cdc4560f35175",
+      "integrations_ref": "MakinaHQ/makina-test-integrations@b943c5fe65ac370998a104f5d8b18fd98c46b0d4",
+      "positions": 2
+    },
+    {
+      "package_id": "dialectic/borrow",
+      "version": "0.11.7",
+      "signer": "0xb9ff46b9f0060fb8d6f8d1eae15cdc4560f35175",
+      "integrations_ref": "default",
+      "positions": 52
+    },
+    {
+      "package_id": "dialectic/btc-yield",
+      "version": "0.10.1",
+      "signer": "0xb9ff46b9f0060fb8d6f8d1eae15cdc4560f35175",
+      "integrations_ref": "default",
+      "positions": 4
+    },
+    {
+      "package_id": "dialectic/usd-yield",
+      "version": "0.12.1",
+      "signer": "0xb9ff46b9f0060fb8d6f8d1eae15cdc4560f35175",
+      "integrations_ref": "default",
+      "positions": 40
+    }
+  ],
+  "overlap": [
+    {
+      "a": "basic-ops-subscribe",
+      "b": "borrow",
+      "shared": 0,
+      "different_positions": []
+    },
+    {
+      "a": "basic-ops-subscribe",
+      "b": "btc-yield",
+      "shared": 0,
+      "different_positions": []
+    },
+    {
+      "a": "basic-ops-subscribe",
+      "b": "usd-yield",
+      "shared": 0,
+      "different_positions": []
+    },
+    {
+      "a": "borrow",
+      "b": "btc-yield",
+      "shared": 3,
+      "different_positions": []
+    },
+    {
+      "a": "borrow",
+      "b": "usd-yield",
+      "shared": 4,
+      "different_positions": []
+    },
+    {
+      "a": "btc-yield",
+      "b": "usd-yield",
+      "shared": 0,
+      "different_positions": []
+    }
+  ],
+  "production_mutations": false,
+  "migration": {
+    "package_id": "dialectic/basic-ops-subscribe",
+    "version": "0.2.1",
+    "source": "subscriber-served signed release, independently verified after all nine publication stages",
+    "sha256": "2e30e840a9b53284241ac4e34a874db8e680bf4b49ab51211e5d9f4c51d477ed",
+    "integrations_ref": "MakinaHQ/makina-test-integrations@ca1d38356b1ea6e8cd964315244e08b207cf54d7",
+    "chain_permissions_unchanged_from": "0.2.0"
+  }
+}

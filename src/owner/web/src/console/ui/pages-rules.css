@@ -1,0 +1,108 @@
+/* Rules (Agent rules, On-chain limits) and Settings. Everything is scoped to these two pages so the shared class names (.v-row,
+   .v-table) stay theirs elsewhere. */
+
+:is(.v15 .v-rules-page, .v15 .v-settings-page) { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.v15 .v-rules-page { padding: 0; max-width: none; }
+
+/* ---------- Tabs and intro ---------- */
+.v15 .v-rules-page .v-tabbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-top: 8px; }
+.v15 .v-rules-page .v-intro { margin: 0; }
+
+/* ---------- Card layout ---------- */
+.v15 .v-rules-cards { display: flex; flex-direction: column; gap: 16px; }
+.v15 .v-rules-page .v-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; align-items: stretch; }
+.v15 .v-rules-page .v-stack { display: flex; flex-direction: column; gap: 16px; }
+.v15 .v-rules-page .v-stack > .v-card { flex: 1; }
+:is(.v15 .v-rules-page, .v15 .v-settings-page) .v-card-note { padding: 0 20px 14px; margin: -6px 0 0; color: var(--v-text-2); font-size: 14px; }
+:is(.v15 .v-rules-page, .v15 .v-settings-page) .v-card-note.v-empty { padding: 4px 20px 20px; margin: 0; text-align: left; }
+
+/* ---------- Rows ---------- */
+:is(.v15 .v-rules-page, .v15 .v-settings-page) .v-rows { display: flex; flex-direction: column; margin: 0; border-top: 0; }
+:is(.v15 .v-rules-page, .v15 .v-settings-page) .v-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 20px; border-top: 1px solid var(--v-line); border-bottom: 0; min-height: 56px; font-size: 15px; }
+.v15 .v-rules-page .v-row-k { color: var(--v-text-2); }
+:is(.v15 .v-rules-page, .v15 .v-settings-page) .v-row-v { text-align: right; font-weight: 500; }
+:is(.v15 .v-rules-page, .v15 .v-settings-page) .v-row-who { min-width: 0; }
+.v15 .v-settings-page .v-row-actions { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
+.v15 .v-rules-page .v-row.is-changed .v-input { border-color: var(--v-text); box-shadow: 0 0 0 1px var(--v-text); }
+:is(.v15 .v-rules-page, .v15 .v-settings-page) .v-addr { font-size: 13px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; color: var(--v-text-2); }
+:is(.v15 .v-rules-page, .v15 .v-settings-page) a.v-addr.v-link { text-decoration-color: var(--v-line); }
+
+/* ---------- Inline editors ---------- */
+.v15 .v-rules-page .v-unit { display: inline-flex; align-items: center; gap: 6px; color: var(--v-text-2); white-space: nowrap; }
+.v15 .v-rules-page .v-input { height: 36px; padding: 0 10px; border: 1px solid var(--v-line-strong); border-radius: var(--v-radius-s); background: var(--v-surface); color: var(--v-text); font: inherit; font-size: 14px; font-variant-numeric: tabular-nums; }
+.v15 .v-rules-page input.v-input { width: 140px; text-align: right; }
+.v15 .v-rules-page select.v-input { max-width: 240px; padding: 0 8px; }
+.v15 .v-rules-page .v-input[aria-invalid="true"] { border-color: var(--v-red); box-shadow: 0 0 0 1px var(--v-red); }
+.v15 .v-rules-page td .v-unit input.v-input { width: 64px; }
+.v15 .v-rules-page td .v-unit { gap: 4px; }
+.v15 .v-rules-page .v-unit-pick { width: auto; min-width: 0; padding-right: 26px; }
+.v15 .v-rules-page .v-row-edit { display: inline-flex; flex-direction: column; align-items: flex-end; }
+.v15 .v-rules-page .v-cell-error { display: block; margin-top: 4px; font-size: 12px; color: var(--v-red-text); text-align: right; white-space: normal; }
+
+/* ---------- Help tip ---------- */
+.v15 .v-tip-wrap { position: relative; display: inline-block; }
+.v15 .v-tip { display: inline-grid; place-items: center; width: 16px; height: 16px; margin-left: 6px; padding: 0; border-radius: 50%; border: 1px solid var(--v-line-strong); background: transparent; font: inherit; font-size: 10px; line-height: 1; color: var(--v-text-2); cursor: help; vertical-align: 1px; }
+.v15 .v-tip-text { display: none; position: absolute; z-index: 10; left: 0; top: calc(100% + 6px); width: min(280px, 70vw); padding: 10px 12px; border-radius: var(--v-radius-s); background: var(--v-text); color: var(--v-canvas); font-size: 13px; line-height: 1.4; font-weight: 400; text-align: left; box-shadow: 0 8px 24px rgba(0,0,0,.12); }
+.v15 .v-tip-wrap:hover .v-tip-text, .v15 .v-tip:focus-visible + .v-tip-text, .v15 .v-tip:focus + .v-tip-text { display: block; }
+
+/* The page-wide 40px button floor is for real buttons, not tips and inline links. */
+.v15 button.v-tip, :is(.v15 .v-rules-page, .v15 .v-settings-page) button.v-link { min-height: 0; }
+.v15 button.v-tip { flex: none; box-sizing: border-box; }
+/* Your plan (the existing plan section) as a card. */
+.v15 .v-rules-page .op-home-section { background: var(--v-surface); border: 1px solid var(--v-line); border-radius: var(--v-radius); padding: 16px 20px; margin: 0; }
+.v15 .v-rules-page .op-home-section-head { border: 0; padding: 0 0 8px; margin: 0; }
+.v15 .v-rules-page .op-home-section-head h2 { text-transform: none; letter-spacing: -0.2px; font-size: 17px; font-weight: 500; color: var(--v-text); }
+
+/* ---------- Tables (one column per network, aligned across cards) ---------- */
+.v15 .v-rules-page .v-table-wrap, .v15 .v-settings-page .v-table-wrap { overflow-x: auto; }
+:is(.v15 .v-rules-page, .v15 .v-settings-page) .v-table { width: 100%; border-collapse: collapse; }
+:is(.v15 .v-rules-page, .v15 .v-settings-page) .v-table th { text-align: left; font-weight: 400; font-size: 13px; color: var(--v-text-2); padding: 10px 20px; border-bottom: 1px solid var(--v-line); }
+:is(.v15 .v-rules-page, .v15 .v-settings-page) .v-table thead th { white-space: nowrap; }
+:is(.v15 .v-rules-page, .v15 .v-settings-page) .v-table td, .v15 .v-rules-page .v-table tbody th { padding: 12px 20px; border-bottom: 1px solid var(--v-line); vertical-align: middle; }
+.v15 .v-rules-page .v-table tbody th { font-size: 15px; color: var(--v-text); }
+:is(.v15 .v-rules-page, .v15 .v-settings-page) .v-table tr:last-child td, .v15 .v-rules-page .v-table tr:last-child th { border-bottom: 0; }
+:is(.v15 .v-rules-page, .v15 .v-settings-page) .v-table .r { text-align: right; }
+.v15 .v-rules-page .v-table thead .r .v-net { justify-content: flex-end; }
+.v15 .v-rules-page .v-netcols { table-layout: fixed; }
+.v15 .v-rules-page .v-where th:first-child { width: 160px; }
+.v15 .v-rules-page .v-netcols .v-col-label { width: 37%; }
+.v15 .v-rules-page .v-netcols td.is-changed { font-weight: 500; }
+.v15 .v-rules-page .v-netcols td.is-changed .v-input { border-color: var(--v-text); box-shadow: 0 0 0 1px var(--v-text); }
+.v15 .v-rules-page .v-netcols input.v-input { width: 90px; height: 32px; padding: 0 8px; }
+.v15 .v-rules-page .v-netcols .v-addr { display: block; }
+.v15 .v-rules-page .v-cell-note { text-align: center; color: var(--v-text-2); font-size: 14px; background: var(--v-sunken); }
+.v15 .v-rules-page .v-chips, .v15 .v-rules-page .v-chips { display: inline-flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+.v15 .v-rules-page .v-chip { display: inline-flex; align-items: center; height: 26px; padding: 0 10px; border-radius: 13px; border: 1px solid var(--v-line); font-size: 13px; }
+.v15 .v-rules-page .v-change-links { display: flex; flex-wrap: wrap; gap: 4px; justify-content: flex-end; }
+
+/* ---------- Settings: subnav and panes ---------- */
+.v15 .v-settings-page .v-settings { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 32px; align-items: start; margin-top: 8px; }
+.v15 .v-settings-page .v-subnav { display: flex; flex-direction: column; gap: 2px; position: sticky; top: 92px; margin: 0; padding: 0; border: 0; background: none; overflow: visible; }
+.v15 .v-settings-page .v-subnav button { display: block; width: 100%; padding: 8px 12px; border: 0; border-radius: var(--v-radius-s); background: none; color: var(--v-text-2); font: inherit; font-size: 14px; text-align: left; cursor: pointer; white-space: nowrap; min-height: 0; box-shadow: none; }
+.v15 .v-settings-page .v-subnav button:hover { background: var(--v-hover); color: var(--v-text); }
+.v15 .v-settings-page .v-subnav button[aria-current="page"] { background: var(--v-surface); color: var(--v-text); box-shadow: inset 0 0 0 1px var(--v-line); font-weight: 500; }
+.v15 .v-settings-page .v-settings-panes, .v15 .v-settings-page .v-settings-stack { display: flex; flex-direction: column; gap: 24px; min-width: 0; }
+.v15 .v-settings-page .v-nowrap { white-space: nowrap; }
+/* The existing panels hosted inside a card keep their own layout; give them room. */
+.v15 .v-settings-page .v-legacy { min-width: 0; overflow-wrap: anywhere; }
+.v15 .v-settings-page .v-card-body.v-legacy { padding-top: 4px; }
+
+@media (max-width: 1100px) {
+  .v15 .v-rules-page .v-pair { grid-template-columns: 1fr; }
+  .v15 .v-rules-page .v-stack { flex-direction: row; }
+  .v15 .v-rules-page .v-stack > .v-card { min-width: 0; }
+}
+@media (max-width: 760px) {
+  .v15 .v-rules-page .v-stack { flex-direction: column; }
+  :is(.v15 .v-rules-page, .v15 .v-settings-page) .v-row { padding: 12px 16px; flex-wrap: wrap; }
+  :is(.v15 .v-rules-page, .v15 .v-settings-page) .v-table th, :is(.v15 .v-rules-page, .v15 .v-settings-page) .v-table td { padding-left: 12px; padding-right: 12px; }
+  .v15 .v-rules-page .v-netcols .v-col-label { width: 40%; }
+  /* Editing: keep each network's input and unit whole; the table scrolls sideways instead. */
+  .v15 .v-rules-page .v-netcols:has(.v-unit-pick), .v15 .v-rules-page .v-netcols:has(td input) { min-width: 640px; }
+  .v15 .v-rules-page input.v-input { width: 110px; }
+  .v15 .v-rules-page .v-netcols input.v-input { width: 64px; }
+  .v15 .v-settings-page .v-settings { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .v15 .v-settings-page .v-subnav { position: static; flex-direction: row; overflow-x: auto; }
+  .v15 .v-settings-page .v-subnav button { width: auto; }
+  .v15 .v-tip-text { left: auto; right: -40px; }
+}

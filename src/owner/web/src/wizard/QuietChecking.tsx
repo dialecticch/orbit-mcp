@@ -1,0 +1,46 @@
+// A quiet "Checking your setup…" never lasts minutes with nothing to do. After QUIET_CHECK_MS it says what is pending in
+// plain words: the spending plan's gas still on its way to this network (in Orbit's own words for that line), or else that
+// Orbit is slow to answer. Either way it keeps checking by itself and offers Check now.
+import {useEffect,useState} from 'react';
+import {consoleCall} from '../api';
+import {fundingChainName} from './FundingDestination';
+
+export const QUIET_CHECK_MS=15_000;
+type PlanRead={networks?:{chain?:string;lines?:{kind?:string;words?:string;state?:{state?:string}|null}[]}[]}|null;
+/** Orbit's words for this network's gas line while it is still on its way; null when none is pending. */
+export function pendingGasWords(plan:PlanRead,chain:string):string|null{
+ const line=plan?.networks?.find(n=>n.chain===chain)?.lines?.find(l=>l.kind==='gas_route');
+ const state=line?.state?.state;
+ return line&&typeof line.words==='string'&&line.words.trim()&&(!state||state==='waiting'||state==='attempted')?line.words.trim():null;
+}
+
+export function QuietChecking({chain,onCheck}:{chain:string;onCheck?:()=>void}){
+ const [late,setLate]=useState(false),[gas,setGas]=useState<string|null>(null),[tick,setTick]=useState(0);
+ useEffect(()=>{const t=setTimeout(()=>setLate(true),QUIET_CHECK_MS);return()=>clearTimeout(t);},[]);
+ useEffect(()=>{
+  if(!late)return;let alive=true;
+  void consoleCall<PlanRead>('get_funding_plan',{}).then(p=>{if(alive)setGas(pendingGasWords(p,chain));},()=>{if(alive)setGas(null);});
+  const t=setTimeout(()=>{onCheck?.();setTick(n=>n+1);},QUIET_CHECK_MS);
+  return()=>{alive=false;clearTimeout(t);};
+ },[late,tick,chain]); // eslint-disable-line react-hooks/exhaustive-deps
+ // The quiet line fades in only after a moment (CSS), so a read that lands at once (Finishing → Fund your Orbit wallet)
+ // never flashes a lone "Checking your setup…" between two screens.
+ if(!late)return <section className="wz-stop wz-working" data-stop="reading"><p className="wz-small wz-muted wz-quiet-later" role="status">Checking your setup…</p></section>;
+ const network=fundingChainName(chain).replace(/ mainnet$/,'');
+ const check=onCheck?<> <button type="button" className="wz-text-link" onClick={()=>{onCheck();setTick(n=>n+1);}}>Check now</button></>:null;
+ if(gas)return <section className="wz-stop wz-working" data-stop="reading" data-waiting="gas"><h2 className="wz-h">{`Waiting for network fees to arrive on ${network}.`}</h2>
+  <p className="wz-lede" role="status">{`Your spending plan is sending them: ${gas}. This can take a few minutes; nothing else is needed from you.`}</p>
+  <p className="wz-small wz-muted">This page continues by itself.{check}</p></section>;
+ return <section className="wz-stop wz-working" data-stop="reading" data-waiting="orbit"><h2 className="wz-h">Still checking your setup.</h2>
+  <p className="wz-lede" role="status">Orbit is taking longer than usual to answer. Nothing is lost; this page keeps checking by itself.</p>
+  {check&&<p className="wz-small wz-muted">{check}</p>}</section>;
+}
+
+/** A working screen's line ("Nothing for you to do…") that turns into "Still checking your setup…" with Check now after
+ *  QUIET_CHECK_MS, so a frozen read never leaves the screen silent for minutes. Check now starts the quiet moment again. */
+export function LateLine({normal,onCheck}:{normal:string;onCheck?:()=>void}){
+ const [late,setLate]=useState(false),[round,setRound]=useState(0);
+ useEffect(()=>{setLate(false);const t=setTimeout(()=>setLate(true),QUIET_CHECK_MS);return()=>clearTimeout(t);},[round]);
+ if(!late)return <p className="wz-lede" role="status">{normal}</p>;
+ return <p className="wz-lede" role="status" data-late="">Still checking your setup… Orbit is taking longer than usual to answer; this page keeps checking by itself.{onCheck&&<> <button type="button" className="wz-text-link" onClick={()=>{onCheck();setRound(n=>n+1);}}>Check now</button></>}</p>;
+}

@@ -1,0 +1,175 @@
+{
+  "access": {
+    "min_tier": "basic"
+  },
+  "chains": {
+    "1": {
+      "config": {
+        "unsigned_math_helper_address": "0x836c9007dbd73fcfc473190304c72b7e39babb91"
+      },
+      "feed": {
+        "endpoint": "https://feed.dialectic.com",
+        "kind": "full",
+        "signer_pubkey": "0x7721a889635da3a720af469e64170e5638005ae0"
+      },
+      "positions": [
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-vault-v1",
+          "positionId": "170715880202946670315163698633126718068",
+          "positionTokens": [
+            "0x31a5684983eee865d943a696aac155363ba024f9"
+          ],
+          "vars": {
+            "asset_address": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+            "label": "Vault Bridge WETH",
+            "vault_address": "0x31a5684983eee865d943a696aac155363ba024f9"
+          },
+          "verifier": "erc4626"
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-vault-v1",
+          "positionId": "205295664156465280560294343765044329943",
+          "positionTokens": [
+            "0xbeef050ecd6a16c4e7bffbb52ebba7846c4b8cd4"
+          ],
+          "vars": {
+            "asset_address": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+            "label": "Steakhouse ETH",
+            "vault_address": "0xbeef050ecd6a16c4e7bffbb52ebba7846c4b8cd4"
+          },
+          "verifier": "erc4626"
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-vault-v1",
+          "positionId": "94863143728566985956902386915891910693",
+          "positionTokens": [
+            "0x2371e134e3455e0593363cbf89d3b6cf53740618"
+          ],
+          "vars": {
+            "asset_address": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+            "label": "Gauntlet WETH Prime",
+            "vault_address": "0x2371e134e3455e0593363cbf89d3b6cf53740618"
+          },
+          "verifier": "erc4626"
+        }
+      ],
+      "runtime_requirements": [
+        {
+          "check": {
+            "args": [
+              "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+              "0x5f4ec3df9cbd43714fe2740f5e3616155c5b8419",
+              "4500",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        }
+      ]
+    },
+    "8453": {
+      "config": {
+        "unsigned_math_helper_address": "0x3d623b199e290358416415ea7e05b635e442e3c0"
+      },
+      "feed": {
+        "endpoint": "https://feed.dialectic.com",
+        "kind": "full",
+        "signer_pubkey": "0x7721a889635da3a720af469e64170e5638005ae0"
+      },
+      "positions": [
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-vault-v1",
+          "positionId": "48547327686812015752096591839723357368",
+          "positionTokens": [
+            "0xa0e430870c4604ccfc7b38ca7845b1ff653d0ff1"
+          ],
+          "vars": {
+            "asset_address": "0x4200000000000000000000000000000000000006",
+            "label": "Moonwell Flagship ETH",
+            "vault_address": "0xa0e430870c4604ccfc7b38ca7845b1ff653d0ff1"
+          },
+          "verifier": "erc4626"
+        }
+      ],
+      "runtime_requirements": [
+        {
+          "check": {
+            "args": [
+              "0x4200000000000000000000000000000000000006"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x4200000000000000000000000000000000000006",
+              "0x71041dddad3595f9ced3dccfbe3d1f4b0a16bb70",
+              "4500",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        }
+      ]
+    }
+  },
+  "curator": {
+    "id": "dialectic",
+    "pubkey": "0x30595dc96dae0e1dbbc1c79abc4e4f69f4cf0b43",
+    "url": "https://dialectic.ch"
+  },
+  "directions": {
+    "account_vault": "neutral",
+    "deposit_vault": "increase",
+    "emergency_redeem_vault": "decrease",
+    "redeem_vault": "decrease",
+    "redeem_vault_relative": "decrease",
+    "withdraw_vault": "decrease"
+  },
+  "metadata": {
+    "asset_universe": [
+      "WETH"
+    ],
+    "chains": [
+      1,
+      8453
+    ],
+    "description": "Curated ETH yield: mainnet Morpho WETH vaults from established curators, freshness-gated and athena-reviewed.",
+    "name": "ETH Yield",
+    "risk_profile": "moderate",
+    "strategy_type": "yield",
+    "tier": "paid"
+  },
+  "package_id": "dialectic/eth-yield",
+  "recommended_mandate": {
+    "basis": "nav_pct",
+    "circuit_breaker_bleed_pct": 8,
+    "max_daily_deploy_pct": 40,
+    "max_position_pct": 60,
+    "slippage_tolerance_bps": 50,
+    "staleness_policy": "hold",
+    "veto_threshold_pct": 20
+  },
+  "schema_version": "4",
+  "verification": {
+    "manifest_sig": "0xa0035842d7d741485b65a011efa2c4baf0b3337467204d60c299654a51ad5c08591014c03fde0f5187324869dc7e4f87dc1fc9ad795146acec1e0d7d0bd315dc1c"
+  },
+  "version": "0.10.0"
+}

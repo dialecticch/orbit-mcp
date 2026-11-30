@@ -1,0 +1,9 @@
+{
+  "_provenance": "Live-captured read-only from https://hyperliquid-rpc.publicnode.com: eth_call to the L1Read tokenInfo precompile (0x...080c) pinned at block 0x2e4eb8b, with an explicit low `gas` cap (0x61a8 = 25000) on the call itself. The node refuses to meter the precompile at that gas and returns this exact body. No owner data, no RPC key, no block manipulation beyond the public, documented `gas` call param. This is the same failure class src/reads/pinned_call.rs's module doc describes (\"One provider answered pinned precompile calls with PrecompileOutOfGas while another served the identical call\"); this node's own wording is the longer 'out of gas: gas exhausted during precompiled contract execution: N' string rather than the shorter 'PrecompileOutOfGas' some other node clients use. Orbit's failover in src/reads/pinned_call.rs keys off the attempt FAILING, not off matching one exact vendor string — see tests/replay_precompile_out_of_gas.rs.",
+  "jsonrpc": "2.0",
+  "id": 1,
+  "error": {
+    "code": -32003,
+    "message": "out of gas: gas exhausted during precompiled contract execution: 25000"
+  }
+}

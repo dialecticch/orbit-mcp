@@ -1,0 +1,195 @@
+//! The rest of Needs you.
+
+use super::*;
+
+fn plain(s: &str) -> bool {
+    !s.contains('_')
+        && !s.contains("0x")
+        && !["guardian", "module", "rpc", "checkpoint", "block"]
+            .iter()
+            .any(|w| s.to_ascii_lowercase().contains(w))
+}
+
+#[test]
+fn a_renewal_notice_is_said_once_for_the_plan() {
+    let d: std::collections::BTreeMap<String, (Option<String>, i64)> = [
+        (
+            "base-safe".to_string(),
+            (
+                Some("Your plan's next renewal needs your approval this once.".to_string()),
+                10,
+            ),
+        ),
+        (
+            "other".to_string(),
+            (
+                Some("Your plan's next renewal needs your approval this once.".to_string()),
+                20,
+            ),
+        ),
+        ("quiet".to_string(), (None, 30)),
+    ]
+    .into_iter()
+    .collect();
+    let items = renewal(&d);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].title, "Your plan needs you");
+    assert_eq!(items[0].open, Some("billing"));
+    assert!(renewal(&Default::default()).is_empty());
+}
+
+#[test]
+fn renewal_reads_the_saved_decision_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(
+        renewal_from_state(dir.path()).is_empty(),
+        "no file: nothing needs you"
+    );
+}
+
+#[test]
+fn stuck_history_and_wallets_are_plain_and_open_the_right_page() {
+    let s = stuck("hyperevm-safe", "hyperevm", 5);
+    assert_eq!(
+        s.title,
+        "Orbit’s record of past activity on HyperEVM is behind"
+    );
+    assert_eq!(
+        (s.open, s.open_safe.as_deref()),
+        (Some("connections"), Some("hyperevm-safe"))
+    );
+    let changed = wallets("base-safe", "base", true, 1);
+    let fresh = wallets("base-safe", "base", false, 1);
+    assert_eq!(
+        changed.title,
+        "Confirm the approval keys that control your wallet on Base"
+    );
+    assert!(
+        changed
+            .detail
+            .as_deref()
+            .unwrap()
+            .starts_with("They changed")
+    );
+    assert!(
+        fresh
+            .detail
+            .as_deref()
+            .unwrap()
+            .starts_with("Orbit hasn’t recorded them yet")
+    );
+    assert_eq!(changed.open, Some("wallets"));
+    for item in [s, changed, fresh] {
+        assert!(
+            plain(&item.title) && plain(item.detail.as_deref().unwrap()),
+            "{item:?}"
+        );
+        assert_eq!(item.kind, "notice");
+    }
+}
+
+#[test]
+fn the_actions_meter_shape() {
+    assert_eq!(
+        super::super::agent_state::meter(4, 12),
+        json!({"used": 4, "limit": 12})
+    );
+}
+
+#[test]
+fn wallet_checks_are_reused_for_five_minutes_for_the_same_safes() {
+    assert_eq!(WALLET_CHECK_TTL_S, 300);
+    assert!(cache_fresh(1_000, 1_000, "a", "a"));
+    assert!(cache_fresh(1_000, 1_299, "a", "a"));
+    assert!(
+        !cache_fresh(1_000, 1_300, "a", "a"),
+        "five minutes on: read again"
+    );
+    assert!(
+        !cache_fresh(1_000, 1_010, "a", "b"),
+        "different Safes: read again"
+    );
+    assert!(
+        !cache_fresh(1_000, 900, "a", "a"),
+        "a clock that went back: read again"
+    );
+}
+
+#[test]
+fn the_limits_are_the_mandate_values_in_plain_fields() {
+    let m: crate::policy::mandate::Mandate = toml::from_str(
+        "[mandate]\nversion = 1\nmachine = \"m\"\n\n[caps]\nper_tx = \"100\"\ndaily_deployment = \"250\"\n\n[cadence]\nmax_actions_per_hour = 2\nmax_actions_per_day = 12\n\n[review]\nmode = \"veto_window\"\nabove_per_tx = \"400\"\nabove_daily = \"800\"\n\n[scope]\n",
+    )
+    .unwrap();
+    let v = super::super::agent_state::limits_of(&m);
+    assert_eq!(v["per_action"], "100");
+    assert_eq!(v["per_day"], "250");
+    assert_eq!(v["ask_above"], "400");
+    assert_eq!(v["actions_per_day"], 12);
+}
+
+/// Money at an earlier address is said plainly, with the wallets
+/// it belongs to, and never implies anyone else owns it.
+#[test]
+fn an_earlier_address_with_money_is_said_plainly() {
+    let entry = crate::onboard::predicted_safe::ShownAddress {
+        chain: "base".into(),
+        address: alloy::primitives::Address::repeat_byte(0x41),
+        owners: vec![alloy::primitives::Address::repeat_byte(0xab)],
+        threshold: 1,
+        operator: alloy::primitives::Address::repeat_byte(9),
+        first_shown_unix: 1,
+    };
+    let item = super::earlier_address(&entry, 5);
+    assert_eq!(item.title, "Money arrived at an earlier address");
+    let detail = item.detail.unwrap();
+    assert!(
+        detail.starts_with("It's controlled by the approval keys you set then (0xabab…abab)."),
+        "{detail}"
+    );
+    assert!(!detail.to_lowercase().contains("co-owner"));
+}
+
+/// Needs you reads renewal the same way as Billing's toggle. A saved "isn't
+/// turned on" decision is dropped once the signed renewal is on for that
+/// Safe; other renewal notices stay.
+#[test]
+fn renewal_on_drops_a_stale_no_consent_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = crate::tools::renewal_watch::WatchState::default();
+    crate::tools::renewal_watch::record(
+        &mut state,
+        "base-safe",
+        (
+            "blocked",
+            "no_consent".into(),
+            "renewal is due".into(),
+            Some("Automatic renewal isn't turned on, so this renewal needs your approval.".into()),
+        ),
+        10,
+    );
+    crate::tools::renewal_watch::record(
+        &mut state,
+        "other",
+        (
+            "blocked",
+            "funds_short".into(),
+            "short".into(),
+            Some("Add funds so it can renew.".into()),
+        ),
+        11,
+    );
+    crate::tools::renewal_watch::save_for_test(dir.path(), &state);
+    let all = renewal_from_state_with(dir.path(), |_| false);
+    assert_eq!(all.len(), 2);
+    let on = renewal_from_state_with(dir.path(), |safe| safe == "base-safe");
+    assert_eq!(
+        on.len(),
+        1,
+        "{:?}",
+        on.iter().map(|n| &n.detail).collect::<Vec<_>>()
+    );
+    assert_eq!(on[0].detail.as_deref(), Some("Add funds so it can renew."));
+    // The cause travels with the item, for Billing's own check.
+    assert!(all.iter().any(|n| n.technical["cause"] == "no_consent"));
+}

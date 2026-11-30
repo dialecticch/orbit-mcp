@@ -1,0 +1,543 @@
+{
+  "access": {
+    "min_tier": "basic"
+  },
+  "chains": {
+    "1": {
+      "config": {
+        "morpho_v2_liquidity_lens_address": "0x5171bc00da5fc7ae1ede189d88b980caefb6c690",
+        "unsigned_math_helper_address": "0x836c9007dbd73fcfc473190304c72b7e39babb91"
+      },
+      "feed": {
+        "endpoint": "https://feed.dialectic.com",
+        "kind": "full",
+        "signer_pubkey": "0x7721a889635da3a720af469e64170e5638005ae0"
+      },
+      "positions": [
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-vault-v1",
+          "positionId": "317674047022373827182618653676880817492",
+          "positionTokens": [
+            "0xbeef01735c132ada46aa9aa4c54623caa92a64cb"
+          ],
+          "vars": {
+            "asset_address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "label": "Steakhouse USDC",
+            "vault_address": "0xbeef01735c132ada46aa9aa4c54623caa92a64cb"
+          },
+          "verifier": "erc4626"
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-vault-v2",
+          "positionId": "67354911689693310534889349623854270587",
+          "positionTokens": [
+            "0x9a1d6bd5b8642c41f25e0958129b85f8e1176f3e"
+          ],
+          "vars": {
+            "asset_address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "label": "Gauntlet USDC Frontier",
+            "vault_address": "0x9a1d6bd5b8642c41f25e0958129b85f8e1176f3e"
+          },
+          "verifier": "erc4626"
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-vault-v2",
+          "positionId": "319028358984478431816090771761707097811",
+          "positionTokens": [
+            "0xe05fadf242331808f504661bea65972594869826"
+          ],
+          "vars": {
+            "asset_address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "label": "3Jane Ecosystem Vault",
+            "vault_address": "0xe05fadf242331808f504661bea65972594869826"
+          },
+          "verifier": "erc4626"
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-vault-v1",
+          "positionId": "77590748279218246310796884579338401703",
+          "positionTokens": [
+            "0xbeefff209270748ddd194831b3fa287a5386f5bc"
+          ],
+          "vars": {
+            "asset_address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "label": "Smokehouse USDC",
+            "vault_address": "0xbeefff209270748ddd194831b3fa287a5386f5bc"
+          },
+          "verifier": "erc4626"
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-vault-v2",
+          "positionId": "244003111842323732524710741252875629950",
+          "positionTokens": [
+            "0xc21b08c16458202593d4d9b26b9984ee67b38bbd"
+          ],
+          "vars": {
+            "asset_address": "0x6c3ea9036406852006290770bedfcaba0e23a0e8",
+            "label": "Sentora PRIME Main",
+            "vault_address": "0xc21b08c16458202593d4d9b26b9984ee67b38bbd"
+          },
+          "verifier": "erc4626"
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-vault-v2",
+          "positionId": "101479911391298992514073662718338576961",
+          "positionTokens": [
+            "0x6dc58a0fdfc8d694e571dc59b9a52eeea780e6bf"
+          ],
+          "vars": {
+            "asset_address": "0x8292bb45bf1ee4d140127049757c2e0ff06317ed",
+            "label": "Sentora RLUSD Main",
+            "vault_address": "0x6dc58a0fdfc8d694e571dc59b9a52eeea780e6bf"
+          },
+          "verifier": "erc4626"
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-vault-v2",
+          "positionId": "273739676753663843967743313854543738189",
+          "positionTokens": [
+            "0xb576765fb15505433af24fee2c0325895c559fb2"
+          ],
+          "vars": {
+            "asset_address": "0x6c3ea9036406852006290770bedfcaba0e23a0e8",
+            "label": "Paypal USD Main",
+            "vault_address": "0xb576765fb15505433af24fee2c0325895c559fb2"
+          },
+          "verifier": "erc4626"
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-supply",
+          "positionId": "13362078339443395382342079025223961472",
+          "positionTokens": [
+            "0x4579a27af00a62c0eb156349f31b345c08386419"
+          ],
+          "vars": {
+            "aave_pool_instance": "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2",
+            "aave_token": "0x4579a27af00a62c0eb156349f31b345c08386419",
+            "asset_address": "0x9d39a5de30e57443bff2a8307a4256c8797a3497",
+            "label": "AaveV3 sUSDe"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-supply",
+          "positionId": "107076193902764124667576417126923441565",
+          "positionTokens": [
+            "0x4f5923fc5fd4a93352581b38b7cd26943012decf"
+          ],
+          "vars": {
+            "aave_pool_instance": "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2",
+            "aave_token": "0x4f5923fc5fd4a93352581b38b7cd26943012decf",
+            "asset_address": "0x4c9edd5852cd905f086c759e8383e09bff1e68b3",
+            "label": "AaveV3 USDe"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-supply",
+          "positionId": "332697612920998824307877708016163852818",
+          "positionTokens": [
+            "0x98c23e9d8f34fefb1b7bd6a91b7ff122f4e16f5c"
+          ],
+          "vars": {
+            "aave_pool_instance": "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2",
+            "aave_token": "0x98c23e9d8f34fefb1b7bd6a91b7ff122f4e16f5c",
+            "asset_address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "label": "AaveV3 USDC"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-supply",
+          "positionId": "232678016241942897729445069841802885622",
+          "positionTokens": [
+            "0x23878914efe38d27c4d67ab83ed1b93a74d4086a"
+          ],
+          "vars": {
+            "aave_pool_instance": "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2",
+            "aave_token": "0x23878914efe38d27c4d67ab83ed1b93a74d4086a",
+            "asset_address": "0xdac17f958d2ee523a2206206994597c13d831ec7",
+            "label": "AaveV3 USDT"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-vault-v2",
+          "positionId": "288169706932979568417881563106913917226",
+          "positionTokens": [
+            "0xbeeff2c5bf38f90e3482a8b19f12e5a6d2fca757"
+          ],
+          "vars": {
+            "asset_address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "label": "Steakhouse High Yield USDC",
+            "vault_address": "0xbeeff2c5bf38f90e3482a8b19f12e5a6d2fca757"
+          },
+          "verifier": "erc4626"
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-vault-v2",
+          "positionId": "280388900591973387250806829097978036901",
+          "positionTokens": [
+            "0xe15fcc81118895b67b6647bbd393182df44e11e0"
+          ],
+          "vars": {
+            "asset_address": "0xdc035d45d973e3ec169d2276ddab16f1e407384f",
+            "label": "sky.money USDS Flagship",
+            "vault_address": "0xe15fcc81118895b67b6647bbd393182df44e11e0"
+          },
+          "verifier": "erc4626"
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "curve-v7",
+          "positionId": "54562872644924688465793884662053422151",
+          "vars": {
+            "coin0_scale_factor": "1000000",
+            "gauge_address": "0xfc3212bd9ad9a28da6b2bd50a2918969c126894f",
+            "label": "Curve USDC/RLUSD",
+            "pool_address": "0xd001ae433f254283fece51d4acce8c53263aa186",
+            "tokena_address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "tokenb_address": "0x8292bb45bf1ee4d140127049757c2e0ff06317ed"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "convex-curve-v6",
+          "positionId": "325002806383600319439358862074549790880",
+          "vars": {
+            "coin0_scale_factor": "1000000",
+            "convex_pool_id": "182",
+            "convex_reward_pool": "0x44d8fab7cd8b7877d5f79974c2f501af6e65abba",
+            "curve_pool_address": "0x4dece678ceceb27446b35c672dc7d61f30bad69e",
+            "label": "Convex USDC/crvUSD",
+            "tokena_address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "tokenb_address": "0xf939e0a03fb07f59a73314e73794be0e57ac1b4e"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "convex-curve-v6",
+          "positionId": "222242215405885945120043212563500173272",
+          "vars": {
+            "coin0_scale_factor": "1000000",
+            "convex_pool_id": "179",
+            "convex_reward_pool": "0xd1ddb0a0815fd28932fbb194c84003683af8a824",
+            "curve_pool_address": "0x390f3595bca2df7d23783dfd126427cceb997bf4",
+            "label": "Convex USDT/crvUSD",
+            "tokena_address": "0xdac17f958d2ee523a2206206994597c13d831ec7",
+            "tokenb_address": "0xf939e0a03fb07f59a73314e73794be0e57ac1b4e"
+          }
+        }
+      ],
+      "runtime_requirements": [
+        {
+          "check": {
+            "args": [
+              "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+              "0x8fffffd4afb6115b954bd326cbe7b4ba576818f6",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0x6c3ea9036406852006290770bedfcaba0e23a0e8"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x6c3ea9036406852006290770bedfcaba0e23a0e8",
+              "0x8f1df6d7f2db73eece86a18b4381f4707b918fb1",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0x8292bb45bf1ee4d140127049757c2e0ff06317ed"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x8292bb45bf1ee4d140127049757c2e0ff06317ed",
+              "0x26c46b7ad0012ca71f2298ada567dc9af14e7f2a",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0x9d39a5de30e57443bff2a8307a4256c8797a3497"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x9d39a5de30e57443bff2a8307a4256c8797a3497",
+              "0xff3bc18ccbd5999ce63e788a1c250a88626ad099",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0x4c9edd5852cd905f086c759e8383e09bff1e68b3"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x4c9edd5852cd905f086c759e8383e09bff1e68b3",
+              "0xa569d910839ae8865da8f8e70fffb0cba869f961",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0xdac17f958d2ee523a2206206994597c13d831ec7"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xdac17f958d2ee523a2206206994597c13d831ec7",
+              "0x3e7d1eab13ad0104d2750b8863b489d65364e32d",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0xdc035d45d973e3ec169d2276ddab16f1e407384f"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xdc035d45d973e3ec169d2276ddab16f1e407384f",
+              "0xff30586cd0f29ed462364c7e81375fc0c71219b1",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0xf939e0a03fb07f59a73314e73794be0e57ac1b4e"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xf939e0a03fb07f59a73314e73794be0e57ac1b4e",
+              "0xeef0c605546958c1f899b6fb336c20671f9cd49f",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        }
+      ]
+    },
+    "8453": {
+      "config": {
+        "caliber_helper_address": "0xc62d6fdc4e77c4d006784bc4805703b37ffcc4b7",
+        "morpho_address": "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb",
+        "unsigned_math_helper_address": "0x3d623b199e290358416415ea7e05b635e442e3c0"
+      },
+      "feed": {
+        "endpoint": "https://feed.dialectic.com",
+        "kind": "full",
+        "signer_pubkey": "0x7721a889635da3a720af469e64170e5638005ae0"
+      },
+      "positions": [
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-lend",
+          "positionId": "59690312341088102818345637935930600458",
+          "vars": {
+            "label": "Morpho USDC supply (cbBTC collateral)",
+            "loan_token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+            "market_id": "0x9103c3b4e834476c9a62ea009ba2c884ee42e94e6e314a26f04d312434191836"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-lend",
+          "positionId": "88682761168765781089664499082694205336",
+          "vars": {
+            "label": "Morpho USDC/WETH",
+            "loan_token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+            "market_id": "0x8793cf302b8ffd655ab97bd1c695dbd967807e8367a65cb2f4edaf1380ba1bda"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-lend",
+          "positionId": "295689068270920967805729226233034416260",
+          "vars": {
+            "label": "Morpho USDC/cbXRP",
+            "loan_token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+            "market_id": "0xd4a903dc6d949519060c7707f9604fdc9772c046e05c2e3a8fce0bd7196e4109"
+          }
+        }
+      ],
+      "runtime_requirements": [
+        {
+          "check": {
+            "args": [
+              "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+              "0x7e860098f58bbfc8648a4311b374b1d669a2bc6b",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        }
+      ]
+    }
+  },
+  "curator": {
+    "id": "dialectic",
+    "pubkey": "0x7721a889635da3a720af469e64170e5638005ae0",
+    "url": "https://dialectic.ch"
+  },
+  "directions": {
+    "account": "neutral",
+    "account_in_coin0": "neutral",
+    "account_loan": "neutral",
+    "account_vault": "neutral",
+    "add_collateral": "increase",
+    "deposit": "increase",
+    "deposit_vault": "increase",
+    "emergency_redeem_vault": "decrease",
+    "emergency_redeem_vault_v2": "decrease",
+    "harvest": "neutral",
+    "harvest_from_minter": "neutral",
+    "lend_to_market": "increase",
+    "redeem_from_market_relative": "decrease",
+    "redeem_vault": "decrease",
+    "redeem_vault_relative": "decrease",
+    "withdraw_balanced": "decrease",
+    "withdraw_balanced_relative": "decrease",
+    "withdraw_collateral": "decrease",
+    "withdraw_from_market": "decrease",
+    "withdraw_vault": "decrease"
+  },
+  "metadata": {
+    "asset_universe": [
+      "USDC",
+      "PYUSD",
+      "RLUSD",
+      "USDS",
+      "USDT",
+      "USDe",
+      "crvUSD",
+      "sUSDe"
+    ],
+    "chains": [
+      1,
+      8453
+    ],
+    "description": "Curated USD yield: blue-chip Morpho USDC vaults on mainnet and Base, layer-3 freshness-gated and athena-reviewed.",
+    "name": "USD Yield",
+    "risk_profile": "conservative",
+    "strategy_type": "yield",
+    "tier": "paid"
+  },
+  "package_id": "dialectic/usd-yield",
+  "recommended_mandate": {
+    "basis": "nav_pct",
+    "circuit_breaker_bleed_pct": 5,
+    "max_daily_deploy_pct": 25,
+    "max_position_pct": 40,
+    "slippage_tolerance_bps": 20,
+    "staleness_policy": "hold",
+    "veto_threshold_pct": 10
+  },
+  "schema_version": "4",
+  "verification": {
+    "manifest_sig": "0xbb56bd4ee270779f032eebb5a849f9455fe94dd893fb8c3e58dbb2e0252034494378f151f98ff51010230952748503683cabd88303cdf11fb70d3c102d9b4cb61c"
+  },
+  "version": "0.10.0"
+}

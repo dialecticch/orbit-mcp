@@ -1,0 +1,91 @@
+{
+  "access": {
+    "min_tier": "pro"
+  },
+  "chains": {
+    "999": {
+      "positions": [
+        {
+          "groupId": "0",
+          "instructionKey": "hyperliquid-cash",
+          "positionId": "1100",
+          "vars": {
+            "label": "Hyperliquid USDC funding and withdrawal"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "hyperliquid-perp",
+          "positionId": "1101",
+          "vars": {
+            "asset": "0",
+            "label": "BTC perpetual (USDC margin)",
+            "sz_scale_factor": "1000"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "hyperliquid-perp",
+          "positionId": "1102",
+          "vars": {
+            "asset": "1",
+            "label": "ETH perpetual (USDC margin)",
+            "sz_scale_factor": "10000"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "hyperliquid-perp",
+          "positionId": "1103",
+          "vars": {
+            "asset": "159",
+            "label": "HYPE perpetual (USDC margin)",
+            "sz_scale_factor": "1000000"
+          }
+        }
+      ],
+      "runtime_requirements": []
+    }
+  },
+  "curator": {
+    "id": "dialectic",
+    "pubkey": "0x30595dc96dae0e1dbbc1c79abc4e4f69f4cf0b43",
+    "url": "https://dialectic.ch"
+  },
+  "directions": {
+    "cancel_order": "neutral",
+    "cancel_order_by_oid": "neutral",
+    "close_position": "decrease",
+    "deposit_usdc_for_perp": "increase",
+    "place_limit_order": "increase",
+    "transfer_usdc_perp_to_spot": "decrease",
+    "transfer_usdc_spot_to_perp": "increase",
+    "withdraw_usdc_to_evm": "decrease"
+  },
+  "metadata": {
+    "asset_universe": [
+      "BTC",
+      "ETH",
+      "HYPE",
+      "USDC"
+    ],
+    "chains": [
+      999
+    ],
+    "description": "Native Hyperliquid perpetual markets with USDC margin. Market selection requires verified market metadata, explicit owner confirmation and an approved root update.",
+    "integrations_ref": "Meph1587/hypercore-integrations@46beab229b6a1ddc991702fc9b0f396fdf7027eb",
+    "name": "Hyperliquid Perpetuals",
+    "permission_template": {
+      "kind": "hyperliquid_native_perps_v1"
+    },
+    "risk_profile": "aggressive",
+    "strategy_type": "ops",
+    "tier": "paid"
+  },
+  "package_id": "dialectic/hyperliquid-perps",
+  "schema_version": "4",
+  "verification": {
+    "manifest_sig": "0x4ab7e3f0d6df4d9452a9f46ac9352496a30c9cf81aecf11873688f5d5d5daee67951ca8d453e91fc6c6866d7792ab7aa2338ee870a4837a5ec56e33dd6557a711b"
+  },
+  "version": "0.1.4"
+}

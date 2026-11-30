@@ -1,0 +1,5 @@
+# needs the v2 lens — used to test the derived missing-config refusal
+- kind: management
+  target: "${config.caliber_address}"
+  lens: "${config.morpho_v2_liquidity_lens_address}"
+  label: "${position.label}"

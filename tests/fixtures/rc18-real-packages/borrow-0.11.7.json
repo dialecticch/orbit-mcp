@@ -1,0 +1,1118 @@
+{
+  "access": {
+    "min_tier": "pro"
+  },
+  "chains": {
+    "1": {
+      "config": {
+        "caliber_helper_address": "0x6e2ed2f457c41f38556ab0c2b1185cc9e6563d8d",
+        "morpho_address": "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb",
+        "unsigned_math_helper_address": "0x836c9007dbd73fcfc473190304c72b7e39babb91"
+      },
+      "feed": {
+        "endpoint": "https://feed.dialectic.com",
+        "kind": "full",
+        "signer_pubkey": "0x7721a889635da3a720af469e64170e5638005ae0"
+      },
+      "positions": [
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-market-collateral",
+          "positionId": "332394650277740717569616982865246707996",
+          "vars": {
+            "collateral_token": "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf",
+            "label": "cbBTC/USDC (0x64d6...cc64)",
+            "market_id": "0x64d65c9a2d91c36d56fbc42d69e979335320169b3df63bf92789e2c8883fcc64"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-market-debt",
+          "positionId": "312910479406993719554638769242155700507",
+          "vars": {
+            "label": "cbBTC/USDC (0x64d6...cc64)",
+            "loan_token": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "market_id": "0x64d65c9a2d91c36d56fbc42d69e979335320169b3df63bf92789e2c8883fcc64"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-market-collateral",
+          "positionId": "171525091715730492381236890549564382999",
+          "vars": {
+            "collateral_token": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599",
+            "label": "WBTC/USDC (0x3a85...ee49)",
+            "market_id": "0x3a85e619751152991742810df6ec69ce473daef99e28a64ab2340d7b7ccfee49"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-market-debt",
+          "positionId": "174766438193409983501201886336714776584",
+          "vars": {
+            "label": "WBTC/USDC (0x3a85...ee49)",
+            "loan_token": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "market_id": "0x3a85e619751152991742810df6ec69ce473daef99e28a64ab2340d7b7ccfee49"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-market-collateral",
+          "positionId": "229248262372270670683116215637114243726",
+          "vars": {
+            "collateral_token": "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0",
+            "label": "wstETH/WETH (0xb8fc...a85e)",
+            "market_id": "0xb8fc70e82bc5bb53e773626fcc6a23f7eefa036918d7ef216ecfb1950a94a85e"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-market-debt",
+          "positionId": "15670928802442181581418053777565254351",
+          "vars": {
+            "label": "wstETH/WETH (0xb8fc...a85e)",
+            "loan_token": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+            "market_id": "0xb8fc70e82bc5bb53e773626fcc6a23f7eefa036918d7ef216ecfb1950a94a85e"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-supply",
+          "positionId": "132834842824704009878878367726033477050",
+          "positionTokens": [
+            "0x4d5f47fa6a74757f35c14fd3a6ef8e3c9bc514e8"
+          ],
+          "vars": {
+            "aave_pool_instance": "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2",
+            "aave_token": "0x4d5f47fa6a74757f35c14fd3a6ef8e3c9bc514e8",
+            "asset_address": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+            "label": "AaveV3 WETH"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-borrow",
+          "positionId": "227329230297595858214811008018294296109",
+          "positionTokens": [
+            "0x72e95b8931767c79ba4eee721354d6e99a61d004"
+          ],
+          "vars": {
+            "aave_pool_instance": "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2",
+            "asset_address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "debt_token": "0x72e95b8931767c79ba4eee721354d6e99a61d004",
+            "label": "AaveV3 borrowing USDC"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-borrow",
+          "positionId": "168833951435768327164903999099923269368",
+          "positionTokens": [
+            "0xea51d7853eefb32b6ee06b1c12e6dcca88be0ffe"
+          ],
+          "vars": {
+            "aave_pool_instance": "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2",
+            "asset_address": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+            "debt_token": "0xea51d7853eefb32b6ee06b1c12e6dcca88be0ffe",
+            "label": "AaveV3 borrowing WETH"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-borrow",
+          "positionId": "117961051486591206861124901427435972709",
+          "positionTokens": [
+            "0x6df1c1e379bc5a00a7b4c6e67a203333772f45a8"
+          ],
+          "vars": {
+            "aave_pool_instance": "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2",
+            "asset_address": "0xdac17f958d2ee523a2206206994597c13d831ec7",
+            "debt_token": "0x6df1c1e379bc5a00a7b4c6e67a203333772f45a8",
+            "label": "AaveV3 borrowing USDT"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-market-debt",
+          "positionId": "82274847838354216265357335302519678531",
+          "vars": {
+            "label": "Morpho PYUSD debt (PRIME collateral)",
+            "loan_token": "0x6c3ea9036406852006290770bedfcaba0e23a0e8",
+            "market_id": "0x41c41d0c9aadbf4751f5ee215ed5a16954a4b34e1b70fca5393d4b08858fa3fa"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-market-debt",
+          "positionId": "17537308793387278112877866407542057068",
+          "vars": {
+            "label": "Morpho RLUSD/kBTC",
+            "loan_token": "0x8292bb45bf1ee4d140127049757c2e0ff06317ed",
+            "market_id": "0x15bb2a6af0c909eed19fb1f2ceeead34ecbdcba626de752c6b09389ee14eec32"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-market-debt",
+          "positionId": "110544195368147322632470722864456397607",
+          "vars": {
+            "label": "Morpho PYUSD/kBTC",
+            "loan_token": "0x6c3ea9036406852006290770bedfcaba0e23a0e8",
+            "market_id": "0xe51f9aaad25d0e755429cf77076b3c2d37cb1228ed81f8a5482f2102c220eef5"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-borrow",
+          "positionId": "299278600206816063342578699817401550587",
+          "positionTokens": [
+            "0xcf8d0c70c850859266f5c338b38f9d663181c314"
+          ],
+          "vars": {
+            "aave_pool_instance": "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2",
+            "asset_address": "0x6b175474e89094c44da98b954eedeac495271d0f",
+            "debt_token": "0xcf8d0c70c850859266f5c338b38f9d663181c314",
+            "label": "AaveV3 borrowing DAI"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-borrow",
+          "positionId": "146851847476806205393787611386074552745",
+          "positionTokens": [
+            "0x786dbff3f1292ae8f92ea68cf93c30b34b1ed04b"
+          ],
+          "vars": {
+            "aave_pool_instance": "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2",
+            "asset_address": "0x40d16fc0246ad3160ccc09b8d0d3a2cd28ae6c2f",
+            "debt_token": "0x786dbff3f1292ae8f92ea68cf93c30b34b1ed04b",
+            "label": "AaveV3 borrowing GHO"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-borrow",
+          "positionId": "133495794982505815817947498041694656764",
+          "positionTokens": [
+            "0xace8a1c0ec12ae81814377491265b47f4ee5d3dd"
+          ],
+          "vars": {
+            "aave_pool_instance": "0xae05cd22df81871bc7cc2a04becfb516bfe332c8",
+            "asset_address": "0x8292bb45bf1ee4d140127049757c2e0ff06317ed",
+            "debt_token": "0xace8a1c0ec12ae81814377491265b47f4ee5d3dd",
+            "label": "AaveV3 Horizon borrowing RLUSD"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-market-debt",
+          "positionId": "103463819657286369011716195576781037449",
+          "vars": {
+            "label": "Morpho RLUSD/weETH",
+            "loan_token": "0x8292bb45bf1ee4d140127049757c2e0ff06317ed",
+            "market_id": "0xea4bfb18df0ee6bffb7b3f0270899a8adb92ab6b684709634c8276128813cfd4"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-market-debt",
+          "positionId": "296105838533025775863550598460972655601",
+          "vars": {
+            "label": "Morpho PYUSD/sUSDe",
+            "loan_token": "0x6c3ea9036406852006290770bedfcaba0e23a0e8",
+            "market_id": "0x90ef0c5a0dc7c4de4ad4585002d44e9d411d212d2f6258e94948beecf8b4c0d5"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-borrow",
+          "positionId": "241009068614966089427118711391464857988",
+          "positionTokens": [
+            "0x40aabef1aa8f0eec637e0e7d92fbffb2f26a8b7b"
+          ],
+          "vars": {
+            "aave_pool_instance": "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2",
+            "asset_address": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599",
+            "debt_token": "0x40aabef1aa8f0eec637e0e7d92fbffb2f26a8b7b",
+            "label": "AaveV3 borrowing WBTC"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-supply",
+          "positionId": "101469350473373324410705465006231221534",
+          "positionTokens": [
+            "0xbdfa7b7893081b35fb54027489e2bc7a38275129"
+          ],
+          "vars": {
+            "aave_pool_instance": "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2",
+            "aave_token": "0xbdfa7b7893081b35fb54027489e2bc7a38275129",
+            "asset_address": "0xcd5fe23c85820f7b72d0926fc9b05b43e359b7ee",
+            "label": "AaveV3 weETH"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-supply",
+          "positionId": "232678016241942897729445069841802885622",
+          "positionTokens": [
+            "0x23878914efe38d27c4d67ab83ed1b93a74d4086a"
+          ],
+          "vars": {
+            "aave_pool_instance": "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2",
+            "aave_token": "0x23878914efe38d27c4d67ab83ed1b93a74d4086a",
+            "asset_address": "0xdac17f958d2ee523a2206206994597c13d831ec7",
+            "label": "AaveV3 USDT"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-supply",
+          "positionId": "237632155309547119447033232212452803932",
+          "positionTokens": [
+            "0x0b925ed163218f6662a35e0f0371ac234f9e9371"
+          ],
+          "vars": {
+            "aave_pool_instance": "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2",
+            "aave_token": "0x0b925ed163218f6662a35e0f0371ac234f9e9371",
+            "asset_address": "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0",
+            "label": "AaveV3 wstETH [237632155309547119447033232212452803932]"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-supply",
+          "positionId": "154527051821373524649523573070693712755",
+          "positionTokens": [
+            "0x5ee5bf7ae06d1be5997a1a72006fe6c607ec6de8"
+          ],
+          "vars": {
+            "aave_pool_instance": "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2",
+            "aave_token": "0x5ee5bf7ae06d1be5997a1a72006fe6c607ec6de8",
+            "asset_address": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599",
+            "label": "WBTC - Lend"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-supply",
+          "positionId": "332697612920998824307877708016163852818",
+          "positionTokens": [
+            "0x98c23e9d8f34fefb1b7bd6a91b7ff122f4e16f5c"
+          ],
+          "vars": {
+            "aave_pool_instance": "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2",
+            "aave_token": "0x98c23e9d8f34fefb1b7bd6a91b7ff122f4e16f5c",
+            "asset_address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "label": "AaveV3 USDC"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-supply",
+          "positionId": "43323530916310560412311476316402761071",
+          "positionTokens": [
+            "0x5c647ce0ae10658ec44fa4e11a51c96e94efd1dd"
+          ],
+          "vars": {
+            "aave_pool_instance": "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2",
+            "aave_token": "0x5c647ce0ae10658ec44fa4e11a51c96e94efd1dd",
+            "asset_address": "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf",
+            "label": "AaveV3 cbBTC"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-lend",
+          "positionId": "138543040087843678028221323942321562312",
+          "vars": {
+            "label": "Morpho USDC supply (cbBTC collateral)",
+            "loan_token": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "market_id": "0x64d65c9a2d91c36d56fbc42d69e979335320169b3df63bf92789e2c8883fcc64"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-lend",
+          "positionId": "113449663964260328783737869496305528290",
+          "vars": {
+            "label": "Morpho PYUSD supply (PRIME collateral)",
+            "loan_token": "0x6c3ea9036406852006290770bedfcaba0e23a0e8",
+            "market_id": "0x41c41d0c9aadbf4751f5ee215ed5a16954a4b34e1b70fca5393d4b08858fa3fa"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-market-collateral",
+          "positionId": "37645447233873664515981871938816299267",
+          "vars": {
+            "collateral_token": "0x19ebb35279a16207ec4ba82799cc64715065f7f6",
+            "label": "Morpho PRIME collateral (PYUSD market)",
+            "market_id": "0x41c41d0c9aadbf4751f5ee215ed5a16954a4b34e1b70fca5393d4b08858fa3fa"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-lend",
+          "positionId": "33966396545096364218140262178716034601",
+          "vars": {
+            "label": "Morpho RLUSD/kBTC",
+            "loan_token": "0x8292bb45bf1ee4d140127049757c2e0ff06317ed",
+            "market_id": "0x15bb2a6af0c909eed19fb1f2ceeead34ecbdcba626de752c6b09389ee14eec32"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-market-collateral",
+          "positionId": "56526739010006636442717785595902458683",
+          "vars": {
+            "collateral_token": "0x73e0c0d45e048d25fc26fa3159b0aa04bfa4db98",
+            "label": "Morpho RLUSD/kBTC",
+            "market_id": "0x15bb2a6af0c909eed19fb1f2ceeead34ecbdcba626de752c6b09389ee14eec32"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-supply",
+          "positionId": "263106307672757169753396490606083234864",
+          "positionTokens": [
+            "0xc035a7cf15375ce2706766804551791ad035e0c2"
+          ],
+          "vars": {
+            "aave_pool_instance": "0x4e033931ad43597d96d6bcc25c280717730b58b1",
+            "aave_token": "0xc035a7cf15375ce2706766804551791ad035e0c2",
+            "asset_address": "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0",
+            "label": "AaveV3 wstETH [263106307672757169753396490606083234864]"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-supply",
+          "positionId": "47445753596645566272224472924421400103",
+          "positionTokens": [
+            "0xe3190143eb552456f88464662f0c0c4ac67a77eb"
+          ],
+          "vars": {
+            "aave_pool_instance": "0xae05cd22df81871bc7cc2a04becfb516bfe332c8",
+            "aave_token": "0xe3190143eb552456f88464662f0c0c4ac67a77eb",
+            "asset_address": "0x8292bb45bf1ee4d140127049757c2e0ff06317ed",
+            "label": "AaveV3 Horizon RLUSD"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-supply",
+          "positionId": "637763165674868576361496633365499516",
+          "positionTokens": [
+            "0x00907f9921424583e7ffbfedf84f92b7b2be4977"
+          ],
+          "vars": {
+            "aave_pool_instance": "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2",
+            "aave_token": "0x00907f9921424583e7ffbfedf84f92b7b2be4977",
+            "asset_address": "0x40d16fc0246ad3160ccc09b8d0d3a2cd28ae6c2f",
+            "label": "AaveV3 GHO"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-market-collateral",
+          "positionId": "83210494834152263042150710660124077446",
+          "vars": {
+            "collateral_token": "0x73e0c0d45e048d25fc26fa3159b0aa04bfa4db98",
+            "label": "Morpho PYUSD/kBTC",
+            "market_id": "0xe51f9aaad25d0e755429cf77076b3c2d37cb1228ed81f8a5482f2102c220eef5"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-lend",
+          "positionId": "227139408985470433031878778791749421032",
+          "vars": {
+            "label": "Morpho PYUSD/kBTC",
+            "loan_token": "0x6c3ea9036406852006290770bedfcaba0e23a0e8",
+            "market_id": "0xe51f9aaad25d0e755429cf77076b3c2d37cb1228ed81f8a5482f2102c220eef5"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-supply",
+          "positionId": "171501072283192868280385547271945995123",
+          "positionTokens": [
+            "0x018008bfb33d285247a21d44e50697654f754e63"
+          ],
+          "vars": {
+            "aave_pool_instance": "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2",
+            "aave_token": "0x018008bfb33d285247a21d44e50697654f754e63",
+            "asset_address": "0x6b175474e89094c44da98b954eedeac495271d0f",
+            "label": "AaveV3 DAI"
+          }
+        }
+      ],
+      "runtime_requirements": [
+        {
+          "check": {
+            "args": [
+              "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf",
+              "0x2665701293fcbeb223d11a08d826563edcce423a",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+              "0x8fffffd4afb6115b954bd326cbe7b4ba576818f6",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599",
+              "0xfdfd9c85ad200c506cf9e21f1fd8dd01932fbb23",
+              "108000",
+              "0xf4030086522a5beea4988f8ca5b36dbc97bee88c",
+              "4500"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0",
+              "0x164b276057258d81941e97b0a900d4c7b358bce0",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+              "0x5f4ec3df9cbd43714fe2740f5e3616155c5b8419",
+              "4500",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0xdac17f958d2ee523a2206206994597c13d831ec7"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xdac17f958d2ee523a2206206994597c13d831ec7",
+              "0x3e7d1eab13ad0104d2750b8863b489d65364e32d",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0x6c3ea9036406852006290770bedfcaba0e23a0e8"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x6c3ea9036406852006290770bedfcaba0e23a0e8",
+              "0x8f1df6d7f2db73eece86a18b4381f4707b918fb1",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0x8292bb45bf1ee4d140127049757c2e0ff06317ed"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x8292bb45bf1ee4d140127049757c2e0ff06317ed",
+              "0x26c46b7ad0012ca71f2298ada567dc9af14e7f2a",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0x6b175474e89094c44da98b954eedeac495271d0f"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x6b175474e89094c44da98b954eedeac495271d0f",
+              "0xaed0c38402a5d19df6e4c03f4e2dced6e29c1ee9",
+              "4500",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0x40d16fc0246ad3160ccc09b8d0d3a2cd28ae6c2f"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x40d16fc0246ad3160ccc09b8d0d3a2cd28ae6c2f",
+              "0x3f12643d3f6f874d39c2a4c9f2cd6f2dbac877fc",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0xcd5fe23c85820f7b72d0926fc9b05b43e359b7ee"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xcd5fe23c85820f7b72d0926fc9b05b43e359b7ee",
+              "0x5c9c449bbc9a6075a2c061df312a35fd1e05ff22",
+              "108000",
+              "0x5f4ec3df9cbd43714fe2740f5e3616155c5b8419",
+              "4500"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0x19ebb35279a16207ec4ba82799cc64715065f7f6"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x19ebb35279a16207ec4ba82799cc64715065f7f6",
+              "0xf17c0edcaa28371e9c8012d7699bf40ecf0f58d1",
+              "108000",
+              "0x8fffffd4afb6115b954bd326cbe7b4ba576818f6",
+              "108000"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0x73e0c0d45e048d25fc26fa3159b0aa04bfa4db98"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x73e0c0d45e048d25fc26fa3159b0aa04bfa4db98",
+              "0xf4030086522a5beea4988f8ca5b36dbc97bee88c",
+              "4500",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0x9d39a5de30e57443bff2a8307a4256c8797a3497"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x9d39a5de30e57443bff2a8307a4256c8797a3497",
+              "0xff3bc18ccbd5999ce63e788a1c250a88626ad099",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        }
+      ]
+    },
+    "8453": {
+      "config": {
+        "caliber_helper_address": "0xc62d6fdc4e77c4d006784bc4805703b37ffcc4b7",
+        "morpho_address": "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb",
+        "unsigned_math_helper_address": "0x3d623b199e290358416415ea7e05b635e442e3c0"
+      },
+      "feed": {
+        "endpoint": "https://feed.dialectic.com",
+        "kind": "full",
+        "signer_pubkey": "0x7721a889635da3a720af469e64170e5638005ae0"
+      },
+      "positions": [
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-market-debt",
+          "positionId": "3761497750288696083372187024366958207",
+          "vars": {
+            "label": "Morpho USDC/cbBTC",
+            "loan_token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+            "market_id": "0x9103c3b4e834476c9a62ea009ba2c884ee42e94e6e314a26f04d312434191836"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-borrow",
+          "positionId": "119009616413501242430578690417404248009",
+          "positionTokens": [
+            "0x59dca05b6c26dbd64b5381374aaac5cd05644c28"
+          ],
+          "vars": {
+            "aave_pool_instance": "0xa238dd80c259a72e81d7e4664a9801593f98d1c5",
+            "asset_address": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+            "debt_token": "0x59dca05b6c26dbd64b5381374aaac5cd05644c28",
+            "label": "AaveV3 borrowing USDC"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-market-debt",
+          "positionId": "324760669989022156100234378630396307331",
+          "vars": {
+            "label": "Morpho USDC/cbETH 77%",
+            "loan_token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+            "market_id": "0x0ca10126f6c94cbd9cf0a48cc9516ae5e3dec5aa68303e6d988ee37c5149bf0d"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-market-debt",
+          "positionId": "280623087526710877150089744929355658151",
+          "vars": {
+            "label": "Morpho WETH debt (wstETH collateral)",
+            "loan_token": "0x4200000000000000000000000000000000000006",
+            "market_id": "0x3a4048c64ba1b375330d376b1ce40e4047d03b47ab4d48af484edec9fec801ba"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-market-collateral",
+          "positionId": "148104089089599045744889766574732950550",
+          "vars": {
+            "collateral_token": "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf",
+            "label": "Morpho USDC/cbBTC",
+            "market_id": "0x9103c3b4e834476c9a62ea009ba2c884ee42e94e6e314a26f04d312434191836"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-lend",
+          "positionId": "173853592125906284633841874182906991354",
+          "vars": {
+            "label": "Morpho WETH/wstETH",
+            "loan_token": "0x4200000000000000000000000000000000000006",
+            "market_id": "0x3a4048c64ba1b375330d376b1ce40e4047d03b47ab4d48af484edec9fec801ba"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-market-collateral",
+          "positionId": "283627000566499071649420091244043149583",
+          "vars": {
+            "collateral_token": "0x2ae3f1ec7f1f5012cfeab0185bfc7aa3cf0dec22",
+            "label": "Morpho USDC/cbETH 77%",
+            "market_id": "0x0ca10126f6c94cbd9cf0a48cc9516ae5e3dec5aa68303e6d988ee37c5149bf0d"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-market-collateral",
+          "positionId": "329739813629118788011675306218642971057",
+          "vars": {
+            "collateral_token": "0x2ae3f1ec7f1f5012cfeab0185bfc7aa3cf0dec22",
+            "label": "Morpho USDC/cbETH 86%",
+            "market_id": "0x1c21c59df9db44bf6f645d854ee710a8ca17b479451447e9f56758aee10a2fad"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-market-debt",
+          "positionId": "312160861701045415643619327782292890937",
+          "vars": {
+            "label": "Morpho borrowing WETH",
+            "loan_token": "0x4200000000000000000000000000000000000006",
+            "market_id": "0x6aa81f51dfc955df598e18006deae56ce907ac02b0b5358705f1a28fcea23cc0"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-borrow",
+          "positionId": "323643395562546489119217953322737309915",
+          "positionTokens": [
+            "0x24e6e0795b3c7c71d965fcc4f371803d1c1dca1e"
+          ],
+          "vars": {
+            "aave_pool_instance": "0xa238dd80c259a72e81d7e4664a9801593f98d1c5",
+            "asset_address": "0x4200000000000000000000000000000000000006",
+            "debt_token": "0x24e6e0795b3c7c71d965fcc4f371803d1c1dca1e",
+            "label": "AaveV3 borrowing WETH"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-market-debt",
+          "positionId": "100854496069189375848437983386267427965",
+          "vars": {
+            "label": "Morpho USDC/WETH",
+            "loan_token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+            "market_id": "0x8793cf302b8ffd655ab97bd1c695dbd967807e8367a65cb2f4edaf1380ba1bda"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-lend",
+          "positionId": "59690312341088102818345637935930600458",
+          "vars": {
+            "label": "Morpho USDC supply (cbBTC collateral)",
+            "loan_token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+            "market_id": "0x9103c3b4e834476c9a62ea009ba2c884ee42e94e6e314a26f04d312434191836"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-supply",
+          "positionId": "163279789256668814198557749728043706646",
+          "positionTokens": [
+            "0xbdb9300b7cde636d9cd4aff00f6f009ffbbc8ee6"
+          ],
+          "vars": {
+            "aave_pool_instance": "0xa238dd80c259a72e81d7e4664a9801593f98d1c5",
+            "aave_token": "0xbdb9300b7cde636d9cd4aff00f6f009ffbbc8ee6",
+            "asset_address": "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf",
+            "label": "AaveV3 cbBTC"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-supply",
+          "positionId": "312849927808449982198041054159783776328",
+          "positionTokens": [
+            "0xd4a0e0b9149bcee3c920d2e00b5de09138fd8bb7"
+          ],
+          "vars": {
+            "aave_pool_instance": "0xa238dd80c259a72e81d7e4664a9801593f98d1c5",
+            "aave_token": "0xd4a0e0b9149bcee3c920d2e00b5de09138fd8bb7",
+            "asset_address": "0x4200000000000000000000000000000000000006",
+            "label": "AaveV3 WETH"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-supply",
+          "positionId": "327858717706671741259860483531043971364",
+          "positionTokens": [
+            "0x4e65fe4dba92790696d040ac24aa414708f5c0ab"
+          ],
+          "vars": {
+            "aave_pool_instance": "0xa238dd80c259a72e81d7e4664a9801593f98d1c5",
+            "aave_token": "0x4e65fe4dba92790696d040ac24aa414708f5c0ab",
+            "asset_address": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+            "label": "AaveV3 USDC"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-supply",
+          "positionId": "107632464140802634969553095605521243115",
+          "positionTokens": [
+            "0xcf3d55c10db69f28fd1a75bd73f3d8a2d9c595ad"
+          ],
+          "vars": {
+            "aave_pool_instance": "0xa238dd80c259a72e81d7e4664a9801593f98d1c5",
+            "aave_token": "0xcf3d55c10db69f28fd1a75bd73f3d8a2d9c595ad",
+            "asset_address": "0x2ae3f1ec7f1f5012cfeab0185bfc7aa3cf0dec22",
+            "label": "AaveV3 cbETH"
+          }
+        }
+      ],
+      "runtime_requirements": [
+        {
+          "check": {
+            "args": [
+              "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+              "0x7e860098f58bbfc8648a4311b374b1d669a2bc6b",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0x4200000000000000000000000000000000000006"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x4200000000000000000000000000000000000006",
+              "0x71041dddad3595f9ced3dccfbe3d1f4b0a16bb70",
+              "4500",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf",
+              "0x07da0e54543a844a80abe69c8a12f22b3aa59f9d",
+              "4500",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0x2ae3f1ec7f1f5012cfeab0185bfc7aa3cf0dec22"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x2ae3f1ec7f1f5012cfeab0185bfc7aa3cf0dec22",
+              "0xd7818272b9e248357d13057aab0b417af31e817d",
+              "4500",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0xc1cba3fcea344f92d9239c08c0568f6f2f0ee452"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xc1cba3fcea344f92d9239c08c0568f6f2f0ee452",
+              "0x43a5c292a453a3bf3606fa856197f09d7b74251a",
+              "108000",
+              "0x71041dddad3595f9ced3dccfbe3d1f4b0a16bb70",
+              "4500"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        }
+      ]
+    }
+  },
+  "curator": {
+    "id": "dialectic",
+    "pubkey": "0xb9ff46b9f0060fb8d6f8d1eae15cdc4560f35175",
+    "url": "https://dialectic.ch"
+  },
+  "directions": {
+    "account": "neutral",
+    "account_collateral": "neutral",
+    "account_debt": "neutral",
+    "account_loan": "neutral",
+    "add_collateral": "increase",
+    "borrow": "increase",
+    "borrow_asset": "increase",
+    "lend_to_market": "increase",
+    "redeem_from_market_relative": "decrease",
+    "repay_asset": "decrease",
+    "withdraw_collateral": "decrease",
+    "withdraw_from_market": "decrease"
+  },
+  "metadata": {
+    "asset_universe": [
+      "DAI",
+      "ETH",
+      "GHO",
+      "PRIME",
+      "PYUSD",
+      "RLUSD",
+      "USDC",
+      "USDT",
+      "WBTC",
+      "WETH",
+      "cbBTC",
+      "cbETH",
+      "ezETH",
+      "kBTC",
+      "sUSDe",
+      "weETH",
+      "wstETH"
+    ],
+    "chains": [
+      1,
+      8453
+    ],
+    "description": "Curated borrow toolkit: Morpho Blue collateral/debt market pairs plus Aave v3 supply/borrow legs on mainnet.",
+    "name": "Borrow",
+    "risk_profile": "moderate",
+    "strategy_type": "borrow",
+    "tier": "paid"
+  },
+  "package_id": "dialectic/borrow",
+  "recommended_mandate": {
+    "basis": "nav_pct",
+    "circuit_breaker_bleed_pct": 8,
+    "max_daily_deploy_pct": 40,
+    "max_position_pct": 60,
+    "slippage_tolerance_bps": 50,
+    "staleness_policy": "hold",
+    "veto_threshold_pct": 20
+  },
+  "schema_version": "4",
+  "verification": {
+    "manifest_sig": "0xa722fb63759b215304ad0a219a0c04464c7b30d420b0600855ebd24b216eccd97a71dcc815db5e8c86131d11ce066cf1bed77eb4c546d7f1515fb9f3da13273f1c"
+  },
+  "version": "0.11.7"
+}

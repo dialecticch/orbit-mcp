@@ -1,0 +1,555 @@
+# this is a generated file - do not edit manually
+# root: 0x27cb6deac980a773d4c848350831a1c8d7cc55834ab463cc8a9b4c4d4376e7ce
+
+[instructions.hyperliquid.cancel_order."BTC perpetual (USDC margin)"]
+position_id = "1101"
+description = "BTC perpetual (USDC margin)"
+is_debt = false
+group_id = "0"
+instruction_type = 2
+affected_tokens = []
+position_tokens = []
+commands = [
+  "0xeacf9ba6010100ff00000081694b33ec7ae7f9f402f2b5fc17063c03222f5809",
+  "0x17938e130181ff00000000ff3333333333333333333333333333333333333333",
+]
+state = [
+  "0x8db286b53365f5ab351e48395351b18b2a0f10195109ca91fe49d850a855cfe7",
+  "0x0000000000000000000000000000000000000000000000000000000000000000",
+]
+bitmap = "85070591730234615865843651857942052864"
+
+[[instructions.hyperliquid.cancel_order."BTC perpetual (USDC margin)".inputs_slots]]
+index = 0
+name = "slot"
+type = "Uint"
+
+[instructions.hyperliquid.cancel_order."ETH perpetual (USDC margin)"]
+position_id = "1102"
+description = "ETH perpetual (USDC margin)"
+is_debt = false
+group_id = "0"
+instruction_type = 2
+affected_tokens = []
+position_tokens = []
+commands = [
+  "0xeacf9ba6010100ff00000081694b33ec7ae7f9f402f2b5fc17063c03222f5809",
+  "0x17938e130181ff00000000ff3333333333333333333333333333333333333333",
+]
+state = [
+  "0x8db286b53365f5ab351e48395351b18b2a0f10195109ca91fe49d850a855cfe7",
+  "0x0000000000000000000000000000000000000000000000000000000000000001",
+]
+bitmap = "85070591730234615865843651857942052864"
+
+[[instructions.hyperliquid.cancel_order."ETH perpetual (USDC margin)".inputs_slots]]
+index = 0
+name = "slot"
+type = "Uint"
+
+[instructions.hyperliquid.cancel_order."HYPE perpetual (USDC margin)"]
+position_id = "1103"
+description = "HYPE perpetual (USDC margin)"
+is_debt = false
+group_id = "0"
+instruction_type = 2
+affected_tokens = []
+position_tokens = []
+commands = [
+  "0xeacf9ba6010100ff00000081694b33ec7ae7f9f402f2b5fc17063c03222f5809",
+  "0x17938e130181ff00000000ff3333333333333333333333333333333333333333",
+]
+state = [
+  "0x8db286b53365f5ab351e48395351b18b2a0f10195109ca91fe49d850a855cfe7",
+  "0x000000000000000000000000000000000000000000000000000000000000009f",
+]
+bitmap = "85070591730234615865843651857942052864"
+
+[[instructions.hyperliquid.cancel_order."HYPE perpetual (USDC margin)".inputs_slots]]
+index = 0
+name = "slot"
+type = "Uint"
+
+[instructions.hyperliquid.cancel_order_by_oid."BTC perpetual (USDC margin)"]
+position_id = "1101"
+description = "BTC perpetual (USDC margin)"
+is_debt = false
+group_id = "0"
+instruction_type = 2
+affected_tokens = []
+position_tokens = []
+commands = [
+  "0xc711e15c010100ff00000081694b33ec7ae7f9f402f2b5fc17063c03222f5809",
+  "0x17938e130181ff00000000ff3333333333333333333333333333333333333333",
+]
+state = [
+  "0x426385aa83d5b9e968f38b4a98789c805c7b15c56c5421858102db92112835bb",
+  "0x0000000000000000000000000000000000000000000000000000000000000000",
+]
+bitmap = "85070591730234615865843651857942052864"
+
+[[instructions.hyperliquid.cancel_order_by_oid."BTC perpetual (USDC margin)".inputs_slots]]
+index = 0
+name = "oid"
+type = "Uint"
+
+[instructions.hyperliquid.cancel_order_by_oid."ETH perpetual (USDC margin)"]
+position_id = "1102"
+description = "ETH perpetual (USDC margin)"
+is_debt = false
+group_id = "0"
+instruction_type = 2
+affected_tokens = []
+position_tokens = []
+commands = [
+  "0xc711e15c010100ff00000081694b33ec7ae7f9f402f2b5fc17063c03222f5809",
+  "0x17938e130181ff00000000ff3333333333333333333333333333333333333333",
+]
+state = [
+  "0x426385aa83d5b9e968f38b4a98789c805c7b15c56c5421858102db92112835bb",
+  "0x0000000000000000000000000000000000000000000000000000000000000001",
+]
+bitmap = "85070591730234615865843651857942052864"
+
+[[instructions.hyperliquid.cancel_order_by_oid."ETH perpetual (USDC margin)".inputs_slots]]
+index = 0
+name = "oid"
+type = "Uint"
+
+[instructions.hyperliquid.cancel_order_by_oid."HYPE perpetual (USDC margin)"]
+position_id = "1103"
+description = "HYPE perpetual (USDC margin)"
+is_debt = false
+group_id = "0"
+instruction_type = 2
+affected_tokens = []
+position_tokens = []
+commands = [
+  "0xc711e15c010100ff00000081694b33ec7ae7f9f402f2b5fc17063c03222f5809",
+  "0x17938e130181ff00000000ff3333333333333333333333333333333333333333",
+]
+state = [
+  "0x426385aa83d5b9e968f38b4a98789c805c7b15c56c5421858102db92112835bb",
+  "0x000000000000000000000000000000000000000000000000000000000000009f",
+]
+bitmap = "85070591730234615865843651857942052864"
+
+[[instructions.hyperliquid.cancel_order_by_oid."HYPE perpetual (USDC margin)".inputs_slots]]
+index = 0
+name = "oid"
+type = "Uint"
+
+[instructions.hyperliquid.close_position."BTC perpetual (USDC margin)"]
+position_id = "1101"
+description = "BTC perpetual (USDC margin)"
+is_debt = false
+group_id = "0"
+instruction_type = 2
+affected_tokens = []
+position_tokens = []
+commands = [
+  "0xaa9a091201010407ff0000048853b15faa49e90bb755ddb15bc5cf36a8312004",
+  "0xaa9a091201020507ff0000058853b15faa49e90bb755ddb15bc5cf36a8312004",
+  "0x5c02513a4100000000000085694b33ec7ae7f9f402f2b5fc17063c03222f5809",
+  "0x06000405070803ff000000000000000000000000000000000000000000000000",
+  "0x17938e130185ff00000000ff3333333333333333333333333333333333333333",
+]
+state = [
+  "0xf3b582a6fcd545f7270917e7c3d714e59464ec101a5c32bf2ee2ceb48091893f",
+  "0x8f11ca4aaad3eed2a14925f3308a197306ad60f32971d01d91b1dc3f23ddd247",
+  "0xde8c1c7221ac9a62381f5e91582ea21c8affeda219826fbc12ed97ce13baf081",
+  "0x8db286b53365f5ab351e48395351b18b2a0f10195109ca91fe49d850a855cfe7",
+  "0x0000000000000000000000000000000000000000000000000000000000000064",
+  "0x00000000000000000000000000000000000000000000000000000000000003e8",
+  "0x0000000000000000000000000000000000000000000000000000000000000000",
+  "0x0000000000000000000000000000000000000000000000000000000000000001",
+  "0x0000000000000000000000000000000000000000000000000000000000000003",
+]
+bitmap = "20603033934666196030009009434345340928"
+
+[[instructions.hyperliquid.close_position."BTC perpetual (USDC margin)".inputs_slots]]
+index = 0
+name = "is_buy"
+type = "Bool"
+
+[[instructions.hyperliquid.close_position."BTC perpetual (USDC margin)".inputs_slots]]
+index = 1
+name = "limit_px"
+type = "Uint"
+
+[[instructions.hyperliquid.close_position."BTC perpetual (USDC margin)".inputs_slots]]
+index = 2
+name = "sz"
+type = "Uint"
+
+[[instructions.hyperliquid.close_position."BTC perpetual (USDC margin)".inputs_slots]]
+index = 3
+name = "slot"
+type = "Uint"
+
+[instructions.hyperliquid.close_position."ETH perpetual (USDC margin)"]
+position_id = "1102"
+description = "ETH perpetual (USDC margin)"
+is_debt = false
+group_id = "0"
+instruction_type = 2
+affected_tokens = []
+position_tokens = []
+commands = [
+  "0xaa9a091201010406ff0000048853b15faa49e90bb755ddb15bc5cf36a8312004",
+  "0xaa9a091201020506ff0000058853b15faa49e90bb755ddb15bc5cf36a8312004",
+  "0x5c02513a4100000000000085694b33ec7ae7f9f402f2b5fc17063c03222f5809",
+  "0x06000405060703ff000000000000000000000000000000000000000000000000",
+  "0x17938e130185ff00000000ff3333333333333333333333333333333333333333",
+]
+state = [
+  "0xf3b582a6fcd545f7270917e7c3d714e59464ec101a5c32bf2ee2ceb48091893f",
+  "0x8f11ca4aaad3eed2a14925f3308a197306ad60f32971d01d91b1dc3f23ddd247",
+  "0xde8c1c7221ac9a62381f5e91582ea21c8affeda219826fbc12ed97ce13baf081",
+  "0x8db286b53365f5ab351e48395351b18b2a0f10195109ca91fe49d850a855cfe7",
+  "0x0000000000000000000000000000000000000000000000000000000000000064",
+  "0x0000000000000000000000000000000000000000000000000000000000002710",
+  "0x0000000000000000000000000000000000000000000000000000000000000001",
+  "0x0000000000000000000000000000000000000000000000000000000000000003",
+]
+bitmap = "19938419936773738093557105904205168640"
+
+[[instructions.hyperliquid.close_position."ETH perpetual (USDC margin)".inputs_slots]]
+index = 0
+name = "is_buy"
+type = "Bool"
+
+[[instructions.hyperliquid.close_position."ETH perpetual (USDC margin)".inputs_slots]]
+index = 1
+name = "limit_px"
+type = "Uint"
+
+[[instructions.hyperliquid.close_position."ETH perpetual (USDC margin)".inputs_slots]]
+index = 2
+name = "sz"
+type = "Uint"
+
+[[instructions.hyperliquid.close_position."ETH perpetual (USDC margin)".inputs_slots]]
+index = 3
+name = "slot"
+type = "Uint"
+
+[instructions.hyperliquid.close_position."HYPE perpetual (USDC margin)"]
+position_id = "1103"
+description = "HYPE perpetual (USDC margin)"
+is_debt = false
+group_id = "0"
+instruction_type = 2
+affected_tokens = []
+position_tokens = []
+commands = [
+  "0xaa9a091201010407ff0000048853b15faa49e90bb755ddb15bc5cf36a8312004",
+  "0xaa9a091201020507ff0000058853b15faa49e90bb755ddb15bc5cf36a8312004",
+  "0x5c02513a4100000000000085694b33ec7ae7f9f402f2b5fc17063c03222f5809",
+  "0x06000405070803ff000000000000000000000000000000000000000000000000",
+  "0x17938e130185ff00000000ff3333333333333333333333333333333333333333",
+]
+state = [
+  "0xf3b582a6fcd545f7270917e7c3d714e59464ec101a5c32bf2ee2ceb48091893f",
+  "0x8f11ca4aaad3eed2a14925f3308a197306ad60f32971d01d91b1dc3f23ddd247",
+  "0xde8c1c7221ac9a62381f5e91582ea21c8affeda219826fbc12ed97ce13baf081",
+  "0x8db286b53365f5ab351e48395351b18b2a0f10195109ca91fe49d850a855cfe7",
+  "0x0000000000000000000000000000000000000000000000000000000000000064",
+  "0x00000000000000000000000000000000000000000000000000000000000f4240",
+  "0x000000000000000000000000000000000000000000000000000000000000009f",
+  "0x0000000000000000000000000000000000000000000000000000000000000001",
+  "0x0000000000000000000000000000000000000000000000000000000000000003",
+]
+bitmap = "20603033934666196030009009434345340928"
+
+[[instructions.hyperliquid.close_position."HYPE perpetual (USDC margin)".inputs_slots]]
+index = 0
+name = "is_buy"
+type = "Bool"
+
+[[instructions.hyperliquid.close_position."HYPE perpetual (USDC margin)".inputs_slots]]
+index = 1
+name = "limit_px"
+type = "Uint"
+
+[[instructions.hyperliquid.close_position."HYPE perpetual (USDC margin)".inputs_slots]]
+index = 2
+name = "sz"
+type = "Uint"
+
+[[instructions.hyperliquid.close_position."HYPE perpetual (USDC margin)".inputs_slots]]
+index = 3
+name = "slot"
+type = "Uint"
+
+[instructions.hyperliquid.deposit_usdc_for_perp."Hyperliquid USDC funding and withdrawal"]
+position_id = "1100"
+description = "Hyperliquid USDC funding and withdrawal"
+is_debt = false
+group_id = "0"
+instruction_type = 2
+affected_tokens = []
+position_tokens = []
+commands = [
+  "0x095ea7b3010100ff000000ffb88339cb7199b77e23db6e890353e22632ba630f",
+  "0xc23c545a01020003ff0000ff6b9e773128f453f5c2c60935ee2de2cbc5390a24",
+]
+state = [
+  "0xaaff9c2948d4833a16ba1854c6c9372f2439e1255f67ee0e7d86d8783c760dd6",
+  "0x0000000000000000000000006b9e773128f453f5c2c60935ee2de2cbc5390a24",
+  "0x0000000000000000000000001111111111111111111111111111111111111111",
+  "0x0000000000000000000000000000000000000000000000000000000000000000",
+]
+bitmap = "148873535527910577765226390751398592512"
+
+[[instructions.hyperliquid.deposit_usdc_for_perp."Hyperliquid USDC funding and withdrawal".inputs_slots]]
+index = 0
+name = "usdc_amount"
+type = "Uint"
+
+[instructions.hyperliquid.place_limit_order."BTC perpetual (USDC margin)"]
+position_id = "1101"
+description = "BTC perpetual (USDC margin)"
+is_debt = false
+group_id = "0"
+instruction_type = 2
+affected_tokens = []
+position_tokens = []
+commands = [
+  "0xaa9a091201010608ff0000068853b15faa49e90bb755ddb15bc5cf36a8312004",
+  "0xaa9a091201020708ff0000088853b15faa49e90bb755ddb15bc5cf36a8312004",
+  "0x5c02513a4100000000000088694b33ec7ae7f9f402f2b5fc17063c03222f5809",
+  "0x09000608030405ff000000000000000000000000000000000000000000000000",
+  "0x17938e130188ff00000000ff3333333333333333333333333333333333333333",
+]
+state = [
+  "0xf3b582a6fcd545f7270917e7c3d714e59464ec101a5c32bf2ee2ceb48091893f",
+  "0x8f11ca4aaad3eed2a14925f3308a197306ad60f32971d01d91b1dc3f23ddd247",
+  "0xde8c1c7221ac9a62381f5e91582ea21c8affeda219826fbc12ed97ce13baf081",
+  "0x5e9d1e7e3e45797c435885ce847de2aef4066322c81b36cf5db093f89fb53f71",
+  "0x1d9d0043fc99bc4186fb4a1690ce6321d21952cab5738491505962e54b08503a",
+  "0x8db286b53365f5ab351e48395351b18b2a0f10195109ca91fe49d850a855cfe7",
+  "0x0000000000000000000000000000000000000000000000000000000000000064",
+  "0x00000000000000000000000000000000000000000000000000000000000003e8",
+  "0x0000000000000000000000000000000000000000000000000000000000000001",
+  "0x0000000000000000000000000000000000000000000000000000000000000000",
+]
+bitmap = "4984604984193434523389276476051292160"
+
+[[instructions.hyperliquid.place_limit_order."BTC perpetual (USDC margin)".inputs_slots]]
+index = 0
+name = "is_buy"
+type = "Bool"
+
+[[instructions.hyperliquid.place_limit_order."BTC perpetual (USDC margin)".inputs_slots]]
+index = 1
+name = "limit_px"
+type = "Uint"
+
+[[instructions.hyperliquid.place_limit_order."BTC perpetual (USDC margin)".inputs_slots]]
+index = 2
+name = "sz"
+type = "Uint"
+
+[[instructions.hyperliquid.place_limit_order."BTC perpetual (USDC margin)".inputs_slots]]
+index = 3
+name = "reduce_only"
+type = "Bool"
+
+[[instructions.hyperliquid.place_limit_order."BTC perpetual (USDC margin)".inputs_slots]]
+index = 4
+name = "tif"
+type = "Uint"
+
+[[instructions.hyperliquid.place_limit_order."BTC perpetual (USDC margin)".inputs_slots]]
+index = 5
+name = "slot"
+type = "Uint"
+
+[instructions.hyperliquid.place_limit_order."ETH perpetual (USDC margin)"]
+position_id = "1102"
+description = "ETH perpetual (USDC margin)"
+is_debt = false
+group_id = "0"
+instruction_type = 2
+affected_tokens = []
+position_tokens = []
+commands = [
+  "0xaa9a091201010608ff0000068853b15faa49e90bb755ddb15bc5cf36a8312004",
+  "0xaa9a091201020708ff0000078853b15faa49e90bb755ddb15bc5cf36a8312004",
+  "0x5c02513a4100000000000087694b33ec7ae7f9f402f2b5fc17063c03222f5809",
+  "0x08000607030405ff000000000000000000000000000000000000000000000000",
+  "0x17938e130187ff00000000ff3333333333333333333333333333333333333333",
+]
+state = [
+  "0xf3b582a6fcd545f7270917e7c3d714e59464ec101a5c32bf2ee2ceb48091893f",
+  "0x8f11ca4aaad3eed2a14925f3308a197306ad60f32971d01d91b1dc3f23ddd247",
+  "0xde8c1c7221ac9a62381f5e91582ea21c8affeda219826fbc12ed97ce13baf081",
+  "0x5e9d1e7e3e45797c435885ce847de2aef4066322c81b36cf5db093f89fb53f71",
+  "0x1d9d0043fc99bc4186fb4a1690ce6321d21952cab5738491505962e54b08503a",
+  "0x8db286b53365f5ab351e48395351b18b2a0f10195109ca91fe49d850a855cfe7",
+  "0x0000000000000000000000000000000000000000000000000000000000000064",
+  "0x0000000000000000000000000000000000000000000000000000000000002710",
+  "0x0000000000000000000000000000000000000000000000000000000000000001",
+]
+bitmap = "4652297985247205555163324710981206016"
+
+[[instructions.hyperliquid.place_limit_order."ETH perpetual (USDC margin)".inputs_slots]]
+index = 0
+name = "is_buy"
+type = "Bool"
+
+[[instructions.hyperliquid.place_limit_order."ETH perpetual (USDC margin)".inputs_slots]]
+index = 1
+name = "limit_px"
+type = "Uint"
+
+[[instructions.hyperliquid.place_limit_order."ETH perpetual (USDC margin)".inputs_slots]]
+index = 2
+name = "sz"
+type = "Uint"
+
+[[instructions.hyperliquid.place_limit_order."ETH perpetual (USDC margin)".inputs_slots]]
+index = 3
+name = "reduce_only"
+type = "Bool"
+
+[[instructions.hyperliquid.place_limit_order."ETH perpetual (USDC margin)".inputs_slots]]
+index = 4
+name = "tif"
+type = "Uint"
+
+[[instructions.hyperliquid.place_limit_order."ETH perpetual (USDC margin)".inputs_slots]]
+index = 5
+name = "slot"
+type = "Uint"
+
+[instructions.hyperliquid.place_limit_order."HYPE perpetual (USDC margin)"]
+position_id = "1103"
+description = "HYPE perpetual (USDC margin)"
+is_debt = false
+group_id = "0"
+instruction_type = 2
+affected_tokens = []
+position_tokens = []
+commands = [
+  "0xaa9a091201010608ff0000068853b15faa49e90bb755ddb15bc5cf36a8312004",
+  "0xaa9a091201020708ff0000088853b15faa49e90bb755ddb15bc5cf36a8312004",
+  "0x5c02513a4100000000000088694b33ec7ae7f9f402f2b5fc17063c03222f5809",
+  "0x09000608030405ff000000000000000000000000000000000000000000000000",
+  "0x17938e130188ff00000000ff3333333333333333333333333333333333333333",
+]
+state = [
+  "0xf3b582a6fcd545f7270917e7c3d714e59464ec101a5c32bf2ee2ceb48091893f",
+  "0x8f11ca4aaad3eed2a14925f3308a197306ad60f32971d01d91b1dc3f23ddd247",
+  "0xde8c1c7221ac9a62381f5e91582ea21c8affeda219826fbc12ed97ce13baf081",
+  "0x5e9d1e7e3e45797c435885ce847de2aef4066322c81b36cf5db093f89fb53f71",
+  "0x1d9d0043fc99bc4186fb4a1690ce6321d21952cab5738491505962e54b08503a",
+  "0x8db286b53365f5ab351e48395351b18b2a0f10195109ca91fe49d850a855cfe7",
+  "0x0000000000000000000000000000000000000000000000000000000000000064",
+  "0x00000000000000000000000000000000000000000000000000000000000f4240",
+  "0x0000000000000000000000000000000000000000000000000000000000000001",
+  "0x000000000000000000000000000000000000000000000000000000000000009f",
+]
+bitmap = "4984604984193434523389276476051292160"
+
+[[instructions.hyperliquid.place_limit_order."HYPE perpetual (USDC margin)".inputs_slots]]
+index = 0
+name = "is_buy"
+type = "Bool"
+
+[[instructions.hyperliquid.place_limit_order."HYPE perpetual (USDC margin)".inputs_slots]]
+index = 1
+name = "limit_px"
+type = "Uint"
+
+[[instructions.hyperliquid.place_limit_order."HYPE perpetual (USDC margin)".inputs_slots]]
+index = 2
+name = "sz"
+type = "Uint"
+
+[[instructions.hyperliquid.place_limit_order."HYPE perpetual (USDC margin)".inputs_slots]]
+index = 3
+name = "reduce_only"
+type = "Bool"
+
+[[instructions.hyperliquid.place_limit_order."HYPE perpetual (USDC margin)".inputs_slots]]
+index = 4
+name = "tif"
+type = "Uint"
+
+[[instructions.hyperliquid.place_limit_order."HYPE perpetual (USDC margin)".inputs_slots]]
+index = 5
+name = "slot"
+type = "Uint"
+
+[instructions.hyperliquid.transfer_usdc_perp_to_spot."Hyperliquid USDC funding and withdrawal"]
+position_id = "1100"
+description = "Hyperliquid USDC funding and withdrawal"
+is_debt = false
+group_id = "0"
+instruction_type = 2
+affected_tokens = []
+position_tokens = []
+commands = [
+  "0x92911cc8010001ff00000081694b33ec7ae7f9f402f2b5fc17063c03222f5809",
+  "0x17938e130181ff00000000ff3333333333333333333333333333333333333333",
+]
+state = [
+  "0x2e61fce48c283048995487f65ce336e782c762d70b8b711a5187feb9c02bd73f",
+  "0x0000000000000000000000000000000000000000000000000000000000000000",
+]
+bitmap = "85070591730234615865843651857942052864"
+
+[[instructions.hyperliquid.transfer_usdc_perp_to_spot."Hyperliquid USDC funding and withdrawal".inputs_slots]]
+index = 0
+name = "transfer_amount"
+type = "Uint"
+
+[instructions.hyperliquid.transfer_usdc_spot_to_perp."Hyperliquid USDC funding and withdrawal"]
+position_id = "1100"
+description = "Hyperliquid USDC funding and withdrawal"
+is_debt = false
+group_id = "0"
+instruction_type = 2
+affected_tokens = []
+position_tokens = []
+commands = [
+  "0x92911cc8010001ff00000081694b33ec7ae7f9f402f2b5fc17063c03222f5809",
+  "0x17938e130181ff00000000ff3333333333333333333333333333333333333333",
+]
+state = [
+  "0x2e61fce48c283048995487f65ce336e782c762d70b8b711a5187feb9c02bd73f",
+  "0x0000000000000000000000000000000000000000000000000000000000000001",
+]
+bitmap = "85070591730234615865843651857942052864"
+
+[[instructions.hyperliquid.transfer_usdc_spot_to_perp."Hyperliquid USDC funding and withdrawal".inputs_slots]]
+index = 0
+name = "transfer_amount"
+type = "Uint"
+
+[instructions.hyperliquid.withdraw_usdc_to_evm."Hyperliquid USDC funding and withdrawal"]
+position_id = "1100"
+description = "Hyperliquid USDC funding and withdrawal"
+is_debt = false
+group_id = "0"
+instruction_type = 2
+affected_tokens = []
+position_tokens = []
+commands = [
+  "0x8eca22d40101030202030083694b33ec7ae7f9f402f2b5fc17063c03222f5809",
+  "0x17938e130183ff00000000ff3333333333333333333333333333333333333333",
+]
+state = [
+  "0xe13ce203f067628624bdbea3767b716963440de8a2ab5233079dcd86fe297e91",
+  "0x0000000000000000000000002000000000000000000000000000000000000000",
+  "0x00000000000000000000000000000000000000000000000000000000ffffffff",
+  "0x0000000000000000000000000000000000000000000000000000000000000000",
+]
+bitmap = "148873535527910577765226390751398592512"
+
+[[instructions.hyperliquid.withdraw_usdc_to_evm."Hyperliquid USDC funding and withdrawal".inputs_slots]]
+index = 0
+name = "withdraw_amount_wei"
+type = "Uint"

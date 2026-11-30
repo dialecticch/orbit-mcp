@@ -1,0 +1,210 @@
+{
+  "access": {
+    "min_tier": "basic"
+  },
+  "chains": {
+    "1": {
+      "feed": {
+        "endpoint": "https://feed.dialectic.com",
+        "kind": "full",
+        "signer_pubkey": "0x7721a889635da3a720af469e64170e5638005ae0"
+      },
+      "positions": [
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-supply",
+          "positionId": "154527051821373524649523573070693712755",
+          "positionTokens": [
+            "0x5ee5bf7ae06d1be5997a1a72006fe6c607ec6de8"
+          ],
+          "vars": {
+            "aave_pool_instance": "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2",
+            "aave_token": "0x5ee5bf7ae06d1be5997a1a72006fe6c607ec6de8",
+            "asset_address": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599",
+            "label": "WBTC - Lend"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-supply",
+          "positionId": "43323530916310560412311476316402761071",
+          "positionTokens": [
+            "0x5c647ce0ae10658ec44fa4e11a51c96e94efd1dd"
+          ],
+          "vars": {
+            "aave_pool_instance": "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2",
+            "aave_token": "0x5c647ce0ae10658ec44fa4e11a51c96e94efd1dd",
+            "asset_address": "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf",
+            "label": "AaveV3 cbBTC"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-supply",
+          "positionId": "180389332028160357558976304733421188856",
+          "positionTokens": [
+            "0x10ac93971cdb1f5c778144084242374473c350da"
+          ],
+          "vars": {
+            "aave_pool_instance": "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2",
+            "aave_token": "0x10ac93971cdb1f5c778144084242374473c350da",
+            "asset_address": "0x18084fba666a33d37592fa2633fd49a74dd93a88",
+            "label": "AaveV3 tBTC"
+          }
+        }
+      ],
+      "runtime_requirements": [
+        {
+          "check": {
+            "args": [
+              "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599",
+              "0xfdfd9c85ad200c506cf9e21f1fd8dd01932fbb23",
+              "108000",
+              "0xf4030086522a5beea4988f8ca5b36dbc97bee88c",
+              "4500"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf",
+              "0x2665701293fcbeb223d11a08d826563edcce423a",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0x18084fba666a33d37592fa2633fd49a74dd93a88"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x18084fba666a33d37592fa2633fd49a74dd93a88",
+              "0x8350b7de6a6a2c1368e7d4bd968190e13e354297",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        }
+      ]
+    },
+    "8453": {
+      "feed": {
+        "endpoint": "https://feed.dialectic.com",
+        "kind": "full",
+        "signer_pubkey": "0x7721a889635da3a720af469e64170e5638005ae0"
+      },
+      "positions": [
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-supply",
+          "positionId": "163279789256668814198557749728043706646",
+          "positionTokens": [
+            "0xbdb9300b7cde636d9cd4aff00f6f009ffbbc8ee6"
+          ],
+          "vars": {
+            "aave_pool_instance": "0xa238dd80c259a72e81d7e4664a9801593f98d1c5",
+            "aave_token": "0xbdb9300b7cde636d9cd4aff00f6f009ffbbc8ee6",
+            "asset_address": "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf",
+            "label": "AaveV3 cbBTC"
+          }
+        }
+      ],
+      "runtime_requirements": [
+        {
+          "check": {
+            "args": [
+              "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf",
+              "0x07da0e54543a844a80abe69c8a12f22b3aa59f9d",
+              "4500",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        }
+      ]
+    }
+  },
+  "curator": {
+    "id": "dialectic",
+    "pubkey": "0xb9ff46b9f0060fb8d6f8d1eae15cdc4560f35175",
+    "url": "https://dialectic.ch"
+  },
+  "directions": {
+    "account": "neutral",
+    "add_collateral": "increase",
+    "withdraw_collateral": "decrease"
+  },
+  "metadata": {
+    "asset_universe": [
+      "WBTC",
+      "cbBTC",
+      "tBTC"
+    ],
+    "chains": [
+      1,
+      8453
+    ],
+    "description": "Curated BTC yield: Aave v3 supply positions for WBTC, cbBTC and tBTC on mainnet.",
+    "name": "BTC Yield",
+    "risk_profile": "conservative",
+    "strategy_type": "yield",
+    "tier": "paid"
+  },
+  "package_id": "dialectic/btc-yield",
+  "recommended_mandate": {
+    "basis": "nav_pct",
+    "circuit_breaker_bleed_pct": 5,
+    "max_daily_deploy_pct": 25,
+    "max_position_pct": 40,
+    "slippage_tolerance_bps": 20,
+    "staleness_policy": "hold",
+    "veto_threshold_pct": 10
+  },
+  "schema_version": "4",
+  "verification": {
+    "manifest_sig": "0x5fe3d868a4b35e21487844a7df216a4bfca29c8c1be293198ce518722c6eafdd7277ecdda32f8f36c97b26d7997dd5031a1ccc7d82f82bdb26ba4066f85e95581c"
+  },
+  "version": "0.10.1"
+}

@@ -1,0 +1,33 @@
+/target
+*.db
+*.sqlite
+.DS_Store
+# personal config — the server reads ~/.config/orbit/config.toml,
+# not this; see example.config.toml
+/config.toml
+.claude/
+.e2e-integrations/
+.pnpm-store/
+__pycache__/
+
+# Release artefacts that release.yml and ci.yml write into the working tree.
+# ANCHOR THESE. A bare `dist/` also matches src/owner/web/dist/index.html — the
+# owner page the binary embeds via include_str! — which would silently skip it
+# on the next `git add` after a rebuild and ship a stale UI.
+/dist/
+/share/
+/art-rw/
+/art-ro/
+/orbit-mcp
+/orbit-mcp-readonly
+/orbit-watchdog
+*.log
+
+# Editor/scratch files that have landed at the root before.
+*.docx
+
+# #112: ephemeral TEST keys from scripts/acceptance-fixtures.sh. They belong in
+# a scratch dir outside every checkout; these lines are the second line of
+# defence if one lands inside a checkout anyway.
+*.key
+acceptance-fixture-keys/

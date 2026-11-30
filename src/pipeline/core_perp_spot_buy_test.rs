@@ -1,0 +1,246 @@
+//! The bounded HYPE spot buy is a buy-only IOC on HYPE/USDC, from a composed `hyperliquid-spot-buy`
+//! position of a perps template package; the agent chooses size and highest price within the spot
+//! grid, the curator's signed price allowance and Hyperliquid's minimum order value. Pure checks.
+use super::*;
+
+fn position(key: &str, id: &str, source: &str) -> crate::compose::CaliberPosition {
+    crate::compose::CaliberPosition {
+        position_id: id.into(),
+        group_id: "0".into(),
+        description: "HYPE gas for withdraws".into(),
+        instruction_key: key.into(),
+        vars: [
+            ("label", "HYPE gas for withdraws"),
+            ("asset", "10107"),
+            ("sz_scale_factor", "1000000"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect(),
+        position_tokens: vec![],
+        tags: vec![],
+        source: source.into(),
+        also_from: vec![],
+    }
+}
+
+fn composed() -> Vec<crate::compose::CaliberPosition> {
+    vec![
+        position(
+            crate::perp_markets::SPOT_BUY_KEY,
+            "1105",
+            crate::perp_markets::SOURCE,
+        ),
+        position(
+            crate::perp_markets::SPOT_SALE_KEY,
+            "1104",
+            crate::perp_markets::SOURCE,
+        ),
+        position("hyperliquid-perp", "1103", crate::perp_markets::SOURCE),
+        position(
+            crate::perp_markets::SPOT_BUY_KEY,
+            "77",
+            "package:someone/else",
+        ),
+    ]
+}
+
+/// 0.50 HYPE at no more than 25 USDC (12.5 USDC), as the leaf encodes it.
+fn buy() -> CoreLimitOrder {
+    CoreLimitOrder {
+        asset: 10107,
+        isBuy: true,
+        limitPx: 2_500_000_000,
+        sz: 50_000_000,
+        reduceOnly: false,
+        tif: 3,
+        cloid: 0,
+    }
+}
+
+fn wire(o: &CoreLimitOrder) -> Vec<u8> {
+    let mut bytes = vec![1, 0, 0, 1];
+    bytes.extend(o.abi_encode());
+    bytes
+}
+
+#[test]
+fn a_buy_ioc_on_the_reviewed_position_is_accepted_at_any_size_on_the_grid() {
+    let order = spot_buy_order(&wire(&buy()), "1105", &composed()).unwrap();
+    assert_eq!(order.asset, 10107);
+    // Mid 24 USDC, a 5% signed allowance: 25 is within 25.2.
+    let notional = spot_buy_bounds(&order, 2, 2_400_000_000, Some(500)).unwrap();
+    assert_eq!(notional, U256::from(12_500_000u64), "12.5 USDC, 6 decimals");
+    // The agent chooses the size: 0.21 HYPE at 48 passes too.
+    let mut small = buy();
+    small.sz = 21_000_000;
+    small.limitPx = 4_800_000_000;
+    let order = spot_buy_order(&wire(&small), "1105", &composed()).unwrap();
+    assert!(spot_buy_bounds(&order, 2, 4_800_000_000, Some(500)).is_ok());
+}
+
+#[test]
+fn a_sell_a_resting_order_or_a_reduce_only_order_is_refused() {
+    let cases: [fn(&mut CoreLimitOrder); 6] = [
+        |o| o.isBuy = false,
+        |o| o.tif = 1, // GTC
+        |o| o.tif = 2, // ALO
+        |o| o.reduceOnly = true,
+        |o| o.sz = 0,
+        |o| o.limitPx = 0,
+    ];
+    for (i, change) in cases.into_iter().enumerate() {
+        let mut o = buy();
+        change(&mut o);
+        assert!(
+            spot_buy_order(&wire(&o), "1105", &composed()).is_err(),
+            "case {i}"
+        );
+    }
+}
+
+#[test]
+fn only_the_reviewed_buy_position_and_its_own_asset_reach_the_spot_market() {
+    let mut other = buy();
+    other.asset = 10150;
+    assert!(spot_buy_order(&wire(&other), "1105", &composed()).is_err());
+    let mut perp = buy();
+    perp.asset = 159;
+    assert!(spot_buy_order(&wire(&perp), "1105", &composed()).is_err());
+    // The sale, a perp position, another package's look-alike, an unknown id.
+    for id in ["1104", "1103", "77", "9999"] {
+        assert!(
+            spot_buy_order(&wire(&buy()), id, &composed()).is_err(),
+            "position {id}"
+        );
+    }
+    // A cancel payload is not an order; the sale never accepts the buy.
+    let mut cancel = wire(&buy());
+    cancel[3] = 11;
+    assert!(spot_buy_order(&cancel, "1105", &composed()).is_err());
+    assert!(spot_sale_order(&wire(&buy()), "1104", &composed()).is_err());
+    // Every other order path keeps refusing a spot asset.
+    assert!(super::order(&wire(&buy())).is_err());
+}
+
+#[test]
+fn a_buy_position_outside_the_reviewed_pair_is_refused() {
+    for (k, v) in [("asset", "10150"), ("sz_scale_factor", "100000")] {
+        let mut c = composed();
+        c[0].vars.insert(k.into(), v.into());
+        let mut o = buy();
+        if k == "asset" {
+            o.asset = 10150;
+        }
+        assert!(spot_buy_order(&wire(&o), "1105", &c).is_err(), "{k}={v}");
+    }
+}
+
+#[test]
+fn an_off_grid_size_or_price_or_an_over_precise_price_is_refused() {
+    // HYPE szDecimals 2: size in 0.01 lots, price with at most 6 decimals.
+    let mut off_price = buy();
+    off_price.limitPx = 2_500_000_050;
+    assert!(spot_buy_bounds(&off_price, 2, 2_500_000_000, Some(500)).is_err());
+    let mut off_size = buy();
+    off_size.sz = 50_000_001;
+    assert!(spot_buy_bounds(&off_size, 2, 2_500_000_000, Some(500)).is_err());
+    // Five significant figures (25.1234 has six): refused before it is sent.
+    let mut precise = buy();
+    precise.limitPx = 2_512_340_000;
+    let Err(e) = spot_buy_order(&wire(&precise), "1105", &composed()) else {
+        panic!("accepted");
+    };
+    assert!(e.to_string().contains("as precise as"), "{e}");
+}
+
+#[test]
+fn a_price_above_the_signed_allowance_or_without_one_is_refused() {
+    let order = buy();
+    // Mid 23: 23 x 1.05 = 24.15 < 25.
+    let Err(e) = spot_buy_bounds(&order, 2, 2_300_000_000, Some(500)) else {
+        panic!("accepted");
+    };
+    assert!(e.to_string().contains("allowance"), "{e}");
+    // Exactly at the bound passes: mid 25, any allowance.
+    assert!(spot_buy_bounds(&order, 2, 2_500_000_000, Some(1)).is_ok());
+    // No signed allowance: Orbit has no number of its own, so it refuses.
+    assert!(spot_buy_bounds(&order, 2, 2_500_000_000, None).is_err());
+    // A zero mid is unreadable, never "anything goes".
+    assert!(spot_buy_bounds(&order, 2, 0, Some(500)).is_err());
+}
+
+#[test]
+fn an_order_below_hyperliquids_minimum_order_value_is_refused_with_the_size_it_needs() {
+    // Hyperliquid's documented 10 USDC (MinTradeSpotNtl), cited, not chosen.
+    assert_eq!(SPOT_MIN_ORDER_VALUE_8DP, 1_000_000_000);
+    let mut o = buy();
+    o.limitPx = 1_900_000_000; // 0.5 x 19 = 9.5 USDC
+    let Err(e) = spot_buy_bounds(&o, 2, 1_900_000_000, Some(500)) else {
+        panic!("accepted");
+    };
+    let e = e.to_string();
+    assert!(e.contains("9.5") && e.contains("10 USDC"), "{e}");
+    // 10 / 19 = 0.5263…, up to the 0.01 lot: 0.53 HYPE.
+    assert!(e.contains("at least 0.53 HYPE"), "{e}");
+    // At the minimum it passes.
+    o.limitPx = 2_000_000_000;
+    assert!(spot_buy_bounds(&o, 2, 2_000_000_000, Some(500)).is_ok());
+}
+
+/// The Safe's Core spot is counted for the order being judged, from the same spot read as the
+/// preflight. 6-decimal USD.
+fn spot(usdc: &str, hype: &str, at_ms: u64) -> Option<(String, String, u64)> {
+    Some((usdc.into(), hype.into(), at_ms))
+}
+
+#[test]
+fn a_spot_buy_counts_core_spot_and_its_hype_after_the_order() {
+    // 44 USDC and 0.1 HYPE on spot, HYPE at 24 (mid), buying 0.5 at <= 25,
+    // with 3 USDC of perp margin in use.
+    let (value, position, account) = spot_buy_exposure(
+        spot("44.0", "0.1", 1_000_000).as_ref(),
+        1_000,
+        &buy(),
+        2_400_000_000,
+        3_000_000,
+    )
+    .unwrap();
+    assert_eq!(value, U256::from(46_400_000u64), "44 + 0.1 x 24");
+    // (0.1 + 0.5) x max(24, 25) = 15.
+    assert_eq!(position, U256::from(15_000_000u64));
+    assert_eq!(
+        account,
+        U256::from(18_000_000u64),
+        "plus the perp margin in use"
+    );
+}
+
+#[test]
+fn an_unreadable_or_stale_core_spot_read_is_unknown_never_zero() {
+    for read in [
+        None,
+        spot("unavailable", "0", 1_000_000),
+        spot("44.0", "", 1_000_000),
+        // Read more than a minute away from the pinned block.
+        spot("44.0", "0.1", 1_061_000),
+    ] {
+        let Err(gap) = spot_buy_exposure(read.as_ref(), 1_000, &buy(), 2_400_000_000, 0) else {
+            panic!("{read:?} accepted");
+        };
+        assert_eq!(gap.gap, Gap::Unreadable, "{read:?}");
+        assert_eq!(gap.gap.code(), "unreadable");
+    }
+    // Counted into the Safe, an unreadable read leaves the total unknown, so
+    // a cap that divides by it refuses with the unreadable reason.
+    let gap = spot_buy_exposure(None, 1_000, &buy(), 2_400_000_000, 0).unwrap_err();
+    let counted = count_into_safe(
+        Some(Err(gap)),
+        || Ok::<_, ()>(vec![]),
+        Some(1),
+        Some(crate::portfolio::Signed::credit(U256::from(1u8))),
+        None,
+    );
+    assert_eq!(counted.nav, None);
+    assert_eq!(counted.reason, Some(NAV_REASON));
+}

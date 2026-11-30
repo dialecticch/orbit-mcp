@@ -1,0 +1,9 @@
+# Fixture: a template that DECLARES a debt leg, the shape
+# `instructions/aavev3-borrow.yaml` uses at the pinned integrations ref.
+- is_debt: true
+  instruction_type: "MANAGEMENT"
+  instruction:
+    label: ${position.label}
+    inputs:
+      asset: ${position.asset_address}
+      helper: ${config.caliber_helper_address}

@@ -1,0 +1,10 @@
+allowBuilds:
+  bufferutil: set this to true or false
+  esbuild: set this to true or false
+  keccak: set this to true or false
+  utf-8-validate: set this to true or false
+# esbuild ships its binary as a platform package and keccak/bufferutil/
+# utf-8-validate are Node-runtime-only, so no dependency build scripts run;
+# strictDepBuilds: false keeps `pnpm install --frozen-lockfile` non-interactive
+# in CI. The bundle output is identical with or without those scripts.
+strictDepBuilds: false

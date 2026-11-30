@@ -1,0 +1,112 @@
+/* Changes to approve (the tray) and the top bar's chip. Scoped under .v15; tokens are the --v- ones from v15.css. */
+
+/* ---------- Chip in the top bar ---------- */
+.v15 .v-changes-chip { border-color: var(--v-text); gap: 8px; }
+.v15 .v-dot-n { min-width: 20px; height: 20px; padding: 0 6px; border-radius: 10px; background: var(--v-red); color: #fff; font-size: 12px; display: grid; place-items: center; font-variant-numeric: tabular-nums; }
+
+/* ---------- Page ---------- */
+.v15 .v-tray { display: flex; flex-direction: column; gap: 16px; width: 100%; max-width: 720px; min-width: 0; }
+.v15 .v-tray.wide { max-width: 820px; }
+.v15 .v-tray-empty { margin: 0; padding: 28px 20px; text-align: center; color: var(--v-text-2); }
+.v15 .v-tray-actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+.v15 .v-tray-list { list-style: none; margin: 0; padding: 0; }
+.v15 .v-tray-list li { padding: 12px 20px; border-top: 1px solid var(--v-line); }
+.v15 .v-tray-list li:first-child { border-top: 0; }
+
+/* ---------- Step cards ---------- */
+.v15 .v-step { overflow: hidden; padding: 0; }
+.v15 .v-step-head { display: flex; align-items: flex-start; gap: 14px; padding: 18px 20px; }
+.v15 .v-step-what { flex: 1; min-width: 0; }
+.v15 .v-step-what h2 { margin: 0; font-size: 16px; font-weight: 500; line-height: 1.4; }
+.v15 .v-step-what p { margin: 4px 0 0; max-width: 560px; }
+.v15 .v-step-n { width: 28px; height: 28px; border-radius: 50%; flex: none; display: grid; place-items: center; font-size: 13px; font-weight: 500; border: 1.5px solid var(--v-line-strong); color: var(--v-text-2); }
+.v15 .v-step-n svg { width: 15px; height: 15px; }
+.v15 .v-step.now { border-color: var(--v-text); box-shadow: 0 0 0 1px var(--v-text); }
+.v15 .v-step.now .v-step-n { border-color: var(--v-red); color: var(--v-red-text); }
+.v15 .v-step.done .v-step-n { background: var(--v-text); border-color: var(--v-text); color: var(--v-canvas); }
+.v15 .v-step.done h2 { color: var(--v-text-2); }
+.v15 .v-tag { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 6px; background: var(--v-sunken); font-size: 12px; color: var(--v-text-2); white-space: nowrap; flex: none; }
+.v15 .v-step-body { display: flex; flex-direction: column; gap: 12px; padding: 16px 20px; border-top: 1px solid var(--v-line); min-width: 0; }
+.v15 .v-step-body > .v-muted.v-small { margin: 0; }
+.v15 .v-step-actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 16px 20px; border-top: 1px solid var(--v-line); }
+.v15 .v-step-body .v-step-actions, .v15 .v-step-gate .v-step-actions { padding: 0; border-top: 0; }
+.v15 .v-step-status { display: flex; align-items: center; gap: 10px; padding: 16px 20px; border-top: 1px solid var(--v-line); }
+.v15 .v-step-note { margin: 0; padding: 0 20px 16px; }
+.v15 .v-step-link { margin: 0; }
+.v15 .v-step-sub { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border-radius: var(--v-radius-s); background: var(--v-sunken); }
+.v15 .v-step-sub p { margin: 0; }
+.v15 .v-step-sub strong { font-weight: 500; }
+.v15 .v-step-gate { display: flex; flex-direction: column; gap: 12px; }
+.v15 .v-step-gate .v-hold-warn { margin: 0; }
+/* The embedded checkout keeps its own content; the tray only frames it. */
+.v15 .v-step-host { min-width: 0; overflow-wrap: anywhere; }
+.v15 .v-step-host .pending-preview-review { border: 0; padding: 0; margin: 0; background: transparent; }
+.v15 .v-sign { min-width: 0; overflow-wrap: anywhere; }
+
+/* ---------- Change rows ---------- */
+.v15 .v-tray-table-wrap { border-top: 1px solid var(--v-line); overflow-x: auto; }
+.v15 .v-tray-table { width: 100%; border-collapse: collapse; }
+.v15 .v-tray-table th { text-align: left; font-weight: 400; font-size: 13px; color: var(--v-text-2); padding: 10px 20px; border-bottom: 1px solid var(--v-line); white-space: nowrap; }
+.v15 .v-tray-table td { padding: 12px 20px; border-bottom: 1px solid var(--v-line); vertical-align: middle; }
+.v15 .v-tray-table tr:last-child td { border-bottom: 0; }
+.v15 .v-tray-table .r { text-align: right; white-space: nowrap; }
+.v15 .v-tray-table td.was { color: var(--v-text-2); text-decoration: line-through; }
+.v15 .v-tray-table td.now { font-weight: 500; }
+.v15 .v-tray-table td.v-tray-x { width: 52px; padding-top: 6px; padding-bottom: 6px; }
+.v15 .v-icon-btn.sm { width: 32px; height: 32px; }
+
+/* ---------- Status lines ---------- */
+.v15 .v-timeline { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.v15 .v-timeline li { display: flex; align-items: center; gap: 10px; font-size: 14px; color: var(--v-text-3); }
+.v15 .v-timeline li.done { color: var(--v-text-2); }
+.v15 .v-timeline li.now { color: var(--v-text); font-weight: 500; }
+.v15 .v-timeline li.problem { color: var(--v-red-text); }
+/* Orbit's reason under the settling line (the network connections). Quiet, normal weight, wraps. */
+.v15 .v-timeline li:has(.v-tnote) { align-items: flex-start; }
+.v15 .v-timeline .v-tnote { display: block; margin-top: 4px; font-size: 13px; font-weight: 400; color: var(--v-text-2); max-width: 60ch; }
+.v15 .v-tdot { width: 10px; height: 10px; border-radius: 50%; border: 1.5px solid var(--v-line-strong); flex: none; }
+.v15 .v-timeline li.done .v-tdot { background: var(--v-text-2); border-color: var(--v-text-2); }
+.v15 .v-timeline li.now .v-tdot { border-color: var(--v-red); background: var(--v-red); animation: v-pulse 1.2s ease-in-out infinite; }
+.v15 .v-timeline li.problem .v-tdot { border-color: var(--v-red-text); }
+.v15 .v-spin { width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--v-line-strong); border-top-color: var(--v-text); animation: v-spin .8s linear infinite; flex: none; }
+@keyframes v-spin { to { transform: rotate(360deg); } }
+@keyframes v-pulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .v15 .v-spin, .v15 .v-timeline li.now .v-tdot { animation: none; } }
+
+/* ---------- removing what still holds money ---------- */
+.v15 .v-hold-warn { margin: 0 20px 16px; padding: 14px 16px; border-radius: var(--v-radius-s); background: var(--v-red-soft); display: flex; flex-direction: column; gap: 10px; font-size: 14px; }
+.v15 .v-hold-warn p { margin: 0; }
+.v15 .v-hold-warn strong { font-weight: 500; }
+.v15 .v-hold-warn ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.v15 .v-hold-warn li { display: flex; justify-content: space-between; gap: 12px; }
+.v15 .v-ack { display: flex; align-items: center; gap: 10px; font-weight: 500; cursor: pointer; }
+.v15 .v-ack input { width: 18px; height: 18px; accent-color: var(--v-text); flex: none; }
+
+/* ---------- Done ---------- */
+.v15 .v-done-mark { width: 44px; height: 44px; border-radius: 50%; background: var(--v-text); color: var(--v-canvas); display: grid; place-items: center; }
+.v15 .v-done-mark svg { width: 22px; height: 22px; }
+
+/* ---------- Phone ---------- */
+@media (max-width: 560px) {
+  /* The top bar's chip is its count alone at phone width, so the bar (menu, wallet, chip, agent, bell) never grows
+     wider than the screen. Its words stay in the page for screen readers. */
+  .v15 .v-top .v-changes-chip { flex: none; gap: 0; padding: 0 8px; font-size: 0; }
+  .v15 .v-top .v-changes-chip .v-dot-n { font-size: 12px; }
+  .v15 .v-top .v-switcher { min-width: 0; }
+  .v15 .v-step-head { flex-wrap: wrap; padding: 16px; }
+  .v15 .v-step-what { flex-basis: calc(100% - 42px); }
+  .v15 .v-step-head .v-tag { margin-left: 42px; }
+  .v15 .v-step-body, .v15 .v-step-actions, .v15 .v-step-status { padding-left: 16px; padding-right: 16px; }
+  .v15 .v-tray-table th, .v15 .v-tray-table td { padding-left: 16px; padding-right: 12px; }
+  .v15 .v-hold-warn { margin: 0 16px 16px; }
+  .v15 .v-tray-actions .v-btn.lg { flex: 1; }
+}
+
+/* The existing sign ceremony, embedded in the tray's signature step (presentation only). The step already titles it, so its own
+   heading goes; the grey box goes; and while no wallet is connected only "Connect wallet" shows, so there is one red primary. */
+.v15 .v-tray .v-sign [data-sign-screen] { background: none; border: 0; box-shadow: none; padding: 0; margin: 0; }
+.v15 .v-tray .v-sign [data-sign-screen] > h2.wz-h { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.v15 .v-tray .v-sign [data-sign-screen] .wz-lede { font-size: 15px; color: var(--v-text); margin: 0 0 4px; }
+.v15 .v-tray .v-sign [data-sign-screen] .wz-small { font-size: 13px; color: var(--v-text-2); }
+.v15 .v-tray .v-sign .sign-area:has(.connect-row [data-testid="rk-connect-button"]) > button.primary:disabled { display: none; }
+.v15 .v-tray .v-sign .sign-area { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; }

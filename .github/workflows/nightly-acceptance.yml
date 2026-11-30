@@ -1,0 +1,383 @@
+name: nightly-acceptance
+# Fork-lane acceptance tier: dark fork tests and the corridor walk.
+#
+# The six failure cases run on every PR as ordinary tests
+# (tests/onboarding_acceptance.rs). The lanes that need a fork, the two-chain
+# onboarding e2e and the 20-run compose stability job, run here nightly and on
+# demand.
+#
+# Anvil forks the public RPCs at their current head, not a pinned block, so
+# venue changes surface early. Each run uses one fork with snapshot/revert
+# isolation per probe, and the 20-run job holds one fork constant.
+#
+# Integrations assets are staged from the public makina-integrations repo at
+# the pin in scripts/stage-integrations.sh.
+#
+# Packages come from the fixture curator (tests/fixtures/curator): the
+# published packages re-signed with a test key that only these scratch configs
+# pin. After a curator key rotation, run scripts/resign-fixtures.sh.
+#
+# Several fork tests read history (deploy-block discovery, a pinned CCTP burn),
+# which PublicNode refuses, so the defaults are Tenderly's public gateways; set
+# the secrets ORBIT_E2E_RPC_MAINNET / ORBIT_E2E_RPC_BASE in the `nightly`
+# environment to use a keyed provider.
+#
+# Every job runs in the `nightly` environment, which holds the secrets and
+# variables these jobs read. The jobs stay on x86 runners: the pinned Base
+# Anvil (scripts/stage-base-anvil.sh) is staged for x86_64 Linux.
+# Started by hand only.
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+# The accounts the fork tests act on are variables of the `nightly`
+# environment, not source, so each job names them in its own env (environment
+# variables reach only jobs that use the environment). A fork test whose
+# account is unset fails here instead of skipping, so the run cannot pass
+# without having tested anything (tests/support/e2e_accounts.rs).
+jobs:
+  fork-lane:
+    runs-on: ubuntu-24.04
+    environment: nightly
+    timeout-minutes: 90
+    env:
+      ORBIT_E2E_SAFE: ${{ secrets.ORBIT_E2E_SAFE }}
+      ORBIT_E2E_MAINNET_LEGACY_MODULE: ${{ secrets.ORBIT_E2E_MAINNET_LEGACY_MODULE }}
+      ORBIT_E2E_MAINNET_LEGACY_MODULE_DEPLOY_BLOCK: ${{ secrets.ORBIT_E2E_MAINNET_LEGACY_MODULE_DEPLOY_BLOCK }}
+      ORBIT_E2E_MAINNET_MODULE: ${{ secrets.ORBIT_E2E_MAINNET_MODULE }}
+      ORBIT_E2E_MODULE: ${{ secrets.ORBIT_E2E_MODULE }}
+      ORBIT_E2E_REQUIRE_ACCOUNTS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 27 Nov 2026
+        with:
+          toolchain: "1.97.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Install foundry (anvil)
+        uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1
+        # Pinned: foundry "stable" changes can break snapshot/revert fork tests.
+        with:
+          version: v1.9.0
+
+      - name: Stage integrations at the pin
+        run: |
+          ./scripts/stage-integrations.sh .e2e-integrations
+          echo "ORBIT_E2E_INTEGRATIONS_DIR=$PWD/.e2e-integrations" >> "$GITHUB_ENV"
+
+      - name: Two-chain onboarding e2e
+        run: |
+          TF="$(./scripts/test-features.sh)"   # not --all-features
+          ./scripts/nightly-retry.sh two-chain-onboarding -- \
+            cargo test --features "$TF" --test e2e_onboarding \
+            two_chain_onboarding_reaches_one_batch_per_chain -- --ignored --nocapture
+
+      - name: 20-run compose stability
+        env:
+          ORBIT_E2E_STABILITY: "1"
+        run: |
+          TF="$(./scripts/test-features.sh)"   # not --all-features
+          ./scripts/nightly-retry.sh compose-stability -- \
+            cargo test --features "$TF" --test e2e_onboarding \
+            compose_stability_twenty_runs_identical -- --ignored --nocapture
+
+      # The mutation suite proves the rails still redden when stubbed.
+      - name: Mutation red-runs — the rails are load-bearing
+        run: ./scripts/nightly-retry.sh mutation-red-runs -- ./scripts/mutation-red-runs.sh "$RUNNER_TEMP/mutations"
+
+      # The shipped default catalog URL must serve a catalog Orbit can consume,
+      # and the vendored curator-signed fixtures must match the published
+      # catalog. Both read it with a stored Dialectic access key, passed to
+      # register-api-key on stdin. Without the two `nightly` environment secrets
+      # (DIALECTIC_CATALOG_KEY, DIALECTIC_CATALOG_SAFE) the step reports that and
+      # stops. The Safe is a secret, not a variable, so the public log masks it.
+      - name: Shipped default catalog resolves
+        env:
+          CATALOG_KEY: ${{ secrets.DIALECTIC_CATALOG_KEY }}
+          CATALOG_SAFE: ${{ secrets.DIALECTIC_CATALOG_SAFE }}
+        run: |
+          if [ -z "$CATALOG_KEY" ] || [ -z "$CATALOG_SAFE" ]; then
+            echo "::warning title=Shipped curator pin NOT checked::skipped: a secret is missing (DIALECTIC_CATALOG_KEY / DIALECTIC_CATALOG_SAFE in the nightly environment). The live check of the shipped curator pin and the vendored-manifest drift check did not run."
+            echo "**WARNING — skipped: a secret is missing (DIALECTIC_CATALOG_KEY / DIALECTIC_CATALOG_SAFE).** The shipped curator pin and the published-catalog drift were NOT checked." >> "$GITHUB_STEP_SUMMARY"
+            mkdir -p "$RUNNER_TEMP/nightly-class" && echo skipped > "$RUNNER_TEMP/nightly-class/catalog.class"
+            exit 0
+          fi
+          # A scratch HOME for the stored key; keep Cargo's cache where it is.
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export HOME="$RUNNER_TEMP/catalog-home"
+          mkdir -p "$HOME"
+          # A release-shaped build touches the real key; never --all-features.
+          TF="$(./scripts/test-features.sh)"
+          printf '%s' "$CATALOG_KEY" | cargo run -q --features "$TF" --bin orbit-mcp -- \
+            register-api-key --curator dialectic --safe "$CATALOG_SAFE"
+          ./scripts/nightly-retry.sh catalog-default -- cargo test --features "$TF" --test catalog_default \
+            shipped_default_serves_a_consumable_catalog -- --ignored --nocapture
+          ./scripts/nightly-retry.sh catalog-drift -- cargo test --features "$TF" --lib \
+            the_vendored_signed_manifests_have_not_drifted_from_the_published_catalog -- --ignored --nocapture
+      - name: Keep the outcome classes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-class-fork-lane
+          path: ${{ runner.temp }}/nightly-class/*.class
+          if-no-files-found: ignore
+
+  # The pre-tag corridor walk: free deployment, both signed corridor packages,
+  # one owner batch applied on a Base fork, root adopted. The script isolates
+  # HOME and the state dir. It runs:
+  #   cargo test --test e2e_fork_skip_txservice skip_tx_service_and_create_the_safe_owned_by_the_wallets_on_anvil -- --ignored
+  #   cargo test --test e2e_north_star_corridor free_tier_corridor_on_a_base_fork -- --ignored
+  corridor:
+    # Runs after fork-dark, not beside it: both fork the same upstream RPC.
+    # always(): corridor still runs when fork-dark fails.
+    needs: [fork-dark]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    environment: nightly
+    # Includes the second (acceptance-fixtures) build of the beta walk.
+    timeout-minutes: 90
+    # Anvil reads state at the fork block when the batch executes, which
+    # PublicNode refuses as an archive read; same archive-capable gateway as
+    # fork-dark, overridable by the secret.
+    env:
+      ORBIT_E2E_SAFE: ${{ secrets.ORBIT_E2E_SAFE }}
+      ORBIT_E2E_MAINNET_LEGACY_MODULE: ${{ secrets.ORBIT_E2E_MAINNET_LEGACY_MODULE }}
+      ORBIT_E2E_MAINNET_LEGACY_MODULE_DEPLOY_BLOCK: ${{ secrets.ORBIT_E2E_MAINNET_LEGACY_MODULE_DEPLOY_BLOCK }}
+      ORBIT_E2E_MAINNET_MODULE: ${{ secrets.ORBIT_E2E_MAINNET_MODULE }}
+      ORBIT_E2E_MODULE: ${{ secrets.ORBIT_E2E_MODULE }}
+      ORBIT_E2E_REQUIRE_ACCOUNTS: "1"
+      ORBIT_E2E_RPC_BASE: ${{ secrets.ORBIT_E2E_RPC_BASE || 'https://base.gateway.tenderly.co' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 27 Nov 2026
+        with:
+          toolchain: "1.97.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1
+        # Pinned: foundry "stable" changes can break snapshot/revert fork tests.
+        with:
+          version: v1.9.0
+      # Orbit's own batch simulation on Base needs the Base-capable anvil, the
+      # same pinned, checksum-verified build the release workflow stages.
+      - name: Stage the pinned Base Anvil
+        run: |
+          ./scripts/stage-base-anvil.sh "$RUNNER_TEMP/base" x86_64-unknown-linux-gnu
+          echo "ORBIT_E2E_BASE_ANVIL=$RUNNER_TEMP/base/share/base-anvil/orbit-base-anvil" >> "$GITHUB_ENV"
+      - name: Corridor walk (prerelease-corridor.sh)
+        env:
+          ORBIT_PRERELEASE_DIR: ${{ runner.temp }}/corridor
+        run: ./scripts/nightly-retry.sh corridor -- ./scripts/prerelease-corridor.sh
+      # First-time-setup run, empty HOME to a signed perp order, on forks of
+      # Base and HyperEVM. Perps are a feedless paid package, so this is an
+      # `acceptance-fixtures` test build against the per-run minted curator.
+      - name: Beta first-time setup walk
+        env:
+          ORBIT_E2E_ACCEPTANCE_DIR: ${{ runner.temp }}/acceptance
+          ORBIT_E2E_ACCEPTANCE_PORT: "18493"
+          ORBIT_TX_SERVICE_URL: http://127.0.0.1:9
+        run: |
+          TF="$(./scripts/test-features.sh)"   # not --all-features
+          ./scripts/acceptance-fixtures.sh "$ORBIT_E2E_ACCEPTANCE_DIR" "$ORBIT_E2E_ACCEPTANCE_PORT"
+          set +e   # keys are deleted and the scorecard kept even when red
+          ./scripts/nightly-retry.sh beta-walk -- cargo test --features "$TF,acceptance-fixtures" --test e2e_three_networks beta::beta_first_time_setup_walk -- --ignored --exact --nocapture
+          rc=$?
+          rm -rf "$ORBIT_E2E_ACCEPTANCE_DIR/acceptance-fixture-keys"
+          grep -A40 "beta first-time setup: step, result, time" "$RUNNER_TEMP/nightly-class/beta-walk.log" >> "$GITHUB_STEP_SUMMARY" || true
+          exit "$rc"
+      - name: Keep the outcome classes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-class-corridor
+          path: ${{ runner.temp }}/nightly-class/*.class
+          if-no-files-found: ignore
+
+  # Every `#[ignore]`d fork test that no other job runs. Each runs by its full
+  # path with --exact and must report "1 passed"; a path that matches nothing
+  # runs 0 tests and exits 0. tests/release_plumbing.rs
+  # `every_ignored_test_runs_in_a_workflow_or_is_a_named_harness` fails when a
+  # new ignored test is not listed here (or named as a harness).
+  fork-dark:
+    runs-on: ubuntu-24.04
+    environment: nightly
+    timeout-minutes: 150
+    # One group at a time: all three hit the same public archive gateways.
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        group: [mainnet, base, setup]
+    env:
+      ORBIT_E2E_SAFE: ${{ secrets.ORBIT_E2E_SAFE }}
+      ORBIT_E2E_MAINNET_LEGACY_MODULE: ${{ secrets.ORBIT_E2E_MAINNET_LEGACY_MODULE }}
+      ORBIT_E2E_MAINNET_LEGACY_MODULE_DEPLOY_BLOCK: ${{ secrets.ORBIT_E2E_MAINNET_LEGACY_MODULE_DEPLOY_BLOCK }}
+      ORBIT_E2E_MAINNET_MODULE: ${{ secrets.ORBIT_E2E_MAINNET_MODULE }}
+      ORBIT_E2E_MODULE: ${{ secrets.ORBIT_E2E_MODULE }}
+      ORBIT_E2E_REQUIRE_ACCOUNTS: "1"
+      ORBIT_E2E_RPC_MAINNET: ${{ secrets.ORBIT_E2E_RPC_MAINNET || 'https://mainnet.gateway.tenderly.co' }}
+      ORBIT_E2E_RPC_BASE: ${{ secrets.ORBIT_E2E_RPC_BASE || 'https://base.gateway.tenderly.co' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space (many debug test binaries)
+        if: runner.environment == 'github-hosted'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 27 Nov 2026
+        with:
+          toolchain: "1.97.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1
+        # Pinned: foundry "stable" changes can break snapshot/revert fork tests.
+        with:
+          version: v1.9.0
+      - name: Stage integrations and the pinned Base Anvil
+        run: |
+          ./scripts/stage-integrations.sh .e2e-integrations
+          echo "ORBIT_E2E_INTEGRATIONS_DIR=$PWD/.e2e-integrations" >> "$GITHUB_ENV"
+          # Base simulations need Base Anvil (native B20): the same pinned,
+          # checksum-verified build the release workflow stages.
+          ./scripts/stage-base-anvil.sh "$RUNNER_TEMP/base" x86_64-unknown-linux-gnu
+          mkdir -p "$RUNNER_TEMP/bin"
+          cp "$RUNNER_TEMP/base/share/base-anvil/orbit-base-anvil" "$RUNNER_TEMP/bin/base-anvil"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          # The downgrade scenario runs a pinned earlier release binary over
+          # limits signed before the Safe existed; pinned by checksum.
+          mkdir -p "$RUNNER_TEMP/rc4"
+          curl -fsSL -o "$RUNNER_TEMP/rc4/orbit.tar.xz" \
+            https://github.com/dialecticch/homebrew-orbit/releases/download/v0.1.8-rc.4/orbit-mcp-x86_64-unknown-linux-gnu.tar.xz
+          echo "f2fcac2d332670cfc9b8e7a1f4743e13f47501c28aef65513a6bfefa14483801  $RUNNER_TEMP/rc4/orbit.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/rc4/orbit.tar.xz" -C "$RUNNER_TEMP/rc4"
+          echo "ORBIT_E2E_DOWNGRADE_BINARY=$RUNNER_TEMP/rc4/orbit-mcp" >> "$GITHUB_ENV"
+      - name: Fork tests (${{ matrix.group }})
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          # The step shell is `bash -e`; `set -e` is turned off so the first
+          # failing test does not end the step before the rest run.
+          set +e
+          set -uo pipefail
+          TF="$(./scripts/test-features.sh)" || exit 2   # not --all-features
+          # The acceptance walks run Orbit's own Base simulation.
+          export ORBIT_E2E_BASE_ANVIL="$RUNNER_TEMP/bin/base-anvil"
+          # Build every fork test first so each test's time bound covers the
+          # test alone (the slowest passing test takes about 3 minutes).
+          cargo test --features "$TF" --tests --no-run || exit 2
+          export NIGHTLY_STEP_TIMEOUT_S=600
+          failed=()
+          t() { # t --test <bin> <full path> -- --ignored   (exactly one test)
+            local bin="$2" path="$3" name
+            name="$bin-${path//:/_}"
+            echo "::group::$bin $path"
+            ./scripts/nightly-retry.sh "$name" -- cargo test --features "$TF" --test "$bin" "$path" \
+              -- --ignored --exact --test-threads=1 --nocapture
+            echo "::endgroup::"
+            # --exact plus "1 passed": a path that matches nothing runs 0 tests.
+            if ! grep -q "test result: ok. 1 passed" "$RUNNER_TEMP/nightly-class/$name.log"; then
+              failed+=("$bin $path ($(cat "$RUNNER_TEMP/nightly-class/$name.class" 2>/dev/null || echo test))")
+              [ "$(cat "$RUNNER_TEMP/nightly-class/$name.class" 2>/dev/null)" = network ] \
+                || echo test > "$RUNNER_TEMP/nightly-class/$name.class"
+              echo "::error::$bin $path did not pass"
+            fi
+          }
+          case "$GROUP" in
+          mainnet)
+            t --test e2e_manage_loss_roundtrip lending_round_trip_with_price_moves_never_trips -- --ignored
+            t --test e2e_manage_loss_roundtrip mismatched_or_missing_valuation_is_never_a_silent_pass -- --ignored
+            t --test e2e_manage_loss_roundtrip a_simulation_without_flow_evidence_never_fakes_or_hides_a_loss -- --ignored
+            t --test e2e_manage_loss_roundtrip a_transient_hold_is_remeasured_and_lifted -- --ignored
+            t --test e2e_manage_loss_roundtrip a_late_measurement_prices_at_the_transactions_block -- --ignored
+            # Advances the fork's clock (ORBIT_E2E_ACCRUAL_WAIT_S, 600 s) between
+            # two snapshots; no wall-clock wait.
+            t --test e2e_mainnet live_machine_ground_truth_and_accrual -- --ignored
+            t --test e2e_mainnet e2e_event_backfill -- --ignored
+            t --test e2e_mainnet e2e_canonical_valuation -- --ignored
+            t --test e2e_policy e2e_policy_scenarios -- --ignored
+            t --test e2e_breaker breaker_trips_denies_increases_allows_exits_and_resets -- --ignored
+            t --test e2e_accounting_gate accounting_reads_respect_the_operator_gate -- --ignored
+            t --test e2e_swap e2e_swap_dca -- --ignored
+            t --test e2e_watchdog watchdog_pauses_the_module_independently -- --ignored
+            t --test e2e_gas_budget the_new_budget_clears_a_nested_chain_the_old_one_starved -- --ignored
+            t --test e2e_fork_execution e2e_fork_execution -- --ignored
+            t --test e2e_fork_execution e2e_fork_sim_fallback -- --ignored
+            t --test live_route_conformance the_comparator_reaches_the_live_module_and_agrees_with_it -- --ignored
+            t --test live_route_conformance tolerance_is_keyed_by_feed_not_by_token -- --ignored
+            t --test e2e_onboard_batch mainnet_onboarding_batch_applies_in_one_pass -- --ignored
+            t --test e2e_onboard_batch an_owner_override_is_a_request_mainnet -- --ignored
+            ;;
+          base)
+            t --test e2e_manage_loss_roundtrip vault_round_trip_with_price_moves_never_trips -- --ignored
+            t --test e2e_manage_loss_roundtrip a_real_loss_is_measured_and_trips_after_a_price_rise -- --ignored
+            t --test e2e_manage_loss_roundtrip a_loss_found_late_still_counts_toward_a_trip -- --ignored
+            t --test e2e_bridge bridge_preflight_refuses_typed_no_send -- --ignored
+            t --test e2e_bridge bridge_sim_carries_settlement_caveat -- --ignored
+            t --test e2e_bridge bridge_tracker_reconciles_synthetic_op -- --ignored
+            t --test e2e_verify_setup verify_setup_report_on_live_fork -- --ignored
+            t --test e2e_verify_setup preflight_refuses_bridge_and_sends_nothing -- --ignored
+            t --test e2e_verify_setup verify_setup_is_read_only -- --ignored
+            t --test e2e_verify_setup fixing_recipient_flips_check_to_ok -- --ignored
+            t --test e2e_findings finding_15_failed_sim_is_never_policy_labeled -- --ignored
+            t --test e2e_findings finding_16_erc4626_probe_reads_vault_gates -- --ignored
+            t --test e2e_findings mandate_activation_requires_a_safe_owner_signature -- --ignored
+            t --test e2e_migration simulation_judges_batches_empirically_on_real_bytecode -- --ignored
+            t --test e2e_migration post_state_never_requires_position_token_feeds_on_live_module -- --ignored
+            t --test e2e_compose reconstruction_transpiles_deterministically -- --ignored
+            t --test e2e_cctp_send cctp_send_emits_a_one_to_one_permissionless_burn -- --ignored
+            t --test e2e_cctp_discover a_burn_with_no_ledger_row_is_discovered_from_chain_events -- --ignored
+            t --test e2e_onboard_batch base_onboarding_batch_applies_in_one_pass -- --ignored
+            t --test e2e_onboard_batch an_owner_override_is_a_request_base -- --ignored
+            # Blank-slate owner batch with a paid vault package: enableModule
+            # first, root last, caps applied.
+            t --test e2e_paid_onboarding a_blank_safe_with_paid_vault_packages_gets_one_owner_batch -- --ignored
+            ;;
+          setup)
+            t --test e2e_quick_setup driver::the_driver_walks_the_machine_from_a_blank_operator -- --ignored
+            t --test e2e_quick_setup driver::the_same_operator_reaches_the_same_safe_address_on_both_chains -- --ignored
+            t --test e2e_quick_setup executor::the_executor_creates_a_safe_owned_by_the_owners_wallets -- --ignored
+            t --test e2e_quick_setup executor::without_the_supplied_evidence_the_fork_run_waits_at_proposer_set -- --ignored
+            t --test e2e_quick_setup executor::add_a_chain_skips_the_mandate_when_a_signed_one_already_covers_the_safe -- --ignored
+            t --test e2e_quick_setup executor::a_run_whose_signers_differ_from_the_recorded_ones_refuses -- --ignored
+            t --test e2e_quick_setup transfer::the_chain_reader_and_the_verdict_agree_with_the_chain -- --ignored
+            t --test e2e_quick_setup upgraded::an_upgraded_install_adds_a_network_at_the_address_it_already_has -- --ignored
+            t --test e2e_quick_setup upgraded::an_earlier_release_safe_someone_else_created_is_still_handed_over -- --ignored
+            t --test e2e_quick_setup proposer::the_key_is_never_asked_when_the_operator_is_not_an_owner_of_the_safe -- --ignored
+            t --test e2e_quick_setup proposer::the_key_is_never_asked_when_there_is_no_safe_at_the_address -- --ignored
+            # OrbitProvider: frozen contract proof and the switch-on setup (Base fork).
+            t --test e2e_quick_setup orbit_provider_proof::orbit_provider_creates_walled_modules_through_the_safe_on_a_base_fork -- --ignored
+            # One signature for the plan and the limits (Base fork).
+            t --test e2e_quick_setup setup_approval::setup_approval_predicted_safe_checks_on_a_base_fork -- --ignored
+            t --test e2e_quick_setup setup_approval::setup_approval_first_setup_on_the_owner_page_on_a_base_fork -- --ignored
+            # Base then HyperEVM at one address (HyperEVM fork).
+            t --test e2e_quick_setup setup_approval::setup_approval_two_networks_base_then_hyperevm_at_one_address -- --ignored
+            # Setup-approval scenarios on the pinned Base Anvil (one also forks
+            # HyperEVM; the downgrade one runs the pinned earlier binary staged above).
+            t --test e2e_quick_setup setup_approval_acc::setup_approval_acc_created_elsewhere_is_never_covered -- --ignored
+            t --test e2e_quick_setup setup_approval_acc::setup_approval_acc_wrong_signers_and_a_contract_wallet -- --ignored
+            t --test e2e_quick_setup setup_approval_acc::setup_approval_acc_plan_lapses_between_the_halves -- --ignored
+            t --test e2e_quick_setup setup_approval_acc::setup_approval_acc_crash_right_after_begin_recovers -- --ignored
+            t --test e2e_quick_setup setup_approval_acc::setup_approval_acc_crash_after_the_limits_write_recovers -- --ignored
+            t --test e2e_quick_setup setup_approval_acc::setup_approval_acc_downgrade_to_rc4_fails_closed -- --ignored
+            t --test e2e_quick_setup setup_approval_acc::setup_approval_acc_no_signature_crosses_domains -- --ignored
+            t --test e2e_orbit_provider_switch the_orbit_provider_switch_on_a_base_fork -- --ignored
+            t --test e2e_quick_setup proposer::a_signer_that_is_not_the_operator_is_refused_and_never_asked -- --ignored
+            t --test e2e_quick_setup proposer::the_key_is_asked_while_the_operator_is_still_sole_owner -- --ignored
+            t --test e2e_quick_setup mandate::the_operator_cannot_sign_the_mandate_once_the_safe_is_the_users -- --ignored
+            t --test e2e_quick_setup mandate::a_stale_owner_list_would_let_the_operator_sign_which_is_why_it_is_never_used -- --ignored
+            # Forks of Base, Ethereum and HyperEVM, the fixture curator (python3),
+            # Orbit's own Base Anvil and live Relay quotes.
+            t --test e2e_three_networks three_networks_two_transfers_one_plan_one_signature_each -- --ignored
+            ;;
+          esac
+          if [ "${#failed[@]}" -gt 0 ]; then
+            printf '%s\n' "Failed fork tests (${GROUP}):" "${failed[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "All ${GROUP} fork tests passed." >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep the outcome classes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-class-fork-dark-${{ matrix.group }}
+          path: ${{ runner.temp }}/nightly-class/*.class
+          if-no-files-found: ignore

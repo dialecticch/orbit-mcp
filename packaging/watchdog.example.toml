@@ -1,0 +1,48 @@
+# orbit-watchdog — example config.
+#
+#   orbit-watchdog --config /path/to/this.toml
+#
+# The watchdog is the INDEPENDENT loss circuit breaker: it follows the
+# module's events, runs the same detection core as Orbit, and pauses the
+# module with a GUARDIAN key when losses trip. It shares NO process, NO key,
+# and NO config with Orbit — deliberately, so it keeps working when the
+# operator key is leaked, Orbit is misconfigured, or Orbit is dead.
+#
+# Deploy it on a DIFFERENT host than Orbit when you can (a leaked host
+# should not also hold the guardian key). Same host is still better than
+# nothing. See docs/operations.md (watchdog section).
+
+[rpc_urls]
+# One endpoint or an ordered list (primary first). Free public Base:
+# PublicNode first (receipts, takes bursts), dRPC second (past activity),
+# the official Base endpoint last (25 requests a second). A private endpoint
+# (Alchemy, Infura, ...) is better: put it first.
+base = ["https://base-rpc.publicnode.com", "https://mainnet.base.org"]
+
+[safes.base_safe]
+chain  = "base"
+module = "0x0000000000000000000000000000000000000000"   # the makinaX module
+safe   = "0x0000000000000000000000000000000000000000"   # the Safe (for flow attribution)
+
+# The GUARDIAN key — the ONLY key material here. Create a SEPARATE keystore
+# (never the operator key) with `orbit-mcp keystore-create --role
+# guardian` and have the Safe register it via addGuardian (onboarding
+# skill, guardian step). Same signer schema as Orbit.
+[guardian]
+type = "keystore"
+path = "/absolute/path/to/guardian.json"   # default: ~/.orbit/keystore/guardian.json (use the actual configured path; legacy state directories are not a fallback)
+keychain_service = "orbit-guardian"     # macOS; or passphrase_env = "..."
+
+# Detection params — mirror the machine's mandate [circuit_breaker] so the
+# two consumers agree on what "bleeding" means. Defaults shown.
+[circuit_breaker]
+bleed_threshold = 0.5
+window_cooldown_multiple = 20
+max_bleeding_actions = 3
+# NOTE: max_window_loss_bps_of_nav from the mandate does NOT apply here — the
+# watchdog cannot compute NAV. Set an ABSOLUTE cumulative threshold instead:
+# max_window_loss = "150"        # human accounting-currency units; omit to disarm the cumulative trigger
+retrip_escalation_window_s = 86400
+
+# poll_interval_s = 15
+# webhook_url = "https://…"      # POSTed a JSON trip report on pause

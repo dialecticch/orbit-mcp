@@ -1,0 +1,74 @@
+[
+  {
+    "args": [
+      "0x5afe00000000000000000000000000000000b001"
+    ],
+    "sig": "enableModule(address)",
+    "summary": "Safe.enableModule(0x5afe00000000000000000000000000000000b001) — activate the module — source: machines.demo.module",
+    "to": "0x5afe00000000000000000000000000000000a001"
+  },
+  {
+    "args": [
+      "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "0x7e860098F58bBFC8648a4311b374B1D669a2bc6B",
+      "86400",
+      "0x0000000000000000000000000000000000000000",
+      "0"
+    ],
+    "sig": "setFeedRoute(address,address,uint256,address,uint256)",
+    "summary": "setFeedRoute(0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913, 0x7e860098F58bBFC8648a4311b374B1D669a2bc6B, 86400, 0x0000000000000000000000000000000000000000, 0) on 0x5afe00000000000000000000000000000000b001 — source: package dialectic/usd-yield manifest set-call (declared runtime requirement)",
+    "to": "0x5afe00000000000000000000000000000000b001"
+  },
+  {
+    "args": [
+      "0xdAC17F958D2ee523a2206206994597C13D831ec7",
+      "0x7e860098F58bBFC8648a4311b374B1D669a2bc6B",
+      "86400",
+      "0x0000000000000000000000000000000000000000",
+      "0"
+    ],
+    "sig": "setFeedRoute(address,address,uint256,address,uint256)",
+    "summary": "setFeedRoute(0xdAC17F958D2ee523a2206206994597C13D831ec7, 0x7e860098F58bBFC8648a4311b374B1D669a2bc6B, 86400, 0x0000000000000000000000000000000000000000, 0) on 0x5afe00000000000000000000000000000000b001 — source: package dialectic/usd-yield manifest set-call (declared runtime requirement)",
+    "to": "0x5afe00000000000000000000000000000000b001"
+  },
+  {
+    "args": [
+      "0x9D39A5DE30e57443BfF2A8307A4256c8797A3497",
+      "0x7e860098F58bBFC8648a4311b374B1D669a2bc6B",
+      "86400",
+      "0x0000000000000000000000000000000000000000",
+      "0"
+    ],
+    "sig": "setFeedRoute(address,address,uint256,address,uint256)",
+    "summary": "NOTE — this route's target is also one of the package's own position tokens (informational; the curator owns double-counting): setFeedRoute(0x9D39A5DE30e57443BfF2A8307A4256c8797A3497, 0x7e860098F58bBFC8648a4311b374B1D669a2bc6B, 86400, 0x0000000000000000000000000000000000000000, 0) on 0x5afe00000000000000000000000000000000b001 — source: package dialectic/usd-yield manifest set-call (declared runtime requirement)",
+    "to": "0x5afe00000000000000000000000000000000b001"
+  },
+  {
+    "args": [
+      "0x8292Bb45bf1Ee4d140127049757C2E0fF06317eD",
+      "0x7e860098F58bBFC8648a4311b374B1D669a2bc6B",
+      "86400",
+      "0x0000000000000000000000000000000000000000",
+      "0"
+    ],
+    "sig": "setFeedRoute(address,address,uint256,address,uint256)",
+    "summary": "setFeedRoute(0x8292Bb45bf1Ee4d140127049757C2E0fF06317eD, 0x7e860098F58bBFC8648a4311b374B1D669a2bc6B, 86400, 0x0000000000000000000000000000000000000000, 0) on 0x5afe00000000000000000000000000000000b001 — source: package dialectic/usd-yield manifest set-call (declared runtime requirement)",
+    "to": "0x5afe00000000000000000000000000000000b001"
+  },
+  {
+    "args": [
+      "0x28c6c06298d514db089934071355e5743bf21d60"
+    ],
+    "sig": "addOperator(address)",
+    "summary": "addOperator(0x28c6c06298d514db089934071355e5743bf21d60) — source: machines.demo operator config / signer keystore",
+    "to": "0x5afe00000000000000000000000000000000b001"
+  },
+  {
+    "args": [
+      "0x28c6c06298d514db089934071355e5743bf21d60"
+    ],
+    "sig": "addGuardian(address)",
+    "summary": "addGuardian(0x28c6c06298d514db089934071355e5743bf21d60) — source: config `[safes.demo].guardian_address`",
+    "to": "0x5afe00000000000000000000000000000000b001"
+  }
+]

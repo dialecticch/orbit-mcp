@@ -1,0 +1,142 @@
+{
+  "schema_version": "4",
+  "package_id": "dialectic/hyperliquid-perps",
+  "version": "0.1.8-fixture",
+  "curator": {
+    "id": "dialectic",
+    "pubkey": "0xe85d9a89bbe1569a7edf46ff75efc7c7aee4e290",
+    "url": "https://dialectic.ch"
+  },
+  "metadata": {
+    "name": "Hyperliquid Perpetuals",
+    "strategy_type": "ops",
+    "asset_universe": [
+      "USDC",
+      "BTC",
+      "ETH",
+      "HYPE"
+    ],
+    "chains": [
+      999
+    ],
+    "risk_profile": "aggressive",
+    "tier": "paid",
+    "description": "TEST FIXTURE (#162): the native perp template with the operator-signer step. Not a published package.",
+    "note": null,
+    "integrations_ref": "Meph1587/hypercore-integrations@5165765f5165765f5165765f5165765f5165765f",
+    "permission_template": {
+      "kind": "hyperliquid_native_perps_v1"
+    }
+  },
+  "chains": {
+    "999": {
+      "positions": [
+        {
+          "instructionKey": "hyperliquid-cash",
+          "positionId": "1100",
+          "groupId": "0",
+          "vars": {
+            "label": "Hyperliquid USDC funding and withdrawal"
+          },
+          "positionTokens": [],
+          "tags": [],
+          "verifier": null
+        },
+        {
+          "instructionKey": "hyperliquid-perp",
+          "positionId": "1101",
+          "groupId": "0",
+          "vars": {
+            "asset": "0",
+            "label": "BTC perpetual (USDC margin)",
+            "sz_scale_factor": "1000"
+          },
+          "positionTokens": [],
+          "tags": [],
+          "verifier": null
+        },
+        {
+          "instructionKey": "hyperliquid-perp",
+          "positionId": "1102",
+          "groupId": "0",
+          "vars": {
+            "asset": "1",
+            "label": "ETH perpetual (USDC margin)",
+            "sz_scale_factor": "10000"
+          },
+          "positionTokens": [],
+          "tags": [],
+          "verifier": null
+        },
+        {
+          "instructionKey": "hyperliquid-perp",
+          "positionId": "1103",
+          "groupId": "0",
+          "vars": {
+            "asset": "159",
+            "label": "HYPE perpetual (USDC margin)",
+            "sz_scale_factor": "1000000"
+          },
+          "positionTokens": [],
+          "tags": [],
+          "verifier": null
+        },
+        {
+          "instructionKey": "hyperliquid-signer",
+          "positionId": "1104",
+          "groupId": "0",
+          "vars": {
+            "label": "Orbit's signer on your Hyperliquid account"
+          },
+          "positionTokens": [],
+          "tags": [],
+          "verifier": null
+        }
+      ],
+      "feed": null,
+      "runtime_requirements": [],
+      "config": {},
+      "activation_steps": {
+        "hyperliquid-signer": [
+          {
+            "verb": "add_api_wallet",
+            "when": [
+              {
+                "target": "0x0000000000000000000000000000000000000810",
+                "fn": "coreUserExists(address)",
+                "args": [
+                  "${config.caliber_address}"
+                ],
+                "expect": "true"
+              }
+            ],
+            "owner_text": {
+              "title": "Orbit's signer on your Hyperliquid account",
+              "text": "After your first deposit reaches your Hyperliquid account, Orbit adds its own wallet there as a signer, so it can set stop-loss and take-profit orders for you without asking you to sign each time. Only Orbit's wallet can be added, and only for this Safe, a Safe smart wallet that you control. The signer can trade and move funds into a trading pool someone else runs, outside your limits, but it can't withdraw to another wallet. Keep only what you're ready to risk on Hyperliquid. You can remove it anytime."
+            }
+          }
+        ]
+      }
+    }
+  },
+  "bridges": [],
+  "subscription": null,
+  "access": {
+    "min_tier": "basic"
+  },
+  "recommended_mandate": null,
+  "directions": {
+    "add_api_wallet": "neutral",
+    "cancel_order": "neutral",
+    "cancel_order_by_oid": "neutral",
+    "close_position": "decrease",
+    "deposit_usdc_for_perp": "increase",
+    "place_limit_order": "increase",
+    "transfer_usdc_perp_to_spot": "decrease",
+    "transfer_usdc_spot_to_perp": "increase",
+    "withdraw_usdc_to_evm": "decrease"
+  },
+  "verification": {
+    "manifest_sig": "0x"
+  }
+}

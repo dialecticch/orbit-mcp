@@ -1,0 +1,144 @@
+/* Owner console: Overview, Portfolio and Activity. Scoped to these three pages (under .v15) so shared names like .v-row and
+   .v-table stay each page's own; built on the design tokens in v15.css. */
+
+/* ---------- Shared ---------- */
+.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio { display: flex; flex-direction: column; gap: 24px; min-width: 0; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-empty { padding: 28px 20px; margin: 0; text-align: center; color: var(--v-text-2); }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-fail { padding: 18px 20px; display: flex; align-items: center; flex-wrap: wrap; gap: 12px; color: var(--v-text-2); font-size: 14px; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-need-error { margin: 6px 0 0; color: var(--v-red-text); font-size: 14px; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-details-toggle { background: none; border: 0; padding: 0; min-height: 0; border-radius: 0; font: inherit; font-size: 13px; color: var(--v-text-2); text-decoration: underline; text-decoration-color: var(--v-line-strong); text-underline-offset: 3px; cursor: pointer; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-details-toggle:hover { color: var(--v-text); }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-technical { display: flex; flex-direction: column; gap: 12px; align-items: flex-start; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-technical-body { width: 100%; min-width: 0; overflow-x: auto; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-asset { display: flex; align-items: center; gap: 12px; min-width: 0; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-asset .v-mono { width: 28px; height: 28px; }
+
+/* Lines: Recent activity and Top holdings */
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-lines { list-style: none; margin: 0; padding: 0; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-lines > li { border-top: 1px solid var(--v-line); }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-line { width: 100%; min-height: 64px; border-radius: 0; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 20px; background: none; border: 0; font: inherit; color: inherit; text-align: left; }
+.v15 button.v-line { cursor: pointer; }
+.v15 button.v-line:hover { background: var(--v-hover); }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-lines > li:last-child .v-line, :is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-lines > li.v-line:last-child { border-bottom-left-radius: var(--v-radius); border-bottom-right-radius: var(--v-radius); }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-line-main { display: flex; flex-direction: column; min-width: 0; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-line-title { overflow-wrap: anywhere; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-line-sub { display: block; font-size: 13px; color: var(--v-text-2); }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-line-end { text-align: right; flex: none; }
+
+/* ---------- Overview ---------- */
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-lead { margin: 0; font-size: 28px; line-height: 1.25; letter-spacing: -0.6px; font-weight: 500; max-width: 760px; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-lead span { color: var(--v-text-2); }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-ov-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; align-items: stretch; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-span-2 { grid-column: span 2; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-span-3 { grid-column: 1 / -1; }
+
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-needs { border-color: color-mix(in srgb, var(--v-red) 35%, var(--v-line)); }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-needs .v-card-head h2 { margin: 0; font-size: 17px; font-weight: 500; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-needs .v-card-head h2::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--v-red); margin-right: 10px; vertical-align: 2px; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-tasks { list-style: none; margin: 0; padding: 0; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-task { display: flex; align-items: center; gap: 16px; padding: 14px 20px; border-top: 1px solid var(--v-line); }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-task-what { flex: 1; min-width: 0; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-task-what h3 { margin: 0; font-size: 15px; font-weight: 500; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-task-net { color: var(--v-text-2); font-weight: 400; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-task-what p { color: var(--v-text-2); font-size: 14px; margin: 2px 0 0; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-task-what .v-details-toggle { margin-top: 4px; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-task-details { margin-top: 8px; font-size: 13px; color: var(--v-text-2); overflow-x: auto; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-task-side { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; flex: none; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-need-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-pf { display: flex; flex-direction: column; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-pf-head { align-items: flex-start; flex-wrap: wrap; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-pf-label { margin: 0; font-size: 13px; font-weight: 400; color: var(--v-text-2); letter-spacing: 0; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-pf-total { font-size: 30px; line-height: 1.2; letter-spacing: -0.6px; font-weight: 500; margin-top: 2px; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-pf-delta { font-size: 14px; letter-spacing: 0; color: var(--v-text-2); font-weight: 400; margin-left: 8px; white-space: nowrap; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-pf-without { font-size: 16px; letter-spacing: 0; color: var(--v-text-2); font-weight: 400; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-lead-retry { margin-top: -12px; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-pf-note { margin: 2px 0 0; font-size: 13px; color: var(--v-text-2); }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-pf-side { display: flex; align-items: center; gap: 20px; flex-wrap: wrap; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-prot { display: inline-flex; align-items: center; gap: 8px; height: 30px; padding: 0 12px; border-radius: 15px; background: var(--v-sunken); border: 0; font: inherit; font-size: 13px; color: var(--v-text-2); cursor: pointer; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-prot i { width: 7px; height: 7px; border-radius: 50%; background: var(--v-text); }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-prot:hover { color: var(--v-text); }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-prot.off { background: var(--v-red-soft); color: var(--v-red-text); }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-prot.off i { background: var(--v-red); }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-donuts { display: grid; grid-template-columns: 1fr 1fr; border-top: 1px solid var(--v-line); flex: 1; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-donuts.one { grid-template-columns: 1fr; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-donuts .v-donut { justify-content: center; gap: 32px; padding: 24px; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-donuts .v-donut + .v-donut { border-left: 1px solid var(--v-line); }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-donuts .v-legend { flex: 0 1 300px; }
+
+/* ---------- Tables (Activity, Portfolio) ---------- */
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-table { width: 100%; border-collapse: collapse; table-layout: auto; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-table th { text-align: left; font-weight: 400; font-size: 13px; color: var(--v-text-2); padding: 10px 20px; border-bottom: 1px solid var(--v-line); white-space: nowrap; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-table td { padding: 12px 20px; border-bottom: 1px solid var(--v-line); vertical-align: middle; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-table tr:last-child td { border-bottom: 0; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-table .r { text-align: right; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-table .v-group th { background: var(--v-sunken); font-size: 13px; color: var(--v-text-2); padding: 6px 20px; border-bottom: 1px solid var(--v-line); }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-table .v-sw { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 8px; }
+/* The base stylesheet sizes every owner table's columns by position; these tables size their own. */
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-table th { width: auto; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-table .v-col-time { width: 96px; white-space: nowrap; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-row-sub { display: none; font-size: 13px; color: var(--v-text-2); }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-click { position: relative; cursor: pointer; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-click:hover td { background: var(--v-hover); }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-row-btn { background: none; border: 0; padding: 0; min-height: 0; border-radius: 0; font: inherit; color: inherit; text-align: left; cursor: pointer; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-row-btn::after { content: ""; position: absolute; inset: 0; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-row-btn:focus-visible { outline: none; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-click:has(.v-row-btn:focus-visible) { outline: 2px solid var(--v-focus); outline-offset: -2px; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-earlier { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+
+/* Portfolio */
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-total-body { padding-top: 20px; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-total-body p { margin: 4px 0 0; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-big { font-size: 34px; line-height: 1.2; letter-spacing: -0.8px; font-weight: 500; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-alloc { display: flex; height: 8px; border-radius: 4px; overflow: hidden; gap: 2px; margin: 16px 0 12px; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-alloc span { display: block; min-width: 2px; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-alloc-legend { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px 24px; font-size: 14px; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-alloc-legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 8px; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-transit { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; padding: 14px 20px; border-radius: var(--v-radius); background: var(--v-surface); border: 1px solid var(--v-line); }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-transit p { margin: 0; flex: 1; min-width: 180px; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-sub-line td { padding-top: 6px; padding-bottom: 6px; font-size: 13px; border-bottom-style: dashed; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-sub-line td.v-indent { padding-left: 60px; color: var(--v-text-2); }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-neg { color: var(--v-text-2); }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-share { display: inline-flex; align-items: center; justify-content: flex-end; gap: 10px; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-bar { width: 64px; height: 4px; background: var(--v-sunken); border-radius: 2px; overflow: hidden; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-bar span { display: block; height: 100%; background: var(--v-text-2); }
+
+/* Drawer details */
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-drawer-status { padding: 0 20px 16px; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-rows { margin: 0; border-top: 1px solid var(--v-line); }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-row { display: flex; justify-content: space-between; gap: 16px; padding: 12px 20px; border-bottom: 1px solid var(--v-line); font-size: 14px; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-row dt { color: var(--v-text-2); }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-row dd { margin: 0; text-align: right; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-drawer-note { padding: 16px 20px 0; display: flex; flex-direction: column; gap: 10px; align-items: flex-start; }
+:is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-drawer-note p { margin: 0; color: var(--v-text-2); font-size: 14px; }
+
+/* ---------- Narrow screens ---------- */
+@media (max-width: 960px) {
+  :is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-ov-grid { grid-template-columns: minmax(0, 1fr); }
+  :is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-span-2, :is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-span-3 { grid-column: auto; }
+  :is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-donuts { grid-template-columns: minmax(0, 1fr); }
+  :is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-donuts .v-donut + .v-donut { border-left: 0; border-top: 1px solid var(--v-line); }
+}
+@media (max-width: 760px) {
+  :is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-lead { font-size: 22px; }
+  :is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-pf-total { font-size: 26px; }
+  :is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-big { font-size: 28px; }
+  :is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-pf-delta { display: block; margin: 2px 0 0; }
+  :is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-task { flex-direction: column; align-items: stretch; gap: 10px; }
+  :is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-task-side { align-items: stretch; }
+  :is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-need-actions { justify-content: flex-start; }
+  :is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-donuts .v-donut { gap: 16px; padding: 20px 16px; }
+  :is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-table th, :is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-table td { padding-left: 16px; padding-right: 16px; }
+  :is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-col-time, :is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-col-net, :is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-col-amt, :is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-col-share { display: none; }
+  :is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-row-sub { display: block; }
+  :is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-sub-line td.v-indent { padding-left: 32px; }
+  :is(.v15 .v-overview, .v15 .v-activity, .v15 .v-portfolio) .v-line { padding: 10px 16px; }
+}
+
+/* The check hold (LossCheckHold) in the new look: a quiet notice card, not a page-wide red strip.
+   Its button is secondary so the page keeps a single red primary. */
+.v15 .loss-hold { margin: 0 0 8px; padding: 4px 0; border: 1px solid var(--v-line); border-radius: var(--v-radius); background: var(--v-surface); color: var(--v-text); font-size: 14px; }
+.v15 .loss-hold-row { padding: 12px 20px; }
+.v15 .loss-hold-row + .loss-hold-row { margin-top: 0; border-top: 1px solid var(--v-line); }
+.v15 .loss-hold button.primary { background: var(--v-surface); color: var(--v-text); border: 1px solid var(--v-line-strong); border-radius: var(--v-radius-s); min-height: 36px; padding: 0 14px; font-weight: 500; box-shadow: none; }
+.v15 .loss-hold > p.muted { padding: 0 20px 12px; }

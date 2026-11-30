@@ -1,0 +1,23 @@
+/* Approved shared funding and completion presentation. */
+
+.funding-network {display:flex;align-items:center;gap:8px;font-weight:600;font-size:15px;margin:24px 0 4px;}
+.funding-network .chain-icon {width:20px;height:20px;}
+.funding-destination {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:8px 20px;border:1px solid var(--line);border-radius:12px;padding:16px 18px;margin:20px 0 12px;}
+.funding-destination .wz-address {grid-column:1 / -1;background:none;border:0;padding:0;margin:0;}
+.funding-destination .wz-qr {grid-column:1;justify-self:start;width:128px;height:128px;margin:8px 0 0;}
+.funding-destination .wz-address {min-width:0;}
+.funding-assets {list-style:none;padding:0;margin:12px 0 24px;}
+.funding-assets li {padding:12px 0;border-bottom:1px solid var(--line);}
+.funding-assets code {display:block;overflow-wrap:anywhere;font-size:14px;margin-top:4px;}
+@media(max-width:600px){.funding-destination {grid-template-columns:1fr;gap:8px;}.funding-destination .wz-address-value {overflow-wrap:anywhere;}.funding-destination .wz-qr {margin:8px auto;}}
+
+.setup-prompt-box {margin:0;padding:18px 20px;border:1px solid var(--line);border-radius:8px;text-align:left;cursor:text;user-select:text;}
+
+.setup-prompts {display:grid;gap:12px;margin:20px 0;}
+.setup-owner-actions code {overflow-wrap:anywhere;}
+
+.setup-effect-list {padding-left:24px;margin:24px 0;}
+.setup-effect-list > li {padding:12px 0;border-bottom:1px solid var(--line);}
+.setup-effect-list summary {cursor:pointer;font-weight:500;text-transform:none;}
+.setup-effect-review code,.setup-readable-review,.setup-readable-review dd {overflow-wrap:anywhere;min-width:0;}
+.setup-readable-review > summary {cursor:pointer;font-weight:500;margin:20px 0;}
