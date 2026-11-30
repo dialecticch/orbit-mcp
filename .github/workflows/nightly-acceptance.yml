@@ -50,7 +50,7 @@ jobs:
       ORBIT_E2E_MODULE: ${{ secrets.ORBIT_E2E_MODULE }}
       ORBIT_E2E_REQUIRE_ACCOUNTS: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 27 Nov 2026
         with:
           toolchain: "1.97.0"
@@ -117,7 +117,7 @@ jobs:
             the_vendored_signed_manifests_have_not_drifted_from_the_published_catalog -- --ignored --nocapture
       - name: Keep the outcome classes
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: nightly-class-fork-lane
           path: ${{ runner.temp }}/nightly-class/*.class
@@ -149,7 +149,7 @@ jobs:
       ORBIT_E2E_REQUIRE_ACCOUNTS: "1"
       ORBIT_E2E_RPC_BASE: ${{ secrets.ORBIT_E2E_RPC_BASE || 'https://base.gateway.tenderly.co' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 27 Nov 2026
         with:
           toolchain: "1.97.0"
@@ -187,7 +187,7 @@ jobs:
           exit "$rc"
       - name: Keep the outcome classes
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: nightly-class-corridor
           path: ${{ runner.temp }}/nightly-class/*.class
@@ -218,7 +218,7 @@ jobs:
       ORBIT_E2E_RPC_MAINNET: ${{ secrets.ORBIT_E2E_RPC_MAINNET || 'https://mainnet.gateway.tenderly.co' }}
       ORBIT_E2E_RPC_BASE: ${{ secrets.ORBIT_E2E_RPC_BASE || 'https://base.gateway.tenderly.co' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Free disk space (many debug test binaries)
         if: runner.environment == 'github-hosted'
         run: |
@@ -376,7 +376,7 @@ jobs:
           echo "All ${GROUP} fork tests passed." >> "$GITHUB_STEP_SUMMARY"
       - name: Keep the outcome classes
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: nightly-class-fork-dark-${{ matrix.group }}
           path: ${{ runner.temp }}/nightly-class/*.class

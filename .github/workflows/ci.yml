@@ -21,7 +21,7 @@ jobs:
   docs-lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: scripts/docs-lint.sh
 
   # The owner page is a committed single-file Vite bundle embedded in the RW
@@ -29,11 +29,11 @@ jobs:
   owner-page:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 11
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
       - run: pnpm -C src/owner/web install --frozen-lockfile
@@ -57,7 +57,7 @@ jobs:
     env:
       CARGO_BUILD_JOBS: "3"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # Linking every debug test binary exhausts the default runner disk;
       # drop preinstalled toolchains this job never uses.
       - name: Free disk space (the debug test build needs it)
@@ -92,7 +92,7 @@ jobs:
   fmt-clippy:
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # No explicit channel: dtolnay/rust-toolchain reads rust-toolchain.toml.
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 27 Nov 2026
         with:
@@ -114,7 +114,7 @@ jobs:
   test-readonly:
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 27 Nov 2026
         with:
           toolchain: "1.97.0"
@@ -131,7 +131,7 @@ jobs:
     outputs:
       run: ${{ steps.decide.outputs.run }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
       - id: decide
@@ -170,7 +170,7 @@ jobs:
     if: needs.payload-gate.outputs.run == 'true'
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 27 Nov 2026
         with:
           toolchain: "1.97.0"
@@ -209,7 +209,7 @@ jobs:
   helper-code-guard:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 27 Nov 2026
         with:
           toolchain: "1.97.0"
@@ -230,7 +230,7 @@ jobs:
   contract-integrity:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 27 Nov 2026
         with:
           toolchain: "1.97.0"
@@ -257,7 +257,7 @@ jobs:
   skill-surface:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       # Builds the mcp binary twice (rw and ro, debug, separate target dirs);
@@ -320,7 +320,7 @@ jobs:
           printf '%s\n' '${{ github.event.pull_request.head.sha || github.sha }}' > art-ro/SOURCE_COMMIT
           printf '%s\n' 'cargo build --bin orbit-mcp --no-default-features; ubuntu-latest; debug' > art-ro/BUILD_FLAGS
           (cd art-ro && sha256sum orbit-mcp-readonly > SHA256SUMS)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: readonly-compiler-${{ github.event.pull_request.head.sha || github.sha }}
           path: art-ro/
@@ -332,7 +332,7 @@ jobs:
   findings-suite:
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # Links several ignored-test debug binaries plus the watchdog (twice);
       # drop preinstalled toolchains this job never uses.
       - name: Free disk space (several debug test binaries need it)
