@@ -8,3 +8,9 @@ allowBuilds:
 # strictDepBuilds: false keeps `pnpm install --frozen-lockfile` non-interactive
 # in CI. The bundle output is identical with or without those scripts.
 strictDepBuilds: false
+# Patched versions for advisories in transitive dependencies whose parents pin
+# a vulnerable release (@coinbase/cdp-sdk pins axios 1.16.0, viem 2.23.2 pins
+# ws 8.18.0). Each stays within the major line its dependents ask for.
+overrides:
+  axios: ^1.20.0
+  ws@>=8.0.0 <8.21.0: ^8.21.0
