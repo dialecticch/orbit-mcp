@@ -303,12 +303,19 @@ pub fn nav_unread_safe(rule: &str, unread: &[UnreadSafe]) -> Denial {
             names.join(", ")
         )
     };
+    // One Safe: the owner-approved sentence. More than one: the same sentence
+    // in the plural (owner, 30 Nov 2026).
+    let (subject, verb, object) = if unread.len() > 1 {
+        ("Your Safes", "haven't", "them")
+    } else {
+        ("Your Safe", "hasn't", "it")
+    };
     deny(
         rule,
         format!(
-            "Your Safe on {networks} hasn't been read yet, so the total value of your Safes \
-             isn't known and this can't be checked against your limits. Orbit is reading it now; \
-             try again in a minute. Exits, repays and deleveraging are not affected."
+            "{subject} on {networks} {verb} been read yet, so the total value of your Safes \
+             isn't known and this can't be checked against your limits. Orbit is reading \
+             {object} now; try again in a minute. Exits, repays and deleveraging are not affected."
         ),
         &next,
     )

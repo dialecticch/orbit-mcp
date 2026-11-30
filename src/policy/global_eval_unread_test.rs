@@ -8,10 +8,15 @@ const ONE: &str = "Your Safe on HyperEVM hasn't been read yet, so the total valu
                    isn't known and this can't be checked against your limits. Orbit is reading \
                    it now; try again in a minute. Exits, repays and deleveraging are not affected.";
 
-const TWO: &str = "Your Safe on HyperEVM and Base hasn't been read yet, so the total value of your \
-                   Safes isn't known and this can't be checked against your limits. Orbit is \
-                   reading it now; try again in a minute. Exits, repays and deleveraging are not \
-                   affected.";
+const TWO: &str = "Your Safes on HyperEVM and Base haven't been read yet, so the total value of \
+                   your Safes isn't known and this can't be checked against your limits. Orbit is \
+                   reading them now; try again in a minute. Exits, repays and deleveraging are \
+                   not affected.";
+
+const TWO_ON_ONE_NETWORK: &str = "Your Safes on HyperEVM haven't been read yet, so the total \
+                   value of your Safes isn't known and this can't be checked against your limits. \
+                   Orbit is reading them now; try again in a minute. Exits, repays and \
+                   deleveraging are not affected.";
 
 fn mandate(caps: &str) -> GlobalMandate {
     crate::policy::global::parse_global(&format!(
@@ -104,7 +109,7 @@ fn two_unread_safes_on_one_network_name_it_once() {
     let m = mandate("max_protocol_concentration_pct = 30\n");
     let f = unknown_total(unread(&[("a", "hyperevm"), ("b", "hyperevm")]));
     let d = protocol_concentration(&m, None, &f).expect("protocol cap denies");
-    assert_eq!(d.explanation, ONE);
+    assert_eq!(d.explanation, TWO_ON_ONE_NETWORK);
 }
 
 #[test]

@@ -13321,13 +13321,13 @@ base = "http://127.0.0.1:1"
 mainnet = "{url}"
 [safes.usdc_safe]
 chain = "base"
-safe = "0x81Aa9DA3b68ef186E34e96FB6Ae9ad16D7715C72"
-module = "0xA032aFD73Fd42deb549698f5Ac93E8b373330B09"
+safe = "0x5aFE00000000000000000000000000000000A001"
+module = "0x5AfE00000000000000000000000000000000b001"
 rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
 [safes.other_safe]
 chain = "mainnet"
 safe = "0x2222222222222222222222222222222222222222"
-module = "0xA032aFD73Fd42deb549698f5Ac93E8b373330B09"
+module = "0x5AfE00000000000000000000000000000000b001"
 rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
 "#,
             root = env!("CARGO_MANIFEST_DIR"),
