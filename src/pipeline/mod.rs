@@ -3277,6 +3277,55 @@ async fn global_gate(
         governed_docs(&ctx.indexer, &ctx.settings, &g1.mandate.safes),
         &ctx.settings,
     );
+    // A governed Safe with no reading at all is missing from both the denominator and every
+    // numerator, so the total is unknown, not a smaller one. The caps that divide by it deny
+    // increases; exits return early above. When every such Safe runs here, it can be named and
+    // read: `unread` lists them; a Safe not run here leaves it `None` (the existing words).
+    let missing: Vec<&String> = g1
+        .mandate
+        .safes
+        .iter()
+        .filter(|name| {
+            ctx.settings.machines.get(*name).is_none_or(|cfg| {
+                let id = crate::policy::overlay_scope::canonical_chain(&cfg.chain)
+                    .ok()
+                    .map(|c| c.1);
+                !docs.iter().any(|d| {
+                    ctx.settings.machines.get(&d.machine).is_some_and(|m| {
+                        m.safe == cfg.safe
+                            && crate::policy::overlay_scope::canonical_chain(&m.chain)
+                                .ok()
+                                .map(|c| c.1)
+                                == id
+                    })
+                })
+            })
+        })
+        .collect();
+    let missing_reading = !missing.is_empty();
+    let unread: Option<Vec<crate::policy::global_eval::UnreadSafe>> = missing
+        .iter()
+        .map(|name| {
+            ctx.settings
+                .machines
+                .get(*name)
+                .map(|m| crate::policy::global_eval::UnreadSafe {
+                    safe: (*name).clone(),
+                    chain: m.chain.clone(),
+                })
+        })
+        .collect::<Option<Vec<_>>>()
+        .filter(|u| !u.is_empty());
+    // Saying "Orbit is reading it now" makes it so: the reading runs in the background, on the
+    // activation budget, whatever waits for it. A practice run's ledger is not the live one, so
+    // there the write path's own self-heal (`ensure_nav_fresh`, on the live ledger) started it.
+    let refuse_unread = |denial: crate::policy::global_eval::Denial| {
+        if !dev && let Some(u) = &unread {
+            let names: Vec<String> = u.iter().map(|s| s.safe.clone()).collect();
+            drop(crate::owner::first_reading::start(ctx, &names));
+        }
+        (Some(denial.clone()), vec![denial.rule], None)
+    };
     if docs.is_empty() {
         if is_increase
             && crate::policy::overlay_scope::resolve(g1, &cfg.chain)
@@ -3284,6 +3333,15 @@ async fn global_gate(
                 .flatten()
                 .is_some_and(|o| o.max_nav_allocation_pct.is_some())
         {
+            if let Some(u) = &unread {
+                return refuse_unread(crate::policy::global_eval::nav_unread_safe(
+                    &format!(
+                        "chains.max_nav_allocation_pct.{}",
+                        crate::policy::global_eval::NAV_UNREAD_SAFE
+                    ),
+                    u,
+                ));
+            }
             let denial = crate::policy::global_eval::allocation_unverifiable();
             return (Some(denial.clone()), vec![denial.rule], None);
         }
@@ -3301,6 +3359,15 @@ async fn global_gate(
                         || o.max_protocol_concentration_pct.is_some()
                 }))
         {
+            if let Some(u) = &unread {
+                return refuse_unread(crate::policy::global_eval::nav_unread_safe(
+                    &format!(
+                        "global.caps.concentration.{}",
+                        crate::policy::global_eval::NAV_UNREAD_SAFE
+                    ),
+                    u,
+                ));
+            }
             let denial = crate::policy::global_eval::concentration_unverifiable_no_snapshot();
             return (Some(denial.clone()), vec![denial.rule], None);
         }
@@ -3337,25 +3404,8 @@ async fn global_gate(
         ctx.settings.mcp.poll_interval_s,
     );
     let basis = with_stale_reasons(basis);
-    // A governed Safe with no reading at all is missing from both the denominator and every
-    // numerator, so the total is unknown, not a smaller one. The caps that divide by it deny
-    // increases; exits return early above.
-    let missing_reading = g1.mandate.safes.iter().any(|name| {
-        ctx.settings.machines.get(name).is_none_or(|cfg| {
-            let id = crate::policy::overlay_scope::canonical_chain(&cfg.chain)
-                .ok()
-                .map(|c| c.1);
-            !docs.iter().any(|d| {
-                ctx.settings.machines.get(&d.machine).is_some_and(|m| {
-                    m.safe == cfg.safe
-                        && crate::policy::overlay_scope::canonical_chain(&m.chain)
-                            .ok()
-                            .map(|c| c.1)
-                            == id
-                })
-            })
-        })
-    });
+    // Known but for the Safes never read: then they are the only cause of the unknown total.
+    let known_but_for_unread = missing_reading && nav.is_some();
     let nav = if missing_reading { None } else { nav };
 
     // Every other governed Safe on HyperEVM has its Hyperliquid account counted, read at the
@@ -3548,10 +3598,17 @@ async fn global_gate(
             e.protocol.as_str(),
         )
     });
+    let core_counted = matches!(core_global, None | Some((Some(_), Some(_), Some(_), _)));
     let nav = match core_global {
         None => nav,
         Some((Some(value), Some(_), Some(_), _)) => nav.map(|n| n + value.get()),
         Some(_) => None,
+    };
+    let basis = match &unread {
+        Some(u) if known_but_for_unread && core_counted => {
+            crate::policy::global_eval::NavBasis::Unread { unread: u.clone() }
+        }
+        _ => basis,
     };
 
     // Deployments across every safe, recomputed per read (never a stored copy). The Core group
@@ -3625,6 +3682,16 @@ async fn global_gate(
     };
     let (denial, rules) = crate::policy::global_eval::evaluate_global(g1, &facts);
     provenance.other_safes_unconfirmed = other_safes_unconfirmed;
+    if !dev
+        && let Some(u) = &unread
+        && denial.as_ref().is_some_and(|d| {
+            d.rule
+                .ends_with(&format!(".{}", crate::policy::global_eval::NAV_UNREAD_SAFE))
+        })
+    {
+        let names: Vec<String> = u.iter().map(|s| s.safe.clone()).collect();
+        drop(crate::owner::first_reading::start(ctx, &names));
+    }
     (denial, rules, Some(provenance))
 }
 
@@ -13204,13 +13271,99 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
         g1.mandate.safes = vec!["usdc_safe".into(), "other_safe".into()];
         let mut facts = facts_9k_position();
         facts.position_value_after_raw = Some(U256::from(100_000_000u64)); // 1%: fits
-        let (denial, _, _) = global_gate(&ctx, "usdc_safe", &cfg, &g1, &facts, true, true).await;
+        let (denial, rules, _) =
+            global_gate(&ctx, "usdc_safe", &cfg, &g1, &facts, true, true).await;
+        let denial = denial.expect("an unknown total is denied");
+        // The only cause is the Safe that was never read: it is named by its network.
+        assert_eq!(denial.rule, "global.caps.concentration.nav_unread_safe");
         assert_eq!(
-            denial.expect("an unknown total is denied").rule,
-            "global.caps.concentration.nav_unverifiable"
+            denial.explanation,
+            "Your Safe on Ethereum hasn't been read yet, so the total value of your Safes isn't \
+             known and this can't be checked against your limits. Orbit is reading it now; try \
+             again in a minute. Exits, repays and deleveraging are not affected."
+        );
+        let next = denial.remediation.unwrap();
+        assert!(
+            next.contains("get_portfolio")
+                && next.contains("`other_safe`")
+                && next.contains("fresh: true"),
+            "{next}"
+        );
+        assert!(
+            rules.contains(&"global.nav.unknown_unread:other_safe".to_string()),
+            "{rules:?}"
         );
         let (denial, _, _) = global_gate(&ctx, "usdc_safe", &cfg, &g1, &facts, false, true).await;
         assert!(denial.is_none(), "exits are never blocked");
+
+        // A governed Safe this computer does not run cannot be read or named here: the total is
+        // still unknown, in the existing words.
+        g1.mandate.safes.push("not_run_here".into());
+        let (denial, _, _) = global_gate(&ctx, "usdc_safe", &cfg, &g1, &facts, true, true).await;
+        assert_eq!(
+            denial.expect("still denied").rule,
+            "global.caps.concentration.nav_unverifiable"
+        );
+    }
+
+    /// When the refusal for a Safe that was never read is given, a reading of that Safe is under way
+    /// in the background, not bounded by the short wait of the write path, so a retry finds it.
+    #[tokio::test]
+    async fn the_unread_safe_refusal_starts_its_reading_in_the_background() {
+        // Accepts and never answers: the reading stays in flight while it is checked.
+        let stalled = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", stalled.local_addr().unwrap());
+        let toml = format!(
+            r#"
+[mcp]
+[rpc_urls]
+base = "http://127.0.0.1:1"
+mainnet = "{url}"
+[safes.usdc_safe]
+chain = "base"
+safe = "0x81Aa9DA3b68ef186E34e96FB6Ae9ad16D7715C72"
+module = "0xA032aFD73Fd42deb549698f5Ac93E8b373330B09"
+rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
+[safes.other_safe]
+chain = "mainnet"
+safe = "0x2222222222222222222222222222222222222222"
+module = "0xA032aFD73Fd42deb549698f5Ac93E8b373330B09"
+rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
+"#,
+            root = env!("CARGO_MANIFEST_DIR"),
+        );
+        let settings: crate::settings::Settings = ::config::Config::builder()
+            .add_source(::config::File::from_str(&toml, ::config::FileFormat::Toml))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        let mut ctx =
+            crate::setup::requirements::tests_support::offline_pipeline_ctx(&settings).await;
+        ctx.libraries = std::sync::Arc::new(std::collections::BTreeMap::from([(
+            "other_safe".to_string(),
+            crate::setup::requirements::tests_support::base_lib().await,
+        )]));
+        seed_nav_10k(&ctx);
+        let cfg = ctx.settings.machines["usdc_safe"].clone();
+        let mut g1 = g1_concentration_20();
+        g1.mandate.safes = vec!["usdc_safe".into(), "other_safe".into()];
+        let mut facts = facts_9k_position();
+        facts.position_value_after_raw = Some(U256::from(100_000_000u64));
+        assert!(!crate::owner::first_reading::in_flight(&ctx, "other_safe"));
+        let (denial, _, _) = global_gate(&ctx, "usdc_safe", &cfg, &g1, &facts, true, false).await;
+        assert_eq!(
+            denial.expect("denied").rule,
+            "global.caps.concentration.nav_unread_safe"
+        );
+        assert!(
+            crate::owner::first_reading::in_flight(&ctx, "other_safe"),
+            "\"Orbit is reading it now\" must be true when it is said"
+        );
+        // An exit is never refused.
+        let (denial, _, _) = global_gate(&ctx, "usdc_safe", &cfg, &g1, &facts, false, false).await;
+        assert!(denial.is_none());
+        drop(stalled);
     }
 
     /// With no snapshot anywhere in the fleet, a concentration cap cannot be checked, so an
@@ -13225,7 +13378,15 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
         let (denial, rules, _) =
             global_gate(&ctx, "usdc_safe", &cfg, &g1, &facts, true, true).await;
         let denial = denial.expect("an unchecked cap is denied, never skipped");
-        assert_eq!(denial.rule, "global.caps.concentration.nav_unverifiable");
+        // No Safe has been read yet, and every one runs here: the sentence names its network.
+        assert_eq!(denial.rule, "global.caps.concentration.nav_unread_safe");
+        assert!(
+            denial
+                .explanation
+                .starts_with("Your Safe on Base hasn't been read yet"),
+            "{}",
+            denial.explanation
+        );
         assert_eq!(rules, vec![denial.rule.clone()]);
         let (denial, _, _) = global_gate(&ctx, "usdc_safe", &cfg, &g1, &facts, false, true).await;
         assert!(denial.is_none(), "exits are never blocked");

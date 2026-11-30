@@ -19,6 +19,7 @@ pub mod checkout_review;
 pub mod checkout_route;
 pub mod console;
 pub mod core_hype_top_up;
+pub(crate) mod first_reading;
 pub mod hyperliquid_signer;
 pub mod module_settings;
 #[cfg(feature = "write")]
@@ -1754,11 +1755,29 @@ pub(crate) const SELF_HEAL_READ_TIMEOUT_S: u64 = 10;
 
 /// Self-heal on the write path: snapshot the governed Safes that have no recorded accounting scale,
 /// each read bounded by [`SELF_HEAL_READ_TIMEOUT_S`] because a transaction is waiting behind it.
+///
+/// Only the wait is bounded: each read runs in the background on the activation budget
+/// ([`first_reading`]), so one that outlasts this wait is still running when the refusal it leads to
+/// says Orbit is reading the Safe, and the next call joins it.
 pub(crate) async fn self_heal_snapshots(
     ctx: &PipelineCtx,
     missing: &[String],
 ) -> serde_json::Value {
-    snapshot_governed_safes(ctx, missing, SELF_HEAL_READ_TIMEOUT_S).await
+    first_reading::wait(
+        first_reading::start(ctx, missing),
+        std::time::Duration::from_secs(SELF_HEAL_READ_TIMEOUT_S),
+    )
+    .await
+}
+
+/// A Safe whose reading was not recorded, why in plain words, and the step that records it.
+pub(crate) fn not_recorded_row(safe: &str, reason: &str) -> serde_json::Value {
+    serde_json::json!({
+        "safe": safe,
+        "snapshot": "not_recorded",
+        "reason": reason,
+        "next": format!("get_portfolio with safe `{safe}` and fresh: true records it"),
+    })
 }
 
 /// One NAV snapshot per governed Safe this computer runs, in parallel, each bounded by the poller's
@@ -1805,12 +1824,7 @@ pub(crate) async fn snapshot_governed_safes(
         .await;
         match outcome {
             Ok(()) => serde_json::json!({"safe": safe, "snapshot": "recorded"}),
-            Err(reason) => serde_json::json!({
-                "safe": safe,
-                "snapshot": "not_recorded",
-                "reason": reason,
-                "next": format!("get_portfolio with safe `{safe}` and fresh: true records it"),
-            }),
+            Err(reason) => not_recorded_row(safe, reason),
         }
     });
     serde_json::Value::Array(futures::future::join_all(reads).await)

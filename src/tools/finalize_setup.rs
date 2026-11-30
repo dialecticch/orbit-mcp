@@ -3894,6 +3894,10 @@ impl Service {
             .and_then(|m| m.get(machine).map(|l| l.root()))
             == Some(live_root)
             && !self.inner.unrooted.read().unwrap().contains_key(machine);
+        // As at finalization: the Safe's first reading, started and not awaited.
+        if adopted {
+            crate::owner::first_reading::after_activation(&self.pipeline(), machine);
+        }
         Ok(CallToolResult::success(vec![Content::text(
             super::json_pretty(&serde_json::json!({
                 "chain": cfg.chain, "machine": machine, "safe": cfg.safe,
@@ -4186,6 +4190,11 @@ impl Service {
                     None,
                 );
             }
+        }
+        // The Safe's first reading, so the fleet's total is known before the owner's first increase.
+        // Started, never awaited: the send lock may be held, and a failed reading is the self-heal's.
+        if finalized {
+            crate::owner::first_reading::after_activation(&self.pipeline(), machine);
         }
         let mut answer = serde_json::json!({
             "chain":chain,"finalization":{"finalized":finalized,"config_changed":changed,"root":live_root,"safe":cfg.safe,"refresh":refresh},
@@ -5402,6 +5411,36 @@ mod tests {
             branch.contains("MarkerRetirement::InitialRootActivated"),
             "{branch}"
         );
+    }
+
+    /// Every local activation of a Safe's instructions (an initial setup, an update, a checkout, an
+    /// adoption) starts the Safe's first reading once the new configuration is loaded, so the fleet
+    /// total is known before the owner's first increase. Started, never awaited: the activation
+    /// holds the send lock and must not wait for, or fail on, the reading.
+    #[test]
+    fn every_local_activation_starts_the_first_reading_after_its_refresh() {
+        let src = include_str!("finalize_setup.rs");
+        let call = "crate::owner::first_reading::after_activation(&self.pipeline(), machine)";
+        for (start, done) in [
+            ("    async fn finalize_bound_root_at(", "if finalized {"),
+            ("    pub(crate) async fn adopt_live_root(", "if adopted {"),
+        ] {
+            let at = src.find(start).expect(start);
+            let body = &src[at..at + src[at..].find("\n    }\n").expect("fn end")];
+            let refresh = body.find("self.apply_refresh().await").expect("refresh");
+            let read = body
+                .find(call)
+                .unwrap_or_else(|| panic!("{start} starts no first reading"));
+            assert!(refresh < read, "{start}: read before the refresh");
+            assert!(
+                body[..read].rfind(done).is_some_and(|g| g > refresh),
+                "{start}: only once the activation is in force"
+            );
+            assert!(
+                !body[read + call.len()..].starts_with(".await"),
+                "{start}: never awaited"
+            );
+        }
     }
 
     /// A JSON-RPC mock with a provider-style range limit on eth_getLogs.

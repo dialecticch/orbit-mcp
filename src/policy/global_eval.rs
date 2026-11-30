@@ -40,6 +40,17 @@ pub enum NavBasis {
     /// total: nothing fresh is left, or the fresh subtotal is at or below
     /// zero. The total is UNKNOWN and the refusal names the Safes.
     Unconfirmed { stale: Vec<StaleSafe> },
+    /// The total would be known but for governed Safes run here that have never been read: they
+    /// are missing from it, so it is UNKNOWN (never counted as zero) and the refusal names their
+    /// networks. Set only when no other cause leaves the total unknown.
+    Unread { unread: Vec<UnreadSafe> },
+}
+
+/// A governed Safe this computer runs that has no reading at all yet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnreadSafe {
+    pub safe: String,
+    pub chain: String,
 }
 
 /// A Safe left out of the total because its saved reading is too old.
@@ -66,6 +77,14 @@ impl NavBasis {
             NavBasis::Unconfirmed { stale } => format!(
                 "global.nav.unknown_stale:{}",
                 stale
+                    .iter()
+                    .map(|s| s.safe.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            NavBasis::Unread { unread } => format!(
+                "global.nav.unknown_unread:{}",
+                unread
                     .iter()
                     .map(|s| s.safe.as_str())
                     .collect::<Vec<_>>()
@@ -170,6 +189,10 @@ pub struct PerpFacts {
     pub isolation_requested_at: u64,
 }
 
+/// The last segment of the rule a cap refuses under when the total is unknown
+/// only because a governed Safe has never been read.
+pub const NAV_UNREAD_SAFE: &str = "nav_unread_safe";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Denial {
     pub rule: String,
@@ -251,12 +274,56 @@ fn nav_stale_safe(rule: &str, cap: &str, stale: &[StaleSafe]) -> Denial {
     )
 }
 
+/// The total is unknown only because governed Safes run here have never been
+/// read. Names their networks (each once), says Orbit is reading them (the
+/// caller starts that reading), and a `next` that reads them. Never the
+/// in-flight or missing-price wording of [`nav_unknown`].
+pub fn nav_unread_safe(rule: &str, unread: &[UnreadSafe]) -> Denial {
+    let mut networks: Vec<String> = Vec::new();
+    for s in unread {
+        let name = crate::kit_chain::display_name(&s.chain);
+        if !networks.contains(&name) {
+            networks.push(name);
+        }
+    }
+    let networks = match networks.split_last() {
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        None => String::new(),
+    };
+    let names: Vec<String> = unread.iter().map(|s| format!("`{}`", s.safe)).collect();
+    let next = if names.len() == 1 {
+        format!(
+            "read it with get_portfolio for safe {} with fresh: true, then try again",
+            names[0]
+        )
+    } else {
+        format!(
+            "read each with get_portfolio with fresh: true (safe {}), then try again",
+            names.join(", ")
+        )
+    };
+    deny(
+        rule,
+        format!(
+            "Your Safe on {networks} hasn't been read yet, so the total value of your Safes \
+             isn't known and this can't be checked against your limits. Orbit is reading it now; \
+             try again in a minute. Exits, repays and deleveraging are not affected."
+        ),
+        &next,
+    )
+}
+
 /// The cap's refusal when the total is not known: the stale-Safe sentence
-/// when a stale exclusion is the cause, else [`nav_unknown`].
+/// when a stale exclusion is the cause, the unread-Safe sentence when a Safe
+/// never read is the only cause, else [`nav_unknown`].
 fn nav_not_known(f: &GlobalFacts<'_>, rule_prefix: &str, cap: &str) -> Denial {
     match &f.basis {
         NavBasis::Unconfirmed { stale } if !stale.is_empty() => {
             nav_stale_safe(&format!("{rule_prefix}.nav_stale_safe"), cap, stale)
+        }
+        NavBasis::Unread { unread } if !unread.is_empty() => {
+            nav_unread_safe(&format!("{rule_prefix}.{NAV_UNREAD_SAFE}"), unread)
         }
         _ => nav_unknown(&format!("{rule_prefix}.nav_unverifiable"), cap),
     }
@@ -781,6 +848,15 @@ pub fn chain_allocation(overlay: Option<&ChainOverlay>, f: &GlobalFacts<'_>) -> 
             "chains.max_nav_allocation_pct.nav_stale_safe",
             "chain allocation",
             stale,
+        ));
+    }
+    if f.global_nav.is_none()
+        && let NavBasis::Unread { unread } = &f.basis
+        && !unread.is_empty()
+    {
+        return Some(nav_unread_safe(
+            &format!("chains.max_nav_allocation_pct.{NAV_UNREAD_SAFE}"),
+            unread,
         ));
     }
     let (Some(nav), Some(chain_nav)) = (f.global_nav.filter(|n| n.is_positive()), f.chain_nav)
@@ -1699,3 +1775,6 @@ mod perp_words_tests;
 #[cfg(test)]
 #[path = "global_eval_spot_buy_test.rs"]
 mod spot_buy_tests;
+#[cfg(test)]
+#[path = "global_eval_unread_test.rs"]
+mod unread_tests;
