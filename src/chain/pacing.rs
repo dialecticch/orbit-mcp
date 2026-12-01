@@ -351,16 +351,29 @@ fn says_rate_limited(req: &RequestPacket, res: &TransportResult<ResponsePacket>)
             h.status == 429
         }
         Err(e) => crate::chain::hedge::cannot_answer_error(e).is_some_and(|c| {
-            c.refusals.iter().any(|(_, _, why)| {
-                let lower = why.to_ascii_lowercase();
-                RATE_LIMIT_CODES
-                    .iter()
-                    .any(|code| lower.contains(&format!("json-rpc {code}:")))
-                    || lower.contains("rate limit")
-                    || RATE_LIMIT_PHRASES.iter().any(|p| lower.contains(p))
-            })
+            c.refusals
+                .iter()
+                .any(|(_, _, why)| refusal_is_rate_limit(&c.method, why))
         }),
     }
+}
+
+/// Whether one failover refusal (makinax renders it "JSON-RPC <code>: <message>") is a "slow
+/// down", by the same rule as a direct answer ([`is_rate_limit_error`]): the code, or the provider
+/// phrases only on methods a contract cannot answer. A refusal not in that form never is.
+fn refusal_is_rate_limit(method: &str, why: &str) -> bool {
+    let Some(rest) = why.trim().strip_prefix("JSON-RPC ") else {
+        return false;
+    };
+    let Some((code, message)) = rest.split_once(':') else {
+        return false;
+    };
+    let Ok(code) = code.trim().parse::<i64>() else {
+        return false;
+    };
+    // The refusal does not carry the error's `data`; the phrase rule only applies to methods
+    // whose errors cannot carry a revert reason in the first place.
+    is_rate_limit_error(method, code, message.trim(), false)
 }
 
 /// A small, unseeded-enough jitter source (no `rand` in the read-only build).
@@ -387,10 +400,46 @@ pub fn backoff(attempt: u32) -> Duration {
     full.mul_f64(0.5 + 0.5 * jitter_unit())
 }
 
-/// Sends `req` through `attempt` at the pace of `buckets`, and asks again after a "too many
-/// requests" while that is safe and within the budget. The last answer is returned unchanged.
+/// How one transport waits and asks again.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Policy {
+    /// Wait for the endpoint's shared slot before each try.
+    pace: bool,
+    max_retries: u32,
+    /// The most all waits of one request add up to.
+    budget: Duration,
+    /// The most one wait lasts, whatever the endpoint asks.
+    max_wait: Duration,
+}
+
+/// Every ordinary transport.
+const SHARED: Policy = Policy {
+    pace: true,
+    max_retries: MAX_RETRIES,
+    budget: RETRY_BUDGET,
+    max_wait: RETRY_BUDGET,
+};
+
+/// Further tries of a read on the emergency path after a "too many requests".
+pub const PRIORITY_MAX_RETRIES: u32 = 2;
+/// The most the emergency path waits in total for "too many requests".
+pub const PRIORITY_RETRY_BUDGET: Duration = Duration::from_secs(1);
+
+/// The emergency path ([`PacedHttp::priority`]): never waits for the shared pace, and asks again
+/// only briefly.
+const PRIORITY: Policy = Policy {
+    pace: false,
+    max_retries: PRIORITY_MAX_RETRIES,
+    budget: PRIORITY_RETRY_BUDGET,
+    max_wait: Duration::from_millis(500),
+};
+
+/// Sends `req` through `attempt` at the pace of `buckets` (when `policy` paces), and asks again
+/// after a "too many requests" while that is safe and within the budget. The last answer is
+/// returned unchanged.
 async fn paced<F, Fut>(
     buckets: &[Arc<Bucket>],
+    policy: Policy,
     req: RequestPacket,
     mut attempt: F,
 ) -> TransportResult<ResponsePacket>
@@ -403,8 +452,10 @@ where
     let mut tries = 0u32;
     let mut waited = Duration::ZERO;
     loop {
-        for b in buckets {
-            b.acquire(slots).await;
+        if policy.pace {
+            for b in buckets {
+                b.acquire(slots).await;
+            }
         }
         let (res, retry_after) = attempt(req.clone()).await;
         if !says_rate_limited(&req, &res) {
@@ -416,11 +467,13 @@ where
         for b in buckets {
             b.on_rate_limited(retry_after);
         }
-        if !may_retry || tries >= MAX_RETRIES {
+        if !may_retry || tries >= policy.max_retries {
             return res;
         }
-        let wait = retry_after.unwrap_or_else(|| backoff(tries));
-        if waited + wait > RETRY_BUDGET {
+        let wait = retry_after
+            .unwrap_or_else(|| backoff(tries))
+            .min(policy.max_wait);
+        if waited + wait > policy.budget {
             return res;
         }
         tracing::debug!(
@@ -434,8 +487,8 @@ where
     }
 }
 
-/// The `Retry-After` an endpoint sent, in seconds (the HTTP-date form is not used by JSON-RPC
-/// endpoints and is ignored).
+/// The `Retry-After` an endpoint sent, in seconds, at most [`RETRY_BUDGET`] (the HTTP-date form is
+/// not used by JSON-RPC endpoints and is ignored).
 pub fn retry_after_header(
     headers: &alloy::transports::http::reqwest::header::HeaderMap,
 ) -> Option<Duration> {
@@ -445,7 +498,12 @@ pub fn retry_after_header(
         .ok()?
         .trim();
     let secs: f64 = v.parse().ok()?;
-    (secs.is_finite() && secs >= 0.0).then(|| Duration::from_secs_f64(secs))
+    // An untrusted header: a negative or NaN value is ignored, and a huge or infinite one is
+    // clamped to the budget before it becomes a Duration, so it is never a panic or a long sleep.
+    if secs.is_nan() || secs < 0.0 {
+        return None;
+    }
+    Duration::try_from_secs_f64(secs.min(RETRY_BUDGET.as_secs_f64())).ok()
 }
 
 /// A JSON-RPC-over-HTTP transport for one endpoint, at that endpoint's shared pace. It sends
@@ -456,6 +514,7 @@ pub struct PacedHttp {
     client: alloy::transports::http::reqwest::Client,
     url: url::Url,
     bucket: Arc<Bucket>,
+    policy: Policy,
 }
 
 impl std::fmt::Debug for PacedHttp {
@@ -473,6 +532,18 @@ impl PacedHttp {
             client,
             url,
             bucket,
+            policy: SHARED,
+        }
+    }
+
+    /// The emergency path (the watchdog's pause): never waits for the endpoint's shared pace, so
+    /// a busy endpoint cannot hold a pause back. A read answered "too many requests" is asked
+    /// again at most [`PRIORITY_MAX_RETRIES`] times within [`PRIORITY_RETRY_BUDGET`]; a send never
+    /// is. Its answers still tell the shared pace when the endpoint is busy.
+    pub fn priority(client: alloy::transports::http::reqwest::Client, url: url::Url) -> Self {
+        Self {
+            policy: PRIORITY,
+            ..Self::new(client, url)
         }
     }
 
@@ -527,7 +598,7 @@ impl Service<RequestPacket> for PacedHttp {
         let this = self.clone();
         Box::pin(async move {
             let buckets = [this.bucket.clone()];
-            paced(&buckets, req, |r| {
+            paced(&buckets, this.policy, req, |r| {
                 Self::post_once(this.client.clone(), this.url.clone(), r)
             })
             .await
@@ -572,7 +643,7 @@ impl Service<RequestPacket> for Paced {
     fn call(&mut self, req: RequestPacket) -> Self::Future {
         let this = self.clone();
         Box::pin(async move {
-            paced(&this.buckets, req, |r| {
+            paced(&this.buckets, SHARED, req, |r| {
                 let mut inner = this.inner.clone();
                 async move { (inner.call(r).await, None) }
             })

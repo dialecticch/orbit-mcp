@@ -533,3 +533,136 @@ fn a_long_retry_after_holds_other_callers_only_briefly() {
     assert!(held <= MAX_SHARED_HOLD, "{held:?}");
     assert!(held > Duration::ZERO);
 }
+
+// --- review fixes ---
+
+#[test]
+fn an_untrusted_retry_after_never_panics_or_sleeps_past_the_budget() {
+    use alloy::transports::http::reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+    let parse = |v: &str| {
+        let mut h = HeaderMap::new();
+        h.insert(RETRY_AFTER, HeaderValue::from_str(v).unwrap());
+        retry_after_header(&h)
+    };
+    assert_eq!(parse("2"), Some(Duration::from_secs(2)));
+    assert_eq!(parse("0.5"), Some(Duration::from_millis(500)));
+    for huge in ["3600", "1e300", "18446744073709551616", "inf"] {
+        assert_eq!(parse(huge), Some(RETRY_BUDGET), "{huge}");
+    }
+    for bad in ["-1", "NaN", "Wed, 21 Oct 2015 07:28:00 GMT", ""] {
+        assert_eq!(parse(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn a_failover_refusal_is_a_rate_limit_only_by_code_or_on_a_method_that_cannot_revert() {
+    use alloy::rpc::json_rpc::{Request, SerializedRequest};
+    let refused = |method: &str, why: &str| {
+        let r: SerializedRequest = Request::new(method.to_string(), 1u64.into(), ())
+            .try_into()
+            .unwrap();
+        let err = TransportErrorKind::custom(crate::chain::hedge::CannotAnswer {
+            method: method.to_string(),
+            refusals: vec![("primary".into(), "host".into(), why.to_string())],
+        });
+        says_rate_limited(&RequestPacket::Single(r), &Err(err))
+    };
+    assert!(refused(
+        "eth_call",
+        "JSON-RPC -32007: 25/second request limit reached"
+    ));
+    assert!(refused("eth_getLogs", "JSON-RPC -32005: limit exceeded"));
+    assert!(refused(
+        "eth_blockNumber",
+        "JSON-RPC -32000: rate limit exceeded"
+    ));
+    // Words alone, on a method whose error can carry a contract's text, are not a rate limit.
+    assert!(!refused(
+        "eth_getStorageAt",
+        "JSON-RPC -32000: too many requests"
+    ));
+    assert!(!refused(
+        "eth_call",
+        "JSON-RPC -32000: execution reverted: rate limit exceeded"
+    ));
+    // Words outside the structured form never count.
+    assert!(!refused("eth_blockNumber", "too many requests"));
+    assert!(!refused(
+        "eth_blockNumber",
+        "archive node required (rate limit)"
+    ));
+}
+
+#[tokio::test]
+async fn a_saturated_pace_does_not_hold_back_the_emergency_path() {
+    let (url, stub) = serve(Stub::default()).await;
+    // Saturate the endpoint's pace: one slot every two seconds, the next hundred taken.
+    set_max_requests_per_second(&url, Some(0.5));
+    let _ = tokio::time::timeout(Duration::from_millis(5), bucket(&url).acquire(100)).await;
+    let ordinary = provider(&url);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), ordinary.get_block_number())
+            .await
+            .is_err(),
+        "an ordinary read waits its turn"
+    );
+    use alloy::providers::ProviderBuilder;
+    let pause = ProviderBuilder::new().connect_client(alloy::rpc::client::RpcClient::new(
+        PacedHttp::priority(Default::default(), url.parse().unwrap()),
+        false,
+    ));
+    let started = Instant::now();
+    assert_eq!(pause.get_chain_id().await.unwrap(), 8453);
+    assert_eq!(pause.get_block_number().await.unwrap(), 16);
+    let sent = pause
+        .send_raw_transaction(&Bytes::from_static(&[0x02, 0xf8, 0x01]))
+        .await
+        .unwrap();
+    assert_eq!(*sent.tx_hash(), alloy::primitives::B256::repeat_byte(0xab));
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(stub.lock().unwrap().sends, 1);
+}
+
+#[tokio::test]
+async fn the_emergency_path_asks_a_busy_endpoint_again_only_briefly() {
+    // Busy with a long Retry-After, then answers: asked again within the short bound.
+    let (url, stub) = serve(Stub {
+        busy_for: 1,
+        retry_after_s: Some(3600),
+        ..Stub::default()
+    })
+    .await;
+    let pause = alloy::providers::ProviderBuilder::new().connect_client(
+        alloy::rpc::client::RpcClient::new(
+            PacedHttp::priority(Default::default(), url.parse().unwrap()),
+            false,
+        ),
+    );
+    let started = Instant::now();
+    assert_eq!(pause.get_block_number().await.unwrap(), 16);
+    assert!(started.elapsed() <= PRIORITY_RETRY_BUDGET + Duration::from_millis(300));
+    assert_eq!(stub.lock().unwrap().arrivals.len(), 2);
+    // Busy throughout: the endpoint's own error, within the same bound.
+    let (url, stub) = serve(Stub {
+        busy_for: usize::MAX,
+        ..Stub::default()
+    })
+    .await;
+    let pause = alloy::providers::ProviderBuilder::new().connect_client(
+        alloy::rpc::client::RpcClient::new(
+            PacedHttp::priority(Default::default(), url.parse().unwrap()),
+            false,
+        ),
+    );
+    let started = Instant::now();
+    assert!(pause.get_block_number().await.is_err());
+    assert!(started.elapsed() <= PRIORITY_RETRY_BUDGET + Duration::from_millis(300));
+    assert_eq!(
+        stub.lock().unwrap().arrivals.len(),
+        1 + PRIORITY_MAX_RETRIES as usize
+    );
+}
