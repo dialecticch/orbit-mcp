@@ -1126,14 +1126,21 @@ fn connection_probe_failed(chain: &str, error: &str) -> McpError {
     } else {
         "connection_unreachable"
     };
+    let network = crate::kit_chain::display_name(chain);
+    // "an Ethereum", "a Base": the article follows the network's name.
+    let article = if network.starts_with(['A', 'E', 'I', 'O', 'U']) {
+        "an"
+    } else {
+        "a"
+    };
+    let owner_words = format!(
+        "Orbit couldn't reach {article} {network} connection at this address. Check the address and try again."
+    );
     McpError::invalid_params(
         crate::redact::scrub(error),
         Some(serde_json::json!({
             "code": code,
-            "owner_words": format!(
-                "Orbit couldn't reach a {} connection at this address. Check the address and try again.",
-                crate::kit_chain::display_name(chain)
-            ),
+            "owner_words": owner_words,
         })),
     )
 }

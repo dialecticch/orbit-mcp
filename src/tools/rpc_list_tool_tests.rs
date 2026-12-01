@@ -307,7 +307,7 @@ async fn an_unreachable_connection_has_the_owners_words() {
     assert_eq!(data["code"], "connection_unreachable", "{data}");
     assert_eq!(
         data["owner_words"],
-        "Orbit couldn't reach a Ethereum connection at this address. Check the address and try again.",
+        "Orbit couldn't reach an Ethereum connection at this address. Check the address and try again.",
         "{data}"
     );
 }
@@ -327,7 +327,7 @@ async fn a_connection_on_another_network_has_the_owners_words() {
     assert_eq!(data["code"], "connection_wrong_network", "{data}");
     assert_eq!(
         data["owner_words"],
-        "Orbit couldn't reach a Ethereum connection at this address. Check the address and try again.",
+        "Orbit couldn't reach an Ethereum connection at this address. Check the address and try again.",
         "{data}"
     );
     server.abort();
