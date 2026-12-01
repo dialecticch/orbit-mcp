@@ -345,10 +345,56 @@ jobs:
         with:
           toolchain: "1.97.0"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1
+      # Foundry v1.9.0 is cached per OS and arch, so only a cache miss downloads
+      # it from GitHub releases (which throttle runners), and a failed install
+      # is retried once. foundryup links bin/ into versions/, so both are
+      # cached. The action's own fork RPC cache is off because a hit skips the
+      # action; the "Foundry RPC cache" step keeps it instead, with the
+      # action's keying (per job, newest first), on ~/.foundry/cache, which
+      # the binary cache never touches.
+      - name: Restore Foundry
+        id: foundry-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.foundry/bin
+            ~/.foundry/versions
+          key: foundry-${{ runner.os }}-${{ runner.arch }}-v1.9.0
+      - name: Install foundry (anvil)
+        id: foundry-install
+        if: steps.foundry-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1
         # Pinned: foundry "stable" changes can break snapshot/revert fork tests.
         with:
           version: v1.9.0
+          cache: false
+      - name: Wait before retrying the foundry install
+        if: steps.foundry-install.outcome == 'failure'
+        run: sleep 30
+      - name: Install foundry (anvil), retry
+        if: steps.foundry-install.outcome == 'failure'
+        uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1
+        with:
+          version: v1.9.0
+          cache: false
+      - name: Save Foundry
+        if: steps.foundry-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.foundry/bin
+            ~/.foundry/versions
+          key: ${{ steps.foundry-cache.outputs.cache-primary-key }}
+      - name: Put the cached Foundry on PATH
+        if: steps.foundry-cache.outputs.cache-hit == 'true'
+        run: echo "$HOME/.foundry/bin" >> "$GITHUB_PATH"
+      - name: Foundry RPC cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/.foundry/cache
+          key: foundry-rpc-${{ runner.os }}-${{ github.job }}-${{ github.sha }}
+          restore-keys: foundry-rpc-${{ runner.os }}-${{ github.job }}-
       - run: cargo test --test fork_lifecycle -- --ignored
       # Both one_shot_teardown tests are `#[ignore]`d and run here, where
       # foundry exists; a missing anvil is a hard failure.
