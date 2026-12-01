@@ -171,6 +171,11 @@ pub fn is_unreachable_identity_error(e: &str) -> bool {
         || e.starts_with("RPC identity response could not be read")
 }
 
+/// Whether a [`verify_chain`] error means the endpoint answered as another network.
+pub fn is_wrong_network_identity_error(e: &str) -> bool {
+    e.starts_with("RPC answered chain ")
+}
+
 #[cfg(test)]
 mod chain_identity_tests {
     use super::*;

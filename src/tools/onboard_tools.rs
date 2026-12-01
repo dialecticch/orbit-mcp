@@ -1101,6 +1101,43 @@ fn with_field(mut result: CallToolResult, key: &str, value: serde_json::Value) -
     result
 }
 
+/// The owner's sentence for a connection address `record_rpc_profile` refuses by its form. It never
+/// repeats the address.
+pub(crate) const CONNECTION_ADDRESS_INVALID_WORDS: &str =
+    "Use an address that starts with https://. Only a node on this computer can use http://.";
+
+/// `record_rpc_profile`'s refusal of an address by its form: the agent's `message` as before, with a stable
+/// `code` and the owner's sentence in `data`.
+fn connection_address_invalid(message: impl Into<std::borrow::Cow<'static, str>>) -> McpError {
+    McpError::invalid_params(
+        message,
+        Some(serde_json::json!({
+            "code": "connection_address_invalid",
+            "owner_words": CONNECTION_ADDRESS_INVALID_WORDS,
+        })),
+    )
+}
+
+/// `record_rpc_profile`'s refusal when a connection did not answer, could not be read, or answered as
+/// another network (`connection_wrong_network`). The owner's sentence names the network, never the address.
+fn connection_probe_failed(chain: &str, error: &str) -> McpError {
+    let code = if crate::onboard::rpc_choice::is_wrong_network_identity_error(error) {
+        "connection_wrong_network"
+    } else {
+        "connection_unreachable"
+    };
+    McpError::invalid_params(
+        crate::redact::scrub(error),
+        Some(serde_json::json!({
+            "code": code,
+            "owner_words": format!(
+                "Orbit couldn't reach a {} connection at this address. Check the address and try again.",
+                crate::kit_chain::display_name(chain)
+            ),
+        })),
+    )
+}
+
 /// When `chain`'s configured primary connection is the owner's own (not one of Orbit's measured public
 /// endpoints), the refusal that keeps it. `None` when nothing is configured or it is already public.
 pub(crate) fn keep_private_connection(settings: &Settings, chain: &str) -> Option<McpError> {
@@ -5142,8 +5179,14 @@ impl Service {
         let listed = if args.urls.is_empty() {
             None
         } else {
-            crate::onboard::rpc_list::supplied(args.url.as_deref(), &args.urls)
-                .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?
+            crate::onboard::rpc_list::supplied(args.url.as_deref(), &args.urls).map_err(|e| {
+                let message = crate::redact::scrub(&e.message);
+                if e.address_form {
+                    connection_address_invalid(message)
+                } else {
+                    McpError::invalid_params(message, None)
+                }
+            })?
         };
         let settings = self.settings();
         let chain = args.chain.as_deref().map(crate::kit_chain::canonicalize)
@@ -5268,24 +5311,19 @@ impl Service {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| {
-                        McpError::invalid_params(
+                        connection_address_invalid(
                             "private RPC needs url=https://… (Alchemy, Infura, or any HTTPS endpoint)",
-                            None,
                         )
                     })?;
                 if crate::onboard::rpc_choice::is_plain_http_to_another_machine(url) {
-                    return Err(McpError::invalid_params(
-                        format!(
-                            "The supplied RPC URL {}",
-                            crate::onboard::rpc_choice::PLAIN_HTTP_REFUSED
-                        ),
-                        None,
-                    ));
+                    return Err(connection_address_invalid(format!(
+                        "The supplied RPC URL {}",
+                        crate::onboard::rpc_choice::PLAIN_HTTP_REFUSED
+                    )));
                 }
                 if !crate::onboard::rpc_choice::is_https_rpc_url(url) {
-                    return Err(McpError::invalid_params(
+                    return Err(connection_address_invalid(
                         "The supplied RPC URL is not an http(s) endpoint",
-                        None,
                     ));
                 }
                 let fallback: Vec<String> = public
@@ -5319,19 +5357,15 @@ impl Service {
                         )
                     })?;
                 if crate::onboard::rpc_choice::is_plain_http_to_another_machine(&url) {
-                    return Err(McpError::invalid_params(
-                        format!(
-                            "The supplied RPC URL {}",
-                            crate::onboard::rpc_choice::PLAIN_HTTP_REFUSED
-                        ),
-                        None,
-                    ));
+                    return Err(connection_address_invalid(format!(
+                        "The supplied RPC URL {}",
+                        crate::onboard::rpc_choice::PLAIN_HTTP_REFUSED
+                    )));
                 }
                 if !crate::onboard::rpc_choice::is_https_rpc_url(&url) {
-                    return Err(McpError::invalid_params(
-                        crate::redact::url(&format!("url `{url}` is not an http(s) RPC endpoint")),
-                        None,
-                    ));
+                    return Err(connection_address_invalid(crate::redact::url(&format!(
+                        "url `{url}` is not an http(s) RPC endpoint"
+                    ))));
                 }
                 let probed = crate::onboard::rpc_choice::probe_block_number(&url).await;
                 (url, fallback, Some(probed))
@@ -5355,7 +5389,7 @@ impl Service {
                     unreachable_backups += 1;
                     continue;
                 }
-                return Err(McpError::invalid_params(crate::redact::scrub(&e), None));
+                return Err(connection_probe_failed(&chain, &e));
             }
             answered.push(url.clone());
         }

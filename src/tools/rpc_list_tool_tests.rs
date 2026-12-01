@@ -217,3 +217,118 @@ async fn a_hyperevm_list_names_a_connection_that_cant_serve_orders() {
     a.abort();
     b.abort();
 }
+
+/// An Ethereum service whose network is already set up, so a single `url` reaches
+/// the address checks and the probe.
+async fn set_up_service(dir: &std::path::Path) -> Service {
+    let svc = crate::tools::tests::offline_service(dir).await;
+    {
+        let mut settings = svc.inner.settings.write().unwrap();
+        settings.machines.get_mut("demo").unwrap().rootfile = None;
+    }
+    std::fs::write(
+        svc.settings().config_path(),
+        toml::to_string(&svc.settings()).unwrap(),
+    )
+    .unwrap();
+    svc
+}
+
+async fn refuse(svc: &Service, url: Option<String>, urls: Vec<String>) -> rmcp::ErrorData {
+    svc.record_rpc_profile(Parameters(RecordRpcProfileArgs {
+        replace_private: None,
+        confirm: None,
+        signature: None,
+        signer_address: None,
+        setup_scope: None,
+        kind: "private".into(),
+        url,
+        urls,
+        chain: Some("mainnet".into()),
+    }))
+    .await
+    .unwrap_err()
+}
+
+/// An address refused by its form carries the owner's sentence and a stable code;
+/// the agent's message is unchanged and the sentence never repeats the address.
+#[tokio::test]
+async fn an_address_refused_by_its_form_has_the_owners_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = set_up_service(dir.path()).await;
+    for (url, urls, message) in [
+        (
+            Some("http://example.invalid:8545/secret-test-key".to_string()),
+            vec![],
+            "The supplied RPC URL uses plain http to another machine; use an https address \
+             (plain http is only for a node on this device)",
+        ),
+        (
+            Some("ftp://example.invalid/secret-test-key".to_string()),
+            vec![],
+            "The supplied RPC URL is not an http(s) endpoint",
+        ),
+        (
+            None,
+            vec!["wss://example.invalid/secret-test-key".to_string()],
+            "urls entry 1 is not an http(s) endpoint; nothing was saved.",
+        ),
+    ] {
+        let e = refuse(&svc, url, urls).await;
+        assert_eq!(e.message, message);
+        let data = e.data.expect("structured data");
+        assert_eq!(data["code"], "connection_address_invalid", "{data}");
+        assert_eq!(
+            data["owner_words"],
+            "Use an address that starts with https://. Only a node on this computer can use http://.",
+            "{data}"
+        );
+    }
+}
+
+/// A connection that does not answer is refused with the network's name in the
+/// owner's sentence, never the address.
+#[tokio::test]
+async fn an_unreachable_connection_has_the_owners_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = set_up_service(dir.path()).await;
+    let e = refuse(
+        &svc,
+        Some("http://127.0.0.1:1/secret-test-key".into()),
+        vec![],
+    )
+    .await;
+    assert!(
+        e.message.starts_with("RPC identity check failed: "),
+        "{}",
+        e.message
+    );
+    let data = e.data.expect("structured data");
+    assert_eq!(data["code"], "connection_unreachable", "{data}");
+    assert_eq!(
+        data["owner_words"],
+        "Orbit couldn't reach a Ethereum connection at this address. Check the address and try again.",
+        "{data}"
+    );
+}
+
+/// A connection that answers as another network gets the same sentence and its own code.
+#[tokio::test]
+async fn a_connection_on_another_network_has_the_owners_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = set_up_service(dir.path()).await;
+    let (base, server) = endpoint(8453).await;
+    let e = refuse(&svc, Some(base), vec![]).await;
+    assert_eq!(
+        e.message,
+        "RPC answered chain 8453, expected 1; config was not changed"
+    );
+    let data = e.data.expect("structured data");
+    assert_eq!(data["code"], "connection_wrong_network", "{data}");
+    assert_eq!(
+        data["owner_words"],
+        "Orbit couldn't reach a Ethereum connection at this address. Check the address and try again.",
+        "{data}"
+    );
+    server.abort();
+}

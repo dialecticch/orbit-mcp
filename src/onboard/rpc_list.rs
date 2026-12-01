@@ -3,11 +3,35 @@
 
 use super::rpc_choice::{PLAIN_HTTP_REFUSED, is_https_rpc_url, is_plain_http_to_another_machine};
 
+/// Why [`supplied`] refused: the message for the agent, which never repeats an
+/// address, and whether an entry's form was the reason (blank, not http(s), or
+/// plain http to another machine), as opposed to the list's shape (mixed with
+/// `url`, or a repeat).
+#[derive(Debug)]
+pub struct Refusal {
+    pub message: String,
+    pub address_form: bool,
+}
+
+fn shape(message: String) -> Refusal {
+    Refusal {
+        message,
+        address_form: false,
+    }
+}
+
+fn form(message: String) -> Refusal {
+    Refusal {
+        message,
+        address_form: true,
+    }
+}
+
 /// The caller's `url` or `urls`, as the ordered list to save: `None` when
 /// neither names an address (the measured defaults apply), `Err` with the
 /// refusal when the two are mixed, an entry is blank, not an http(s)
 /// address, or listed twice. The message never repeats an address.
-pub fn supplied(url: Option<&str>, urls: &[String]) -> Result<Option<Vec<String>>, String> {
+pub fn supplied(url: Option<&str>, urls: &[String]) -> Result<Option<Vec<String>>, Refusal> {
     let url = url.map(str::trim).filter(|s| !s.is_empty());
     if urls.is_empty() {
         return match url {
@@ -16,34 +40,34 @@ pub fn supplied(url: Option<&str>, urls: &[String]) -> Result<Option<Vec<String>
         };
     }
     if url.is_some() {
-        return Err(
+        return Err(shape(
             "Pass either url (one address) or urls (an ordered list), not both; nothing was saved."
                 .into(),
-        );
+        ));
     }
     let mut out: Vec<String> = Vec::with_capacity(urls.len());
     for (i, raw) in urls.iter().enumerate() {
         let u = raw.trim();
         let n = i + 1;
         if u.is_empty() {
-            return Err(format!("urls entry {n} is empty; nothing was saved."));
+            return Err(form(format!("urls entry {n} is empty; nothing was saved.")));
         }
         if is_plain_http_to_another_machine(u) {
-            return Err(format!(
+            return Err(form(format!(
                 "urls entry {n} {PLAIN_HTTP_REFUSED}; nothing was saved."
-            ));
+            )));
         }
         if !is_https_rpc_url(u) {
-            return Err(format!(
+            return Err(form(format!(
                 "urls entry {n} is not an http(s) endpoint; nothing was saved."
-            ));
+            )));
         }
         // The same address with or without a trailing slash is a repeat.
         let same = |o: &String| o.trim_end_matches('/') == u.trim_end_matches('/');
         if out.iter().any(same) {
-            return Err(format!(
+            return Err(shape(format!(
                 "urls entry {n} repeats an earlier address; nothing was saved."
-            ));
+            )));
         }
         out.push(u.to_string());
     }
@@ -82,6 +106,7 @@ mod tests {
         assert!(
             supplied(Some("https://one.example"), &list)
                 .unwrap_err()
+                .message
                 .contains("not both")
         );
         for (bad, why) in [
@@ -112,7 +137,9 @@ mod tests {
                 "entry 2 repeats",
             ),
         ] {
-            let e = supplied(None, &bad).unwrap_err();
+            let refusal = supplied(None, &bad).unwrap_err();
+            assert_eq!(refusal.address_form, !why.contains("repeats"), "{why}");
+            let e = refusal.message;
             assert!(e.contains(why), "{e}");
             assert!(!e.contains("example"), "{e}");
         }
