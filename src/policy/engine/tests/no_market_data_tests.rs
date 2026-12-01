@@ -124,6 +124,9 @@ fn without_the_flag_the_silent_position_is_still_refused() {
         "{:?}",
         r.verdict
     );
+    let msg = format!("{:?}", r.verdict);
+    assert!(msg.contains(NOT_COVERED_SENTENCE), "{msg}");
+    assert!(!msg.contains(SERVED_CAUTION_SENTENCE), "{msg}");
     assert!(allowed(&decide(&s, SERVED, Some(100))));
 }
 
@@ -137,10 +140,11 @@ fn a_served_caution_is_not_feed_silence() {
         res,
         SeverityResolution::Curator(crate::policy::Severity::Caution)
     );
-    assert_eq!(
-        verdict_rule(&decide(&s, SILENT, Some(100))),
-        Some("severity.caution")
-    );
+    let r = decide(&s, SILENT, Some(100));
+    assert_eq!(verdict_rule(&r), Some("severity.caution"));
+    let msg = format!("{:?}", r.verdict);
+    assert!(msg.contains(SERVED_CAUTION_SENTENCE), "{msg}");
+    assert!(!msg.contains(NOT_COVERED_SENTENCE), "{msg}");
 }
 
 #[test]

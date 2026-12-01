@@ -964,11 +964,11 @@ impl Service {
                     "uncovered": uncovered,
                     "serving": uncovered < feed_declared,
                     "note": if uncovered == 0 {
-                        format!("the feed serves all {feed_declared} declared position(s)")
+                        format!("Orbit has current information for all {feed_declared} positions.")
                     } else if uncovered >= feed_declared {
-                        format!("the feed serves NONE of the {feed_declared} declared position(s) — this package cannot increase any position right now. Exits are unaffected: policy treats absent feed data as unknown and fails closed, and a feed outage never blocks a withdrawal. This is the curator's serving set, not your install — there is nothing to fix locally.")
+                        format!("Orbit doesn't have current information for any of these {feed_declared} positions right now, so it won't add money to them. Taking money out still works.")
                     } else {
-                        format!("the feed serves {} of {feed_declared} declared position(s) — the {uncovered} uncovered one(s) cannot be increased right now", feed_declared - uncovered)
+                        format!("Orbit has current information for {} of {feed_declared} positions. It won't add money to the other {uncovered} for now; taking money out still works.", feed_declared - uncovered)
                     },
                 })
             },
@@ -1197,7 +1197,7 @@ impl Service {
                 "note": if installed.is_empty() {
                     "no packages installed on this safe".to_string()
                 } else if any_not_serving {
-                    "NOT HEALTHY: at least one package has declared position(s) the feed is not serving right now — see `feed_coverage` per package. Those positions cannot be INCREASED; exits are unaffected (policy fails closed on absent feed data). This is the curator's serving set, not your install: nothing to fix locally, re-poll. Also check any hard/warn issues; unverified = could not check, retry".to_string()
+                    "Orbit doesn't have current information for some positions, so it won't add money to them for now. Taking money out still works. Nothing needs fixing on your side.".to_string()
                 } else {
                     "See each package’s diagnostics for separate feed and audit states; warnings can coexist with a serving feed. No payment or permission change is implied.".to_string()
                 },

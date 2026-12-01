@@ -7156,7 +7156,8 @@ pub async fn portfolio_policy_block(
                     continue;
                 }
                 w.push(serde_json::json!(format!(
-                    "position {pid}: absent from the curator feed{label} — treated as caution"
+                    "position {pid}{label}: {}",
+                    crate::policy::engine::NOT_COVERED_SENTENCE
                 )));
             }
         }

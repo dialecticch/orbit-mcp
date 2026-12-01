@@ -1,6 +1,6 @@
 //! get_portfolio's warning about a position the curator stopped serving does
 //! not fire for a position its package declares without curator data while its
-//! status is normal. Its wording is unchanged here.
+//! status is normal.
 use super::*;
 
 fn settings(dir: &std::path::Path) -> Settings {
@@ -108,7 +108,7 @@ async fn warnings(flagged_status: crate::feed::Severity) -> Vec<String> {
         .unwrap_or_else(|| panic!("{block}"))
         .iter()
         .filter_map(|w| w.as_str().map(str::to_string))
-        .filter(|w| w.contains("absent from the curator feed"))
+        .filter(|w| w.contains(crate::policy::engine::NOT_COVERED_SENTENCE))
         .collect()
 }
 

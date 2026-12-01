@@ -577,6 +577,12 @@ pub const REFUSED_REMEDY: &str = "the curator refuses this feed until the plan a
      waiting for a poll won't help: read get_billing_status for what the plan needs. Exits, \
      repays and closes are never blocked by staleness";
 
+/// The refusal for an increase into a position a current feed is silent about.
+pub const NOT_COVERED_SENTENCE: &str = "Orbit doesn't have current information for this position, so it won't add money to it for now. Taking money out still works.";
+
+/// The refusal for an increase into a position the curator served a caution for.
+pub const SERVED_CAUTION_SENTENCE: &str = "Dialectic has flagged this position, so Orbit won't add money to it until that clears. Taking money out still works.";
+
 pub fn evaluate(
     mandate: &Mandate,
     facts: &ActionFacts,
@@ -848,35 +854,33 @@ pub fn evaluate_with_reasons(
                 // which, in code and wording, so the reader knows whether to wait
                 // (market) or check the feed/poller.
                 let (code, detail, remedy) = match severity_unverified {
-                // A held restriction has its own plain words.
-                Some(reason) if crate::packages::retired::is_held_reason(reason) => (
-                    "severity.held",
-                    format!("Adding to this position is paused. {reason}."),
-                    "Exits still run. This clears when the owner signs a new root without this \
+                    // A held restriction has its own plain words.
+                    Some(reason) if crate::packages::retired::is_held_reason(reason) => (
+                        "severity.held",
+                        format!("Adding to this position is paused. {reason}."),
+                        "Exits still run. This clears when the owner signs a new root without this \
                      position, or when the curator sends a new status for it.",
-                ),
-                Some(reason) => (
-                    "severity.no_verified_data",
-                    format!(
-                        "increases paused (fail-closed): {reason}. This is NOT a curator risk signal — the safety default fires because no verified feed data is available. Remedy: ensure the feed poller is running (a long-lived `orbit-mcp` server, not a one-shot CLI call), the subscription is active, and the feed is reachable; then re-check."
                     ),
-                    "exits and maintenance remain allowed; this clears when the feed delivers a verified payload",
-                ),
-                // A current feed is silent about this position.
-                None if severity_not_covered => (
-                    "severity.caution",
-                    "curator reports CAUTION for this venue: no position increases until it clears"
-                        .into(),
-                    "exits and maintenance remain allowed; re-check severity later",
-                ),
-                // The curator served a caution for this position.
-                None => (
-                    "severity.caution",
-                    "curator reports CAUTION for this venue: no position increases until it clears"
-                        .into(),
-                    "exits and maintenance remain allowed; re-check severity later",
-                ),
-            };
+                    Some(reason) => (
+                        "severity.no_verified_data",
+                        format!(
+                            "increases paused (fail-closed): {reason}. This is NOT a curator risk signal — the safety default fires because no verified feed data is available. Remedy: ensure the feed poller is running (a long-lived `orbit-mcp` server, not a one-shot CLI call), the subscription is active, and the feed is reachable; then re-check."
+                        ),
+                        "exits and maintenance remain allowed; this clears when the feed delivers a verified payload",
+                    ),
+                    // A current feed is silent about this position.
+                    None if severity_not_covered => (
+                        "severity.caution",
+                        NOT_COVERED_SENTENCE.into(),
+                        "exits and maintenance remain allowed; re-check severity later",
+                    ),
+                    // The curator served a caution for this position.
+                    None => (
+                        "severity.caution",
+                        SERVED_CAUTION_SENTENCE.into(),
+                        "exits and maintenance remain allowed; re-check severity later",
+                    ),
+                };
                 return base(deny(code, detail, Some(remedy)), rules, remaining_daily);
             }
             Severity::Exit | Severity::Blacklist
@@ -3207,7 +3211,7 @@ allow_debt_positions = false
         assert_eq!(verdict_rule(&curator), Some("severity.caution"));
         let curator_msg = format!("{curator:?}");
         assert!(
-            curator_msg.contains("curator reports CAUTION"),
+            curator_msg.contains(SERVED_CAUTION_SENTENCE),
             "{curator_msg}"
         );
 
