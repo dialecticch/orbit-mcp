@@ -3381,6 +3381,11 @@ fn testing_guide_candidate_tag_is_this_release() {
 /// without them, so a nightly could only run them vacuously.
 const IGNORED_HARNESSES: &[(&str, &str, &str)] = &[
     (
+        "ref_align_root",
+        "the_aligned_pair_composes_the_same_root",
+        "fetches the public integration repositories at two revisions; run by hand when packages that share an integrations source are republished",
+    ),
+    (
         "approval_candidate_compile",
         "*",
         "needs an operator's isolated producer overlay and output paths",
