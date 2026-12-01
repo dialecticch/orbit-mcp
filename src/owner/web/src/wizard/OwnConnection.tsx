@@ -1,6 +1,7 @@
 import {useState} from 'react';
 import {MaskedUrlInput} from './MaskedUrlInput';
 import {Trouble} from './Trouble';
+import {refusalData} from '../api';
 
 export const OWN_CONNECTION_COPY={
  link:'Use your own network connection',
@@ -13,22 +14,17 @@ export const OWN_CONNECTION_COPY={
  couldNotCheck:'Orbit couldn’t check this connection. Check the address and try again.',
 } as const;
 
-/** True when a message repeats the connection address or a secret-looking part of it (path, query or login: provider keys
- *  live there). Such a message is never shown; the host alone is not secret. */
-export function repeatsAddress(message:string,url:string):boolean{
- const m=message.toLowerCase(),u=url.trim().toLowerCase();
- if(!u)return false;
- if(m.includes(u)||m.includes(u.replace(/^[a-z]+:\/\//,'')))return true;
- let parts:string[]=[];
- try{const p=new URL(u);parts=[p.username,p.password,...p.pathname.split('/'),...p.search.slice(1).split(/[&=]/),p.hash.slice(1)];}
- catch{parts=u.split(/[/?&=#@:]+/);}
- return parts.some(s=>s.length>=6&&m.includes(s));
+/** Orbit's own sentence for a refused address (`owner_words` in the refusal's data); null when it sent none. */
+export function ownerWords(e:unknown):string|null{
+ const w=(refusalData(e) as {owner_words?:unknown}|null)?.owner_words;
+ return typeof w==='string'&&w.trim()?w.trim():null;
 }
 
 /**
  * The first setup's one optional connection choice: a quiet link that opens a single field. Ignored, setup uses Orbit's
  * public connection exactly as before. Saved, Orbit checks the address at once (it refuses http:// unless the node is on this
- * computer) and its refusal is shown as it is, unless it repeats the address.
+ * computer). A refusal shows Orbit's own words for it; without them, one plain sentence. The raw message is never shown: it
+ * can repeat the address, and provider keys live there.
  */
 export function OwnConnection({network,saved,onSave,onSaved}:{network:string;saved:boolean;onSave:(url:string)=>Promise<void>;onSaved:(url:string)=>void}){
  const [open,setOpen]=useState(false),[url,setUrl]=useState(''),[busy,setBusy]=useState(false),[error,setError]=useState<string|null>(null);
@@ -38,7 +34,7 @@ export function OwnConnection({network,saved,onSave,onSaved}:{network:string;sav
   const address=url.trim();if(!address)return;
   setBusy(true);setError(null);
   try{await onSave(address);setUrl('');setOpen(false);onSaved(address);}
-  catch(e){const said=e instanceof Error?e.message.trim():'';setError(said&&!repeatsAddress(said,address)?said:OWN_CONNECTION_COPY.couldNotCheck);}
+  catch(e){setError(ownerWords(e)??OWN_CONNECTION_COPY.couldNotCheck);}
   finally{setBusy(false);}
  };
  return <section className="wz-field" data-own-connection="open" aria-label="Network connection">

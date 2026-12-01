@@ -221,13 +221,15 @@ export async function recordRpcProfile(
   const text = await res.text();
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
+    let parsed: { error?: string; explanation?: string; data?: unknown } | null = null;
     try {
-      const parsed = JSON.parse(text);
-      msg = parsed.error || parsed.explanation || msg;
+      parsed = JSON.parse(text);
+      msg = parsed?.error || parsed?.explanation || msg;
     } catch {
       /* a non-JSON body: the status is all there is to say */
     }
-    throw new Error(msg);
+    // Orbit's refusal data (its code and owner_words) rides with the error, as on the scoped transport.
+    throw Object.assign(new Error(msg), parsed?.data !== undefined ? { data: parsed.data, body: parsed } : {});
   }
 }
 

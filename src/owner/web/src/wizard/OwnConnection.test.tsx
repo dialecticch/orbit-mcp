@@ -64,16 +64,18 @@ it("saves the connection with Orbit, and setup is recorded with it", async () =>
   expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ signers: [OWNER], rpcProfile: "private", rpcUrl: URL_WITH_KEY }));
 });
 
-it("shows Orbit's refusal as it is, and setup stays on the public connection", async () => {
-  const refusal = "Use an https:// address. Only a node on this computer may use http://.";
-  const onSave = vi.fn(async () => { throw new Error(refusal); });
+it("shows Orbit's own words for a refused address, and setup stays on the public connection", async () => {
+  const words = "Use an address that starts with https://. Only a node on this computer can use http://.";
+  const refusal = Object.assign(new Error("url scheme http is not allowed for a non-loopback host"), { data: { code: "connection_address_invalid", owner_words: words } });
+  const onSave = vi.fn(async () => { throw refusal; });
   const onSubmit = vi.fn(async () => {});
   await act(async () => { view = create(form({ onSubmit, onSaveConnection: onSave })); });
   await openAndSave("http://node.example.test:8545");
-  expect(text()).toContain(refusal);
+  expect(text()).toContain(words);
+  expect(text()).not.toContain("non-loopback");
   expect(text()).not.toContain("Your connection is saved.");
   await act(async () => { button("Use the public connection")!.props.onClick(); });
-  expect(text()).not.toContain(refusal);
+  expect(text()).not.toContain(words);
   await act(async () => { button("Paste an address instead")!.props.onClick(); });
   const input = view.root.findAll((n) => n.type === "input")[0];
   await act(async () => { input.props.onChange({ target: { value: OWNER } }); });
@@ -82,15 +84,47 @@ it("shows Orbit's refusal as it is, and setup stays on the public connection", a
   expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ rpcProfile: "public", rpcUrl: "" }));
 });
 
-it("never shows an answer that repeats the address, which can carry a private key", async () => {
+it("never shows a raw refusal; without Orbit's own words it says the plain sentence", async () => {
   const onSave = vi.fn(async () => { throw new Error(`error sending request for url (${URL_WITH_KEY})`); });
   await act(async () => { view = create(form({ onSubmit: vi.fn(), onSaveConnection: onSave })); });
   await openAndSave(URL_WITH_KEY);
-  // The field keeps what was typed (masked); no line on the page repeats it.
+  // The field keeps what was typed (masked); no line on the page repeats it or the raw refusal.
   expect(text()).not.toContain("error sending request");
   expect(text()).toContain("Orbit couldn’t check this connection. Check the address and try again.");
   expect(urlInput().props.type).toBe("password");
 });
+
+it("the direct save path keeps Orbit's refusal data on the error", async () => {
+  const { recordRpcProfile } = await import("./envelope");
+  const { refusalData } = await import("../api");
+  const words = "Orbit couldn't reach a Base connection at this address. Check the address and try again.";
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "probe failed: 503", data: { code: "invalid_params", owner_words: words } }), { status: 400 })));
+  const error = await recordRpcProfile("base", { kind: "private", url: "https://x.example.test" }, "t").catch((e: unknown) => e);
+  vi.unstubAllGlobals();
+  expect((refusalData(error) as { owner_words?: string } | null)?.owner_words).toBe(words);
+});
+
+// Orbit's refusals as they come back from record_rpc_profile: the exact sentences Orbit sends, with its codes.
+// Orbit's sentence uses a straight apostrophe; the page's own fallback a typographic one. They are different strings.
+const ORBIT_REFUSALS = [
+  { code: "connection_address_invalid", words: "Use an address that starts with https://. Only a node on this computer can use http://." },
+  { code: "connection_unreachable", words: "Orbit couldn't reach a Base connection at this address. Check the address and try again." },
+  { code: "connection_wrong_network", words: "Orbit couldn't reach a Base connection at this address. Check the address and try again." },
+];
+for (const { code, words } of ORBIT_REFUSALS) {
+  it(`shows Orbit's sentence for ${code} exactly as Orbit sent it, through the real save path`, async () => {
+    const { recordRpcProfile } = await import("./envelope");
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "probe failed: chain id 1 != 8453", data: { code, owner_words: words } }), { status: 400 })));
+    try {
+      await act(async () => { view = create(form({ onSubmit: vi.fn(), onSaveConnection: (url) => recordRpcProfile("base", { kind: "private", url }, "t") })); });
+      await openAndSave(URL_WITH_KEY);
+    } finally { vi.unstubAllGlobals(); }
+    expect(text()).toContain(words);
+    expect(text()).not.toContain("Orbit couldn’t check this connection.");
+    expect(text()).not.toContain("probe failed");
+    expect(text()).not.toContain("Your connection is saved.");
+  });
+}
 
 it("both live setup paths can save the connection with Orbit", async () => {
   const { readFileSync } = await import("node:fs");
