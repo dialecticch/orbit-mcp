@@ -52,12 +52,10 @@ jobs:
 
   test-readwrite:
     runs-on: ubuntu-24.04-arm
-    # The heaviest job. While the repository is private its hosted runner has
-    # 8 GB, so it compiles one crate at a time and runs two tests at once.
-    # Once public (16 GB): CARGO_BUILD_JOBS "3" and drop RUST_TEST_THREADS.
+    # The heaviest job: four rustc peak near 15 GB on the public hosted
+    # runner's 16 GB, so it runs three.
     env:
-      CARGO_BUILD_JOBS: "1"
-      RUST_TEST_THREADS: "2"
+      CARGO_BUILD_JOBS: "3"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # Linking every debug test binary exhausts the default runner disk;
