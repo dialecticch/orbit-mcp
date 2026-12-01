@@ -540,6 +540,8 @@
 
 /* Connect wallet start. The two alternatives sit quietly on one line under the button. */
 .quiet-setup .wz-connect-alternatives {display:flex;flex-wrap:wrap;gap:8px 24px;margin-top:20px;font-size:14px;}
+.quiet-setup .wz-own-connection {margin-top:12px;font-size:14px;}
+.quiet-setup .wz-own-connection .wz-field {margin-top:4px;}
 /* The funding note sits right under the description it qualifies, before the network. */
 .quiet-setup .funding-note {margin:-8px 0 20px;}
 /* The backup, asked after setup; one quiet action so "Open console" stays the screen's one primary. */

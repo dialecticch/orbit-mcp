@@ -149,7 +149,7 @@ export function ProductionSetupAdapter(props:ProductionSetupProps) {
    if(!transport)throw new Error('Exact scoped package selection is not connected.');
    await transport.selectPackages(setupContext,ids);if(source)await refreshSource(new AbortController().signal);
   },
-  gather:submit=><GatherForm key={contextKey} chain={network.chain} paymentModes={network.requires_setup_plan?[]:['operator_pays']} presets={presets} requiresSetupPlan={network.requires_setup_plan} inherited={inherited} preselect={source&&Array.isArray(currentContext?.copied_packages)?currentContext!.copied_packages!:undefined} onExisting={props.onExisting?()=>callbacks.current.onExisting?.():undefined} onSubmit={submit}/>,
+  gather:submit=><GatherForm key={contextKey} chain={network.chain} paymentModes={network.requires_setup_plan?[]:['operator_pays']} presets={presets} requiresSetupPlan={network.requires_setup_plan} inherited={inherited} preselect={source&&Array.isArray(currentContext?.copied_packages)?currentContext!.copied_packages!:undefined} onExisting={props.onExisting?()=>callbacks.current.onExisting?.():undefined} onSubmit={submit} onSaveConnection={url=>changeRpc({kind:'private',url})}/>,
   credential:live=><SetupCredential context={setupContext} live={live}/>,
   addChain:live=>{const r=live.readiness;if(!r?.safe_address||/^0x0{40}$/i.test(r.safe_address))return;callbacks.current.onAddChain({safe:r.machine,chain:network.chain,chainId:network.chain_id,address:r.safe_address},'onboarding_completion');},
   proposer:live=><SetupProposer key={contextReadKey} context={setupContext} live={live} transport={transport}/>,

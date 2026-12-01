@@ -1113,7 +1113,7 @@ export function LiveWizard({
   // before asking the rail to observe it; the record tool validates chain ID.
   if(integration?.gather&&(initialGather||(env?.outcome==='not_addressable'&&network?.quick_setup)))return <>{integration.gather(submitInputs)}</>;
   if (initialGather || (env?.outcome === "not_addressable" && network?.quick_setup)) return (
-    <GatherForm key={chain} chain={chain} requiresSetupPlan={network?.requires_setup_plan} paymentModes={network?.requires_setup_plan ? [] : ["operator_pays"]} presets={presets} onSubmit={submitInputs} onExisting={onConfigure ? () => onConfigure("existing") : undefined} />
+    <GatherForm key={chain} chain={chain} requiresSetupPlan={network?.requires_setup_plan} paymentModes={network?.requires_setup_plan ? [] : ["operator_pays"]} presets={presets} onSubmit={submitInputs} onExisting={onConfigure ? () => onConfigure("existing") : undefined} onSaveConnection={url => recordRpcProfile(chain, { kind: "private", url }, token)} />
   );
   // When setup re-keys mid-run (the new wallet is adopted), the next view starts from the list the owner was
   // watching instead of flashing "Checking your setup". Display only; nothing acts on it until Orbit is read again.

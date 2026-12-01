@@ -14,6 +14,7 @@ import { ExplicitSetupPlan } from "./ExplicitSetupPlan";
 import { setupPackageName } from "./PackageSelection";
 import { Trouble } from "./Trouble";
 import { OwnersMismatch } from "./ownersMismatch";
+import { OwnConnection } from "./OwnConnection";
 
 export interface GatherSubmission {
   signers: string[]; threshold: number; tier: GatherAnswers["tier"]; preset: string;
@@ -23,7 +24,9 @@ export interface GatherSubmission {
   rpcProfile: GatherAnswers["rpcProfile"]; rpcUrl: string; packageIds?: string[];
   proposalTransport?: "safe_service" | "owner_export";
 }
-export function GatherForm({paymentModes, chain, onSubmit, onExisting, requiresSetupPlan=false,inherited,preselect}: {
+export function GatherForm({paymentModes, chain, onSubmit, onExisting, requiresSetupPlan=false,inherited,preselect,onSaveConnection}: {
+  /** First setup: saves the owner's own connection with Orbit (it checks it at once). Absent, the choice is not offered. */
+  onSaveConnection?: (url: string) => Promise<void>;
   /** Adding a network: the source wallet's packages; the packages step starts from those this network offers. */ preselect?: readonly string[];
   paymentModes: PaymentMode[]; chain?: string | null; presets: ServedPresets | {unavailable:string};
   onSubmit?: (s: GatherSubmission) => Promise<void>; onExisting?: () => void;
@@ -41,6 +44,8 @@ export function GatherForm({paymentModes, chain, onSubmit, onExisting, requiresS
   const [hasSafe,setHasSafe]=useState(false);
   const [rpcProfile,setRpcProfile]=useState<GatherAnswers['rpcProfile']>(firstSetup?'public':'private');
   const [rpcUrl,setRpcUrl]=useState('');
+  // The first setup's own connection, once Orbit has accepted it; null keeps Orbit's public one.
+  const [ownUrl,setOwnUrl]=useState<string|null>(null);
   const [signers,setSigners]=useState(inherited?.owners??['']);
   // Approvals default to every owner until the user picks otherwise.
   const [thresholdChoice,setThresholdChoice]=useState<number|null>(inherited?inherited.threshold:null);
@@ -66,7 +71,7 @@ export function GatherForm({paymentModes, chain, onSubmit, onExisting, requiresS
   const record=async(owners:string[],ownersConfirmed=false)=>{
     if(!onSubmit)return false;
     lastSigners.current=owners;setFailed(null);setBusy(true);
-    try{await onSubmit({...answers,signers:owners,threshold:owners.length>1?threshold:1,rpcProfile:'public',rpcUrl:'',...(ownersConfirmed?{ownersConfirmed:true}:{})});return true;}
+    try{await onSubmit({...answers,signers:owners,threshold:owners.length>1?threshold:1,rpcProfile:ownUrl?'private':'public',rpcUrl:ownUrl??'',...(ownersConfirmed?{ownersConfirmed:true}:{})});return true;}
     catch(e){
       // Orbit's fresh read of the source wallet differs; show its current owners to check.
       if(e instanceof OwnersMismatch){if(e.signers.length){setSigners(e.signers);if(e.threshold!==null)setThresholdChoice(e.threshold);}setMismatch(true);setBusy(false);setStep('owners');return false;}
@@ -113,6 +118,7 @@ export function GatherForm({paymentModes, chain, onSubmit, onExisting, requiresS
   const titles:Record<string,string>={route:'Your Orbit wallet.',owners:'Which address will own your Orbit wallet?',connection:'Connect to your network.',payment:'Who pays for data access?',packages:'Choose your packages.',review:'Confirm your setup.'};
   const ledes:Record<string,string>={route:'',owners:`Paste the address of a wallet you already use, like MetaMask, Rabby or a Ledger. This address will own your Orbit wallet and approve any changes to it.`,connection:`Paste the HTTPS RPC endpoint you use for ${networkLabel}, or use a public one to test.`,payment:'Choose which wallet pays the one-time credential.',packages:'These are included and free.',review:'Check everything once; you can change it before continuing.'};
   const n=Math.max(1,filled.length);
+  const ownConnection=firstSetup&&onSaveConnection?<div className="wz-own-connection"><OwnConnection network={networkLabel.replace(/ mainnet$/,'')} saved={!!ownUrl} onSave={onSaveConnection} onSaved={setOwnUrl}/></div>:null;
   if(copying)return <section className="wz-stop wz-working" data-stop="gather" data-question="copied">
     <PhaseSteps phase="Start"/>
     <h2 className="wz-h">Setting up {networkLabel.replace(/ mainnet$/,'')}.</h2>
@@ -131,6 +137,7 @@ export function GatherForm({paymentModes, chain, onSubmit, onExisting, requiresS
       <button type="button" className="wz-text-link" disabled={busy} onClick={()=>go('owners')}>Paste an address instead</button>
       {onExisting&&<button type="button" className="wz-text-link" disabled={busy} onClick={onExisting}>I already have a Safe wallet</button>}
     </div>
+    {ownConnection}
   </section>;
   return <section className="wz-stop" data-stop="gather" data-question={step}>
     {/* The step bar from the first question on, so the whole journey is visible. */}
@@ -169,6 +176,7 @@ export function GatherForm({paymentModes, chain, onSubmit, onExisting, requiresS
     {step==='review'&&requiresSetupPlan&&<DetailRows rows={[{label:'Packages',value:packages.map(id=>setupPackageName(id)).join(', ')},{label:'Approval',value:'In your Safe app, with a file Orbit prepares'}]}/>}
     {step==='review'&&<div className="wz-gather-review"><DetailRows rows={[{label:'Network',value:networkLabel},{label:'Wallet',value:'Create new'},{label:'Connection',value:rpcProfile==='private'?'Private endpoint':'Public endpoint'},{label:filled.length>1?'Your wallets':'Your wallet',value:filled.map(s=><div key={s}><AddressInline value={s} chain={chain}/></div>)},...(filled.length>1?[{label:'Approvals needed',value:`${threshold} of ${filled.length}`}]:[])]}/>
       </div>}
+    {step==='owners'&&ownConnection}
     {mismatch&&step==='owners'&&<p className="wz-small" role="status">These wallets don’t match the ones that control your other Orbit wallet right now. Orbit filled in the ones it just read; check them, then continue.</p>}
     {errors.length>0&&<ul className="wz-list wz-problem" role="alert">{errors.map(e=><li key={e}>{e}</li>)}</ul>}
     {failed&&<Trouble sentence="These settings could not be saved. Check the network and connection, then try again."/>}
