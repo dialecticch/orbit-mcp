@@ -1,0 +1,7 @@
+# CodeQL scans the source we write. The owner page's built bundle is generated
+# from src/owner/web/src and holds minified third-party libraries; scanning it
+# reports their code as ours.
+name: orbit-mcp
+paths-ignore:
+  - src/owner/web/dist
+  - "**/node_modules"
