@@ -66,18 +66,24 @@ pub(crate) fn protection_refusal(
     operator_funding: Option<serde_json::Value>,
 ) -> McpError {
     if e != super::protection_tools::PLAN_PAYS_GUARDIAN {
-        return error(e);
+        // Every other refusal: the agent's message as before, with a stable code and the
+        // owner's sentence.
+        let (code, words) = super::protection_tools::refusal(Some(&e), chain_id);
+        let mut data = serde_json::json!({"code": code, "owner_words": words});
+        if matches!(code, "protection_busy" | "protection_waiting_for_gas") {
+            data["retry"] = true.into();
+        }
+        return McpError::invalid_params(crate::redact::scrub(&e), Some(data));
     }
-    let network = crate::kit_chain::by_id(chain_id)
-        .map(|n| crate::kit_chain::display_name(n.key))
-        .unwrap_or_else(|| "this network".into());
+    // Nothing turns it on by itself after the gas arrives, so the words say
+    // what can be done then.
+    let words = super::protection_tools::waiting_for_gas_words(chain_id);
     McpError::invalid_params(
-        // Nothing turns it on by itself after the gas arrives, so the words say
-        // what can be done then.
-        format!("Protection is waiting for gas on {network}. Once it arrives, you can turn it on."),
+        words.clone(),
         Some({
             let mut data = serde_json::json!({
                 "code": "protection_waiting_for_gas",
+                "owner_words": words,
                 "retry": true,
                 "next": super::protection_tools::PLAN_PAYS_GUARDIAN,
             });
@@ -87,6 +93,45 @@ pub(crate) fn protection_refusal(
             data
         }),
     )
+}
+/// An enable answer that turned nothing on, as a refusal: the plan the owner approved was
+/// replaced by one that needs their approval (`protection_plan_changed`), or this revision's run
+/// was refused. The answer itself rides in `data.plan`, its next step in `data.next`. `None` for
+/// anything else (on, turning on, or a transfer pending on chain).
+#[cfg(feature = "write")]
+pub(crate) fn enable_refused(
+    value: &serde_json::Value,
+    requested: alloy::primitives::B256,
+) -> Option<McpError> {
+    let revision =
+        serde_json::from_value::<alloy::primitives::B256>(value["revision"].clone()).ok();
+    let (code, words, message) = if revision != Some(requested) {
+        (
+            "protection_plan_changed".to_string(),
+            super::protection_tools::PLAN_CHANGED_WORDS.to_string(),
+            value["next"]
+                .as_str()
+                .unwrap_or(super::protection_tools::PLAN_CHANGED_WORDS)
+                .to_string(),
+        )
+    } else if value["lastEnable"] == "refused" && value["refusal"].is_object() {
+        (
+            value["refusal"]["code"].as_str()?.to_string(),
+            value["refusal"]["owner_words"].as_str()?.to_string(),
+            value["reason"].as_str().unwrap_or_default().to_string(),
+        )
+    } else {
+        return None;
+    };
+    Some(McpError::invalid_params(
+        crate::redact::scrub(&message),
+        Some(serde_json::json!({
+            "code": code,
+            "owner_words": words,
+            "next": value["next"],
+            "plan": value,
+        })),
+    ))
 }
 #[cfg(feature = "write")]
 impl Service {
@@ -431,6 +476,7 @@ impl Service {
     ) -> Result<CallToolResult, McpError> {
         let chain_id = args.identity.expected_chain_id;
         let identity = args.identity.clone();
+        let requested = args.revision;
         let value = match self.enable_protection(args).await {
             Ok(value) => value,
             Err(e) => {
@@ -442,6 +488,9 @@ impl Service {
                 return Err(protection_refusal(e, chain_id, funding));
             }
         };
+        if let Some(refused) = enable_refused(&value, requested) {
+            return Err(refused);
+        }
         Ok(CallToolResult::success(vec![Content::text(json_pretty(
             &value,
         ))]))
@@ -483,7 +532,7 @@ impl Service {
         ))]))
     }
     #[tool(
-        description = "SIGNS AND BROADCASTS from the operator's own native balance, only after explicit review of this exact plan ID, source, guardian, native amount and fee budget. Rechecks exact Safe/module/chain/guardian and retained operator reserve. Retries identical signed bytes only; unresolved prior transfers block a new plan. This funding transfer alone does not start or verify watchdog protection. Name the Safe with safe and pass the reviewed plan_id; expected_safe and expected_chain_id are optional checks."
+        description = "SIGNS AND BROADCASTS from the operator's own native balance, only after explicit review of this exact plan ID, source, guardian, native amount and fee budget. Rechecks exact Safe/module/chain/guardian and retained operator reserve. Retries identical signed bytes; a transfer the network has priced out is signed again at the same nonce, within the reviewed gas ceiling. Unresolved prior transfers block a new plan. This funding transfer alone does not start or verify watchdog protection. Name the Safe with safe and pass the reviewed plan_id; expected_safe and expected_chain_id are optional checks."
     )]
     pub(crate) async fn execute_operator_guardian_funding(
         &self,
@@ -751,6 +800,10 @@ mod protection_refusal_tests {
             crate::tools::protection_tools::PLAN_PAYS_GUARDIAN
         );
         assert!(data.get("operator_funding").is_none(), "{data}");
+        assert_eq!(
+            data["owner_words"],
+            "Protection is waiting for gas on Ethereum. Once it arrives, you can turn it on."
+        );
         let other = super::protection_refusal("Something else".into(), 1, None);
         assert_eq!(other.message, "Something else");
     }
@@ -771,7 +824,7 @@ mod protection_refusal_tests {
         assert_eq!(data["operator_funding"], funding);
         // Only the plan-pays refusal carries it.
         let other = super::protection_refusal("Something else".into(), 1, Some(funding));
-        assert!(other.data.is_none());
+        assert!(other.data.unwrap().get("operator_funding").is_none());
         // Wired: the enable tool reads the guardian's plan and asks only when the agent wallet is short.
         const SRC: &str = include_str!("gas_tools.rs");
         let prod = SRC

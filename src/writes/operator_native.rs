@@ -230,6 +230,13 @@ pub async fn sign(
     Ok(attempt)
 }
 
+/// A legacy price for a send: today's `price` plus one block's largest base-fee step (an
+/// eighth), so it is still included if fees rise a little before it is mined; never above the
+/// reviewed `ceiling`, and never below today's price.
+pub fn with_headroom(price: u128, ceiling: u128) -> u128 {
+    price.saturating_add(price / 8).min(ceiling).max(price)
+}
+
 /// The same gate guardian funding applies.
 pub fn can_broadcast(ctx: &PipelineCtx) -> Result<()> {
     if ctx.settings.mcp.dev_mode

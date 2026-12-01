@@ -85,9 +85,12 @@ impl Plan {
                 .and_then(|v| v.checked_add(reserve))
                 .is_none_or(|needed| fresh.operator_balance_raw < needed)
     }
-    pub(crate) fn needs_more_than(&self, fresh: &Plan, bid: u128) -> bool {
+    /// Today's price is judged against the reviewed ceiling, not the bid: the
+    /// transfer is priced from today's fees within that ceiling ([`priced`]),
+    /// so gas moving within it changes nothing the owner approved.
+    pub(crate) fn needs_more_than(&self, fresh: &Plan) -> bool {
         fresh.amount_raw > self.amount_raw
-            || fresh.gas_bid.is_none_or(|price| price > bid)
+            || fresh.gas_bid.is_none_or(|price| price > self.gas_price)
             || fresh.gas_price > self.gas_price
             || fresh.fee_budget_raw > self.fee_budget_raw
     }
@@ -149,8 +152,171 @@ struct Attempt {
 #[serde(deny_unknown_fields)]
 struct Record {
     plan: Plan,
+    /// The transfer sent last.
     attempt: Option<Attempt>,
+    /// Earlier attempts at the same nonce that [`attempt`](Record::attempt) replaced, oldest
+    /// first. Any of them may still be the one that is mined. Absent in records saved before
+    /// replacement existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    replaced: Vec<Attempt>,
 }
+/// How many times one transfer may be signed again. Each replacement is the network's
+/// replacement step above the last and within the reviewed ceiling, so this is never reached
+/// in practice; it only bounds the saved record.
+const MAX_REPLACEMENTS: usize = 8;
+
+/// What a transfer is signed with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fees {
+    /// A network without a base fee: one gas price.
+    Legacy(u128),
+    /// A fee cap with room for the base fee to rise, and the tip.
+    Eip1559 { max_fee: u128, tip: u128 },
+}
+impl Fees {
+    fn cap(self) -> u128 {
+        match self {
+            Fees::Legacy(price) => price,
+            Fees::Eip1559 { max_fee, .. } => max_fee,
+        }
+    }
+    fn tip(self) -> u128 {
+        match self {
+            Fees::Legacy(price) => price,
+            Fees::Eip1559 { tip, .. } => tip,
+        }
+    }
+}
+/// Today's fees: the network's gas price, and the next block's base fee where it has one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Network {
+    pub price: u128,
+    pub base_fee: Option<u128>,
+    /// The tip the network suggests (only read with a base fee).
+    pub tip: u128,
+}
+impl Network {
+    /// The least a transaction must offer to be included now.
+    fn floor(self) -> u128 {
+        self.base_fee.unwrap_or(self.price)
+    }
+}
+async fn network(provider: &crate::chain::RootProvider) -> Result<Network> {
+    let price = provider
+        .get_gas_price()
+        .await
+        .map_err(|_| "Native gas price is unavailable")?;
+    let base_fee = provider
+        .get_fee_history(1, alloy::eips::BlockNumberOrTag::Latest, &[])
+        .await
+        .ok()
+        .and_then(|h| h.next_block_base_fee())
+        .filter(|b| *b > 0);
+    let tip = match base_fee {
+        Some(base) => provider
+            .get_max_priority_fee_per_gas()
+            .await
+            .unwrap_or_else(|_| price.saturating_sub(base)),
+        None => 0,
+    };
+    Ok(Network {
+        price,
+        base_fee,
+        tip,
+    })
+}
+/// The transfer's fees from today's network, never above `ceiling` (the reviewed ceiling the
+/// owner's approval covers) and never below what is included now. With a base fee: a type-2
+/// fee cap of twice the base fee plus the tip, as wallets price it, capped at the ceiling;
+/// without one: today's price plus one block's largest base-fee step (an eighth), capped at
+/// the ceiling. `None` when today's fees are already past the ceiling.
+pub(crate) fn priced(network: Network, ceiling: u128) -> Option<Fees> {
+    if network.price == 0 || network.floor() > ceiling {
+        return None;
+    }
+    Some(match network.base_fee {
+        Some(base) => {
+            let max_fee = base
+                .saturating_mul(2)
+                .saturating_add(network.tip)
+                .min(ceiling);
+            Fees::Eip1559 {
+                max_fee,
+                tip: network.tip.min(max_fee - base),
+            }
+        }
+        None => Fees::Legacy(crate::writes::operator_native::with_headroom(
+            network.price,
+            ceiling,
+        )),
+    })
+}
+/// The fees that replace a saved attempt at `old`: at least today's ([`priced`]) and at least
+/// the network's replacement step (a tenth) above the old fee cap and tip, which nodes require
+/// before they accept a transaction at the same nonce. `None` when that would pass the ceiling.
+pub(crate) fn replacement(old: Fees, fresh: Fees, ceiling: u128) -> Option<Fees> {
+    let step = |v: u128| v.saturating_add(v.div_ceil(10));
+    let fees = match fresh {
+        Fees::Legacy(price) => Fees::Legacy(price.max(step(old.cap())).max(step(old.tip()))),
+        Fees::Eip1559 { max_fee, tip } => Fees::Eip1559 {
+            max_fee: max_fee.max(step(old.cap())),
+            tip: tip.max(step(old.tip())),
+        },
+    };
+    (fees.cap() <= ceiling && fees.tip() <= fees.cap()).then_some(fees)
+}
+fn fees_of(attempt: &Attempt) -> Option<Fees> {
+    match TxEnvelope::decode_2718(&mut attempt.signed_raw.as_ref()).ok()? {
+        TxEnvelope::Legacy(tx) => Some(Fees::Legacy(tx.tx().gas_price)),
+        TxEnvelope::Eip1559(tx) => Some(Fees::Eip1559 {
+            max_fee: tx.tx().max_fee_per_gas,
+            tip: tx.tx().max_priority_fee_per_gas,
+        }),
+        _ => None,
+    }
+}
+/// Can the saved attempt still be included at today's fees?
+fn includable(attempt: &Attempt, network: Network) -> Result<bool> {
+    let fees = fees_of(attempt).ok_or("Saved funding transaction is invalid")?;
+    Ok(fees.cap() >= network.floor())
+}
+/// Every saved attempt, the last sent first.
+fn attempts(record: &Record) -> impl Iterator<Item = &Attempt> {
+    record.attempt.iter().chain(record.replaced.iter().rev())
+}
+/// The saved attempt that was mined, with its receipt: whichever one it is.
+async fn mined(
+    provider: &crate::chain::RootProvider,
+    record: &Record,
+) -> Result<Option<(Attempt, alloy::rpc::types::TransactionReceipt)>> {
+    for attempt in attempts(record) {
+        let Some(receipt) = provider
+            .get_transaction_receipt(attempt.tx_hash)
+            .await
+            .map_err(|_| "Guardian funding receipt is unavailable")?
+        else {
+            continue;
+        };
+        if receipt.transaction_hash != attempt.tx_hash
+            || receipt.block_hash.is_none()
+            || receipt.block_number.is_none()
+        {
+            return Err("Guardian funding receipt identity is incomplete".into());
+        }
+        return Ok(Some((attempt.clone(), receipt)));
+    }
+    Ok(None)
+}
+/// The answer while another transfer of gas to this guardian is on its way.
+pub(crate) const GAS_ON_ITS_WAY: &str = "A gas transfer to the guardian on this network is still on its way. Check it with get_gas_send_status before funding the guardian again.";
+/// Today's fees or the guardian's need went past what was reviewed.
+pub(crate) const REQUIREMENTS_INCREASED: &str =
+    "Guardian funding requirements increased; review a fresh plan";
+/// The agent wallet can only pay the plain funding now.
+pub(crate) const NEEDS_LESS: &str =
+    "Guardian funding now needs less than reviewed; review a fresh plan";
+/// How the agent-wallet shortfall refusal begins.
+pub(crate) const FUND_OPERATOR: &str = "Fund the operator";
 
 fn directory(state: &Path) -> PathBuf {
     state.join("guardian-funding")
@@ -190,10 +356,24 @@ fn load(state: &Path, id: B256) -> Result<Record> {
     if plan_id(&record.plan)? != id {
         return Err("Guardian funding plan does not match its reviewed identity".into());
     }
-    if let Some(attempt) = &record.attempt {
-        validate_attempt(&record.plan, attempt)?;
-    }
+    validate_record(&record)?;
     Ok(record)
+}
+/// Every saved attempt is the reviewed transfer, all at one nonce.
+fn validate_record(record: &Record) -> Result<()> {
+    if (record.attempt.is_none() && !record.replaced.is_empty())
+        || record.replaced.len() > MAX_REPLACEMENTS
+    {
+        return Err("Saved funding transaction differs from the reviewed transfer".into());
+    }
+    let mut nonce = None;
+    for attempt in attempts(record) {
+        validate_attempt(&record.plan, attempt)?;
+        if *nonce.get_or_insert(attempt.nonce) != attempt.nonce {
+            return Err("Saved funding transaction differs from the reviewed transfer".into());
+        }
+    }
+    Ok(())
 }
 fn validate_attempt(plan: &Plan, attempt: &Attempt) -> Result<()> {
     // The guardian is never a HyperCore system address.
@@ -205,9 +385,12 @@ fn validate_attempt(plan: &Plan, attempt: &Attempt) -> Result<()> {
     let mut bytes = attempt.signed_raw.as_ref();
     let tx =
         TxEnvelope::decode_2718(&mut bytes).map_err(|_| "Saved funding transaction is invalid")?;
+    // Legacy (every release) or type 2, at any fee cap within the reviewed
+    // ceiling: the approval covers the transfer up to that ceiling.
+    let fees = fees_of(attempt);
     if !bytes.is_empty()
         || attempt.signed_raw.len() > 256
-        || !matches!(tx, TxEnvelope::Legacy(_))
+        || fees.is_none_or(|f| f.cap() == 0 || f.cap() > plan.gas_price || f.tip() > f.cap())
         || alloy::primitives::keccak256(&attempt.signed_raw) != attempt.tx_hash
         || tx.recover_signer().ok() != Some(plan.operator)
         || tx.chain_id() != Some(plan.identity.expected_chain_id)
@@ -219,7 +402,6 @@ fn validate_attempt(plan: &Plan, attempt: &Attempt) -> Result<()> {
         || plan
             .gas_bid
             .is_some_and(|bid| bid == 0 || bid > plan.gas_price)
-        || tx.gas_price() != Some(plan.gas_bid.unwrap_or(plan.gas_price))
         || attempt.broadcasts > 3
     {
         return Err("Saved funding transaction differs from the reviewed transfer".into());
@@ -255,12 +437,14 @@ fn can_broadcast(ctx: &PipelineCtx) -> Result<()> {
     }
     Ok(())
 }
-fn ledger(ctx: &PipelineCtx, record: &Record, id: B256, status: &str) -> Result<()> {
+fn ledger(
+    ctx: &PipelineCtx,
+    record: &Record,
+    attempt: &Attempt,
+    id: B256,
+    status: &str,
+) -> Result<()> {
     let p = &record.plan;
-    let attempt = record
-        .attempt
-        .as_ref()
-        .ok_or("Funding attempt unavailable")?;
     let mut provenance =
         crate::activity::record(&serde_json::json!({"kind":"guardian_funding"}), &p.chain);
     provenance["safe_address"] = serde_json::json!(p.identity.expected_safe);
@@ -306,7 +490,7 @@ pub async fn status(ctx: &PipelineCtx, id: B256, identity: &Identity) -> Result<
     {
         return Err("Funding RPC chain mismatch".into());
     }
-    let Some(attempt) = &record.attempt else {
+    if record.attempt.is_none() {
         return Ok(public(
             &record,
             id,
@@ -320,21 +504,11 @@ pub async fn status(ctx: &PipelineCtx, id: B256, identity: &Identity) -> Result<
                 "operator_top_up_required"
             },
         ));
-    };
-    validate_attempt(&record.plan, attempt)?;
-    let receipt = provider
-        .get_transaction_receipt(attempt.tx_hash)
-        .await
-        .map_err(|_| "Guardian funding receipt is unavailable")?;
-    let Some(receipt) = receipt else {
+    }
+    // Whichever saved attempt was mined is the reviewed funding.
+    let Some((landed, receipt)) = mined(provider, &record).await? else {
         return Ok(public(&record, id, "submission_unverified"));
     };
-    if receipt.transaction_hash != attempt.tx_hash
-        || receipt.block_hash.is_none()
-        || receipt.block_number.is_none()
-    {
-        return Err("Guardian funding receipt identity is incomplete".into());
-    }
     let mut value = public(
         &record,
         id,
@@ -344,6 +518,7 @@ pub async fn status(ctx: &PipelineCtx, id: B256, identity: &Identity) -> Result<
             "transfer_reverted"
         },
     );
+    value["transaction_hash"] = serde_json::json!(landed.tx_hash);
     value["execution"] = serde_json::json!({"transaction_hash":receipt.transaction_hash,
         "block_number":receipt.block_number,"block_hash":receipt.block_hash});
     Ok(value)
@@ -499,6 +674,31 @@ pub(crate) fn attempted(ctx: &PipelineCtx, id: B256) -> Result<bool> {
     load(&ctx.settings.state_dir(), id).map(|r| r.attempt.is_some())
 }
 
+/// The transfer last sent for this plan, while one exists.
+pub(crate) fn sent_hash(ctx: &PipelineCtx, id: B256) -> Option<B256> {
+    load(&ctx.settings.state_dir(), id)
+        .ok()?
+        .attempt
+        .map(|a| a.tx_hash)
+}
+
+/// Whether this plan's transfer is still unmined and today's fees have priced it out, so
+/// [`execute`] would sign it again at its nonce. Read only.
+pub(crate) async fn priced_out(ctx: &PipelineCtx, id: B256) -> Result<bool> {
+    let record = load(&ctx.settings.state_dir(), id)?;
+    let Some(attempt) = &record.attempt else {
+        return Ok(false);
+    };
+    let provider = ctx
+        .providers
+        .get(&record.plan.chain)
+        .map_err(|_| "Funding RPC is unavailable")?;
+    if mined(provider, &record).await?.is_some() {
+        return Ok(false);
+    }
+    Ok(!includable(attempt, network(provider).await?)?)
+}
+
 /// Whether this funding is proven final: nothing was ever
 /// signed, or its transaction has a receipt (landed or reverted) whose block
 /// the chain itself calls settled: at or below the connection's `safe`
@@ -506,19 +706,26 @@ pub(crate) fn attempted(ctx: &PipelineCtx, id: B256) -> Result<bool> {
 /// block at that height (same hash).
 pub(crate) async fn attempt_final(ctx: &PipelineCtx, id: B256) -> Result<bool> {
     let record = load(&ctx.settings.state_dir(), id)?;
-    let Some(attempt) = &record.attempt else {
+    if record.attempt.is_none() {
         return Ok(true);
-    };
+    }
     let provider = ctx
         .providers
         .get(&record.plan.chain)
         .map_err(|_| "Funding RPC is unavailable")?;
-    let Some(receipt) = provider
-        .get_transaction_receipt(attempt.tx_hash)
-        .await
-        .map_err(|_| "Guardian funding receipt is unavailable")?
-        .filter(|r| r.transaction_hash == attempt.tx_hash && r.block_hash.is_some())
-    else {
+    let mut landed = None;
+    for attempt in attempts(&record) {
+        if let Some(receipt) = provider
+            .get_transaction_receipt(attempt.tx_hash)
+            .await
+            .map_err(|_| "Guardian funding receipt is unavailable")?
+            .filter(|r| r.transaction_hash == attempt.tx_hash && r.block_hash.is_some())
+        {
+            landed = Some(receipt);
+            break;
+        }
+    }
+    let Some(receipt) = landed else {
         return Ok(false);
     };
     let mut settled = None;
@@ -750,6 +957,7 @@ fn preserve_plan(state: &Path, id: B256, plan: Plan) -> Result<Record> {
     let record = Record {
         plan,
         attempt: None,
+        replaced: vec![],
     };
     let bytes = serde_json::to_vec(&record).map_err(|_| "Could not encode funding plan")?;
     let mut staged =
@@ -800,9 +1008,12 @@ pub(crate) async fn prepare_within(
     ))
 }
 
-/// Sends at most one transaction for a reviewed plan. Identical-byte retry is
-/// safe after cancellation or uncertain transport; a new plan cannot bypass an
-/// unresolved transfer to the same guardian. Caller revalidates live identity.
+/// Sends at most one transfer for a reviewed plan, at one nonce. Identical-byte
+/// retry is safe after cancellation or uncertain transport; a saved transfer the
+/// network has priced out is signed again at the same nonce, recipient, value and
+/// gas limit, higher and still within the reviewed ceiling ([`replacement`]). A new
+/// plan cannot bypass an unresolved transfer to the same guardian. Caller
+/// revalidates live identity.
 pub async fn execute(
     ctx: PipelineCtx,
     id: B256,
@@ -844,20 +1055,13 @@ pub async fn execute(
                 if active_path(&state, &prior.plan) != active {
                     return Err("Active guardian funding scope mismatch".into());
                 }
-                let prior_hash = prior
-                    .attempt
-                    .as_ref()
-                    .ok_or("Active guardian funding has no transaction identity")?
-                    .tx_hash;
-                if provider
-                    .get_transaction_receipt(prior_hash)
+                if prior.attempt.is_none() {
+                    return Err("Active guardian funding has no transaction identity".into());
+                }
+                if mined(&provider, &prior)
                     .await
                     .map_err(|_| "Previous guardian funding receipt unavailable")?
-                    .is_none_or(|r| {
-                        r.transaction_hash != prior_hash
-                            || r.block_hash.is_none()
-                            || r.block_number.is_none()
-                    })
+                    .is_none()
                 {
                     return Err(format!(
                         "Another guardian funding plan is unresolved: {previous}. Reconcile that exact transaction before funding again."
@@ -868,21 +1072,12 @@ pub async fn execute(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
         Err(_) => return Err("Active guardian funding record is unavailable".into()),
     }
-    if let Some(attempt) = &record.attempt {
-        if let Some(receipt) = provider
-            .get_transaction_receipt(attempt.tx_hash)
-            .await
-            .map_err(|_| "Guardian funding receipt is unavailable")?
-        {
-            if receipt.transaction_hash != attempt.tx_hash
-                || receipt.block_hash.is_none()
-                || receipt.block_number.is_none()
-            {
-                return Err("Guardian funding receipt identity is incomplete".into());
-            }
+    if let Some(attempt) = record.attempt.clone() {
+        if let Some((landed, receipt)) = mined(&provider, &record).await? {
             ledger(
                 &ctx,
                 &record,
+                &landed,
                 id,
                 if receipt.status() {
                     crate::reliability::status::EXECUTED
@@ -894,10 +1089,13 @@ pub async fn execute(
                 return Err(REVERTED.into());
             }
             let mut value = public(&record, id, "transfer_confirmed");
+            value["transaction_hash"] = serde_json::json!(landed.tx_hash);
             value["execution"] = serde_json::json!({"transaction_hash":receipt.transaction_hash,"block_number":receipt.block_number,"block_hash":receipt.block_hash});
             return Ok(value);
         }
-        if attempt.broadcasts >= 3 {
+        let network = network(&provider).await?;
+        let priced_out = !includable(&attempt, network)?;
+        if attempt.broadcasts >= 3 && !priced_out {
             return Ok(public(&record, id, "submission_unverified"));
         }
         // A saved attempt may have failed before send, or its transport may
@@ -925,8 +1123,56 @@ pub async fn execute(
         if fresh.amount_raw.is_zero() {
             return Ok(public(&record, id, "submission_unverified"));
         }
+        if priced_out {
+            // Only this transfer's own nonce, and only while nothing has taken it: a mined
+            // nonce with none of the saved attempts' receipts is never signed again.
+            let mined_nonce = provider
+                .get_transaction_count(operator)
+                .latest()
+                .await
+                .map_err(|_| "Operator nonce unavailable")?;
+            if mined_nonce > attempt.nonce {
+                // Its receipt shows up once the node has it; nothing is sent meanwhile.
+                return Ok(public(&record, id, "submission_unverified"));
+            }
+            let again = (record.replaced.len() < MAX_REPLACEMENTS)
+                .then(|| {
+                    let old = fees_of(&attempt)?;
+                    replacement(
+                        old,
+                        priced(network, record.plan.gas_price)?,
+                        record.plan.gas_price,
+                    )
+                })
+                .flatten();
+            match again {
+                Some(fees) => {
+                    can_broadcast(&ctx)?;
+                    let next = sign(
+                        &ctx,
+                        &cfg.chain,
+                        identity.expected_chain_id,
+                        operator,
+                        guardian,
+                        record.plan.amount_raw,
+                        attempt.nonce,
+                        fees,
+                    )
+                    .await?;
+                    if !is_current() {
+                        return Err("Funding scope changed before submission".into());
+                    }
+                    record.replaced.push(attempt);
+                    record.attempt = Some(next);
+                }
+                None if attempt.broadcasts >= 3 => {
+                    return Ok(public(&record, id, "submission_unverified"));
+                }
+                None => {}
+            }
+        }
     } else {
-        let bid = record
+        record
             .plan
             .gas_bid
             .filter(|bid| *bid > 0 && *bid <= record.plan.gas_price)
@@ -941,7 +1187,7 @@ pub async fn execute(
         match crate::gas_route::route_pending_to(&ctx, identity.expected_chain_id, guardian) {
             Ok(false) => {}
             Ok(true) => {
-                return Err("A gas transfer to the guardian on this network is still on its way. Check it with get_gas_send_status before funding the guardian again.".into());
+                return Err(GAS_ON_ITS_WAY.into());
             }
             Err(_) => {
                 return Err("Orbit can't read its earlier gas transfers, so it can't confirm them; nothing was sent. Try again later.".into());
@@ -960,15 +1206,13 @@ pub async fn execute(
         if fresh.amount_raw.is_zero() {
             return Ok(public(&record, id, "already_funded"));
         }
-        if record.plan.needs_more_than(&fresh, bid) {
-            return Err("Guardian funding requirements increased; review a fresh plan".into());
+        if record.plan.needs_more_than(&fresh) {
+            return Err(REQUIREMENTS_INCREASED.into());
         }
         // The agent wallet can still pay the smaller plain funding;
         // that is a fresh review the agent can make, never a user step.
         if record.plan.falls_back_under(&fresh) {
-            return Err(
-                "Guardian funding now needs less than reviewed; review a fresh plan".into(),
-            );
+            return Err(NEEDS_LESS.into());
         }
         let required = sum(&[
             record.plan.amount_raw,
@@ -977,78 +1221,38 @@ pub async fn execute(
         ])?;
         if fresh.operator_balance_raw < required {
             return Err(format!(
-                "Fund the operator with at least {} additional {} base units before enabling protection",
+                "{FUND_OPERATOR} with at least {} additional {} base units before enabling protection",
                 required - fresh.operator_balance_raw,
                 record.plan.native_symbol
             ));
         }
+        // Today's fees with headroom, within the reviewed ceiling the approval covers.
+        let fees = priced(network(&provider).await?, record.plan.gas_price)
+            .ok_or(REQUIREMENTS_INCREASED)?;
         can_broadcast(&ctx)?;
-        let wallet = ctx.wallet.clone().ok_or("Operator signer is unavailable")?;
-        let endpoint = ctx
-            .settings
-            .rpc_urls
-            .get(&cfg.chain)
-            .and_then(|e| e.primary())
-            .ok_or("Funding RPC unavailable")?;
-        let transport = alloy::transports::http::ReqwestTransport::with_client(
-            crate::chain::provider::http_client().map_err(|_| "Funding transport unavailable")?,
-            endpoint.parse().map_err(|_| "Funding RPC invalid")?,
-        );
-        let signing = ProviderBuilder::new()
-            .wallet(wallet)
-            .connect_client(alloy::rpc::client::RpcClient::new(transport, false));
-        if signing
-            .get_chain_id()
-            .await
-            .map_err(|_| "Funding RPC identity unavailable")?
-            != identity.expected_chain_id
-        {
-            return Err("Funding signing RPC chain mismatch".into());
-        }
         let nonce = provider
             .get_transaction_count(operator)
             .pending()
             .await
             .map_err(|_| "Operator nonce unavailable")?;
-        let tx = TransactionRequest::default()
-            .with_from(operator)
-            .with_kind(TxKind::Call(guardian))
-            .with_value(record.plan.amount_raw)
-            .with_input(Bytes::new())
-            .with_chain_id(identity.expected_chain_id)
-            .with_nonce(nonce)
-            .with_gas_limit(TRANSFER_GAS)
-            .with_gas_price(bid);
-        let filled = signing
-            .fill(tx)
-            .await
-            .map_err(|_| "Guardian funding transaction could not be signed")?;
-        let raw: Bytes = filled
-            .as_envelope()
-            .ok_or("Guardian funding signature unavailable")?
-            .encoded_2718()
-            .into();
-        if raw.len() > 256 {
-            return Err("Guardian funding transaction exceeds its reviewed fee size".into());
-        }
+        let attempt = sign(
+            &ctx,
+            &cfg.chain,
+            identity.expected_chain_id,
+            operator,
+            guardian,
+            record.plan.amount_raw,
+            nonce,
+            fees,
+        )
+        .await?;
         if !is_current() {
             return Err("Funding scope changed before submission".into());
         }
-        record.attempt = Some(Attempt {
-            nonce,
-            tx_hash: alloy::primitives::keccak256(&raw),
-            signed_raw: raw,
-            broadcasts: 0,
-        });
+        record.attempt = Some(attempt);
     }
     can_broadcast(&ctx)?;
-    validate_attempt(
-        &record.plan,
-        record
-            .attempt
-            .as_ref()
-            .ok_or("Funding attempt unavailable")?,
-    )?;
+    validate_record(&record)?;
     let attempt = record
         .attempt
         .as_mut()
@@ -1057,6 +1261,7 @@ pub async fn execute(
         return Err("Funding transaction bytes do not match the saved hash".into());
     }
     attempt.broadcasts += 1;
+    let attempt = attempt.clone();
     let raw = attempt.signed_raw.clone();
     let hash = attempt.tx_hash;
     if !is_current() {
@@ -1070,6 +1275,7 @@ pub async fn execute(
     ledger(
         &ctx,
         &record,
+        &attempt,
         id,
         crate::reliability::status::SEND_UNCONFIRMED,
     )?;
@@ -1100,6 +1306,7 @@ pub async fn execute(
         let persisted = ledger(
             &ctx,
             &record,
+            &attempt,
             id,
             if status == "submitted" {
                 crate::reliability::status::PENDING
@@ -1118,6 +1325,78 @@ pub async fn execute(
         .map_err(|_| "Guardian funding submission outcome is unverified".into())
 }
 
+/// Sign the reviewed transfer at `nonce` with `fees`: nothing filled from the
+/// network but the chain identity check.
+#[allow(clippy::too_many_arguments)]
+async fn sign(
+    ctx: &PipelineCtx,
+    chain: &str,
+    chain_id: u64,
+    operator: Address,
+    guardian: Address,
+    amount: U256,
+    nonce: u64,
+    fees: Fees,
+) -> Result<Attempt> {
+    let wallet = ctx.wallet.clone().ok_or("Operator signer is unavailable")?;
+    let endpoint = ctx
+        .settings
+        .rpc_urls
+        .get(chain)
+        .and_then(|e| e.primary())
+        .ok_or("Funding RPC unavailable")?;
+    let transport = alloy::transports::http::ReqwestTransport::with_client(
+        crate::chain::provider::http_client().map_err(|_| "Funding transport unavailable")?,
+        endpoint.parse().map_err(|_| "Funding RPC invalid")?,
+    );
+    let signing = ProviderBuilder::new()
+        .wallet(wallet)
+        .connect_client(alloy::rpc::client::RpcClient::new(transport, false));
+    if signing
+        .get_chain_id()
+        .await
+        .map_err(|_| "Funding RPC identity unavailable")?
+        != chain_id
+    {
+        return Err("Funding signing RPC chain mismatch".into());
+    }
+    let tx = TransactionRequest::default()
+        .with_from(operator)
+        .with_kind(TxKind::Call(guardian))
+        .with_value(amount)
+        .with_input(Bytes::new())
+        .with_chain_id(chain_id)
+        .with_nonce(nonce)
+        .with_gas_limit(TRANSFER_GAS);
+    let tx = match fees {
+        Fees::Legacy(price) => tx.with_gas_price(price),
+        Fees::Eip1559 { max_fee, tip } => tx
+            .with_max_fee_per_gas(max_fee)
+            .with_max_priority_fee_per_gas(tip),
+    };
+    let filled = signing
+        .fill(tx)
+        .await
+        .map_err(|_| "Guardian funding transaction could not be signed")?;
+    let raw: Bytes = filled
+        .as_envelope()
+        .ok_or("Guardian funding signature unavailable")?
+        .encoded_2718()
+        .into();
+    if raw.len() > 256 {
+        return Err("Guardian funding transaction exceeds its reviewed fee size".into());
+    }
+    Ok(Attempt {
+        nonce,
+        tx_hash: alloy::primitives::keccak256(&raw),
+        signed_raw: raw,
+        broadcasts: 0,
+    })
+}
+
+#[cfg(test)]
+#[path = "guardian_funding_fee_tests.rs"]
+mod fee_tests;
 #[cfg(test)]
 #[path = "guardian_funding_headroom_tests.rs"]
 mod headroom_tests;
@@ -1139,13 +1418,21 @@ mod tests {
         guardian_funded: bool,
         authorized: bool,
         guardian_contract: bool,
-        sends: Vec<Bytes>,
+        pub(super) sends: Vec<Bytes>,
         receipt: Option<Value>,
         /// Base's fee oracle: the data fee upper bound it reports (no
         /// operator fee). Read only on a Base fixture.
         pub(super) l1_fee: U256,
         /// `eth_gasPrice` answers with an error.
         pub(super) price_unreadable: bool,
+        /// The next block's base fee (`eth_feeHistory`); `None`: a network without one.
+        pub(super) base_fee: Option<u128>,
+        /// `eth_maxPriorityFeePerGas`.
+        pub(super) tip: u128,
+        /// A receipt per transaction; [`RpcState::receipt`] answers any other hash.
+        pub(super) receipts: std::collections::HashMap<B256, Value>,
+        /// The agent wallet's mined nonce, when it moved past the pending one.
+        pub(super) latest_nonce: Option<u64>,
     }
     async fn rpc(
         axum::extract::State(state): axum::extract::State<Arc<Mutex<RpcState>>>,
@@ -1198,8 +1485,29 @@ mod tests {
                     }
                 ))
             }
-            "eth_getTransactionCount" => json!("0x7"),
-            "eth_getTransactionReceipt" => s.receipt.clone().unwrap_or(Value::Null),
+            "eth_feeHistory" => match s.base_fee {
+                Some(base) => json!({"oldestBlock":"0x10",
+                    "baseFeePerGas":[format!("0x{base:x}"),format!("0x{base:x}")],
+                    "gasUsedRatio":[0.5]}),
+                None => {
+                    return axum::Json(
+                        json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32601,"message":"method not found"}}),
+                    );
+                }
+            },
+            "eth_maxPriorityFeePerGas" => json!(format!("0x{:x}", s.tip)),
+            "eth_getTransactionCount" => match (request["params"][1].as_str(), s.latest_nonce) {
+                (Some("latest"), Some(nonce)) => json!(format!("0x{nonce:x}")),
+                _ => json!("0x7"),
+            },
+            "eth_getTransactionReceipt" => {
+                let hash: B256 = request["params"][0].as_str().unwrap().parse().unwrap();
+                s.receipts
+                    .get(&hash)
+                    .cloned()
+                    .or_else(|| s.receipt.clone())
+                    .unwrap_or(Value::Null)
+            }
             "eth_sendRawTransaction" => {
                 s.sends
                     .push(request["params"][0].as_str().unwrap().parse().unwrap());
@@ -1289,7 +1597,7 @@ mod tests {
         }
         f
     }
-    async fn quote(f: &Fixture) -> B256 {
+    pub(super) async fn quote(f: &Fixture) -> B256 {
         prepare(&f.ctx, &f.identity).await.unwrap()["plan_id"]
             .as_str()
             .unwrap()
@@ -1354,7 +1662,9 @@ mod tests {
         assert_eq!(record.plan.gas_bid, Some(1_000_000_000));
         assert_eq!(record.plan.gas_price, 2_000_000_000);
         let envelope = TxEnvelope::decode_2718(&mut attempt.signed_raw.as_ref()).unwrap();
-        assert_eq!(envelope.gas_price(), record.plan.gas_bid);
+        // A network without a base fee: today's price plus one block's base-fee step,
+        // within the reviewed ceiling.
+        assert_eq!(envelope.gas_price(), Some(1_125_000_000));
         assert_eq!(
             record.plan.fee_budget_raw,
             U256::from(TRANSFER_GAS) * U256::from(record.plan.gas_price)
@@ -1500,14 +1810,15 @@ mod tests {
     async fn guardian_funding_refuses_changed_requirements_scope_and_tampered_record() {
         let f = fixture().await;
         let id = quote(&f).await;
-        f.rpc.lock().unwrap().price *= 2;
+        // Past the reviewed ceiling (twice the reviewed price); up to it is within the approval.
+        f.rpc.lock().unwrap().price = 2_000_000_001;
         assert!(
             execute(f.ctx.clone(), id, &f.identity, || true)
                 .await
                 .unwrap_err()
                 .contains("increased")
         );
-        f.rpc.lock().unwrap().price /= 2;
+        f.rpc.lock().unwrap().price = 1_000_000_000;
         f.rpc.lock().unwrap().balance = U256::ZERO;
         assert!(
             execute(f.ctx.clone(), id, &f.identity, || true)

@@ -536,7 +536,70 @@ fn public(id_: B256, record: &Record, prior: Option<(B256, &str)>) -> Value {
     if let Some(a) = approved_cap {
         value["approvedCapBaseUnits"] = json!(a.to_string());
     }
+    if record.status == "refused" {
+        let (code, words) = refusal(record.message.as_deref(), r.identity.expected_chain_id);
+        value["refusal"] = json!({"code": code, "owner_words": words});
+    }
     value
+}
+
+/// The owner's sentence when the plan they approved was replaced by another.
+pub(crate) const PLAN_CHANGED_WORDS: &str =
+    "The protection plan changed since you approved it. Approve it again.";
+/// The agent wallet can't pay the transfer and keep its reserve.
+pub(crate) const AGENT_WALLET_SHORT_WORDS: &str = "Your agent's wallet needs a little more for \
+     network fees before protection can turn on. Nothing was sent.";
+/// The transfer to the guardian was mined and reverted.
+pub(crate) const TRANSFER_REVERTED_WORDS: &str = "The transfer to your protection wallet didn't \
+     go through, so protection isn't on yet. Approve it again to try once more.";
+/// Any other refusal.
+pub(crate) const NOT_TURNED_ON_WORDS: &str =
+    "Protection couldn't be turned on just now. Check again in a moment.";
+/// Enable reached an expired quote.
+const QUOTE_EXPIRED: &str = "Protection quote expired; review a fresh plan";
+/// Enable reached a plan whose agent wallet still needs its displayed gas.
+const AGENT_NEEDS_GAS: &str =
+    "The agent needs its displayed gas funding before protection can turn on";
+
+/// The stable code and the owner's sentence for why protection was not turned on: the run's
+/// own reason, or the error enable answered with. `code` is what the agent and the page branch
+/// on; the sentence is relayed as it stands.
+pub(crate) fn refusal(reason: Option<&str>, chain_id: u64) -> (&'static str, String) {
+    use writes::guardian_funding as gf;
+    let Some(reason) = reason else {
+        return ("protection_not_turned_on", NOT_TURNED_ON_WORDS.into());
+    };
+    if reason == SUPERSEDED || reason == QUOTE_EXPIRED || reason.ends_with("review a fresh plan") {
+        ("protection_plan_changed", PLAN_CHANGED_WORDS.into())
+    } else if reason == AGENT_NEEDS_GAS || reason.starts_with(gf::FUND_OPERATOR) {
+        (
+            "protection_agent_wallet_short",
+            AGENT_WALLET_SHORT_WORDS.into(),
+        )
+    } else if reason == gf::REVERTED || reason == SAFE_STEP_REVERTED {
+        (
+            "protection_transfer_reverted",
+            TRANSFER_REVERTED_WORDS.into(),
+        )
+    } else if reason == NEEDS_GAS_AGAIN {
+        ("protection_needs_gas_again", NEEDS_GAS_AGAIN.into())
+    } else if reason == gf::GAS_ON_ITS_WAY || reason == PLAN_PAYS_GUARDIAN {
+        (
+            "protection_waiting_for_gas",
+            waiting_for_gas_words(chain_id),
+        )
+    } else if reason.starts_with(BUSY) {
+        ("protection_busy", NOT_TURNED_ON_WORDS.into())
+    } else {
+        ("protection_not_turned_on", NOT_TURNED_ON_WORDS.into())
+    }
+}
+/// The owner's sentence while protection waits for gas on its way.
+pub(crate) fn waiting_for_gas_words(chain_id: u64) -> String {
+    let network = crate::kit_chain::by_id(chain_id)
+        .map(|n| crate::kit_chain::display_name(n.key))
+        .unwrap_or_else(|| "this network".into());
+    format!("Protection is waiting for gas on {network}. Once it arrives, you can turn it on.")
 }
 /// One native amount for the owner (e.g. "0.000751 ETH"): a few significant digits, rounded UP
 /// so nothing is understated, with the network's own unit.
@@ -1011,7 +1074,7 @@ fn lock(state: &Path) -> Result<crate::file_lock::ExclusiveFileLock> {
         .map_err(|_| "Protection lock unavailable")?;
     match crate::file_lock::ExclusiveFileLock::try_lock(f) {
         Ok(Some(lock)) => Ok(lock),
-        _ => Err("Another protection operation is running; check its saved status".into()),
+        _ => Err(format!("{BUSY}; check its saved status")),
     }
 }
 /// Where the last enable outcome is kept for a scope, beside its `latest` pointer (a separate
@@ -1048,6 +1111,17 @@ fn with_live_state(ctx: &PipelineCtx, identity: &Identity, mut v: Value) -> Valu
     {
         v["lastEnable"] = json!(outcome);
         v["lastEnableRevision"] = json!(revision);
+    }
+    // An unresolved enable whose transfer was signed and sent is pending on chain, with its
+    // hash; without a transfer it stays unknown.
+    if v["lastEnable"] == "unknown"
+        && let Ok(Some((_, record))) = latest(ctx, identity)
+        && ["running", "unknown"].contains(&record.status.as_str())
+        && let Source::OperatorNative { plan_id } = &record.review.source
+        && let Some(hash) = writes::guardian_funding::sent_hash(ctx, *plan_id)
+    {
+        v["lastEnable"] = json!("pending");
+        v["transactionHash"] = json!(hash);
     }
     let now = crate::watchdog_settings::scope(&ctx.settings, identity)
         .ok()
@@ -1265,6 +1339,24 @@ impl Service {
         }
         self.reconcile_protection(&ctx, current, &mut record)
             .await?;
+        // A transfer still unmined that today's fees have priced out is signed again at its own
+        // nonce, within the reviewed ceiling the approval covers, then reconciled. One still
+        // includable is left alone; nothing is ever sent at another nonce.
+        if record.status == "unknown"
+            && let Source::OperatorNative { plan_id } = &record.review.source
+            && writes::guardian_funding::priced_out(&ctx, *plan_id)
+                .await
+                .unwrap_or(false)
+        {
+            let plan_id = *plan_id;
+            // Its outcome is read back by the reconcile below.
+            let _ = writes::guardian_funding::execute(ctx.clone(), plan_id, &args.identity, || {
+                writes::guardian_funding::same_context(&ctx, &self.pipeline(), &args.identity)
+            })
+            .await;
+            self.reconcile_protection(&ctx, current, &mut record)
+                .await?;
+        }
         // A funded review whose first watchdog check had not finished is confirmed by the original
         // consent once a fresh matching cycle is observed. Read-only: nothing is signed or sent again.
         self.confirm_funded_protection(&ctx, current, &mut record)
@@ -1317,12 +1409,11 @@ impl Service {
             (current, record) = (next_id, next);
             nothing_to_send = true;
         }
-        if chrono::Utc::now().timestamp() > record.review.expires_at
-            || !record.review.shortfall.is_zero()
-        {
-            return Err(
-                "Protection quote expired or the agent needs its displayed gas funding".into(),
-            );
+        if chrono::Utc::now().timestamp() > record.review.expires_at {
+            return Err(QUOTE_EXPIRED.into());
+        }
+        if !record.review.shortfall.is_zero() {
+            return Err(AGENT_NEEDS_GAS.into());
         }
         // The setup approval covers this one enable; record its use before anything is sent.
         if let Some(digest) = setup {
@@ -1379,10 +1470,10 @@ impl Service {
             return Ok(None);
         };
         let plan = writes::guardian_funding::reviewed_plan(ctx, *plan_id, identity)?;
-        let Some(bid) = plan.gas_bid else {
+        if plan.gas_bid.is_none() {
             // A plan from before gas bids is refused by its own send path.
             return Ok(None);
-        };
+        }
         if chrono::Utc::now().timestamp() <= record.review.expires_at {
             let fresh = writes::guardian_funding::inspect_within(
                 ctx,
@@ -1397,7 +1488,7 @@ impl Service {
                 (fresh.amount_cap_raw, plan.amount_cap_raw),
                 (Some(now), Some(then)) if now < then
             );
-            if !plan.needs_more_than(&fresh, bid) && !plan.falls_back_under(&fresh) && !cap_fell {
+            if !plan.needs_more_than(&fresh) && !plan.falls_back_under(&fresh) && !cap_fell {
                 return Ok(None);
             }
         }
@@ -1665,7 +1756,8 @@ impl Service {
         match &r.source {
             Source::OperatorNative { plan_id } => {
                 let observed = writes::guardian_funding::status(ctx, *plan_id, &r.identity).await?;
-                record.status = match observed["status"].as_str() {
+                let status = observed["status"].as_str();
+                record.status = match status {
                     Some("transfer_confirmed" | "already_funded") => "funded",
                     Some(
                         "quote_expired"
@@ -1676,6 +1768,17 @@ impl Service {
                     _ => "unknown",
                 }
                 .into();
+                // A refusal always says why: the run's own reason, else what the transfer shows.
+                if record.status == "refused" && record.message.is_none() {
+                    record.message = match status {
+                        Some("quote_expired") => Some(QUOTE_EXPIRED.into()),
+                        Some("operator_top_up_required") => Some(AGENT_NEEDS_GAS.into()),
+                        Some("transfer_reverted") => {
+                            Some(writes::guardian_funding::REVERTED.into())
+                        }
+                        _ => None,
+                    };
+                }
             }
             Source::AlreadyFunded => {
                 record.status = "funded".into();
@@ -1749,7 +1852,7 @@ impl Service {
                                 continue;
                             }
                             record.status = "refused".into();
-                            record.message=Some("The reviewed protection transaction reverted. Review the current funding plan.".into());
+                            record.message = Some(SAFE_STEP_REVERTED.into());
                             break;
                         }
                         record.status = "unknown".into();
@@ -1836,7 +1939,7 @@ impl Service {
                         }
                         if value["status"] == "transfer_reverted" {
                             record.status = "refused".into();
-                            return Err("Native guardian transfer reverted".into());
+                            return Err(writes::guardian_funding::REVERTED.into());
                         }
                     }
                     if !confirmed {
@@ -2171,8 +2274,13 @@ fn new_approval_next(gap: Option<ConsentGap>) -> String {
     format!("{what} {NEEDS_NEW_APPROVAL_NEXT}")
 }
 
+/// A Safe funding step was mined and reverted.
+const SAFE_STEP_REVERTED: &str =
+    "The reviewed protection transaction reverted. Review the current funding plan.";
+/// How the refusal begins while another enable holds the lock.
+const BUSY: &str = "Another protection operation is running";
 /// A stale revision names the way forward.
-const SUPERSEDED: &str = "This protection plan was replaced by a newer one. Read get_protection_plan again and call enable_guardian_protection with the revision it shows; anything already sent is not sent again.";
+pub(crate) const SUPERSEDED: &str = "This protection plan was replaced by a newer one. Read get_protection_plan again and call enable_guardian_protection with the revision it shows; anything already sent is not sent again.";
 
 /// Read an existing plan without preparing, reconciling or writing any record.
 pub(crate) async fn remaining_reviewed_fee(
@@ -2683,6 +2791,8 @@ mod protection_recovery_tests {
         l1_fee: U256,
         /// Whether the Safe reports the module enabled (false before the owner's setup batch runs).
         module_enabled: bool,
+        /// Added to the gas price after every read of it.
+        gas_price_step: u128,
     }
     async fn rpc(
         axum::extract::State(state): axum::extract::State<Arc<Mutex<RpcState>>>,
@@ -2695,7 +2805,11 @@ mod protection_recovery_tests {
             "eth_chainId" => json!(format!("0x{:x}", state.chain_id)),
             "eth_blockNumber" => json!("0x10"),
             "eth_getCode" => json!("0x"),
-            "eth_gasPrice" => json!(format!("0x{:x}", state.gas_price)),
+            "eth_gasPrice" => {
+                let price = state.gas_price;
+                state.gas_price += state.gas_price_step;
+                json!(format!("0x{price:x}"))
+            }
             // The send fee asks for fee history; this stub has none, so the going price above is the fee (the fallback).
             "eth_feeHistory" => {
                 return axum::Json(json!({"jsonrpc":"2.0","id":request["id"],
@@ -2979,6 +3093,7 @@ mod protection_recovery_tests {
             revert_sends: false,
             l1_fee: U256::ZERO,
             module_enabled: true,
+            gas_price_step: 0,
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -3276,7 +3391,9 @@ mod protection_recovery_tests {
             .unwrap();
         let hash: B256 = serde_json::from_value(sent["transaction_hash"].clone()).unwrap();
         let revision = f.seed(&f.record(Source::OperatorNative { plan_id }, vec![], "unknown"));
-        assert_eq!(f.recover(revision).await.unwrap()["lastEnable"], "unknown");
+        let pending = f.recover(revision).await.unwrap();
+        assert_eq!(pending["lastEnable"], "pending");
+        assert_eq!(pending["transactionHash"], json!(hash));
         {
             let mut rpc = f.rpc.lock().unwrap();
             assert_eq!(rpc.sends.len(), 1);
@@ -3644,4 +3761,6 @@ mod protection_recovery_tests {
 
     // Consent-refresh tests: `protection_tools/protection_recovery_tests/consent_tests.rs`.
     mod consent_tests;
+    // Refusal codes and the pending transfer: `protection_tools/protection_recovery_tests/refusal_tests.rs`.
+    mod refusal_tests;
 }

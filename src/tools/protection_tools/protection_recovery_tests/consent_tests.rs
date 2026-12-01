@@ -3,7 +3,7 @@
 use super::*;
 
 /// A plan the owner approved keeps that approval when gas rises within its disclosed funding
-/// cap: enabling the same revision refreshes the plan and goes ahead. (Execution is paused here
+/// cap: enabling the same revision goes ahead with that plan. (Execution is paused here
 /// so the run stops just before signing.)
 #[tokio::test]
 async fn a_refresh_within_the_disclosed_cap_keeps_the_owners_approval() {
@@ -33,8 +33,10 @@ async fn a_refresh_within_the_disclosed_cap_keeps_the_owners_approval() {
         reason.contains("unpaused"),
         "it reached the send step: {reason}"
     );
+    // Nothing the owner approved changed (the amount is priced at the reviewed ceiling, and
+    // the send is priced within it), so the approved plan itself goes ahead: no new revision.
     let (current, record) = latest(&f.ctx, &f.identity).unwrap().unwrap();
-    assert_ne!(current, approved, "the plan was refreshed");
+    assert_eq!(current, approved, "the approved plan was not replaced");
     assert_eq!(consent_revision(&record).unwrap(), approved);
     assert!(record.review.amount > reserve && record.review.amount <= cap);
     assert!(f.rpc.lock().unwrap().sends.is_empty());
@@ -241,7 +243,11 @@ async fn an_in_cap_refresh_sends_exactly_one_transfer_within_the_cap() {
     // The headroom target at the kept ceiling, not today's reserve.
     assert_eq!(tx.value(), reserve_at(2 * GWEI));
     assert!(tx.value() > reserve_at(GWEI) && tx.value() <= reserve_at(2 * GWEI));
-    assert_eq!(tx.gas_price(), Some(3 * GWEI / 2), "signed at the bid");
+    assert_eq!(
+        tx.gas_price(),
+        Some(3 * GWEI / 2 + 3 * GWEI / 16),
+        "today's price with headroom, within the reviewed ceiling"
+    );
     assert!(
         answer["reason"].as_str().unwrap().contains("reverted"),
         "{answer}"
@@ -359,7 +365,8 @@ async fn a_small_gas_and_data_fee_rise_on_base_keeps_the_approval() {
     use alloy::eips::Decodable2718 as _;
     let tx = alloy::consensus::TxEnvelope::decode_2718(&mut sends[0].as_ref()).unwrap();
     assert!(tx.value() <= cap, "never above the disclosed cap");
-    assert_eq!(tx.gas_price(), Some(GWEI + GWEI * 16 / 10_000));
+    let price = GWEI + GWEI * 16 / 10_000;
+    assert_eq!(tx.gas_price(), Some(price + price / 8), "with headroom");
 }
 
 /// Re-approved, then the price ticked up 0.16 % while the guardian's need fell (it now holds a
@@ -456,8 +463,11 @@ async fn a_higher_fee_budget_asks_again_through_enable() {
     fresh_plan(&f).await;
     let (_, mut record) = latest(&f.ctx, &f.identity).unwrap().unwrap();
     record.review.fee -= U256::from(1u64);
+    // Its quote expired, so enable prices it again.
+    record.review.issued_at -= 600;
+    record.review.expires_at -= 600;
     let approved = f.seed(&record);
-    f.rpc.lock().unwrap().gas_price = 3 * GWEI / 2;
+    f.rpc.lock().unwrap().revert_sends = true;
     let answer = f.recover(approved).await.unwrap();
     assert_ne!(answer["revision"], json!(approved), "{answer}");
     assert_eq!(answer["approved"], false);
@@ -626,7 +636,11 @@ async fn after_gas_falls_enable_sends_within_the_lower_cap() {
     let tx = alloy::consensus::TxEnvelope::decode_2718(&mut sends[0].as_ref()).unwrap();
     assert!(tx.value() <= reserve_at(GWEI / 2), "within the lower cap");
     assert!(tx.value() < reserve_at(2 * GWEI));
-    assert_eq!(tx.gas_price(), Some(GWEI / 4), "signed at the bid");
+    assert_eq!(
+        tx.gas_price(),
+        Some(GWEI / 4 + GWEI / 32),
+        "today's price with headroom"
+    );
 }
 
 /// The disclosed cap is the cap a refresh really uses, never above the approved one; with

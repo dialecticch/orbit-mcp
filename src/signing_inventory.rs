@@ -214,6 +214,10 @@ fn only_the_sanctioned_paths_can_sign() {
             // signed bytes and hash persist before send. No Safe asset authority,
             // arbitrary recipient or unbounded send.
             "writes/guardian_funding.rs".to_string(),
+            // Fixture-signing only: test keys build saved guardian transfers (a
+            // previous release's legacy one, one above the ceiling, one by another
+            // key) to check what reconciliation accepts. No production path.
+            "writes/guardian_funding_fee_tests.rs".to_string(),
             // The operator key, `operator_native::sign`: one legacy native
             // transaction from Orbit's own wallet to a Relay deposit contract the
             // installed Gas Top Up manifest lists for the source network. The user

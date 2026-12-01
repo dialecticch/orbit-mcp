@@ -674,6 +674,9 @@ pub async fn send(
                     .into(),
             );
         }
+        // Today's price with headroom, so a small rise right after the send does not leave
+        // it stuck; never above the reviewed ceiling the approval covers.
+        let price = native::with_headroom(price, p.gas_price);
         // No overdraw at the price the transfer is signed at (Base's data and
         // operator fees included): the reviewed amount plus the worst-case
         // fee must fit the live balance. A small fee rise since the review
@@ -1633,6 +1636,24 @@ pub(crate) mod tests {
             .unwrap_err();
         assert!(err.contains("Protection was turned on"), "{err}");
         assert!(sends(&f).is_empty());
+    }
+
+    /// The return is signed at today's price with headroom (one block's base-fee step), so a
+    /// small rise right after does not leave it stuck; never above the reviewed ceiling.
+    #[tokio::test]
+    async fn a_return_is_signed_with_headroom_within_the_ceiling() {
+        for (today, signed) in [(PRICE, PRICE + PRICE / 8), (PRICE * 19 / 10, PRICE * 2)] {
+            let f = fixture().await;
+            let v = prepare(&f.ctx, &identity(), Role::Operator, safe())
+                .await
+                .unwrap();
+            f.stub.lock().unwrap().price = today;
+            send(f.ctx.clone(), id_of(&v), None, None, || true)
+                .await
+                .unwrap();
+            let tx = TxEnvelope::decode_2718(&mut sends(&f)[0].as_ref()).unwrap();
+            assert_eq!(tx.gas_price(), Some(signed), "today {today}");
+        }
     }
 
     /// On Base the data fee moves every L1 block; a small rise since the review still sends, as long as the balance covers amount plus the fee at the live price.
