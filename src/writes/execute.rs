@@ -420,8 +420,8 @@ pub struct ExecutionResult {
 /// An RPC client whose every request carries Orbit's process-wide 30s deadline (`chain::provider::http_client`). `connect_http` builds a default reqwest client with no request timeout, which would leave a hung endpoint as an unbounded unknown-broadcast window. Falls back to the default client only if the builder fails.
 fn timed_rpc_client(url: reqwest::Url) -> alloy::rpc::client::RpcClient {
     let http = crate::chain::provider::http_client()
-        .map(|c| alloy::transports::http::ReqwestTransport::with_client(c, url.clone()))
-        .unwrap_or_else(|_| alloy::transports::http::ReqwestTransport::new(url));
+        .map(|c| crate::chain::pacing::PacedHttp::new(c, url.clone()))
+        .unwrap_or_else(|_| crate::chain::pacing::PacedHttp::new(Default::default(), url));
     alloy::rpc::client::RpcClient::new(http, false)
 }
 

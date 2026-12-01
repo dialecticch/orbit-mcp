@@ -615,7 +615,7 @@ impl Service {
             Ok(u) => {
                 use alloy::providers::Provider as _;
                 alloy::providers::ProviderBuilder::new()
-                    .connect_http(u)
+                    .connect_client(crate::chain::pacing::client(u))
                     .erased()
             }
             Err(_) => {

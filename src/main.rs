@@ -980,7 +980,9 @@ async fn run() -> eyre::Result<()> {
             }
         };
         use alloy::providers::{Provider, ProviderBuilder};
-        let provider = ProviderBuilder::new().connect_http(url).erased();
+        let provider = ProviderBuilder::new()
+            .connect_client(orbit_mcp::chain::pacing::client(url))
+            .erased();
         let name = arg("--name").unwrap_or_else(|| "my-safe".to_string());
         // A candidate address is verified directly: a new module is not enabled
         // until the owner batch runs, so enumeration cannot see it. Enablement

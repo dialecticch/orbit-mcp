@@ -1409,7 +1409,7 @@ async fn sign(
         .get(chain)
         .and_then(|e| e.primary())
         .ok_or("Funding RPC unavailable")?;
-    let transport = alloy::transports::http::ReqwestTransport::with_client(
+    let transport = crate::chain::pacing::PacedHttp::new(
         crate::chain::provider::http_client().map_err(|_| "Funding transport unavailable")?,
         endpoint.parse().map_err(|_| "Funding RPC invalid")?,
     );

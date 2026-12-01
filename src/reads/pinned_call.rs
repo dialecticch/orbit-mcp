@@ -186,6 +186,7 @@ async fn raw_eth_call(
     };
     let body = json!({"jsonrpc":"2.0","id":1,"method":"eth_call",
         "params":[{"to": format!("{to:#x}"), "input": input, "data": input}, format!("{block:#x}")]});
+    crate::chain::pacing::wait_turn(url).await;
     let response = client
         .post(url)
         .json(&body)
@@ -212,6 +213,12 @@ async fn raw_eth_call(
                     .filter(|s| *s <= MAX_RETRY_AFTER_S)
             })
             .flatten();
+        if status.as_u16() == 429 {
+            crate::chain::pacing::note_rate_limited(
+                url,
+                retry_after_s.map(std::time::Duration::from_secs),
+            );
+        }
         let miss = match (status.as_u16(), retry_after_s) {
             (429, Some(s)) if s > SHORT_RETRY_AFTER_S => Miss::Cooling,
             (429, _) => Miss::NodeSide,

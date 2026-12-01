@@ -75,7 +75,7 @@ pub async fn verify_observed_chain(rpc: &str, chain: &str) -> Result<(), String>
     let Ok(url) = rpc.parse::<reqwest::Url>() else {
         return Ok(());
     };
-    let provider = ProviderBuilder::new().connect_http(url);
+    let provider = ProviderBuilder::new().connect_client(crate::chain::pacing::client(url));
     if let Ok(Ok(actual)) =
         tokio::time::timeout(std::time::Duration::from_secs(10), provider.get_chain_id()).await
     {
@@ -92,7 +92,9 @@ pub async fn probe_chain(rpc: &str, safe: Address) -> ProbeOutcome {
         Ok(u) => u,
         Err(e) => return ProbeOutcome::Unreachable(e.to_string()),
     };
-    let provider = ProviderBuilder::new().connect_http(url).erased();
+    let provider = ProviderBuilder::new()
+        .connect_client(crate::chain::pacing::client(url))
+        .erased();
     match provider.get_code_at(safe).await {
         Ok(code) if code.is_empty() => ProbeOutcome::NoContract,
         Ok(_) => {

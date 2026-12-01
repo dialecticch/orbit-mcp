@@ -126,6 +126,7 @@ async fn rpc(
     params: serde_json::Value,
 ) -> Result<serde_json::Value, RpcError> {
     let body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+    crate::chain::pacing::wait_turn(url).await;
     let resp = client
         .post(url)
         .header("content-type", "application/json")
@@ -133,6 +134,9 @@ async fn rpc(
         .send()
         .await
         .map_err(|_| RpcError::Unreachable)?;
+    if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        crate::chain::pacing::note_rate_limited(url, None);
+    }
     if !resp.status().is_success() {
         return Err(RpcError::Unreachable);
     }

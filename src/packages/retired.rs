@@ -398,7 +398,7 @@ pub async fn reference_root(
     let mut seen: Option<alloy::primitives::B256> = None;
     for url in crate::kit_chain::public_rpcs_for(chain) {
         let Ok(url) = url.parse() else { continue };
-        let provider = ProviderBuilder::new().connect_http(url);
+        let provider = ProviderBuilder::new().connect_client(crate::chain::pacing::client(url));
         let read = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             crate::instructions::verify::fetch_onchain_root(&provider, module),

@@ -198,7 +198,9 @@ impl<'a> Claimer<'a> {
             .map_err(|e| format!("claim endpoint url: {e}"))?;
 
         let transmitter = route.destination.message_transmitter;
-        let plain = ProviderBuilder::new().connect_http(parsed.clone()).erased();
+        let plain = ProviderBuilder::new()
+            .connect_client(crate::chain::pacing::client(parsed.clone()))
+            .erased();
         self.refuse_if_network_held(chain, pending.recipient.parse().ok(), &plain)
             .await?;
         super::metadata_rpc::verify_destination(&plain, route)
@@ -240,7 +242,7 @@ impl<'a> Claimer<'a> {
                     .map_err(|_| "Claim operator nonce unavailable")?;
                 let signing = ProviderBuilder::new()
                     .wallet(self.wallet.clone())
-                    .connect_http(parsed);
+                    .connect_client(crate::chain::pacing::client(parsed));
                 let tx = TransactionRequest::default()
                     .with_from(operator)
                     .with_chain_id(route.to_chain)

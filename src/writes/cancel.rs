@@ -425,7 +425,7 @@ pub async fn cancel(
         .get(&cfg.chain)
         .and_then(|e| e.primary())
         .ok_or("No provider is configured for this network. Nothing was sent.")?;
-    let transport = alloy::transports::http::ReqwestTransport::with_client(
+    let transport = crate::chain::pacing::PacedHttp::new(
         crate::chain::provider::http_client()
             .map_err(|_| "Provider unavailable. Nothing was sent.")?,
         url.parse()

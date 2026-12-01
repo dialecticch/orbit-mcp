@@ -245,6 +245,7 @@ fn validated_url(s: &str) -> Result<reqwest::Url> {
 
 async fn probe(client: &reqwest::Client, endpoint: &str, expected: u64) -> Result<()> {
     let url = validated_url(endpoint)?;
+    crate::chain::pacing::wait_turn(endpoint).await;
     let mut response = client
         .post(url)
         .json(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}))

@@ -354,7 +354,7 @@ pub async fn simulate_plan(
                 .parse()
                 .map_err(|e| format!("fork url: {e}"))?;
             let provider = alloy::providers::ProviderBuilder::new()
-                .connect_http(parsed)
+                .connect_client(crate::chain::pacing::client(parsed))
                 .erased();
             let safe_c = ISafe::new(snap.safe, &provider);
             match safe_c.isModuleEnabled(snap.module).call().await {

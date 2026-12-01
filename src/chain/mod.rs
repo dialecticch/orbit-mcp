@@ -2,9 +2,8 @@ pub use makinax::ext::chain::{
     RecentHeadError, clock_now_s, endpoint_is_local, head_floor_admits, head_is_recent,
     parse_chain_filter, recent_head, reset_head_floor,
 };
-pub use makinax::ext::{
-    ProviderMode, Providers, RootProvider, chain_id_for, provider_from_endpoints,
-};
+pub use makinax::ext::{ProviderMode, RootProvider, chain_id_for};
+pub use paced_providers::{Providers, provider_from_endpoints};
 
 /// The contract bindings re-exported from `makinax::ext::bindings`.
 pub mod module {
@@ -15,8 +14,86 @@ pub mod module {
 }
 
 pub mod provider {
+    pub use super::paced_providers::{Providers, provider_from_endpoints};
     pub use makinax::ext::chain::http_client;
-    pub use makinax::ext::{ProviderMode, Providers, RootProvider, provider_from_endpoints};
+    pub use makinax::ext::{ProviderMode, RootProvider};
+}
+
+/// makinax's providers, put at Orbit's shared per-endpoint pace ([`pacing`]). Same failover, same
+/// receipt cadence, same errors; every request waits for its endpoint's slot, and a read the
+/// endpoint answered "too many requests" is asked again.
+mod paced_providers {
+    use super::pacing;
+    use makinax::ext::{ProviderMode, RootProvider};
+    use std::{collections::HashMap, sync::Arc};
+
+    /// One paced provider per configured chain, over makinax's own [`makinax::ext::Providers`].
+    /// Cheap to clone.
+    #[derive(Clone)]
+    pub struct Providers {
+        inner: makinax::ext::Providers,
+        mainnet: Arc<HashMap<String, RootProvider>>,
+    }
+
+    impl Providers {
+        /// Same as makinax's `from_endpoint_maps`, with every mainnet provider paced.
+        pub async fn from_endpoint_maps(
+            mainnet: impl Iterator<Item = (String, Vec<String>)>,
+            dev: impl Iterator<Item = (String, Vec<String>)>,
+        ) -> makinax::ext::Result<Self> {
+            let mainnet: Vec<(String, Vec<String>)> = mainnet.collect();
+            let inner =
+                makinax::ext::Providers::from_endpoint_maps(mainnet.clone().into_iter(), dev)
+                    .await?;
+            let mut paced = HashMap::with_capacity(mainnet.len());
+            for (chain, urls) in &mainnet {
+                let raw = inner.get(chain)?;
+                paced.insert(chain.clone(), pacing::pace_provider(raw, urls));
+            }
+            Ok(Self {
+                inner,
+                mainnet: Arc::new(paced),
+            })
+        }
+
+        /// The configured endpoints for a chain (primary first).
+        pub fn endpoints(&self, chain: &str) -> Option<&[String]> {
+            self.inner.endpoints(chain)
+        }
+
+        /// The paced mainnet provider for the chain. Reads always use this.
+        pub fn get(&self, chain: &str) -> makinax::ext::Result<&RootProvider> {
+            match self.mainnet.get(chain) {
+                Some(p) => Ok(p),
+                // makinax's own "not configured" error, word for word.
+                None => self.inner.get(chain),
+            }
+        }
+
+        /// Raw RPC URL string for a given (chain, mode).
+        pub fn url_for_mode(&self, chain: &str, mode: ProviderMode) -> makinax::ext::Result<&str> {
+            self.inner.url_for_mode(chain, mode)
+        }
+
+        pub fn has_dev_rpc(&self, chain: &str) -> bool {
+            self.inner.has_dev_rpc(chain)
+        }
+
+        /// makinax's own providers, for the makinax calls that take them (`simulate`). They are
+        /// NOT paced: keep their use to those calls.
+        pub fn makinax(&self) -> &makinax::ext::Providers {
+            &self.inner
+        }
+    }
+
+    /// makinax's `provider_from_endpoints` (same failover), paced.
+    pub fn provider_from_endpoints(
+        urls: &[String],
+        label: &str,
+    ) -> makinax::ext::Result<RootProvider> {
+        let raw = makinax::ext::provider_from_endpoints(urls, label)?;
+        Ok(pacing::pace_provider(&raw, urls))
+    }
 }
 
 pub mod assets {
@@ -28,6 +105,7 @@ pub mod hedge {
 }
 pub mod block_tags;
 pub mod module_factory;
+pub mod pacing;
 pub mod position_value;
 pub mod read_cache;
 
@@ -186,6 +264,7 @@ pub trait ProvidersExt: Sized {
 
 impl ProvidersExt for Providers {
     async fn from_settings(s: &crate::settings::Settings) -> makinax::ext::Result<Self> {
+        pacing::apply_settings(s);
         Self::from_endpoint_maps(
             s.rpc_urls.iter().map(|(c, e)| (c.clone(), e.list())),
             s.dev_rpc_urls

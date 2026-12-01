@@ -2004,7 +2004,7 @@ async fn poll_machine(
                 .ok_or_else(|| eyre::eyre!("no rpc_urls.{}", m.chain))?;
             // Timed transport: pause() must fail in bounded time on a hung
             // endpoint so the strike loop can try again, not wedge forever.
-            let pause_transport = alloy::transports::http::ReqwestTransport::with_client(
+            let pause_transport = orbit_mcp::chain::pacing::PacedHttp::new(
                 alloy::transports::http::reqwest::Client::builder()
                     .timeout(std::time::Duration::from_secs(30))
                     .build()

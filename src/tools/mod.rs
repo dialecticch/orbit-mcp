@@ -2945,6 +2945,8 @@ impl Service {
         // Swap the shared state. Restart-only sections keep their old values in force; the swapped
         // settings still carry the new file contents so the report shows what a restart would apply.
         let new_libraries = Arc::new(new_libraries);
+        // A changed `[rpc_pacing]` applies even when the connections are the same.
+        crate::chain::pacing::apply_settings(&fresh);
         *self.inner.settings.write().unwrap() = fresh.clone();
         // The reload is committed under `inner.reload`; `fresh` validated at load, so its sources resolve.
         if let Err(e) = fresh.commit_module_sources() {

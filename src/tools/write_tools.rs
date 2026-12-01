@@ -624,7 +624,7 @@ async fn first_answering_endpoint(
             )
         })?;
         let reader = alloy::providers::ProviderBuilder::new()
-            .connect_http(url.clone())
+            .connect_client(crate::chain::pacing::client(url.clone()))
             .erased();
         match reader.get_chain_id().await {
             Ok(id) => return Ok(Ok((url, reader, id))),
@@ -659,7 +659,7 @@ async fn sender_and_nonce(
         let Ok(parsed_url) = url.parse() else {
             continue;
         };
-        let p = ProviderBuilder::new().connect_http(parsed_url);
+        let p = ProviderBuilder::new().connect_client(crate::chain::pacing::client(parsed_url));
         if let Ok(Some(tx)) = p.get_transaction_by_hash(parsed).await {
             return Some((tx.inner.signer(), tx.nonce()));
         }
@@ -701,7 +701,7 @@ async fn recheck_receipt_on_failover(
         let Ok(parsed_url) = url.parse() else {
             continue;
         };
-        let p = ProviderBuilder::new().connect_http(parsed_url);
+        let p = ProviderBuilder::new().connect_client(crate::chain::pacing::client(parsed_url));
         match p.get_transaction_receipt(parsed).await {
             Ok(Some(r)) => {
                 return (
@@ -4306,7 +4306,7 @@ impl Service {
         let sender = alloy::providers::ProviderBuilder::new()
             .with_simple_nonce_management()
             .wallet(wallet)
-            .connect_http(parsed)
+            .connect_client(crate::chain::pacing::client(parsed))
             .erased();
         let ctx = self.pipeline();
         let receipt = {
@@ -5090,7 +5090,7 @@ impl Service {
         let signed = alloy::providers::ProviderBuilder::new()
             .with_simple_nonce_management()
             .wallet(wallet)
-            .connect_http(url)
+            .connect_client(crate::chain::pacing::client(url))
             .erased();
         let expected_chain = crate::kit_chain::network_by_key(&args.chain)
             .unwrap()

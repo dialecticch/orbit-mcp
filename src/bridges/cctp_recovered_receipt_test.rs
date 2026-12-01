@@ -190,8 +190,8 @@ async fn recovered_receipt_scan_resumes_after_ten_block_limit_and_429() {
             .iter()
             .filter(|c| c["params"][0]["fromBlock"] == failed_start)
             .count(),
-        1,
-        "429 must end this poll without immediate retry storm"
+        1 + crate::chain::pacing::MAX_RETRIES as usize,
+        "429 is asked again a bounded number of times, then ends this poll (no retry storm)"
     );
     pending.dest_scan_from = scanned.map(|n| n + 1);
     limited.store(false, Ordering::SeqCst);

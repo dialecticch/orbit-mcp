@@ -144,6 +144,7 @@ pub fn validate_chain_answer(body: &serde_json::Value, expected: u64) -> Result<
 
 /// Verify identity before persisting either a primary or failover endpoint.
 pub async fn verify_chain(url: &str, expected: u64) -> Result<(), String> {
+    crate::chain::pacing::wait_turn(url).await;
     let body: serde_json::Value = crate::feed::http_client_15s()
         .post(url)
         .timeout(std::time::Duration::from_secs(10))

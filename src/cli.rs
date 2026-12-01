@@ -1124,7 +1124,9 @@ async fn identify_module_on_chain(
     match rpc.parse::<reqwest::Url>() {
         Ok(url) => {
             use alloy::providers::{Provider, ProviderBuilder};
-            let provider = ProviderBuilder::new().connect_http(url).erased();
+            let provider = ProviderBuilder::new()
+                .connect_client(crate::chain::pacing::client(url))
+                .erased();
             println!("\nSearching the Safe's ENABLED modules on {chain}…");
             let outcome = crate::onboard::discover::discover(&provider, safe, chain, name).await;
             let choice = choose_from_enumeration(&outcome, &mut |q| ask(q));
@@ -1604,12 +1606,12 @@ pub async fn run_quick_setup_cli(argv: &[String]) -> i32 {
     };
     use alloy::providers::Provider as _;
     let reader = alloy::providers::ProviderBuilder::new()
-        .connect_http(url.clone())
+        .connect_client(crate::chain::pacing::client(url.clone()))
         .erased();
     let signed = alloy::providers::ProviderBuilder::new()
         .with_simple_nonce_management()
         .wallet(wallet)
-        .connect_http(url)
+        .connect_client(crate::chain::pacing::client(url))
         .erased();
 
     let chain_id = match alloy::providers::Provider::get_chain_id(&reader).await {

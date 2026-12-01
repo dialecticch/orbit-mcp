@@ -1,0 +1,648 @@
+//! One request pace per RPC endpoint, shared by every provider and client in this process, and
+//! what Orbit does when an endpoint says "too many requests".
+//!
+//! - Every chain-RPC request waits for its endpoint's next slot. Slots are evenly spaced at the
+//!   endpoint's rate, so concurrent callers (a `join_all` of status reads, the poller, a tool) never
+//!   burst past it. A batch takes one slot per request in it.
+//! - The rate is [`DEFAULT_MAX_REQUESTS_PER_SECOND`] for a remote endpoint, none for a loopback one
+//!   (an anvil fork or a test stand-in), and `[rpc_pacing."<host>"] max_requests_per_second` where
+//!   the owner set one.
+//! - "Too many requests" is HTTP 429, or a JSON-RPC error that means the same (see
+//!   [`is_rate_limit_error`]). The endpoint's pace halves (down to a floor) and climbs back a step
+//!   with every answered request. A read waits for `Retry-After`, or an exponential backoff with
+//!   jitter, and asks again, at most [`MAX_RETRIES`] times within [`RETRY_BUDGET`]; past that the
+//!   original error is returned unchanged.
+//! - A request that can change chain state (any `*send*` method, and anything outside the read-only
+//!   `eth_`/`net_`/`web3_` families) is paced but never asked again: a 429 does not prove it was not
+//!   accepted, and the caller's own uncertain-send handling decides what happens next.
+//! - Endpoint URLs carry keys. They are bucket keys in memory only, and are never logged except
+//!   through [`crate::redact::url`].
+
+use alloy::rpc::json_rpc::{RequestPacket, ResponsePacket, ResponsePayload};
+use alloy::transports::{
+    BoxTransport, TransportError, TransportErrorKind, TransportFut, TransportResult,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+use tower::Service;
+
+/// The pace for a remote endpoint with no `[rpc_pacing]` entry. Public endpoints commonly cap
+/// around 10 to 25 requests a second (`mainnet.base.org` says "25/second request limit reached"),
+/// and a paid key is often shared by several processes; 10 stays under the lower common cap with
+/// room left for a second process.
+pub const DEFAULT_MAX_REQUESTS_PER_SECOND: f64 = 10.0;
+
+/// Further tries of a read after a "too many requests" answer.
+pub const MAX_RETRIES: u32 = 4;
+
+/// The most one read waits in total for "too many requests" before the error is returned.
+pub const RETRY_BUDGET: Duration = Duration::from_secs(20);
+
+/// The first backoff when the endpoint names no wait; it doubles per try, up to [`BACKOFF_CAP`].
+/// Unit tests use a short one so a stand-in that stays busy does not slow the suite.
+pub const BACKOFF_BASE: Duration = if cfg!(test) {
+    Duration::from_millis(5)
+} else {
+    Duration::from_millis(250)
+};
+const BACKOFF_CAP: Duration = Duration::from_secs(4);
+
+/// The longest a `Retry-After` holds every other caller of the endpoint. The read that got it
+/// still waits the whole time (within [`RETRY_BUDGET`]); a longer wait is left to the callers that
+/// keep their own cooldown (reference and pinned reads), and the halved pace slows everyone else.
+pub const MAX_SHARED_HOLD: Duration = Duration::from_secs(2);
+
+/// The pace never drops below this share of the configured rate after a "too many requests".
+const FLOOR_SHARE: f64 = 0.125;
+/// Each answered request gives back this share of the configured rate.
+const RECOVERY_SHARE: f64 = 0.0625;
+
+/// `[rpc_pacing."<endpoint>"]`: the most requests a second Orbit sends to that endpoint. The key is
+/// the endpoint's host (`"base-mainnet.example.com"`), its host and port, or its host and the start
+/// of its path; never paste a key into it.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndpointPacing {
+    pub max_requests_per_second: f64,
+}
+
+/// Whether a configured rate is usable (finite and above zero).
+pub fn valid_rate(rate: f64) -> bool {
+    rate.is_finite() && rate > 0.0
+}
+
+/// The key one endpoint's pace is kept under: host, port and path, without scheme, user info,
+/// query or fragment.
+fn endpoint_key(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(u) => {
+            let host = u.host_str().unwrap_or_default().to_ascii_lowercase();
+            let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+            let path = u.path().trim_end_matches('/');
+            format!("{host}{port}{path}")
+        }
+        Err(_) => url.to_string(),
+    }
+}
+
+/// The `[rpc_pacing]` entry that applies to `url`: the longest key that is its host, its host and
+/// port, or a prefix of its host, port and path ending at a `/`.
+pub fn configured_rate(url: &str, pacing: &BTreeMap<String, EndpointPacing>) -> Option<f64> {
+    let parsed = url::Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let full = endpoint_key(url);
+    pacing
+        .iter()
+        .filter(|(k, _)| {
+            let k = k.trim().trim_end_matches('/').to_ascii_lowercase();
+            !k.is_empty()
+                && (k == host
+                    || k == full
+                    || (full.starts_with(&k) && full[k.len()..].starts_with(['/', ':'])))
+        })
+        .max_by_key(|(k, _)| k.len())
+        .map(|(_, p)| p.max_requests_per_second)
+        .filter(|r| valid_rate(*r))
+}
+
+/// The `[rpc_pacing]` section last applied ([`apply_settings`]), for endpoints first used after it
+/// (the built-in reference endpoints, an endpoint a tool is given).
+static CONFIGURED: LazyLock<std::sync::RwLock<BTreeMap<String, EndpointPacing>>> =
+    LazyLock::new(Default::default);
+
+/// The pace an endpoint gets when no rate was set for it directly: its `[rpc_pacing]` entry, else
+/// the default.
+fn default_rate(url: &str) -> Option<f64> {
+    let configured = CONFIGURED.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(rate) = configured_rate(url, &configured) {
+        return Some(rate);
+    }
+    if crate::chain::endpoint_is_local(url) {
+        None
+    } else {
+        Some(DEFAULT_MAX_REQUESTS_PER_SECOND)
+    }
+}
+
+struct State {
+    /// The pace the owner set (or the default); `None` is unpaced.
+    configured: Option<f64>,
+    /// The pace in force now: `configured`, or less after a "too many requests".
+    current: f64,
+    /// When the next slot opens.
+    next_slot: Instant,
+    /// No slot opens before this (the endpoint's `Retry-After`).
+    blocked_until: Option<Instant>,
+    /// "Too many requests" answers seen (tests and diagnostics).
+    rate_limited: u64,
+}
+
+/// One endpoint's pace.
+pub struct Bucket {
+    state: Mutex<State>,
+}
+
+impl Bucket {
+    fn new(configured: Option<f64>) -> Self {
+        Self {
+            state: Mutex::new(State {
+                configured,
+                current: configured.unwrap_or(0.0),
+                next_slot: Instant::now(),
+                blocked_until: None,
+                rate_limited: 0,
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set_configured(&self, rate: Option<f64>) {
+        let mut s = self.lock();
+        if s.configured != rate {
+            s.configured = rate;
+            s.current = rate.unwrap_or(0.0);
+        }
+    }
+
+    /// The pace in force now, `None` when unpaced.
+    pub fn current_rate(&self) -> Option<f64> {
+        let s = self.lock();
+        s.configured.map(|_| s.current)
+    }
+
+    /// The configured pace, `None` when unpaced.
+    pub fn configured_rate(&self) -> Option<f64> {
+        self.lock().configured
+    }
+
+    /// "Too many requests" answers this endpoint gave.
+    pub fn rate_limited_count(&self) -> u64 {
+        self.lock().rate_limited
+    }
+
+    /// Waits for `slots` consecutive slots (one per request in a batch).
+    pub async fn acquire(&self, slots: usize) {
+        let wait = {
+            let mut s = self.lock();
+            let now = Instant::now();
+            let mut start = now;
+            if let Some(b) = s.blocked_until {
+                if b > now {
+                    start = b;
+                } else {
+                    s.blocked_until = None;
+                }
+            }
+            if s.configured.is_some() && s.current > 0.0 {
+                start = start.max(s.next_slot);
+                let step = Duration::from_secs_f64(1.0 / s.current);
+                s.next_slot = start + step * u32::try_from(slots.max(1)).unwrap_or(u32::MAX);
+            }
+            start.saturating_duration_since(now)
+        };
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// The endpoint said "too many requests": slow down, and hold every caller until its
+    /// `Retry-After` when it named one.
+    pub fn on_rate_limited(&self, retry_after: Option<Duration>) {
+        let mut s = self.lock();
+        s.rate_limited += 1;
+        if let Some(rate) = s.configured {
+            s.current = (s.current / 2.0).max(rate * FLOOR_SHARE);
+        }
+        if let Some(d) = retry_after
+            && let Some(until) = Instant::now().checked_add(d.min(MAX_SHARED_HOLD))
+        {
+            s.blocked_until = Some(s.blocked_until.map_or(until, |b| b.max(until)));
+        }
+    }
+
+    /// The endpoint answered: climb back towards the configured pace, a step at a time.
+    pub fn on_answered(&self) {
+        let mut s = self.lock();
+        if let Some(rate) = s.configured
+            && s.current < rate
+        {
+            s.current = (s.current + rate * RECOVERY_SHARE).min(rate);
+        }
+    }
+}
+
+static BUCKETS: LazyLock<Mutex<HashMap<String, Arc<Bucket>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The shared pace for `url`, created at its default rate the first time it is asked for.
+pub fn bucket(url: &str) -> Arc<Bucket> {
+    let key = endpoint_key(url);
+    let mut map = BUCKETS.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(key)
+        .or_insert_with(|| Arc::new(Bucket::new(default_rate(url))))
+        .clone()
+}
+
+/// Sets `url`'s pace: `Some(rate)` requests a second, or `None` for its `[rpc_pacing]` entry or the
+/// default.
+pub fn set_max_requests_per_second(url: &str, rate: Option<f64>) {
+    let rate = match rate {
+        Some(r) if valid_rate(r) => Some(r),
+        _ => default_rate(url),
+    };
+    bucket(url).set_configured(rate);
+}
+
+/// Applies `[rpc_pacing]` to every endpoint `settings` names, and keeps it for endpoints first used
+/// later. Called on every load and reload.
+pub fn apply_settings(settings: &crate::settings::Settings) {
+    *CONFIGURED.write().unwrap_or_else(|e| e.into_inner()) = settings.rpc_pacing.clone();
+    let urls = settings
+        .rpc_urls
+        .values()
+        .flat_map(|e| e.list())
+        .chain(settings.dev_rpc_urls.values().cloned());
+    for url in urls {
+        set_max_requests_per_second(&url, configured_rate(&url, &settings.rpc_pacing));
+    }
+}
+
+/// JSON-RPC error codes that mean "slow down": EIP-1474's -32005 "limit exceeded", and -32007,
+/// which `mainnet.base.org` sends with "25/second request limit reached". No contract can choose a
+/// JSON-RPC error code, so a code is trusted on any method.
+pub const RATE_LIMIT_CODES: [i64; 2] = [-32005, -32007];
+
+/// The code `base.drpc.org` sends with "You reached Public endpoint rate limit".
+const DRPC_RATE_LIMIT_CODE: i64 = 15;
+
+/// Whole provider phrases for "slow down", trusted only on methods whose error cannot carry a
+/// contract's revert reason.
+const RATE_LIMIT_PHRASES: [&str; 3] = [
+    "rate limit exceeded",
+    "too many requests",
+    "request limit reached",
+];
+
+/// Methods whose error text a contract can never write.
+const NO_REVERT_TEXT: [&str; 5] = [
+    "eth_chainId",
+    "eth_blockNumber",
+    "eth_getBlockByNumber",
+    "eth_getCode",
+    "eth_getTransactionReceipt",
+];
+
+/// Whether a JSON-RPC error answering `method` is a "slow down". An error with `data` (where a
+/// revert reason travels) never is; a known code is; message words count only on methods a
+/// contract cannot answer, with a server-error code (-32000..=-32099).
+pub fn is_rate_limit_error(method: &str, code: i64, message: &str, has_data: bool) -> bool {
+    if has_data {
+        return false;
+    }
+    if RATE_LIMIT_CODES.contains(&code) {
+        return true;
+    }
+    if !NO_REVERT_TEXT.contains(&method) {
+        return false;
+    }
+    let message = message.to_ascii_lowercase();
+    if code == DRPC_RATE_LIMIT_CODE && message.contains("rate limit") {
+        return true;
+    }
+    if !(-32099..=-32000).contains(&code) {
+        return false;
+    }
+    RATE_LIMIT_PHRASES.iter().any(|p| message.contains(p))
+}
+
+/// Whether every request in `req` may be asked again: read-only families, nothing that sends.
+pub fn retryable(req: &RequestPacket) -> bool {
+    req.method_names().all(|m| {
+        let lower = m.to_ascii_lowercase();
+        (lower.starts_with("eth_") || lower.starts_with("net_") || lower.starts_with("web3_"))
+            && !lower.contains("send")
+    })
+}
+
+/// Whether an answer says "too many requests".
+fn says_rate_limited(req: &RequestPacket, res: &TransportResult<ResponsePacket>) -> bool {
+    match res {
+        Ok(packet) => {
+            let methods: HashMap<String, &str> = req
+                .requests()
+                .iter()
+                .map(|r| (r.id().to_string(), r.method()))
+                .collect();
+            packet.responses().iter().any(|r| match &r.payload {
+                ResponsePayload::Failure(e) => {
+                    let method = methods.get(&r.id.to_string()).copied().unwrap_or("");
+                    is_rate_limit_error(method, e.code, &e.message, e.data.is_some())
+                }
+                ResponsePayload::Success(_) => false,
+            })
+        }
+        Err(alloy::transports::RpcError::Transport(TransportErrorKind::HttpError(h))) => {
+            h.status == 429
+        }
+        Err(e) => crate::chain::hedge::cannot_answer_error(e).is_some_and(|c| {
+            c.refusals.iter().any(|(_, _, why)| {
+                let lower = why.to_ascii_lowercase();
+                RATE_LIMIT_CODES
+                    .iter()
+                    .any(|code| lower.contains(&format!("json-rpc {code}:")))
+                    || lower.contains("rate limit")
+                    || RATE_LIMIT_PHRASES.iter().any(|p| lower.contains(p))
+            })
+        }),
+    }
+}
+
+/// A small, unseeded-enough jitter source (no `rand` in the read-only build).
+fn jitter_unit() -> f64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = SEQ.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed) ^ nanos;
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    (x >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// The wait before try `attempt + 1` when the endpoint named none: doubling from
+/// [`BACKOFF_BASE`], capped, with jitter over its upper half.
+pub fn backoff(attempt: u32) -> Duration {
+    let full = BACKOFF_BASE
+        .saturating_mul(1u32.checked_shl(attempt).unwrap_or(u32::MAX))
+        .min(BACKOFF_CAP);
+    full.mul_f64(0.5 + 0.5 * jitter_unit())
+}
+
+/// Sends `req` through `attempt` at the pace of `buckets`, and asks again after a "too many
+/// requests" while that is safe and within the budget. The last answer is returned unchanged.
+async fn paced<F, Fut>(
+    buckets: &[Arc<Bucket>],
+    req: RequestPacket,
+    mut attempt: F,
+) -> TransportResult<ResponsePacket>
+where
+    F: FnMut(RequestPacket) -> Fut,
+    Fut: std::future::Future<Output = (TransportResult<ResponsePacket>, Option<Duration>)>,
+{
+    let slots = req.len().max(1);
+    let may_retry = retryable(&req);
+    let mut tries = 0u32;
+    let mut waited = Duration::ZERO;
+    loop {
+        for b in buckets {
+            b.acquire(slots).await;
+        }
+        let (res, retry_after) = attempt(req.clone()).await;
+        if !says_rate_limited(&req, &res) {
+            for b in buckets {
+                b.on_answered();
+            }
+            return res;
+        }
+        for b in buckets {
+            b.on_rate_limited(retry_after);
+        }
+        if !may_retry || tries >= MAX_RETRIES {
+            return res;
+        }
+        let wait = retry_after.unwrap_or_else(|| backoff(tries));
+        if waited + wait > RETRY_BUDGET {
+            return res;
+        }
+        tracing::debug!(
+            try_number = tries + 1,
+            wait_ms = wait.as_millis() as u64,
+            "an RPC endpoint asked Orbit to slow down; asking again"
+        );
+        waited += wait;
+        tries += 1;
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// The `Retry-After` an endpoint sent, in seconds (the HTTP-date form is not used by JSON-RPC
+/// endpoints and is ignored).
+pub fn retry_after_header(
+    headers: &alloy::transports::http::reqwest::header::HeaderMap,
+) -> Option<Duration> {
+    let v = headers
+        .get(alloy::transports::http::reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    let secs: f64 = v.parse().ok()?;
+    (secs.is_finite() && secs >= 0.0).then(|| Duration::from_secs_f64(secs))
+}
+
+/// A JSON-RPC-over-HTTP transport for one endpoint, at that endpoint's shared pace. It sends
+/// exactly what alloy's own HTTP transport sends and maps answers the same way; unlike it, it sees
+/// `Retry-After`.
+#[derive(Clone)]
+pub struct PacedHttp {
+    client: alloy::transports::http::reqwest::Client,
+    url: url::Url,
+    bucket: Arc<Bucket>,
+}
+
+impl std::fmt::Debug for PacedHttp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PacedHttp")
+            .field("endpoint", &crate::redact::url(self.url.as_str()))
+            .finish()
+    }
+}
+
+impl PacedHttp {
+    pub fn new(client: alloy::transports::http::reqwest::Client, url: url::Url) -> Self {
+        let bucket = bucket(url.as_str());
+        Self {
+            client,
+            url,
+            bucket,
+        }
+    }
+
+    async fn post_once(
+        client: alloy::transports::http::reqwest::Client,
+        url: url::Url,
+        req: RequestPacket,
+    ) -> (TransportResult<ResponsePacket>, Option<Duration>) {
+        let sent = client
+            .post(url)
+            .json(&req)
+            .headers(req.headers())
+            .send()
+            .await;
+        let resp = match sent {
+            Ok(r) => r,
+            Err(e) => return (Err(TransportErrorKind::custom(e)), None),
+        };
+        let status = resp.status();
+        let wait = retry_after_header(resp.headers());
+        let body = match resp.bytes().await {
+            Ok(b) => b,
+            Err(e) => return (Err(TransportErrorKind::custom(e)), wait),
+        };
+        if !status.is_success() {
+            return (
+                Err(TransportErrorKind::http_error(
+                    status.as_u16(),
+                    String::from_utf8_lossy(&body).into_owned(),
+                )),
+                wait,
+            );
+        }
+        (
+            serde_json::from_slice(&body)
+                .map_err(|err| TransportError::deser_err(err, String::from_utf8_lossy(&body))),
+            wait,
+        )
+    }
+}
+
+impl Service<RequestPacket> for PacedHttp {
+    type Response = ResponsePacket;
+    type Error = TransportError;
+    type Future = TransportFut<'static>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: RequestPacket) -> Self::Future {
+        let this = self.clone();
+        Box::pin(async move {
+            let buckets = [this.bucket.clone()];
+            paced(&buckets, req, |r| {
+                Self::post_once(this.client.clone(), this.url.clone(), r)
+            })
+            .await
+        })
+    }
+}
+
+/// An existing transport (a failover set) put at the pace of every endpoint it reaches: a hedged
+/// read asks all of them at once, so it takes a slot from each.
+#[derive(Clone)]
+pub struct Paced {
+    inner: BoxTransport,
+    buckets: Arc<[Arc<Bucket>]>,
+}
+
+impl std::fmt::Debug for Paced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Paced")
+            .field("endpoints", &self.buckets.len())
+            .finish()
+    }
+}
+
+impl Paced {
+    pub fn new(inner: BoxTransport, urls: &[String]) -> Self {
+        Self {
+            inner,
+            buckets: urls.iter().map(|u| bucket(u)).collect(),
+        }
+    }
+}
+
+impl Service<RequestPacket> for Paced {
+    type Response = ResponsePacket;
+    type Error = TransportError;
+    type Future = TransportFut<'static>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: RequestPacket) -> Self::Future {
+        let this = self.clone();
+        Box::pin(async move {
+            paced(&this.buckets, req, |r| {
+                let mut inner = this.inner.clone();
+                async move { (inner.call(r).await, None) }
+            })
+            .await
+        })
+    }
+}
+
+/// An RPC client for one endpoint at its shared pace, as `connect_http` would build it (a default
+/// HTTP client, local-or-not guessed from the URL).
+pub fn client(url: url::Url) -> alloy::rpc::client::RpcClient {
+    let local = alloy::transports::utils::guess_local_url(url.as_str());
+    alloy::rpc::client::RpcClient::new(
+        PacedHttp::new(alloy::transports::http::reqwest::Client::new(), url),
+        local,
+    )
+}
+
+/// An RPC client for one endpoint at its shared pace, with Orbit's process-wide 30 s request
+/// deadline ([`crate::chain::provider::http_client`]).
+pub fn timed_client(url: url::Url) -> alloy::rpc::client::RpcClient {
+    let http = crate::chain::provider::http_client().unwrap_or_default();
+    alloy::rpc::client::RpcClient::new(PacedHttp::new(http, url), false)
+}
+
+/// `provider` (built by makinax from `urls`) with the same failover and receipt cadence, at the
+/// shared pace of every endpoint in `urls`. A single endpoint gets [`PacedHttp`] over the same
+/// timed HTTP client (so `Retry-After` is seen); a failover set keeps makinax's own transport,
+/// wrapped in [`Paced`].
+pub fn pace_provider(
+    provider: &crate::chain::RootProvider,
+    urls: &[String],
+) -> crate::chain::RootProvider {
+    use alloy::providers::{Provider as _, ProviderBuilder};
+    let poll = provider.client().poll_interval();
+    let client = match urls {
+        [one] => match one.parse::<url::Url>() {
+            Ok(u) => {
+                let http = crate::chain::provider::http_client().unwrap_or_default();
+                alloy::rpc::client::RpcClient::new(PacedHttp::new(http, u), false)
+            }
+            Err(_) => alloy::rpc::client::RpcClient::new(
+                Paced::new(provider.client().transport().clone(), urls),
+                false,
+            ),
+        },
+        _ => alloy::rpc::client::RpcClient::new(
+            Paced::new(provider.client().transport().clone(), urls),
+            false,
+        ),
+    }
+    .with_poll_interval(poll);
+    ProviderBuilder::new().connect_client(client).erased()
+}
+
+/// For a plain JSON-RPC POST made outside alloy: waits for `url`'s slot.
+pub async fn wait_turn(url: &str) {
+    bucket(url).acquire(1).await;
+}
+
+/// For a plain JSON-RPC POST made outside alloy: the endpoint said "too many requests".
+pub fn note_rate_limited(url: &str, retry_after: Option<Duration>) {
+    bucket(url).on_rate_limited(retry_after);
+}
+
+/// For a plain JSON-RPC POST made outside alloy: the endpoint answered.
+pub fn note_answered(url: &str) {
+    bucket(url).on_answered();
+}
+
+#[cfg(test)]
+#[path = "pacing_tests.rs"]
+mod tests;

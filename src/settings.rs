@@ -63,6 +63,11 @@ pub struct Settings {
     /// Tenderly simulation.
     #[serde(default)]
     pub dev_rpc_urls: BTreeMap<String, String>,
+    /// `[rpc_pacing."<host>"] max_requests_per_second = N`: the most requests a second Orbit sends to
+    /// that endpoint (its host, host and port, or host and the start of its path; never a key).
+    /// Absent, a remote endpoint gets [`crate::chain::pacing::DEFAULT_MAX_REQUESTS_PER_SECOND`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rpc_pacing: BTreeMap<String, crate::chain::pacing::EndpointPacing>,
     pub tenderly: Option<TenderlyConfig>,
     #[serde(default)]
     pub bridges: BridgesConfig,
@@ -759,6 +764,15 @@ impl Settings {
                 return Err(Error::Config(format!(
                     "machine `{}` references chain `{}` but no [rpc_urls.{}] is set",
                     name, m.chain, m.chain
+                )));
+            }
+        }
+
+        for (endpoint, pacing) in &self.rpc_pacing {
+            if !crate::chain::pacing::valid_rate(pacing.max_requests_per_second) {
+                return Err(Error::Config(format!(
+                    "[rpc_pacing.\"{}\"] max_requests_per_second must be a number above zero",
+                    crate::redact::url(endpoint)
                 )));
             }
         }

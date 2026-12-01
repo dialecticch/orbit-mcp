@@ -187,7 +187,7 @@ pub async fn sign(
     nonce: u64,
 ) -> Result<Attempt> {
     crate::gas_top_up::refuse_native_to_core_system(tx.chain_id, tx.to, tx.value)?;
-    let transport = alloy::transports::http::ReqwestTransport::with_client(
+    let transport = crate::chain::pacing::PacedHttp::new(
         crate::chain::provider::http_client().map_err(|_| "Signing transport unavailable")?,
         endpoint.parse().map_err(|_| "Signing RPC invalid")?,
     );

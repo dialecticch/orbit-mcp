@@ -15,6 +15,7 @@ pub async fn verify_is_fork(url: &str) -> Result<(), String> {
         .map_err(|_| refused())?;
     for method in FORK_METHODS {
         let body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":method,"params":[]});
+        crate::chain::pacing::wait_turn(url).await;
         let Ok(resp) = client
             .post(url)
             .header("content-type", "application/json")

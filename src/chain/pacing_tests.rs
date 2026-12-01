@@ -1,0 +1,535 @@
+//! Pacing and "too many requests" handling against a local stand-in endpoint.
+
+use super::*;
+use alloy::primitives::{Address, Bytes};
+use alloy::providers::Provider as _;
+use axum::{Json, http::StatusCode, response::IntoResponse as _};
+use std::sync::Mutex as StdMutex;
+
+/// How the stand-in answers.
+#[derive(Default)]
+struct Stub {
+    /// Answer this many requests "too many requests" before serving.
+    busy_for: usize,
+    /// Answer "too many requests" as HTTP 200 + JSON-RPC -32007 instead of HTTP 429.
+    rpc_error: bool,
+    /// The `Retry-After` (seconds) sent with each HTTP 429.
+    retry_after_s: Option<u64>,
+    /// A hard limit: more than this many requests in any one second get HTTP 429.
+    hard_limit_per_s: Option<usize>,
+    /// When each request arrived (a batch counts once per request in it).
+    arrivals: Vec<Instant>,
+    /// `eth_sendRawTransaction` requests received.
+    sends: usize,
+    /// "Too many requests" answers given.
+    refused: usize,
+}
+
+type Shared = Arc<StdMutex<Stub>>;
+
+fn answer(method: &str) -> serde_json::Value {
+    match method {
+        "eth_chainId" => "0x2105".into(),
+        "eth_blockNumber" => "0x10".into(),
+        "eth_getBalance" => "0x1".into(),
+        "eth_getCode" => "0x".into(),
+        "eth_gasPrice" => "0x1".into(),
+        "eth_sendRawTransaction" => format!("0x{}", "ab".repeat(32)).into(),
+        _ => serde_json::Value::Null,
+    }
+}
+
+async fn handle(
+    axum::extract::State(stub): axum::extract::State<Shared>,
+    Json(body): Json<serde_json::Value>,
+) -> axum::response::Response {
+    let reqs: Vec<serde_json::Value> = match &body {
+        serde_json::Value::Array(a) => a.clone(),
+        one => vec![one.clone()],
+    };
+    let mut s = stub.lock().unwrap();
+    let now = Instant::now();
+    for r in &reqs {
+        s.arrivals.push(now);
+        if r["method"] == "eth_sendRawTransaction" {
+            s.sends += 1;
+        }
+    }
+    let over_hard_limit = s.hard_limit_per_s.is_some_and(|limit| {
+        s.arrivals
+            .iter()
+            .filter(|t| now.duration_since(**t) < Duration::from_secs(1))
+            .count()
+            > limit
+    });
+    let busy = if s.busy_for > 0 {
+        s.busy_for -= 1;
+        true
+    } else {
+        over_hard_limit
+    };
+    if busy {
+        s.refused += 1;
+        if s.rpc_error {
+            let id = reqs.first().map(|r| r["id"].clone()).unwrap_or_default();
+            return Json(serde_json::json!({"jsonrpc":"2.0","id":id,"error":{
+                "code":-32007,"message":"25/second request limit reached"}}))
+            .into_response();
+        }
+        let mut resp = (StatusCode::TOO_MANY_REQUESTS, "Too Many Requests").into_response();
+        if let Some(secs) = s.retry_after_s {
+            resp.headers_mut()
+                .insert("retry-after", secs.to_string().parse().unwrap());
+        }
+        return resp;
+    }
+    let out: Vec<serde_json::Value> = reqs
+        .iter()
+        .map(|r| {
+            serde_json::json!({"jsonrpc":"2.0","id":r["id"].clone(),
+                "result": answer(r["method"].as_str().unwrap_or_default())})
+        })
+        .collect();
+    match body {
+        serde_json::Value::Array(_) => Json(serde_json::Value::Array(out)).into_response(),
+        _ => Json(out.into_iter().next().unwrap()).into_response(),
+    }
+}
+
+async fn serve(stub: Stub) -> (String, Shared) {
+    let shared: Shared = Arc::new(StdMutex::new(stub));
+    let app = axum::Router::new()
+        .route("/", axum::routing::post(handle))
+        .with_state(shared.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}/"), shared)
+}
+
+/// The most requests that arrived within any one second.
+fn busiest_second(arrivals: &[Instant]) -> usize {
+    let mut sorted = arrivals.to_vec();
+    sorted.sort();
+    (0..sorted.len())
+        .map(|i| {
+            sorted[i..]
+                .iter()
+                .take_while(|t| t.duration_since(sorted[i]) < Duration::from_secs(1))
+                .count()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn provider(url: &str) -> crate::chain::RootProvider {
+    crate::chain::provider_from_endpoints(&[url.to_string()], "test").unwrap()
+}
+
+// --- the limiter itself ---
+
+#[test]
+fn a_remote_endpoint_is_paced_at_the_default_and_a_loopback_one_is_not() {
+    let remote = bucket("https://pacing-default.example/v1/secret-key");
+    assert_eq!(
+        remote.configured_rate(),
+        Some(DEFAULT_MAX_REQUESTS_PER_SECOND)
+    );
+    assert_eq!(bucket("http://127.0.0.1:9/").configured_rate(), None);
+    assert_eq!(bucket("http://localhost:9/").configured_rate(), None);
+}
+
+#[test]
+fn one_endpoint_shares_one_pace_whatever_the_query_or_trailing_slash() {
+    let a = bucket("https://shared-pace.example/v2/k?x=1");
+    let b = bucket("https://shared-pace.example/v2/k/");
+    assert!(Arc::ptr_eq(&a, &b));
+    let other_key = bucket("https://shared-pace.example/v2/other");
+    assert!(!Arc::ptr_eq(&a, &other_key));
+}
+
+#[test]
+fn a_configured_rate_matches_by_host_port_or_path_prefix_longest_first() {
+    let mut pacing = BTreeMap::new();
+    let p = |r| EndpointPacing {
+        max_requests_per_second: r,
+    };
+    pacing.insert("rpc.example.com".to_string(), p(25.0));
+    pacing.insert("rpc.example.com/base".to_string(), p(40.0));
+    pacing.insert("127.0.0.1:8545".to_string(), p(1000.0));
+    pacing.insert("broken.example".to_string(), p(0.0));
+    assert_eq!(
+        configured_rate("https://rpc.example.com/eth/KEY", &pacing),
+        Some(25.0)
+    );
+    assert_eq!(
+        configured_rate("https://rpc.example.com/base/KEY", &pacing),
+        Some(40.0)
+    );
+    assert_eq!(
+        configured_rate("https://rpc.example.com/basement/KEY", &pacing),
+        Some(25.0),
+        "a path prefix ends at a segment"
+    );
+    assert_eq!(
+        configured_rate("http://127.0.0.1:8545", &pacing),
+        Some(1000.0)
+    );
+    assert_eq!(configured_rate("http://127.0.0.1:8546", &pacing), None);
+    assert_eq!(configured_rate("https://other.example/", &pacing), None);
+    assert_eq!(
+        configured_rate("https://broken.example/", &pacing),
+        None,
+        "an unusable rate is not applied"
+    );
+}
+
+#[test]
+fn a_too_many_requests_slows_the_endpoint_and_answers_bring_it_back_gradually() {
+    let b = Bucket::new(Some(16.0));
+    b.on_rate_limited(None);
+    assert_eq!(b.current_rate(), Some(8.0));
+    b.on_rate_limited(None);
+    b.on_rate_limited(None);
+    b.on_rate_limited(None);
+    assert_eq!(b.current_rate(), Some(2.0), "floored at an eighth");
+    b.on_answered();
+    assert_eq!(
+        b.current_rate(),
+        Some(3.0),
+        "one step back, not all the way"
+    );
+    for _ in 0..100 {
+        b.on_answered();
+    }
+    assert_eq!(
+        b.current_rate(),
+        Some(16.0),
+        "never above the configured pace"
+    );
+}
+
+#[tokio::test]
+async fn a_retry_after_holds_every_caller_of_that_endpoint() {
+    let b = Bucket::new(None);
+    b.on_rate_limited(Some(Duration::from_millis(300)));
+    let started = Instant::now();
+    b.acquire(1).await;
+    assert!(started.elapsed() >= Duration::from_millis(290));
+}
+
+#[test]
+fn only_read_only_requests_may_be_asked_again() {
+    use alloy::rpc::json_rpc::{Request, SerializedRequest};
+    let packet = |method: &'static str| {
+        let r: SerializedRequest = Request::new(method, 1u64.into(), ()).try_into().unwrap();
+        RequestPacket::Single(r)
+    };
+    assert!(retryable(&packet("eth_call")));
+    assert!(retryable(&packet("eth_getBlockByNumber")));
+    assert!(!retryable(&packet("eth_sendRawTransaction")));
+    assert!(!retryable(&packet("eth_sendRawTransactionSync")));
+    assert!(!retryable(&packet("eth_sendTransaction")));
+    assert!(!retryable(&packet("anvil_setBalance")));
+    assert!(!retryable(&packet("evm_mine")));
+}
+
+#[test]
+fn a_rate_limit_answer_is_told_apart_from_a_revert() {
+    assert!(is_rate_limit_error(
+        "eth_call",
+        -32007,
+        "25/second request limit reached",
+        false
+    ));
+    assert!(is_rate_limit_error(
+        "eth_getBalance",
+        -32005,
+        "limit exceeded",
+        false
+    ));
+    assert!(is_rate_limit_error(
+        "eth_blockNumber",
+        -32000,
+        "Too Many Requests",
+        false
+    ));
+    // A revert reason never reads as a rate limit.
+    assert!(!is_rate_limit_error(
+        "eth_call",
+        -32000,
+        "execution reverted: too many requests",
+        false
+    ));
+    assert!(!is_rate_limit_error(
+        "eth_call",
+        3,
+        "execution reverted",
+        true
+    ));
+    assert!(!is_rate_limit_error("eth_call", -32005, "x", true));
+}
+
+// --- against the stand-in ---
+
+#[tokio::test]
+async fn a_read_answered_429_without_retry_after_succeeds_within_the_same_step() {
+    let (url, stub) = serve(Stub {
+        busy_for: 2,
+        ..Stub::default()
+    })
+    .await;
+    assert_eq!(provider(&url).get_block_number().await.unwrap(), 16);
+    let s = stub.lock().unwrap();
+    assert_eq!(s.refused, 2);
+    assert_eq!(s.arrivals.len(), 3);
+}
+
+#[tokio::test]
+async fn a_read_answered_429_waits_for_the_endpoints_retry_after() {
+    let (url, stub) = serve(Stub {
+        busy_for: 1,
+        retry_after_s: Some(1),
+        ..Stub::default()
+    })
+    .await;
+    let started = Instant::now();
+    assert_eq!(provider(&url).get_block_number().await.unwrap(), 16);
+    assert!(
+        started.elapsed() >= Duration::from_millis(950),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(stub.lock().unwrap().arrivals.len(), 2);
+}
+
+#[tokio::test]
+async fn a_jsonrpc_rate_limit_answer_is_asked_again() {
+    let (url, stub) = serve(Stub {
+        busy_for: 2,
+        rpc_error: true,
+        ..Stub::default()
+    })
+    .await;
+    assert_eq!(
+        provider(&url)
+            .get_balance(Address::ZERO)
+            .await
+            .unwrap()
+            .to::<u64>(),
+        1
+    );
+    assert_eq!(stub.lock().unwrap().arrivals.len(), 3);
+}
+
+#[tokio::test]
+async fn a_read_still_busy_after_its_retries_surfaces_the_endpoints_own_error() {
+    let (url, stub) = serve(Stub {
+        busy_for: usize::MAX,
+        ..Stub::default()
+    })
+    .await;
+    let err = provider(&url).get_block_number().await.unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            alloy::transports::RpcError::Transport(TransportErrorKind::HttpError(h)) if h.status == 429
+        ),
+        "{err}"
+    );
+    assert_eq!(
+        stub.lock().unwrap().arrivals.len(),
+        1 + MAX_RETRIES as usize
+    );
+}
+
+#[tokio::test]
+async fn a_send_answered_429_is_never_sent_again() {
+    for rpc_error in [false, true] {
+        let (url, stub) = serve(Stub {
+            busy_for: 1,
+            rpc_error,
+            ..Stub::default()
+        })
+        .await;
+        let p = provider(&url);
+        let raw = Bytes::from_static(&[0x02, 0xf8, 0x01]);
+        let sent = p.send_raw_transaction(&raw).await;
+        assert!(sent.is_err(), "rpc_error={rpc_error}");
+        assert_eq!(stub.lock().unwrap().sends, 1, "rpc_error={rpc_error}");
+        // The next read on the same endpoint still works.
+        assert_eq!(p.get_block_number().await.unwrap(), 16);
+    }
+}
+
+#[tokio::test]
+async fn concurrent_callers_stay_under_the_configured_rate() {
+    let (url, stub) = serve(Stub::default()).await;
+    set_max_requests_per_second(&url, Some(20.0));
+    // Separate providers to the same endpoint share one pace.
+    let providers: Vec<_> = (0..4).map(|_| provider(&url)).collect();
+    let started = Instant::now();
+    let reads = (0..40).map(|i| {
+        let p = providers[i % providers.len()].clone();
+        async move { p.get_block_number().await }
+    });
+    for r in futures::future::join_all(reads).await {
+        r.unwrap();
+    }
+    let elapsed = started.elapsed();
+    let s = stub.lock().unwrap();
+    assert_eq!(s.arrivals.len(), 40);
+    let busiest = busiest_second(&s.arrivals);
+    assert!(busiest <= 21, "{busiest} requests in one second");
+    assert!(elapsed >= Duration::from_millis(1900), "{elapsed:?}");
+}
+
+#[tokio::test]
+async fn parallel_status_reads_against_a_hard_limited_endpoint_surface_no_429() {
+    let (url, stub) = serve(Stub {
+        hard_limit_per_s: Some(20),
+        ..Stub::default()
+    })
+    .await;
+    let port = url
+        .trim_end_matches('/')
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .to_string();
+    let toml = format!(
+        "[rpc_urls]\nbase = \"{url}\"\n\n[rpc_pacing.\"127.0.0.1:{port}\"]\nmax_requests_per_second = 15\n"
+    );
+    let settings: crate::settings::Settings = toml::from_str(&toml).unwrap();
+    use crate::chain::ProvidersExt as _;
+    let providers = crate::chain::Providers::from_settings(&settings)
+        .await
+        .unwrap();
+    assert_eq!(bucket(&url).configured_rate(), Some(15.0));
+    // Eight "status reads" at once, each fanning out three reads.
+    let status = |p: crate::chain::RootProvider| async move {
+        let (head, balance, code) = tokio::join!(
+            p.get_block_number(),
+            p.get_balance(Address::ZERO),
+            p.get_code_at(Address::ZERO)
+        );
+        (head.is_ok(), balance.is_ok(), code.is_ok())
+    };
+    let all =
+        futures::future::join_all((0..8).map(|_| status(providers.get("base").unwrap().clone())))
+            .await;
+    assert!(all.iter().all(|r| *r == (true, true, true)), "{all:?}");
+    let s = stub.lock().unwrap();
+    assert_eq!(s.refused, 0, "the pace, not the retries, kept it under");
+    assert_eq!(s.arrivals.len(), 24);
+}
+
+// --- failover lists behave as before ---
+
+#[tokio::test]
+async fn a_failover_list_still_answers_from_the_next_endpoint() {
+    let (good, _) = serve(Stub::default()).await;
+    let dead = "http://127.0.0.1:1/".to_string();
+    let p = crate::chain::provider_from_endpoints(&[dead, good], "test").unwrap();
+    assert_eq!(p.get_block_number().await.unwrap(), 16);
+}
+
+#[tokio::test]
+async fn a_failover_list_skips_a_rate_limited_endpoint_without_waiting() {
+    let (busy, busy_stub) = serve(Stub {
+        busy_for: usize::MAX,
+        ..Stub::default()
+    })
+    .await;
+    let (good, _) = serve(Stub::default()).await;
+    let p = crate::chain::provider_from_endpoints(&[busy, good], "test").unwrap();
+    assert_eq!(p.get_block_number().await.unwrap(), 16);
+    assert_eq!(busy_stub.lock().unwrap().arrivals.len(), 1);
+}
+
+#[tokio::test]
+async fn a_failover_list_where_every_endpoint_is_busy_is_asked_again() {
+    let (a, a_stub) = serve(Stub {
+        busy_for: 1,
+        ..Stub::default()
+    })
+    .await;
+    let (b, b_stub) = serve(Stub {
+        busy_for: 1,
+        ..Stub::default()
+    })
+    .await;
+    let p = crate::chain::provider_from_endpoints(&[a, b], "test").unwrap();
+    assert_eq!(p.get_block_number().await.unwrap(), 16);
+    assert_eq!(a_stub.lock().unwrap().refused, 1);
+    assert_eq!(b_stub.lock().unwrap().refused, 1);
+}
+
+#[tokio::test]
+async fn providers_keep_makinax_errors_and_endpoint_lists() {
+    let (url, _) = serve(Stub::default()).await;
+    let toml = format!("[rpc_urls]\nbase = [\"{url}\", \"http://127.0.0.1:1/\"]\n");
+    let settings: crate::settings::Settings = toml::from_str(&toml).unwrap();
+    use crate::chain::ProvidersExt as _;
+    let providers = crate::chain::Providers::from_settings(&settings)
+        .await
+        .unwrap();
+    assert_eq!(providers.endpoints("base").unwrap().len(), 2);
+    let unpaced = providers.makinax();
+    assert_eq!(
+        providers.get("nowhere").err().unwrap().to_string(),
+        unpaced.get("nowhere").err().unwrap().to_string()
+    );
+    assert_eq!(
+        providers
+            .url_for_mode("base", crate::chain::ProviderMode::Mainnet)
+            .unwrap(),
+        url
+    );
+}
+
+#[test]
+fn the_config_field_loads_and_an_unusable_rate_refuses_the_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let load = |pacing: &str| {
+        std::fs::write(
+            &path,
+            format!("[rpc_urls]\nbase = \"https://base.example.com/v2/KEY\"\n\n{pacing}"),
+        )
+        .unwrap();
+        crate::settings::Settings::load_allowing_no_safes_from(&path)
+    };
+    let s = load("[rpc_pacing.\"base.example.com\"]\nmax_requests_per_second = 25\n").unwrap();
+    assert_eq!(
+        s.rpc_pacing.get("base.example.com"),
+        Some(&EndpointPacing {
+            max_requests_per_second: 25.0
+        })
+    );
+    assert_eq!(
+        configured_rate("https://base.example.com/v2/KEY", &s.rpc_pacing),
+        Some(25.0)
+    );
+    let err = load("[rpc_pacing.\"base.example.com\"]\nmax_requests_per_second = 0\n")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("max_requests_per_second"), "{err}");
+    assert!(
+        load("[rpc_pacing.\"base.example.com\"]\nmax_requests_per_seconds = 5\n").is_err(),
+        "a misspelt field is refused"
+    );
+}
+
+#[test]
+fn a_long_retry_after_holds_other_callers_only_briefly() {
+    let b = Bucket::new(Some(10.0));
+    b.on_rate_limited(Some(Duration::from_secs(60)));
+    let held = b
+        .lock()
+        .blocked_until
+        .unwrap()
+        .saturating_duration_since(Instant::now());
+    assert!(held <= MAX_SHARED_HOLD, "{held:?}");
+    assert!(held > Duration::ZERO);
+}

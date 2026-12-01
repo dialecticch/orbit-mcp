@@ -4865,7 +4865,9 @@ impl Service {
                 let ident = match p.rpc.parse::<reqwest::Url>() {
                     Ok(url) => {
                         use alloy::providers::{Provider as _, ProviderBuilder};
-                        let provider = ProviderBuilder::new().connect_http(url).erased();
+                        let provider = ProviderBuilder::new()
+                            .connect_client(crate::chain::pacing::client(url))
+                            .erased();
                         sc::identify_module(&provider, safe, &p.chain, &name, p.module).await
                     }
                     Err(e) => sc::ModuleIdentification {
@@ -4964,7 +4966,9 @@ impl Service {
             let ident = match p.rpc.parse::<reqwest::Url>() {
                 Ok(url) => {
                     use alloy::providers::{Provider as _, ProviderBuilder};
-                    let provider = ProviderBuilder::new().connect_http(url).erased();
+                    let provider = ProviderBuilder::new()
+                        .connect_client(crate::chain::pacing::client(url))
+                        .erased();
                     sc::identify_module(&provider, safe, &p.chain, &name, p.module).await
                 }
                 Err(e) => sc::ModuleIdentification {

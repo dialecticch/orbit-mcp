@@ -66,7 +66,7 @@ async fn upstream_answers(
     let Ok(url) = source.parse() else {
         return Err("fork endpoint: the network address for this chain is not usable".into());
     };
-    let provider = ProviderBuilder::new().connect_http(url);
+    let provider = ProviderBuilder::new().connect_client(crate::chain::pacing::client(url));
     match tokio::time::timeout(deadline, provider.get_chain_id()).await {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(_)) | Err(_) => Err(format!(
@@ -190,7 +190,7 @@ async fn revert(url: &str, checkpoint: &str) -> bool {
         return false;
     };
     ProviderBuilder::new()
-        .connect_http(url)
+        .connect_client(crate::chain::pacing::client(url))
         .raw_request::<_, bool>("evm_revert".into(), (checkpoint.to_string(),))
         .await
         .unwrap_or(false)

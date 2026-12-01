@@ -784,7 +784,9 @@ impl Service {
         .map_err(err)?;
         let result = async {
             let provider = alloy::providers::ProviderBuilder::new()
-                .connect_http(session.url().parse().map_err(err)?)
+                .connect_client(crate::chain::pacing::client(
+                    session.url().parse().map_err(err)?,
+                ))
                 .erased();
             checkout::assert_baseline_on_provider(&provider, &plan)
                 .await

@@ -2832,9 +2832,14 @@ impl Service {
                     if let Some(plan) = &checkout_plan {
                         use alloy::providers::Provider as _;
                         let fp = alloy::providers::ProviderBuilder::new()
-                            .connect_http(session.url().parse().map_err(|_| {
-                                audit_error(McpError::internal_error("Fork endpoint invalid", None))
-                            })?)
+                            .connect_client(crate::chain::pacing::client(
+                                session.url().parse().map_err(|_| {
+                                    audit_error(McpError::internal_error(
+                                        "Fork endpoint invalid",
+                                        None,
+                                    ))
+                                })?,
+                            ))
                             .erased();
                         if let Err(e) =
                             crate::owner::module_settings::checkout::assert_baseline_on_provider(
@@ -2891,12 +2896,14 @@ impl Service {
                             if let Some(plan) = &checkout_plan {
                                 use alloy::providers::Provider as _;
                                 let fp = alloy::providers::ProviderBuilder::new()
-                                    .connect_http(session.url().parse().map_err(|_| {
-                                        audit_error(McpError::internal_error(
-                                            "Fork endpoint invalid",
-                                            None,
-                                        ))
-                                    })?)
+                                    .connect_client(crate::chain::pacing::client(
+                                        session.url().parse().map_err(|_| {
+                                            audit_error(McpError::internal_error(
+                                                "Fork endpoint invalid",
+                                                None,
+                                            ))
+                                        })?,
+                                    ))
                                     .erased();
                                 match crate::owner::checkout_review::prove_applied(
                                     &fp,
@@ -2921,7 +2928,7 @@ impl Service {
                             if let Ok(u) = session.url().parse::<reqwest::Url>() {
                                 use alloy::providers::Provider as _;
                                 let fp = alloy::providers::ProviderBuilder::new()
-                                    .connect_http(u)
+                                    .connect_client(crate::chain::pacing::client(u))
                                     .erased();
                                 // The root proof values positions THROUGH the module, so the
                                 // fork must model the post-batch world (enableModule is the

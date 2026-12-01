@@ -45,65 +45,20 @@ sol! {
     }
 }
 
-/// JSON-RPC error codes public endpoints use for "slow down": EIP-1474's
-/// -32005 "limit exceeded", and -32007, which `mainnet.base.org` sends with
-/// "25/second request limit reached". No contract can choose a JSON-RPC error
-/// code, so a code is safe to trust on any method.
-const RATE_LIMIT_CODES: [i64; 2] = [-32005, -32007];
-
-/// The code `base.drpc.org` sends with "You reached Public endpoint rate
-/// limit". See [`is_rate_limit`] for where it counts.
-const DRPC_RATE_LIMIT_CODE: i64 = 15;
-
-/// Whole provider phrases for "slow down", trusted ONLY on methods whose
-/// error cannot carry a contract's revert reason (never `eth_call`).
-const RATE_LIMIT_PHRASES: [&str; 3] = [
-    "rate limit exceeded",
-    "too many requests",
-    "request limit reached",
-];
-
-/// Methods whose error text a contract can never write.
-const NO_REVERT_TEXT: [&str; 5] = [
-    "eth_chainId",
-    "eth_blockNumber",
-    "eth_getBlockByNumber",
-    "eth_getCode",
-    "eth_getTransactionReceipt",
-];
-
-/// Whether a JSON-RPC error answering `method` is a "slow down". An error with
-/// `data` (where a revert reason travels) never is; a known code is; message
-/// words count only on methods a contract cannot answer, with a server-error
-/// code (-32000..=-32099).
+/// Whether a JSON-RPC error answering `method` is a "slow down": the one rule every RPC path
+/// shares ([`crate::chain::pacing::is_rate_limit_error`]).
 fn is_rate_limit(method: &str, e: &serde_json::Value) -> bool {
-    if e.get("data").is_some_and(|d| !d.is_null()) {
-        return false;
-    }
     let Some(code) = e.get("code").and_then(serde_json::Value::as_i64) else {
         return false;
     };
-    if RATE_LIMIT_CODES.contains(&code) {
-        return true;
-    }
-    if !NO_REVERT_TEXT.contains(&method) {
-        return false;
-    }
-    let message = e
-        .get("message")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    // base.drpc.org's free endpoint answers code 15 "You reached Public endpoint
-    // rate limit"; trusted, like the phrases, only on methods a contract cannot
-    // answer (with HTTP 429 it is busy anyway).
-    if code == DRPC_RATE_LIMIT_CODE && message.contains("rate limit") {
-        return true;
-    }
-    if !(-32099..=-32000).contains(&code) {
-        return false;
-    }
-    RATE_LIMIT_PHRASES.iter().any(|p| message.contains(p))
+    crate::chain::pacing::is_rate_limit_error(
+        method,
+        code,
+        e.get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default(),
+        e.get("data").is_some_and(|d| !d.is_null()),
+    )
 }
 
 /// Whether a JSON-RPC error says the call itself reverted: the EIP-1474 / geth
@@ -304,6 +259,7 @@ impl RefClient {
                 return out_of_time(tries);
             }
             let sent = tokio::time::timeout(remaining, async {
+                crate::chain::pacing::wait_turn(&self.url).await;
                 let resp = http().post(&self.url).json(&body).send().await?;
                 let status = resp.status();
                 let wait = provider_wait(resp.headers());
@@ -329,6 +285,7 @@ impl RefClient {
             let http_busy = status == reqwest::StatusCode::TOO_MANY_REQUESTS;
             let limited = http_busy || rpc_error.is_some_and(|e| is_rate_limit(method, e));
             if limited {
+                crate::chain::pacing::note_rate_limited(&self.url, wait);
                 // Never past this endpoint's budget, whatever the header says.
                 let remaining = self.remaining();
                 let wait = wait.unwrap_or(self.tuning.backoff).min(self.tuning.budget);
@@ -344,6 +301,7 @@ impl RefClient {
                 tokio::time::sleep(wait).await;
                 continue;
             }
+            crate::chain::pacing::note_answered(&self.url);
             if !status.is_success() {
                 // Any other status is an answer, not an outage.
                 return Reply::Unreadable(format!("it answered HTTP {}", status.as_u16()));
@@ -645,6 +603,7 @@ fn ratelimit_window(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 pub async fn probe_once(url: &str) -> Probe {
     let body =
         serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []});
+    crate::chain::pacing::wait_turn(url).await;
     let Ok(resp) = http().post(url).json(&body).send().await else {
         return Probe::Silent;
     };
@@ -661,6 +620,7 @@ pub async fn probe_once(url: &str) -> Probe {
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS
         || rpc_error.is_some_and(|e| is_rate_limit("eth_blockNumber", e))
     {
+        crate::chain::pacing::note_rate_limited(url, wait);
         if let Some(until) = wait.and_then(|w| Instant::now().checked_add(w)) {
             cool(url, until);
         }

@@ -33,7 +33,8 @@ async fn another_connection_asks_for_itself() {
 #[tokio::test]
 async fn a_failed_chain_id_read_is_not_kept() {
     let stub = rpc::state(10, 1);
-    stub.lock().unwrap().busy_for = 1;
+    // Busy for the first ask and every retry the pacing layer makes.
+    stub.lock().unwrap().busy_for = 1 + crate::chain::pacing::MAX_RETRIES as usize;
     stub.lock().unwrap().retry_after_s = None;
     let p = provider(&stub).await;
     assert!(chain_id(&p).await.is_err());
