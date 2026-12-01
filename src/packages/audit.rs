@@ -1791,10 +1791,10 @@ mod tests {
 
     // ── curator-signed manifests, verified ──────────────────────────────────
     //
-    // The signed bytes live in `tests/fixtures/signed-manifests/`, taken from
-    // `origin/main` by ref (see SOURCE.md there for the ref and re-vendor
-    // command), with no injected signature, so the entitlement bar is proven
-    // to sit inside the signed bytes.
+    // The signed bytes live in `tests/fixtures/signed-manifests/`, copied from
+    // the PUBLISHED catalog (see SOURCE.md there for the re-vendor command),
+    // with no injected signature, so the entitlement bar is proven to sit
+    // inside the signed bytes.
 
     fn signed_fixture_dir() -> std::path::PathBuf {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/signed-manifests")
@@ -1817,24 +1817,29 @@ mod tests {
         serde_json::from_str(&raw).unwrap_or_else(|e| panic!("{pkg}: not JSON: {e}"))
     }
 
-    /// The real path: no injected signature, no dev key, production curator.
+    /// The real path: no injected signature, no dev key, production curator:
+    /// the key the shipped default pins.
     #[test]
     fn the_production_signed_manifests_verify_through_the_real_path() {
-        const PRODUCTION_CURATOR: &str = "0x7721a889635Da3A720Af469E64170e5638005AE0";
+        let (_, production_curator) = crate::packages::catalog::BUILTIN_CURATOR_PINS
+            .iter()
+            .find(|(id, _)| *id == "dialectic")
+            .expect("the shipped default pins the dialectic curator");
         for pkg in SIGNED_PACKAGES {
             let v = signed_manifest(pkg);
             let m = crate::packages::verify_manifest(&v)
                 .unwrap_or_else(|e| panic!("{pkg}: real signature verification failed: {e}"));
             assert_eq!(
                 format!("{:?}", m.curator.pubkey).to_lowercase(),
-                PRODUCTION_CURATOR.to_lowercase(),
-                "{pkg}: signed by something other than the production curator key — a fixture \
-                 signed by a dev key proves the plumbing, not the product"
+                production_curator.to_lowercase(),
+                "{pkg}: signed by something other than the pinned production curator key — a \
+                 fixture signed by a dev or retired key proves the plumbing, not the product"
             );
-            assert_eq!(
-                crate::packages::schema_major(&m),
-                "4",
-                "{pkg}: expected the schema-4 documents these fixtures exist to pin"
+            let major = crate::packages::schema_major(&m);
+            assert!(
+                major == "4" || major == "5",
+                "{pkg}: expected the published schema-4/5 documents these fixtures exist to \
+                 pin, got schema {major}"
             );
         }
     }

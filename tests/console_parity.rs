@@ -144,12 +144,8 @@ fn offline_settings(dir: &std::path::Path) -> orbit_mcp::settings::Settings {
     // ancestor, and macOS's temp dir lives under the `/var` symlink.
     let dir = &dir.canonicalize().unwrap();
     // A local catalog of the vendored manifests (tests/fixtures/signed-manifests),
-    // so the package actions have a real "ok" leg without a network.
-    //
-    // These bytes were signed by `0x7721a889…5ae0`, which no longer matches the
-    // shipped pin, so the fixture declares the anchor its own bytes were signed
-    // under (the `[packages.trusted_curators]` block below); the subject here is
-    // that the console route and the MCP wire answer identically.
+    // so the package actions have a real "ok" leg without a network. They are
+    // signed under the shipped pin, so no `[packages.trusted_curators]` is set.
     let signed =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/signed-manifests");
     let packages: Vec<serde_json::Value> = ["dialectic-starter-kit", "dialectic-usd-yield"]
@@ -182,11 +178,6 @@ token_file = "{token}"
 [packages]
 catalog_url = "{cat}"
 dir = "{pkgs}"
-
-# The key the vendored fixtures were signed under — retired 2026-08-24. See
-# the comment above `offline_settings`; delete this when they are re-vendored.
-[packages.trusted_curators]
-dialectic = "0x7721a889635da3a720af469e64170e5638005ae0"
 
 [rpc_urls]
 mainnet = "http://127.0.0.1:1"

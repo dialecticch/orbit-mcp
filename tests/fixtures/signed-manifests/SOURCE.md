@@ -3,8 +3,23 @@
 **Source:** the PUBLISHED catalog — the Dialectic feed's `/v1/catalog`
 (`packages::catalog::default_catalog_url()`), read with an access key, which is
 what subscribers actually receive.
-**Vendored:** 2026-08-14 (bytes unchanged since; re-pointed to the published
-source 2026-08-25)
+**Vendored:** 2026-08-14 (re-pointed to the published source 2026-08-25);
+re-vendored 2026-12-01 from a read-only Curator export of the published
+catalog taken 2026-11-30, each file's sha256 checked against the catalog's
+`manifest_sha256` for its `latest` version:
+
+| package | version | sha256 |
+|---|---|---|
+| dialectic/borrow | 0.11.10 | `0a9f3bfc1addddc7739d8c796cc08643adf2bc9c971fbfd6d936d904988fae63` |
+| dialectic/btc-yield | 0.10.1 | `17212892685112ec9341708c897bbcd8383ff189f5fe8d68e8e644f679ede3d8` |
+| dialectic/eth-yield | 0.10.0 | `fe81afe4b6066b2f10db0b61370e1630074b55dff1e035841a676946b2eb6d36` |
+| dialectic/starter-kit | 0.10.1 | `c0bbeaccd6715352cff2c82f6682a7bfab3836e16e8342098ba9d272a261a630` |
+| dialectic/usd-yield | 0.12.1 | `4889a2ea09aaf37e5fd4ef8fb0cc44b1fea93c195e4ea257df0aa3497a3ab1d1` |
+
+Each `<p>.sig.json` is derived from its manifest, never edited by hand:
+`{"domain": "makina-package-manifest/3/manifest", "signer": <curator.pubkey,
+lowercase>, "signature": <verification.manifest_sig>}`, two-space indented with
+a trailing newline.
 
 ```sh
 # Re-vendor from the PUBLISHED catalog — resolve each package's manifest_url
@@ -44,8 +59,8 @@ done
 > **Do NOT re-vendor from dpkg's `origin/main` to clear a red.** That is a
 > STAGING area — #192's own commit body says *"NOTHING IS PUBLISHED BY THIS
 > COMMIT"*. During the 2026-08 curator-key rotation those staged bytes were
-> signed under `0xb9ff46b9…`, a key this Kit's `BUILTIN_CURATOR_PINS` does not
-> trust yet, so vendoring them would ship fixtures the shipped default rejects.
+> signed under a key `BUILTIN_CURATOR_PINS` did not trust yet, so vendoring
+> them would have shipped fixtures the shipped default rejected.
 
 ## Why vendored rather than fetched
 
@@ -94,8 +109,10 @@ could-not-measure and not a drift verdict; check the host answers first.
 
 ## What these prove
 
-All five verify under the production key `0x7721a889635Da3A720Af469E64170e5638005AE0`
-— no dev key, no injected `manifest_sig`. Note the signing domain is
-`makina-package-manifest/3/manifest` on **schema 4** documents: the domain is a
-frozen protocol identifier and deliberately does not track `schema_version`.
+All five verify under the production key the shipped default pins
+(`BUILTIN_CURATOR_PINS`, `0xb9ff46b9f0060fb8d6f8d1eae15cdc4560f35175`) — no dev
+key, no injected `manifest_sig`. Note the signing domain is
+`makina-package-manifest/3/manifest` on **schema 4 and 5** documents
+(starter-kit is schema 5): the domain is a frozen protocol identifier and
+deliberately does not track `schema_version`.
 These bytes are the field evidence that the ruling holds.

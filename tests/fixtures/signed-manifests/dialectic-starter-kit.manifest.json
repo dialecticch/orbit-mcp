@@ -2,6 +2,641 @@
   "access": {
     "min_tier": "free"
   },
+  "additional_registries": [
+    {
+      "bridge_configuration": {
+        "deployments": {
+          "1": {
+            "bridge_id": 3,
+            "capabilities": {
+              "fast": true,
+              "standard": true
+            },
+            "domain": 0,
+            "encoder": "0x6822d23ec61d794a17f170a4e0b35d11d77448a0",
+            "message_transmitter": "0x81d40f21f12a8f0e3252bccb954d722d4c464b64",
+            "registry": "0x2967ef24c780e22fd794c0f6dba91f4643fbb447",
+            "token_messenger": "0x28b5a0e9c621a5badaa536219b3a228c8168cf5d",
+            "usdc": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+          },
+          "8453": {
+            "bridge_id": 3,
+            "capabilities": {
+              "fast": true,
+              "standard": true
+            },
+            "domain": 6,
+            "encoder": "0x6822d23ec61d794a17f170a4e0b35d11d77448a0",
+            "message_transmitter": "0x81d40f21f12a8f0e3252bccb954d722d4c464b64",
+            "registry": "0x2967ef24c780e22fd794c0f6dba91f4643fbb447",
+            "token_messenger": "0x28b5a0e9c621a5badaa536219b3a228c8168cf5d",
+            "usdc": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+          },
+          "999": {
+            "bridge_id": 3,
+            "capabilities": {
+              "fast": false,
+              "standard": true
+            },
+            "domain": 19,
+            "encoder": "0x6822d23ec61d794a17f170a4e0b35d11d77448a0",
+            "message_transmitter": "0x81d40f21f12a8f0e3252bccb954d722d4c464b64",
+            "registry": "0x2967ef24c780e22fd794c0f6dba91f4643fbb447",
+            "token_messenger": "0x28b5a0e9c621a5badaa536219b3a228c8168cf5d",
+            "usdc": "0xb88339cb7199b77e23db6e890353e22632ba630f"
+          }
+        },
+        "paths": [
+          {
+            "enabled": true,
+            "finality": "standard",
+            "from_chain": 1,
+            "to_chain": 8453
+          },
+          {
+            "enabled": true,
+            "finality": "standard",
+            "from_chain": 8453,
+            "to_chain": 1
+          },
+          {
+            "enabled": true,
+            "finality": "standard",
+            "from_chain": 1,
+            "to_chain": 999
+          },
+          {
+            "enabled": true,
+            "finality": "standard",
+            "from_chain": 8453,
+            "to_chain": 999
+          },
+          {
+            "enabled": true,
+            "finality": "standard",
+            "from_chain": 999,
+            "to_chain": 1
+          },
+          {
+            "enabled": true,
+            "finality": "standard",
+            "from_chain": 999,
+            "to_chain": 8453
+          }
+        ],
+        "protocol": "cctp-v2",
+        "version": 1
+      },
+      "bridges": [
+        {
+          "bridgeId": 1,
+          "from_chain": 1,
+          "protocol": "across-v4",
+          "requirements": [
+            {
+              "check": {
+                "args": [
+                  "1"
+                ],
+                "expect": "nonzero",
+                "fn": "getBridgeEncoder(uint16)",
+                "target": "0x2967ef24c780e22fd794c0f6dba91f4643fbb447"
+              },
+              "type": "bridge_encoder",
+              "who": "makina"
+            },
+            {
+              "check": {
+                "args": [
+                  "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+                  "8453",
+                  "0x4200000000000000000000000000000000000006"
+                ],
+                "expect": "true",
+                "fn": "isRouteRegistered(address,uint256,address)",
+                "target": "0x7cb4b323881c21fbc14da7b01c7119147f0c8a7f"
+              },
+              "set": {
+                "args": [
+                  "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+                  "8453",
+                  "0x4200000000000000000000000000000000000006"
+                ],
+                "fn": "addRoute(address,uint256,address)",
+                "target": "0x7cb4b323881c21fbc14da7b01c7119147f0c8a7f"
+              },
+              "type": "encoder_route",
+              "who": "makina"
+            },
+            {
+              "check": {
+                "args": [
+                  "1"
+                ],
+                "expect": "nonzero",
+                "fn": "getMaxBridgeLossBps(uint16)"
+              },
+              "suggested": {
+                "bps": 3,
+                "min_amount": "2",
+                "rationale": "Across does not quote: the relayer takes whatever sits between the input amount and the minOutput floor, and fills price at roughly $1-2 flat. 3 bps is honest at or above ~2 WETH (~$5k) and becomes a silent wall below it, where the flat fill cost dominates the rate."
+              },
+              "type": "bridge_loss_cap",
+              "who": "safe_owner"
+            }
+          ],
+          "to_chain": 8453,
+          "token": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+        },
+        {
+          "bridgeId": 1,
+          "from_chain": 8453,
+          "protocol": "across-v4",
+          "requirements": [
+            {
+              "check": {
+                "args": [
+                  "1"
+                ],
+                "expect": "nonzero",
+                "fn": "getBridgeEncoder(uint16)",
+                "target": "0x2967ef24c780e22fd794c0f6dba91f4643fbb447"
+              },
+              "type": "bridge_encoder",
+              "who": "makina"
+            },
+            {
+              "check": {
+                "args": [
+                  "0x4200000000000000000000000000000000000006",
+                  "1",
+                  "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+                ],
+                "expect": "true",
+                "fn": "isRouteRegistered(address,uint256,address)",
+                "target": "0x7cb4b323881c21fbc14da7b01c7119147f0c8a7f"
+              },
+              "set": {
+                "args": [
+                  "0x4200000000000000000000000000000000000006",
+                  "1",
+                  "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+                ],
+                "fn": "addRoute(address,uint256,address)",
+                "target": "0x7cb4b323881c21fbc14da7b01c7119147f0c8a7f"
+              },
+              "type": "encoder_route",
+              "who": "makina"
+            },
+            {
+              "check": {
+                "args": [
+                  "1"
+                ],
+                "expect": "nonzero",
+                "fn": "getMaxBridgeLossBps(uint16)"
+              },
+              "suggested": {
+                "bps": 3,
+                "min_amount": "2",
+                "rationale": "Across does not quote: the relayer takes whatever sits between the input amount and the minOutput floor, and fills price at roughly $1-2 flat. 3 bps is honest at or above ~2 WETH (~$5k) and becomes a silent wall below it, where the flat fill cost dominates the rate."
+              },
+              "type": "bridge_loss_cap",
+              "who": "safe_owner"
+            }
+          ],
+          "to_chain": 1,
+          "token": "0x4200000000000000000000000000000000000006"
+        },
+        {
+          "bridgeId": 3,
+          "from_chain": 1,
+          "protocol": "cctp-v2",
+          "requirements": [
+            {
+              "check": {
+                "args": [
+                  "3"
+                ],
+                "expect": "nonzero",
+                "fn": "getBridgeEncoder(uint16)",
+                "target": "0x2967ef24c780e22fd794c0f6dba91f4643fbb447"
+              },
+              "type": "bridge_encoder",
+              "who": "makina"
+            },
+            {
+              "check": {
+                "args": [
+                  "8453"
+                ],
+                "expect": "6",
+                "fn": "getCctpDomain(uint256)",
+                "target": "0x6822d23ec61d794a17f170a4e0b35d11d77448a0"
+              },
+              "set": {
+                "args": [
+                  "8453",
+                  "6"
+                ],
+                "fn": "setCctpDomain(uint256,uint32)",
+                "target": "0x6822d23ec61d794a17f170a4e0b35d11d77448a0"
+              },
+              "type": "encoder_route",
+              "who": "makina"
+            },
+            {
+              "check": {
+                "args": [
+                  "3"
+                ],
+                "expect": "nonzero",
+                "fn": "getMaxBridgeLossBps(uint16)"
+              },
+              "suggested": {
+                "bps": 1,
+                "min_amount": "1000",
+                "rationale": "maxFee = inputAmount - minOutputAmount, so this cap alone selects the path. At Standard finality Circle's minimumFee is 0 (measured 2026-08-01), so a 0 cap is genuinely 1:1 on token and the owner self-claims - permissionless, since destinationCaller is bytes32(0) and the recipient is fixed in the attested message. Any non-zero cap only buys Circle's forwarding, which is a FLAT fee ($0.053 mainnet->Base, $0.787 Base->mainnet). 1 bps is $0.10 at the 1000 USDC floor: it affords forwarding on the cheap lane and forces self-claim on the expensive one, which is the right default at the sizes where a flat fee is worst value."
+              },
+              "type": "bridge_loss_cap",
+              "who": "safe_owner"
+            }
+          ],
+          "to_chain": 8453,
+          "token": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+        },
+        {
+          "bridgeId": 3,
+          "from_chain": 8453,
+          "protocol": "cctp-v2",
+          "requirements": [
+            {
+              "check": {
+                "args": [
+                  "3"
+                ],
+                "expect": "nonzero",
+                "fn": "getBridgeEncoder(uint16)",
+                "target": "0x2967ef24c780e22fd794c0f6dba91f4643fbb447"
+              },
+              "type": "bridge_encoder",
+              "who": "makina"
+            },
+            {
+              "check": {
+                "args": [
+                  "1"
+                ],
+                "expect": "0",
+                "fn": "getCctpDomain(uint256)",
+                "target": "0x6822d23ec61d794a17f170a4e0b35d11d77448a0"
+              },
+              "set": {
+                "args": [
+                  "1",
+                  "0"
+                ],
+                "fn": "setCctpDomain(uint256,uint32)",
+                "target": "0x6822d23ec61d794a17f170a4e0b35d11d77448a0"
+              },
+              "type": "encoder_route",
+              "who": "makina"
+            },
+            {
+              "check": {
+                "args": [
+                  "3"
+                ],
+                "expect": "nonzero",
+                "fn": "getMaxBridgeLossBps(uint16)"
+              },
+              "suggested": {
+                "bps": 1,
+                "min_amount": "1000",
+                "rationale": "maxFee = inputAmount - minOutputAmount, so this cap alone selects the path. At Standard finality Circle's minimumFee is 0 (measured 2026-08-01), so a 0 cap is genuinely 1:1 on token and the owner self-claims - permissionless, since destinationCaller is bytes32(0) and the recipient is fixed in the attested message. Any non-zero cap only buys Circle's forwarding, which is a FLAT fee ($0.053 mainnet->Base, $0.787 Base->mainnet). 1 bps is $0.10 at the 1000 USDC floor: it affords forwarding on the cheap lane and forces self-claim on the expensive one, which is the right default at the sizes where a flat fee is worst value."
+              },
+              "type": "bridge_loss_cap",
+              "who": "safe_owner"
+            }
+          ],
+          "to_chain": 1,
+          "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+        },
+        {
+          "bridgeId": 3,
+          "from_chain": 1,
+          "protocol": "cctp-v2",
+          "requirements": [
+            {
+              "check": {
+                "args": [
+                  "3"
+                ],
+                "expect": "nonzero",
+                "fn": "getBridgeEncoder(uint16)",
+                "target": "0x2967ef24c780e22fd794c0f6dba91f4643fbb447"
+              },
+              "type": "bridge_encoder",
+              "who": "makina"
+            },
+            {
+              "check": {
+                "args": [
+                  "999"
+                ],
+                "expect": "19",
+                "fn": "getCctpDomain(uint256)",
+                "target": "0x6822d23ec61d794a17f170a4e0b35d11d77448a0"
+              },
+              "set": {
+                "args": [
+                  "999",
+                  "19"
+                ],
+                "fn": "setCctpDomain(uint256,uint32)",
+                "target": "0x6822d23ec61d794a17f170a4e0b35d11d77448a0"
+              },
+              "type": "encoder_route",
+              "who": "makina"
+            },
+            {
+              "check": {
+                "args": [
+                  "3"
+                ],
+                "expect": "nonzero",
+                "fn": "getMaxBridgeLossBps(uint16)"
+              },
+              "suggested": {
+                "bps": 1,
+                "min_amount": "1000",
+                "rationale": "Retains the existing 1 bps cap and 1000 USDC floor. Standard-finality route; forwarding availability and fees must be checked for this direction. Permissionless self-claim remains available."
+              },
+              "type": "bridge_loss_cap",
+              "who": "safe_owner"
+            }
+          ],
+          "to_chain": 999,
+          "token": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+        },
+        {
+          "bridgeId": 3,
+          "from_chain": 8453,
+          "protocol": "cctp-v2",
+          "requirements": [
+            {
+              "check": {
+                "args": [
+                  "3"
+                ],
+                "expect": "nonzero",
+                "fn": "getBridgeEncoder(uint16)",
+                "target": "0x2967ef24c780e22fd794c0f6dba91f4643fbb447"
+              },
+              "type": "bridge_encoder",
+              "who": "makina"
+            },
+            {
+              "check": {
+                "args": [
+                  "999"
+                ],
+                "expect": "19",
+                "fn": "getCctpDomain(uint256)",
+                "target": "0x6822d23ec61d794a17f170a4e0b35d11d77448a0"
+              },
+              "set": {
+                "args": [
+                  "999",
+                  "19"
+                ],
+                "fn": "setCctpDomain(uint256,uint32)",
+                "target": "0x6822d23ec61d794a17f170a4e0b35d11d77448a0"
+              },
+              "type": "encoder_route",
+              "who": "makina"
+            },
+            {
+              "check": {
+                "args": [
+                  "3"
+                ],
+                "expect": "nonzero",
+                "fn": "getMaxBridgeLossBps(uint16)"
+              },
+              "suggested": {
+                "bps": 1,
+                "min_amount": "1000",
+                "rationale": "Retains the existing 1 bps cap and 1000 USDC floor. Standard-finality route; forwarding availability and fees must be checked for this direction. Permissionless self-claim remains available."
+              },
+              "type": "bridge_loss_cap",
+              "who": "safe_owner"
+            }
+          ],
+          "to_chain": 999,
+          "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+        },
+        {
+          "bridgeId": 3,
+          "from_chain": 999,
+          "protocol": "cctp-v2",
+          "requirements": [
+            {
+              "check": {
+                "args": [
+                  "3"
+                ],
+                "expect": "nonzero",
+                "fn": "getBridgeEncoder(uint16)",
+                "target": "0x2967ef24c780e22fd794c0f6dba91f4643fbb447"
+              },
+              "type": "bridge_encoder",
+              "who": "makina"
+            },
+            {
+              "check": {
+                "args": [
+                  "1"
+                ],
+                "expect": "0",
+                "fn": "getCctpDomain(uint256)",
+                "target": "0x6822d23ec61d794a17f170a4e0b35d11d77448a0"
+              },
+              "set": {
+                "args": [
+                  "1",
+                  "0"
+                ],
+                "fn": "setCctpDomain(uint256,uint32)",
+                "target": "0x6822d23ec61d794a17f170a4e0b35d11d77448a0"
+              },
+              "type": "encoder_route",
+              "who": "makina"
+            },
+            {
+              "check": {
+                "args": [
+                  "3"
+                ],
+                "expect": "nonzero",
+                "fn": "getMaxBridgeLossBps(uint16)"
+              },
+              "suggested": {
+                "bps": 1,
+                "min_amount": "1000",
+                "rationale": "Retains the existing 1 bps cap and 1000 USDC floor. Standard-finality route; forwarding availability and fees must be checked for this direction. Permissionless self-claim remains available."
+              },
+              "type": "bridge_loss_cap",
+              "who": "safe_owner"
+            }
+          ],
+          "to_chain": 1,
+          "token": "0xb88339cb7199b77e23db6e890353e22632ba630f"
+        },
+        {
+          "bridgeId": 3,
+          "from_chain": 999,
+          "protocol": "cctp-v2",
+          "requirements": [
+            {
+              "check": {
+                "args": [
+                  "3"
+                ],
+                "expect": "nonzero",
+                "fn": "getBridgeEncoder(uint16)",
+                "target": "0x2967ef24c780e22fd794c0f6dba91f4643fbb447"
+              },
+              "type": "bridge_encoder",
+              "who": "makina"
+            },
+            {
+              "check": {
+                "args": [
+                  "8453"
+                ],
+                "expect": "6",
+                "fn": "getCctpDomain(uint256)",
+                "target": "0x6822d23ec61d794a17f170a4e0b35d11d77448a0"
+              },
+              "set": {
+                "args": [
+                  "8453",
+                  "6"
+                ],
+                "fn": "setCctpDomain(uint256,uint32)",
+                "target": "0x6822d23ec61d794a17f170a4e0b35d11d77448a0"
+              },
+              "type": "encoder_route",
+              "who": "makina"
+            },
+            {
+              "check": {
+                "args": [
+                  "3"
+                ],
+                "expect": "nonzero",
+                "fn": "getMaxBridgeLossBps(uint16)"
+              },
+              "suggested": {
+                "bps": 1,
+                "min_amount": "1000",
+                "rationale": "Retains the existing 1 bps cap and 1000 USDC floor. Standard-finality route; forwarding availability and fees must be checked for this direction. Permissionless self-claim remains available."
+              },
+              "type": "bridge_loss_cap",
+              "who": "safe_owner"
+            }
+          ],
+          "to_chain": 8453,
+          "token": "0xb88339cb7199b77e23db6e890353e22632ba630f"
+        }
+      ],
+      "registry": "0x2967ef24c780e22fd794c0f6dba91f4643fbb447"
+    }
+  ],
+  "bridge_configuration": {
+    "deployments": {
+      "1": {
+        "bridge_id": 3,
+        "capabilities": {
+          "fast": true,
+          "standard": true
+        },
+        "domain": 0,
+        "encoder": "0x97430094da8c0e37830834cf77e5d29babb2347f",
+        "message_transmitter": "0x81d40f21f12a8f0e3252bccb954d722d4c464b64",
+        "registry": "0xd91567af9d2792cb5760a73a7fc526c7c634876a",
+        "token_messenger": "0x28b5a0e9c621a5badaa536219b3a228c8168cf5d",
+        "usdc": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+      },
+      "8453": {
+        "bridge_id": 3,
+        "capabilities": {
+          "fast": true,
+          "standard": true
+        },
+        "domain": 6,
+        "encoder": "0x97430094da8c0e37830834cf77e5d29babb2347f",
+        "message_transmitter": "0x81d40f21f12a8f0e3252bccb954d722d4c464b64",
+        "registry": "0xd91567af9d2792cb5760a73a7fc526c7c634876a",
+        "token_messenger": "0x28b5a0e9c621a5badaa536219b3a228c8168cf5d",
+        "usdc": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+      },
+      "999": {
+        "bridge_id": 3,
+        "capabilities": {
+          "fast": false,
+          "standard": true
+        },
+        "domain": 19,
+        "encoder": "0x97430094da8c0e37830834cf77e5d29babb2347f",
+        "message_transmitter": "0x81d40f21f12a8f0e3252bccb954d722d4c464b64",
+        "registry": "0xd91567af9d2792cb5760a73a7fc526c7c634876a",
+        "token_messenger": "0x28b5a0e9c621a5badaa536219b3a228c8168cf5d",
+        "usdc": "0xb88339cb7199b77e23db6e890353e22632ba630f"
+      }
+    },
+    "paths": [
+      {
+        "enabled": true,
+        "finality": "standard",
+        "from_chain": 1,
+        "to_chain": 8453
+      },
+      {
+        "enabled": true,
+        "finality": "standard",
+        "from_chain": 8453,
+        "to_chain": 1
+      },
+      {
+        "enabled": true,
+        "finality": "standard",
+        "from_chain": 1,
+        "to_chain": 999
+      },
+      {
+        "enabled": true,
+        "finality": "standard",
+        "from_chain": 8453,
+        "to_chain": 999
+      },
+      {
+        "enabled": true,
+        "finality": "standard",
+        "from_chain": 999,
+        "to_chain": 1
+      },
+      {
+        "enabled": true,
+        "finality": "standard",
+        "from_chain": 999,
+        "to_chain": 8453
+      }
+    ],
+    "protocol": "cctp-v2",
+    "version": 1
+  },
   "bridges": [
     {
       "bridgeId": 1,
@@ -236,10 +871,243 @@
       ],
       "to_chain": 1,
       "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+    },
+    {
+      "bridgeId": 3,
+      "from_chain": 1,
+      "protocol": "cctp-v2",
+      "requirements": [
+        {
+          "check": {
+            "args": [
+              "3"
+            ],
+            "expect": "nonzero",
+            "fn": "getBridgeEncoder(uint16)",
+            "target": "0xd91567af9d2792cb5760a73a7fc526c7c634876a"
+          },
+          "type": "bridge_encoder",
+          "who": "makina"
+        },
+        {
+          "check": {
+            "args": [
+              "999"
+            ],
+            "expect": "19",
+            "fn": "getCctpDomain(uint256)",
+            "target": "0x97430094da8c0e37830834cf77e5d29babb2347f"
+          },
+          "set": {
+            "args": [
+              "999",
+              "19"
+            ],
+            "fn": "setCctpDomain(uint256,uint32)",
+            "target": "0x97430094da8c0e37830834cf77e5d29babb2347f"
+          },
+          "type": "encoder_route",
+          "who": "makina"
+        },
+        {
+          "check": {
+            "args": [
+              "3"
+            ],
+            "expect": "nonzero",
+            "fn": "getMaxBridgeLossBps(uint16)"
+          },
+          "suggested": {
+            "bps": 1,
+            "min_amount": "1000",
+            "rationale": "Retains the existing 1 bps cap and 1000 USDC floor. Standard-finality route; forwarding availability and fees must be checked for this direction. Permissionless self-claim remains available."
+          },
+          "type": "bridge_loss_cap",
+          "who": "safe_owner"
+        }
+      ],
+      "to_chain": 999,
+      "token": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+    },
+    {
+      "bridgeId": 3,
+      "from_chain": 8453,
+      "protocol": "cctp-v2",
+      "requirements": [
+        {
+          "check": {
+            "args": [
+              "3"
+            ],
+            "expect": "nonzero",
+            "fn": "getBridgeEncoder(uint16)",
+            "target": "0xd91567af9d2792cb5760a73a7fc526c7c634876a"
+          },
+          "type": "bridge_encoder",
+          "who": "makina"
+        },
+        {
+          "check": {
+            "args": [
+              "999"
+            ],
+            "expect": "19",
+            "fn": "getCctpDomain(uint256)",
+            "target": "0x97430094da8c0e37830834cf77e5d29babb2347f"
+          },
+          "set": {
+            "args": [
+              "999",
+              "19"
+            ],
+            "fn": "setCctpDomain(uint256,uint32)",
+            "target": "0x97430094da8c0e37830834cf77e5d29babb2347f"
+          },
+          "type": "encoder_route",
+          "who": "makina"
+        },
+        {
+          "check": {
+            "args": [
+              "3"
+            ],
+            "expect": "nonzero",
+            "fn": "getMaxBridgeLossBps(uint16)"
+          },
+          "suggested": {
+            "bps": 1,
+            "min_amount": "1000",
+            "rationale": "Retains the existing 1 bps cap and 1000 USDC floor. Standard-finality route; forwarding availability and fees must be checked for this direction. Permissionless self-claim remains available."
+          },
+          "type": "bridge_loss_cap",
+          "who": "safe_owner"
+        }
+      ],
+      "to_chain": 999,
+      "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+    },
+    {
+      "bridgeId": 3,
+      "from_chain": 999,
+      "protocol": "cctp-v2",
+      "requirements": [
+        {
+          "check": {
+            "args": [
+              "3"
+            ],
+            "expect": "nonzero",
+            "fn": "getBridgeEncoder(uint16)",
+            "target": "0xd91567af9d2792cb5760a73a7fc526c7c634876a"
+          },
+          "type": "bridge_encoder",
+          "who": "makina"
+        },
+        {
+          "check": {
+            "args": [
+              "1"
+            ],
+            "expect": "0",
+            "fn": "getCctpDomain(uint256)",
+            "target": "0x97430094da8c0e37830834cf77e5d29babb2347f"
+          },
+          "set": {
+            "args": [
+              "1",
+              "0"
+            ],
+            "fn": "setCctpDomain(uint256,uint32)",
+            "target": "0x97430094da8c0e37830834cf77e5d29babb2347f"
+          },
+          "type": "encoder_route",
+          "who": "makina"
+        },
+        {
+          "check": {
+            "args": [
+              "3"
+            ],
+            "expect": "nonzero",
+            "fn": "getMaxBridgeLossBps(uint16)"
+          },
+          "suggested": {
+            "bps": 1,
+            "min_amount": "1000",
+            "rationale": "Retains the existing 1 bps cap and 1000 USDC floor. Standard-finality route; forwarding availability and fees must be checked for this direction. Permissionless self-claim remains available."
+          },
+          "type": "bridge_loss_cap",
+          "who": "safe_owner"
+        }
+      ],
+      "to_chain": 1,
+      "token": "0xb88339cb7199b77e23db6e890353e22632ba630f"
+    },
+    {
+      "bridgeId": 3,
+      "from_chain": 999,
+      "protocol": "cctp-v2",
+      "requirements": [
+        {
+          "check": {
+            "args": [
+              "3"
+            ],
+            "expect": "nonzero",
+            "fn": "getBridgeEncoder(uint16)",
+            "target": "0xd91567af9d2792cb5760a73a7fc526c7c634876a"
+          },
+          "type": "bridge_encoder",
+          "who": "makina"
+        },
+        {
+          "check": {
+            "args": [
+              "8453"
+            ],
+            "expect": "6",
+            "fn": "getCctpDomain(uint256)",
+            "target": "0x97430094da8c0e37830834cf77e5d29babb2347f"
+          },
+          "set": {
+            "args": [
+              "8453",
+              "6"
+            ],
+            "fn": "setCctpDomain(uint256,uint32)",
+            "target": "0x97430094da8c0e37830834cf77e5d29babb2347f"
+          },
+          "type": "encoder_route",
+          "who": "makina"
+        },
+        {
+          "check": {
+            "args": [
+              "3"
+            ],
+            "expect": "nonzero",
+            "fn": "getMaxBridgeLossBps(uint16)"
+          },
+          "suggested": {
+            "bps": 1,
+            "min_amount": "1000",
+            "rationale": "Retains the existing 1 bps cap and 1000 USDC floor. Standard-finality route; forwarding availability and fees must be checked for this direction. Permissionless self-claim remains available."
+          },
+          "type": "bridge_loss_cap",
+          "who": "safe_owner"
+        }
+      ],
+      "to_chain": 8453,
+      "token": "0xb88339cb7199b77e23db6e890353e22632ba630f"
     }
   ],
   "chains": {
     "1": {
+      "market": {
+        "endpoint": "https://feed.dialectic.com/v1/market",
+        "kind": "market",
+        "signer_pubkey": "0x7721a889635da3a720af469e64170e5638005ae0"
+      },
       "runtime_requirements": [
         {
           "check": {
@@ -391,6 +1259,27 @@
         {
           "check": {
             "args": [
+              "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf",
+              "0x2665701293fcbeb223d11a08d826563edcce423a",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
               "1"
             ],
             "expect": "nonzero",
@@ -410,7 +1299,54 @@
       ]
     },
     "8453": {
+      "market": {
+        "endpoint": "https://feed.dialectic.com/v1/market",
+        "kind": "market",
+        "signer_pubkey": "0x7721a889635da3a720af469e64170e5638005ae0"
+      },
       "runtime_requirements": [
+        {
+          "check": {
+            "args": [
+              "0x4200000000000000000000000000000000000006"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x4200000000000000000000000000000000000006",
+              "0x71041dddad3595f9ced3dccfbe3d1f4b0a16bb70",
+              "4500",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+              "0x7e860098f58bbfc8648a4311b374b1d669a2bc6b",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
         {
           "check": {
             "args": [
@@ -494,27 +1430,143 @@
           "who": "safe_owner"
         }
       ]
+    },
+    "999": {
+      "market": {
+        "endpoint": "https://feed.dialectic.com/v1/market",
+        "kind": "market",
+        "signer_pubkey": "0x7721a889635da3a720af469e64170e5638005ae0"
+      },
+      "runtime_requirements": [
+        {
+          "check": {
+            "args": [
+              "0xb88339cb7199b77e23db6e890353e22632ba630f"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xb88339cb7199b77e23db6e890353e22632ba630f",
+              "0xa0adc43ce7afe3ee7d7eac3c994e178d0620223b",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0x5d3a1ff2b6bab83b63cd9ad0787074081a52ef34"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x5d3a1ff2b6bab83b63cd9ad0787074081a52ef34",
+              "0x4a3b26809f17fd22ba4c345e4c15d2d89bda83ee",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0xb8ce59fc3717ada4c02eadf9682a9e934f625ebb"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xb8ce59fc3717ada4c02eadf9682a9e934f625ebb",
+              "0x9114446540b4f8e0e310041981f7c1be6181ed07",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0x5555555555555555555555555555555555555555"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x5555555555555555555555555555555555555555",
+              "0xa5a72ef19f82a579431186402425593a559ed352",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "1"
+            ],
+            "expect": "nonzero",
+            "fn": "getSwapperTargets(uint16)"
+          },
+          "set": {
+            "args": [
+              "1",
+              "0x6131b5fae19ea4f9d964eac0408e4408b66337b5",
+              "0x6131b5fae19ea4f9d964eac0408e4408b66337b5"
+            ],
+            "fn": "setSwapperTargets(uint16,address,address)"
+          },
+          "type": "swapper",
+          "who": "safe_owner"
+        }
+      ]
     }
   },
   "curator": {
     "id": "dialectic",
-    "pubkey": "0x7721a889635da3a720af469e64170e5638005ae0",
+    "pubkey": "0xb9ff46b9f0060fb8d6f8d1eae15cdc4560f35175",
     "url": "https://dialectic.ch"
   },
   "metadata": {
     "asset_universe": [
-      "WETH",
-      "wstETH",
-      "weETH",
+      "AUSD",
       "USDC",
       "USDT",
-      "AUSD",
+      "USDT0",
+      "USDe",
       "WBTC",
+      "WETH",
+      "WHYPE",
       "cbBTC",
-      "cbETH"
+      "cbETH",
+      "weETH",
+      "wstETH"
     ],
     "chains": [
       1,
+      999,
       8453
     ],
     "description": "Setup starter pack: verified Chainlink oracle routes for common tokens on mainnet + Base, a Kyber swapper requirement, and Across/CCTP bridge lanes. No curator feed — your Kit reads the oracles directly.",
@@ -524,9 +1576,9 @@
     "tier": "free"
   },
   "package_id": "dialectic/starter-kit",
-  "schema_version": "4",
+  "schema_version": "5",
   "verification": {
-    "manifest_sig": "0xd772d09d3b16d9c00e1e00eb8febe367fee4cb45d8048c3a4688426daa32fa3446d14514a8da4d195548f757d7b049d39b3baccaca0a97a84756cec199a0b9191b"
+    "manifest_sig": "0x5cba812329754bcfa89a4db59bb74ff78d3ac520a4a9c399c3be96e42f2eea326f5a9d9b16511a289f204346793ad4c3ad7ec029d4e293ba8b4216f53f78ee661b"
   },
-  "version": "0.8.0"
+  "version": "0.10.1"
 }

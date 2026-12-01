@@ -1337,10 +1337,11 @@ async fn resolve_entry_manifest(
 /// config, so the shipped default is not "any keypair that signs a manifest is
 /// its own authority". This key signs published manifests and the catalog.
 ///
-/// The in-tree fixtures are signed under a retired key, so
-/// `the_production_signed_manifests_verify_through_the_real_path` says nothing
-/// about this constant (`verify_manifest` never consults a pin). The check that
-/// does is `tests/catalog_default.rs`: it fetches the live catalog with an
+/// The vendored published manifests (`tests/fixtures/signed-manifests/`) are
+/// signed under this key, and
+/// `the_production_signed_manifests_verify_through_the_real_path` checks their
+/// signer against it (`verify_manifest` itself never consults a pin). The live
+/// check is `tests/catalog_default.rs`: it fetches the live catalog with an
 /// empty config map, so the builtin pin is the only anchor. It is `#[ignore]`d
 /// (network).
 ///

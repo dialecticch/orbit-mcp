@@ -5,6 +5,8 @@
   "chains": {
     "1": {
       "config": {
+        "caliber_helper_address": "0x6e2ed2f457c41f38556ab0c2b1185cc9e6563d8d",
+        "morpho_address": "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb",
         "morpho_v2_liquidity_lens_address": "0x5171bc00da5fc7ae1ede189d88b980caefb6c690",
         "unsigned_math_helper_address": "0x836c9007dbd73fcfc473190304c72b7e39babb91"
       },
@@ -236,6 +238,234 @@
             "tokena_address": "0xdac17f958d2ee523a2206206994597c13d831ec7",
             "tokenb_address": "0xf939e0a03fb07f59a73314e73794be0e57ac1b4e"
           }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-lend",
+          "positionId": "33966396545096364218140262178716034601",
+          "vars": {
+            "label": "Morpho RLUSD/kBTC",
+            "loan_token": "0x8292bb45bf1ee4d140127049757c2e0ff06317ed",
+            "market_id": "0x15bb2a6af0c909eed19fb1f2ceeead34ecbdcba626de752c6b09389ee14eec32"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-lend",
+          "positionId": "196164684938741315331078790346421785238",
+          "vars": {
+            "label": "Morpho USDT/wstETH",
+            "loan_token": "0xdac17f958d2ee523a2206206994597c13d831ec7",
+            "market_id": "0xe7e9694b754c4d4f7e21faf7223f6fa71abaeb10296a4c43a54a7977149687d2"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-lend",
+          "positionId": "27828198943971838084151076420476661456",
+          "vars": {
+            "label": "Morpho USDC supply (WBTC collateral)",
+            "loan_token": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "market_id": "0x3a85e619751152991742810df6ec69ce473daef99e28a64ab2340d7b7ccfee49"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-vault-v2",
+          "positionId": "169144170902823932410475652858126577078",
+          "positionTokens": [
+            "0xbeef088055857739c12cd3765f20b7679def0f51"
+          ],
+          "vars": {
+            "asset_address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "label": "Steakhouse Prime USDC",
+            "vault_address": "0xbeef088055857739c12cd3765f20b7679def0f51"
+          },
+          "verifier": "erc4626"
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-lend",
+          "positionId": "270236085283718993288451098736404691615",
+          "vars": {
+            "label": "Morpho PYUSD/syrupUSDC",
+            "loan_token": "0x6c3ea9036406852006290770bedfcaba0e23a0e8",
+            "market_id": "0xc9629945524f3fde56c7e8854a6c3d48e76b9d97236abbe73c750fcc7aeb8501"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-vault-v2",
+          "positionId": "42424929819655211562132555067765727971",
+          "positionTokens": [
+            "0x23f5e9c35820f4bab695ac1f19c203cc3f8e1e11"
+          ],
+          "vars": {
+            "asset_address": "0xdac17f958d2ee523a2206206994597c13d831ec7",
+            "label": "sky.money USDT Savings",
+            "vault_address": "0x23f5e9c35820f4bab695ac1f19c203cc3f8e1e11"
+          },
+          "verifier": "erc4626"
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-vault-v2",
+          "positionId": "12809937155682831306511909688006399741",
+          "positionTokens": [
+            "0xa2eaad0d586cf9fd73bb2c09cf6a7e3e187d68cd"
+          ],
+          "vars": {
+            "asset_address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "label": "Wintermute USDC Select",
+            "vault_address": "0xa2eaad0d586cf9fd73bb2c09cf6a7e3e187d68cd"
+          },
+          "verifier": "erc4626"
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-vault-v2",
+          "positionId": "164152994052643430541444457218525661023",
+          "positionTokens": [
+            "0x55c1b6e461a6334b567baf0feb5d728715446f05"
+          ],
+          "vars": {
+            "asset_address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "label": "Pendle Ecosystem USDC",
+            "vault_address": "0x55c1b6e461a6334b567baf0feb5d728715446f05"
+          },
+          "verifier": "erc4626"
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-vault-v2",
+          "positionId": "304842766591321364733133397329774721882",
+          "positionTokens": [
+            "0x7cbcfc4f64be199ede6db1d916ddcdb69f666b57"
+          ],
+          "vars": {
+            "asset_address": "0x6c3ea9036406852006290770bedfcaba0e23a0e8",
+            "label": "Sentora mWIN Main",
+            "vault_address": "0x7cbcfc4f64be199ede6db1d916ddcdb69f666b57"
+          },
+          "verifier": "erc4626"
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-vault-v2",
+          "positionId": "29388472387050503710717540557548030386",
+          "positionTokens": [
+            "0xe0181090c22579b6a217f1522cbf8c9f1f0c1965"
+          ],
+          "vars": {
+            "asset_address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "label": "RockawayX USDC Yield",
+            "vault_address": "0xe0181090c22579b6a217f1522cbf8c9f1f0c1965"
+          },
+          "verifier": "erc4626"
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-lend",
+          "positionId": "133503184428111308052981979830123698985",
+          "vars": {
+            "label": "Morpho USDC/USD3",
+            "loan_token": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "market_id": "0xe3df58f9d3011b7481ff36b939fa5f8da642f34ea5792d25d3958dbf1efa26d7"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-lend",
+          "positionId": "209098930019406771368062142648885968",
+          "vars": {
+            "label": "Morpho USDC/reUSD",
+            "loan_token": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "market_id": "0x4565ac05d38b19374ccbb04c17cca60ca9353cd41824f0803d0fc7704f60eaed"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-vault-v1",
+          "positionId": "31006395153068794665925697179609736060",
+          "positionTokens": [
+            "0xa8875aaebc4f830524e35d57f9772ffacbdd6c45"
+          ],
+          "vars": {
+            "asset_address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "label": "Gauntlet USDC RWA",
+            "vault_address": "0xa8875aaebc4f830524e35d57f9772ffacbdd6c45"
+          },
+          "verifier": "erc4626"
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-vault-v1",
+          "positionId": "241997385793015627121395428953808522954",
+          "positionTokens": [
+            "0xf9bddd4a9b3a45f980e11fdde96e16364ddbec49"
+          ],
+          "vars": {
+            "asset_address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "label": "Yearn OG USDC",
+            "vault_address": "0xf9bddd4a9b3a45f980e11fdde96e16364ddbec49"
+          },
+          "verifier": "erc4626"
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-vault-v2",
+          "positionId": "13998061090478414027933849625033909490",
+          "positionTokens": [
+            "0xd95fe7adf5075fad9d6bf853e0f9fe53369e8d96"
+          ],
+          "vars": {
+            "asset_address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "label": "Galaxy USDC Enhanced",
+            "vault_address": "0xd95fe7adf5075fad9d6bf853e0f9fe53369e8d96"
+          },
+          "verifier": "erc4626"
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-vault-v2",
+          "positionId": "79287056115798872776401205311495298214",
+          "positionTokens": [
+            "0xd1e9242e075db4bdd3f3c721d7d5fd4180a94a7e"
+          ],
+          "vars": {
+            "asset_address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "label": "Re Ecosystem Vault",
+            "vault_address": "0xd1e9242e075db4bdd3f3c721d7d5fd4180a94a7e"
+          },
+          "verifier": "erc4626"
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-vault-v2",
+          "positionId": "208384069883257652684922644584564420340",
+          "positionTokens": [
+            "0x32401b9fb79065bc15949de0bd43927492f02f0c"
+          ],
+          "vars": {
+            "asset_address": "0x00000000efe302beaa2b3e6e1b18d08d69a9012a",
+            "label": "Flowdesk AUSD RWA Strategy",
+            "vault_address": "0x32401b9fb79065bc15949de0bd43927492f02f0c"
+          },
+          "verifier": "erc4626"
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-vault-v2",
+          "positionId": "63666418644741953829392320366576020235",
+          "positionTokens": [
+            "0xbeeff0d672ab7f5018dfb614c93981045d4aa98a"
+          ],
+          "vars": {
+            "asset_address": "0x00000000efe302beaa2b3e6e1b18d08d69a9012a",
+            "label": "Grove x Steakhouse AUSD",
+            "vault_address": "0xbeeff0d672ab7f5018dfb614c93981045d4aa98a"
+          },
+          "verifier": "erc4626"
         }
       ],
       "runtime_requirements": [
@@ -406,6 +636,27 @@
           },
           "type": "feed_route",
           "who": "safe_owner"
+        },
+        {
+          "check": {
+            "args": [
+              "0x00000000efe302beaa2b3e6e1b18d08d69a9012a"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x00000000efe302beaa2b3e6e1b18d08d69a9012a",
+              "0xb00341502dfea6ced8a5786b4059d29da5e4d1fd",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
         }
       ]
     },
@@ -450,6 +701,44 @@
             "loan_token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
             "market_id": "0xd4a903dc6d949519060c7707f9604fdc9772c046e05c2e3a8fce0bd7196e4109"
           }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-vault-v1",
+          "positionId": "233303532404153298659477266508405998236",
+          "positionTokens": [
+            "0xee8f4ec5672f09119b96ab6fb59c27e1b7e44b61"
+          ],
+          "vars": {
+            "asset_address": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+            "label": "Gauntlet USDC Prime",
+            "vault_address": "0xee8f4ec5672f09119b96ab6fb59c27e1b7e44b61"
+          },
+          "verifier": "erc4626"
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-vault-v1",
+          "positionId": "34245979537883910281741195647310522186",
+          "positionTokens": [
+            "0xbeef010f9cb27031ad51e3333f9af9c6b1228183"
+          ],
+          "vars": {
+            "asset_address": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+            "label": "Steakhouse USDC",
+            "vault_address": "0xbeef010f9cb27031ad51e3333f9af9c6b1228183"
+          },
+          "verifier": "erc4626"
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "morpho-lend",
+          "positionId": "17692682616766505687461583011512866222",
+          "vars": {
+            "label": "Morpho USDC/mGLO",
+            "loan_token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+            "market_id": "0x29ae7ac08be3a58e11151fed74701fb8e6ffd8e76b1870cf17ad70f332752d0b"
+          }
         }
       ],
       "runtime_requirements": [
@@ -479,7 +768,7 @@
   },
   "curator": {
     "id": "dialectic",
-    "pubkey": "0x7721a889635da3a720af469e64170e5638005ae0",
+    "pubkey": "0xb9ff46b9f0060fb8d6f8d1eae15cdc4560f35175",
     "url": "https://dialectic.ch"
   },
   "directions": {
@@ -507,6 +796,7 @@
   "metadata": {
     "asset_universe": [
       "USDC",
+      "AUSD",
       "PYUSD",
       "RLUSD",
       "USDS",
@@ -537,7 +827,7 @@
   },
   "schema_version": "4",
   "verification": {
-    "manifest_sig": "0xbb56bd4ee270779f032eebb5a849f9455fe94dd893fb8c3e58dbb2e0252034494378f151f98ff51010230952748503683cabd88303cdf11fb70d3c102d9b4cb61c"
+    "manifest_sig": "0x17c5ae702a15c2262902c933979f1474e73c5f9e4cd03e78e31f2f2a0d2fb4c316c1664626abac138436311a41829f76d4371a3539e7160117a9a21ab8fa2a3d1c"
   },
-  "version": "0.10.0"
+  "version": "0.12.1"
 }

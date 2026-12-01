@@ -118,11 +118,57 @@
           "who": "safe_owner"
         }
       ]
+    },
+    "8453": {
+      "feed": {
+        "endpoint": "https://feed.dialectic.com",
+        "kind": "full",
+        "signer_pubkey": "0x7721a889635da3a720af469e64170e5638005ae0"
+      },
+      "positions": [
+        {
+          "groupId": "0",
+          "instructionKey": "aavev3-supply",
+          "positionId": "163279789256668814198557749728043706646",
+          "positionTokens": [
+            "0xbdb9300b7cde636d9cd4aff00f6f009ffbbc8ee6"
+          ],
+          "vars": {
+            "aave_pool_instance": "0xa238dd80c259a72e81d7e4664a9801593f98d1c5",
+            "aave_token": "0xbdb9300b7cde636d9cd4aff00f6f009ffbbc8ee6",
+            "asset_address": "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf",
+            "label": "AaveV3 cbBTC"
+          }
+        }
+      ],
+      "runtime_requirements": [
+        {
+          "check": {
+            "args": [
+              "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf",
+              "0x07da0e54543a844a80abe69c8a12f22b3aa59f9d",
+              "4500",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        }
+      ]
     }
   },
   "curator": {
     "id": "dialectic",
-    "pubkey": "0x7721a889635da3a720af469e64170e5638005ae0",
+    "pubkey": "0xb9ff46b9f0060fb8d6f8d1eae15cdc4560f35175",
     "url": "https://dialectic.ch"
   },
   "directions": {
@@ -137,7 +183,8 @@
       "tBTC"
     ],
     "chains": [
-      1
+      1,
+      8453
     ],
     "description": "Curated BTC yield: Aave v3 supply positions for WBTC, cbBTC and tBTC on mainnet.",
     "name": "BTC Yield",
@@ -157,7 +204,7 @@
   },
   "schema_version": "4",
   "verification": {
-    "manifest_sig": "0x7e04c7f66becc410e293714278351f2285c6d3041ee0296905b6d756013186a64a2d3e832fd6d812acab8ef33a9a3a2b3f98e76f0a14f2f72a399bc3dec43e9a1b"
+    "manifest_sig": "0x5fe3d868a4b35e21487844a7df216a4bfca29c8c1be293198ce518722c6eafdd7277ecdda32f8f36c97b26d7997dd5031a1ccc7d82f82bdb26ba4066f85e95581c"
   },
-  "version": "0.9.0"
+  "version": "0.10.1"
 }

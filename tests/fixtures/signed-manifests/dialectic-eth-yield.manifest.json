@@ -132,7 +132,7 @@
   },
   "curator": {
     "id": "dialectic",
-    "pubkey": "0x7721a889635da3a720af469e64170e5638005ae0",
+    "pubkey": "0xb9ff46b9f0060fb8d6f8d1eae15cdc4560f35175",
     "url": "https://dialectic.ch"
   },
   "directions": {
@@ -169,7 +169,7 @@
   },
   "schema_version": "4",
   "verification": {
-    "manifest_sig": "0x80af500fc6261e266bbe62491edffb4b657f9fc4a7dd5ce87ffb08da3e32210d1410bfd1234b8003495e90ecfdc6a13031654bdf73dbef435230567b37fbc93d1c"
+    "manifest_sig": "0xf8e775092f5777bd4b84faaca36eaa12c51051a2478377c441e548cb06c5c99f06e1959cf1d99e94ab003337c266a88e3c170ce674f457b238d0759f777bec421b"
   },
-  "version": "0.9.0"
+  "version": "0.10.0"
 }
