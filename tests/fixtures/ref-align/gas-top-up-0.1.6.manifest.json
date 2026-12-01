@@ -1,0 +1,192 @@
+{
+  "access": {
+    "min_tier": "free"
+  },
+  "chains": {
+    "1": {
+      "positions": [
+        {
+          "groupId": "0",
+          "instructionKey": "gas-top-up",
+          "positionId": "1111",
+          "vars": {
+            "amount": "10000000000000000",
+            "boolean_helper_address": "0x00c93e3b09ca2f544487d4298339765eadcd8353",
+            "context_helper_address": "0x0f431322e1ff2500d4c5a4e090a7da7344f953be",
+            "cooldown_key": "0xcd0e63bdea682b2a9a02102ed86664d74762e1becc4ea6da0505d78c86b29dce",
+            "kv_store_address": "0x50d3e87133533ce8d142a6d09eb635d0ea98433e",
+            "label": "Gas Top Up — operator",
+            "math_helper_address": "0x3d623b199e290358416415ea7e05b635e442e3c0",
+            "min_interval": "28800",
+            "to": "${config.operator_address}",
+            "unwrap_forwarder": "0xd87f4e983c81d89a6c018fbf66302b3c1b83e6da",
+            "wrapped_native_address": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "gas-top-up",
+          "positionId": "1112",
+          "vars": {
+            "amount": "2500000000000000",
+            "boolean_helper_address": "0x00c93e3b09ca2f544487d4298339765eadcd8353",
+            "context_helper_address": "0x0f431322e1ff2500d4c5a4e090a7da7344f953be",
+            "cooldown_key": "0x61f8a419d86fe5b361b17ed4b28b90266fa1c65850909e063517947d7a6d7b20",
+            "kv_store_address": "0x50d3e87133533ce8d142a6d09eb635d0ea98433e",
+            "label": "Gas Top Up — guardian",
+            "math_helper_address": "0x3d623b199e290358416415ea7e05b635e442e3c0",
+            "min_interval": "28800",
+            "to": "${config.guardian_address}",
+            "unwrap_forwarder": "0xd87f4e983c81d89a6c018fbf66302b3c1b83e6da",
+            "wrapped_native_address": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+          }
+        }
+      ],
+      "runtime_requirements": []
+    },
+    "8453": {
+      "positions": [
+        {
+          "groupId": "0",
+          "instructionKey": "gas-top-up",
+          "positionId": "1101",
+          "vars": {
+            "amount": "2000000000000000",
+            "boolean_helper_address": "0x8dc60173f37b34998fd5b2aef47dd68c68cc22c4",
+            "context_helper_address": "0x0f431322e1ff2500d4c5a4e090a7da7344f953be",
+            "cooldown_key": "0xcd0e63bdea682b2a9a02102ed86664d74762e1becc4ea6da0505d78c86b29dce",
+            "kv_store_address": "0x50d3e87133533ce8d142a6d09eb635d0ea98433e",
+            "label": "Gas Top Up — operator",
+            "math_helper_address": "0x3d623b199e290358416415ea7e05b635e442e3c0",
+            "min_interval": "28800",
+            "to": "${config.operator_address}",
+            "unwrap_forwarder": "0x99a4a565979d6528ab31c9708e2aba92a69107cf",
+            "wrapped_native_address": "0x4200000000000000000000000000000000000006"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "gas-top-up",
+          "positionId": "1102",
+          "vars": {
+            "amount": "1000000000000000",
+            "boolean_helper_address": "0x8dc60173f37b34998fd5b2aef47dd68c68cc22c4",
+            "context_helper_address": "0x0f431322e1ff2500d4c5a4e090a7da7344f953be",
+            "cooldown_key": "0x61f8a419d86fe5b361b17ed4b28b90266fa1c65850909e063517947d7a6d7b20",
+            "kv_store_address": "0x50d3e87133533ce8d142a6d09eb635d0ea98433e",
+            "label": "Gas Top Up — guardian",
+            "math_helper_address": "0x3d623b199e290358416415ea7e05b635e442e3c0",
+            "min_interval": "28800",
+            "to": "${config.guardian_address}",
+            "unwrap_forwarder": "0x99a4a565979d6528ab31c9708e2aba92a69107cf",
+            "wrapped_native_address": "0x4200000000000000000000000000000000000006"
+          }
+        }
+      ],
+      "runtime_requirements": []
+    },
+    "999": {
+      "positions": [
+        {
+          "groupId": "0",
+          "instructionKey": "gas-top-up",
+          "positionId": "1131",
+          "vars": {
+            "amount": "2500000000000000",
+            "boolean_helper_address": "0x640fdf1ecf9d86d3ffbd6437a9f6e50dee0d2381",
+            "context_helper_address": "0xe448a0d8f46be38fb0773979aa6926781281f046",
+            "cooldown_key": "0xcd0e63bdea682b2a9a02102ed86664d74762e1becc4ea6da0505d78c86b29dce",
+            "kv_store_address": "0x50d3e87133533ce8d142a6d09eb635d0ea98433e",
+            "label": "Gas Top Up — operator",
+            "math_helper_address": "0x0891ac2f3b0d2ea21693534b1b37fe2586daa685",
+            "min_interval": "28800",
+            "to": "${config.operator_address}",
+            "unwrap_forwarder": "0xc866a10812358e4a06f5e41c616930c4ce1db7c1",
+            "wrapped_native_address": "0x5555555555555555555555555555555555555555"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "gas-top-up",
+          "positionId": "1132",
+          "vars": {
+            "amount": "1250000000000000",
+            "boolean_helper_address": "0x640fdf1ecf9d86d3ffbd6437a9f6e50dee0d2381",
+            "context_helper_address": "0xe448a0d8f46be38fb0773979aa6926781281f046",
+            "cooldown_key": "0x61f8a419d86fe5b361b17ed4b28b90266fa1c65850909e063517947d7a6d7b20",
+            "kv_store_address": "0x50d3e87133533ce8d142a6d09eb635d0ea98433e",
+            "label": "Gas Top Up — guardian",
+            "math_helper_address": "0x0891ac2f3b0d2ea21693534b1b37fe2586daa685",
+            "min_interval": "28800",
+            "to": "${config.guardian_address}",
+            "unwrap_forwarder": "0xc866a10812358e4a06f5e41c616930c4ce1db7c1",
+            "wrapped_native_address": "0x5555555555555555555555555555555555555555"
+          }
+        }
+      ],
+      "runtime_requirements": []
+    }
+  },
+  "curator": {
+    "id": "dialectic",
+    "pubkey": "0xb9ff46b9f0060fb8d6f8d1eae15cdc4560f35175",
+    "url": "https://dialectic.ch"
+  },
+  "directions": {
+    "unwrap_and_transfer_native_fixed_cooldown": "increase"
+  },
+  "egress": [
+    "unwrap_and_transfer_native_fixed_cooldown"
+  ],
+  "gas_routes": {
+    "relay": {
+      "api_base": "https://api.relay.link",
+      "chains": {
+        "1": {
+          "contracts": [
+            "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+            "0xa5f565650890fba1824ee0f21ebbbf660a179934"
+          ]
+        },
+        "8453": {
+          "contracts": [
+            "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+            "0xa5f565650890fba1824ee0f21ebbbf660a179934"
+          ]
+        },
+        "999": {
+          "contracts": [
+            "0x4cd00e387622c35bddb9b4c962c136462338bc31",
+            "0xd71e5c1d217d12855b37fe60299273aad91d6cec"
+          ]
+        }
+      }
+    }
+  },
+  "metadata": {
+    "asset_universe": [
+      "WETH",
+      "WHYPE"
+    ],
+    "chains": [
+      1,
+      999,
+      8453
+    ],
+    "description": "Gas top-ups with fixed recipient amounts, at most once every 8 hours per recipient. Needs Orbit 0.1.12 or newer. Additional recipients require explicit owner confirmation and an approved root update.",
+    "integrations_ref": "MakinaHQ/makina-test-integrations@e0fd2f4721e13a22c2a393c6767d4ecec3c46549",
+    "name": "Gas Top Up",
+    "permission_template": {
+      "kind": "gas_fixed_recipients_v1"
+    },
+    "risk_profile": "conservative",
+    "strategy_type": "ops",
+    "tier": "free"
+  },
+  "package_id": "dialectic/gas-top-up",
+  "schema_version": "4",
+  "verification": {
+    "manifest_sig": "0x048a44b5762fd557314ae4556ea8385c4a7b80bca4b81009fe8fe89793bb98a67ee2767922895936922bbfbcb3d53541bbe78eeefe019abecc9c4b162b93a2ad1b"
+  },
+  "version": "0.1.6"
+}

@@ -1,0 +1,91 @@
+{
+  "access": {
+    "min_tier": "free"
+  },
+  "chains": {
+    "8453": {
+      "market": {
+        "endpoint": "https://feed.dialectic.com/v1/market",
+        "kind": "market",
+        "signer_pubkey": "0x7721a889635da3a720af469e64170e5638005ae0"
+      },
+      "positions": [
+        {
+          "groupId": "0",
+          "instructionKey": "approve",
+          "positionId": "1001",
+          "vars": {
+            "amount": "2000",
+            "label": "Subscription — basic",
+            "spender": "0x542fb86d43a18455578001293f01c8ac22b28463",
+            "token_address": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "approve",
+          "positionId": "1002",
+          "vars": {
+            "amount": "20000",
+            "label": "Subscription — pro",
+            "spender": "0x542fb86d43a18455578001293f01c8ac22b28463",
+            "token_address": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+          }
+        }
+      ],
+      "runtime_requirements": [
+        {
+          "check": {
+            "args": [
+              "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+              "0x7e860098f58bbfc8648a4311b374b1d669a2bc6b",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        }
+      ]
+    }
+  },
+  "curator": {
+    "id": "dialectic",
+    "pubkey": "0xb9ff46b9f0060fb8d6f8d1eae15cdc4560f35175",
+    "url": "https://dialectic.ch"
+  },
+  "directions": {
+    "account_approval": "neutral",
+    "approve_spender": "neutral",
+    "cancel_approval": "neutral"
+  },
+  "metadata": {
+    "asset_universe": [
+      "USDC"
+    ],
+    "chains": [
+      8453
+    ],
+    "description": "Approve the curator's tier receivers for the exact subscription price, and revoke. Two fully-pinned approvals — the root authorizes exactly USDC.approve(receiver, price) per tier and the agent supplies nothing.",
+    "integrations_ref": "MakinaHQ/makina-test-integrations@e0fd2f4721e13a22c2a393c6767d4ecec3c46549",
+    "name": "Subscription Payment Rail",
+    "risk_profile": "conservative",
+    "strategy_type": "ops",
+    "tier": "free"
+  },
+  "package_id": "dialectic/basic-ops-subscribe",
+  "schema_version": "4",
+  "verification": {
+    "manifest_sig": "0x9a1001a09bc7119d720ff442e66873ca34e38d56c7add957ae21da2f7113960b01c4b790f0145ef2195ed0d7be55b71acbca6af8fd64c9b71bbb22e664e6e91a1b"
+  },
+  "version": "0.2.8"
+}
