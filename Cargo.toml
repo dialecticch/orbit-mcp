@@ -83,7 +83,7 @@ makinax = { git = "https://github.com/MakinaHQ/makinax-mcp.git", rev = "25f5b1bf
 # key renames it, so product code imports it as `makinax_mcp_server`.
 makinax-mcp-server = { git = "https://github.com/MakinaHQ/makinax-mcp.git", rev = "25f5b1bf9b5eeba018f91fad4fd341e6a084f6ba", package = "makinax-mcp", default-features = false }
 # MCP transport
-rmcp = { version = "=1.6", features = ["server", "transport-io", "macros", "schemars"] }
+rmcp = { version = "=2.1", features = ["server", "transport-io", "macros", "schemars"] }
 
 # EVM interaction. Base features cover reads only (eth_call via HTTP provider);
 # signing/wallet features come in via the `write` cargo feature above.
