@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { fetchRail, type Envelope } from "./envelope";
 import type { Stage, WizardState } from "./types";
+import { nextPollMs } from "./holdUnread";
 
 /** Keep the presentation at package preparation during a service outage.
  * The unknown stage remains unknown; callers must keep actions disabled. */
@@ -37,6 +38,14 @@ export const SETTLE_MS = 20000;
 /** Re-read sooner while settling, so the expected short gap closes quickly. */
 export const SETTLE_POLL_MS = 1500;
 
+/** The wait before the next rail read. `unobservedInARow` counts answers in a row that could not check (no rail, or a
+ *  current stage Orbit could not observe). Right after a good read one quick retry closes the expected short gap; every
+ *  further could-not-check answer doubles the wait up to a minute, so a refused read is never repeated in a burst. */
+export function railPollMs(settling: boolean, unobservedInARow: number): number {
+  if (!settling) return nextPollMs(5000, unobservedInARow);
+  return unobservedInARow <= 1 ? SETTLE_POLL_MS : nextPollMs(5000, unobservedInARow - 1);
+}
+
 /**
  * Some reads are expected to fail for a moment right after a step lands (after the Safe deploys the page still asks about the
  * network alone until it picks up the new Safe; right after a batch executes the next read can briefly miss). A could-not-check
@@ -70,6 +79,7 @@ export function useRail(chain: string, token: string, enabled = true, reader?: (
     let alive = true;
     let timer: ReturnType<typeof setTimeout>;
     let controller: AbortController;
+    let unobserved = 0;
     const tick = async () => {
       controller = new AbortController();
       const deadline = setTimeout(() => controller.abort(), 15000);
@@ -87,11 +97,14 @@ export function useRail(chain: string, token: string, enabled = true, reader?: (
         rail: env.outcome === "rail" ? stableServiceStage(same?.rail ?? null, moduleCoveredByApprove(env.rail)) : same?.rail ?? null,
         lastSeen: env.outcome === "rail" ? new Date().toLocaleTimeString() : same?.lastSeen ?? null,
       };
+      const freshCurrent = env.outcome === "rail" ? env.rail.stages.find(s => s.id === env.rail.current_stage_id) : undefined;
+      const couldNotCheck = env.outcome === "could_not_observe" || env.outcome === "unreachable" || freshCurrent?.status.kind === "could_not_observe";
+      unobserved = couldNotCheck ? unobserved + 1 : 0;
       latest.current = next;
       setAnswer(next);
       setChecking(false);
       // Schedule after completion: a slow RPC must not create overlapping reads.
-      timer = setTimeout(() => void tick(), settling ? SETTLE_POLL_MS : 5000);
+      timer = setTimeout(() => void tick(), railPollMs(settling, unobserved));
     };
     void tick();
     return () => {

@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { stableServiceStage } from "./useRail";
 import type { WizardState, Stage } from "./types";
 const stage = (id: string, status: Stage["status"]): Stage => ({id, label:id, status, authority:"auto"});
@@ -66,4 +66,18 @@ it("holds a later stage through any earlier stage that can't be read", () => {
   expect(stableServiceStage(r("batch_proposed",{kind:"done"}), flap).current_stage_id).toBe("batch_proposed");
   // A real step back (the stage is open, not unreadable) is never hidden.
   expect(stableServiceStage(r("mandate_signed",{kind:"done"}), r("ownership_transferred",{kind:"pending"})).current_stage_id).toBe("ownership_transferred");
+});
+
+// a check that could not observe a stage ("too many requests") was retried every 1.5 s while settling and every
+// 5 s after, which repeated the same burst of reads. One quick retry right after a good read stays (a step that just landed),
+// then each further could-not-check answer doubles the wait up to a minute.
+import { railPollMs } from "./useRail";
+describe("the rail's next read", () => {
+  it("is at the normal pace after a readable answer", () => {
+    expect(railPollMs(false, 0)).toBe(5000);
+  });
+  it("retries once quickly right after a good read, then backs off", () => {
+    expect([1, 2, 3, 4, 5].map(n => railPollMs(true, n))).toEqual([1500, 10_000, 20_000, 40_000, 60_000]);
+    expect([1, 2, 6].map(n => railPollMs(false, n))).toEqual([10_000, 20_000, 60_000]);
+  });
 });

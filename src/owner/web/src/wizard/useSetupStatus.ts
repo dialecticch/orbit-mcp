@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { statusArgs } from "./statusSource";
 export { statusArgs, StatusSource } from "./statusSource";
 import type { OnboardingStatus } from "../api";
+import { holdUnreadFacts, nextPollMs } from "./holdUnread";
 
 export async function readSetupStatus(chain: string, token: string, signal: AbortSignal, exactScope?:SafeScope, sourceSafe?: string): Promise<OnboardingStatus> {
   const response = await fetch("/api/console/get_onboarding_status", {
@@ -20,14 +21,17 @@ export async function readSetupStatus(chain: string, token: string, signal: Abor
   return body;
 }
 
-export interface StatusRead { data: OnboardingStatus | null; error: string | null; checking: boolean }
+export interface StatusRead { data: OnboardingStatus | null; error: string | null; checking: boolean;
+  /** The answer keeps a fact Orbit could not determine this time from the last read; the page says it is checking. */
+  held?: boolean }
 
 /**
- * Poll after each response. "Check again" never aborts a read in flight, so a slow status read still finishes while the user
+ * Poll after each response. A read that failed, or that kept a fact Orbit could not determine, makes the next automatic read
+ * wait longer (nextPollMs); a clean read brings the normal pace back. "Check again" never aborts a read in flight, so a slow status read still finishes while the user
  * keeps pressing.
  */
 export function statusPoller(read: (signal: AbortSignal) => Promise<OnboardingStatus>, report: (r: StatusRead) => void, pollMs = 5000, deadlineMs = 30000) {
-  let alive = false, inFlight = false;
+  let alive = false, inFlight = false, failures = 0;
   let last: StatusRead = { data: null, error: null, checking: false };
   let timer: ReturnType<typeof setTimeout> | undefined;
   let controller: AbortController | undefined;
@@ -41,17 +45,19 @@ export function statusPoller(read: (signal: AbortSignal) => Promise<OnboardingSt
     // basic status reads; allow the backend's 15-second completion budget.
     const deadline = setTimeout(() => c.abort(), deadlineMs);
     try {
-      const data = await read(c.signal);
-      if (alive) emit({ data, error: null, checking: false });
+      const { status: data, held } = holdUnreadFacts(last.data, await read(c.signal));
+      failures = held ? failures + 1 : 0;
+      if (alive) emit(held ? { data, error: null, checking: false, held } : { data, error: null, checking: false });
     } catch (error) {
+      failures++;
       // The last good answer stays; the error rides beside it.
-      if (alive) emit({ data: last.data, checking: false, error: c.signal.aborted
+      if (alive) emit({ data: last.data, ...(last.held ? { held: true } : {}), checking: false, error: c.signal.aborted
         ? "Setup status did not answer within 30 seconds. Check Orbit’s network connection and try again."
         : (error as Error).message });
     } finally {
       clearTimeout(deadline);
       inFlight = false;
-      if (alive) timer = setTimeout(() => void tick(), pollMs);
+      if (alive) timer = setTimeout(() => void tick(), nextPollMs(pollMs, failures));
     }
   };
   return {
@@ -75,5 +81,6 @@ export function useSetupStatus(chain: string, token: string, enabled: boolean, r
   // A recheck reads now, unless a read is already on its way.
   const first = useRef(true);
   useEffect(() => { if (first.current) { first.current = false; return; } poller.current?.checkNow(); }, [revision]);
-  return read?.scope === scope ? read : { data: null, error: null, checking: false };
+  const none: StatusRead = { data: null, error: null, checking: false };
+  return read?.scope === scope ? read : none;
 }

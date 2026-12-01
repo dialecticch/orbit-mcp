@@ -434,12 +434,15 @@ export function canStartSetup(stage: Stage | undefined, context: {
   return canResumeStage(stage) || context.needsPackagePreparation;
 }
 
-export function SetupSitting({ rail, children, phase, credentialPaymentNotice }: { rail: WizardState | null; children: ReactNode; phase?: string; credentialPaymentNotice?: string|null }) {
+export function SetupSitting({ rail, children, phase, credentialPaymentNotice, checking }: { rail: WizardState | null; children: ReactNode; phase?: string; credentialPaymentNotice?: string|null;
+  /** The status answer keeps a fact Orbit could not determine this time: the step stays and says it is checking. */
+  checking?: boolean }) {
   return <div className="wz-chrome" data-wizard>
 
     <div className="wz-layout">
       <div className="wz-body"><div className="wz-col">
         {rail && <SetupProgress state={rail} phaseOverride={phase} />}
+        {checking&&<p className="wz-small wz-muted wz-quiet-later" role="status" data-held="">Checking your setup…</p>}
         {credentialPaymentNotice&&<p className="wz-small" role="status">{credentialPaymentNotice}</p>}{children}
       </div></div>
     </div>
@@ -1071,7 +1074,7 @@ export function LiveWizard({
   useEffect(()=>{integration?.onUtilities?.(utilities);},[utilities.rpc,utilities.safeKey,integration?.onUtilities]); // eslint-disable-line react-hooks/exhaustive-deps
   const live:LiveSetupContext={limitsFirst:limitsSignedAlone(active,batchPrerequisites),paidAccessWait:paidWait,status:setupStatus.data,rail,readiness:batchPrerequisites,running,canRun,registrationUnknown:!!registrationUnknown,awaitingConfirmation,runError,stopped:!!shownStop&&!awaitingConfirmation,preparationError,preparationCause,runFault,reviewedGas,reviewedAllowlist,run:runFromUser,runAuto:run,recheck,checkRequestStatus,backToPackages,retryCarryOver:()=>{carryOverTries.current=0;carryOverAsked.current=null;setCarryOverTick(n=>n+1);}};
   // With a last good answer the screen stays (its own reads say quietly that they're checking again).
-  if (rail && ((setupStatus.error && !setupStatus.data) || recovery?.error)) return <SetupSitting credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail}>
+  if (rail && ((setupStatus.error && !setupStatus.data) || recovery?.error)) return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail}>
     <Trouble stop="setup-status-error" headline="Setup status could not be read."
       sentence="Check again in a moment; nothing was changed."
       primary={setupStatus.checking ? {label: "Checking…", disabled: true} : {label: "Check again", onClick: recheck}}/>
@@ -1080,21 +1083,21 @@ export function LiveWizard({
   // the backup, even though Orbit already reports the new wallet.
   // Saved elsewhere (Orbit says so): the hold ends and the usual reconnect takes over.
   if (recovery?.saved_by_user && keystoreBackupPending()) clearKeystoreBackup();
-  if (rail && keystoreBackupPending()) return <SetupSitting credentialPaymentNotice={null} rail={rail} phase="Fund">
+  if (rail && keystoreBackupPending()) return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={null} rail={rail} phase="Fund">
     <StopKeystore chain={chain} onCreated={recoveryCompleted} onPauseUpdates={setPaused} backupCanWait={!!recovery&&!backupHoldsSetup(recovery)} />
   </SetupSitting>;
-  if (rail && setAsideNote) return <SetupSitting credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail}>
+  if (rail && setAsideNote) return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail}>
     <SetAsideDone message={setAsideNote} onContinue={() => { setSetAsideNote(null); recheck(); }} />
   </SetupSitting>;
   if (rail && !rail.operator && recovery?.keys?.some(key => key.role === "operator")) {
     const operatorStage = rail.stages.find(stage => stage.id === "operator_ready");
-    if (operatorStage) return <SetupSitting credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase="Fund">
+    if (operatorStage) return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase="Fund">
       {backupHoldsSetup(recovery) ? <RecoveryBackup onSaved={recoveryCompleted} />
         : <StopKeystore existingKey locked={setupStatus.data?.operator_signer?.state === "locked"} onSetAside={setSetAsideNote} onCreated={recoveryCompleted} />}
     </SetupSitting>;
   }
   // The backup comes before funding, so the owner only ever funds a key they have already saved.
-  if (rail && recoveryPending) return <SetupSitting credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase="Fund">
+  if (rail && recoveryPending) return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase="Fund">
     {recovery === null ? <p role="status">Checking recovery backup…</p> : <RecoveryBackup onSaved={recoveryCompleted} onLater={backupHoldsSetup(recovery) ? undefined : () => { forgetBackupShown(chain); backupShown.current = false; setBackupPutOff(true); }} />}
   </SetupSitting>;
   // A setup step refused because Orbit needs an access code: ask it here, then carry on.
@@ -1116,7 +1119,7 @@ export function LiveWizard({
   // watching instead of flashing "Checking your setup". Display only; nothing acts on it until Orbit is read again.
   const cachedRail = env === null ? shownRail.get(chain) : undefined;
   const cachedActive = cachedRail?.stages.find(s => s.id === cachedRail.current_stage_id);
-  if (env === null && cachedRail && cachedActive && [...WALLET_RUN_STAGES, 'module_deployed'].includes(cachedActive.id)) return <SetupSitting credentialPaymentNotice={null} rail={cachedRail} phase="Create">
+  if (env === null && cachedRail && cachedActive && [...WALLET_RUN_STAGES, 'module_deployed'].includes(cachedActive.id)) return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={null} rail={cachedRail} phase="Create">
     <section className="wz-stop wz-working" data-stop="working" data-cached="">
       <h2 className="wz-h">Setting up your Orbit wallet.</h2>
       <p className="wz-lede" role="status">{RUNNING_LEDE}</p>
@@ -1127,13 +1130,13 @@ export function LiveWizard({
     <p className="eyebrow">Setup · {chainDisplayName(chain)}</p><h2>Checking your setup</h2>
     <p className="muted">Reading Orbit’s saved progress and chain evidence. This can take a moment.</p>
   </section>;
-  if(dominant==='handoff_waiting')return <SetupSitting credentialPaymentNotice={null} rail={rail} phase="Create"><section className="wz-stop" data-stop="handoff-waiting">
+  if(dominant==='handoff_waiting')return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={null} rail={rail} phase="Create"><section className="wz-stop" data-stop="handoff-waiting">
     <h2 className="wz-h">Waiting for ownership transfer to confirm.</h2>
     <p className="wz-lede" role="status">Your wallet is being handed to your approval keys. Do not send it again.</p>
     {batchPrerequisites?.handoff?.tx_hash&&<dl className="wz-kv"><div><dt>Transaction</dt><dd className="wz-mono">{batchPrerequisites.handoff.tx_hash}</dd></div>{batchPrerequisites.handoff.observed_at_unix&&<div><dt>Sent</dt><dd>{new Date(batchPrerequisites.handoff.observed_at_unix*1000).toLocaleString()}</dd></div>}</dl>}
     <button className="wz-ghost" disabled={checkingRequest} onClick={()=>void checkRequestStatus()}>Check status</button>
   </section></SetupSitting>;
-  if(dominant==='handoff_reverted')return <SetupSitting credentialPaymentNotice={null} rail={rail} phase="Create"><section className="wz-stop" data-stop="handoff-reverted">
+  if(dominant==='handoff_reverted')return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={null} rail={rail} phase="Create"><section className="wz-stop" data-stop="handoff-reverted">
     <h2 className="wz-h">Ownership transfer did not go through.</h2>
     <p className="wz-lede" role="status">The transaction was mined and reverted, so who controls your wallet did not change. Nothing else was sent.</p>
     {batchPrerequisites?.handoff?.tx_hash&&<dl className="wz-kv"><div><dt>Transaction</dt><dd className="wz-mono">{batchPrerequisites.handoff.tx_hash}</dd></div></dl>}
@@ -1141,18 +1144,18 @@ export function LiveWizard({
     <button className="wz-primary" disabled={running||awaitingConfirmation||!!runError} onClick={()=>void run(true)}>{running?"Sending…":"Try the transfer again"}</button>
     <button className="wz-ghost" disabled={checkingRequest} onClick={()=>void checkRequestStatus()}>Check status</button>
   </section></SetupSitting>;
-  if(dominant==='handoff_unknown')return <SetupSitting credentialPaymentNotice={null} rail={rail} phase="Create"><section className="wz-stop" data-stop="handoff-unknown">
+  if(dominant==='handoff_unknown')return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={null} rail={rail} phase="Create"><section className="wz-stop" data-stop="handoff-unknown">
     <h2 className="wz-h">Could not verify who controls your wallet.</h2>
     <p className="wz-lede" role="status">Orbit found no record of a transfer, but who controls the wallet could not be confirmed. No transaction is sent until they are.</p>
     <button className="wz-ghost" disabled={checkingRequest} onClick={()=>void checkRequestStatus()}>Check status</button>
   </section></SetupSitting>;
-  if(dominant==='credential_unreadable')return <SetupSitting credentialPaymentNotice={null} rail={rail} phase="Packages"><section className="wz-stop" data-stop="credential-unreadable">
+  if(dominant==='credential_unreadable')return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={null} rail={rail} phase="Packages"><section className="wz-stop" data-stop="credential-unreadable">
     <h2 className="wz-h">A saved credential could not be read.</h2>
     <p className="wz-lede" role="status">The credential file for this wallet is present but unreadable. Restore it from your backup or register the key again in your terminal; no quote is requested until it can be read.</p>
 
     <button className="wz-ghost" disabled={checkingRequest} onClick={()=>void checkRequestStatus()}>Check status</button>
   </section></SetupSitting>;
-  if(dominant==='credential_legacy')return <SetupSitting credentialPaymentNotice={null} rail={rail} phase="Packages"><section className="wz-stop" data-stop="credential-legacy">
+  if(dominant==='credential_legacy')return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={null} rail={rail} phase="Packages"><section className="wz-stop" data-stop="credential-legacy">
     <h2 className="wz-h">Register a credential for this wallet.</h2>
     <p className="wz-lede" role="status">A credential saved by an earlier release has no wallet binding and cannot be used. Register a scoped key for this wallet in your terminal with orbit-mcp register-api-key --curator dialectic --safe &lt;your wallet address&gt;, then check status; no quote is requested and nothing is paid.</p>
     <button className="wz-ghost" disabled={checkingRequest} onClick={()=>void checkRequestStatus()}>Check status</button>
@@ -1167,7 +1170,7 @@ export function LiveWizard({
     const address=batchPrerequisites?.safe_address??'';
     const adopted=typedHandoff==='not_applicable';
     const networkName=chainDisplayName(chain);
-    return <SetupSitting credentialPaymentNotice={null} rail={rail} phase="Packages"><section className="wz-stop" data-stop="credential-unavailable" data-credential-route={adopted?'adopted':'base'}>
+    return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={null} rail={rail} phase="Packages"><section className="wz-stop" data-stop="credential-unavailable" data-credential-route={adopted?'adopted':'base'}>
     <h2 className="wz-h">{adopted?'Package access isn’t available for this wallet yet.':'Package access is set up on Base.'}</h2>
     <p className="wz-lede">{adopted
       ? `Keys are issued on Base, and Orbit can’t request one for an adopted wallet on ${networkName}. Ask your agent to register a key for this wallet.`
@@ -1181,17 +1184,17 @@ export function LiveWizard({
 
   </section></SetupSitting>;
   }
-  if(rail&&walletReady&&active&&!runError&&!shownStop)return <SetupSitting credentialPaymentNotice={null} rail={rail} phase="Create">
+  if(rail&&walletReady&&active&&!runError&&!shownStop)return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={null} rail={rail} phase="Create">
     <section className="wz-stop wz-working" data-stop="wallet-ready">
       <h2 className="wz-h">Your Orbit wallet is ready.</h2>
       <p className="wz-lede" role="status">Only your address can approve changes to it. Next, set up what your agent can use.</p>
       <PreparationProgress stage={rail.stages.find(s=>s.id==="ownership_transferred")??active} stages={rail.stages} packageAccess={packageAccessRow}/>
     </section>
   </SetupSitting>;
-  if(integration?.credential&&credentialByType)return <SetupSitting credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase={accessInRun?"Create":"Packages"}>{integration.credential(live)}</SetupSitting>;
-  if(integration?.credential&&credentialByFallback)return <SetupSitting credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase={accessInRun?"Create":"Packages"}>{integration.credential(live)}</SetupSitting>;
+  if(integration?.credential&&credentialByType)return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase={accessInRun?"Create":"Packages"}>{integration.credential(live)}</SetupSitting>;
+  if(integration?.credential&&credentialByFallback)return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase={accessInRun?"Create":"Packages"}>{integration.credential(live)}</SetupSitting>;
   if (rail && !rail.complete && !batchPrerequisites?.execution_confirmed && !copyingPackages && autoPackages) {
-    return <SetupSitting credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase="Approve"><section className="wz-stop wz-working" data-stop="packages-auto">
+    return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase="Approve"><section className="wz-stop wz-working" data-stop="packages-auto">
       <h2 className="wz-h">Preparing your setup.</h2>
       <p className="wz-lede" role="status">{RUNNING_LEDE}</p>
       <div hidden><PackageSelection chain={chain} required={requiredPackages} selected={selectedOptional} onSelected={ids=>{setSelectedOptional(ids);persistPackageSelection(chain,ids);}} onAvailability={setPackageAvailability} onLoadFailed={setPackageLoadFailed}
@@ -1200,7 +1203,7 @@ export function LiveWizard({
   }
   if (rail && !rail.complete && !batchPrerequisites?.execution_confirmed && !copyingPackages && showPackageSelection(packageViewScope,requestedPackagesScope,packagesAccepted,catalogAccess)) {
     rememberExplicitScreens(explicitKey);
-    return <SetupSitting credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase="Packages"><section className="wz-stop" data-stop="packages"><h2 className="wz-h">Choose your packages.</h2>
+    return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase="Packages"><section className="wz-stop" data-stop="packages"><h2 className="wz-h">Choose your packages.</h2>
       <p className="wz-lede">{STARTER_PACKAGES_LEDE}</p>
       <PackageSelection chain={chain} required={requiredPackages} selected={selectedOptional} onSelected={ids=>{setSelectedOptional(ids);persistPackageSelection(chain,ids);}} onAvailability={setPackageAvailability} onLoadFailed={setPackageLoadFailed}
         selectByDefault={packagesByDefault} includedTier={codeTier} chosenElsewhere={batchPrerequisites?.setup_plan?.package_ids??[]}/>
@@ -1210,16 +1213,16 @@ export function LiveWizard({
   }
   if (gasSupported && batchPrerequisites?.setup_plan?.package_ids.includes("dialectic/gas-top-up") && rail?.operator && active && !rail.complete && !batchPrerequisites?.execution_confirmed
       && keystoreStopActions(active, rail.operator).length === 0 && !(gasStatus?.chain === chain && gasChoiceComplete(gasStatus) && reviewedGas?.draft.revision === gasStatus.draft.revision && reviewedGas.draft.skipped === gasStatus.draft.skipped && reviewedGas.operator_address === gasStatus.operator_address && reviewedGas.guardian_address === gasStatus.guardian_address)) {
-    if(autoGas)return <SetupSitting credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase="Approve"><section className="wz-stop wz-working" data-stop="gas-auto">
+    if(autoGas)return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase="Approve"><section className="wz-stop wz-working" data-stop="gas-auto">
       <h2 className="wz-h">Preparing your setup.</h2><p className="wz-lede" role="status">{RUNNING_LEDE}</p>
       <div hidden><GasTopUp chain={chain} status={gasStatus} error={gasError} onChanged={setGasStatus} onReviewed={s=>{setReviewedGas(s);setPreparationError(null);setPreparationCause(null);}} autoSave/></div>
     </section></SetupSitting>;
     rememberExplicitScreens(explicitKey);
-    return <SetupSitting credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase="Packages"><GasTopUp chain={chain} status={gasStatus} error={gasError} onChanged={setGasStatus} onReviewed={s=>{setReviewedGas(s);setPreparationError(null);setPreparationCause(null);}}/><p className="wz-small"><button className="wz-text-link" onClick={backToPackages}>Change packages</button></p></SetupSitting>;
+    return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase="Packages"><GasTopUp chain={chain} status={gasStatus} error={gasError} onChanged={setGasStatus} onReviewed={s=>{setReviewedGas(s);setPreparationError(null);setPreparationCause(null);}}/><p className="wz-small"><button className="wz-text-link" onClick={backToPackages}>Change packages</button></p></SetupSitting>;
   }
   if (batchPrerequisites?.setup_plan?.package_ids.includes("dialectic/erc20-transfers") && rail?.operator && active && !rail.complete && !batchPrerequisites.execution_confirmed
       && keystoreStopActions(active, rail.operator).length === 0 && !(allowlistStatus?.chain === chain && allowlistChoiceComplete(allowlistStatus) && reviewedAllowlist?.draft.revision === allowlistStatus.draft.revision && reviewedAllowlist.draft.skipped === allowlistStatus.draft.skipped)) {
-    return <SetupSitting credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase="Packages"><Erc20Allowlist chain={chain} status={allowlistStatus} error={allowlistError} onChanged={setAllowlistStatus} onReviewed={s=>{
+    return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase="Packages"><Erc20Allowlist chain={chain} status={allowlistStatus} error={allowlistError} onChanged={setAllowlistStatus} onReviewed={s=>{
       setReviewedAllowlist(s);
       // Confirmed inputs supersede the previous preparation attempt.
       // A fresh run reports any failure against these reviewed settings.
@@ -1242,7 +1245,7 @@ export function LiveWizard({
     // can finish without inventing a rootfile.
     const activated=setupLocallyActive(batchPrerequisites);
     if (!(activated && batchPrerequisites?.configuration_only && batchPrerequisites.local_root_active !== true)) {
-      return <SetupSitting credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase={batchPrerequisites?.execution_confirmed?"Protect":"Approve"}>{stopCard}{activated?integration.afterExecution(live):integration.review(live)}</SetupSitting>;
+      return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase={batchPrerequisites?.execution_confirmed?"Protect":"Approve"}>{stopCard}{activated?integration.afterExecution(live):integration.review(live)}</SetupSitting>;
     }
   }
   // Service uncertainty stays at proposer recovery; only batch stages open review.
@@ -1260,14 +1263,14 @@ export function LiveWizard({
   const proposerNeedsOwner=proposerStep==='proposer'||(proposerStep==='other'&&!ownerExportRoute);
   const ownerExportPastProposer=proposerStep==='approve'||(ownerExportRoute&&(proposerStep==='auto'||proposerStep==='other'));
   // The proposal-key step shows once it has held a second; passing by (add-network), it never flashes.
-  if(integration?.proposer&&proposerNeedsOwner)return <SetupSitting credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase="Create">{stopCard}<Held ms={PROPOSER_HOLD_MS}>{integration.proposer(live)}</Held></SetupSitting>;
+  if(integration?.proposer&&proposerNeedsOwner)return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase="Create">{stopCard}<Held ms={PROPOSER_HOLD_MS}>{integration.proposer(live)}</Held></SetupSitting>;
   // Packages still to prepare open the same review before the batch stage too; its Prepare runs them.
   // Limits drafted and waiting for the owner's signature are signed on Approve, with the setup (limits first).
   const limitsAlone=limitsSignedAlone(active,batchPrerequisites);
   // Limits waiting while the setup can't be prepared are signed first on Approve (SetupReview), never in the console.
   const limitsOnApprove=active?.id==='mandate_signed'&&batchPrerequisites?.mandate?.pending_proposal===true&&batchPrerequisites?.mandate?.answers_needed!==true;
-  if(integration && (active?.id.startsWith('batch') || needsPackagePreparation || limitsOnApprove || ownerExportPastProposer) && !batchPrerequisites?.configuration_only)return <SetupSitting credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase={active?.id.startsWith('batch')||limitsOnApprove||ownerExportPastProposer?"Approve":"Packages"}>{stopCard}{integration.review(live)}</SetupSitting>;
-  if (needsLocalRootActivation(batchPrerequisites)) return <SetupSitting credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase="Approve">
+  if(integration && (active?.id.startsWith('batch') || needsPackagePreparation || limitsOnApprove || ownerExportPastProposer) && !batchPrerequisites?.configuration_only)return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase={active?.id.startsWith('batch')||limitsOnApprove||ownerExportPastProposer?"Approve":"Packages"}>{stopCard}{integration.review(live)}</SetupSitting>;
+  if (needsLocalRootActivation(batchPrerequisites)) return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase="Approve">
     <section className="wz-stop" data-stop="finalize-setup">
       <h2 className="wz-h">Finish your local setup.</h2>
       <p className="wz-lede">Your transaction is confirmed.</p>
@@ -1284,7 +1287,7 @@ export function LiveWizard({
   if (setupLocallyActive(batchPrerequisites) && protection?.ready !== true) {
     // The integration's own protection step (guardian plan, one
     // Enable) is the way forward on a configuration-only network.
-    if (integration?.protect) return <SetupSitting credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase="Protect">{integration.protect(live)}</SetupSitting>;
+    if (integration?.protect) return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase="Protect">{integration.protect(live)}</SetupSitting>;
     // Every protection status has exactly one primary action. A run
     // that failed shows one sentence and keeps its words behind a disclosure.
     const canRun = protectionNextRuns(protection?.next_action, chain, network?.chain_id);
@@ -1294,7 +1297,7 @@ export function LiveWizard({
     const sentence = running ? "Checking your protection wallet and protection. This page updates by itself."
       : runError ? (protection?.status === "needs_funding" ? "The transfer to your protection wallet was refused before sending. Nothing was sent." : "That step did not complete. Nothing was sent twice.")
       : protection?.reason ?? "Checking protection status…";
-    return <SetupSitting credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase="Protect">
+    return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase="Protect">
     <section className="wz-stop" data-stop="protection" data-protection-status={protection?.status}>
       <h2 className="wz-h">{headline}</h2>
       {!unknownReason && <p className="wz-lede" role={runError ? "alert" : "status"}>{sentence}</p>}
@@ -1313,7 +1316,7 @@ export function LiveWizard({
     </section>
   </SetupSitting>;
   }
-  if (env.outcome === "rail" && ((active?.id.startsWith("batch") && (registrationUnknown || !batchPrerequisites || !batchPrerequisites.can_generate)) || (needsPackagePreparation&&!limitsAlone))) return <SetupSitting credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase={active?.id.startsWith("batch")?"Approve":"Packages"}>
+  if (env.outcome === "rail" && ((active?.id.startsWith("batch") && (registrationUnknown || !batchPrerequisites || !batchPrerequisites.can_generate)) || (needsPackagePreparation&&!limitsAlone))) return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase={active?.id.startsWith("batch")?"Approve":"Packages"}>
     <PreparePackages readiness={batchPrerequisites} registrationUnknown={registrationUnknown} running={running} canRun={canRun}
       preparationError={preparationError} preparationCause={preparationCause} paidWait={paidWait} awaitingConfirmation={awaitingConfirmation} runError={runError}
       onRun={()=>void run(true)} onCheck={()=>void checkRequestStatus()} checkingRequest={checkingRequest} onBack={backToPackages}/>
@@ -1321,15 +1324,15 @@ export function LiveWizard({
   // A configuration-only network approves through the batch panel
   // (its artifact installs no root), with the same stop, heading and actions
   // as every other network's review.
-  if (env.outcome === "rail" && active?.id.startsWith("batch") && batchPrerequisites?.can_generate && !batchPrerequisites.execution_confirmed) return <SetupSitting credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase="Approve">
+  if (env.outcome === "rail" && active?.id.startsWith("batch") && batchPrerequisites?.can_generate && !batchPrerequisites.execution_confirmed) return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase="Approve">
     <section className="wz-stop" data-stop="setup-review" data-review-kind={batchPrerequisites.configuration_only ? "configuration-only" : undefined}>
       <h2 className="wz-h">Approve your setup.</h2>
       <p className="wz-lede">{batchPrerequisites.configuration_only ? `You approve the settings your packages use on ${chainDisplayName(batchPrerequisites.chain ?? chain)}, such as price feeds and swap routes, in one transaction.` : "You approve these permissions once, as one transaction."}</p>
       <BatchPanel safe={batchPrerequisites.machine} embedded />
     </section>
   </SetupSitting>;
-  if(rail&&active&&longWait)return <SetupSitting credentialPaymentNotice={null} rail={rail} phase="Create"><Trouble sentence={PLAN_WAIT_LONG} primary={{label:"Check again",onClick:()=>{waitSince.current=Date.now();recheck();setPlanReadTick(n=>n+1);setPlanTick(n=>n+1);}}}/></SetupSitting>;
-  if(rail&&active&&fundingWait&&(planFund==="reading"||planFund==="running"||planFund==="unread"))return <SetupSitting credentialPaymentNotice={null} rail={rail} phase="Create">
+  if(rail&&active&&longWait)return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={null} rail={rail} phase="Create"><Trouble sentence={PLAN_WAIT_LONG} primary={{label:"Check again",onClick:()=>{waitSince.current=Date.now();recheck();setPlanReadTick(n=>n+1);setPlanTick(n=>n+1);}}}/></SetupSitting>;
+  if(rail&&active&&fundingWait&&(planFund==="reading"||planFund==="running"||planFund==="unread"))return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={null} rail={rail} phase="Create">
     <section className="wz-stop wz-working" data-stop="plan-funding">
       <h2 className="wz-h">{`Setting up ${chainDisplayName(chain)}.`}</h2>
       {sourceShort?<SourceShortFund funding={sourceShort} to={chainDisplayName(chain)}/>

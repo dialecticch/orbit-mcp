@@ -20,8 +20,9 @@ describe("the setup status poller", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(seen[seen.length - 1]).toMatchObject({ data: null, error: "down", checking: false });
 
-    // The next poll is slow. The user presses Check again three times meanwhile.
-    await vi.advanceTimersByTimeAsync(5000);
+    // After a failed read the next poll waits twice as long, and it is slow. The user presses Check again three
+    // times meanwhile.
+    await vi.advanceTimersByTimeAsync(10_000);
     expect(reads).toHaveLength(2);
     expect(seen[seen.length - 1]).toMatchObject({ error: "down", checking: true });
     for (let i = 0; i < 3; i++) { poller.checkNow(); await vi.advanceTimersByTimeAsync(8_000); }
