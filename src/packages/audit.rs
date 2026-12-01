@@ -1022,6 +1022,23 @@ pub fn note_withheld_key(probe: &mut FeedProbe, key_held: bool, curator: &str, s
     }
 }
 
+/// The positions a package's `full` feeds are expected to serve: every
+/// position of a chain section with a `full` feed, except the ones the
+/// manifest declares `market_data: "none"`. The denominator of feed coverage.
+pub fn feed_declared_positions(manifest: &super::PackageManifest) -> usize {
+    manifest
+        .chains
+        .values()
+        .filter(|c| c.feed.as_ref().is_some_and(|f| f.kind == "full"))
+        .map(|c| {
+            c.positions
+                .iter()
+                .filter(|p| !p.declares_no_market_data())
+                .count()
+        })
+        .sum()
+}
+
 /// Evaluate the probe against the manifest's declarations. Pure. Without a
 /// curator anchor no key rotation is honoured: only the declared key counts.
 pub fn l3_evaluate(
@@ -1369,9 +1386,11 @@ pub fn l3_evaluate_anchored(
             // INFORMATIONAL: this is a claim about a LIVE SERVICE, not the
             // artifact, and the curator can fix it with no republish. Runtime
             // policy already fails closed on absent feed data.
+            // A position the manifest declares `market_data: "none"` is not
+            // expected in the feed, so its absence is not a coverage gap.
             if feed.kind == "full" {
                 for d in declared {
-                    if !served.contains(&d.position_id) {
+                    if !served.contains(&d.position_id) && !d.declares_no_market_data() {
                         out.issues.push(issue("L3", AuditSeverity::Info, "coverage_missing",
                             format!("declared position `{}` is NOT served by the feed right now — the curator's serving set, not the package. Policy already treats absent feed data as unknown and fails closed at runtime.", d.position_id)));
                     }
@@ -2421,6 +2440,56 @@ mod tests {
             verdict(l2.issues.iter(), 0, not_run, no_identity),
             "verified"
         );
+    }
+
+    /// A position the manifest declares `market_data: "none"` is not expected
+    /// in the feed: its absence is not `coverage_missing`. Without the flag the
+    /// same absence is still reported.
+    #[test]
+    fn a_position_declared_without_curator_data_is_not_missing_coverage() {
+        const PLAIN: &str = "dialectic/usd-yield-pos-a";
+        const FLAGGED: &str = "dialectic/usd-yield-pos-b";
+        let mut item = serde_json::json!({
+            "schema_version": "1", "position_id": PLAIN, "chain_id": 8453,
+            "as_of": "2026-11-30T00:00:00Z", "ttl_s": 600, "risk_status": "normal",
+        });
+        let signer: PrivateKeySigner = VECTORS_KEY.parse().unwrap();
+        let jcs = crate::feed::canonical(&item).unwrap();
+        let msg = format!("{}\n{jcs}", crate::feed::DOMAIN_POSITION);
+        let sig = signer.sign_message_sync(msg.as_bytes()).unwrap();
+        item["signature"] = serde_json::json!(format!("0x{}", alloy::hex::encode(sig.as_bytes())));
+        // The feed serves the unflagged position only.
+        let probe = FeedProbe {
+            feed: Some(Ok((200, serde_json::json!({ "positions": [item] })))),
+            status: None,
+            bad_key: None,
+            key_sent: true,
+            key_withheld: None,
+        };
+        let missing = |flag: bool| {
+            let m = manifest(|v| {
+                if flag {
+                    v["chains"]["8453"]["positions"][1]["market_data"] = serde_json::json!("none");
+                }
+            });
+            l3_evaluate(
+                8453,
+                &feed_block(),
+                &m.chains["8453"].positions,
+                &Default::default(),
+                &probe,
+                1_800_000_000,
+            )
+            .issues
+            .into_iter()
+            .filter(|i| i.code == "coverage_missing")
+            .map(|i| i.detail)
+            .collect::<Vec<_>>()
+        };
+        assert!(missing(true).is_empty(), "{:?}", missing(true));
+        let unflagged = missing(false);
+        assert_eq!(unflagged.len(), 1, "no flag: still reported");
+        assert!(unflagged[0].contains(FLAGGED));
     }
 
     /// At the AUDIT layer: an unknown age must not pass SILENTLY, and a

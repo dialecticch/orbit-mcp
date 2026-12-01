@@ -151,6 +151,15 @@ access to the producer checkout.
     manifests carry no minimum Orbit version. Publish a package with it only
     once the Safes that install it run Orbit 0.1.5 or later.
 
+## Orbit 0.1.13 additions (optional, signed, ignored by older Orbits)
+
+- `chains.<id>.positions[].market_data` — `"none"` declares that the
+  curator's feed does not cover this position, by design (a vault with no
+  data venue, a reward claim). Any other value is refused. Not part of the
+  composed root. Older Orbits ignore it and keep the position closed to
+  increases. See "Resolved (2026-11-30) —
+  `chains.<id>.positions[].market_data`" in the body below for the rules.
+
 ---
 
 <!-- CONTRACT DOCUMENT — CANONICAL HERE. The schema body begins after this marker.
@@ -1962,3 +1971,55 @@ signed the installed manifest, never on the feed's own say-so.
   the retirement statement otherwise trusts the old key while a host withholds it.
 - **Scope.** This rotates the FEED key only. Rotating the manifest/catalog key
   itself is still the ceremony above (Orbit ships the new pin).
+
+## Resolved (2026-11-30) — `chains.<id>.positions[].market_data`: a position with no curator data by design
+
+### The field
+
+```json
+"chains": { "8453": {
+  "feed": { "kind": "full", "endpoint": "https://…", "signer_pubkey": "0x…" },
+  "positions": [
+    { "instructionKey": "morpho-vault-v1", "positionId": "…", "groupId": "0",
+      "vars": { "label": "…", "asset_address": "0x…", "vault_address": "0x…" } },
+    { "instructionKey": "…", "positionId": "…", "groupId": "0",
+      "vars": { "label": "…" },
+      "market_data": "none" }
+  ]
+} }
+```
+
+- `market_data` (optional, per position) — the single accepted value is
+  `"none"`: the curator's feed does not cover this position, by design (a
+  venue with no data source, a reward claim). Absent means the feed is
+  expected to cover it, as before.
+- Any other value (another string, an empty string, a different case) is a
+  manifest defect: Orbit refuses the manifest at verification and names the
+  position. A non-string is a malformed manifest.
+- The field is inside the curator-signed manifest like every other field.
+- It is **not** part of the composed root: it never reaches the transpiler,
+  and a manifest with and without it composes to the same root. It does not
+  go in `tags` (tags reach the transpiler and change the root).
+
+### Orbit-side semantics (generic; no protocol knowledge)
+
+- In a package whose chain section serves a feed, the feed's silence about a
+  flagged position is not read as caution: the position is governed like a
+  position of a feed-less package (no curator feed is demanded for it; the
+  on-chain oracle routes carry staleness).
+- A status the curator does serve for a flagged position (caution, exit,
+  blacklist, or a capacity row) still applies; across governing packages the
+  strictest wins. A second package that governs the same position without
+  the flag still demands its own feed for it.
+- Nothing else changes: valuation, the on-chain price requirement (an
+  unpriced increase is refused, never counted as zero), every cap, cadence,
+  the circuit breaker and the module's on-chain checks.
+- Feed coverage (audit `coverage_missing`, the served / declared counts of
+  `audit_package` and `package_health`) leaves flagged positions out, and
+  `get_market_context` shows them as having no curator data by design rather
+  than missing from the feed.
+- Compatibility: older Orbits ignore the field (a position has no
+  `deny_unknown_fields`) and keep treating a flagged position the feed does
+  not serve as caution, so it stays closed to increases there; exits are
+  unaffected. That is the safe direction, so a producer can publish the field
+  before every subscriber has updated.

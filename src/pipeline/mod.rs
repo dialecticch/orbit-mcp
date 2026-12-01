@@ -1539,26 +1539,31 @@ pub fn feed_facts(
     // Only the governing packages' feeds speak for this position. With several governors the merge
     // is most-conservative-wins: any deposit-closed wins, the smallest exit capacity binds, any
     // self-issued flag sticks, and absence from every governing feed that has fetched is `missing`.
-    let feed_packages = {
+    // A package that declares no curator data for the position (`status_only`) speaks only through
+    // a row it does serve; its silence is never `missing`.
+    let (feed_packages, status_only) = {
         let guard = ctx.provenance.read().unwrap();
-        match guard.get(machine).map(|p| p.scope(Some(pid))) {
-            Some(crate::packages::provenance::FeedScope::Governed { feed_packages }) => {
-                feed_packages
-            }
-            // Content-only governance / ungoverned / no provenance: no curator feed speaks for this position.
-            _ => return None,
-        }
+        let prov = guard.get(machine)?;
+        let governed = match prov.scope(Some(pid)) {
+            crate::packages::provenance::FeedScope::Governed { feed_packages } => feed_packages,
+            // Content-only governance / ungoverned: no curator feed is demanded for this position.
+            _ => Vec::new(),
+        };
+        (governed, prov.status_only_feeds(pid))
     };
+    if feed_packages.is_empty() && status_only.is_empty() {
+        return None;
+    }
 
     let usd_reference = acct_ccy == Address::ZERO;
     let mut merged: Option<crate::policy::engine::FeedFacts> = None;
     let mut any_fetched_and_absent = false;
-    for pkg in &feed_packages {
+    for pkg in feed_packages.iter().chain(&status_only) {
         let Some(feed) = ctx.feed.get(machine, pkg) else {
             continue;
         };
         let Some(p) = feed.positions.get(pid) else {
-            if feed.last_success_unix.is_some() {
+            if feed.last_success_unix.is_some() && !status_only.contains(pkg) {
                 any_fetched_and_absent = true;
             }
             continue;
@@ -10395,6 +10400,63 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
             facts.missing,
             "silence from the governing feed is not consent"
         );
+    }
+
+    /// A position its package declares `market_data: "none"`: the feed's silence gives no facts
+    /// (not `missing`), and a row the curator does serve for it still counts.
+    #[tokio::test]
+    async fn feed_facts_for_a_position_declared_without_curator_data() {
+        use crate::packages::test_support::*;
+        let s = crate::setup::requirements::tests_support::demo_settings_dead_rpc();
+        let mut ctx = crate::setup::requirements::tests_support::offline_pipeline_ctx(&s).await;
+        const PID: &str = "dialectic/usd-yield-pos-b";
+        let mut v = demo_manifest("dialectic/usd-yield", Some("https://feed.example"));
+        v["chains"]["8453"]["positions"][1]["market_data"] = serde_json::json!("none");
+        sign_manifest(&mut v, VECTORS_KEY);
+        let m = crate::packages::verify_manifest(&v).unwrap();
+        let pkg = crate::packages::registry::InstalledPackage {
+            package_id: m.package_id.clone(),
+            version: m.version.clone(),
+            installed_at_unix: 0,
+            api_key: None,
+            manifest: m,
+            content_hash: None,
+            signed_manifest: None,
+        };
+        let mut map = crate::packages::provenance::ProvenanceMap::new();
+        map.insert(
+            "demo".into(),
+            crate::packages::provenance::build(8453, &[], &[pkg]),
+        );
+        ctx.provenance = std::sync::Arc::new(std::sync::RwLock::new(map));
+
+        let now = chrono::Utc::now().timestamp();
+        let silent = crate::feed::MachineFeed {
+            last_success_unix: Some(now - 5),
+            ..Default::default()
+        };
+        ctx.feed
+            .insert_package_for_test("demo", "dialectic/usd-yield", silent.clone());
+        assert!(
+            feed_facts(&ctx, "demo", Some(PID), Address::ZERO, 6).is_none(),
+            "silence about a position declared without curator data is not `missing`"
+        );
+
+        let mut serving = silent;
+        serving.positions.insert(
+            PID.into(),
+            serde_json::from_value(serde_json::json!({
+                "schema_version": "1", "position_id": PID, "chain_id": 8453u64,
+                "as_of": "2026-11-30T00:00:00Z", "ttl_s": 900, "risk_status": "normal",
+                "capacity": { "deposit_open": false },
+            }))
+            .unwrap(),
+        );
+        ctx.feed
+            .insert_package_for_test("demo", "dialectic/usd-yield", serving);
+        let facts = feed_facts(&ctx, "demo", Some(PID), Address::ZERO, 6).expect("served row");
+        assert_eq!(facts.deposit_open, Some(false), "a served row still counts");
+        assert!(!facts.missing);
     }
 
     use super::test_support::set_governor;

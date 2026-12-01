@@ -6447,9 +6447,18 @@ rootfile = "local:{rootfile}"
     }
 
     async fn base_packages_service(dir: &std::path::Path) -> Service {
+        base_packages_service_with(dir, |_| {}).await
+    }
+
+    /// [`base_packages_service`] with the feed-bearing manifest changed before it is signed.
+    async fn base_packages_service_with(
+        dir: &std::path::Path,
+        edit: impl FnOnce(&mut serde_json::Value),
+    ) -> Service {
         let mut usd = demo_manifest("dialectic/usd-yield", Some("http://127.0.0.1:1"));
         usd["chains"]["8453"]["positions"][0]["positionId"] = serde_json::json!(POS_A);
         usd["chains"]["8453"]["positions"][1]["positionId"] = serde_json::json!(POS_B);
+        edit(&mut usd);
         sign_manifest(&mut usd, VECTORS_KEY);
         let mut starter = content_only_manifest("dialectic/starter-kit");
         sign_manifest(&mut starter, VECTORS_KEY);
@@ -7007,6 +7016,60 @@ default_context = true
         assert!(v["warnings"].as_array().unwrap().iter().any(|w| {
             w.as_str().unwrap().contains(POS_B) && w.as_str().unwrap().contains("ABSENT")
         }));
+    }
+
+    /// A position the package declares `market_data: "none"` reads as having no curator data by
+    /// design: not missing from the feed, no absence warning.
+    #[tokio::test]
+    async fn market_context_names_a_position_without_curator_data_by_design() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = base_packages_service_with(dir.path(), |usd| {
+            usd["chains"]["8453"]["positions"][1]["market_data"] = serde_json::json!("none");
+        })
+        .await;
+        svc.install_package(Parameters(InstallPackageArgs {
+            machine: Some("demo".into()),
+            package_id: "dialectic/usd-yield".into(),
+            api_key: Some("k-1".into()),
+            accept_issues: None,
+            deep_audit: None,
+        }))
+        .await
+        .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let mut feed = crate::feed::MachineFeed::default();
+        feed.positions
+            .insert(POS_A.into(), position_payload(POS_A, "normal"));
+        feed.severities
+            .insert(POS_A.into(), crate::feed::Severity::Normal);
+        feed.last_success_unix = Some(now - 10);
+        svc.inner
+            .feed
+            .insert_package_for_test("demo", "dialectic/usd-yield", feed);
+
+        let v = text_of(
+            &svc.get_market_context(Parameters(GetMarketContextArgs {
+                machine: Some("demo".into()),
+                refresh: None,
+            }))
+            .await
+            .unwrap(),
+        );
+        let positions = v["package_feeds"][0]["positions"].as_array().unwrap();
+        let pb = positions
+            .iter()
+            .find(|p| p["position_id"] == POS_B)
+            .unwrap_or_else(|| panic!("{v}"));
+        assert_eq!(pb["no_curator_data_by_design"], true, "{pb}");
+        assert!(pb.get("missing_from_feed").is_none(), "{pb}");
+        assert!(
+            !v["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap().contains(POS_B)),
+            "no absence warning: {v}"
+        );
     }
 
     #[tokio::test]

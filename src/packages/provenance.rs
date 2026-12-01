@@ -73,6 +73,11 @@ pub struct MachineProvenance {
     /// package restriction is held (exit-only, package harvests refused).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub records_unreadable: Option<String>,
+    /// position_id → the installed packages whose signed manifest declares
+    /// `market_data: "none"` for it: their feed's silence about it is not a
+    /// caution, though a status they do serve for it still applies.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
+    pub no_market_data: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// One owner-composed leaf, as provenance: the recipient the owner attested to
@@ -194,6 +199,12 @@ pub fn build(
                 .entry(pos.position_id.clone())
                 .or_default()
                 .push(r.clone());
+            if pos.declares_no_market_data() {
+                prov.no_market_data
+                    .entry(pos.position_id.clone())
+                    .or_default()
+                    .insert(pkg.package_id.clone());
+            }
         }
     }
     prov
@@ -329,9 +340,11 @@ impl MachineProvenance {
         match position_id {
             Some(pid) => {
                 let govs = self.governors_of(pid);
+                // A package that declares no curator data for this position
+                // does not demand its feed for it (see `status_only_feeds`).
                 let feeds: Vec<String> = govs
                     .iter()
-                    .filter(|g| g.has_feed)
+                    .filter(|g| g.has_feed && !self.declares_no_market_data(pid, &g.package_id))
                     .map(|g| g.package_id.clone())
                     .collect();
                 if !feeds.is_empty() {
@@ -360,6 +373,30 @@ impl MachineProvenance {
                 }
             }
         }
+    }
+
+    /// Whether `package_id`'s signed manifest declares `market_data: "none"`
+    /// for this position.
+    pub fn declares_no_market_data(&self, position_id: &str, package_id: &str) -> bool {
+        self.no_market_data
+            .get(position_id)
+            .is_some_and(|pkgs| pkgs.contains(package_id))
+    }
+
+    /// The feed-bearing governors of a position that declare no curator data
+    /// for it. Their silence is not a caution and their feed is not demanded,
+    /// but a status they DO serve for it still applies (strictest wins).
+    pub fn status_only_feeds(&self, position_id: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for g in self.governors_of(position_id) {
+            if g.has_feed
+                && self.declares_no_market_data(position_id, &g.package_id)
+                && !out.contains(&g.package_id)
+            {
+                out.push(g.package_id.clone());
+            }
+        }
+        out
     }
 
     /// True when any installed source expects a curator feed for this scope.

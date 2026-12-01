@@ -910,11 +910,51 @@ impl ScopedFeedSources {
         machine: &str,
         position_id: Option<&str>,
     ) -> crate::policy::SeverityResolution {
-        use crate::packages::provenance::FeedScope;
         use crate::policy::SeverityResolution as R;
         let Some(pid) = position_id else {
             return R::Ungoverned;
         };
+        let live = self.feed_severity_resolution(machine, pid);
+        // A package that declares no curator data for this position: `scope`
+        // leaves its silence out, but a status it does serve still binds.
+        let served = self.status_only_severity(machine, pid);
+        match (live, served) {
+            (live, None) => live,
+            (R::Ungoverned, Some(s)) => R::Curator(s),
+            (live, Some(s))
+                if crate::policy::sources::rank(s) > crate::policy::sources::rank(live.level()) =>
+            {
+                R::Curator(s)
+            }
+            (live, Some(_)) => live,
+        }
+    }
+
+    /// The strictest status the curator serves for `pid` through a package that
+    /// declares no curator data for it. `None` when none of them serves one.
+    fn status_only_severity(&self, machine: &str, pid: &str) -> Option<crate::policy::Severity> {
+        let packages = {
+            let guard = self.provenance.read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get(machine)
+                .map(|p| p.status_only_feeds(pid))
+                .unwrap_or_default()
+        };
+        packages
+            .iter()
+            .filter_map(|pkg| self.cache.get(machine, pkg))
+            .filter(|f| f.severities.contains_key(pid) || f.positions.contains_key(pid))
+            .map(|f| crate::policy::Severity::from(f.severity_for(pid)))
+            .max_by_key(|s| crate::policy::sources::rank(*s))
+    }
+
+    fn feed_severity_resolution(
+        &self,
+        machine: &str,
+        pid: &str,
+    ) -> crate::policy::SeverityResolution {
+        use crate::packages::provenance::FeedScope;
+        use crate::policy::SeverityResolution as R;
         match self.scope(machine, Some(pid)) {
             FeedScope::Governed { feed_packages } => {
                 let mut worst: Option<Severity> = None; // verified curator level

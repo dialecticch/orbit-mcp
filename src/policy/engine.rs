@@ -4681,6 +4681,8 @@ allow_debt_positions = false
     mod feed_refused_tests;
     // A staleness deny states the data's age and the allowed age.
     mod staleness_limit_tests;
+    // A position whose signed manifest declares no curator data by design.
+    mod no_market_data_tests;
 }
 
 /// A redeem is an exit, always.

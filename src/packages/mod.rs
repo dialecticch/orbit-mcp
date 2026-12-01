@@ -1302,6 +1302,41 @@ pub struct PackagePosition {
     /// in the compose summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asset_class: Option<String>,
+    /// `"none"`: the curator's feed does not cover this position, by design.
+    /// The only accepted value ([`MARKET_DATA_NONE`]); any other is refused at
+    /// verification. Signed with the manifest, never composed: it does not
+    /// reach the transpiler or the root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_data: Option<String>,
+}
+
+/// The one accepted value of a position's `market_data`.
+pub const MARKET_DATA_NONE: &str = "none";
+
+impl PackagePosition {
+    /// The manifest declares that the curator's feed does not cover this
+    /// position: the feed's silence about it is not a caution.
+    pub fn declares_no_market_data(&self) -> bool {
+        self.market_data.as_deref() == Some(MARKET_DATA_NONE)
+    }
+}
+
+/// Every position's `market_data` is absent or `"none"`.
+fn validate_market_data(manifest: &PackageManifest) -> std::result::Result<(), String> {
+    for (chain, section) in &manifest.chains {
+        for p in &section.positions {
+            if let Some(value) = &p.market_data
+                && value != MARKET_DATA_NONE
+            {
+                return Err(format!(
+                    "position {} on chain {chain} has market_data {value:?}, and the only value \
+                     Orbit accepts is \"{MARKET_DATA_NONE}\"",
+                    p.position_id
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1803,6 +1838,7 @@ fn verify_manifest_with(
     };
 
     validate_permission_template(&manifest).map_err(|reason| reject(&reason))?;
+    validate_market_data(&manifest).map_err(|reason| reject(&reason))?;
     let major = schema_major(&manifest);
     if !SUPPORTED_MANIFEST_MAJORS.contains(&major) {
         return Err(reject(&format!(
@@ -4156,6 +4192,10 @@ mod native_perp_template_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "market_data_tests.rs"]
+mod market_data_tests;
 
 /// The curator-signed `protective_orders` declaration.
 #[cfg(test)]

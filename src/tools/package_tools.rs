@@ -886,12 +886,8 @@ impl Service {
             .iter()
             .filter(|i| i.code == "coverage_missing")
             .count();
-        let feed_declared: usize = manifest
-            .chains
-            .values()
-            .filter(|c| c.feed.as_ref().is_some_and(|f| f.kind == "full"))
-            .map(|c| c.positions.len())
-            .sum();
+        // Positions declared without curator data are not counted.
+        let feed_declared = crate::packages::audit::feed_declared_positions(manifest);
         // The verdict distinguishes verified from could-not-verify.
         // `partially_verified` means a check was attempted and could not
         // complete (`unverified`) or an info-severity check failed. Positions

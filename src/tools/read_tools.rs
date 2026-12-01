@@ -2466,6 +2466,9 @@ impl Service {
             /// `feed.poll.max_age_s` or Orbit's 900 s default.
             max_age_declared: bool,
             expected: Vec<String>,
+            /// Positions the manifest declares `market_data: "none"`: no curator
+            /// data by design, so not missing when the feed leaves them out.
+            by_design: Vec<String>,
         }
         let mut sources: Vec<FeedSrc> = Vec::new();
         let mut content_only: Vec<String> = Vec::new();
@@ -2489,6 +2492,12 @@ impl Service {
                     .iter()
                     .map(|p| p.position_id.clone())
                     .filter(|pid| expected.contains(pid))
+                    .collect(),
+                by_design: section
+                    .positions
+                    .iter()
+                    .filter(|p| p.declares_no_market_data())
+                    .map(|p| p.position_id.clone())
                     .collect(),
             });
         }
@@ -2642,6 +2651,14 @@ impl Service {
                                  (Vault-V2 maxDeposit under-reports); the simulation is the authoritative revert-check"
                             ));
                         }
+                    }
+                    None if src.by_design.contains(pid) => {
+                        positions.push(serde_json::json!({
+                            "position_id": pid,
+                            // Only a status the curator does serve for it.
+                            "risk_status": feed.severities.get(pid).map(|s| s.as_str()),
+                            "no_curator_data_by_design": true,
+                        }));
                     }
                     None => {
                         let since = feed.first_absence_unix.get(pid).copied();
