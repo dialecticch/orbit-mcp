@@ -914,52 +914,19 @@ impl ScopedFeedSources {
         let Some(pid) = position_id else {
             return R::Ungoverned;
         };
-        let live = self.feed_severity_resolution(machine, pid);
-        // A package that declares no curator data for this position: `scope`
-        // leaves its silence out, but a status it does serve still binds.
-        let served = self.status_only_severity(machine, pid);
-        match (live, served) {
-            (live, None) => live,
-            (R::Ungoverned, Some(s)) => R::Curator(s),
-            (live, Some(s))
-                if crate::policy::sources::rank(s) > crate::policy::sources::rank(live.level()) =>
-            {
-                R::Curator(s)
-            }
-            (live, Some(_)) => live,
-        }
-    }
-
-    /// The strictest status the curator serves for `pid` through a package that
-    /// declares no curator data for it. `None` when none of them serves one.
-    fn status_only_severity(&self, machine: &str, pid: &str) -> Option<crate::policy::Severity> {
-        let packages = {
-            let guard = self.provenance.read().unwrap_or_else(|e| e.into_inner());
-            guard
-                .get(machine)
-                .map(|p| p.status_only_feeds(pid))
-                .unwrap_or_default()
-        };
-        packages
-            .iter()
-            .filter_map(|pkg| self.cache.get(machine, pkg))
-            .filter(|f| f.severities.contains_key(pid) || f.positions.contains_key(pid))
-            .map(|f| crate::policy::Severity::from(f.severity_for(pid)))
-            .max_by_key(|s| crate::policy::sources::rank(*s))
-    }
-
-    fn feed_severity_resolution(
-        &self,
-        machine: &str,
-        pid: &str,
-    ) -> crate::policy::SeverityResolution {
         use crate::packages::provenance::FeedScope;
-        use crate::policy::SeverityResolution as R;
         match self.scope(machine, Some(pid)) {
             FeedScope::Governed { feed_packages } => {
-                let mut worst: Option<Severity> = None; // verified curator level
+                let mut worst: Option<Severity> = None; // a status the curator served
+                let mut silent = false; // a current feed omits the position
                 let mut any_verified = false;
                 let mut missing: Vec<&str> = Vec::new();
+                let by_design = |pkg: &str| {
+                    let guard = self.provenance.read().unwrap_or_else(|e| e.into_inner());
+                    guard
+                        .get(machine)
+                        .is_some_and(|p| p.declares_no_market_data(pid, pkg))
+                };
                 for pkg in &feed_packages {
                     match self.cache.get(machine, pkg) {
                         // A verified payload / status exists for this position.
@@ -972,18 +939,41 @@ impl ScopedFeedSources {
                         }
                         // A feed we have heard from that OMITS this position is
                         // a verified "silence is not consent" caution — the
-                        // curator is serving but not this position.
+                        // curator is serving but not this position — unless the
+                        // package declares no curator data for it.
                         Some(f) if f.last_success_unix.is_some() => {
                             any_verified = true;
-                            worst =
-                                Some(worst.map_or(Severity::Caution, |w| w.max(Severity::Caution)));
+                            if !by_design(pkg) {
+                                silent = true;
+                            }
                         }
                         // No verified data from this governing feed at all.
                         _ => missing.push(pkg.as_str()),
                     }
                 }
-                if any_verified {
-                    R::Curator(worst.unwrap_or(Severity::Caution).into())
+                let resolved = if any_verified {
+                    match worst {
+                        // Silence binds as caution unless a served status is at
+                        // least as strict.
+                        _ if silent && worst.is_none_or(|w| w < Severity::Caution) => {
+                            Some(R::NotCovered)
+                        }
+                        Some(w) => Some(R::Curator(w.into())),
+                        // Nothing served and nothing silent that binds: only
+                        // packages that declare no data for it. Normal only
+                        // when EVERY governing feed is verified; a governing
+                        // feed with no verified data keeps the fail-closed
+                        // default below.
+                        None if missing.is_empty() => {
+                            Some(R::Curator(crate::policy::Severity::Normal))
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(r) = resolved {
+                    r
                 } else {
                     let mut poll_errors = Vec::new();
                     for pkg in &missing {

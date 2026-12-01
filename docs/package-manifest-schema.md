@@ -2003,14 +2003,18 @@ signed the installed manifest, never on the feed's own say-so.
 
 ### Orbit-side semantics (generic; no protocol knowledge)
 
-- In a package whose chain section serves a feed, the feed's silence about a
-  flagged position is not read as caution: the position is governed like a
-  position of a feed-less package (no curator feed is demanded for it; the
-  on-chain oracle routes carry staleness).
+- In a package whose chain section serves a feed, a current feed's silence
+  about a flagged position is not read as caution. That is all the flag
+  excuses.
+- The package's feed still governs the position: when its data is late, its
+  plan has lapsed or isn't paid, or Orbit has no verified data from it, the
+  flagged position is paused for increases exactly like the package's other
+  positions. A flagged position reads as normal only when every feed that
+  governs it is verified and current.
 - A status the curator does serve for a flagged position (caution, exit,
   blacklist, or a capacity row) still applies; across governing packages the
   strictest wins. A second package that governs the same position without
-  the flag still demands its own feed for it.
+  the flag is not excused: its silence still holds the position.
 - Nothing else changes: valuation, the on-chain price requirement (an
   unpriced increase is refused, never counted as zero), every cap, cadence,
   the circuit breaker and the module's on-chain checks.

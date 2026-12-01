@@ -16,6 +16,7 @@ fn run(tier: StalenessTier, amount: i128, refused: Option<&str>) -> PolicyDraft 
         tier,
         Severity::Normal,
         None,
+        false,
         refused,
         "OPEN",
     )

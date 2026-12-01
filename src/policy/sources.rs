@@ -135,6 +135,10 @@ pub enum SeverityResolution {
     /// restart / one-shot CLI, feed down, subscription lapsed, sig failed).
     /// Fail-closed to Caution — but this is NOT a curator risk signal.
     NoVerifiedData { reason: String },
+    /// A governing feed that is current serves nothing about this position
+    /// ("silence is not consent"). Caution, told apart from a caution the
+    /// curator serves so the refusal can say which.
+    NotCovered,
     /// No feed governs this action (swap, ungoverned position) → Normal.
     Ungoverned,
     /// A restriction that cannot be proven lifted (a removed package's
@@ -157,11 +161,19 @@ impl SeverityResolution {
     pub fn level(&self) -> Severity {
         match self {
             SeverityResolution::Curator(s) => *s,
-            SeverityResolution::NoVerifiedData { .. } => Severity::Caution,
+            SeverityResolution::NoVerifiedData { .. } | SeverityResolution::NotCovered => {
+                Severity::Caution
+            }
             SeverityResolution::Ungoverned => Severity::Normal,
             SeverityResolution::Held { level, .. } => *level,
         }
     }
+    /// A current governing feed is silent about the position (see
+    /// [`SeverityResolution::NotCovered`]).
+    pub fn not_covered(&self) -> bool {
+        matches!(self, SeverityResolution::NotCovered)
+    }
+
     /// `Some(reason)` when the caution is a fail-closed no-data default, not a
     /// curator signal — shapes the deny wording + code.
     pub fn unverified_reason(&self) -> Option<&str> {

@@ -1539,31 +1539,34 @@ pub fn feed_facts(
     // Only the governing packages' feeds speak for this position. With several governors the merge
     // is most-conservative-wins: any deposit-closed wins, the smallest exit capacity binds, any
     // self-issued flag sticks, and absence from every governing feed that has fetched is `missing`.
-    // A package that declares no curator data for the position (`status_only`) speaks only through
-    // a row it does serve; its silence is never `missing`.
-    let (feed_packages, status_only) = {
+    // A package that declares no curator data for the position (`by_design`) still speaks through a
+    // row it does serve; its silence about the position is never `missing`.
+    let (feed_packages, by_design) = {
         let guard = ctx.provenance.read().unwrap();
         let prov = guard.get(machine)?;
-        let governed = match prov.scope(Some(pid)) {
-            crate::packages::provenance::FeedScope::Governed { feed_packages } => feed_packages,
-            // Content-only governance / ungoverned: no curator feed is demanded for this position.
-            _ => Vec::new(),
-        };
-        (governed, prov.status_only_feeds(pid))
+        match prov.scope(Some(pid)) {
+            crate::packages::provenance::FeedScope::Governed { feed_packages } => {
+                let by_design: Vec<String> = feed_packages
+                    .iter()
+                    .filter(|pkg| prov.declares_no_market_data(pid, pkg))
+                    .cloned()
+                    .collect();
+                (feed_packages, by_design)
+            }
+            // Content-only governance / ungoverned: no curator feed speaks for this position.
+            _ => return None,
+        }
     };
-    if feed_packages.is_empty() && status_only.is_empty() {
-        return None;
-    }
 
     let usd_reference = acct_ccy == Address::ZERO;
     let mut merged: Option<crate::policy::engine::FeedFacts> = None;
     let mut any_fetched_and_absent = false;
-    for pkg in feed_packages.iter().chain(&status_only) {
+    for pkg in &feed_packages {
         let Some(feed) = ctx.feed.get(machine, pkg) else {
             continue;
         };
         let Some(p) = feed.positions.get(pid) else {
-            if feed.last_success_unix.is_some() && !status_only.contains(pkg) {
+            if feed.last_success_unix.is_some() && !by_design.contains(pkg) {
                 any_fetched_and_absent = true;
             }
             continue;
@@ -3941,6 +3944,7 @@ pub async fn policy_for(
         tier,
         severity,
         severity_res.unverified_reason(),
+        severity_res.not_covered(),
         feed_refused.as_deref(),
         &sim.operating_mode,
     );
@@ -7139,6 +7143,18 @@ pub async fn portfolio_policy_block(
                 }
             }
             for pid in feed.first_absence_unix.keys() {
+                // A position this package declares without curator data is not held for the
+                // feed's silence, so the warning does not apply while its status is normal.
+                if feed.severity_for(pid) == crate::feed::Severity::Normal
+                    && ctx
+                        .provenance
+                        .read()
+                        .unwrap()
+                        .get(machine)
+                        .is_some_and(|p| p.declares_no_market_data(pid, pkg))
+                {
+                    continue;
+                }
                 w.push(serde_json::json!(format!(
                     "position {pid}: absent from the curator feed{label} — treated as caution"
                 )));
@@ -14336,6 +14352,10 @@ mod bridge_destination_tests;
 #[cfg(test)]
 #[path = "cadence_scope_tests.rs"]
 mod cadence_scope_tests;
+
+#[cfg(test)]
+#[path = "no_market_data_warning_tests.rs"]
+mod no_market_data_warning_tests;
 
 #[cfg(test)]
 #[path = "future_size_tests.rs"]

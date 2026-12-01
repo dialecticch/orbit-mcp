@@ -615,6 +615,7 @@ pub fn evaluate_with_severity_reason(
         tier,
         severity,
         severity_unverified,
+        false,
         None,
         operating_mode,
     )
@@ -622,7 +623,10 @@ pub fn evaluate_with_severity_reason(
 
 /// As [`evaluate_with_severity_reason`], with the curator's refusal of a governing
 /// feed (HTTP 402) when there is one. It changes only the wording of a staleness
-/// deny: the cause and the billing pointer.
+/// deny: the cause and the billing pointer. `severity_not_covered` marks a
+/// caution that is a current feed's silence about the position, not a status the
+/// curator served ([`crate::policy::SeverityResolution::NotCovered`]); it changes
+/// only the wording of that deny.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_with_reasons(
     mandate: &Mandate,
@@ -631,6 +635,7 @@ pub fn evaluate_with_reasons(
     tier: StalenessTier,
     severity: Severity,
     severity_unverified: Option<&str>,
+    severity_not_covered: bool,
     feed_refused: Option<&str>,
     operating_mode: &str,
 ) -> PolicyDraft {
@@ -857,6 +862,14 @@ pub fn evaluate_with_reasons(
                     ),
                     "exits and maintenance remain allowed; this clears when the feed delivers a verified payload",
                 ),
+                // A current feed is silent about this position.
+                None if severity_not_covered => (
+                    "severity.caution",
+                    "curator reports CAUTION for this venue: no position increases until it clears"
+                        .into(),
+                    "exits and maintenance remain allowed; re-check severity later",
+                ),
+                // The curator served a caution for this position.
                 None => (
                     "severity.caution",
                     "curator reports CAUTION for this venue: no position increases until it clears"

@@ -15,6 +15,7 @@ fn explanation(tier: StalenessTier, age: Option<u64>, refused: Option<&str>) -> 
         tier,
         Severity::Normal,
         None,
+        false,
         refused,
         "OPEN",
     );

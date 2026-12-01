@@ -75,7 +75,8 @@ pub struct MachineProvenance {
     pub records_unreadable: Option<String>,
     /// position_id → the installed packages whose signed manifest declares
     /// `market_data: "none"` for it: their feed's silence about it is not a
-    /// caution, though a status they do serve for it still applies.
+    /// caution. Everything else about their feed (its age, a lapsed plan, a
+    /// status it does serve for the position) applies as for any position.
     #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
     pub no_market_data: BTreeMap<String, BTreeSet<String>>,
 }
@@ -341,10 +342,13 @@ impl MachineProvenance {
             Some(pid) => {
                 let govs = self.governors_of(pid);
                 // A package that declares no curator data for this position
-                // does not demand its feed for it (see `status_only_feeds`).
+                // still governs it through its feed: the feed's age, a lapsed
+                // plan and a feed never fetched pause it like the package's
+                // other positions. Only its silence about the position is
+                // excused (`declares_no_market_data`).
                 let feeds: Vec<String> = govs
                     .iter()
-                    .filter(|g| g.has_feed && !self.declares_no_market_data(pid, &g.package_id))
+                    .filter(|g| g.has_feed)
                     .map(|g| g.package_id.clone())
                     .collect();
                 if !feeds.is_empty() {
@@ -381,22 +385,6 @@ impl MachineProvenance {
         self.no_market_data
             .get(position_id)
             .is_some_and(|pkgs| pkgs.contains(package_id))
-    }
-
-    /// The feed-bearing governors of a position that declare no curator data
-    /// for it. Their silence is not a caution and their feed is not demanded,
-    /// but a status they DO serve for it still applies (strictest wins).
-    pub fn status_only_feeds(&self, position_id: &str) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for g in self.governors_of(position_id) {
-            if g.has_feed
-                && self.declares_no_market_data(position_id, &g.package_id)
-                && !out.contains(&g.package_id)
-            {
-                out.push(g.package_id.clone());
-            }
-        }
-        out
     }
 
     /// True when any installed source expects a curator feed for this scope.

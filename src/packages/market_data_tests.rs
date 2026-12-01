@@ -107,67 +107,52 @@ async fn the_flag_does_not_change_the_composed_root() {
     assert_eq!(plain, flagged, "the flag must not change the root");
 }
 
-/// A flagged position in a served-feed package is governed like a feed-less
-/// one: its scope demands no curator feed; the unflagged one keeps the feed.
+/// A flagged position stays governed by its package's feed (its age, a lapsed
+/// plan and a feed never fetched still pause it); only that package's silence
+/// about the position is excused.
 #[test]
-fn a_flagged_position_demands_no_curator_feed() {
+fn a_flagged_position_keeps_its_packages_feed() {
     use provenance::FeedScope;
     let prov = provenance::build(
         8453,
         &[],
         &[installed(&flagged_manifest(serde_json::json!("none")))],
     );
-    assert_eq!(prov.scope(Some(FLAGGED)), FeedScope::ContentOnlyGoverned);
-    assert!(!prov.expects_feed(Some(FLAGGED)));
-    assert_eq!(
-        prov.status_only_feeds(FLAGGED),
-        vec!["dialectic/usd-yield".to_string()],
-        "a status the curator does serve for it is still read"
-    );
-    assert_eq!(
-        prov.scope(Some(PLAIN)),
-        FeedScope::Governed {
-            feed_packages: vec!["dialectic/usd-yield".into()]
-        }
-    );
-    assert!(prov.status_only_feeds(PLAIN).is_empty());
-    // The package still governs it (directions, egress, errors).
-    assert_eq!(prov.governors_of(FLAGGED).len(), 1);
+    for pid in [FLAGGED, PLAIN] {
+        assert_eq!(
+            prov.scope(Some(pid)),
+            FeedScope::Governed {
+                feed_packages: vec!["dialectic/usd-yield".into()]
+            }
+        );
+        assert!(prov.expects_feed(Some(pid)));
+    }
+    assert!(prov.declares_no_market_data(FLAGGED, "dialectic/usd-yield"));
+    assert!(!prov.declares_no_market_data(PLAIN, "dialectic/usd-yield"));
 }
 
-/// Without the flag nothing changes: both positions demand the feed.
+/// Without the flag nothing is excused.
 #[test]
 fn no_flag_keeps_todays_scope() {
-    use provenance::FeedScope;
     let mut v = demo_manifest("dialectic/usd-yield", Some("https://feed.example"));
     sign_manifest(&mut v, VECTORS_KEY);
     let prov = provenance::build(8453, &[], &[installed(&v)]);
+    assert!(prov.no_market_data.is_empty());
     for pid in [PLAIN, FLAGGED] {
-        assert!(matches!(prov.scope(Some(pid)), FeedScope::Governed { .. }));
-        assert!(prov.status_only_feeds(pid).is_empty());
+        assert!(!prov.declares_no_market_data(pid, "dialectic/usd-yield"));
     }
 }
 
 /// Two packages govern one position; only the one that flags it is excused.
-/// The other's silence is still caution territory.
 #[test]
 fn only_the_flagging_package_is_excused() {
-    use provenance::FeedScope;
     let a = flagged_manifest(serde_json::json!("none"));
     let mut b = demo_manifest("dialectic/eth-yield", Some("https://feed-b.example"));
     b["chains"]["8453"]["positions"][1]["positionId"] = serde_json::json!(FLAGGED);
     sign_manifest(&mut b, VECTORS_KEY);
     let prov = provenance::build(8453, &[], &[installed(&a), installed(&b)]);
-    assert_eq!(
-        prov.scope(Some(FLAGGED)),
-        FeedScope::Governed {
-            feed_packages: vec!["dialectic/eth-yield".into()]
-        }
-    );
-    assert_eq!(
-        prov.status_only_feeds(FLAGGED),
-        vec!["dialectic/usd-yield".to_string()]
-    );
+    assert!(prov.declares_no_market_data(FLAGGED, "dialectic/usd-yield"));
+    assert!(!prov.declares_no_market_data(FLAGGED, "dialectic/eth-yield"));
 }
 
 /// The health counts: a flagged position is not declared for the feed. The
