@@ -5848,6 +5848,9 @@ pub(crate) mod portfolio_deadline_tests;
 pub(crate) use bucket_last as bucket_last_for_tests;
 #[cfg(test)]
 pub(crate) use read_tools::history_notes as history_notes_for_tests;
+#[cfg(all(test, feature = "write"))]
+#[path = "ref_align_update_tests.rs"]
+mod ref_align_update_tests;
 #[cfg(test)]
 #[path = "refusal_result_tests.rs"]
 mod refusal_result_tests;
