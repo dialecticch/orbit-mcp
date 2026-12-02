@@ -14,7 +14,7 @@ type Prereqs = NonNullable<OnboardingStatus["batch_prerequisites"]>;
 
 /**
  * A status read can come back with some facts Orbit could not determine (a chain read was refused): null for
- * `execution_confirmed`, `first_setup_complete` and the limits flags, `unknown` for the handoff and a stage. "Could not
+ * `execution_confirmed`, `first_setup_complete` and the limits flags, `unknown` for the handoff and a stage, no balance for the agent's gas. "Could not
  * determine" is never "not done", so each such fact keeps the value the previous read of the same Safe and network
  * reported. `held` says the answer carries a kept fact; the page shows the step it was on and that it is checking.
  * A real answer always wins, including one that goes back.
@@ -51,6 +51,14 @@ export function holdUnreadFacts(previous: OnboardingStatus | null, fresh: Onboar
     const merged = fresh.stages.map(s => (s.state === "unknown" && known.has(s.stage) ? known.get(s.stage)! : s));
     if (merged.some((s, i) => s !== fresh.stages![i])) { held = true; stages = merged; }
   }
+  // The gas Orbit read on the agent's wallet: a read without a balance (the network refused the check) keeps the last
+  // balance read for the same network, so the page doesn't flip between "funded" and "checking".
+  type Gas = { chain?: string; asset?: string; balance_wei?: string | null };
+  const gasBefore = (previous as { operator_funding?: Gas }).operator_funding;
+  const gasNow = (fresh as { operator_funding?: Gas }).operator_funding;
+  const readGas = (g?: Gas) => !!g && typeof g.balance_wei === "string" && /^\d+$/.test(g.balance_wei);
+  let gas: Gas | undefined;
+  if (!readGas(gasNow) && readGas(gasBefore) && (!gasNow?.chain || gasNow.chain === gasBefore!.chain)) { gas = gasBefore; held = true; }
   if (!held) return { status: fresh, held: false };
-  return { status: { ...fresh, ...(prereqs ? { batch_prerequisites: prereqs } : {}), ...(stages ? { stages } : {}) }, held: true };
+  return { status: { ...fresh, ...(prereqs ? { batch_prerequisites: prereqs } : {}), ...(stages ? { stages } : {}), ...(gas ? { operator_funding: gas } : {}) } as OnboardingStatus, held: true };
 }

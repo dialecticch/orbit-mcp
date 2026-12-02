@@ -73,6 +73,28 @@ describe("facts Orbit could not determine", () => {
   });
 });
 
+describe("the gas Orbit read on the agent's wallet", () => {
+  const withGas = (balance?: string | null) => {
+    const s = structuredClone(base) as any;
+    s.operator_funding = balance === undefined ? undefined : { chain: "base", asset: "ETH", balance_wei: balance };
+    return s as OnboardingStatus;
+  };
+  it("is kept when a read comes back without it, so the page never flips back to checking", () => {
+    const before = withGas("730000000000000");
+    for (const fresh of [withGas(undefined), withGas(null)]) {
+      const { status, held } = holdUnreadFacts(before, fresh);
+      expect(held).toBe(true);
+      expect((status as any).operator_funding.balance_wei).toBe("730000000000000");
+    }
+  });
+  it("gives way to a real reading, and is never taken from another network", () => {
+    expect((holdUnreadFacts(withGas("730000000000000"), withGas("0")).status as any).operator_funding.balance_wei).toBe("0");
+    const elsewhere = withGas(undefined) as any;
+    elsewhere.batch_prerequisites.chain = "arbitrum";
+    expect(holdUnreadFacts(withGas("730000000000000"), elsewhere).held).toBe(false);
+  });
+});
+
 describe("the setup status poller with a status that flips between known and could-not-determine", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
