@@ -313,10 +313,10 @@ pub fn limits_head_first(version: u64, basics: &str) -> String {
 }
 
 /// The basic values of first limits, as the signed line says them: `at most 1000 per action and
-/// 2500 per day, Most actions per hour: 4, Most actions per day: 20, review above 500 per action`
-/// (or `, no review`). The action limits use the words of their rows. The digits are the limits
-/// document's own, the ones its rows show, so every verifier rebuilds the same words from the
-/// document the check code binds. A value that isn't a plain number is never put into the line:
+/// 2500 per day, at most 4 actions an hour and 20 a day, review above 500 per action`
+/// (or `, no review`). The digits are the limits document's own, the ones its rows show (the
+/// action limits are the "Most actions per hour/day" rows), so every verifier rebuilds the same
+/// words from the document the check code binds. A value that isn't a plain number is never put into the line:
 /// the combined approval is refused and the limits are signed on their own.
 pub fn first_limits_basics(doc: &crate::policy::global::GlobalMandate) -> Result<String, Refused> {
     fn plain(v: &str) -> Result<&str, Refused> {
@@ -336,7 +336,7 @@ pub fn first_limits_basics(doc: &crate::policy::global::GlobalMandate) -> Result
     };
     let cadence = &doc.global.cadence;
     Ok(format!(
-        "at most {} per action and {} per day, Most actions per hour: {}, Most actions per day: {}, {review}",
+        "at most {} per action and {} per day, at most {} actions an hour and {} a day, {review}",
         plain(&caps.per_tx)?,
         plain(&caps.daily_deployment)?,
         cadence.max_actions_per_hour,
@@ -1131,7 +1131,7 @@ mod tests {
     fn first_head(version: u64) -> String {
         limits_head_first(
             version,
-            "at most 1000 per action and 2500 per day, Most actions per hour: 4, Most actions per day: 20, review above 500 per action",
+            "at most 1000 per action and 2500 per day, at most 4 actions an hour and 20 a day, review above 500 per action",
         )
     }
 
@@ -1398,7 +1398,7 @@ mod tests {
                 "Orbit setup approval: spending plan and limits\n\
                  Safe 0x00000000000000000000000000000000000000A9 on Base (8453)\n\
                  Net0: 0.01 ETH\n\
-                 Limits v1: at most 1000 per action and 2500 per day, Most actions per hour: 4, Most actions per day: 20, review above 500 per action; your other first limits as shown to you. Plan valid until {}; limits stay until you sign new ones.\n\
+                 Limits v1: at most 1000 per action and 2500 per day, at most 4 actions an hour and 20 a day, review above 500 per action; your other first limits as shown to you. Plan valid until {}; limits stay until you sign new ones.\n\
                  Check code: {:#x}/n",
                 readable_utc(1_795_010_400),
                 p.bundle()
@@ -1656,12 +1656,12 @@ mod tests {
         );
         assert_eq!(
             first_head(1),
-            "Limits v1: at most 1000 per action and 2500 per day, Most actions per hour: 4, Most actions per day: 20, review above 500 per action; your other first limits as shown to you"
+            "Limits v1: at most 1000 per action and 2500 per day, at most 4 actions an hour and 20 a day, review above 500 per action; your other first limits as shown to you"
         );
         // The currency is said right after the values; a carry-over has no values to say.
         assert_eq!(
             limits_head_counted_in(&first_head(1), "usd-reference"),
-            "Limits v1: at most 1000 per action and 2500 per day, Most actions per hour: 4, Most actions per day: 20, review above 500 per action, counted in US dollars; your other first limits as shown to you"
+            "Limits v1: at most 1000 per action and 2500 per day, at most 4 actions an hour and 20 a day, review above 500 per action, counted in US dollars; your other first limits as shown to you"
         );
         assert_eq!(
             limits_head_counted_in(&limits_head_carry_over(4, &["HyperEVM".into()]), "usdc"),
@@ -1944,7 +1944,7 @@ mod tests {
         let basics = first_limits_basics(&doc).unwrap();
         assert_eq!(
             basics,
-            "at most 1000.00 per action and 2500.00 per day, Most actions per hour: 4, Most actions per day: 20, review above 500.00 per action"
+            "at most 1000.00 per action and 2500.00 per day, at most 4 actions an hour and 20 a day, review above 500.00 per action"
         );
         // The same digits the rows show.
         let rows =
@@ -1960,7 +1960,7 @@ mod tests {
         assert_eq!(
             basics,
             format!(
-                "at most {} per action and {} per day, Most actions per hour: {}, Most actions per day: {}, review above {} per action",
+                "at most {} per action and {} per day, at most {} actions an hour and {} a day, review above {} per action",
                 row("Most per action"),
                 row("Most per day"),
                 row("Most actions per hour"),
@@ -1972,7 +1972,7 @@ mod tests {
         none.global.review.as_mut().unwrap().mode = crate::policy::mandate::ReviewMode::None;
         assert_eq!(
             first_limits_basics(&none).unwrap(),
-            "at most 1000.00 per action and 2500.00 per day, Most actions per hour: 4, Most actions per day: 20, no review"
+            "at most 1000.00 per action and 2500.00 per day, at most 4 actions an hour and 20 a day, no review"
         );
         none.global.review = None;
         assert!(first_limits_basics(&none).unwrap().ends_with(", no review"));
@@ -2004,7 +2004,7 @@ mod tests {
         .unwrap();
         assert_eq!(text.lines().count(), 5);
         assert!(text.is_ascii());
-        assert!(text.lines().nth(3).unwrap().starts_with("Limits v1: at most 1000.00 per action and 2500.00 per day, Most actions per hour: 4, Most actions per day: 20, review above 500.00 per action, counted in US dollars; your other first limits as shown to you; a Safe not created yet is covered only if created at exactly the address shown. Plan valid until "));
+        assert!(text.lines().nth(3).unwrap().starts_with("Limits v1: at most 1000.00 per action and 2500.00 per day, at most 4 actions an hour and 20 a day, review above 500.00 per action, counted in US dollars; your other first limits as shown to you; a Safe not created yet is covered only if created at exactly the address shown. Plan valid until "));
     }
 
     /// First limits approved with the combined text before it named the action limits stay
@@ -2033,9 +2033,7 @@ mod tests {
         )
         .unwrap();
         assert_ne!(then, now);
-        assert!(
-            now.contains(", Most actions per hour: 4, Most actions per day: 20, review above ")
-        );
+        assert!(now.contains(", at most 4 actions an hour and 20 a day, review above "));
         // Approved then: the owner signed the earlier text, and activation stamped its fingerprint.
         let owner = PrivateKeySigner::random();
         let signature = owner.sign_message_sync(then.as_bytes()).unwrap();

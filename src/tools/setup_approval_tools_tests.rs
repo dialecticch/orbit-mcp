@@ -185,7 +185,7 @@ async fn one_signature_activates_the_limits_first_then_approves_the_plan() {
             .replace('$', "")
     };
     let head = format!(
-        "Limits v1: at most {} per action and {} per day, Most actions per hour: {}, Most actions per day: {}, review above {} per action, counted in US dollars; your other first limits as shown to you",
+        "Limits v1: at most {} per action and {} per day, at most {} actions an hour and {} a day, review above {} per action, counted in US dollars; your other first limits as shown to you",
         row("Most per action"),
         row("Most per day"),
         row("Most actions per hour"),
@@ -311,7 +311,7 @@ async fn a_waiting_first_setup_is_asked_with_the_action_limits() {
             .to_string()
     };
     let named = format!(
-        " per day, Most actions per hour: {}, Most actions per day: {}, ",
+        " per day, at most {} actions an hour and {} a day, ",
         row("Most actions per hour"),
         row("Most actions per day")
     );

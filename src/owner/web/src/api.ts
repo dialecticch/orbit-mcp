@@ -924,7 +924,7 @@ export interface SetupApprovalQuestion {
   changed: false;
   /** At most 8 lines; sign it exactly as given. */
   message_to_sign: string;
-  /** What the limits do, as the signed text says it: "Limits vN: unchanged, adding your HyperEVM Safe, counted in US dollars", or "Limits v1: at most … per action and … per day, Most actions per hour: …, Most actions per day: …, review above … per action, counted in …; your other first limits as shown to you". */
+  /** What the limits do, as the signed text says it: "Limits vN: unchanged, adding your HyperEVM Safe, counted in US dollars", or "Limits v1: at most … per action and … per day, at most … actions an hour and … a day, review above … per action, counted in …; your other first limits as shown to you". */
   limits_change: string;
   /** The currency the limits are counted in, bound into the question: usd-reference | usdc | token:<chain id>:<address> | unknown (first setup only). */
   limits_currency: string;
