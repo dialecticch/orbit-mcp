@@ -118,6 +118,11 @@ fn only_a_dex_the_signed_block_declares_may_be_moved_to_or_from() {
     let b = block();
     dex_move_declared(0, 1, Some(&b)).unwrap();
     dex_move_declared(1, 0, Some(&b)).unwrap();
+    // The owner-approved sentence (2 Dec).
+    assert_eq!(
+        DEX_MOVE_UNSUPPORTED,
+        "This would move USDC to a Hyperliquid venue your installed package doesn't include, so Orbit won't send it. Nothing was sent."
+    );
     for (from, to, declared) in [
         (0, 2, Some(&b)),
         (2, 0, Some(&b)),

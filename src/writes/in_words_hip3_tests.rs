@@ -90,3 +90,81 @@ fn only_a_declared_dex_is_named_and_only_by_its_perp_dexs_name() {
     assert_eq!(hip3_market_name(&dexs, &meta, 100_002, &declared), None);
     assert_eq!(hip3_market_name(&dexs, &meta, 110_009, &declared), None);
 }
+
+/// The owner-approved words for a move between Hyperliquid venues, pinned.
+#[test]
+fn a_venue_move_reads_in_the_approved_words() {
+    assert_eq!(
+        dex_move_line(500_000_000, "xyz", true),
+        "Move 5 USDC in your Hyperliquid account to the xyz markets"
+    );
+    assert_eq!(
+        dex_move_line(150_000_000, "xyz", false),
+        "Move 1.5 USDC in your Hyperliquid account from the xyz markets"
+    );
+    let words = render(&Evidence {
+        gate: Gate::Ready,
+        kind: Kind::Action {
+            name: "hyperliquid.move_usdc_to_dex.xyz".into(),
+        },
+        amounts_seen: true,
+        movements: vec![],
+        core: Core::DexMove {
+            amount_8dp: 500_000_000,
+            venue: "xyz".into(),
+            to_dex: true,
+        },
+        native: None,
+    })
+    .in_words;
+    assert!(
+        words.contains("Move 5 USDC in your Hyperliquid account to the xyz markets."),
+        "{words}"
+    );
+    assert_eq!(safe_venue("xyz").as_deref(), Some("xyz"));
+    for bad in ["XYZ", "x-y", "", "1xy", "xyz:A"] {
+        assert_eq!(safe_venue(bad), None, "{bad}");
+    }
+}
+
+/// The captured action 13 decodes as a venue move only to the Safe itself, between the default
+/// dex and one other.
+#[test]
+fn a_send_asset_to_the_safe_between_dex_0_and_a_venue_decodes_as_a_move() {
+    use alloy::sol_types::SolValue;
+    let safe = Address::repeat_byte(0x5a);
+    let ev = |dest: Address, from: u32, to: u32| {
+        let mut b = vec![1, 0, 0, 13];
+        b.extend((dest, Address::ZERO, from, to, 0u64, 500_000_000u64).abi_encode_params());
+        CoreWriterEvidence {
+            dropped_ours: false,
+            account: safe,
+            actions: vec![b.into()],
+            complete: true,
+        }
+    };
+    assert_eq!(
+        decode_core(Some(&ev(safe, 0, 1)), safe),
+        CoreAction::DexMove {
+            amount_8dp: 500_000_000,
+            dex: 1,
+            to_dex: true
+        }
+    );
+    assert_eq!(
+        decode_core(Some(&ev(safe, 1, 0)), safe),
+        CoreAction::DexMove {
+            amount_8dp: 500_000_000,
+            dex: 1,
+            to_dex: false
+        }
+    );
+    for bad in [
+        ev(Address::repeat_byte(9), 0, 1),
+        ev(safe, 1, 2),
+        ev(safe, 0, 0),
+        ev(safe, u32::MAX, 0),
+    ] {
+        assert_eq!(decode_core(Some(&bad), safe), CoreAction::Unrestatable);
+    }
+}

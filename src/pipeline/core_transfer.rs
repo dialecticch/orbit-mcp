@@ -251,7 +251,7 @@ pub fn transfer_intent(
 }
 
 /// A move to the Safe that is not between the default perp dex and a dex the package declares.
-pub const DEX_MOVE_UNSUPPORTED: &str = "This moves USDC between Hyperliquid trading venues that the installed Hyperliquid package does not cover, so Orbit cannot check it. Nothing was sent.";
+pub const DEX_MOVE_UNSUPPORTED: &str = "This would move USDC to a Hyperliquid venue your installed package doesn't include, so Orbit won't send it. Nothing was sent.";
 
 /// The agent's next step for each refusal reason, and whether the same call can pass later
 /// (`retry`). Only an unreadable Core can change on its own.
