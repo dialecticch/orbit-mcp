@@ -2804,6 +2804,11 @@ mod protection_recovery_tests {
         gas_price_step: u128,
         /// The agent wallet's transaction count.
         nonce: u64,
+        /// A receipt that appears right after the next nonce read (mined between two reads).
+        receipt_after_count: Option<(B256, Value)>,
+        /// Receipt reads fail from the next nonce read on.
+        receipts_fail_after_count: bool,
+        receipts_fail: bool,
     }
     async fn rpc(
         axum::extract::State(state): axum::extract::State<Arc<Mutex<RpcState>>>,
@@ -2883,7 +2888,19 @@ mod protection_recovery_tests {
                     json!(format!("0x{:064x}", u8::from(enabled)))
                 }
             }
-            "eth_getTransactionCount" => json!(format!("0x{:x}", state.nonce)),
+            "eth_getTransactionCount" => {
+                if let Some((hash, mined)) = state.receipt_after_count.take() {
+                    state.receipts.insert(hash, mined);
+                }
+                if state.receipts_fail_after_count {
+                    state.receipts_fail = true;
+                }
+                json!(format!("0x{:x}", state.nonce))
+            }
+            "eth_getTransactionReceipt" if state.receipts_fail => {
+                return axum::Json(json!({"jsonrpc":"2.0","id":request["id"],
+                    "error":{"code":-32000,"message":"unavailable"}}));
+            }
             "eth_getTransactionReceipt" => {
                 let hash: B256 = request["params"][0].as_str().unwrap().parse().unwrap();
                 state.receipts.get(&hash).cloned().unwrap_or(Value::Null)
@@ -3106,6 +3123,9 @@ mod protection_recovery_tests {
             module_enabled: true,
             gas_price_step: 0,
             nonce: 7,
+            receipt_after_count: None,
+            receipts_fail_after_count: false,
+            receipts_fail: false,
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());

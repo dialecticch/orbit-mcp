@@ -980,8 +980,29 @@ async fn watch_dropped_slots(store: &Arc<Mutex<IndexerStore>>, providers: &Provi
         detail["attestation"]["watch_slot"] = serde_json::json!(false);
         let mut updated = op.clone();
         updated.updated_unix = now;
-        let outcome = match provider.get_transaction_receipt(hash).await {
-            Ok(Some(r)) if r.transaction_hash == hash && r.block_hash.is_some() => {
+        // Any failed read leaves the row watched for the next pass (fail closed).
+        let Ok(first) = provider.get_transaction_receipt(hash).await else {
+            continue;
+        };
+        let receipt = match first {
+            Some(r) => Some(r),
+            // Mined transactions only (`latest`, deliberately not `pending`): a transaction still in
+            // a mempool at this nonce may be this very send, so it releases nothing.
+            None => match provider.get_transaction_count(probe.from).await {
+                // The nonce is used. The send itself may have mined between the receipt read and
+                // the count read, so its receipt is read once more, after the count: only a
+                // receipt still absent then means another transaction took the nonce.
+                Ok(count) if count > probe.nonce => {
+                    let Ok(again) = provider.get_transaction_receipt(hash).await else {
+                        continue;
+                    };
+                    again
+                }
+                _ => continue,
+            },
+        };
+        let outcome = match receipt {
+            Some(r) if r.transaction_hash == hash && r.block_hash.is_some() => {
                 let mined = if r.status() {
                     status::EXECUTED
                 } else {
@@ -995,16 +1016,12 @@ async fn watch_dropped_slots(store: &Arc<Mutex<IndexerStore>>, providers: &Provi
                 ));
                 mined
             }
-            // Mined transactions only (`latest`, deliberately not `pending`): a transaction still in
-            // a mempool at this nonce may be this very send, so it releases nothing.
-            Ok(None) => match provider.get_transaction_count(probe.from).await {
-                Ok(count) if count > probe.nonce => {
-                    detail["attestation"]["slot_used_by_another"] = serde_json::json!(true);
-                    status::NOT_EXECUTED_ATTESTED
-                }
-                _ => continue,
-            },
-            _ => continue,
+            // A receipt that doesn't name this send, or no block: nothing is decided yet.
+            Some(_) => continue,
+            None => {
+                detail["attestation"]["slot_used_by_another"] = serde_json::json!(true);
+                status::NOT_EXECUTED_ATTESTED
+            }
         };
         updated.detail_json = detail.to_string();
         let g = store.lock().unwrap();

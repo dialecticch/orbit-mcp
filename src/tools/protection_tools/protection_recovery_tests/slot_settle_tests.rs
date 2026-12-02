@@ -402,3 +402,58 @@ async fn a_dropped_send_that_mines_later_is_recorded_executed() {
         }
     }
 }
+
+/// The send can mine between the reconciler's receipt read and its nonce read. Its receipt is read
+/// again after the nonce read: found then, it is recorded executed, never released as another
+/// transaction's; a failed second read leaves it watched for the next pass.
+#[tokio::test]
+async fn a_send_that_mines_between_the_two_reads_is_recorded_executed() {
+    for second_read_fails in [false, true] {
+        let f = fixture().await;
+        let url = f.ctx.settings.rpc_urls["mainnet"].list()[0].clone();
+        crate::onboard::reference_rpc::set_test_references(vec![url]);
+        let own = B256::repeat_byte(0x77);
+        let row = held_row(&f, "gas_return", own);
+        f.ctx
+            .indexer
+            .lock()
+            .unwrap()
+            .record_operation(&row)
+            .unwrap();
+        resolve(&f, &row.id, "not_executed", "nonce 7 unused")
+            .await
+            .unwrap();
+        {
+            let mut rpc = f.rpc.lock().unwrap();
+            let guardian = rpc.guardian;
+            // No receipt at the first read; the nonce read finds it used, and the receipt appears
+            // right after it.
+            rpc.nonce = 8;
+            rpc.receipt_after_count = Some((own, receipt(own, f.ctx.operator.unwrap(), guardian)));
+            rpc.receipts_fail_after_count = second_read_fails;
+        }
+        crate::reliability::reconcile_pending(
+            &f.ctx.indexer,
+            &f.ctx.providers,
+            &f.ctx.settings,
+            chrono::Utc::now().timestamp(),
+        )
+        .await;
+        let after = row_of(&f, &row.id);
+        let detail: Value = serde_json::from_str(&after.detail_json).unwrap();
+        assert_ne!(
+            detail["attestation"]["slot_used_by_another"], true,
+            "{detail}"
+        );
+        if second_read_fails {
+            assert_eq!(after.status, st::NOT_EXECUTED_ATTESTED);
+            assert_eq!(detail["attestation"]["watch_slot"], true, "still watched");
+        } else {
+            assert_eq!(after.status, st::EXECUTED, "the send went through");
+            assert_eq!(
+                after.reason_code.as_deref(),
+                Some("mined_after_attestation")
+            );
+        }
+    }
+}
