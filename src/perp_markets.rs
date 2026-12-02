@@ -123,7 +123,7 @@ pub const SPOT_SALE_MARKETS: [(&str, &str); 1] = [("10107", "1000000")];
 
 /// Does this source carry the reviewed spot-sale instruction?
 pub fn is_spot_sale_source(source: &str) -> bool {
-    SPOT_SALE_SOURCES.contains(&source)
+    SPOT_SALE_SOURCES.contains(&source) || is_dex_margin_source(source)
 }
 
 /// A composed spot-sale position from a perps template package.
@@ -173,7 +173,24 @@ pub fn decimal_8(text: &str) -> Option<u64> {
 
 /// Does this source carry the reviewed spot-buy instruction? Exact match.
 pub fn is_spot_buy_source(source: &str) -> bool {
-    SPOT_BUY_SOURCES.contains(&source)
+    SPOT_BUY_SOURCES.contains(&source) || is_dex_margin_source(source)
+}
+
+/// Reviewed sources whose tree adds the HIP-3 dex-margin instruction
+/// (`instructions-x/hyperliquid-dex-margin.yaml`, `move_usdc_to_dex` and
+/// `move_usdc_from_dex` through the audited CalldataEncoder) and moves the cash
+/// actions (withdraw, perp/spot transfer) from the HyperliquidHelper to that
+/// encoder, byte-identical on the wire (HIP3-DESIGN §2–§4). `order.yaml`, the
+/// spot sale and the spot buy are unchanged from `422659a`, so this ref is also
+/// a spot-sale, spot-buy and reviewed template source. The earlier refs stay
+/// reviewed: an owner who does not take HIP-3 keeps the helper-built cash
+/// actions (the transition, §4).
+pub const DEX_MARGIN_SOURCES: [&str; 1] =
+    ["Meph1587/hypercore-integrations@57fa41842bf21c450c84546522b8f6f1c3fb31df"];
+
+/// Does this source carry the reviewed dex-margin instruction? Exact match.
+pub fn is_dex_margin_source(source: &str) -> bool {
+    DEX_MARGIN_SOURCES.contains(&source)
 }
 
 /// A composed spot-buy position from a perps template package.
@@ -260,7 +277,12 @@ pub fn is_reviewed_source(source: &str) -> bool {
         || is_signer_step_source(source)
         || is_spot_sale_source(source)
         || is_spot_buy_source(source)
+        || is_dex_margin_source(source)
 }
+/// Why a market on a declared HIP-3 dex can't be chosen: the signed package
+/// does not list it. Agent-facing (a search row's reason).
+pub const UNLISTED_DEX_MARKET: &str =
+    "This market is not in the signed package's market list for its venue";
 const INFO: &str = "https://api.hyperliquid.xyz/info";
 const DEPOSIT_WALLET: &str = "0x6b9e773128f453f5c2c60935ee2de2cbc5390a24";
 fn bad(s: impl Into<String>) -> Error {
@@ -327,6 +349,21 @@ impl Snapshot {
 /// The reviewed cash actions target native DEX 0 and the canonical USDC
 /// deposit wallet. A uint32 builder asset ID alone does not prove funding fit.
 pub fn parse_snapshot(dex: &str, dexs: &Value, meta: &Value, spot: &Value) -> Result<Snapshot> {
+    parse_snapshot_declared(dex, dexs, meta, spot, None)
+}
+
+/// [`parse_snapshot`] against the installed package's signed `hyperliquid`
+/// block (schema 6). A market on a HIP-3 dex is compatible only when the block
+/// declares its dex AND lists it, with the same size decimals and margin mode
+/// the exchange reports now; everything else about it is checked as for the
+/// default dex. Without a block, every HIP-3 market stays unsupported.
+pub fn parse_snapshot_declared(
+    dex: &str,
+    dexs: &Value,
+    meta: &Value,
+    spot: &Value,
+    declared: Option<&crate::packages::HyperliquidBlock>,
+) -> Result<Snapshot> {
     let ds = dexs
         .as_array()
         .filter(|v| !v.is_empty() && v.len() <= 256)
@@ -395,13 +432,34 @@ pub fn parse_snapshot(dex: &str, dexs: &Value, meta: &Value, spot: &Value) -> Re
             None => "cross",
             Some(v) => v.as_str().unwrap_or("unknown"),
         };
-        let reason = if dex_index != 0 {
+        let only_isolated = row
+            .get("onlyIsolated")
+            .is_some_and(|v| v != &Value::Bool(false))
+            || mode != "cross";
+        let listed = declared.and_then(|b| {
+            b.market(asset_id)
+                .filter(|m| m.dex == dex_index && b.declares_dex(dex_index))
+        });
+        let reason = if dex_index != 0 && declared.is_none_or(|b| !b.declares_dex(dex_index)) {
             Some(
                 "Builder DEX funding, withdrawal and collateral paths are not supported by this signed capability",
             )
+        } else if dex_index != 0 && listed.is_none() {
+            Some(UNLISTED_DEX_MARKET)
+        } else if dex_index != 0
+            && listed.is_some_and(|m| Some(m.sz_decimals) != sz || m.cross == only_isolated)
+        {
+            Some("Market precision, identity or collateral changed; save and review again")
         } else if !collateral_ok {
             Some("Collateral does not match the reviewed native USDC cash path")
-        } else if name.contains(':') || name.starts_with("0x") {
+        } else if (dex_index == 0 && name.contains(':'))
+            || (dex_index != 0
+                && name
+                    .strip_prefix(dex)
+                    .and_then(|n| n.strip_prefix(':'))
+                    .is_none_or(|n| n.is_empty() || n.contains(':')))
+            || name.starts_with("0x")
+        {
             Some("Market name does not match the native perp namespace")
         } else if names.get(&name.to_ascii_lowercase()) != Some(&1) {
             Some("Ambiguous market name in authoritative metadata")
@@ -410,11 +468,7 @@ pub fn parse_snapshot(dex: &str, dexs: &Value, meta: &Value, spot: &Value) -> Re
             .is_some_and(|v| v != &Value::Bool(false))
         {
             Some("Market is delisted or its status is not verified")
-        } else if row
-            .get("onlyIsolated")
-            .is_some_and(|v| v != &Value::Bool(false))
-            || mode != "cross"
-        {
+        } else if only_isolated {
             Some("Isolated-only or unknown margin mode is not supported by the current actions")
         } else if !sz.is_some_and(|n| n <= 6) {
             Some("Market precision is unsupported")
@@ -491,20 +545,108 @@ pub fn check_dex_name(dex: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn fetch(dex: &str) -> Result<Snapshot> {
-    check_dex_name(dex)?;
-    let client = reqwest::Client::builder()
+/// The names of the declared HIP-3 dexes, by index, from `perpDexs` (the
+/// block's own `name` is never read). A declared index the exchange does not
+/// list refuses.
+pub fn declared_dex_names(
+    dexs: &Value,
+    declared: &crate::packages::HyperliquidBlock,
+) -> Result<Vec<(u32, String)>> {
+    let ds = dexs
+        .as_array()
+        .filter(|v| !v.is_empty() && v.len() <= 256 && v[0].is_null())
+        .ok_or_else(|| bad("Invalid DEX metadata"))?;
+    let mut out = Vec::new();
+    for d in declared.dex_indices().into_iter().filter(|d| *d != 0) {
+        let name = ds
+            .get(d as usize)
+            .and_then(|row| row["name"].as_str())
+            .filter(|n| check_dex_name(n).is_ok() && !n.is_empty())
+            .ok_or_else(|| bad("A declared perp DEX is not listed by Hyperliquid"))?;
+        out.push((d, name.to_string()));
+    }
+    Ok(out)
+}
+
+/// Merge the default-dex snapshot with one snapshot per declared HIP-3 dex.
+/// With no HIP-3 dex declared it is the default-dex snapshot unchanged (same
+/// digest), so drafts saved before schema 6 keep validating.
+pub fn merge_snapshots(default: Snapshot, others: Vec<Snapshot>) -> Snapshot {
+    if others.is_empty() {
+        return default;
+    }
+    let digests: Vec<&str> = std::iter::once(default.digest.as_str())
+        .chain(others.iter().map(|s| s.digest.as_str()))
+        .collect();
+    let digest = format!(
+        "{:#x}",
+        keccak256(
+            serde_json::to_vec(&("hyperliquid-dex-snapshots-v1", digests)).unwrap_or_default()
+        )
+    );
+    let mut candidates = default.candidates;
+    for s in others {
+        candidates.extend(s.candidates);
+    }
+    Snapshot { digest, candidates }
+}
+
+/// The selection snapshot for an installed template: the default dex, plus
+/// every HIP-3 dex its signed `hyperliquid` block declares.
+pub async fn fetch_declared(
+    declared: Option<&crate::packages::HyperliquidBlock>,
+) -> Result<Snapshot> {
+    let Some(block) = declared.filter(|b| b.dex_indices().iter().any(|d| *d != 0)) else {
+        return fetch("").await;
+    };
+    let client = client()?;
+    let (ds, meta, spot) = tokio::try_join!(
+        info(&client, json!({"type":"perpDexs"})),
+        info(&client, json!({"type":"meta","dex":""})),
+        info(&client, json!({"type":"spotMeta"}))
+    )?;
+    let default = parse_snapshot_declared("", &ds, &meta, &spot, Some(block))?;
+    let mut others = Vec::new();
+    for (_, name) in declared_dex_names(&ds, block)? {
+        let meta = info(&client, json!({"type":"meta","dex":name})).await?;
+        others.push(parse_snapshot_declared(
+            &name,
+            &ds,
+            &meta,
+            &spot,
+            Some(block),
+        )?);
+    }
+    Ok(merge_snapshots(default, others))
+}
+
+fn client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
         .https_only(true)
         .build()
-        .map_err(|e| bad(e.to_string()))?;
+        .map_err(|e| bad(e.to_string()))
+}
+
+pub async fn fetch(dex: &str) -> Result<Snapshot> {
+    fetch_in(dex, None).await
+}
+
+/// One DEX namespace's snapshot, judged against the installed template's
+/// signed `hyperliquid` block when there is one.
+pub async fn fetch_in(
+    dex: &str,
+    declared: Option<&crate::packages::HyperliquidBlock>,
+) -> Result<Snapshot> {
+    check_dex_name(dex)?;
+    let client = client()?;
     let (ds, meta, spot) = tokio::try_join!(
         info(&client, json!({"type":"perpDexs"})),
         info(&client, json!({"type":"meta","dex":dex})),
         info(&client, json!({"type":"spotMeta"}))
     )?;
-    parse_snapshot(dex, &ds, &meta, &spot)
+    parse_snapshot_declared(dex, &ds, &meta, &spot, declared)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -684,9 +826,46 @@ pub fn keep_template_prototype(
     }
     match p.instruction_key.as_str() {
         "hyperliquid-perp" => false,
+        // Added with the markets of its dex (`keep_dex_margin_prototype`).
+        crate::packages::DEX_MARGIN_KEY => false,
         SPOT_SALE_KEY | SPOT_BUY_KEY => markets_in_play && names_package,
         _ => initialize_cash,
     }
+}
+
+/// The HIP-3 dexes (as their `dex` var, a decimal string) whose dex-margin
+/// prototype this compose adds: a dex the saved list chooses a market on and
+/// the active root has no dex-margin position for yet. A skipped list adds none.
+pub fn margin_dexes_to_add(d: Option<&Draft>, existing: &[CaliberPosition]) -> BTreeSet<String> {
+    let Some(d) = d.filter(|d| !d.skipped) else {
+        return BTreeSet::new();
+    };
+    d.markets
+        .iter()
+        .filter(|m| m.dex_index != 0)
+        .map(|m| m.dex_index.to_string())
+        .filter(|dex| {
+            !existing.iter().any(|p| {
+                is_template_source(&p.source)
+                    && p.instruction_key == crate::packages::DEX_MARGIN_KEY
+                    && p.vars.get("dex") == Some(dex)
+            })
+        })
+        .collect()
+}
+
+/// Whether a dex-margin prototype from the perps template joins this compose:
+/// only on a compose that names the package, and only for a dex in
+/// [`margin_dexes_to_add`].
+pub fn keep_dex_margin_prototype(
+    p: &CaliberPosition,
+    margin_dexes: &BTreeSet<String>,
+    names_package: bool,
+) -> bool {
+    is_template_source(&p.source)
+        && p.instruction_key == crate::packages::DEX_MARGIN_KEY
+        && names_package
+        && p.vars.get("dex").is_some_and(|d| margin_dexes.contains(d))
 }
 pub fn validate_baseline(d: &Draft, root: B256) -> Result<()> {
     if d.baseline_root != root {
@@ -1033,6 +1212,10 @@ pub fn bind(
             result.push(p.clone());
             continue;
         }
+        // A HIP-3 market is bound only to the signed position that pins it.
+        if market.dex_index != 0 {
+            return Err(bad("Signed market prototype is absent"));
+        }
         let mut p = prototype.clone();
         p.position_id = U256::from_be_bytes(
             keccak256(format!(
@@ -1112,6 +1295,10 @@ pub fn plan_binding(
 #[cfg(test)]
 #[path = "perp_markets_settings_tests.rs"]
 mod settings_tests;
+
+#[cfg(test)]
+#[path = "perp_markets_hip3_tests.rs"]
+pub(crate) mod hip3_tests;
 
 #[cfg(test)]
 mod tests {

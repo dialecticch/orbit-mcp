@@ -166,7 +166,9 @@ fn market(position: &crate::packages::PackagePosition) -> Option<Value> {
         return None;
     }
     Some(
-        json!({"position_id":position.position_id,"label":label,"asset":asset,"size_scale_factor":scale}),
+        json!({"position_id":position.position_id,"label":label,"asset":asset,"size_scale_factor":scale,
+            // The perp dex the asset id encodes (0 is the default dex).
+            "dex":crate::packages::dex_of_asset(asset)}),
     )
 }
 
@@ -458,7 +460,14 @@ impl Service {
             vec![]
         };
         let source = template_source(installed.as_ref(), &catalog);
-        let snapshot = crate::perp_markets::fetch(&args.dex).await.map_err(error)?;
+        // The installed template's signed block decides which HIP-3 markets can be added.
+        let declared = installed
+            .as_ref()
+            .and_then(|m| m.chain_section(999))
+            .and_then(|s| s.hyperliquid.clone());
+        let snapshot = crate::perp_markets::fetch_in(&args.dex, declared.as_ref())
+            .await
+            .map_err(error)?;
         let query = args.query.trim().to_ascii_lowercase();
         let rows: Vec<Value> = snapshot
             .candidates
@@ -489,7 +498,16 @@ impl Service {
         Parameters(args): Parameters<SavePerpMarketsArgs>,
     ) -> Result<CallToolResult, McpError> {
         let (safe, hash, package_id) = self.perp_binding_context(&args.safe)?;
-        let snapshot = crate::perp_markets::fetch("").await.map_err(error)?;
+        let declared = {
+            let (name, _) = self.resolve_machine(Some(args.safe.clone()))?;
+            let installed = self.inner.packages.list(&name).map_err(error)?;
+            installed_template(&installed)
+                .map_err(error)?
+                .and_then(|p| p.manifest.chain_section(999)?.hyperliquid.clone())
+        };
+        let snapshot = crate::perp_markets::fetch_declared(declared.as_ref())
+            .await
+            .map_err(error)?;
         let baseline_root = self.perp_observed_root(&args.safe).await?;
         let expected = args.baseline_root.parse::<B256>().map_err(error)?;
         crate::perp_markets::require_observed_baseline(expected, baseline_root).map_err(error)?;
