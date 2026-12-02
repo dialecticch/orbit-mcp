@@ -828,15 +828,10 @@ pub(crate) fn package_markets<'a>(
 }
 
 /// A market name from Hyperliquid's list, if it is safe to show: a plain symbol, or a HIP-3
-/// market's `dex:SYMBOL`.
+/// market's strict `<dex>:<COIN>` (`in_words::market_symbol`). The markets offered here are the
+/// installed package's own, so a HIP-3 name only appears for a declared dex.
 pub(crate) fn market_symbol(name: &str) -> Option<String> {
-    match name.split_once(':') {
-        None => crate::writes::in_words::safe_symbol(name),
-        Some((dex, symbol)) => (!dex.is_empty()
-            && crate::perp_markets::check_dex_name(dex).is_ok()
-            && crate::writes::in_words::safe_symbol(symbol).is_some())
-        .then(|| name.to_owned()),
-    }
+    crate::writes::in_words::market_symbol(name)
 }
 
 /// The one market `asked` names: its coin (from Hyperliquid's own list,
@@ -1053,9 +1048,30 @@ impl Service {
                 Some((composed.doc.chain_id, &composed.doc.positions)),
             )
         })();
+        // Only markets on a dex the installed, pinned perps template declares are named.
+        let hip3_dexes = self
+            .inner
+            .packages
+            .list(machine)
+            .ok()
+            .and_then(|installed| {
+                let trusted = &self.settings().packages.trusted_curators;
+                crate::packages::declared_hyperliquid(
+                    installed
+                        .iter()
+                        .map(|p| &p.manifest)
+                        .filter(|m| is_reviewed_template(m, trusted)),
+                    999,
+                )
+                .ok()
+                .flatten()
+            })
+            .map(|b| b.dex_indices())
+            .unwrap_or_default();
         crate::writes::in_words::ActionTrust {
             reviewed_funding: self.is_reviewed_perps_action(machine, call),
             signed,
+            hip3_dexes,
         }
     }
 

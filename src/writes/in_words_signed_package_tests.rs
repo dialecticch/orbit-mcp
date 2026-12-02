@@ -116,6 +116,7 @@ async fn a_refused_name_from_a_signed_package_reads_as_its_kind_and_package() {
         &ActionTrust {
             reviewed_funding: false,
             signed: Some(signed),
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -271,6 +272,7 @@ async fn only_the_exact_signed_single_match_earns_the_words() {
         &ActionTrust {
             reviewed_funding: false,
             signed: resolve(&[ok, twin], &from_perps, 999),
+            ..Default::default()
         },
     );
     assert!(
@@ -299,6 +301,7 @@ fn an_accepted_name_and_the_funding_words_are_unchanged() {
     let trust = ActionTrust {
         reviewed_funding: true,
         signed: Some(signed),
+        ..Default::default()
     };
     assert_eq!(
         render(&trust.apply(e("lend.supply.USDC"))).in_words,
