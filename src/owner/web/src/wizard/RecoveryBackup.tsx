@@ -125,7 +125,7 @@ export function RecoveryBackup({ onSaved, afterCreate = false, onLater, settings
   const canContinue=canConfirm&&(alreadySaved||delivered||!!revision);
   return <section className="wz-stop" data-stop="recovery" data-after-create={afterCreate || undefined}>
     <h2 className="wz-h">{afterCreate ? "Your agent’s wallet is ready. Save its backup." : "Save your backup."}</h2>
-    <p className="wz-lede">{afterCreate ? "Created on this computer; it never leaves it. " : ""}Download the backup file and keep it somewhere safe, like a password manager. It’s the only way to recover your agent’s wallet and funds held on it.</p>
+    <p className="wz-lede">{afterCreate ? "Created on this computer; it never leaves it. " : ""}Download the backup file and keep it somewhere safe, like a password manager. It’s the only way to recover your agent’s wallet and the gas money on it.</p>
     {message && <p className="wz-small" role="status">{message}</p>}
     {error && <Trouble sentence="Your backup status could not be saved. Try again."/>}
     {canContinue

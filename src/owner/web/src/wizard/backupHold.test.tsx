@@ -30,3 +30,10 @@ it("remembers across tabs that the backup screen was shown", async () => {
   vi.unstubAllGlobals();
   expect(renderToStaticMarkup(<RecoveryBackup onSaved={() => {}}/>)).toContain("Other ways to save");
 });
+
+// The agent's wallet holds only gas for network fees, never the owner's money; the backup says so.
+it("says the backup recovers the agent's wallet and the gas money on it", () => {
+  const html = renderToStaticMarkup(<RecoveryBackup onSaved={() => {}}/>);
+  expect(html).toContain("It’s the only way to recover your agent’s wallet and the gas money on it.");
+  expect(html).not.toContain("funds held on it");
+});

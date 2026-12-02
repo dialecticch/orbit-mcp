@@ -24,7 +24,7 @@ it('the finished screen offers an unsaved backup once, quietly',async()=>{
  await act(async()=>{view=create(<SetupCompletion scope={scope} prompt={null} navigate={()=>{}} onAddChain={()=>{}} backupOpen onSaveBackup={onSaveBackup}/>);});
  const text=JSON.stringify(view.toJSON());
  expect(text).toContain('Save your backup');
- expect(text).toContain('It’s the only way to recover your agent’s wallet and the money on it.');
+ expect(text).toContain('It’s the only way to recover your agent’s wallet and the gas money on it.');
  const save=view.root.findAllByType('button').find(b=>b.children.join('')==='Save backup')!;
  await act(async()=>{save.props.onClick();});
  expect(onSaveBackup).toHaveBeenCalledOnce();
