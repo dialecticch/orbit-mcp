@@ -21,7 +21,11 @@ Routes (the paths Orbit reads from the real curator):
     GET  /v1/feed?package=<id>       signed feed rows from <root>/feed/ (key required; --root trees)
     GET  /v1/status?package=<id>     signed status rows from <root>/feed/ (key required)
     POST /v1/billing/check_now       the picture plus collect.outcome (no money moves)
-    POST /v1/register                501: this fixture does not sell keys
+    POST /v1/codes/check             {"code": ...}: valid with access for --access-code
+                                     (case-insensitive), not valid otherwise
+    POST /v1/register                501: this fixture does not sell keys; with --mint, a
+                                     confirmed key for the body's Safe whose secret is
+                                     --key (the signature is not checked: TEST ONLY)
     GET  /__fixture/state            current state
     POST /__fixture/state            {"state": "...", "collect_outcome": "...", "safe": "0x..."}
 
@@ -128,6 +132,8 @@ class Fixture:
         self.state = args.state
         self.safe = args.safe
         self.collect_outcome = args.collect_outcome
+        self.access_code = args.access_code
+        self.mint = args.mint
 
 
 def make_handler(fx):
@@ -227,6 +233,20 @@ def make_handler(fx):
                     if req.get("tier"):
                         pic["collect"] = {"outcome": fx.collect_outcome}
                 return self.send(200, pic)
+            if path == "/v1/codes/check":
+                code = str(self.body().get("code") or "").strip().upper()
+                if code and code == fx.access_code.upper():
+                    return self.send(200, {"valid": True, "access": True})
+                return self.send(200, {"valid": False, "access": False})
+            if path == "/v1/register" and fx.mint:
+                req = self.body()
+                with fx.lock:
+                    if fx.safe is None:
+                        fx.safe = req.get("safe")
+                expires = int((dt.datetime.now().timestamp() + 365 * 86400) * 1e9)
+                return self.send(200, {"receipt": {"key_id": "fixture-key", "last4": fx.key[-4:],
+                                                   "expires_ns": expires, "safe": req.get("safe")},
+                                       "key_state": "confirmed", "secret": {"api_key": fx.key}})
             if path == "/v1/register":
                 return self.send(501, {"error": "fixture_curator_sells_no_keys",
                                        "detail": "seed a local key with examples/seed_local_entitlement.rs"})
@@ -259,6 +279,10 @@ def main():
     ap.add_argument("--state", default="current", choices=STATES)
     ap.add_argument("--collect-outcome", default="disabled", choices=COLLECT_OUTCOMES)
     ap.add_argument("--key", default="local-entitlement-test-only")
+    ap.add_argument("--access-code", default="ORB-FIXTURE-E2E",
+                    help="the one access code /v1/codes/check accepts (a test value, not a real code)")
+    ap.add_argument("--mint", action="store_true",
+                    help="answer /v1/register with a key (the --key value) instead of 501")
     ap.add_argument("--require-key", action="store_true", help="refuse catalog reads without the key")
     ap.add_argument("--root", default=None,
                     help="serve a per-run tree from scripts/acceptance-fixtures.sh instead of this directory")

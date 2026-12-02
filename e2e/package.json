@@ -1,0 +1,17 @@
+{
+  "name": "orbit-e2e-onboarding",
+  "private": true,
+  "type": "module",
+  "description": "Owner-page onboarding end to end: real Chromium, the real orbit-mcp binary, anvil forks and an injected test wallet.",
+  "license": "BUSL-1.1",
+  "scripts": {
+    "test": "playwright test",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.1",
+    "@types/node": "22.19.1",
+    "typescript": "5.9.3",
+    "viem": "2.55.2"
+  }
+}

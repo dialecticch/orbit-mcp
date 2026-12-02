@@ -55,7 +55,10 @@ is staged on the anvil fork (the payer's USDC), not by the curator.
 The billing endpoints need the bearer key `local-entitlement-test-only`. With
 `ORBIT_TEST_CURATOR_URL=http://127.0.0.1:18481` and loopback RPCs only,
 `examples/seed_local_entitlement.rs` stores it for each Safe in a disposable
-state dir. `/v1/register` answers 501: this fixture sells no keys.
+state dir. `/v1/register` answers 501: this fixture sells no keys, unless
+`--mint` asks it to hand out that same test key (unsigned check: the owner-page
+end-to-end flows in `e2e/` use it). `/v1/codes/check` accepts one access code,
+`--access-code` (a test value, default `ORB-FIXTURE-E2E`).
 
 ## Acceptance runs: paid, perps and feed rows (#112)
 

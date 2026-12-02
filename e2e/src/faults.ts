@@ -1,0 +1,93 @@
+import { createServer, request as httpRequest, type Server } from 'node:http';
+import type { Socket } from 'node:net';
+
+/**
+ * A loopback JSON-RPC relay in front of one fork. Orbit's config names the
+ * relay, never the fork, so every read and send Orbit makes on that network
+ * crosses it. Faults are injectable at run time:
+ *
+ * - `rate429`: share of requests answered `429 Too Many Requests` with a
+ *   provider-shaped body (the shape public endpoints send);
+ * - `rateDrop`: share of requests whose connection is cut with no answer;
+ * - `only`: when set, faults hit only these methods (e.g. `eth_call`).
+ *
+ * The draw is a seeded PRNG, so a run with the same seed and the same request
+ * order injects the same faults. `methods` and `injected` record what Orbit
+ * asked and what was refused, for the test to assert on.
+ */
+export interface FaultSettings { rate429: number; rateDrop: number; only?: string[] }
+
+export interface RpcRelay {
+  url: string;
+  faults: FaultSettings;
+  readonly methods: string[];
+  readonly injected: { method: string; kind: '429' | 'drop' }[];
+  set(f: Partial<FaultSettings>): void;
+  clear(): void;
+  close(): Promise<void>;
+}
+
+function prng(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+export async function rpcRelay(target: string, seed = Number(process.env.ORBIT_E2E_FAULT_SEED ?? 1)): Promise<RpcRelay> {
+  const t = new URL(target);
+  const rand = prng(seed);
+  const methods: string[] = [];
+  const injected: RpcRelay['injected'] = [];
+  const faults: FaultSettings = { rate429: 0, rateDrop: 0 };
+  const sockets = new Set<Socket>();
+  const server: Server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks);
+      let names: string[] = [];
+      try {
+        const j = JSON.parse(body.toString('utf8'));
+        names = (Array.isArray(j) ? j : [j]).map((x: { method?: unknown }) => String(x?.method));
+      } catch { /* not JSON-RPC */ }
+      methods.push(...names);
+      const hit = !faults.only || names.some(n => faults.only!.includes(n));
+      if (hit && faults.rateDrop > 0 && rand() < faults.rateDrop) {
+        injected.push({ method: names.join(','), kind: 'drop' });
+        req.socket.destroy();
+        return;
+      }
+      if (hit && faults.rate429 > 0 && rand() < faults.rate429) {
+        injected.push({ method: names.join(','), kind: '429' });
+        const msg = JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32005, message: 'Too Many Requests: rate limit exceeded' } });
+        res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '1' });
+        res.end(msg);
+        return;
+      }
+      const up = httpRequest(
+        { hostname: t.hostname, port: t.port, path: t.pathname + t.search, method: 'POST', headers: { 'content-type': 'application/json', 'content-length': body.length } },
+        r => { res.writeHead(r.statusCode ?? 502, r.headers); r.pipe(res); },
+      );
+      up.on('error', () => { try { res.writeHead(502); res.end(); } catch { req.socket.destroy(); } });
+      up.end(body);
+    });
+  });
+  server.on('connection', s => { sockets.add(s); s.on('close', () => sockets.delete(s)); });
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', () => r()));
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    faults,
+    methods,
+    injected,
+    set(f) { Object.assign(faults, f); },
+    clear() { faults.rate429 = 0; faults.rateDrop = 0; delete faults.only; },
+    close: () => new Promise<void>(r => { for (const s of sockets) s.destroy(); server.close(() => r()); }),
+  };
+}

@@ -1,0 +1,219 @@
+import { expect, type Page } from '@playwright/test';
+import { ACCESS_CODE, OWNER, type World } from './world.js';
+import { WALLET_NAME, type TestWallet } from './wallet.js';
+
+/**
+ * The owner on the owner page: each method is one thing a person does, found
+ * the way they find it (by the words on screen), and each waits for what the
+ * person then sees. Long waits are Orbit working on its own (creating the
+ * Safe, preparing the setup), bounded so a stuck step fails with its name.
+ */
+export class Owner {
+  /**
+   * Product faults seen on the way that a person can get past (download
+   * again, press again). A flow ends with `test.fixme` naming them, so the
+   * rest of the flow still runs and is checked.
+   */
+  readonly faults: string[] = [];
+
+  constructor(readonly page: Page, readonly world: World, readonly wallet: TestWallet) {}
+
+  button(name: string | RegExp) {
+    return this.page.getByRole('button', { name, exact: typeof name === 'string' });
+  }
+
+  /** The test wallet in the wallet list; the list animates in, so a click that finds it moving is tried once more by force. */
+  async pickWallet() {
+    const pick = this.button(new RegExp(WALLET_NAME));
+    await pick.click({ timeout: 15_000 }).catch(() => pick.click({ force: true }));
+  }
+
+  async open() {
+    await this.page.goto(this.world.orbit.ownerUrl);
+  }
+
+  async accessCode(code = ACCESS_CODE) {
+    await expect(this.page.getByText('Do you have an Orbit access code?')).toBeVisible();
+    await this.page.getByLabel('Access code').fill(code);
+    await this.button('Accept Terms and continue').click();
+  }
+
+  async connectWallet() {
+    await expect(this.page.getByText('Set up your Orbit wallet.')).toBeVisible();
+    await this.button('Connect wallet').click();
+    await this.pickWallet();
+    await expect(this.page.getByText(OWNER)).toBeVisible();
+  }
+
+  /** The optional own-connection link: the owner's own Base endpoint (here the fault relay). */
+  async ownConnection(url: string) {
+    await this.button('Use your own network connection').click();
+    await this.page.getByLabel('Your Base connection address').fill(url);
+    await this.button('Save connection').click();
+    await expect(this.page.getByText('Your connection is saved.')).toBeVisible();
+  }
+
+  async continueWithWallet() {
+    await this.button('Continue with this wallet').click();
+  }
+
+  async createAgentWalletAndBackup() {
+    await this.button('Create my agent’s wallet').click();
+    // The heading is “Your agent’s wallet is ready. Save its backup.”, or “Save your backup.” once the page has reconnected.
+    await expect(this.page.getByRole('heading', { name: /Save (its|your) backup\.$/ })).toBeVisible({ timeout: 120_000 });
+    const download = this.page.waitForEvent('download');
+    await this.button('Download backup').click();
+    expect((await download).suggestedFilename()).toMatch(/\.json$/);
+    const saved = this.button('I’ve saved it, continue');
+    if (!(await saved.waitFor({ timeout: 10_000 }).then(() => true, () => false))) {
+      this.faults.push('after “Download backup” the file downloads but the screen returns to its first state (no “I’ve saved it, continue”); the owner has to download again');
+      const again = this.page.waitForEvent('download');
+      await this.button(/^Download (backup|again)$/).click();
+      await again;
+    }
+    await saved.click();
+  }
+
+  /** The gas send from the owner's wallet to the agent's wallet. */
+  async fundAgent() {
+    await expect(this.page.getByText('Fund your agent.')).toBeVisible({ timeout: 120_000 });
+    const before = this.wallet.sent.length;
+    const send = this.button(/^Send .+ from your wallet$/);
+    // The amount is read from the network first; the button comes once it is known.
+    await expect(send).toBeVisible({ timeout: 300_000 });
+    await send.click();
+    // A page opened without a connected wallet (setup started by the agent) asks to connect first.
+    const pick = this.button(new RegExp(WALLET_NAME));
+    if (await pick.waitFor({ state: 'visible', timeout: 3_000 }).then(() => true, () => false)) {
+      await this.pickWallet();
+      await this.page.waitForTimeout(2_000);
+      if (this.wallet.sent.length === before && await send.isVisible()) await send.click();
+    }
+    await expect.poll(() => this.wallet.sent.length, { message: 'the wallet sent the gas' }).toBeGreaterThan(before);
+    await expect(this.page.getByText('Your agent’s wallet is funded.')).toBeVisible({ timeout: 180_000 });
+    await this.button('Start Orbit setup').click();
+  }
+
+  /** The package choice: Gas Top Up on (the default), anything in `off` turned off. */
+  async choosePackages(off: string[] = []) {
+    await expect(this.page.getByText('Approve your setup.')).toBeVisible({ timeout: 600_000 });
+    await this.button('Change').first().click();
+    await expect(this.page.getByText('Choose your packages.')).toBeVisible();
+    const gas = this.page.getByRole('checkbox', { name: /Gas Top Up/ });
+    await expect(gas).toBeChecked();
+    for (const name of off) {
+      const box = this.page.getByRole('checkbox', { name: new RegExp(name) });
+      if (await box.isChecked()) await box.uncheck();
+    }
+    await this.button('Continue').click();
+    await expect(this.page.getByText('What your agent can use')).toBeVisible({ timeout: 300_000 });
+    await expect(this.page.getByText('Gas Top Up').first()).toBeVisible();
+  }
+
+  async limits(dollars = '1000', care: 'Cautious' | 'Balanced' | 'Active' = 'Cautious') {
+    await this.page.getByLabel('Amount in US dollars').fill(dollars);
+    await this.page.getByRole('radio', { name: new RegExp(care) }).check();
+    await this.button('Continue to approve').click();
+  }
+
+  /**
+   * The owner's signature on the limits (and, where Orbit offers it, on the
+   * spending plan in the same signature).
+   */
+  async signSetupApproval() {
+    const before = this.wallet.calls.filter(c => c.method === 'personal_sign').length;
+    const sign = this.button(/^Sign (your limits|and approve|with your wallet)/);
+    await expect(sign).toBeVisible({ timeout: 300_000 });
+    await sign.click();
+    await expect.poll(() => this.wallet.calls.filter(c => c.method === 'personal_sign').length, { message: 'the wallet signed the limits' }).toBeGreaterThan(before);
+  }
+
+  /** The setup batch, approved from the connected wallet: the owner signs, the agent sends and pays. */
+  async approveBatch() {
+    await expect(this.button('Approve with your wallet')).toBeVisible({ timeout: 600_000 });
+    const signed = () => this.wallet.calls.filter(c => /^(personal_sign|eth_signTypedData_v4|eth_sendTransaction)$/.test(c.method)).length;
+    const before = signed();
+    await this.button('Approve with your wallet').click();
+    await expect.poll(signed, { message: 'the wallet approved the setup batch', timeout: 120_000 }).toBeGreaterThan(before);
+  }
+
+  readyHeading() {
+    return this.page.getByRole('heading', { name: /^(Your agent is ready|Setup steps complete\.)$/ });
+  }
+
+  /** Protection turns on and setup reads as finished. */
+  async ready(timeout = 600_000) {
+    await expect(this.readyHeading()).toBeVisible({ timeout });
+  }
+
+  /**
+   * Once Orbit itself says setup is done: does the page say so too, by itself
+   * within `withinMs`, or only after a reload? What it shows instead is kept.
+   */
+  async readyOnceOrbitIsDone(withinMs = 180_000): Promise<{ byItself: boolean; afterReload: boolean; shown: string }> {
+    const shown = async () => (await this.page.locator('main, body').first().innerText()).replace(/\s+/g, ' ').slice(0, 300);
+    if (await this.readyHeading().waitFor({ timeout: withinMs }).then(() => true, () => false)) return { byItself: true, afterReload: true, shown: '' };
+    const stuck = await shown();
+    await this.page.reload();
+    const afterReload = await this.readyHeading().waitFor({ timeout: 60_000 }).then(() => true, () => false);
+    return { byItself: false, afterReload, shown: afterReload ? stuck : `${stuck} | after a reload: ${await shown()}` };
+  }
+
+  // ── after setup ────────────────────────────────────────────────────────────
+
+  async nav(name: 'Overview' | 'Activity' | 'Portfolio' | 'Packages' | 'Rules' | 'Billing' | 'Settings') {
+    await this.button(name).first().click();
+  }
+
+  /**
+   * Settings → Add a network → `network`, up to the owners screen. Returns
+   * what that screen shows of the owner's wallet (the source Safe's owners
+   * should be carried over).
+   */
+  async startAddingNetwork(network: 'Ethereum' | 'HyperEVM'): Promise<{ ownerShown: boolean }> {
+    const other = this.button('Send them from another wallet');
+    const cont = this.button('Continue');
+    const owners = this.page.getByText('Which address will own your Orbit wallet?');
+    const finishing = this.page.getByRole('heading', { name: 'Finishing your setup.' });
+    for (let attempt = 1; ; attempt++) {
+      const leave = this.button(/^Back to (Settings|Overview)$/);
+      if (await leave.isVisible()) await leave.click();
+      const stay = this.button('Leave');
+      if (await stay.isVisible().catch(() => false)) await stay.click();
+      await this.nav('Settings');
+      await this.button('Add a network').click();
+      await expect(this.page.getByText('Which network would you like to add?')).toBeVisible();
+      await this.page.getByRole('radio', { name: new RegExp(network) }).check();
+      // With the agent short of gas on Base, the choice of where the gas comes from replaces Continue.
+      await expect(other.or(cont).or(finishing).first()).toBeVisible({ timeout: 180_000 });
+      if (!(await finishing.isVisible())) break;
+      this.faults.push(`Add a network → ${network}: right after choosing the network the page shows “Adding ${network}… Finishing your setup · Activate your setup: Complete · Turn on protection: Running…” (another setup's last screen) before anything was done on ${network}${attempt > 1 ? ', again after going back to Settings' : ''}`);
+      if (attempt > 1) throw new Error(`Add a network → ${network} opens on another setup's last screen`);
+      await this.button('Back to Settings').click();
+      await this.page.waitForTimeout(30_000);
+    }
+    if (await cont.isVisible()) await cont.click();
+    await expect(other.or(owners).first()).toBeVisible({ timeout: 180_000 });
+    if (await other.isVisible()) await other.click();
+    await expect(owners).toBeVisible({ timeout: 120_000 });
+    const field = this.page.getByLabel('Your wallet address');
+    const typed = (await field.count()) ? await field.first().inputValue() : '';
+    const ownerShown = typed.toLowerCase() === OWNER.toLowerCase() || await this.page.getByText(OWNER, { exact: false }).first().isVisible();
+    return { ownerShown };
+  }
+
+  /** The rest of adding a network: owners (carried over), gas, fee top-ups, limits, approval. */
+  async finishAddingNetwork() {
+    const field = this.page.getByLabel('Your wallet address');
+    if ((await field.count()) && !(await field.first().inputValue())) await field.first().fill(OWNER);
+    await this.button('Continue').click();
+    await expect(this.page.getByText('Fund your agent.')).toBeVisible({ timeout: 300_000 });
+    const before = this.wallet.sent.length;
+    await this.button(/^Send .+ from your wallet$/).click();
+    await expect.poll(() => this.wallet.sent.length, { message: 'the wallet sent the gas' }).toBeGreaterThan(before);
+    await expect(this.page.getByText('Fee top-ups.')).toBeVisible({ timeout: 600_000 });
+    await this.button('Continue').click();
+    await this.signSetupApproval();
+    await this.approveBatch();
+  }
+}
