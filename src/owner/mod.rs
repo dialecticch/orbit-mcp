@@ -5927,6 +5927,129 @@ above_daily = "613.12"
         assert!(err.contains("no longer parses"), "{err}");
     }
 
+    /// The served text before the action-limit lines were added: today's text without them.
+    fn without_action_limit_lines(served: &str) -> String {
+        let old: Vec<&str> = served
+            .lines()
+            .filter(|l| {
+                !l.starts_with("Most actions per hour: ")
+                    && !l.starts_with("Most actions per day: ")
+            })
+            .collect();
+        assert_eq!(old.len() + 2, served.lines().count(), "{served}");
+        old.join("\n")
+    }
+
+    /// A pending (unsigned) proposal is served the new text, with the action limits. A
+    /// signature over the text as it read before cannot activate it.
+    #[test]
+    fn a_pending_proposal_is_served_the_action_limits() {
+        let owner = PrivateKeySigner::random();
+        let g1 = proposal(crate::policy::g1_runtime::GLOBAL_PROPOSAL_KEY, G1_DOC);
+        let served = message_for_proposal(&g1).unwrap();
+        assert!(
+            served.contains(
+                "\nMost per day: 2000\nMost actions per hour: 4\nMost actions per day: 20\n"
+            ),
+            "{served}"
+        );
+        let before = without_action_limit_lines(&served);
+        assert_ne!(before, served);
+        let old_signature = owner.sign_message_sync(before.as_bytes()).unwrap();
+        assert!(
+            activation::verify_eoa_activation(
+                &served,
+                &old_signature.as_bytes(),
+                &[owner.address()]
+            )
+            .is_err(),
+            "a signature over the earlier text must not activate the rebuilt one"
+        );
+        let signature = owner.sign_message_sync(served.as_bytes()).unwrap();
+        assert_eq!(
+            activation::verify_eoa_activation(&served, &signature.as_bytes(), &[owner.address()])
+                .unwrap(),
+            owner.address()
+        );
+    }
+
+    /// Limits activated before the action-limit lines existed stay in force, unchanged: the
+    /// stored document keeps its signer and the fingerprint of the text that was signed, the
+    /// signature still verifies over that text, and loading never rebuilds the text.
+    #[test]
+    fn limits_activated_before_the_action_limit_lines_stay_in_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings: crate::settings::Settings = toml::from_str(&format!(
+            "[rpc_urls]\nmainnet = \"http://127.0.0.1:1\"\n\n[safes.demo]\nchain = \"mainnet\"\n\
+             safe = \"0x0000000000000000000000000000000000000001\"\n\
+             module = \"0x0000000000000000000000000000000000000002\"\n\
+             rootfile = \"local:/tmp/x.toml\"\nmandate_path = \"{}\"\n",
+            dir.path().join("demo.toml").display()
+        ))
+        .unwrap();
+        let path = dir.path().join("mandates").join("global.toml");
+        let raw = G1_DOC.replace(
+            "safes = [\"mainnet_safe\", \"base_safe\"]",
+            "safes = [\"demo\"]",
+        );
+        let mut doc = crate::policy::global::parse_global(&raw).unwrap();
+        let now_served = global_limits_message(&doc, &raw).unwrap();
+        let signed_then = without_action_limit_lines(&now_served);
+        // Activated with the earlier text, as the activation stamps it.
+        let owner = PrivateKeySigner::random();
+        let signature = owner.sign_message_sync(signed_then.as_bytes()).unwrap();
+        let verified = activation::verify_eoa_activation(
+            &signed_then,
+            &signature.as_bytes(),
+            &[owner.address()],
+        )
+        .unwrap();
+        doc.mandate.activated_by = Some(format!("{verified:?}"));
+        doc.mandate.activation_keccak =
+            Some(format!("{:?}", activation::mandate_hash(&signed_then)));
+        doc.mandate.activated_at = Some("2026-11-27T00:00:00+00:00".into());
+        let reg =
+            crate::policy::registry::MandateRegistry::with_global_path(&settings, path.clone());
+        reg.activate_global(&doc).unwrap();
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+
+        // A fresh start after the update reads it back as it was signed.
+        let restarted =
+            crate::policy::registry::MandateRegistry::with_global_path(&settings, path.clone());
+        let active = restarted.active_global().expect("still in force");
+        assert_eq!(active.mandate, doc.mandate);
+        assert_eq!(active.global, doc.global);
+        assert_eq!(
+            active.mandate.activation_keccak.as_deref(),
+            Some(format!("{:?}", activation::mandate_hash(&signed_then)).as_str())
+        );
+        assert!(
+            active
+                .provenance()
+                .starts_with(&format!("signed by {verified:?}"))
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            on_disk,
+            "nothing rewrites it"
+        );
+        // The owner's signature still verifies over what they signed; the new text is a
+        // different text, never compared against the stored fingerprint.
+        assert_eq!(
+            activation::verify_eoa_activation(
+                &signed_then,
+                &signature.as_bytes(),
+                &[owner.address()]
+            )
+            .unwrap(),
+            owner.address()
+        );
+        assert_ne!(
+            format!("{:?}", activation::mandate_hash(&now_served)),
+            *active.mandate.activation_keccak.as_ref().unwrap()
+        );
+    }
+
     /// The endpoint and the verifier read from one function, asserted at source.
     #[test]
     fn the_display_path_and_the_verify_path_call_the_same_builder() {

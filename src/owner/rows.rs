@@ -504,6 +504,18 @@ fn global_rows_with(
         "Most per day",
         Some(money(&c.daily_deployment, currency)),
     );
+    // The fleet-wide action limits, beside the amount caps: how much, then how often.
+    let cadence = &m.global.cadence;
+    push(
+        &mut rows,
+        "Most actions per hour",
+        Some(cadence.max_actions_per_hour.to_string()),
+    );
+    push(
+        &mut rows,
+        "Most actions per day",
+        Some(cadence.max_actions_per_day.to_string()),
+    );
     push(
         &mut rows,
         "Most in one holding",
@@ -1421,6 +1433,56 @@ safe = "0x0000000000000000000000000000000000001004"
         );
         // Built from the document alone: the same lines every time.
         assert_eq!(lines, signed_limit_lines(&m).unwrap());
+    }
+
+    /// The fleet-wide action limits are enforced, so the owner sees and signs them: two rows
+    /// right after the amount caps, in the owner-approved words, with the document's numbers.
+    #[test]
+    fn the_signed_limits_show_the_action_limits_after_the_amount_caps() {
+        let m = rich();
+        let labels: Vec<String> = global_rows(&m, &SigningCurrency::Dollars)
+            .into_iter()
+            .map(|r| r.label)
+            .collect();
+        let at = labels.iter().position(|l| l == "Most per day").unwrap();
+        assert_eq!(
+            labels[at - 1..at + 4],
+            [
+                "Most per action",
+                "Most per day",
+                "Most actions per hour",
+                "Most actions per day",
+                "Most in one holding",
+            ]
+        );
+        let lines = signed_limit_lines(&m).unwrap();
+        let at = lines
+            .iter()
+            .position(|l| l == "Most per day: 5000")
+            .unwrap();
+        assert_eq!(lines[at + 1], "Most actions per hour: 4");
+        assert_eq!(lines[at + 2], "Most actions per day: 20");
+        // Each appears once: a per-network override keeps its own row and words.
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.starts_with("Most actions per"))
+                .count(),
+            2
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("Overlay — base-safe: ") && l.ends_with("; 10/day")),
+            "{lines:?}"
+        );
+        // The numbers are the document's own, whatever they are.
+        let mut other = m.clone();
+        other.global.cadence.max_actions_per_hour = 36;
+        other.global.cadence.max_actions_per_day = 60;
+        let lines = signed_limit_lines(&other).unwrap();
+        assert!(lines.contains(&"Most actions per hour: 36".to_string()));
+        assert!(lines.contains(&"Most actions per day: 60".to_string()));
     }
 
     /// A value the agent wrote can't add a line to the signed text, hide one, or put in a
