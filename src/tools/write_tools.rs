@@ -5407,7 +5407,7 @@ impl Service {
     }
 
     #[tool(
-        description = "HEADLESS SIGNING step 1 of 2 (proposer) — the owner approves Orbit's proposer key (a propose-only key Orbit holds for this one Safe on this network) once, in their own wallet. Paste signing_link in chat, complete including everything after the #, as plain text. Returns signing_link (Orbit's signing page, which computes the hourly code when the owner signs), the EIP-712 typed data for wallets that sign it directly, and a presentation_id. The owner pastes the signature back to submit_proposer_signature. Optional: owner export works without it."
+        description = "HEADLESS SIGNING step 1 of 2 (proposer) — the owner approves Orbit's proposer key (a propose-only key Orbit holds for this one Safe on this network) once, in their own wallet. Paste signing_link in chat, complete including everything after the #, as plain text. Returns signing_link (Orbit's signing page, which computes the hourly code when the owner signs), the EIP-712 typed data for wallets that sign it directly, and a presentation_id. The owner pastes the signature back to submit_proposer_signature. Checked first: when Safe's service already lists the key as approved by a current owner, it answers outcome registered with already_approved: true, as submit_proposer_signature would, and there is nothing to sign. Optional: owner export works without it."
     )]
     pub(crate) async fn present_proposer_registration(
         &self,
@@ -5430,16 +5430,37 @@ impl Service {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        // Asked before the owner is: an approval Safe's service already holds for this key
+        // (copied over from the Transaction Service, or given earlier) is used as it is,
+        // and nothing is shown to sign.
+        let providers = self.providers();
+        let provider = providers.get(&cfg.chain).ok();
+        if let Some(provider) = &provider {
+            let http = crate::onboard::service_reads::Client::for_state(&settings.state_dir());
+            let held = crate::onboard::proposer::delegate_is_registered_by_current_owner(
+                provider, &http, chain_id, cfg.safe, delegate,
+            )
+            .await;
+            if held.presence == crate::onboard::proposer::DelegatePresence::Registered {
+                return Ok(self
+                    .proposer_registered(
+                        &settings, &machine, &cfg.chain, chain_id, cfg.safe, delegate, None,
+                    )
+                    .await);
+            }
+        }
         let totp = crate::onboard::proposer::delegate_totp(unix);
-        let digest = crate::onboard::proposer::delegate_signing_hash(delegate, chain_id, totp);
-        let typed = crate::onboard::proposer::delegate_typed_data(delegate, chain_id, totp);
+        let digest =
+            crate::onboard::proposer::delegate_signing_hash(delegate, chain_id, cfg.safe, totp);
+        let typed =
+            crate::onboard::proposer::delegate_typed_data(delegate, chain_id, cfg.safe, totp);
         let signing_link = crate::signing_page::delegate_link(chain_id, delegate, cfg.safe);
         // The wallets that may approve (the Safe's current owners), so the page can check
         // the connected wallet before asking it to sign. `null` when they can't be read;
         // the submit step checks the signer against the owners again either way.
-        let owners = match self.providers().get(&cfg.chain) {
-            Ok(provider) => super::current_safe_owners(&provider, cfg.safe).await,
-            Err(_) => None,
+        let owners = match &provider {
+            Some(provider) => super::current_safe_owners(provider, cfg.safe).await,
+            None => None,
         };
         let presentation_id = self.presentations().present(
             crate::onboard::headless::Subject::Proposer {
@@ -5485,7 +5506,7 @@ impl Service {
     }
 
     #[tool(
-        description = "HEADLESS SIGNING step 2 of 2 (proposer) — VERIFY the `signature` pasted for `presentation_id` (both from present_proposer_registration) against the EIP-712 delegate message Orbit presented, then POST it to the tx-service. The recovered signer must be a current Safe owner. Accepts a signature from the current or the previous hour. After Registered, Orbit proposes with the approved proposer key and sends a waiting reviewed batch on the queue route to the Safe app queue itself; follow `next`."
+        description = "HEADLESS SIGNING step 2 of 2 (proposer) — VERIFY the `signature` pasted for `presentation_id` (both from present_proposer_registration) against the EIP-712 delegate message Orbit presented, then POST it to Safe's Queue Service for this Safe on this network (a delegate already there reads back as registered). The recovered signer must be a current Safe owner. Accepts a signature from the current or the previous hour. After Registered, Orbit proposes with the approved proposer key and sends a waiting reviewed batch on the queue route to the Safe app queue itself; follow `next`."
     )]
     pub(crate) async fn submit_proposer_signature(
         &self,
@@ -5549,12 +5570,13 @@ impl Service {
         let candidates = match totp {
             Some(pinned) => vec![(
                 pinned,
-                recover_delegator(delegate, chain_id, pinned, &args.signature)
+                recover_delegator(delegate, chain_id, safe, pinned, &args.signature)
                     .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?,
             )],
             None => crate::onboard::proposer::delegate_candidates(
                 delegate,
                 chain_id,
+                safe,
                 now,
                 &args.signature,
             )
@@ -5595,6 +5617,7 @@ impl Service {
             ));
         };
         let body = DelegateRegistration {
+            chain_id,
             safe,
             delegate,
             delegator: recovered,
@@ -5609,71 +5632,20 @@ impl Service {
         let outcome = register_delegate(&http, chain_id, &body).await;
         match outcome {
             ProposerRegistration::Registered => {
-                let store = crate::onboard::quick_setup::Store::new(
-                    settings.state_dir().join("quick-setup"),
-                );
-                let _ = store.put(&crate::onboard::quick_setup::Receipt {
-                    state: crate::onboard::quick_setup::QuickSetupState::ProposerSet,
-                    chain: cfg.chain.clone(),
-                    predicted: Some(delegate),
-                    actual: Some(delegate),
-                    detail: Default::default(),
-                    expected_owners: None,
-                    inputs: None,
-                });
                 let _ = self.presentations().consume(&args.presentation_id);
-                // From here on Orbit proposes with this key.
-                if let Err(e) = crate::onboard::proposer_key::mark_approved(
-                    &settings.state_dir(),
-                    chain_id,
-                    safe,
-                    delegate,
-                ) {
-                    tracing::warn!(error = %crate::redact::scrub(&e), "the proposal key approval could not be recorded");
-                }
-                // An owner who approves the proposal key while this setup is on owner export has
-                // chosen the Safe app queue; the plan follows the approval (what
-                // use_safe_service_for_setup records) and package selection is kept.
-                self.follow_registration_to_safe_service(&settings, &cfg.chain, machine_name)
-                    .await;
-                // The approval rides the setup-batch stop. A reviewed batch already waiting goes
-                // to the Safe app queue now, so the owner's next move is the queue link.
-                let proposal = self.propose_after_registration(machine_name).await;
-                if proposal["outcome"] == "proposed" {
-                    return Ok(CallToolResult::success(vec![Content::text(
-                        serde_json::to_string(&serde_json::json!({
-                            "outcome": "registered",
-                            "safe": safe.to_checksum(None),
-                            "delegate": delegate.to_checksum(None),
-                            "delegator": recovered.to_checksum(None),
-                            "proposal": proposal,
-                            "primary_action": proposal["primary_action"],
-                            "owner_summary": proposal["owner_summary"],
-                            "next": proposal["next"],
-                        }))
-                        .unwrap_or_default(),
-                    )]));
-                }
-                Ok(CallToolResult::success(vec![Content::text(
-                    serde_json::to_string(&serde_json::json!({
-                        "proposal": proposal,
-                        "outcome": "registered",
-                        "safe": safe.to_checksum(None),
-                        "delegate": delegate.to_checksum(None),
-                        "delegator": recovered.to_checksum(None),
-                        "next": if crate::onboard::setup_plan::resolve(&settings.state_dir(), &cfg.chain)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|p| p.proposal_transport == crate::onboard::setup_plan::ProposalTransport::OwnerExport)
-                        {
-                            "Call use_safe_service_for_setup for this chain, then propose_reviewed_batch with the reviewed safe_tx_hash."
-                        } else {
-                            "propose_reviewed_batch with the reviewed safe_tx_hash, or run_quick_setup to continue setup."
-                        },
-                        "owner_summary": "Orbit can now send changes to your Safe app. You still approve each one.",
-                    }))
-                    .unwrap_or_default(),
-                )]))
+                let machine_name = machine_name.clone();
+                let chain = cfg.chain.clone();
+                Ok(self
+                    .proposer_registered(
+                        &settings,
+                        &machine_name,
+                        &chain,
+                        chain_id,
+                        safe,
+                        delegate,
+                        Some(recovered),
+                    )
+                    .await)
             }
             ProposerRegistration::NotIndexedYet(why) => Ok(CallToolResult::success(vec![
                 Content::text(serde_json::to_string(&serde_json::json!({

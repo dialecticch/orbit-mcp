@@ -883,18 +883,20 @@ fn refusal_with_cause(
     }
 }
 
-/// The label the operator registers itself under, so a human reading the
-/// Safe app's delegate list can tell what put it there.
-pub const DELEGATE_LABEL: &str = "Orbit operator";
-
-/// Register the operator as this Safe's tx-service delegate; record it only once
-/// the service lists it. Off-chain EIP-712 only: no funds move on this signature.
-/// The operator must be a live owner or no signature is produced. A 2xx on POST is
-/// not confirmation: the receipt waits for GET `/delegates/`.
+/// Register this Safe's propose-only key as its delegate on Safe's Queue
+/// Service, signed by the operator while it is still an owner (the delegator).
+/// The service refuses a key delegating to itself, so the operator never
+/// registers itself. Off-chain EIP-712 only: no funds move on this signature.
+/// The operator must be a live owner or no signature is produced. A delegate
+/// already listed (copied over from the Transaction Service, or an earlier run)
+/// is not posted again. A 2xx on POST is not confirmation: the receipt waits
+/// for the delegate list, then the key is recorded as approved, so Orbit
+/// proposes with it.
 #[allow(clippy::too_many_arguments)]
 pub async fn perform_proposer_registration<P, S>(
     provider: &P,
     http: &impl super::service_reads::CredentialSource,
+    state_dir: &std::path::Path,
     chain_name: &str,
     chain_id: u64,
     operator: Address,
@@ -944,48 +946,61 @@ where
         )));
     }
 
-    let body = signed_registration(
-        delegator,
-        safe,
-        operator,
-        chain_id,
-        unix_seconds,
-        DELEGATE_LABEL,
-    )
-    .await
-    .map_err(StepFailure::from)?;
+    // The delegate is the Safe's propose-only key; created on first use, an
+    // existing one reused.
+    let key = proposal_key_for(state_dir, chain_id, safe)
+        .map_err(|e| StepFailure::from(crate::redact::scrub(&e)))?;
+    if key == operator {
+        return Err(StepFailure::from(
+            super::proposer::SELF_DELEGATION.to_string(),
+        ));
+    }
 
-    let registration = register_delegate(http, chain_id, &body).await;
-    let kind = registration_stop_kind(&registration);
-    match registration {
-        ProposerRegistration::Registered => {}
-        // Already the caller's WAIT vocabulary; passed through as its own sentence.
-        ProposerRegistration::NotIndexedYet(why) => {
-            return Err(StepFailure {
-                message: why,
-                broadcast: None,
-                kind,
-            });
-        }
-        ProposerRegistration::Refused(why) => {
-            return Err(StepFailure {
-                message: format!(
-                    "the tx-service REFUSED the proposer registration for {operator} on {safe}, \
-                     and retrying it unchanged will not help: {why}"
-                ),
-                broadcast: None,
-                kind,
-            });
-        }
-        ProposerRegistration::Unreachable(why) => {
-            return Err(StepFailure {
-                message: format!(
-                    "the proposer registration could not be delivered, so whether {operator} is \
-                     now a delegate of {safe} is unknown (NOT 'it is not'): {why}"
-                ),
-                broadcast: None,
-                kind,
-            });
+    // Already listed (copied over, or an earlier run): nothing to sign or send.
+    if delegate_is_registered(http, chain_id, safe, key).await != DelegatePresence::Registered {
+        let body = signed_registration(
+            delegator,
+            safe,
+            key,
+            chain_id,
+            unix_seconds,
+            super::proposer_key::DELEGATE_LABEL,
+        )
+        .await
+        .map_err(StepFailure::from)?;
+
+        let registration = register_delegate(http, chain_id, &body).await;
+        let kind = registration_stop_kind(&registration);
+        match registration {
+            ProposerRegistration::Registered => {}
+            // Already the caller's WAIT vocabulary; passed through as its own sentence.
+            ProposerRegistration::NotIndexedYet(why) => {
+                return Err(StepFailure {
+                    message: why,
+                    broadcast: None,
+                    kind,
+                });
+            }
+            ProposerRegistration::Refused(why) => {
+                return Err(StepFailure {
+                    message: format!(
+                        "the tx-service REFUSED the proposer registration of {key} on {safe}, \
+                         and retrying it unchanged will not help: {why}"
+                    ),
+                    broadcast: None,
+                    kind,
+                });
+            }
+            ProposerRegistration::Unreachable(why) => {
+                return Err(StepFailure {
+                    message: format!(
+                        "the proposer registration could not be delivered, so whether {key} is \
+                         now a delegate of {safe} is unknown (NOT 'it is not'): {why}"
+                    ),
+                    broadcast: None,
+                    kind,
+                });
+            }
         }
     }
 
@@ -993,17 +1008,17 @@ where
     // index the delegate.
     let deadline =
         std::time::Instant::now() + wait_window("ORBIT_DELEGATE_WAIT_S", DELEGATE_LIST_WAIT_S);
-    let mut presence = delegate_is_registered(http, chain_id, safe, operator).await;
+    let mut presence = delegate_is_registered(http, chain_id, safe, key).await;
     while presence != DelegatePresence::Registered && std::time::Instant::now() < deadline {
         tokio::time::sleep(DELEGATE_POLL).await;
-        presence = delegate_is_registered(http, chain_id, safe, operator).await;
+        presence = delegate_is_registered(http, chain_id, safe, key).await;
     }
     if presence == DelegatePresence::Absent {
         return Err(StepFailure {
             kind: listing_stop_kind(&presence),
             broadcast: None,
             message: format!(
-                "the tx-service ACCEPTED the proposer registration for {operator} on {safe} and had \
+                "the tx-service ACCEPTED the proposer registration of {key} on {safe} and had \
              still not listed it {}s later. No receipt is written, because the list is what every \
              later run reads and a receipt disagreeing with it would halt the next resume. This \
              is a WAIT: re-run to resume — registering a delegate that already exists is \
@@ -1013,18 +1028,59 @@ where
         });
     }
     let kind = listing_stop_kind(&presence);
-    let chain = super::evidence::delegate_presence_as_chain_says(presence, operator);
-    receipt_if_confirmed(
-        QuickSetupState::ProposerSet,
-        chain_name,
-        Some(operator),
-        &chain,
-    )
-    .map_err(|message| StepFailure {
-        message,
-        broadcast: None,
-        kind,
-    })
+    let listed = presence == DelegatePresence::Registered;
+    let chain = super::evidence::delegate_presence_as_chain_says(presence, key);
+    let receipt = receipt_if_confirmed(QuickSetupState::ProposerSet, chain_name, Some(key), &chain)
+        .map_err(|message| StepFailure {
+            message,
+            broadcast: None,
+            kind,
+        })?;
+    // Listed: from here on Orbit proposes with the key, and the delegate checks
+    // ask about it.
+    if listed {
+        mark_key_approved(state_dir, chain_id, safe, key)
+            .map_err(|e| StepFailure::from(crate::redact::scrub(&e)))?;
+    }
+    Ok(receipt)
+}
+
+/// The Safe's propose-only key, created on first use. Only a build that can
+/// write holds keys.
+#[cfg(feature = "write")]
+fn proposal_key_for(
+    state_dir: &std::path::Path,
+    chain_id: u64,
+    safe: Address,
+) -> Result<Address, String> {
+    super::proposer_key::load_or_create(state_dir, chain_id, safe)
+        .map(|k| alloy::signers::Signer::address(&k))
+}
+#[cfg(not(feature = "write"))]
+fn proposal_key_for(
+    _state_dir: &std::path::Path,
+    _chain_id: u64,
+    _safe: Address,
+) -> Result<Address, String> {
+    Err("this read-only build holds no proposal key, so it registers no proposer".into())
+}
+#[cfg(feature = "write")]
+fn mark_key_approved(
+    state_dir: &std::path::Path,
+    chain_id: u64,
+    safe: Address,
+    key: Address,
+) -> Result<(), String> {
+    super::proposer_key::mark_approved(state_dir, chain_id, safe, key)
+}
+#[cfg(not(feature = "write"))]
+fn mark_key_approved(
+    _state_dir: &std::path::Path,
+    _chain_id: u64,
+    _safe: Address,
+    _key: Address,
+) -> Result<(), String> {
+    Ok(())
 }
 
 /// The stop kind of a delegate registration's answer, typed like a broadcast's.
@@ -1798,5 +1854,219 @@ mod stop_kind_tests {
             };
             assert_eq!(listing_stop_kind(&p), expected, "{p:?}");
         }
+    }
+}
+
+/// `PROPOSER_SET` against a loopback Queue Service and RPC: the Safe's
+/// propose-only key is the delegate and the operator the delegator, never the
+/// operator delegating to itself; an approval already listed (copied over)
+/// is not posted again. The service host is a process-wide env seam, so each
+/// case runs in its own child process.
+#[cfg(all(test, feature = "write"))]
+mod proposer_set_option_a {
+    use super::*;
+    use alloy::signers::local::PrivateKeySigner;
+    use axum::{
+        body::Bytes,
+        extract::State,
+        http::{Method, StatusCode, Uri},
+        response::IntoResponse,
+    };
+    use std::sync::{Arc, Mutex};
+
+    const SAFE: Address = Address::repeat_byte(0x11);
+    const HUMAN: Address = Address::repeat_byte(0x44);
+
+    fn operator() -> PrivateKeySigner {
+        PrivateKeySigner::from_bytes(&alloy::primitives::B256::repeat_byte(0x33)).unwrap()
+    }
+
+    #[derive(Default)]
+    struct Queue {
+        rows: Vec<serde_json::Value>,
+        posts: Vec<serde_json::Value>,
+        paths: Vec<String>,
+    }
+
+    async fn stub(
+        State(q): State<Arc<Mutex<Queue>>>,
+        method: Method,
+        uri: Uri,
+        bytes: Bytes,
+    ) -> axum::response::Response {
+        let path = uri.path().to_owned();
+        let mut q = q.lock().unwrap();
+        q.paths.push(format!("{method} {path}"));
+        if path == "/rpc" {
+            let rpc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let result = match rpc["method"].as_str().unwrap() {
+                "eth_chainId" => "0x2105".to_string(),
+                // getOwners(): the operator and one human owner.
+                "eth_call" => format!(
+                    "0x{:064x}{:064x}{:0>64}{:0>64}",
+                    32,
+                    2,
+                    alloy::hex::encode(operator().address()),
+                    alloy::hex::encode(HUMAN)
+                ),
+                other => panic!("unexpected RPC {other}; nothing is broadcast here"),
+            };
+            return axum::Json(serde_json::json!({"jsonrpc":"2.0","id":rpc["id"],"result":result}))
+                .into_response();
+        }
+        assert_eq!(path, "/queue/api/v1/delegates", "only the Queue Service");
+        if method == Method::POST {
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            q.posts.push(body.clone());
+            if body["delegate"] == body["delegator"] {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    axum::Json(serde_json::json!({"detail": "delegate equal to the delegator"})),
+                )
+                    .into_response();
+            }
+            q.rows.push(
+                serde_json::json!({"safe": body["safe"], "delegate": body["delegate"],
+                "delegator": body["delegator"], "label": body["label"],
+                "chainId": body["chainId"].as_u64().unwrap().to_string()}),
+            );
+            return (StatusCode::CREATED, axum::Json(serde_json::json!({}))).into_response();
+        }
+        let delegate = uri
+            .query()
+            .unwrap()
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("delegate="))
+            .unwrap()
+            .to_lowercase();
+        assert!(uri.query().unwrap().contains("chainId=8453"), "{uri}");
+        let rows: Vec<_> = q
+            .rows
+            .iter()
+            .filter(|r| r["delegate"].as_str().unwrap().to_lowercase() == delegate)
+            .cloned()
+            .collect();
+        axum::Json(serde_json::json!({"count": rows.len(), "next": null, "results": rows}))
+            .into_response()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_proposal_key_is_the_delegate_and_the_operator_the_delegator() {
+        for mode in ["fresh", "carried"] {
+            let output = tokio::task::spawn_blocking(move || {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "onboard::executor::proposer_set_option_a::probe",
+                        "--ignored",
+                        "--nocapture",
+                    ])
+                    .env("ORBIT_TEST_PROPOSER_SET_MODE", mode)
+                    .env_remove("ORBIT_TX_SERVICE_URL")
+                    .env_remove("ORBIT_SAFE_SERVICE_TOKEN_FILE")
+                    .env_remove("ORBIT_SAFE_SERVICE_ORIGIN")
+                    .output()
+                    .unwrap()
+            })
+            .await
+            .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{mode}: {stdout} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "invoked in an isolated process by the_proposal_key_is_the_delegate_and_the_operator_the_delegator"]
+    async fn probe() {
+        let mode = std::env::var("ORBIT_TEST_PROPOSER_SET_MODE").unwrap();
+        let queue = Arc::new(Mutex::new(Queue::default()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let shared = queue.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new()
+                    .fallback(axum::routing::any(stub))
+                    .with_state(shared),
+            )
+            .await
+            .unwrap()
+        });
+        // Alone in this process: nothing else reads the env.
+        unsafe { std::env::set_var("ORBIT_TX_SERVICE_URL", &origin) };
+        let dir = tempfile::tempdir().unwrap();
+        let key = super::super::proposer_key::load_or_create(dir.path(), 8453, SAFE)
+            .unwrap()
+            .address();
+        if mode == "carried" {
+            // The approval Safe copied over from the Transaction Service.
+            queue
+                .lock()
+                .unwrap()
+                .rows
+                .push(serde_json::json!({"safe": SAFE, "delegate": key,
+                "delegator": HUMAN, "label": "copied", "chainId": "8453"}));
+        }
+        let provider = alloy::providers::ProviderBuilder::new()
+            .connect_http(format!("{origin}/rpc").parse().unwrap());
+        let receipt = perform_proposer_registration(
+            &provider,
+            &reqwest::Client::new(),
+            dir.path(),
+            "base",
+            8453,
+            operator().address(),
+            SAFE,
+            &operator(),
+            1_786_987_777,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{mode}: {}", e.message));
+        server.abort();
+        let q = queue.lock().unwrap();
+        assert_eq!(
+            receipt.actual,
+            Some(key),
+            "{mode}: the receipt names the key"
+        );
+        assert_eq!(
+            super::super::proposer_key::delegate_for(dir.path(), 8453, SAFE, operator().address()),
+            key,
+            "{mode}: Orbit proposes with the key from here on"
+        );
+        if mode == "carried" {
+            assert!(
+                q.posts.is_empty(),
+                "an approval already listed is not posted: {:?}",
+                q.posts
+            );
+            return;
+        }
+        assert_eq!(q.posts.len(), 1, "{:?}", q.paths);
+        let body = &q.posts[0];
+        let delegate: Address = body["delegate"].as_str().unwrap().parse().unwrap();
+        let delegator: Address = body["delegator"].as_str().unwrap().parse().unwrap();
+        assert_eq!(delegate, key, "the propose-only key is the delegate");
+        assert_eq!(delegator, operator().address(), "the operator approves it");
+        assert_ne!(delegate, delegator, "never a self-delegation");
+        assert_eq!(body["chainId"], 8453);
+        assert_eq!(body["label"], super::super::proposer_key::DELEGATE_LABEL);
+        let named: Address = body["safe"].as_str().unwrap().parse().unwrap();
+        assert_eq!(named, SAFE);
+        // Signed over the Queue Service's typed data for this Safe and network.
+        let candidates = super::super::proposer::delegate_candidates(
+            key,
+            8453,
+            SAFE,
+            1_786_987_777,
+            body["signature"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(candidates[0].1, operator().address());
     }
 }

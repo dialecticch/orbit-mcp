@@ -82,15 +82,20 @@ impl Transport {
     pub(crate) fn last_fault(&self) -> Option<String> {
         self.fault.lock().ok().and_then(|f| f.clone())
     }
-    fn base(&self, chain_id: u64) -> Option<String> {
-        proposer::tx_service_slug(chain_id)
-            .map(|slug| format!("{}/tx-service/{slug}/api", self.host))
+    /// The Queue Service: proposals, pending reads, delegates.
+    fn queue_base(&self, chain_id: u64) -> Option<String> {
+        proposer::queue_base_on(&self.host, chain_id)
+    }
+    /// The Transaction Service's Safe-details read (indexing, threshold), the
+    /// only call that stays there.
+    fn safe_details(&self, chain_id: u64, safe: Address) -> Option<String> {
+        proposer::safe_details_url_on(&self.host, chain_id, safe)
     }
     pub(crate) async fn lookup(&self, p: &batch_show::BatchPreimage, digest: B256) -> Remote {
-        let Some(base) = self.base(p.chain_id) else {
+        let Some(base) = self.queue_base(p.chain_id) else {
             return Remote::Unknown;
         };
-        let url = format!("{base}/v1/multisig-transactions/{digest:#x}/");
+        let url = format!("{base}/multisig-transactions/{digest:#x}");
         // Decides whether a proposal exists: never a pre-POST cached answer.
         let read = service_reads::get_fresh(&self.http, &url).await;
         self.observe(&url, &read);
@@ -99,24 +104,40 @@ impl Transport {
             Err(_) => Remote::Unknown,
         }
     }
-    /// How many of the owner's wallets approved this exact Safe transaction, from its service row.
-    /// A short-cached read (the status is polled), sharing the service's rate-limit handling.
+    /// How many of the owner's wallets approved this exact Safe transaction, from its service row,
+    /// against the Safe's threshold from its details (the Queue Service row carries none).
+    /// Short-cached reads (the status is polled), sharing the service's rate-limit handling.
     pub(crate) async fn approvals(&self, p: &batch_show::BatchPreimage, digest: B256) -> Approvals {
-        let Some(base) = self.base(p.chain_id) else {
+        let (Some(base), Some(details)) = (
+            self.queue_base(p.chain_id),
+            self.safe_details(p.chain_id, p.safe),
+        ) else {
             // No Safe app service on this network: only the download path.
             return Approvals::NotApplicable;
         };
-        let url = format!("{base}/v1/multisig-transactions/{digest:#x}/");
-        match service_reads::get(&self.http, &url).await {
-            Ok(answer) => classify_approvals(answer.status, &answer.body, p, digest),
-            Err(_) => Approvals::Unreadable(APPROVALS_UNREACHABLE),
+        let url = format!("{base}/multisig-transactions/{digest:#x}");
+        let row = match service_reads::get(&self.http, &url).await {
+            Ok(answer) => answer,
+            Err(_) => return Approvals::Unreadable(APPROVALS_UNREACHABLE),
+        };
+        // The row decides first: no row, a busy service or another transaction
+        // needs no threshold.
+        if let Some(early) = approvals_without_threshold(row.status, &row.body, p, digest) {
+            return early;
         }
+        let threshold = match service_reads::get(&self.http, &details).await {
+            Ok(answer) if answer.status == 429 => {
+                return classify_approvals(answer.status, &answer.body, p, digest, None);
+            }
+            Ok(answer) => safe_threshold(answer.status, &answer.body),
+            Err(_) => return Approvals::Unreadable(APPROVALS_UNREACHABLE),
+        };
+        classify_approvals(row.status, &row.body, p, digest, threshold)
     }
     pub(crate) async fn indexed(&self, chain_id: u64, safe: Address) -> propose::SafeIndexing {
-        let Some(base) = self.base(chain_id) else {
+        let Some(url) = self.safe_details(chain_id, safe) else {
             return propose::SafeIndexing::Unasked("Unsupported Safe service".into());
         };
-        let url = format!("{base}/v1/safes/{safe}/");
         let read = service_reads::get(&self.http, &url).await;
         self.observe(&url, &read);
         match read {
@@ -125,12 +146,12 @@ impl Transport {
         }
     }
     pub(crate) async fn queue(&self, p: &batch_show::BatchPreimage, digest: B256) -> Queue {
-        let Some(base) = self.base(p.chain_id) else {
+        let Some(base) = self.queue_base(p.chain_id) else {
             return Queue::Unknown;
         };
         let url = format!(
-            "{base}/v1/safes/{}/multisig-transactions/?nonce={}&executed=false&limit=20",
-            p.safe, p.nonce
+            "{base}/safes/{}/multisig-transactions?chainId={}&nonce={}&executed=false&limit=20",
+            p.safe, p.chain_id, p.nonce
         );
         let read = service_reads::get(&self.http, &url).await;
         self.observe(&url, &read);
@@ -149,25 +170,44 @@ impl Transport {
     }
     /// The POST with the HTTP status it got, if any. Only a 429 is a definite "not accepted": the
     /// gateway refuses before the service handles the request. A timeout or 5xx is never that.
+    /// A 201 naming another hash than Orbit's is refused; a 409 (the same hash is already there)
+    /// is read back by hash and is "proposed" only when the service holds Orbit's hash for this
+    /// Safe on this network.
     pub(crate) async fn post_status(
         &self,
         chain_id: u64,
         safe: Address,
         proposal: &propose::Proposal,
     ) -> (Option<u16>, propose::ProposalOutcome) {
-        let Some(base) = self.base(chain_id) else {
+        let Some(base) = self.queue_base(chain_id) else {
             return (
                 None,
                 propose::ProposalOutcome::Unreachable("Unsupported Safe service".into()),
             );
         };
-        let url = format!("{base}/v1/safes/{safe}/multisig-transactions/");
+        if proposal.chain_id != chain_id || proposal.safe != safe {
+            return (
+                None,
+                propose::ProposalOutcome::Refused(
+                    "The proposal names another Safe or network; nothing was sent".into(),
+                ),
+            );
+        }
+        let url = format!("{base}/multisig-transactions");
         let sent = service_reads::post(&self.http, &url, proposal).await;
         self.observe(&url, &sent);
         match sent {
+            Ok(answer) if answer.status == 409 => (
+                Some(409),
+                self.read_back(chain_id, safe, proposal.safe_tx_hash).await,
+            ),
             Ok(answer) => (
                 Some(answer.status),
-                classified_post(answer.status, &answer.body),
+                propose::check_created(
+                    classified_post(answer.status, &answer.body),
+                    &answer.body,
+                    proposal.safe_tx_hash,
+                ),
             ),
             Err(_) => (
                 None,
@@ -177,14 +217,56 @@ impl Transport {
             ),
         }
     }
+    /// After a 409: the service's row for Orbit's hash, read fresh.
+    async fn read_back(
+        &self,
+        chain_id: u64,
+        safe: Address,
+        digest: B256,
+    ) -> propose::ProposalOutcome {
+        let unknown = || {
+            propose::ProposalOutcome::Unreachable(
+                "Original proposal outcome remains unknown".into(),
+            )
+        };
+        let Some(base) = self.queue_base(chain_id) else {
+            return unknown();
+        };
+        let url = format!("{base}/multisig-transactions/{digest:#x}");
+        let read = service_reads::get_fresh(&self.http, &url).await;
+        self.observe(&url, &read);
+        let Ok(answer) = read else {
+            return unknown();
+        };
+        if answer.status != 200 {
+            return unknown();
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&answer.body) else {
+            return unknown();
+        };
+        let same_hash = v
+            .get("safeTxHash")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<B256>().ok())
+            == Some(digest);
+        let same_chain = match v.get("chainId") {
+            None => true,
+            some => number(some) == Some(U256::from(chain_id)),
+        };
+        if same_hash && same_chain && address(v.get("safe"), false) == Some(safe) {
+            propose::ProposalOutcome::Proposed
+        } else {
+            unknown()
+        }
+    }
     pub(crate) async fn delegates(
         &self,
         chain_id: u64,
         safe: Address,
         delegate: Address,
     ) -> Option<service_reads::Answer> {
-        let base = self.base(chain_id)?;
-        let url = format!("{base}/v2/delegates/?safe={safe}&delegate={delegate}");
+        let base = self.queue_base(chain_id)?;
+        let url = format!("{base}/delegates?safe={safe}&delegate={delegate}&chainId={chain_id}");
         let read = service_reads::get(&self.http, &url).await;
         self.observe(&url, &read);
         read.ok()
@@ -251,9 +333,16 @@ pub(crate) fn classify_remote(
         .get("safeTxHash")
         .and_then(Value::as_str)
         .and_then(|s| s.parse::<B256>().ok());
+    // The Queue Service names the network; a row for another network is not ours.
+    let other_chain = match v.get("chainId") {
+        None => false,
+        some => number(some) != Some(U256::from(p.chain_id)),
+    };
     if returned != Some(digest)
+        || other_chain
         || address(v.get("safe"), false) != Some(p.safe)
-        || address(v.get("to"), false) != Some(tx.to)
+        // The Queue Service sends a zero address as null, `to` included.
+        || address(v.get("to"), true) != Some(tx.to)
         || number(v.get("value")) != Some(tx.value)
         || data.as_deref() != Some(tx.data.as_ref())
         || number(v.get("operation")) != Some(U256::from(tx.operation))
@@ -314,31 +403,53 @@ impl Approvals {
     }
 }
 
+/// The Safe's threshold from its details (`GET v1/safes/{safe}/` on the Transaction Service).
+pub(crate) fn safe_threshold(status: u16, body: &str) -> Option<u64> {
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let v = serde_json::from_str::<Value>(body).ok()?;
+    number(v.get("threshold")).and_then(|n| u64::try_from(n).ok())
+}
+
+/// What the row alone already decides, before the threshold is read.
+fn approvals_without_threshold(
+    status: u16,
+    body: &str,
+    p: &batch_show::BatchPreimage,
+    digest: B256,
+) -> Option<Approvals> {
+    if service_reads::monthly_quota_exceeded(status, body) {
+        return Some(Approvals::Unreadable(APPROVALS_QUOTA));
+    }
+    if status == 429 {
+        return Some(Approvals::Unreadable(APPROVALS_BUSY));
+    }
+    match classify_remote(status, body, p, digest) {
+        Remote::Absent => Some(Approvals::NotApplicable),
+        Remote::Unknown => Some(Approvals::Unreadable(APPROVALS_UNREACHABLE)),
+        Remote::Found => None,
+    }
+}
+
 /// The row must be this exact transaction (every SafeTx field, as [`classify_remote`]) before
-/// its `confirmations` / `confirmationsRequired` count. Each confirming owner counts once.
+/// its `confirmations` count, against `threshold` from the Safe's details (the Queue Service
+/// row has no `confirmationsRequired`). Each confirming owner counts once.
 pub(crate) fn classify_approvals(
     status: u16,
     body: &str,
     p: &batch_show::BatchPreimage,
     digest: B256,
+    threshold: Option<u64>,
 ) -> Approvals {
-    if service_reads::monthly_quota_exceeded(status, body) {
-        return Approvals::Unreadable(APPROVALS_QUOTA);
-    }
-    if status == 429 {
-        return Approvals::Unreadable(APPROVALS_BUSY);
-    }
-    match classify_remote(status, body, p, digest) {
-        Remote::Absent => return Approvals::NotApplicable,
-        Remote::Unknown => return Approvals::Unreadable(APPROVALS_UNREACHABLE),
-        Remote::Found => {}
+    if let Some(early) = approvals_without_threshold(status, body, p, digest) {
+        return early;
     }
     let Ok(v) = serde_json::from_str::<Value>(body) else {
         return Approvals::Unreadable(APPROVALS_UNCLEAR);
     };
-    let need = number(v.get("confirmationsRequired")).and_then(|n| u64::try_from(n).ok());
     let rows = v.get("confirmations").and_then(Value::as_array);
-    let (Some(need), Some(rows)) = (need, rows) else {
+    let (Some(need), Some(rows)) = (threshold, rows) else {
         return Approvals::Unreadable(APPROVALS_UNCLEAR);
     };
     if need == 0 {
@@ -378,7 +489,9 @@ pub(crate) fn classify_queue(status: u16, body: &str, nonce: u64, digest: B256) 
         if number(row.get("nonce")) != Some(U256::from(nonce)) {
             continue;
         }
-        if row.get("isExecuted").and_then(Value::as_bool) == Some(true) {
+        // Executed once it names its transaction (`txHash`, the Queue Service's
+        // field; there is no `isExecuted`).
+        if row.get("txHash").is_some_and(|h| !h.is_null()) {
             continue;
         }
         match row
@@ -688,7 +801,7 @@ mod tests {
         assert_eq!(
             classify_queue(
                 200,
-                &page(json!([{"nonce": 4, "safeTxHash": ours, "isExecuted": false}])),
+                &page(json!([{"nonce": "4", "safeTxHash": ours, "txHash": null, "failed": null}])),
                 4,
                 ours
             ),
@@ -697,7 +810,7 @@ mod tests {
         assert_eq!(
             classify_queue(
                 200,
-                &page(json!([{"nonce": "4", "safeTxHash": other, "isExecuted": false}])),
+                &page(json!([{"nonce": "4", "safeTxHash": other, "txHash": null}])),
                 4,
                 ours
             ),
@@ -708,7 +821,7 @@ mod tests {
             classify_queue(
                 200,
                 &page(
-                    json!([{"nonce": 5, "safeTxHash": other}, {"nonce": 4, "safeTxHash": other, "isExecuted": true}])
+                    json!([{"nonce": "5", "safeTxHash": other}, {"nonce": "4", "safeTxHash": other, "txHash": B256::repeat_byte(9), "failed": false}])
                 ),
                 4,
                 ours
@@ -737,6 +850,132 @@ mod tests {
             );
         }
         assert_eq!(classify_queue(200, "not json", 4, ours), Queue::Unknown);
+    }
+
+    /// The Queue Service's executed marker is `txHash`, never `isExecuted`: a
+    /// row that only says `isExecuted: true` is still pending.
+    #[test]
+    fn the_old_executed_flag_is_not_read() {
+        let ours = B256::repeat_byte(7);
+        let other = B256::repeat_byte(8);
+        let body = json!({"count": 1, "next": null, "results": [{"nonce": "4", "safeTxHash": other, "isExecuted": true}]})
+            .to_string();
+        assert_eq!(classify_queue(200, &body, 4, ours), Queue::Occupied);
+    }
+
+    /// The threshold comes from the Safe's details; the row's own
+    /// `confirmationsRequired` (gone on the Queue Service) is never read.
+    #[test]
+    fn the_threshold_comes_from_the_safe_details() {
+        assert_eq!(
+            safe_threshold(200, r#"{"address":"0x1","threshold":2}"#),
+            Some(2)
+        );
+        assert_eq!(safe_threshold(200, r#"{"threshold":"3"}"#), Some(3));
+        assert_eq!(safe_threshold(404, r#"{"threshold":2}"#), None);
+        assert_eq!(safe_threshold(200, r#"{"address":"0x1"}"#), None);
+        let p = preimage(4);
+        let digest = batch_show::digest(&p).unwrap();
+        let tx = batch_show::safe_tx(&p).unwrap();
+        let one = Address::with_last_byte(3);
+        let row = json!({"chainId": "1", "safe": p.safe, "safeTxHash": digest, "to": tx.to,
+            "value": "0", "data": format!("0x{}", hex::encode(&tx.data)), "operation": tx.operation,
+            "nonce": "4", "safeTxGas": "0", "baseGas": "0", "gasPrice": "0", "gasToken": null,
+            "refundReceiver": null, "txHash": null, "failed": null, "confirmationsRequired": 1,
+            "confirmations": [{"owner": one}]})
+        .to_string();
+        assert_eq!(
+            classify_approvals(200, &row, &p, digest, Some(2)),
+            Approvals::Read {
+                have: 1,
+                need: 2,
+                signed_by: vec![one]
+            }
+        );
+        assert_eq!(
+            classify_approvals(200, &row, &p, digest, None),
+            Approvals::Unreadable(APPROVALS_UNCLEAR),
+            "no threshold read is never the row's own number"
+        );
+        // A row for another network is not this transaction.
+        let mut other = serde_json::from_str::<Value>(&row).unwrap();
+        other["chainId"] = json!("8453");
+        assert_eq!(
+            classify_remote(200, &other.to_string(), &p, digest),
+            Remote::Unknown
+        );
+    }
+
+    /// A 409 is "already there": the row is read back by hash and is "proposed"
+    /// only when it is Orbit's hash for this Safe on this network.
+    #[tokio::test]
+    async fn a_duplicate_proposal_reads_back_as_proposed_only_for_our_hash() {
+        use std::sync::{Arc, Mutex};
+        let p = preimage(4);
+        let tx = batch_show::safe_tx(&p).unwrap();
+        let proposal = propose::proposal_for(p.safe, p.chain_id, &tx, "0x00".into());
+        let ours = proposal.safe_tx_hash;
+        for (row, expected) in [
+            (
+                json!({"safeTxHash": ours, "safe": p.safe, "chainId": "1"}),
+                true,
+            ),
+            (
+                json!({"safeTxHash": B256::repeat_byte(3), "safe": p.safe, "chainId": "1"}),
+                false,
+            ),
+            (
+                json!({"safeTxHash": ours, "safe": p.safe, "chainId": "8453"}),
+                false,
+            ),
+        ] {
+            let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let host = format!("http://{}", listener.local_addr().unwrap());
+            let handler = {
+                let seen = seen.clone();
+                let row = row.clone();
+                move |method: axum::http::Method, uri: axum::http::Uri| {
+                    let seen = seen.clone();
+                    let row = row.clone();
+                    async move {
+                        seen.lock()
+                            .unwrap()
+                            .push(format!("{method} {}", uri.path()));
+                        if method == axum::http::Method::POST {
+                            (
+                                axum::http::StatusCode::CONFLICT,
+                                axum::Json(json!({"detail": "exists"})),
+                            )
+                        } else {
+                            (axum::http::StatusCode::OK, axum::Json(row))
+                        }
+                    }
+                }
+            };
+            let task = tokio::spawn(async move {
+                axum::serve(listener, axum::Router::new().fallback(handler))
+                    .await
+                    .unwrap()
+            });
+            let dir = temporary();
+            let transport = Transport::at(host, dir.path());
+            let (status, outcome) = transport.post_status(1, p.safe, &proposal).await;
+            task.abort();
+            assert_eq!(status, Some(409));
+            assert_eq!(
+                outcome == propose::ProposalOutcome::Proposed,
+                expected,
+                "{row}: {outcome:?}"
+            );
+            assert_eq!(
+                *seen.lock().unwrap(),
+                vec![
+                    "POST /queue/api/v1/multisig-transactions".to_string(),
+                    format!("GET /queue/api/v1/multisig-transactions/{ours:#x}")
+                ]
+            );
+        }
     }
 
     #[test]

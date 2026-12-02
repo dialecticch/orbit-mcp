@@ -217,6 +217,91 @@ impl Service {
         }
     }
 
+    /// Safe's service lists the Safe's propose-only key, approved by a current owner: just
+    /// accepted (`delegator` is who signed), or already held when the approval was about to be
+    /// asked for (`delegator` `None`: copied over from the Transaction Service, or given earlier).
+    /// Records it, follows a setup on owner export to the Safe app queue, and sends a waiting
+    /// reviewed batch there.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn proposer_registered(
+        &self,
+        settings: &crate::settings::Settings,
+        machine: &str,
+        chain: &str,
+        chain_id: u64,
+        safe: Address,
+        delegate: Address,
+        delegator: Option<Address>,
+    ) -> rmcp::model::CallToolResult {
+        let store =
+            crate::onboard::quick_setup::Store::new(settings.state_dir().join("quick-setup"));
+        let _ = store.put(&crate::onboard::quick_setup::Receipt {
+            state: crate::onboard::quick_setup::QuickSetupState::ProposerSet,
+            chain: chain.to_owned(),
+            predicted: Some(delegate),
+            actual: Some(delegate),
+            detail: Default::default(),
+            expected_owners: None,
+            inputs: None,
+        });
+        // From here on Orbit proposes with this key.
+        if let Err(e) = crate::onboard::proposer_key::mark_approved(
+            &settings.state_dir(),
+            chain_id,
+            safe,
+            delegate,
+        ) {
+            tracing::warn!(error = %crate::redact::scrub(&e), "the proposal key approval could not be recorded");
+        }
+        // An owner who approves the proposal key while this setup is on owner export has
+        // chosen the Safe app queue; the plan follows the approval (what
+        // use_safe_service_for_setup records) and package selection is kept.
+        self.follow_registration_to_safe_service(settings, chain, machine)
+            .await;
+        // The approval rides the setup-batch stop. A reviewed batch already waiting goes
+        // to the Safe app queue now, so the owner's next move is the queue link.
+        let proposal = self.propose_after_registration(machine).await;
+        let already = delegator.is_none();
+        let delegator = delegator
+            .map(|d| json!(d.to_checksum(None)))
+            .unwrap_or(Value::Null);
+        let value = if proposal["outcome"] == "proposed" {
+            json!({
+                "outcome": "registered",
+                "already_approved": already,
+                "safe": safe.to_checksum(None),
+                "delegate": delegate.to_checksum(None),
+                "delegator": delegator,
+                "proposal": proposal,
+                "primary_action": proposal["primary_action"],
+                "owner_summary": proposal["owner_summary"],
+                "next": proposal["next"],
+            })
+        } else {
+            json!({
+                "proposal": proposal,
+                "outcome": "registered",
+                "already_approved": already,
+                "safe": safe.to_checksum(None),
+                "delegate": delegate.to_checksum(None),
+                "delegator": delegator,
+                "next": if crate::onboard::setup_plan::resolve(&settings.state_dir(), chain)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|p| p.proposal_transport == crate::onboard::setup_plan::ProposalTransport::OwnerExport)
+                {
+                    "Call use_safe_service_for_setup for this chain, then propose_reviewed_batch with the reviewed safe_tx_hash."
+                } else {
+                    "propose_reviewed_batch with the reviewed safe_tx_hash, or run_quick_setup to continue setup."
+                },
+                "owner_summary": "Orbit can now send changes to your Safe app. You still approve each one.",
+            })
+        };
+        rmcp::model::CallToolResult::success(vec![rmcp::model::Content::text(
+            serde_json::to_string(&value).unwrap_or_default(),
+        )])
+    }
+
     /// The proposer approval to show at the setup-batch stop: the signing
     /// link and presentation, from `present_proposer_registration` itself.
     pub(crate) async fn proposer_approval_block(&self, machine: &str) -> Value {

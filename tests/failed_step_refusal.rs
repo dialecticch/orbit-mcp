@@ -364,6 +364,8 @@ const ALLOWED_SIGNATURES: &[&str] = &[
     "TokenPermissions(address token,uint256 amount)",
     "Witness(address to,uint256 validAfter)",
     "EIP712Domain(string name,uint256 chainId,address verifyingContract)",
+    // Safe's Queue Service delegate domain (EIP-712, not a protocol error).
+    "EIP712Domain(string name,string version,uint256 chainId,address safe)",
 ];
 
 /// `Name(type [name], …)` with Solidity types only, or `Name()`.

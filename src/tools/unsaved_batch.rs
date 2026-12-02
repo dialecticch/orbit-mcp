@@ -69,15 +69,21 @@ fn parse_entry(v: &Value, hash: B256) -> Option<Listed> {
     let nonce = v["nonce"]
         .as_u64()
         .or_else(|| v["nonce"].as_str().and_then(|n| n.parse().ok()));
-    match (same_hash, safe, nonce, v["isExecuted"].as_bool()) {
-        (true, Some(safe), Some(nonce), Some(executed)) => Some(Listed::Found {
+    // The Queue Service has no `isExecuted`: a row is executed once it names its
+    // transaction (`txHash`), and `failed` is the opposite of the old
+    // `isSuccessful`, null until executed.
+    let tx_hash = match &v["txHash"] {
+        Value::Null => None,
+        Value::String(h) => Some(h.parse::<B256>().ok()?),
+        _ => return None,
+    };
+    match (same_hash, safe, nonce) {
+        (true, Some(safe), Some(nonce)) => Some(Listed::Found {
             safe,
             nonce,
-            executed,
-            successful: v["isSuccessful"].as_bool(),
-            tx_hash: v["transactionHash"]
-                .as_str()
-                .and_then(|h| h.parse::<B256>().ok()),
+            executed: tx_hash.is_some(),
+            successful: v["failed"].as_bool().map(|failed| !failed),
+            tx_hash,
         }),
         _ => None,
     }
@@ -100,10 +106,10 @@ pub(crate) fn parse_executed_at(
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|r| r["isExecuted"] == true)
         .filter_map(|r| {
             let listed: B256 = r["safeTxHash"].as_str()?.parse().ok()?;
-            let tx: B256 = r["transactionHash"].as_str()?.parse().ok()?;
+            // Executed: it names its transaction.
+            let tx: B256 = r["txHash"].as_str()?.parse().ok()?;
             (bound_hash(r, safe, chain_id, nonce)? == listed).then_some((listed, tx))
         })
         .collect()
@@ -132,7 +138,11 @@ fn bound_hash(r: &Value, safe: Address, chain_id: u64, nonce: u64) -> Option<B25
         _ => return None,
     };
     let tx = crate::onboard::propose::SafeTx {
-        to: r["to"].as_str()?.parse().ok()?,
+        // The Queue Service sends a zero address as null; a missing field is no answer.
+        to: match r.get("to")? {
+            Value::Null => Address::ZERO,
+            v => v.as_str()?.parse().ok()?,
+        },
         value: uint("value")?,
         data: data.into(),
         operation: u8::try_from(r["operation"].as_u64()?).ok()?,
@@ -348,13 +358,9 @@ impl Service {
 
 #[cfg(not(test))]
 impl Service {
+    /// The Queue Service, which holds proposals, executed or not.
     fn service_base(chain_id: u64) -> Option<String> {
-        crate::onboard::proposer::tx_service_slug(chain_id).map(|slug| {
-            format!(
-                "{}/tx-service/{slug}/api",
-                crate::onboard::proposer::tx_service_host()
-            )
-        })
+        crate::onboard::proposer::queue_base(chain_id)
     }
 
     /// The Safe's transaction list's answer for `args.safe_tx_hash`.
@@ -362,7 +368,7 @@ impl Service {
         let Some(base) = Self::service_base(args.expected_chain_id) else {
             return Listed::Unreadable;
         };
-        let url = format!("{base}/v1/multisig-transactions/{:#x}/", args.safe_tx_hash);
+        let url = format!("{base}/multisig-transactions/{:#x}", args.safe_tx_hash);
         let http = crate::onboard::service_reads::Client::for_state(&self.settings().state_dir());
         match crate::onboard::service_reads::get_fresh(&http, &url).await {
             Ok(answer) => parse_listed(answer.status, &answer.body, args.safe_tx_hash),
@@ -418,8 +424,8 @@ impl Service {
             return chain;
         };
         let url = format!(
-            "{base}/v1/safes/{}/multisig-transactions/?nonce={nonce}&executed=true&limit=20",
-            cfg.safe
+            "{base}/safes/{}/multisig-transactions?chainId={}&nonce={nonce}&executed=true&limit=20",
+            cfg.safe, args.expected_chain_id
         );
         let http = crate::onboard::service_reads::Client::for_state(&self.settings().state_dir());
         let Ok(answer) = crate::onboard::service_reads::get_fresh(&http, &url).await else {
@@ -642,7 +648,7 @@ pub(crate) mod tests {
     fn the_list_answer_is_read_strictly() {
         let body = |hash: B256, nonce: &str| {
             format!(
-                r#"{{"safe":"{SAFE}","safeTxHash":"{hash:#x}","nonce":{nonce},"isExecuted":false,"isSuccessful":null}}"#
+                r#"{{"safe":"{SAFE}","safeTxHash":"{hash:#x}","chainId":"8453","nonce":{nonce},"txHash":null,"failed":null}}"#
             )
         };
         assert_eq!(
@@ -663,6 +669,38 @@ pub(crate) mod tests {
         assert_eq!(parse_listed(503, "", HASH), Listed::Unreadable);
         assert_eq!(parse_listed(429, "", HASH), Listed::Unreadable);
         assert_eq!(parse_listed(404, "", HASH), Listed::Absent);
+        // Executed: `txHash` names it; `failed` is the opposite of success.
+        let tx = B256::repeat_byte(0x55);
+        let executed = |failed: &str| {
+            format!(
+                r#"{{"safe":"{SAFE}","safeTxHash":"{HASH:#x}","nonce":"8","txHash":"{tx:#x}","failed":{failed}}}"#
+            )
+        };
+        assert_eq!(
+            parse_listed(200, &executed("false"), HASH),
+            Listed::Found {
+                safe: SAFE,
+                nonce: 8,
+                executed: true,
+                successful: Some(true),
+                tx_hash: Some(tx)
+            }
+        );
+        assert_eq!(
+            parse_listed(200, &executed("true"), HASH),
+            Listed::Found {
+                safe: SAFE,
+                nonce: 8,
+                executed: true,
+                successful: Some(false),
+                tx_hash: Some(tx)
+            }
+        );
+        // The old fields alone are not read: still pending.
+        let old = format!(
+            r#"{{"safe":"{SAFE}","safeTxHash":"{HASH:#x}","nonce":8,"isExecuted":true,"isSuccessful":true,"transactionHash":"{tx:#x}"}}"#
+        );
+        assert_eq!(parse_listed(200, &old, HASH), listed(8, false, None));
     }
 
     /// An executed entry counts only when its own fields, hashed
@@ -685,10 +723,10 @@ pub(crate) mod tests {
                 nonce: U256::from(real_nonce),
             };
             let hash = crate::onboard::propose::safe_tx_hash(SAFE, 8453, &fields);
-            json!({"safeTxHash": format!("{hash:#x}"), "transactionHash": format!("{:#x}", B256::repeat_byte(0x55)),
-                   "isExecuted": true, "to": to.to_string(), "value": "0", "data": "0x1234",
+            json!({"safeTxHash": format!("{hash:#x}"), "txHash": format!("{:#x}", B256::repeat_byte(0x55)),
+                   "failed": false, "to": to.to_string(), "value": "0", "data": "0x1234",
                    "operation": 0, "safeTxGas": "0", "baseGas": "0", "gasPrice": "0",
-                   "gasToken": Address::ZERO.to_string(), "refundReceiver": null, "nonce": 8})
+                   "gasToken": null, "refundReceiver": null, "nonce": "8", "chainId": "8453"})
         };
         let page = |entry: Value| json!({"results": [entry]}).to_string();
         // Really at nonce 8: kept.
@@ -704,7 +742,7 @@ pub(crate) mod tests {
         partial.as_object_mut().unwrap().remove("to");
         assert!(parse_executed_at(&page(partial), SAFE, 8453, 8).is_empty());
         let mut queued = entry_at(8);
-        queued["isExecuted"] = json!(false);
+        queued["txHash"] = Value::Null;
         assert!(parse_executed_at(&page(queued), SAFE, 8453, 8).is_empty());
         // With no proven other execution, a passed turn is unknown.
         assert_eq!(

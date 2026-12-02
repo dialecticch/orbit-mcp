@@ -22,14 +22,68 @@ pub fn tell_the_user(what: &str, link: &str) -> String {
     )
 }
 
-/// The Safe service's proposer approval for `delegate` on `chain_id`. The
-/// page computes the hourly code when the owner clicks.
+/// The link version of a proposer approval: `2` is the Queue Service's typed
+/// data (domain `Safe Queue Service` with the Safe in it, `action: "add"`).
+/// A `v=1` delegate link was the Transaction Service's and is refused.
+pub const DELEGATE_LINK_VERSION: &str = "2";
+
+/// Safe's proposer approval for `delegate` on `chain_id`, for this `safe` only.
+/// The page computes the hourly code when the owner clicks.
 pub fn delegate_link(chain_id: u64, delegate: Address, safe: Address) -> String {
     format!(
-        "{SIGNING_PAGE_URL}#v=1&kind=delegate&chain={chain_id}&delegate={}&safe={}",
+        "{SIGNING_PAGE_URL}#v={DELEGATE_LINK_VERSION}&kind=delegate&chain={chain_id}&delegate={}&safe={}",
         delegate.to_checksum(None),
         safe.to_checksum(None)
     )
+}
+
+/// What the page reads from a proposer-approval link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DelegateLink {
+    pub chain_id: u64,
+    pub delegate: Address,
+    pub safe: Address,
+}
+
+/// The page's reading of a proposer-approval link, mirrored (the page's
+/// `sign-core.js` must agree): `v=2` only; a `v=1` delegate link, built for the
+/// Transaction Service's typed data, is [`LinkRefusal::Outdated`], never signed.
+pub fn parse_delegate_fragment(fragment: &str) -> Result<DelegateLink, LinkRefusal> {
+    let mut params: std::collections::BTreeMap<&str, &str> = Default::default();
+    for pair in fragment.strip_prefix('#').unwrap_or(fragment).split('&') {
+        let (key, value) = pair.split_once('=').ok_or(LinkRefusal::Incomplete)?;
+        if params.insert(key, value).is_some() {
+            return Err(LinkRefusal::Incomplete);
+        }
+    }
+    if params.get("kind") != Some(&"delegate") {
+        return Err(LinkRefusal::Unsupported);
+    }
+    match params.get("v") {
+        Some(&DELEGATE_LINK_VERSION) => {}
+        Some(&"1") => return Err(LinkRefusal::Outdated),
+        _ => return Err(LinkRefusal::Unsupported),
+    }
+    let address = |key: &str| -> Result<Address, LinkRefusal> {
+        let raw = params.get(key).copied().unwrap_or("");
+        if raw.len() != 42 || !raw.starts_with("0x") {
+            return Err(LinkRefusal::Incomplete);
+        }
+        raw.parse().map_err(|_| LinkRefusal::Incomplete)
+    };
+    let chain = params.get("chain").copied().unwrap_or("");
+    if chain.is_empty()
+        || chain.len() > 10
+        || chain.starts_with('0')
+        || !chain.bytes().all(|c| c.is_ascii_digit())
+    {
+        return Err(LinkRefusal::Incomplete);
+    }
+    Ok(DelegateLink {
+        chain_id: chain.parse().map_err(|_| LinkRefusal::Incomplete)?,
+        delegate: address("delegate")?,
+        safe: address("safe")?,
+    })
 }
 
 /// The longest message the page takes, in UTF-8 bytes: its link carries at most 16384 base64url
@@ -66,6 +120,9 @@ pub enum LinkRefusal {
     Incomplete,
     /// The decoded text is not one the page signs.
     NotSignable,
+    /// A proposer approval built by an older Orbit for Safe's Transaction
+    /// Service; the page asks for a new link.
+    Outdated,
 }
 
 /// The page's own reading of a message link, mirrored exactly: the fragment
@@ -189,28 +246,74 @@ mod tests {
         assert_eq!(
             link,
             format!(
-                "{SIGNING_PAGE_URL}#v=1&kind=delegate&chain=8453&delegate=0x2222222222222222222222222222222222222222&safe=0x1111111111111111111111111111111111111111"
+                "{SIGNING_PAGE_URL}#v=2&kind=delegate&chain=8453&delegate=0x2222222222222222222222222222222222222222&safe=0x1111111111111111111111111111111111111111"
             )
+        );
+        let fragment = link.split_once('#').unwrap().1;
+        assert_eq!(
+            parse_delegate_fragment(fragment),
+            Ok(DelegateLink {
+                chain_id: 8453,
+                delegate: Address::repeat_byte(0x22),
+                safe: Address::repeat_byte(0x11),
+            })
         );
     }
 
+    /// A link an older Orbit built for the Transaction Service is refused,
+    /// never signed with the new typed data or the old.
+    #[test]
+    fn an_old_delegate_link_is_refused_as_outdated() {
+        let old = "v=1&kind=delegate&chain=8453&delegate=0x2222222222222222222222222222222222222222&safe=0x1111111111111111111111111111111111111111";
+        assert_eq!(parse_delegate_fragment(old), Err(LinkRefusal::Outdated));
+        for bad in [
+            "v=3&kind=delegate&chain=8453&delegate=0x2222222222222222222222222222222222222222&safe=0x1111111111111111111111111111111111111111",
+            "v=2&kind=delegate&chain=08453&delegate=0x2222222222222222222222222222222222222222&safe=0x1111111111111111111111111111111111111111",
+            "v=2&kind=delegate&chain=8453&delegate=0x22&safe=0x1111111111111111111111111111111111111111",
+            "v=2&kind=delegate&chain=8453&delegate=0x2222222222222222222222222222222222222222",
+            "v=2&kind=delegate&v=2&chain=8453&delegate=0x2222222222222222222222222222222222222222&safe=0x1111111111111111111111111111111111111111",
+            "v=2&kind=message&text=aGVsbG8",
+        ] {
+            assert!(parse_delegate_fragment(bad).is_err(), "{bad}");
+        }
+        // Message links keep their own version.
+        assert!(parse_message_fragment("v=2&kind=message&text=aGVsbG8").is_err());
+    }
+
     /// The page builds the delegate typed data itself; it must be byte-for-
-    /// byte the message Orbit recovers against (same vector as the page test).
+    /// byte the message Orbit recovers against (same vector as the page test
+    /// and the `sign-core.js` hand-off in the design note).
     #[test]
     fn the_page_vector_is_orbits_delegate_typed_data() {
-        let v =
-            crate::onboard::proposer::delegate_typed_data(Address::repeat_byte(0x22), 8453, 490000);
+        let v = crate::onboard::proposer::delegate_typed_data(
+            Address::repeat_byte(0x22),
+            8453,
+            Address::repeat_byte(0x11),
+            490000,
+        );
         assert_eq!(
             v,
             serde_json::json!({
                 "types": {
-                    "EIP712Domain": [{"name":"name","type":"string"},{"name":"version","type":"string"},{"name":"chainId","type":"uint256"}],
-                    "Delegate": [{"name":"delegateAddress","type":"address"},{"name":"totp","type":"uint256"}]
+                    "EIP712Domain": [{"name":"name","type":"string"},{"name":"version","type":"string"},{"name":"chainId","type":"uint256"},{"name":"safe","type":"address"}],
+                    "Delegate": [{"name":"delegateAddress","type":"address"},{"name":"totp","type":"uint256"},{"name":"action","type":"string"}]
                 },
                 "primaryType": "Delegate",
-                "domain": {"name":"Safe Transaction Service","version":"1.0","chainId":8453},
-                "message": {"delegateAddress":"0x2222222222222222222222222222222222222222","totp":"490000"}
+                "domain": {"name":"Safe Queue Service","version":"1.0","chainId":8453,"safe":"0x1111111111111111111111111111111111111111"},
+                "message": {"delegateAddress":"0x2222222222222222222222222222222222222222","totp":"490000","action":"add"}
             })
+        );
+        // The digest of that vector, computed outside Rust (Foundry `cast`).
+        assert_eq!(
+            crate::onboard::proposer::delegate_signing_hash(
+                Address::repeat_byte(0x22),
+                8453,
+                Address::repeat_byte(0x11),
+                490000
+            ),
+            "0x487bd6236c9047c591cd16ba7292167c6326ea723176b8f33a43c9450ac2ac82"
+                .parse::<alloy::primitives::B256>()
+                .unwrap()
         );
     }
 

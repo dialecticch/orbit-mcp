@@ -512,7 +512,6 @@ impl Service {
             scope.expected_safe,
             scope.expected_chain_id,
             &tx,
-            sender,
             format!("0x{}", hex::encode(signature.as_bytes())),
         );
         let outcome = transport
@@ -980,7 +979,6 @@ pub(crate) async fn sign_and_post_reviewed(
         t.safe,
         t.chain_id,
         &tx,
-        sender,
         format!("0x{}", hex::encode(signature.as_bytes())),
     );
     let (http_status, outcome) = transport.post_status(t.chain_id, t.safe, &proposal).await;
@@ -1250,10 +1248,17 @@ mod tests {
         let one = Address::with_last_byte(3);
         let two = Address::with_last_byte(6);
         let mut row = remote(&f);
-        row["confirmationsRequired"] = json!(2);
+        // The threshold is the Safe's (from its details), never the row's.
+        row["confirmationsRequired"] = json!(5);
         row["confirmations"] = json!([{"owner": one, "signature": "0x"}]);
         let read = |row: &Value, status: u16| {
-            classify_approvals(status, &row.to_string(), &f.preimage, f.safe_tx_hash)
+            classify_approvals(
+                status,
+                &row.to_string(),
+                &f.preimage,
+                f.safe_tx_hash,
+                Some(2),
+            )
         };
         assert_eq!(
             read(&row, 200),
@@ -1278,14 +1283,20 @@ mod tests {
         );
         // A monthly quota is not "check again in a minute".
         assert_eq!(
-            classify_approvals(429, "Monthly quota exceeded", &f.preimage, f.safe_tx_hash),
+            classify_approvals(
+                429,
+                "Monthly quota exceeded",
+                &f.preimage,
+                f.safe_tx_hash,
+                Some(2)
+            ),
             Approvals::Unreadable(super::journal::APPROVALS_QUOTA)
         );
         // Unreadable: busy, server error, another transaction, bad counts.
         let mut other = row.clone();
         other["nonce"] = json!("99");
         let mut unclear = row.clone();
-        unclear["confirmationsRequired"] = json!("many");
+        unclear["confirmations"] = json!("many");
         for (r, status) in [(&row, 429), (&row, 500), (&other, 200), (&unclear, 200)] {
             let (approvals, ready, why) = read(r, status).wire();
             assert_eq!((approvals, ready), (Value::Null, Value::Null), "{status}");
@@ -1474,18 +1485,19 @@ mod tests {
     }
     #[test]
     fn refusal_retry_uses_existing_classifier_but_never_timeout_or_server_error() {
+        let unknown_safe = r#"{"detail":"Safe 0x11 does not exist on the selected chain"}"#;
         for status in [408, 425, 429, 500, 503] {
             assert!(matches!(
-                classified_post(status, "does not exist or still not indexed"),
+                classified_post(status, unknown_safe),
                 propose::ProposalOutcome::Unreachable(_)
             ));
         }
         assert!(matches!(
-            classified_post(400, "sender is not an owner or delegate"),
+            classified_post(422, r#"{"detail":"Signer is not an owner or delegate"}"#),
             propose::ProposalOutcome::Refused(_)
         ));
         assert!(matches!(
-            classified_post(404, "still not indexed"),
+            classified_post(422, unknown_safe),
             propose::ProposalOutcome::NotIndexedYet(_)
         ));
         assert!(matches!(
@@ -1596,7 +1608,6 @@ mod tests {
             f.scope.expected_safe,
             f.scope.expected_chain_id,
             &tx,
-            a.sender,
             "0xfixture-not-a-signature".into(),
         );
         assert!(matches!(
@@ -1827,8 +1838,8 @@ mod tests {
     }
     fn executed(t: &ReviewedTarget, successful: bool) -> Value {
         let mut v = found(t);
-        v["isExecuted"] = json!(true);
-        v["isSuccessful"] = json!(successful);
+        v["txHash"] = json!(B256::repeat_byte(0x55));
+        v["failed"] = json!(!successful);
         v
     }
     #[derive(Clone)]
@@ -1867,10 +1878,11 @@ mod tests {
                     let (status, body) = if method == axum::http::Method::POST {
                         posts.fetch_add(1, Ordering::SeqCst);
                         script.post
-                    } else if path.contains("/safes/") && path.ends_with("/multisig-transactions/")
+                    } else if path.contains("/queue/api/v1/safes/")
+                        && path.ends_with("/multisig-transactions")
                     {
                         script.queue
-                    } else if path.contains("/v1/multisig-transactions/") {
+                    } else if path.contains("/queue/api/v1/multisig-transactions/") {
                         match (&script.lookup_after_post, posts.load(Ordering::SeqCst)) {
                             (Some(first), n) if n > 0 => {
                                 let i = after.fetch_add(1, Ordering::SeqCst);
@@ -1883,8 +1895,13 @@ mod tests {
                             _ => script.lookup,
                         }
                     } else {
-                        // `GET v1/safes/{safe}/`: indexed.
-                        (200, json!({"address":"indexed"}))
+                        // Only the Safe-details read stays on the Transaction Service:
+                        // indexed, with its threshold. Any other path is a regression.
+                        assert!(
+                            path.starts_with("/tx-service/") && path.ends_with('/'),
+                            "unexpected Safe service path {path}"
+                        );
+                        (200, json!({"address":"indexed","threshold":1}))
                     };
                     (
                         axum::http::StatusCode::from_u16(status).unwrap(),
@@ -2109,7 +2126,7 @@ mod tests {
         let mut s = healthy(&t);
         s.queue = (
             200,
-            json!({"count":1,"next":null,"results":[{"nonce":4,"safeTxHash":B256::repeat_byte(8),"isExecuted":false}]}),
+            json!({"count":1,"next":null,"results":[{"nonce":"4","safeTxHash":B256::repeat_byte(8),"txHash":null}]}),
         );
         let (host, posts, task) = scripted(s).await;
         let v = run(dir.path(), &host, &t, 4, DelegatePresence::Registered).await;
@@ -2473,7 +2490,7 @@ mod tests {
         s.lookup = (404, json!({}));
         s.queue = (
             200,
-            json!({"count":1,"next":null,"results":[{"nonce":4,"safeTxHash":B256::repeat_byte(8),"isExecuted":false}]}),
+            json!({"count":1,"next":null,"results":[{"nonce":"4","safeTxHash":B256::repeat_byte(8),"txHash":null}]}),
         );
         let (host2, _, task2) = scripted(s).await;
         // Same service host is required by the journal: reuse the first one's

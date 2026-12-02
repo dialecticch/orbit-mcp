@@ -1,8 +1,9 @@
 //! The operator key is not used until the chain says it may be.
 //!
 //! `PROPOSER_SET` is the first step where the operator key signs something that
-//! is not a transaction: an off-chain EIP-712 message registering the operator
-//! as the Safe's tx-service delegate.
+//! is not a transaction: an off-chain EIP-712 message registering the Safe's
+//! propose-only key as its delegate on Safe's Queue Service, with the operator
+//! as the delegator (the service refuses a key delegating to itself).
 //!
 //! Boundary: the key is used only from a position the chain has confirmed. For
 //! a proposal that position is "the operator is a registered delegate"; for the
@@ -143,9 +144,11 @@ async fn the_key_is_never_asked_when_the_operator_is_not_an_owner_of_the_safe() 
 
     let signer = RecordingSigner::new(f.operator);
     let http = reqwest::Client::new();
+    let keys = tempfile::tempdir().expect("tempdir");
     let err = perform_proposer_registration(
         &f.signed,
         &http,
+        keys.path(),
         "base",
         8453,
         f.operator,
@@ -177,9 +180,11 @@ async fn the_key_is_never_asked_when_there_is_no_safe_at_the_address() {
 
     let signer = RecordingSigner::new(f.operator);
     let http = reqwest::Client::new();
+    let keys = tempfile::tempdir().expect("tempdir");
     let err = perform_proposer_registration(
         &f.signed,
         &http,
+        keys.path(),
         "base",
         8453,
         f.operator,
@@ -214,9 +219,11 @@ async fn a_signer_that_is_not_the_operator_is_refused_and_never_asked() {
     let stranger = PrivateKeySigner::random().address();
     let signer = RecordingSigner::new(stranger);
     let http = reqwest::Client::new();
+    let keys = tempfile::tempdir().expect("tempdir");
     let err = perform_proposer_registration(
         &f.signed,
         &http,
+        keys.path(),
         "base",
         8453,
         f.operator,
@@ -247,9 +254,11 @@ async fn the_key_is_asked_while_the_operator_is_still_sole_owner() {
 
     let signer = RecordingSigner::new(f.operator);
     let http = reqwest::Client::new();
+    let keys = tempfile::tempdir().expect("tempdir");
     let err = perform_proposer_registration(
         &f.signed,
         &http,
+        keys.path(),
         "base",
         8453,
         f.operator,

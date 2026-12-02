@@ -1,15 +1,24 @@
 // The proposer-key flow end to end, through the real tools
 // (`present_proposer_registration`, `submit_proposer_signature`,
 // `propose_reviewed_batch`) against a loopback double that is both the RPC
-// and Safe's transaction service.
+// and Safe's services: the Queue Service (`/queue/api/v1/...`, delegates and
+// proposals) and the Transaction Service's Safe-details read, the only call
+// that stays there.
 //
 // - Base and HyperEVM hold one Safe address. An approval shown
 //   for HyperEVM queues HyperEVM's reviewed batch, and when Safe's service
 //   refuses, it hands over HyperEVM's exact saved file, never Base's.
-// - The queued proposal is signed by the approved proposer key: the sender is
-//   the key, and its signature over the reviewed digest recovers to it.
+// - The queued proposal is signed by the approved proposer key: the service
+//   recovers the proposer from the one signature, and it is the key.
+// - The delegate typed data is the Queue Service's: the double recovers the
+//   delegator over Orbit's own hash with the body's chain and Safe, as the
+//   service does, and refuses a self-delegation.
 // - A key shown but never approved leaves an older Safe's
 //   working operator route alone.
+// - An approval Safe already holds (copied over from the Transaction Service)
+//   asks the owner for nothing; a duplicate (409) delegate or proposal reads
+//   back as success.
+// - No request reaches a Transaction Service path other than Safe details.
 //
 // The service host is an env seam (`ORBIT_TX_SERVICE_URL`), so the flow runs
 // in a child process, never in this parallel test process.
@@ -22,7 +31,7 @@ use axum::{
 };
 use std::sync::{Arc, Mutex};
 
-const MODES: [&str; 3] = ["registered", "refused", "legacy"];
+const MODES: [&str; 5] = ["registered", "refused", "legacy", "carried", "duplicate"];
 
 /// Test-only keys, used only against this test's loopback double.
 fn owner() -> PrivateKeySigner {
@@ -35,25 +44,61 @@ fn operator() -> PrivateKeySigner {
 #[derive(Default)]
 struct Double {
     mode: String,
-    /// `(slug, row)` per accepted delegate registration.
-    delegates: Vec<(String, serde_json::Value)>,
-    delegate_posts: Vec<String>,
-    /// `(path, body)` per proposal POST.
-    proposals: Vec<(String, serde_json::Value)>,
+    /// Accepted delegate rows, as the service lists them (`chainId` a string).
+    delegates: Vec<serde_json::Value>,
+    delegate_posts: Vec<serde_json::Value>,
+    /// `(path, body, safeTxHash)` per proposal POST.
+    proposals: Vec<(String, serde_json::Value, B256)>,
+    /// Every request outside the Queue Service and the Safe-details read.
+    strays: Vec<String>,
 }
 
 type Shared = Arc<Mutex<Double>>;
 
-fn slug_of(path: &str) -> String {
-    path.split('/').nth(2).unwrap_or_default().to_owned()
-}
-
-fn query_address(uri: &Uri, key: &str) -> Option<Address> {
+fn query(uri: &Uri, key: &str) -> Option<String> {
     uri.query()?
         .split('&')
-        .find_map(|kv| kv.strip_prefix(&format!("{key}=")))?
-        .parse()
-        .ok()
+        .find_map(|kv| kv.strip_prefix(&format!("{key}=")))
+        .map(str::to_owned)
+}
+fn query_address(uri: &Uri, key: &str) -> Option<Address> {
+    query(uri, key)?.parse().ok()
+}
+
+fn detail(status: StatusCode, why: &str) -> axum::response::Response {
+    (status, axum::Json(serde_json::json!({ "detail": why }))).into_response()
+}
+
+/// The Safe transaction hash the service computes from the body's own fields.
+fn service_hash(b: &serde_json::Value) -> Option<B256> {
+    let addr = |k: &str| -> Option<Address> {
+        match &b[k] {
+            serde_json::Value::Null => Some(Address::ZERO),
+            v => v.as_str()?.parse().ok(),
+        }
+    };
+    let uint = |k: &str| -> Option<U256> { b[k].as_str()?.parse().ok() };
+    let data = match &b["data"] {
+        serde_json::Value::Null => Vec::new(),
+        v => alloy::hex::decode(v.as_str()?).ok()?,
+    };
+    let tx = crate::onboard::propose::SafeTx {
+        to: addr("to")?,
+        value: uint("value")?,
+        data: data.into(),
+        operation: u8::try_from(b["operation"].as_u64()?).ok()?,
+        safeTxGas: uint("safeTxGas")?,
+        baseGas: uint("baseGas")?,
+        gasPrice: uint("gasPrice")?,
+        gasToken: addr("gasToken")?,
+        refundReceiver: addr("refundReceiver")?,
+        nonce: uint("nonce")?,
+    };
+    Some(crate::onboard::propose::safe_tx_hash(
+        b["safe"].as_str()?.parse().ok()?,
+        b["chainId"].as_u64()?,
+        &tx,
+    ))
 }
 
 async fn double(
@@ -70,70 +115,142 @@ async fn double(
     if path == "/_test/log" {
         return axum::Json(serde_json::json!({
             "delegate_posts": d.delegate_posts,
-            "proposals": d.proposals.iter().map(|(p, b)| serde_json::json!({"path": p, "body": b})).collect::<Vec<_>>(),
+            "proposals": d.proposals.iter().map(|(p, b, _)| serde_json::json!({"path": p, "body": b})).collect::<Vec<_>>(),
+            "strays": d.strays,
         }))
         .into_response();
     }
-    let slug = slug_of(&path);
-    if path.ends_with("/api/v2/delegates/") {
+    if path == "/_test/seed_delegate" {
+        let row: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        d.delegates.push(row);
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if path == "/queue/api/v1/delegates" {
         if method == Method::POST {
-            d.delegate_posts.push(path.clone());
-            if d.mode == "refused" {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    "{\"nonFieldErrors\":[\"Signature is not valid\"]}",
-                )
-                    .into_response();
-            }
             let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            d.delegates.push((slug, body));
+            d.delegate_posts.push(body.clone());
+            if d.mode == "refused" {
+                return detail(StatusCode::UNPROCESSABLE_ENTITY, "Signature is not valid");
+            }
+            let chain = body["chainId"].as_u64().expect("chainId is a JSON integer");
+            let safe: Address = body["safe"].as_str().unwrap().parse().unwrap();
+            let delegate: Address = body["delegate"].as_str().unwrap().parse().unwrap();
+            let delegator: Address = body["delegator"].as_str().unwrap().parse().unwrap();
+            if delegate == delegator {
+                return detail(StatusCode::UNPROCESSABLE_ENTITY, "delegate equal to the delegator");
+            }
+            // As the service does: the signature is over the Queue Service domain
+            // with this body's chain and Safe, for this hour or the last.
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let signed = crate::onboard::proposer::delegate_candidates(
+                delegate,
+                chain,
+                safe,
+                now,
+                body["signature"].as_str().unwrap(),
+            )
+            .unwrap()
+            .iter()
+            .any(|(_, a)| *a == delegator);
+            if !signed {
+                return detail(StatusCode::UNPROCESSABLE_ENTITY, "Signature is not valid");
+            }
+            let row = serde_json::json!({"safe": body["safe"], "delegate": body["delegate"],
+                "delegator": body["delegator"], "label": body["label"], "chainId": chain.to_string()});
+            d.delegates.push(row);
+            if d.mode == "duplicate" {
+                // Already there (a copy): the row exists and the POST says 409.
+                return detail(StatusCode::CONFLICT, "Delegate already exists");
+            }
             return (StatusCode::CREATED, axum::Json(serde_json::json!({}))).into_response();
         }
         let safe = query_address(&uri, "safe");
         let delegate = query_address(&uri, "delegate");
+        let chain = query(&uri, "chainId");
+        assert!(chain.is_some(), "a chain-scoped read carries chainId: {uri}");
         let rows: Vec<serde_json::Value> = d
             .delegates
             .iter()
-            .filter(|(s, row)| {
-                *s == slug
-                    && row["safe"].as_str().and_then(|a| a.parse().ok()) == safe
+            .filter(|row| {
+                row["safe"].as_str().and_then(|a| a.parse().ok()) == safe
                     && row["delegate"].as_str().and_then(|a| a.parse().ok()) == delegate
+                    && row["chainId"].as_str() == chain.as_deref()
             })
-            .map(|(_, row)| {
-                serde_json::json!({"safe": row["safe"], "delegate": row["delegate"], "delegator": row["delegator"], "label": row["label"]})
-            })
+            .cloned()
             .collect();
         return axum::Json(serde_json::json!({"count": rows.len(), "next": null, "previous": null, "results": rows}))
             .into_response();
     }
-    if path.ends_with("/multisig-transactions/") && path.contains("/v1/safes/") {
-        if method == Method::POST {
-            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            d.proposals.push((path.clone(), body));
-            return (StatusCode::CREATED, axum::Json(serde_json::json!({}))).into_response();
+    if path == "/queue/api/v1/multisig-transactions" && method == Method::POST {
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        for gone in ["sender", "signature", "contractTransactionHash"] {
+            assert!(body.get(gone).is_none(), "{gone} sent to the Queue Service: {body}");
         }
+        let Some(hash) = service_hash(&body) else {
+            return detail(StatusCode::UNPROCESSABLE_ENTITY, "malformed");
+        };
+        let sigs = body["signatures"].as_array().expect("signatures array");
+        assert_eq!(sigs.len(), 1, "one proposer signature: {body}");
+        let sig: alloy::primitives::Signature = sigs[0].as_str().unwrap().parse().unwrap();
+        let proposer = sig.recover_address_from_prehash(&hash).unwrap();
+        let chain = body["chainId"].as_u64().unwrap().to_string();
+        let allowed = proposer == owner().address()
+            || d.delegates.iter().any(|row| {
+                row["delegate"].as_str().and_then(|a| a.parse::<Address>().ok()) == Some(proposer)
+                    && row["delegator"].as_str().and_then(|a| a.parse::<Address>().ok())
+                        == Some(owner().address())
+                    && row["chainId"].as_str() == Some(chain.as_str())
+            });
+        if !allowed {
+            return detail(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Signer is not an owner or a delegate",
+            );
+        }
+        d.proposals.push((path.clone(), body, hash));
+        if d.mode == "duplicate" {
+            return detail(StatusCode::CONFLICT, "Transaction already exists");
+        }
+        return (
+            StatusCode::CREATED,
+            axum::Json(serde_json::json!({"safeTxHash": hash})),
+        )
+            .into_response();
+    }
+    if path.starts_with("/queue/api/v1/safes/") && path.ends_with("/multisig-transactions") {
+        assert!(query(&uri, "chainId").is_some(), "{uri}");
         return axum::Json(serde_json::json!({"count": 0, "next": null, "previous": null, "results": []}))
             .into_response();
     }
-    if let Some(rest) = path.split("/v1/multisig-transactions/").nth(1) {
-        let hash = rest.trim_end_matches('/').to_lowercase();
-        let found = d.proposals.iter().find(|(p, b)| {
-            slug_of(p) == slug
-                && b["contractTransactionHash"].as_str().map(str::to_lowercase) == Some(hash.clone())
-        });
+    if let Some(rest) = path.strip_prefix("/queue/api/v1/multisig-transactions/") {
+        let hash: B256 = rest.parse().unwrap();
+        let found = d.proposals.iter().find(|(_, _, h)| *h == hash);
         return match found {
-            Some((p, b)) => {
-                let safe = p.split("/v1/safes/").nth(1).unwrap().split('/').next().unwrap();
+            Some((_, b, h)) => {
                 let mut record = b.clone();
-                record["safe"] = serde_json::json!(safe);
-                record["safeTxHash"] = b["contractTransactionHash"].clone();
+                record.as_object_mut().unwrap().remove("signatures");
+                record["safeTxHash"] = serde_json::json!(h);
+                record["chainId"] = serde_json::json!(b["chainId"].as_u64().unwrap().to_string());
+                record["txHash"] = serde_json::Value::Null;
+                record["failed"] = serde_json::Value::Null;
+                record["confirmations"] = serde_json::json!([]);
                 axum::Json(record).into_response()
             }
-            None => (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({}))).into_response(),
+            None => detail(StatusCode::NOT_FOUND, "Not found"),
         };
     }
-    // `GET v1/safes/{safe}/`: indexed.
-    axum::Json(serde_json::json!({"address": "indexed"})).into_response()
+    // `GET /tx-service/{slug}/api/v1/safes/{safe}/`: indexed, with its threshold.
+    if path.starts_with("/tx-service/") && path.contains("/api/v1/safes/") && path.ends_with('/')
+        && path.matches('/').count() == 7
+    {
+        return axum::Json(serde_json::json!({"address": "indexed", "threshold": 1}))
+            .into_response();
+    }
+    d.strays.push(format!("{method} {path}"));
+    detail(StatusCode::NOT_FOUND, "removed")
 }
 
 fn rpc(path: &str, bytes: &Bytes) -> axum::response::Response {
@@ -301,15 +418,30 @@ async fn proposer_key_flow_probe() {
             .unwrap()
     };
 
+    let seed = |delegate: Address| {
+        let origin = origin.clone();
+        async move {
+            reqwest::Client::new()
+                .post(format!("{origin}/_test/seed_delegate"))
+                .json(&serde_json::json!({"safe": safe, "delegate": delegate,
+                    "delegator": owner().address(), "label": "copied", "chainId": "999"}))
+                .send()
+                .await
+                .unwrap();
+        }
+    };
+    let no_strays = |posted: &serde_json::Value| {
+        assert_eq!(
+            posted["strays"],
+            serde_json::json!([]),
+            "a removed Transaction Service path was called"
+        );
+    };
+
     if mode == "legacy" {
-        // A Safe approved earlier: the operator is its delegate.
-        let delegates_url = format!("{origin}/tx-service/hyper/api/v2/delegates/");
-        reqwest::Client::new()
-            .post(&delegates_url)
-            .json(&serde_json::json!({"safe": safe, "delegate": operator().address(), "delegator": owner().address(), "signature": "0x", "label": "Orbit operator"}))
-            .send()
-            .await
-            .unwrap();
+        // A Safe approved earlier: the operator is its delegate (copied over
+        // from the Transaction Service).
+        seed(operator().address()).await;
         // The approval is shown (the key is created), but never submitted.
         let shown = answer(
             &svc.present_proposer_registration(Parameters(PresentProposerRegistrationArgs {
@@ -337,12 +469,47 @@ async fn proposer_key_flow_probe() {
         let posted = log().await;
         let proposals = posted["proposals"].as_array().unwrap();
         assert_eq!(proposals.len(), 1, "{posted}");
-        let sender: Address = proposals[0]["body"]["sender"]
+        let sig: alloy::primitives::Signature = proposals[0]["body"]["signatures"][0]
             .as_str()
             .unwrap()
             .parse()
             .unwrap();
-        assert_eq!(sender, operator().address(), "the working operator route");
+        assert_eq!(
+            sig.recover_address_from_prehash(&hyper_digest).unwrap(),
+            operator().address(),
+            "the working operator route"
+        );
+        no_strays(&posted);
+        return;
+    }
+
+    if mode == "carried" {
+        // The owner approved the key on the Transaction Service, and Safe copied
+        // it over: the key exists here, the approval is listed, nothing is asked.
+        let key = crate::onboard::proposer_key::load_or_create(&state, 999, safe)
+            .unwrap()
+            .address();
+        seed(key).await;
+        let v = answer(
+            &svc.present_proposer_registration(Parameters(PresentProposerRegistrationArgs {
+                machine: Some("hyperevm-safe".into()),
+            }))
+            .await
+            .unwrap(),
+        );
+        assert_eq!(v["outcome"], "registered", "{v}");
+        assert_eq!(v["already_approved"], true, "{v}");
+        assert!(v.get("presentation_id").is_none(), "nothing to sign: {v}");
+        assert!(v.get("signing_link").is_none(), "nothing to sign: {v}");
+        assert_eq!(v["proposal"]["outcome"], "proposed", "{v}");
+        let posted = log().await;
+        assert_eq!(posted["delegate_posts"], serde_json::json!([]), "{posted}");
+        assert_eq!(posted["proposals"].as_array().unwrap().len(), 1, "{posted}");
+        assert_eq!(
+            crate::onboard::proposer_key::delegate_for(&state, 999, safe, operator().address()),
+            key
+        );
+        no_strays(&posted);
         return;
     }
 
@@ -365,13 +532,23 @@ async fn proposer_key_flow_probe() {
         .await
         .unwrap(),
     );
+    // What the owner signed is the Queue Service's typed data for this Safe.
+    assert_eq!(shown["typed_data"]["domain"]["name"], "Safe Queue Service");
+    assert_eq!(shown["typed_data"]["domain"]["chainId"], 999);
+    let named: Address = shown["typed_data"]["domain"]["safe"].as_str().unwrap().parse().unwrap();
+    assert_eq!(named, safe);
+    assert_eq!(shown["typed_data"]["message"]["action"], "add");
+    assert!(
+        shown["signing_link"].as_str().unwrap().contains("#v=2&kind=delegate&chain=999&"),
+        "{shown}"
+    );
     let posted = log().await;
+    no_strays(&posted);
     let delegate_posts = posted["delegate_posts"].as_array().unwrap();
     assert_eq!(delegate_posts.len(), 1, "{posted}");
-    assert!(
-        delegate_posts[0].as_str().unwrap().contains("/tx-service/hyper/"),
-        "{posted}"
-    );
+    assert_eq!(delegate_posts[0]["chainId"], 999, "one-chain scope: {posted}");
+    let delegator: Address = delegate_posts[0]["delegator"].as_str().unwrap().parse().unwrap();
+    assert_eq!(delegator, owner().address());
     let proposals = posted["proposals"].as_array().unwrap();
 
     if mode == "refused" {
@@ -414,18 +591,16 @@ async fn proposer_key_flow_probe() {
     assert_eq!(v["primary_action"]["url"], queue.as_str(), "{v}");
     assert_eq!(proposals.len(), 1, "{posted}");
     let proposal = &proposals[0];
-    assert!(
-        proposal["path"].as_str().unwrap().starts_with("/tx-service/hyper/"),
-        "{posted}"
-    );
+    assert_eq!(proposal["path"], "/queue/api/v1/multisig-transactions", "{posted}");
     let body = &proposal["body"];
-    let hash: B256 = body["contractTransactionHash"].as_str().unwrap().parse().unwrap();
-    assert_eq!(hash, hyper_digest);
-    let sender: Address = body["sender"].as_str().unwrap().parse().unwrap();
+    assert_eq!(body["chainId"], 999, "{body}");
+    let named: Address = body["safe"].as_str().unwrap().parse().unwrap();
+    assert_eq!(named, safe);
+    let sig: alloy::primitives::Signature =
+        body["signatures"][0].as_str().unwrap().parse().unwrap();
+    let sender = sig.recover_address_from_prehash(&hyper_digest).unwrap();
     assert_eq!(sender, key, "the proposer key proposes, not the operator");
     assert_ne!(sender, operator().address());
-    let sig: alloy::primitives::Signature = body["signature"].as_str().unwrap().parse().unwrap();
-    assert_eq!(sig.recover_address_from_prehash(&hyper_digest).unwrap(), key);
     // The receipt and the key's approval belong to HyperEVM alone.
     let store = crate::onboard::quick_setup::Store::new(state.join("quick-setup"));
     let receipt = store

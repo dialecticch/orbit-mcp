@@ -740,6 +740,7 @@ where
                     match super::executor::perform_proposer_registration(
                         signer,
                         &super::service_reads::Client::for_state(store.state_dir()),
+                        store.state_dir(),
                         req.chain_name,
                         req.chain_id,
                         req.operator,
@@ -751,8 +752,10 @@ where
                     {
                         Ok(r) => {
                             lines.push(format!(
-                                "the operator {} is registered as a proposer (tx-service \
-                                 delegate) for {safe}, and the service lists it",
+                                "Orbit's proposal key {} is registered as a proposer (Safe \
+                                 service delegate, approved by the operator {}) for {safe}, and \
+                                 the service lists it",
+                                r.actual.map(|a| a.to_string()).unwrap_or_default(),
                                 req.operator
                             ));
                             Ok(Some(r))

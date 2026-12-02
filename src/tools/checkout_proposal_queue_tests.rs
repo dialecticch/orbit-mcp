@@ -8,8 +8,8 @@ use super::*;
 fn the_proposal_carries_the_reviewed_digest_and_nonce() {
     let t = reviewed_target();
     let tx = batch_show::safe_tx(&t.preimage).unwrap();
-    let p = propose::proposal_for(t.safe, t.chain_id, &tx, Address::ZERO, "0x".into());
-    assert_eq!(p.contract_transaction_hash, t.safe_tx_hash);
+    let p = propose::proposal_for(t.safe, t.chain_id, &tx, "0x".into());
+    assert_eq!(p.safe_tx_hash, t.safe_tx_hash);
     assert_eq!(p.nonce, t.preimage.nonce.to_string());
     assert_eq!(batch_show::digest(&t.preimage).unwrap(), t.safe_tx_hash);
 }

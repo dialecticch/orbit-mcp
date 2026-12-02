@@ -1,18 +1,30 @@
-//! `PROPOSER_SET`: the operator registers itself as tx-service delegate while
-//! still sole owner. The EIP-712 domain has no `verifyingContract`. Indexing is
-//! checked first; an unindexed Safe is not signed against.
+//! `PROPOSER_SET` and the owner's approval of Orbit's propose-only key, on Safe's
+//! Queue Service (`{host}/queue/api/v1/delegates`). The EIP-712 domain carries
+//! `name`, `version`, `chainId` and the Safe (`safe`), never `verifyingContract`.
+//! Indexing is checked first; an unindexed Safe is not signed against.
+//!
+//! One host (`ORBIT_TX_SERVICE_URL`) serves both of Safe's services: the Queue
+//! Service for delegates and proposals, the Transaction Service only for the
+//! Safe-details read. The URL and the typed data live in this one module, so
+//! they cannot drift apart.
 
-use alloy::primitives::{Address, B256, U256};
-use alloy::sol_types::{Eip712Domain, SolStruct};
+use alloy::primitives::{Address, B256, U256, keccak256};
+use alloy::sol_types::{SolStruct, SolValue};
 use serde::{Deserialize, Serialize};
 
-/// EIP-712 domain `name`, from the service source.
-pub const DELEGATE_DOMAIN_NAME: &str = "Safe Transaction Service";
-/// EIP-712 domain `version`, from the service source.
+/// EIP-712 domain `name` of Safe's Queue Service.
+pub const DELEGATE_DOMAIN_NAME: &str = "Safe Queue Service";
+/// EIP-712 domain `version`.
 pub const DELEGATE_DOMAIN_VERSION: &str = "1.0";
+/// The domain type. `safe` is not a standard EIP-712 domain field, so the
+/// separator is built here by hand rather than with alloy's `Eip712Domain`.
+pub const DELEGATE_DOMAIN_TYPE: &str =
+    "EIP712Domain(string name,string version,uint256 chainId,address safe)";
+/// The message's `action` for a new delegate (`POST`). `edit` and `delete` are
+/// never signed by Orbit.
+pub const DELEGATE_ACTION_ADD: &str = "add";
 
-/// The TOTP step, in seconds (`totp_tx` in the service's
-/// `TemporarySignatureHelper.calculate_totp`).
+/// The TOTP step, in seconds: the service's hour counter (`time // 3600`).
 pub const TOTP_INTERVAL_SECS: u64 = 3600;
 
 alloy::sol! {
@@ -22,6 +34,7 @@ alloy::sol! {
     struct Delegate {
         address delegateAddress;
         uint256 totp;
+        string action;
     }
 }
 
@@ -32,45 +45,72 @@ pub fn delegate_totp(unix_seconds: u64) -> u64 {
     unix_seconds / TOTP_INTERVAL_SECS
 }
 
-/// The hash the delegator signs.
-///
-/// The domain is `{name, version, chainId}`, with no `verifyingContract`.
-pub fn delegate_signing_hash(delegate: Address, chain_id: u64, totp: u64) -> B256 {
-    let domain = Eip712Domain::new(
-        Some(std::borrow::Cow::Borrowed(DELEGATE_DOMAIN_NAME)),
-        Some(std::borrow::Cow::Borrowed(DELEGATE_DOMAIN_VERSION)),
-        Some(U256::from(chain_id)),
-        None, // verifying_contract — absent in the service's payload
-        None, // salt
-    );
-    Delegate {
-        delegateAddress: delegate,
-        totp: U256::from(totp),
-    }
-    .eip712_signing_hash(&domain)
+/// The domain separator of `{name, version, chainId, safe}`.
+pub fn delegate_domain_separator(chain_id: u64, safe: Address) -> B256 {
+    keccak256(
+        (
+            keccak256(DELEGATE_DOMAIN_TYPE.as_bytes()),
+            keccak256(DELEGATE_DOMAIN_NAME.as_bytes()),
+            keccak256(DELEGATE_DOMAIN_VERSION.as_bytes()),
+            U256::from(chain_id),
+            safe,
+        )
+            .abi_encode(),
+    )
 }
 
-/// The tx-service chain slugs (`eth`, `base`); `mainnet` and `ethereum` do not exist.
+/// The hash the delegator signs: `Delegate{delegateAddress, totp, action: "add"}`
+/// under the Queue Service domain for this one Safe on this one chain.
+pub fn delegate_signing_hash(delegate: Address, chain_id: u64, safe: Address, totp: u64) -> B256 {
+    let message = Delegate {
+        delegateAddress: delegate,
+        totp: U256::from(totp),
+        action: DELEGATE_ACTION_ADD.to_string(),
+    };
+    let mut buf = Vec::with_capacity(66);
+    buf.extend_from_slice(&[0x19, 0x01]);
+    buf.extend_from_slice(delegate_domain_separator(chain_id, safe).as_slice());
+    buf.extend_from_slice(message.eip712_hash_struct().as_slice());
+    keccak256(buf)
+}
+
+/// The Safe-service chain slugs (`eth`, `base`); `mainnet` and `ethereum` do not exist.
+/// A slug also means "Safe's services are verified on this network"; the Queue
+/// Service itself takes only the chain id.
 pub fn tx_service_slug(chain_id: u64) -> Option<&'static str> {
     makinax::ext::chains::tx_service_slug(chain_id)
 }
 
-/// The delegate endpoint on the unified `api.safe.global` host.
-///
-/// The per-chain host 308-redirects here, and some clients drop the body when
-/// following a redirect on POST.
+/// The Queue Service base, `{host}/queue/api/v1`, on a network whose Safe
+/// services are verified. Every proposal, pending read and delegate call goes
+/// here.
+pub fn queue_base(chain_id: u64) -> Option<String> {
+    queue_base_on(&tx_service_host(), chain_id)
+}
+
+/// [`queue_base`] against a named host, so the override is testable without
+/// mutating process-global env.
+pub fn queue_base_on(host: &str, chain_id: u64) -> Option<String> {
+    tx_service_slug(chain_id).map(|_| format!("{host}/queue/api/v1"))
+}
+
+/// The Transaction Service's Safe-details read, the one call that stays there:
+/// `{host}/tx-service/{slug}/api/v1/safes/{safe}/` (indexing and the threshold).
+pub fn safe_details_url_on(host: &str, chain_id: u64, safe: Address) -> Option<String> {
+    tx_service_slug(chain_id).map(|slug| format!("{host}/tx-service/{slug}/api/v1/safes/{safe}/"))
+}
+
+/// The delegate endpoint on the Queue Service.
 pub fn delegates_url(chain_id: u64) -> Option<String> {
     delegates_url_on(&tx_service_host(), chain_id)
 }
 
-/// [`delegates_url`] against a named host, so the override is testable without
-/// mutating process-global env.
 fn delegates_url_on(host: &str, chain_id: u64) -> Option<String> {
-    tx_service_slug(chain_id).map(|slug| format!("{host}/tx-service/{slug}/api/v2/delegates/"))
+    queue_base_on(host, chain_id).map(|base| format!("{base}/delegates"))
 }
 
-/// The tx-service host: `https://api.safe.global` unless `ORBIT_TX_SERVICE_URL`
-/// overrides it.
+/// The Safe API host: `https://api.safe.global` unless `ORBIT_TX_SERVICE_URL`
+/// overrides it. Both services hang off it, so one override moves both.
 ///
 /// An env override rather than a config field, so a stale config line cannot
 /// redirect real proposals. Read per call; trailing slashes are trimmed.
@@ -97,18 +137,27 @@ pub fn owner_redelegate_instruction() -> &'static str {
      they paste back. Then propose_reviewed_batch. No Safe Sign message."
 }
 
-/// Wallet-shaped EIP-712 typed data for the delegate registration, for signing off-device.
-pub fn delegate_typed_data(delegate: Address, chain_id: u64, totp: u64) -> serde_json::Value {
+/// Wallet-shaped EIP-712 typed data for the delegate registration, for signing
+/// off-device. The domain type list is explicit: a wallet library that infers
+/// it drops the non-standard `safe` field and signs another message.
+pub fn delegate_typed_data(
+    delegate: Address,
+    chain_id: u64,
+    safe: Address,
+    totp: u64,
+) -> serde_json::Value {
     serde_json::json!({
         "types": {
             "EIP712Domain": [
                 {"name": "name", "type": "string"},
                 {"name": "version", "type": "string"},
-                {"name": "chainId", "type": "uint256"}
+                {"name": "chainId", "type": "uint256"},
+                {"name": "safe", "type": "address"}
             ],
             "Delegate": [
                 {"name": "delegateAddress", "type": "address"},
-                {"name": "totp", "type": "uint256"}
+                {"name": "totp", "type": "uint256"},
+                {"name": "action", "type": "string"}
             ]
         },
         "primaryType": "Delegate",
@@ -116,10 +165,12 @@ pub fn delegate_typed_data(delegate: Address, chain_id: u64, totp: u64) -> serde
             "name": DELEGATE_DOMAIN_NAME,
             "version": DELEGATE_DOMAIN_VERSION,
             "chainId": chain_id,
+            "safe": safe.to_checksum(None),
         },
         "message": {
             "delegateAddress": delegate.to_checksum(None),
             "totp": totp.to_string(),
+            "action": DELEGATE_ACTION_ADD,
         }
     })
 }
@@ -129,6 +180,7 @@ pub fn delegate_typed_data(delegate: Address, chain_id: u64, totp: u64) -> serde
 pub fn recover_delegator(
     delegate: Address,
     chain_id: u64,
+    safe: Address,
     totp: u64,
     signature_hex: &str,
 ) -> Result<Address, String> {
@@ -139,13 +191,13 @@ pub fn recover_delegator(
     }
     if raw[64] != 27 && raw[64] != 28 {
         return Err(format!(
-            "signature v is {} — the tx-service wants EIP-712 v=27/28, not eth_sign 31/32",
+            "signature v is {} — the Safe service wants EIP-712 v=27/28, not eth_sign 31/32",
             raw[64]
         ));
     }
     let parsed = alloy::primitives::Signature::try_from(raw.as_slice())
         .map_err(|e| format!("signature could not be parsed: {e}"))?;
-    let hash = delegate_signing_hash(delegate, chain_id, totp);
+    let hash = delegate_signing_hash(delegate, chain_id, safe, totp);
     parsed
         .recover_address_from_prehash(&hash)
         .map_err(|e| format!("signature does not recover over the delegate hash: {e}"))
@@ -156,6 +208,7 @@ pub fn recover_delegator(
 pub fn delegate_candidates(
     delegate: Address,
     chain_id: u64,
+    safe: Address,
     now_unix: u64,
     signature_hex: &str,
 ) -> Result<Vec<(u64, Address)>, String> {
@@ -164,18 +217,22 @@ pub fn delegate_candidates(
     for totp in [now, now.saturating_sub(1)] {
         out.push((
             totp,
-            recover_delegator(delegate, chain_id, totp, signature_hex)?,
+            recover_delegator(delegate, chain_id, safe, totp, signature_hex)?,
         ));
     }
     Ok(out)
 }
 
-/// The POST body for `v2/delegates/`.
+/// The POST body for the Queue Service's `delegates`.
 ///
-/// `safe` is always sent: a delegate registered without it applies to every Safe
-/// the delegator owns. Addresses are serialized EIP-55 via `onboard::wire`.
+/// `safe` and `chainId` are always sent: without `safe` the delegate applies to
+/// every Safe the delegator owns, and without `chainId` to every chain. Both
+/// must equal the signed domain's. Addresses are serialized EIP-55 via
+/// `onboard::wire`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DelegateRegistration {
+    #[serde(rename = "chainId")]
+    pub chain_id: u64,
     #[serde(serialize_with = "crate::onboard::wire::checksummed")]
     pub safe: Address,
     #[serde(serialize_with = "crate::onboard::wire::checksummed")]
@@ -190,7 +247,7 @@ pub struct DelegateRegistration {
 /// What the service said, classified, separate from the HTTP call so it is testable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProposerRegistration {
-    /// The service accepted it.
+    /// The service accepted it, or already held it (409, read back).
     Registered,
     /// The Safe exists on chain but the service has not indexed it yet.
     ///
@@ -203,10 +260,29 @@ pub enum ProposerRegistration {
     Unreachable(String),
 }
 
-/// Classify a response from `POST v2/delegates/`.
+/// The Queue Service's "this Safe is not known on this chain" (a 422 with a
+/// string `detail`): a wait, like the Transaction Service's indexing lag.
+pub(crate) fn not_on_chain_yet(body: &str) -> bool {
+    body.contains("does not exist on the selected chain")
+}
+
+/// A 422 whose `detail` is a list of field errors: Orbit sent a malformed
+/// request. Never the owner's to fix.
+pub(crate) fn malformed_request(status: u16, body: &str) -> bool {
+    status == 422
+        && serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .is_some_and(|v| v.get("detail").is_some_and(serde_json::Value::is_array))
+}
+
+/// Classify a response from `POST queue/api/v1/delegates`.
 ///
-/// Matches service message fragments: "does not exist or it's still not indexed",
-/// "No valid signature found for signer", "Signature is not valid".
+/// On status, plus the `detail` shape: 2xx registered; 409 means a delegate
+/// already exists for this scope, which only the caller's read-back can turn
+/// into [`ProposerRegistration::Registered`] (here it is not yet known);
+/// 422 "does not exist on the selected chain" waits; any other 4xx (422 is a
+/// signature or authorization refusal) is refused; 5xx (503: Safe or chain
+/// information unavailable) is unreachable.
 pub fn classify_registration(status: u16, body: &str) -> ProposerRegistration {
     if super::service_reads::monthly_quota_exceeded(status, body) {
         return ProposerRegistration::Unreachable(
@@ -219,16 +295,21 @@ pub fn classify_registration(status: u16, body: &str) -> ProposerRegistration {
     if (200..300).contains(&status) {
         return ProposerRegistration::Registered;
     }
-
-    // The indexing precondition is checked before the signature, so it can mask
+    if status == 409 {
+        return ProposerRegistration::Unreachable(format!(
+            "{}409: the service already holds a delegate for this Safe and network; it is read \
+             back before anything is said",
+            super::service_reads::SERVICE_ERROR_PREFIX
+        ));
+    }
+    // The chain precondition is checked before the signature, so it can mask
     // a bad signature; the next attempt checks it.
-    if body.contains("still not indexed") || body.contains("does not exist") {
+    if (400..500).contains(&status) && not_on_chain_yet(body) {
         return ProposerRegistration::NotIndexedYet(format!(
             "the tx-service has not indexed this Safe yet, so it cannot accept a delegate for it \
              — this is a wait, not a refusal: {body}"
         ));
     }
-
     match status {
         400..=499 => ProposerRegistration::Refused(body.to_string()),
         _ => {
@@ -247,45 +328,71 @@ mod tests {
     use alloy::primitives::address;
 
     const DELEGATE: Address = address!("70997970C51812dc3A010C7d01b50e0d17dc79C8");
+    const SAFE: Address = address!("03c7FcC12684F805bF6ed3116aF5Dbb10d154658");
 
-    /// The signing hash against a vector computed by hand from the EIP-712 spec
-    /// (typehash, domain separator, struct hash, `0x1901`), independent of alloy.
+    /// The signing hash against a vector computed outside Rust (Foundry's `cast
+    /// keccak` and `cast abi-encode` over the type strings), independent of alloy.
     #[test]
     fn the_signing_hash_matches_a_hand_computed_vector() {
-        // domain separator 0x29071bbd15c6327e764c009e8aca590055e2ba3968fc306b6778ea90d0538a28
-        // struct hash 0x34d58141b49bf1b5d338e07d54afb464860ec392c6bcef5b1206eb9b15926234
-        let expected: B256 = "0x79b06bdc95e0e7bba65b095e44aa7a2aea3941446002040075c8c2bb98156fcf"
+        assert_eq!(
+            delegate_domain_separator(8453, SAFE),
+            "0x64e885134e81a2ab9c84e793cdda5312313f207204fa9d443c81e763cdf525b5"
+                .parse::<B256>()
+                .unwrap()
+        );
+        assert_eq!(
+            Delegate {
+                delegateAddress: DELEGATE,
+                totp: U256::from(496_385u64),
+                action: "add".into(),
+            }
+            .eip712_hash_struct(),
+            "0x91cac10d5b089782472f66f24711811ddb555c731ac2815ed95543c83eb7994b"
+                .parse::<B256>()
+                .unwrap()
+        );
+        let expected: B256 = "0x6a6c5a61fb2986e66c5369342243b6ebf5127b8d3bebf5a4a471d39c0ba5d2f4"
             .parse()
             .unwrap();
-        assert_eq!(delegate_signing_hash(DELEGATE, 8453, 496_385), expected);
-    }
-
-    /// A `verifyingContract` in the domain yields a well-formed signature over a
-    /// different message, which the service rejects.
-    #[test]
-    fn adding_a_verifying_contract_changes_the_hash() {
-        let with_contract = Delegate {
-            delegateAddress: DELEGATE,
-            totp: U256::from(496_385u64),
-        }
-        .eip712_signing_hash(&Eip712Domain::new(
-            Some(std::borrow::Cow::Borrowed(DELEGATE_DOMAIN_NAME)),
-            Some(std::borrow::Cow::Borrowed(DELEGATE_DOMAIN_VERSION)),
-            Some(U256::from(8453u64)),
-            Some(address!("0000000000000000000000000000000000000001")),
-            None,
-        ));
-        assert_ne!(
-            with_contract,
-            delegate_signing_hash(DELEGATE, 8453, 496_385)
+        assert_eq!(
+            delegate_signing_hash(DELEGATE, 8453, SAFE, 496_385),
+            expected
         );
     }
 
+    /// The Transaction Service's domain (no `safe`, its own name) yields a
+    /// well-formed signature over a different message, which the Queue Service
+    /// rejects: never built here.
     #[test]
-    fn the_hash_is_bound_to_the_chain_and_to_the_interval() {
-        let base = delegate_signing_hash(DELEGATE, 8453, 496_385);
-        assert_ne!(base, delegate_signing_hash(DELEGATE, 1, 496_385));
-        assert_ne!(base, delegate_signing_hash(DELEGATE, 8453, 496_386));
+    fn the_old_transaction_service_domain_is_a_different_message() {
+        let old = alloy::sol_types::Eip712Domain::new(
+            Some(std::borrow::Cow::Borrowed("Safe Transaction Service")),
+            Some(std::borrow::Cow::Borrowed("1.0")),
+            Some(U256::from(8453u64)),
+            None,
+            None,
+        );
+        let msg = Delegate {
+            delegateAddress: DELEGATE,
+            totp: U256::from(496_385u64),
+            action: "add".into(),
+        };
+        assert_ne!(
+            msg.eip712_signing_hash(&old),
+            delegate_signing_hash(DELEGATE, 8453, SAFE, 496_385)
+        );
+        assert_eq!(DELEGATE_DOMAIN_NAME, "Safe Queue Service");
+    }
+
+    #[test]
+    fn the_hash_is_bound_to_the_chain_the_safe_and_the_interval() {
+        let base = delegate_signing_hash(DELEGATE, 8453, SAFE, 496_385);
+        assert_ne!(base, delegate_signing_hash(DELEGATE, 1, SAFE, 496_385));
+        assert_ne!(base, delegate_signing_hash(DELEGATE, 8453, SAFE, 496_386));
+        assert_ne!(
+            base,
+            delegate_signing_hash(DELEGATE, 8453, Address::repeat_byte(1), 496_385)
+        );
     }
 
     /// The service also accepts the previous interval, so the validity window is one
@@ -299,23 +406,22 @@ mod tests {
     }
 
     /// The resolution rule and the override's reach, tested purely without touching
-    /// process env.
+    /// process env. One host serves both services.
     #[test]
     fn the_host_override_resolution_rule_and_its_reach() {
-        // An absent override is the default URL byte for byte.
         assert_eq!(host_from(None), "https://api.safe.global");
         assert_eq!(host_from(Some("  ".into())), "https://api.safe.global");
-
-        // Trailing slash trimmed.
         assert_eq!(
             host_from(Some("http://127.0.0.1:9999/".into())),
             "http://127.0.0.1:9999"
         );
-
-        // The override reaches the built URL.
         assert_eq!(
             delegates_url_on("http://127.0.0.1:9999", 8453).unwrap(),
-            "http://127.0.0.1:9999/tx-service/base/api/v2/delegates/"
+            "http://127.0.0.1:9999/queue/api/v1/delegates"
+        );
+        assert_eq!(
+            safe_details_url_on("http://127.0.0.1:9999", 8453, SAFE).unwrap(),
+            format!("http://127.0.0.1:9999/tx-service/base/api/v1/safes/{SAFE}/")
         );
     }
 
@@ -328,23 +434,39 @@ mod tests {
             None,
             "an unmeasured chain has no slug"
         );
+        assert_eq!(queue_base(137), None, "nor a Queue Service route");
         let url = delegates_url(8453).unwrap();
-        assert_eq!(
-            url,
-            "https://api.safe.global/tx-service/base/api/v2/delegates/"
-        );
-        assert!(
-            !url.contains("safe-transaction-base"),
-            "the per-chain host 308-redirects here; not relying on the redirect is the point"
-        );
+        assert_eq!(url, "https://api.safe.global/queue/api/v1/delegates");
     }
 
-    /// An unindexed Safe is a wait.
+    /// The Transaction Service's delegate and proposal paths are gone for good:
+    /// no URL this module builds points at them.
+    #[test]
+    fn no_built_url_reaches_a_removed_transaction_service_path() {
+        for chain in [1u64, 8453, 999] {
+            for url in [
+                delegates_url_on("https://api.safe.global", chain).unwrap(),
+                queue_base_on("https://api.safe.global", chain).unwrap(),
+            ] {
+                assert!(!url.contains("/tx-service/"), "{url}");
+                assert!(
+                    url.starts_with("https://api.safe.global/queue/api/v1"),
+                    "{url}"
+                );
+            }
+            let details = safe_details_url_on("https://api.safe.global", chain, SAFE).unwrap();
+            assert!(
+                details.ends_with(&format!("/api/v1/safes/{SAFE}/")),
+                "{details}"
+            );
+        }
+    }
+
+    /// An unknown Safe on this chain is a wait.
     #[test]
     fn an_unindexed_safe_is_a_wait_and_not_a_refusal() {
-        let body =
-            "{\"nonFieldErrors\":[\"Safe=0xAC56 does not exist or it's still not indexed\"]}";
-        match classify_registration(400, body) {
+        let body = r#"{"detail":"Safe 0xAC56 does not exist on the selected chain"}"#;
+        match classify_registration(422, body) {
             ProposerRegistration::NotIndexedYet(why) => {
                 assert!(why.contains("wait"), "{why}")
             }
@@ -354,10 +476,36 @@ mod tests {
 
     #[test]
     fn a_bad_signature_is_a_refusal_not_a_wait() {
-        let body = "{\"nonFieldErrors\":[\"No valid signature found for signer=0x70997970\"]}";
+        for body in [
+            r#"{"detail":"Signature is not valid"}"#,
+            r#"{"detail":"delegate equal to the delegator"}"#,
+            r#"{"detail":[{"loc":["body","chainId"],"msg":"field required","type":"missing"}]}"#,
+        ] {
+            assert!(
+                matches!(
+                    classify_registration(422, body),
+                    ProposerRegistration::Refused(_)
+                ),
+                "{body}"
+            );
+        }
+        assert!(malformed_request(
+            422,
+            r#"{"detail":[{"loc":["body"],"msg":"x","type":"y"}]}"#
+        ));
+        assert!(!malformed_request(
+            422,
+            r#"{"detail":"Signature is not valid"}"#
+        ));
+    }
+
+    /// A 409 alone is never "registered" nor "refused": the caller reads the
+    /// row back first.
+    #[test]
+    fn a_duplicate_is_neither_registered_nor_refused_before_the_read_back() {
         assert!(matches!(
-            classify_registration(400, body),
-            ProposerRegistration::Refused(_)
+            classify_registration(409, r#"{"detail":"Delegate already exists"}"#),
+            ProposerRegistration::Unreachable(_)
         ));
     }
 
@@ -365,7 +513,7 @@ mod tests {
     fn a_server_error_is_unreachable_rather_than_a_refusal() {
         // 5xx must not read as "the service said no" — the remedy is to retry.
         assert!(matches!(
-            classify_registration(503, "upstream unavailable"),
+            classify_registration(503, "Chain 8453 not found"),
             ProposerRegistration::Unreachable(_)
         ));
     }
@@ -381,31 +529,44 @@ mod tests {
             let owner = owner.clone();
             async move {
                 let sig = owner
-                    .sign_hash(&delegate_signing_hash(delegate, 8453, totp))
+                    .sign_hash(&delegate_signing_hash(delegate, 8453, SAFE, totp))
                     .await
                     .unwrap();
                 format!("0x{}", alloy::hex::encode(sig.as_bytes()))
             }
         };
-        let previous = delegate_candidates(delegate, 8453, now, &sign_at(489_999).await).unwrap();
+        let previous =
+            delegate_candidates(delegate, 8453, SAFE, now, &sign_at(489_999).await).unwrap();
         assert_eq!(previous.len(), 2);
         assert!(
             previous
                 .iter()
                 .any(|(t, a)| *t == 489_999 && *a == owner.address())
         );
-        let current = delegate_candidates(delegate, 8453, now, &sign_at(490_000).await).unwrap();
+        let current =
+            delegate_candidates(delegate, 8453, SAFE, now, &sign_at(490_000).await).unwrap();
         assert_eq!(
             current[0],
             (490_000, owner.address()),
             "current hour is tried first"
         );
-        let stale = delegate_candidates(delegate, 8453, now, &sign_at(489_998).await).unwrap();
+        let stale =
+            delegate_candidates(delegate, 8453, SAFE, now, &sign_at(489_998).await).unwrap();
         assert!(
             !stale.iter().any(|(_, a)| *a == owner.address()),
             "two hours back never recovers to the owner"
         );
-        assert!(delegate_candidates(delegate, 8453, now, "0x1234").is_err());
+        // Signed for another Safe: never this Safe's owner.
+        let other = delegate_candidates(
+            delegate,
+            8453,
+            Address::repeat_byte(1),
+            now,
+            &sign_at(490_000).await,
+        )
+        .unwrap();
+        assert!(!other.iter().any(|(_, a)| *a == owner.address()));
+        assert!(delegate_candidates(delegate, 8453, SAFE, now, "0x1234").is_err());
     }
 
     #[test]
@@ -512,7 +673,7 @@ pub fn classify_delegate_list(status: u16, body: &str) -> DelegatePresence {
     }
 }
 
-/// Ask the tx-service whether `delegate` is registered for `safe`.
+/// Ask the Queue Service whether `delegate` is registered for `safe` on `chain_id`.
 ///
 /// The transport half. Every failure is [`DelegatePresence::Unasked`].
 pub async fn delegate_is_registered(
@@ -527,7 +688,7 @@ pub async fn delegate_is_registered(
              cannot be asked for — this is 'not asked', not 'not registered'"
         ));
     };
-    let url = format!("{base}?safe={safe}&delegate={delegate}");
+    let url = format!("{base}?safe={safe}&delegate={delegate}&chainId={chain_id}");
     match super::service_reads::get(http, &url).await {
         Ok(resp) => classify_delegate_list(resp.status, &resp.body),
         Err(e) => {
@@ -560,7 +721,8 @@ pub async fn delegate_is_registered_by_current_owner<P: alloy::providers::Provid
             owners: None,
         };
     };
-    let url = format!("{base}?safe={safe}&delegate={delegate}&limit=100&offset=0");
+    let url =
+        format!("{base}?safe={safe}&delegate={delegate}&chainId={chain_id}&limit=100&offset=0");
     current_owner_presence(provider, http, chain_id, safe, delegate, &url).await
 }
 
@@ -614,7 +776,7 @@ async fn current_owner_presence<P: alloy::providers::Provider + Clone>(
             };
         }
     };
-    let page = parse_delegate_page(answer.status, &answer.body, safe, 0);
+    let page = parse_delegate_page(answer.status, &answer.body, safe, chain_id, 0);
     if page.status != "observed" || !page.complete {
         return unknown(
             page.reason
@@ -690,14 +852,32 @@ impl DelegatePage {
     }
 }
 
-fn parse_delegate_page(status: u16, body: &str, safe: Address, offset: usize) -> DelegatePage {
-    parse_scoped_delegate_page(status, body, safe, offset, None)
+fn parse_delegate_page(
+    status: u16,
+    body: &str,
+    safe: Address,
+    chain_id: u64,
+    offset: usize,
+) -> DelegatePage {
+    parse_scoped_delegate_page(status, body, safe, chain_id, offset, None)
+}
+
+/// A row's `chainId`: `None` for an all-chains delegate (null) or a row that
+/// does not say, `Some(id)` otherwise. The Queue Service sends a decimal string.
+fn row_chain(row: &serde_json::Value) -> Result<Option<u64>, ()> {
+    match row.get("chainId") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => s.parse().map(Some).map_err(|_| ()),
+        Some(serde_json::Value::Number(n)) => n.as_u64().map(Some).ok_or(()),
+        Some(_) => Err(()),
+    }
 }
 
 fn parse_scoped_delegate_page(
     status: u16,
     body: &str,
     safe: Address,
+    chain_id: u64,
     offset: usize,
     owner: Option<Address>,
 ) -> DelegatePage {
@@ -753,6 +933,19 @@ fn parse_scoped_delegate_page(
         };
         if owner.is_some_and(|expected| expected != delegator) {
             return bad();
+        }
+        // A per-owner read is asked without `chainId` (a chain filter would hide
+        // all-chain delegates), so another chain's row is skipped there. A read
+        // asked for this chain that answers another is not this answer.
+        match row_chain(row) {
+            Err(()) => return bad(),
+            Ok(Some(other)) if other != chain_id => {
+                if owner.is_some() {
+                    continue;
+                }
+                return bad();
+            }
+            Ok(_) => {}
         }
         // Delegator queries also return other Safes: never expose those rows.
         if row_safe.is_some_and(|value| value != safe) {
@@ -813,9 +1006,9 @@ pub async fn delegate_page(
             offset,
         );
     };
-    let url = format!("{base}?safe={safe}&limit=100&offset={offset}");
+    let url = format!("{base}?safe={safe}&chainId={chain_id}&limit=100&offset={offset}");
     match super::service_reads::get(http, &url).await {
-        Ok(resp) => parse_delegate_page(resp.status, &resp.body, safe, offset),
+        Ok(resp) => parse_delegate_page(resp.status, &resp.body, safe, chain_id, offset),
         Err(_) => DelegatePage::unknown(
             "Safe service is unavailable; proposer status is unknown",
             offset,
@@ -825,6 +1018,8 @@ pub async fn delegate_page(
 
 /// Explicit per-owner query discovers global registrations excluded by the
 /// service's exact Safe filter. The caller verifies current owner membership.
+/// Asked without `chainId`: the service's chain filter drops all-chain rows, so
+/// rows are filtered here (null or this chain kept, other chains skipped).
 pub async fn delegate_page_for_owner(
     http: &impl super::service_reads::CredentialSource,
     chain_id: u64,
@@ -843,7 +1038,9 @@ pub async fn delegate_page_for_owner(
     };
     let url = format!("{base}?delegator={owner}&limit=100&offset={offset}");
     match super::service_reads::get(http, &url).await {
-        Ok(resp) => parse_scoped_delegate_page(resp.status, &resp.body, safe, offset, Some(owner)),
+        Ok(resp) => {
+            parse_scoped_delegate_page(resp.status, &resp.body, safe, chain_id, offset, Some(owner))
+        }
         Err(_) => DelegatePage::unknown(
             "Safe service is unavailable; proposer status is unknown",
             offset,
@@ -869,27 +1066,65 @@ mod settings_delegate_pages {
         let mut foreign = row();
         foreign["safe"] = serde_json::json!("0x4444444444444444444444444444444444444444");
         let body = serde_json::json!({"count":4,"next":null,"results":[row(),global.clone(),foreign,global]}).to_string();
-        let page = parse_scoped_delegate_page(200, &body, SAFE, 0, Some(owner));
+        let page = parse_scoped_delegate_page(200, &body, SAFE, 8453, 0, Some(owner));
         assert!(page.complete);
         assert_eq!(page.rows.len(), 2);
         assert!(page.rows.iter().any(|r| r.safe.is_none()));
         assert_eq!(
-            parse_scoped_delegate_page(200, &body, SAFE, 0, Some(SAFE)).status,
+            parse_scoped_delegate_page(200, &body, SAFE, 8453, 0, Some(SAFE)).status,
             "unknown"
         );
         let body = serde_json::json!({"count":2,"results":[{"safe":"0x4444444444444444444444444444444444444444","delegate":SAFE,"delegator":owner}]}).to_string();
-        let page = parse_scoped_delegate_page(200, &body, SAFE, 0, Some(owner));
+        let page = parse_scoped_delegate_page(200, &body, SAFE, 8453, 0, Some(owner));
         assert_eq!(page.next_offset, Some(1));
         assert!(page.rows.is_empty());
+    }
+    /// The per-owner read is asked without `chainId`: all-chain rows stay, another
+    /// chain's rows are dropped, and a chain-scoped read that answers another
+    /// chain is not an answer.
+    #[test]
+    fn owner_pages_keep_all_chain_rows_and_drop_other_chains() {
+        let owner: Address = "0x3333333333333333333333333333333333333333"
+            .parse()
+            .unwrap();
+        let mut here = row();
+        here["chainId"] = serde_json::json!("8453");
+        let mut every = row();
+        every["chainId"] = serde_json::Value::Null;
+        let mut there = row();
+        there["chainId"] = serde_json::json!("1");
+        let body =
+            serde_json::json!({"count":3,"next":null,"results":[here.clone(),every,there.clone()]})
+                .to_string();
+        let page = parse_scoped_delegate_page(200, &body, SAFE, 8453, 0, Some(owner));
+        assert_eq!(page.status, "observed");
+        assert_eq!(
+            page.rows.len(),
+            1,
+            "the two kept rows are the same pair: {:?}",
+            page.rows
+        );
+        let body = serde_json::json!({"count":1,"next":null,"results":[there]}).to_string();
+        assert!(
+            parse_scoped_delegate_page(200, &body, SAFE, 8453, 0, Some(owner))
+                .rows
+                .is_empty()
+        );
+        assert_eq!(
+            parse_delegate_page(200, &body, SAFE, 8453, 0).status,
+            "unknown"
+        );
+        let body = serde_json::json!({"count":1,"next":null,"results":[here]}).to_string();
+        assert!(parse_delegate_page(200, &body, SAFE, 8453, 0).complete);
     }
     #[test]
     fn complete_and_partial_are_distinct() {
         let body = serde_json::json!({"count":1,"next":null,"results":[row()]}).to_string();
-        assert!(parse_delegate_page(200, &body, SAFE, 0).complete);
+        assert!(parse_delegate_page(200, &body, SAFE, 8453, 0).complete);
         let body =
             serde_json::json!({"count":2,"next":"https://untrusted.invalid","results":[row()]})
                 .to_string();
-        let page = parse_delegate_page(200, &body, SAFE, 0);
+        let page = parse_delegate_page(200, &body, SAFE, 8453, 0);
         assert_eq!(page.next_offset, Some(1));
         assert!(!page.complete);
         assert!(
@@ -906,16 +1141,16 @@ mod settings_delegate_pages {
             serde_json::json!({"delegate":SAFE,"delegator":SAFE}),
         ] {
             let body = serde_json::json!({"count":1,"next":null,"results":[row]}).to_string();
-            let p = parse_delegate_page(200, &body, SAFE, 0);
+            let p = parse_delegate_page(200, &body, SAFE, 8453, 0);
             assert_eq!(p.status, "unknown");
             assert!(!p.complete);
         }
         assert_eq!(
-            parse_delegate_page(429, "Monthly quota exceeded", SAFE, 0).status,
+            parse_delegate_page(429, "Monthly quota exceeded", SAFE, 8453, 0).status,
             "unknown"
         );
         assert_eq!(
-            parse_delegate_page(200, r#"{"count":2,"results":[]}"#, SAFE, 0).status,
+            parse_delegate_page(200, r#"{"count":2,"results":[]}"#, SAFE, 8453, 0).status,
             "unknown"
         );
     }
@@ -972,6 +1207,8 @@ mod reading_the_delegate_list {
 ///
 /// `unix_seconds` is passed in rather than read from the clock. The signature is
 /// over [`delegate_signing_hash`], so `v` is 27/28, not the `eth_sign` 31/32.
+/// A key never delegates to itself: the Queue Service refuses that, and nothing
+/// is signed.
 pub async fn signed_registration<S: alloy::signers::Signer + Sync>(
     delegator: &S,
     safe: Address,
@@ -980,13 +1217,17 @@ pub async fn signed_registration<S: alloy::signers::Signer + Sync>(
     unix_seconds: u64,
     label: &str,
 ) -> Result<DelegateRegistration, String> {
+    if delegate == delegator.address() {
+        return Err(SELF_DELEGATION.into());
+    }
     let totp = delegate_totp(unix_seconds);
-    let hash = delegate_signing_hash(delegate, chain_id, totp);
+    let hash = delegate_signing_hash(delegate, chain_id, safe, totp);
     let signature = delegator
         .sign_hash(&hash)
         .await
         .map_err(|e| format!("could not sign the delegate registration: {e}"))?;
     Ok(DelegateRegistration {
+        chain_id,
         safe,
         delegate,
         delegator: delegator.address(),
@@ -995,21 +1236,44 @@ pub async fn signed_registration<S: alloy::signers::Signer + Sync>(
     })
 }
 
-/// Register the operator as a delegate via [`delegates_url`].
+/// Why a self-delegation is never signed nor sent.
+pub const SELF_DELEGATION: &str = "a key cannot be registered as its own proposer: Safe's \
+     service refuses a delegate equal to its delegator, so nothing was signed or sent";
+
+/// Register a delegate via [`delegates_url`].
 ///
 /// The verdict comes from [`classify_registration`]; a transport failure is
-/// [`ProposerRegistration::Unreachable`], never a refusal.
+/// [`ProposerRegistration::Unreachable`], never a refusal. A 409 (already held
+/// for this Safe and network) is read back: listed is
+/// [`ProposerRegistration::Registered`], anything else stays unknown.
 pub async fn register_delegate(
     http: &impl super::service_reads::CredentialSource,
     chain_id: u64,
     body: &DelegateRegistration,
 ) -> ProposerRegistration {
+    if body.delegate == body.delegator {
+        return ProposerRegistration::Refused(SELF_DELEGATION.into());
+    }
+    if body.chain_id != chain_id {
+        return ProposerRegistration::Refused(
+            "the registration was signed for another network; nothing was sent".into(),
+        );
+    }
     let Some(url) = delegates_url(chain_id) else {
         return ProposerRegistration::Unreachable(format!(
-            "no tx-service slug has been measured for chain {chain_id}"
+            "no Safe service has been verified for chain {chain_id}"
         ));
     };
-    match super::service_reads::post(http, &url, body).await {
+    let sent = super::service_reads::post(http, &url, body).await;
+    // Whatever it answered, a list read from before this write is stale.
+    super::service_reads::forget_reads(&url, &format!("delegate={}", body.delegate));
+    match sent {
+        Ok(resp) if resp.status == 409 => {
+            match delegate_is_registered(http, chain_id, body.safe, body.delegate).await {
+                DelegatePresence::Registered => ProposerRegistration::Registered,
+                _ => classify_registration(resp.status, &resp.body),
+            }
+        }
         Ok(resp) => classify_registration(resp.status, &resp.body),
         // A transport failure is the service not answering.
         Err(e) => ProposerRegistration::Unreachable(format!(
@@ -1037,6 +1301,7 @@ mod signing_the_registration {
             .unwrap();
 
         assert_eq!(body.delegator, signer.address());
+        assert_eq!(body.chain_id, 8453);
         let raw = alloy::hex::decode(body.signature.trim_start_matches("0x")).unwrap();
         assert_eq!(raw.len(), 65, "the service requires 65 bytes");
         assert!(
@@ -1047,7 +1312,7 @@ mod signing_the_registration {
         );
 
         let parsed = alloy::primitives::Signature::try_from(raw.as_slice()).unwrap();
-        let hash = delegate_signing_hash(delegate, 8453, delegate_totp(1_786_987_777));
+        let hash = delegate_signing_hash(delegate, 8453, safe, delegate_totp(1_786_987_777));
         assert_eq!(
             parsed.recover_address_from_prehash(&hash).unwrap(),
             signer.address(),
@@ -1057,6 +1322,7 @@ mod signing_the_registration {
             recover_delegator(
                 delegate,
                 8453,
+                safe,
                 delegate_totp(1_786_987_777),
                 &body.signature
             )
@@ -1065,18 +1331,50 @@ mod signing_the_registration {
         );
     }
 
-    /// The Safe is always sent. A registration without one makes the operator a
-    /// proposer for every Safe its delegator owns.
+    /// The Safe and the network are always sent. Without `safe` the key would
+    /// propose for every Safe its delegator owns; without `chainId`, on every
+    /// network.
     #[tokio::test]
-    async fn the_registration_is_scoped_to_one_safe() {
+    async fn the_registration_is_scoped_to_one_safe_on_one_network() {
         let signer = PrivateKeySigner::random();
         let safe = alloy::primitives::address!("03c7FcC12684F805bF6ed3116aF5Dbb10d154658");
-        let body = signed_registration(&signer, safe, signer.address(), 8453, 1_786_987_777, "op")
+        let key = Address::repeat_byte(0x44);
+        let body = signed_registration(&signer, safe, key, 8453, 1_786_987_777, "op")
             .await
             .unwrap();
         assert_eq!(body.safe, safe);
         let json = serde_json::to_value(&body).unwrap();
         assert!(json.get("safe").is_some(), "safe must be in the POST body");
+        assert_eq!(json["chainId"], serde_json::json!(8453), "a JSON integer");
+        for gone in ["expiryDate", "chain_id"] {
+            assert!(json.get(gone).is_none(), "{gone} in {json}");
+        }
+    }
+
+    /// A key is never its own delegate: nothing is signed, nothing is sent.
+    #[tokio::test]
+    async fn a_self_delegation_is_never_signed_or_sent() {
+        let signer = PrivateKeySigner::random();
+        let safe = Address::repeat_byte(0x11);
+        assert_eq!(
+            signed_registration(&signer, safe, signer.address(), 8453, 1, "op")
+                .await
+                .unwrap_err(),
+            SELF_DELEGATION
+        );
+        let body = DelegateRegistration {
+            chain_id: 8453,
+            safe,
+            delegate: signer.address(),
+            delegator: signer.address(),
+            signature: "0x".into(),
+            label: "op".into(),
+        };
+        // No host is reachable at all: a refusal here proves nothing was sent.
+        assert_eq!(
+            register_delegate(&reqwest::Client::new(), 8453, &body).await,
+            ProposerRegistration::Refused(SELF_DELEGATION.into())
+        );
     }
 
     /// Every address in the POST body is EIP-55 checksummed: `Display` emits
@@ -1090,7 +1388,8 @@ mod signing_the_registration {
                 .unwrap();
         // Letters in both cases make the `assert_ne!` below discriminating.
         let safe = alloy::primitives::address!("03c7FcC12684F805bF6ed3116aF5Dbb10d154658");
-        let body = signed_registration(&signer, safe, signer.address(), 8453, 1_786_987_777, "op")
+        let delegate = alloy::primitives::address!("70997970C51812dc3A010C7d01b50e0d17dc79C8");
+        let body = signed_registration(&signer, safe, delegate, 8453, 1_786_987_777, "op")
             .await
             .unwrap();
         let json = serde_json::to_value(&body).unwrap();
@@ -1107,8 +1406,8 @@ mod signing_the_registration {
             assert_eq!(
                 sent,
                 addr.to_checksum(None),
-                "`{field}` must go out EIP-55 checksummed — the tx-service's \
-                 DelegateSerializerV2 rejects anything else"
+                "`{field}` must go out EIP-55 checksummed — Safe's service \
+                 rejects anything else"
             );
             assert_ne!(
                 sent,
@@ -1119,7 +1418,7 @@ mod signing_the_registration {
         }
 
         // The fixtures must be able to tell the two forms apart.
-        for fixture in [safe, signer.address()] {
+        for fixture in [safe, signer.address(), delegate] {
             assert_ne!(
                 fixture.to_checksum(None),
                 fixture.to_checksum(None).to_lowercase(),
@@ -1308,13 +1607,13 @@ mod current_owner_tests {
     #[tokio::test]
     async fn check_path_service_failures_carry_a_typed_code() {
         use crate::onboard::service_reads::service_fault_code;
-        let page = parse_delegate_page(503, "gateway", Address::repeat_byte(1), 0);
+        let page = parse_delegate_page(503, "gateway", Address::repeat_byte(1), 8453, 0);
         assert_eq!(page.status, "unknown");
         assert_eq!(
             service_fault_code(page.reason.as_deref().unwrap()),
             Some("service_error")
         );
-        let page = parse_delegate_page(429, "slow down", Address::repeat_byte(1), 0);
+        let page = parse_delegate_page(429, "slow down", Address::repeat_byte(1), 8453, 0);
         assert_eq!(
             service_fault_code(page.reason.as_deref().unwrap()),
             Some("rate_limited")

@@ -261,8 +261,8 @@ async fn the_broadcast_sites_confirm_on_a_chain_that_does_not_mine_instantly() {
     report(&results);
 }
 
-/// A tx-service that accepts a registration and lists it only later (indexer
-/// lag), with no transaction involved.
+/// A Safe Queue Service that accepts a registration and lists it only later
+/// (indexer lag), with no transaction involved.
 ///
 /// `list_after` is the number of the GET that first returns the delegate;
 /// `usize::MAX` is a service that never lists it.
@@ -334,8 +334,10 @@ async fn the_proposer_registration_waits_for_the_service_and_the_wait_is_bounded
     );
 
     let http = reqwest::Client::new();
+    let keys = tempfile::tempdir().expect("tempdir");
 
-    // ARM 1 — the service lists it on the third ask.
+    // ARM 1 — the service lists it on the third ask (the first ask is the
+    // check for a delegate already there).
     let (endpoint, gets) = stub_tx_service(3);
     unsafe {
         std::env::set_var("ORBIT_TX_SERVICE_URL", &endpoint);
@@ -344,6 +346,7 @@ async fn the_proposer_registration_waits_for_the_service_and_the_wait_is_bounded
     let listed = perform_proposer_registration(
         &signed,
         &http,
+        keys.path(),
         "base",
         8453,
         operator,
@@ -373,6 +376,7 @@ async fn the_proposer_registration_waits_for_the_service_and_the_wait_is_bounded
     let refused = perform_proposer_registration(
         &signed,
         &http,
+        keys.path(),
         "base",
         8453,
         operator,

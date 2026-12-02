@@ -379,6 +379,16 @@ pub(crate) fn forget_cached_reads_for(origin: &str) {
     }
 }
 
+/// A write makes the reads about it stale: drop every cached answer whose URL
+/// starts with `prefix` and contains `needle` (a delegate POST drops that
+/// delegate's list reads, so an "absent" read just before it is never served
+/// after it).
+pub fn forget_reads(prefix: &str, needle: &str) {
+    if let Ok(mut reads) = READS.lock() {
+        reads.retain(|key, _| !(key.starts_with(prefix) && key.contains(needle)));
+    }
+}
+
 struct QuotaStop {
     until: Option<Instant>,
     answer: Answer,
@@ -704,7 +714,7 @@ mod tests {
         let b = tempfile::tempdir().unwrap();
         let client = Client::for_state(a.path());
         let other = Client::for_state(b.path());
-        let url = "https://api.safe.global/tx-service/base/api/v1/delegates/";
+        let url = "https://api.safe.global/queue/api/v1/delegates";
         let first = save(
             a.path(),
             Edit::Set {
