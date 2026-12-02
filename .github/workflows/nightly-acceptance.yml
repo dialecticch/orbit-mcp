@@ -50,7 +50,7 @@ jobs:
       ORBIT_E2E_MODULE: ${{ secrets.ORBIT_E2E_MODULE }}
       ORBIT_E2E_REQUIRE_ACCOUNTS: "1"
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 27 Nov 2026
         with:
           toolchain: "1.97.0"
@@ -64,7 +64,7 @@ jobs:
       # the binary cache never touches.
       - name: Restore Foundry
         id: foundry-cache
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.foundry/bin
@@ -90,7 +90,7 @@ jobs:
           cache: false
       - name: Save Foundry
         if: steps.foundry-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.foundry/bin
@@ -100,7 +100,7 @@ jobs:
         if: steps.foundry-cache.outputs.cache-hit == 'true'
         run: echo "$HOME/.foundry/bin" >> "$GITHUB_PATH"
       - name: Foundry RPC cache
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.foundry/cache
           key: foundry-rpc-${{ runner.os }}-${{ github.job }}-${{ github.sha }}
@@ -162,7 +162,7 @@ jobs:
             the_vendored_signed_manifests_have_not_drifted_from_the_published_catalog -- --ignored --nocapture
       - name: Keep the outcome classes
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-class-fork-lane
           path: ${{ runner.temp }}/nightly-class/*.class
@@ -194,7 +194,7 @@ jobs:
       ORBIT_E2E_REQUIRE_ACCOUNTS: "1"
       ORBIT_E2E_RPC_BASE: ${{ secrets.ORBIT_E2E_RPC_BASE || 'https://base.gateway.tenderly.co' }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 27 Nov 2026
         with:
           toolchain: "1.97.0"
@@ -208,7 +208,7 @@ jobs:
       # the binary cache never touches.
       - name: Restore Foundry
         id: foundry-cache
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.foundry/bin
@@ -234,7 +234,7 @@ jobs:
           cache: false
       - name: Save Foundry
         if: steps.foundry-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.foundry/bin
@@ -244,7 +244,7 @@ jobs:
         if: steps.foundry-cache.outputs.cache-hit == 'true'
         run: echo "$HOME/.foundry/bin" >> "$GITHUB_PATH"
       - name: Foundry RPC cache
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.foundry/cache
           key: foundry-rpc-${{ runner.os }}-${{ github.job }}-${{ github.sha }}
@@ -278,7 +278,7 @@ jobs:
           exit "$rc"
       - name: Keep the outcome classes
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-class-corridor
           path: ${{ runner.temp }}/nightly-class/*.class
@@ -309,7 +309,7 @@ jobs:
       ORBIT_E2E_RPC_MAINNET: ${{ secrets.ORBIT_E2E_RPC_MAINNET || 'https://mainnet.gateway.tenderly.co' }}
       ORBIT_E2E_RPC_BASE: ${{ secrets.ORBIT_E2E_RPC_BASE || 'https://base.gateway.tenderly.co' }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Free disk space (many debug test binaries)
         if: runner.environment == 'github-hosted'
         run: |
@@ -328,7 +328,7 @@ jobs:
       # the binary cache never touches.
       - name: Restore Foundry
         id: foundry-cache
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.foundry/bin
@@ -354,7 +354,7 @@ jobs:
           cache: false
       - name: Save Foundry
         if: steps.foundry-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.foundry/bin
@@ -364,7 +364,7 @@ jobs:
         if: steps.foundry-cache.outputs.cache-hit == 'true'
         run: echo "$HOME/.foundry/bin" >> "$GITHUB_PATH"
       - name: Foundry RPC cache
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.foundry/cache
           key: foundry-rpc-${{ runner.os }}-${{ github.job }}-${{ github.sha }}
@@ -513,7 +513,7 @@ jobs:
           echo "All ${GROUP} fork tests passed." >> "$GITHUB_STEP_SUMMARY"
       - name: Keep the outcome classes
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-class-fork-dark-${{ matrix.group }}
           path: ${{ runner.temp }}/nightly-class/*.class
@@ -544,15 +544,15 @@ jobs:
       ORBIT_E2E_BLOCK_HYPEREVM: ${{ vars.ORBIT_E2E_BLOCK_HYPEREVM }}
       ORBIT_E2E_WORK_DIR: ${{ runner.temp }}/e2e
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 27 Nov 2026
         with:
           toolchain: "1.97.0"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 11
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
       # Foundry v1.9.0, cached per OS and arch, as in the other fork jobs. The
@@ -560,7 +560,7 @@ jobs:
       # RPC cache keeps the fork reads between nights.
       - name: Restore Foundry
         id: foundry-cache
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.foundry/bin
@@ -585,7 +585,7 @@ jobs:
           cache: false
       - name: Save Foundry
         if: steps.foundry-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.foundry/bin
@@ -595,7 +595,7 @@ jobs:
         if: steps.foundry-cache.outputs.cache-hit == 'true'
         run: echo "$HOME/.foundry/bin" >> "$GITHUB_PATH"
       - name: Foundry RPC cache
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.foundry/cache
           key: foundry-rpc-${{ runner.os }}-${{ github.job }}-${{ github.sha }}
@@ -629,7 +629,7 @@ jobs:
         run: python3 -I scripts/e2e-leak-gate.py e2e/playwright-report e2e/test-results
       - name: Keep the flows' scrubbed findings
         if: failure() && steps.leak-check.outcome == 'success'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: owner-page-e2e
           path: e2e/test-results/**/*.txt
