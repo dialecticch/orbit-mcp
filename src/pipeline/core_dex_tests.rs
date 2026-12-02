@@ -61,6 +61,42 @@ fn hip3_orders_decode_and_only_a_declared_listed_market_passes() {
     assert!(order(&spot).is_err());
 }
 
+/// Security review on #39: an id between 100000 and 110000 reads as no dex at all, never as the
+/// default dex, and an id on an undeclared dex decodes for nobody.
+#[test]
+fn asset_ids_decode_only_inside_their_dex_range_and_on_a_declared_dex() {
+    let b = block();
+    let with = |asset: u32| {
+        let mut bytes = nvda_order(false);
+        bytes[4 + 28..4 + 32].copy_from_slice(&asset.to_be_bytes());
+        bytes
+    };
+    for (asset, dex) in [
+        (9_999, Some(0)),
+        (10_000, None),
+        (100_005, None),
+        (109_999, None),
+        (110_000, Some(1)),
+        (110_002, Some(1)),
+        (120_000, None),
+    ] {
+        assert_eq!(decoded_dex(asset, Some(&b)), dex, "{asset}");
+        assert_eq!(cancel_dex(asset, Some(&b)), dex, "{asset}");
+    }
+    // The shape decode refuses every id that is no perp id.
+    for asset in [10_000, 100_005, 109_999] {
+        assert!(order(&with(asset)).is_err(), "{asset}");
+    }
+    assert!(order(&with(9_999)).is_ok());
+    assert!(order(&with(110_000)).is_ok());
+    // A listed market on dex 1 passes; the same id with no block, or on undeclared dex 2, does not.
+    assert_eq!(order_dex(110_002, Some(&b)).unwrap(), 1);
+    assert!(order_dex(110_002, None).is_err());
+    assert!(order_dex(120_002, Some(&b)).is_err());
+    assert_eq!(decoded_dex(120_002, Some(&b)), None);
+    assert_eq!(decoded_dex(120_002, None), None);
+}
+
 #[test]
 fn cancels_reach_any_declared_dex_and_no_other() {
     let b = block();

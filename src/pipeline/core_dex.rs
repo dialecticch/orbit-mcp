@@ -39,27 +39,28 @@ pub(crate) fn declared_dexes(block: Option<&HyperliquidBlock>) -> BTreeSet<u32> 
 /// block declares with this market listed. Spot, an undeclared dex or an
 /// unlisted market refuses, as before HIP-3. Pure.
 pub(crate) fn order_dex(asset: u32, block: Option<&HyperliquidBlock>) -> Result<u32> {
-    match crate::packages::dex_of_asset(asset) {
+    match decoded_dex(asset, block) {
         Some(0) => Ok(0),
-        Some(d)
-            if block.is_some_and(|b| {
-                b.declares_dex(d) && b.market(asset).is_some_and(|m| m.dex == d)
-            }) =>
-        {
-            Ok(d)
-        }
+        Some(d) if block.is_some_and(|b| b.market(asset).is_some_and(|m| m.dex == d)) => Ok(d),
         _ => Err(bad("unsupported market, precision, size or time-in-force")),
     }
+}
+
+/// The perp dex an asset id is on, only when the id lies in that dex's own asset range and the
+/// dex is the default one or declared by the signed block. Every asset decode goes through here.
+/// Pure.
+pub(crate) fn decoded_dex(asset: u32, block: Option<&HyperliquidBlock>) -> Option<u32> {
+    let dex = crate::packages::dex_of_asset(asset)?;
+    if !crate::packages::dex_asset_range(dex).is_some_and(|r| r.contains(&u64::from(asset))) {
+        return None;
+    }
+    (dex == 0 || block.is_some_and(|b| b.declares_dex(dex))).then_some(dex)
 }
 
 /// The perp dex a CANCEL's asset is on: the default dex or any declared dex
 /// (a resting order there may be cancelled whatever its market). Pure.
 pub(crate) fn cancel_dex(asset: u32, block: Option<&HyperliquidBlock>) -> Option<u32> {
-    match crate::packages::dex_of_asset(asset) {
-        Some(0) => Some(0),
-        Some(d) if block.is_some_and(|b| b.declares_dex(d)) => Some(d),
-        _ => None,
-    }
+    decoded_dex(asset, block)
 }
 
 /// The market's index inside its dex's universe. Pure.

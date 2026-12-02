@@ -70,6 +70,15 @@ fn asset_ids_follow_the_hip3_encoding() {
     assert_eq!(dex_of_asset(10_107), None, "spot");
     assert_eq!(dex_of_asset(110_002), Some(1));
     assert_eq!(dex_of_asset(129_999), Some(2));
+    // Security review on #39: only below 10000 is dex 0; 100000..110000 is no valid id.
+    assert_eq!(dex_of_asset(9_999), Some(0));
+    assert_eq!(dex_of_asset(10_000), None);
+    assert_eq!(dex_of_asset(100_005), None);
+    assert_eq!(dex_of_asset(109_999), None);
+    assert_eq!(dex_of_asset(110_000), Some(1));
+    assert_eq!(dex_of_asset(110_002), Some(1));
+    // A dex whose range would run past u32 is no dex.
+    assert_eq!(dex_of_asset(u32::MAX), None);
     assert_eq!(sz_scale_of(3), Some(100_000));
     assert_eq!(sz_scale_of(9), None);
 }

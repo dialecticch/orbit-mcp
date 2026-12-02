@@ -1591,7 +1591,7 @@ fn order(bytes: &[u8]) -> Result<CoreLimitOrder> {
     // Perp asset ids only: the default dex below 10000, a HIP-3 dex at `100000 + dex * 10000 +
     // index`. Which HIP-3 dexes count is the signed block's to say (`dex::order_dex`).
     if order.abi_encode() != bytes[4..]
-        || spot_index(order.asset).is_some()
+        || crate::packages::dex_of_asset(order.asset).is_none()
         || order.limitPx == 0
         || order.sz == 0
         || !(1..=3).contains(&order.tif)

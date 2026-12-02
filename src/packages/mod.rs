@@ -1338,12 +1338,19 @@ pub fn dex_asset_range(dex: u32) -> Option<std::ops::Range<u64>> {
 
 /// The perp dex an asset id belongs to, by the asset-id encoding alone:
 /// `Some(0)` for a default-dex perp (below 10000), `Some(dex)` for
-/// `100000 + dex * 10000 + index`, `None` for spot (`10000..100000`).
+/// `100000 + dex * 10000 + index` with dex >= 1, and `None` for everything
+/// else: spot (`10000..100000`) and `100000..110000`, which would read as dex 0
+/// but is no valid id (dex 0 is never addressed in the HIP-3 form).
 pub fn dex_of_asset(asset: u32) -> Option<u32> {
     match asset {
         0..10_000 => Some(0),
-        10_000..100_000 => None,
-        a => Some((a - 100_000) / 10_000),
+        10_000..110_000 => None,
+        a => {
+            let dex = (a - 100_000) / 10_000;
+            dex_asset_range(dex)
+                .is_some_and(|r| r.contains(&u64::from(a)))
+                .then_some(dex)
+        }
     }
 }
 
