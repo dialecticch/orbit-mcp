@@ -690,16 +690,27 @@ pub fn resume_for_configured(settings: &Settings, name: &str) -> Result<Option<I
 
 /// The add-a-network setups in progress FROM `source`: a binding whose source is that Safe
 /// (name, address and chain id), whose run has started and not completed or whose setup
-/// answers were recorded before any run, and which has not been set aside. [`set_aside`]
-/// removes it from this list without touching any receipt; a later run brings it back.
-pub fn in_progress_for_source(settings: &Settings, source: &str) -> Vec<Identity> {
+/// answers were recorded before any run, whose destination Safe has not finished its first
+/// setup, and which has not been set aside. [`set_aside`] removes it from this list without
+/// touching any receipt; a later run brings it back.
+///
+/// `setup_complete` is Orbit's own first-setup predicate (`Service::first_setup_complete`).
+/// The run record alone cannot say a setup is done: a run stops at the owner's setup batch,
+/// which the owner executes in the Safe app, and finishing setup afterwards never rewrites it.
+pub fn in_progress_for_source(
+    settings: &Settings,
+    source: &str,
+    setup_complete: impl Fn(&str, &crate::settings::MachineConfig) -> bool,
+) -> Vec<Identity> {
     let Some(source_cfg) = settings.machines.get(source) else {
         return Vec::new();
     };
     let source_chain_id = crate::chain::chain_id_for(&source_cfg.chain);
     let store = super::quick_setup::Store::new(settings.state_dir().join("quick-setup"));
+    // Every network a Safe can be added on, as `bind` and `set_aside` accept it.
     crate::kit_chain::SUPPORTED
         .iter()
+        .chain(crate::kit_chain::EXISTING_SAFE_NETWORKS.iter())
         .filter_map(|chain| {
             let raw = std::fs::read(binding_path(settings, chain.key)).ok()?;
             let id: Identity = serde_json::from_slice(&raw).ok()?;
@@ -721,6 +732,18 @@ pub fn in_progress_for_source(settings: &Settings, source: &str) -> Vec<Identity
                     }))
                 ),
             };
+            // The destination Safe this binding names, on this network at this address, has
+            // finished its first setup.
+            let finished = id
+                .safe
+                .as_deref()
+                .and_then(|name| settings.machines.get_key_value(name))
+                .filter(|(_, cfg)| {
+                    crate::chain::chain_id_for(&cfg.chain) == Some(id.chain_id)
+                        && !cfg.safe.is_zero()
+                        && id.address.is_none_or(|a| a == cfg.safe)
+                })
+                .is_some_and(|(name, cfg)| setup_complete(name, cfg));
             let set_aside = std::fs::read(set_aside_path(settings, chain.key))
                 .is_ok_and(|marker| marker == raw);
             (id.source_safe.as_deref() == Some(source)
@@ -728,6 +751,7 @@ pub fn in_progress_for_source(settings: &Settings, source: &str) -> Vec<Identity
                 && id.source_chain_id.is_some()
                 && id.source_chain_id == source_chain_id
                 && !complete
+                && !finished
                 && !set_aside)
                 .then_some(id)
         })
@@ -1358,7 +1382,7 @@ mod in_progress_tests {
         };
         bind(&settings, &id).unwrap();
         // Bound but nothing recorded: not in progress (never a guess).
-        assert!(in_progress_for_source(&settings, "base-safe").is_empty());
+        assert!(in_progress_for_source(&settings, "base-safe", |_, _| false).is_empty());
         let store = super::super::quick_setup::Store::new(dir.path().join("quick-setup"));
         // The setup answers were recorded and the user left before the first run (for example
         // at the fund step): resumed from the binding.
@@ -1377,23 +1401,23 @@ mod in_progress_tests {
             })
             .unwrap();
         assert_eq!(
-            in_progress_for_source(&settings, "base-safe"),
+            in_progress_for_source(&settings, "base-safe", |_, _| false),
             vec![id.clone()]
         );
         // Set aside before any run: not suggested;
         // choosing the network again brings it back.
         set_aside(&settings, "base-safe", "mainnet").unwrap();
-        assert!(in_progress_for_source(&settings, "base-safe").is_empty());
+        assert!(in_progress_for_source(&settings, "base-safe", |_, _| false).is_empty());
         bind(&settings, &id).unwrap();
         assert_eq!(
-            in_progress_for_source(&settings, "base-safe"),
+            in_progress_for_source(&settings, "base-safe", |_, _| false),
             vec![id.clone()]
         );
         // An unreadable last-run record proves nothing: never listed from the
         // answers alone (it may record a finished setup).
         std::fs::create_dir_all(store.last_run_path("mainnet").parent().unwrap()).unwrap();
         std::fs::write(store.last_run_path("mainnet"), b"corrupt").unwrap();
-        assert!(in_progress_for_source(&settings, "base-safe").is_empty());
+        assert!(in_progress_for_source(&settings, "base-safe", |_, _| false).is_empty());
         let run = |complete| {
             super::super::last_run::record(
                 &store,
@@ -1409,26 +1433,26 @@ mod in_progress_tests {
         };
         run(false);
         assert_eq!(
-            in_progress_for_source(&settings, "base-safe"),
+            in_progress_for_source(&settings, "base-safe", |_, _| false),
             vec![id.clone()]
         );
-        assert!(in_progress_for_source(&settings, "other").is_empty());
+        assert!(in_progress_for_source(&settings, "other", |_, _| false).is_empty());
         // Another Safe under the same name (re-pointed source) does not match.
         let mut repointed = settings.clone();
         repointed.machines.get_mut("base-safe").unwrap().safe = Address::repeat_byte(0x22);
-        assert!(in_progress_for_source(&repointed, "base-safe").is_empty());
+        assert!(in_progress_for_source(&repointed, "base-safe", |_, _| false).is_empty());
         // Set aside by the owner: not suggested; a later run brings it back.
         assert!(set_aside(&settings, "other", "mainnet").is_err());
         set_aside(&settings, "base-safe", "mainnet").unwrap();
-        assert!(in_progress_for_source(&settings, "base-safe").is_empty());
+        assert!(in_progress_for_source(&settings, "base-safe", |_, _| false).is_empty());
         bind(&settings, &id).unwrap();
         assert_eq!(
-            in_progress_for_source(&settings, "base-safe"),
+            in_progress_for_source(&settings, "base-safe", |_, _| false),
             vec![id.clone()]
         );
         // Completed: not in progress.
         run(true);
-        assert!(in_progress_for_source(&settings, "base-safe").is_empty());
+        assert!(in_progress_for_source(&settings, "base-safe", |_, _| false).is_empty());
     }
 }
 

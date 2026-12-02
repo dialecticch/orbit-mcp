@@ -6,8 +6,10 @@ use super::*;
 use crate::onboard::corridor::{BASIC_OPS, MandateNeed, STARTER_KIT};
 use crate::onboard::quick_setup::{QuickSetupState, StepVerdict};
 use crate::onboard::setup_plan::{ProposalTransport, SetupPlan};
+use crate::onboard::setup_scope::Identity;
 use crate::onboarding::{Stage, StageState};
 use crate::packages::{registry::InstalledPackage, test_support::*};
+use alloy::primitives::Address;
 
 const EXTRA: &str = "dialectic/gas-top-up";
 
@@ -186,4 +188,98 @@ async fn without_a_setup_safe_every_safe_on_the_chain_must_be_finished() {
         .unwrap()
         .insert("treasury".into(), "in progress".into());
     assert!(!svc.first_setup_complete_for_chain("mainnet"));
+}
+
+/// A Base source Safe with Ethereum added from it: the demo Safe on mainnet
+/// is the destination, and it finished its first setup.
+async fn base_source_with_mainnet_added(dir: &std::path::Path) -> Service {
+    let base = crate::tools::tests::offline_service(dir).await;
+    let mut source = base.settings().machines["demo"].clone();
+    source.chain = "base".into();
+    source.safe = Address::repeat_byte(0x11);
+    source.default_context = false;
+    crate::tools::tests::offline_service_with(dir, move |s| {
+        s.machines.insert("base-safe".into(), source);
+    })
+    .await
+}
+
+fn added_from_base(chain: &str, chain_id: u64, safe: Option<(&str, Address)>) -> Identity {
+    Identity {
+        chain: chain.into(),
+        chain_id,
+        safe: safe.map(|(name, _)| name.to_string()),
+        address: safe.map(|(_, address)| address),
+        module: None,
+        source_safe: Some("base-safe".into()),
+        source_address: Some(Address::repeat_byte(0x11)),
+        source_chain_id: Some(8453),
+    }
+}
+
+/// The setup run stops at the owner's batch (the owner executes it in the
+/// Safe app), so its run record says not complete even once setup is done.
+fn run_stopped_at_owner_batch(svc: &Service, chain: &str) {
+    let store =
+        crate::onboard::quick_setup::Store::new(svc.settings().state_dir().join("quick-setup"));
+    crate::onboard::last_run::record(
+        &store,
+        &crate::onboard::last_run::LastRun::now(
+            chain,
+            "mandate_signed",
+            false,
+            Some("review the setup batch, then approve and execute it in your Safe app".into()),
+            Some("batch_proposed".into()),
+            vec![],
+        ),
+    );
+}
+
+fn ethereum_added(svc: &Service) -> Identity {
+    let demo = svc.settings().machines["demo"].safe;
+    let id = added_from_base("mainnet", 1, Some(("demo", demo)));
+    crate::onboard::setup_scope::bind(&svc.settings(), &id).unwrap();
+    run_stopped_at_owner_batch(svc, "mainnet");
+    id
+}
+
+/// DIA-5001: a network whose setup is complete is not an add in progress,
+/// although its setup run stopped at the owner's batch.
+#[tokio::test]
+async fn a_completed_added_network_is_not_in_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = base_source_with_mainnet_added(dir.path()).await;
+    ethereum_added(&svc);
+    assert!(svc.first_setup_complete("demo", &svc.settings().machines["demo"]));
+    assert_eq!(svc.add_chain_in_progress("base-safe"), vec![]);
+}
+
+#[tokio::test]
+async fn an_unfinished_added_network_stays_in_progress_and_can_be_set_aside() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = base_source_with_mainnet_added(dir.path()).await;
+    let id = ethereum_added(&svc);
+    svc.inner
+        .unrooted
+        .write()
+        .unwrap()
+        .insert("demo".into(), "setup still in progress".into());
+    assert_eq!(svc.add_chain_in_progress("base-safe"), vec![id.clone()]);
+    // Set aside: not suggested; choosing the network again brings it back.
+    crate::onboard::setup_scope::set_aside(&svc.settings(), "base-safe", "mainnet").unwrap();
+    assert_eq!(svc.add_chain_in_progress("base-safe"), vec![]);
+    crate::onboard::setup_scope::bind(&svc.settings(), &id).unwrap();
+    assert_eq!(svc.add_chain_in_progress("base-safe"), vec![id]);
+}
+
+/// Ethereum added and done, then HyperEVM started: only HyperEVM is resumed.
+#[tokio::test]
+async fn after_one_added_network_is_done_only_the_next_is_in_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = base_source_with_mainnet_added(dir.path()).await;
+    ethereum_added(&svc);
+    let hyperevm = added_from_base("hyperevm", 999, None);
+    crate::onboard::setup_scope::bind(&svc.settings(), &hyperevm).unwrap();
+    run_stopped_at_owner_batch(&svc, "hyperevm");
+    assert_eq!(svc.add_chain_in_progress("base-safe"), vec![hyperevm]);
 }

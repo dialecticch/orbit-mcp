@@ -3286,7 +3286,7 @@ impl Service {
         // of asking for the network.
         if let Some(source) = requested_source.as_deref() {
             body["add_chain_in_progress"] = serde_json::json!(
-                crate::onboard::setup_scope::in_progress_for_source(&settings, source)
+                self.add_chain_in_progress(source)
                     .iter()
                     .map(|id| serde_json::json!({"chain": id.chain, "chain_id": id.chain_id}))
                     .collect::<Vec<_>>()
@@ -6944,6 +6944,20 @@ impl Service {
             cfg.rootfile.is_some(),
             record,
             local_root_active,
+        )
+    }
+
+    /// The add-a-network setups still in progress from `source`, for
+    /// `get_onboarding_status`'s `add_chain_in_progress`. A network whose Safe
+    /// finished its first setup is not in progress, by the same predicate.
+    pub(crate) fn add_chain_in_progress(
+        &self,
+        source: &str,
+    ) -> Vec<crate::onboard::setup_scope::Identity> {
+        crate::onboard::setup_scope::in_progress_for_source(
+            &self.settings(),
+            source,
+            |name, cfg| self.first_setup_complete(name, cfg),
         )
     }
 
