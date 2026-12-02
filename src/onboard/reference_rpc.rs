@@ -1015,6 +1015,25 @@ pub async fn next_nonce(reference: &RootProvider, who: Address) -> Option<u64> {
     bounded(async { reference.get_transaction_count(who).await.ok() }).await
 }
 
+/// The nonce `reference` reports for `who` counting its pending pool, bounded like every
+/// reference read. `None` when the read went unanswered.
+pub async fn pending_nonce(reference: &RootProvider, who: Address) -> Option<u64> {
+    bounded(async { reference.get_transaction_count(who).pending().await.ok() }).await
+}
+
+/// Whether `reference` knows the transaction `hash` at all (pending or mined), bounded like
+/// every reference read. `None` when the read went unanswered: never read as "unknown to it".
+pub async fn knows_transaction(reference: &RootProvider, hash: B256) -> Option<bool> {
+    bounded(async {
+        reference
+            .raw_request::<_, Option<serde_json::Value>>("eth_getTransactionByHash".into(), (hash,))
+            .await
+            .ok()
+            .map(|tx| tx.is_some())
+    })
+    .await
+}
+
 /// The connection a live action's in-flight source receipts (`hashes`) and
 /// the facts block's time are read on, or the refusal. Unit tests that
 /// configure no reference list read their own stub (as `action_check`).

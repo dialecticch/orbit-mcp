@@ -41,7 +41,8 @@ fn held_row(f: &Fixture, kind: &str, hash: B256) -> OperationRow {
             json!({"broadcast_probe": probe}),
         ),
     };
-    let now = chrono::Utc::now().timestamp();
+    // Broadcast longer ago than the window a drop is never declared within.
+    let at = chrono::Utc::now().timestamp() - crate::reliability::NONCE_UNCONSUMED_CONFIRM_S - 1;
     OperationRow {
         id,
         machine: "demo".into(),
@@ -52,8 +53,8 @@ fn held_row(f: &Fixture, kind: &str, hash: B256) -> OperationRow {
         remediation: None,
         tx_hash: Some(hash.to_string()),
         detail_json: detail.to_string(),
-        created_unix: now,
-        updated_unix: now,
+        created_unix: at,
+        updated_unix: at,
     }
 }
 
@@ -235,4 +236,169 @@ fn a_held_nonce_refusal_carries_code_operation_and_next() {
     // Any other refusal is left as it is.
     let other = nonce_slot::with_data(rmcp::ErrorData::invalid_params("other", None));
     assert!(other.data.is_none());
+}
+
+fn row_of(f: &Fixture, id: &str) -> OperationRow {
+    f.ctx
+        .indexer
+        .lock()
+        .unwrap()
+        .get_operation(id)
+        .unwrap()
+        .unwrap()
+}
+
+/// A pending send is recorded as dropped only when every check holds: it is older than the
+/// window, the reference node doesn't know its transaction, and its nonce is unused both with the
+/// pending pool and at the head. Then its nonce is freed but its amount stays counted.
+#[tokio::test]
+async fn a_pending_send_is_dropped_only_when_every_check_holds() {
+    let f = fixture().await;
+    let url = f.ctx.settings.rpc_urls["mainnet"].list()[0].clone();
+    crate::onboard::reference_rpc::set_test_references(vec![url]);
+    let own = B256::repeat_byte(0x72);
+    // Broadcast just now: too recent.
+    let mut row = held_row(&f, "gas_return", own);
+    row.updated_unix = chrono::Utc::now().timestamp();
+    f.ctx
+        .indexer
+        .lock()
+        .unwrap()
+        .record_operation(&row)
+        .unwrap();
+    let e = resolve(&f, &row.id, "not_executed", "nonce 7 unused")
+        .await
+        .unwrap_err();
+    assert_eq!(e.data.unwrap()["reference_check"], "too_recent");
+    // Old enough, but the reference node still holds its transaction pending.
+    let row = held_row(&f, "gas_return", own);
+    f.ctx
+        .indexer
+        .lock()
+        .unwrap()
+        .record_operation(&row)
+        .unwrap();
+    f.rpc.lock().unwrap().transactions.insert(
+        own,
+        json!({"hash": own, "nonce": "0x7", "blockNumber": null}),
+    );
+    let e = resolve(&f, &row.id, "not_executed", "nonce 7 unused")
+        .await
+        .unwrap_err();
+    assert_eq!(e.data.unwrap()["reference_check"], "transaction_known");
+    assert_eq!(row_of(&f, &row.id).status, st::PENDING, "nothing recorded");
+    // Every check holds: recorded, nonce freed, amount kept, slot watched.
+    f.rpc.lock().unwrap().transactions.remove(&own);
+    resolve(&f, &row.id, "not_executed", "nonce 7 unused")
+        .await
+        .unwrap();
+    let settled = row_of(&f, &row.id);
+    assert_eq!(settled.status, st::NOT_EXECUTED_ATTESTED);
+    let detail: Value = serde_json::from_str(&settled.detail_json).unwrap();
+    assert_eq!(detail["attestation"]["hold_kept"], true, "{detail}");
+    assert_eq!(detail["attestation"]["watch_slot"], true, "{detail}");
+    let operator = f.ctx.operator.unwrap();
+    assert!(
+        nonce_slot::held_by_another(&f.ctx.indexer.lock().unwrap(), operator, "mainnet", 7, "x")
+            .unwrap()
+            .is_none(),
+        "the nonce is free"
+    );
+}
+
+/// A person's "executed" on a pending send that holds its nonce needs its mined receipt: a hash
+/// Orbit can't read on chain, or plain words, is refused.
+#[tokio::test]
+async fn executed_on_a_pending_send_needs_a_confirmed_bound_receipt() {
+    let f = fixture().await;
+    let row = held_row(&f, "execute", B256::repeat_byte(0x73));
+    f.ctx
+        .indexer
+        .lock()
+        .unwrap()
+        .record_operation(&row)
+        .unwrap();
+    for evidence in [
+        B256::repeat_byte(0x74).to_string(),
+        "I saw it go through".into(),
+    ] {
+        let e = resolve(&f, &row.id, "executed", &evidence)
+            .await
+            .unwrap_err();
+        assert_eq!(e.data.unwrap()["code"], "receipt_required", "{evidence}");
+        assert_eq!(row_of(&f, &row.id).status, st::PENDING, "nothing recorded");
+    }
+    // A mined transaction from another wallet is not this send's.
+    let stranger = B256::repeat_byte(0x75);
+    {
+        let mut rpc = f.rpc.lock().unwrap();
+        let guardian = rpc.guardian;
+        rpc.receipts.insert(
+            stranger,
+            receipt(stranger, Address::repeat_byte(0x0e), guardian),
+        );
+    }
+    let e = resolve(&f, &row.id, "executed", &stranger.to_string())
+        .await
+        .unwrap_err();
+    assert_eq!(e.data.unwrap()["code"], "evidence_not_this_operation");
+    assert_eq!(row_of(&f, &row.id).status, st::PENDING);
+}
+
+/// A send recorded as dropped that mines after all is recorded executed by the reconciler from its
+/// own receipt; one whose nonce another transaction used is released. Until then nothing changes.
+#[tokio::test]
+async fn a_dropped_send_that_mines_later_is_recorded_executed() {
+    for mines in [true, false] {
+        let f = fixture().await;
+        let url = f.ctx.settings.rpc_urls["mainnet"].list()[0].clone();
+        crate::onboard::reference_rpc::set_test_references(vec![url]);
+        let own = B256::repeat_byte(0x76);
+        let row = held_row(&f, "gas_route", own);
+        f.ctx
+            .indexer
+            .lock()
+            .unwrap()
+            .record_operation(&row)
+            .unwrap();
+        resolve(&f, &row.id, "not_executed", "nonce 7 unused")
+            .await
+            .unwrap();
+        let reconcile = || {
+            crate::reliability::reconcile_pending(
+                &f.ctx.indexer,
+                &f.ctx.providers,
+                &f.ctx.settings,
+                chrono::Utc::now().timestamp(),
+            )
+        };
+        // Nothing seen yet: it stays recorded and watched.
+        reconcile().await;
+        let watched = row_of(&f, &row.id);
+        assert_eq!(watched.status, st::NOT_EXECUTED_ATTESTED);
+        if mines {
+            {
+                let mut rpc = f.rpc.lock().unwrap();
+                let guardian = rpc.guardian;
+                rpc.receipts
+                    .insert(own, receipt(own, f.ctx.operator.unwrap(), guardian));
+                rpc.nonce = 8;
+            }
+            reconcile().await;
+            let mined = row_of(&f, &row.id);
+            assert_eq!(mined.status, st::EXECUTED, "no ledger hole");
+            assert_eq!(
+                mined.reason_code.as_deref(),
+                Some("mined_after_attestation")
+            );
+        } else {
+            f.rpc.lock().unwrap().nonce = 8;
+            reconcile().await;
+            let released = row_of(&f, &row.id);
+            assert_eq!(released.status, st::NOT_EXECUTED_ATTESTED);
+            let detail: Value = serde_json::from_str(&released.detail_json).unwrap();
+            assert_eq!(detail["attestation"]["watch_slot"], false, "{detail}");
+            assert_eq!(detail["attestation"]["slot_used_by_another"], true);
+        }
+    }
 }

@@ -604,6 +604,8 @@ pub async fn reconcile_pending(
             None => report.still_pending += 1,
         }
     }
+    // Pending sends a person recorded as dropped stay watched until their slot is settled.
+    watch_dropped_slots(store, providers, now).await;
     // Close bridge sends proven absent at the finalized head, and reopen any closed one that has since appeared.
     crate::bridges::absence::sweep(store, settings, now).await;
     if report.scanned > 0 {
@@ -942,6 +944,87 @@ pub(crate) async fn resolve_by_nonce(
             )),
             None,
         ))
+    }
+}
+
+/// A pending send recorded as not sent (`resolve_operation`, after its drop was checked) freed its
+/// nonce but kept its amount counted, with `attestation.watch_slot`. Each pass reads its own
+/// transaction again: mined after all, the row records the machine-observed outcome, so the
+/// ledger has no hole; once its nonce was used by another transaction, it can never mine and the
+/// hold is released. Until one of the two, nothing changes.
+async fn watch_dropped_slots(store: &Arc<Mutex<IndexerStore>>, providers: &Providers, now: i64) {
+    use alloy::providers::Provider;
+    let Ok(rows) = store.lock().unwrap().probe_operations() else {
+        return;
+    };
+    for op in rows.into_iter().filter(|r| {
+        r.status == status::NOT_EXECUTED_ATTESTED
+            && serde_json::from_str::<serde_json::Value>(&r.detail_json)
+                .is_ok_and(|d| d["attestation"]["watch_slot"] == true)
+    }) {
+        let Some(probe) = parse_broadcast_probe(&op.detail_json) else {
+            continue;
+        };
+        let Some(hash) = op
+            .tx_hash
+            .as_deref()
+            .and_then(|h| h.parse::<alloy::primitives::B256>().ok())
+        else {
+            continue;
+        };
+        let Ok(provider) = providers.get(&probe.chain) else {
+            continue;
+        };
+        let mut detail: serde_json::Value =
+            serde_json::from_str(&op.detail_json).unwrap_or_else(|_| serde_json::json!({}));
+        detail["attestation"]["watch_slot"] = serde_json::json!(false);
+        let mut updated = op.clone();
+        updated.updated_unix = now;
+        let outcome = match provider.get_transaction_receipt(hash).await {
+            Ok(Some(r)) if r.transaction_hash == hash && r.block_hash.is_some() => {
+                let mined = if r.status() {
+                    status::EXECUTED
+                } else {
+                    status::REVERTED
+                };
+                detail["attestation"]["mined_after"] = serde_json::json!(hash);
+                updated.status = mined.into();
+                updated.reason_code = Some("mined_after_attestation".into());
+                updated.reason = Some(format!(
+                    "tx {hash} mined after it was recorded as not sent: the chain's outcome replaces the attestation"
+                ));
+                mined
+            }
+            // Mined transactions only (`latest`, deliberately not `pending`): a transaction still in
+            // a mempool at this nonce may be this very send, so it releases nothing.
+            Ok(None) => match provider.get_transaction_count(probe.from).await {
+                Ok(count) if count > probe.nonce => {
+                    detail["attestation"]["slot_used_by_another"] = serde_json::json!(true);
+                    status::NOT_EXECUTED_ATTESTED
+                }
+                _ => continue,
+            },
+            _ => continue,
+        };
+        updated.detail_json = detail.to_string();
+        let g = store.lock().unwrap();
+        let written = g.atomically(|s| {
+            if !s.replace_operation_if_unchanged(&op, &updated)? {
+                return Ok(false);
+            }
+            settle_reservation_checked(s, &updated.machine, &updated.id, outcome)?;
+            s.record_attempt(
+                &updated.id,
+                now,
+                &updated.status,
+                updated.reason_code.as_deref(),
+                updated.reason.as_deref(),
+            )?;
+            Ok(true)
+        });
+        if matches!(written, Ok(true)) {
+            tracing::info!(op = %op.id, to = outcome, "settled a dropped send's watched slot");
+        }
     }
 }
 

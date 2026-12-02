@@ -766,6 +766,56 @@ impl ReferenceSaw {
 /// A pending send whose drop a reference connection could not confirm.
 const PENDING_NOT_PROVEN_DROPPED: &str = "Orbit's reference connection doesn't show that this send was dropped: its transaction may still mine, or its nonce is already used, or the connection didn't answer. Nothing was recorded. If its transaction is on chain, record it as executed with that transaction's hash; otherwise check again in a moment.";
 
+/// A pending send that holds its nonce is recorded as executed only from a mined receipt.
+const PENDING_NEEDS_RECEIPT: &str = "This send is still pending, so Orbit records it as executed only from its mined receipt: give the hash of a transaction Orbit can read on chain that is this operation's own, or one sent from its saved nonce. Nothing was recorded.";
+
+/// Before a pending send that holds its nonce is recorded as not sent, every check that it was
+/// dropped: its last broadcast is at least [`crate::reliability::NONCE_UNCONSUMED_CONFIRM_S`] old
+/// (the same window the reconciler waits before it calls a send never broadcast), and a
+/// reference connection does not know its transaction, pending or mined, and counts its nonce
+/// as unused both with its pending pool and at its head. `Err` names the first check that did
+/// not pass.
+async fn pending_drop_proven(
+    svc: &Service,
+    row: &crate::indexer::store::OperationRow,
+) -> Result<(), &'static str> {
+    use crate::onboard::reference_rpc;
+    let now = chrono::Utc::now().timestamp();
+    if now - row.updated_unix < crate::reliability::NONCE_UNCONSUMED_CONFIRM_S {
+        return Err("too_recent");
+    }
+    let probe = crate::reliability::parse_broadcast_probe(&row.detail_json).ok_or("no_slot")?;
+    let chain = svc
+        .machine_cfg(&row.machine)
+        .map(|c| c.chain)
+        .unwrap_or_else(|_| probe.chain.clone());
+    let reference = reference_rpc::reference_provider(&chain)
+        .await
+        .ok_or("no_answer")?;
+    if let Some(hash) = row
+        .tx_hash
+        .as_deref()
+        .and_then(|h| h.parse::<alloy::primitives::B256>().ok())
+    {
+        match reference_rpc::knows_transaction(&reference, hash).await {
+            Some(false) => {}
+            Some(true) => return Err("transaction_known"),
+            None => return Err("no_answer"),
+        }
+    }
+    for count in [
+        reference_rpc::pending_nonce(&reference, probe.from).await,
+        reference_rpc::next_nonce(&reference, probe.from).await,
+    ] {
+        match count {
+            Some(n) if n <= probe.nonce => {}
+            Some(_) => return Err("slot_used"),
+            None => return Err("no_answer"),
+        }
+    }
+    Ok(())
+}
+
 /// Asks a reference connection about `row`'s own transaction hash and its saved
 /// slot. A person's word alone must not free the budget of a send the chain shows.
 async fn reference_view_of_send(
@@ -3058,6 +3108,14 @@ impl Service {
                 ));
             }
         }
+        // A pending send that holds its nonce is executed only on a confirmed receipt bound to it
+        // (recorded just below); a person's word is not enough.
+        if pending_slot_holder && new_status == st::EXECUTED_ATTESTED && recheck.is_none() {
+            return Err(McpError::invalid_params(
+                PENDING_NEEDS_RECEIPT,
+                Some(serde_json::json!({ "code": "receipt_required", "recheck": recheck_note })),
+            ));
+        }
         if let Some(observed) = recheck {
             let now = chrono::Utc::now().timestamp();
             let machine_status = if observed { st::EXECUTED } else { st::REVERTED };
@@ -3121,11 +3179,21 @@ impl Service {
                     ),
                 ));
             }
+            if pending_slot_holder && let Err(check) = pending_drop_proven(self, &row).await {
+                return Err(McpError::invalid_params(
+                    PENDING_NOT_PROVEN_DROPPED,
+                    Some(serde_json::json!({ "code": "not_attestable", "reference_check": check })),
+                ));
+            }
             Some(saw)
         } else {
             None
         };
-        let hold_kept = reference_saw.is_some_and(|saw| !saw.releases_hold());
+        // A dropped pending send frees its nonce, but its amount stays counted: the reconciler
+        // keeps watching its slot (`watch_slot`), records it executed if it mines after all, and
+        // releases the hold only once something else has used its nonce.
+        let hold_kept =
+            pending_slot_holder || reference_saw.is_some_and(|saw| !saw.releases_hold());
 
         let now = chrono::Utc::now().timestamp();
         // The attestation rides on the row, next to whatever the machine had already
@@ -3150,6 +3218,9 @@ impl Service {
             if let Some(saw) = reference_saw {
                 obj["attestation"]["reference_check"] = serde_json::json!(saw.label());
                 obj["attestation"]["hold_kept"] = serde_json::json!(hold_kept);
+            }
+            if pending_slot_holder {
+                obj["attestation"]["watch_slot"] = serde_json::json!(true);
             }
         }
         let updated = crate::indexer::store::OperationRow {
