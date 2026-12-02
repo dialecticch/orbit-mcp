@@ -4404,7 +4404,7 @@ mod rpc_usage_tests {
 /// What `kind` on a listed action is, and is not.
 pub(crate) const LIST_ACTIONS_KIND_MEANING: &str = "`kind` is the module's instruction type, which decides how simulate_action sends the action (pass it as the call's kind); it does not say what the action does. Hyperliquid orders, cancels, closes and account transfers are instruction type harvest. Only an entry with `claims_rewards: true` claims rewards.";
 /// What `list_actions` says about amount params, and the one sentence the tool description points to.
-pub(crate) const LIST_ACTIONS_AMOUNT_UNITS: &str = "A param that is a token amount (a `uint` whose name says amount, such as amount_to_deposit) takes BASE UNITS of the action's token (its smallest unit), not token units: with 6 decimals, 20 USDC is \"20000000\" and \"20\" is 0.00002 USDC. The token's decimals are in get_balances or get_portfolio (`decimals`). Other `uint` params (a price, a size, an index) keep their own scale. Hyperliquid's withdraw to HyperEVM (`withdraw_usdc_to_evm`; its amount param is called `withdraw_amount_wei` in older package versions) takes HyperCore's 8-decimal USDC units whatever the param's name says: \"100000000\" is 1 USDC, not wei. The perp-to-spot transfer before it takes 6-decimal USDC.";
+pub(crate) const LIST_ACTIONS_AMOUNT_UNITS: &str = "A param that is a token amount (a `uint` whose name says amount, such as amount_to_deposit) takes BASE UNITS of the action's token (its smallest unit), not token units: with 6 decimals, 20 USDC is \"20000000\" and \"20\" is 0.00002 USDC. The token's decimals are in get_balances or get_portfolio (`decimals`). Other `uint` params (a price, a size, an index) keep their own scale. Hyperliquid's withdraw to HyperEVM (`withdraw_usdc_to_evm`; its amount param is called `withdraw_amount_wei` in older package versions) takes HyperCore's 8-decimal USDC units whatever the param's name says: \"100000000\" is 1 USDC, not wei. The perp-to-spot transfer before it takes 6-decimal USDC. The moves between Hyperliquid trading venues (`move_usdc_to_dex`, `move_usdc_from_dex`) take the same 8-decimal USDC units as the withdraw.";
 /// The unit, said beside the listed withdraw transfer.
 pub(crate) const WITHDRAW_AMOUNT_UNIT: &str = "The amount is in HyperCore's 8-decimal USDC units, not the 6-decimal HyperEVM USDC unit: \"100000000\" is 1 USDC and \"50000000\" is 0.5 USDC.";
 /// The perp/spot class transfer's amount is raw 6-decimal USDC.
@@ -4414,7 +4414,11 @@ pub(crate) const CLASS_AMOUNT_UNIT: &str =
 /// The unit line `list_actions` adds to a Hyperliquid transfer action.
 pub(crate) fn listed_amount_unit(action: &str) -> Option<&'static str> {
     match action {
-        "withdraw_usdc_to_evm" => Some(WITHDRAW_AMOUNT_UNIT),
+        // A move between Hyperliquid perp dexes is in the same 8-decimal USDC token units as the
+        // withdraw (proven live 2 Dec), not the 6-decimal unit of the perp/spot transfer.
+        "withdraw_usdc_to_evm"
+        | crate::packages::MOVE_TO_DEX_VERB
+        | crate::packages::MOVE_FROM_DEX_VERB => Some(WITHDRAW_AMOUNT_UNIT),
         "transfer_usdc_perp_to_spot" | "transfer_usdc_spot_to_perp" => Some(CLASS_AMOUNT_UNIT),
         _ => None,
     }

@@ -1049,10 +1049,13 @@ pub async fn gather_facts(
     // neutral in both directions. Read from the CoreWriter payload itself, which outranks any verb
     // table or manifest guess. Only action 7; a withdraw to HyperEVM (action 13) moves funds out
     // of Core and keeps its direction.
-    let core_order_direction = core.as_ref().and_then(|risk| risk.direction).or(
-        core_transfer::is_internal_class_transfer(sim.core_writer.as_ref(), cfg.safe)
-            .then_some(crate::policy::engine::Direction::Neutral),
-    );
+    let core_order_direction =
+        core.as_ref()
+            .and_then(|risk| risk.direction)
+            .or(
+                core_transfer::is_internal_transfer(sim.core_writer.as_ref(), cfg.safe)
+                    .then_some(crate::policy::engine::Direction::Neutral),
+            );
     let core_open_position = core.as_ref().and_then(|risk| risk.open_position);
     let is_core_order = core.is_some();
     let perp = core.as_ref().and_then(|risk| risk.leverage.clone());
@@ -12787,6 +12790,7 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
                     block: 7,
                     block_hash: None,
                     dex_count: 1,
+                    declared_dexes: vec![(0, String::new())],
                     conversion_price: U256::from(1_000_000u64),
                     block_timestamp: 0,
                     info: String::new(),
@@ -13007,6 +13011,7 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
                 block: 7,
                 isolated: false,
                 isolation_requested_at: 0,
+                per_dex: vec![],
             }))
         };
         facts.perp = perp(500_000_000, 1_000_000_000);
@@ -13137,6 +13142,7 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
                 block: 7,
                 isolated: false,
                 isolation_requested_at: 0,
+                per_dex: vec![],
             }));
             facts
         };

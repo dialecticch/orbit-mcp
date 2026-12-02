@@ -45,7 +45,19 @@ pub enum TransferKind {
     /// Core effect is judged the same way: spot USDC must cover it before, and spot HYPE must rise
     /// after. Size and highest price on the 8-decimal wire.
     SpotBuy { sz_8dp: u64, limit_px_8dp: u64 },
+    /// Action 13 `sendAsset` of USDC (token 0) between two of the Safe's OWN perp dexes, the
+    /// default dex and one HIP-3 dex, to the Safe itself (the dex-margin actions). The amount is
+    /// USDC token wei, 8 decimals (proven live 2 Dec: 500000000 moved exactly 5 USDC), NOT the
+    /// 6-decimal perp USD of a deposit or a class transfer.
+    DexMove {
+        amount_8dp: u64,
+        source_dex: u32,
+        destination_dex: u32,
+    },
 }
+
+/// A dex move that would leave its dex above the leverage limit.
+pub const DEX_MOVE_OVER_LEVERAGE: &str = "dex_move_over_leverage";
 
 /// The refusal when the Safe's Hyperliquid spot USDC does not cover the purchase at its highest
 /// price.
@@ -121,6 +133,19 @@ pub fn is_internal_class_transfer(evidence: Option<&CoreWriterEvidence>, safe: A
     )
 }
 
+/// True when this call's only Core intent moves the Safe's OWN USDC inside its own Hyperliquid
+/// account: a class transfer (action 7) or a move between two of its perp dexes (action 13 to the
+/// Safe itself). Same asset, same owner, 1:1: neutral. Which dexes may be moved between is the
+/// transfer preflight's to check (`gather`), before this is ever asked.
+pub fn is_internal_transfer(evidence: Option<&CoreWriterEvidence>, safe: Address) -> bool {
+    matches!(
+        transfer_intent(evidence, safe),
+        Ok(Some(
+            TransferKind::ClassTransfer { .. } | TransferKind::DexMove { .. }
+        ))
+    )
+}
+
 /// The one transfer intent in the evidence, or `None` when the call places no
 /// transfer; an ambiguous or foreign capture is a typed refusal.
 pub fn transfer_intent(
@@ -170,6 +195,37 @@ pub fn transfer_intent(
         13 => {
             let destination = word(data, 0).map(|w| Address::from_slice(&w[12..]));
             let token = word(data, 4).map(U256::from_be_slice);
+            // A move between the Safe's own perp dexes: to the Safe itself, USDC, from the default
+            // dex to one HIP-3 dex or back. Whether that dex is declared is checked with the
+            // signed block (`gather`).
+            if destination == Some(safe) && token == Some(U256::ZERO) && data.len() == 4 + 6 * 32 {
+                let dex = |i: usize| {
+                    word(data, i)
+                        .map(U256::from_be_slice)
+                        .and_then(|v| u32::try_from(v).ok())
+                };
+                let sub_account = word(data, 1).map(U256::from_be_slice);
+                return match (sub_account, dex(2), dex(3)) {
+                    (Some(sub), Some(from), Some(to))
+                        if sub.is_zero()
+                            && from != to
+                            && (from == 0 || to == 0)
+                            && from != u32::MAX
+                            && to != u32::MAX =>
+                    {
+                        Ok(Some(TransferKind::DexMove {
+                            amount_8dp: amount(5)?,
+                            source_dex: from,
+                            destination_dex: to,
+                        }))
+                    }
+                    _ => Err(refused(
+                        "core_transfer_unverified",
+                        DEX_MOVE_UNSUPPORTED,
+                        "sendAsset to the Safe is not a move between the default perp dex and one other dex",
+                    )),
+                };
+            }
             if destination != Some(USDC_SYSTEM)
                 || token != Some(U256::ZERO)
                 || data.len() != 4 + 6 * 32
@@ -193,6 +249,9 @@ pub fn transfer_intent(
         }
     }
 }
+
+/// A move to the Safe that is not between the default perp dex and a dex the package declares.
+pub const DEX_MOVE_UNSUPPORTED: &str = "This moves USDC between Hyperliquid trading venues that the installed Hyperliquid package does not cover, so Orbit cannot check it. Nothing was sent.";
 
 /// The agent's next step for each refusal reason, and whether the same call can pass later
 /// (`retry`). Only an unreadable Core can change on its own.
@@ -224,6 +283,10 @@ pub(crate) fn refusal_next(reason_code: &str) -> (&'static str, Option<bool>) {
         ),
         "core_transfer_ambiguous" => (
             "Nothing was sent; this call makes more than one HyperCore transfer. Send one transfer per call, then simulate again. The same call is refused every time.",
+            Some(false),
+        ),
+        DEX_MOVE_OVER_LEVERAGE => (
+            "Nothing was sent; moving this much would leave the venue it leaves above the leverage limit. Move less, or reduce positions or resting orders on that venue first, then simulate again.",
             Some(false),
         ),
         "core_transfer_unverified" => (
@@ -430,6 +493,9 @@ pub fn preflight(
             sz_8dp,
             limit_px_8dp,
         } => return spot_buy_preflight(kind.clone(), *sz_8dp, *limit_px_8dp, spot),
+        TransferKind::DexMove { amount_8dp, .. } => {
+            return dex_move_preflight(kind.clone(), *amount_8dp, spot);
+        }
         TransferKind::ClassTransfer {
             amount_6dp,
             to_perp,
@@ -522,6 +588,168 @@ fn spot_buy_preflight(
         expected_perp_usdc_after: None,
         notes: vec![],
     })
+}
+
+/// A dex move changes no spot balance: the plan carries the amount and spot as it was. The
+/// leaving dex is judged by [`dex_move_check`] in `gather`, which reads it.
+fn dex_move_preflight(
+    kind: TransferKind,
+    amount_8dp: u64,
+    spot: Option<&CoreSpot>,
+) -> Result<TransferPlan> {
+    if amount_8dp == 0 {
+        return Err(refused(
+            "core_transfer_unverified",
+            "The transfer amount is zero, so there is nothing to move. Nothing was sent.",
+            "zero sendAsset between perp dexes",
+        ));
+    }
+    let before = spot.cloned().unwrap_or(CoreSpot {
+        usdc: "unavailable".into(),
+        hype: "unavailable".into(),
+        observed_at_ms: 0,
+    });
+    Ok(TransferPlan {
+        amount_usdc: units_8(amount_8dp),
+        expected_usdc_after: before.usdc.clone(),
+        before,
+        kind,
+        perp_before: None,
+        expected_perp_usdc_after: None,
+        notes: vec![],
+    })
+}
+
+/// A dex move only between the default dex and a HIP-3 dex the signed block declares. Pure.
+pub fn dex_move_declared(
+    source_dex: u32,
+    destination_dex: u32,
+    block: Option<&crate::packages::HyperliquidBlock>,
+) -> Result<()> {
+    let hip3 = source_dex.max(destination_dex);
+    if source_dex.min(destination_dex) != 0
+        || hip3 == 0
+        || !block.is_some_and(|b| b.declares_dex(hip3))
+    {
+        return Err(refused(
+            "core_transfer_unverified",
+            DEX_MOVE_UNSUPPORTED,
+            "the move's dex is not declared by the installed package",
+        ));
+    }
+    Ok(())
+}
+
+/// The dex a margin move LEAVES, from that dex's own `clearinghouseState` and
+/// `frontendOpenOrders`, all in 8-decimal USDC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeavingDex {
+    /// What Hyperliquid says this dex can release now.
+    pub withdrawable_8dp: U256,
+    /// The dex's account value.
+    pub equity_8dp: U256,
+    /// Its gross position notional plus its resting orders that are not reduce-only.
+    pub gross_8dp: U256,
+    /// Any open position or any resting order on it.
+    pub open: bool,
+}
+
+/// The leverage limit a dex move is held to, from the active mandate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MoveLimit {
+    /// No limit applies (no global mandate, or one without a perp leverage limit).
+    NotLimited,
+    /// `gross ÷ equity` at most this, 2 decimals (300 is 3.00×), and how to name it.
+    Limit(U256, &'static str),
+    /// The mandate allows no perps.
+    Disallowed,
+    /// The limit could not be read as written.
+    Unreadable,
+}
+
+/// The limit the active mandate sets, as a dex move reads it.
+pub fn move_limit(global: Option<&crate::policy::global::GlobalMandate>) -> MoveLimit {
+    let Some((raw, named)) = global.and_then(crate::policy::global_eval::perp_leverage_source)
+    else {
+        return MoveLimit::NotLimited;
+    };
+    match crate::policy::global::perp_leverage_cap(raw) {
+        Ok(Some(cap)) => MoveLimit::Limit(cap, named),
+        Ok(None) => MoveLimit::Disallowed,
+        Err(_) => MoveLimit::Unreadable,
+    }
+}
+
+/// The dex-margin policy (HIP3-DESIGN §6), on the dex the move LEAVES: the receiving dex only gets
+/// safer. Pure.
+/// - unreadable: refused (never guessed);
+/// - more than Hyperliquid's own withdrawable figure: refused;
+/// - no open position and no resting order there: allowed;
+/// - otherwise allowed only if that dex stays within the leverage limit after the move.
+pub fn dex_move_check(
+    amount_8dp: u64,
+    leaving: Option<&LeavingDex>,
+    limit: &MoveLimit,
+) -> Result<()> {
+    let Some(leaving) = leaving else {
+        return Err(refused(
+            "core_balance_unverified",
+            "Your Safe's perp account balance could not be read just now, so Orbit cannot tell whether this transfer will succeed. Nothing was sent. Check again.",
+            "clearinghouseState or frontendOpenOrders of the leaving dex unavailable",
+        ));
+    };
+    let amount = U256::from(amount_8dp);
+    if amount > leaving.withdrawable_8dp {
+        return Err(refused(
+            "perp_withdrawable_insufficient",
+            &format!(
+                "Your perp account can release up to {} USDC now, less than the {} USDC requested; open positions keep the rest as margin. Nothing was sent.",
+                units_8(u64::try_from(leaving.withdrawable_8dp).unwrap_or(u64::MAX)),
+                units_8(amount_8dp)
+            ),
+            "requested amount exceeds the leaving dex's withdrawable USDC",
+        ));
+    }
+    if !leaving.open {
+        return Ok(());
+    }
+    let after = leaving.equity_8dp.saturating_sub(amount);
+    let (cap, named) = match limit {
+        MoveLimit::NotLimited => return Ok(()),
+        MoveLimit::Limit(cap, named) => (*cap, *named),
+        MoveLimit::Disallowed | MoveLimit::Unreadable => {
+            return Err(refused(
+                DEX_MOVE_OVER_LEVERAGE,
+                "This move would take margin from a Hyperliquid venue with open positions or orders, and your limits can't measure that venue's leverage. Nothing was sent.",
+                "perp leverage limit disallows perps or is unreadable",
+            ));
+        }
+    };
+    // gross ÷ equity_after > cap  ⇔  gross × 100 > equity_after × cap(2dp)
+    if after.is_zero() || leaving.gross_8dp * U256::from(100u64) > after * cap {
+        let ratio = if after.is_zero() {
+            None
+        } else {
+            Some(leaving.gross_8dp * U256::from(100u64) / after)
+        };
+        return Err(refused(
+            DEX_MOVE_OVER_LEVERAGE,
+            &match ratio {
+                Some(r) => format!(
+                    "Moving {} USDC would put that Hyperliquid venue's leverage at {}×; {named} is {}×. Nothing was sent.",
+                    units_8(amount_8dp),
+                    crate::portfolio::humanize_u256(r, 2),
+                    crate::portfolio::humanize_u256(cap, 2),
+                ),
+                None => format!(
+                    "Moving {} USDC would leave that Hyperliquid venue with open positions and no value to measure leverage against. Nothing was sent.",
+                    units_8(amount_8dp)
+                ),
+            },
+            "the leaving dex would be above the perp leverage limit after the move",
+        ));
+    }
+    Ok(())
 }
 
 /// A class transfer moves USDC between the same account's spot and perp sides. Spot side: no more
@@ -641,6 +869,43 @@ pub async fn gather(
     else {
         return Ok(None);
     };
+    // A move between the Safe's own perp dexes: only to and from a dex the signed block declares,
+    // and checked on the dex it leaves.
+    if let TransferKind::DexMove {
+        amount_8dp,
+        source_dex,
+        destination_dex,
+    } = kind
+    {
+        let block = crate::pipeline::core_perp::dex::declared_block(ctx, machine)
+            .ok()
+            .flatten();
+        dex_move_declared(source_dex, destination_dex, block.as_ref())?;
+        let declared = crate::pipeline::core_perp::dex::declared_dexes(block.as_ref());
+        let leaving =
+            crate::pipeline::core_perp::dex::leaving_dex(cfg.safe, source_dex, &declared).await;
+        // The exchange's figure must agree with the chain's for the dex it leaves.
+        if let Some(l) = &leaving
+            && let Valuation::Unverified(why) = valuation_check_on(
+                ctx,
+                cfg,
+                source_dex,
+                &units_8(u64::try_from(l.equity_8dp).unwrap_or(u64::MAX)),
+            )
+            .await
+        {
+            return Err(refused(
+                "core_valuation_unverified",
+                "Orbit could not verify Core's valuation just now (the exchange and the chain disagree, or one of them could not be read), so it cannot classify this transfer. Nothing was sent. Check again.",
+                why,
+            ));
+        }
+        dex_move_check(
+            amount_8dp,
+            leaving.as_ref(),
+            &move_limit(ctx.mandates.active_global().as_ref()),
+        )?;
+    }
     let spot = crate::reads::hypercore::safe_core_spot(cfg.safe).await.map(
         |(usdc, hype, observed_at_ms)| CoreSpot {
             usdc,
@@ -649,9 +914,9 @@ pub async fn gather(
         },
     );
     let (perp, valuation) = match &kind {
-        TransferKind::WithdrawToEvm { .. } | TransferKind::SpotBuy { .. } => {
-            (None, Valuation::Verified)
-        }
+        TransferKind::WithdrawToEvm { .. }
+        | TransferKind::SpotBuy { .. }
+        | TransferKind::DexMove { .. } => (None, Valuation::Verified),
         TransferKind::ClassTransfer { .. } => {
             let perp = crate::reads::hypercore::safe_core_perp(cfg.safe).await.map(
                 |(withdrawable_usdc, equity_usdc, observed_at_ms)| CorePerp {
@@ -694,6 +959,16 @@ async fn valuation_check(
     cfg: &crate::settings::MachineConfig,
     equity_usdc: &str,
 ) -> Valuation {
+    valuation_check_on(ctx, cfg, 0, equity_usdc).await
+}
+
+/// [`valuation_check`] on one perp dex.
+async fn valuation_check_on(
+    ctx: &super::PipelineCtx,
+    cfg: &crate::settings::MachineConfig,
+    dex: u32,
+    equity_usdc: &str,
+) -> Valuation {
     use alloy::providers::Provider as _;
     let Ok(provider) = ctx.providers.get(&cfg.chain) else {
         return Valuation::Unverified("HyperEVM RPC unavailable");
@@ -707,7 +982,7 @@ async fn valuation_check(
         urls: ctx.providers.endpoints(&cfg.chain).unwrap_or(&[]),
         cooldown_dir: Some(&state_dir),
     };
-    let Ok(margin) = crate::reads::hypercore_margin::read_at(&pinned, cfg.safe, 0, block).await
+    let Ok(margin) = crate::reads::hypercore_margin::read_at(&pinned, cfg.safe, dex, block).await
     else {
         return Valuation::Unverified("margin precompile unavailable");
     };
@@ -805,6 +1080,25 @@ pub fn keeps_order_block(kind: &TransferKind) -> bool {
 }
 
 pub fn sent_block(plan: &TransferPlan) -> Value {
+    if let TransferKind::DexMove {
+        source_dex,
+        destination_dex,
+        ..
+    } = plan.kind
+    {
+        // Spot does not move, so execute cannot confirm it from spot: it stays "sent, not confirmed
+        // yet" (never called failed) until Hyperliquid's account history shows it.
+        return json!({
+            "kind": "dex_move",
+            "source_dex": source_dex,
+            "destination_dex": destination_dex,
+            "execution": "evm_confirmed_core_pending",
+            "status_line": NOT_CONFIRMED_YET_LINE,
+            "activity_detail": "HyperEVM confirmed · HyperCore pending",
+            "amount_usdc": plan.amount_usdc,
+            "notes": plan.notes,
+        });
+    }
     if let TransferKind::SpotBuy { sz_8dp, .. } = plan.kind {
         return json!({
             "kind": "spot_buy",
@@ -921,6 +1215,10 @@ pub fn core_outcome(
     if sent["kind"] == "spot_buy" {
         return spot_buy_outcome(before_hype, now_spot, sent_unix, now_unix);
     }
+    // Spot never shows a move between perp dexes: never judged from it, never called failed.
+    if sent["kind"] == "dex_move" {
+        return json!({"execution": "evm_confirmed_core_pending", "status_line": NOT_CONFIRMED_YET_LINE, "activity_detail": "HyperEVM confirmed · HyperCore pending"});
+    }
     let pending_line = if class {
         class_sent_line(sent["amount_usdc"].as_str(), to_perp)
     } else {
@@ -1009,6 +1307,10 @@ fn spot_buy_outcome(
     }
     json!({"execution": "evm_confirmed_core_pending", "status_line": SPOT_BUY_SENT_LINE, "activity_detail": "HyperEVM confirmed · HyperCore pending"})
 }
+
+#[cfg(test)]
+#[path = "core_transfer_dex_tests.rs"]
+mod dex_tests;
 
 #[cfg(test)]
 mod tests {
