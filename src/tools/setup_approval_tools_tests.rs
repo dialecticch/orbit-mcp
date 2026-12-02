@@ -185,9 +185,11 @@ async fn one_signature_activates_the_limits_first_then_approves_the_plan() {
             .replace('$', "")
     };
     let head = format!(
-        "Limits v1: at most {} per action and {} per day, review above {} per action, counted in US dollars; your other first limits as shown to you",
+        "Limits v1: at most {} per action and {} per day, Most actions per hour: {}, Most actions per day: {}, review above {} per action, counted in US dollars; your other first limits as shown to you",
         row("Most per action"),
         row("Most per day"),
+        row("Most actions per hour"),
+        row("Most actions per day"),
         row("Review above (per action)")
     );
     assert_eq!(asked["limits_change"], json!(head));
@@ -289,6 +291,62 @@ async fn one_signature_activates_the_limits_first_then_approves_the_plan() {
         .await
         .unwrap_err();
     assert_eq!(code(&e), "combined_not_available");
+}
+
+/// The question waiting at first setup is asked with the action limits in its limits line,
+/// right after the amount caps. A signature over the line as it read before the update can't
+/// answer it; the owner signs the text asked now.
+#[tokio::test]
+async fn a_waiting_first_setup_is_asked_with_the_action_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (svc, _) = setup(dir.path()).await;
+    let asked = svc.present_setup_approval(CHAT).await.unwrap();
+    let message = asked["message_to_sign"].as_str().unwrap().to_string();
+    let rows = asked["mandate"].as_array().unwrap();
+    let row = |label: &str| {
+        rows.iter()
+            .find(|r| r["label"] == label)
+            .and_then(|r| r["value"].as_str())
+            .unwrap()
+            .to_string()
+    };
+    let named = format!(
+        " per day, Most actions per hour: {}, Most actions per day: {}, ",
+        row("Most actions per hour"),
+        row("Most actions per day")
+    );
+    let line = message
+        .lines()
+        .find(|l| l.starts_with("Limits v1: "))
+        .unwrap();
+    assert!(line.contains(&named), "{line}");
+    assert!(asked["limits_change"].as_str().unwrap().contains(&named));
+    // The text as it read before: the same, without the action limits.
+    let before = message.replacen(&named, " per day, ", 1);
+    assert_ne!(before, message);
+    let confirm = asked["confirm"].as_str().unwrap().to_string();
+    let old = sign(&owner(), &before).await;
+    let e = svc
+        .submit_setup_approval(CHAT, &confirm, &old, None)
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), "owner_signature_invalid");
+    assert!(!limits_active(&svc));
+    let o = sign(&owner(), &message).await;
+    let out = svc
+        .submit_setup_approval(CHAT, &confirm, &o, None)
+        .await
+        .unwrap();
+    assert_eq!(out["status"], "approved", "{out}");
+    assert_eq!(
+        svc.pipeline()
+            .mandates
+            .active_global()
+            .unwrap()
+            .mandate
+            .activation_keccak,
+        Some(format!("{:?}", keccak256(message.as_bytes())))
+    );
 }
 
 /// Two submits of the same question at once run one after the

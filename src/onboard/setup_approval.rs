@@ -313,7 +313,8 @@ pub fn limits_head_first(version: u64, basics: &str) -> String {
 }
 
 /// The basic values of first limits, as the signed line says them: `at most 1000 per action and
-/// 2500 per day, review above 500 per action` (or `, no review`). The digits are the limits
+/// 2500 per day, Most actions per hour: 4, Most actions per day: 20, review above 500 per action`
+/// (or `, no review`). The action limits use the words of their rows. The digits are the limits
 /// document's own, the ones its rows show, so every verifier rebuilds the same words from the
 /// document the check code binds. A value that isn't a plain number is never put into the line:
 /// the combined approval is refused and the limits are signed on their own.
@@ -333,10 +334,13 @@ pub fn first_limits_basics(doc: &crate::policy::global::GlobalMandate) -> Result
         }
         _ => "no review".to_string(),
     };
+    let cadence = &doc.global.cadence;
     Ok(format!(
-        "at most {} per action and {} per day, {review}",
+        "at most {} per action and {} per day, Most actions per hour: {}, Most actions per day: {}, {review}",
         plain(&caps.per_tx)?,
-        plain(&caps.daily_deployment)?
+        plain(&caps.daily_deployment)?,
+        cadence.max_actions_per_hour,
+        cadence.max_actions_per_day
     ))
 }
 
@@ -1127,7 +1131,7 @@ mod tests {
     fn first_head(version: u64) -> String {
         limits_head_first(
             version,
-            "at most 1000 per action and 2500 per day, review above 500 per action",
+            "at most 1000 per action and 2500 per day, Most actions per hour: 4, Most actions per day: 20, review above 500 per action",
         )
     }
 
@@ -1394,7 +1398,7 @@ mod tests {
                 "Orbit setup approval: spending plan and limits\n\
                  Safe 0x00000000000000000000000000000000000000A9 on Base (8453)\n\
                  Net0: 0.01 ETH\n\
-                 Limits v1: at most 1000 per action and 2500 per day, review above 500 per action; your other first limits as shown to you. Plan valid until {}; limits stay until you sign new ones.\n\
+                 Limits v1: at most 1000 per action and 2500 per day, Most actions per hour: 4, Most actions per day: 20, review above 500 per action; your other first limits as shown to you. Plan valid until {}; limits stay until you sign new ones.\n\
                  Check code: {:#x}/n",
                 readable_utc(1_795_010_400),
                 p.bundle()
@@ -1652,12 +1656,12 @@ mod tests {
         );
         assert_eq!(
             first_head(1),
-            "Limits v1: at most 1000 per action and 2500 per day, review above 500 per action; your other first limits as shown to you"
+            "Limits v1: at most 1000 per action and 2500 per day, Most actions per hour: 4, Most actions per day: 20, review above 500 per action; your other first limits as shown to you"
         );
         // The currency is said right after the values; a carry-over has no values to say.
         assert_eq!(
             limits_head_counted_in(&first_head(1), "usd-reference"),
-            "Limits v1: at most 1000 per action and 2500 per day, review above 500 per action, counted in US dollars; your other first limits as shown to you"
+            "Limits v1: at most 1000 per action and 2500 per day, Most actions per hour: 4, Most actions per day: 20, review above 500 per action, counted in US dollars; your other first limits as shown to you"
         );
         assert_eq!(
             limits_head_counted_in(&limits_head_carry_over(4, &["HyperEVM".into()]), "usdc"),
@@ -1940,7 +1944,7 @@ mod tests {
         let basics = first_limits_basics(&doc).unwrap();
         assert_eq!(
             basics,
-            "at most 1000.00 per action and 2500.00 per day, review above 500.00 per action"
+            "at most 1000.00 per action and 2500.00 per day, Most actions per hour: 4, Most actions per day: 20, review above 500.00 per action"
         );
         // The same digits the rows show.
         let rows =
@@ -1956,9 +1960,11 @@ mod tests {
         assert_eq!(
             basics,
             format!(
-                "at most {} per action and {} per day, review above {} per action",
+                "at most {} per action and {} per day, Most actions per hour: {}, Most actions per day: {}, review above {} per action",
                 row("Most per action"),
                 row("Most per day"),
+                row("Most actions per hour"),
+                row("Most actions per day"),
                 row("Review above (per action)")
             )
         );
@@ -1966,7 +1972,7 @@ mod tests {
         none.global.review.as_mut().unwrap().mode = crate::policy::mandate::ReviewMode::None;
         assert_eq!(
             first_limits_basics(&none).unwrap(),
-            "at most 1000.00 per action and 2500.00 per day, no review"
+            "at most 1000.00 per action and 2500.00 per day, Most actions per hour: 4, Most actions per day: 20, no review"
         );
         none.global.review = None;
         assert!(first_limits_basics(&none).unwrap().ends_with(", no review"));
@@ -1998,6 +2004,75 @@ mod tests {
         .unwrap();
         assert_eq!(text.lines().count(), 5);
         assert!(text.is_ascii());
-        assert!(text.lines().nth(3).unwrap().starts_with("Limits v1: at most 1000.00 per action and 2500.00 per day, review above 500.00 per action, counted in US dollars; your other first limits as shown to you; a Safe not created yet is covered only if created at exactly the address shown. Plan valid until "));
+        assert!(text.lines().nth(3).unwrap().starts_with("Limits v1: at most 1000.00 per action and 2500.00 per day, Most actions per hour: 4, Most actions per day: 20, review above 500.00 per action, counted in US dollars; your other first limits as shown to you; a Safe not created yet is covered only if created at exactly the address shown. Plan valid until "));
+    }
+
+    /// First limits approved with the combined text before it named the action limits stay
+    /// covered: the activation and its currency record keep the fingerprint of the text that was
+    /// signed, the signature still verifies over it, and nothing rebuilds that text to check it.
+    /// A first setup still waiting is asked with the new line.
+    #[test]
+    fn first_limits_approved_before_the_action_limits_were_named_stay_covered() {
+        const DOC: &str = "[mandate]\nschema = \"g1\"\nversion = 1\nsafes = [\"a\"]\n[global.cadence]\nmax_actions_per_hour = 4\nmax_actions_per_day = 20\n[global.caps]\nper_tx = \"1000.00\"\ndaily_deployment = \"2500.00\"\n[global.review]\nmode = \"explicit_approval\"\nabove_per_tx = \"500.00\"\nabove_daily = \"1000.00\"\n";
+        let mut g1 = crate::policy::global::parse_global(DOC).unwrap();
+        let head =
+            |basics: &str| limits_head_counted_in(&limits_head_first(1, basics), "usd-reference");
+        let parts = first_setup(vec![KEY_1], 1);
+        let then = combined_text(
+            &parts,
+            &plan_lines(1),
+            &head("at most 1000.00 per action and 2500.00 per day, review above 500.00 per action"),
+            "n",
+        )
+        .unwrap();
+        let now = combined_text(
+            &parts,
+            &plan_lines(1),
+            &head(&first_limits_basics(&g1).unwrap()),
+            "n",
+        )
+        .unwrap();
+        assert_ne!(then, now);
+        assert!(
+            now.contains(", Most actions per hour: 4, Most actions per day: 20, review above ")
+        );
+        // Approved then: the owner signed the earlier text, and activation stamped its fingerprint.
+        let owner = PrivateKeySigner::random();
+        let signature = owner.sign_message_sync(then.as_bytes()).unwrap();
+        let activation = format!("{:?}", alloy::primitives::keccak256(then.as_bytes()));
+        g1.mandate.activated_by = Some(format!("{:?}", owner.address()));
+        g1.mandate.activation_keccak = Some(activation.clone());
+        let d = tempfile::tempdir().unwrap();
+        let mandate_keccak = alloy::primitives::keccak256(DOC.as_bytes());
+        stage_denomination(d.path(), 1, mandate_keccak, &activation, "usd-reference")
+            .unwrap()
+            .commit()
+            .unwrap();
+        // After the update: still covered, with the same record, and the signature still verifies
+        // over what was signed.
+        assert!(currency_covers(d.path(), &g1, "usd-reference"));
+        assert!(currency_covers(d.path(), &g1, "usdc"));
+        assert_eq!(
+            crate::owner::activation::verify_eoa_activation(
+                &then,
+                &signature.as_bytes(),
+                &[owner.address()]
+            )
+            .unwrap(),
+            owner.address()
+        );
+        assert_eq!(
+            g1.mandate.activation_keccak.as_deref(),
+            Some(activation.as_str())
+        );
+        // The same signature can't answer the question asked now: the text differs.
+        assert!(
+            crate::owner::activation::verify_eoa_activation(
+                &now,
+                &signature.as_bytes(),
+                &[owner.address()]
+            )
+            .is_err()
+        );
     }
 }
