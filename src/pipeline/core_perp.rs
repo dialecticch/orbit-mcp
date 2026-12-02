@@ -750,6 +750,9 @@ pub struct CoreExposure {
     /// How many perp DEXes the exchange listed at that block (index 0 is the default one); another
     /// governed Safe is read over the same range.
     pub dex_count: u32,
+    /// The perp dexes the installed package declares, with the exchange's name for each (the
+    /// default dex is `(0, "")`). These are counted; holding anything on any other dex refuses.
+    pub declared_dexes: Vec<(u32, String)>,
     /// The order's Core-USD conversion price, so another governed Safe's account is converted
     /// exactly as this one was.
     pub conversion_price: U256,
@@ -976,7 +979,7 @@ async fn perp_dex_count(
 pub(crate) async fn holds_perps(
     pinned: &crate::reads::pinned_call::PinnedEndpoints<'_>,
     account: Address,
-    indices: std::ops::Range<u32>,
+    indices: impl IntoIterator<Item = u32>,
     block: u64,
     found: Gap,
 ) -> std::result::Result<(), ExposureGap> {
@@ -1039,70 +1042,95 @@ pub async fn count_other_safes(
         async move {
             let unread = |d: String| ExposureGap::new(Gap::Unreadable, d);
             settlement(other.rows, other.snapshot_block, exposure.block)?;
-            let raw = crate::reads::pinned_call::pinned_call(
-                pinned,
-                alloy::primitives::address!("000000000000000000000000000000000000080f"),
-                Bytes::from((0u32, other.safe).abi_encode()),
-                exposure.block,
-            )
-            .await
-            .map_err(|e| {
-                ExposureGap::pinned_read(format!("other Safe {}: {e}", other.safe), e.node_side)
-            })?;
-            let amounts = crate::reads::hypercore_margin::decode(&raw)
-                .map_err(|e| unread(format!("other Safe {}: {e}", other.safe)))?;
-            if amounts.account_value < 0 {
-                return Err(ExposureGap::new(
-                    Gap::NegativeValue,
-                    format!("other Safe {}: accountValue < 0", other.safe),
-                ));
+            // Every declared dex is counted (HIP-3 margin is separate per dex); the default dex is
+            // always one of them.
+            let declared: Vec<(u32, String)> = if exposure.declared_dexes.is_empty() {
+                vec![(0, String::new())]
+            } else {
+                exposure.declared_dexes.clone()
+            };
+            let mut accounts = Vec::with_capacity(declared.len());
+            for (dex, _) in &declared {
+                let raw = crate::reads::pinned_call::pinned_call(
+                    pinned,
+                    alloy::primitives::address!("000000000000000000000000000000000000080f"),
+                    Bytes::from((*dex, other.safe).abi_encode()),
+                    exposure.block,
+                )
+                .await
+                .map_err(|e| {
+                    ExposureGap::pinned_read(format!("other Safe {}: {e}", other.safe), e.node_side)
+                })?;
+                let amounts = crate::reads::hypercore_margin::decode(&raw)
+                    .map_err(|e| unread(format!("other Safe {}: {e}", other.safe)))?;
+                if amounts.account_value < 0 {
+                    return Err(ExposureGap::new(
+                        Gap::NegativeValue,
+                        format!("other Safe {}: accountValue < 0", other.safe),
+                    ));
+                }
+                accounts.push(amounts);
             }
+            let counted: std::collections::BTreeSet<u32> =
+                declared.iter().map(|(d, _)| *d).collect();
             holds_perps(
                 pinned,
                 other.safe,
-                1..exposure.dex_count,
+                dex::undeclared(exposure.dex_count, &counted),
                 exposure.block,
                 Gap::OtherDex,
             )
             .await?;
-            let view = isolated_anywhere(other.safe, &exposure.info, "")
-                .await
-                .map_err(|e| unread(format!("other Safe {}: {e}", other.safe)))?;
-            if view.requested_at.abs_diff(exposure.block_timestamp) > 60 {
-                return Err(unread(format!(
-                    "other Safe {}: position list not fresh against the pinned block",
-                    other.safe
-                )));
-            }
-            if view.isolated {
-                return Err(ExposureGap::new(
-                    Gap::Isolated,
-                    format!("other Safe {}: isolated margin", other.safe),
-                ));
-            }
-            list_may_carry_a_negative(view.listed, false, amounts.gross_position_notional, false)
+            let mut value = U256::ZERO;
+            let mut margin = U256::ZERO;
+            for ((_, dex_name), amounts) in declared.iter().zip(&accounts) {
+                let view = isolated_in(other.safe, &exposure.info, "", dex_name)
+                    .await
+                    .map_err(|e| unread(format!("other Safe {}: {e}", other.safe)))?;
+                if view.requested_at.abs_diff(exposure.block_timestamp) > 60 {
+                    return Err(unread(format!(
+                        "other Safe {}: position list not fresh against the pinned block",
+                        other.safe
+                    )));
+                }
+                if view.isolated {
+                    return Err(ExposureGap::new(
+                        Gap::Isolated,
+                        format!("other Safe {}: isolated margin", other.safe),
+                    ));
+                }
+                list_may_carry_a_negative(
+                    view.listed,
+                    false,
+                    amounts.gross_position_notional,
+                    false,
+                )
                 .map_err(|why| unread(format!("other Safe {}: {why}", other.safe)))?;
-            // Its resting orders that could still fill (any signer, triggers included unless
-            // reduce-only) count at full notional, the most margin they could take, exactly as the
-            // acting account's orders on other markets do. Fresh against the pinned block, or the
-            // Safe is not counted.
-            let (orders, at) = open_orders(other.safe, &exposure.info)
-                .await
-                .map_err(|e| unread(format!("other Safe {}: {e}", other.safe)))?;
-            if at.abs_diff(exposure.block_timestamp) > 60 {
-                return Err(unread(format!(
-                    "other Safe {}: order list not fresh against the pinned block",
-                    other.safe
-                )));
+                // Its resting orders that could still fill (any signer, triggers included unless
+                // reduce-only) count at full notional, the most margin they could take, exactly as
+                // the acting account's orders on other markets do. Fresh against the pinned block,
+                // or the Safe is not counted.
+                let (orders, at) = open_orders_in(other.safe, &exposure.info, dex_name)
+                    .await
+                    .map_err(|e| unread(format!("other Safe {}: {e}", other.safe)))?;
+                if at.abs_diff(exposure.block_timestamp) > 60 {
+                    return Err(unread(format!(
+                        "other Safe {}: order list not fresh against the pinned block",
+                        other.safe
+                    )));
+                }
+                let resting = resting_notional(&orders)
+                    .map_err(|e| unread(format!("other Safe {}: {e}", other.safe)))?;
+                let overflow = || unread("other Safe: margin overflow".into());
+                value = value
+                    .checked_add(U256::from(amounts.account_value.unsigned_abs()))
+                    .ok_or_else(overflow)?;
+                margin = margin
+                    .checked_add(U256::from(amounts.margin_used))
+                    .and_then(|m| m.checked_add(resting))
+                    .ok_or_else(overflow)?;
             }
-            let resting = resting_notional(&orders)
-                .map_err(|e| unread(format!("other Safe {}: {e}", other.safe)))?;
-            Ok::<_, ExposureGap>((
-                U256::from(amounts.account_value.unsigned_abs()),
-                U256::from(amounts.margin_used)
-                    .checked_add(resting)
-                    .ok_or_else(|| unread("other Safe: margin overflow".into()))?,
-            ))
+            Ok::<_, ExposureGap>((value, margin))
         }
         .await
         .map_err(|gap| gap.on_other_safe(&name))
@@ -1560,8 +1588,10 @@ fn order(bytes: &[u8]) -> Result<CoreLimitOrder> {
         return Err(bad("unsupported or ambiguous Core action payload"));
     }
     let order = CoreLimitOrder::abi_decode(&bytes[4..]).map_err(|_| bad("malformed Core order"))?;
+    // Perp asset ids only: the default dex below 10000, a HIP-3 dex at `100000 + dex * 10000 +
+    // index`. Which HIP-3 dexes count is the signed block's to say (`dex::order_dex`).
     if order.abi_encode() != bytes[4..]
-        || order.asset >= 10_000
+        || spot_index(order.asset).is_some()
         || order.limitPx == 0
         || order.sz == 0
         || !(1..=3).contains(&order.tif)
@@ -1929,8 +1959,45 @@ async fn spot_buy_risk(
             mid_wire,
             margin.amounts.margin_used,
         )?;
-        let dex_count = perp_dex_count(at.endpoint, at.timestamp).await?;
-        holds_perps(pinned, at.safe, 1..dex_count, number, Gap::OtherDex).await?;
+        // The declared HIP-3 dexes add their posted margin and resting orders to the account (never
+        // their value: as for the default dex, leaving perp value out can only tighten a cap). Any
+        // other dex holding anything refuses.
+        let declared = dex::declared_dexes(
+            dex::declared_block(ctx, machine)
+                .map_err(|why| unread(why.into()))?
+                .as_ref(),
+        );
+        let (names, dex_count) = if declared.len() > 1 {
+            dex::dex_names(at.endpoint, at.timestamp, &declared).await?
+        } else {
+            (
+                vec![(0, String::new())],
+                perp_dex_count(at.endpoint, at.timestamp).await?,
+            )
+        };
+        holds_perps(
+            pinned,
+            at.safe,
+            dex::undeclared(dex_count, &declared),
+            number,
+            Gap::OtherDex,
+        )
+        .await?;
+        let others = dex::other_dexes(
+            pinned,
+            at.safe,
+            at.endpoint,
+            number,
+            at.timestamp,
+            &names,
+            0,
+        )
+        .await
+        .map_err(unread)?;
+        let (_, other_margin) = dex::others_exposure(&others)?;
+        let account = account
+            .checked_add(other_margin)
+            .ok_or_else(|| unread("margin overflow".into()))?;
         let convert = |raw: U256| core_usd_to(raw, price).map_err(|e| unread(e.to_string()));
         Ok::<_, ExposureGap>(CoreExposure {
             // As for a perp order: the denominator rounds DOWN, the
@@ -1945,6 +2012,7 @@ async fn spot_buy_risk(
             block: number,
             block_hash: at.hash,
             dex_count,
+            declared_dexes: names,
             conversion_price: price,
             block_timestamp: at.timestamp,
             info: at.endpoint.to_string(),
@@ -2033,7 +2101,17 @@ async fn read(
 /// One Info query for the account, with the wall-clock second it was made,
 /// so an unpinned REST read can be checked against the pinned block.
 async fn info_query(account: Address, endpoint: &str, kind: &str) -> Result<(Value, u64)> {
-    info_body(endpoint, json!({"type":kind,"user":account,"dex":""})).await
+    info_query_in(account, endpoint, kind, "").await
+}
+
+/// [`info_query`] on one named perp dex (`""` is the default dex).
+async fn info_query_in(
+    account: Address,
+    endpoint: &str,
+    kind: &str,
+    dex: &str,
+) -> Result<(Value, u64)> {
+    info_body(endpoint, json!({"type":kind,"user":account,"dex":dex})).await
 }
 
 async fn info_body(endpoint: &str, body: Value) -> Result<(Value, u64)> {
@@ -2115,9 +2193,14 @@ pub async fn user_fills(account: Address, endpoint: &str) -> Option<Value> {
 }
 
 async fn open_orders(account: Address, endpoint: &str) -> Result<(Value, u64)> {
+    open_orders_in(account, endpoint, "").await
+}
+
+/// [`open_orders`] on one named perp dex.
+async fn open_orders_in(account: Address, endpoint: &str, dex: &str) -> Result<(Value, u64)> {
     // `frontendOpenOrders`, not `openOrders`: the same rows plus the trigger fields `resting_price`
     // needs.
-    let (body, at) = info_query(account, endpoint, "frontendOpenOrders").await?;
+    let (body, at) = info_query_in(account, endpoint, "frontendOpenOrders", dex).await?;
     if body.get("error").is_some() {
         return Err(bad("Core open orders unavailable"));
     }
@@ -2142,8 +2225,14 @@ struct IsolationView {
     /// Whether the list contains the market this order touches.
     lists_market: bool,
 }
-async fn isolated_anywhere(account: Address, endpoint: &str, coin: &str) -> Result<IsolationView> {
-    let (body, at) = info_query(account, endpoint, "clearinghouseState").await?;
+/// One named perp dex's isolation view (`""` is the default dex).
+async fn isolated_in(
+    account: Address,
+    endpoint: &str,
+    coin: &str,
+    dex: &str,
+) -> Result<IsolationView> {
+    let (body, at) = info_query_in(account, endpoint, "clearinghouseState", dex).await?;
     let rows = body["assetPositions"]
         .as_array()
         .ok_or_else(|| bad("Core positions unavailable for the isolation check"))?;
@@ -2647,6 +2736,10 @@ async fn gather_at(
         ));
     }
     let bytes = &intent;
+    // The installed package's signed `hyperliquid` block: the HIP-3 dexes and markets Orbit counts.
+    // Unreadable reads as none, so only a HIP-3 action depends on it (refused); the default dex is
+    // judged exactly as before.
+    let declared = dex::declared_block(ctx, machine).ok().flatten();
     // The sell-only spot sale has its own path. Only this action, on a position composed from the
     // reviewed `hyperliquid-spot-sale` instruction, may reach a spot market; every other action
     // keeps the perp-only check.
@@ -2711,7 +2804,10 @@ async fn gather_at(
         } else {
             U256::from(u64::MAX)
         };
-        if asset >= 10_000 || id > max_id || (asset, id).abi_encode() != bytes[4..] {
+        if dex::cancel_dex(asset, declared.as_ref()).is_none()
+            || id > max_id
+            || (asset, id).abi_encode() != bytes[4..]
+        {
             return Err(bad("unsupported cancel market or identifier"));
         }
         return Ok(Some(Risk {
@@ -2725,6 +2821,16 @@ async fn gather_at(
         }));
     }
     let order = order(bytes)?;
+    // A HIP-3 market only on a dex the signed block declares, and only a market it lists. An
+    // undeclared dex stays refused.
+    let order_dex = dex::order_dex(order.asset, declared.as_ref())?;
+    let listed = declared.as_ref().and_then(|b| b.market(order.asset));
+    if order_dex != 0 && !order.reduceOnly && listed.is_some_and(|m| !m.cross) {
+        return Err(bad(
+            "this market is isolated-only, and Orbit places no isolated orders and never switches \
+             margin mode",
+        ));
+    }
     if action.action == "close_position" && (!order.reduceOnly || order.tif != 3) {
         return Err(bad("close must be a reduce-only IOC order"));
     }
@@ -2751,9 +2857,29 @@ async fn gather_at(
     // order after the EVM transaction succeeds. Only the market metadata is read here (an eth_call
     // to the 0x80a precompile); the info-API reads stay below the early return on purpose, so a
     // close does not depend on an endpoint that rate-limits.
-    let market_meta = read(&pinned, 0x80a, order.asset.abi_encode(), number).await?;
-    let metadata =
-        PerpAssetInfo::abi_decode(&market_meta).map_err(|_| bad("invalid Core market metadata"))?;
+    //
+    // A HIP-3 market's grid comes from the signed block (its size decimals, verified against
+    // Hyperliquid's metadata at selection and again below for an increase), so an exit there needs
+    // no read at all.
+    let metadata = if order_dex == 0 {
+        let market_meta = read(&pinned, 0x80a, order.asset.abi_encode(), number).await?;
+        PerpAssetInfo::abi_decode(&market_meta).map_err(|_| bad("invalid Core market metadata"))?
+    } else {
+        let m =
+            listed.ok_or_else(|| bad("unsupported market, precision, size or time-in-force"))?;
+        PerpAssetInfo {
+            // For the words only; the exchange's name replaces it once read.
+            coin: if m.name.is_empty() {
+                format!("market {}", order.asset)
+            } else {
+                m.name.clone()
+            },
+            marginTableId: 0,
+            szDecimals: m.sz_decimals,
+            maxLeverage: 0,
+            onlyIsolated: !m.cross,
+        }
+    };
     if metadata.coin.is_empty() || metadata.szDecimals > 6 {
         return Err(bad("unsupported Core market identity or scale"));
     }
@@ -2819,11 +2945,23 @@ async fn gather_at(
         // Whether there is a position to close, as evidence for the cadence exemption only. Best
         // effort, on the same pinned block and the EVM position precompile (not the info API): a
         // failed read leaves `None`, which only withholds the exemption and never blocks the close.
-        let open_position = read(&pinned, 0x813, (cfg.safe, order.asset).abi_encode(), number)
+        let open_position = if order_dex == 0 {
+            read(&pinned, 0x813, (cfg.safe, order.asset).abi_encode(), number)
+                .await
+                .ok()
+                .and_then(|raw| Position::abi_decode(&raw).ok())
+        } else {
+            // A HIP-3 dex has no pinned position read; its own dex's position list, best effort.
+            dex::position_now(
+                cfg.safe,
+                endpoint,
+                block.header.timestamp,
+                order_dex,
+                order.asset,
+            )
             .await
-            .ok()
-            .and_then(|raw| Position::abi_decode(&raw).ok())
-            .map(|p| order_reduces(p.szi, order.isBuy));
+        }
+        .map(|p| order_reduces(p.szi, order.isBuy));
         return Ok(Some(Risk {
             direction: Some(
                 if !built.value.is_zero()
@@ -2845,32 +2983,93 @@ async fn gather_at(
             exposure: None,
         }));
     }
-    let asset = order.asset.abi_encode();
     // The grid check already ran above, before the close early return, and read `metadata` with it;
     // these are the reads only a live order needs.
-    let (mark, oracle, position, orders) = tokio::try_join!(
-        read(&pinned, 0x806, asset.clone(), number),
-        read(&pinned, 0x807, asset, number),
-        read(&pinned, 0x813, (cfg.safe, order.asset).abi_encode(), number),
-        open_orders(cfg.safe, endpoint)
-    )?;
-    let (orders, orders_observed_at) = orders;
+    let declared_set = dex::declared_dexes(declared.as_ref());
+    // The exchange's dex names, read once when a HIP-3 dex is declared.
+    let mut names: Option<(Vec<(u32, String)>, u32)> = None;
+    let (metadata, mark_wire, position, orders, orders_observed_at, dex_name) = if order_dex == 0 {
+        let asset = order.asset.abi_encode();
+        let (mark, oracle, position, orders) = tokio::try_join!(
+            read(&pinned, 0x806, asset.clone(), number),
+            read(&pinned, 0x807, asset, number),
+            read(&pinned, 0x813, (cfg.safe, order.asset).abi_encode(), number),
+            open_orders(cfg.safe, endpoint)
+        )?;
+        let (orders, orders_observed_at) = orders;
+        let mark = u64::abi_decode(&mark).map_err(|_| bad("invalid Core mark"))?;
+        let oracle = u64::abi_decode(&oracle).map_err(|_| bad("invalid Core oracle price"))?;
+        if mark == 0 || oracle == 0 {
+            return Err(bad("Core mark or oracle price is zero"));
+        }
+        let price_scale = U256::from(10).pow(U256::from(2 + metadata.szDecimals));
+        let mark_wire = U256::from(mark.max(oracle))
+            .checked_mul(price_scale)
+            .ok_or_else(|| bad("Core price overflow"))?;
+        let position =
+            Position::abi_decode(&position).map_err(|_| bad("Core position is unavailable"))?;
+        (
+            metadata,
+            mark_wire,
+            position,
+            orders,
+            orders_observed_at,
+            String::new(),
+        )
+    } else {
+        // A HIP-3 dex: the market, its mark and the Safe's position there come from that dex's
+        // Info reads, each fresh against the pinned block.
+        let read_names = dex::dex_names(endpoint, block.header.timestamp, &declared_set)
+            .await
+            .map_err(|gap| bad(&gap.detail))?;
+        let name = read_names
+            .0
+            .iter()
+            .find(|(d, _)| *d == order_dex)
+            .map(|(_, n)| n.clone())
+            .ok_or_else(|| bad("the market's perp DEX is not listed"))?;
+        names = Some(read_names);
+        let index = dex::index_in_dex(order.asset, order_dex)
+            .ok_or_else(|| bad("unsupported market, precision, size or time-in-force"))?;
+        let fresh = |at: u64, what: &str| {
+            if at.abs_diff(block.header.timestamp) > 60 {
+                Err(bad(&format!("{what} not fresh against the pinned block")))
+            } else {
+                Ok(())
+            }
+        };
+        let (ctxs, at) = info_body(endpoint, json!({"type":"metaAndAssetCtxs","dex":name})).await?;
+        fresh(at, "market data")?;
+        let market = dex::dex_market(&ctxs, index)?;
+        if market.info.szDecimals != metadata.szDecimals {
+            return Err(bad(
+                "the market's precision differs from the signed package; nothing was sent",
+            ));
+        }
+        if market.only_isolated && !order.reduceOnly {
+            return Err(bad(
+                "this market is isolated-only, and Orbit places no isolated orders and never \
+                 switches margin mode",
+            ));
+        }
+        let (state, at) = info_query_in(cfg.safe, endpoint, "clearinghouseState", &name).await?;
+        fresh(at, "position list")?;
+        let position = dex::dex_position(&state, &market.info.coin, market.info.szDecimals)?;
+        let (orders, orders_observed_at) = open_orders_in(cfg.safe, endpoint, &name).await?;
+        (
+            market.info,
+            market.mark_wire,
+            position,
+            orders,
+            orders_observed_at,
+            name,
+        )
+    };
     // Hyperliquid drops an order whose client id an open order already holds, while the HyperEVM
     // transaction still succeeds and reads as enqueued. Refused here, whatever prepared the call.
     if cloid_held(&orders, order.cloid, order.reduceOnly) {
         return Err(Error::InvalidParams(CLOID_HELD.into()));
     }
-    let mark = u64::abi_decode(&mark).map_err(|_| bad("invalid Core mark"))?;
-    let oracle = u64::abi_decode(&oracle).map_err(|_| bad("invalid Core oracle price"))?;
-    if mark == 0 || oracle == 0 {
-        return Err(bad("Core mark or oracle price is zero"));
-    }
-    let price_scale = U256::from(10).pow(U256::from(2 + metadata.szDecimals));
-    let mark_wire = U256::from(mark.max(oracle))
-        .checked_mul(price_scale)
-        .ok_or_else(|| bad("Core price overflow"))?;
-    let position =
-        Position::abi_decode(&position).map_err(|_| bad("Core position is unavailable"))?;
     let quote = wire_notional(
         U256::from(order.limitPx).max(mark_wire),
         U256::from(order.sz),
@@ -2888,68 +3087,102 @@ async fn gather_at(
     // The pinned margin summary the leverage cap reads is also the account the value limits count;
     // kept here so both use the same read.
     let mut margin_seen: Option<crate::reads::hypercore_margin::MarginAmounts> = None;
-    // The account-wide leverage inputs at the same pinned block. A failed read is carried as the
-    // reason so the cap refuses, never guesses.
+    // The other declared dexes as the leverage read found them, for the value limits too.
+    let mut others_seen: Vec<dex::DexAccount> = Vec::new();
+    // The declared dexes with the exchange's names, as counted.
+    let mut names_seen: Vec<(u32, String)> = vec![(0, String::new())];
+    // The account-wide leverage inputs at the same pinned block: the order's dex, every other
+    // declared dex, and their totals. A failed read is carried as the reason so the cap refuses,
+    // never guesses.
     let leverage = if order.reduceOnly {
         None
     } else {
-        // The resting-order leg is a REST read with no block pin: it counts
-        // only when read within the pinned block's freshness window.
-        // The block is at most 60 s old here, so this branch fires only when
-        // the reads outlast the block's remaining freshness; the earlier
-        // block-stale refusal covers the common case.
-        let orders_fresh = orders_observed_at.abs_diff(block.header.timestamp) <= 60;
         Some(
-            match (
-                orders_fresh,
-                isolated_anywhere(cfg.safe, endpoint, &metadata.coin).await,
-            ) {
-                (false, _) => {
-                    Err("resting-order read is not fresh against the pinned block".into())
+            async {
+                // The resting-order leg is a REST read with no block pin: it counts only when read
+                // within the pinned block's freshness window. The block is at most 60 s old here,
+                // so this fires only when the reads outlast the block's remaining freshness; the
+                // earlier block-stale refusal covers the common case.
+                if orders_observed_at.abs_diff(block.header.timestamp) > 60 {
+                    return Err("resting-order read is not fresh against the pinned block".into());
                 }
-                (_, Err(e)) => Err(format!("isolation mode unverifiable: {e}")),
-                (true, Ok(view)) => {
-                    let (isolated_elsewhere, isolation_requested_at) =
-                        (view.isolated, view.requested_at);
-                    match crate::reads::hypercore_margin::read_at(&pinned, cfg.safe, 0, number)
+                let view = isolated_in(cfg.safe, endpoint, &metadata.coin, &dex_name)
+                    .await
+                    .map_err(|e| format!("isolation mode unverifiable: {e}"))?;
+                let margin =
+                    crate::reads::hypercore_margin::read_at(&pinned, cfg.safe, order_dex, number)
                         .await
-                    {
-                        // The exchange's list may carry its negative only once the pinned block agrees it
-                        // could be complete. Asked only when nothing was found isolated, and never for
-                        // the market's own flag, which is pinned already.
-                        Ok(margin)
-                            if !isolated_elsewhere
-                                && let Err(why) = list_may_carry_a_negative(
-                                    view.listed,
-                                    view.lists_market,
-                                    margin.amounts.gross_position_notional,
-                                    position.szi != 0,
-                                ) =>
-                        {
-                            Err(format!("isolation mode unverifiable: {why}"))
-                        }
-                        Ok(margin) => leverage_numerator(
-                            U256::from(margin.amounts.gross_position_notional),
-                            &orders,
-                            &order,
-                            mark_wire,
-                        )
-                        .inspect(|_| margin_seen = Some(margin.amounts.clone()))
-                        .map(|gross_after| crate::policy::global_eval::PerpFacts {
-                            gross_after,
-                            equity: i128::from(margin.amounts.account_value),
-                            block: margin.evm_block,
-                            isolated: position.isIsolated || isolated_elsewhere,
-                            // The account-wide half of this flag came from an unpinned read; the facts
-                            // now say when it was asked for, which a later completeness check hangs off.
-                            // See `isolated_anywhere`.
-                            isolation_requested_at,
-                        })
-                        .map_err(|e| e.to_string()),
-                        Err(e) => Err(e.to_string()),
-                    }
+                        .map_err(|e| e.to_string())?;
+                // The exchange's list may carry its negative only once the pinned block agrees it
+                // could be complete. Asked only when nothing was found isolated, and never for the
+                // market's own flag, which is pinned already.
+                if !view.isolated
+                    && let Err(why) = list_may_carry_a_negative(
+                        view.listed,
+                        view.lists_market,
+                        margin.amounts.gross_position_notional,
+                        position.szi != 0,
+                    )
+                {
+                    return Err(format!("isolation mode unverifiable: {why}"));
                 }
-            },
+                let gross_this = leverage_numerator(
+                    U256::from(margin.amounts.gross_position_notional),
+                    &orders,
+                    &order,
+                    mark_wire,
+                )
+                .map_err(|e| e.to_string())?;
+                // Every other declared dex, read at the same block. Only when the block declares
+                // one: the default dex alone is judged exactly as before.
+                let others = if declared_set.len() > 1 {
+                    let listed_names = match &names {
+                        Some((n, _)) => n.clone(),
+                        None => {
+                            dex::dex_names(endpoint, block.header.timestamp, &declared_set)
+                                .await
+                                .map_err(|gap| gap.detail)?
+                                .0
+                        }
+                    };
+                    let others = dex::other_dexes(
+                        &pinned,
+                        cfg.safe,
+                        endpoint,
+                        number,
+                        block.header.timestamp,
+                        &listed_names,
+                        order_dex,
+                    )
+                    .await?;
+                    names_seen = listed_names;
+                    others
+                } else {
+                    Vec::new()
+                };
+                let this = crate::policy::global_eval::DexLeverage {
+                    dex: order_dex,
+                    gross_after: gross_this,
+                    equity: i128::from(margin.amounts.account_value),
+                };
+                let (gross_after, equity, rows) = dex::combine(this, &others)?;
+                let isolated =
+                    position.isIsolated || view.isolated || others.iter().any(|o| o.isolated);
+                margin_seen = Some(margin.amounts.clone());
+                others_seen = others;
+                Ok::<_, String>(crate::policy::global_eval::PerpFacts {
+                    gross_after,
+                    equity,
+                    block: margin.evm_block,
+                    isolated,
+                    // The account-wide half of this flag came from an unpinned read; the facts now
+                    // say when it was asked for, which a later completeness check hangs off. See
+                    // `isolated_anywhere`.
+                    isolation_requested_at: view.requested_at,
+                    per_dex: if declared_set.len() > 1 { rows } else { vec![] },
+                })
+            }
+            .await,
         )
     };
     // The conversion price comes from the installed packages' signed quote reference, read at the
@@ -3019,8 +3252,24 @@ async fn gather_at(
                     position.leverage,
                     position.szi,
                 )?;
+                // The other declared dexes join the account: their value, and their posted margin
+                // plus resting orders at full notional.
+                let (other_value, other_margin) = dex::others_exposure(&others_seen)?;
+                let overflow = || ExposureGap::new(Gap::Unreadable, "account arithmetic overflow");
+                let value = value.checked_add(other_value).ok_or_else(overflow)?;
+                let account_margin = account_margin
+                    .checked_add(other_margin)
+                    .ok_or_else(overflow)?;
                 let dex_count = perp_dex_count(endpoint, block.header.timestamp).await?;
-                holds_perps(&pinned, cfg.safe, 1..dex_count, number, Gap::OtherDex).await?;
+                // Anything held on a dex the signed block does not declare still refuses.
+                holds_perps(
+                    &pinned,
+                    cfg.safe,
+                    dex::undeclared(dex_count, &declared_set),
+                    number,
+                    Gap::OtherDex,
+                )
+                .await?;
                 Ok::<_, ExposureGap>(CoreExposure {
                     // The denominator rounds DOWN, the margins round UP: each
                     // in the direction that can only tighten a limit.
@@ -3034,6 +3283,7 @@ async fn gather_at(
                     block: number,
                     block_hash: pin.as_ref().map(|p| p.hash),
                     dex_count,
+                    declared_dexes: names_seen.clone(),
                     conversion_price,
                     block_timestamp: block.header.timestamp,
                     info: endpoint.to_string(),
@@ -3331,6 +3581,9 @@ mod leverage_tests {
         assert!(!serde_json::to_string(&block).unwrap().contains("filled"));
     }
 }
+
+#[path = "core_dex.rs"]
+pub(crate) mod dex;
 
 #[cfg(all(test, feature = "write"))]
 #[path = "core_perp_test.rs"]
@@ -4001,6 +4254,7 @@ mod r12_exposure {
             block: 100,
             block_hash: None,
             dex_count: 2,
+            declared_dexes: vec![(0, String::new())],
             conversion_price: U256::from(1_000_000u64),
             block_timestamp: 0,
             info: String::new(),
