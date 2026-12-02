@@ -662,7 +662,7 @@ fn global_rows_with(
 
     // Overlays TIGHTEN a chain against the same global denominator. Named as
     // tightenings so nobody reads them as a second, per-chain risk statement.
-    for (safe, o) in &m.chains {
+    for (chain_key, o) in &m.chains {
         let mut bits: Vec<String> = Vec::new();
         if let Some(d) = o.allow_debt_positions {
             bits.push(
@@ -697,13 +697,10 @@ fn global_rows_with(
             bits.push(format!("not allowed: {}", ids.join(", ")));
         }
         if !bits.is_empty() {
-            // The network's display name, never the Safe's internal name.
-            let network = m
-                .overlay_scope
-                .as_ref()
-                .and_then(|scope| scope.safes.get(safe))
-                .map(|binding| crate::kit_chain::display_name(&binding.chain))
-                .unwrap_or_else(|| "a network these limits don't name".into());
+            // Overlays are keyed by the network they tighten (a canonical chain key; the engine
+            // resolves them by it), so the row names that network. A key that isn't a known
+            // network is shown as written, never replaced by a generic line.
+            let network = crate::kit_chain::display_name(chain_key);
             push(
                 &mut rows,
                 &format!("Extra limits on {network}"),
@@ -1019,7 +1016,7 @@ above_daily = "2500"
 [global.scope]
 allow_debt_positions = true
 
-[chains.base-safe]
+[chains.base]
 max_nav_allocation_pct = 60
 max_actions_per_day = 10
 "#;
@@ -1184,9 +1181,7 @@ safe = "0x0000000000000000000000000000000000001004"
         );
         // The overlay is shown as a tightening of the same denominator, not as
         // a second risk statement.
-        // This document records no network for the Safe: the row says so, never the Safe's name.
-        let overlay = value_of(&rows, "Extra limits on a network these limits don't name")
-            .expect("overlay row");
+        let overlay = value_of(&rows, "Extra limits on Base").expect("overlay row");
         assert!(
             overlay.contains("60% of everything in your Orbit wallets on this network"),
             "{overlay}"
@@ -1463,9 +1458,10 @@ safe = "0x0000000000000000000000000000000000001004"
             .safes
             .insert("eth-safe".into(), binding("mainnet", 1, 0xa2, false));
         m.overlay_scope = Some(scope);
-        let overlay = m.chains.get("base-safe").cloned().unwrap();
-        m.chains.insert("hyperevm-safe".into(), overlay.clone());
-        m.chains.insert("eth-safe".into(), overlay);
+        // Overlays are keyed by the network (canonical chain key), as a valid document has them.
+        let overlay = m.chains.get("base").cloned().unwrap();
+        m.chains.insert("hyperevm".into(), overlay.clone());
+        m.chains.insert("mainnet".into(), overlay);
         m
     }
 
@@ -1590,6 +1586,61 @@ safe = "0x0000000000000000000000000000000000001004"
             !lines.iter().any(|l| l.contains("Loss circuit breaker")),
             "{lines:?}"
         );
+    }
+
+    /// Overlays are keyed by the network they tighten, and their row names that network, from
+    /// the key itself: a valid document (checked here) shows "Extra limits on Ethereum" for
+    /// `[chains.mainnet]`, never a generic line that hides which network it covers.
+    #[test]
+    fn extra_limits_name_the_network_of_their_key() {
+        let m = rich();
+        crate::policy::overlay_scope::validate_document(&m)
+            .expect("the fixture is a valid document");
+        let rows = global_rows(&m, &SigningCurrency::Dollars);
+        let labels: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.label.starts_with("Extra limits on "))
+            .map(|r| r.label.as_str())
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "Extra limits on Base",
+                "Extra limits on HyperEVM",
+                "Extra limits on Ethereum"
+            ],
+            "{rows:?}"
+        );
+    }
+
+    /// One overlay per network: the document keys overlays by canonical network, so two can't
+    /// share one and every label is distinct, whatever networks are covered. A key that is not
+    /// a canonical network never reaches the signing text (the document is refused).
+    #[test]
+    fn extra_limits_labels_are_one_per_network() {
+        let mut m = rich();
+        let overlay = m.chains.get("base").cloned().unwrap();
+        for network in crate::kit_chain::SUPPORTED.iter() {
+            m.chains.insert(network.key.into(), overlay.clone());
+        }
+        let rows = global_rows(&m, &SigningCurrency::Dollars);
+        let labels: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.label.starts_with("Extra limits on "))
+            .map(|r| r.label.as_str())
+            .collect();
+        let distinct: std::collections::BTreeSet<&str> = labels.iter().copied().collect();
+        assert_eq!(labels.len(), m.chains.len(), "{labels:?}");
+        assert_eq!(distinct.len(), labels.len(), "a label repeats: {labels:?}");
+        // An alias or a wallet name as the key is refused before anything is shown or signed.
+        for bad in ["ethereum", "base-safe"] {
+            let mut d = rich();
+            d.chains.insert(bad.into(), overlay.clone());
+            assert!(
+                crate::policy::overlay_scope::validate_document(&d).is_err(),
+                "{bad} must be refused"
+            );
+        }
     }
 
     /// A waiting time that is not a whole number of minutes stays in seconds; the object-or-go
