@@ -390,6 +390,10 @@ async fn another_sends_nonce_is_never_replaced() {
     let err = execute(f.ctx.clone(), id, &f.identity, || true)
         .await
         .unwrap_err();
-    assert_eq!(err, nonce_slot::HELD);
+    assert!(err.starts_with(nonce_slot::HELD), "{err}");
+    assert_eq!(
+        nonce_slot::refusal_data(&err).unwrap()["operation"]["id"],
+        "gas_return:other"
+    );
     assert!(f.rpc.lock().unwrap().sends.is_empty());
 }

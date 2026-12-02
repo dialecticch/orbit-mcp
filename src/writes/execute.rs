@@ -989,7 +989,7 @@ pub async fn execute(
     // Another unresolved Orbit send (a guardian transfer the network dropped, a gas return)
     // keeps its nonce until it settles: never sign over it.
     if matches!(core.target, ExecTarget::Mainnet)
-        && crate::writes::nonce_slot::held_by_another(
+        && let Some(holder) = crate::writes::nonce_slot::held_by_another(
             &store.lock().unwrap(),
             operator,
             &cfg.chain,
@@ -998,7 +998,7 @@ pub async fn execute(
         )
         .map_err(Error::Config)?
     {
-        return Err(Error::Config(crate::writes::nonce_slot::HELD.into()));
+        return Err(Error::Config(holder.refusal()));
     }
     let mut tx = pin_chain_id(
         TransactionRequest::default()

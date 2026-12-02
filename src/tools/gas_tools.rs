@@ -69,7 +69,8 @@ pub(crate) fn protection_refusal(
         // Every other refusal: the agent's message as before, with a stable code and the
         // owner's sentence.
         let (code, words) = super::protection_tools::refusal(Some(&e), chain_id);
-        let mut data = serde_json::json!({"code": code, "owner_words": words});
+        let mut data = crate::writes::nonce_slot::refusal_data(&e)
+            .unwrap_or_else(|| serde_json::json!({"code": code, "owner_words": words}));
         if matches!(code, "protection_busy" | "protection_waiting_for_gas") {
             data["retry"] = true.into();
         }
@@ -123,14 +124,20 @@ pub(crate) fn enable_refused(
     } else {
         return None;
     };
+    let mut data = serde_json::json!({
+        "code": code,
+        "owner_words": words,
+        "next": value["next"],
+        "plan": value,
+    });
+    // A refusal at a held nonce names the holding send and the call that settles it.
+    if value["refusal"]["code"] == crate::writes::nonce_slot::CODE {
+        data["operation"] = value["refusal"]["operation"].clone();
+        data["next"] = value["refusal"]["next"].clone();
+    }
     Some(McpError::invalid_params(
         crate::redact::scrub(&message),
-        Some(serde_json::json!({
-            "code": code,
-            "owner_words": words,
-            "next": value["next"],
-            "plan": value,
-        })),
+        Some(data),
     ))
 }
 #[cfg(feature = "write")]

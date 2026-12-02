@@ -8,8 +8,72 @@
 use crate::indexer::store::{IndexerStore, OperationRow};
 use alloy::primitives::Address;
 
-/// The refusal when another unresolved Orbit send holds the nonce.
+/// The owner's sentence when another unresolved Orbit send holds the nonce.
 pub const HELD: &str = "Another send from this wallet on this network is still unresolved, so nothing was sent. Try again once it has settled.";
+/// The stable code of that refusal.
+pub const CODE: &str = "send_unresolved";
+const MARK: &str = " (held by operation `";
+
+/// The unresolved send that holds a nonce: its ledger row id and kind (never an address).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Holder {
+    pub id: String,
+    pub kind: String,
+}
+
+impl Holder {
+    /// The refusal text: [`HELD`], then the holding operation, which [`refusal_data`] reads
+    /// back wherever the text becomes a tool refusal.
+    pub fn refusal(&self) -> String {
+        format!("{HELD}{MARK}{}`, {})", self.id, self.kind)
+    }
+
+    /// The exact call that settles the holding send, by its kind.
+    pub fn next(&self) -> String {
+        let attest = format!(
+            "If its transaction is on chain, call resolve_operation with operation_id `{id}`, finding \"executed\", that transaction's hash as evidence and attested_by; if the network dropped it, call resolve_operation with operation_id `{id}`, finding \"not_executed\", evidence and attested_by (Orbit first checks on a reference connection that the send never mined and its nonce is unused). Then send again.",
+            id = self.id
+        );
+        match self.id.strip_prefix("guardian-funding:") {
+            Some(plan_id) if self.kind == "guardian_funding" => format!(
+                "Call execute_operator_guardian_funding with plan_id `{plan_id}` and the same safe: it records the transfer if one of its attempts mined, and otherwise sends it again at its own nonce. {attest}"
+            ),
+            _ => format!(
+                "Call list_incomplete_operations to see operation `{}`. {attest}",
+                self.id
+            ),
+        }
+    }
+}
+
+/// The refusal's `data` for a tool answer whose message carries [`Holder::refusal`]:
+/// `code`, `owner_words`, `operation` and `next`. `None` for any other message.
+pub fn refusal_data(message: &str) -> Option<serde_json::Value> {
+    let rest = &message[message.find(MARK)? + MARK.len()..];
+    let (id, rest) = rest.split_once("`, ")?;
+    let kind = rest.split_once(')')?.0;
+    let holder = Holder {
+        id: id.to_string(),
+        kind: kind.to_string(),
+    };
+    Some(serde_json::json!({
+        "code": CODE,
+        "owner_words": HELD,
+        "operation": {"id": holder.id, "kind": holder.kind},
+        "next": holder.next(),
+    }))
+}
+
+/// A tool refusal whose message carries a held nonce gets its `data` ([`refusal_data`]), unless
+/// it already has some.
+pub fn with_data(mut e: rmcp::ErrorData) -> rmcp::ErrorData {
+    if e.data.is_none()
+        && let Some(data) = refusal_data(&e.message)
+    {
+        e.data = Some(data);
+    }
+    e
+}
 
 /// The slot an unresolved row holds: `(sender, network, nonce)`. Dev (fork) sends hold none.
 fn slot(row: &OperationRow) -> Option<(Address, String, u64)> {
@@ -27,7 +91,7 @@ fn slot(row: &OperationRow) -> Option<(Address, String, u64)> {
     ))
 }
 
-/// Whether an unresolved send other than `except` (a ledger row id) holds `nonce` or a later
+/// The unresolved send other than `except` (a ledger row id) that holds `nonce` or a later
 /// nonce of `from` on `chain`. An unreadable ledger is an error, never "free".
 pub fn held_by_another(
     store: &IndexerStore,
@@ -35,21 +99,21 @@ pub fn held_by_another(
     chain: &str,
     nonce: u64,
     except: &str,
-) -> Result<bool, String> {
+) -> Result<Option<Holder>, String> {
     any_slot(store, except, |f, c, n| {
         f == from && c == chain && n >= nonce
     })
 }
 
-/// Whether an unresolved send other than `except` saved exactly this nonce: the check before
-/// a saved transaction at `nonce` is sent again or replaced.
+/// The unresolved send other than `except` that saved exactly this nonce: the check before a
+/// saved transaction at `nonce` is sent again or replaced.
 pub fn held_at(
     store: &IndexerStore,
     from: Address,
     chain: &str,
     nonce: u64,
     except: &str,
-) -> Result<bool, String> {
+) -> Result<Option<Holder>, String> {
     any_slot(store, except, |f, c, n| {
         f == from && c == chain && n == nonce
     })
@@ -59,13 +123,17 @@ fn any_slot(
     store: &IndexerStore,
     except: &str,
     hit: impl Fn(Address, &str, u64) -> bool,
-) -> Result<bool, String> {
+) -> Result<Option<Holder>, String> {
     let rows = store
         .pending_operations()
         .map_err(|_| "Orbit could not check its other sends from this wallet; nothing was sent.")?;
     Ok(rows
         .iter()
-        .any(|r| r.id != except && slot(r).is_some_and(|(f, c, n)| hit(f, &c, n))))
+        .find(|r| r.id != except && slot(r).is_some_and(|(f, c, n)| hit(f, &c, n)))
+        .map(|r| Holder {
+            id: r.id.clone(),
+            kind: r.kind.clone(),
+        }))
 }
 
 #[cfg(test)]
@@ -114,11 +182,31 @@ mod tests {
         store
             .record_operation(&row("done", "execute", "executed", probe(9, "mainnet")))
             .unwrap();
-        assert!(held_by_another(&store, me, "mainnet", 7, "guardian-funding:x").unwrap());
-        assert!(!held_by_another(&store, me, "mainnet", 7, "gas_return:a").unwrap());
-        assert!(!held_by_another(&store, me, "mainnet", 8, "x").unwrap());
-        assert!(!held_by_another(&store, me, "base", 7, "x").unwrap());
-        assert!(!held_by_another(&store, Address::repeat_byte(2), "mainnet", 7, "x").unwrap());
+        assert!(
+            held_by_another(&store, me, "mainnet", 7, "guardian-funding:x")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            !held_by_another(&store, me, "mainnet", 7, "gas_return:a")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            !held_by_another(&store, me, "mainnet", 8, "x")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            !held_by_another(&store, me, "base", 7, "x")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            !held_by_another(&store, Address::repeat_byte(2), "mainnet", 7, "x")
+                .unwrap()
+                .is_some()
+        );
         store
             .record_operation(&row(
                 "guardian-funding:g",
@@ -127,9 +215,25 @@ mod tests {
                 serde_json::json!({"operator": me, "chain": "mainnet", "nonce": 8}),
             ))
             .unwrap();
-        assert!(held_by_another(&store, me, "mainnet", 8, "gas_return:b").unwrap());
-        assert!(!held_by_another(&store, me, "mainnet", 8, "guardian-funding:g").unwrap());
-        assert!(held_at(&store, me, "mainnet", 8, "gas_return:b").unwrap());
-        assert!(!held_at(&store, me, "mainnet", 6, "gas_return:b").unwrap());
+        assert!(
+            held_by_another(&store, me, "mainnet", 8, "gas_return:b")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            !held_by_another(&store, me, "mainnet", 8, "guardian-funding:g")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            held_at(&store, me, "mainnet", 8, "gas_return:b")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            !held_at(&store, me, "mainnet", 6, "gas_return:b")
+                .unwrap()
+                .is_some()
+        );
     }
 }

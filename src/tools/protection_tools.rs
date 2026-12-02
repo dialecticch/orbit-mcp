@@ -538,7 +538,11 @@ fn public(id_: B256, record: &Record, prior: Option<(B256, &str)>) -> Value {
     }
     if record.status == "refused" {
         let (code, words) = refusal(record.message.as_deref(), r.identity.expected_chain_id);
-        value["refusal"] = json!({"code": code, "owner_words": words});
+        value["refusal"] = record
+            .message
+            .as_deref()
+            .and_then(crate::writes::nonce_slot::refusal_data)
+            .unwrap_or_else(|| json!({"code": code, "owner_words": words}));
     }
     value
 }
@@ -587,6 +591,11 @@ pub(crate) fn refusal(reason: Option<&str>, chain_id: u64) -> (&'static str, Str
         (
             "protection_waiting_for_gas",
             waiting_for_gas_words(chain_id),
+        )
+    } else if crate::writes::nonce_slot::refusal_data(reason).is_some() {
+        (
+            crate::writes::nonce_slot::CODE,
+            crate::writes::nonce_slot::HELD.into(),
         )
     } else if reason.starts_with(BUSY) {
         ("protection_busy", NOT_TURNED_ON_WORDS.into())
@@ -2793,6 +2802,8 @@ mod protection_recovery_tests {
         module_enabled: bool,
         /// Added to the gas price after every read of it.
         gas_price_step: u128,
+        /// The agent wallet's transaction count.
+        nonce: u64,
     }
     async fn rpc(
         axum::extract::State(state): axum::extract::State<Arc<Mutex<RpcState>>>,
@@ -2872,7 +2883,7 @@ mod protection_recovery_tests {
                     json!(format!("0x{:064x}", u8::from(enabled)))
                 }
             }
-            "eth_getTransactionCount" => json!("0x7"),
+            "eth_getTransactionCount" => json!(format!("0x{:x}", state.nonce)),
             "eth_getTransactionReceipt" => {
                 let hash: B256 = request["params"][0].as_str().unwrap().parse().unwrap();
                 state.receipts.get(&hash).cloned().unwrap_or(Value::Null)
@@ -3094,6 +3105,7 @@ mod protection_recovery_tests {
             l1_fee: U256::ZERO,
             module_enabled: true,
             gas_price_step: 0,
+            nonce: 7,
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -3763,4 +3775,7 @@ mod protection_recovery_tests {
     mod consent_tests;
     // Refusal codes and the pending transfer: `protection_tools/protection_recovery_tests/refusal_tests.rs`.
     mod refusal_tests;
+    // A send that holds its wallet's nonce, and how each kind settles:
+    // `protection_tools/protection_recovery_tests/slot_settle_tests.rs`.
+    mod slot_settle_tests;
 }

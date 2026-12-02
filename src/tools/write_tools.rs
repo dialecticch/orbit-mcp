@@ -763,6 +763,9 @@ impl ReferenceSaw {
     }
 }
 
+/// A pending send whose drop a reference connection could not confirm.
+const PENDING_NOT_PROVEN_DROPPED: &str = "Orbit's reference connection doesn't show that this send was dropped: its transaction may still mine, or its nonce is already used, or the connection didn't answer. Nothing was recorded. If its transaction is on chain, record it as executed with that transaction's hash; otherwise check again in a moment.";
+
 /// Asks a reference connection about `row`'s own transaction hash and its saved
 /// slot. A person's word alone must not free the budget of a send the chain shows.
 async fn reference_view_of_send(
@@ -2985,7 +2988,16 @@ impl Service {
         } else {
             None
         };
+        // A `pending` send that holds its wallet's nonce (`writes::nonce_slot`) blocks every later
+        // send from that wallet on that network until it settles. A mined one settles from its
+        // receipt; one the network dropped is settled here, only once a reference connection shows
+        // it never mined and its nonce unused.
+        let pending_slot_holder = row.status == st::PENDING
+            && row.kind != "bridge"
+            && crate::reliability::parse_broadcast_probe(&row.detail_json)
+                .is_some_and(|p| p.target != "dev");
         if pending_bridge_on_chain_without_finality.is_none()
+            && !pending_slot_holder
             && !matches!(
                 row.status.as_str(),
                 st::MANUAL_CHECK_REQUIRED | st::SEND_UNCONFIRMED | st::RECEIPT_UNCONFIRMED
@@ -3098,6 +3110,15 @@ impl Service {
                 return Err(McpError::invalid_params(
                     SEND_FOUND_ON_CHAIN,
                     Some(serde_json::json!({ "code": "send_found_on_chain" })),
+                ));
+            }
+            // Freeing a held nonce needs the clean answer: never on a person's word alone.
+            if pending_slot_holder && saw != ReferenceSaw::NotSeen {
+                return Err(McpError::invalid_params(
+                    PENDING_NOT_PROVEN_DROPPED,
+                    Some(
+                        serde_json::json!({ "code": "not_attestable", "reference_check": saw.label() }),
+                    ),
                 ));
             }
             Some(saw)

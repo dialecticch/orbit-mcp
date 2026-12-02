@@ -4972,7 +4972,10 @@ impl ServerHandler for Service {
             refusal_as_result(
                 known,
                 for_people(scrub_tool_outcome(
-                    self.call_with_identity(request, context).await,
+                    // A refusal at a nonce another send holds says which, and how to settle it.
+                    self.call_with_identity(request, context)
+                        .await
+                        .map_err(held_send_data),
                 )),
             ),
         )
@@ -5209,6 +5212,19 @@ pub(crate) fn for_people(
         crate::onboard::billing_record::for_people(v);
     }
     Ok(result)
+}
+
+/// A refusal at a nonce another unresolved send holds gets its `data`: the holding operation and
+/// the call that settles it (`writes::nonce_slot::with_data`).
+fn held_send_data(e: McpError) -> McpError {
+    #[cfg(feature = "write")]
+    {
+        crate::writes::nonce_slot::with_data(e)
+    }
+    #[cfg(not(feature = "write"))]
+    {
+        e
+    }
 }
 
 /// A known tool's refusal (bad or missing arguments, a request Orbit won't carry out) is a tool

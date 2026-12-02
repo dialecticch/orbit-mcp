@@ -719,7 +719,7 @@ pub async fn send(
             .await
             .map_err(|_| "Nonce unavailable")?;
         // Never at a nonce another unresolved Orbit send still holds.
-        if crate::writes::nonce_slot::held_by_another(
+        if let Some(holder) = crate::writes::nonce_slot::held_by_another(
             &*ctx
                 .indexer
                 .lock()
@@ -729,7 +729,7 @@ pub async fn send(
             nonce,
             &format!("gas_return:{id}"),
         )? {
-            return Err(crate::writes::nonce_slot::HELD.into());
+            return Err(holder.refusal());
         }
         let tx = NativeTx {
             chain: p.chain.clone(),
@@ -1683,7 +1683,9 @@ pub(crate) mod tests {
         let err = send(f.ctx.clone(), id_of(&v), None, None, || true)
             .await
             .unwrap_err();
-        assert_eq!(err, crate::writes::nonce_slot::HELD);
+        assert!(err.starts_with(crate::writes::nonce_slot::HELD), "{err}");
+        let data = crate::writes::nonce_slot::refusal_data(&err).unwrap();
+        assert_eq!(data["operation"]["id"], "guardian-funding:held");
         assert!(sends(&f).is_empty());
     }
 

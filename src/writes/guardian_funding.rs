@@ -488,6 +488,10 @@ fn ledger(
             "chain":p.chain,"module":p.module,"funding_source":"operator_native",
             "operator":p.operator,"guardian":p.guardian,"amount_raw":p.amount_raw.to_string(),
             "fee_budget_raw":p.fee_budget_raw.to_string(),"nonce":attempt.nonce,
+            // The send's slot, as every Orbit send saves it: the nonce reservation, the cancel's
+            // slot check and resolve_operation read it.
+            "broadcast_probe":{"from":format!("{:?}", p.operator),"chain":p.chain,
+                "nonce":attempt.nonce,"target":"mainnet"},
             "activity_provenance":provenance})
         .to_string(),
         created_unix: p.issued_at,
@@ -1121,7 +1125,7 @@ pub async fn execute(
         }
         // Another Orbit send that saved this same nonce is never overtaken: neither our old
         // bytes nor a replacement go out over it.
-        if nonce_slot::held_at(
+        if let Some(holder) = nonce_slot::held_at(
             &*ctx
                 .indexer
                 .lock()
@@ -1131,7 +1135,10 @@ pub async fn execute(
             attempt.nonce,
             &row_id(id),
         )? {
-            return Ok(public(&record, id, WAITING_ON_ANOTHER_SEND));
+            let mut value = public(&record, id, WAITING_ON_ANOTHER_SEND);
+            value["held_by"] = serde_json::json!({"id": holder.id, "kind": holder.kind});
+            value["next"] = serde_json::json!(holder.next());
+            return Ok(value);
         }
         let network = network(&provider).await?;
         let priced_out = !includable(&attempt, network)?;
@@ -1280,7 +1287,7 @@ pub async fn execute(
             .await
             .map_err(|_| "Operator nonce unavailable")?;
         // Never at a nonce another unresolved Orbit send still holds.
-        if nonce_slot::held_by_another(
+        if let Some(holder) = nonce_slot::held_by_another(
             &*ctx
                 .indexer
                 .lock()
@@ -1290,7 +1297,7 @@ pub async fn execute(
             nonce,
             &row_id(id),
         )? {
-            return Err(nonce_slot::HELD.into());
+            return Err(holder.refusal());
         }
         let attempt = sign(
             &ctx,
