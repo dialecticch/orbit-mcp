@@ -16,17 +16,58 @@ pub struct Row {
 const NOT_CREATED_YET: &str = " · not created yet";
 
 /// The limits document marks a Safe it was drafted for before the Safe existed. Once the Safes
-/// `created` exist, their `Chain scope` rows no longer say "not created yet": the rows say it
-/// only while it is true. Nothing else in the rows changes.
-pub fn chain_scope_rows_of_created(rows: &mut [Row], created: &[String]) {
+/// `created` exist, their "Wallet on <network>" rows no longer say "not created yet": the rows
+/// say it only while it is true. Nothing else in the rows changes. A per-wallet (G0) document
+/// has no such rows.
+pub fn chain_scope_rows_of_created(rows: &mut [Row], mandate_toml: &str, created: &[String]) {
+    if !crate::policy::global::is_global_document(mandate_toml) {
+        return;
+    }
+    if let Ok(m) = crate::policy::global::parse_global(mandate_toml) {
+        drop_not_created(rows, &m, created);
+    }
+}
+
+fn drop_not_created(
+    rows: &mut [Row],
+    m: &crate::policy::global::GlobalMandate,
+    created: &[String],
+) {
+    let Some(scope) = &m.overlay_scope else {
+        return;
+    };
     for name in created {
-        let label = format!("Chain scope — {name}");
+        let Some(label) = wallet_label(scope, name) else {
+            continue;
+        };
         for row in rows.iter_mut().filter(|r| r.label == label) {
             if let Some(v) = row.value.strip_suffix(NOT_CREATED_YET) {
                 row.value = v.to_string();
             }
         }
     }
+}
+
+/// "Wallet on <network>" for a Safe the limits cover, by its network's display name. When two
+/// Safes share a network, each label carries its short address ("Wallet on Base (wallet
+/// 0x1234…abcd)"), so no two labels are the same. Never the Safe's internal name.
+fn wallet_label(scope: &crate::policy::overlay_scope::OverlayScope, name: &str) -> Option<String> {
+    let binding = scope.safes.get(name)?;
+    let network = crate::kit_chain::display_name(&binding.chain);
+    let shared = scope
+        .all_bindings()
+        .filter(|(_, b)| b.chain == binding.chain)
+        .count()
+        > 1;
+    if !shared {
+        return Some(format!("Wallet on {network}"));
+    }
+    let full = binding.safe.to_string();
+    Some(format!(
+        "Wallet on {network} (wallet {}…{})",
+        &full[..6],
+        &full[full.len() - 4..]
+    ))
 }
 
 fn push(rows: &mut Vec<Row>, label: &str, value: Option<String>) {
@@ -628,7 +669,7 @@ fn global_rows_with(
         breaker_rows(&mut rows, m.global.circuit_breaker.as_ref());
     }
     staleness_words(&mut rows, &m.global.staleness);
-    scope_rows(&mut rows, &m.global.scope, " (portfolio-wide)");
+    scope_words(&mut rows, &m.global.scope);
     if let Some(a) = &m.global.auto_renew {
         push(
             &mut rows,
@@ -642,13 +683,14 @@ fn global_rows_with(
 
     if let Some(scope) = &m.overlay_scope {
         for (name, binding) in scope.all_bindings() {
+            let Some(label) = wallet_label(scope, name) else {
+                continue;
+            };
             push(
                 &mut rows,
-                &format!("Chain scope — {name}"),
+                &label,
                 Some(format!(
-                    "{} ({}) · {}{}",
-                    binding.chain,
-                    binding.chain_id,
+                    "{}{}",
                     binding.safe,
                     if binding.predicted {
                         NOT_CREATED_YET
@@ -813,6 +855,30 @@ fn staleness_rows(rows: &mut Vec<Row>, st: &crate::policy::mandate::Staleness) {
             .to_string(),
         ),
     );
+}
+
+/// Whether the agent may borrow across the wallets, and the positions it may never use, in
+/// the owner's words (G1). Per-wallet (G0) rows keep [`scope_rows`].
+fn scope_words(rows: &mut Vec<Row>, sc: &crate::policy::mandate::Scope) {
+    push(
+        rows,
+        "Borrowing",
+        Some(
+            if sc.allow_debt_positions {
+                "allowed"
+            } else {
+                "not allowed"
+            }
+            .to_string(),
+        ),
+    );
+    if !sc.denied_position_ids.is_empty() {
+        push(
+            rows,
+            "Positions not allowed",
+            Some(sc.denied_position_ids.join(", ")),
+        );
+    }
 }
 
 fn scope_rows(rows: &mut Vec<Row>, sc: &crate::policy::mandate::Scope, suffix: &str) {
@@ -1175,10 +1241,7 @@ safe = "0x0000000000000000000000000000000000001004"
             Some("2 wallets from older limits that don't say which network")
         );
         assert!(value_of(&rows, "Governs").is_none());
-        assert_eq!(
-            value_of(&rows, "Debt positions (portfolio-wide)").as_deref(),
-            Some("allowed")
-        );
+        assert_eq!(value_of(&rows, "Borrowing").as_deref(), Some("allowed"));
         // The overlay is shown as a tightening of the same denominator, not as
         // a second risk statement.
         let overlay = value_of(&rows, "Extra limits on Base").expect("overlay row");
@@ -1643,6 +1706,100 @@ safe = "0x0000000000000000000000000000000000001004"
         }
     }
 
+    /// Each wallet the limits cover reads "Wallet on <network>: <full address>", with
+    /// " · not created yet" while true; borrowing and refused positions read in words.
+    #[test]
+    fn wallets_and_scope_read_in_plain_words() {
+        let mut m = rich();
+        let lines = signed_limit_lines(&m).unwrap();
+        let text = lines.join("\n");
+        assert!(!text.contains("Chain scope"), "{text}");
+        assert!(!text.contains("Debt positions"), "{text}");
+        let a = |n: u8| alloy::primitives::Address::repeat_byte(n).to_string();
+        for line in [
+            "Wallet on Base: 0x0000000000000000000000000000000000001002".to_string(),
+            format!("Wallet on HyperEVM: {} · not created yet", a(0xa1)),
+            format!("Wallet on Ethereum: {}", a(0xa2)),
+            "Borrowing: allowed".to_string(),
+        ] {
+            assert!(lines.contains(&line), "missing {line:?}:\n{text}");
+        }
+        m.global.scope.allow_debt_positions = false;
+        m.global.scope.denied_position_ids = vec!["aave-usdc".into(), "morpho-weth".into()];
+        let lines = signed_limit_lines(&m).unwrap();
+        assert!(
+            lines.contains(&"Borrowing: not allowed".to_string()),
+            "{lines:?}"
+        );
+        assert!(
+            lines.contains(&"Positions not allowed: aave-usdc, morpho-weth".to_string()),
+            "{lines:?}"
+        );
+    }
+
+    /// Two wallets on one network: each label carries its short address, so no two labels
+    /// are the same; a network with one wallet keeps the plain label.
+    #[test]
+    fn a_network_with_two_wallets_names_each_by_its_short_address() {
+        let mut m = rich();
+        let second = alloy::primitives::Address::repeat_byte(0xb3);
+        m.mandate.safes.push("base-safe-2".into());
+        m.overlay_scope.as_mut().unwrap().safes.insert(
+            "base-safe-2".into(),
+            crate::policy::overlay_scope::SafeBinding {
+                chain: "base".into(),
+                chain_id: 8453,
+                safe: second,
+                predicted: false,
+            },
+        );
+        let rows = global_rows(&m, &SigningCurrency::Dollars);
+        let labels: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.label.starts_with("Wallet on "))
+            .map(|r| r.label.as_str())
+            .collect();
+        assert!(
+            labels.contains(&"Wallet on Base (wallet 0x0000…1002)"),
+            "{labels:?}"
+        );
+        let full = second.to_string();
+        let short = format!(
+            "Wallet on Base (wallet {}…{})",
+            &full[..6],
+            &full[full.len() - 4..]
+        );
+        assert!(
+            labels.contains(&short.as_str()),
+            "{short} not in {labels:?}"
+        );
+        assert!(labels.contains(&"Wallet on HyperEVM"), "{labels:?}");
+        let distinct: std::collections::BTreeSet<&str> = labels.iter().copied().collect();
+        assert_eq!(distinct.len(), labels.len(), "{labels:?}");
+    }
+
+    /// Once a Safe the limits were drafted for exists, its row drops "not created yet"; a Safe
+    /// still not created keeps it. Matched by the wallet's own label, also when it carries a
+    /// short address.
+    #[test]
+    fn not_created_yet_is_dropped_for_created_wallets_only() {
+        let mut m = rich();
+        m.overlay_scope
+            .as_mut()
+            .unwrap()
+            .safes
+            .get_mut("eth-safe")
+            .unwrap()
+            .predicted = true;
+        let mut rows = global_rows(&m, &SigningCurrency::Dollars);
+        drop_not_created(&mut rows, &m, &["hyperevm-safe".to_string()]);
+        let value =
+            |label: &str| value_of(&rows, label).unwrap_or_else(|| panic!("{label}: {rows:?}"));
+        assert!(!value("Wallet on HyperEVM").ends_with(NOT_CREATED_YET));
+        assert!(value("Wallet on Ethereum").ends_with(NOT_CREATED_YET));
+        assert!(!value("Wallet on Base").ends_with(NOT_CREATED_YET));
+    }
+
     /// A waiting time that is not a whole number of minutes stays in seconds; the object-or-go
     /// review says it goes ahead unless the owner objects.
     #[test]
@@ -1825,30 +1982,5 @@ safe = "0x0000000000000000000000000000000000001004"
         assert!(
             crate::owner::global_limits_message(&huge, &toml).is_err_and(|e| e == LIMITS_TOO_LONG)
         );
-    }
-
-    /// A Safe the limits were drafted for before it existed: once created, its chain scope row
-    /// no longer says "not created yet"; a Safe still not created keeps it; nothing else changes.
-    #[test]
-    fn not_created_yet_is_said_only_while_true() {
-        let row = |label: &str, value: &str| Row {
-            label: label.into(),
-            value: value.into(),
-        };
-        let mut rows = vec![
-            row(
-                "Chain scope — base-safe",
-                "base (8453) · 0xA9 · not created yet",
-            ),
-            row(
-                "Chain scope — hyperevm-safe",
-                "hyperevm (999) · 0xB7 · not created yet",
-            ),
-            row("Per action", "1000 · not created yet"),
-        ];
-        chain_scope_rows_of_created(&mut rows, &["base-safe".to_string()]);
-        assert_eq!(rows[0].value, "base (8453) · 0xA9");
-        assert_eq!(rows[1].value, "hyperevm (999) · 0xB7 · not created yet");
-        assert_eq!(rows[2].value, "1000 · not created yet");
     }
 }

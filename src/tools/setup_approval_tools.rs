@@ -919,7 +919,11 @@ impl Service {
             )
         })?;
         // Limits drafted before a Safe existed still mark it; its row says so only while true.
-        crate::owner::rows::chain_scope_rows_of_created(&mut rows, &combined.configured);
+        crate::owner::rows::chain_scope_rows_of_created(
+            &mut rows,
+            &combined.proposal.mandate_toml,
+            &combined.configured,
+        );
         // The new Safe's wallets, checked. Every Safe's keys are shown from the parts the text
         // and the check code are built from ([`sa::Parts::shown`]).
         self.predicted_owners_for(&combined.configured, &predicted_parts(&combined))

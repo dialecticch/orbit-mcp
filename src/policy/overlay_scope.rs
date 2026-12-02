@@ -623,9 +623,14 @@ module = "0x0000000000000000000000000000000000000032"
         let rows =
             crate::owner::rows::mandate_rows(&raw, &crate::owner::rows::SigningCurrency::Dollars)
                 .unwrap();
+        // The owner sees the network and the full address of the Safe the scope binds.
+        let alpha = doc.overlay_scope.as_ref().unwrap().safes["alpha"]
+            .safe
+            .to_string();
         assert!(
             rows.iter()
-                .any(|r| r.label == "Chain scope — alpha" && r.value.contains("base (8453)"))
+                .any(|r| r.label.starts_with("Wallet on Base") && r.value.starts_with(&alpha)),
+            "{rows:?}"
         );
         doc.overlay_scope
             .as_mut()
