@@ -32,8 +32,12 @@ anvil's command line and log, Orbit, the page and the wallet only ever see
 `http://127.0.0.1:<port>`. Every string the harness writes (errors, findings,
 annotations, attachments) also goes through `scrub` (`src/scrub.ts`, unit test
 in `tests/unit`), which replaces the variables' values and any non-loopback URL
-with `<rpc>`. The nightly job checks the report for the secrets' values before
-it uploads anything, and keeps it 7 days.
+with `<rpc>`. In CI the suite writes no trace, screenshot or HTML report, and
+the nightly job uploads only those scrubbed `.txt` files, for 7 days, after
+`scripts/e2e-leak-gate.py` has searched everything the run left (zips and the
+report's base64 payload decoded; each value as written, URL-encoded and
+JSON-escaped). `scripts/e2e-leak-gate-selftest.sh` proves the gate catches a
+planted value in each of those places; the job runs it first.
 
 Every process a flow starts is stopped by its pid when the flow ends (the
 watchdog by the pid its runtime file records). `ORBIT_E2E_KEEP=1` keeps the
@@ -55,10 +59,11 @@ HyperEVM defaults to its keyless public endpoint. The script builds
 into `e2e/.cache`, and installs this package with pnpm (`corepack pnpm` if pnpm
 is not installed). Nothing global is installed.
 
-The report is in `e2e/playwright-report`; a failed flow keeps its trace and
-screenshot in `e2e/test-results` (`pnpm exec playwright show-trace …`). The
-nightly job `owner-page-e2e` in `.github/workflows/nightly-acceptance.yml`
-runs the same script and uploads both on failure.
+Locally the report is in `e2e/playwright-report`, and a failed flow keeps its
+trace and screenshot in `e2e/test-results` (`pnpm exec playwright show-trace …`).
+The nightly job `owner-page-e2e` in `.github/workflows/nightly-acceptance.yml`
+runs the same script with `CI` set (no trace, screenshot or HTML report) and
+uploads each flow's scrubbed text files on failure.
 
 Fault rate for the resilience flow: `ORBIT_E2E_FAULT_429` (default 0.1),
 `ORBIT_E2E_FAULT_DROP` (default 0.02), `ORBIT_E2E_FAULT_SEED` (default 1).
