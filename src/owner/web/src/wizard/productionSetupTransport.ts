@@ -58,7 +58,8 @@ export function createSetupTransports(token:string,request:typeof fetch=fetch):{
   const value=await response.json();
   // Typed refusal data rides with the error, so the page keys on a code. A refusal's own owner_words (setup-scope refusals carry them) are what any screen shows.
   const ownerWords=typeof value?.data?.owner_words==='string'&&value.data.owner_words.trim()?value.data.owner_words.trim():null;
-  if(!response.ok||value?.isError)throw Object.assign(new Error(ownerWords||value.error||value.explanation||value.why||'The scoped setup request could not be verified.'),{data:value?.data,body:value});
+  // The HTTP status rides along too: a typed 4xx is Orbit refusing before anything was sent.
+  if(!response.ok||value?.isError)throw Object.assign(new Error(ownerWords||value.error||value.explanation||value.why||'The scoped setup request could not be verified.'),{status:response.status,data:value?.data,body:value});
   return value;
  };
  const tool=(name:string,body:unknown)=>call(`/api/console/${name}`,body);

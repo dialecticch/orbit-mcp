@@ -100,3 +100,15 @@ it('RPC recovery sends only the scoped profile update and refuses missing source
  await expect(transport.recordRpc!({...context,contextRevision:undefined},{kind:'public'})).rejects.toThrow('Refresh');
  expect(request).toHaveBeenCalledTimes(1);
 });
+// Orbit's protection refusals are typed 4xx answers. The error keeps the HTTP status beside the refusal data, so the page
+// recognises a refusal (and shows Orbit's words) instead of "That step did not complete".
+it('a protection refusal keeps its status, so the page reads it as Orbit refusing',async()=>{
+ const {refusalOf}=await import('./SetupFunding');
+ const words='Your agent\'s wallet needs a little more for network fees before protection can turn on. Nothing was sent.';
+ const request=vi.fn().mockResolvedValue(new Response(JSON.stringify({error:'refused',data:{code:'protection_agent_wallet_short',owner_words:words,next:'x'}}),{status:409}));
+ const {protection}=createSetupTransports('test',request);
+ const plan={scope:dest,revision:'r1',available:true,reason:'ready',route:'operator_native',sourceAddress:dest.address,guardianAddress:dest.address,nativeSymbol:'ETH',amountBaseUnits:'1',operatorBalanceBaseUnits:'1',operatorReserveBaseUnits:'1',estimatedFeeBaseUnits:'1'} as GuardianFundingPlan;
+ const error=await protection.enable(context,plan).catch((e:unknown)=>e);
+ expect((error as {status?:number}).status).toBe(409);
+ expect(refusalOf(error,'mainnet')).toEqual({line:words,waiting:false});
+});

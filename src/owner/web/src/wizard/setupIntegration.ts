@@ -69,6 +69,8 @@ export interface GuardianFundingPlan {
  lastEnable?:'none'|'pending'|'unknown'|'confirmed'|'refused';
  /** Exact plan revision whose durable enable request the planner reconciled. */
  lastEnableRevision?:string;
+ /** The transfer that pays the guardian's fees, once sent while `lastEnable` is pending. */
+ transactionHash?:string;
  /** Why nothing further must be approved for the guardian's gas, or null when it isn't covered. The
   *  page turns protection on by itself ONLY for "setup_permission" or "nothing_to_send"; "spending_plan" means the
   *  approved spending plan pays (run it first; enable would refuse), and null/absent means not covered. */
