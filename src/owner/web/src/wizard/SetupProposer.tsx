@@ -52,7 +52,7 @@ export function SetupProposer({context,live,transport}:{context:SetupContext;liv
   <button className="wz-ghost" disabled={busy||live.running} onClick={()=>void retryService()}>Try the service again</button>
  </>:null;
  return <><Proposer stage={stage} safe={safe} operator={live.rail?.operator??null} readyToContinue={canRegister&&!needsRecording&&!serviceDown} owners={handoff?{operatorIsOwner:handoff.operator_is_owner??null,humanOwnerCount:handoff.human_owner_count??null}:null} ownersLoading={!live.status} exportOffered={exportPrimary} runFault={serviceFault(stage.status)?null:live.runFault??null} actions={serviceActions}
- approve={context.destination?.safe?<ProposerApprove safe={context.destination.safe} chain={context.chain} chainId={context.chainId} owners={live.status?.predicted_safe?.owners??null} onOutcome={outcome=>{if(registrationFellBack(outcome))void exportBatch();}} onDone={()=>live.checkRequestStatus()}/>:null}/>
+ approve={context.destination?.safe?<ProposerApprove safe={context.destination.safe} safeAddress={context.destination.address} chain={context.chain} chainId={context.chainId} owners={live.status?.predicted_safe?.owners??null} onOutcome={outcome=>{if(registrationFellBack(outcome))void exportBatch();}} onDone={()=>live.checkRequestStatus()}/>:null}/>
   {(live.preparationError===PREPARATION_COPY.save_safe||live.preparationError===PREPARATION_COPY.activate_safe)&&<Trouble sentence={live.preparationError}/>}
   {live.runError&&<Trouble sentence="Setup stopped before finishing. Check the current status before continuing."/>}
   {needsRecording&&<p className="wz-small">Your wallet and module are deployed. Resume to finish saving this setup; they will not be deployed again.</p>}

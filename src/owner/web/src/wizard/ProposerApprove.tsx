@@ -6,23 +6,29 @@ import {networkName} from './InitialNetworkChoice';
 import {SafeKeyRecovery} from './SafeKeyRecovery';
 
 /** The EIP-712 delegate message exactly as Orbit presented it. */
-export interface DelegateTyped {types:Record<string,{name:string;type:string}[]>;primaryType:string;domain:{name:string;version:string;chainId:number};message:{delegateAddress:string;totp:string}}
+export interface DelegateTyped {types:Record<string,{name:string;type:string}[]>;primaryType:string;domain:{name:string;version:string;chainId:number;safe:string};message:{delegateAddress:string;totp:string;action:string}}
 
-/** The Safe Transaction Service delegate approval is built here, in the same structure as the static sign page
- * (sign-core delegateTypedData). Orbit supplies only the delegate address and the hour counter; any other shape, another
- * network or a malformed value is refused before the wallet is asked. wagmi wants the domain type implied and numbers as bigint. */
+/** The Safe Queue Service delegate approval is built here, in the same structure as the static sign page
+ * (sign-core delegateTypedData, link v=2). Orbit supplies only the delegate address, the hour counter and the Safe;
+ * any other shape, another network, another Safe, the old Transaction Service domain or a malformed value is
+ * refused before the wallet is asked. wagmi wants numbers as bigint. The domain type list is given explicitly:
+ * left implied, the non-standard `safe` field would be dropped and the wallet would sign another message. */
 /** The presented approval names another network. Trying again fails the same way, so the page says so. */
 export class DelegateNetworkMismatch extends Error {}
 export const WRONG_NETWORK_APPROVAL='Orbit prepared this approval for a different network, so nothing was signed. Ask your agent to check which network this wallet is on.';
-export function delegateWalletTypedData(t:DelegateTyped,chainId:number){
- const delegate=t?.message?.delegateAddress,totp=t?.message?.totp;
+const ADDRESS=/^0x[0-9a-fA-F]{40}$/;
+export const DELEGATE_DOMAIN_TYPES=[{name:'name',type:'string'},{name:'version',type:'string'},{name:'chainId',type:'uint256'},{name:'safe',type:'address'}] as const;
+export function delegateWalletTypedData(t:DelegateTyped,chainId:number,safe:string){
+ const delegate=t?.message?.delegateAddress,totp=t?.message?.totp,domainSafe=t?.domain?.safe;
  if(t?.domain&&t.domain.chainId!==undefined&&Number(t.domain.chainId)!==chainId)throw new DelegateNetworkMismatch('The approval Orbit presented is for another network.');
- if(t?.primaryType!=='Delegate'||t.domain?.name!=='Safe Transaction Service'||t.domain?.version!=='1.0'||Number(t.domain?.chainId)!==chainId
-  ||typeof delegate!=='string'||!/^0x[0-9a-fA-F]{40}$/.test(delegate)||!/^\d{1,20}$/.test(String(totp)))
+ if(t?.primaryType!=='Delegate'||t.domain?.name!=='Safe Queue Service'||t.domain?.version!=='1.0'||Number(t.domain?.chainId)!==chainId
+  ||typeof domainSafe!=='string'||!ADDRESS.test(domainSafe)||typeof safe!=='string'||!ADDRESS.test(safe)||domainSafe.toLowerCase()!==safe.toLowerCase()
+  ||t.message?.action!=='add'
+  ||typeof delegate!=='string'||!ADDRESS.test(delegate)||!/^\d{1,20}$/.test(String(totp)))
   throw new Error('The approval Orbit presented is not the expected proposer approval.');
- return {domain:{name:'Safe Transaction Service',version:'1.0',chainId:BigInt(chainId)},
-  types:{Delegate:[{name:'delegateAddress',type:'address'},{name:'totp',type:'uint256'}]},primaryType:'Delegate' as const,
-  message:{delegateAddress:delegate as `0x${string}`,totp:BigInt(String(totp))}};
+ return {domain:{name:'Safe Queue Service',version:'1.0',chainId:BigInt(chainId),safe:domainSafe as `0x${string}`},
+  types:{EIP712Domain:[...DELEGATE_DOMAIN_TYPES],Delegate:[{name:'delegateAddress',type:'address'},{name:'totp',type:'uint256'},{name:'action',type:'string'}]},primaryType:'Delegate' as const,
+  message:{delegateAddress:delegate as `0x${string}`,totp:BigInt(String(totp)),action:'add'}};
 }
 
 /** Orbit couldn't register the key (refused, unreachable, rate limited) and the setup goes by file instead. */
@@ -39,7 +45,8 @@ function declined(e:unknown):boolean{
  * only when nothing can have changed. As an optional offer (`className` set
  * to a secondary style) it stays one quiet button: when no wallet is
  * connected, the button opens the wallet chooser. */
-export function ProposerApprove({safe,chain,chainId,label='Approve with your approval key',onDone,onOutcome,className='wz-primary',owners}:{safe:string;
+export function ProposerApprove({safe,safeAddress,chain,chainId,label='Approve with your approval key',onDone,onOutcome,className='wz-primary',owners}:{safe:string;
+ /** The Safe's address when the page knows it: the approval must name this Safe. Otherwise the Safe Orbit names. */ safeAddress?:string|null;
  /** The wallet's owners when the page knows them; the connected account is checked before any prompt. */ owners?:string[]|null;
  /** The Safe's network key and id: the approval is signed for it. */ chain:string;chainId:number;
  label?:string;onDone:()=>void|Promise<void>;
@@ -66,13 +73,16 @@ export function ProposerApprove({safe,chain,chainId,label='Approve with your app
     try{await switchChainAsync({chainId});}
     catch{setNote(`Switch your approval key to ${networkName(chain)} and try again.`);return;}
    }
-   let presented:{presentation_id:string;typed_data:DelegateTyped;owners?:string[]|null};
-   try{presented=await consoleCall<{presentation_id:string;typed_data:DelegateTyped;owners?:string[]|null}>('present_proposer_registration',{safe});}
+   type Presented={presentation_id:string;typed_data:DelegateTyped;owners?:string[]|null;safe?:string;outcome?:string;owner_summary?:string};
+   let presented:Presented;
+   try{presented=await consoleCall<Presented>('present_proposer_registration',{safe});}
    catch{setNote('Orbit couldn’t prepare the approval. Nothing changed on your wallet. Try again.');return;}
+   // Safe's service already holds this approval (copied over, or given earlier): nothing to sign.
+   if(presented.outcome==='registered'){setNote(presented.owner_summary??null);onOutcome?.('registered');await onDone();return;}
    if(notAnOwner(presented.owners))return;
    let signature:string;
    let typed;
-   try{typed=delegateWalletTypedData(presented.typed_data,chainId);}
+   try{typed=delegateWalletTypedData(presented.typed_data,chainId,safeAddress??presented.safe??'');}
    catch(e){setNote(e instanceof DelegateNetworkMismatch?WRONG_NETWORK_APPROVAL:'Orbit couldn’t prepare the approval. Nothing changed on your wallet. Try again.');return;}
    try{signature=await signTypedDataAsync(typed as never);}
    catch(e){setNote(declined(e)?'You declined with your approval key. Nothing was sent.':'Something went wrong with your approval key; nothing changed on your wallet.');return;}
