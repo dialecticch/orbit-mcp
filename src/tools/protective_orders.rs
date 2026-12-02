@@ -197,7 +197,11 @@ pub(crate) trait Venue {
     /// cannot be read exactly is an `Err`, never `None`.
     async fn position(&self, coin: &str) -> Result<Option<String>, &'static str>;
     async fn market(&self, coin: &str) -> Result<Option<MarketFacts>, &'static str>;
-    async fn open_orders(&self) -> Result<Vec<OpenRow>, &'static str>;
+    /// The resting orders on one perp dex (`""` is the default dex; a HIP-3 market's orders
+    /// rest only on its own dex).
+    async fn open_orders(&self, dex: &str) -> Result<Vec<OpenRow>, &'static str>;
+    /// Hyperliquid's perp dex names by index (`perpDexs`; index 0 is the default dex, `""`).
+    async fn dex_names(&self) -> Result<Vec<String>, &'static str>;
     async fn submit(&self, body: &Value) -> Result<ExchangeOutcome, String>;
     /// A short wait before reading again.
     async fn settle(&self);
@@ -442,9 +446,19 @@ pub(crate) fn market_lock_is_listed(account: Address, coin: &str) -> bool {
         .contains_key(&(account, coin.to_owned()))
 }
 
-/// `HYPE`, `hype-perp` → `HYPE`. Builder-deployed (`dex:COIN`) markets are
-/// not in the package and are refused.
+/// `HYPE`, `hype-perp` → `HYPE`. A HIP-3 market is named as Hyperliquid lists it, `xyz:NVDA`
+/// (`XYZ:nvda-perp` reads the same): a lowercase dex, a colon, an uppercase coin. Whether that
+/// market is one this Safe may protect is the permissions' to say (`covered_assets`), and only a
+/// declared dex's markets are in them.
 pub(crate) fn coin_of(market: &str) -> Option<String> {
+    if let Some((dex, coin)) = market.trim().split_once(':') {
+        let coin = coin.to_ascii_uppercase();
+        let coin = coin.strip_suffix("-PERP").unwrap_or(&coin);
+        return crate::writes::in_words::hip3_market_symbol(&format!(
+            "{}:{coin}",
+            dex.to_ascii_lowercase()
+        ));
+    }
     let upper = market.trim().to_ascii_uppercase();
     let coin = upper.strip_suffix("-PERP").unwrap_or(&upper);
     (!coin.is_empty() && coin.len() <= 16 && coin.bytes().all(|b| b.is_ascii_alphanumeric()))
@@ -726,7 +740,10 @@ async fn preview_at<V: Venue>(
     }
     crossed_check(&orders, long, &market.mark, &coin)?;
 
-    let book = venue.open_orders().await.map_err(|_| busy())?;
+    let book = venue
+        .open_orders(dex_of_coin(&coin))
+        .await
+        .map_err(|_| busy())?;
     let book_oids = book.iter().map(|r| r.oid).collect();
     let replaces: Vec<OpenRow> = book
         .into_iter()
@@ -916,7 +933,7 @@ pub(crate) async fn place<V: Venue>(
         if attempt > 0 {
             venue.settle().await;
         }
-        let Ok(book) = venue.open_orders().await else {
+        let Ok(book) = venue.open_orders(dex_of_coin(&out.preview.coin)).await else {
             continue;
         };
         read_ok = true;
@@ -1030,7 +1047,10 @@ async fn cancel_rows<V: Venue>(
 ) -> Result<Vec<u64>, &'static str> {
     // `asset` is the market read for `coin`; the just-read set is ONLY what
     // the book shows now as this market's resting reduce-only triggers.
-    let book = venue.open_orders().await.map_err(|_| "busy")?;
+    let book = venue
+        .open_orders(dex_of_coin(coin))
+        .await
+        .map_err(|_| "busy")?;
     let just_read = crate::hl_agent::JustRead::from_rows(
         book.iter()
             .filter(|r| r.is_protective_on(coin))
@@ -1068,7 +1088,7 @@ async fn cancel_rows<V: Venue>(
         if attempt > 0 {
             venue.settle().await;
         }
-        let Ok(book) = venue.open_orders().await else {
+        let Ok(book) = venue.open_orders(dex_of_coin(coin)).await else {
             continue;
         };
         read_ok = true;
@@ -1149,7 +1169,7 @@ async fn cancel_preview_at<V: Venue>(
         ));
     };
     let rows: Vec<OpenRow> = venue
-        .open_orders()
+        .open_orders(dex_of_coin(&coin))
         .await
         .map_err(|_| busy())?
         .into_iter()
@@ -1604,6 +1624,33 @@ pub(crate) fn parse_open_orders(body: &Value) -> Result<Vec<OpenRow>, &'static s
     Ok(out)
 }
 
+/// The resting orders on every dex these assets are on: the default dex always, and each HIP-3
+/// dex (`100000 + dex * 10000 + index`) by its `perpDexs` name. One failed read fails the whole
+/// book; it is never read as "no orders".
+pub(crate) async fn open_orders_across<V: Venue>(
+    venue: &V,
+    assets: impl IntoIterator<Item = u32>,
+) -> Result<Vec<OpenRow>, &'static str> {
+    let hip3: std::collections::BTreeSet<u32> = assets
+        .into_iter()
+        .filter_map(crate::packages::dex_of_asset)
+        .filter(|d| *d != 0)
+        .collect();
+    let mut book = venue.open_orders("").await?;
+    if hip3.is_empty() {
+        return Ok(book);
+    }
+    let names = venue.dex_names().await?;
+    for d in hip3 {
+        let name = names
+            .get(d as usize)
+            .filter(|n| !n.is_empty())
+            .ok_or("open_orders_unreadable")?;
+        book.extend(venue.open_orders(name).await?);
+    }
+    Ok(book)
+}
+
 /// The perp dex a market's coin names: `xyz` for `xyz:NVDA`, the default dex (`""`) for a plain
 /// coin. Pure.
 pub(crate) fn dex_of_coin(coin: &str) -> &str {
@@ -1759,11 +1806,19 @@ impl Venue for HttpVenue {
         }
         Ok(facts)
     }
-    async fn open_orders(&self) -> Result<Vec<OpenRow>, &'static str> {
+    async fn open_orders(&self, dex: &str) -> Result<Vec<OpenRow>, &'static str> {
         parse_open_orders(
-            &info_post(json!({"type": "frontendOpenOrders", "user": format!("{:#x}", self.safe)}))
+            &info_post(json!({"type": "frontendOpenOrders", "user": format!("{:#x}", self.safe), "dex": dex}))
                 .await?,
         )
+    }
+    async fn dex_names(&self) -> Result<Vec<String>, &'static str> {
+        let rows = info_post(json!({"type": "perpDexs"})).await?;
+        let rows = rows.as_array().ok_or("meta_malformed")?;
+        Ok(rows
+            .iter()
+            .map(|r| r["name"].as_str().unwrap_or_default().to_owned())
+            .collect())
     }
     async fn submit(&self, body: &Value) -> Result<ExchangeOutcome, String> {
         hl::submit(body).await
@@ -2616,8 +2671,7 @@ pub(crate) async fn sweep_protection<V: Venue>(
     if asset_of.is_empty() {
         return Ok(vec![]);
     }
-    let book = venue
-        .open_orders()
+    let book = open_orders_across(venue, placed.keys().copied())
         .await
         .map_err(|_| "open_orders_unreadable")?;
     let mut markets: std::collections::BTreeMap<String, u32> = Default::default();
@@ -2757,7 +2811,7 @@ impl Service {
         // placed is still open on the book (a public read, no signer needed). Otherwise there was
         // nothing to do: nothing is recorded, and earlier "didn't check" rows are settled quietly.
         let nothing_left = || async {
-            matches!(venue.open_orders().await, Ok(book) if !leftover_ours(&placed, close_ms, &book))
+            matches!(open_orders_across(&venue, placed.keys().copied()).await, Ok(book) if !leftover_ours(&placed, close_ms, &book))
         };
         if crate::hl_agent::LocalStop::for_safe(&self.settings().state_dir(), cfg.safe).engaged() {
             if nothing_left().await {

@@ -50,6 +50,8 @@ struct Fake {
     book_unreadable_after_submit: std::sync::atomic::AtomicBool,
     /// Yield inside submit, so two concurrent confirms can interleave.
     yield_in_submit: bool,
+    /// Every dex a book read named, in order.
+    dexes_read: Mutex<Vec<String>>,
 }
 
 fn registered() -> Vec<ExtraAgent> {
@@ -160,6 +162,7 @@ impl Fake {
             on_submit: honest(),
             book_unreadable_after_submit: std::sync::atomic::AtomicBool::new(false),
             yield_in_submit: false,
+            dexes_read: Mutex::new(vec![]),
         }
     }
     fn submitted(&self) -> Vec<Value> {
@@ -183,7 +186,8 @@ impl Venue for Fake {
     async fn market(&self, coin: &str) -> Result<Option<MarketFacts>, &'static str> {
         next(&self.market).map(|m| m.filter(|m| m.coin == coin))
     }
-    async fn open_orders(&self) -> Result<Vec<OpenRow>, &'static str> {
+    async fn open_orders(&self, dex: &str) -> Result<Vec<OpenRow>, &'static str> {
+        self.dexes_read.lock().unwrap().push(dex.to_owned());
         if self
             .book_unreadable_after_submit
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -191,7 +195,18 @@ impl Venue for Fake {
         {
             return Err("busy");
         }
-        Ok(self.book.lock().unwrap().clone())
+        // Like Hyperliquid: a dex's read lists only that dex's orders.
+        Ok(self
+            .book
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| dex_of_coin(&r.coin) == dex)
+            .cloned()
+            .collect())
+    }
+    async fn dex_names(&self) -> Result<Vec<String>, &'static str> {
+        Ok(vec![String::new(), "xyz".into()])
     }
     async fn submit(&self, body: &Value) -> Result<ExchangeOutcome, String> {
         self.submitted.lock().unwrap().push(body.clone());
@@ -1783,11 +1798,9 @@ fn market_names_are_read_the_way_people_write_them() {
     assert_eq!(coin_of(" hype-perp "), Some("HYPE".into()));
     assert_eq!(coin_of("BTC-PERP"), Some("BTC".into()));
     assert_eq!(coin_of(""), None);
-    assert_eq!(
-        coin_of("xyz:SOL"),
-        None,
-        "builder-deployed markets are not in the package"
-    );
+    // HIP-3 (0.1.14): a dex market is named as Hyperliquid lists it. Whether it may be protected
+    // is the permissions' to say (`covered_assets`), and only declared dexes' markets are there.
+    assert_eq!(coin_of("xyz:SOL"), Some("xyz:SOL".into()));
 }
 
 #[test]
@@ -3131,4 +3144,144 @@ fn an_empty_book_settles_only_the_rows_that_said_orbit_didnt_check() {
     );
     assert_eq!(status("hl-close-unprotect-2-all"), "precondition_missing");
     assert_eq!(status("hl-close-unprotect-3-7"), "precondition_missing");
+}
+
+// ── HIP-3 markets (declared dexes) ──────────────────────────────────────────
+
+/// xyz:NVDA, asset 110002 (100000 + dex 1 × 10000 + index 2), 3 size decimals.
+fn nvda(mark: &str) -> MarketFacts {
+    MarketFacts {
+        coin: "xyz:NVDA".into(),
+        asset: 110_002,
+        sz_decimals: 3,
+        mark: WireDecimal::parse(mark).unwrap(),
+    }
+}
+
+/// [`honest`], with the orders it places resting on xyz:NVDA.
+fn honest_on_nvda() -> Box<dyn Fn(&Value, &mut Vec<OpenRow>) + Send + Sync> {
+    let inner = honest();
+    Box::new(move |body, book| {
+        let before = book.len();
+        inner(body, book);
+        for r in book.iter_mut().skip(before) {
+            r.coin = "xyz:NVDA".into();
+        }
+    })
+}
+
+fn nvda_long(size: &str, mark: &str) -> Fake {
+    let mut f = Fake::long(size, mark);
+    f.market = Mutex::new(vec![Ok(Some(nvda(mark)))]);
+    f.on_submit = honest_on_nvda();
+    f
+}
+
+fn hip3_authority<'a>(gates: &'a (dyn Fn() -> Result<(), Refusal> + Send + Sync)) -> Authority<'a> {
+    let mut a = authority(declared(Some(100)), gates);
+    a.covered_assets.push(110_002);
+    a
+}
+
+#[test]
+fn a_hip3_market_is_named_dex_colon_coin_and_nothing_looser() {
+    assert_eq!(coin_of("xyz:NVDA").as_deref(), Some("xyz:NVDA"));
+    assert_eq!(coin_of("XYZ:nvda-perp").as_deref(), Some("xyz:NVDA"));
+    assert_eq!(coin_of(" xyz:XYZ100 ").as_deref(), Some("xyz:XYZ100"));
+    for bad in [
+        "xyz:",
+        ":NVDA",
+        "x-y:NVDA",
+        "xyz:NV:DA",
+        "xyz:NV DA",
+        "1xyz:NVDA",
+    ] {
+        assert_eq!(coin_of(bad), None, "{bad}");
+    }
+    assert_eq!(coin_of("hype-perp").as_deref(), Some("HYPE"));
+    assert_eq!(dex_of_coin("xyz:NVDA"), "xyz");
+    assert_eq!(dex_of_coin("HYPE"), "");
+}
+
+#[tokio::test]
+async fn protection_on_a_declared_hip3_market_reads_and_places_on_its_own_dex() {
+    let venue = nvda_long("1.5", "180");
+    let auth = hip3_authority(&open_gates);
+    let mut req = request(Some("170"), Some("200"));
+    req.market = "xyz:NVDA".into();
+    let p = preview(&venue, &auth, &req).await.unwrap();
+    assert!(p.in_words.contains("xyz:NVDA"), "{}", p.in_words);
+    let (_d, nonces) = nonces();
+    let out = place(&venue, &auth, &req, &p.id, &spent(), &key(), &nonces)
+        .await
+        .unwrap();
+    assert_eq!(out.state, "placed", "{:?}", out.legs);
+    let sent = venue.submitted();
+    for o in sent[0]["action"]["orders"].as_array().unwrap() {
+        assert_eq!(o["a"], 110_002, "the HIP-3 asset id");
+        assert_eq!(o["r"], true);
+    }
+    // Every book read named the market's dex; none read the default dex for it.
+    let read = venue.dexes_read.lock().unwrap().clone();
+    assert!(
+        !read.is_empty() && read.iter().all(|d| d == "xyz"),
+        "{read:?}"
+    );
+    // The cancel finds the orders on that dex too.
+    let c = cancel_preview(&venue, &auth, "xyz:NVDA", Which::Both)
+        .await
+        .unwrap();
+    assert_eq!(c.rows.len(), 2);
+}
+
+#[tokio::test]
+async fn a_hip3_market_outside_the_permissions_is_refused_plainly() {
+    let venue = nvda_long("1.5", "180");
+    // The default authority covers only the default-dex markets.
+    let auth = authority(declared(Some(100)), &open_gates);
+    let mut req = request(Some("170"), None);
+    req.market = "xyz:NVDA".into();
+    let why = preview(&venue, &auth, &req).await.unwrap_err();
+    assert_eq!(why.state, "market_not_covered");
+    assert!(why.sentence.contains("xyz:NVDA"), "{}", why.sentence);
+    assert!(venue.submitted().is_empty());
+}
+
+#[tokio::test]
+async fn without_orbits_signer_a_hip3_market_is_refused_with_the_signer_step() {
+    let mut venue = nvda_long("1.5", "180");
+    venue.agents = Ok(vec![]);
+    let auth = hip3_authority(&open_gates);
+    let mut req = request(Some("170"), None);
+    req.market = "xyz:NVDA".into();
+    let why = preview(&venue, &auth, &req).await.unwrap_err();
+    assert_eq!(why.state, "signer_not_registered");
+    assert!(
+        why.next
+            .as_deref()
+            .is_some_and(|n| n.contains("prepare_hyperliquid_signer")),
+        "{why:?}"
+    );
+    assert!(venue.submitted().is_empty());
+}
+
+#[tokio::test]
+async fn the_sweep_book_covers_every_dex_orbit_placed_on() {
+    let venue = Fake::long("1", "45");
+    venue.book.lock().unwrap().push({
+        let mut r = resting_stop(7);
+        r.coin = "xyz:NVDA".into();
+        r
+    });
+    venue.book.lock().unwrap().push(resting_stop(8));
+    let book = open_orders_across(&venue, [159, 110_002]).await.unwrap();
+    assert_eq!(book.len(), 2);
+    assert_eq!(
+        *venue.dexes_read.lock().unwrap(),
+        vec!["".to_string(), "xyz".into()]
+    );
+    // Default-dex assets only: one read.
+    venue.dexes_read.lock().unwrap().clear();
+    assert_eq!(open_orders_across(&venue, [159]).await.unwrap().len(), 1);
+    assert_eq!(*venue.dexes_read.lock().unwrap(), vec![String::new()]);
 }
