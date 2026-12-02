@@ -996,6 +996,15 @@ pub async fn reference_provider(chain: &str) -> Option<RootProvider> {
     first_head_in(endpoints(chain)).await.map(|(p, _)| p)
 }
 
+/// `reference`'s receipt for `hash`, bounded like every reference read: `Some(None)` when it
+/// answered that it has none, `None` when the read went unanswered.
+pub async fn receipt(
+    reference: &RootProvider,
+    hash: B256,
+) -> Option<Option<alloy::rpc::types::TransactionReceipt>> {
+    bounded(async { reference.get_transaction_receipt(hash).await.ok() }).await
+}
+
 /// Whether `reference` has a receipt for `hash`, bounded like every reference read. `None`
 /// when the read went unanswered: never read as "no receipt".
 pub async fn has_receipt(reference: &RootProvider, hash: B256) -> Option<bool> {

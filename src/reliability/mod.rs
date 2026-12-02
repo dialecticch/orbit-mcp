@@ -947,13 +947,74 @@ pub(crate) async fn resolve_by_nonce(
     }
 }
 
+/// What a watched dropped send's slot shows now.
+enum SlotVerdict {
+    /// The send's own transaction mined: its receipt.
+    Mined(alloy::rpc::types::TransactionReceipt),
+    /// Another transaction used its nonce, and its own transaction never mined.
+    UsedByAnother,
+    /// Nothing can be decided on this pass: keep watching.
+    Undecided,
+}
+
+/// The send's own receipt, read on either source, settles it as mined: a receipt is proof
+/// whichever connection serves it. Releasing its hold needs more, all on Orbit's reference
+/// connection (the one `resolve_operation` checked the drop on): the nonce used at its head and
+/// no receipt for the send, read again after that count, since the send may mine between the two
+/// reads. The configured connection must agree (no receipt, nonce used); a reference that doesn't
+/// answer, or the two connections disagreeing, decides nothing.
+async fn slot_verdict(
+    configured: &crate::chain::RootProvider,
+    probe: &BroadcastProbe,
+    hash: alloy::primitives::B256,
+) -> SlotVerdict {
+    use crate::onboard::reference_rpc;
+    use alloy::providers::Provider;
+    let own = |r: &alloy::rpc::types::TransactionReceipt| {
+        r.transaction_hash == hash && r.block_hash.is_some()
+    };
+    let configured_receipt = configured.get_transaction_receipt(hash).await;
+    if let Ok(Some(r)) = &configured_receipt
+        && own(r)
+    {
+        return SlotVerdict::Mined(r.clone());
+    }
+    let Some(reference) = reference_rpc::reference_provider(&probe.chain).await else {
+        return SlotVerdict::Undecided;
+    };
+    match reference_rpc::receipt(&reference, hash).await {
+        Some(Some(r)) if own(&r) => return SlotVerdict::Mined(r),
+        Some(None) => {}
+        _ => return SlotVerdict::Undecided,
+    }
+    // Mined transactions only (`latest`, deliberately not `pending`): a transaction still in a
+    // mempool at this nonce may be this very send, so it releases nothing.
+    match reference_rpc::next_nonce(&reference, probe.from).await {
+        Some(count) if count > probe.nonce => {}
+        _ => return SlotVerdict::Undecided,
+    }
+    match reference_rpc::receipt(&reference, hash).await {
+        Some(Some(r)) if own(&r) => return SlotVerdict::Mined(r),
+        Some(None) => {}
+        _ => return SlotVerdict::Undecided,
+    }
+    // The configured connection must say the same: no receipt, nonce used.
+    if !matches!(configured_receipt, Ok(None)) {
+        return SlotVerdict::Undecided;
+    }
+    match configured.get_transaction_count(probe.from).await {
+        Ok(count) if count > probe.nonce => SlotVerdict::UsedByAnother,
+        _ => SlotVerdict::Undecided,
+    }
+}
+
 /// A pending send recorded as not sent (`resolve_operation`, after its drop was checked) freed its
 /// nonce but kept its amount counted, with `attestation.watch_slot`. Each pass reads its own
 /// transaction again: mined after all, the row records the machine-observed outcome, so the
 /// ledger has no hole; once its nonce was used by another transaction, it can never mine and the
-/// hold is released. Until one of the two, nothing changes.
+/// hold is released ([`slot_verdict`] decides, on Orbit's reference connection). Until one of the
+/// two, nothing changes.
 async fn watch_dropped_slots(store: &Arc<Mutex<IndexerStore>>, providers: &Providers, now: i64) {
-    use alloy::providers::Provider;
     let Ok(rows) = store.lock().unwrap().probe_operations() else {
         return;
     };
@@ -980,29 +1041,8 @@ async fn watch_dropped_slots(store: &Arc<Mutex<IndexerStore>>, providers: &Provi
         detail["attestation"]["watch_slot"] = serde_json::json!(false);
         let mut updated = op.clone();
         updated.updated_unix = now;
-        // Any failed read leaves the row watched for the next pass (fail closed).
-        let Ok(first) = provider.get_transaction_receipt(hash).await else {
-            continue;
-        };
-        let receipt = match first {
-            Some(r) => Some(r),
-            // Mined transactions only (`latest`, deliberately not `pending`): a transaction still in
-            // a mempool at this nonce may be this very send, so it releases nothing.
-            None => match provider.get_transaction_count(probe.from).await {
-                // The nonce is used. The send itself may have mined between the receipt read and
-                // the count read, so its receipt is read once more, after the count: only a
-                // receipt still absent then means another transaction took the nonce.
-                Ok(count) if count > probe.nonce => {
-                    let Ok(again) = provider.get_transaction_receipt(hash).await else {
-                        continue;
-                    };
-                    again
-                }
-                _ => continue,
-            },
-        };
-        let outcome = match receipt {
-            Some(r) if r.transaction_hash == hash && r.block_hash.is_some() => {
+        let outcome = match slot_verdict(provider, &probe, hash).await {
+            SlotVerdict::Mined(r) => {
                 let mined = if r.status() {
                     status::EXECUTED
                 } else {
@@ -1016,12 +1056,11 @@ async fn watch_dropped_slots(store: &Arc<Mutex<IndexerStore>>, providers: &Provi
                 ));
                 mined
             }
-            // A receipt that doesn't name this send, or no block: nothing is decided yet.
-            Some(_) => continue,
-            None => {
+            SlotVerdict::UsedByAnother => {
                 detail["attestation"]["slot_used_by_another"] = serde_json::json!(true);
                 status::NOT_EXECUTED_ATTESTED
             }
+            SlotVerdict::Undecided => continue,
         };
         updated.detail_json = detail.to_string();
         let g = store.lock().unwrap();

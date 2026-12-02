@@ -457,3 +457,105 @@ async fn a_send_that_mines_between_the_two_reads_is_recorded_executed() {
         }
     }
 }
+
+/// A watched dropped send, recorded on `f`, with its reference connection then pointed at `reference`.
+async fn watched_drop(f: &Fixture, own: B256) -> OperationRow {
+    let url = f.ctx.settings.rpc_urls["mainnet"].list()[0].clone();
+    crate::onboard::reference_rpc::set_test_references(vec![url]);
+    let row = held_row(f, "gas_return", own);
+    f.ctx
+        .indexer
+        .lock()
+        .unwrap()
+        .record_operation(&row)
+        .unwrap();
+    resolve(f, &row.id, "not_executed", "nonce 7 unused")
+        .await
+        .unwrap();
+    row
+}
+
+async fn reconcile_now(f: &Fixture) {
+    crate::reliability::reconcile_pending(
+        &f.ctx.indexer,
+        &f.ctx.providers,
+        &f.ctx.settings,
+        chrono::Utc::now().timestamp(),
+    )
+    .await;
+}
+
+/// The hold is released only on Orbit's reference connection: the configured connection saying "no
+/// receipt" while the reference has the send's receipt records it executed, never released.
+#[tokio::test]
+async fn the_reference_decides_a_release_and_its_receipt_records_executed() {
+    let f = fixture().await;
+    let reference = fixture().await;
+    let own = B256::repeat_byte(0x78);
+    let row = watched_drop(&f, own).await;
+    // The configured connection: no receipt, nonce used.
+    f.rpc.lock().unwrap().nonce = 8;
+    // The reference: the send mined.
+    {
+        let mut rpc = reference.rpc.lock().unwrap();
+        let guardian = rpc.guardian;
+        rpc.nonce = 8;
+        rpc.receipts
+            .insert(own, receipt(own, f.ctx.operator.unwrap(), guardian));
+    }
+    let url = reference.ctx.settings.rpc_urls["mainnet"].list()[0].clone();
+    crate::onboard::reference_rpc::set_test_references(vec![url]);
+    reconcile_now(&f).await;
+    let after = row_of(&f, &row.id);
+    let detail: Value = serde_json::from_str(&after.detail_json).unwrap();
+    assert_eq!(after.status, st::EXECUTED, "{detail}");
+    assert_eq!(
+        after.reason_code.as_deref(),
+        Some("mined_after_attestation")
+    );
+    assert_ne!(detail["attestation"]["slot_used_by_another"], true);
+}
+
+/// Without an answer from the reference connection, or when it and the configured connection
+/// disagree, nothing is released: the send stays watched.
+#[tokio::test]
+async fn an_unavailable_or_disagreeing_reference_keeps_watching() {
+    for case in ["unavailable", "disagrees"] {
+        let f = fixture().await;
+        let reference = fixture().await;
+        let own = B256::repeat_byte(0x79);
+        let row = watched_drop(&f, own).await;
+        let url = match case {
+            "unavailable" => {
+                // The configured connection alone would release it: no receipt, nonce used.
+                f.rpc.lock().unwrap().nonce = 8;
+                "http://127.0.0.1:1".to_string()
+            }
+            _ => {
+                // The reference says the nonce is used; the configured connection says it isn't.
+                reference.rpc.lock().unwrap().nonce = 8;
+                reference.ctx.settings.rpc_urls["mainnet"].list()[0].clone()
+            }
+        };
+        crate::onboard::reference_rpc::set_test_references(vec![url]);
+        reconcile_now(&f).await;
+        let after = row_of(&f, &row.id);
+        let detail: Value = serde_json::from_str(&after.detail_json).unwrap();
+        assert_eq!(after.status, st::NOT_EXECUTED_ATTESTED, "{case}");
+        assert_eq!(
+            detail["attestation"]["watch_slot"], true,
+            "{case}: still watched"
+        );
+        assert_ne!(
+            detail["attestation"]["slot_used_by_another"], true,
+            "{case}"
+        );
+        // Once both agree, it is released.
+        if case == "disagrees" {
+            f.rpc.lock().unwrap().nonce = 8;
+            reconcile_now(&f).await;
+            let released: Value = serde_json::from_str(&row_of(&f, &row.id).detail_json).unwrap();
+            assert_eq!(released["attestation"]["slot_used_by_another"], true);
+        }
+    }
+}
