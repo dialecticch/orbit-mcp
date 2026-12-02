@@ -26,7 +26,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+// tokio's clock (std's outside paused-time tests), so pacing can be tested deterministically.
+use tokio::time::Instant;
 use tower::Service;
 
 /// The pace for a remote endpoint with no `[rpc_pacing]` entry. Public endpoints commonly cap
@@ -186,7 +188,8 @@ impl Bucket {
         self.lock().rate_limited
     }
 
-    /// Waits for `slots` consecutive slots (one per request in a batch).
+    /// Waits for this caller's turn: one slot for a single request; a batch of n is spaced n - 1
+    /// empty slots from its neighbours on each side.
     pub async fn acquire(&self, slots: usize) {
         let wait = {
             let mut s = self.lock();
@@ -202,7 +205,11 @@ impl Bucket {
             if s.configured.is_some() && s.current > 0.0 {
                 start = start.max(s.next_slot);
                 let step = Duration::from_secs_f64(1.0 / s.current);
-                s.next_slot = start + step * u32::try_from(slots.max(1)).unwrap_or(u32::MAX);
+                let n = u32::try_from(slots.max(1)).unwrap_or(u32::MAX);
+                // A batch of n requests leaves n - 1 empty slots before it and after it, so no
+                // one-second window, wherever it starts, holds more than the rate.
+                start += step * (n - 1);
+                s.next_slot = start + step * n;
             }
             start.saturating_duration_since(now)
         };
@@ -473,7 +480,9 @@ where
         let wait = retry_after
             .unwrap_or_else(|| backoff(tries))
             .min(policy.max_wait);
-        if waited + wait > policy.budget {
+        // A wait that uses up the budget (a Retry-After at or past it, clamped) is not worth
+        // taking: the caller gets the endpoint's answer now.
+        if waited + wait >= policy.budget {
             return res;
         }
         tracing::debug!(

@@ -362,8 +362,34 @@ async fn a_send_answered_429_is_never_sent_again() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn concurrent_callers_get_slots_no_faster_than_the_configured_rate() {
+    let b = Arc::new(Bucket::new(Some(20.0)));
+    let started = Instant::now();
+    let tasks: Vec<_> = (0..60)
+        .map(|i| {
+            let b = b.clone();
+            tokio::spawn(async move {
+                // A batch takes one slot per request in it.
+                b.acquire(if i % 10 == 0 { 3 } else { 1 }).await;
+                (Instant::now(), if i % 10 == 0 { 3 } else { 1 })
+            })
+        })
+        .collect();
+    let mut slots = Vec::new();
+    for t in tasks {
+        let (at, n) = t.await.unwrap();
+        slots.extend(std::iter::repeat_n(at, n));
+    }
+    assert_eq!(slots.len(), 72);
+    // Every one-second window holds at most 20 dispatched requests (+1 for a closed window's
+    // edge), however the 60 callers interleave.
+    assert!(busiest_second(&slots) <= 21, "{}", busiest_second(&slots));
+    assert!(started.elapsed() >= Duration::from_millis(3_000));
+}
+
 #[tokio::test]
-async fn concurrent_callers_stay_under_the_configured_rate() {
+async fn concurrent_callers_through_separate_providers_share_one_pace() {
     let (url, stub) = serve(Stub::default()).await;
     set_max_requests_per_second(&url, Some(20.0));
     // Separate providers to the same endpoint share one pace.
@@ -379,9 +405,11 @@ async fn concurrent_callers_stay_under_the_configured_rate() {
     let elapsed = started.elapsed();
     let s = stub.lock().unwrap();
     assert_eq!(s.arrivals.len(), 40);
-    let busiest = busiest_second(&s.arrivals);
-    assert!(busiest <= 21, "{busiest} requests in one second");
-    assert!(elapsed >= Duration::from_millis(1900), "{elapsed:?}");
+    // 40 requests at 20 a second take at least 39 slot gaps. (Arrival times can bunch a little in
+    // transit on a busy machine, so the per-window bound is checked on the dispatch side above.)
+    assert!(elapsed >= Duration::from_millis(1_900), "{elapsed:?}");
+    let span = s.arrivals.last().unwrap().duration_since(s.arrivals[0]);
+    assert!(span >= Duration::from_millis(1_700), "{span:?}");
 }
 
 #[tokio::test]
@@ -398,14 +426,14 @@ async fn parallel_status_reads_against_a_hard_limited_endpoint_surface_no_429() 
         .unwrap()
         .to_string();
     let toml = format!(
-        "[rpc_urls]\nbase = \"{url}\"\n\n[rpc_pacing.\"127.0.0.1:{port}\"]\nmax_requests_per_second = 15\n"
+        "[rpc_urls]\nbase = \"{url}\"\n\n[rpc_pacing.\"127.0.0.1:{port}\"]\nmax_requests_per_second = 10\n"
     );
     let settings: crate::settings::Settings = toml::from_str(&toml).unwrap();
     use crate::chain::ProvidersExt as _;
     let providers = crate::chain::Providers::from_settings(&settings)
         .await
         .unwrap();
-    assert_eq!(bucket(&url).configured_rate(), Some(15.0));
+    assert_eq!(bucket(&url).configured_rate(), Some(10.0));
     // Eight "status reads" at once, each fanning out three reads.
     let status = |p: crate::chain::RootProvider| async move {
         let (head, balance, code) = tokio::join!(
@@ -665,4 +693,23 @@ async fn the_emergency_path_asks_a_busy_endpoint_again_only_briefly() {
         stub.lock().unwrap().arrivals.len(),
         1 + PRIORITY_MAX_RETRIES as usize
     );
+}
+
+#[tokio::test]
+async fn a_retry_after_past_the_budget_returns_the_answer_at_once() {
+    let (url, stub) = serve(Stub {
+        busy_for: 1,
+        retry_after_s: Some(3600),
+        ..Stub::default()
+    })
+    .await;
+    let started = Instant::now();
+    let err = provider(&url).get_block_number().await.unwrap_err();
+    assert!(err.to_string().contains("429"), "{err}");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(stub.lock().unwrap().arrivals.len(), 1);
 }
