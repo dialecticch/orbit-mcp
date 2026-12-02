@@ -1,0 +1,34 @@
+name: Feature request
+description: Something Orbit could do, or do better.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. **Never paste keys, seed phrases, passwords, RPC URLs or wallet addresses.**
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you are trying to do
+      description: The task or problem, in your own words.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help
+      description: How you would like Orbit to behave.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Orbit version
+      description: The output of `orbit-mcp --version`, if you have Orbit installed.
+  - type: checkboxes
+    id: no-secrets
+    attributes:
+      label: Before you submit
+      options:
+        - label: This request contains no keys, seed phrases, passwords, RPC URLs or wallet addresses.
+          required: true

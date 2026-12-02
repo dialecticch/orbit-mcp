@@ -1,34 +1,61 @@
 # Dialectic Orbit (`orbit-mcp`)
 
-## Getting started
+An MCP server for agentic DeFi: your AI agent uses DeFi from a Safe wallet you own, inside limits you sign.
 
-Orbit 0.1.12 is the current release. You use it through an AI agent such
-as Claude Code: the agent sets up and looks after a Safe for you, and asks
-before anything costs money or needs the owners' approval.
+[![Release](https://img.shields.io/static/v1?label=release&message=0.1.12&color=3b4a5a)](https://github.com/dialecticch/homebrew-orbit/releases)
+[![License: BSL 1.1](https://img.shields.io/badge/license-BSL%201.1-3b4a5a)](LICENSE)
+[![Platforms: macOS arm64, Linux x86_64](https://img.shields.io/badge/platforms-macOS%20arm64%20%7C%20Linux%20x86__64-3b4a5a)](docs/INSTALL.md)
+[![Docs](https://img.shields.io/badge/docs-docs.orbit.dialectic.com-3b4a5a)](https://docs.orbit.dialectic.com/latest/)
 
-**Install** (a Mac with Apple Silicon and [Homebrew](https://brew.sh)):
+| Start here | |
+|---|---|
+| You use Orbit through your agent | [For people](https://docs.orbit.dialectic.com/latest/start/for-people/) |
+| You are an agent running Orbit | [For agents](https://docs.orbit.dialectic.com/latest/start/for-agents/) |
+| You want to read or build the code | [For developers](https://docs.orbit.dialectic.com/latest/start/for-developers/) |
+| You want the big picture | [How Orbit works](https://docs.orbit.dialectic.com/latest/concepts/how-orbit-works/) |
+| You want every MCP tool | [Tools reference](https://docs.orbit.dialectic.com/latest/reference/tools/) |
+
+## How it fits together
+
+- **Your agent** (for example Claude Code) talks with you and calls Orbit's
+  tools. It never holds the Safe owners' keys and cannot approve for them.
+- **Orbit** (`orbit-mcp`) runs on your computer. It checks every action
+  against the amounts and other limits you signed, asks you first where your
+  rules say so, tries it on a test copy of the chain, and only then sends it.
+- **The owner page** is a private page in your browser, served by Orbit
+  itself. You review, approve and sign there.
+- **The Safe** holds the money. Its makinaX module lets Orbit run only the
+  actions the owners approved, and the chain enforces that. Amounts and other
+  limits are checked by Orbit before anything is sent.
+
+## Quickstart
+
+You need a Mac with Apple Silicon and [Homebrew](https://brew.sh). For Linux,
+the reporting-only build and other releases, see [docs/INSTALL.md](docs/INSTALL.md).
 
 ```sh
 brew tap dialecticch/orbit
 brew trust --formula dialecticch/orbit/orbit-mcp   # skip this line on older Homebrew without trust
 brew install dialecticch/orbit/orbit-mcp
-orbit-mcp --version                                # shows 0.1.12 and [read-write]
+orbit-mcp --version                                # shows the version and [read-write]
+claude mcp add --scope user orbit -- orbit-mcp     # register Orbit in Claude Code, once
 ```
 
-**Already installed an earlier version?** Run `brew update` and
-`brew upgrade orbit-mcp`, then restart your agent so it uses the new version.
+Then start your agent and say "Set up Dialectic Orbit". It checks that Orbit
+works and walks you through setup, in your browser or in the chat. From a
+terminal, `orbit-mcp onboard` shows where you are and what comes next.
 
-**Connect your agent.** In Claude Code, register Orbit once with
-`claude mcp add --scope user orbit -- orbit-mcp`. Orbit serves its guides
-(short instructions the agent reads) through the connection itself, so there
-is nothing to copy. If you copied Orbit's skills into Claude Code's skills
-folder for an earlier version, ask the agent to replace them with the short
-versions Orbit's `get_guide` tool returns, or delete them.
+Or paste this into your agent (Claude Code, or any agent that can run commands
+and add MCP servers):
 
-**First run.** Start your agent and say "Set up Dialectic Orbit". It checks
-that Orbit works and walks you through setup, in your browser or in the chat,
-whichever you prefer. From a terminal, `orbit-mcp onboard` shows where you are
-and what comes next.
+> Install Dialectic Orbit: run `brew install dialecticch/orbit/orbit-mcp`, register `orbit-mcp` as an MCP server in this agent, confirm `orbit-mcp --version`, run `orbit-mcp init`, confirm the server's health check, then start the Orbit onboarding.
+
+**Updating.** Run `brew update` and `brew upgrade orbit-mcp`, then restart your
+agent so it uses the new version.
+
+Tap trust, the owner page link, remote hosts and hand-written configs:
+[docs/INSTALL.md](docs/INSTALL.md) and the docs site's
+[Setup and networks](https://docs.orbit.dialectic.com/latest/using/setup-and-networks/).
 
 **Help.** Open an issue in the source repository. Include the
 steps, a screenshot and the output of `orbit-mcp --version`. Report security
@@ -67,120 +94,6 @@ approve its own above-threshold actions. Two build variants: **read-only**
   RPCs, curator catalogs/feeds/billing, Safe transaction services, swap quote
   providers, bridge services and release/source repositories as applicable.
   A local runtime does not mean its operations are offline.
-
-## Install
-
-Paste this into your agent (Claude Code, or any agent that can run commands
-and add MCP servers):
-
-> Install Dialectic Orbit: run `brew install dialecticch/orbit/orbit-mcp`, register `orbit-mcp` as an MCP server in this agent, confirm `orbit-mcp --version`, run `orbit-mcp init`, confirm the server's health check, then start the Orbit onboarding.
-
-In Claude Code the registration is `claude mcp add --scope user orbit -- orbit-mcp`. To do
-each step yourself, follow the Quickstart below.
-
-## Quickstart — read-only portfolio in 10 minutes
-
-Works against any existing machine; needs only its addresses and rootfile.
-
-For the **read-write build** (wizard setup and operations):
-
-```bash
-brew tap dialecticch/orbit
-# On Homebrew versions with tap trust, trust the formula you intend to install:
-brew trust --formula dialecticch/orbit/orbit-mcp
-brew install dialecticch/orbit/orbit-mcp
-orbit-mcp --version
-orbit-mcp init
-```
-
-On older Homebrew without `trust`, that command does not exist; omit it
-there. Trusting the one formula is enough: neither formula makes Homebrew
-load the other. Homebrew trust authorizes loading third-party formula code. It is
-independent of whether a release is stable, and of an agent host's permission
-policy. Trusting a read-only formula does not authorize a different read-write
-formula or a local test tap. See [Homebrew Tap Trust](https://docs.brew.sh/Tap-Trust).
-
-For **reporting only**, use `orbit-mcp-readonly` as the final formula component
-in both the trust and install commands. Verify `[read-only]` in `--version`;
-that variant cannot operate the wizard. For read-write, verify `[read-write]`.
-Upgrade Homebrew installations with `brew upgrade` for the same formula.
-
-**Other releases:** the public tap follows every release tag, prereleases
-included, so the Homebrew commands above install the newest one. To run a
-different release, download the desired variant and platform archive from the
-[public releases](https://github.com/dialecticch/homebrew-orbit/releases),
-verify it against that release's `SHA256SUMS`, and extract it into a dedicated
-version directory. Use the extracted binary's absolute path, verify its
-`--version`, and run its `init` command. A local test tap is not a supported
-public installation path. Non-Homebrew installations can opt into a tagged
-release with `orbit-mcp self-update --tag vX.Y.Z`; the updater preserves
-the installed variant. Read-only archives name the binary `orbit-mcp-readonly`.
-
-After installation, register the **verified binary path** with your MCP host
-(Claude Code example: `claude mcp add --scope user orbit -- /absolute/path/to/orbit-mcp`).
-Connect the host, call `health_check`, then `get_onboarding_status`, and choose
-from the surfaces it offers: browser wizard or chat. On a remote host or VM,
-the browser link may be unreachable from your device; you can switch to chat
-and keep your setup progress. Orbit does not require a VM eligibility or
-browser-locality questionnaire. The connected read-write MCP process serves
-the authenticated loopback owner page; keep it connected and do not launch a
-second server.
-
-For the wizard, run `orbit-mcp owner-url --wait` in your own terminal and open
-the authenticated link locally. Keep bearer links out of chat and captured
-logs. You may use a browser on a VM you control, or an existing private
-connection to its configured loopback port. Whether the host is a VM does not
-determine your ability to use that browser. Orbit does not create a public
-listener or bypass platform permissions.
-See [browser choice and private recovery](docs/owner-browser-access.md).
-
-For **CLI-only wizard use**, with no running MCP process, run
-`orbit-mcp owner-serve` in your own terminal and leave it in the foreground.
-Its startup output may include the authenticated link. Use the page while it
-holds the process lock; do not run concurrent write CLI commands against the
-same state. Chat setup through a connected MCP host does not require this
-command or the owner portal.
-
-If an agent host denies installation, startup, or link access, the agent must
-report the particular blocked action and offer this user-controlled terminal
-path. Changing release channels does not bypass that policy. A failed
-`fork_readiness` probe reports simulation capability; inspect its reason and
-the current setup blocker before installing Foundry or declaring setup ready.
-
-Release archives include `share/skills` and referenced docs. Homebrew places
-these under its formula's shared data directory. The non-Homebrew updater
-refreshes `../share/orbit-mcp` relative to its binary directory, including on
-repeat installs. Orbit serves its current guides itself (`get_guide`);
-separately copied host skills should be replaced with the short versions it returns. Neither installer
-silently edits a host's MCP configuration or copied skills.
-
-<details><summary>Reporting-only: hand-write the config instead of onboarding</summary>
-
-`orbit-mcp onboard` is the front door. If you only want read-only reporting
-against a machine that already exists and prefer to write the config by
-hand, it is the ONE file the server reads (`~/.config/orbit/config.toml`):
-
-```toml
-[rpc_urls]
-base = ["https://base-rpc.publicnode.com", "https://mainnet.base.org"]
-
-[safes.base-usdc-yield]
-chain = "base"
-safe = "0xYourSafe"
-module = "0xYourModule"
-rootfile = "local:/path/to/rootfile.toml"
-rootfile_pin = "0x…root from the rootfile header…"   # wrong-file guard
-operator_address = "0xYourOperator"                  # an address, not key material
-default_context = true
-```
-</details>
-
-**Full setup** (Safe, module, keystore, operator, feeds, swappers, mandate —
-zero to first trade): ask the machine. `orbit-mcp onboard` / `get_onboarding_status`
-is the procedure; the **[onboarding skill](skills/orbit-onboarding/SKILL.md)**
-only tells a host agent to do that. **Before adopting any rootfile**, run the
-**[verification skill](skills/orbit-verify/SKILL.md)**. See
-[docs/CANONICAL.md](docs/CANONICAL.md).
 
 ## Architecture
 

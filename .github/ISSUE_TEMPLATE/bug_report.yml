@@ -1,0 +1,65 @@
+name: Bug report
+description: Something in Orbit did not work as expected.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. This issue is public.
+
+        **Never paste keys, seed phrases, passwords, RPC URLs or wallet addresses**, and never the private link to your owner page. Nobody on the team will ask for them. Check screenshots and logs for them too.
+
+        Security problems do not belong here. Report them privately, as [SECURITY.md](https://github.com/dialecticch/orbit-mcp/security/policy) describes.
+  - type: input
+    id: version
+    attributes:
+      label: Orbit version
+      description: The output of `orbit-mcp --version`.
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - macOS (Apple Silicon)
+        - Linux x86_64
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: agent
+    attributes:
+      label: Agent
+      description: The agent you use Orbit with, for example Claude Code.
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps
+      description: What you did, step by step.
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened instead
+      description: A screenshot helps. Remove keys, RPC URLs and wallet addresses first.
+    validations:
+      required: true
+  - type: checkboxes
+    id: no-secrets
+    attributes:
+      label: Before you submit
+      options:
+        - label: This report contains no keys, seed phrases, passwords, RPC URLs or wallet addresses.
+          required: true
