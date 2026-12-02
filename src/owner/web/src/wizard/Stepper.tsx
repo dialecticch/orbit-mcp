@@ -83,8 +83,9 @@ export function SetupProgress({state, phaseOverride}:{state:WizardState; phaseOv
   // The phases in the order the owner meets them.
   const phase = phaseOverride ?? (state.complete ? "Setup complete" : !stage ? "Checking setup" :
     ["routing","collect_inputs"].includes(stage.id) ? "Start" :
-    // Creating the agent's wallet, saving its backup and funding it are one phase, Fund.
-    stage.id === "operator_ready" ? "Fund" :
+    // Creating the agent's wallet and saving its backup are Start (owner, 2 Dec); Fund begins when the page asks for the
+    // gas: the wallet exists, or the stage waits for the owner's funds.
+    stage.id === "operator_ready" ? (state.operator || stage.status.kind === "waiting" ? "Fund" : "Start") :
     stage.id.startsWith("batch") || stage.authority === "needs_owner_signature" ? "Approve" : "Create");
   return <PhaseSteps phase={phase}/>;
 }

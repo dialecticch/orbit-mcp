@@ -11,15 +11,28 @@ it("marks Approve for the package and limits screens", () => {
   expect(html).toContain('data-phase-at="Approve"');
   expect(html).not.toContain(">Packages<");
 });
-// The bar only moves forward. Creating the agent's wallet (operator_ready, not yet waiting on funds) is the Fund phase, like
-// its backup and funding that follow; the Orbit wallet after it is Create.
-it("creating the agent's wallet marks Fund, so the bar never goes back from Fund to Create and back", async () => {
+// The bar only moves forward. Creating the agent's wallet and saving its backup stay in Start (owner, 2 Dec); Fund lights
+// when the page asks for the gas (the wallet exists, or the stage waits for the owner's funds); the Orbit wallet after it is
+// Create. Never Start → Fund → Start.
+it("Start lasts through creating the agent's wallet and its backup; Fund begins with the gas", async () => {
   const { SetupProgress } = await import("./Stepper");
   const stage = (id: string, kind: string) => ({ id, label: id, authority: "auto", status: kind === "waiting" ? { kind, actor: "user" } : { kind } });
-  const rail = (opKind: string, safeKind: string) => ({ chain: "base", complete: false, operator: null,
+  const rail = (opKind: string, safeKind: string, operator: string | null) => ({ chain: "base", complete: false, operator,
     current_stage_id: opKind === "done" ? "safe_deployed" : "operator_ready",
     stages: [stage("collect_inputs", "done"), stage("operator_ready", opKind), stage("safe_deployed", safeKind)] });
   const at = (r: unknown) => /data-phase-at="([^"]+)"/.exec(renderToStaticMarkup(<SetupProgress state={r as never}/>))![1];
-  const order = [at(rail("active", "pending")), at(rail("waiting", "pending")), at(rail("done", "pending"))];
-  expect(order).toEqual(["Fund", "Fund", "Create"]);
+  const agent = "0x" + "2".repeat(40);
+  const order = [at(rail("active", "pending", null)), at(rail("pending", "pending", agent)), at(rail("waiting", "pending", agent)), at(rail("waiting", "pending", null)), at(rail("done", "pending", agent))];
+  expect(order).toEqual(["Start", "Fund", "Fund", "Fund", "Create"]);
+});
+// The screens around the agent's wallet (create it, save its backup, reconnect a saved one) say Start, not Fund.
+it("the agent-wallet and backup screens mark Start", async () => {
+  const { readFileSync } = await import("node:fs");
+  const wizard = readFileSync(new URL("./Wizard.tsx", import.meta.url), "utf8");
+  for (const marker of ["<StopKeystore chain={chain}", "backupHoldsSetup(recovery) ? <RecoveryBackup onSaved={recoveryCompleted} />", "{recovery === null ? <p role=\"status\">Checking recovery backup…</p>"]) {
+    const at = wizard.indexOf(marker);
+    expect(at, marker).toBeGreaterThan(0);
+    const sitting = wizard.lastIndexOf("<SetupSitting", at);
+    expect(wizard.slice(sitting, at)).toContain('phase="Start"');
+  }
 });

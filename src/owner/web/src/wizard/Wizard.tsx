@@ -1083,7 +1083,7 @@ export function LiveWizard({
   // the backup, even though Orbit already reports the new wallet.
   // Saved elsewhere (Orbit says so): the hold ends and the usual reconnect takes over.
   if (recovery?.saved_by_user && keystoreBackupPending()) clearKeystoreBackup();
-  if (rail && keystoreBackupPending()) return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={null} rail={rail} phase="Fund">
+  if (rail && keystoreBackupPending()) return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={null} rail={rail} phase="Start">
     <StopKeystore chain={chain} onCreated={recoveryCompleted} onPauseUpdates={setPaused} backupCanWait={!!recovery&&!backupHoldsSetup(recovery)} />
   </SetupSitting>;
   if (rail && setAsideNote) return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail}>
@@ -1091,13 +1091,13 @@ export function LiveWizard({
   </SetupSitting>;
   if (rail && !rail.operator && recovery?.keys?.some(key => key.role === "operator")) {
     const operatorStage = rail.stages.find(stage => stage.id === "operator_ready");
-    if (operatorStage) return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase="Fund">
+    if (operatorStage) return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase="Start">
       {backupHoldsSetup(recovery) ? <RecoveryBackup onSaved={recoveryCompleted} />
         : <StopKeystore existingKey locked={setupStatus.data?.operator_signer?.state === "locked"} onSetAside={setSetAsideNote} onCreated={recoveryCompleted} />}
     </SetupSitting>;
   }
   // The backup comes before funding, so the owner only ever funds a key they have already saved.
-  if (rail && recoveryPending) return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase="Fund">
+  if (rail && recoveryPending) return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase="Start">
     {recovery === null ? <p role="status">Checking recovery backup…</p> : <RecoveryBackup onSaved={recoveryCompleted} onLater={backupHoldsSetup(recovery) ? undefined : () => { forgetBackupShown(chain); backupShown.current = false; setBackupPutOff(true); }} />}
   </SetupSitting>;
   // A setup step refused because Orbit needs an access code: ask it here, then carry on.
