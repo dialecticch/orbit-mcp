@@ -1961,7 +1961,7 @@ impl Service {
                         installed.iter().map(|p| &p.manifest),
                         999,
                     )
-                    .map_err(|e| McpError::invalid_params(e, None))?;
+                    .map_err(|e| McpError::invalid_params(crate::redact::scrub(e), None))?;
                     let snapshot = crate::perp_markets::fetch_declared(declared.as_ref())
                         .await
                         .map_err(|e| {
