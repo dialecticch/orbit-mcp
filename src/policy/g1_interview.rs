@@ -1861,7 +1861,7 @@ mod owner_flow_e2e {
                 .unwrap();
         assert!(
             rows.iter()
-                .any(|r| r.label == "Loss circuit breaker" && r.value == "Off (agent policy only)")
+                .any(|r| r.label == "Loss guard" && r.value == "Off")
         );
         reg.activate_global(&off).unwrap();
         let restarted = crate::policy::registry::MandateRegistry::with_global_path(&settings, path);

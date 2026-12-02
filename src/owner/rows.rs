@@ -476,12 +476,12 @@ fn global_rows_with(
     let mut rows = Vec::new();
     push(
         &mut rows,
-        "Schema",
+        "How limits count",
         Some("Limits count everything in your Orbit wallets together, not one wallet alone".into()),
     );
     push(
         &mut rows,
-        "Mandate version",
+        "Limits version",
         Some(m.mandate.version.to_string()),
     );
     // "Covers your wallets on" with the
@@ -528,19 +528,16 @@ fn global_rows_with(
     );
     push(
         &mut rows,
-        "Max group leverage",
+        "Most borrowing across your wallets",
         Some(match &c.max_group_leverage {
-            Some(l) => format!("{l}× (gross ÷ net)"),
+            Some(l) => format!("{l}×"),
             None => "no limit".into(),
         }),
     );
     push(
         &mut rows,
-        "Exit-capacity limit",
-        Some(format!(
-            "{}% of the curator's 24h exit estimate",
-            c.exit_capacity_pct
-        )),
+        "Most of what can be sold in a day",
+        Some(format!("{}% of the estimated amount", c.exit_capacity_pct)),
     );
     if perps {
         perp_rows(&mut rows, c);
@@ -548,7 +545,7 @@ fn global_rows_with(
     if !c.per_token.is_empty() {
         push(
             &mut rows,
-            "Per-token caps",
+            "Most per coin",
             Some(
                 c.per_token
                     .iter()
@@ -564,7 +561,7 @@ fn global_rows_with(
     if !c.per_target.is_empty() {
         push(
             &mut rows,
-            "Per-target caps (money leaving the Safe, per transfer)",
+            "Most sent to one address, per transfer",
             Some(
                 c.per_target
                     .iter()
@@ -577,7 +574,7 @@ fn global_rows_with(
     if !c.per_target_daily.is_empty() {
         push(
             &mut rows,
-            "Per-target caps (money leaving the Safe, per 24h)",
+            "Most sent to one address, per day",
             Some(
                 c.per_target_daily
                     .iter()
@@ -590,10 +587,10 @@ fn global_rows_with(
 
     match &m.global.review {
         Some(r) if r.mode == crate::policy::mandate::ReviewMode::None => {
-            push(&mut rows, "Review mode", Some(NO_REVIEW_TERMS.into()))
+            push(&mut rows, BIGGER_MOVES, Some(NO_REVIEW_TERMS.into()))
         }
         Some(r) => {
-            push(&mut rows, "Review mode", Some(r.mode.label().to_string()));
+            push(&mut rows, BIGGER_MOVES, Some(bigger_moves(r.mode).into()));
             push(
                 &mut rows,
                 "Review above (per action)",
@@ -606,36 +603,31 @@ fn global_rows_with(
             );
             push(
                 &mut rows,
-                "Objection window",
-                Some(format!("{}s", r.window_s)),
+                "Time to object",
+                Some(duration_words(r.window_s)),
             );
             push(&mut rows, "Quiet hours", r.quiet_hours.clone());
             push(
                 &mut rows,
-                "Unanswered items expire after",
-                Some(format!("{}× the window", r.expiry_multiplier)),
+                "Unanswered moves expire after",
+                Some(duration_words(
+                    r.window_s.saturating_mul(u64::from(r.expiry_multiplier)),
+                )),
             );
         }
-        None => push(
-            &mut rows,
-            "Review mode",
-            Some("NONE — no human review rail is configured".into()),
-        ),
+        // No review rail at all reads the same as "no review": nothing waits for the owner.
+        None => push(&mut rows, BIGGER_MOVES, Some(NO_REVIEW_TERMS.into())),
     }
 
     if m.global.circuit_breaker_enabled == Some(false) {
-        push(
-            &mut rows,
-            "Loss circuit breaker",
-            Some("Off (agent policy only)".into()),
-        );
+        push(&mut rows, "Loss guard", Some("Off".into()));
     } else {
         if m.global.circuit_breaker_enabled == Some(true) {
-            push(&mut rows, "Loss circuit breaker", Some("On".into()));
+            push(&mut rows, "Loss guard", Some("On".into()));
         }
         breaker_rows(&mut rows, m.global.circuit_breaker.as_ref());
     }
-    staleness_rows(&mut rows, &m.global.staleness);
+    staleness_words(&mut rows, &m.global.staleness);
     scope_rows(&mut rows, &m.global.scope, " (portfolio-wide)");
     if let Some(a) = &m.global.auto_renew {
         push(
@@ -673,7 +665,14 @@ fn global_rows_with(
     for (safe, o) in &m.chains {
         let mut bits: Vec<String> = Vec::new();
         if let Some(d) = o.allow_debt_positions {
-            bits.push(format!("debt {}", if d { "allowed" } else { "DENIED" }));
+            bits.push(
+                if d {
+                    "borrowing allowed"
+                } else {
+                    "borrowing not allowed"
+                }
+                .into(),
+            );
         }
         if let Some(p) = o.max_nav_allocation_pct {
             bits.push(format!(
@@ -681,31 +680,97 @@ fn global_rows_with(
             ));
         }
         if let Some(p) = o.max_position_concentration_pct {
-            bits.push(format!("position ≤ {p}%"));
+            bits.push(format!("one holding up to {p}%"));
         }
         if let Some(p) = o.max_protocol_concentration_pct {
-            bits.push(format!("protocol ≤ {p}%"));
+            bits.push(format!("one provider up to {p}%"));
         }
         if let Some(n) = o.max_actions_per_hour {
-            bits.push(format!("{n}/hour"));
+            bits.push(format!("up to {n} moves an hour"));
         }
         if let Some(n) = o.max_actions_per_day {
-            bits.push(format!("{n}/day"));
+            bits.push(format!("up to {n} moves a day"));
         }
         if let Some(ids) = &o.denied_position_ids
             && !ids.is_empty()
         {
-            bits.push(format!("denied: {}", ids.join(", ")));
+            bits.push(format!("not allowed: {}", ids.join(", ")));
         }
         if !bits.is_empty() {
+            // The network's display name, never the Safe's internal name.
+            let network = m
+                .overlay_scope
+                .as_ref()
+                .and_then(|scope| scope.safes.get(safe))
+                .map(|binding| crate::kit_chain::display_name(&binding.chain))
+                .unwrap_or_else(|| "a network these limits don't name".into());
             push(
                 &mut rows,
-                &format!("Overlay — {safe}"),
+                &format!("Extra limits on {network}"),
                 Some(bits.join("; ")),
             );
         }
     }
     rows
+}
+
+/// The label of the row that says what happens to bigger moves.
+const BIGGER_MOVES: &str = "Bigger moves";
+
+/// What happens to a move above the review line, in the owner's words.
+fn bigger_moves(mode: crate::policy::mandate::ReviewMode) -> &'static str {
+    match mode {
+        crate::policy::mandate::ReviewMode::None => NO_REVIEW_TERMS,
+        crate::policy::mandate::ReviewMode::VetoWindow => {
+            "go ahead after the waiting time unless you object"
+        }
+        crate::policy::mandate::ReviewMode::ExplicitApproval => "wait for your yes",
+    }
+}
+
+/// A duration in the owner's units, exactly: whole hours, else whole minutes, else seconds.
+/// Never rounded, so the words are the document's own number.
+fn duration_words(secs: u64) -> String {
+    let (n, unit) = if secs > 0 && secs.is_multiple_of(3_600) {
+        (secs / 3_600, "hour")
+    } else if secs > 0 && secs.is_multiple_of(60) {
+        (secs / 60, "minute")
+    } else {
+        (secs, "second")
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
+/// The data-age rules of a G1 document in the owner's words: how long prices may go without an
+/// update before no new buys are made (selling always still works), and how a price that was
+/// never read, or a holding with no current price, counts.
+fn staleness_words(rows: &mut Vec<Row>, st: &crate::policy::mandate::Staleness) {
+    // L1 and L2 have the same effect the owner can see (no increases; exits still run), so
+    // each reads as the same consequence after its own time. The L2 policy name adds nothing.
+    for after in [st.l1_after_s, st.l2_after_s] {
+        push(
+            rows,
+            &format!("Prices out of date for {}", duration_words(after)),
+            Some("no new buys; selling still works".into()),
+        );
+    }
+    push(
+        rows,
+        "A price never read",
+        Some("counts as out of date".into()),
+    );
+    push(
+        rows,
+        "A holding without a current price",
+        Some(
+            if st.require_market_data {
+                "Orbit won't trade it"
+            } else {
+                "not counted by these rules"
+            }
+            .to_string(),
+        ),
+    );
 }
 
 fn pct_or_no_limit(p: Option<u8>) -> String {
@@ -779,7 +844,7 @@ fn scope_rows(rows: &mut Vec<Row>, sc: &crate::policy::mandate::Scope, suffix: &
 
 fn breaker_rows(rows: &mut Vec<Row>, cb: Option<&crate::policy::bleed::CircuitBreaker>) {
     let Some(cb) = cb else {
-        push(rows, "Loss circuit breaker", Some("defaults apply".into()));
+        push(rows, "Loss guard", Some("defaults apply".into()));
         return;
     };
     // Each setting once, in plain words with its unit.
@@ -1012,7 +1077,7 @@ safe = "0x0000000000000000000000000000000000001004"
         );
         assert!(
             rows.iter()
-                .any(|r| r.label == "Max group leverage" && r.value == "no limit")
+                .any(|r| r.label == "Most borrowing across your wallets" && r.value == "no limit")
         );
         let mut with = base.clone();
         with.global.caps.max_perp_leverage = Some("3.00".into());
@@ -1029,7 +1094,7 @@ safe = "0x0000000000000000000000000000000000001004"
         );
         assert!(
             rows.iter()
-                .any(|r| r.label == "Max group leverage" && r.value == "no limit"),
+                .any(|r| r.label == "Most borrowing across your wallets" && r.value == "no limit"),
             "lending row untouched"
         );
         with.global.caps.max_perp_leverage = Some("no perps".into());
@@ -1119,12 +1184,14 @@ safe = "0x0000000000000000000000000000000000001004"
         );
         // The overlay is shown as a tightening of the same denominator, not as
         // a second risk statement.
-        let overlay = value_of(&rows, "Overlay — base-safe").expect("overlay row");
+        // This document records no network for the Safe: the row says so, never the Safe's name.
+        let overlay = value_of(&rows, "Extra limits on a network these limits don't name")
+            .expect("overlay row");
         assert!(
             overlay.contains("60% of everything in your Orbit wallets on this network"),
             "{overlay}"
         );
-        assert!(overlay.contains("10/day"), "{overlay}");
+        assert!(overlay.contains("up to 10 moves a day"), "{overlay}");
     }
 
     /// Two directions must both hold: changing what is DISPLAYED does not
@@ -1195,7 +1262,7 @@ safe = "0x0000000000000000000000000000000000001004"
         assert!(
             value_of(
                 &mandate_rows(G1, &SigningCurrency::Dollars).unwrap(),
-                "Schema"
+                "How limits count"
             )
             .is_some()
         );
@@ -1402,6 +1469,153 @@ safe = "0x0000000000000000000000000000000000001004"
         m
     }
 
+    /// Durations read in the owner's units, exactly: whole hours, else whole minutes, else seconds.
+    /// Never rounded.
+    #[test]
+    fn durations_read_in_minutes_and_hours_never_rounded() {
+        for (secs, words) in [
+            (1_800, "30 minutes"),
+            (3_600, "1 hour"),
+            (7_200, "2 hours"),
+            (5_400, "90 minutes"),
+            (60, "1 minute"),
+            (90, "90 seconds"),
+            (1, "1 second"),
+            (86_400, "24 hours"),
+        ] {
+            assert_eq!(duration_words(secs), words, "{secs}");
+        }
+    }
+
+    /// What the owner signs reads in plain words (DIA-4910): no config names, no seconds, no
+    /// internal Safe names in the rows this change covers, and no curator named. The facts are
+    /// the document's own.
+    #[test]
+    fn the_signed_limits_read_in_plain_words() {
+        let m = rich();
+        let lines = signed_limit_lines(&m).unwrap();
+        let text = lines.join("\n");
+        for raw in [
+            "Schema",
+            "Mandate version",
+            "Review mode",
+            "explicit_approval",
+            "veto_window",
+            "Objection window",
+            "Unanswered items",
+            "Market-data",
+            "L1",
+            "L2",
+            "inert",
+            "Governed feed",
+            "Ungoverned",
+            "Overlay",
+            "DENIED",
+            "gross ÷ net",
+            "Exit-capacity",
+            "curator",
+            "Dialectic",
+            "Per-token caps",
+            "Per-target caps",
+            "Loss circuit breaker",
+            "3600s",
+            "14400s",
+            "21600s",
+        ] {
+            assert!(
+                !text.contains(raw),
+                "{raw} still in the signed text:\n{text}"
+            );
+        }
+        for line in [
+            "How limits count: Limits count everything in your Orbit wallets together, not one wallet alone",
+            "Limits version: 4",
+            "Bigger moves: wait for your yes",
+            "Time to object: 4 hours",
+            "Unanswered moves expire after: 24 hours",
+            "Prices out of date for 1 hour: no new buys; selling still works",
+            "Prices out of date for 6 hours: no new buys; selling still works",
+            "A price never read: counts as out of date",
+            "A holding without a current price: not counted by these rules",
+            "Most borrowing across your wallets: 2.00×",
+            "Loss guard: On",
+        ] {
+            assert!(lines.iter().any(|l| l == line), "missing {line:?}:\n{text}");
+        }
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("Most of what can be sold in a day: ")
+                    && l.ends_with("% of the estimated amount")),
+            "{text}"
+        );
+        assert!(
+            lines.iter().any(|l| l.starts_with("Most per coin: ")),
+            "{text}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("Most sent to one address, per transfer: ")),
+            "{text}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("Most sent to one address, per day: ")),
+            "{text}"
+        );
+        // Extra limits name the network, never the Safe.
+        for network in ["Base", "HyperEVM", "Ethereum"] {
+            let label = format!("Extra limits on {network}: ");
+            let line = lines
+                .iter()
+                .find(|l| l.starts_with(&label))
+                .unwrap_or_else(|| panic!("{label}\n{text}"));
+            assert!(line.contains("up to 10 moves a day"), "{line}");
+        }
+    }
+
+    /// Limits with the loss guard on but no settings of their own say so in the same words.
+    #[test]
+    fn a_loss_guard_on_defaults_says_loss_guard() {
+        let mut m = rich();
+        m.global.circuit_breaker = None;
+        let lines = signed_limit_lines(&m).unwrap();
+        assert!(
+            lines.iter().any(|l| l == "Loss guard: defaults apply"),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("Loss circuit breaker")),
+            "{lines:?}"
+        );
+    }
+
+    /// A waiting time that is not a whole number of minutes stays in seconds; the object-or-go
+    /// review says it goes ahead unless the owner objects.
+    #[test]
+    fn a_veto_review_says_it_goes_ahead_unless_you_object() {
+        let mut m = rich();
+        let r = m.global.review.as_mut().unwrap();
+        r.mode = crate::policy::mandate::ReviewMode::VetoWindow;
+        r.window_s = 90;
+        r.expiry_multiplier = 2;
+        m.global.staleness.require_market_data = true;
+        let lines = signed_limit_lines(&m).unwrap();
+        for line in [
+            "Bigger moves: go ahead after the waiting time unless you object",
+            "Time to object: 90 seconds",
+            "Unanswered moves expire after: 3 minutes",
+            "A holding without a current price: Orbit won't trade it",
+        ] {
+            assert!(
+                lines.iter().any(|l| l == line),
+                "missing {line:?}: {lines:?}"
+            );
+        }
+    }
+
     /// The limits lines of the signed text are the rows the owner page and the present tool
     /// show: same labels, same order, same words. Only an amount differs, by its unit alone:
     /// the signed text carries the document's own digits, and says so in its first line.
@@ -1471,9 +1685,8 @@ safe = "0x0000000000000000000000000000000000001004"
             2
         );
         assert!(
-            lines
-                .iter()
-                .any(|l| l.starts_with("Overlay — base-safe: ") && l.ends_with("; 10/day")),
+            lines.iter().any(|l| l.starts_with("Extra limits on Base: ")
+                && l.ends_with("; up to 10 moves a day")),
             "{lines:?}"
         );
         // The numbers are the document's own, whatever they are.
