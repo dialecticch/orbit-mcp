@@ -29,6 +29,13 @@ export function backupScreenHeld(shown: boolean, recovery: { required: boolean; 
   return shown && !putOff;
 }
 
+/** The id of the backup this page last delivered (Download or Copy) and the owner has not yet confirmed: an id only,
+ *  never key material. The backup screen can be taken down and put back (a moment of "could not be read", the reconnect
+ *  after the wallet is created); it comes back with "I've saved it", not at its first state. */
+let deliveredId: string | null = null;
+/** How long to wait before reading Orbit's backup status again after a failed read; then the screen says it. */
+const STATUS_RETRY_MS = [3_000, 6_000, 12_000];
+
 /** Credentials are fetched only after a human Copy or Download click. */
 /** `afterCreate`: the wallet was just created on this same screen, so the heading continues that sentence instead of opening a new one. */
 /** `settings` is Settings → Recovery (and Needs you's "Save your backup"). It reads Orbit's
@@ -36,7 +43,7 @@ export function backupScreenHeld(shown: boolean, recovery: { required: boolean; 
  *  offers the same one-click "I’ve saved it" as setup, so the Needs-you item can always be cleared from the page. */
 export function RecoveryBackup({ onSaved, afterCreate = false, onLater, settings = false }: { onSaved?: () => void; afterCreate?: boolean; /** Put the backup off; only when it doesn't hold setup up. */ onLater?: () => void; settings?: boolean }) {
   const delivery = useRef<RecoveryDelivery | null>(null);
-  const [delivered, setDelivered] = useState(false);
+  const [delivered, setDelivered] = useState(() => deliveredId !== null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -50,11 +57,17 @@ export function RecoveryBackup({ onSaved, afterCreate = false, onLater, settings
   const generation=useRef(0),canConfirm=!!onSaved||settings;
   useEffect(()=>{
     if(!canConfirm)return;
-    let alive=true;const ticket=generation.current;
-    void import('../api').then(({TOKEN})=>recoveryStatus(TOKEN)).then(status=>{
+    let alive=true,timer:ReturnType<typeof setTimeout>|undefined;const ticket=generation.current;
+    // A failed read is tried again by itself a few times before the screen says so.
+    const read=(attempt:number)=>{void import('../api').then(({TOKEN})=>recoveryStatus(TOKEN)).then(status=>{
       if(alive&&ticket===generation.current)showStatus(status);
-    }).catch(e=>{if(alive&&ticket===generation.current){setError((e as Error).message);}});
-    return()=>{alive=false;};
+    }).catch(e=>{
+      if(!alive||ticket!==generation.current)return;
+      if(attempt<STATUS_RETRY_MS.length)timer=setTimeout(()=>read(attempt+1),STATUS_RETRY_MS[attempt]);
+      else setError((e as Error).message);
+    });};
+    read(0);
+    return()=>{alive=false;if(timer)clearTimeout(timer);};
   },[canConfirm]);
   // After an unclear confirmation, read Orbit's backup status again on its own, so the owner never has to ask for it.
   const refresh=()=>{void import('../api').then(({TOKEN})=>recoveryStatus(TOKEN)).then(showStatus).catch(()=>{});};
@@ -69,7 +82,7 @@ export function RecoveryBackup({ onSaved, afterCreate = false, onLater, settings
   };
   const run = async (action: () => Promise<void>) => {
     setBusy(true); setError(null); setMessage(null);
-    try { await action(); setDelivered(true); }
+    try { await action(); if (delivery.current) deliveredId = delivery.current.id; setDelivered(true); }
     catch (e) { setError((e as Error).message); }
     finally { setBusy(false); }
   };
@@ -91,13 +104,14 @@ export function RecoveryBackup({ onSaved, afterCreate = false, onLater, settings
     const { TOKEN } = await import('../api');
     const response = await fetch('/api/recovery/acknowledge', {
       method: 'POST', headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' }, cache: 'no-store',
-      body: JSON.stringify({ ...(delivered&&delivery.current?{download_id:delivery.current.id}:{delivery_revision:revision}), saved_by_user: true }),
+      body: JSON.stringify({ ...(delivered&&(delivery.current?.id??deliveredId)?{download_id:delivery.current?.id??deliveredId}:{delivery_revision:revision}), saved_by_user: true }),
     }).catch(()=>{setDelivered(false);setRevision(null);refresh();throw new Error('Confirmation outcome unknown.');});
     if (!response.ok) {
       refresh();
-      if(response.status===422){delivery.current=null;setDelivered(false);setRevision(null);throw new Error('Backup delivery changed.');}
+      if(response.status===422){delivery.current=null;deliveredId=null;setDelivered(false);setRevision(null);throw new Error('Backup delivery changed.');}
       throw new Error('Could not save your confirmation.');
     }
+    deliveredId=null;
     if(settings){setAlreadySaved(true);setDelivered(false);setRevision(null);setMessage('Saved. Thank you.');}
     onSaved?.();
   });
