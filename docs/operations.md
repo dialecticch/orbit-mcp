@@ -35,7 +35,10 @@ Configure `ORBIT_SAFE_SERVICE_TOKEN_FILE` with a user-owned regular file contain
 only the token, mode `0600` or stricter, and `ORBIT_SAFE_SERVICE_ORIGIN` with its
 exact HTTPS origin, such as `https://api.safe.global`. Set both or neither. Do not
 put the token in chat, command arguments, or RPC configuration. A configured
-`ORBIT_TX_SERVICE_URL` must use the same origin. These options apply to status
+`ORBIT_TX_SERVICE_URL` (the Safe API host: Orbit builds both the Queue Service,
+`/queue/api/v1/...`, for proposals and delegates, and the Transaction Service's
+Safe-details read, `/tx-service/{network}/api/v1/safes/{safe}/`, from it) must use
+the same origin. These options apply to status
 reads, delegate registration and proposal submission. Redirects are refused;
 authentication failures never retry anonymously. Account quotas still apply.
 
