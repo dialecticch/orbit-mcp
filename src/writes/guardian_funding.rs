@@ -5,7 +5,7 @@
 // unused-import lint does not see through for an anonymous trait import.
 #[allow(unused_imports)]
 use crate::chain::ProvidersExt as _;
-use crate::{pipeline::PipelineCtx, watchdog_settings::Identity};
+use crate::{pipeline::PipelineCtx, watchdog_settings::Identity, writes::nonce_slot};
 use alloy::{
     consensus::{Transaction, TxEnvelope, transaction::SignerRecoverable},
     eips::{Decodable2718, Encodable2718},
@@ -307,6 +307,32 @@ async fn mined(
     }
     Ok(None)
 }
+/// This plan's ledger row id.
+fn row_id(id: B256) -> String {
+    format!("guardian-funding:{id}")
+}
+/// The status while another unresolved Orbit send holds this transfer's nonce: nothing is
+/// sent until it settles.
+pub(crate) const WAITING_ON_ANOTHER_SEND: &str = "waiting_on_another_send";
+/// Whether the node holds one of the saved attempts pending (known, not yet in a block).
+async fn pending_on_node(provider: &crate::chain::RootProvider, record: &Record) -> Result<bool> {
+    for attempt in attempts(record) {
+        let tx: Option<serde_json::Value> = provider
+            .raw_request("eth_getTransactionByHash".into(), (attempt.tx_hash,))
+            .await
+            .map_err(|_| "Guardian funding transaction is unavailable")?;
+        if tx.is_some_and(|t| {
+            t.get("blockNumber").is_none_or(serde_json::Value::is_null)
+                && t.get("hash")
+                    .and_then(|h| h.as_str())
+                    .and_then(|h| h.parse::<B256>().ok())
+                    == Some(attempt.tx_hash)
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 /// The answer while another transfer of gas to this guardian is on its way.
 pub(crate) const GAS_ON_ITS_WAY: &str = "A gas transfer to the guardian on this network is still on its way. Check it with get_gas_send_status before funding the guardian again.";
 /// Today's fees or the guardian's need went past what was reviewed.
@@ -450,7 +476,7 @@ fn ledger(
     provenance["safe_address"] = serde_json::json!(p.identity.expected_safe);
     let now = chrono::Utc::now().timestamp();
     let row = crate::indexer::store::OperationRow {
-        id: format!("guardian-funding:{id}"),
+        id: row_id(id),
         machine: p.identity.safe.clone(),
         kind: "guardian_funding".into(),
         status: status.into(),
@@ -1093,6 +1119,20 @@ pub async fn execute(
             value["execution"] = serde_json::json!({"transaction_hash":receipt.transaction_hash,"block_number":receipt.block_number,"block_hash":receipt.block_hash});
             return Ok(value);
         }
+        // Another Orbit send that saved this same nonce is never overtaken: neither our old
+        // bytes nor a replacement go out over it.
+        if nonce_slot::held_at(
+            &*ctx
+                .indexer
+                .lock()
+                .map_err(|_| "Funding activity store unavailable")?,
+            operator,
+            &cfg.chain,
+            attempt.nonce,
+            &row_id(id),
+        )? {
+            return Ok(public(&record, id, WAITING_ON_ANOTHER_SEND));
+        }
         let network = network(&provider).await?;
         let priced_out = !includable(&attempt, network)?;
         if attempt.broadcasts >= 3 && !priced_out {
@@ -1135,7 +1175,11 @@ pub async fn execute(
                 // Its receipt shows up once the node has it; nothing is sent meanwhile.
                 return Ok(public(&record, id, "submission_unverified"));
             }
-            let again = (record.replaced.len() < MAX_REPLACEMENTS)
+            // A replacement only replaces our own transfer: one of the saved attempts must be
+            // the one the node holds pending at this nonce. When none is (the network dropped
+            // it), the last signed bytes are sent again below, never a new signature.
+            let ours_pending = pending_on_node(&provider, &record).await?;
+            let again = (ours_pending && record.replaced.len() < MAX_REPLACEMENTS)
                 .then(|| {
                     let old = fees_of(&attempt)?;
                     replacement(
@@ -1235,6 +1279,19 @@ pub async fn execute(
             .pending()
             .await
             .map_err(|_| "Operator nonce unavailable")?;
+        // Never at a nonce another unresolved Orbit send still holds.
+        if nonce_slot::held_by_another(
+            &*ctx
+                .indexer
+                .lock()
+                .map_err(|_| "Funding activity store unavailable")?,
+            operator,
+            &cfg.chain,
+            nonce,
+            &row_id(id),
+        )? {
+            return Err(nonce_slot::HELD.into());
+        }
         let attempt = sign(
             &ctx,
             &cfg.chain,
@@ -1433,6 +1490,9 @@ mod tests {
         pub(super) receipts: std::collections::HashMap<B256, Value>,
         /// The agent wallet's mined nonce, when it moved past the pending one.
         pub(super) latest_nonce: Option<u64>,
+        /// Transactions the node holds pending (`eth_getTransactionByHash`). Every send is
+        /// added; clearing it is a transaction the network dropped.
+        pub(super) pool: std::collections::HashSet<B256>,
     }
     async fn rpc(
         axum::extract::State(state): axum::extract::State<Arc<Mutex<RpcState>>>,
@@ -1508,9 +1568,18 @@ mod tests {
                     .or_else(|| s.receipt.clone())
                     .unwrap_or(Value::Null)
             }
+            "eth_getTransactionByHash" => {
+                let hash: B256 = request["params"][0].as_str().unwrap().parse().unwrap();
+                if s.pool.contains(&hash) {
+                    json!({"hash": hash, "nonce": "0x7", "blockNumber": null})
+                } else {
+                    Value::Null
+                }
+            }
             "eth_sendRawTransaction" => {
-                s.sends
-                    .push(request["params"][0].as_str().unwrap().parse().unwrap());
+                let raw: Bytes = request["params"][0].as_str().unwrap().parse().unwrap();
+                s.pool.insert(alloy::primitives::keccak256(&raw));
+                s.sends.push(raw);
                 // The server saw the signed bytes, but the caller cannot know
                 // whether a node accepted them. Never invent a fresh nonce.
                 return axum::Json(

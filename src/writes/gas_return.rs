@@ -718,6 +718,19 @@ pub async fn send(
             .pending()
             .await
             .map_err(|_| "Nonce unavailable")?;
+        // Never at a nonce another unresolved Orbit send still holds.
+        if crate::writes::nonce_slot::held_by_another(
+            &*ctx
+                .indexer
+                .lock()
+                .map_err(|_| "Activity store unavailable")?,
+            p.from,
+            &p.chain,
+            nonce,
+            &format!("gas_return:{id}"),
+        )? {
+            return Err(crate::writes::nonce_slot::HELD.into());
+        }
         let tx = NativeTx {
             chain: p.chain.clone(),
             chain_id: p.identity.expected_chain_id,
@@ -1635,6 +1648,42 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("Protection was turned on"), "{err}");
+        assert!(sends(&f).is_empty());
+    }
+
+    /// A guardian transfer the network dropped keeps its nonce until it is resolved: a return
+    /// never signs at it.
+    #[tokio::test]
+    async fn a_return_never_takes_a_nonce_a_guardian_transfer_holds() {
+        let f = fixture().await;
+        let v = prepare(&f.ctx, &identity(), Role::Operator, safe())
+            .await
+            .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        f.ctx
+            .indexer
+            .lock()
+            .unwrap()
+            .record_operation(&crate::indexer::store::OperationRow {
+                id: "guardian-funding:held".into(),
+                machine: "demo".into(),
+                kind: "guardian_funding".into(),
+                status: crate::reliability::status::PENDING.into(),
+                reason_code: None,
+                reason: None,
+                remediation: None,
+                tx_hash: None,
+                detail_json: json!({"operator": f.ctx.operator.unwrap(), "chain": "mainnet",
+                    "nonce": 4})
+                .to_string(),
+                created_unix: now,
+                updated_unix: now,
+            })
+            .unwrap();
+        let err = send(f.ctx.clone(), id_of(&v), None, None, || true)
+            .await
+            .unwrap_err();
+        assert_eq!(err, crate::writes::nonce_slot::HELD);
         assert!(sends(&f).is_empty());
     }
 

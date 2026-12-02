@@ -113,8 +113,16 @@ async fn a_transfer_on_its_way_is_pending_with_its_hash_and_replaced_when_priced
         1,
         "an includable one is left alone"
     );
-    // Gas rises past the transfer's price, still within the approved ceiling.
-    f.rpc.lock().unwrap().gas_price = 1_500_000_000;
+    // Gas rises past the transfer's price, still within the approved ceiling, while the node
+    // still holds it pending.
+    {
+        let mut rpc = f.rpc.lock().unwrap();
+        rpc.gas_price = 1_500_000_000;
+        rpc.transactions.insert(
+            first,
+            json!({"hash": first, "nonce": "0x7", "blockNumber": null}),
+        );
+    }
     let answer = enable_tool(&f, revision).await.unwrap();
     assert_eq!(answer["lastEnable"], "pending", "{answer}");
     let sends = f.rpc.lock().unwrap().sends.clone();

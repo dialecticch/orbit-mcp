@@ -231,6 +231,8 @@ async fn a_saved_transfer_from_the_previous_release_still_reconciles() {
     )
     .unwrap();
     load(&f.ctx.settings.state_dir(), id).unwrap();
+    // The node still holds it pending.
+    f.rpc.lock().unwrap().pool.insert(hash);
     // The base fee rose above it: it is replaced at its nonce, within the ceiling.
     set_fees(&f, GWEI + GWEI / 50, GWEI + GWEI / 100, GWEI / 100);
     execute(f.ctx.clone(), id, &f.identity, || true)
@@ -302,4 +304,92 @@ async fn a_saved_attempt_above_the_ceiling_is_refused() {
         });
         assert!(validate_record(&record).is_err());
     }
+}
+
+/// Another Orbit send's unresolved ledger row at `nonce` from the agent wallet.
+fn foreign_send_at(f: &Fixture, nonce: u64) {
+    let now = chrono::Utc::now().timestamp();
+    f.ctx
+        .indexer
+        .lock()
+        .unwrap()
+        .record_operation(&crate::indexer::store::OperationRow {
+            id: "gas_return:other".into(),
+            machine: "demo".into(),
+            kind: "operator_native".into(),
+            status: crate::reliability::status::PENDING.into(),
+            reason_code: None,
+            reason: None,
+            remediation: None,
+            tx_hash: Some(B256::repeat_byte(0x44).to_string()),
+            detail_json:
+                json!({"broadcast_probe": {"from": format!("{:?}", f.ctx.operator.unwrap()),
+                "chain": "mainnet", "nonce": nonce, "target": "mainnet"}})
+                .to_string(),
+            created_unix: now,
+            updated_unix: now,
+        })
+        .unwrap();
+}
+
+/// The network dropped our transfer: the node no longer holds any saved attempt, so nothing
+/// proves the pending transaction at that nonce is ours. The last signed bytes go out again;
+/// nothing is signed again.
+#[tokio::test]
+async fn a_dropped_transfer_is_sent_again_never_signed_again() {
+    let f = fixture().await;
+    set_fees(&f, GWEI, GWEI / 2, GWEI / 2);
+    let id = quote(&f).await;
+    execute(f.ctx.clone(), id, &f.identity, || true)
+        .await
+        .unwrap();
+    set_fees(&f, 17 * GWEI / 10, 16 * GWEI / 10, GWEI / 10);
+    f.rpc.lock().unwrap().pool.clear();
+    execute(f.ctx.clone(), id, &f.identity, || true)
+        .await
+        .unwrap();
+    let txs = sent(&f);
+    assert_eq!(txs.len(), 2);
+    assert_eq!(txs[1], txs[0], "the same bytes, no new signature");
+    assert!(
+        load(&f.ctx.settings.state_dir(), id)
+            .unwrap()
+            .replaced
+            .is_empty()
+    );
+}
+
+/// Another Orbit send that saved our nonce is never replaced or overtaken: our transfer waits,
+/// with nothing sent, and a new transfer never takes a nonce another unresolved send holds.
+#[tokio::test]
+async fn another_sends_nonce_is_never_replaced() {
+    let f = fixture().await;
+    set_fees(&f, GWEI, GWEI / 2, GWEI / 2);
+    let id = quote(&f).await;
+    execute(f.ctx.clone(), id, &f.identity, || true)
+        .await
+        .unwrap();
+    set_fees(&f, 17 * GWEI / 10, 16 * GWEI / 10, GWEI / 10);
+    f.rpc.lock().unwrap().pool.clear();
+    foreign_send_at(&f, 7);
+    let out = execute(f.ctx.clone(), id, &f.identity, || true)
+        .await
+        .unwrap();
+    assert_eq!(out["status"], WAITING_ON_ANOTHER_SEND);
+    assert_eq!(sent(&f).len(), 1, "nothing over the other send");
+    assert!(
+        load(&f.ctx.settings.state_dir(), id)
+            .unwrap()
+            .replaced
+            .is_empty()
+    );
+
+    let f = fixture().await;
+    let id = quote(&f).await;
+    foreign_send_at(&f, 7);
+    let err = execute(f.ctx.clone(), id, &f.identity, || true)
+        .await
+        .unwrap_err();
+    assert_eq!(err, nonce_slot::HELD);
+    assert!(f.rpc.lock().unwrap().sends.is_empty());
 }

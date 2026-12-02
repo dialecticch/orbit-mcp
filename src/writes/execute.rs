@@ -986,6 +986,20 @@ pub async fn execute(
         .pending()
         .await
         .map_err(|e| Error::Rpc(format!("get_transaction_count({operator:?}): {e}")))?;
+    // Another unresolved Orbit send (a guardian transfer the network dropped, a gas return)
+    // keeps its nonce until it settles: never sign over it.
+    if matches!(core.target, ExecTarget::Mainnet)
+        && crate::writes::nonce_slot::held_by_another(
+            &store.lock().unwrap(),
+            operator,
+            &cfg.chain,
+            nonce,
+            &core.idempotency_key,
+        )
+        .map_err(Error::Config)?
+    {
+        return Err(Error::Config(crate::writes::nonce_slot::HELD.into()));
+    }
     let mut tx = pin_chain_id(
         TransactionRequest::default()
             .with_from(operator)

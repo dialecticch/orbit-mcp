@@ -10,6 +10,7 @@ pub mod fork_proxy;
 #[cfg(feature = "write")]
 pub mod fork_readiness;
 pub mod in_words;
+pub mod nonce_slot;
 /// Re-exported from `makinax::ext::sim::gas`.
 pub mod gas {
     pub use makinax::ext::GasBudget;

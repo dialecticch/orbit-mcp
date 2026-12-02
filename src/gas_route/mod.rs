@@ -2009,6 +2009,19 @@ pub async fn send(
             .pending()
             .await
             .map_err(|_| "Nonce unavailable")?;
+        // Never at a nonce another unresolved Orbit send still holds.
+        if crate::writes::nonce_slot::held_by_another(
+            &*ctx
+                .indexer
+                .lock()
+                .map_err(|_| "Activity store unavailable")?,
+            p.payer,
+            &p.from_chain,
+            nonce,
+            &format!("gas_route:{id}"),
+        )? {
+            return Err(crate::writes::nonce_slot::HELD.into());
+        }
         let tx = NativeTx {
             chain: p.from_chain.clone(),
             chain_id: p.from_chain_id,
