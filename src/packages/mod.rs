@@ -60,7 +60,7 @@ pub const DOMAIN_MANIFEST: &str = "makina-package-manifest/3/manifest";
 ///
 /// Multiple majors are supported because a deprecated catalog version stays
 /// resolvable, so older manifests remain reachable indefinitely.
-pub const SUPPORTED_MANIFEST_MAJORS: &[&str] = &["3", "4", "5"];
+pub const SUPPORTED_MANIFEST_MAJORS: &[&str] = &["3", "4", "5", "6"];
 
 /// Which tier a package belongs to (schema major 4+).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,7 +140,7 @@ pub fn access_declaration(m: &PackageManifest) -> AccessDeclaration {
     // enumerated is UNDECIDED and must not fall through to a known major's rules.
     match schema_major(m) {
         "3" => AccessDeclaration::LegacyFree,
-        "4" | "5" => AccessDeclaration::UndeclaredAtFour,
+        "4" | "5" | "6" => AccessDeclaration::UndeclaredAtFour,
         other => AccessDeclaration::UndecidedMajor(other.to_string()),
     }
 }
@@ -407,6 +407,23 @@ pub fn validate_permission_template(manifest: &PackageManifest) -> std::result::
     }
     // A step's words and bounds are checked wherever a manifest is.
     activation_steps::validate(manifest)?;
+    // The `hyperliquid` block is schema 6, and only the native-perp template reads it.
+    if manifest.chains.values().any(|s| s.hyperliquid.is_some())
+        && (schema_major(manifest) != "6"
+            || !matches!(
+                manifest
+                    .metadata
+                    .permission_template
+                    .as_ref()
+                    .map(|t| &t.kind),
+                Some(PermissionTemplateKind::HyperliquidNativePerpsV1)
+            ))
+    {
+        return Err(
+            "The hyperliquid block is allowed only in a schema-6 native Hyperliquid perp template"
+                .into(),
+        );
+    }
     if manifest.metadata.permission_template.is_none() {
         return Ok(());
     }
@@ -655,7 +672,31 @@ fn validate_native_perp_template(m: &PackageManifest) -> std::result::Result<(),
         .positions
         .iter()
         .any(|p| p.instruction_key == crate::perp_markets::SPOT_BUY_KEY);
+    // Schema 6 reads the signed `hyperliquid` block in place of the fixed
+    // market list, and may add one dex-margin prototype per HIP-3 dex.
+    let v6 = schema_major(m) == "6";
+    let block = section.hyperliquid.as_ref();
+    if v6 != block.is_some() {
+        return Err("A schema-6 native perp template needs the hyperliquid block".into());
+    }
+    if let Some(block) = block {
+        validate_hyperliquid_block(block, &section.positions)?;
+    }
+    let margins = section
+        .positions
+        .iter()
+        .filter(|p| p.instruction_key == DEX_MARGIN_KEY)
+        .count();
+    let margin_source = m
+        .metadata
+        .integrations_ref
+        .as_deref()
+        .is_some_and(crate::perp_markets::is_dex_margin_source);
     let mut expected = reviewed.clone();
+    if margins > 0 {
+        expected.insert(MOVE_TO_DEX_VERB.into(), "neutral".into());
+        expected.insert(MOVE_FROM_DEX_VERB.into(), "neutral".into());
+    }
     if signer {
         expected.insert(crate::perp_markets::SIGNER_VERB.into(), "neutral".into());
     }
@@ -685,6 +726,9 @@ fn validate_native_perp_template(m: &PackageManifest) -> std::result::Result<(),
     if buy && !buy_source {
         return Err("The spot-buy prototype requires the reviewed spot-buy source".into());
     }
+    if margins > 0 && !margin_source {
+        return Err("The dex-margin prototype requires the reviewed dex-margin source".into());
+    }
     let steps_ok = if signer {
         section.activation_steps.len() == 1
             && section
@@ -697,13 +741,22 @@ fn validate_native_perp_template(m: &PackageManifest) -> std::result::Result<(),
     if !steps_ok {
         return Err("The signer step must be declared exactly for the signer prototype".into());
     }
+    let market_count = match block {
+        Some(b) => b.markets.len(),
+        None => 3,
+    };
     if section.feed.is_some()
         || !section.config.is_empty()
         || !section
             .runtime_requirements
             .iter()
             .all(is_reviewed_feed_route)
-        || section.positions.len() != 4 + usize::from(signer) + usize::from(spot) + usize::from(buy)
+        || section.positions.len()
+            != 1 + market_count
+                + margins
+                + usize::from(signer)
+                + usize::from(spot)
+                + usize::from(buy)
     {
         return Err("Native perp template requires the cash and three reviewed market prototypes, without overrides".into());
     }
@@ -742,11 +795,24 @@ fn validate_native_perp_template(m: &PackageManifest) -> std::result::Result<(),
                     .get("sz_scale_factor")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
-                if ![("0", "1000"), ("1", "10000"), ("159", "1000000")].contains(&(asset, scale))
-                    || !markets.insert(asset)
-                {
+                // Schema 6: the block (already checked against these positions)
+                // is the market list. Before it, the three reviewed markets.
+                let listed = match block {
+                    Some(b) => b.markets.iter().any(|m| {
+                        m.position == p.position_id
+                            && m.asset.to_string() == asset
+                            && sz_scale_of(m.sz_decimals).map(|s| s.to_string()).as_deref()
+                                == Some(scale)
+                    }),
+                    None => [("0", "1000"), ("1", "10000"), ("159", "1000000")]
+                        .contains(&(asset, scale)),
+                };
+                if !listed || !markets.insert(asset) {
                     return Err("Unexpected or duplicate native perp prototype".into());
                 }
+            }
+            DEX_MARGIN_KEY if p.vars.len() == 2 && block.is_some() => {
+                // Its `dex` var is checked against the block above.
             }
             crate::perp_markets::SPOT_SALE_KEY if p.vars.len() == 3 => {
                 let var = |k: &str| {
@@ -780,7 +846,8 @@ fn validate_native_perp_template(m: &PackageManifest) -> std::result::Result<(),
         }
     }
     if cash != 1
-        || markets.len() != 3
+        || markets.len() != market_count
+        || market_count == 0
         || spot_markets != usize::from(spot)
         || buy_markets != usize::from(buy)
     {
@@ -1203,6 +1270,274 @@ pub struct ChainSection {
     /// (`activation_steps::validate`). Optional.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub activation_steps: activation_steps::ActivationSteps,
+    /// Schema 6: the Hyperliquid perp dexes and markets this section's
+    /// positions trade (HIP3-DESIGN 2026-12-01 §5). Read in place of any
+    /// compiled-in asset list; checked by [`validate_hyperliquid_block`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hyperliquid: Option<HyperliquidBlock>,
+}
+
+/// The signed `hyperliquid` block of a schema-6 HyperEVM section. Orbit names
+/// no dex, market, encoder or selector in code; this block is the authority,
+/// and market metadata is still verified against Hyperliquid's `meta` at
+/// selection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HyperliquidBlock {
+    pub dexes: Vec<HyperliquidDex>,
+    pub markets: Vec<HyperliquidMarket>,
+}
+
+/// One perp dex. `dex` is Hyperliquid's perp dex index (0 is the default dex).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HyperliquidDex {
+    pub dex: u32,
+    /// Informational only. Orbit never keys on it.
+    pub name: String,
+    /// The Core token margining this dex. Only 0 (USDC) is accepted.
+    pub collateral_token: u32,
+    /// The `hyperliquid-dex-margin` position moving USDC to and from this dex.
+    /// Required for every dex >= 1; never on dex 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin_position: Option<String>,
+}
+
+/// One perp market, bound to the `hyperliquid-perp` position that pins it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HyperliquidMarket {
+    pub position: String,
+    pub dex: u32,
+    pub asset: u32,
+    /// Informational only. Orbit never keys on it.
+    pub name: String,
+    pub sz_decimals: u8,
+    /// `false`: Hyperliquid limits this market to isolated margin. Orbit
+    /// refuses orders on it and never switches margin mode by itself.
+    pub cross: bool,
+}
+
+/// The instruction key of a dex-margin position (one per HIP-3 dex).
+pub const DEX_MARGIN_KEY: &str = "hyperliquid-dex-margin";
+/// The dex-margin verbs: default dex to the HIP-3 dex, and back.
+pub const MOVE_TO_DEX_VERB: &str = "move_usdc_to_dex";
+pub const MOVE_FROM_DEX_VERB: &str = "move_usdc_from_dex";
+
+/// The asset id range of perp dex `dex`: `index` for dex 0, and
+/// `100000 + dex * 10000 + index` (index below 10000) for a HIP-3 dex.
+pub fn dex_asset_range(dex: u32) -> Option<std::ops::Range<u64>> {
+    if dex == 0 {
+        return Some(0..10_000);
+    }
+    let base = 100_000u64.checked_add(u64::from(dex).checked_mul(10_000)?)?;
+    // A HIP-3 asset id is a uint32 on the wire.
+    let end = base + 10_000;
+    (end <= u64::from(u32::MAX)).then_some(base..end)
+}
+
+/// The perp dex an asset id belongs to, by the asset-id encoding alone:
+/// `Some(0)` for a default-dex perp (below 10000), `Some(dex)` for
+/// `100000 + dex * 10000 + index`, `None` for spot (`10000..100000`).
+pub fn dex_of_asset(asset: u32) -> Option<u32> {
+    match asset {
+        0..10_000 => Some(0),
+        10_000..100_000 => None,
+        a => Some((a - 100_000) / 10_000),
+    }
+}
+
+/// `10^(8 - sz_decimals)`, the size scale a market's position pins.
+pub fn sz_scale_of(sz_decimals: u8) -> Option<u64> {
+    10u64.checked_pow(u32::from(8u8.checked_sub(sz_decimals)?))
+}
+
+impl HyperliquidBlock {
+    /// The declared dex indices.
+    pub fn dex_indices(&self) -> std::collections::BTreeSet<u32> {
+        self.dexes.iter().map(|d| d.dex).collect()
+    }
+    /// Is `dex` declared?
+    pub fn declares_dex(&self, dex: u32) -> bool {
+        self.dexes.iter().any(|d| d.dex == dex)
+    }
+    /// The declared market with this asset id.
+    pub fn market(&self, asset: u32) -> Option<&HyperliquidMarket> {
+        self.markets.iter().find(|m| m.asset == asset)
+    }
+    /// The dex whose `margin_position` is `position`.
+    pub fn margin_dex(&self, position: &str) -> Option<u32> {
+        self.dexes
+            .iter()
+            .find(|d| d.margin_position.as_deref() == Some(position))
+            .map(|d| d.dex)
+    }
+}
+
+/// Every §5 rule of the `hyperliquid` block, against the section's positions:
+/// - a dex 0 entry is required; no duplicate dex, asset or position;
+/// - `collateral_token` is 0 (USDC);
+/// - `margin_position` is required for every dex >= 1, never on dex 0, and names a
+///   `hyperliquid-dex-margin` position of this section whose `dex` var is that dex;
+/// - every market's dex is declared, and its asset lies in that dex's asset range;
+/// - every market names a `hyperliquid-perp` position of this section whose pinned `asset`
+///   equals the market's asset and whose `sz_scale_factor` is `10^(8 - sz_decimals)`;
+/// - `name` is never read.
+pub fn validate_hyperliquid_block(
+    block: &HyperliquidBlock,
+    positions: &[PackagePosition],
+) -> std::result::Result<(), String> {
+    let var = |p: &PackagePosition, k: &str| -> Option<String> {
+        p.vars
+            .get(k)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
+    fn one<'p>(
+        positions: &'p [PackagePosition],
+        id: &str,
+    ) -> std::result::Result<&'p PackagePosition, String> {
+        let found: Vec<_> = positions.iter().filter(|p| p.position_id == id).collect();
+        match found.as_slice() {
+            [p] => Ok(*p),
+            _ => Err(format!(
+                "The hyperliquid block names position {id}, which is not exactly one position of this section"
+            )),
+        }
+    }
+    let position = |id: &str| one(positions, id);
+    if block.dexes.is_empty() || !block.dexes.iter().any(|d| d.dex == 0) {
+        return Err("The hyperliquid block needs a dex 0 entry".into());
+    }
+    let mut dexes = std::collections::BTreeSet::new();
+    let mut margin_positions = std::collections::BTreeSet::new();
+    for d in &block.dexes {
+        if !dexes.insert(d.dex) {
+            return Err(format!(
+                "The hyperliquid block declares dex {} twice",
+                d.dex
+            ));
+        }
+        if d.collateral_token != 0 {
+            return Err(format!(
+                "Dex {} is margined in Core token {}; only USDC (token 0) is supported",
+                d.dex, d.collateral_token
+            ));
+        }
+        if dex_asset_range(d.dex).is_none() {
+            return Err(format!("Dex {} is out of range", d.dex));
+        }
+        match (d.dex, d.margin_position.as_deref()) {
+            (0, None) => {}
+            (0, Some(_)) => {
+                return Err("Dex 0 takes no margin_position".into());
+            }
+            (_, None) => {
+                return Err(format!("Dex {} needs a margin_position", d.dex));
+            }
+            (dex, Some(id)) => {
+                if !margin_positions.insert(id) {
+                    return Err(format!("Margin position {id} is named twice"));
+                }
+                let p = position(id)?;
+                if p.instruction_key != DEX_MARGIN_KEY
+                    || var(p, "dex").as_deref() != Some(dex.to_string().as_str())
+                {
+                    return Err(format!(
+                        "Margin position {id} is not the {DEX_MARGIN_KEY} position of dex {dex}"
+                    ));
+                }
+            }
+        }
+    }
+    // Every dex-margin position is some dex's margin position.
+    for p in positions
+        .iter()
+        .filter(|p| p.instruction_key == DEX_MARGIN_KEY)
+    {
+        if !margin_positions.contains(p.position_id.as_str()) {
+            return Err(format!(
+                "Position {} is a dex-margin position no dex declares",
+                p.position_id
+            ));
+        }
+    }
+    let mut assets = std::collections::BTreeSet::new();
+    let mut market_positions = std::collections::BTreeSet::new();
+    for m in &block.markets {
+        if !dexes.contains(&m.dex) {
+            return Err(format!(
+                "Market {} is on dex {}, which the block does not declare",
+                m.asset, m.dex
+            ));
+        }
+        if !dex_asset_range(m.dex).is_some_and(|r| r.contains(&u64::from(m.asset))) {
+            return Err(format!(
+                "Market asset {} is not an asset id of dex {}",
+                m.asset, m.dex
+            ));
+        }
+        if !assets.insert(m.asset) {
+            return Err(format!("Market asset {} is declared twice", m.asset));
+        }
+        if !market_positions.insert(m.position.as_str())
+            || margin_positions.contains(m.position.as_str())
+        {
+            return Err(format!("Position {} is named twice", m.position));
+        }
+        let scale = sz_scale_of(m.sz_decimals)
+            .filter(|_| m.sz_decimals <= 6)
+            .ok_or_else(|| format!("Market {} has unsupported size decimals", m.asset))?;
+        let p = position(&m.position)?;
+        if p.instruction_key != "hyperliquid-perp"
+            || var(p, "asset").as_deref() != Some(m.asset.to_string().as_str())
+            || var(p, "sz_scale_factor").as_deref() != Some(scale.to_string().as_str())
+        {
+            return Err(format!(
+                "Position {} does not pin market {} at scale {scale}",
+                m.position, m.asset
+            ));
+        }
+    }
+    // Every market position is in the block.
+    for p in positions
+        .iter()
+        .filter(|p| p.instruction_key == "hyperliquid-perp")
+    {
+        if !market_positions.contains(p.position_id.as_str()) {
+            return Err(format!(
+                "Market position {} is missing from the hyperliquid block",
+                p.position_id
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The one `hyperliquid` block the installed packages declare for `chain_id`,
+/// from reviewed native-perp templates only. Two packages declaring
+/// different blocks conflict and refuse; none declares `None`.
+pub fn declared_hyperliquid<'a>(
+    manifests: impl IntoIterator<Item = &'a PackageManifest>,
+    chain_id: u64,
+) -> std::result::Result<Option<HyperliquidBlock>, &'static str> {
+    let mut found: Option<HyperliquidBlock> = None;
+    for m in manifests {
+        let Some(b) = m
+            .chain_section(chain_id)
+            .and_then(|s| s.hyperliquid.as_ref())
+        else {
+            continue;
+        };
+        if validate_permission_template(m).is_err() {
+            continue;
+        }
+        match &found {
+            Some(prev) if prev != b => return Err("hyperliquid_block_conflict"),
+            _ => found = Some(b.clone()),
+        }
+    }
+    Ok(found)
 }
 
 /// The errors declared, for `chain_id`, by the packages that govern a
@@ -1848,10 +2183,10 @@ fn verify_manifest_with(
         )));
     }
     if v.get("bridge_configuration").is_some()
-        && (major != "5" || manifest.bridge_configuration.is_none())
+        && (!matches!(major, "5" | "6") || manifest.bridge_configuration.is_none())
     {
         return Err(reject(
-            "bridge_configuration requires a non-null schema-5 object",
+            "bridge_configuration requires a non-null schema-5 or schema-6 object",
         ));
     }
     crate::bridges::metadata::validate_manifest(&manifest).map_err(|reason| reject(&reason))?;
@@ -2745,7 +3080,7 @@ mod tests {
 
     #[test]
     fn unsupported_schema_major_refused() {
-        for major in ["6", "10", "0.3", ""] {
+        for major in ["7", "10", "0.3", ""] {
             let mut v = demo_manifest("dialectic/usd-yield", None);
             v["schema_version"] = serde_json::json!(major);
             if major == "5" {
@@ -2763,7 +3098,7 @@ mod tests {
         }
         // NON-VACUITY: both SUPPORTED majors verify, or this would pass against
         // a function that refused everything.
-        for major in ["3", "4", "5"] {
+        for major in ["3", "4", "5", "6"] {
             let mut v = demo_manifest("dialectic/usd-yield", None);
             v["schema_version"] = serde_json::json!(major);
             if major == "5" {
@@ -4406,3 +4741,7 @@ mod protective_orders_manifest_tests {
         assert!(new.protective_orders.is_some());
     }
 }
+
+#[cfg(test)]
+#[path = "hip3_block_tests.rs"]
+pub(crate) mod hip3_block_tests;

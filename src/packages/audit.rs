@@ -1750,7 +1750,8 @@ mod tests {
         assert!(SUPPORTED_MANIFEST_MAJORS.contains(&"3"));
         assert!(SUPPORTED_MANIFEST_MAJORS.contains(&"4"));
         assert!(SUPPORTED_MANIFEST_MAJORS.contains(&"5"));
-        assert!(!SUPPORTED_MANIFEST_MAJORS.contains(&"6"));
+        assert!(SUPPORTED_MANIFEST_MAJORS.contains(&"6"));
+        assert!(!SUPPORTED_MANIFEST_MAJORS.contains(&"7"));
 
         // The ordering trap.
         assert!("10" < "4", "lexical ordering of majors is the trap");

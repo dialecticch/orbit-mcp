@@ -1,0 +1,402 @@
+{
+  "access": {
+    "min_tier": "pro"
+  },
+  "chains": {
+    "999": {
+      "core_quote": {
+        "core_token": 0,
+        "evm_decimals": 6,
+        "price_reference": "0xb88339cb7199b77e23db6e890353e22632ba630f"
+      },
+      "hyperliquid": {
+        "dexes": [
+          {
+            "collateral_token": 0,
+            "dex": 0,
+            "name": ""
+          },
+          {
+            "collateral_token": 0,
+            "dex": 1,
+            "margin_position": "1110",
+            "name": "xyz"
+          }
+        ],
+        "markets": [
+          {
+            "asset": 0,
+            "cross": true,
+            "dex": 0,
+            "name": "BTC",
+            "position": "1101",
+            "sz_decimals": 5
+          },
+          {
+            "asset": 1,
+            "cross": true,
+            "dex": 0,
+            "name": "ETH",
+            "position": "1102",
+            "sz_decimals": 4
+          },
+          {
+            "asset": 159,
+            "cross": true,
+            "dex": 0,
+            "name": "HYPE",
+            "position": "1103",
+            "sz_decimals": 2
+          },
+          {
+            "asset": 110052,
+            "cross": true,
+            "dex": 1,
+            "name": "xyz:SP500",
+            "position": "1111",
+            "sz_decimals": 3
+          },
+          {
+            "asset": 110000,
+            "cross": true,
+            "dex": 1,
+            "name": "xyz:XYZ100",
+            "position": "1112",
+            "sz_decimals": 4
+          },
+          {
+            "asset": 110003,
+            "cross": true,
+            "dex": 1,
+            "name": "xyz:GOLD",
+            "position": "1113",
+            "sz_decimals": 4
+          },
+          {
+            "asset": 110002,
+            "cross": true,
+            "dex": 1,
+            "name": "xyz:NVDA",
+            "position": "1114",
+            "sz_decimals": 3
+          },
+          {
+            "asset": 110076,
+            "cross": true,
+            "dex": 1,
+            "name": "xyz:SPCX",
+            "position": "1115",
+            "sz_decimals": 2
+          },
+          {
+            "asset": 110009,
+            "cross": true,
+            "dex": 1,
+            "name": "xyz:AAPL",
+            "position": "1116",
+            "sz_decimals": 3
+          },
+          {
+            "asset": 110013,
+            "cross": true,
+            "dex": 1,
+            "name": "xyz:AMZN",
+            "position": "1117",
+            "sz_decimals": 3
+          },
+          {
+            "asset": 110012,
+            "cross": true,
+            "dex": 1,
+            "name": "xyz:GOOGL",
+            "position": "1118",
+            "sz_decimals": 3
+          },
+          {
+            "asset": 110008,
+            "cross": true,
+            "dex": 1,
+            "name": "xyz:META",
+            "position": "1119",
+            "sz_decimals": 3
+          },
+          {
+            "asset": 110010,
+            "cross": true,
+            "dex": 1,
+            "name": "xyz:MSFT",
+            "position": "1120",
+            "sz_decimals": 3
+          },
+          {
+            "asset": 110001,
+            "cross": true,
+            "dex": 1,
+            "name": "xyz:TSLA",
+            "position": "1121",
+            "sz_decimals": 3
+          }
+        ]
+      },
+      "market": {
+        "endpoint": "https://feed.dialectic.com/v1/market",
+        "kind": "market",
+        "signer_pubkey": "0x7721a889635da3a720af469e64170e5638005ae0"
+      },
+      "positions": [
+        {
+          "groupId": "0",
+          "instructionKey": "hyperliquid-cash",
+          "positionId": "1100",
+          "vars": {
+            "label": "Hyperliquid USDC funding and withdrawal"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "hyperliquid-perp",
+          "positionId": "1101",
+          "vars": {
+            "asset": "0",
+            "label": "BTC perpetual (USDC margin)",
+            "sz_scale_factor": "1000"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "hyperliquid-perp",
+          "positionId": "1102",
+          "vars": {
+            "asset": "1",
+            "label": "ETH perpetual (USDC margin)",
+            "sz_scale_factor": "10000"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "hyperliquid-perp",
+          "positionId": "1103",
+          "vars": {
+            "asset": "159",
+            "label": "HYPE perpetual (USDC margin)",
+            "sz_scale_factor": "1000000"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "hyperliquid-spot-sale",
+          "positionId": "1104",
+          "vars": {
+            "asset": "10107",
+            "label": "HYPE/USDC spot sale (sell only)",
+            "sz_scale_factor": "1000000"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "hyperliquid-spot-buy",
+          "positionId": "1105",
+          "vars": {
+            "asset": "10107",
+            "label": "HYPE/USDC spot buy",
+            "sz_scale_factor": "1000000"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "hyperliquid-dex-margin",
+          "positionId": "1110",
+          "vars": {
+            "dex": "1",
+            "label": "Hyperliquid margin for the xyz venue"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "hyperliquid-perp",
+          "positionId": "1111",
+          "vars": {
+            "asset": "110052",
+            "label": "xyz:SP500 perpetual (USDC margin)",
+            "sz_scale_factor": "100000"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "hyperliquid-perp",
+          "positionId": "1112",
+          "vars": {
+            "asset": "110000",
+            "label": "xyz:XYZ100 perpetual (USDC margin)",
+            "sz_scale_factor": "10000"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "hyperliquid-perp",
+          "positionId": "1113",
+          "vars": {
+            "asset": "110003",
+            "label": "xyz:GOLD perpetual (USDC margin)",
+            "sz_scale_factor": "10000"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "hyperliquid-perp",
+          "positionId": "1114",
+          "vars": {
+            "asset": "110002",
+            "label": "xyz:NVDA perpetual (USDC margin)",
+            "sz_scale_factor": "100000"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "hyperliquid-perp",
+          "positionId": "1115",
+          "vars": {
+            "asset": "110076",
+            "label": "xyz:SPCX perpetual (USDC margin)",
+            "sz_scale_factor": "1000000"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "hyperliquid-perp",
+          "positionId": "1116",
+          "vars": {
+            "asset": "110009",
+            "label": "xyz:AAPL perpetual (USDC margin)",
+            "sz_scale_factor": "100000"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "hyperliquid-perp",
+          "positionId": "1117",
+          "vars": {
+            "asset": "110013",
+            "label": "xyz:AMZN perpetual (USDC margin)",
+            "sz_scale_factor": "100000"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "hyperliquid-perp",
+          "positionId": "1118",
+          "vars": {
+            "asset": "110012",
+            "label": "xyz:GOOGL perpetual (USDC margin)",
+            "sz_scale_factor": "100000"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "hyperliquid-perp",
+          "positionId": "1119",
+          "vars": {
+            "asset": "110008",
+            "label": "xyz:META perpetual (USDC margin)",
+            "sz_scale_factor": "100000"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "hyperliquid-perp",
+          "positionId": "1120",
+          "vars": {
+            "asset": "110010",
+            "label": "xyz:MSFT perpetual (USDC margin)",
+            "sz_scale_factor": "100000"
+          }
+        },
+        {
+          "groupId": "0",
+          "instructionKey": "hyperliquid-perp",
+          "positionId": "1121",
+          "vars": {
+            "asset": "110001",
+            "label": "xyz:TSLA perpetual (USDC margin)",
+            "sz_scale_factor": "100000"
+          }
+        }
+      ],
+      "protective_orders": {
+        "grouping": "positionTpsl",
+        "kinds": [
+          "tp",
+          "sl"
+        ],
+        "market_slippage_bps": 50,
+        "reduce_only": true,
+        "unlisted_market_slippage_bps": 100
+      },
+      "runtime_requirements": [
+        {
+          "check": {
+            "args": [
+              "0xb88339cb7199b77e23db6e890353e22632ba630f"
+            ],
+            "expect": "true",
+            "fn": "isFeedRouteRegistered(address)"
+          },
+          "set": {
+            "args": [
+              "0xb88339cb7199b77e23db6e890353e22632ba630f",
+              "0xa0adc43ce7afe3ee7d7eac3c994e178d0620223b",
+              "108000",
+              "0x0000000000000000000000000000000000000000",
+              "0"
+            ],
+            "fn": "setFeedRoute(address,address,uint256,address,uint256)"
+          },
+          "type": "feed_route",
+          "who": "safe_owner"
+        }
+      ]
+    }
+  },
+  "curator": {
+    "id": "dialectic",
+    "pubkey": "0xb9ff46b9f0060fb8d6f8d1eae15cdc4560f35175",
+    "url": "https://dialectic.ch"
+  },
+  "directions": {
+    "buy_spot": "increase",
+    "cancel_order": "neutral",
+    "cancel_order_by_oid": "neutral",
+    "close_position": "decrease",
+    "deposit_usdc_for_perp": "increase",
+    "move_usdc_from_dex": "neutral",
+    "move_usdc_to_dex": "neutral",
+    "place_limit_order": "increase",
+    "sell_spot": "decrease",
+    "transfer_usdc_perp_to_spot": "decrease",
+    "transfer_usdc_spot_to_perp": "increase",
+    "withdraw_usdc_to_evm": "decrease"
+  },
+  "metadata": {
+    "asset_universe": [
+      "BTC",
+      "ETH",
+      "HYPE",
+      "USDC"
+    ],
+    "chains": [
+      999
+    ],
+    "description": "Native Hyperliquid perpetual markets with USDC margin. Market selection requires verified market metadata, explicit owner confirmation and an approved root update. It can also sell HYPE held in the Hyperliquid spot account for USDC, and buy HYPE there with USDC, for example to pay Hyperliquid transfer fees.",
+    "integrations_ref": "Meph1587/hypercore-integrations@57fa41842bf21c450c84546522b8f6f1c3fb31df",
+    "name": "Hyperliquid Perpetuals",
+    "permission_template": {
+      "kind": "hyperliquid_native_perps_v1"
+    },
+    "risk_profile": "aggressive",
+    "strategy_type": "ops",
+    "tier": "paid"
+  },
+  "package_id": "dialectic/hyperliquid-perps",
+  "schema_version": "6",
+  "version": "0.2.0"
+}

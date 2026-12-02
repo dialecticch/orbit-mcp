@@ -177,7 +177,8 @@ pub fn validate_sections(
             Ok(())
         };
     };
-    if schema_version != "5" {
+    // Schema 6 is a superset of 5: the configuration is optional there.
+    if schema_version != "5" && schema_version != "6" {
         return Err("bridge_configuration requires manifest schema_version 5".into());
     }
     config.validate()?;
