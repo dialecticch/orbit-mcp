@@ -71,6 +71,8 @@ impl MarketAsk {
 #[derive(Debug, Clone)]
 pub struct Market {
     pub asset_id: u32,
+    /// The perp dex's name (`""` is the default dex; a HIP-3 dex such as `xyz`).
+    pub dex: String,
     pub name: String,
     pub max_leverage: Option<u64>,
     pub delisted: bool,
@@ -81,6 +83,23 @@ pub struct Market {
 /// The native perp universe joined with its contexts by position (the
 /// documented order). A response whose two arrays disagree is unreadable.
 pub fn parse_markets(body: &Value) -> Result<Vec<Market>, &'static str> {
+    parse_markets_in(body, "", 0)
+}
+
+/// [`parse_markets`] for one named perp dex at index `dex_index` in `perpDexs`: a HIP-3
+/// market's asset id is `100000 + dex_index * 10000 + index`.
+pub fn parse_markets_in(
+    body: &Value,
+    dex: &str,
+    dex_index: u32,
+) -> Result<Vec<Market>, &'static str> {
+    let base = if dex_index == 0 {
+        0
+    } else {
+        crate::packages::dex_asset_range(dex_index)
+            .and_then(|r| u32::try_from(r.start).ok())
+            .ok_or("malformed")?
+    };
     let universe = body
         .get(0)
         .and_then(|m| m["universe"].as_array())
@@ -100,7 +119,8 @@ pub fn parse_markets(body: &Value) -> Result<Vec<Market>, &'static str> {
             continue;
         };
         out.push(Market {
-            asset_id: index as u32,
+            asset_id: base + index as u32,
+            dex: dex.to_owned(),
             name: name.to_owned(),
             max_leverage: row["maxLeverage"].as_u64(),
             delisted: row["isDelisted"].as_bool().unwrap_or(false),
@@ -134,15 +154,9 @@ pub fn resolve<'a>(markets: &'a [Market], ask: &MarketAsk) -> Result<&'a Market,
             if r.environment != "mainnet" {
                 return Err("Only Hyperliquid mainnet markets are covered.".into());
             }
-            if !r.dex.is_empty() {
-                return Err(
-                    "Only native Hyperliquid markets are covered; builder DEX markets aren't."
-                        .into(),
-                );
-            }
             markets
                 .iter()
-                .find(|m| m.asset_id == r.asset_id && m.name == r.name)
+                .find(|m| m.asset_id == r.asset_id && m.name == r.name && m.dex == r.dex)
                 .ok_or_else(|| {
                     format!(
                         "Market \"{}\" with asset ID {} isn't in Hyperliquid's current list. Search again with search_perp_markets.",
@@ -425,6 +439,52 @@ pub mod fetch {
         Ok((markets, predicted, at))
     }
 
+    /// The HIP-3 dexes these asks name (`xyz` in `xyz:NVDA`, or a market reference's `dex`),
+    /// each with its index in `perpDexs`; their markets join the default dex's. A dex the
+    /// exchange doesn't list is left out (its asks then find nothing).
+    pub async fn named_dexes(
+        http: &reqwest::Client,
+        endpoint: &str,
+        asks: &[MarketAsk],
+    ) -> Result<Vec<Market>, InfoFailure> {
+        let names: std::collections::BTreeSet<String> = asks
+            .iter()
+            .filter_map(|a| match a {
+                MarketAsk::Symbol(s) => s.trim().split_once(':').map(|(d, _)| d.to_owned()),
+                MarketAsk::Ref(r) => (!r.dex.is_empty()).then(|| r.dex.clone()),
+            })
+            .filter(|d| !d.is_empty() && crate::perp_markets::check_dex_name(d).is_ok())
+            .collect();
+        if names.is_empty() {
+            return Ok(vec![]);
+        }
+        let (dexs, _) = public_info(http, endpoint, json!({"type": "perpDexs"})).await?;
+        let mut out = Vec::new();
+        for name in names {
+            let Some(index) = dexs
+                .as_array()
+                .and_then(|rows| {
+                    rows.iter()
+                        .position(|r| r["name"].as_str() == Some(name.as_str()))
+                })
+                .and_then(|i| u32::try_from(i).ok())
+                .filter(|i| *i > 0)
+            else {
+                continue;
+            };
+            let (body, _) = public_info(
+                http,
+                endpoint,
+                json!({"type": "metaAndAssetCtxs", "dex": name}),
+            )
+            .await?;
+            out.extend(
+                parse_markets_in(&body, &name, index).map_err(|_| InfoFailure::Refused(None))?,
+            );
+        }
+        Ok(out)
+    }
+
     /// One history series, stamped with its own fetch time.
     fn stamped(v: Value, at: u64) -> Value {
         let mut v = v;
@@ -467,5 +527,56 @@ pub mod fetch {
         super::candles(&body)
             .map(|v| stamped(v, at))
             .map_err(|_| InfoFailure::Refused(None))
+    }
+}
+
+#[cfg(test)]
+mod hip3_tests {
+    use super::*;
+
+    /// A HIP-3 dex's `metaAndAssetCtxs{dex}`: asset ids carry the dex, and a
+    /// market reference resolves only on its own dex.
+    #[test]
+    fn hip3_markets_carry_their_dex_and_asset_id() {
+        let body = json!([
+            {"universe": [{"name":"xyz:XYZ100","szDecimals":4,"maxLeverage":30},
+                          {"name":"xyz:TSLA","szDecimals":3,"maxLeverage":20},
+                          {"name":"xyz:NVDA","szDecimals":3,"maxLeverage":10}]},
+            [{"markPx":"1"},{"markPx":"2"},{"markPx":"3"}]
+        ]);
+        let markets = parse_markets_in(&body, "xyz", 1).unwrap();
+        let nvda = &markets[2];
+        assert_eq!((nvda.asset_id, nvda.dex.as_str()), (110_002, "xyz"));
+        let found = resolve(
+            &markets,
+            &MarketAsk::Ref(MarketRef {
+                environment: "mainnet".into(),
+                dex: "xyz".into(),
+                asset_id: 110_002,
+                name: "xyz:NVDA".into(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(found.name, "xyz:NVDA");
+        assert!(
+            resolve(
+                &markets,
+                &MarketAsk::Ref(MarketRef {
+                    environment: "mainnet".into(),
+                    dex: String::new(),
+                    asset_id: 110_002,
+                    name: "xyz:NVDA".into(),
+                }),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            resolve(&markets, &MarketAsk::Symbol("XYZ:nvda".into()))
+                .unwrap()
+                .asset_id,
+            110_002
+        );
+        // The default dex keeps its plain indices.
+        assert_eq!(parse_markets(&body).unwrap()[2].asset_id, 2);
     }
 }

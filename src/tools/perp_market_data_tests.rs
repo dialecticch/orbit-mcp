@@ -181,7 +181,17 @@ async fn symbols_and_exact_refs_resolve_and_misses_say_why_in_plain_words() {
             .unwrap()
             .contains("search_perp_markets")
     );
-    assert!(rows[3]["error"].as_str().unwrap().contains("builder DEX"));
+    // A HIP-3 market is looked up on its own dex (HIP-3, 0.1.14); this stub lists no dexes,
+    // so the market isn't found.
+    assert!(
+        rows[3]["error"]
+            .as_str()
+            .unwrap()
+            .contains("isn't in Hyperliquid's current list"),
+        "{}",
+        rows[3]
+    );
+    assert_eq!(s.of("perpDexs").len(), 1);
     assert!(rows[4]["error"].as_str().unwrap().contains("\"DOGE\""));
     for r in &rows[2..] {
         assert!(r.get("current").is_none());

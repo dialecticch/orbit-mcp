@@ -541,21 +541,33 @@ pub struct PositionBrief {
     pub notional_usd: Option<String>,
 }
 pub async fn position_briefs(safe: Address) -> Result<(Vec<PositionBrief>, u64), &'static str> {
+    position_briefs_in(safe, "").await
+}
+
+/// [`position_briefs`] on one named perp dex (`""` is the default dex). A HIP-3 dex margins
+/// separately, so its positions are only in its own `clearinghouseState{dex}`.
+pub async fn position_briefs_in(
+    safe: Address,
+    dex: &str,
+) -> Result<(Vec<PositionBrief>, u64), &'static str> {
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(4))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| "source_unavailable")?;
     let address = format!("{safe:#x}");
-    let seen = query(&http, &info_url(), "clearinghouseState", &address)
-        .await
-        .map_err(|r| {
-            if r.status == Some(429) {
-                "busy"
-            } else {
-                "source_unavailable"
-            }
-        })?;
+    let body = if dex.is_empty() {
+        json!({"type":"clearinghouseState","user":address})
+    } else {
+        json!({"type":"clearinghouseState","user":address,"dex":dex})
+    };
+    let seen = query_body(&http, &info_url(), body).await.map_err(|r| {
+        if r.status == Some(429) {
+            "busy"
+        } else {
+            "source_unavailable"
+        }
+    })?;
     let account = AccountIdentity::configured(&address, AccountKind::Master)
         .map_err(|_| "invalid_safe_identity")?;
     let parsed = parse_account(

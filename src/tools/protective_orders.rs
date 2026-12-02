@@ -1604,6 +1604,12 @@ pub(crate) fn parse_open_orders(body: &Value) -> Result<Vec<OpenRow>, &'static s
     Ok(out)
 }
 
+/// The perp dex a market's coin names: `xyz` for `xyz:NVDA`, the default dex (`""`) for a plain
+/// coin. Pure.
+pub(crate) fn dex_of_coin(coin: &str) -> &str {
+    coin.split_once(':').map_or("", |(dex, _)| dex)
+}
+
 /// `metaAndAssetCtxs` → one market's index, size decimals and mark.
 pub(crate) fn parse_market(body: &Value, coin: &str) -> Result<Option<MarketFacts>, &'static str> {
     let universe = body[0]["universe"].as_array().ok_or("meta_malformed")?;
@@ -1724,13 +1730,34 @@ impl Venue for HttpVenue {
             .map(|(a, _)| a)
     }
     async fn position(&self, coin: &str) -> Result<Option<String>, &'static str> {
-        let body =
-            info_post(json!({"type": "clearinghouseState", "user": format!("{:#x}", self.safe)}))
-                .await?;
+        // A HIP-3 market (`dex:COIN`) is margined on its own dex: read that dex's positions.
+        let body = info_post(json!({"type": "clearinghouseState", "user": format!("{:#x}", self.safe), "dex": dex_of_coin(coin)}))
+            .await?;
         parse_position(&body, coin)
     }
     async fn market(&self, coin: &str) -> Result<Option<MarketFacts>, &'static str> {
-        parse_market(&info_post(json!({"type": "metaAndAssetCtxs"})).await?, coin)
+        let dex = dex_of_coin(coin);
+        let mut facts = parse_market(
+            &info_post(json!({"type": "metaAndAssetCtxs", "dex": dex})).await?,
+            coin,
+        )?;
+        // A HIP-3 market's asset id is `100000 + dex index * 10000 + index`; the dex index is
+        // its place in `perpDexs`.
+        if !dex.is_empty()
+            && let Some(f) = facts.as_mut()
+        {
+            let dexs = info_post(json!({"type": "perpDexs"})).await?;
+            let index = dexs
+                .as_array()
+                .and_then(|rows| rows.iter().position(|r| r["name"].as_str() == Some(dex)))
+                .and_then(|i| u32::try_from(i).ok())
+                .filter(|i| *i > 0)
+                .ok_or("meta_malformed")?;
+            f.asset = crate::packages::dex_asset_range(index)
+                .and_then(|r| u32::try_from(r.start + u64::from(f.asset)).ok())
+                .ok_or("meta_malformed")?;
+        }
+        Ok(facts)
     }
     async fn open_orders(&self) -> Result<Vec<OpenRow>, &'static str> {
         parse_open_orders(

@@ -577,6 +577,39 @@ impl Service {
             .flatten()
             .map(|d| d.markets)
             .unwrap_or_default();
+        // HIP-3 markets margin on their own dex: their positions are read from that dex, named
+        // and numbered by the saved (verified) market identity.
+        let hip3_dexes: std::collections::BTreeSet<String> = saved
+            .iter()
+            .filter(|m| m.dex_index != 0)
+            .map(|m| m.market.dex.clone())
+            .collect();
+        for dex in &hip3_dexes {
+            let Ok((positions, _)) =
+                crate::reads::hypercore::position_briefs_in(cfg.safe, dex).await
+            else {
+                continue;
+            };
+            for p in &positions {
+                let Some(m) = saved
+                    .iter()
+                    .find(|m| &m.market.dex == dex && m.market.name == p.coin)
+                else {
+                    continue;
+                };
+                rows.push(MarketRow {
+                    asset: m.market.asset_id,
+                    coin: p.coin.clone(),
+                    market: format!("{}-PERP", p.coin),
+                    mode: p.leverage.as_ref().map(|l| l.kind),
+                    leverage: p.leverage.as_ref().map(|l| l.value),
+                    setting: setting_text(p.leverage.as_ref()),
+                    margin_used_usd: p.margin_used_usd.clone(),
+                    position_open: true,
+                    max_leverage: None,
+                });
+            }
+        }
         for market in saved.iter().take(16) {
             if rows.iter().any(|r| r.coin == market.market.name) {
                 continue;
