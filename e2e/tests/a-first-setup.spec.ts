@@ -1,4 +1,4 @@
-import { test, expect } from '../src/fixtures.js';
+import { test, expect, knownFaults, note } from '../src/fixtures.js';
 import { OWNER } from '../src/world.js';
 import { setupDoneByOrbit } from '../src/onboard.js';
 import { eventually, safeOf, isOwner, moduleEnabled, installed } from '../src/chain.js';
@@ -40,5 +40,5 @@ test('first setup on the owner page reaches ready', async ({ owner, world }) => 
     ...owner.faults,
     ...(page.byItself ? [] : [`Orbit reports setup done and protection on (watchdog healthy), but the page does not reach ready within 3 minutes${page.afterReload ? ' (a reload does)' : ', nor after a reload'}. Shown: ${page.shown}`]),
   ];
-  test.fixme(faults.length > 0, faults.join(' · '));
+  knownFaults(faults);
 });

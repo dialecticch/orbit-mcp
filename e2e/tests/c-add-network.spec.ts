@@ -1,4 +1,4 @@
-import { test, expect } from '../src/fixtures.js';
+import { test, expect, knownFaults, note } from '../src/fixtures.js';
 import { OWNER, type Chain } from '../src/world.js';
 import { firstSetupOnThePage, setupDoneByOrbit } from '../src/onboard.js';
 import { eventually, isOwner, moduleEnabled, safeOf } from '../src/chain.js';
@@ -43,5 +43,5 @@ test('adding Ethereum and HyperEVM to a Base setup', async ({ owner, world }) =>
     });
   }
   faults.unshift(...owner.faults);
-  test.fixme(faults.length > 0, faults.join(' · '));
+  knownFaults(faults);
 });

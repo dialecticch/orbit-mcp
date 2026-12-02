@@ -25,6 +25,16 @@ What runs in each flow (`src/world.ts`):
   Anvil's dev account #0. It signs in Node (the key never enters the page) and
   sends to the fork of its current network.
 
+**RPC secrets.** The `ORBIT_E2E_RPC_*` URLs may carry a provider key, and the
+nightly artifacts of this public repo are public. Each fork forks from a
+loopback proxy in the test process (`upstreamProxy` in `src/faults.ts`), so
+anvil's command line and log, Orbit, the page and the wallet only ever see
+`http://127.0.0.1:<port>`. Every string the harness writes (errors, findings,
+annotations, attachments) also goes through `scrub` (`src/scrub.ts`, unit test
+in `tests/unit`), which replaces the variables' values and any non-loopback URL
+with `<rpc>`. The nightly job checks the report for the secrets' values before
+it uploads anything, and keeps it 7 days.
+
 Every process a flow starts is stopped by its pid when the flow ends (the
 watchdog by the pid its runtime file records). `ORBIT_E2E_KEEP=1` keeps the
 flow's directory (logs, state) for a look afterwards.

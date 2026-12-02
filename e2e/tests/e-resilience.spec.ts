@@ -1,4 +1,4 @@
-import { test, expect } from '../src/fixtures.js';
+import { test, expect, knownFaults, note } from '../src/fixtures.js';
 import { OWNER } from '../src/world.js';
 import { eventually, isOwner, moduleEnabled, safeOf } from '../src/chain.js';
 import { setupDoneByOrbit } from '../src/onboard.js';
@@ -54,7 +54,7 @@ test('first setup completes through a rate-limited, flaky connection', async ({ 
   await step('setup done with protection on', () => eventually('Orbit to finish setup with protection on', async () => (await setupDoneByOrbit(world, 'base').catch(() => false)) || null, 900_000));
   if (!stuck.length) expect(await moduleEnabled(world, 'base', safeOf(world, 'base')!)).toBe(true);
 
-  test.info().annotations.push({ type: 'faults', description: `${relay.injected.length} of ${relay.methods.length} requests refused or dropped` });
+  note('faults', `${relay.injected.length} of ${relay.methods.length} requests refused or dropped`);
   expect(relay.injected.length, 'the relay did inject faults').toBeGreaterThan(0);
 
   const ready = stuck.length ? null : await owner.readyOnceOrbitIsDone();
@@ -63,5 +63,5 @@ test('first setup completes through a rate-limited, flaky connection', async ({ 
     ...owner.faults,
     ...(!ready || ready.byItself ? [] : [`Orbit reports setup done and protection on, but the page does not reach ready within 3 minutes${ready.afterReload ? ' (a reload does)' : ', nor after a reload'}. Shown: ${ready.shown}`]),
   ];
-  test.fixme(faults.length > 0, faults.join(' · '));
+  knownFaults(faults);
 });

@@ -1,5 +1,6 @@
 import type { ChildProcess } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { scrub } from './scrub.js';
 
 /**
  * The agent's side: a minimal MCP client over the orbit-mcp process's stdio,
@@ -38,11 +39,11 @@ export class Mcp {
 
   async call(tool: string, args: Record<string, unknown> = {}, timeoutMs = 300_000): Promise<any> {
     const v = await this.rpc('tools/call', { name: tool, arguments: args }, timeoutMs);
-    if (v.error) throw new Error(`${tool}: ${JSON.stringify(v.error)}`);
+    if (v.error) throw new Error(scrub(`${tool}: ${JSON.stringify(v.error)}`));
     const text: string = v.result?.content?.[0]?.text ?? '';
     let value: any = text;
     try { value = JSON.parse(text); } catch { /* plain text */ }
-    if (v.result?.isError) throw Object.assign(new Error(`${tool}: ${text.slice(0, 2000)}`), { payload: value });
+    if (v.result?.isError) throw Object.assign(new Error(scrub(`${tool}: ${text.slice(0, 2000)}`)), { payload: value });
     return value;
   }
 }

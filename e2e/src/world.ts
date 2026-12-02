@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { rpcRelay, type RpcRelay } from './faults.js';
+import { rpcRelay, upstreamProxy, type RpcRelay, type UpstreamProxy } from './faults.js';
+import { scrub } from './scrub.js';
 import { Mcp } from './mcp.js';
 import { freePort, start, stop, until, type Proc } from './procs.js';
 
@@ -50,7 +51,7 @@ export function missing(chains: Chain[]): string | null {
   return null;
 }
 
-export interface Fork { chain: Chain; url: string; relay: RpcRelay; proc: Proc }
+export interface Fork { chain: Chain; url: string; relay: RpcRelay; upstream: UpstreamProxy; proc: Proc }
 
 export interface World {
   dir: string;
@@ -78,22 +79,29 @@ export interface WorldOptions {
 export async function jsonRpc(url: string, method: string, params: unknown[] = []): Promise<any> {
   const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
   const j: any = await r.json();
-  if (j.error) throw new Error(`${method}: ${j.error.message}`);
+  if (j.error) throw new Error(scrub(`${method}: ${j.error.message}`));
   return j.result;
 }
 
 async function fork(chain: Chain, logDir: string): Promise<Fork> {
   const port = await freePort();
-  const args = ['--fork-url', upstream(chain)!, '--port', String(port), '--host', '127.0.0.1','--timeout', '60000', '--retries', '8'];
+  // anvil forks from a loopback proxy: the upstream URL never reaches its argv, log or errors.
+  const up = await upstreamProxy(upstream(chain)!);
+  const args = ['--fork-url', up.url, '--port', String(port), '--host', '127.0.0.1', '--timeout', '60000', '--retries', '8'];
   if (chain === 'base') args.unshift('--base');
   const block = process.env[BLOCK_VAR[chain]];
   if (block) args.push('--fork-block-number', block);
-  // The upstream URL may carry a key: it goes on anvil's argv only, and anvil's own log is kept out of the report.
   const proc = start(`anvil-${chain}`, baseAnvil(), args, { log: join(logDir, `anvil-${chain}.log`), env: { PATH: process.env.PATH ?? '' } });
   const url = `http://127.0.0.1:${port}`;
-  await until(`the ${chain} fork`, async () => (await jsonRpc(url, 'eth_chainId')) === `0x${CHAIN_ID[chain].toString(16)}`, 180_000, 500);
+  try {
+    await until(`the ${chain} fork`, async () => (await jsonRpc(url, 'eth_chainId')) === `0x${CHAIN_ID[chain].toString(16)}`, 180_000, 500);
+  } catch (e) {
+    await stop(proc);
+    await up.close();
+    throw e;
+  }
   const relay = await rpcRelay(url);
-  return { chain, url, relay, proc };
+  return { chain, url, relay, upstream: up, proc };
 }
 
 /** USDC on Base (Circle's), balance mapping at slot 9. */
@@ -136,6 +144,7 @@ export async function startWorld(o: WorldOptions): Promise<World> {
   const stopAll = async () => {
     for (const f of Object.values(forks)) await f!.relay.close();
     for (const p of procs.reverse()) await stop(p);
+    for (const f of Object.values(forks)) await f!.upstream.close();
   };
   try {
     for (const c of o.chains) { const f = await fork(c, logs); forks[c] = f; procs.push(f.proc); }
@@ -227,6 +236,6 @@ default_context = true
     };
   } catch (e) {
     await stopAll();
-    throw e;
+    throw new Error(scrub(String((e as Error)?.message ?? e)));
   }
 }

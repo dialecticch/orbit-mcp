@@ -3,6 +3,7 @@ import { test as base, expect } from '@playwright/test';
 import { Owner } from './owner.js';
 import { installWallet, type TestWallet } from './wallet.js';
 import { Watch } from './watch.js';
+import { scrub } from './scrub.js';
 import { missing, startWorld, type Chain, type World } from './world.js';
 
 export interface WorldOptions { chains: Chain[]; billing: string }
@@ -37,13 +38,16 @@ export const test = base.extend<WorldOptions & { world: World; wallet: TestWalle
     await watch.start();
     await use(watch);
     await watch.stop();
-    writeFileSync(info.outputPath('screens.txt'), watch.screens().join('\n'));
-    writeFileSync(info.outputPath('api-refusals.txt'), watch.apiErrors.join('\n'));
-    writeFileSync(info.outputPath('generic-findings.txt'), watch.findings().join('\n'));
-    writeFileSync(info.outputPath('annotations.txt'), info.annotations.map(a => `${a.type}: ${a.description ?? ''}`).join('\n'));
-    await info.attach('screens.txt', { body: watch.screens().join('\n'), contentType: 'text/plain' });
-    await info.attach('api-refusals.txt', { body: watch.apiErrors.join('\n') || '(none)', contentType: 'text/plain' });
-    const findings = watch.findings();
+    // Everything written or attached is scrubbed: the artifacts of a public repo's nightly are public.
+    const screens = scrub(watch.screens().join('\n'));
+    const refusals = scrub(watch.apiErrors.join('\n'));
+    const findings = watch.findings().map(f => scrub(f));
+    writeFileSync(info.outputPath('screens.txt'), screens);
+    writeFileSync(info.outputPath('api-refusals.txt'), refusals);
+    writeFileSync(info.outputPath('generic-findings.txt'), findings.join('\n'));
+    writeFileSync(info.outputPath('annotations.txt'), scrub(info.annotations.map(a => `${a.type}: ${a.description ?? ''}`).join('\n')));
+    await info.attach('screens.txt', { body: screens, contentType: 'text/plain' });
+    await info.attach('api-refusals.txt', { body: refusals || '(none)', contentType: 'text/plain' });
     if (findings.length) await info.attach('generic-findings.txt', { body: findings.join('\n'), contentType: 'text/plain' });
     // A flow marked fixme or failed already says why; the generic checks still run for every passing flow.
     if (info.status === 'passed') expect(findings, 'generic screen checks').toEqual([]);
@@ -52,5 +56,18 @@ export const test = base.extend<WorldOptions & { world: World; wallet: TestWalle
     await use(new Owner(page, world, wallet));
   },
 });
+
+/**
+ * A flow that met product faults ends here as `fixme`, naming them (scrubbed).
+ * With none, the flow simply passes.
+ */
+export function knownFaults(faults: string[]): void {
+  test.fixme(faults.length > 0, scrub(faults.join(' · ')));
+}
+
+/** An annotation in the report, scrubbed. */
+export function note(type: string, description: string): void {
+  test.info().annotations.push({ type, description: scrub(description) });
+}
 
 export { expect };

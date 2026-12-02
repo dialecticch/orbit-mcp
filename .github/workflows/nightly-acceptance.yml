@@ -612,13 +612,35 @@ jobs:
         run: |
           mkdir -p "$ORBIT_E2E_WORK_DIR"
           ./scripts/e2e-onboarding.sh
-      - name: Keep the Playwright report, traces and screenshots
+      # This repository is public, so its artifacts are too. The harness only
+      # ever hands out loopback URLs and scrubs what it writes (e2e/src/scrub.ts);
+      # this check is the last line: a report that holds an RPC secret's value
+      # fails the job and is not uploaded. The values are read from the
+      # environment by grep and never printed.
+      - name: No RPC secret in the report
+        id: leak-check
         if: failure()
+        run: |
+          found=0
+          for v in ORBIT_E2E_RPC_BASE ORBIT_E2E_RPC_MAINNET; do
+            val="${!v:-}"
+            [ -n "$val" ] || continue
+            for d in e2e/playwright-report e2e/test-results; do
+              [ -d "$d" ] || continue
+              if grep -rqF -e "$val" "$d"; then
+                echo "::error::the e2e report holds the value of $v; it is not uploaded"
+                found=1
+              fi
+            done
+          done
+          exit "$found"
+      - name: Keep the Playwright report, traces and screenshots
+        if: failure() && steps.leak-check.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: owner-page-e2e
           path: |
             e2e/playwright-report/
             e2e/test-results/
-          retention-days: 14
+          retention-days: 7
           if-no-files-found: ignore

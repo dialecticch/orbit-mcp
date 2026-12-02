@@ -91,3 +91,44 @@ export async function rpcRelay(target: string, seed = Number(process.env.ORBIT_E
     close: () => new Promise<void>(r => { for (const s of sockets) s.destroy(); server.close(() => r()); }),
   };
 }
+
+/**
+ * The fork's own upstream, behind a loopback proxy: anvil is given only
+ * `http://127.0.0.1:<port>`, so the upstream URL (which may carry a provider
+ * key) never appears on anvil's command line, in its log, in its errors or in
+ * anything Orbit or the page shows. The URL lives only in this test process.
+ * A failed upstream call answers 502 with a plain body that names nothing.
+ */
+export interface UpstreamProxy { url: string; close(): Promise<void> }
+
+export async function upstreamProxy(target: string): Promise<UpstreamProxy> {
+  const sockets = new Set<Socket>();
+  const server: Server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', async () => {
+      try {
+        const r = await fetch(target, {
+          method: req.method === 'GET' ? 'GET' : 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: req.method === 'GET' ? undefined : Buffer.concat(chunks),
+          signal: AbortSignal.timeout(120_000),
+        });
+        const body = Buffer.from(await r.arrayBuffer());
+        res.writeHead(r.status, { 'content-type': r.headers.get('content-type') ?? 'application/json', 'content-length': body.length });
+        res.end(body);
+      } catch {
+        res.writeHead(502, { 'content-type': 'text/plain' });
+        res.end('upstream unavailable');
+      }
+    });
+  });
+  server.on('connection', s => { sockets.add(s); s.on('close', () => sockets.delete(s)); });
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', () => r()));
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    close: () => new Promise<void>(r => { for (const s of sockets) s.destroy(); server.close(() => r()); }),
+  };
+}

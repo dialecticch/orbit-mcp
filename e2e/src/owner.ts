@@ -187,7 +187,9 @@ export class Owner {
       // With the agent short of gas on Base, the choice of where the gas comes from replaces Continue.
       await expect(other.or(cont).or(finishing).first()).toBeVisible({ timeout: 180_000 });
       if (!(await finishing.isVisible())) break;
-      this.faults.push(`Add a network → ${network}: right after choosing the network the page shows “Adding ${network}… Finishing your setup · Activate your setup: Complete · Turn on protection: Running…” (another setup's last screen) before anything was done on ${network}${attempt > 1 ? ', again after going back to Settings' : ''}`);
+      // The page's route at that moment (the owner token, if the hash carries one, is cut).
+      const hash = new URL(this.page.url()).hash.replace(/token=[^&]*/g, 'token=…');
+      this.faults.push(`Add a network → ${network}: right after choosing the network the page shows “Adding ${network}… Finishing your setup · Activate your setup: Complete · Turn on protection: Running…” (another setup's last screen) before anything was done on ${network}${attempt > 1 ? ', again after going back to Settings' : ''} (page at ${hash || 'no hash'}, ${new Date().toISOString()})`);
       if (attempt > 1) throw new Error(`Add a network → ${network} opens on another setup's last screen`);
       await this.button('Back to Settings').click();
       await this.page.waitForTimeout(30_000);

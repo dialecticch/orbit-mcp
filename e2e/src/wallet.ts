@@ -1,6 +1,7 @@
 import type { BrowserContext } from '@playwright/test';
 import { privateKeyToAccount } from 'viem/accounts';
 import type { Hex } from 'viem';
+import { scrub } from './scrub.js';
 import { CHAIN_OF_ID, OWNER_KEY, jsonRpc, type Chain, type World } from './world.js';
 
 export const WALLET_NAME = 'Orbit Test Wallet';
@@ -84,7 +85,8 @@ export async function installWallet(context: BrowserContext, world: World, start
           return { result: await jsonRpc(forkUrl(), method, params) };
       }
     } catch (e: any) {
-      return { error: { code: e?.code ?? -32603, message: String(e?.message ?? e) } };
+      // The wallet's own words reach the page: never an upstream URL.
+      return { error: { code: e?.code ?? -32603, message: scrub(String(e?.message ?? e)) } };
     }
   });
 

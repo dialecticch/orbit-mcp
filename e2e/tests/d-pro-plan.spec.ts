@@ -1,4 +1,4 @@
-import { test, expect } from '../src/fixtures.js';
+import { test, expect, knownFaults, note } from '../src/fixtures.js';
 import { firstSetupOnThePage } from '../src/onboard.js';
 import { giveUsdc } from '../src/world.js';
 
@@ -37,9 +37,9 @@ test('buying the Pro plan on Base', async ({ owner, world, page }) => {
   // The curator collects (fixture state), and the agent checks.
   await world.curator.setState({ state: 'current', safe, collect_outcome: 'pulled' });
   const quote = await world.orbit.mcp.call('present_subscription_quote', { safe: 'base-safe', tier: 'pro' }).catch((e: Error) => e);
-  test.info().annotations.push({ type: 'quote', description: quote instanceof Error ? quote.message.slice(0, 400) : JSON.stringify(quote).slice(0, 400) });
+  note('quote', quote instanceof Error ? quote.message.slice(0, 400) : JSON.stringify(quote).slice(0, 400));
   const checked = await world.orbit.mcp.call('check_now', { safe: 'base-safe', tier: 'pro' }).catch((e: Error) => e);
-  test.info().annotations.push({ type: 'check_now', description: checked instanceof Error ? checked.message.slice(0, 400) : JSON.stringify(checked).slice(0, 400) });
+  note('check_now', checked instanceof Error ? checked.message.slice(0, 400) : JSON.stringify(checked).slice(0, 400));
 
   await owner.nav('Billing');
   const shown = await expect.poll(async () => (await page.locator('body').innerText()).replace(/\s+/g, ' '), { timeout: 300_000 })
@@ -48,5 +48,5 @@ test('buying the Pro plan on Base', async ({ owner, world, page }) => {
     ...owner.faults,
     ...(shown ? [] : [`After the curator reports Pro current for this Safe and the agent ran check_now, Billing does not show Pro within 5 minutes. Shown: ${(await page.locator('body').innerText()).replace(/\s+/g, ' ').slice(0, 300)}; check_now: ${test.info().annotations.at(-1)?.description}`]),
   ];
-  test.fixme(faults.length > 0, faults.join(' · '));
+  knownFaults(faults);
 });

@@ -1,4 +1,4 @@
-import { test, expect } from '../src/fixtures.js';
+import { test, expect, knownFaults, note } from '../src/fixtures.js';
 import { ACCESS_CODE, OWNER } from '../src/world.js';
 import { setupDoneByOrbit } from '../src/onboard.js';
 import { eventually, isOwner, moduleEnabled, safeOf } from '../src/chain.js';
@@ -52,5 +52,5 @@ test('setup started by the agent is finished on the page', async ({ owner, world
     ...(backupOffered ? [] : ['the page never offers the backup of the agent’s wallet the agent created (it goes straight to “Fund your agent.”), although the agent was told the page asks for it']),
     ...(ready.byItself ? [] : [`Orbit reports setup done and protection on, but the page does not reach ready within 3 minutes${ready.afterReload ? ' (a reload does)' : ', nor after a reload'}. Shown: ${ready.shown}`]),
   ];
-  test.fixme(faults.length > 0, faults.join(' · '));
+  knownFaults(faults);
 });
