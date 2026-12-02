@@ -13,10 +13,13 @@ export function resumeSetupRoute(route:OwnerRoute,status:OnboardingStatus,networ
 }
 
 /** Add a network, reopened without a network, resumes the one add-a-network setup already in progress from this Safe. None or
- * several: the user is asked. */
-export function resumeAddChain(route:OwnerRoute,status:{add_chain_in_progress?:{chain:string;chain_id:number}[]}|null|undefined,networks:NetworkCapability[]):OwnerRoute|null {
+ * several: the user is asked. A network the owner has just picked always wins over a resume, and a network Orbit still lists
+ * but whose setup is already done (`done`) is never resumed. */
+export function resumeAddChain(route:OwnerRoute,status:{add_chain_in_progress?:{chain:string;chain_id:number}[]}|null|undefined,networks:NetworkCapability[],
+ opts:{picked?:string;done?:ReadonlySet<string>}={}):OwnerRoute|null {
  if(route.page!=='setup'||route.journey?.kind!=='add-chain'||route.journey.destination)return null;
- const open=status?.add_chain_in_progress??[];
+ if(opts.picked)return null;
+ const open=(status?.add_chain_in_progress??[]).filter(e=>!opts.done?.has(e.chain));
  if(open.length!==1)return null;
  const network=networks.find(n=>n.chain===open[0].chain&&n.chain_id===open[0].chain_id);
  if(!network||network.chain_id===route.journey.source.chainId)return null;

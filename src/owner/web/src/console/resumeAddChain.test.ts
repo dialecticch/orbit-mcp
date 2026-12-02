@@ -25,9 +25,24 @@ describe("coming back to Add a network", () => {
     expect(resumeAddChain({ ...route, journey: { ...route.journey!, destination: { chain: "mainnet", chainId: 1 } } } as OwnerRoute, { add_chain_in_progress: [{ chain: "mainnet", chain_id: 1 }] }, networks)).toBeNull();
   });
 
+  it("never resumes over a network the owner has just picked", () => {
+    expect(resumeAddChain(route, { add_chain_in_progress: [{ chain: "mainnet", chain_id: 1 }] }, networks, { picked: "hyperevm" })).toBeNull();
+    expect(resumeAddChain(route, { add_chain_in_progress: [{ chain: "mainnet", chain_id: 1 }] }, networks, { picked: "" })?.journey)
+      .toEqual({ ...route.journey, destination: { chain: "mainnet", chainId: 1 } });
+  });
+
+  it("ignores a network Orbit still lists but whose setup is already done", () => {
+    const open = { add_chain_in_progress: [{ chain: "mainnet", chain_id: 1 }] };
+    expect(resumeAddChain(route, open, networks, { done: new Set(["mainnet"]) })).toBeNull();
+    // With another still open, that one is resumed.
+    const two = { add_chain_in_progress: [{ chain: "mainnet", chain_id: 1 }, { chain: "hyperevm", chain_id: 999 }] };
+    const more = [...networks, { chain: "hyperevm", chain_id: 999 }] as NetworkCapability[];
+    expect(resumeAddChain(route, two, more, { done: new Set(["mainnet"]) })?.journey).toEqual({ ...route.journey, destination: { chain: "hyperevm", chainId: 999 } });
+  });
+
   it("is what the page does", () => {
     const app = readFileSync(fileURLToPath(new URL("../App.tsx", import.meta.url)), "utf8");
-    expect(app).toMatch(/resumeAddChain\(route, *value, *networks\)/);
+    expect(app).toMatch(/resumeAddChain\(route, *value, *networks, *\{ *picked: *pickedChain\.current, *done *\}\)/);
     // The add-a-network screen always offers another network, and sets the current one aside so it is not resumed over the choice.
     expect(app).toMatch(/>Add a different network</);
     expect(app).toMatch(/consoleCall\('set_aside_add_chain',\{source_safe:route\.journey\.source\.safe,expected_source_safe:route\.journey\.source\.address,expected_source_chain_id:route\.journey\.source\.chainId,chain:route\.journey\.destination\.chain\}\)/);

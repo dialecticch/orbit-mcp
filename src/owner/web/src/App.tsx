@@ -76,7 +76,10 @@ export function App({pending,pollErr,wcConfigured,onBusy,initialTab,onboardingCh
  // Leaving while a setup request runs or is unconfirmed asks first; otherwise leave immediately.
  const [leaving,setLeaving]=useState<OwnerRoute|null>(null);
  const leaveSetup=(to:OwnerRoute)=>{if(isSetupBusy())setLeaving(to);else navigate(to);};
+ // The network the owner has picked on the add-a-network choice; it always wins over resuming another.
+ const pickedChain=useRef('');
  const [chainPending,setChainPending]=useState(''),[chainBusy,setChainBusy]=useState(false),[setupMode,setSetupMode]=useState<'live'|'connect'>('live'),[connectAddress,setConnectAddress]=useState('');
+ pickedChain.current=chainPending;
  const adding=route.journey?.kind==='add-chain';
  // A placeholder config's chain or a legacy ?chain= link is a hint, not a recorded choice: a fresh Orbit always sees the picker.
  const freshInitial=!adding&&route.journey?.kind!=='initial'&&status?.initial_setup===true&&!status.initial_chain&&status.initial_chain_can_change===true;
@@ -94,7 +97,16 @@ export function App({pending,pollErr,wcConfigured,onBusy,initialTab,onboardingCh
   if(setAsideFailed)return;
   let alive=true;
   consoleCall<OnboardingStatus&{add_chain_in_progress?:{chain:string;chain_id:number}[]}>('get_onboarding_status',{safe:route.journey.source.safe},{fresh:true})
-   .then(value=>{if(!alive)return;const resumed=resumeAddChain(route, value, networks);if(resumed)navigate(resumed,true);})
+   .then(async value=>{
+    if(!alive)return;
+    // A network still listed but whose own setup is done is not resumed.
+    const done=new Set<string>();
+    for(const open of value.add_chain_in_progress??[]){
+     const own=await consoleCall<OnboardingStatus>('get_onboarding_status',{chain:open.chain},{fresh:true}).catch(()=>null);
+     if(own?.batch_prerequisites?.first_setup_complete===true)done.add(open.chain);
+    }
+    if(!alive)return;
+    const resumed=resumeAddChain(route, value, networks, { picked: pickedChain.current, done });if(resumed)navigate(resumed,true);})
    .catch(()=>{});
   return()=>{alive=false;};
  },[adding,route.journey?.kind,route.journey?.kind==='add-chain'?route.journey.source.safe:null,!!route.journey?.destination]); // eslint-disable-line react-hooks/exhaustive-deps
