@@ -187,6 +187,42 @@ pub struct PerpFacts {
     /// Unix seconds when the account-wide isolation read was ISSUED: the
     /// moment the question was asked, never the moment the answer arrived.
     pub isolation_requested_at: u64,
+    /// Each declared perp dex on its own (HIP-3 margin is separate per dex,
+    /// and each dex is liquidated on its own), read at the same `block`.
+    /// `gross_after` and `equity` above are the sums over these. Empty when
+    /// only the default dex is counted: the totals are then that dex.
+    pub per_dex: Vec<DexLeverage>,
+}
+
+/// One perp dex's leverage inputs, in 6-decimal USDC: that dex's gross
+/// notional plus its resting non-reduce-only orders (plus the order, on the
+/// order's dex), over that dex's verified equity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DexLeverage {
+    pub dex: u32,
+    pub gross_after: U256,
+    pub equity: i128,
+}
+
+/// The rule a perp increase refuses under when one dex alone would be over
+/// the limit, even though all dexes together are not.
+pub const PERP_DEX_RULE: &str = "global.caps.max_perp_leverage.per_dex";
+
+/// The first declared dex over `cap_2dp` (a dex with exposure and no equity is
+/// over any cap), as `(dex, gross × 100 ÷ equity or None)`. A dex with no
+/// exposure is never over. Pure.
+pub fn dex_over_cap(per_dex: &[DexLeverage], cap_2dp: U256) -> Option<(u32, Option<U256>)> {
+    per_dex.iter().find_map(|d| {
+        if d.gross_after.is_zero() {
+            return None;
+        }
+        if d.equity <= 0 {
+            return Some((d.dex, None));
+        }
+        let equity = U256::from(d.equity.unsigned_abs());
+        (d.gross_after * U256::from(100u64) > equity * cap_2dp)
+            .then(|| (d.dex, Some(d.gross_after * U256::from(100u64) / equity)))
+    })
 }
 
 /// The last segment of the rule a cap refuses under when the total is unknown
@@ -837,7 +873,41 @@ pub fn perp_leverage(m: &GlobalMandate, f: &GlobalFacts<'_>) -> Option<Denial> {
             "make the order smaller, cancel resting orders, or add funds to the trading account",
         ));
     }
-    None
+    // Each dex on its own too: gross over total equity alone could hide one
+    // dex far above the limit. The words are the account's own.
+    match dex_over_cap(&facts.per_dex, cap_2dp) {
+        None => None,
+        Some((dex, None)) => {
+            tracing::info!(
+                dex,
+                block = facts.block,
+                "perp leverage: a dex has exposure and no value"
+            );
+            Some(deny(
+                &format!("{PERP_DEX_RULE}.equity_non_positive"),
+                format!(
+                    "Your Hyperliquid account has no value left to measure leverage against, so Orbit can't open or add to perp positions. {EXITS}"
+                ),
+                "add funds to the trading account or reduce your positions",
+            ))
+        }
+        Some((dex, Some(ratio))) => {
+            tracing::info!(
+                dex,
+                block = facts.block,
+                "perp leverage over the limit on one dex"
+            );
+            Some(deny(
+                PERP_DEX_RULE,
+                format!(
+                    "This order would put this Safe's Hyperliquid leverage at {}×; {limit} is {}×. {EXITS}",
+                    crate::portfolio::humanize_u256(ratio, 2),
+                    crate::portfolio::humanize_u256(cap_2dp, 2),
+                ),
+                "make the order smaller, cancel resting orders, or add funds to the trading account",
+            ))
+        }
+    }
 }
 
 /// Rule 5: chain allocation: chain NAV ÷ global NAV, on increases on that
@@ -1125,6 +1195,7 @@ above_daily = "200"
     fn perp(gross_cents: u64, equity_cents: i128, isolated: bool) -> PerpFacts {
         PerpFacts {
             isolation_requested_at: 0,
+            per_dex: vec![],
             gross_after: U256::from(gross_cents) * U256::from(10_000u64),
             equity: equity_cents * 10_000,
             block: 100,
@@ -1776,6 +1847,9 @@ above_daily = "200"
     }
 }
 
+#[cfg(test)]
+#[path = "global_eval_per_dex_test.rs"]
+mod per_dex_tests;
 #[cfg(test)]
 #[path = "global_eval_perp_words_test.rs"]
 mod perp_words_tests;

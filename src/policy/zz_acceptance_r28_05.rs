@@ -43,6 +43,7 @@ fn perp(gross_usdc: u64, equity_usdc: i128, isolated: bool) -> PerpFacts {
         block: 100,
         isolated,
         isolation_requested_at: 0,
+        per_dex: vec![],
     }
 }
 fn mandate(extra: &str) -> GlobalMandate {

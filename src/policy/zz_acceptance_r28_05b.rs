@@ -37,6 +37,7 @@ fn ok_facts(isolated: bool) -> Option<Result<PerpFacts, String>> {
         block: 100,
         isolated,
         isolation_requested_at: 0,
+        per_dex: vec![],
     }))
 }
 
