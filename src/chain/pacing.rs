@@ -145,11 +145,28 @@ struct State {
 /// One endpoint's pace.
 pub struct Bucket {
     state: Mutex<State>,
+    /// The endpoint as logs may name it ([`endpoint_label`]): never its key.
+    label: String,
+}
+
+/// The endpoint as a log line may name it: its redacted name ([`crate::redact::url`]) and a short
+/// tag (16 bits of a hash of its key) that tells two endpoints with the same redacted name apart
+/// without revealing anything of the key.
+fn endpoint_label(url: &str) -> String {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    endpoint_key(url).hash(&mut h);
+    format!("{}#{:04x}", crate::redact::url(url), h.finish() & 0xffff)
 }
 
 impl Bucket {
     fn new(configured: Option<f64>) -> Self {
+        Self::labelled(configured, "endpoint".into())
+    }
+
+    fn labelled(configured: Option<f64>, label: String) -> Self {
         Self {
+            label,
             state: Mutex::new(State {
                 configured,
                 current: configured.unwrap_or(0.0),
@@ -189,8 +206,10 @@ impl Bucket {
     }
 
     /// Waits for this caller's turn: one slot for a single request; a batch of n is spaced n - 1
-    /// empty slots from its neighbours on each side.
-    pub async fn acquire(&self, slots: usize) {
+    /// empty slots from its neighbours on each side. Returns how long it waited, and logs it (at
+    /// debug, target `orbit_mcp::chain::pacing`) with the endpoint's label ([`endpoint_label`]),
+    /// so the requests and the time spent waiting per endpoint can be counted.
+    pub async fn acquire(&self, slots: usize) -> Duration {
         let wait = {
             let mut s = self.lock();
             let now = Instant::now();
@@ -213,9 +232,16 @@ impl Bucket {
             }
             start.saturating_duration_since(now)
         };
+        tracing::debug!(
+            endpoint = %self.label,
+            requests = slots,
+            waited_us = wait.as_micros() as u64,
+            "rpc request paced"
+        );
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
         }
+        wait
     }
 
     /// The endpoint said "too many requests": slow down, and hold every caller until its
@@ -252,7 +278,7 @@ pub fn bucket(url: &str) -> Arc<Bucket> {
     let key = endpoint_key(url);
     let mut map = BUCKETS.lock().unwrap_or_else(|e| e.into_inner());
     map.entry(key)
-        .or_insert_with(|| Arc::new(Bucket::new(default_rate(url))))
+        .or_insert_with(|| Arc::new(Bucket::labelled(default_rate(url), endpoint_label(url))))
         .clone()
 }
 
@@ -710,7 +736,7 @@ pub fn pace_provider(
 
 /// For a plain JSON-RPC POST made outside alloy: waits for `url`'s slot.
 pub async fn wait_turn(url: &str) {
-    bucket(url).acquire(1).await;
+    let _ = bucket(url).acquire(1).await;
 }
 
 /// For a plain JSON-RPC POST made outside alloy: the endpoint said "too many requests".

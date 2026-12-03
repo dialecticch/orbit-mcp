@@ -713,3 +713,17 @@ async fn a_retry_after_past_the_budget_returns_the_answer_at_once() {
     );
     assert_eq!(stub.lock().unwrap().arrivals.len(), 1);
 }
+
+#[test]
+fn an_endpoint_label_never_carries_its_key_and_tells_endpoints_apart() {
+    let a = endpoint_label("https://rpc.example.com/v2/k3y-s3cr3t-0123456789abcdef");
+    let b = endpoint_label("https://rpc.example.com/v2/other-s3cr3t-0123456789abcd");
+    assert!(!a.contains("k3y-s3cr3t"), "{a}");
+    assert!(!b.contains("other-s3cr3t"), "{b}");
+    assert_ne!(a, b);
+    assert_eq!(
+        a,
+        endpoint_label("https://rpc.example.com/v2/k3y-s3cr3t-0123456789abcdef/"),
+        "stable for one endpoint"
+    );
+}
