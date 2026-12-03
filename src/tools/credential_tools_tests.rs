@@ -503,3 +503,59 @@ fn a_residence_answer_is_an_error_with_the_link_and_not_a_stop() {
     assert!(residence_error(&answer).is_none());
     assert!(report.error_data().is_none());
 }
+
+/// A residence answer from the key service, as the agent receives it from acquire_credential:
+/// through the real mint path and the tool-call exit's scrub, the link is whole in `data.link`,
+/// in `data.owner_words` and in the error message.
+#[cfg(feature = "write")]
+#[tokio::test]
+async fn the_residence_link_survives_the_tool_exit_scrub() {
+    const LINK: &str = "https://feed.dialectic.com/residence/rt_KEYEXIT234";
+    let app = axum::Router::new().route(
+        "/v1/register",
+        axum::routing::post(|| async {
+            (
+                axum::http::StatusCode::FORBIDDEN,
+                axum::Json(serde_json::json!({
+                    "error": "residence_check_needed",
+                    "link": LINK,
+                    "ticket": "rt_KEYEXIT234",
+                    "expires_in_s": 900,
+                })),
+            )
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::credentials::CredentialStore::new(dir.path().join("credentials"));
+    let signer = alloy::signers::local::PrivateKeySigner::random();
+    let safe = identity().expected_safe;
+    let report = crate::install_mint::buy(
+        &reqwest::Client::new(),
+        &url,
+        safe,
+        8453,
+        &signer,
+        &store,
+        1_763_700_000,
+        crate::install_mint::Context {
+            package_id: "package access",
+            curator: "dialectic",
+            chain: "base",
+            safe: Some(safe),
+        },
+        dir.path(),
+    )
+    .await;
+    let answer = access_answer(&identity(), &report, false).unwrap_err();
+    let err = residence_error(&answer).expect("a residence error");
+    let err = crate::tools::scrub_tool_outcome(Err(err)).unwrap_err();
+    let data = err.data.clone().unwrap();
+    assert_eq!(data["code"], crate::residence::NEEDED, "{data}");
+    assert_eq!(data["link"], LINK, "{data}");
+    assert_eq!(data["owner_words"], crate::residence::owner_words(LINK));
+    assert_eq!(err.message, crate::residence::owner_words(LINK));
+    assert!(!data.to_string().contains("[endpoint]"), "{data}");
+}

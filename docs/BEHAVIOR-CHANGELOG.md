@@ -10,6 +10,11 @@ RC30 and then resumed at RC36; rc.31 through rc.35 are described in the release
 notes on their own tags, not here. Read an absence as "look at the tag", never
 as "nothing changed".
 
+## Unreleased
+
+- The link to confirm your country now shows in full; in 0.1.13 it showed as [endpoint].
+- For agents: a residence answer's `data.link`, the link in `data.owner_words` and in the error message now arrive whole (`https://feed.dialectic.com/residence/rt_…`), from every tool and on the owner page; in 0.1.13 they read `[endpoint]`. Only that exact page with a well-formed ticket is shown; any other link is still scrubbed.
+
 ## 0.1.13 (2026-12-03)
 
 - If your agent runs on a computer in the US but you don't live there, Orbit gives you a link to confirm your country. Open it on your own phone or computer; once you've confirmed, ask your agent to carry on. An access code that Orbit couldn't check is now kept instead of being called invalid; only a code the catalog says is invalid is asked for again.

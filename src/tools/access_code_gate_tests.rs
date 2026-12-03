@@ -1093,8 +1093,8 @@ async fn earlier_text_install_gets_no_terms_hint_after_upgrade() {
     );
 }
 
-/// record_access_code on a residence answer: an error whose data carries the
-/// code, the feed link verbatim, the approved sentence and `next`; nothing is
+/// record_access_code on a residence answer, as the agent receives it (after the
+/// tool-call exit's scrub): an error whose data carries the code, the feed link verbatim, the approved sentence and `next`; nothing is
 /// recorded (no code, no Terms) and the ticket is kept. Pending says the same,
 /// and the accepted retry records the code.
 #[tokio::test]
@@ -1119,9 +1119,11 @@ async fn a_residence_answer_is_an_error_with_the_link_to_relay() {
         (pending, "residence_check_pending"),
     ] {
         *mode.lock().unwrap() = (403, body);
-        let err = call().await.unwrap_err();
+        // As the agent receives it: through the tool-call exit's real scrub.
+        let err = crate::tools::scrub_tool_outcome(call().await).unwrap_err();
         let data = err.data.clone().unwrap();
         assert_eq!(data["code"], code, "{data}");
+        assert!(!data.to_string().contains("[endpoint]"), "{data}");
         assert_eq!(data["link"], LINK);
         assert_eq!(
             data["owner_words"],

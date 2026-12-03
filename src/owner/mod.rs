@@ -3960,8 +3960,15 @@ async fn console_call(
     let input = body
         .map(|Json(v)| v)
         .unwrap_or_else(|| serde_json::json!({}));
-    match crate::heap_future::on_heap(|| console::console_dispatch(service, resolved, input)).await
-    {
+    console_response(
+        crate::heap_future::on_heap(|| console::console_dispatch(service, resolved, input)).await,
+    )
+}
+
+/// The console route's answer for one outcome: a refusal keeps its message and data, with the
+/// status its code names.
+fn console_response(outcome: console::ConsoleOutcome) -> axum::response::Response {
+    match outcome {
         console::ConsoleOutcome::Ok(v) => Json(v).into_response(),
         console::ConsoleOutcome::Refused {
             code,
@@ -8019,5 +8026,98 @@ mod ov_server2_tests {
             }
         }
         assert!(no_connection_envelope("mainnet", true, true).is_none());
+    }
+}
+
+/// The access-key step on the owner page: a residence answer from the key service, through the
+/// real mint path, the console's refusal and the page's answer scrub, keeps its link whole.
+#[cfg(all(test, feature = "write"))]
+mod residence_link_page_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_residence_link_survives_the_console_scrub() {
+        use tower::ServiceExt as _;
+        const LINK: &str = "https://feed.dialectic.com/residence/rt_CONSOLE234";
+        let app = Router::new().route(
+            "/v1/register",
+            axum::routing::post(|| async {
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "error": "residence_check_needed",
+                        "link": LINK,
+                        "ticket": "rt_CONSOLE234",
+                        "expires_in_s": 900,
+                    })),
+                )
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::credentials::CredentialStore::new(dir.path().join("credentials"));
+        let signer = alloy::signers::local::PrivateKeySigner::random();
+        let identity = crate::watchdog_settings::Identity {
+            safe: "base-safe".into(),
+            expected_safe: alloy::primitives::Address::repeat_byte(0x11),
+            expected_chain_id: 8453,
+        };
+        let safe = identity.expected_safe;
+        let report = crate::install_mint::buy(
+            &reqwest::Client::new(),
+            &url,
+            safe,
+            8453,
+            &signer,
+            &store,
+            1_763_700_000,
+            crate::install_mint::Context {
+                package_id: "package access",
+                curator: "dialectic",
+                chain: "base",
+                safe: Some(safe),
+            },
+            dir.path(),
+        )
+        .await;
+        let answer =
+            crate::tools::credential_tools::access_answer(&identity, &report, false).unwrap_err();
+        let err = crate::tools::credential_tools::residence_error(&answer).expect("an error");
+        let outcome = console::unwrap_result(Err(err));
+        // The page's own answer path: the console's response, then the answer scrub.
+        let page = Router::new()
+            .route(
+                "/answer",
+                axum::routing::post(move || {
+                    let outcome = outcome.clone();
+                    async move { console_response(outcome) }
+                }),
+            )
+            .layer(axum::middleware::from_fn(scrub_json_body));
+        let resp = page
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/answer")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(resp.status().is_client_error(), "{}", resp.status());
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["data"]["code"], crate::residence::NEEDED, "{v}");
+        assert_eq!(v["data"]["link"], LINK, "{v}");
+        assert_eq!(
+            v["data"]["owner_words"],
+            crate::residence::owner_words(LINK)
+        );
+        assert_eq!(v["error"], crate::residence::owner_words(LINK));
+        assert!(!v.to_string().contains("[endpoint]"), "{v}");
     }
 }

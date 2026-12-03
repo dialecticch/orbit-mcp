@@ -355,6 +355,56 @@ mod tests {
         );
     }
 
+    /// Through the real router and its answer scrub, the residence link reaches the owner page
+    /// whole, in `link` and in the sentence.
+    #[tokio::test]
+    async fn the_residence_link_survives_the_page_scrub() {
+        use tower::ServiceExt as _;
+        const LINK: &str = "https://feed.dialectic.com/residence/rt_PAGEEXIT23";
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings: crate::settings::Settings =
+            toml::from_str("[packages]\nprivate_beta = true\n").unwrap();
+        settings.state_dir = Some(dir.path().to_path_buf());
+        settings.packages.catalog_url = Some("https://feed.dialectic.com/v1/catalog".to_string());
+        crate::redact::register_settings(&settings);
+        let ctx = crate::setup::requirements::tests_support::offline_pipeline_ctx(&settings).await;
+        let state = super::super::AppState {
+            ctx: std::sync::Arc::new(std::sync::RwLock::new(ctx)),
+            service: None,
+            token: std::sync::Arc::new("t".into()),
+            guard: std::sync::Arc::new(super::super::GuardConfig {
+                hosts: vec!["127.0.0.1".into()],
+            }),
+            read_bucket: std::sync::Arc::new(super::super::RateBuckets::new(60, 60)),
+            sig_failures: std::sync::Arc::new(super::super::RateBuckets::new(60, 30)),
+        };
+        let url = serve(
+            403,
+            r#"{"error":"residence_check_needed","link":"https://feed.dialectic.com/residence/rt_PAGEEXIT23","ticket":"rt_PAGEEXIT23","expires_in_s":900}"#,
+        )
+        .await;
+        let rq = axum::http::Request::builder()
+            .method("POST")
+            .uri(ROUTE)
+            .header("host", "127.0.0.1:7777")
+            .header("origin", "http://127.0.0.1:7777")
+            .header("authorization", "Bearer t")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(r#"{"code":"ORB-7K2P-9QXM"}"#))
+            .unwrap();
+        let resp = crate::access_code::TEST_CHECK_ENDPOINT
+            .scope(url, super::super::router(state).oneshot(rq))
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["state"], "residence_check_needed", "{v}");
+        assert_eq!(v["link"], LINK, "{v}");
+        assert_eq!(v["message"], crate::residence::owner_words(LINK), "{v}");
+    }
+
     /// Through the real router: token, origin, body limit and
     /// unknown fields each answer with a plain `message`, never a code state.
     #[tokio::test]

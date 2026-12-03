@@ -282,7 +282,7 @@ fn parse_args<T: serde::de::DeserializeOwned + schemars::JsonSchema + 'static>(
 /// The tool's text content, parsed. Tools emit JSON as text (`json_pretty` /
 /// `to_string`); a tool that ever emits prose is surfaced as `{"text": …}`
 /// rather than dropped — the same rule `cli::call_tool` applies.
-fn unwrap_result(r: Result<CallToolResult, rmcp::ErrorData>) -> ConsoleOutcome {
+pub(super) fn unwrap_result(r: Result<CallToolResult, rmcp::ErrorData>) -> ConsoleOutcome {
     match r.map_err(crate::writes::nonce_slot::with_data) {
         Err(e) => ConsoleOutcome::Refused {
             code: e.code.0,

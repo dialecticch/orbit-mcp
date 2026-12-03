@@ -158,7 +158,11 @@ const LINK_TOKEN_MAX: usize = 256;
 /// `/c/<token>` (the hosted checkout page) or `/c/<token>/submit` (where the owner page sends the
 /// form). The token is letters, digits, `-` and `_` only. A query, a fragment, any other path,
 /// userinfo, an escape or anything after the link fails, and the text is scrubbed as usual.
+/// The owner's residence page ([`residence_link`]) is the one other link shown.
 fn shown_link_origin(core: &str) -> Option<usize> {
+    if residence_link(core) {
+        return Some(RESIDENCE_ORIGIN.len());
+    }
     let origin = origin_of(core)?;
     let rest = core
         .get(..origin.len())
@@ -173,6 +177,24 @@ fn shown_link_origin(core: &str) -> Option<usize> {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         && known::origin_shown(&origin))
     .then_some(origin.len())
+}
+
+/// The origin of the owner's residence page.
+const RESIDENCE_ORIGIN: &str = "https://feed.dialectic.com";
+
+/// Whether `core` is exactly the owner's residence page: `https://feed.dialectic.com/residence/`
+/// and a ticket (`rt_` then letters or digits, length-bounded), with no query, fragment, port,
+/// userinfo or anything after it. These are the rules Orbit relays the link under
+/// ([`crate::residence::is_feed_link`], [`crate::residence::is_ticket`]). It is safe to show: the
+/// host is Orbit's own curator feed, and the ticket is a single-use, short-lived token meant for
+/// the owner to open on their own device, not a credential. As for a billing link, only the origin
+/// is exempt from layer 1: a known secret further along the link still goes.
+fn residence_link(core: &str) -> bool {
+    crate::residence::LINK_PREFIX.starts_with(RESIDENCE_ORIGIN)
+        && crate::residence::is_feed_link(core)
+        && core
+            .strip_prefix(crate::residence::LINK_PREFIX)
+            .is_some_and(crate::residence::is_ticket)
 }
 
 /// Layer 1 from a config file's raw text, before it is even valid: a config
@@ -1697,5 +1719,126 @@ mod shown_origin_tests {
         super::register_shown_origin("http://billing.orbit-shown-b.example");
         let link = "http://billing.orbit-shown-b.example/c/tok";
         assert_eq!(url(link), super::ENDPOINT);
+    }
+}
+
+#[cfg(test)]
+mod residence_link_tests {
+    use super::{known_secrets, no_urls, scrub, url};
+
+    const LINK: &str = "https://feed.dialectic.com/residence/rt_ABC234xyz";
+
+    /// The live configuration: the curator feed and catalog at their built-in addresses.
+    fn live_settings() {
+        let mut settings: crate::settings::Settings = toml::from_str("").unwrap();
+        settings.packages.catalog_url = Some("https://feed.dialectic.com/v1/catalog".to_string());
+        super::register_settings(&settings);
+    }
+
+    /// The owner's residence link reaches the owner whole through every scrub, alone, in the
+    /// approved sentence, in prose and inside JSON.
+    #[test]
+    fn the_residence_link_is_kept_whole() {
+        live_settings();
+        for text in [
+            LINK.to_string(),
+            crate::residence::owner_words(LINK),
+            format!("({LINK})."),
+            format!("{{\"link\":\"{LINK}\"}}"),
+            // The longest link Orbit relays: 128 characters after `/residence/`.
+            format!(
+                "https://feed.dialectic.com/residence/rt_{}",
+                "A".repeat(125)
+            ),
+        ] {
+            for (name, f) in [
+                ("url", url as fn(&str) -> String),
+                ("scrub", scrub),
+                ("known_secrets", known_secrets),
+                ("no_urls", no_urls),
+            ] {
+                assert_eq!(f(&text), text, "{name}");
+            }
+        }
+    }
+
+    /// Only that exact page with a well-formed ticket is kept: another host, scheme, port, user
+    /// name, path, prefix, a query, a fragment or a ticket with other characters is scrubbed as
+    /// before.
+    #[test]
+    fn a_lookalike_residence_link_is_still_scrubbed() {
+        live_settings();
+        for bad in [
+            "https://feed.dialectic.com.evil.example/residence/rt_ABC234".to_string(),
+            "https://evil.example/residence/rt_ABC234".to_string(),
+            "https://evil.example/feed.dialectic.com/residence/rt_ABC234".to_string(),
+            "http://feed.dialectic.com/residence/rt_ABC234".to_string(),
+            "wss://feed.dialectic.com/residence/rt_ABC234".to_string(),
+            "https://feed.dialectic.com:444/residence/rt_ABC234".to_string(),
+            "https://user@feed.dialectic.com/residence/rt_ABC234".to_string(),
+            "https://user:pw@feed.dialectic.com/residence/rt_ABC234".to_string(),
+            "https://feed.dialectic.com@evil.example/residence/rt_ABC234".to_string(),
+            "https://FEED.dialectic.com/residence/rt_ABC234".to_string(),
+            "https://feed.dialectic.com/residence/rt_ABC234/more".to_string(),
+            "https://feed.dialectic.com/residence/rt_ABC234/".to_string(),
+            "https://feed.dialectic.com/residence/rt_ABC234?next=https://evil.example".to_string(),
+            "https://feed.dialectic.com/residence/rt_ABC234?x=1".to_string(),
+            "https://feed.dialectic.com/residence/rt_ABC234#frag".to_string(),
+            "https://feed.dialectic.com/residences/rt_ABC234".to_string(),
+            "https://feed.dialectic.com/r/rt_ABC234".to_string(),
+            "https://feed.dialectic.com/v1/residence/rt_ABC234".to_string(),
+            "https://feed.dialectic.com/residence/../sign/rt_ABC234".to_string(),
+            "https://feed.dialectic.com/residence/%2e%2e/rt_ABC234".to_string(),
+            "javascript:https://feed.dialectic.com/residence/rt_ABC234".to_string(),
+            "https://feed.dialectic.com/residence/".to_string(),
+            "https://feed.dialectic.com/residence/rt_".to_string(),
+            "https://feed.dialectic.com/residence/ABC234".to_string(),
+            "https://feed.dialectic.com/residence/xt_ABC234".to_string(),
+            "https://feed.dialectic.com/residence/rt_ab.c".to_string(),
+            "https://feed.dialectic.com/residence/rt_ab~c".to_string(),
+            "https://feed.dialectic.com/residence/rt_ab=c".to_string(),
+            "https://feed.dialectic.com/residence/rt_ab%2Fc".to_string(),
+            "https://feed.dialectic.com/residence/rt_ab-c".to_string(),
+            "https://feed.dialectic.com/residence/rt_ab_c".to_string(),
+            format!(
+                "https://feed.dialectic.com/residence/rt_{}",
+                "a".repeat(126)
+            ),
+            "feed.dialectic.com/residence/rt_ABC234".to_string(),
+        ] {
+            for (name, f) in [("url", url as fn(&str) -> String), ("no_urls", no_urls)] {
+                let out = f(&bad);
+                assert_ne!(out, bad, "{name}: kept {bad}");
+                assert!(
+                    !out.contains("/residence/") && !out.contains("evil"),
+                    "{name}: {bad} -> {out}"
+                );
+            }
+        }
+    }
+
+    /// An unrelated endpoint beside the link is scrubbed while the link stays.
+    #[test]
+    fn other_endpoints_beside_the_residence_link_are_scrubbed() {
+        live_settings();
+        super::register_endpoint(
+            "https://rpc.orbit-residence-node.example/v2/abcdefKEY0123456789",
+            Some("your Base endpoint"),
+        );
+        let text = format!(
+            "{LINK} via https://rpc.orbit-residence-node.example/v2/abcdefKEY0123456789 and https://other.example/x"
+        );
+        let out = url(&text);
+        assert!(out.starts_with(LINK), "{out}");
+        assert!(
+            !out.contains("orbit-residence-node")
+                && !out.contains("abcdefKEY")
+                && !out.contains("other.example"),
+            "{out}"
+        );
+        // A known secret riding on the residence page still goes.
+        let ridden = "https://feed.dialectic.com/residence/rt_abcdefKEY0123456789";
+        assert!(!known_secrets(ridden).contains("abcdefKEY"));
+        assert!(!url(ridden).contains("abcdefKEY"));
     }
 }
