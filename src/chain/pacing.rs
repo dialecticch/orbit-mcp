@@ -2,7 +2,8 @@
 //! what Orbit does when an endpoint says "too many requests".
 //!
 //! - Reactive by default: an endpoint has no cap, so a healthy endpoint is never waited for, until
-//!   it answers "too many requests". From then on its requests are spaced at a cap (evenly spaced
+//!   it answers "too many requests" (a loopback endpoint, an anvil fork or a test stand-in, is
+//!   never capped unless configured). From then on its requests are spaced at a cap (evenly spaced
 //!   slots, so concurrent callers such as a `join_all` of status reads never burst past it; a batch
 //!   takes one slot per request in it).
 //! - "Too many requests" is HTTP 429, or a JSON-RPC error that means the same (see
@@ -140,6 +141,9 @@ struct State {
     cap: Option<f64>,
     /// When this endpoint last said "too many requests".
     last_limited: Option<Instant>,
+    /// Whether "too many requests" caps this endpoint when no cap is configured: every endpoint
+    /// but a loopback one (an anvil fork or a test stand-in, which never rate-limits in use).
+    reactive: bool,
     /// When the next slot opens.
     next_slot: Instant,
     /// No slot opens before this (the endpoint's `Retry-After`).
@@ -168,16 +172,17 @@ fn endpoint_label(url: &str) -> String {
 impl Bucket {
     #[cfg(test)]
     fn new(configured: Option<f64>) -> Self {
-        Self::labelled(configured, "endpoint".into())
+        Self::labelled(configured, "endpoint".into(), true)
     }
 
-    fn labelled(configured: Option<f64>, label: String) -> Self {
+    fn labelled(configured: Option<f64>, label: String, reactive: bool) -> Self {
         Self {
             label,
             state: Mutex::new(State {
                 configured,
                 cap: configured,
                 last_limited: None,
+                reactive,
                 next_slot: Instant::now(),
                 blocked_until: None,
                 rate_limited: 0,
@@ -257,9 +262,11 @@ impl Bucket {
     pub fn on_rate_limited(&self, retry_after: Option<Duration>) {
         let mut s = self.lock();
         s.rate_limited += 1;
-        let ceiling = s.configured.unwrap_or(BUSY_MAX_REQUESTS_PER_SECOND);
-        s.cap = Some((s.cap.unwrap_or(ceiling) / 2.0).max(ceiling * FLOOR_SHARE));
-        s.last_limited = Some(Instant::now());
+        if s.configured.is_some() || s.reactive {
+            let ceiling = s.configured.unwrap_or(BUSY_MAX_REQUESTS_PER_SECOND);
+            s.cap = Some((s.cap.unwrap_or(ceiling) / 2.0).max(ceiling * FLOOR_SHARE));
+            s.last_limited = Some(Instant::now());
+        }
         if let Some(d) = retry_after
             && let Some(until) = Instant::now().checked_add(d.min(MAX_SHARED_HOLD))
         {
@@ -294,8 +301,20 @@ pub fn bucket(url: &str) -> Arc<Bucket> {
     let key = endpoint_key(url);
     let mut map = BUCKETS.lock().unwrap_or_else(|e| e.into_inner());
     map.entry(key)
-        .or_insert_with(|| Arc::new(Bucket::labelled(default_rate(url), endpoint_label(url))))
+        .or_insert_with(|| {
+            Arc::new(Bucket::labelled(
+                default_rate(url),
+                endpoint_label(url),
+                !crate::chain::endpoint_is_local(url),
+            ))
+        })
         .clone()
+}
+
+/// Lets a test stand-in on loopback be capped after "too many requests", as a remote endpoint is.
+#[cfg(test)]
+pub(crate) fn make_reactive(url: &str) {
+    bucket(url).lock().reactive = true;
 }
 
 /// Sets `url`'s hard cap: `Some(rate)` requests a second, or `None` for its `[rpc_pacing]` entry or

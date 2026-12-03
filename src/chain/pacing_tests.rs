@@ -236,6 +236,7 @@ async fn an_endpoint_that_said_too_many_requests_is_capped() {
         ..Stub::default()
     })
     .await;
+    make_reactive(&url);
     let p = provider(&url);
     assert_eq!(p.get_block_number().await.unwrap(), 16);
     // Capped at half the ceiling, stepped up once by the answer to the retry.
@@ -865,4 +866,17 @@ fn an_endpoint_label_never_carries_its_key_and_tells_endpoints_apart() {
         endpoint_label("https://rpc.example.com/v2/k3y-s3cr3t-0123456789abcdef/"),
         "stable for one endpoint"
     );
+}
+
+#[tokio::test]
+async fn a_loopback_endpoint_is_not_capped_by_a_429_unless_configured() {
+    let (url, stub) = serve(Stub {
+        busy_for: 1,
+        ..Stub::default()
+    })
+    .await;
+    assert_eq!(provider(&url).get_block_number().await.unwrap(), 16);
+    assert_eq!(stub.lock().unwrap().refused, 1);
+    assert_eq!(bucket(&url).current_rate(), None);
+    assert_eq!(bucket(&url).rate_limited_count(), 1);
 }
