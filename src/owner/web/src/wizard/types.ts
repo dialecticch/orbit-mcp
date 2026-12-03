@@ -142,6 +142,16 @@ export function activeIndex(s: WizardState): number {
   return s.stages.findIndex((st) => st.id === s.current_stage_id);
 }
 
+/// The stage whose screen the page shows: Orbit's cursor, unless that stage is skipped (a skipped stage has no screen). Then the
+/// next stage that isn't done or skipped, so a cursor resting on a skip under a flaky connection never leaves the page without a
+/// way forward. The step bar keeps Orbit's cursor.
+export function shownIndex(s: WizardState): number {
+  const i = activeIndex(s);
+  if (i < 0 || s.stages[i].status.kind !== "skipped") return i;
+  const next = s.stages.findIndex((st, j) => j > i && st.status.kind !== "done" && st.status.kind !== "skipped");
+  return next >= 0 ? next : i;
+}
+
 /// A stage is shown as a sign prompt when it needs an owner signature AND is
 /// the one being waited on. Both halves matter: authority alone would render
 /// prompts for stages that are already done on an adopted Safe.

@@ -66,6 +66,8 @@ export const SETUP_ROUTE_WAIT_MS=20_000;
 export {UPDATE_WAITING};
 /** How often, and how many times, preparation asks again while the packages install. */
 export const INSTALL_RETRY_MS=3000,INSTALL_TRIES=40;
+/** module_creation_unverified with retry:true (a passing connection fault): tried again by itself this often, at most this many times. */
+export const UNCHECKED_RETRY_MS=5000,UNCHECKED_TRIES=4;
 /** The review can't go on as it is: the wallet moved past it (rejected in the Safe app, or another
  *  transaction took its place), or settings changed after it was sent. One "Prepare again" is offered. */
 export function canPrepareAgain(status:Pick<ReviewedBatchStatus,'execution_status'|'superseded'>|null,keptWords:string|null):boolean{
@@ -151,6 +153,9 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  // The run's own stop card says the same thing and has its own Try again; this card's earlier answer never
  // comes back under the next try.
  useEffect(()=>{if(live.stopped)setUnchecked(null);},[live.stopped]);
+ // Orbit says trying again can help: the page does so by itself a few times; after that the card's Try again stays.
+ const uncheckedTries=useRef(0);
+ useEffect(()=>{if(!unchecked?.retry||currentId||live.stopped||uncheckedTries.current>=UNCHECKED_TRIES)return;const t=setTimeout(()=>{uncheckedTries.current++;void prepare();},UNCHECKED_RETRY_MS);return()=>clearTimeout(t);},[unchecked,currentId,live.stopped]); // eslint-disable-line react-hooks/exhaustive-deps
  // Orbit's words when the waiting update can't be replaced (no retry from here).
  const [keptWords,setKeptWords]=useState<string|null>(null);
  useEffect(()=>{if(currentId)setKeptWords(null);},[currentId]);const installStarted=useRef(false);
@@ -311,6 +316,10 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  });
  // The batch is generated on arrival, execution is re-checked by itself while owners sign, and local activation runs as soon as execution is verified. Sending and downloading stay explicit.
  const autoPrepared=useRef<string|null>(null),autoFinalized=useRef<string|null>(null),verifiedFor=useRef<string|null>(null);
+ // A stopped run that clears (its own Try again, or Orbit moving on) starts preparing afresh; otherwise "Preparing your setup."
+ // would show with nothing running, since the one automatic prepare for this setup was already used.
+ const wasStopped=useRef(false);
+ useEffect(()=>{if(live.stopped){wasStopped.current=true;return;}if(wasStopped.current){wasStopped.current=false;autoPrepared.current=null;uncheckedTries.current=0;}},[live.stopped]);
  const askWait=!currentId&&(waitNeeded||(live.readiness?.module_wait?.chosen_seconds===null&&!waitSaved));
  // Preparing needs nothing from the owner (packages install and the setup is put together on this computer;
  // nothing is sent or paid), so it starts by itself and shows as a running list. Any trouble, or a run that can't start

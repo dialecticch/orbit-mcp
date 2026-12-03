@@ -48,7 +48,7 @@ import type { ServedPresets } from "./presets";
 import type { PaymentMode } from "./types";
 
 import type { ServiceFault, Stage, WizardState } from "./types";
-import { activeIndex, asServiceFault, isSignPrompt, serviceFault } from "./types";
+import { asServiceFault, isSignPrompt, serviceFault, shownIndex } from "./types";
 
 
 /// Which screen a stage gets, as a pure function, exported for test.
@@ -1468,7 +1468,7 @@ export function RailView({
   requiresSetupPlan?: boolean;
 }) {
   const stages = state?.stages ?? [];
-  const idx = state ? activeIndex(state) : -1;
+  const idx = state ? shownIndex(state) : -1;
   const active = idx >= 0 ? stages[idx] : undefined;
   // Welcome is shown only on a rail with nothing
   // behind it; a returning user lands on their stop, never on a start screen

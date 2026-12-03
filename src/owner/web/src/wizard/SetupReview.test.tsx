@@ -503,3 +503,65 @@ it('a prepared update waiting for approval says so plainly, with no Prepare revi
   expect(JSON.stringify(view.toJSON())).not.toContain(UPDATE_WAITING);
  }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
 });
+
+// Under a flaky connection Orbit answers module_creation_unverified with retry:true. The page tries again by itself (a few times,
+// then leaves Try again), and once a stopped run clears it prepares again rather than showing "Running…" with nothing running.
+describe('an unchecked setup is tried again',()=>{
+ const id=actual.body.reviewed_batch;
+ const destination={safe:id.safe,chain:'base',chainId:8453,address:id.expected_safe};
+ const saved={identity:id,json:JSON.stringify(actual.body.tx_builder_json),body:{...actual.body}} as unknown as SetupArtifact;
+ const unchecked=(retry:boolean)=>Object.assign(new Error('could not check'),{status:400,data:{code:'module_creation_unverified',retry}});
+ const mount=async(live:LiveSetupContext,recoverBatch:ReturnType<typeof vi.fn>)=>{let view!:ReactTestRenderer;await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={null} live={live} transport={{recoverBatch} as unknown as ScopedSetupTransport} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});return view;};
+ const generates=()=>vi.mocked(consoleCallRaw).mock.calls.filter(c=>c[0]==='generate_onboarding_batch').length;
+ it('retries a retry:true refusal by itself, and stops after a few tries',async()=>{
+  vi.useFakeTimers();vi.stubGlobal('sessionStorage',{getItem:()=>null});
+  vi.mocked(consoleCallRaw).mockReset().mockRejectedValue(unchecked(true));
+  const recoverBatch=vi.fn().mockResolvedValue(null);
+  const live={readiness:{can_generate:true},backToPackages:vi.fn(),recheck:vi.fn()} as unknown as LiveSetupContext;
+  let view!:ReactTestRenderer;
+  try{
+   view=await mount(live,recoverBatch);
+   expect(generates()).toBe(1);
+   expect(JSON.stringify(view.toJSON())).toContain('Orbit couldn’t check your setup safely just now');
+   for(let i=0;i<20;i++)await act(async()=>{await vi.advanceTimersByTimeAsync(10_000);});
+   const tries=generates();
+   expect(tries).toBeGreaterThan(1);
+   expect(tries).toBeLessThanOrEqual(6);
+   expect(view.root.findAllByType('button').some(b=>b.children.join('')==='Try again')).toBe(true);
+  }finally{await act(async()=>view?.unmount());vi.useRealTimers();vi.unstubAllGlobals();}
+ });
+ it('does not retry by itself when Orbit says retrying can’t help',async()=>{
+  vi.useFakeTimers();vi.stubGlobal('sessionStorage',{getItem:()=>null});
+  vi.mocked(consoleCallRaw).mockReset().mockRejectedValue(unchecked(false));
+  const live={readiness:{can_generate:true},backToPackages:vi.fn(),recheck:vi.fn()} as unknown as LiveSetupContext;
+  let view!:ReactTestRenderer;
+  try{
+   view=await mount(live,vi.fn().mockResolvedValue(null));
+   for(let i=0;i<10;i++)await act(async()=>{await vi.advanceTimersByTimeAsync(10_000);});
+   expect(generates()).toBe(1);
+  }finally{await act(async()=>view?.unmount());vi.useRealTimers();vi.unstubAllGlobals();}
+ });
+ it('prepares again once a stopped run clears',async()=>{
+  vi.stubGlobal('sessionStorage',{getItem:()=>null});
+  vi.mocked(consoleCallRaw).mockReset().mockRejectedValue(unchecked(false));
+  const recoverBatch=vi.fn().mockResolvedValue(null);
+  const base={readiness:{can_generate:true},backToPackages:vi.fn(),recheck:vi.fn()};
+  let view!:ReactTestRenderer;
+  try{
+   view=await mount(base as unknown as LiveSetupContext,recoverBatch);
+   expect(generates()).toBe(1);
+   const rerender=async(live:object)=>act(async()=>{view.update(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={null} live={live as unknown as LiveSetupContext} transport={{recoverBatch} as unknown as ScopedSetupTransport} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+   await rerender({...base,stopped:true});
+   await rerender({...base,stopped:false});
+   for(let i=0;i<6;i++)await act(async()=>{await Promise.resolve();});
+   // A fresh try runs, so "Preparing your setup." is never shown with nothing running.
+   expect(generates()).toBe(2);
+   // Saved setup found on the next clear: the page moves on.
+   recoverBatch.mockResolvedValue(saved);
+   await rerender({...base,stopped:true});
+   await rerender({...base,stopped:false});
+   for(let i=0;i<6;i++)await act(async()=>{await Promise.resolve();});
+   expect(JSON.stringify(view.toJSON())).not.toContain('Preparing your setup.');
+  }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
+ });
+});
