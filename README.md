@@ -2,7 +2,7 @@
 
 An MCP server for agentic DeFi: your AI agent uses DeFi from a Safe wallet you own, inside limits you sign.
 
-[![Release](https://img.shields.io/static/v1?label=release&message=0.1.12&color=3b4a5a)](https://github.com/dialecticch/homebrew-orbit/releases)
+[![Release](https://img.shields.io/static/v1?label=release&message=0.1.13&color=3b4a5a)](https://github.com/dialecticch/homebrew-orbit/releases)
 [![License: BSL 1.1](https://img.shields.io/badge/license-BSL%201.1-3b4a5a)](LICENSE)
 [![Platforms: macOS arm64, Linux x86_64](https://img.shields.io/badge/platforms-macOS%20arm64%20%7C%20Linux%20x86__64-3b4a5a)](docs/INSTALL.md)
 [![Docs](https://img.shields.io/badge/docs-docs.orbit.dialectic.com-3b4a5a)](https://docs.orbit.dialectic.com/latest/)
