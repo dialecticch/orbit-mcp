@@ -166,6 +166,7 @@ fn endpoint_label(url: &str) -> String {
 }
 
 impl Bucket {
+    #[cfg(test)]
     fn new(configured: Option<f64>) -> Self {
         Self::labelled(configured, "endpoint".into())
     }
