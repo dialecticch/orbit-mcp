@@ -59,7 +59,7 @@ latest stable version. Each one is listed, marked as a prerelease, on the
 Download the one you want into a folder of its own:
 
 ```sh
-TAG=v0.1.13   # the release tag you want to try
+TAG=v0.1.14   # the release tag you want to try
 mkdir -p ~/orbit-rc && cd ~/orbit-rc
 curl -fLO "https://github.com/dialecticch/homebrew-orbit/releases/download/${TAG}/orbit-mcp-aarch64-apple-darwin.tar.xz"
 curl -fLO "https://github.com/dialecticch/homebrew-orbit/releases/download/${TAG}/SHA256SUMS"

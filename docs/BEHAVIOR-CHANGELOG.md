@@ -10,7 +10,7 @@ RC30 and then resumed at RC36; rc.31 through rc.35 are described in the release
 notes on their own tags, not here. Read an absence as "look at the tag", never
 as "nothing changed".
 
-## Unreleased
+## 0.1.14 (2026-12-03)
 
 - The link to confirm your country now shows in full; in 0.1.13 it showed as [endpoint].
 - For agents: a residence answer's `data.link`, the link in `data.owner_words` and in the error message now arrive whole (`https://feed.dialectic.com/residence/rt_…`), from every tool and on the owner page; in 0.1.13 they read `[endpoint]`. Only that exact page with a well-formed ticket is shown; any other link is still scrubbed.
