@@ -73,6 +73,25 @@ describe('observed funding and protection',()=>{
   // A protection block for another chain is still not this Safe's evidence.
   expect(protectionReady(scope,{...status(),protection:{...status().protection!,chain:'mainnet'}},protection())).toBe(false);
  });
+ /*
+  * Orbit's own `sufficient` (the guardian can pay for one pause) decides, not the full reserve floor: under the floor Orbit only
+  * advises a top-up and protection stays on, and the protection plan answers already_funded, so nothing would ever lift it.
+  */
+ it('a guardian just under its reserve floor proceeds when Orbit says it is sufficient',()=>{
+  const below={...status(),protection:{...status().protection!,guardian:{address:address('3'),balance_base_units:'752302552500000',floor_base_units:'754605105000000',sufficient:true,low:false,reserve_advisory:'Your guardian can still pay for a pause, but its gas is below the usual reserve. A small top-up is advised; protection stays on.'}}} as OnboardingStatus;
+  const observed=(p:ProtectionRead)=>{p.settings.onchain.guardian.native_balance_wei={status:'observed',value:'752302552500000',reason:null};return p;};
+  expect(protectionReady(scope,below,observed(protection()))).toBe(true);
+  expect(setupReady(scope,below,identity,review(),funding,observed(protection()))).toBe(true);
+  // The watchdog and an observed guardian balance still decide.
+  const q=observed(protection());q.watchdog.cycle=null;
+  expect(protectionReady(scope,below,q)).toBe(false);
+  const unread=protection();unread.settings.onchain.guardian.native_balance_wei={status:'unknown',value:null,reason:'rpc'};
+  expect(protectionReady(scope,below,unread)).toBe(false);
+ });
+ it('a guardian Orbit calls insufficient never proceeds, even at its floor',()=>{
+  const short={...status(),protection:{...status().protection!,guardian:{address:address('3'),balance_base_units:'20',floor_base_units:'10',sufficient:false}}} as OnboardingStatus;
+  expect(protectionReady(scope,short,protection())).toBe(false);
+ });
  it('requires a funded guardian and live applied watchdog covering this exact module',()=>{for(const alter of [(p:ProtectionRead)=>p.watchdog.healthy=false,(p:ProtectionRead)=>p.watchdog.application='unverified',(p:ProtectionRead)=>p.watchdog.process='unknown',(p:ProtectionRead)=>p.watchdog.cycle=null,(p:ProtectionRead)=>p.watchdog.covered_safes=[],(p:ProtectionRead)=>p.watchdog.covered_safes[0].module=address('9'),(p:ProtectionRead)=>p.watchdog.scope.safe=target.address,(p:ProtectionRead)=>p.settings.onchain.guardian.native_balance_wei={status:'observed',value:'9',reason:null}]){const p=protection();alter(p);expect(protectionReady(scope,status(),p)).toBe(false);}expect(protectionReady(scope,status(),protection())).toBe(true);});
  it('validates exact plan amounts and actionable recovery recipients',()=>{expect(guardianPlanMatches(plan,scope)).toBe(true);for(const change of [{scope:target},{amountBaseUnits:'unknown'},{sourceAddress:address('0')},{operatorBalanceBaseUnits:'-1'},{route:'operator_recovery'},{operatorFunding:{address:address('0'),shortfallBaseUnits:'20'}}])expect(guardianPlanMatches({...plan,...change} as GuardianFundingPlan,scope)).toBe(false);});
  it('every protection state has exactly one primary: unavailable plan disables Enable, pending and missing plans offer Check again, funded and recovery paths stay honest',()=>{

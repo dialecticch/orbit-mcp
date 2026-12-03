@@ -38,13 +38,17 @@ export function guardianPlanMatches(plan:GuardianFundingPlan,scope:SafeScope):bo
 }
 export function protectionReady(scope:SafeScope,status:OnboardingStatus|null,read:ProtectionRead|null):boolean {
  // The completion evidence is the outcome rather than the funding operation record (which stays "pending" when nothing advances
- // it on the mined receipt): the guardian's own observed native balance at or above its floor, and a live, applied watchdog whose
- // healthy cycle covers this exact Safe and module. Judge what is true on chain, not the record of the transaction.
+ // it on the mined receipt): a guardian Orbit calls sufficient (it can pay for one pause) with an observed balance, and a live,
+ // applied watchdog whose healthy cycle covers this exact Safe and module. Judge what is true on chain, not the record of the
+ // transaction. Under the full reserve floor Orbit only advises a top-up and protection stays on, so the floor never blocks; an
+ // older Orbit without `sufficient` is still judged against the floor.
  if(!status||!statusMatchesScope(status,scope)||status.protection?.chain!==scope.chain||!read)return false;
  const g=status.protection.guardian,s=read.settings,w=read.watchdog;
  if(s.machine!==scope.safe||s.chain!==scope.chain||s.chain_id!==scope.chainId||s.safe.toLowerCase()!==scope.address.toLowerCase())return false;
- if(!g?.address||!/^\d+$/.test(g.floor_base_units??'')||!/^\d+$/.test(g.balance_base_units??'')||BigInt(g.floor_base_units!)<=0n||BigInt(g.balance_base_units!)<BigInt(g.floor_base_units!))return false;
- if(s.onchain.guardian.address?.toLowerCase()!==g.address.toLowerCase()||s.onchain.guardian.native_balance_wei.status!=='observed'||!/^\d+$/.test(s.onchain.guardian.native_balance_wei.value??'')||BigInt(s.onchain.guardian.native_balance_wei.value!)<BigInt(g.floor_base_units!))return false;
+ if(!g?.address||g.sufficient===false)return false;
+ const observed=s.onchain.guardian.native_balance_wei;
+ if(s.onchain.guardian.address?.toLowerCase()!==g.address.toLowerCase()||observed.status!=='observed'||!/^\d+$/.test(observed.value??''))return false;
+ if(g.sufficient!==true&&(!/^\d+$/.test(g.floor_base_units??'')||!/^\d+$/.test(g.balance_base_units??'')||BigInt(g.floor_base_units!)<=0n||BigInt(g.balance_base_units!)<BigInt(g.floor_base_units!)||BigInt(observed.value!)<BigInt(g.floor_base_units!)))return false;
  return w.identity.safe===scope.safe&&w.identity.expected_chain_id===scope.chainId&&w.identity.expected_safe.toLowerCase()===scope.address.toLowerCase()&&w.scope.chain_id===scope.chainId&&w.scope.safe.toLowerCase()===scope.address.toLowerCase()&&w.scope.guardian.toLowerCase()===g.address.toLowerCase()&&w.scope.module.toLowerCase()===s.module.toLowerCase()&&w.configured&&w.scope_configured&&w.application==='applied'&&w.process==='live'&&w.healthy&&w.cycle?.healthy===true&&w.covered_safes.some(row=>row.name===scope.safe&&row.chain===scope.chain&&row.safe.toLowerCase()===scope.address.toLowerCase()&&row.module.toLowerCase()===s.module.toLowerCase());
 }
 export function setupReady(scope:SafeScope,status:OnboardingStatus|null,identity:ReviewedBatchIdentity,review:ReviewedBatchStatus|null,funding:SafeFundingRead|null,protection:ProtectionRead|null):boolean {

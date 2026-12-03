@@ -365,7 +365,8 @@ export interface ProtectionStatus {
   status: string;
   reason: string;
   chain: string;
-  guardian?: { address: string | null; balance_base_units: string | null; floor_base_units: string | null };
+  /** `sufficient`: Orbit's answer that the guardian can pay for one pause. `floor_base_units` is its full reserve; under it Orbit sends `reserve_advisory` and protection stays on. An older Orbit omits `sufficient`. */
+  guardian?: { address: string | null; balance_base_units: string | null; floor_base_units: string | null; sufficient?: boolean; low?: boolean; reserve_advisory?: string | null };
   /** `prepare_watchdog` / `get_protection_plan` with `safe`, `expected_safe`, `expected_chain_id`; an older Orbit sends `run_quick_setup` with the chain. */
   next_action?: { tool: string; args: { chain?: string; safe?: string; expected_safe?: string; expected_chain_id?: number } } | null;
 }
