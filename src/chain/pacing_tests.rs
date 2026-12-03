@@ -129,14 +129,153 @@ fn provider(url: &str) -> crate::chain::RootProvider {
 // --- the limiter itself ---
 
 #[test]
-fn a_remote_endpoint_is_paced_at_the_default_and_a_loopback_one_is_not() {
-    let remote = bucket("https://pacing-default.example/v1/secret-key");
-    assert_eq!(
-        remote.configured_rate(),
-        Some(DEFAULT_MAX_REQUESTS_PER_SECOND)
+fn an_endpoint_without_a_configured_cap_starts_uncapped() {
+    for url in [
+        "https://pacing-default.example/v1/secret-key",
+        "http://127.0.0.1:9/",
+        "http://localhost:9/",
+    ] {
+        let b = bucket(url);
+        assert_eq!(b.configured_rate(), None, "{url}");
+        assert_eq!(b.current_rate(), None, "{url}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_healthy_endpoint_is_never_waited_for() {
+    let b = Bucket::new(None);
+    for _ in 0..200 {
+        assert_eq!(b.acquire(1).await, Duration::ZERO);
+        b.on_answered();
+    }
+    assert_eq!(b.acquire(50).await, Duration::ZERO, "a batch neither");
+    assert_eq!(b.current_rate(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_429_the_pace_slows_steps_back_up_and_the_cap_is_lifted_after_the_hold() {
+    let b = Bucket::new(None);
+    b.on_rate_limited(None);
+    let half = BUSY_MAX_REQUESTS_PER_SECOND / 2.0;
+    assert_eq!(b.current_rate(), Some(half));
+    // Requests are now spaced at the cap.
+    assert_eq!(b.acquire(1).await, Duration::ZERO);
+    let waited = b.acquire(1).await;
+    assert!(
+        (waited.as_secs_f64() - 1.0 / half).abs() < 1e-3,
+        "{waited:?}"
     );
-    assert_eq!(bucket("http://127.0.0.1:9/").configured_rate(), None);
-    assert_eq!(bucket("http://localhost:9/").configured_rate(), None);
+    // A further "too many requests" halves it again, down to the floor.
+    for _ in 0..10 {
+        b.on_rate_limited(None);
+    }
+    assert_eq!(
+        b.current_rate(),
+        Some(BUSY_MAX_REQUESTS_PER_SECOND * FLOOR_SHARE)
+    );
+    // Answers step it back up, one step at a time, to the ceiling, not past it.
+    b.on_answered();
+    assert_eq!(
+        b.current_rate(),
+        Some(BUSY_MAX_REQUESTS_PER_SECOND * (FLOOR_SHARE + RECOVERY_SHARE))
+    );
+    for _ in 0..100 {
+        b.on_answered();
+    }
+    assert_eq!(b.current_rate(), Some(BUSY_MAX_REQUESTS_PER_SECOND));
+    // Held at the ceiling until the endpoint has been quiet for the hold.
+    tokio::time::advance(BUSY_HOLD - Duration::from_secs(1)).await;
+    b.on_answered();
+    assert_eq!(b.current_rate(), Some(BUSY_MAX_REQUESTS_PER_SECOND));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    b.on_answered();
+    assert_eq!(b.current_rate(), None, "lifted");
+    // No wait again: not even the slot reserved while capped.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(b.acquire(1).await, Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_configured_cap_is_never_lifted() {
+    let b = Bucket::new(Some(4.0));
+    b.on_rate_limited(None);
+    assert_eq!(b.current_rate(), Some(2.0));
+    for _ in 0..100 {
+        b.on_answered();
+    }
+    tokio::time::advance(BUSY_HOLD * 2).await;
+    b.on_answered();
+    assert_eq!(b.current_rate(), Some(4.0));
+}
+
+#[tokio::test]
+async fn a_healthy_endpoint_answers_a_burst_at_full_speed() {
+    let (url, stub) = serve(Stub::default()).await;
+    let p = provider(&url);
+    let started = Instant::now();
+    let reads = (0..60).map(|_| {
+        let p = p.clone();
+        async move { p.get_block_number().await }
+    });
+    for r in futures::future::join_all(reads).await {
+        r.unwrap();
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(stub.lock().unwrap().arrivals.len(), 60);
+    assert_eq!(bucket(&url).current_rate(), None);
+}
+
+#[tokio::test]
+async fn an_endpoint_that_said_too_many_requests_is_capped() {
+    let (url, stub) = serve(Stub {
+        busy_for: 1,
+        ..Stub::default()
+    })
+    .await;
+    let p = provider(&url);
+    assert_eq!(p.get_block_number().await.unwrap(), 16);
+    // Capped at half the ceiling, stepped up once by the answer to the retry.
+    let capped = bucket(&url).current_rate().unwrap();
+    assert!(capped < BUSY_MAX_REQUESTS_PER_SECOND, "{capped}");
+    // Later reads are spaced at the cap.
+    let started = Instant::now();
+    for _ in 0..3 {
+        p.get_block_number().await.unwrap();
+    }
+    assert!(
+        started.elapsed() >= Duration::from_secs_f64(1.5 / BUSY_MAX_REQUESTS_PER_SECOND),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(stub.lock().unwrap().refused, 1);
+}
+
+#[tokio::test]
+async fn a_configured_cap_holds_from_the_first_request() {
+    let (url, stub) = serve(Stub::default()).await;
+    set_max_requests_per_second(&url, Some(5.0));
+    let p = provider(&url);
+    let started = Instant::now();
+    let reads = (0..6).map(|_| {
+        let p = p.clone();
+        async move { p.get_block_number().await }
+    });
+    for r in futures::future::join_all(reads).await {
+        r.unwrap();
+    }
+    // Six requests at five a second: five gaps of 200 ms, with no "too many requests" at all.
+    assert!(
+        started.elapsed() >= Duration::from_millis(950),
+        "{:?}",
+        started.elapsed()
+    );
+    let s = stub.lock().unwrap();
+    assert_eq!(s.refused, 0);
+    assert!(busiest_second(&s.arrivals) <= 6);
 }
 
 #[test]

@@ -1,15 +1,18 @@
 //! One request pace per RPC endpoint, shared by every provider and client in this process, and
 //! what Orbit does when an endpoint says "too many requests".
 //!
-//! - Every chain-RPC request waits for its endpoint's next slot. Slots are evenly spaced at the
-//!   endpoint's rate, so concurrent callers (a `join_all` of status reads, the poller, a tool) never
-//!   burst past it. A batch takes one slot per request in it.
-//! - The rate is [`DEFAULT_MAX_REQUESTS_PER_SECOND`] for a remote endpoint, none for a loopback one
-//!   (an anvil fork or a test stand-in), and `[rpc_pacing."<host>"] max_requests_per_second` where
-//!   the owner set one.
+//! - Reactive by default: an endpoint has no cap, so a healthy endpoint is never waited for, until
+//!   it answers "too many requests". From then on its requests are spaced at a cap (evenly spaced
+//!   slots, so concurrent callers such as a `join_all` of status reads never burst past it; a batch
+//!   takes one slot per request in it).
 //! - "Too many requests" is HTTP 429, or a JSON-RPC error that means the same (see
-//!   [`is_rate_limit_error`]). The endpoint's pace halves (down to a floor) and climbs back a step
-//!   with every answered request. A read waits for `Retry-After`, or an exponential backoff with
+//!   [`is_rate_limit_error`]). The cap starts at half of [`BUSY_MAX_REQUESTS_PER_SECOND`] and halves
+//!   again with every further one (down to a floor); every answered request steps it back up. Once
+//!   it is back at [`BUSY_MAX_REQUESTS_PER_SECOND`] and the endpoint has not said "too many
+//!   requests" for [`BUSY_HOLD`], the cap is lifted.
+//! - `[rpc_pacing."<host>"] max_requests_per_second` is a hard cap from the first request: it is
+//!   never lifted, and "too many requests" halves it the same way and steps it back up to it.
+//! - A read answered "too many requests" waits for `Retry-After`, or an exponential backoff with
 //!   jitter, and asks again, at most [`MAX_RETRIES`] times within [`RETRY_BUDGET`]; past that the
 //!   original error is returned unchanged.
 //! - A request that can change chain state (any `*send*` method, and anything outside the read-only
@@ -31,11 +34,16 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tower::Service;
 
-/// The pace for a remote endpoint with no `[rpc_pacing]` entry. Public endpoints commonly cap
-/// around 10 to 25 requests a second (`mainnet.base.org` says "25/second request limit reached"),
-/// and a paid key is often shared by several processes; 10 stays under the lower common cap with
-/// room left for a second process.
-pub const DEFAULT_MAX_REQUESTS_PER_SECOND: f64 = 10.0;
+/// The cap an endpoint with no `[rpc_pacing]` entry climbs back to after it said "too many
+/// requests" (it starts at half of this). Public endpoints commonly cap around 10 to 25 requests a
+/// second (`mainnet.base.org` says "25/second request limit reached"), and a paid key is often
+/// shared by several processes; 10 stays under the lower common cap with room left for a second
+/// process.
+pub const BUSY_MAX_REQUESTS_PER_SECOND: f64 = 10.0;
+
+/// How long an endpoint with no `[rpc_pacing]` entry keeps its cap after its last "too many
+/// requests", once the cap is back at [`BUSY_MAX_REQUESTS_PER_SECOND`]. Then it is lifted.
+pub const BUSY_HOLD: Duration = Duration::from_secs(60);
 
 /// Further tries of a read after a "too many requests" answer.
 pub const MAX_RETRIES: u32 = 4;
@@ -57,9 +65,11 @@ const BACKOFF_CAP: Duration = Duration::from_secs(4);
 /// keep their own cooldown (reference and pinned reads), and the halved pace slows everyone else.
 pub const MAX_SHARED_HOLD: Duration = Duration::from_secs(2);
 
-/// The pace never drops below this share of the configured rate after a "too many requests".
+/// The cap never drops below this share of the configured rate (or of
+/// [`BUSY_MAX_REQUESTS_PER_SECOND`]) after a "too many requests".
 const FLOOR_SHARE: f64 = 0.125;
-/// Each answered request gives back this share of the configured rate.
+/// Each answered request gives back this share of the configured rate (or of
+/// [`BUSY_MAX_REQUESTS_PER_SECOND`]).
 const RECOVERY_SHARE: f64 = 0.0625;
 
 /// `[rpc_pacing."<endpoint>"]`: the most requests a second Orbit sends to that endpoint. The key is
@@ -115,25 +125,21 @@ pub fn configured_rate(url: &str, pacing: &BTreeMap<String, EndpointPacing>) -> 
 static CONFIGURED: LazyLock<std::sync::RwLock<BTreeMap<String, EndpointPacing>>> =
     LazyLock::new(Default::default);
 
-/// The pace an endpoint gets when no rate was set for it directly: its `[rpc_pacing]` entry, else
-/// the default.
+/// The hard cap an endpoint gets when no rate was set for it directly: its `[rpc_pacing]` entry,
+/// else none (reactive).
 fn default_rate(url: &str) -> Option<f64> {
     let configured = CONFIGURED.read().unwrap_or_else(|e| e.into_inner());
-    if let Some(rate) = configured_rate(url, &configured) {
-        return Some(rate);
-    }
-    if crate::chain::endpoint_is_local(url) {
-        None
-    } else {
-        Some(DEFAULT_MAX_REQUESTS_PER_SECOND)
-    }
+    configured_rate(url, &configured)
 }
 
 struct State {
-    /// The pace the owner set (or the default); `None` is unpaced.
+    /// The hard cap the owner set; `None` is reactive.
     configured: Option<f64>,
-    /// The pace in force now: `configured`, or less after a "too many requests".
-    current: f64,
+    /// The cap in force now: `configured`, a slower one after a "too many requests", or `None`
+    /// (no wait at all).
+    cap: Option<f64>,
+    /// When this endpoint last said "too many requests".
+    last_limited: Option<Instant>,
     /// When the next slot opens.
     next_slot: Instant,
     /// No slot opens before this (the endpoint's `Retry-After`).
@@ -169,7 +175,8 @@ impl Bucket {
             label,
             state: Mutex::new(State {
                 configured,
-                current: configured.unwrap_or(0.0),
+                cap: configured,
+                last_limited: None,
                 next_slot: Instant::now(),
                 blocked_until: None,
                 rate_limited: 0,
@@ -185,17 +192,17 @@ impl Bucket {
         let mut s = self.lock();
         if s.configured != rate {
             s.configured = rate;
-            s.current = rate.unwrap_or(0.0);
+            s.cap = rate;
+            s.last_limited = None;
         }
     }
 
-    /// The pace in force now, `None` when unpaced.
+    /// The cap in force now, `None` when requests are not waited for.
     pub fn current_rate(&self) -> Option<f64> {
-        let s = self.lock();
-        s.configured.map(|_| s.current)
+        self.lock().cap
     }
 
-    /// The configured pace, `None` when unpaced.
+    /// The configured hard cap, `None` when reactive.
     pub fn configured_rate(&self) -> Option<f64> {
         self.lock().configured
     }
@@ -221,9 +228,9 @@ impl Bucket {
                     s.blocked_until = None;
                 }
             }
-            if s.configured.is_some() && s.current > 0.0 {
+            if let Some(cap) = s.cap.filter(|c| *c > 0.0) {
                 start = start.max(s.next_slot);
-                let step = Duration::from_secs_f64(1.0 / s.current);
+                let step = Duration::from_secs_f64(1.0 / cap);
                 let n = u32::try_from(slots.max(1)).unwrap_or(u32::MAX);
                 // A batch of n requests leaves n - 1 empty slots before it and after it, so no
                 // one-second window, wherever it starts, holds more than the rate.
@@ -244,14 +251,14 @@ impl Bucket {
         wait
     }
 
-    /// The endpoint said "too many requests": slow down, and hold every caller until its
-    /// `Retry-After` when it named one.
+    /// The endpoint said "too many requests": cap it (or halve its cap, down to a floor), and hold
+    /// every caller until its `Retry-After` when it named one.
     pub fn on_rate_limited(&self, retry_after: Option<Duration>) {
         let mut s = self.lock();
         s.rate_limited += 1;
-        if let Some(rate) = s.configured {
-            s.current = (s.current / 2.0).max(rate * FLOOR_SHARE);
-        }
+        let ceiling = s.configured.unwrap_or(BUSY_MAX_REQUESTS_PER_SECOND);
+        s.cap = Some((s.cap.unwrap_or(ceiling) / 2.0).max(ceiling * FLOOR_SHARE));
+        s.last_limited = Some(Instant::now());
         if let Some(d) = retry_after
             && let Some(until) = Instant::now().checked_add(d.min(MAX_SHARED_HOLD))
         {
@@ -259,13 +266,20 @@ impl Bucket {
         }
     }
 
-    /// The endpoint answered: climb back towards the configured pace, a step at a time.
+    /// The endpoint answered: step the cap back up towards its ceiling; an endpoint with no
+    /// configured cap loses its cap once it is back at the ceiling and [`BUSY_HOLD`] has passed
+    /// since its last "too many requests".
     pub fn on_answered(&self) {
         let mut s = self.lock();
-        if let Some(rate) = s.configured
-            && s.current < rate
+        let Some(cap) = s.cap else {
+            return;
+        };
+        let ceiling = s.configured.unwrap_or(BUSY_MAX_REQUESTS_PER_SECOND);
+        if cap < ceiling {
+            s.cap = Some((cap + ceiling * RECOVERY_SHARE).min(ceiling));
+        } else if s.configured.is_none() && s.last_limited.is_none_or(|t| t.elapsed() >= BUSY_HOLD)
         {
-            s.current = (s.current + rate * RECOVERY_SHARE).min(rate);
+            s.cap = None;
         }
     }
 }
@@ -273,7 +287,8 @@ impl Bucket {
 static BUCKETS: LazyLock<Mutex<HashMap<String, Arc<Bucket>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// The shared pace for `url`, created at its default rate the first time it is asked for.
+/// The shared pace for `url`, created the first time it is asked for: its `[rpc_pacing]` cap, or
+/// none.
 pub fn bucket(url: &str) -> Arc<Bucket> {
     let key = endpoint_key(url);
     let mut map = BUCKETS.lock().unwrap_or_else(|e| e.into_inner());
@@ -282,8 +297,8 @@ pub fn bucket(url: &str) -> Arc<Bucket> {
         .clone()
 }
 
-/// Sets `url`'s pace: `Some(rate)` requests a second, or `None` for its `[rpc_pacing]` entry or the
-/// default.
+/// Sets `url`'s hard cap: `Some(rate)` requests a second, or `None` for its `[rpc_pacing]` entry or
+/// none (reactive).
 pub fn set_max_requests_per_second(url: &str, rate: Option<f64>) {
     let rate = match rate {
         Some(r) if valid_rate(r) => Some(r),

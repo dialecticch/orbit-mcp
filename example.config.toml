@@ -34,11 +34,11 @@
 mainnet = "https://eth.drpc.org"
 # base = ["https://base.gateway.tenderly.co", "https://mainnet.base.org"]  # failover
 
-# Optional: the most requests a second Orbit sends to one connection, keyed by
-# its host (or host and the start of its path; never put a key here). Absent,
-# a remote connection gets a conservative default and a node on this computer
-# none. A connection that answers "too many requests" is slowed down for a
-# while and reads are asked again; sends never are.
+# Optional: the most requests a second Orbit sends to one connection, from the
+# first request, keyed by its host (or host and the start of its path; never
+# put a key here). Absent, a connection is not slowed down until it answers
+# "too many requests"; it is then slowed down for a while. Either way reads
+# answered "too many requests" are asked again; sends never are.
 # [rpc_pacing."base-mainnet.example.com"]
 # max_requests_per_second = 25
 

@@ -65,7 +65,8 @@ pub struct Settings {
     pub dev_rpc_urls: BTreeMap<String, String>,
     /// `[rpc_pacing."<host>"] max_requests_per_second = N`: the most requests a second Orbit sends to
     /// that endpoint (its host, host and port, or host and the start of its path; never a key).
-    /// Absent, a remote endpoint gets [`crate::chain::pacing::DEFAULT_MAX_REQUESTS_PER_SECOND`].
+    /// It is a hard cap from the first request. Absent, an endpoint is not waited for until it answers
+    /// "too many requests" (see [`crate::chain::pacing`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rpc_pacing: BTreeMap<String, crate::chain::pacing::EndpointPacing>,
     pub tenderly: Option<TenderlyConfig>,
