@@ -197,3 +197,20 @@ it("adding a network records after the owner question, with no connection or con
   expect(text()).not.toContain("Connect to your network.");
   expect(text()).not.toContain("Confirm your setup.");
 });
+
+// Adding a setup-plan network (HyperEVM) whose connection Orbit already has: no connection screen. The public choice it records
+// never replaces the owner's own connection (Orbit keeps it), and Back from packages returns to the owners.
+it("skips the connection screen on a setup-plan network Orbit already connects to", async () => {
+  await act(async () => { view = create(form({ chain: "hyperevm", paymentModes: [], requiresSetupPlan: true, connectionSaved: true, onSubmit: vi.fn(), inherited: { owners: [OWNER], threshold: 1, provenance: "From your Base wallet." } })); });
+  await act(async () => { button("Continue")!.props.onClick(); });
+  await flush();
+  expect(text()).not.toContain("Connect to your network.");
+  expect(text()).toContain("Choose your packages.");
+  await act(async () => { button("Back")!.props.onClick(); });
+  expect(text()).toContain("Which address will own your Orbit wallet?");
+});
+it("still asks for a connection on a setup-plan network Orbit has none for", async () => {
+  await act(async () => { view = create(form({ chain: "hyperevm", paymentModes: [], requiresSetupPlan: true, connectionSaved: false, onSubmit: vi.fn(), inherited: { owners: [OWNER], threshold: 1, provenance: "From your Base wallet." } })); });
+  await act(async () => { button("Continue")!.props.onClick(); });
+  expect(text()).toContain("Connect to your network.");
+});

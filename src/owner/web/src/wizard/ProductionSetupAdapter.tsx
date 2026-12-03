@@ -25,6 +25,8 @@ function validOwners(owners:string[],threshold:number|null):threshold is number{
  return !!owners.length&&!!threshold&&threshold<=owners.length&&new Set(owners.map(a=>a.toLowerCase())).size===owners.length&&!owners.some(a=>!/^0x[0-9a-f]{40}$/i.test(a)||/^0x0{40}$/i.test(a));
 }
 /** The context is supplied by the real read-only add-chain API; saved receipts need human review. */
+/** Orbit already has a connection for the network being added, so the form asks for none. */
+export function connectionSaved(context:AddChainContext|null):boolean {return !!context?.destination.rpc_status&&context.destination.rpc_status!=='missing';}
 export function inheritedInputs(context:AddChainContext|null):{owners:string[];threshold:number;provenance:string;copied?:boolean}|undefined {
  if(!context)return undefined;
  // Owners Orbit read from the source wallet on chain are copied, with no review step.
@@ -149,7 +151,7 @@ export function ProductionSetupAdapter(props:ProductionSetupProps) {
    if(!transport)throw new Error('Exact scoped package selection is not connected.');
    await transport.selectPackages(setupContext,ids);if(source)await refreshSource(new AbortController().signal);
   },
-  gather:submit=><GatherForm key={contextKey} chain={network.chain} paymentModes={network.requires_setup_plan?[]:['operator_pays']} presets={presets} requiresSetupPlan={network.requires_setup_plan} inherited={inherited} preselect={source&&Array.isArray(currentContext?.copied_packages)?currentContext!.copied_packages!:undefined} onExisting={props.onExisting?()=>callbacks.current.onExisting?.():undefined} onSubmit={submit} onSaveConnection={url=>changeRpc({kind:'private',url})}/>,
+  gather:submit=><GatherForm key={contextKey} chain={network.chain} paymentModes={network.requires_setup_plan?[]:['operator_pays']} presets={presets} requiresSetupPlan={network.requires_setup_plan} inherited={inherited} connectionSaved={connectionSaved(currentContext??null)} preselect={source&&Array.isArray(currentContext?.copied_packages)?currentContext!.copied_packages!:undefined} onExisting={props.onExisting?()=>callbacks.current.onExisting?.():undefined} onSubmit={submit} onSaveConnection={url=>changeRpc({kind:'private',url})}/>,
   credential:live=><SetupCredential context={setupContext} live={live}/>,
   addChain:live=>{const r=live.readiness;if(!r?.safe_address||/^0x0{40}$/i.test(r.safe_address))return;callbacks.current.onAddChain({safe:r.machine,chain:network.chain,chainId:network.chain_id,address:r.safe_address},'onboarding_completion');},
   proposer:live=><SetupProposer key={contextReadKey} context={setupContext} live={live} transport={transport}/>,

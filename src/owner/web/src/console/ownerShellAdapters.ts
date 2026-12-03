@@ -7,7 +7,8 @@ import type {Navigate} from './ownerNavigationHost';
 export interface AddChainContext {
  revision:string;
  source:{machine:string;chain:string;chain_id:number;safe:string;owners:string[];threshold:number|null;owner_provenance:string;current_verified:boolean};
- destination:{chain:string;chain_id:number;machine:string|null;safe:string|null;resume_status:string;current_verified:boolean};
+ /** `rpc_status`: `configured_unverified` when Orbit already has a connection for this network, `missing` when not. */
+ destination:{chain:string;chain_id:number;machine:string|null;safe:string|null;resume_status:string;current_verified:boolean;rpc_status?:string};
  return_to:{page:'manage_networks'|'onboarding_completion';source_machine:string;source_chain_id:number;source_safe:string};
  /** The source wallet's owners and approvals, read on chain; no review step when present and read. */
  copied_owners?:{from_safe:string;from_chain:string;owners:string[];threshold:number;read_from_chain:boolean;provenance:string}|null;

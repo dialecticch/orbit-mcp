@@ -6,7 +6,7 @@ import type {AddChainContext} from '../console/ownerShellAdapters';
 import {exactExecution,type GuardianFundingPlan,type SafeFundingRead,type SetupArtifact,type LiveSetupContext} from './setupIntegration';
 import {readSetupStatus} from './useSetupStatus';
 import {readSafeFunding,setupReady,protectionReady,guardianPlanMatches,bridgePrompt,validateSetupArtifact,type ProtectionRead} from './setupReads';
-import {inheritedInputs} from './ProductionSetupAdapter';
+import {inheritedInputs,connectionSaved} from './ProductionSetupAdapter';
 import {SetupCompletion,GuardianPlanView} from './SetupFunding';
 import {SetupReview} from './SetupReview';
 import {GatherForm} from './GatherForm';
@@ -146,5 +146,14 @@ describe('add-chain header',()=>{
   const source=readFileSync(new URL('./ProductionSetupAdapter.tsx',import.meta.url),'utf8');
   expect(source).not.toContain('Settings provenance');
   expect(source).not.toContain('destination review required');
+ });
+});
+describe('adding a network Orbit already connects to',()=>{
+ const context=(rpc_status?:string)=>({revision:'r',source:{machine:'base-test',chain:'base',chain_id:8453,safe:address('1'),owners:[address('2')],threshold:1,owner_provenance:'',current_verified:true},destination:{chain:'hyperevm',chain_id:999,machine:null,safe:null,resume_status:'not_started',current_verified:false,...(rpc_status?{rpc_status}:{})},return_to:{page:'manage_networks' as const,source_machine:'base-test',source_chain_id:8453,source_safe:address('1')}});
+ it('reads a saved connection from Orbit’s add-network context only',()=>{
+  expect(connectionSaved(context('configured_unverified'))).toBe(true);
+  expect(connectionSaved(context('missing'))).toBe(false);
+  expect(connectionSaved(context())).toBe(false);
+  expect(connectionSaved(null)).toBe(false);
  });
 });

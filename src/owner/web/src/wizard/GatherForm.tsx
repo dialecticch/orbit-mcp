@@ -24,7 +24,9 @@ export interface GatherSubmission {
   rpcProfile: GatherAnswers["rpcProfile"]; rpcUrl: string; packageIds?: string[];
   proposalTransport?: "safe_service" | "owner_export";
 }
-export function GatherForm({paymentModes, chain, onSubmit, onExisting, requiresSetupPlan=false,inherited,preselect,onSaveConnection}: {
+export function GatherForm({paymentModes, chain, onSubmit, onExisting, requiresSetupPlan=false,inherited,preselect,onSaveConnection,connectionSaved=false}: {
+  /** Adding a network Orbit already has a connection for: no connection screen. The public choice recorded never replaces it. */
+  connectionSaved?: boolean;
   /** First setup: saves the owner's own connection with Orbit (it checks it at once). Absent, the choice is not offered. */
   onSaveConnection?: (url: string) => Promise<void>;
   /** Adding a network: the source wallet's packages; the packages step starts from those this network offers. */ preselect?: readonly string[];
@@ -42,7 +44,9 @@ export function GatherForm({paymentModes, chain, onSubmit, onExisting, requiresS
   const firstSetup=!inherited&&!requiresSetupPlan;
   const [step,setStep]=useState(firstSetup?'connect':inherited||!onExisting?'owners':'route');
   const [hasSafe,setHasSafe]=useState(false);
-  const [rpcProfile,setRpcProfile]=useState<GatherAnswers['rpcProfile']>(firstSetup?'public':'private');
+  // Adding a network Orbit already connects to: no connection screen; the public choice recorded keeps the owner's own connection.
+  const connectionKnown=!!inherited&&connectionSaved;
+  const [rpcProfile,setRpcProfile]=useState<GatherAnswers['rpcProfile']>(firstSetup||connectionKnown?'public':'private');
   const [rpcUrl,setRpcUrl]=useState('');
   // The first setup's own connection, once Orbit has accepted it; null keeps Orbit's public one.
   const [ownUrl,setOwnUrl]=useState<string|null>(null);
@@ -97,7 +101,7 @@ export function GatherForm({paymentModes, chain, onSubmit, onExisting, requiresS
       if(mismatch){void record(signers.map(s=>s.trim()).filter(Boolean),true);return;}
       // Adding a network records here; no connection or confirm screens (a saved connection is kept, otherwise Orbit's public one).
       if(inherited&&!requiresSetupPlan&&!d6IsAStop(paymentModes)){void record(signers.map(s=>s.trim()).filter(Boolean));return;}
-      go('connection');return;
+      go(connectionKnown?d6IsAStop(paymentModes)?'payment':reviewStep:'connection');return;
     }
     if(step==='connection'){const problems=gatherProblems(answers).filter(p=>p.includes('connection'));if(problems.length)setErrors(problems);else go(d6IsAStop(paymentModes)?'payment':reviewStep);return;}
     if(step==='payment'){if(!payMode)setErrors(['Choose who pays for the data credential.']);else if(firstSetup)void record(signers.map(s=>s.trim()).filter(Boolean));else go(reviewStep);return;}
@@ -111,9 +115,9 @@ export function GatherForm({paymentModes, chain, onSubmit, onExisting, requiresS
   const back=()=>{
     if(step==='owners'){if(firstSetup)go('connect');else if(onExisting&&!inherited)go('route');}
     else if(step==='connection')go('owners');
-    else if(step==='payment')go(firstSetup?'owners':'connection');
-    else if(step==='packages')go(d6IsAStop(paymentModes)?'payment':'connection');
-    else go(requiresSetupPlan?'packages':d6IsAStop(paymentModes)?'payment':'connection');
+    else if(step==='payment')go(firstSetup||connectionKnown?'owners':'connection');
+    else if(step==='packages')go(d6IsAStop(paymentModes)?'payment':connectionKnown?'owners':'connection');
+    else go(requiresSetupPlan?'packages':d6IsAStop(paymentModes)?'payment':connectionKnown?'owners':'connection');
   };
   const titles:Record<string,string>={route:'Your Orbit wallet.',owners:'Which address will own your Orbit wallet?',connection:'Connect to your network.',payment:'Who pays for data access?',packages:'Choose your packages.',review:'Confirm your setup.'};
   const ledes:Record<string,string>={route:'',owners:`Paste the address of a wallet you already use, like MetaMask, Rabby or a Ledger. This address will own your Orbit wallet and approve any changes to it.`,connection:`Paste the HTTPS RPC endpoint you use for ${networkLabel}, or use a public one to test.`,payment:'Choose which wallet pays the one-time credential.',packages:'These are included and free.',review:'Check everything once; you can change it before continuing.'};
@@ -174,7 +178,7 @@ export function GatherForm({paymentModes, chain, onSubmit, onExisting, requiresS
     {step==='payment'&&<fieldset className="wz-field"><legend className="sr-only">Credential payer</legend>{paymentModes.map(m=><label className="wz-choice" key={m}><input type="radio" name="payment" checked={payMode===m} onChange={()=>setPayMode(m)}/>{m==='user_pays'?'My wallet':'Agent wallet'}</label>)}</fieldset>}
     {step==='packages'&&chain&&<ExplicitSetupPlan chain={chain} selected={packages} onSelected={setPackages} onReady={setPlanReady} preselect={preselect} />}
     {step==='review'&&requiresSetupPlan&&<DetailRows rows={[{label:'Packages',value:packages.map(id=>setupPackageName(id)).join(', ')},{label:'Approval',value:'In your Safe app, with a file Orbit prepares'}]}/>}
-    {step==='review'&&<div className="wz-gather-review"><DetailRows rows={[{label:'Network',value:networkLabel},{label:'Wallet',value:'Create new'},{label:'Connection',value:rpcProfile==='private'?'Private endpoint':'Public endpoint'},{label:filled.length>1?'Your wallets':'Your wallet',value:filled.map(s=><div key={s}><AddressInline value={s} chain={chain}/></div>)},...(filled.length>1?[{label:'Approvals needed',value:`${threshold} of ${filled.length}`}]:[])]}/>
+    {step==='review'&&<div className="wz-gather-review"><DetailRows rows={[{label:'Network',value:networkLabel},{label:'Wallet',value:'Create new'},...(connectionKnown?[]:[{label:'Connection',value:rpcProfile==='private'?'Private endpoint':'Public endpoint'}]),{label:filled.length>1?'Your wallets':'Your wallet',value:filled.map(s=><div key={s}><AddressInline value={s} chain={chain}/></div>)},...(filled.length>1?[{label:'Approvals needed',value:`${threshold} of ${filled.length}`}]:[])]}/>
       </div>}
     {step==='owners'&&ownConnection}
     {mismatch&&step==='owners'&&<p className="wz-small" role="status">These wallets don’t match the ones that control your other Orbit wallet right now. Orbit filled in the ones it just read; check them, then continue.</p>}
