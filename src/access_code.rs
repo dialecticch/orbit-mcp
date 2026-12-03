@@ -119,6 +119,11 @@ pub enum CheckOutcome {
     SlowDown,
     /// 403 `country_not_supported`: not a judgement on the code.
     CountryNotSupported,
+    /// 403 `residence_check_needed`: the owner confirms their country with
+    /// the link ([`kept_residence_check`]); not a judgement on the code.
+    ResidenceNeeded,
+    /// 403 `residence_check_pending`: the owner hasn't finished yet.
+    ResidencePending,
 }
 
 impl CheckOutcome {
@@ -131,6 +136,8 @@ impl CheckOutcome {
             Self::TryLater => "try_later",
             Self::SlowDown => "slow_down",
             Self::CountryNotSupported => COUNTRY_NOT_SUPPORTED_CODE,
+            Self::ResidenceNeeded => crate::residence::NEEDED,
+            Self::ResidencePending => crate::residence::PENDING,
         }
     }
 
@@ -143,7 +150,15 @@ impl CheckOutcome {
             Self::TryLater => TRY_LATER,
             Self::SlowDown => SLOW_DOWN,
             Self::CountryNotSupported => COUNTRY_NOT_SUPPORTED,
+            // The residence sentence carries its link ([`crate::residence::owner_words`]);
+            // without one, the code check simply didn't finish.
+            Self::ResidenceNeeded | Self::ResidencePending => TRY_LATER,
         }
+    }
+
+    /// A residence answer: the owner confirms their country first.
+    pub fn is_residence(self) -> bool {
+        matches!(self, Self::ResidenceNeeded | Self::ResidencePending)
     }
 }
 
@@ -163,8 +178,20 @@ pub fn classify_check(status: u16, body: &serde_json::Value) -> CheckOutcome {
             }
         }
         (403, COUNTRY_NOT_SUPPORTED_CODE) => CheckOutcome::CountryNotSupported,
-        (403, _) => CheckOutcome::Invalid,
+        // Only the curator's own "this code is invalid" is a no to the code.
+        (403, crate::curator_mint::CODE_INVALID) => CheckOutcome::Invalid,
+        (403, crate::residence::NEEDED | crate::residence::PENDING) => {
+            match crate::residence::read(status, body) {
+                crate::residence::Answer::Check(c) if c.code == crate::residence::PENDING => {
+                    CheckOutcome::ResidencePending
+                }
+                crate::residence::Answer::Check(_) => CheckOutcome::ResidenceNeeded,
+                // A link Orbit won't relay: nothing is said about the code.
+                _ => CheckOutcome::TryLater,
+            }
+        }
         (429, _) => CheckOutcome::SlowDown,
+        // Any other answer, a 403 included, says nothing about the code: it is kept.
         _ => CheckOutcome::TryLater,
     }
 }
@@ -231,18 +258,55 @@ tokio::task_local! {
 /// One `POST /v1/codes/check`. A server that cannot be reached is a
 /// [`CheckOutcome::TryLater`], never a refusal.
 pub async fn check(http: &reqwest::Client, endpoint: &str, code: &str) -> CheckOutcome {
-    check_detailed(http, endpoint, code).await.0
+    check_with(http, endpoint, code, &CheckExtras::default())
+        .await
+        .outcome
 }
 
-/// [`check`], with the perk tier an accepted answer reported reported.
-pub async fn check_detailed(
+/// What a code check sends besides the code.
+#[derive(Debug, Clone, Default)]
+pub struct CheckExtras {
+    /// The kept residence ticket, sent as `residence_ticket`.
+    pub residence_ticket: Option<String>,
+    /// The Safe, when Orbit knows it: a Safe with a residence record passes
+    /// without a link.
+    pub safe: Option<alloy::primitives::Address>,
+}
+
+/// One code check's answer.
+#[derive(Debug, Clone)]
+pub struct Checked {
+    pub outcome: CheckOutcome,
+    /// The perk tier an accepted answer reported.
+    pub perk: Option<String>,
+    /// The residence answer, on [`CheckOutcome::ResidenceNeeded`] and
+    /// [`CheckOutcome::ResidencePending`].
+    pub residence: Option<crate::residence::Check>,
+}
+
+/// The check's body: the code, and the extras that are known.
+pub fn check_body(code: &str, extras: &CheckExtras) -> serde_json::Value {
+    let mut body = serde_json::json!({ "code": as_sent(code) });
+    if let Some(ticket) = extras.residence_ticket.as_deref() {
+        body[crate::residence::TICKET_FIELD] = serde_json::json!(ticket);
+    }
+    if let Some(safe) = extras.safe.filter(|s| !s.is_zero()) {
+        body["safe"] = serde_json::json!(safe.to_checksum(None));
+    }
+    body
+}
+
+/// [`check`], with the perk tier and the residence answer, sending `extras`.
+pub async fn check_with(
     http: &reqwest::Client,
     endpoint: &str,
     code: &str,
-) -> (CheckOutcome, Option<String>) {
+    extras: &CheckExtras,
+) -> Checked {
     let resp = http
         .post(check_url(endpoint))
-        .json(&serde_json::json!({ "code": as_sent(code) }))
+        .header(crate::residence::HEADER, crate::residence::HEADER_VALUE)
+        .json(&check_body(code, extras))
         .send()
         .await;
     match resp {
@@ -253,26 +317,49 @@ pub async fn check_detailed(
             let perk = (outcome == CheckOutcome::Accepted)
                 .then(|| perk_tier_of(&body))
                 .flatten();
-            (outcome, perk)
+            let residence = match crate::residence::read(status, &body) {
+                crate::residence::Answer::Check(c) => Some(c),
+                _ => None,
+            };
+            Checked {
+                outcome,
+                perk,
+                residence,
+            }
         }
-        Err(_) => (CheckOutcome::TryLater, None),
+        Err(_) => Checked {
+            outcome: CheckOutcome::TryLater,
+            perk: None,
+            residence: None,
+        },
     }
 }
 
 /// Check a code and keep the answer: accepted is recorded; invalid clears the
 /// stored code only when it IS the stored code (a mistyped code
-/// never wipes a good one). Every other answer leaves the store as it was.
+/// never wipes a good one). A residence answer keeps its ticket and link
+/// ([`kept_residence_check`]) and leaves the code as it was; the kept ticket
+/// is sent with the check. Every other answer leaves the store as it was.
 pub async fn check_and_record(
     http: &reqwest::Client,
     endpoint: &str,
     state_dir: &Path,
     raw: &str,
+    safe: Option<alloy::primitives::Address>,
 ) -> std::io::Result<CheckOutcome> {
     let code = as_sent(raw);
     if code.is_empty() {
         return Ok(CheckOutcome::Invalid);
     }
-    let (outcome, perk) = check_detailed(http, endpoint, code).await;
+    let extras = CheckExtras {
+        residence_ticket: residence_ticket(state_dir),
+        safe,
+    };
+    let Checked {
+        outcome,
+        perk,
+        residence,
+    } = check_with(http, endpoint, code, &extras).await;
     // Compared and cleared under the one lock; the lock can wait, so it waits
     // on a blocking thread, never an async worker.
     let (dir, code) = (state_dir.to_path_buf(), code.to_string());
@@ -293,6 +380,11 @@ pub async fn check_and_record(
         }
         CheckOutcome::CountryNotSupported => {
             off_the_runtime(move || remember_country_refusal(&dir, &code)).await?
+        }
+        CheckOutcome::ResidenceNeeded | CheckOutcome::ResidencePending => {
+            if let Some(check) = residence {
+                off_the_runtime(move || keep_residence(&dir, &check)).await?
+            }
         }
         CheckOutcome::TryLater | CheckOutcome::SlowDown => {}
     }
@@ -383,6 +475,22 @@ pub struct Stored {
     /// keep showing it) until a later check of a code answers otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub country_refused_code: Option<String>,
+    /// The residence ticket the curator gave on its last residence answer,
+    /// sent again as `residence_ticket` until it is used or expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residence: Option<KeptTicket>,
+}
+
+/// A residence ticket kept between calls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptTicket {
+    pub ticket: String,
+    /// The link that came with it, relayed again while it lasts.
+    pub link: String,
+    /// `residence_check_needed` or `residence_check_pending`.
+    pub code: String,
+    /// Unix seconds after which it is dropped.
+    pub expires_unix: i64,
 }
 
 /// What is on disk. Missing or unreadable reads as nothing stored.
@@ -494,6 +602,7 @@ pub fn clear_if(state_dir: &Path, code: &str) -> std::io::Result<()> {
                 recorded_unix: now_unix(),
                 perk_tier: None,
                 country_refused_code: None,
+                residence: current.residence.clone(),
             },
         )
     })
@@ -510,6 +619,8 @@ pub fn record_with_perk(
     perk_tier: Option<String>,
 ) -> std::io::Result<()> {
     locked(state_dir, || {
+        // A kept residence ticket is the register call's to use: it stays.
+        let residence = load(state_dir).residence;
         write(
             state_dir,
             &Stored {
@@ -518,6 +629,7 @@ pub fn record_with_perk(
                 recorded_unix: now_unix(),
                 perk_tier: perk_tier.clone(),
                 country_refused_code: None,
+                residence,
             },
         )
     })
@@ -533,11 +645,25 @@ pub async fn recheck_perk_covers(
     endpoint: &str,
     state_dir: &Path,
     min_tier: Option<&str>,
+    safe: Option<alloy::primitives::Address>,
 ) -> bool {
     let Some(code) = stored_code(state_dir) else {
         return false;
     };
-    let (outcome, perk) = check_detailed(http, endpoint, &code).await;
+    let extras = CheckExtras {
+        residence_ticket: residence_ticket(state_dir),
+        // The Safe this package is for: one with a residence record passes without a link.
+        safe,
+    };
+    let Checked {
+        outcome,
+        perk,
+        residence,
+    } = check_with(http, endpoint, &code, &extras).await;
+    if let Some(check) = residence {
+        let dir = state_dir.to_path_buf();
+        let _ = off_the_runtime(move || keep_residence(&dir, &check)).await;
+    }
     match outcome {
         CheckOutcome::Accepted => {
             let (dir, c) = (state_dir.to_path_buf(), code.clone());
@@ -601,8 +727,83 @@ pub fn clear(state_dir: &Path, asked_by_curator: bool) -> std::io::Result<()> {
                 recorded_unix: now_unix(),
                 perk_tier: None,
                 country_refused_code: current.country_refused_code.clone(),
+                residence: current.residence.clone(),
             },
         )
+    })
+}
+
+// ── the residence ticket ────────────────────────────────────────────────────
+
+/// Keep the ticket and link of a residence answer, replacing any earlier one.
+pub fn keep_residence(state_dir: &Path, check: &crate::residence::Check) -> std::io::Result<()> {
+    let kept = KeptTicket {
+        ticket: check.ticket.clone(),
+        link: check.link.clone(),
+        code: check.code.to_string(),
+        expires_unix: now_unix().saturating_add(i64::try_from(check.expires_in_s).unwrap_or(0)),
+    };
+    locked(state_dir, || {
+        let current = load(state_dir);
+        if current.residence.as_ref() == Some(&kept) {
+            return Ok(());
+        }
+        write(
+            state_dir,
+            &Stored {
+                residence: Some(kept.clone()),
+                ..current
+            },
+        )
+    })
+}
+
+/// Drop the kept ticket (used, or expired).
+pub fn drop_residence(state_dir: &Path) -> std::io::Result<()> {
+    locked(state_dir, || {
+        let current = load(state_dir);
+        if current.residence.is_none() {
+            return Ok(());
+        }
+        write(
+            state_dir,
+            &Stored {
+                residence: None,
+                ..current
+            },
+        )
+    })
+}
+
+/// The kept ticket while it lasts. An expired one is dropped and is `None`.
+pub fn kept_residence(state_dir: &Path) -> Option<KeptTicket> {
+    let kept = load(state_dir).residence?;
+    if kept.expires_unix <= now_unix() || !crate::residence::is_ticket(&kept.ticket) {
+        if let Err(e) = drop_residence(state_dir) {
+            tracing::warn!(error = %e, "an expired residence ticket could not be dropped");
+        }
+        return None;
+    }
+    Some(kept)
+}
+
+/// The kept ticket to send, while it lasts.
+pub fn residence_ticket(state_dir: &Path) -> Option<String> {
+    kept_residence(state_dir).map(|k| k.ticket)
+}
+
+/// The kept residence answer as the curator gave it, for relaying again.
+pub fn kept_residence_check(state_dir: &Path) -> Option<crate::residence::Check> {
+    let kept = kept_residence(state_dir)?;
+    let code = match kept.code.as_str() {
+        crate::residence::PENDING => crate::residence::PENDING,
+        _ => crate::residence::NEEDED,
+    };
+    crate::residence::is_feed_link(&kept.link).then(|| crate::residence::Check {
+        code,
+        link: kept.link,
+        ticket: kept.ticket,
+        expires_in_s: u64::try_from(kept.expires_unix - now_unix()).unwrap_or(0),
     })
 }
 
@@ -693,6 +894,17 @@ pub fn has_configured_safe(settings: &crate::settings::Settings) -> bool {
         .machines
         .values()
         .any(|m| m.safe != alloy::primitives::Address::ZERO)
+}
+
+/// The Safe a code check names, when this install has one: the first
+/// configured Safe (by name). A Safe with a residence record passes the check
+/// without a link.
+pub fn known_safe(settings: &crate::settings::Settings) -> Option<alloy::primitives::Address> {
+    settings
+        .machines
+        .values()
+        .map(|m| m.safe)
+        .find(|s| *s != alloy::primitives::Address::ZERO)
 }
 
 /// `{needed, masked}` for the onboarding status and the owner page.
@@ -984,9 +1196,25 @@ mod tests {
                 json!({"error": "country_not_supported"}),
                 "country_not_supported",
             ),
-            // Any other 403 is still a no to the code.
-            (403, json!({"error": "registration_refused"}), "invalid"),
-            (403, json!({}), "invalid"),
+            // Only the curator's own "invalid" is a no to the code: any other 403 keeps it.
+            (403, json!({"error": "registration_refused"}), "try_later"),
+            (403, json!({}), "try_later"),
+            (
+                403,
+                json!({"error": "residence_check_needed", "link": "https://feed.dialectic.com/residence/rt_A2", "ticket": "rt_A2"}),
+                "residence_check_needed",
+            ),
+            (
+                403,
+                json!({"error": "residence_check_pending", "link": "https://feed.dialectic.com/residence/rt_A2", "ticket": "rt_A2"}),
+                "residence_check_pending",
+            ),
+            // A residence answer with a link Orbit won't relay.
+            (
+                403,
+                json!({"error": "residence_check_needed", "link": "https://evil.example/rt_A2", "ticket": "rt_A2"}),
+                "try_later",
+            ),
             // The slug counts only on a 403.
             (400, json!({"error": "country_not_supported"}), "try_later"),
         ];
@@ -1198,9 +1426,15 @@ mod tests {
     async fn an_accepted_check_keeps_the_perk_tier_it_reports() {
         let dir = tempfile::tempdir().unwrap();
         let (url, _seen) = serve_once(200, r#"{"valid":true,"access":true,"perk_tier":"basic"}"#);
-        let out = check_and_record(&reqwest::Client::new(), &url, dir.path(), "ORB-PERK-0001")
-            .await
-            .unwrap();
+        let out = check_and_record(
+            &reqwest::Client::new(),
+            &url,
+            dir.path(),
+            "ORB-PERK-0001",
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(out, CheckOutcome::Accepted);
         assert_eq!(load(dir.path()).perk_tier.as_deref(), Some("basic"));
         assert!(perk_covers(dir.path(), Some("basic")));
@@ -1216,9 +1450,15 @@ mod tests {
         ] {
             let dir = tempfile::tempdir().unwrap();
             let (url, _seen) = serve_once(200, body);
-            check_and_record(&reqwest::Client::new(), &url, dir.path(), "ORB-PLAIN-001")
-                .await
-                .unwrap();
+            check_and_record(
+                &reqwest::Client::new(),
+                &url,
+                dir.path(),
+                "ORB-PLAIN-001",
+                None,
+            )
+            .await
+            .unwrap();
             assert!(load(dir.path()).perk_tier.is_none(), "{body}");
             assert!(!perk_covers(dir.path(), Some("basic")), "{body}");
         }
@@ -1248,11 +1488,25 @@ mod tests {
         record_with_perk(dir.path(), "ORB-PERK-0001", Some("basic".into())).unwrap();
         let (url, _seen) = serve_once(200, r#"{"valid":true,"access":true,"perk_tier":"basic"}"#);
         assert!(
-            recheck_perk_covers(&reqwest::Client::new(), &url, dir.path(), Some("basic")).await
+            recheck_perk_covers(
+                &reqwest::Client::new(),
+                &url,
+                dir.path(),
+                Some("basic"),
+                None
+            )
+            .await
         );
         let (url, _seen) = serve_once(200, r#"{"valid":true,"access":true,"perk_tier":null}"#);
         assert!(
-            !recheck_perk_covers(&reqwest::Client::new(), &url, dir.path(), Some("basic")).await
+            !recheck_perk_covers(
+                &reqwest::Client::new(),
+                &url,
+                dir.path(),
+                Some("basic"),
+                None
+            )
+            .await
         );
         assert!(
             load(dir.path()).perk_tier.is_none(),
@@ -1270,6 +1524,7 @@ mod tests {
             &url,
             dir.path(),
             "  orb-7k2p-9qxm ",
+            None,
         )
         .await
         .unwrap();
@@ -1286,9 +1541,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         record(dir.path(), "ORB-OLD0-CODE").unwrap();
         let (url, _seen) = serve_once(403, r#"{"error":"code_invalid"}"#);
-        let out = check_and_record(&reqwest::Client::new(), &url, dir.path(), " ORB-OLD0-CODE ")
-            .await
-            .unwrap();
+        let out = check_and_record(
+            &reqwest::Client::new(),
+            &url,
+            dir.path(),
+            " ORB-OLD0-CODE ",
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(out, CheckOutcome::Invalid);
         assert_eq!(stored_code(dir.path()), None);
     }
@@ -1300,17 +1561,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let body = r#"{"error":"country_not_supported"}"#;
         let (url, _seen) = serve_once(403, body);
-        let out = check_and_record(&reqwest::Client::new(), &url, dir.path(), "ORB-NEW0-CODE")
-            .await
-            .unwrap();
+        let out = check_and_record(
+            &reqwest::Client::new(),
+            &url,
+            dir.path(),
+            "ORB-NEW0-CODE",
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(out, CheckOutcome::CountryNotSupported);
         assert_eq!(out.message(), COUNTRY_NOT_SUPPORTED);
         assert_eq!(stored_code(dir.path()), None);
         record(dir.path(), "ORB-GOOD-CODE").unwrap();
         let (url, _seen) = serve_once(403, body);
-        let out = check_and_record(&reqwest::Client::new(), &url, dir.path(), "ORB-GOOD-CODE")
-            .await
-            .unwrap();
+        let out = check_and_record(
+            &reqwest::Client::new(),
+            &url,
+            dir.path(),
+            "ORB-GOOD-CODE",
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(out, CheckOutcome::CountryNotSupported);
         assert_eq!(stored_code(dir.path()).as_deref(), Some("ORB-GOOD-CODE"));
         let refused =
@@ -1326,9 +1599,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         record(dir.path(), "ORB-GOOD-CODE").unwrap();
         let (url, _seen) = serve_once(403, r#"{"error":"code_invalid"}"#);
-        let out = check_and_record(&reqwest::Client::new(), &url, dir.path(), "ORB-TYPO-CODE")
-            .await
-            .unwrap();
+        let out = check_and_record(
+            &reqwest::Client::new(),
+            &url,
+            dir.path(),
+            "ORB-TYPO-CODE",
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(out, CheckOutcome::Invalid);
         assert_eq!(stored_code(dir.path()).as_deref(), Some("ORB-GOOD-CODE"));
     }
@@ -1443,9 +1722,15 @@ mod tests {
     async fn a_referral_code_is_not_kept() {
         let dir = tempfile::tempdir().unwrap();
         let (url, _seen) = serve_once(200, r#"{"valid":true,"access":false}"#);
-        let out = check_and_record(&reqwest::Client::new(), &url, dir.path(), "ORB-REF0-CODE")
-            .await
-            .unwrap();
+        let out = check_and_record(
+            &reqwest::Client::new(),
+            &url,
+            dir.path(),
+            "ORB-REF0-CODE",
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(out, CheckOutcome::NeedsAccessCode);
         assert_eq!(stored_code(dir.path()), None);
     }
@@ -1458,9 +1743,301 @@ mod tests {
             "http://127.0.0.1:1",
             dir.path(),
             "ORB-7K2P-9QXM",
+            None,
         )
         .await
         .unwrap();
         assert_eq!(out, CheckOutcome::TryLater);
+    }
+
+    // ── the residence check ─────────────────────────────────────────────────
+
+    const LINK: &str = "https://feed.dialectic.com/residence/rt_FIRST234";
+    const NEW_LINK: &str = "https://feed.dialectic.com/residence/rt_SECOND23";
+
+    fn residence_body(code: &str, link: &str, ticket: &str) -> String {
+        json!({"error": code, "link": link, "ticket": ticket, "expires_in_s": 900}).to_string()
+    }
+
+    /// A stub curator answering each check in turn; every request is seen.
+    fn serve_seq(answers: Vec<(u16, String)>) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for (status, body) in answers {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = s.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let len = text[..end]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= end + 4 + len {
+                            let _ = tx.send(text);
+                            break;
+                        }
+                    }
+                }
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        (url, rx)
+    }
+
+    fn body_of(req: &str) -> serde_json::Value {
+        serde_json::from_str(&req[req.find("\r\n\r\n").unwrap() + 4..]).unwrap()
+    }
+
+    async fn check_code(url: &str, dir: &Path, code: &str) -> CheckOutcome {
+        check_and_record(&reqwest::Client::new(), url, dir, code, None)
+            .await
+            .unwrap()
+    }
+
+    /// Needed: the link is kept verbatim with its ticket, the code is kept,
+    /// and the request said Orbit understands the residence codes.
+    #[tokio::test]
+    async fn a_residence_answer_keeps_the_link_the_ticket_and_the_code() {
+        let dir = tempfile::tempdir().unwrap();
+        record(dir.path(), "ORB-GOOD-CODE").unwrap();
+        let (url, seen) = serve_seq(vec![(
+            403,
+            residence_body(crate::residence::NEEDED, LINK, "rt_FIRST234"),
+        )]);
+        assert_eq!(
+            check_code(&url, dir.path(), "ORB-GOOD-CODE").await,
+            CheckOutcome::ResidenceNeeded
+        );
+        let req = seen.recv().unwrap();
+        assert!(
+            req.to_ascii_lowercase()
+                .contains("\r\nx-orbit-residence: 1\r\n"),
+            "{req}"
+        );
+        assert!(body_of(&req).get("residence_ticket").is_none(), "{req}");
+        let kept = kept_residence_check(dir.path()).unwrap();
+        assert_eq!(kept.link, LINK);
+        assert_eq!(kept.ticket, "rt_FIRST234");
+        assert_eq!(kept.code, crate::residence::NEEDED);
+        assert_eq!(stored_code(dir.path()).as_deref(), Some("ORB-GOOD-CODE"));
+    }
+
+    /// The retry carries the kept ticket; pending keeps the same link; an
+    /// accepted check keeps the ticket for the key request, which uses it.
+    #[tokio::test]
+    async fn the_retry_carries_the_ticket_and_pending_keeps_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, seen) = serve_seq(vec![
+            (
+                403,
+                residence_body(crate::residence::NEEDED, LINK, "rt_FIRST234"),
+            ),
+            (
+                403,
+                residence_body(crate::residence::PENDING, LINK, "rt_FIRST234"),
+            ),
+            (200, r#"{"valid":true,"access":true}"#.to_string()),
+        ]);
+        assert_eq!(
+            check_code(&url, dir.path(), "ORB-NEW0-CODE").await,
+            CheckOutcome::ResidenceNeeded
+        );
+        assert_eq!(stored_code(dir.path()), None, "nothing accepted yet");
+        let _ = seen.recv().unwrap();
+        assert_eq!(
+            check_code(&url, dir.path(), "ORB-NEW0-CODE").await,
+            CheckOutcome::ResidencePending
+        );
+        let second = body_of(&seen.recv().unwrap());
+        assert_eq!(second["residence_ticket"], "rt_FIRST234");
+        assert_eq!(second["code"], "ORB-NEW0-CODE");
+        let kept = kept_residence_check(dir.path()).unwrap();
+        assert_eq!(
+            (kept.code, kept.link.as_str()),
+            (crate::residence::PENDING, LINK)
+        );
+        assert_eq!(
+            check_code(&url, dir.path(), "ORB-NEW0-CODE").await,
+            CheckOutcome::Accepted
+        );
+        assert_eq!(
+            body_of(&seen.recv().unwrap())["residence_ticket"],
+            "rt_FIRST234"
+        );
+        assert_eq!(stored_code(dir.path()).as_deref(), Some("ORB-NEW0-CODE"));
+        assert_eq!(residence_ticket(dir.path()).as_deref(), Some("rt_FIRST234"));
+    }
+
+    /// An expired ticket is dropped and never sent; the curator's fresh
+    /// answer brings a new link, which replaces it.
+    #[tokio::test]
+    async fn an_expired_ticket_is_dropped_and_a_new_link_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        keep_residence(
+            dir.path(),
+            &crate::residence::Check {
+                code: crate::residence::NEEDED,
+                link: LINK.into(),
+                ticket: "rt_FIRST234".into(),
+                expires_in_s: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(residence_ticket(dir.path()), None);
+        assert_eq!(load(dir.path()).residence, None, "dropped from the file");
+        let (url, seen) = serve_seq(vec![(
+            403,
+            residence_body(crate::residence::NEEDED, NEW_LINK, "rt_SECOND23"),
+        )]);
+        assert_eq!(
+            check_code(&url, dir.path(), "ORB-NEW0-CODE").await,
+            CheckOutcome::ResidenceNeeded
+        );
+        assert!(
+            body_of(&seen.recv().unwrap())
+                .get("residence_ticket")
+                .is_none()
+        );
+        let kept = kept_residence_check(dir.path()).unwrap();
+        assert_eq!(
+            (kept.link.as_str(), kept.ticket.as_str()),
+            (NEW_LINK, "rt_SECOND23")
+        );
+    }
+
+    /// A residence answer whose link isn't the curator's page: nothing is
+    /// kept, nothing shown, and the code stays.
+    #[tokio::test]
+    async fn a_non_feed_link_is_refused_and_the_code_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        record(dir.path(), "ORB-GOOD-CODE").unwrap();
+        let (url, _seen) = serve_seq(vec![(
+            403,
+            residence_body(
+                crate::residence::NEEDED,
+                "https://evil.example/residence/rt_FIRST234",
+                "rt_FIRST234",
+            ),
+        )]);
+        let out = check_code(&url, dir.path(), "ORB-GOOD-CODE").await;
+        assert_eq!(out, CheckOutcome::TryLater);
+        assert!(!out.message().contains("http"));
+        assert_eq!(kept_residence_check(dir.path()), None);
+        assert_eq!(stored_code(dir.path()).as_deref(), Some("ORB-GOOD-CODE"));
+    }
+
+    /// Any 403 the curator doesn't say is "invalid" leaves the stored code alone.
+    #[tokio::test]
+    async fn an_unknown_403_keeps_the_stored_code() {
+        for body in [
+            r#"{"error":"registration_refused"}"#,
+            r#"{}"#,
+            r#"{"error":"new_slug"}"#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            record(dir.path(), "ORB-GOOD-CODE").unwrap();
+            let (url, _seen) = serve_seq(vec![(403, body.to_string())]);
+            let out = check_code(&url, dir.path(), "ORB-GOOD-CODE").await;
+            assert_eq!(out, CheckOutcome::TryLater, "{body}");
+            assert_eq!(out.message(), TRY_LATER);
+            assert_eq!(
+                stored_code(dir.path()).as_deref(),
+                Some("ORB-GOOD-CODE"),
+                "{body}"
+            );
+        }
+    }
+
+    /// The Safe is sent when Orbit knows it.
+    #[tokio::test]
+    async fn the_check_names_the_safe_when_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, seen) = serve_seq(vec![(200, r#"{"valid":true,"access":true}"#.to_string())]);
+        let safe: alloy::primitives::Address = "0x1111111111111111111111111111111111111111"
+            .parse()
+            .unwrap();
+        check_and_record(
+            &reqwest::Client::new(),
+            &url,
+            dir.path(),
+            "ORB-GOOD-CODE",
+            Some(safe),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            body_of(&seen.recv().unwrap())["safe"],
+            safe.to_checksum(None)
+        );
+    }
+
+    /// A country refusal keeps 0.1.12's own sentence: never "That code isn't valid".
+    #[test]
+    fn country_not_supported_keeps_its_own_sentence() {
+        let out = classify_check(403, &json!({"error": "country_not_supported"}));
+        assert_eq!(out, CheckOutcome::CountryNotSupported);
+        assert_eq!(
+            out.message(),
+            "Orbit isn't available in the country you're connecting from, so setup can't start. \
+             Nothing was created or charged. If you live elsewhere and are travelling, set Orbit \
+             up once you're home."
+        );
+        assert_ne!(out.message(), INVALID);
+    }
+
+    /// The perk re-check before a paid package names that package's Safe and
+    /// sends the kept ticket.
+    #[tokio::test]
+    async fn the_perk_recheck_names_its_safe_and_sends_the_ticket() {
+        let dir = tempfile::tempdir().unwrap();
+        record_with_perk(dir.path(), "ORB-PERK-0001", Some("basic".into())).unwrap();
+        keep_residence(
+            dir.path(),
+            &crate::residence::Check {
+                code: crate::residence::NEEDED,
+                link: LINK.into(),
+                ticket: "rt_FIRST234".into(),
+                expires_in_s: 900,
+            },
+        )
+        .unwrap();
+        let (url, seen) = serve_seq(vec![(
+            200,
+            r#"{"valid":true,"access":true,"perk_tier":"basic"}"#.to_string(),
+        )]);
+        let safe: alloy::primitives::Address = "0x2222222222222222222222222222222222222222"
+            .parse()
+            .unwrap();
+        assert!(
+            recheck_perk_covers(
+                &reqwest::Client::new(),
+                &url,
+                dir.path(),
+                Some("basic"),
+                Some(safe)
+            )
+            .await
+        );
+        let body = body_of(&seen.recv().unwrap());
+        assert_eq!(body["safe"], safe.to_checksum(None));
+        assert_eq!(body["residence_ticket"], "rt_FIRST234");
     }
 }

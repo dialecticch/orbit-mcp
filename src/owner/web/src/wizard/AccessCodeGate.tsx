@@ -2,6 +2,7 @@ import {useEffect,useRef,useState,type ReactNode} from 'react';
 import type {AccessCodeAnswer,AccessCodeRequest,AccessCodeStatus,OnboardingStatus,TermsStatus} from '../api';
 import {TermsWords} from '../termsWords';
 import {statusArgs} from './statusSource';
+import {ResidenceWords,isResidenceCode} from '../residenceWords';
 
 /// While Orbit says an access code is needed, setup opens on this one question: one field, one button, Orbit's own sentence for
 /// every answer; on accepted the normal first step follows. If the status can't be read, setup's own screens show (setup actions
@@ -96,6 +97,8 @@ export function AccessCodeStep({token,onAccepted,terms,codeNeeded=true,refused,o
  const [code,setCode]=useState('');
  const [busy,setBusy]=useState(false);
  const [message,setMessage]=useState<string|null>(null);
+ // The catalog asks the owner to confirm their country first: Orbit's sentence with its link; the code stays in the field.
+ const [residence,setResidence]=useState<{message:string;link?:string}|null>(null);
  // Setup can't start from this country: Orbit's sentence stands alone.
  const [unavailable,setUnavailable]=useState<string|null>(refused??null);
  useEffect(()=>{setUnavailable(refused??null);},[refused]);
@@ -122,13 +125,14 @@ export function AccessCodeStep({token,onAccepted,terms,codeNeeded=true,refused,o
   e.preventDefault();
   const typed=code.trim();
   if(codeNeeded&&!typed){setMessage('Enter your access code.');return;}
-  setBusy(true);setMessage(null);
+  setBusy(true);setMessage(null);setResidence(null);
   try{
    const request:AccessCodeRequest={code:codeNeeded?typed:''};
    if(withTerms)request.terms={terms_version:terms!.terms_version,text_hash:terms!.text_hash};
    const answer=await post(request);
    if(answer.state==='accepted'){onAccepted();return;}
    if(answer.state==='country_not_supported'&&answer.message){asked.current=true;setUnavailable(answer.message);return;}
+   if(isResidenceCode(answer.state)&&answer.message){setResidence({message:answer.message,link:answer.link});return;}
    setMessage(answer.message||'That code didn’t work. Check it and try again.');
   }catch{setMessage('Orbit couldn’t be reached. Try again.');}
   finally{setBusy(false);}
@@ -145,6 +149,7 @@ export function AccessCodeStep({token,onAccepted,terms,codeNeeded=true,refused,o
     <button className="wz-primary" type="submit" disabled={busy}>{busy?'Checking…':withTerms?TERMS_BUTTON:'Continue'}</button>
    </div>
    {withTerms&&<TermsLine terms={terms!}/>}
+   {residence&&<ResidenceWords message={residence.message} link={residence.link}/>}
    {message&&<p className="wz-small" role="status">{message}</p>}
    {codeNeeded&&<p className="wz-small wz-muted" data-no-code>{NO_CODE_LINE}</p>}
   </form>

@@ -72,10 +72,32 @@ impl Service {
             .credential_acquire(args)
             .await
             .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?;
+        if let Some(err) = residence_error(&value) {
+            return Err(err);
+        }
         Ok(CallToolResult::success(vec![Content::text(
             value.to_string(),
         )]))
     }
+}
+
+/// A residence answer as the error the agent and the owner page branch on:
+/// `data.code` (`residence_check_needed` | `residence_check_pending`),
+/// `data.link`, `data.owner_words` and `data.next`.
+pub(crate) fn residence_error(answer: &serde_json::Value) -> Option<McpError> {
+    let code = answer["status"].as_str()?;
+    if code != crate::residence::NEEDED && code != crate::residence::PENDING {
+        return None;
+    }
+    let words = answer["owner_words"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let mut data = serde_json::json!({});
+    for field in ["code", "link", "owner_words", "next", "identity"] {
+        data[field] = answer[field].clone();
+    }
+    Some(McpError::invalid_request(words, Some(data)))
 }
 
 /// What the checks before any mint found.
@@ -289,6 +311,15 @@ pub(crate) fn access_answer(
         }));
     }
     let note = report.owner_words().to_string();
+    if let Some(check) = report.residence_check() {
+        let mut answer = check.data();
+        answer["identity"] = serde_json::json!(identity);
+        answer["status"] = serde_json::json!(check.code);
+        answer["credential_available"] = serde_json::json!(false);
+        answer["free"] = serde_json::json!(true);
+        answer["reason"] = answer["owner_words"].clone();
+        return Err(answer);
+    }
     if let (Some(code), Some(next)) = (report.code(), report.next()) {
         return Err(serde_json::json!({
             "identity": identity,

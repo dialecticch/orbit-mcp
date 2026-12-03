@@ -228,3 +228,32 @@ it('an older install whose code was recorded earlier keeps the one-time Terms-on
  expect(text()).not.toContain('setup screens');
  expect(text()).toContain('Orbit’s Terms');
 });
+
+const RESIDENCE_LINK='https://feed.dialectic.com/residence/rt_PAGE2345';
+const RESIDENCE_WORDS=`Orbit's catalog can't confirm where you are, because your agent runs on a computer in the US. Open this link on your own phone or computer to confirm your country: ${RESIDENCE_LINK}`;
+
+it.each(['residence_check_needed','residence_check_pending'])('%s: Orbit’s sentence with the link as a link; the code stays and Continue sends it again',async state=>{
+ const request=vi.fn().mockResolvedValueOnce(status(true))
+  .mockResolvedValueOnce(ok({state,message:RESIDENCE_WORDS,link:RESIDENCE_LINK}))
+  .mockResolvedValueOnce(ok({state:'accepted',message:'Thanks, that access code works. Setup can start.'}));
+ vi.stubGlobal('fetch',request);
+ await mount();
+ await submit('ORB-7K2P-9QXM');
+ const link=view!.root.findByType('a');
+ expect(link.props.href).toBe(RESIDENCE_LINK);
+ expect(link.props.target).toBe('_blank');
+ expect(text()).toContain('Open this link on your own phone or computer to confirm your country: ');
+ expect(text()).not.toContain('setup screens');
+ expect(input().props.value).toBe('ORB-7K2P-9QXM');
+ await act(async()=>view!.root.findByType('form').props.onSubmit({preventDefault(){}}));
+ await settle();
+ expect(JSON.parse(request.mock.calls[2][1].body)).toEqual({code:'ORB-7K2P-9QXM'});
+ expect(text()).toContain('setup screens');
+});
+
+it('a residence answer whose link is not the residence page shows no link',async()=>{
+ vi.stubGlobal('fetch',vi.fn().mockResolvedValueOnce(status(true)).mockResolvedValueOnce(ok({state:'residence_check_needed',message:'Open: https://evil.example/r',link:'https://evil.example/r'})));
+ await mount();
+ await submit('ORB-7K2P-9QXM');
+ expect(view!.root.findAllByType('a')).toHaveLength(0);
+});

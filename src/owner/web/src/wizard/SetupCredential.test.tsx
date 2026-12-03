@@ -79,3 +79,29 @@ it('an answer for another wallet is never taken as this one’s key',async()=>{
  expect(state.checkRequestStatus).not.toHaveBeenCalled();
  expect(text()).toContain('Nothing was charged');
 });
+
+const RESIDENCE_LINK='https://feed.dialectic.com/residence/rt_PAGE2345';
+const RESIDENCE_WORDS=`Orbit's catalog can't confirm where you are, because your agent runs on a computer in the US. Open this link on your own phone or computer to confirm your country: ${RESIDENCE_LINK}`;
+const refusal=(data:unknown)=>Object.assign(new Error('refused'),{status:422,body:{error:'refused',data}});
+
+it.each(['residence_check_needed','residence_check_pending'])('%s: Orbit’s sentence with its link as a link, and Check again asks once more',async code=>{
+ vi.mocked(consoleCall).mockRejectedValueOnce(refusal({code,link:RESIDENCE_LINK,owner_words:RESIDENCE_WORDS,next:'…'}))
+  .mockResolvedValueOnce({identity,status:'complete',credential_available:true,key_state:'confirmed',owner_words:'Your access key is ready.'});
+ const state=await mount();
+ expect(visible()).toContain('Open this link on your own phone or computer to confirm your country:');
+ const link=view!.root.findByType('a');
+ expect(link.props.href).toBe(RESIDENCE_LINK);
+ expect(link.children.join('')).toBe(RESIDENCE_LINK);
+ expect(state.checkRequestStatus).not.toHaveBeenCalled();
+ const again=view!.root.findAllByType('button').find(b=>String(b.children[0])==='Check again')!;
+ await act(async()=>again.props.onClick());
+ await act(async()=>{for(let i=0;i<4;i++)await Promise.resolve();});
+ expect(consoleCall).toHaveBeenCalledTimes(2);
+ expect(state.checkRequestStatus).toHaveBeenCalledOnce();
+});
+
+it('a residence refusal with another link never shows it as a link',async()=>{
+ vi.mocked(consoleCall).mockRejectedValueOnce(refusal({code:'residence_check_needed',link:'https://evil.example/r',owner_words:'Open this link: https://evil.example/r'}));
+ await mount();
+ expect(view!.root.findAllByType('a')).toHaveLength(0);
+});

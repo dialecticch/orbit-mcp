@@ -681,6 +681,7 @@ async fn an_invalid_answer_lifts_a_remembered_country_refusal() {
         &url,
         dir.path(),
         "ORB-0000-0000",
+        None,
     )
     .await
     .unwrap();
@@ -1090,4 +1091,88 @@ async fn earlier_text_install_gets_no_terms_hint_after_upgrade() {
             .unwrap()
             .contains(crate::terms::TEXT)
     );
+}
+
+/// record_access_code on a residence answer: an error whose data carries the
+/// code, the feed link verbatim, the approved sentence and `next`; nothing is
+/// recorded (no code, no Terms) and the ticket is kept. Pending says the same,
+/// and the accepted retry records the code.
+#[tokio::test]
+async fn a_residence_answer_is_an_error_with_the_link_to_relay() {
+    const LINK: &str = "https://feed.dialectic.com/residence/rt_TOOL2345";
+    let dir = tempfile::tempdir().unwrap();
+    let svc = blank(dir.path(), true).await;
+    let needed: &'static str = r#"{"error":"residence_check_needed","link":"https://feed.dialectic.com/residence/rt_TOOL2345","ticket":"rt_TOOL2345","expires_in_s":900}"#;
+    let pending: &'static str = r#"{"error":"residence_check_pending","link":"https://feed.dialectic.com/residence/rt_TOOL2345","ticket":"rt_TOOL2345","expires_in_s":900}"#;
+    let mode = std::sync::Arc::new(std::sync::Mutex::new((403u16, needed)));
+    let url = code_check_curator(mode.clone()).await;
+    let call = || {
+        let svc = &svc;
+        crate::access_code::TEST_CHECK_ENDPOINT.scope(url.clone(), async move {
+            let args = serde_json::json!({"access_code": CODE, "terms_reply": "I accept"});
+            svc.record_access_code(Parameters(serde_json::from_value(args).unwrap()))
+                .await
+        })
+    };
+    for (body, code) in [
+        (needed, "residence_check_needed"),
+        (pending, "residence_check_pending"),
+    ] {
+        *mode.lock().unwrap() = (403, body);
+        let err = call().await.unwrap_err();
+        let data = err.data.clone().unwrap();
+        assert_eq!(data["code"], code, "{data}");
+        assert_eq!(data["link"], LINK);
+        assert_eq!(
+            data["owner_words"],
+            format!(
+                "Orbit's catalog can't confirm where you are, because your agent runs on a computer in the US. Open this link on your own phone or computer to confirm your country: {LINK}"
+            )
+        );
+        assert_eq!(err.message, data["owner_words"].as_str().unwrap());
+        assert!(
+            data["next"]
+                .as_str()
+                .unwrap()
+                .contains("call the same tool again")
+        );
+        assert_eq!(crate::access_code::stored_code(dir.path()), None);
+        assert!(
+            crate::terms::load(dir.path()).is_none(),
+            "no Terms recorded"
+        );
+        assert_eq!(
+            crate::access_code::residence_ticket(dir.path()).as_deref(),
+            Some("rt_TOOL2345")
+        );
+    }
+    *mode.lock().unwrap() = (200, r#"{"valid":true,"access":true}"#);
+    let ok = call().await.unwrap();
+    assert_eq!(text(&ok)["state"], "accepted");
+    assert!(crate::access_code::stored_code(dir.path()).is_some());
+}
+
+/// A country refusal through record_access_code is unchanged: its own sentence.
+#[tokio::test]
+async fn record_access_code_country_refusal_is_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = blank(dir.path(), true).await;
+    let mode = std::sync::Arc::new(std::sync::Mutex::new((
+        403u16,
+        r#"{"error":"country_not_supported"}"#,
+    )));
+    let url = code_check_curator(mode).await;
+    let answer = crate::access_code::TEST_CHECK_ENDPOINT
+        .scope(url, async {
+            text(
+                &svc.record_access_code(Parameters(
+                    serde_json::from_value(serde_json::json!({"access_code": CODE})).unwrap(),
+                ))
+                .await
+                .unwrap(),
+            )
+        })
+        .await;
+    assert_eq!(answer["state"], "country_not_supported");
+    assert_eq!(answer["message"], crate::access_code::COUNTRY_NOT_SUPPORTED);
 }

@@ -127,6 +127,8 @@ pub struct Report {
     /// A stable code for a refusal the agent must tell apart, with its `next`.
     code: Option<(&'static str, &'static str)>,
     kind: Kind,
+    /// The residence answer to relay, with its link.
+    residence: Option<crate::residence::Check>,
 }
 
 impl Report {
@@ -173,6 +175,7 @@ impl Report {
             persist: Persist::Allow,
             code: None,
             kind: Kind::default(),
+            residence: None,
         }
     }
 
@@ -202,6 +205,7 @@ impl Report {
             persist: Persist::Refuse,
             code: None,
             kind: Kind::default(),
+            residence: None,
         }
     }
 
@@ -216,7 +220,31 @@ impl Report {
             persist: Persist::Refuse,
             code: Some((crate::access_code::COUNTRY_NOT_SUPPORTED_CODE, next)),
             kind: Kind::default(),
+            residence: None,
         }
+    }
+
+    /// The curator asks the owner to confirm their country with a link.
+    pub fn residence(check: crate::residence::Check) -> Self {
+        Self {
+            note: format!("{NOT_INSTALLED_PREFIX}{}", check.owner_words()),
+            minted: None,
+            persist: Persist::Refuse,
+            code: Some((check.code, crate::residence::NEXT)),
+            kind: Kind::Wait,
+            residence: Some(check),
+        }
+    }
+
+    /// The residence answer, when this report is one.
+    pub fn residence_check(&self) -> Option<&crate::residence::Check> {
+        self.residence.as_ref()
+    }
+
+    /// The error data for a refusal the agent must branch on: today the
+    /// residence answer (`code`, `link`, `owner_words`, `next`).
+    pub fn error_data(&self) -> Option<serde_json::Value> {
+        self.residence.as_ref().map(crate::residence::Check::data)
     }
 
     /// The kind of a mint that produced no key.
@@ -244,6 +272,7 @@ impl Report {
                 "`{curator}` isn't issuing access keys automatically yet."
             )),
             Outcome::CountryNotSupported => Self::country_not_supported(wallet_exists),
+            Outcome::Residence(check) => Self::residence(check.clone()),
             Outcome::Refused { code, why, hint } => Self::not_minted(format!("{why} {hint}"))
                 .of_kind(match code.as_str() {
                     cm::PAYMENT_REQUIRED => Kind::UpdateNeeded,
@@ -305,6 +334,7 @@ impl Report {
             persist: Persist::Refuse,
             code: None,
             kind: Kind::default(),
+            residence: None,
         }
     }
 
@@ -323,6 +353,7 @@ impl Report {
             persist: Persist::Allow,
             code: None,
             kind: Kind::default(),
+            residence: None,
         }
     }
 
@@ -397,6 +428,27 @@ pub async fn purchase_lock_within(
 pub const PURCHASE_BUSY: &str =
     "Orbit is already getting this wallet's access key. Try again in a minute.";
 
+/// After a Dialectic `/v1/register` answer: a residence answer keeps its
+/// ticket and link; a minted key used the ticket, so it is dropped.
+pub async fn note_residence(state_dir: &std::path::Path, outcome: &crate::curator_mint::Outcome) {
+    use crate::curator_mint::Outcome;
+    let dir = state_dir.to_path_buf();
+    let write = match outcome {
+        Outcome::Residence(check) => {
+            let check = check.clone();
+            tokio::task::spawn_blocking(move || crate::access_code::keep_residence(&dir, &check))
+                .await
+        }
+        Outcome::Minted { .. } => {
+            tokio::task::spawn_blocking(move || crate::access_code::drop_residence(&dir)).await
+        }
+        _ => return,
+    };
+    if let Ok(Err(e)) | Err(e) = write.map_err(std::io::Error::other) {
+        tracing::warn!(error = %e, "the residence ticket could not be kept or dropped");
+    }
+}
+
 /// Mint a key (free, operator-signed), and describe what happened. No retry
 /// inside: a later install tries again with a fresh request.
 #[cfg(feature = "write")]
@@ -430,6 +482,10 @@ pub async fn buy(
         code: (ctx.curator == crate::curator_mint::ACCESS_CODE_CURATOR)
             .then(|| crate::access_code::stored_code(state_dir))
             .flatten(),
+        // The residence ticket is Dialectic's too.
+        residence_ticket: (ctx.curator == crate::curator_mint::ACCESS_CODE_CURATOR)
+            .then(|| crate::access_code::residence_ticket(state_dir))
+            .flatten(),
     };
     let outcome = match crate::curator_mint::mint(http, &req, signer, store).await {
         Ok(o) => o,
@@ -439,6 +495,7 @@ pub async fn buy(
     // (only Dialectic's own answer can say a code is wrong).
     if ctx.curator == crate::curator_mint::ACCESS_CODE_CURATOR {
         crate::access_code::note_register_outcome(state_dir, &outcome).await;
+        note_residence(state_dir, &outcome).await;
     }
     match outcome {
         Outcome::Minted { receipt, key_state } => Report::minted_key(
@@ -634,5 +691,48 @@ mod tests {
         )
         .await;
         assert!(again.minted().is_none());
+    }
+}
+
+#[cfg(test)]
+mod residence_tests {
+    use super::*;
+
+    fn check(ticket: &str) -> crate::residence::Check {
+        crate::residence::Check {
+            code: crate::residence::NEEDED,
+            link: format!("https://feed.dialectic.com/residence/{ticket}"),
+            ticket: ticket.into(),
+            expires_in_s: 900,
+        }
+    }
+
+    /// A residence answer at the mint keeps its ticket; a minted key used it,
+    /// so it is dropped; any other answer leaves it.
+    #[tokio::test]
+    async fn the_ticket_is_kept_then_dropped_once_a_key_is_minted() {
+        use crate::curator_mint::{KeyState, Outcome, Receipt};
+        let dir = tempfile::tempdir().unwrap();
+        note_residence(dir.path(), &Outcome::Residence(check("rt_MINT2345"))).await;
+        assert_eq!(
+            crate::access_code::residence_ticket(dir.path()).as_deref(),
+            Some("rt_MINT2345")
+        );
+        note_residence(dir.path(), &Outcome::FeatureNotEnabled).await;
+        assert!(crate::access_code::residence_ticket(dir.path()).is_some());
+        note_residence(
+            dir.path(),
+            &Outcome::Minted {
+                receipt: Receipt {
+                    key_id: "k1".into(),
+                    last4: "abcd".into(),
+                    expires_ns: 0,
+                    safe: alloy::primitives::Address::repeat_byte(0x11),
+                },
+                key_state: KeyState::Confirmed,
+            },
+        )
+        .await;
+        assert_eq!(crate::access_code::residence_ticket(dir.path()), None);
     }
 }

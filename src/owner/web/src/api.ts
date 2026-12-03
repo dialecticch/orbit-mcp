@@ -375,12 +375,13 @@ export interface PredictedSafe { chain: string; address?: string; deployed?: boo
 /** Whether setup waits for an access code, and the stored one masked ("ORB-…9QXM"), never in full. */
 export interface AccessCodeStatus { needed: boolean; masked: string | null; /** (d) cross-lane: the paid tier the stored code includes (its perk), null when none or unknown. */ perk_tier?: string | null; /** Present only while the last code check was refused for the country: `country_not_supported` with Orbit's sentence. The page shows the sentence in place of the question. */ state?: "country_not_supported"; message?: string }
 /** `POST /api/owner/access-code` with `AccessCodeRequest`; `message` is the plain sentence to show. */
-export type AccessCodeState = "accepted" | "needs_access_code" | "invalid" | "try_later" | "slow_down" | "country_not_supported";
+export type AccessCodeState = "accepted" | "needs_access_code" | "invalid" | "try_later" | "slow_down" | "country_not_supported" | "residence_check_needed" | "residence_check_pending";
 /** The Terms the first setup screen shows, verbatim; `text_hash` is the SHA-256 of `owner_words`. */
 export interface TermsStatus { needed: boolean; accepted: boolean; /** Any install (working or blank) without an acceptance of these Terms. */ pending?: boolean; banner?: string; /** Billing's integer version. */ terms_version: number; terms_url: string; /** The Privacy Policy address, when the text carries one. */ privacy_url?: string; owner_words: string; text_hash: string; button: string }
 /** `terms` is sent when the owner pressed "Accept Terms and continue"; `code` may be empty when only the Terms are left. */
 export interface AccessCodeRequest { code: string; terms?: { terms_version: number; text_hash: string } }
-export interface AccessCodeAnswer { state: AccessCodeState; message: string }
+/** `link` comes with the two residence states only: the curator's page where the owner confirms their country; `message` ends with it. */
+export interface AccessCodeAnswer { state: AccessCodeState; message: string; link?: string }
 /** A 401/403/400 from the route (or its browser guard) has no `state`; `message` is the plain sentence ("Refresh this page, then try again." for a token or origin problem). */
 export interface AccessCodeRefusal { error: string; message: string }
 export interface OnboardingStatus {

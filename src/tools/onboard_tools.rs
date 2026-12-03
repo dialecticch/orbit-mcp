@@ -4537,7 +4537,7 @@ impl Service {
     }
 
     #[tool(
-        description = "NETWORK READ + LOCAL-STATE WRITE. The access code, the FIRST setup step while get_onboarding_status shows the access_code stage. Show the stage's `question` exactly as written, in a reply with nothing else: on a new install it is Orbit's Terms and the ask to send the access code; with the Terms already accepted it is \"Do you have an Orbit access code?\". If the owner's message already contains an access code, pass it here as they typed it (any case, with or without hyphens or the ORB- prefix) and do not ask. Sending the code after seeing the question is how the owner accepts the Terms: pass shown_terms_hash (ask_first.terms.text_hash) only when you showed the question before they sent the code, and their whole reply as terms_reply. Orbit records the acceptance only when the code is accepted; without shown_terms_hash it keeps the code and asks for the Terms next (terms.state terms_reply_needed). Never accept the Terms for the owner. Checks the code (it is not used up) and keeps an accepted one for when Orbit sets up the access key. Answers state accepted | needs_access_code | invalid | try_later | slow_down | country_not_supported with a plain `message` to relay; on accepted continue setup from get_onboarding_status.next in the same turn. On country_not_supported relay `message` exactly and stop: do not ask for another access code and do not suggest a VPN or another country. Never repeat the code back in full: `access_code.masked` is the only form to show."
+        description = "NETWORK READ + LOCAL-STATE WRITE. The access code, the FIRST setup step while get_onboarding_status shows the access_code stage. Show the stage's `question` exactly as written, in a reply with nothing else: on a new install it is Orbit's Terms and the ask to send the access code; with the Terms already accepted it is \"Do you have an Orbit access code?\". If the owner's message already contains an access code, pass it here as they typed it (any case, with or without hyphens or the ORB- prefix) and do not ask. Sending the code after seeing the question is how the owner accepts the Terms: pass shown_terms_hash (ask_first.terms.text_hash) only when you showed the question before they sent the code, and their whole reply as terms_reply. Orbit records the acceptance only when the code is accepted; without shown_terms_hash it keeps the code and asks for the Terms next (terms.state terms_reply_needed). Never accept the Terms for the owner. Checks the code (it is not used up) and keeps an accepted one for when Orbit sets up the access key. Answers state accepted | needs_access_code | invalid | try_later | slow_down | country_not_supported with a plain `message` to relay; or an error whose data.code is residence_check_needed or residence_check_pending (the agent runs on a computer in the US): relay data.owner_words exactly, link included, wait for the owner to confirm their country, then call record_access_code again with the same arguments; on accepted continue setup from get_onboarding_status.next in the same turn. On country_not_supported relay `message` exactly and stop: do not ask for another access code and do not suggest a VPN or another country. Never repeat the code back in full: `access_code.masked` is the only form to show."
     )]
     pub(crate) async fn record_access_code(
         &self,
@@ -4553,9 +4553,15 @@ impl Service {
             &crate::access_code::check_endpoint(),
             &state_dir,
             &args.access_code,
+            crate::access_code::known_safe(&settings),
         )
         .await
         .map_err(|e| McpError::internal_error(crate::redact::scrub(&e.to_string()), None))?;
+        if outcome.is_residence() {
+            // Nothing is recorded (no code, no Terms): the same call is made again once the
+            // owner has confirmed their country, and the kept ticket goes with it.
+            return Err(record_access_code_residence(&settings));
+        }
         if outcome == crate::access_code::CheckOutcome::CountryNotSupported {
             // The sentence and its stop alone: nothing asks for the Terms either.
             return Ok(CallToolResult::success(vec![Content::text(json_pretty(
@@ -6780,6 +6786,7 @@ pub(crate) fn record_access_code_body(
             "Relay `message`. Do not retry on your own; call record_access_code again when the owner says to try again."
         }
         CheckOutcome::CountryNotSupported => crate::access_code::country_refusal_for(settings).1,
+        CheckOutcome::ResidenceNeeded | CheckOutcome::ResidencePending => crate::residence::NEXT,
     };
     // A country refusal on an install whose wallet already exists says so.
     let message = match outcome {
@@ -6792,6 +6799,27 @@ pub(crate) fn record_access_code_body(
         "access_code": crate::access_code::status_json(settings),
         "next": next,
     })
+}
+
+/// record_access_code's error for a residence answer: `data.code`, `data.link`, `data.owner_words`
+/// and `data.next`, with the access-code status. A residence answer whose link Orbit didn't keep reads
+/// as a check that couldn't be made.
+pub(crate) fn record_access_code_residence(settings: &Settings) -> McpError {
+    match crate::access_code::kept_residence_check(&settings.state_dir()) {
+        Some(check) => {
+            let mut data = check.data();
+            data["access_code"] = crate::access_code::status_json(settings);
+            McpError::invalid_request(check.owner_words(), Some(data))
+        }
+        None => McpError::invalid_request(
+            crate::access_code::TRY_LATER,
+            Some(serde_json::json!({
+                    "code": crate::access_code::CheckOutcome::TryLater.state(),
+                    "owner_words": crate::access_code::TRY_LATER,
+                "next": "Relay owner_words. Do not retry on your own; call record_access_code again when the owner says to try again.",
+            })),
+        ),
+    }
 }
 
 /// Added to record_access_code's `next` when the code wasn't accepted and the Terms are still to be accepted.

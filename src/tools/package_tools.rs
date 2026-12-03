@@ -348,6 +348,7 @@ impl Service {
                         &crate::access_code::check_endpoint(),
                         &state,
                         tier.as_deref(),
+                        Some(cfg.safe),
                     )
                     .await
                 {
@@ -1286,7 +1287,7 @@ impl Service {
                     if !charge.allows_persist() {
                         return Err(McpError::invalid_params(
                             charge.install_refusal(&args.package_id),
-                            None,
+                            charge.error_data(),
                         ));
                     }
                     catalog_charge = Some(charge);
@@ -1553,7 +1554,7 @@ impl Service {
         if !charge.allows_persist() {
             return Err(McpError::invalid_params(
                 charge.install_refusal(&args.package_id),
-                None,
+                charge.error_data(),
             ));
         }
 

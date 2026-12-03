@@ -14,6 +14,7 @@ fn operator() -> PrivateKeySigner {
 struct Seen {
     bodies: Arc<Mutex<Vec<serde_json::Value>>>,
     payment_headers: Arc<Mutex<Vec<String>>>,
+    residence_headers: Arc<Mutex<Vec<String>>>,
 }
 
 /// A scripted curator: answers every register call with `(status, body)` and
@@ -30,6 +31,12 @@ async fn curator(status: u16, answer: serde_json::Value) -> (String, Seen) {
                 let answer = answer.clone();
                 async move {
                     s.bodies.lock().unwrap().push(body);
+                    if let Some(v) = headers.get("x-orbit-residence") {
+                        s.residence_headers
+                            .lock()
+                            .unwrap()
+                            .push(v.to_str().unwrap_or_default().to_string());
+                    }
                     for name in ["x-payment", "payment-signature"] {
                         if let Some(v) = headers.get(name) {
                             s.payment_headers
@@ -71,6 +78,7 @@ fn request(endpoint: &str, issued_at: i64) -> MintRequest<'_> {
         chain_id: 8453,
         issued_at,
         code: Some("ORB-TEST-CODE".into()),
+        residence_ticket: None,
     }
 }
 
@@ -457,5 +465,112 @@ fn a_curator_that_cannot_read_the_safe_is_a_wait() {
             code: "safe_control_unavailable".into(),
             why: CHECKS_UNAVAILABLE_WHY.into(),
         }
+    );
+}
+
+// ── the residence check ─────────────────────────────────────────────────────
+
+const RESIDENCE_LINK: &str = "https://feed.dialectic.com/residence/rt_ABCDEF234567";
+
+fn residence(code: &str, link: &str) -> serde_json::Value {
+    serde_json::json!({"error": code, "link": link, "ticket": "rt_ABCDEF234567", "expires_in_s": 900})
+}
+
+/// Every register call says Orbit understands the residence codes; a
+/// residence answer is its own outcome, with the link verbatim, and no key.
+#[tokio::test]
+async fn a_residence_answer_at_the_mint_relays_the_feed_link() {
+    for code in [crate::residence::NEEDED, crate::residence::PENDING] {
+        let (url, seen) = curator(403, residence(code, RESIDENCE_LINK)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::credentials::CredentialStore::new(dir.path().join("credentials"));
+        let outcome = mint(
+            &reqwest::Client::new(),
+            &request(&url, 1_763_700_000),
+            &operator(),
+            &store,
+        )
+        .await
+        .unwrap();
+        let Outcome::Residence(check) = outcome else {
+            panic!("{code}: {outcome:?}");
+        };
+        assert_eq!(check.code, code);
+        assert_eq!(check.link, RESIDENCE_LINK);
+        assert_eq!(check.ticket, "rt_ABCDEF234567");
+        assert_eq!(
+            *seen.residence_headers.lock().unwrap(),
+            vec!["1".to_string()]
+        );
+        // No ticket was kept, so none was sent.
+        assert!(
+            seen.bodies.lock().unwrap()[0]
+                .get("residence_ticket")
+                .is_none()
+        );
+        assert!(
+            store
+                .key_for_safe("dialectic", SAFE.parse().unwrap())
+                .is_none()
+        );
+    }
+}
+
+/// A link that isn't the curator's residence page is never relayed.
+#[test]
+fn a_residence_answer_with_another_link_is_a_wait() {
+    for link in [
+        "https://evil.example/residence/rt_ABCDEF234567",
+        "http://feed.dialectic.com/residence/rt_ABCDEF234567",
+        "https://feed.dialectic.com/sign/rt_ABCDEF234567",
+    ] {
+        let outcome = classify(403, &residence(crate::residence::NEEDED, link));
+        let Outcome::Wait { why, .. } = &outcome else {
+            panic!("{link}: {outcome:?}");
+        };
+        assert!(!why.contains("evil") && !why.contains("http"), "{why}");
+    }
+}
+
+/// The kept ticket rides on the retry, for Dialectic only, outside the signed message.
+#[tokio::test]
+async fn the_retry_carries_the_residence_ticket() {
+    let (url, seen) = curator(200, minted(Some("confirmed"))).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::credentials::CredentialStore::new(dir.path().join("credentials"));
+    let mut req = request(&url, 1_763_700_100);
+    req.residence_ticket = Some("rt_ABCDEF234567".into());
+    let outcome = mint(&reqwest::Client::new(), &req, &operator(), &store)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, Outcome::Minted { .. }), "{outcome:?}");
+    let body = seen.bodies.lock().unwrap()[0].clone();
+    assert_eq!(body["residence_ticket"], "rt_ABCDEF234567");
+    // The signature covers {aud, chain_id, issued_at, safe} as before.
+    let message = mint_message(
+        body["aud"].as_str().unwrap(),
+        body["safe"].as_str().unwrap(),
+        8453,
+        1_763_700_100,
+    );
+    let sig: alloy::primitives::Signature = body["sig"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        sig.recover_address_from_msg(&message).unwrap(),
+        operator().address()
+    );
+
+    let mut other = request(&url, 1_763_700_200);
+    other.curator = "someone-else";
+    other.residence_ticket = Some("rt_ABCDEF234567".into());
+    let body = signed_body(&other, &operator()).await.unwrap();
+    assert!(body.get("residence_ticket").is_none(), "{body}");
+}
+
+/// A country refusal at the mint is unchanged by the residence codes.
+#[test]
+fn country_not_supported_at_the_mint_is_unchanged() {
+    assert_eq!(
+        classify(403, &serde_json::json!({"error": "country_not_supported"})),
+        Outcome::CountryNotSupported
     );
 }

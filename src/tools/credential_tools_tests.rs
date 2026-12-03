@@ -463,3 +463,43 @@ async fn a_key_request_that_times_out_is_a_wait() {
     assert_eq!(t.step["next"]["tool"], "acquire_credential");
     assert!(store.key_for_safe("dialectic", safe).is_none());
 }
+
+/// A residence answer at the key request: the agent gets an error whose data
+/// carries the code, the feed link verbatim, the approved sentence and `next`;
+/// it is not remembered as a stop.
+#[test]
+fn a_residence_answer_is_an_error_with_the_link_and_not_a_stop() {
+    const LINK: &str = "https://feed.dialectic.com/residence/rt_KEY23456";
+    for code in [crate::residence::NEEDED, crate::residence::PENDING] {
+        let outcome = crate::curator_mint::classify(
+            403,
+            &serde_json::json!({"error": code, "link": LINK, "ticket": "rt_KEY23456", "expires_in_s": 900}),
+        );
+        let report = crate::install_mint::Report::from_unminted(&outcome, "dialectic", true);
+        assert!(!report.allows_persist());
+        let answer = access_answer(&identity(), &report, false).unwrap_err();
+        assert_eq!(answer["status"], code, "{answer}");
+        assert_eq!(answer["link"], LINK);
+        assert!(!is_key_stop(&answer), "never remembered as a stop");
+        let err = residence_error(&answer).expect("an error");
+        let data = err.data.clone().unwrap();
+        assert_eq!(data["code"], code);
+        assert_eq!(data["link"], LINK);
+        assert_eq!(
+            data["owner_words"],
+            format!(
+                "Orbit's catalog can't confirm where you are, because your agent runs on a computer in the US. Open this link on your own phone or computer to confirm your country: {LINK}"
+            )
+        );
+        assert_eq!(data["next"], crate::residence::NEXT);
+        assert_eq!(err.message, data["owner_words"].as_str().unwrap());
+        // install_package's refusal carries the same data.
+        assert_eq!(report.error_data().unwrap()["link"], LINK);
+        assert!(report.install_refusal("pkg").contains(LINK));
+    }
+    // Anything else is not turned into a residence error.
+    let report = crate::install_mint::Report::country_not_supported(true);
+    let answer = access_answer(&identity(), &report, false).unwrap_err();
+    assert!(residence_error(&answer).is_none());
+    assert!(report.error_data().is_none());
+}

@@ -448,12 +448,18 @@ pub(crate) async fn onboard_access_code_step(
                 .unwrap_or_default();
             println!("{} ({masked})", outcome.message());
         }
+        // The approved sentence with its link, then run the same command again.
+        other if other.is_residence() => match ac::kept_residence_check(&state_dir) {
+            Some(check) => println!("{}", check.owner_words()),
+            None => println!("{}", ac::TRY_LATER),
+        },
         other => println!("{}", other.message()),
     };
     let check = |code: String| {
         let http = http.clone();
         let state_dir = state_dir.clone();
-        async move { ac::check_and_record(&http, endpoint, &state_dir, &code).await }
+        let safe = ac::known_safe(settings);
+        async move { ac::check_and_record(&http, endpoint, &state_dir, &code, safe).await }
     };
     // A save failure is reported as one, never as "couldn't check".
     let saved = |r: std::io::Result<CheckOutcome>| {
@@ -496,7 +502,11 @@ pub(crate) async fn onboard_access_code_step(
         match outcome {
             CheckOutcome::Accepted => return Ok(()),
             CheckOutcome::Invalid | CheckOutcome::NeedsAccessCode => continue,
-            CheckOutcome::TryLater | CheckOutcome::SlowDown | CheckOutcome::CountryNotSupported => {
+            CheckOutcome::TryLater
+            | CheckOutcome::SlowDown
+            | CheckOutcome::CountryNotSupported
+            | CheckOutcome::ResidenceNeeded
+            | CheckOutcome::ResidencePending => {
                 return Err(3);
             }
         }

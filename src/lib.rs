@@ -130,6 +130,7 @@ pub mod redact;
 /// Plain owner words for refusals the module makes on chain (spec §8).
 pub mod refusals;
 pub mod reliability;
+pub mod residence;
 pub mod rpc_usage;
 /// The tokio runtime both binaries run on.
 pub mod runtime;

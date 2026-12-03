@@ -47,6 +47,9 @@ pub const REGISTRATION_REFUSED: &str = "registration_refused";
 pub const REFUSED_WHY: &str =
     "Orbit can't get an access key for this wallet. Nothing was charged and nothing was created.";
 pub const REFUSED_HINT: &str = "Trying again will not change this.";
+/// A residence answer whose link Orbit won't relay.
+pub const RESIDENCE_UNREADABLE_WHY: &str = "Orbit couldn't get its access key right now. \
+     Nothing was charged; try again shortly.";
 /// The curator refused the signed origin (`wrong_audience`) or the body's `aud`
 /// isn't the signed one (`mint_signature_invalid`).
 pub const AUDIENCE_WHY: &str =
@@ -134,6 +137,10 @@ pub enum Outcome {
     FeatureNotEnabled,
     /// 403 `country_not_supported`: setup can't start from this country.
     CountryNotSupported,
+    /// 403 `residence_check_needed` or `residence_check_pending` with a link
+    /// Orbit relays: the owner confirms their country, then the same call is
+    /// made again with the ticket.
+    Residence(crate::residence::Check),
     /// Terminal for this attempt; the words say what to do.
     Refused {
         code: String,
@@ -199,6 +206,13 @@ pub fn classify(status: u16, body: &serde_json::Value) -> Outcome {
             wait(CLOCK_WHY)
         }
         (403, crate::access_code::COUNTRY_NOT_SUPPORTED_CODE) => Outcome::CountryNotSupported,
+        (403, crate::residence::NEEDED | crate::residence::PENDING) => {
+            match crate::residence::read(status, body) {
+                crate::residence::Answer::Check(c) => Outcome::Residence(c),
+                // A link Orbit won't relay: no key, and nothing for the owner to open.
+                _ => wait(RESIDENCE_UNREADABLE_WHY),
+            }
+        }
         (403, CODE_INVALID) => refused(
             crate::access_code::INVALID,
             crate::access_code::ASK_OWNER_HINT,
@@ -295,6 +309,9 @@ pub struct MintRequest<'a> {
     /// The stored access code; sent as `code` only when `curator` is
     /// [`ACCESS_CODE_CURATOR`].
     pub code: Option<String>,
+    /// The kept residence ticket; sent as `residence_ticket` only when
+    /// `curator` is [`ACCESS_CODE_CURATOR`].
+    pub residence_ticket: Option<String>,
 }
 
 /// The register URL for a curator base URL.
@@ -346,6 +363,13 @@ pub async fn signed_body(
     {
         body["code"] = serde_json::json!(code);
     }
+    if let Some(ticket) = req
+        .residence_ticket
+        .as_deref()
+        .filter(|t| crate::residence::is_ticket(t) && req.curator == ACCESS_CODE_CURATOR)
+    {
+        body[crate::residence::TICKET_FIELD] = serde_json::json!(ticket);
+    }
     Ok(body)
 }
 
@@ -359,7 +383,13 @@ pub async fn mint(
 ) -> Result<Outcome> {
     let url = register_url(req.endpoint);
     let body = signed_body(req, signer).await?;
-    let resp = match http.post(&url).json(&body).send().await {
+    let resp = match http
+        .post(&url)
+        .header(crate::residence::HEADER, crate::residence::HEADER_VALUE)
+        .json(&body)
+        .send()
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(error = %crate::redact::url(&e.to_string()), "access-key request failed");

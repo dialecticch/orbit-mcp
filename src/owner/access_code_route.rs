@@ -84,6 +84,7 @@ fn terms_are_current(t: &TermsBody) -> bool {
 /// The answer for one code, `{state, message}`. `wallet_exists`: this
 /// install already has a configured Safe, so a country refusal says the
 /// sentence for a wallet that exists.
+#[cfg(test)]
 pub(crate) async fn answer(
     http: &reqwest::Client,
     endpoint: &str,
@@ -91,7 +92,34 @@ pub(crate) async fn answer(
     code: &str,
     wallet_exists: bool,
 ) -> serde_json::Value {
-    match crate::access_code::check_and_record(http, endpoint, state_dir, code).await {
+    answer_for(http, endpoint, state_dir, code, wallet_exists, None).await
+}
+
+/// [`answer`], sending the install's Safe with the check when it has one. A
+/// residence answer is the approved sentence with its `link`, which the page
+/// shows as a link.
+pub(crate) async fn answer_for(
+    http: &reqwest::Client,
+    endpoint: &str,
+    state_dir: &std::path::Path,
+    code: &str,
+    wallet_exists: bool,
+    safe: Option<alloy::primitives::Address>,
+) -> serde_json::Value {
+    match crate::access_code::check_and_record(http, endpoint, state_dir, code, safe).await {
+        Ok(outcome) if outcome.is_residence() => {
+            match crate::access_code::kept_residence_check(state_dir) {
+                Some(check) => serde_json::json!({
+                    "state": check.code,
+                    "message": check.owner_words(),
+                    "link": check.link,
+                }),
+                None => serde_json::json!({
+                    "state": crate::access_code::CheckOutcome::TryLater.state(),
+                    "message": crate::access_code::TRY_LATER,
+                }),
+            }
+        }
         Ok(outcome) => {
             let message = match outcome {
                 crate::access_code::CheckOutcome::CountryNotSupported => {
@@ -146,8 +174,9 @@ pub(super) async fn access_code_post(
         code
     };
     let wallet_exists = crate::access_code::has_configured_safe(&ctx.settings);
+    let safe = crate::access_code::known_safe(&ctx.settings);
     let Some(t) = terms else {
-        return Json(answer(&http, &endpoint, &state_dir, &code, wallet_exists).await)
+        return Json(answer_for(&http, &endpoint, &state_dir, &code, wallet_exists, safe).await)
             .into_response();
     };
     // With a code to check, the Terms are recorded only once the code is
@@ -159,7 +188,7 @@ pub(super) async fn access_code_post(
         if !terms_are_current(&t) {
             return Json(terms_refused(crate::terms::Refusal::WrongText)).into_response();
         }
-        let v = answer(&http, &endpoint, &state_dir, &code, wallet_exists).await;
+        let v = answer_for(&http, &endpoint, &state_dir, &code, wallet_exists, safe).await;
         if v["state"] != crate::access_code::CheckOutcome::Accepted.state() {
             return Json(v).into_response();
         }
@@ -236,8 +265,8 @@ mod tests {
                 r#"{"error":"country_not_supported"}"#,
                 "country_not_supported",
             ),
-            // Any other 403 is still "invalid".
-            (403, r#"{"error":"registration_refused"}"#, "invalid"),
+            // Any other 403 says nothing about the code: Orbit couldn't check it.
+            (403, r#"{"error":"registration_refused"}"#, "try_later"),
         ];
         for (status, body, want) in cases {
             let dir = tempfile::tempdir().unwrap();
@@ -267,6 +296,63 @@ mod tests {
                 want == "accepted"
             );
         }
+    }
+
+    /// A residence answer is the approved sentence with its link, which the
+    /// page shows as a link; pending says the same; the typed code is not lost.
+    #[tokio::test]
+    async fn a_residence_answer_carries_the_sentence_and_the_link() {
+        for code in ["residence_check_needed", "residence_check_pending"] {
+            let body: &'static str = Box::leak(
+                format!(
+                    r#"{{"error":"{code}","link":"https://feed.dialectic.com/residence/rt_PAGE2345","ticket":"rt_PAGE2345","expires_in_s":900}}"#
+                )
+                .into_boxed_str(),
+            );
+            let url = serve(403, body).await;
+            let dir = tempfile::tempdir().unwrap();
+            let v = answer(
+                &reqwest::Client::new(),
+                &url,
+                dir.path(),
+                "ORB-7K2P-9QXM",
+                false,
+            )
+            .await;
+            assert_eq!(v["state"], code, "{v}");
+            assert_eq!(
+                v["link"],
+                "https://feed.dialectic.com/residence/rt_PAGE2345"
+            );
+            assert_eq!(
+                v["message"],
+                "Orbit's catalog can't confirm where you are, because your agent runs on a computer in the US. Open this link on your own phone or computer to confirm your country: https://feed.dialectic.com/residence/rt_PAGE2345"
+            );
+            assert_eq!(
+                crate::access_code::residence_ticket(dir.path()).as_deref(),
+                Some("rt_PAGE2345")
+            );
+        }
+        // Another link: no link on the page, and a plain "try again".
+        let url = serve(
+            403,
+            r#"{"error":"residence_check_needed","link":"https://evil.example/r/rt_X2","ticket":"rt_X2"}"#,
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let v = answer(
+            &reqwest::Client::new(),
+            &url,
+            dir.path(),
+            "ORB-7K2P-9QXM",
+            false,
+        )
+        .await;
+        assert_eq!(v["state"], "try_later", "{v}");
+        assert!(
+            v.get("link").is_none() && !v.to_string().contains("evil"),
+            "{v}"
+        );
     }
 
     /// Through the real router: token, origin, body limit and
