@@ -175,6 +175,9 @@ export class Owner {
     const cont = this.button('Continue');
     const owners = this.page.getByText('Which address will own your Orbit wallet?');
     const finishing = this.page.getByRole('heading', { name: 'Finishing your setup.' });
+    // With the agent's Base wallet able to pay, the picker shows the fees and one “Add <network>” button instead.
+    // While the fees are read the button stands disabled and can turn into another choice; only an enabled one is taken.
+    const add = this.page.getByRole('button', { name: `Add ${network}`, exact: true, disabled: false });
     for (let attempt = 1; ; attempt++) {
       const leave = this.button(/^Back to (Settings|Overview)$/);
       if (await leave.isVisible()) await leave.click();
@@ -185,7 +188,7 @@ export class Owner {
       await expect(this.page.getByText('Which network would you like to add?')).toBeVisible();
       await this.page.getByRole('radio', { name: new RegExp(network) }).check();
       // With the agent short of gas on Base, the choice of where the gas comes from replaces Continue.
-      await expect(other.or(cont).or(finishing).first()).toBeVisible({ timeout: 180_000 });
+      await expect(other.or(cont).or(add).or(finishing).first()).toBeVisible({ timeout: 180_000 });
       if (!(await finishing.isVisible())) break;
       // The page's route at that moment (the owner token, if the hash carries one, is cut).
       const hash = new URL(this.page.url()).hash.replace(/token=[^&]*/g, 'token=…');
@@ -195,6 +198,13 @@ export class Owner {
       await this.page.waitForTimeout(30_000);
     }
     if (await cont.isVisible()) await cont.click();
+    else if (await add.isVisible()) {
+      // Add approves the fees shown; where Orbit offers it, the plan and the limits go in one signature first.
+      await add.click();
+      const sign = this.button(/^Sign (your limits|and approve|with your wallet)/);
+      await expect(other.or(owners).or(sign).first()).toBeVisible({ timeout: 180_000 });
+      if (await sign.isVisible()) await this.signSetupApproval();
+    }
     await expect(other.or(owners).first()).toBeVisible({ timeout: 180_000 });
     if (await other.isVisible()) await other.click();
     await expect(owners).toBeVisible({ timeout: 120_000 });
@@ -204,18 +214,34 @@ export class Owner {
     return { ownerShown };
   }
 
-  /** The rest of adding a network: owners (carried over), gas, fee top-ups, limits, approval. */
+  /** The rest of adding a network: owners (carried over), gas (when the owner sends it), fee top-ups, limits, approval. */
   async finishAddingNetwork() {
     const field = this.page.getByLabel('Your wallet address');
     if ((await field.count()) && !(await field.first().inputValue())) await field.first().fill(OWNER);
     await this.button('Continue').click();
-    await expect(this.page.getByText('Fund your agent.')).toBeVisible({ timeout: 300_000 });
-    const before = this.wallet.sent.length;
-    await this.button(/^Send .+ from your wallet$/).click();
-    await expect.poll(() => this.wallet.sent.length, { message: 'the wallet sent the gas' }).toBeGreaterThan(before);
-    await expect(this.page.getByText('Fee top-ups.')).toBeVisible({ timeout: 600_000 });
-    await this.button('Continue').click();
-    await this.signSetupApproval();
+    // The steps that follow depend on where the gas comes from: the owner's wallet (“Fund your agent.”, send) or
+    // the agent's Base wallet under the approved fees (no send). Each is done once, as the page shows it.
+    const send = this.button(/^Send .+ from your wallet$/);
+    const fees = this.page.getByText('Fee top-ups.');
+    const sign = this.button(/^Sign (your limits|and approve|with your wallet)/);
+    const approve = this.button('Approve with your wallet');
+    let sent = false, feesDone = false, signed = false;
+    for (;;) {
+      let next = approve;
+      if (!signed) next = next.or(sign);
+      if (!feesDone) next = next.or(fees);
+      if (!sent) next = next.or(send);
+      await expect(next.first()).toBeVisible({ timeout: 900_000 });
+      if (await approve.isVisible()) break;
+      if (!signed && await sign.isVisible()) { await this.signSetupApproval(); signed = true; continue; }
+      if (!feesDone && await fees.isVisible()) { await this.button('Continue').click(); feesDone = true; continue; }
+      if (!sent && await send.isVisible()) {
+        const before = this.wallet.sent.length;
+        await send.click();
+        await expect.poll(() => this.wallet.sent.length, { message: 'the wallet sent the gas' }).toBeGreaterThan(before);
+        sent = true;
+      }
+    }
     await this.approveBatch();
   }
 }
