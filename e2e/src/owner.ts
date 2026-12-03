@@ -138,7 +138,18 @@ export class Owner {
   }
 
   readyHeading() {
-    return this.page.getByRole('heading', { name: /^(Your agent is ready|Setup steps complete\.)$/ });
+    return this.page.getByRole('heading', { name: /^(Your Orbit is ready\.|Your agent is ready|Setup steps complete\.)$/ });
+  }
+
+  /**
+   * Once setup is done, an empty Orbit wallet is asked for first (“Fund your Orbit wallet.”); the owner
+   * says they'll add funds later, as a person who funds afterwards does. Then the page must say ready.
+   */
+  async readyOrFundLater(timeout: number): Promise<boolean> {
+    const later = this.button('I’ll add funds later');
+    if (!(await this.readyHeading().or(later).first().waitFor({ timeout }).then(() => true, () => false))) return false;
+    if (await later.isVisible()) await later.click();
+    return this.readyHeading().waitFor({ timeout: 60_000 }).then(() => true, () => false);
   }
 
   /** Protection turns on and setup reads as finished. */
@@ -152,10 +163,10 @@ export class Owner {
    */
   async readyOnceOrbitIsDone(withinMs = 180_000): Promise<{ byItself: boolean; afterReload: boolean; shown: string }> {
     const shown = async () => (await this.page.locator('main, body').first().innerText()).replace(/\s+/g, ' ').slice(0, 300);
-    if (await this.readyHeading().waitFor({ timeout: withinMs }).then(() => true, () => false)) return { byItself: true, afterReload: true, shown: '' };
+    if (await this.readyOrFundLater(withinMs)) return { byItself: true, afterReload: true, shown: '' };
     const stuck = await shown();
     await this.page.reload();
-    const afterReload = await this.readyHeading().waitFor({ timeout: 60_000 }).then(() => true, () => false);
+    const afterReload = await this.readyOrFundLater(60_000);
     return { byItself: false, afterReload, shown: afterReload ? stuck : `${stuck} | after a reload: ${await shown()}` };
   }
 
