@@ -256,6 +256,8 @@ gas_budget
 venue_bricked
 price_feed_route_not_registered
 mcp_stdio_watchdog
+residence_check_needed
+residence_check_pending
 
 # ── Orbit internals the references name (functions, regression tests) ──
 fetch_onchain_root
