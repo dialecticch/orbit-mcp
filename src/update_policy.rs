@@ -327,8 +327,8 @@ pub const EXPECTED_AFTER_UPDATE: &[&str] = &[
     "A call refused with identity_shape_removed: it named the Safe in an older form, which 0.1.5 no longer takes. Call again with the refusal's use_instead, which is the whole call in the current form. The separate chat confirmations for Gas Top Up, Token Transfers and perp markets are gone too: the owner's signature on the batch approves saved values.",
     "An add-network step refused with add_chain_revision_outdated: the reference is from 0.1.2. Read get_add_chain_context again and confirm with the owner.",
     "Tool answers arrive as compact JSON, and get_onboarding_status on a finished setup leaves out the finished setup steps; everything that can still change is there. Pass detail: true for every stage.",
-    "An owner is asked once more to approve Orbit's proposal key for a Safe: Safe moved its queue to a new service and did not carry that Safe's approval over. It is the same single approval as before (present_proposer_registration), not a new setup step.",
-    "A proposal-key signing link made before the update is refused by the signing page as from an older Orbit: call present_proposer_registration again and paste the new link.",
+    "An owner is asked once more to approve Orbit's proposal key for a Safe: Safe moved its queue to a new service and didn't carry that Safe's approval over. It's the same single approval as before, not a new setup step.",
+    "From 19 January 2027, a proposal-key signing link made before the update no longer works: ask the agent for a new one.",
 ];
 
 /// How the agent treats one of [`EXPECTED_AFTER_UPDATE`].
