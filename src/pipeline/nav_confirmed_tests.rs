@@ -486,6 +486,7 @@ fn the_hypercore_value_is_added_to_the_confirmed_nav_at_the_facts_block() {
         block: BLOCK + 1,
         block_hash: None,
         dex_count: 1,
+        declared_dexes: vec![(0, String::new())],
         conversion_price: U256::from(1_000_000u64),
         block_timestamp: 0,
         info: String::new(),

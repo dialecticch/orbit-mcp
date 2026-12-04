@@ -17,6 +17,7 @@ fn mandate(caps: &str) -> GlobalMandate {
 fn perp(gross_cents: u64, equity_cents: i128, isolated: bool) -> PerpFacts {
     PerpFacts {
         isolation_requested_at: 0,
+        per_dex: vec![],
         gross_after: U256::from(gross_cents) * U256::from(10_000u64),
         equity: equity_cents * 10_000,
         block: 4_242_424,

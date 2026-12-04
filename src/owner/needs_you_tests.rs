@@ -359,3 +359,56 @@ fn a_bridge_minimum_is_shown_in_the_output_tokens_units_on_the_destination() {
         "{lines:?}"
     );
 }
+
+/// The owner-approved line for a move between Hyperliquid venues (HIP-3), on the approval card.
+struct Venues;
+impl Lookup for Venues {
+    fn amount(&self, _chain: &str, _token: &str, _raw: &str) -> Option<String> {
+        None
+    }
+    fn symbol(&self, _chain: &str, _token: &str) -> Option<String> {
+        None
+    }
+    fn action(&self, _machine: &str, _name: &str) -> Option<(String, String)> {
+        None
+    }
+    fn dex_move(&self, _machine: &str, name: &str) -> Option<(String, bool)> {
+        match name {
+            "hyperliquid.move_usdc_to_dex.xyz" => Some(("xyz".into(), true)),
+            "hyperliquid.move_usdc_from_dex.xyz" => Some(("xyz".into(), false)),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn a_venue_move_reads_in_the_approved_words_with_its_8_decimal_amount() {
+    let to = call(
+        json!({"kind":"harvest","action":"hyperliquid.move_usdc_to_dex.xyz",
+        "params":{"amount":"500000000"}}),
+    );
+    let lines = review_terms(&to, "hyperevm", &Venues).unwrap();
+    assert!(
+        lines.contains(&"Move 5 USDC in your Hyperliquid account to the xyz markets".to_string()),
+        "{lines:?}"
+    );
+    assert!(!lines.iter().any(|l| l.contains("500000000")), "{lines:?}");
+    let from = call(
+        json!({"kind":"harvest","action":"hyperliquid.move_usdc_from_dex.xyz",
+        "params":{"amount":"12345678"}}),
+    );
+    let lines = review_terms(&from, "hyperevm", &Venues).unwrap();
+    assert!(
+        lines.contains(
+            &"Move 0.12345678 USDC in your Hyperliquid account from the xyz markets".to_string()
+        ),
+        "{lines:?}"
+    );
+    // Any other field: the call is shown field by field as before, never hidden behind the line.
+    let extra = call(
+        json!({"kind":"harvest","action":"hyperliquid.move_usdc_to_dex.xyz",
+        "params":{"amount":"500000000","other":"1"}}),
+    );
+    let lines = review_terms(&extra, "hyperevm", &Venues).unwrap();
+    assert!(!lines.iter().any(|l| l.starts_with("Move ")), "{lines:?}");
+}

@@ -119,7 +119,14 @@ fn composition_sources(
                 ));
             }
             if let Some(selected) = sources.get(&source) {
-                if selected != &pin.sha {
+                // The Hyperliquid cash transition (HIP3-DESIGN §4): a live root composed at an
+                // earlier reviewed Hyperliquid template ref moves to the selected reviewed ref in
+                // the one new root the owner approves (the cash actions change bytes, nothing
+                // else does). Only between two reviewed refs of that one source.
+                let reviewed_move = selected != &pin.sha
+                    && crate::perp_markets::is_reviewed_source(&format!("{source}@{}", pin.sha))
+                    && crate::perp_markets::is_reviewed_source(&format!("{source}@{selected}"));
+                if selected != &pin.sha && !reviewed_move {
                     return Err(format!(
                         "Retained root source `{source}` at {} conflicts with selected source at {selected}; review an explicit source migration",
                         pin.sha
@@ -1887,11 +1894,18 @@ impl Service {
             // settings-only one.
             let markets_in_play = draft.as_ref().is_some_and(|d| !d.skipped)
                 || crate::perp_markets::has_active_markets(&existing_doc.positions);
+            // A HIP-3 dex's margin position comes with the first market chosen on it.
+            let margin_dexes =
+                crate::perp_markets::margin_dexes_to_add(draft.as_ref(), &existing_doc.positions);
             add.retain(|p| {
                 crate::perp_markets::keep_template_prototype(
                     p,
                     initialize_cash,
                     markets_in_play,
+                    !defaulted_to_installed,
+                ) || crate::perp_markets::keep_dex_margin_prototype(
+                    p,
+                    &margin_dexes,
                     !defaulted_to_installed,
                 )
             });
@@ -1943,9 +1957,16 @@ impl Service {
                     .map_err(|e| {
                         McpError::invalid_params(crate::redact::scrub(&e.to_string()), None)
                     })?;
-                    let snapshot = crate::perp_markets::fetch("").await.map_err(|e| {
-                        McpError::invalid_params(crate::redact::scrub(&e.to_string()), None)
-                    })?;
+                    let declared = crate::packages::declared_hyperliquid(
+                        installed.iter().map(|p| &p.manifest),
+                        999,
+                    )
+                    .map_err(|e| McpError::invalid_params(crate::redact::scrub(e), None))?;
+                    let snapshot = crate::perp_markets::fetch_declared(declared.as_ref())
+                        .await
+                        .map_err(|e| {
+                            McpError::invalid_params(crate::redact::scrub(&e.to_string()), None)
+                        })?;
                     crate::perp_markets::validate_current(d, hash, &snapshot).map_err(|e| {
                         McpError::invalid_params(crate::redact::scrub(&e.to_string()), None)
                     })?;
@@ -4131,6 +4152,38 @@ mod checkout_effect_tests {
             "ordinary non-checkout composition keeps its existing contract"
         );
     }
+    /// HIP3-DESIGN §4: an owner who takes the HIP-3 package moves the live root's reviewed
+    /// Hyperliquid ref (helper-built cash) to the new reviewed ref (encoder-built cash) in one
+    /// approved root. Any other move of a retained source still refuses.
+    #[test]
+    fn a_retained_reviewed_hyperliquid_ref_may_move_to_the_selected_reviewed_ref() {
+        let default = crate::compose::default_source();
+        let revision = crate::compose::REVIEWED_INTEGRATIONS_REF;
+        let old = crate::perp_markets::SPOT_BUY_SOURCES[0];
+        let new = crate::perp_markets::DEX_MARGIN_SOURCES[0];
+        let mut perps = starter();
+        perps.package_id = crate::perp_markets::PACKAGE.into();
+        perps.manifest.package_id = crate::perp_markets::PACKAGE.into();
+        perps.manifest.metadata.integrations_ref = Some(new.into());
+        let installed = vec![perps];
+        let pick = vec![super::super::ComposeAddPackage {
+            package_id: crate::perp_markets::PACKAGE.into(),
+            position_ids: None,
+        }];
+        let selected = composition_effect_packages(&installed, &pick, true);
+        assert_eq!(selected.len(), 1);
+        let retained = format!("{default}@{revision}+{old}");
+        let sources = composition_sources(&selected, &default, revision, Some(&retained)).unwrap();
+        let (source, sha) = new.split_once('@').unwrap();
+        assert_eq!(sources[source], sha, "the selected reviewed ref wins");
+        // An unreviewed retained ref of the same source still refuses.
+        let unreviewed = format!(
+            "{default}@{revision}+Meph1587/hypercore-integrations@{}",
+            "c".repeat(40)
+        );
+        assert!(composition_sources(&selected, &default, revision, Some(&unreviewed)).is_err());
+    }
+
     #[test]
     fn removed_incompatible_source_does_not_block_selected_or_retained_sources() {
         let default = crate::compose::default_source();

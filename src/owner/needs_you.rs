@@ -66,6 +66,11 @@ pub trait Lookup {
     fn amount_of_symbol(&self, _chain: &str, _symbol: &str, _raw: &str) -> Option<String> {
         None
     }
+    /// For a move of USDC between the default Hyperliquid dex and a HIP-3 venue: the venue's
+    /// `perpDexs` name and whether the move goes to it (`true`) or back from it.
+    fn dex_move(&self, _machine: &str, _name: &str) -> Option<(String, bool)> {
+        None
+    }
 }
 
 /// The parameter names the instruction templates count in the
@@ -170,6 +175,26 @@ pub fn review_terms(
                 .protocol(&c.machine, name)
                 .unwrap_or_else(|| name.split('.').next().unwrap_or("?").to_string());
             lines.push(format!("Protocol: {protocol}"));
+            // A move between Hyperliquid venues is said in the owner's words, its amount in
+            // 8-decimal USDC token units; nothing about it is shown raw.
+            // Only when the amount is the call's one field: every field is always shown.
+            if kind == "harvest"
+                && call["params"].as_object().is_some_and(|p| p.len() == 1)
+                && call["swap_orders"].as_array().is_none_or(|o| o.is_empty())
+                && let Some((venue, to_dex)) = look.dex_move(&c.machine, name)
+            {
+                let amount = call["params"]["amount"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| call["params"]["amount"].as_u64().map(|v| v.to_string()))
+                    .and_then(|a| a.parse::<u64>().ok())
+                    .ok_or(NOT_FULLY_SHOWN)?;
+                lines.push(crate::writes::in_words::dex_move_line(
+                    amount, &venue, to_dex,
+                ));
+                lines.push(format!("Limit: {}", plain_words::review_excess(&c.reason)));
+                return Ok(lines);
+            }
             lines.push(format!("Action: {verb} {token} ({name})"));
             let token = Some(token.as_str()).filter(|t| *t != "?");
             if kind == "manage_position" {
@@ -453,6 +478,40 @@ impl Lookup for CtxLookup<'_> {
     fn protocol(&self, machine: &str, name: &str) -> Option<String> {
         let a = self.0.libraries.get(machine)?.get(name).ok()?;
         Some(a.protocol.to_string())
+    }
+    fn dex_move(&self, machine: &str, name: &str) -> Option<(String, bool)> {
+        let lib = self.0.libraries.get(machine)?;
+        let a = lib.get(name).ok()?;
+        let to_dex = match a.action.as_str() {
+            crate::packages::MOVE_TO_DEX_VERB => true,
+            crate::packages::MOVE_FROM_DEX_VERB => false,
+            _ => return None,
+        };
+        if a.protocol != "hyperliquid" {
+            return None;
+        }
+        // The dex the composed position pins, named by the saved (verified) market list.
+        let state = self.0.settings.state_dir();
+        let root = format!("{:?}", lib.root());
+        let position = a.instruction.position_id.to_string();
+        let dex: u32 = crate::compose::load_caliber_for_root(&state, machine, &root)?
+            .doc
+            .positions
+            .iter()
+            .find(|p| p.position_id == position)?
+            .vars
+            .get("dex")?
+            .parse()
+            .ok()?;
+        let safe = self.0.cfg(machine).ok()?.safe;
+        let venue = crate::perp_markets::load(&state, safe)
+            .ok()??
+            .markets
+            .into_iter()
+            .find(|m| m.dex_index == dex)?
+            .market
+            .dex;
+        Some((crate::writes::in_words::safe_venue(&venue)?, to_dex))
     }
     fn amount_of_symbol(&self, chain: &str, symbol: &str, raw: &str) -> Option<String> {
         let chain_id = crate::chain::chain_id_for(chain)?;

@@ -27,6 +27,9 @@ alloy::sol! {
     /// CoreWriter action 7 (USD class transfer between perps and spot):
     /// `ntl` is 6-decimal USDC (see `pipeline::core_transfer`).
     struct WordsClassTransfer { uint64 ntl; bool toPerp; }
+    /// CoreWriter action 13 (sendAsset): a move between the Safe's own perp dexes when the
+    /// destination is the Safe; `wei` is USDC token wei, 8 decimals.
+    struct WordsSendAsset { address destination; address subAccount; uint32 sourceDex; uint32 destinationDex; uint64 token; uint64 wei; }
 }
 
 /// The verdict and the restatement, ready to serialize.
@@ -122,6 +125,13 @@ pub enum Core {
         amount_6dp: u64,
         to_perp: bool,
     },
+    /// USDC moved between the default perp dex and the HIP-3 dex `venue` (its `perpDexs` name)
+    /// of the Safe's own Hyperliquid account; `amount_8dp` is USDC token wei, 8 decimals.
+    DexMove {
+        amount_8dp: u64,
+        venue: String,
+        to_dex: bool,
+    },
     /// More than one action, a foreign or dropped one, or an action Orbit
     /// cannot decode.
     Unrestatable,
@@ -131,9 +141,23 @@ pub enum Core {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreAction {
     Absent,
-    Order { asset: u32, order: CoreOrder },
-    Cancel { asset: u32 },
-    ClassTransfer { amount_6dp: u64, to_perp: bool },
+    Order {
+        asset: u32,
+        order: CoreOrder,
+    },
+    Cancel {
+        asset: u32,
+    },
+    ClassTransfer {
+        amount_6dp: u64,
+        to_perp: bool,
+    },
+    /// A move between the default dex and HIP-3 dex `dex`, before the dex is named.
+    DexMove {
+        amount_8dp: u64,
+        dex: u32,
+        to_dex: bool,
+    },
     Unrestatable,
 }
 
@@ -293,6 +317,25 @@ pub fn decode_core(evidence: Option<&CoreWriterEvidence>, safe: Address) -> Core
             Ok(c) if c.abi_encode() == body => CoreAction::Cancel { asset: c.asset },
             _ => CoreAction::Unrestatable,
         },
+        [1, 0, 0, 13] => match WordsSendAsset::abi_decode(body) {
+            Ok(t)
+                if t.abi_encode() == body
+                    && t.destination == safe
+                    && t.subAccount.is_zero()
+                    && t.token == 0
+                    && t.wei > 0
+                    && (t.sourceDex == 0) != (t.destinationDex == 0)
+                    && t.sourceDex != u32::MAX
+                    && t.destinationDex != u32::MAX =>
+            {
+                CoreAction::DexMove {
+                    amount_8dp: t.wei,
+                    dex: t.sourceDex.max(t.destinationDex),
+                    to_dex: t.sourceDex == 0,
+                }
+            }
+            _ => CoreAction::Unrestatable,
+        },
         [1, 0, 0, 7] => match WordsClassTransfer::abi_decode(body) {
             Ok(t) if t.abi_encode() == body && t.ntl > 0 => CoreAction::ClassTransfer {
                 amount_6dp: t.ntl,
@@ -403,7 +446,7 @@ fn restate(e: &Evidence) -> Option<String> {
     match &e.core {
         Core::Absent => {}
         Core::Order(o) => sentences.push(core_order(o)),
-        Core::Cancel { coin } => sentences.push(match coin.as_deref().and_then(safe_symbol) {
+        Core::Cancel { coin } => sentences.push(match coin.as_deref().and_then(market_symbol) {
             Some(c) => format!("Cancel an open {c} order."),
             None => "Cancel an open order on a market Orbit couldn't name.".into(),
         }),
@@ -419,6 +462,11 @@ fn restate(e: &Evidence) -> Option<String> {
                 "from perps to spot"
             }
         )),
+        Core::DexMove {
+            amount_8dp,
+            venue,
+            to_dex,
+        } => sentences.push(format!("{}.", dex_move_line(*amount_8dp, venue, *to_dex))),
         Core::Unrestatable => sentences.push(
             "Orbit couldn't restate this Hyperliquid action. Check it in your Hyperliquid account \
              before sending."
@@ -687,6 +735,9 @@ pub struct ActionTrust {
     pub reviewed_funding: bool,
     /// The one signed, installed package the action belongs to.
     pub signed: Option<SignedPackageAction>,
+    /// The HIP-3 dexes the installed perps package's signed block declares: only their markets
+    /// are named in the words.
+    pub hip3_dexes: std::collections::BTreeSet<u32>,
 }
 
 impl ActionTrust {
@@ -771,6 +822,67 @@ pub fn order_words(o: &CoreOrder) -> String {
 /// A token or market symbol from outside Orbit, if it is safe to show. One
 /// rule for every surface (see [`crate::onboard::swap_exec::safe_symbol`]).
 pub use crate::onboard::swap_exec::safe_symbol;
+
+/// A HIP-3 market's name as Hyperliquid lists it, `<dex>:<COIN>`, if it is safe to show: a
+/// lowercase dex name (letters and digits, starting with a letter), one colon, and an uppercase
+/// coin (letters and digits, starting with a letter), each at most 16 characters. Anything else is
+/// refused rather than escaped. Which dexes may be named at all is the caller's to decide
+/// ([`hip3_market_name`]): only those the installed package declares.
+pub fn hip3_market_symbol(name: &str) -> Option<String> {
+    let (dex, coin) = name.split_once(':')?;
+    let part = |s: &str, first: fn(&u8) -> bool, rest: fn(&u8) -> bool| {
+        !s.is_empty()
+            && s.len() <= 16
+            && s.as_bytes().first().is_some_and(first)
+            && s.as_bytes().iter().all(|b| rest(b) || b.is_ascii_digit())
+    };
+    (part(dex, u8::is_ascii_lowercase, u8::is_ascii_lowercase)
+        && part(coin, u8::is_ascii_uppercase, u8::is_ascii_uppercase))
+    .then(|| name.to_owned())
+}
+
+/// A HIP-3 venue's name as `perpDexs` lists it, if it is safe to show: lowercase letters and
+/// digits, starting with a letter, at most 16.
+pub fn safe_venue(name: &str) -> Option<String> {
+    hip3_market_symbol(&format!("{name}:X")).map(|_| name.to_owned())
+}
+
+/// The owner's line for a move between the default dex and a HIP-3 venue (approved wording):
+/// "Move {x} USDC in your Hyperliquid account to the {venue} markets", or "from the {venue}
+/// markets". `amount_8dp` is USDC token wei (8 decimals); `venue` is the `perpDexs` name.
+pub fn dex_move_line(amount_8dp: u64, venue: &str, to_dex: bool) -> String {
+    format!(
+        "Move {} USDC in your Hyperliquid account {} the {venue} markets",
+        units(U256::from(amount_8dp), 8),
+        if to_dex { "to" } else { "from" }
+    )
+}
+
+/// A perp market's name for the words: a plain symbol ([`safe_symbol`]) or a HIP-3
+/// `<dex>:<COIN>` ([`hip3_market_symbol`]).
+pub fn market_symbol(name: &str) -> Option<String> {
+    safe_symbol(name).or_else(|| hip3_market_symbol(name))
+}
+
+/// A HIP-3 order's market, named from Hyperliquid's own lists: `perpDexs` gives the dex's name,
+/// that dex's `meta` gives the market at the asset's index, and the name must start with that
+/// same dex name. Only a dex in `declared` (the installed package's signed block) is named. Pure.
+pub fn hip3_market_name(
+    perp_dexs: &serde_json::Value,
+    meta: &serde_json::Value,
+    asset: u32,
+    declared: &std::collections::BTreeSet<u32>,
+) -> Option<String> {
+    let dex = crate::packages::dex_of_asset(asset).filter(|d| *d != 0 && declared.contains(d))?;
+    let dex_name = perp_dexs.get(dex as usize)?.get("name")?.as_str()?;
+    let base = crate::packages::dex_asset_range(dex)?.start;
+    let index = usize::try_from(u64::from(asset).checked_sub(base)?).ok()?;
+    let name = meta.get("universe")?.get(index)?.get("name")?.as_str()?;
+    if name.split_once(':')?.0 != dex_name {
+        return None;
+    }
+    hip3_market_symbol(name)
+}
 
 /// A package action key from outside Orbit as words, if it is safe to show
 /// (one rule with the other user-facing text: [`crate::owner_text::safe_label`]).
@@ -876,7 +988,7 @@ fn core_order(o: &CoreOrder) -> String {
         U256::from(o.sz_wire) * U256::from(o.limit_px_wire),
         16,
     ));
-    let what = match o.coin.as_deref().and_then(safe_symbol) {
+    let what = match o.coin.as_deref().and_then(market_symbol) {
         Some(coin) => format!("{size} {coin}"),
         None => format!("{size} units on a market Orbit couldn't name"),
     };
@@ -1214,7 +1326,13 @@ async fn gather_reads(
         seen
     };
     let Some(provider) = provider else {
-        let core = name_core(None, safe, decode_core(sim.core_writer.as_ref(), safe)).await;
+        let core = name_core(
+            None,
+            safe,
+            decode_core(sim.core_writer.as_ref(), safe),
+            &trust.hip3_dexes,
+        )
+        .await;
         let e = assemble(
             call,
             chain,
@@ -1313,6 +1431,7 @@ async fn gather_reads(
         Some(provider),
         safe,
         decode_core(sim.core_writer.as_ref(), safe),
+        &trust.hip3_dexes,
     )
     .await;
     let e = assemble(
@@ -1338,6 +1457,7 @@ async fn name_core(
     provider: Option<&crate::chain::RootProvider>,
     safe: Address,
     action: CoreAction,
+    hip3: &std::collections::BTreeSet<u32>,
 ) -> Core {
     use crate::pipeline::core_perp::{
         CoreTokenInfo, PerpAssetInfo, Position, SpotInfo, spot_index,
@@ -1369,6 +1489,10 @@ async fn name_core(
         if let Some(index) = spot_index(asset) {
             return spot_names(index).await?.0;
         }
+        // A HIP-3 market is named from Hyperliquid's own lists, and only on a declared dex.
+        if asset >= 100_000 {
+            return read_hip3_name(asset, hip3).await;
+        }
         let bytes = read(0x80a, asset.abi_encode()).await?;
         let info = PerpAssetInfo::abi_decode(&bytes).ok()?;
         safe_symbol(&info.coin)
@@ -1386,6 +1510,18 @@ async fn name_core(
         CoreAction::Cancel { asset } => Core::Cancel {
             coin: coin(asset).await,
         },
+        CoreAction::DexMove {
+            amount_8dp,
+            dex,
+            to_dex,
+        } => match read_venue(dex, hip3).await {
+            Some(venue) => Core::DexMove {
+                amount_8dp,
+                venue,
+                to_dex,
+            },
+            None => Core::Unrestatable,
+        },
         CoreAction::Order { asset, mut order } if spot_index(asset).is_some() => {
             // A spot order has no leverage; its quote is the pair's own.
             let names = spot_names(spot_index(asset).unwrap_or_default()).await;
@@ -1395,7 +1531,8 @@ async fn name_core(
         }
         CoreAction::Order { asset, mut order } => {
             let leverage = async {
-                if order.reduce_only {
+                // The position read takes a default-dex market only.
+                if order.reduce_only || asset >= 100_000 {
                     return None;
                 }
                 let bytes = read(0x813, (safe, asset).abi_encode()).await?;
@@ -1471,6 +1608,65 @@ pub(crate) async fn read_quote(asset: u32) -> Option<String> {
         ask(serde_json::json!({"type": "spotMeta"})),
     );
     quote_from_meta(&meta?, &spot?)
+}
+
+/// The `perpDexs` name of a declared HIP-3 dex, read now, if it is safe to show. None for an
+/// undeclared dex or a failed read; never guessed.
+async fn read_venue(dex: u32, declared: &std::collections::BTreeSet<u32>) -> Option<String> {
+    if dex == 0 || !declared.contains(&dex) {
+        return None;
+    }
+    let client = reqwest::Client::builder()
+        .timeout(READ_DEADLINE)
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(true)
+        .build()
+        .ok()?;
+    let dexs = client
+        .post("https://api.hyperliquid.xyz/info")
+        .json(&serde_json::json!({"type": "perpDexs"}))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json::<serde_json::Value>()
+        .await
+        .ok()?;
+    safe_venue(dexs.get(dex as usize)?.get("name")?.as_str()?)
+}
+
+/// [`hip3_market_name`] from Hyperliquid's Info lists, read now. None when the dex is not
+/// declared or any read fails; never guessed.
+async fn read_hip3_name(asset: u32, declared: &std::collections::BTreeSet<u32>) -> Option<String> {
+    const INFO: &str = "https://api.hyperliquid.xyz/info";
+    let dex = crate::packages::dex_of_asset(asset).filter(|d| *d != 0 && declared.contains(d))?;
+    let client = reqwest::Client::builder()
+        .timeout(READ_DEADLINE)
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(true)
+        .build()
+        .ok()?;
+    let ask = |body: serde_json::Value| {
+        let client = client.clone();
+        async move {
+            client
+                .post(INFO)
+                .json(&body)
+                .send()
+                .await
+                .ok()?
+                .error_for_status()
+                .ok()?
+                .json::<serde_json::Value>()
+                .await
+                .ok()
+        }
+    };
+    let dexs = ask(serde_json::json!({"type": "perpDexs"})).await?;
+    let name = dexs.get(dex as usize)?.get("name")?.as_str()?.to_owned();
+    let meta = ask(serde_json::json!({"type": "meta", "dex": name})).await?;
+    hip3_market_name(&dexs, &meta, asset, declared)
 }
 
 /// The tool's JSON text with `lead` serialized first, in order. `text` is a
@@ -2764,3 +2960,7 @@ pub(crate) use reason::annotate_revert_reason;
 #[cfg(test)]
 #[path = "in_words_signed_package_tests.rs"]
 mod signed_package_tests;
+
+#[cfg(test)]
+#[path = "in_words_hip3_tests.rs"]
+mod hip3_tests;

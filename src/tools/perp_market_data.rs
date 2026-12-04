@@ -228,12 +228,22 @@ impl Service {
             }
         };
         let (current, granted) = tokio::join!(data::fetch::current(&http, endpoint), granted);
-        let (markets, predicted, fetched_at) = match current {
+        let (mut markets, predicted, fetched_at) = match current {
             Ok(c) => c,
             Err(failure) => return refuse(data::refusal_words(failure)),
         };
+        // A HIP-3 market (`xyz:NVDA`) is listed by its own dex.
+        let named = data::fetch::named_dexes(&http, endpoint, &args.markets).await;
+        let hip3_read = matches!(&named, Ok(m) if !m.is_empty());
+        match named {
+            Ok(more) => markets.extend(more),
+            Err(failure) => return refuse(data::refusal_words(failure)),
+        }
         // Only the reads that answered.
         let mut reads = vec!["metaAndAssetCtxs"];
+        if hip3_read {
+            reads.push("perpDexs");
+        }
         if predicted.is_some() {
             reads.push("predictedFundings");
         }
@@ -256,7 +266,7 @@ impl Service {
                 "asked": ask.label(),
                 "market": crate::perp_markets::MarketRef {
                     environment: "mainnet".into(),
-                    dex: String::new(),
+                    dex: market.dex.clone(),
                     asset_id: market.asset_id,
                     name: market.name.clone(),
                 },

@@ -827,6 +827,13 @@ pub(crate) fn package_markets<'a>(
     out
 }
 
+/// A market name from Hyperliquid's list, if it is safe to show: a plain symbol, or a HIP-3
+/// market's strict `<dex>:<COIN>` (`in_words::market_symbol`). The markets offered here are the
+/// installed package's own, so a HIP-3 name only appears for a declared dex.
+pub(crate) fn market_symbol(name: &str) -> Option<String> {
+    crate::writes::in_words::market_symbol(name)
+}
+
 /// The one market `asked` names: its coin (from Hyperliquid's own list,
 /// `coin_at`), its package label, or its position id.
 pub(crate) fn match_market<'a>(
@@ -1041,9 +1048,30 @@ impl Service {
                 Some((composed.doc.chain_id, &composed.doc.positions)),
             )
         })();
+        // Only markets on a dex the installed, pinned perps template declares are named.
+        let hip3_dexes = self
+            .inner
+            .packages
+            .list(machine)
+            .ok()
+            .and_then(|installed| {
+                let trusted = &self.settings().packages.trusted_curators;
+                crate::packages::declared_hyperliquid(
+                    installed
+                        .iter()
+                        .map(|p| &p.manifest)
+                        .filter(|m| is_reviewed_template(m, trusted)),
+                    999,
+                )
+                .ok()
+                .flatten()
+            })
+            .map(|b| b.dex_indices())
+            .unwrap_or_default();
         crate::writes::in_words::ActionTrust {
             reviewed_funding: self.is_reviewed_perps_action(machine, call),
             signed,
+            hip3_dexes,
         }
     }
 
@@ -1052,9 +1080,10 @@ impl Service {
         machine: &str,
         safe: Address,
         asset: u32,
+        dex: &str,
     ) -> Result<std::collections::BTreeSet<u128>, ()> {
         let body = super::protective_orders::info_post(
-            json!({"type": "frontendOpenOrders", "user": format!("{safe:#x}")}),
+            json!({"type": "frontendOpenOrders", "user": format!("{safe:#x}"), "dex": dex}),
         )
         .await
         .map_err(|_| ())?;
@@ -1139,12 +1168,46 @@ impl Service {
         else {
             return output(busy());
         };
-        let universe = meta[0]["universe"].as_array().cloned().unwrap_or_default();
+        // Each HIP-3 dex a package market is on has its own market list, named by `perpDexs`.
+        let mut bodies: std::collections::BTreeMap<u32, (Value, String)> =
+            [(0, (meta, String::new()))].into();
+        let hip3: std::collections::BTreeSet<u32> = markets
+            .iter()
+            .filter_map(|m| crate::packages::dex_of_asset(m.asset))
+            .filter(|d| *d != 0)
+            .collect();
+        if !hip3.is_empty() {
+            let Ok(dexs) = super::protective_orders::info_post(json!({"type": "perpDexs"})).await
+            else {
+                return output(busy());
+            };
+            for d in hip3 {
+                let Some(dex_name) = dexs
+                    .get(d as usize)
+                    .and_then(|r| r["name"].as_str())
+                    .filter(|n| !n.is_empty() && crate::perp_markets::check_dex_name(n).is_ok())
+                else {
+                    continue;
+                };
+                let Ok(body) = super::protective_orders::info_post(
+                    json!({"type": "metaAndAssetCtxs", "dex": dex_name}),
+                )
+                .await
+                else {
+                    return output(busy());
+                };
+                bodies.insert(d, (body, dex_name.to_owned()));
+            }
+        }
+        let row_at = |asset: u32| -> Option<&Value> {
+            let d = crate::packages::dex_of_asset(asset)?;
+            let index = crate::packages::dex_asset_range(d).map(|r| u64::from(asset) - r.start)?;
+            bodies.get(&d)?.0[0]["universe"].get(usize::try_from(index).ok()?)
+        };
         let coin_at = |asset: u32| {
-            universe
-                .get(asset as usize)
+            row_at(asset)
                 .and_then(|m| m["name"].as_str())
-                .and_then(crate::writes::in_words::safe_symbol)
+                .and_then(market_symbol)
         };
         let market = match match_market(&args.market, &markets, coin_at) {
             Ok(m) => m.clone(),
@@ -1153,7 +1216,7 @@ impl Service {
         let Some(coin) = coin_at(market.asset) else {
             return output(busy());
         };
-        if universe[market.asset as usize]["isDelisted"] == Value::Bool(true) {
+        if row_at(market.asset).is_some_and(|m| m["isDelisted"] == Value::Bool(true)) {
             return output(refusal_json(&refuse(
                 "delisted",
                 format!(
@@ -1161,14 +1224,29 @@ impl Service {
                 ),
             )));
         }
-        let facts = match super::protective_orders::parse_market(&meta, &coin) {
-            Ok(Some(f)) => f,
+        let market_dex = crate::packages::dex_of_asset(market.asset).unwrap_or(0);
+        let Some((market_body, dex_name)) = bodies.get(&market_dex) else {
+            return output(busy());
+        };
+        let facts = match super::protective_orders::parse_market(market_body, &coin) {
+            // A HIP-3 market's index is inside its own dex; its asset id is the package's.
+            Ok(Some(mut f)) => {
+                if market_dex != 0 {
+                    f.asset = crate::packages::dex_asset_range(market_dex)
+                        .and_then(|r| u32::try_from(r.start + u64::from(f.asset)).ok())
+                        .unwrap_or(u32::MAX);
+                }
+                f
+            }
             _ => return output(busy()),
         };
         // The slot is the order's client id. Every id this Safe's open orders
         // hold, and Orbit's own recorded orders on this market that Hyperliquid
         // still reports open (or can't say), is taken.
-        let held = match self.held_cloids(&name, cfg.safe, market.asset).await {
+        let held = match self
+            .held_cloids(&name, cfg.safe, market.asset, dex_name)
+            .await
+        {
             Ok(h) => h,
             Err(()) => {
                 return output(refusal_json(&refuse(

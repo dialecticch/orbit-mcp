@@ -160,6 +160,25 @@ access to the producer checkout.
   increases. See "Resolved (2026-11-30) —
   `chains.<id>.positions[].market_data`" in the body below for the rules.
 
+## Orbit 0.1.15 additions (schema 6, signed)
+
+- Orbit accepts manifest major `6` by explicit membership. Schema 6 is a
+  superset of 4 and 5: `bridge_configuration` is optional there.
+- `chains.<id>.hyperliquid` — the Hyperliquid perp dexes and markets the
+  section's positions trade (HIP-3). Required in a schema-6
+  `hyperliquid_native_perps_v1` template; refused at any other major and in
+  any other package. Unknown fields refuse throughout.
+  - `dexes[]`: `dex`, `name`, `collateral_token`, `margin_position`
+    (`margin_position` only on a dex other than the default one, and required
+    there).
+  - `markets[]`: `position`, `dex`, `asset`, `name`, `sz_decimals`, `cross`.
+  - `name` is informational only; Orbit never keys on it.
+- Instruction `hyperliquid-dex-margin` (vars `label`, `dex`), actions
+  `move_usdc_to_dex` and `move_usdc_from_dex`, both declared `neutral`, input
+  slot `amount` in 8-decimal USDC token units.
+- The section 5 rules of HIP3-DESIGN (2026-12-01) are checked by
+  `packages::validate_hyperliquid_block`.
+
 ---
 
 <!-- CONTRACT DOCUMENT — CANONICAL HERE. The schema body begins after this marker.
@@ -317,6 +336,7 @@ The catalog today has **no transfer / external-send / swap / bridge position-ins
 | merkl | |
 | susds-vault | label, referral_code |
 | approve | label, token_address, spender, amount |
+| hyperliquid-dex-margin | label, dex |
 - **No non-parseable placeholders in typed `call.args` — ever.** Orbit coerces every arg by ABI type (dyn_call); `"TBD"` in an address/uint slot = `unverified` forever with an unrenderable fix. Same class as the dead `"module"` sentinel. Requirements whose values are per-subscriber (bridge recipient, loss-cap bps) are OMITTED from `runtime_requirements`/`bridges[].requirements` — the bridge lane declaration itself carries the intent. `tier.receiver: "TBD"` keeps its schema carve-out (string-typed, never ABI-coerced).
 - **`setFeedRoute` second hop is REAL:** args = `[token, feed1, staleness1, feed2, staleness2]`; rate feeds (weETH/ETH, wstETH/ETH) MUST carry their USD leg as feed2 or the module prices the ratio as USD. Chain registry gains `feed2`/`staleness_s2`. Direct-USD aggregators preferred where they exist (cbBTC/USD, tBTC/USD, wstETH/USD-calculated on mainnet); WBTC = WBTC/BTC × BTC/USD. Tokens with NO aggregator path (sUSDS' 4626 rate) are not shipped.
 - **`bridges[].token` is the INPUT-token ADDRESS on `from_chain`** (was a bare symbol — contradicted the addresses-everywhere rule and is ambiguous per chain).
