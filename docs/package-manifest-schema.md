@@ -160,7 +160,7 @@ access to the producer checkout.
   increases. See "Resolved (2026-11-30) —
   `chains.<id>.positions[].market_data`" in the body below for the rules.
 
-## Orbit 0.1.14 additions (schema 6, signed)
+## Orbit 0.1.15 additions (schema 6, signed)
 
 - Orbit accepts manifest major `6` by explicit membership. Schema 6 is a
   superset of 4 and 5: `bridge_configuration` is optional there.

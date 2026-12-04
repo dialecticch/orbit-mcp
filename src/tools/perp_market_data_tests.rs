@@ -181,7 +181,7 @@ async fn symbols_and_exact_refs_resolve_and_misses_say_why_in_plain_words() {
             .unwrap()
             .contains("search_perp_markets")
     );
-    // A HIP-3 market is looked up on its own dex (HIP-3, 0.1.14); this stub lists no dexes,
+    // A HIP-3 market is looked up on its own dex (HIP-3, 0.1.15); this stub lists no dexes,
     // so the market isn't found.
     assert!(
         rows[3]["error"]

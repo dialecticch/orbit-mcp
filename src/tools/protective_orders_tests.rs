@@ -1798,7 +1798,7 @@ fn market_names_are_read_the_way_people_write_them() {
     assert_eq!(coin_of(" hype-perp "), Some("HYPE".into()));
     assert_eq!(coin_of("BTC-PERP"), Some("BTC".into()));
     assert_eq!(coin_of(""), None);
-    // HIP-3 (0.1.14): a dex market is named as Hyperliquid lists it. Whether it may be protected
+    // HIP-3 (0.1.15): a dex market is named as Hyperliquid lists it. Whether it may be protected
     // is the permissions' to say (`covered_assets`), and only declared dexes' markets are there.
     assert_eq!(coin_of("xyz:SOL"), Some("xyz:SOL".into()));
 }
