@@ -24,8 +24,15 @@ pub fn tell_the_user(what: &str, link: &str) -> String {
 
 /// The link version of a proposer approval: `2` is the Queue Service's typed
 /// data (domain `Safe Queue Service` with the Safe in it, `action: "add"`).
-/// A `v=1` delegate link was the Transaction Service's and is refused.
+/// Orbit builds only this version. A `v=1` delegate link is an older Orbit's,
+/// over the Transaction Service's typed data.
 pub const DELEGATE_LINK_VERSION: &str = "2";
+
+/// 19 January 2027, 00:00 UTC: Safe switches off the Transaction Service's
+/// delegate endpoints. Until then the page still signs an older Orbit's `v=1`
+/// delegate link (that Orbit registers it on the Transaction Service); from
+/// then on it refuses one as outdated.
+pub const DELEGATE_V1_ACCEPTED_UNTIL: u64 = 1_800_316_800;
 
 /// Safe's proposer approval for `delegate` on `chain_id`, for this `safe` only.
 /// The page computes the hourly code when the owner clicks.
@@ -40,15 +47,18 @@ pub fn delegate_link(chain_id: u64, delegate: Address, safe: Address) -> String 
 /// What the page reads from a proposer-approval link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DelegateLink {
+    /// 2, or 1 for an older Orbit's link before [`DELEGATE_V1_ACCEPTED_UNTIL`].
+    pub version: u8,
     pub chain_id: u64,
     pub delegate: Address,
     pub safe: Address,
 }
 
-/// The page's reading of a proposer-approval link, mirrored (the page's
-/// `sign-core.js` must agree): `v=2` only; a `v=1` delegate link, built for the
-/// Transaction Service's typed data, is [`LinkRefusal::Outdated`], never signed.
-pub fn parse_delegate_fragment(fragment: &str) -> Result<DelegateLink, LinkRefusal> {
+/// The page's reading of a proposer-approval link at `now_unix`, mirrored (the
+/// page's `sign-core.js` must agree): `v=2` always; a `v=1` delegate link (an
+/// older Orbit's, over the Transaction Service's typed data) only before
+/// [`DELEGATE_V1_ACCEPTED_UNTIL`], and [`LinkRefusal::Outdated`] from then on.
+pub fn parse_delegate_fragment(fragment: &str, now_unix: u64) -> Result<DelegateLink, LinkRefusal> {
     let mut params: std::collections::BTreeMap<&str, &str> = Default::default();
     for pair in fragment.strip_prefix('#').unwrap_or(fragment).split('&') {
         let (key, value) = pair.split_once('=').ok_or(LinkRefusal::Incomplete)?;
@@ -59,11 +69,12 @@ pub fn parse_delegate_fragment(fragment: &str) -> Result<DelegateLink, LinkRefus
     if params.get("kind") != Some(&"delegate") {
         return Err(LinkRefusal::Unsupported);
     }
-    match params.get("v") {
-        Some(&DELEGATE_LINK_VERSION) => {}
+    let version = match params.get("v") {
+        Some(&DELEGATE_LINK_VERSION) => 2,
+        Some(&"1") if now_unix < DELEGATE_V1_ACCEPTED_UNTIL => 1,
         Some(&"1") => return Err(LinkRefusal::Outdated),
         _ => return Err(LinkRefusal::Unsupported),
-    }
+    };
     let address = |key: &str| -> Result<Address, LinkRefusal> {
         let raw = params.get(key).copied().unwrap_or("");
         if raw.len() != 42 || !raw.starts_with("0x") {
@@ -80,6 +91,7 @@ pub fn parse_delegate_fragment(fragment: &str) -> Result<DelegateLink, LinkRefus
         return Err(LinkRefusal::Incomplete);
     }
     Ok(DelegateLink {
+        version,
         chain_id: chain.parse().map_err(|_| LinkRefusal::Incomplete)?,
         delegate: address("delegate")?,
         safe: address("safe")?,
@@ -121,7 +133,7 @@ pub enum LinkRefusal {
     /// The decoded text is not one the page signs.
     NotSignable,
     /// A proposer approval built by an older Orbit for Safe's Transaction
-    /// Service; the page asks for a new link.
+    /// Service, from 19 January 2027; the page asks for a new link.
     Outdated,
 }
 
@@ -251,8 +263,9 @@ mod tests {
         );
         let fragment = link.split_once('#').unwrap().1;
         assert_eq!(
-            parse_delegate_fragment(fragment),
+            parse_delegate_fragment(fragment, DELEGATE_V1_ACCEPTED_UNTIL + 1),
             Ok(DelegateLink {
+                version: 2,
                 chain_id: 8453,
                 delegate: Address::repeat_byte(0x22),
                 safe: Address::repeat_byte(0x11),
@@ -260,24 +273,57 @@ mod tests {
         );
     }
 
-    /// A link an older Orbit built for the Transaction Service is refused,
-    /// never signed with the new typed data or the old.
+    /// An older Orbit's `v=1` link is still signed until Safe switches the
+    /// Transaction Service's delegates off (19 January 2027, as the page does),
+    /// and refused as outdated from then on.
     #[test]
-    fn an_old_delegate_link_is_refused_as_outdated() {
+    fn an_old_delegate_link_is_accepted_until_the_cutoff_then_outdated() {
         let old = "v=1&kind=delegate&chain=8453&delegate=0x2222222222222222222222222222222222222222&safe=0x1111111111111111111111111111111111111111";
-        assert_eq!(parse_delegate_fragment(old), Err(LinkRefusal::Outdated));
+        assert_eq!(
+            DELEGATE_V1_ACCEPTED_UNTIL, 1_800_316_800,
+            "2027-01-19T00:00:00Z"
+        );
+        let before = parse_delegate_fragment(old, DELEGATE_V1_ACCEPTED_UNTIL - 1).unwrap();
+        assert_eq!(before.version, 1);
+        assert_eq!(before.chain_id, 8453);
+        for at in [
+            DELEGATE_V1_ACCEPTED_UNTIL,
+            DELEGATE_V1_ACCEPTED_UNTIL + 86_400,
+        ] {
+            assert_eq!(parse_delegate_fragment(old, at), Err(LinkRefusal::Outdated));
+        }
         for bad in [
             "v=3&kind=delegate&chain=8453&delegate=0x2222222222222222222222222222222222222222&safe=0x1111111111111111111111111111111111111111",
             "v=2&kind=delegate&chain=08453&delegate=0x2222222222222222222222222222222222222222&safe=0x1111111111111111111111111111111111111111",
             "v=2&kind=delegate&chain=8453&delegate=0x22&safe=0x1111111111111111111111111111111111111111",
             "v=2&kind=delegate&chain=8453&delegate=0x2222222222222222222222222222222222222222",
             "v=2&kind=delegate&v=2&chain=8453&delegate=0x2222222222222222222222222222222222222222&safe=0x1111111111111111111111111111111111111111",
+            "v=1&kind=delegate&chain=8453&delegate=0x22&safe=0x1111111111111111111111111111111111111111",
             "v=2&kind=message&text=aGVsbG8",
         ] {
-            assert!(parse_delegate_fragment(bad).is_err(), "{bad}");
+            assert!(parse_delegate_fragment(bad, 0).is_err(), "{bad}");
         }
         // Message links keep their own version.
         assert!(parse_message_fragment("v=2&kind=message&text=aGVsbG8").is_err());
+    }
+
+    /// Orbit itself never builds a `v=1` delegate link again, whatever it names.
+    #[test]
+    fn orbit_builds_only_v2_delegate_links() {
+        for (chain, byte) in [(1u64, 0x01u8), (8453, 0x22), (999, 0xab)] {
+            let link = delegate_link(
+                chain,
+                Address::repeat_byte(byte),
+                Address::repeat_byte(0x11),
+            );
+            let fragment = link.split_once('#').unwrap().1;
+            assert!(fragment.starts_with("v=2&kind=delegate&"), "{link}");
+            assert!(!fragment.contains("v=1"), "{link}");
+            assert_eq!(
+                parse_delegate_fragment(fragment, u64::MAX).unwrap().version,
+                2
+            );
+        }
     }
 
     /// The page builds the delegate typed data itself; it must be byte-for-
