@@ -33,11 +33,13 @@ loosen its own constraints.**
    (`mandate.safe_not_covered`), or were removed (`mandate.removed`). One
    check decides this for simulation and execution:
    `policy::ever_governed`.
-2. **The agent cannot fabricate approval or sign for an owner.** Action-review
-   decisions can be relayed through `record_review_outcome` only from the user’s
-   genuine quoted response. Mandate activation requires a verified Safe-owner
-   signature, submitted through the owner page or the supported headless
-   present/submit tools. Tool transport does not grant signing authority.
+2. **The agent's tools cannot fabricate approval or sign for an owner.**
+   Action-review decisions can be relayed through `record_review_outcome` only
+   from the user’s genuine quoted response. Mandate activation requires a
+   verified Safe-owner signature, submitted through the owner page or the
+   supported headless present/submit tools. Tool transport does not grant
+   signing authority. An agent with shell access can still use the owner-page
+   token; see the review rail threat model below.
 3. **Execute re-evaluates policy.** A sim receipt proves simulation, not
    permission: counters move between simulate and execute, so the policy runs
    again (with a fresh fork-backend facts sim) at execute time.
@@ -486,10 +488,20 @@ audited `by: agent_chat` and shown as such in the owner page's activity, and
 the owner can still reject it on the owner page while it waits. Approvals on
 the owner page are unchanged. Anything that
 must be agent-PROOF needs a key the host never holds: mandate ACTIVATION
-requires an EIP-191 signature by a Safe owner (same-UID separation is
-impossible — the owner token is readable by the agent's process and is
-demoted to a read-convenience credential; nothing security-critical is gated
-solely by it).
+requires an EIP-191 signature by a Safe owner.
+
+The owner page is not agent-proof today. It is gated only by a bearer token
+kept in the user's own state folder (file mode 0600). Any process running as
+the same OS user can read it, the agent included, and `orbit-mcp owner-url`
+prints it. The token alone gates these owner-page actions: review approvals,
+the loss-breaker reset, the recovery backup download (the operator and
+guardian keystores with their passphrases), approving the funding and
+spending plan, network and Safe-service settings, and setting a wallet
+aside. An agent with shell access as the same user can take any of them.
+What it cannot change is what the owner signed on chain: the module's
+permission root and on-chain checks, and the guardian pause, still bound what
+any key can do. A coming release is planned to also require the Safe owner's
+wallet signature, through the public sign page, for these actions.
 
 Obtain the authenticated owner-page URL privately with `orbit-mcp owner-url`.
 Keep its bearer out of agent/tool transcripts, chat and captured logs. Do not

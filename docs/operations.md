@@ -187,7 +187,10 @@ gate: nothing in the binary refuses a write on it.
 - The operator key lives in an encrypted keystore
   (`orbit-mcp keystore-create`). Headless creation stores its generated
   passphrase privately beside the encrypted key; other configured signers may
-  use Keychain or an environment source. The agent never reads the passphrase.
+  use Keychain or an environment source. Orbit's tools never show the
+  passphrase. The passphrase file, the macOS Keychain and an environment
+  variable protect it from other users only: any process running as the same
+  OS user, the agent included, can read it.
   The user saves recovery privately through the authenticated owner page or
   their own terminal; see docs/owner-browser-access.md.
 - An **address is not key material**: `operator_address` in the config lets
@@ -244,7 +247,7 @@ Full reasoning in `docs/mandate.md`; the operational summary:
 | Tier | Held by | Gates | Honest failure mode |
 |---|---|---|---|
 | **Operator key** (keystore) | Orbit's host machine | every module action, *inside* the merkle whitelist + on-chain checks | host compromise = attacker operates the machine within the whitelist (see bleed math below) |
-| **Owner token** (bearer, `~/.orbit/owner-token`) | same machine, readable by the agent's UID | review approvals/objections (comfort rail) | an agent with shell access can read it and approve its own reviews — this rail guards against *misjudgment*, not malice; that is why it's the comfort tier |
+| **Owner token** (bearer, `~/.orbit/owner-token`) | same machine, readable by any process of the same OS user, the agent included | the owner page: review approvals/objections, loss-breaker reset, recovery backup download (operator and guardian keystores with their passphrases), funding/spending plan approval, network and Safe-service settings, setting a wallet aside | an agent with shell access can read it and take any of these actions. The on-chain limits the owner signed still hold. This tier guards against *misjudgment*, not malice |
 | **Safe-owner EIP-191 signature** | the human's wallet (ideally another device) | mandate ACTIVATION + every Safe transaction (root rotation, operators, feeds, swappers) | the security rail — the host never holds this key |
 
 `owner-serve` prints one URL to the server's **stderr** at startup, for the
@@ -532,9 +535,10 @@ work precisely when Orbit cannot be trusted.
 - A pause is not a rollback. Losses already realized stay realized.
 
 **Deployment:** a different host than Orbit is the point — a compromised
-host should not also hold the guardian key. Same host is still meaningfully
-better than nothing (it survives a compromised *agent*, a wedged Orbit, and a
-runaway strategy; it does not survive a compromised *machine*). Config
+host should not also hold the guardian key. Same host is still better than
+nothing: it covers a wedged Orbit and a runaway strategy. It does not survive
+an agent with shell access as the same user, which can stop it or read its
+guardian key, nor a compromised *machine*. Config
 template with every knob: `packaging/watchdog.example.toml`.
 
 ## 10. Known operational gaps (deliberate, tracked)
@@ -545,7 +549,9 @@ template with every knob: `packaging/watchdog.example.toml`.
   The loss watchdog is the one long-running process, and it is deliberately
   separate.
 - Owner token is same-host readable (tier 2 honesty above); OS-level
-  separation (different user / device / passkey gate) is future work.
+  separation (different user / device / passkey gate) is future work. A
+  coming release is planned to also require the Safe owner's wallet
+  signature for the owner-only actions.
 - The watchdog is single-instance and stateless across restarts: it anchors
   its cursor at the current block on start, so losses realized while it was
   down are outside its window.
@@ -646,7 +652,7 @@ it after every upgrade; release notes should link it.
   state does not carry (provider relationship is per-module). Mandate/policy
   state is machine-keyed and carries in Orbit — but resume execution only
   after health_check + verify_setup pass on the new module.
-- **The watchdog is isolated by design**: re-point `[safes.<m>].module`
+- **The watchdog has its own config**: re-point `[safes.<m>].module`
   in watchdog.toml and restart it; its event cursor resets to the new module.
 - **Universal owner-tx rule:** every Tx-Builder artifact Orbit produces —
   migration batches, verify_setup/package fixes, future producers — is built

@@ -122,6 +122,8 @@ default_context = true                  # sticky default machine for tool calls 
 #   orbit-mcp keystore-create
 # then store the passphrase in an env var OR the macOS Keychain:
 #   security add-generic-password -s orbit-operator -a $USER -w
+# Either keeps the passphrase from other users only: any process running as
+# your user, the agent included, can read it.
 # [signer]
 # type = "keystore"
 # path = "/Users/you/.orbit/keystore/operator.json"  # absolute; printed by keystore-create

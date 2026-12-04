@@ -18,7 +18,7 @@ An MCP server for agentic DeFi: your AI agent uses DeFi from a Safe wallet you o
 ## How it fits together
 
 - **Your agent** (for example Claude Code) talks with you and calls Orbit's
-  tools. It never holds the Safe owners' keys and cannot approve for them.
+  tools. It never holds the Safe owners' keys, so it cannot sign for them.
 - **Orbit** (`orbit-mcp`) runs on your computer. It checks every action
   against the amounts and other limits you signed, asks you first where your
   rules say so, tries it on a test copy of the chain, and only then sends it.
@@ -88,7 +88,7 @@ approve its own above-threshold actions. Two build variants: **read-only**
   verifies, reports, simulates, and executes them under your mandate.
 - **Not autonomous finance.** Every execution is simulate-first, policy-
   checked, capped, and — above your thresholds — routed through a human
-  review rail the agent cannot bypass.
+  review rail the agent's tools cannot bypass.
 - **Local runtime.** Config, the SQLite ledger and audit log are stored on
   Orbit's host. Enabled operations also contact external services: configured
   RPCs, curator catalogs/feeds/billing, Safe transaction services, swap quote
@@ -151,7 +151,8 @@ Defense tiers, innermost first:
    guardian key, ideally a separate host. It follows the module's events,
    runs the same detection core, and **pauses the module** when losses trip
    — covering what nothing above can: a leaked operator key, a runaway
-   agent, or an Orbit that is compromised or dead.
+   agent, or an Orbit that is compromised or dead. On the same host, an
+   agent with shell access can stop it.
    [docs/operations.md §9](docs/operations.md).
 
 Security model in one paragraph + what the on-chain params actually bound:
