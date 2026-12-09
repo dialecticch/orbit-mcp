@@ -5384,6 +5384,26 @@ async fn execute_with_policy_inner(
                     || async { None },
                 )
                 .await
+            } else if matches!(plan.kind, core_transfer::TransferKind::DexMove { .. }) {
+                // A move between the Safe's own perp dexes shows in its Hyperliquid ledger, not on
+                // spot.
+                let safe = cfg.safe;
+                let record = sent.clone();
+                crate::heap_future::on_heap(|| {
+                    core_transfer::confirm_dex_move_after_send(
+                        &sent,
+                        sent_unix,
+                        attempts,
+                        crate::broadcast_outcome::RECONCILE_DELAY,
+                        move || {
+                            let record = record.clone();
+                            async move {
+                                core_transfer::read_dex_move_ledger(safe, &record, sent_unix).await
+                            }
+                        },
+                    )
+                })
+                .await
             } else {
                 let safe = cfg.safe;
                 crate::heap_future::on_heap(|| {

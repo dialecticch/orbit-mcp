@@ -312,22 +312,60 @@ fn the_move_verbs_list_the_8_decimal_unit() {
     }
 }
 
-#[test]
-fn the_sent_block_never_judges_a_move_from_spot() {
+/// The sent block of a 5 USDC move from the default dex (`source`) to xyz, or back.
+fn sent_move(to_xyz: bool) -> Value {
+    let (source_dex, destination_dex) = if to_xyz { (0, 1) } else { (1, 0) };
     let plan = preflight(
         TransferKind::DexMove {
             amount_8dp: FIVE,
-            source_dex: 0,
-            destination_dex: 1,
+            source_dex,
+            destination_dex,
         },
         None,
         None,
         &Valuation::Verified,
     )
     .unwrap();
-    let sent = sent_block(&plan);
+    sent_block(&plan)
+}
+
+const SENT: i64 = 1_000_000;
+
+/// Hyperliquid's ledger row for a move between perp dexes, as a read-only Info call showed it
+/// (9 Dec): a `send` from the account to itself, the dexes by name (`""` the default dex).
+fn send_row(from_dex: &str, to_dex: &str, amount: &str, time_s: i64) -> Value {
+    json!({"time": time_s * 1000, "hash": format!("0x{:064x}", 7), "delta": {
+        "type": "send", "user": format!("{SAFE:#x}"), "destination": format!("{SAFE:#x}"),
+        "sourceDex": from_dex, "destinationDex": to_dex, "token": "USDC", "amount": amount,
+        "usdcValue": amount, "fee": "0.0", "nativeTokenFee": "0.0", "nonce": 1, "feeToken": ""
+    }})
+}
+
+fn ledger(rows: Vec<Value>) -> DexMoveLedger {
+    DexMoveLedger {
+        names: vec![(0, String::new()), (1, "xyz".into())],
+        rows: Value::Array(rows),
+        start_ms: dex_move_ledger_start_ms(SENT),
+    }
+}
+
+#[test]
+fn the_sent_block_names_the_dexes_and_spot_never_judges_it() {
+    let sent = sent_move(true);
     assert_eq!(sent["kind"], "dex_move");
     assert_eq!(sent["amount_usdc"], "5");
+    assert_eq!(
+        (
+            sent["source_dex"].as_u64(),
+            sent["destination_dex"].as_u64()
+        ),
+        (Some(0), Some(1))
+    );
+    assert!(
+        sent.get("before").is_none(),
+        "no balance figures are recorded"
+    );
+    // Spot is never the judge of a move between perp dexes, whatever it shows.
     let later = core_outcome(
         &sent,
         Some(&CoreSpot {
@@ -339,4 +377,169 @@ fn the_sent_block_never_judges_a_move_from_spot() {
         100_000,
     );
     assert_eq!(later["execution"], "evm_confirmed_core_pending");
+}
+
+/// Confirmed only by the ledger's own entry for this move: same account, right dexes, exact
+/// amount, after the send.
+#[test]
+fn a_dex_move_is_confirmed_from_the_ledger() {
+    let to_xyz = sent_move(true);
+    let done = dex_move_outcome(
+        &to_xyz,
+        Some(&ledger(vec![send_row("", "xyz", "5.0", SENT + 3)])),
+        SENT,
+        SENT + 30,
+    );
+    assert_eq!(done["execution"], "core_executed");
+    assert_eq!(
+        done["status_line"],
+        "Moved 5 USDC in your Hyperliquid account to the xyz markets."
+    );
+    assert_eq!(
+        done["activity_detail"],
+        "HyperEVM confirmed · HyperCore executed"
+    );
+    // Applied just before the receipt was seen: inside the margin, still this move.
+    let early = dex_move_outcome(
+        &to_xyz,
+        Some(&ledger(vec![send_row("", "xyz", "5", SENT - 30)])),
+        SENT,
+        SENT + 30,
+    );
+    assert_eq!(early["execution"], "core_executed");
+    let back = dex_move_outcome(
+        &sent_move(false),
+        Some(&ledger(vec![send_row("xyz", "", "5.0", SENT + 3)])),
+        SENT,
+        SENT + 30,
+    );
+    assert_eq!(
+        back["status_line"],
+        "Moved 5 USDC in your Hyperliquid account back from the xyz markets."
+    );
+    // Not this move: the wrong direction, amount, dex, token or account, or before the window.
+    let mut other_account = send_row("", "xyz", "5.0", SENT + 3);
+    other_account["delta"]["user"] = json!(format!("{:#x}", Address::repeat_byte(9)));
+    let mut other_token = send_row("", "xyz", "5.0", SENT + 3);
+    other_token["delta"]["token"] = json!("HYPE");
+    let mut other_type = send_row("", "xyz", "5.0", SENT + 3);
+    other_type["delta"]["type"] = json!("accountClassTransfer");
+    for row in [
+        send_row("xyz", "", "5.0", SENT + 3),
+        send_row("", "xyz", "5.00000001", SENT + 3),
+        send_row("", "xyz", "4.99", SENT + 3),
+        send_row("spot", "xyz", "5.0", SENT + 3),
+        send_row("", "flx", "5.0", SENT + 3),
+        send_row("", "xyz", "5.0", SENT - DEX_MOVE_LEDGER_MARGIN_S - 1),
+        other_account,
+        other_token,
+        other_type,
+    ] {
+        let answer = dex_move_outcome(&to_xyz, Some(&ledger(vec![row.clone()])), SENT, SENT + 30);
+        assert_eq!(answer["execution"], "evm_confirmed_core_pending", "{row}");
+    }
+}
+
+/// No entry: pending inside the window with the existing wording, and the other transfers'
+/// not-reflected answer after it only when the read covered the whole window.
+#[test]
+fn a_dex_move_not_in_the_ledger_stays_pending_in_its_window() {
+    let sent = sent_move(true);
+    let empty = ledger(vec![]);
+    let pending = dex_move_outcome(&sent, Some(&empty), SENT, SENT + 100);
+    assert_eq!(pending["execution"], "evm_confirmed_core_pending");
+    assert_eq!(pending["status_line"], NOT_CONFIRMED_YET_LINE);
+    assert_eq!(
+        pending["activity_detail"],
+        "HyperEVM confirmed · HyperCore pending"
+    );
+    let stuck = dex_move_outcome(&sent, Some(&empty), SENT, SENT + 601);
+    assert_eq!(stuck["execution"], "core_not_reflected");
+    // A read cut at the row limit, or one that started after the window opened, proves nothing.
+    let full = ledger(vec![
+        send_row("spot", "", "1.0", SENT + 1);
+        crate::reads::hypercore_transfers::MAX_ROWS
+    ]);
+    let late = DexMoveLedger {
+        start_ms: dex_move_ledger_start_ms(SENT) + 1,
+        ..empty.clone()
+    };
+    for partial in [full, late] {
+        let answer = dex_move_outcome(&sent, Some(&partial), SENT, SENT + 601);
+        assert_eq!(answer["execution"], "evm_confirmed_core_pending");
+        assert_eq!(
+            answer["activity_detail"],
+            "HyperEVM confirmed · HyperCore pending"
+        );
+    }
+}
+
+/// The venue's value moved by the amount from profit and loss, but the ledger shows no transfer:
+/// still pending, then not reflected. Balances are never the judge.
+#[test]
+fn a_pnl_swing_without_a_ledger_entry_is_never_a_move() {
+    let sent = sent_move(true);
+    // The venues' values swung by the amount (not read: balances are no input), and the ledger
+    // holds other activity of the same amount, but no `send` between the dexes.
+    let swing = ledger(vec![
+        json!({"time": (SENT + 5) * 1000, "hash": format!("0x{:064x}", 8), "delta": {"type": "accountClassTransfer", "usdc": "5.0", "toPerp": true}}),
+    ]);
+    let pending = dex_move_outcome(&sent, Some(&swing), SENT, SENT + 100);
+    assert_eq!(pending["execution"], "evm_confirmed_core_pending");
+    let stuck = dex_move_outcome(&sent, Some(&swing), SENT, SENT + 601);
+    assert_eq!(stuck["execution"], "core_not_reflected");
+}
+
+/// An unreadable ledger or unreadable names are never a pass and never a verdict.
+#[test]
+fn an_unreadable_ledger_keeps_a_dex_move_pending() {
+    let sent = sent_move(true);
+    let no_names = DexMoveLedger {
+        names: vec![(0, String::new())],
+        ..ledger(vec![send_row("", "xyz", "5.0", SENT + 3)])
+    };
+    let not_a_ledger = DexMoveLedger {
+        rows: json!({"error": "rate limited"}),
+        ..ledger(vec![])
+    };
+    for now in [None, Some(no_names), Some(not_a_ledger)] {
+        for later in [SENT + 100, SENT + 601] {
+            let answer = dex_move_outcome(&sent, now.as_ref(), SENT, later);
+            assert_eq!(answer["execution"], "evm_confirmed_core_pending", "{now:?}");
+            assert_eq!(answer["status_line"], NOT_CONFIRMED_YET_LINE);
+            assert_eq!(
+                answer["activity_detail"],
+                "HyperEVM confirmed · HyperCore pending (Core unreadable just now)"
+            );
+        }
+    }
+}
+
+/// Execute's own confirmation loop judges a dex move on the ledger.
+#[tokio::test]
+async fn execute_confirms_a_dex_move_from_the_ledger() {
+    let sent = sent_move(true);
+    let now = chrono::Utc::now().timestamp();
+    let zero = std::time::Duration::ZERO;
+    let start = dex_move_ledger_start_ms(now);
+    let read = |rows: Vec<Value>| DexMoveLedger {
+        names: vec![(0, String::new()), (1, "xyz".into())],
+        rows: Value::Array(rows),
+        start_ms: start,
+    };
+    let mut reads = vec![
+        read(vec![]),
+        read(vec![send_row("", "xyz", "5.0", now + 2)]),
+    ]
+    .into_iter();
+    let block =
+        confirm_dex_move_after_send(&sent, now, 2, zero, || std::future::ready(reads.next())).await;
+    assert_eq!(block["execution"], "core_executed");
+    assert_eq!(
+        headline_status(&block),
+        crate::broadcast_outcome::exec_status::SUCCESS
+    );
+    let block = confirm_dex_move_after_send(&sent, now, 2, zero, || async { None }).await;
+    assert_eq!(block["execution"], "evm_confirmed_core_pending");
+    assert_eq!(block["status_line"], NOT_CONFIRMED_YET_LINE);
 }

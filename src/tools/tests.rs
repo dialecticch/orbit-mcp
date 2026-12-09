@@ -10700,6 +10700,107 @@ mod cc177_list_executions {
         assert_eq!(v["count"], 0);
         assert_eq!(v["safe_filter"], "other");
     }
+
+    /// A sent dex move is rechecked on the Safe's Hyperliquid ledger through a stubbed Info
+    /// endpoint: confirmed once the ledger shows the move, whatever the venues' values say.
+    #[cfg(feature = "write")]
+    #[tokio::test]
+    async fn a_pending_dex_move_is_confirmed_from_the_ledger() {
+        use crate::pipeline::core_perp::{INFO_LOCK, TEST_INFO};
+        let _info = INFO_LOCK.lock().await;
+        let safe = format!("{:#x}", alloy::primitives::Address::with_last_byte(1));
+        let now = chrono::Utc::now().timestamp();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let record = seen.clone();
+        let user = safe.clone();
+        let app = axum::Router::new().route(
+            "/info",
+            axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let record = record.clone();
+                let user = user.clone();
+                async move {
+                    record.lock().unwrap().push(body.clone());
+                    axum::Json(match body["type"].as_str() {
+                        Some("perpDexs") => serde_json::json!([null, {"name": "xyz"}]),
+                        Some("userNonFundingLedgerUpdates") => serde_json::json!([
+                            {"time": (now + 2) * 1000, "hash": format!("0x{:064x}", 7), "delta": {
+                                "type": "send", "user": user, "destination": user,
+                                "sourceDex": "", "destinationDex": "xyz", "token": "USDC",
+                                "amount": "5.0", "usdcValue": "5.0", "fee": "0.0",
+                                "nativeTokenFee": "0.0", "nonce": 1, "feeToken": ""}}
+                        ]),
+                        _ => serde_json::json!({"error": "unexpected"}),
+                    })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/info", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let svc = offline_service(dir.path()).await;
+        let sent = serde_json::json!({"core_transfer": {
+            "kind": "dex_move",
+            "source_dex": 0,
+            "destination_dex": 1,
+            "execution": "evm_confirmed_core_pending",
+            "status_line": crate::pipeline::core_transfer::NOT_CONFIRMED_YET_LINE,
+            "activity_detail": "HyperEVM confirmed · HyperCore pending",
+            "amount_usdc": "5",
+        }});
+        {
+            let ix = svc.inner.indexer.lock().unwrap();
+            let mut row = exec("move", now, None);
+            row.result_json = sent.to_string();
+            ix.insert_execution(&row).unwrap();
+        }
+        *TEST_INFO.lock().unwrap() = Some(endpoint.clone());
+        let landed = call(&svc, serde_json::json!({ "since": "0" })).await;
+        // Unreachable ledger: pending, said so.
+        *TEST_INFO.lock().unwrap() = Some("http://127.0.0.1:1/info".into());
+        let unreadable = call(&svc, serde_json::json!({ "since": "0" })).await;
+        *TEST_INFO.lock().unwrap() = None;
+        server.abort();
+
+        let landed = landed.unwrap();
+        let row = &landed["executions"][0];
+        let current = &row["result"]["core_transfer"]["current"];
+        assert_eq!(current["execution"], "core_executed", "{row}");
+        assert_eq!(
+            current["status_line"],
+            "Moved 5 USDC in your Hyperliquid account to the xyz markets."
+        );
+        assert_eq!(
+            row["activity"]["detail"],
+            "HyperEVM confirmed · HyperCore executed"
+        );
+        let bodies = seen.lock().unwrap().clone();
+        let ledger: Vec<_> = bodies
+            .iter()
+            .filter(|b| b["type"] == "userNonFundingLedgerUpdates")
+            .collect();
+        assert_eq!(ledger.len(), 1, "{bodies:?}");
+        assert_eq!(ledger[0]["user"], safe);
+        // The read starts the margin before the recorded send time and runs to now.
+        assert_eq!(
+            ledger[0]["startTime"].as_u64(),
+            Some(crate::pipeline::core_transfer::dex_move_ledger_start_ms(
+                now
+            ))
+        );
+        assert!(
+            !bodies.iter().any(|b| b["type"] == "clearinghouseState"),
+            "balances are never read for the verdict: {bodies:?}"
+        );
+        let unreadable = unreadable.unwrap();
+        let current = &unreadable["executions"][0]["result"]["core_transfer"]["current"];
+        assert_eq!(current["execution"], "evm_confirmed_core_pending");
+        assert_eq!(
+            current["activity_detail"],
+            "HyperEVM confirmed · HyperCore pending (Core unreadable just now)"
+        );
+    }
 }
 
 /// `run_quick_setup` and `propose_onboarding_batch` — the refusal paths a

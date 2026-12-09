@@ -2519,6 +2519,9 @@ fn info_endpoint() -> String {
 }
 #[cfg(test)]
 pub(crate) static TEST_INFO: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// `TEST_INFO` is process-global: the tests that point it at their own double take turns.
+#[cfg(test)]
+pub(crate) static INFO_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[allow(clippy::too_many_arguments)]
 pub async fn gather(

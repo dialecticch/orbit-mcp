@@ -117,6 +117,48 @@ pub struct CoreSpot {
     pub observed_at_ms: u64,
 }
 
+/// How far before the recorded send time the ledger is searched for a dex move. The send time is
+/// taken after the HyperEVM receipt, and HyperCore may apply the action before that receipt is
+/// seen, so the search starts a little earlier.
+pub const DEX_MOVE_LEDGER_MARGIN_S: i64 = 120;
+
+/// The Safe's Hyperliquid ledger as read for a sent dex move: the exchange's names for the move's
+/// dexes (`perpDexs`; `""` is the default dex) and the `userNonFundingLedgerUpdates` rows from
+/// `start_ms`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DexMoveLedger {
+    pub names: Vec<(u32, String)>,
+    pub rows: Value,
+    pub start_ms: u64,
+}
+
+/// Where a dex move's ledger search starts: the send time less the margin, in milliseconds.
+pub fn dex_move_ledger_start_ms(sent_unix: i64) -> u64 {
+    u64::try_from(sent_unix.saturating_sub(DEX_MOVE_LEDGER_MARGIN_S))
+        .unwrap_or(0)
+        .saturating_mul(1000)
+}
+
+/// The ledger for the move a sent block records, read now; `None` when it could not be read (or
+/// the block names no dexes).
+pub async fn read_dex_move_ledger(
+    safe: Address,
+    sent: &Value,
+    sent_unix: i64,
+) -> Option<DexMoveLedger> {
+    let dex = |k: &str| sent[k].as_u64().and_then(|d| u32::try_from(d).ok());
+    let (source, destination) = (dex("source_dex")?, dex("destination_dex")?);
+    let start_ms = dex_move_ledger_start_ms(sent_unix);
+    let (names, rows) =
+        crate::pipeline::core_perp::dex::ledger_since(safe, &[source, destination], start_ms)
+            .await?;
+    Some(DexMoveLedger {
+        names,
+        rows,
+        start_ms,
+    })
+}
+
 fn word(bytes: &[u8], i: usize) -> Option<&[u8]> {
     bytes.get(4 + 32 * i..4 + 32 * (i + 1))
 }
@@ -1086,8 +1128,7 @@ pub fn sent_block(plan: &TransferPlan) -> Value {
         ..
     } = plan.kind
     {
-        // Spot does not move, so execute cannot confirm it from spot: it stays "sent, not confirmed
-        // yet" (never called failed) until Hyperliquid's account history shows it.
+        // Spot does not move, so it is judged on Hyperliquid's own ledger ([`dex_move_outcome`]).
         return json!({
             "kind": "dex_move",
             "source_dex": source_dex,
@@ -1156,21 +1197,52 @@ pub async fn confirm_after_send<F, Fut>(
     sent_unix: i64,
     attempts: u32,
     delay: std::time::Duration,
-    mut read: F,
+    read: F,
 ) -> Value
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Option<CoreSpot>>,
+{
+    confirm_after_send_with(sent, sent_unix, attempts, delay, read, core_outcome).await
+}
+
+/// [`confirm_after_send`] for a dex move: the same loop, judging the Safe's ledger with
+/// [`dex_move_outcome`].
+pub async fn confirm_dex_move_after_send<F, Fut>(
+    sent: &Value,
+    sent_unix: i64,
+    attempts: u32,
+    delay: std::time::Duration,
+    read: F,
+) -> Value
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<DexMoveLedger>>,
+{
+    confirm_after_send_with(sent, sent_unix, attempts, delay, read, dex_move_outcome).await
+}
+
+async fn confirm_after_send_with<T, F, Fut>(
+    sent: &Value,
+    sent_unix: i64,
+    attempts: u32,
+    delay: std::time::Duration,
+    mut read: F,
+    judge: fn(&Value, Option<&T>, i64, i64) -> Value,
+) -> Value
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
 {
     let mut block = sent.clone();
     for attempt in 0..attempts.max(1) {
         if attempt > 0 && !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
-        let spot = read().await;
-        let verdict = core_outcome(
+        let now = read().await;
+        let verdict = judge(
             sent,
-            spot.as_ref(),
+            now.as_ref(),
             sent_unix,
             chrono::Utc::now().timestamp(),
         );
@@ -1215,7 +1287,8 @@ pub fn core_outcome(
     if sent["kind"] == "spot_buy" {
         return spot_buy_outcome(before_hype, now_spot, sent_unix, now_unix);
     }
-    // Spot never shows a move between perp dexes: never judged from it, never called failed.
+    // Spot never shows a move between perp dexes: never judged from it, never called failed. The
+    // ledger is read and judged by [`dex_move_outcome`].
     if sent["kind"] == "dex_move" {
         return json!({"execution": "evm_confirmed_core_pending", "status_line": NOT_CONFIRMED_YET_LINE, "activity_detail": "HyperEVM confirmed · HyperCore pending"});
     }
@@ -1278,6 +1351,82 @@ pub fn core_outcome(
         return answer;
     }
     json!({"execution": "evm_confirmed_core_pending", "status_line": WITHDRAW_SENT_LINE, "activity_detail": "HyperEVM confirmed · HyperCore pending"})
+}
+
+/// What the Safe's Hyperliquid ledger says about a sent dex move. Balances are never the judge:
+/// a venue's value moves with its positions.
+/// - moved only when the ledger shows this move after the send: a `send` from the Safe to itself
+///   of exactly the amount in USDC, from the source dex to the destination dex by the names
+///   `perpDexs` gives (`""` is the default dex);
+/// - the ledger or the names unreadable: pending, said so (never a pass);
+/// - no such entry: pending, and after [`CORE_SETTLE_WINDOW_S`] the same not-reflected answer as
+///   the other transfers, but only when the read covered the whole window (it started by the send
+///   time and was not cut at the row limit). Never "failed".
+pub fn dex_move_outcome(
+    sent: &Value,
+    now: Option<&DexMoveLedger>,
+    sent_unix: i64,
+    now_unix: i64,
+) -> Value {
+    let unreadable = || json!({"execution": "evm_confirmed_core_pending", "status_line": NOT_CONFIRMED_YET_LINE, "activity_detail": "HyperEVM confirmed · HyperCore pending (Core unreadable just now)"});
+    let dex = |k: &str| sent[k].as_u64().and_then(|d| u32::try_from(d).ok());
+    let amount = sent["amount_usdc"].as_str().and_then(units);
+    let (Some(now), Some(source), Some(destination), Some(amount)) =
+        (now, dex("source_dex"), dex("destination_dex"), amount)
+    else {
+        return unreadable();
+    };
+    let name = |d: u32| {
+        now.names
+            .iter()
+            .find(|(n, _)| *n == d)
+            .map(|(_, v)| v.as_str())
+    };
+    let (Some(source_name), Some(destination_name), Some(rows)) =
+        (name(source), name(destination), now.rows.as_array())
+    else {
+        return unreadable();
+    };
+    let found = rows.iter().any(|row| {
+        let delta = &row["delta"];
+        let same_account = matches!(
+            (
+                delta["user"].as_str().and_then(|a| a.parse::<Address>().ok()),
+                delta["destination"].as_str().and_then(|a| a.parse::<Address>().ok()),
+            ),
+            (Some(from), Some(to)) if from == to && !from.is_zero()
+        );
+        delta["type"] == "send"
+            && same_account
+            && delta["sourceDex"].as_str() == Some(source_name)
+            && delta["destinationDex"].as_str() == Some(destination_name)
+            && delta["token"] == "USDC"
+            && delta["amount"].as_str().and_then(units) == Some(amount)
+            && row["time"].as_u64().is_some_and(|t| t >= now.start_ms)
+    });
+    if found {
+        let hip3 = source.max(destination);
+        let venue = name(hip3)
+            .filter(|_| hip3 != 0)
+            .and_then(crate::writes::in_words::safe_venue);
+        let amount_text = sent["amount_usdc"].as_str().unwrap_or("?");
+        let line = match (venue, destination != 0) {
+            (Some(v), true) => {
+                format!("Moved {amount_text} USDC in your Hyperliquid account to the {v} markets.")
+            }
+            (Some(v), false) => format!(
+                "Moved {amount_text} USDC in your Hyperliquid account back from the {v} markets."
+            ),
+            (None, _) => format!("Moved {amount_text} USDC between your Hyperliquid venues."),
+        };
+        return json!({"execution": "core_executed", "status_line": line, "activity_detail": "HyperEVM confirmed · HyperCore executed"});
+    }
+    let covered = rows.len() < crate::reads::hypercore_transfers::MAX_ROWS
+        && now.start_ms <= dex_move_ledger_start_ms(sent_unix);
+    if covered && let Some(answer) = core_never_reflected(sent_unix, now_unix) {
+        return answer;
+    }
+    json!({"execution": "evm_confirmed_core_pending", "status_line": NOT_CONFIRMED_YET_LINE, "activity_detail": "HyperEVM confirmed · HyperCore pending"})
 }
 
 /// A sent spot buy is done only when Core spot HYPE rose above the balance read before it was sent.

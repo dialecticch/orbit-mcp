@@ -1451,10 +1451,6 @@ async fn the_references_decimals_answer_refuses_empty_and_leaves_an_error_unconf
     }
 }
 
-/// `TEST_INFO` is process-global: the tests that point it at their own double through the full
-/// verdict take turns.
-static INFO_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 /// The shape of the full-verdict test above, with the signed G1 document naming only `demo` while a
 /// second Safe, `fresh`, is in config. `fresh_set_up`: its setup record exists (the batch was
 /// prepared, so it may have executed).

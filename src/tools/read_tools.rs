@@ -1641,22 +1641,44 @@ impl Service {
         };
         #[cfg(feature = "write")]
         for (index, transfer, machine, sent_unix) in pending_core {
-            let spot = match settings.machines.get(&machine) {
-                Some(cfg) => crate::reads::hypercore::safe_core_spot(cfg.safe).await.map(
-                    |(usdc, hype, observed_at_ms)| crate::pipeline::core_transfer::CoreSpot {
-                        usdc,
-                        hype,
-                        observed_at_ms,
-                    },
-                ),
-                None => None,
+            let safe = settings.machines.get(&machine).map(|cfg| cfg.safe);
+            let now_unix = chrono::Utc::now().timestamp();
+            // A move between the Safe's own perp dexes is judged on its Hyperliquid ledger, not on
+            // spot.
+            let current = if transfer["kind"] == "dex_move" {
+                let now = match safe {
+                    Some(safe) => {
+                        crate::pipeline::core_transfer::read_dex_move_ledger(
+                            safe, &transfer, sent_unix,
+                        )
+                        .await
+                    }
+                    None => None,
+                };
+                crate::pipeline::core_transfer::dex_move_outcome(
+                    &transfer,
+                    now.as_ref(),
+                    sent_unix,
+                    now_unix,
+                )
+            } else {
+                let spot = match safe {
+                    Some(safe) => crate::reads::hypercore::safe_core_spot(safe).await.map(
+                        |(usdc, hype, observed_at_ms)| crate::pipeline::core_transfer::CoreSpot {
+                            usdc,
+                            hype,
+                            observed_at_ms,
+                        },
+                    ),
+                    None => None,
+                };
+                crate::pipeline::core_transfer::core_outcome(
+                    &transfer,
+                    spot.as_ref(),
+                    sent_unix,
+                    now_unix,
+                )
             };
-            let current = crate::pipeline::core_transfer::core_outcome(
-                &transfer,
-                spot.as_ref(),
-                sent_unix,
-                chrono::Utc::now().timestamp(),
-            );
             if let Some(detail) = current["activity_detail"].as_str() {
                 out[index]["activity"]["detail"] = serde_json::json!(detail);
             }

@@ -319,6 +319,28 @@ pub(crate) async fn leaving_dex(
     leaving_from(&state, &orders)
 }
 
+/// The Safe's non-funding ledger (`userNonFundingLedgerUpdates`) from `start_ms` to now, with the
+/// exchange's names for `dexes` (`perpDexs`; only these dexes and the default one are named, as for
+/// a position read). `None` when either read failed.
+pub(crate) async fn ledger_since(
+    account: Address,
+    dexes: &[u32],
+    start_ms: u64,
+) -> Option<(Vec<(u32, String)>, Value)> {
+    let endpoint = info_endpoint();
+    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+    let mut declared: BTreeSet<u32> = dexes.iter().copied().collect();
+    declared.insert(0);
+    let (names, _) = dex_names(&endpoint, now, &declared).await.ok()?;
+    let (ledger, _) = info_body(
+        &endpoint,
+        json!({"type": "userNonFundingLedgerUpdates", "user": account, "startTime": start_ms}),
+    )
+    .await
+    .ok()?;
+    Some((names, ledger))
+}
+
 /// One declared dex other than the order's, as the caps count it: its
 /// pinned margin summary, its resting orders that could still fill (full
 /// notional), and whether any position there is isolated.
