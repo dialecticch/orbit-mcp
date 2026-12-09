@@ -51,7 +51,14 @@ export function missing(chains: Chain[]): string | null {
   return null;
 }
 
-export interface Fork { chain: Chain; url: string; relay: RpcRelay; upstream: UpstreamProxy; proc: Proc }
+export interface Fork { chain: Chain; url: string; relay: RpcRelay; upstream: UpstreamProxy; proc: Proc; clock: NodeJS.Timeout }
+
+/**
+ * A fork mines only when sent a transaction, so an idle one's head grows old, and Orbit rightly treats an endpoint
+ * whose latest block is too old as behind (it won't judge a Safe's owners from it). A live chain's head stays
+ * recent: each fork mines an empty block this often, straight on the fork (not through the fault relay).
+ */
+const FORK_TICK_MS = 15_000;
 
 export interface World {
   dir: string;
@@ -101,7 +108,9 @@ async function fork(chain: Chain, logDir: string): Promise<Fork> {
     throw e;
   }
   const relay = await rpcRelay(url);
-  return { chain, url, relay, upstream: up, proc };
+  const clock = setInterval(() => { jsonRpc(url, 'evm_mine').catch(() => { /* stopping, or busy: the next tick mines */ }); }, FORK_TICK_MS);
+  clock.unref();
+  return { chain, url, relay, upstream: up, proc, clock };
 }
 
 /** USDC on Base (Circle's), balance mapping at slot 9. */
@@ -142,6 +151,7 @@ export async function startWorld(o: WorldOptions): Promise<World> {
   const procs: Proc[] = [];
   const forks: World['forks'] = {};
   const stopAll = async () => {
+    for (const f of Object.values(forks)) clearInterval(f!.clock);
     for (const f of Object.values(forks)) await f!.relay.close();
     for (const p of procs.reverse()) await stop(p);
     for (const f of Object.values(forks)) await f!.upstream.close();

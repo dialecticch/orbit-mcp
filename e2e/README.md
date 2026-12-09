@@ -8,7 +8,12 @@ What runs in each flow (`src/world.ts`):
 
 - **Forks**: the pinned Base Anvil (`scripts/stage-base-anvil.sh`), `--base`
   for Base, plain for Ethereum and HyperEVM, forked from the RPC in
-  `ORBIT_E2E_RPC_<CHAIN>` (optionally at `ORBIT_E2E_BLOCK_<CHAIN>`).
+  `ORBIT_E2E_RPC_<CHAIN>` (optionally at `ORBIT_E2E_BLOCK_<CHAIN>`). Each
+  fork mines an empty block every 15 s, so its latest block stays recent as
+  a live chain's does (Orbit won't judge a Safe's owners from an old head).
+  Forks are separate chains, so gas Orbit moves from Base to a new network
+  under the "Add <network>" fees never lands; the harness gives the agent's
+  wallet that gas on the new network's fork instead.
 - **Fault relay** (`src/faults.ts`): Orbit reaches each fork only through a
   loopback relay that can answer 429 or drop requests at a set, seeded rate.
   Orbit's reference reads go through it too.

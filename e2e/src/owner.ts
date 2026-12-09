@@ -1,5 +1,7 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { expect, type Page } from '@playwright/test';
-import { ACCESS_CODE, OWNER, type World } from './world.js';
+import { ACCESS_CODE, OWNER, type Chain, type World } from './world.js';
 import { WALLET_NAME, type TestWallet } from './wallet.js';
 
 /**
@@ -15,6 +17,9 @@ export class Owner {
    * rest of the flow still runs and is checked.
    */
   readonly faults: string[] = [];
+
+  /** The owner took “Add <network>”: the agent's Base wallet pays the new network's gas under the approved fees. */
+  private feesApproved = false;
 
   constructor(readonly page: Page, readonly world: World, readonly wallet: TestWallet) {}
 
@@ -187,6 +192,7 @@ export class Owner {
    * should be carried over).
    */
   async startAddingNetwork(network: 'Ethereum' | 'HyperEVM'): Promise<{ ownerShown: boolean }> {
+    this.feesApproved = false;
     const other = this.button('Send them from another wallet');
     const cont = this.button('Continue');
     const owners = this.page.getByText('Which address will own your Orbit wallet?');
@@ -217,6 +223,7 @@ export class Owner {
     else if (await add.isVisible()) {
       // Add approves the fees shown; where Orbit offers it, the plan and the limits go in one signature first.
       await add.click();
+      this.feesApproved = true;
       const sign = this.signButton();
       await expect(other.or(owners).or(sign).first()).toBeVisible({ timeout: 180_000 });
       if (await sign.isVisible()) await this.signSetupApproval();
@@ -231,6 +238,19 @@ export class Owner {
   }
 
   /**
+   * Under the approved fees Orbit moves the agent's gas from Base to the new network. Each fork is its own
+   * chain, so nothing sent on the Base fork ever lands on another: the harness stands in for the arrival and
+   * gives the agent's wallet (the one operator key, on every network) gas on the new network's fork.
+   */
+  private async gasArrives(chain: Chain) {
+    const agent = JSON.parse(readFileSync(join(this.world.state, 'keystore', 'operator.json'), 'utf8')).address as string;
+    const address = agent.startsWith('0x') ? agent : `0x${agent}`;
+    const have = BigInt(await this.world.rpc(chain, 'eth_getBalance', [address, 'latest']));
+    const gas = 10n ** 18n;
+    if (have < gas) await this.world.rpc(chain, 'anvil_setBalance', [address, `0x${gas.toString(16)}`]);
+  }
+
+  /**
    * The rest of adding a network: owners (carried over), the packages and a confirm on a setup-plan network
    * (HyperEVM), gas (when the owner sends it), fee top-ups, limits, approval. Orbit already connects to every
    * fork, so no connection is asked for.
@@ -239,6 +259,7 @@ export class Owner {
     const field = this.page.getByLabel('Your wallet address');
     if ((await field.count()) && !(await field.first().inputValue())) await field.first().fill(OWNER);
     await this.button('Continue').click();
+    if (this.feesApproved) await this.gasArrives(network === 'Ethereum' ? 'mainnet' : 'hyperevm');
     // The steps that follow depend on the network and on where the gas comes from: the owner's wallet
     // (“Fund your agent.”, send) or the agent's Base wallet under the approved fees (no send). Each is done
     // once, as the page shows it.
