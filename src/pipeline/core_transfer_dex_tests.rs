@@ -434,9 +434,16 @@ fn a_dex_move_is_confirmed_from_the_ledger() {
         other_account,
         other_token,
         other_type,
-    ] {
-        let answer = dex_move_outcome(&to_xyz, Some(&ledger(vec![row.clone()])), SENT, SENT + 30);
-        assert_eq!(answer["execution"], "evm_confirmed_core_pending", "{row}");
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (case, row) = row;
+        let answer = dex_move_outcome(&to_xyz, Some(&ledger(vec![row])), SENT, SENT + 30);
+        assert_eq!(
+            answer["execution"], "evm_confirmed_core_pending",
+            "rejected-row case {case}"
+        );
     }
 }
 
