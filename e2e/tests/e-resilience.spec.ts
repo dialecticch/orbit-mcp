@@ -14,8 +14,10 @@ const RATE_DROP = Number(process.env.ORBIT_E2E_FAULT_DROP ?? 0.02);
  * reads) answering 429 or dropping requests at a fixed rate (seeded:
  * ORBIT_E2E_FAULT_SEED). The owner does exactly what they do on a good day,
  * plus the page's own "Check again" / "Check now" / "Try again" when offered.
- * The page must never loop or jump back a step, every error is a plain
- * sentence (the generic checks), and setup completes.
+ * The page itself tries a check that a passing fault left open again a few
+ * times, and a stage the connection made Orbit skip never leaves the page
+ * without a way forward. The page must never loop or jump back a step, every
+ * error is a plain sentence (the generic checks), and setup completes.
  *
  * A step that does not get past the faults within its patience ends the flow
  * as `fixme`, naming the step and what the page shows there.

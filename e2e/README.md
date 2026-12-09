@@ -22,8 +22,10 @@ What runs in each flow (`src/world.ts`):
   forks (`ORBIT_TEST_REFERENCE_RPCS`) and take paid access from the loopback
   curator. Release builds can't.
 - **Test wallet** (`src/wallet.ts`): an EIP-6963 wallet in Chromium backed by
-  Anvil's dev account #0. It signs in Node (the key never enters the page) and
-  sends to the fork of its current network.
+  Anvil's dev account #0. It signs in Node (the key never enters the page),
+  typed data with the domain types the page sends (the Safe Queue Service's
+  proposer approval has a `safe` domain field), and sends to the fork of its
+  current network.
 
 **RPC secrets.** The `ORBIT_E2E_RPC_*` URLs may carry a provider key, and the
 nightly artifacts of this public repo are public. Each fork forks from a
@@ -74,7 +76,7 @@ Fault rate for the resilience flow: `ORBIT_E2E_FAULT_429` (default 0.1),
 |---|---|---|
 | `a-first-setup` | access code, wallet, own connection, package choice with Gas Top Up, agent wallet and backup, gas send, limits and signature, setup approval from the wallet | the Safe on the fork is the owner's, the module is on, Gas Top Up installed, Orbit reports protection on, and the page says ready |
 | `b-agent-started` | the agent records the code (with the Terms), the surface, its wallet and the owner's inputs by tool calls; the owner finishes on the page | the page starts where the agent left off and never asks for the code again, offers the backup, and reaches ready |
-| `c-add-network` | after a Base setup, Settings → Add a network: Ethereum, then HyperEVM, gas sent from the wallet | each Safe at the Base Safe's address, the owner's, module on, protection on |
+| `c-add-network` | after a Base setup, Settings → Add a network: Ethereum, then HyperEVM (its packages and a confirm), the “Add <network>” fee approval or gas sent from the wallet | no connection asked for (Orbit has one for each fork); each Safe at the Base Safe's address, the owner's, module on, protection on |
 | `d-pro-plan` | Billing → Change plan → Pro, no automatic renewal, start the payment | the page says the plan is activating; once the curator reports Pro current and the agent runs `check_now`, Billing reads Pro |
 | `e-resilience` | flow (a) while Orbit's connection answers 429s and drops requests; the owner presses the page's own "Check again" when offered | every step completes; no loop, no step back, plain sentences only |
 

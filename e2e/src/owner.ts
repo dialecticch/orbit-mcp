@@ -22,6 +22,11 @@ export class Owner {
     return this.page.getByRole('button', { name, exact: typeof name === 'string' });
   }
 
+  /** The limits signature: “Sign your limits”, or “Sign and approve” where the spending plan goes in the same signature. */
+  signButton() {
+    return this.button(/^Sign (your limits|and approve)$/);
+  }
+
   /** The test wallet in the wallet list; the list animates in, so a click that finds it moving is tried once more by force. */
   async pickWallet() {
     const pick = this.button(new RegExp(WALLET_NAME));
@@ -122,7 +127,7 @@ export class Owner {
    */
   async signSetupApproval() {
     const before = this.wallet.calls.filter(c => c.method === 'personal_sign').length;
-    const sign = this.button(/^Sign (your limits|and approve|with your wallet)/);
+    const sign = this.signButton();
     await expect(sign).toBeVisible({ timeout: 300_000 });
     await sign.click();
     await expect.poll(() => this.wallet.calls.filter(c => c.method === 'personal_sign').length, { message: 'the wallet signed the limits' }).toBeGreaterThan(before);
@@ -212,7 +217,7 @@ export class Owner {
     else if (await add.isVisible()) {
       // Add approves the fees shown; where Orbit offers it, the plan and the limits go in one signature first.
       await add.click();
-      const sign = this.button(/^Sign (your limits|and approve|with your wallet)/);
+      const sign = this.signButton();
       await expect(other.or(owners).or(sign).first()).toBeVisible({ timeout: 180_000 });
       if (await sign.isVisible()) await this.signSetupApproval();
     }
@@ -225,25 +230,47 @@ export class Owner {
     return { ownerShown };
   }
 
-  /** The rest of adding a network: owners (carried over), gas (when the owner sends it), fee top-ups, limits, approval. */
-  async finishAddingNetwork() {
+  /**
+   * The rest of adding a network: owners (carried over), the packages and a confirm on a setup-plan network
+   * (HyperEVM), gas (when the owner sends it), fee top-ups, limits, approval. Orbit already connects to every
+   * fork, so no connection is asked for.
+   */
+  async finishAddingNetwork(network: 'Ethereum' | 'HyperEVM') {
     const field = this.page.getByLabel('Your wallet address');
     if ((await field.count()) && !(await field.first().inputValue())) await field.first().fill(OWNER);
     await this.button('Continue').click();
-    // The steps that follow depend on where the gas comes from: the owner's wallet (“Fund your agent.”, send) or
-    // the agent's Base wallet under the approved fees (no send). Each is done once, as the page shows it.
+    // The steps that follow depend on the network and on where the gas comes from: the owner's wallet
+    // (“Fund your agent.”, send) or the agent's Base wallet under the approved fees (no send). Each is done
+    // once, as the page shows it.
+    const connection = this.page.getByRole('heading', { name: 'Connect to your network.' });
+    const packages = this.page.getByRole('heading', { name: 'Choose your packages.' });
+    const confirm = this.page.getByRole('heading', { name: 'Confirm your setup.' });
     const send = this.button(/^Send .+ from your wallet$/);
     const fees = this.page.getByText('Fee top-ups.');
-    const sign = this.button(/^Sign (your limits|and approve|with your wallet)/);
+    const sign = this.signButton();
     const approve = this.button('Approve with your wallet');
-    let sent = false, feesDone = false, signed = false;
+    let planned = false, confirmed = false, sent = false, feesDone = false, signed = false;
     for (;;) {
-      let next = approve;
+      let next = approve.or(connection);
+      if (!planned) next = next.or(packages);
+      if (!confirmed) next = next.or(confirm);
       if (!signed) next = next.or(sign);
       if (!feesDone) next = next.or(fees);
       if (!sent) next = next.or(send);
       await expect(next.first()).toBeVisible({ timeout: 900_000 });
       if (await approve.isVisible()) break;
+      if (await connection.isVisible()) {
+        // Orbit's add-network context says it has a connection for each fork, so this screen must not show.
+        this.faults.push(`Add a network → ${network}: the page asks “Connect to your network.” although Orbit already has a connection for ${network}`);
+        throw new Error(`Add a network → ${network} asks for a connection Orbit already has`);
+      }
+      if (!planned && await packages.isVisible()) {
+        // The packages this network offers, preselected from the Base wallet's; Continue stands disabled until they are read.
+        await this.page.getByRole('button', { name: 'Continue', exact: true, disabled: false }).click({ timeout: 300_000 });
+        planned = true;
+        continue;
+      }
+      if (!confirmed && await confirm.isVisible()) { await this.button('Continue to agent wallet').click(); confirmed = true; continue; }
       if (!signed && await sign.isVisible()) { await this.signSetupApproval(); signed = true; continue; }
       if (!feesDone && await fees.isVisible()) { await this.button('Continue').click(); feesDone = true; continue; }
       if (!sent && await send.isVisible()) {

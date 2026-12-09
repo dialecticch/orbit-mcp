@@ -7,7 +7,9 @@ test.use({ chains: ['base', 'mainnet', 'hyperevm'] });
 
 /**
  * (c) Adding networks to an existing setup: a first setup on Base, then
- * Ethereum, then HyperEVM, each from Settings → Add a network. Each new
+ * Ethereum, then HyperEVM, each from Settings → Add a network. Orbit already
+ * connects to each fork, so the page asks for no connection; HyperEVM, a
+ * setup-plan network, adds its packages and a confirm. Each new
  * network's Safe sits at the Base Safe's address, is the owner's, and has the
  * module on; Orbit reports protection on for it.
  */
@@ -27,7 +29,12 @@ test('adding Ethereum and HyperEVM to a Base setup', async ({ owner, world }) =>
       }
       const { ownerShown } = started;
       if (!ownerShown) faults.push(`${network}: the owners screen says the owner addresses come from the Base wallet, but shows none (the address field is empty)`);
-      await owner.finishAddingNetwork();
+      const finished = await owner.finishAddingNetwork(network).catch((e: Error) => e);
+      if (finished instanceof Error) {
+        if (!/asks for a connection Orbit already has/.test(finished.message)) throw finished;
+        faults.push(`stopped at ${network}`);
+        return;
+      }
       const safe = await eventually(`Orbit to record the ${network} Safe`, () => safeOf(world, chain as Chain), 600_000);
       expect(safe.toLowerCase(), `${network} Safe at the Base Safe's address`).toBe(base.toLowerCase());
       expect(await isOwner(world, chain as Chain, safe, OWNER)).toBe(true);

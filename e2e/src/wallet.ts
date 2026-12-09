@@ -70,8 +70,9 @@ export async function installWallet(context: BrowserContext, world: World, start
         case 'eth_signTypedData_v4': {
           const raw = (params as [string, string | object])[1];
           const typed = typeof raw === 'string' ? JSON.parse(raw) : raw;
-          const { EIP712Domain: _drop, ...types } = typed.types;
-          return { result: await account.signTypedData({ domain: typed.domain, types, primaryType: typed.primaryType, message: typed.message }) };
+          // The domain's types are kept as the page sent them: the Safe Queue Service's proposer approval
+          // carries a non-standard `safe` field that a domain type list derived from the usual fields would drop.
+          return { result: await account.signTypedData({ domain: typed.domain, types: typed.types, primaryType: typed.primaryType, message: typed.message }) };
         }
         case 'eth_sendTransaction': {
           // Anvil holds the dev account unlocked, so the fork signs exactly as this key would.
