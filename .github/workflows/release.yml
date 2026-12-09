@@ -231,10 +231,11 @@ jobs:
           cp docs/BEHAVIOR-CHANGELOG.md share/
           # The skills cite `docs/<name>.md` paths; the skill-surface guard fails
           # the release on any cited path that does not resolve under share/.
+          # share/README.md links docs/INSTALL.md for the install details.
           mkdir -p share/docs
           cp docs/BEHAVIOR-CHANGELOG.md docs/BRIDGING.md docs/operations.md \
              docs/mandate.md docs/bridge-setup-runbook.md docs/owner-browser-access.md docs/portfolio-read-model.md \
-             docs/CANONICAL.md docs/swapper-runbook.md docs/TESTING.md share/docs/
+             docs/CANONICAL.md docs/swapper-runbook.md docs/TESTING.md docs/INSTALL.md share/docs/
           # The manifest schema is cited as normative.
           cp docs/package-manifest-schema.md share/
           cp -R skills share/skills

@@ -1024,6 +1024,12 @@ fn the_release_guards_the_shipped_skill_surface() {
         "release.yml must ship the docs/ subtree the skills cite (share/docs) — a citation \
          a tester cannot follow is worse than none"
     );
+    // The shipped README links docs/INSTALL.md; the download carries it beside the other docs.
+    assert!(
+        wf.lines()
+            .any(|l| l.contains("docs/INSTALL.md") && l.trim_end().ends_with("share/docs/")),
+        "release.yml must ship docs/INSTALL.md in share/docs (share/README.md links it)"
+    );
 }
 
 /// Content fingerprint for the vendored-doc pin: FNV-1a 64 over the bytes,

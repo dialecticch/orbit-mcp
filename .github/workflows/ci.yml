@@ -294,7 +294,7 @@ jobs:
             cp -R skills "art-$v/share/"
             cp docs/BEHAVIOR-CHANGELOG.md docs/BRIDGING.md docs/operations.md \
                docs/mandate.md docs/bridge-setup-runbook.md docs/owner-browser-access.md docs/portfolio-read-model.md \
-             docs/CANONICAL.md docs/swapper-runbook.md docs/TESTING.md "art-$v/share/docs/"
+             docs/CANONICAL.md docs/swapper-runbook.md docs/TESTING.md docs/INSTALL.md "art-$v/share/docs/"
           done
       - name: Skill-surface guard — read-write leg
         run: |
