@@ -113,12 +113,21 @@ export async function upstreamProxy(target: string): Promise<UpstreamProxy> {
     req.on('data', c => chunks.push(c));
     req.on('end', async () => {
       try {
-        const r = await fetch(target, {
+        // A connection that couldn't be made (a burst of new connections on a slow network) is tried again
+        // twice; an answer, whatever its status, is passed on as it is.
+        const ask = () => fetch(target, {
           method: req.method === 'GET' ? 'GET' : 'POST',
           headers: { 'content-type': 'application/json' },
           body: req.method === 'GET' ? undefined : Buffer.concat(chunks),
           signal: AbortSignal.timeout(120_000),
         });
+        let r: globalThis.Response | undefined;
+        for (let attempt = 1; !r; attempt++) {
+          try { r = await ask(); } catch (e) {
+            if (attempt >= 3) throw e;
+            await new Promise(res => setTimeout(res, 500 * attempt));
+          }
+        }
         const body = Buffer.from(await r.arrayBuffer());
         res.writeHead(r.status, { 'content-type': r.headers.get('content-type') ?? 'application/json', 'content-length': body.length });
         res.end(body);
