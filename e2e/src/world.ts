@@ -51,7 +51,14 @@ export function missing(chains: Chain[]): string | null {
   return null;
 }
 
-export interface Fork { chain: Chain; url: string; relay: RpcRelay; upstream: UpstreamProxy; proc: Proc; clock: NodeJS.Timeout }
+export interface Fork {
+  chain: Chain; url: string; relay: RpcRelay; upstream: UpstreamProxy; proc: Proc; clock: NodeJS.Timeout;
+  /** Set once the test chain itself stopped answering (an environment fault, not Orbit's or the page's). */
+  fault: string | null;
+  /** Called once, with `fault`, when the test chain stops answering. */
+  onFault(cb: (fault: string) => void): void;
+  stopping: boolean;
+}
 
 /**
  * A fork mines only when sent a transaction, so an idle one's head grows old, and Orbit rightly treats an endpoint
@@ -59,6 +66,15 @@ export interface Fork { chain: Chain; url: string; relay: RpcRelay; upstream: Up
  * recent: each fork mines an empty block this often, straight on the fork (not through the fault relay).
  */
 const FORK_TICK_MS = 15_000;
+/**
+ * The test chain answers its own reads within this, or the flow ends as an environment fault naming the anvil.
+ * Anvil asks its upstream with a short timeout and few retries (below), so a busy upstream makes a read fail
+ * rather than hang; a chain silent this long is not coming back within the flow.
+ */
+const FORK_SILENT_MS = 90_000;
+/** Anvil's own upstream patience: per request, and how often it tries again. Short, so upstream 429s fail fast. */
+const ANVIL_UPSTREAM_TIMEOUT_MS = 10_000;
+const ANVIL_UPSTREAM_RETRIES = 2;
 
 export interface World {
   dir: string;
@@ -70,6 +86,8 @@ export interface World {
   orbit: { proc: Proc; mcp: Mcp; ownerUrl: string; port: number };
   /** JSON-RPC on a fork directly (the harness's own reads and cheats, never Orbit's). */
   rpc(chain: Chain, method: string, params?: unknown[]): Promise<any>;
+  /** Called once when a test chain stops answering (an environment fault naming its anvil). */
+  onEnvironmentFault(cb: (fault: string) => void): void;
   stop(): Promise<void>;
 }
 
@@ -83,8 +101,8 @@ export interface WorldOptions {
   name: string;
 }
 
-export async function jsonRpc(url: string, method: string, params: unknown[] = []): Promise<any> {
-  const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
+export async function jsonRpc(url: string, method: string, params: unknown[] = [], timeoutMs?: number): Promise<any> {
+  const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }), signal: timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined });
   const j: any = await r.json();
   if (j.error) throw new Error(scrub(`${method}: ${j.error.message}`));
   return j.result;
@@ -94,7 +112,7 @@ async function fork(chain: Chain, logDir: string): Promise<Fork> {
   const port = await freePort();
   // anvil forks from a loopback proxy: the upstream URL never reaches its argv, log or errors.
   const up = await upstreamProxy(upstream(chain)!);
-  const args = ['--fork-url', up.url, '--port', String(port), '--host', '127.0.0.1', '--timeout', '60000', '--retries', '8'];
+  const args = ['--fork-url', up.url, '--port', String(port), '--host', '127.0.0.1', '--timeout', String(ANVIL_UPSTREAM_TIMEOUT_MS), '--retries', String(ANVIL_UPSTREAM_RETRIES)];
   if (chain === 'base') args.unshift('--base');
   const block = process.env[BLOCK_VAR[chain]];
   if (block) args.push('--fork-block-number', block);
@@ -108,9 +126,29 @@ async function fork(chain: Chain, logDir: string): Promise<Fork> {
     throw e;
   }
   const relay = await rpcRelay(url);
-  const clock = setInterval(() => { jsonRpc(url, 'evm_mine').catch(() => { /* stopping, or busy: the next tick mines */ }); }, FORK_TICK_MS);
-  clock.unref();
-  return { chain, url, relay, upstream: up, proc, clock };
+  const listeners: ((fault: string) => void)[] = [];
+  const f: Fork = {
+    chain, url, relay, upstream: up, proc, clock: undefined as unknown as NodeJS.Timeout, fault: null, stopping: false,
+    onFault(cb) { if (f.fault) cb(f.fault); else listeners.push(cb); },
+  };
+  const fail = (why: string) => {
+    if (f.fault || f.stopping) return;
+    f.fault = `environment fault: anvil-${chain} (the test ${chain} chain) ${why}; see logs/anvil-${chain}.log`;
+    for (const cb of listeners.splice(0)) cb(f.fault);
+  };
+  proc.child.once('exit', (code, signal) => fail(`exited (${signal ?? `code ${code}`})`));
+  // The tick mines (keeping the head recent) and is the chain's health check: answers are timed.
+  let lastAnswer = Date.now();
+  f.clock = setInterval(() => {
+    jsonRpc(url, 'evm_mine', [], FORK_TICK_MS)
+      .then(() => { lastAnswer = Date.now(); })
+      .catch(() => {
+        // Stopping, or busy: the next tick mines. Silent for too long: the chain is gone.
+        if (Date.now() - lastAnswer > FORK_SILENT_MS) fail(`stopped answering for ${Math.round((Date.now() - lastAnswer) / 1000)} s`);
+      });
+  }, FORK_TICK_MS);
+  f.clock.unref();
+  return f;
 }
 
 /** USDC on Base (Circle's), balance mapping at slot 9. */
@@ -151,7 +189,7 @@ export async function startWorld(o: WorldOptions): Promise<World> {
   const procs: Proc[] = [];
   const forks: World['forks'] = {};
   const stopAll = async () => {
-    for (const f of Object.values(forks)) clearInterval(f!.clock);
+    for (const f of Object.values(forks)) { f!.stopping = true; clearInterval(f!.clock); }
     for (const f of Object.values(forks)) await f!.relay.close();
     for (const p of procs.reverse()) await stop(p);
     for (const f of Object.values(forks)) await f!.upstream.close();
@@ -238,6 +276,7 @@ default_context = true
       },
       orbit: { proc: orbit, mcp, ownerUrl, port },
       rpc: (chain, method, params = []) => jsonRpc(forks[chain]!.url, method, params),
+      onEnvironmentFault: cb => { for (const f of Object.values(forks)) f!.onFault(cb); },
       stop: async () => {
         await stopAll();
         await stopWatchdog(state);

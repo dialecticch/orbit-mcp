@@ -9,13 +9,17 @@ import type { Socket } from 'node:net';
  * - `rate429`: share of requests answered `429 Too Many Requests` with a
  *   provider-shaped body (the shape public endpoints send);
  * - `rateDrop`: share of requests whose connection is cut with no answer;
- * - `only`: when set, faults hit only these methods (e.g. `eth_call`).
+ * - `only`: when set, faults hit only these methods (e.g. `eth_call`);
+ * - `match`: when set, faults hit only requests with a call it accepts (a
+ *   method and its params, e.g. one contract read), so a test can fail one
+ *   step of Orbit's work and leave the rest of the connection alone.
  *
  * The draw is a seeded PRNG, so a run with the same seed and the same request
  * order injects the same faults. `methods` and `injected` record what Orbit
  * asked and what was refused, for the test to assert on.
  */
-export interface FaultSettings { rate429: number; rateDrop: number; only?: string[] }
+export interface RpcCall { method: string; params: unknown[] }
+export interface FaultSettings { rate429: number; rateDrop: number; only?: string[]; match?: (call: RpcCall) => boolean }
 
 export interface RpcRelay {
   url: string;
@@ -50,13 +54,14 @@ export async function rpcRelay(target: string, seed = Number(process.env.ORBIT_E
     req.on('data', c => chunks.push(c));
     req.on('end', () => {
       const body = Buffer.concat(chunks);
-      let names: string[] = [];
+      let calls: RpcCall[] = [];
       try {
         const j = JSON.parse(body.toString('utf8'));
-        names = (Array.isArray(j) ? j : [j]).map((x: { method?: unknown }) => String(x?.method));
+        calls = (Array.isArray(j) ? j : [j]).map((x: { method?: unknown; params?: unknown }) => ({ method: String(x?.method), params: Array.isArray(x?.params) ? x.params : [] }));
       } catch { /* not JSON-RPC */ }
+      const names = calls.map(c => c.method);
       methods.push(...names);
-      const hit = !faults.only || names.some(n => faults.only!.includes(n));
+      const hit = (!faults.only || names.some(n => faults.only!.includes(n))) && (!faults.match || calls.some(c => faults.match!(c)));
       if (hit && faults.rateDrop > 0 && rand() < faults.rateDrop) {
         injected.push({ method: names.join(','), kind: 'drop' });
         req.socket.destroy();
@@ -87,7 +92,7 @@ export async function rpcRelay(target: string, seed = Number(process.env.ORBIT_E
     methods,
     injected,
     set(f) { Object.assign(faults, f); },
-    clear() { faults.rate429 = 0; faults.rateDrop = 0; delete faults.only; },
+    clear() { faults.rate429 = 0; faults.rateDrop = 0; delete faults.only; delete faults.match; },
     close: () => new Promise<void>(r => { for (const s of sockets) s.destroy(); server.close(() => r()); }),
   };
 }

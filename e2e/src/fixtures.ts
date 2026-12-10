@@ -52,8 +52,18 @@ export const test = base.extend<WorldOptions & { world: World; wallet: TestWalle
     // A flow marked fixme or failed already says why; the generic checks still run for every passing flow.
     if (info.status === 'passed') expect(findings, 'generic screen checks').toEqual([]);
   },
-  owner: async ({ page, world, wallet, watch: _watch }, use) => {
+  owner: async ({ page, world, wallet, watch: _watch }, use, info) => {
+    // A test chain that stops answering ends the flow at once, as an environment fault naming the anvil,
+    // instead of letting an owner-page step time out on it many minutes later.
+    let fault: string | null = null;
+    world.onEnvironmentFault(f => {
+      if (fault) return;
+      fault = f;
+      info.annotations.push({ type: 'environment-fault', description: scrub(f) });
+      void page.close().catch(() => {});
+    });
     await use(new Owner(page, world, wallet));
+    if (fault) throw new Error(scrub(fault));
   },
 });
 

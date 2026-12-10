@@ -1,69 +1,180 @@
-import { test, expect, knownFaults, note } from '../src/fixtures.js';
-import { OWNER } from '../src/world.js';
-import { eventually, isOwner, moduleEnabled, safeOf } from '../src/chain.js';
+import type { Page, Response } from '@playwright/test';
+import { test, expect, note } from '../src/fixtures.js';
+import { OWNER, type World } from '../src/world.js';
+import { eventually, isOwner, moduleEnabled, moduleOf, safeOf } from '../src/chain.js';
 import { setupDoneByOrbit } from '../src/onboard.js';
+import type { RpcCall } from '../src/faults.js';
+import type { Owner } from '../src/owner.js';
 
 test.use({ chains: ['base'] });
 
 /** The share of Orbit's RPC requests refused, from the environment so a night can turn it up. */
 const RATE_429 = Number(process.env.ORBIT_E2E_FAULT_429 ?? 0.1);
 const RATE_DROP = Number(process.env.ORBIT_E2E_FAULT_DROP ?? 0.02);
+/** What the page says once preparation kept losing its connection. */
+const NETWORK_WORDS = 'Orbit couldn’t reach the network just now. Nothing was sent.';
+/** `allowedInstrRoot()`: the module's root, the read composition can't do without. */
+const ROOT_READ = '0x27f99dfe';
+
+/**
+ * A fault that fails composition's first read and little else: the module's root read, and the code read of the
+ * module that follows it (before the setup creates the module, a failed root read is checked against the module's
+ * code, which says "no module yet, empty root"). Other code reads of the module go through.
+ */
+function compositionReads(world: World): (c: RpcCall) => boolean {
+  const module = moduleOf(world, 'base')!.toLowerCase();
+  let armedUntil = 0;
+  return c => {
+    const p = c.params as [{ to?: string; data?: string; input?: string }?, ...unknown[]];
+    if (c.method === 'eth_call' && String(p[0]?.to ?? '').toLowerCase() === module && String(p[0]?.input ?? p[0]?.data ?? '').startsWith(ROOT_READ)) {
+      armedUntil = Date.now() + 3_000;
+      return true;
+    }
+    if (c.method === 'eth_getCode' && String(c.params[0] ?? '').toLowerCase() === module && Date.now() < armedUntil) {
+      armedUntil = 0;
+      return true;
+    }
+    return false;
+  };
+}
+
+/** Every `composed` object in an answer, also inside a JSON text a tool answer carries. */
+function composedIn(v: unknown, out: Record<string, unknown>[] = []): Record<string, unknown>[] {
+  if (typeof v === 'string') {
+    if (v.includes('"composed"')) { try { composedIn(JSON.parse(v), out); } catch { /* not JSON */ } }
+  } else if (Array.isArray(v)) {
+    for (const x of v) composedIn(x, out);
+  } else if (v && typeof v === 'object') {
+    for (const [k, x] of Object.entries(v)) {
+      if (k === 'composed' && x && typeof x === 'object') out.push(x as Record<string, unknown>);
+      composedIn(x, out);
+    }
+  }
+  return out;
+}
+
+/** What Orbit answered the page: limits approvals, and setup runs whose composition lost its connection. */
+function listen(page: Page) {
+  const seen = { approvals: [] as { status: number; retryable: boolean; signature: string }[], composeRetry: 0, runs: 0 };
+  page.on('response', async (r: Response) => {
+    const path = new URL(r.url()).pathname;
+    if (/^\/api\/proposals\/[^/]+\/approve$/.test(path) && r.request().method() === 'POST') {
+      const body = await r.json().catch(() => ({}));
+      const signature = String(JSON.parse(r.request().postData() ?? '{}').signature ?? '');
+      seen.approvals.push({ status: r.status(), retryable: body?.retryable === true, signature });
+    }
+    if (path === '/api/console/run_quick_setup' && r.request().method() === 'POST') {
+      seen.runs++;
+      const body = await r.json().catch(() => null);
+      if (composedIn(body).some(c => c.ok === false && c.retry === true && c.code === undefined)) seen.composeRetry++;
+    }
+  });
+  return seen;
+}
+
+const limitSignatures = (owner: Owner) => owner.wallet.calls.filter(c => c.method === 'personal_sign').length;
+
+/** The first setup up to the limits screen, the same steps a person takes. */
+async function upToLimits(owner: Owner, world: World) {
+  await owner.open();
+  await owner.accessCode();
+  await owner.connectWallet();
+  await owner.continueWithWallet();
+  await owner.createAgentWalletAndBackup();
+  await owner.fundAgent();
+  const safe = await eventually('Orbit to record the new Safe', () => safeOf(world, 'base'), 600_000);
+  expect(await isOwner(world, 'base', safe, OWNER)).toBe(true);
+  await owner.choosePackages();
+  await owner.limits('1000', 'Cautious');
+  return safe;
+}
 
 /**
  * (e) The same first setup with Orbit's connection to Base (and its reference
  * reads) answering 429 or dropping requests at a fixed rate (seeded:
  * ORBIT_E2E_FAULT_SEED). The owner does exactly what they do on a good day,
  * plus the page's own "Check again" / "Check now" / "Try again" when offered.
- * The page itself tries a check that a passing fault left open again a few
- * times, and a stage the connection made Orbit skip never leaves the page
- * without a way forward. The page must never loop or jump back a step, every
- * error is a plain sentence (the generic checks), and setup completes.
  *
- * A step that does not get past the faults within its patience ends the flow
- * as `fixme`, naming the step and what the page shows there.
+ * On top of the steady faults, two forced ones prove the page gets past them
+ * by itself: Orbit's check of the limits signature loses its owner read (the
+ * page sends the same signature again; the wallet signs once), and composing
+ * the setup loses its connection after the limits (the page prepares again;
+ * nobody presses Prepare or the preparation's Try again).
  */
 test('first setup completes through a rate-limited, flaky connection', async ({ owner, world, page }) => {
   test.setTimeout(45 * 60_000);
   const relay = world.forks.base!.relay;
-  relay.set({ rate429: RATE_429, rateDrop: RATE_DROP });
-  // A person presses the page's own retry when it offers one; nothing else.
+  const steady = () => relay.set({ rate429: RATE_429, rateDrop: RATE_DROP, only: undefined, match: undefined });
+  steady();
+  const seen = listen(page);
+  // A person presses the page's own retry when it offers one; nothing else. A press on the preparation's own
+  // Try again is counted: preparation must get past its connection fault by itself.
   const retry = page.getByRole('button', { name: /^(Check again|Check now|Try again|Retry)$/ });
-  await page.addLocatorHandler(retry, async () => { await retry.first().click().catch(() => {}); }, { noWaitAfter: true, times: 200 });
+  let preparationPresses = 0;
+  await page.addLocatorHandler(retry, async () => {
+    if (await page.getByText(NETWORK_WORDS).isVisible().catch(() => false)) preparationPresses++;
+    await retry.first().click().catch(() => {});
+  }, { noWaitAfter: true, times: 200 });
 
-  const stuck: string[] = [];
-  const step = async (name: string, fn: () => Promise<unknown>) => {
-    if (stuck.length) return;
-    try {
-      await fn();
-    } catch (e) {
-      const shown = (await page.locator('body').innerText().catch(() => '')).replace(/\s+/g, ' ').slice(0, 300);
-      stuck.push(`with ${RATE_429 * 100}% 429s and ${RATE_DROP * 100}% drops, setup does not get past “${name}”: ${String((e as Error).message).replace(/\x1b\[[0-9;]*m/g, '').split('\n')[0].slice(0, 160)}. Shown: ${shown}`);
-    }
-  };
+  const safe = await upToLimits(owner, world);
 
-  await step('access code', async () => { await owner.open(); await owner.accessCode(); });
-  await step('connect wallet', () => owner.connectWallet().then(() => owner.continueWithWallet()));
-  await step('agent wallet and backup', () => owner.createAgentWalletAndBackup());
-  await step('fund the agent', () => owner.fundAgent());
-  await step('create the Safe', async () => {
-    const safe = await eventually('Orbit to record the new Safe', () => safeOf(world, 'base'), 600_000);
-    expect(await isOwner(world, 'base', safe, OWNER)).toBe(true);
-  });
-  await step('package choice', () => owner.choosePackages());
-  await step('limits', () => owner.limits('1000', 'Cautious'));
-  await step('sign the limits', () => owner.signSetupApproval());
-  await step('approve the setup', () => owner.approveBatch());
-  await step('setup done with protection on', () => eventually('Orbit to finish setup with protection on', async () => (await setupDoneByOrbit(world, 'base').catch(() => false)) || null, 900_000));
-  if (!stuck.length) expect(await moduleEnabled(world, 'base', safeOf(world, 'base')!)).toBe(true);
+  // (a) The limits are signed once. Orbit's first check of the signature can't read the owners (every
+  // eth_blockNumber dropped, its own second read too), says retryable, and the page sends the same signature again.
+  await expect(owner.signButton()).toBeVisible({ timeout: 300_000 });
+  relay.set({ rate429: 0, rateDrop: 1, only: ['eth_blockNumber'], match: undefined });
+  const first = page.waitForResponse(r => /\/approve$/.test(r.url()) && r.request().method() === 'POST', { timeout: 120_000 });
+  await owner.signSetupApproval();
+  await first;
+  // (b) From here, composition loses its connection until Orbit has told the page so once.
+  relay.set({ rate429: 0, rateDrop: 1, only: undefined, match: compositionReads(world) });
+  await expect.poll(() => seen.approvals.length, { message: 'the first limits answer was read' }).toBeGreaterThan(0);
+  expect(seen.approvals[0], 'the first limits check could not read the owners').toMatchObject({ status: 422, retryable: true });
+  await expect.poll(() => seen.approvals.some(a => a.status === 200), { message: 'the page sent the limits signature again and it was accepted', timeout: 120_000 }).toBe(true);
+  expect(new Set(seen.approvals.map(a => a.signature)).size, 'every approval carried the same signature').toBe(1);
+  expect(limitSignatures(owner), 'the wallet signed the limits once').toBe(1);
+
+  await expect.poll(() => seen.composeRetry, { message: 'a setup run whose composition lost its connection', timeout: 900_000 }).toBeGreaterThan(0);
+  steady();
+  note('forced', `limits approvals ${seen.approvals.map(a => a.status).join(',')}; setup runs ${seen.runs}, composition lost its connection in ${seen.composeRetry}`);
+
+  await owner.approveBatch();
+  expect(limitSignatures(owner), 'the limits were never asked again').toBe(1);
+  await eventually('Orbit to finish setup with protection on', async () => (await setupDoneByOrbit(world, 'base').catch(() => false)) || null, 900_000);
+  expect(await moduleEnabled(world, 'base', safe)).toBe(true);
 
   note('faults', `${relay.injected.length} of ${relay.methods.length} requests refused or dropped`);
   expect(relay.injected.length, 'the relay did inject faults').toBeGreaterThan(0);
+  const ready = await owner.readyOnceOrbitIsDone();
+  expect(ready.byItself, `the page says “Your Orbit is ready.” by itself once Orbit is done. Shown: ${ready.shown}`).toBe(true);
+  expect(preparationPresses, 'nobody pressed Try again on preparation').toBe(0);
+  expect(owner.faults).toEqual([]);
+});
 
-  const ready = stuck.length ? null : await owner.readyOnceOrbitIsDone();
-  const faults = [
-    ...stuck,
-    ...owner.faults,
-    ...(!ready || ready.byItself ? [] : [`Orbit reports setup done and protection on, but the page does not reach ready within 3 minutes${ready.afterReload ? ' (a reload does)' : ', nor after a reload'}. Shown: ${ready.shown}`]),
-  ];
-  knownFaults(faults);
+/**
+ * (e, persistent) Composition keeps losing its connection. The page prepares again by itself a few times, then
+ * says so plainly with Try again; once the connection is back, Try again prepares the setup.
+ */
+test('preparation that keeps losing its connection says so, and Try again works once it is back', async ({ owner, world, page }) => {
+  test.setTimeout(30 * 60_000);
+  const relay = world.forks.base!.relay;
+  const seen = listen(page);
+  await upToLimits(owner, world);
+  relay.set({ rate429: 0, rateDrop: 1, match: compositionReads(world) });
+  await owner.signSetupApproval();
+  const words = page.getByText(NETWORK_WORDS);
+  await expect(words).toBeVisible({ timeout: 900_000 });
+  const again = owner.button('Try again');
+  await expect(again).toBeEnabled();
+  expect(seen.composeRetry, 'the page prepared again by itself before saying so').toBeGreaterThan(1);
+  // Nothing more runs by itself once the page has said so.
+  const runs = seen.runs;
+  await page.waitForTimeout(30_000);
+  expect(seen.runs, 'no run by itself after the page said so').toBe(runs);
+  note('forced', `setup runs before the words ${runs}; composition lost its connection in ${seen.composeRetry}`);
+
+  relay.clear();
+  await again.click();
+  await expect(owner.button('Approve with your wallet')).toBeVisible({ timeout: 600_000 });
+  await expect(words).toBeHidden();
+  expect(limitSignatures(owner), 'the wallet signed the limits once').toBe(1);
 });

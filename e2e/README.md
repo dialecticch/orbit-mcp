@@ -11,11 +11,16 @@ What runs in each flow (`src/world.ts`):
   `ORBIT_E2E_RPC_<CHAIN>` (optionally at `ORBIT_E2E_BLOCK_<CHAIN>`). Each
   fork mines an empty block every 15 s, so its latest block stays recent as
   a live chain's does (Orbit won't judge a Safe's owners from an old head).
+  Each fork asks its upstream with a short timeout and few retries, so a busy
+  upstream fails a read rather than hanging Orbit's own fork on top of it; a
+  fork that stops answering (or exits) ends the flow at once as an
+  environment fault naming its anvil, not as an owner-page timeout.
   Forks are separate chains, so gas Orbit moves from Base to a new network
   under the "Add <network>" fees never lands; the harness gives the agent's
   wallet that gas on the new network's fork instead.
 - **Fault relay** (`src/faults.ts`): Orbit reaches each fork only through a
-  loopback relay that can answer 429 or drop requests at a set, seeded rate.
+  loopback relay that can answer 429 or drop requests at a set, seeded rate,
+  for every request, some methods (`only`) or chosen calls (`match`).
   Orbit's reference reads go through it too.
 - **Fixture curator** (`tests/fixtures/curator/serve.py`): the published
   packages re-signed with a test key, billing states, the access code
@@ -83,7 +88,8 @@ Fault rate for the resilience flow: `ORBIT_E2E_FAULT_429` (default 0.1),
 | `b-agent-started` | the agent records the code (with the Terms), the surface, its wallet and the owner's inputs by tool calls; the owner finishes on the page | the page starts where the agent left off and never asks for the code again, offers the backup, and reaches ready |
 | `c-add-network` | after a Base setup, Settings → Add a network: Ethereum, then HyperEVM (its packages and a confirm), the “Add <network>” fee approval or gas sent from the wallet | no connection asked for (Orbit has one for each fork); each Safe at the Base Safe's address, the owner's, module on, protection on |
 | `d-pro-plan` | Billing → Change plan → Pro, no automatic renewal, start the payment | the page says the plan is activating; once the curator reports Pro current and the agent runs `check_now`, Billing reads Pro |
-| `e-resilience` | flow (a) while Orbit's connection answers 429s and drops requests; the owner presses the page's own "Check again" when offered | every step completes; no loop, no step back, plain sentences only |
+| `e-resilience` | flow (a) while Orbit's connection answers 429s and drops requests; the owner presses the page's own "Check again" when offered. Forced on top: the limits check loses its owner read once, and composing the setup loses its connection once | the wallet signs the limits once (the page sends the same signature again); preparation gets past the fault with no press; every step completes and the page says ready; no loop, no step back, plain sentences only |
+| `e-resilience` (persistent) | composing the setup keeps losing its connection, then it comes back | the page prepares again by itself a few times, then says “Orbit couldn’t reach the network just now. Nothing was sent.” with Try again, which then prepares the setup |
 
 The fixture curator moves no money, so flow (d) checks what the page and Orbit
 say once the curator reports the payment, not a transfer on the fork.
