@@ -72,9 +72,13 @@ const FORK_TICK_MS = 15_000;
  * rather than hang; a chain silent this long is not coming back within the flow.
  */
 const FORK_SILENT_MS = 90_000;
-/** Anvil's own upstream patience: per request, and how often it tries again. Short, so upstream 429s fail fast. */
-const ANVIL_UPSTREAM_TIMEOUT_MS = 10_000;
-const ANVIL_UPSTREAM_RETRIES = 2;
+/**
+ * Anvil's own upstream patience: per request, and how often it tries again. Bounded (about 2 minutes at worst,
+ * not the 9 of 60 s × 8), so upstream 429s fail a read rather than hang Orbit's fork on top; long enough for an
+ * archive provider that sometimes takes 20 s to answer a state read (10 s failed anvil's genesis account reads).
+ */
+const ANVIL_UPSTREAM_TIMEOUT_MS = 30_000;
+const ANVIL_UPSTREAM_RETRIES = 3;
 
 export interface World {
   dir: string;
@@ -112,7 +116,7 @@ export async function jsonRpc(url: string, method: string, params: unknown[] = [
 function startFault(chain: Chain, logDir: string): string | null {
   let log = '';
   try { log = readFileSync(join(logDir, `anvil-${chain}.log`), 'utf8'); } catch { return null; }
-  const line = log.split('\n').find(l => /failed to get fork block number|upstream unavailable|status: 50[234]/i.test(l));
+  const line = log.split('\n').find(l => /failed to get fork block number|failed to get account|upstream unavailable|status: 50[234]|operation timed out/i.test(l));
   return line ? `environment fault: anvil-${chain} can't start, its upstream fails: ${line.trim().slice(0, 240)}` : null;
 }
 

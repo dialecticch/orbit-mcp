@@ -11,7 +11,7 @@ What runs in each flow (`src/world.ts`):
   `ORBIT_E2E_RPC_<CHAIN>` (optionally at `ORBIT_E2E_BLOCK_<CHAIN>`). Each
   fork mines an empty block every 15 s, so its latest block stays recent as
   a live chain's does (Orbit won't judge a Safe's owners from an old head).
-  Each fork asks its upstream with a short timeout and few retries, so a busy
+  Each fork asks its upstream with a bounded timeout and few retries, so a busy
   upstream fails a read rather than hanging Orbit's own fork on top of it; a
   fork that stops answering (or exits) ends the flow at once as an
   environment fault naming its anvil, not as an owner-page timeout.
