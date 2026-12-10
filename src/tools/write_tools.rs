@@ -5279,7 +5279,7 @@ impl Service {
             &store,
             &report.chain,
             stopped_code,
-            generated_retry(&corridor),
+            stop_retry(&corridor, stopped_code),
         );
         // The credential owner step comes before anything else the corridor would name.
         let credential_step = corridor
@@ -5349,6 +5349,9 @@ impl Service {
                 // the wizard's proposer screen keys on a code and never on the stop's text. Any
                 // other refusal is typed too (`module_deployment_disabled`, `setup_stopped`).
                 "stopped_code": stopped_code,
+                // Whether running again can help with this stop (a connection that failed while
+                // preparing); null when the stop doesn't say.
+                "retry": stop_retry(&corridor, stopped_code),
                 // The step this stop concerns, so the owner page never has to infer it from
                 // `reached`.
                 "stopped_state": crate::onboard::runner::stopped_step(&store, &report),
@@ -5869,7 +5872,22 @@ fn composed_failure(e: &McpError) -> serde_json::Value {
             }
         }
     }
+    mark_connection_fault(&mut v, e);
     v
+}
+
+/// An untyped refusal whose cause is the connection (no answer in time, a dropped or refused
+/// connection, a busy endpoint) says `retry: true`: preparation reads only, so asking again
+/// is safe and may well work. A typed refusal keeps its own code and retry; anything else
+/// stays as it was.
+fn mark_connection_fault(entry: &mut serde_json::Value, e: &McpError) {
+    let typed = e
+        .data
+        .as_ref()
+        .is_some_and(|d| d.get("code").is_some() || d.get("retry").is_some());
+    if !typed && crate::indexer::event_sync::is_transient_connection_error(&e.message) {
+        entry["retry"] = serde_json::json!(true);
+    }
 }
 
 /// The corridor's `generated` entry for a `generate_onboarding_batch` answer. One
@@ -5947,6 +5965,7 @@ pub(crate) fn generated_from_error(e: &McpError) -> serde_json::Value {
     if data["retry"].is_boolean() {
         entry["retry"] = data["retry"].clone();
     }
+    mark_connection_fault(&mut entry, e);
     // No "after the module is live" fallback for any code: the setup batch is what
     // creates the module.
     entry
@@ -5982,6 +6001,37 @@ pub(crate) fn generated_retry(corridor: &serde_json::Value) -> Option<bool> {
     }
     generated["retry"].as_bool()
 }
+
+/// Whether trying the run again can help, for the stop it ended with: generation's own
+/// `retry` for an unverified setup check; `Some(true)` for an owner batch that wasn't
+/// prepared only because the connection failed while composing or generating it (no
+/// package failed, and the failing step's refusal was untyped and marked `retry`); `None`
+/// for any other stop, which keeps its words.
+pub(crate) fn stop_retry(corridor: &serde_json::Value, stopped_code: Option<&str>) -> Option<bool> {
+    match stopped_code {
+        Some(MODULE_CREATION_UNVERIFIED) => generated_retry(corridor),
+        Some(OWNER_BATCH_NOT_PREPARED) => {
+            let package_failed = corridor["packages"].as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|r| r["ok"] == false && r["credential_required"] != true)
+            });
+            let connection = |step: &serde_json::Value| {
+                step["ok"] == false && step["code"].is_null() && step["retry"] == true
+            };
+            let composed = &corridor["composed"];
+            let failed_on_connection = if composed["ok"] == false {
+                connection(composed)
+            } else {
+                connection(&corridor["generated"])
+            };
+            (!package_failed && failed_on_connection).then_some(true)
+        }
+        _ => None,
+    }
+}
+
+/// The stop of a run that reached the owner stage but could not prepare its batch.
+pub(crate) const OWNER_BATCH_NOT_PREPARED: &str = "owner_batch_not_prepared";
 
 /// After a scoped run finalized the setup, the watchdog is started right away only
 /// when the guardian is known to have its gas. Short, or unread, goes to the
@@ -6082,7 +6132,7 @@ pub(crate) fn quick_setup_stop_and_next(
         return (Some(failure), Some(MODULE_CREATION_UNVERIFIED), next);
     }
     match preparation_failed {
-        Some(failure) => (Some(failure), Some("owner_batch_not_prepared"), next),
+        Some(failure) => (Some(failure), Some(OWNER_BATCH_NOT_PREPARED), next),
         None => (
             match (operator_funding, &report.stopped) {
                 (_, Some(_)) if mandate.is_some() => mandate.map(|(stopped, _)| stopped),
@@ -7674,6 +7724,67 @@ mod preparation_failure_tests {
             None,
         ));
         assert!(plain.get("code").is_none(), "{plain}");
+    }
+
+    /// A connection that failed while the owner batch was put together is a stop that trying
+    /// again can help; real failures keep their stop as it was.
+    #[test]
+    fn a_connection_fault_while_preparing_is_a_retryable_stop() {
+        use serde_json::json;
+        let stop = Some(super::OWNER_BATCH_NOT_PREPARED);
+        for message in [
+            "compose unavailable: rpc: error sending request for url (http://127.0.0.1:1/)",
+            "compose unavailable: rpc: HTTP error 429 with body: rate limited",
+            "compose unavailable: rpc: request timed out",
+            "compose unavailable: rpc: connection reset by peer",
+        ] {
+            let composed = super::composed_failure(&rmcp::ErrorData::invalid_params(message, None));
+            assert_eq!(composed["retry"], true, "{message}");
+            assert!(composed.get("code").is_none(), "{composed}");
+            let corridor =
+                json!({"packages": [{"package_id": "p", "ok": true}], "composed": composed});
+            assert_eq!(super::stop_retry(&corridor, stop), Some(true), "{message}");
+        }
+        // Generation that lost its connection is the same stop.
+        let generated = super::generated_from_error(&rmcp::ErrorData::internal_error(
+            "rpc: error sending request for url (http://127.0.0.1:1/)",
+            None,
+        ));
+        assert_eq!(generated["retry"], true, "{generated}");
+        let corridor = json!({"composed": {"ok": true}, "generated": generated});
+        assert_eq!(super::stop_retry(&corridor, stop), Some(true));
+
+        // A typed refusal keeps its own meaning, even with connection words in it.
+        let limits = super::composed_failure(&crate::tools::compose_tools::mandate_required(
+            "The limits come first; error sending request".into(),
+        ));
+        assert_eq!(limits["code"], "mandate_required");
+        assert!(limits.get("retry").is_none(), "{limits}");
+        assert_eq!(super::stop_retry(&json!({"composed": limits}), stop), None);
+        // A package that failed to install: the stop stays as it was.
+        let transient = super::composed_failure(&rmcp::ErrorData::invalid_params(
+            "compose unavailable: rpc: error sending request for url (http://127.0.0.1:1/)",
+            None,
+        ));
+        let corridor = json!({"packages": [{"package_id": "p", "ok": false, "credential_required": false,
+            "error": "install failed"}], "composed": transient});
+        assert_eq!(super::stop_retry(&corridor, stop), None);
+        // A plain refusal of the composition: unchanged.
+        let plain = super::composed_failure(&rmcp::ErrorData::invalid_params(
+            "compose unavailable: positions changed",
+            None,
+        ));
+        assert!(plain.get("retry").is_none(), "{plain}");
+        assert_eq!(super::stop_retry(&json!({"composed": plain}), stop), None);
+        // Other stops say nothing new.
+        assert_eq!(super::stop_retry(&corridor, Some("setup_stopped")), None);
+        assert_eq!(super::stop_retry(&corridor, None), None);
+        // The unverified setup check still follows generation's own retry.
+        let unverified = json!({"generated": {"ok": false, "code": super::MODULE_CREATION_UNVERIFIED, "retry": false}});
+        assert_eq!(
+            super::stop_retry(&unverified, Some(super::MODULE_CREATION_UNVERIFIED)),
+            Some(false)
+        );
     }
 }
 

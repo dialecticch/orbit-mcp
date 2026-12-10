@@ -146,11 +146,36 @@ pub(crate) async fn pinned_owners(
         .providers
         .get(&at.chain)
         .map_err(|_| PinRefusal::Unreadable)?;
-    let (live, threshold) = tokio::time::timeout(bound, owner_pin::read_live(provider, at.safe))
-        .await
-        .map_err(|_| PinRefusal::Unreadable)?
-        .map_err(|_| PinRefusal::Unreadable)?;
+    let (live, threshold) =
+        read_live_within(bound, || owner_pin::read_live(provider, at.safe)).await?;
     owner_pin::judge(pin, &live, threshold).map_err(PinRefusal::Untrusted)
+}
+
+/// The live owner read, asked once more when the first read fails or hangs, all inside `bound`:
+/// a single dropped or busy answer never turns a good signature away. The first read gets half the
+/// bound, the second what is left. Only the READ is asked again; what it answers is judged once,
+/// by the caller, so an owner set that disagrees with the record is refused without a second ask.
+pub(crate) async fn read_live_within<F, Fut>(
+    bound: std::time::Duration,
+    mut read: F,
+) -> Result<(Vec<Address>, u64), PinRefusal>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(Vec<Address>, u64), String>>,
+{
+    let deadline = tokio::time::Instant::now() + bound;
+    if let Ok(Ok(live)) = tokio::time::timeout(bound / 2, read()).await {
+        return Ok(live);
+    }
+    // A short pause first, so a busy endpoint isn't asked again in the same instant.
+    let pause = std::time::Duration::from_millis(250);
+    if deadline.saturating_duration_since(tokio::time::Instant::now()) > pause {
+        tokio::time::sleep(pause).await;
+    }
+    match tokio::time::timeout_at(deadline, read()).await {
+        Ok(Ok(live)) => Ok(live),
+        _ => Err(PinRefusal::Unreadable),
+    }
 }
 
 /// The recorded owners AND threshold of the configured Safe

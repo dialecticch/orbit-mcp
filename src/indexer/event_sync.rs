@@ -629,6 +629,12 @@ pub fn last_seen_head(store: &IndexerStore, machine: &str) -> Option<u64> {
 /// Matched on whole words after URLs are taken out, so a number inside a
 /// hex block ("[0x1429…]") or an endpoint's path never counts.
 fn is_transient_log_error(error: &str) -> bool {
+    is_transient_connection_error(error)
+}
+
+/// [`is_transient_log_error`]'s test for any failure's text: the endpoint was busy or never
+/// answered. Never a refusal of what was asked.
+pub(crate) fn is_transient_connection_error(error: &str) -> bool {
     let text = crate::redact::no_urls(error).to_ascii_lowercase();
     let words: Vec<&str> = text
         .split(|c: char| !c.is_ascii_alphanumeric())

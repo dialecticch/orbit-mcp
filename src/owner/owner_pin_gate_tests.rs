@@ -731,3 +731,100 @@ async fn regression_the_transfer_draft_never_takes_a_faked_owner() {
     );
     assert!(prod.contains("recorded_set_for("));
 }
+
+/// A live owner read that drops once is asked again inside the bound, so a good signature is not
+/// turned away by a single blip.
+#[tokio::test]
+async fn a_dropped_owner_read_is_asked_once_more() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = AtomicUsize::new(0);
+    let live = read_live_within(std::time::Duration::from_secs(10), || {
+        let n = calls.fetch_add(1, Ordering::SeqCst);
+        async move {
+            if n == 0 {
+                Err("block: error sending request for url".to_string())
+            } else {
+                Ok((vec![owner().address()], 1))
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(live, (vec![owner().address()], 1));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+/// A first read that hangs gets half the bound; the second read still answers inside it.
+#[tokio::test(start_paused = true)]
+async fn a_hanging_owner_read_is_asked_once_more_inside_the_bound() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = AtomicUsize::new(0);
+    let started = tokio::time::Instant::now();
+    let bound = std::time::Duration::from_secs(10);
+    let live = read_live_within(bound, || {
+        let n = calls.fetch_add(1, Ordering::SeqCst);
+        async move {
+            if n == 0 {
+                std::future::pending::<()>().await;
+            }
+            Ok((vec![owner().address()], 1))
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(live.0, vec![owner().address()]);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(started.elapsed() <= bound);
+}
+
+/// A read that keeps failing is asked twice, no more, and stays the retryable refusal.
+#[tokio::test(start_paused = true)]
+async fn an_owner_read_that_keeps_failing_stays_retryable() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = AtomicUsize::new(0);
+    let bound = std::time::Duration::from_secs(10);
+    let started = tokio::time::Instant::now();
+    let refused = read_live_within(bound, || {
+        calls.fetch_add(1, Ordering::SeqCst);
+        async { Err::<(Vec<Address>, u64), _>("HTTP error 429".to_string()) }
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(refused, PinRefusal::Unreadable));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(started.elapsed() <= bound);
+    let body = refused.body("north", "approved");
+    assert_eq!(body["error"], "owners_unreadable");
+    assert_eq!(body["retryable"], true);
+}
+
+/// The connection never answers: the limits signature gets the retryable refusal, never a
+/// verdict on the signature, and nothing is activated.
+#[tokio::test]
+async fn an_unreachable_owner_read_refuses_as_retryable() {
+    let f = fixture(vec![owner().address()], vec![owner().address()], 2).await;
+    record(&f.ctx, &[owner().address()]);
+    f.configured.lock().unwrap().http_status = Some(502);
+    let v = activate(&f.ctx, &owner(), None).await.unwrap_err();
+    assert_eq!(v["error"], "owners_unreadable", "{v}");
+    assert_eq!(v["retryable"], true, "{v}");
+    assert!(f.ctx.mandates.active_global().is_none());
+}
+
+/// An owner set that disagrees with the record is judged once and refused: the read answered,
+/// so it is never asked again.
+#[tokio::test]
+async fn a_changed_owner_set_is_refused_without_asking_again() {
+    let f = fixture(vec![attacker().address()], vec![owner().address()], 2).await;
+    record(&f.ctx, &[owner().address()]);
+    let before = f.configured.lock().unwrap().owner_reads;
+    let refused = pinned_owners(&f.ctx, "north", std::time::Duration::from_secs(10))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, PinRefusal::Untrusted(PinVerdict::Changed)),
+        "{refused:?}"
+    );
+    assert_eq!(f.configured.lock().unwrap().owner_reads - before, 1);
+    assert_eq!(refused.fields("north")["retryable"], false);
+}
