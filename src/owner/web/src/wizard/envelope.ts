@@ -272,6 +272,8 @@ export interface SetupReport {
     composed?: { ok?: boolean; error?: string; result?: unknown;
       /** Typed cause of a refused composition, when Orbit names one. */
       code?: string; collision?: { file?: string; sources?: string[] };
+      /** True when trying again can help (an untyped refusal: the connection failed). */
+      retry?: boolean;
       /** The paid package still waiting for an access code's grant. */
       package_id?: string; data?: { package_id?: string } } };
 }
@@ -367,6 +369,17 @@ export function preparationFailure(report: SetupReport): string | null {
   // A paid package waiting for an access code's grant is a short wait, said by paidAccessWait.
   if (report.corridor?.composed?.ok === false && report.corridor.composed.code === "paid_access_pending") return null;
   return report.corridor?.composed?.ok === false ? PREPARATION_COPY.instructions : null;
+}
+
+/** Said once the page has tried a preparation that lost its connection a few times by itself. */
+export const PREPARATION_NETWORK = "Orbit couldn’t reach the network just now. Nothing was sent.";
+/** Preparation stopped only because the connection failed while the setup was put together (Orbit marks that
+ * untyped refusal `retry`), so running it again is safe and may well work. Read from the report's fields, never its text.
+ * A failed install, a download, or any typed cause is not this. */
+export function preparationRetryable(report: SetupReport): boolean {
+  if (preparationFailure(report) !== PREPARATION_COPY.instructions) return false;
+  const c = report.corridor?.composed;
+  return c?.ok === false && !c.code && c.retry === true;
 }
 
 /** The network the run needs does not answer, in the user's words. */

@@ -128,6 +128,8 @@ export interface ApproveResult {
   outcome?: string;
   error?: string;
   explanation?: string;
+  /** True when Orbit couldn't check the signature just now (e.g. its owner read failed): the same signature may be sent again. */
+  retryable?: boolean;
   message_to_sign?: string;
   policy?: { active?: boolean; mandate_version?: number; activated_at?: string };
 }

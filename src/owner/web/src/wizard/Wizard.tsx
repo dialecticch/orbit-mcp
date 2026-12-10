@@ -15,7 +15,7 @@ import { needsLocalRootActivation, setupLocallyActive } from "./readiness";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import type { Envelope } from "./envelope";
-import { fetchRail, recordInputs, recordRpcProfile, runSetup, paidAccessWait, PAID_WAIT_RETRY_MS, preparationFailure, setupStop, stopStage, typedStopCleared, connectionTrouble, connectionStillDown, preparationCause as typedPreparationCause, type PreparationCause } from "./envelope";
+import { fetchRail, recordInputs, recordRpcProfile, runSetup, paidAccessWait, PAID_WAIT_RETRY_MS, preparationFailure, setupStop, stopStage, typedStopCleared, connectionTrouble, connectionStillDown, preparationCause as typedPreparationCause, preparationRetryable, type PreparationCause } from "./envelope";
 import { useRail } from "./useRail";
 import { Held } from "./useHeld";
 import { walletCreated } from "./setupIntegration";
@@ -546,6 +546,8 @@ export function LiveWizard({
   const [preparationError, setPreparationError] = useState<string | null>(null);
   // The typed cause behind preparationError, when the report names one.
   const [preparationCause, setPreparationCause] = useState<PreparationCause | null>(null);
+  // preparationError came from a connection that failed while preparing; the setup screen tries again by itself.
+  const [preparationRetry, setPreparationRetry] = useState(false);
   const [runError, setRunError] = useState<string | null>(null);
   const [runFault, setRunFault] = useState<ServiceFault | null>(null);
   const [runStop, setRunStop] = useState<(NonNullable<ReturnType<typeof setupStop>> & { stage: string | null }) | null>(null);
@@ -790,6 +792,7 @@ export function LiveWizard({
     setRunStop(null);
     setPreparationError(null);
     setPreparationCause(null);
+    setPreparationRetry(false);
     setPaidWait(null);
     try {
       const revisions={gas_top_up_revision:reviewedGas?.draft.revision,erc20_allowlist_revision:reviewedAllowlist?.draft.revision,...(ownerStarted?{owner_started:true}:{})};
@@ -799,6 +802,7 @@ export function LiveWizard({
       setPreparationError(failed);
       setPaidWait(paidAccessWait(report));
       setPreparationCause(failed ? typedPreparationCause(report) : null);
+      setPreparationRetry(!!failed && preparationRetryable(report));
       setRunFault(failed ? null : asServiceFault(report.stopped_code));
       const stop = failed ? null : setupStop(report, chainDisplayName(chain));
       // A step that already reads done cannot signal the stop is
@@ -1072,7 +1076,7 @@ export function LiveWizard({
     safeKey:approvalRoute==='safe_service'&&!rail?.complete&&!batchPrerequisites?.execution_confirmed&&(runFault==='rate_limited'||runFault==='monthly_quota'),
   };
   useEffect(()=>{integration?.onUtilities?.(utilities);},[utilities.rpc,utilities.safeKey,integration?.onUtilities]); // eslint-disable-line react-hooks/exhaustive-deps
-  const live:LiveSetupContext={limitsFirst:limitsSignedAlone(active,batchPrerequisites),paidAccessWait:paidWait,status:setupStatus.data,rail,readiness:batchPrerequisites,running,canRun,registrationUnknown:!!registrationUnknown,awaitingConfirmation,runError,stopped:!!shownStop&&!awaitingConfirmation,preparationError,preparationCause,runFault,reviewedGas,reviewedAllowlist,run:runFromUser,runAuto:run,recheck,checkRequestStatus,backToPackages,retryCarryOver:()=>{carryOverTries.current=0;carryOverAsked.current=null;setCarryOverTick(n=>n+1);}};
+  const live:LiveSetupContext={limitsFirst:limitsSignedAlone(active,batchPrerequisites),paidAccessWait:paidWait,status:setupStatus.data,rail,readiness:batchPrerequisites,running,canRun,registrationUnknown:!!registrationUnknown,awaitingConfirmation,runError,stopped:!!shownStop&&!awaitingConfirmation,preparationError,preparationCause,preparationRetry,runFault,reviewedGas,reviewedAllowlist,run:runFromUser,runAuto:run,recheck,checkRequestStatus,backToPackages,retryCarryOver:()=>{carryOverTries.current=0;carryOverAsked.current=null;setCarryOverTick(n=>n+1);}};
   // With a last good answer the screen stays (its own reads say quietly that they're checking again).
   if (rail && ((setupStatus.error && !setupStatus.data) || recovery?.error)) return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail}>
     <Trouble stop="setup-status-error" headline="Setup status could not be read."

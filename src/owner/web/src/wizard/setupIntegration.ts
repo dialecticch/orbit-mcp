@@ -99,6 +99,8 @@ export interface LiveSetupContext {
  stopped?:boolean;
  /** The typed cause of preparationError, when the report names one the user cannot fix by retrying. */
  preparationCause?:PreparationCause|null;
+ /** preparationError came from a connection that failed while preparing: running again is safe and may well work. */
+ preparationRetry?:boolean;
  /** The last run stopped because Safe's service did not answer (typed on the report, never on its text). */
  runFault?:ServiceFault|null;
  reviewedGas:GasStatus|null;reviewedAllowlist:AllowlistStatus|null;

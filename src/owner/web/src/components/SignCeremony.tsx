@@ -29,8 +29,10 @@ export async function signMandateMessage(proposal: Proposal, signMessage: (args:
   if (!proposal.message_to_sign) throw new Error("There is nothing safe to sign for this proposal.");
   return signMessage({ message: proposal.message_to_sign });
 }
-export async function signAndApproveMandate(proposal: Proposal, signMessage: (args: { message: string }) => Promise<string>, signerAddress?: string): Promise<ApproveResult> {
+export async function signAndApproveMandate(proposal: Proposal, signMessage: (args: { message: string }) => Promise<string>, signerAddress?: string, onSigned?: (signature: string) => void): Promise<ApproveResult> {
   const signature = await signMandateMessage(proposal, signMessage);
+  // The caller keeps the signature, so an answer that says "try again" is resent without asking the wallet again.
+  onSigned?.(signature);
   return approve(proposal.id, signature, signerAddress);
 }
 /** Whether an approve answer left the limits active. */

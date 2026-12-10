@@ -2,7 +2,7 @@ import { useAccount, useSignMessage } from "wagmi";
 import { useConnectModal } from "@rainbow-me/rainbowkit";
 import {QuietChecking,LateLine} from './QuietChecking';
 import { carriedLimitsId, setupLimitsId } from "./MandateLimits";
-import { TOKEN, getPending, getProposal, refusalData, type Proposal } from "../api";
+import { TOKEN, approve, getPending, getProposal, refusalData, type ApproveResult, type Proposal } from "../api";
 import { chainName } from "../console/ChainIcon";
 import { mandateReviewError } from "../components/MandateView";
 import { signAndApproveMandate, mandateActive } from "../components/SignCeremony";
@@ -18,7 +18,7 @@ import {WalletApproveSetup} from './WalletApproveSetup';
 import {useEffect,useRef,useState} from 'react';
 import { Trouble } from "./Trouble";
 import { PreparationCauseTrouble, UPDATE_WAITING } from "./PreparePackages";
-import { PREPARATION_COPY, simulationNote, PAID_WAIT_RETRY_MS, PAID_WAIT_WORDS, paidTierName, UNCHECKED_LATER, type SimulationUnverified } from "./envelope";
+import { PREPARATION_COPY, PREPARATION_NETWORK, simulationNote, PAID_WAIT_RETRY_MS, PAID_WAIT_WORDS, paidTierName, UNCHECKED_LATER, type SimulationUnverified } from "./envelope";
 import { ProtectionDisclosureLine, acknowledgeProtection, type ProtectionDisclosure } from "./protectionAck";
 import {consoleCall,getReviewedBatchStatus,recordOwnerExport,savedAnswer,type ProposalAnswer,type ReviewedBatchIdentity,type ReviewedBatchStatus,type ReviewedSimulation} from '../api';
 import {ScopedOperation} from '../console/scopedOperation';
@@ -68,6 +68,10 @@ export {UPDATE_WAITING};
 export const INSTALL_RETRY_MS=3000,INSTALL_TRIES=40;
 /** module_creation_unverified with retry:true (a passing connection fault): tried again by itself this often, at most this many times. */
 export const UNCHECKED_RETRY_MS=5000,UNCHECKED_TRIES=4;
+/** Preparation that lost its connection (Orbit marked it retry): run again by itself this often, at most this many times. */
+export const PREP_RETRY_MS=5000,PREP_TRIES=4;
+/** A limits signature Orbit couldn't check just now (retryable): the same signature is sent again this often, at most this many times. */
+export const LIMITS_RESEND_MS=5000,LIMITS_RESEND_TRIES=4;
 /** The review can't go on as it is: the wallet moved past it (rejected in the Safe app, or another
  *  transaction took its place), or settings changed after it was sent. One "Prepare again" is offered. */
 export function canPrepareAgain(status:Pick<ReviewedBatchStatus,'execution_status'|'superseded'>|null,keptWords:string|null):boolean{
@@ -156,6 +160,12 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  // Orbit says trying again can help: the page does so by itself a few times; after that the card's Try again stays.
  const uncheckedTries=useRef(0);
  useEffect(()=>{if(!unchecked?.retry||currentId||live.stopped||uncheckedTries.current>=UNCHECKED_TRIES)return;const t=setTimeout(()=>{uncheckedTries.current++;void prepare();},UNCHECKED_RETRY_MS);return()=>clearTimeout(t);},[unchecked,currentId,live.stopped]); // eslint-disable-line react-hooks/exhaustive-deps
+ // Preparation lost its connection: run again by itself a few times (nothing is sent; preparing only reads and
+ // puts the setup together here). After that, the plain sentence and Try again.
+ const [prepTries,setPrepTries]=useState(0);
+ useEffect(()=>{if(currentId)setPrepTries(0);},[currentId]);
+ const prepRetrying=!!live.preparationRetry&&!!live.preparationError&&prepTries<PREP_TRIES;
+ useEffect(()=>{if(!live.preparationRetry||!live.preparationError||live.running||currentId||live.stopped||prepTries>=PREP_TRIES)return;const t=setTimeout(()=>{setPrepTries(n=>n+1);void (live.runAuto??live.run)();},PREP_RETRY_MS);return()=>clearTimeout(t);},[live.preparationRetry,live.preparationError,live.running,currentId,live.stopped,prepTries]); // eslint-disable-line react-hooks/exhaustive-deps
  // Orbit's words when the waiting update can't be replaced (no retry from here).
  const [keptWords,setKeptWords]=useState<string|null>(null);
  useEffect(()=>{if(currentId)setKeptWords(null);},[currentId]);const installStarted=useRef(false);
@@ -389,12 +399,22 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  const limitsFlight=useRef<Promise<boolean>|null>(null);
  const [limitsSigning,setLimitsSigning]=useState(false);
  const signLimits=():Promise<boolean>=>joinInFlight(limitsFlight,async()=>{setLimitsSigning(true);try{return await signLimitsNow();}finally{setLimitsSigning(false);}});
+ // The limits signature, kept while Orbit says it couldn't check it just now: resent as is, never asked of the wallet again.
+ const keptLimitsSig=useRef<{id:string;message:string;signature:string}|null>(null);
  const signLimitsNow=async():Promise<boolean>=>{
   if(limitsDone)return true;
   // Only limits that are on screen, as Orbit rendered them, are ever signed.
   if(!limits||!limitsShown){setLimitsLine('Your limits can’t be shown right now, so nothing was signed. Check again in a moment.');return false;}
   if(!walletConnected){setLimitsLine(LIMITS_CONNECT_FIRST);openConnectModal?.();return false;}
-  try{const r=await signAndApproveMandate(limits,signLimitsMessage);
+  try{const kept=keptLimitsSig.current?.id===limits.id&&keptLimitsSig.current.message===limits.message_to_sign?keptLimitsSig.current:null;
+   if(!kept)keptLimitsSig.current=null;
+   let r:ApproveResult=kept?await approve(kept.id,kept.signature):await signAndApproveMandate(limits,signLimitsMessage,undefined,signature=>{keptLimitsSig.current={id:limits.id,message:limits.message_to_sign??'',signature};});
+   // Orbit couldn't check the signature just now (say its owner read dropped): the same signature again, a few times.
+   for(let i=0;!mandateActive(r)&&r.retryable===true&&keptLimitsSig.current&&i<LIMITS_RESEND_TRIES;i++){
+    await new Promise(res=>setTimeout(res,LIMITS_RESEND_MS));
+    r=await approve(keptLimitsSig.current.id,keptLimitsSig.current.signature);
+   }
+   if(mandateActive(r)||r.retryable!==true)keptLimitsSig.current=null;
    if(mandateActive(r)){setLimitsDone(true);setLimitsLine(null);live.recheck();return true;}
    setLimitsLine(r.error==='owner_signature_invalid'?'This wallet doesn’t own your Orbit wallet. Switch to the wallet that does, then approve again.':'Your limits couldn’t be activated. Nothing else was signed; try again.');return false;
   }catch(e){setLimitsLine(/rejected|cancel/i.test(String((e as Error).message))?'You cancelled in your wallet. Nothing was signed.':'Your limits couldn’t be signed. Nothing else was signed; try again.');return false;}
@@ -449,7 +469,7 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
   {!currentId&&!live.readiness?.can_generate&&live.preparationCause&&<div className="setup-preparation-inline" role="status"><PreparationCauseTrouble cause={live.preparationCause} onBack={live.backToPackages}/></div>}
   {/* A reviewed update already waits for approval, so there is nothing to prepare here. */}
   {!currentId&&!live.readiness?.can_generate&&!live.preparationCause&&live.readiness?.owner_batch_ready===true&&<div className="setup-preparation-inline" role="status" data-setup-waiting=""><p>{UPDATE_WAITING}</p><button className="wz-ghost" onClick={()=>{setError(null);setRetry(v=>v+1);void live.checkRequestStatus();}}>Check again</button></div>}
-  {!askWait&&!currentId&&!live.readiness?.can_generate&&!live.preparationCause&&live.readiness?.owner_batch_ready!==true&&<div className="setup-preparation-inline" role="status">{(live.registrationUnknown||live.running||live.preparationError)&&<p>{live.registrationUnknown?'Proposer access is still being checked. You can switch to owner export on the previous screen.':live.running?'Preparing your packages…':'Preparation needs attention. Check status or ask your agent for help.'}</p>}{live.runError&&<Trouble sentence="Setup stopped before finishing. Check the current status before continuing." primary={{label:'Check status',onClick:()=>void live.checkRequestStatus()}}/>}{live.awaitingConfirmation&&<p>Checking the previous request. It will not be sent again.</p>}<button className="wz-primary" disabled={!live.canRun||live.running||live.awaitingConfirmation||!!live.runError} onClick={()=>void live.run()}>{live.running?'Preparing…':'Prepare'}</button>{(live.registrationUnknown||live.readiness?.proposal_transport==='owner_export')&&<button className="wz-ghost" disabled={busy||!transport||live.running||live.awaitingConfirmation} onClick={()=>void run(async valid=>{if(!transport)return;await transport.selectTransport(context,'owner_export');if(!valid())return;setOwnerExport(true);live.recheck();})}>{live.readiness?.proposal_transport==='owner_export'?'Refresh owner-export setup':'Use owner export instead'}</button>}</div>}
+  {!askWait&&!currentId&&!live.readiness?.can_generate&&!live.preparationCause&&live.readiness?.owner_batch_ready!==true&&<div className="setup-preparation-inline" role="status">{(live.registrationUnknown||live.running||live.preparationError)&&<p>{live.registrationUnknown?'Proposer access is still being checked. You can switch to owner export on the previous screen.':live.running||prepRetrying?'Preparing your packages…':live.preparationRetry?PREPARATION_NETWORK:'Preparation needs attention. Check status or ask your agent for help.'}</p>}{live.runError&&<Trouble sentence="Setup stopped before finishing. Check the current status before continuing." primary={{label:'Check status',onClick:()=>void live.checkRequestStatus()}}/>}{live.awaitingConfirmation&&<p>Checking the previous request. It will not be sent again.</p>}<button className="wz-primary" disabled={!live.canRun||live.running||prepRetrying||live.awaitingConfirmation||!!live.runError} onClick={()=>{setPrepTries(0);void live.run();}}>{live.running||prepRetrying?'Preparing…':live.preparationRetry&&live.preparationError?'Try again':'Prepare'}</button>{(live.registrationUnknown||live.readiness?.proposal_transport==='owner_export')&&<button className="wz-ghost" disabled={busy||!transport||live.running||live.awaitingConfirmation} onClick={()=>void run(async valid=>{if(!transport)return;await transport.selectTransport(context,'owner_export');if(!valid())return;setOwnerExport(true);live.recheck();})}>{live.readiness?.proposal_transport==='owner_export'?'Refresh owner-export setup':'Use owner export instead'}</button>}</div>}
   {pending&&!executed&&!dead&&<p className="wz-small" role="status">{attempt?.outcome==='proposed'?'Proposal submitted. You still need to sign and execute it.':'The proposal outcome is unknown. It may already be in your wallet’s queue.'} This transaction will not be submitted again automatically.</p>}
   {pending&&!executed&&!dead&&attempt?.outcome==='unknown'&&<button className="wz-ghost" disabled={busy} onClick={()=>void recheckSend()}>Check and finish sending</button>}
   {/* Orbit says why it couldn't test-run, and a re-run is offered only where it can help. */}
