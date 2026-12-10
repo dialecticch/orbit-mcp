@@ -74,6 +74,45 @@ function listen(page: Page) {
 
 const limitSignatures = (owner: Owner) => owner.wallet.calls.filter(c => c.method === 'personal_sign').length;
 
+/**
+ * The setup approval from the wallet, as a person does it on a flaky day: Approve, and when the page says the
+ * approval couldn't be sent, its own Try again, until the wallet is asked. (A locator handler doesn't fire while
+ * a poll waits, so the presses are made here.)
+ */
+async function approveThroughFaults(owner: Owner, page: Page) {
+  const asked = () => owner.wallet.calls.filter(c => /^(personal_sign|eth_signTypedData_v4|eth_sendTransaction)$/.test(c.method)).length;
+  const approve = owner.button('Approve with your wallet');
+  await expect(approve).toBeVisible({ timeout: 600_000 });
+  const before = asked();
+  await approve.click();
+  const again = page.getByRole('button', { name: 'Try again', exact: true });
+  const end = Date.now() + 600_000;
+  while (asked() === before) {
+    if (Date.now() > end) throw new Error('the wallet was never asked to approve the setup');
+    if (await again.first().isVisible().catch(() => false)) await again.first().click().catch(() => {});
+    else if (await approve.isVisible().catch(() => false) && await approve.isEnabled().catch(() => false)) await approve.click().catch(() => {});
+    await page.waitForTimeout(3_000);
+  }
+}
+
+/** The page's own retry buttons, which a person presses when offered (a locator handler doesn't fire while a poll waits). */
+const RETRY = /^(Check again|Check now|Try again|Retry)$/;
+
+/** Wait for Orbit's own word, pressing the page's offered retry as a person would while they wait. */
+async function waitPressingRetries<T>(page: Page, what: string, f: () => T | null | Promise<T | null>, timeoutMs: number): Promise<T> {
+  const retry = page.getByRole('button', { name: RETRY });
+  let last = 0;
+  return eventually(what, async () => {
+    const v = await f();
+    if (v !== null && v !== undefined) return v;
+    if (Date.now() - last > 5_000 && await retry.first().isVisible().catch(() => false)) {
+      last = Date.now();
+      await retry.first().click({ timeout: 5_000 }).catch(() => {});
+    }
+    return null;
+  }, timeoutMs);
+}
+
 /** The first setup up to the limits screen, the same steps a person takes. */
 async function upToLimits(owner: Owner, world: World) {
   await owner.open();
@@ -82,7 +121,7 @@ async function upToLimits(owner: Owner, world: World) {
   await owner.continueWithWallet();
   await owner.createAgentWalletAndBackup();
   await owner.fundAgent();
-  const safe = await eventually('Orbit to record the new Safe', () => safeOf(world, 'base'), 600_000);
+  const safe = await waitPressingRetries(owner.page, 'Orbit to record the new Safe', () => safeOf(world, 'base'), 600_000);
   expect(await isOwner(world, 'base', safe, OWNER)).toBe(true);
   await owner.choosePackages();
   await owner.limits('1000', 'Cautious');
@@ -109,7 +148,7 @@ test('first setup completes through a rate-limited, flaky connection', async ({ 
   const seen = listen(page);
   // A person presses the page's own retry when it offers one; nothing else. A press on the preparation's own
   // Try again is counted: preparation must get past its connection fault by itself.
-  const retry = page.getByRole('button', { name: /^(Check again|Check now|Try again|Retry)$/ });
+  const retry = page.getByRole('button', { name: RETRY });
   let preparationPresses = 0;
   await page.addLocatorHandler(retry, async () => {
     if (await page.getByText(NETWORK_WORDS).isVisible().catch(() => false)) preparationPresses++;
@@ -137,9 +176,9 @@ test('first setup completes through a rate-limited, flaky connection', async ({ 
   steady();
   note('forced', `limits approvals ${seen.approvals.map(a => a.status).join(',')}; setup runs ${seen.runs}, composition lost its connection in ${seen.composeRetry}`);
 
-  await owner.approveBatch();
+  await approveThroughFaults(owner, page);
   expect(limitSignatures(owner), 'the limits were never asked again').toBe(1);
-  await eventually('Orbit to finish setup with protection on', async () => (await setupDoneByOrbit(world, 'base').catch(() => false)) || null, 900_000);
+  await waitPressingRetries(page, 'Orbit to finish setup with protection on', async () => (await setupDoneByOrbit(world, 'base').catch(() => false)) || null, 900_000);
   expect(await moduleEnabled(world, 'base', safe)).toBe(true);
 
   note('faults', `${relay.injected.length} of ${relay.methods.length} requests refused or dropped`);
