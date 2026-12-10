@@ -5351,7 +5351,8 @@ impl Service {
                 "stopped_code": stopped_code,
                 // Whether running again can help with this stop (a connection that failed while
                 // preparing); null when the stop doesn't say.
-                "retry": stop_retry(&corridor, stopped_code),
+                "retry": stop_retry(&corridor, stopped_code)
+                    .or_else(|| wait_retry(report.stop_kind, stopped_code, report.stopped.as_deref())),
                 // The step this stop concerns, so the owner page never has to infer it from
                 // `reached`.
                 "stopped_state": crate::onboard::runner::stopped_step(&store, &report),
@@ -6028,6 +6029,21 @@ pub(crate) fn stop_retry(corridor: &serde_json::Value, stopped_code: Option<&str
         }
         _ => None,
     }
+}
+
+/// A run that waited because a step couldn't be checked on the chain just now (the read
+/// timed out, was refused or dropped, or the endpoint was busy): `Some(true)`, running again
+/// is safe (nothing unobserved is ever run) and may well work. `None` for any other stop.
+pub(crate) fn wait_retry(
+    kind: Option<crate::onboard::runner::StopKind>,
+    stopped_code: Option<&str>,
+    stopped: Option<&str>,
+) -> Option<bool> {
+    let waited = matches!(kind, Some(crate::onboard::runner::StopKind::Wait));
+    (waited
+        && stopped_code.is_none()
+        && stopped.is_some_and(crate::indexer::event_sync::is_transient_connection_error))
+    .then_some(true)
 }
 
 /// The stop of a run that reached the owner stage but could not prepare its batch.
@@ -7779,6 +7795,31 @@ mod preparation_failure_tests {
         // Other stops say nothing new.
         assert_eq!(super::stop_retry(&corridor, Some("setup_stopped")), None);
         assert_eq!(super::stop_retry(&corridor, None), None);
+        // A run that waited because a step couldn't be read just now may be run again; any
+        // other wait, or a typed stop, says nothing new.
+        use crate::onboard::runner::StopKind;
+        let unread = "safe_deployed could not be determined, so it is NOT being run: the chain could not be read: could not read proxyCreationCode() from the Safe proxy factory: error sending request for url (http://127.0.0.1:1/)";
+        assert_eq!(
+            super::wait_retry(Some(StopKind::Wait), None, Some(unread)),
+            Some(true)
+        );
+        assert_eq!(
+            super::wait_retry(
+                Some(StopKind::Wait),
+                None,
+                Some("Waiting for the owner to approve.")
+            ),
+            None
+        );
+        assert_eq!(
+            super::wait_retry(Some(StopKind::NeedsPerson), None, Some(unread)),
+            None
+        );
+        assert_eq!(
+            super::wait_retry(Some(StopKind::Halt), Some("setup_stopped"), Some(unread)),
+            None
+        );
+        assert_eq!(super::wait_retry(None, None, None), None);
         // The unverified setup check still follows generation's own retry.
         let unverified = json!({"generated": {"ok": false, "code": super::MODULE_CREATION_UNVERIFIED, "retry": false}});
         assert_eq!(

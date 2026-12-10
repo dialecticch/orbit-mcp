@@ -802,7 +802,7 @@ export function LiveWizard({
       setPreparationError(failed);
       setPaidWait(paidAccessWait(report));
       setPreparationCause(failed ? typedPreparationCause(report) : null);
-      setPreparationRetry(!!failed && preparationRetryable(report));
+      setPreparationRetry(preparationRetryable(report));
       setRunFault(failed ? null : asServiceFault(report.stopped_code));
       const stop = failed ? null : setupStop(report, chainDisplayName(chain));
       // A step that already reads done cannot signal the stop is

@@ -373,11 +373,14 @@ export function preparationFailure(report: SetupReport): string | null {
 
 /** Said once the page has tried a preparation that lost its connection a few times by itself. */
 export const PREPARATION_NETWORK = "Orbit couldn’t reach the network just now. Nothing was sent.";
-/** Preparation stopped only because the connection failed while the setup was put together (Orbit marks that
- * untyped refusal `retry`), so running it again is safe and may well work. Read from the report's fields, never its text.
+/** Preparation stopped only because the connection failed: while the setup was put together (Orbit marks that
+ * untyped refusal `retry`), or while a step was checked, so the run waited (Orbit marks the run `retry`, no code).
+ * Running it again is safe and may well work. Read from the report's fields, never its text.
  * A failed install, a download, or any typed cause is not this. */
 export function preparationRetryable(report: SetupReport): boolean {
-  if (preparationFailure(report) !== PREPARATION_COPY.instructions) return false;
+  const failed = preparationFailure(report);
+  if (failed === null) return report.retry === true && !report.stopped_code;
+  if (failed !== PREPARATION_COPY.instructions) return false;
   const c = report.corridor?.composed;
   return c?.ok === false && !c.code && c.retry === true;
 }

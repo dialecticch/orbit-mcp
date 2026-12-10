@@ -115,6 +115,23 @@ describe('preparation that lost its connection',()=>{
   expect(preparationRetryable(report({ok:false,code:'mandate_required',retry:true}))).toBe(false);
   expect(preparationRetryable(report({ok:false,code:'package_source_unreachable',retry:true}))).toBe(false);
   expect(preparationRetryable(report({ok:false,retry:true},[{package_id:'p',ok:false}]))).toBe(false);
+  // A run that waited because a step couldn't be read just now (Orbit marks the run retry, with no code).
+  const waited=(extra:object)=>({corridor:{packages:[{skipped:true}],composed:{skipped:true}},...extra}) as unknown as SetupReport;
+  expect(preparationRetryable(waited({retry:true,stopped_code:null}))).toBe(true);
+  expect(preparationRetryable(waited({retry:null,stopped_code:null}))).toBe(false);
+  expect(preparationRetryable(waited({retry:true,stopped_code:'setup_stopped'}))).toBe(false);
+ });
+
+ it('a run that waited on its connection is run again too, and says so plainly once the tries are used',async()=>{
+  const waited={preparationError:null,preparationRetry:true,running:false};
+  await start(waited);
+  // Mounted with no error, the page's own first install run starts at once; the retries come after it.
+  const first=vi.mocked(live.runAuto as ()=>void).mock.calls.length;
+  for(let i=0;i<PREP_TRIES;i++){await wait(PREP_RETRY_MS);expect(live.runAuto).toHaveBeenCalledTimes(first+i+1);await render({running:true,preparationRetry:false});await render(waited);}
+  await wait(PREP_RETRY_MS*3);
+  expect(live.runAuto).toHaveBeenCalledTimes(first+PREP_TRIES);
+  expect(words()).toContain(PREPARATION_NETWORK);
+  expect(button('Try again')).toBeTruthy();
  });
 
  it('runs again by itself and goes on once it works',async()=>{
