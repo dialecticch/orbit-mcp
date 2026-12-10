@@ -108,10 +108,25 @@ export async function jsonRpc(url: string, method: string, params: unknown[] = [
   return j.result;
 }
 
+/** Why anvil couldn't start, from its log, when its upstream failed under it; null otherwise. */
+function startFault(chain: Chain, logDir: string): string | null {
+  let log = '';
+  try { log = readFileSync(join(logDir, `anvil-${chain}.log`), 'utf8'); } catch { return null; }
+  const line = log.split('\n').find(l => /failed to get fork block number|upstream unavailable|status: 50[234]/i.test(l));
+  return line ? `environment fault: anvil-${chain} can't start, its upstream fails: ${line.trim().slice(0, 240)}` : null;
+}
+
 async function fork(chain: Chain, logDir: string): Promise<Fork> {
   const port = await freePort();
   // anvil forks from a loopback proxy: the upstream URL never reaches its argv, log or errors.
   const up = await upstreamProxy(upstream(chain)!);
+  // One quick upstream read first: a network that can't reach its upstream is an environment fault, said as one.
+  try {
+    await jsonRpc(up.url, 'eth_blockNumber', [], 20_000);
+  } catch (e) {
+    await up.close();
+    throw new Error(`environment fault: anvil-${chain} can't start, its upstream does not answer (${String((e as Error)?.message ?? e).slice(0, 200)})`);
+  }
   const args = ['--fork-url', up.url, '--port', String(port), '--host', '127.0.0.1', '--timeout', String(ANVIL_UPSTREAM_TIMEOUT_MS), '--retries', String(ANVIL_UPSTREAM_RETRIES)];
   if (chain === 'base') args.unshift('--base');
   const block = process.env[BLOCK_VAR[chain]];
@@ -119,11 +134,23 @@ async function fork(chain: Chain, logDir: string): Promise<Fork> {
   const proc = start(`anvil-${chain}`, baseAnvil(), args, { log: join(logDir, `anvil-${chain}.log`), env: { PATH: process.env.PATH ?? '' } });
   const url = `http://127.0.0.1:${port}`;
   try {
-    await until(`the ${chain} fork`, async () => (await jsonRpc(url, 'eth_chainId')) === `0x${CHAIN_ID[chain].toString(16)}`, 180_000, 500);
+    // Ready, or exited (its upstream failed under it): whichever comes first.
+    let exited: () => void = () => {};
+    const gone = new Promise<never>((_, reject) => {
+      exited = () => reject(new Error(startFault(chain, logDir) ?? `environment fault: anvil-${chain} exited while starting; see logs/anvil-${chain}.log`));
+      proc.child.once('exit', exited);
+    });
+    gone.catch(() => {});
+    try {
+      await Promise.race([until(`the ${chain} fork`, async () => (await jsonRpc(url, 'eth_chainId')) === `0x${CHAIN_ID[chain].toString(16)}`, 180_000, 500), gone]);
+    } finally {
+      proc.child.off('exit', exited);
+    }
   } catch (e) {
     await stop(proc);
     await up.close();
-    throw e;
+    // An upstream that failed under anvil is an environment fault naming it, not a timeout.
+    throw new Error(startFault(chain, logDir) ?? String((e as Error)?.message ?? e));
   }
   const relay = await rpcRelay(url);
   const listeners: ((fault: string) => void)[] = [];
