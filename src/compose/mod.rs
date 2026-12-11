@@ -532,8 +532,15 @@ fn yaml_scalar(v: &str) -> String {
 ///
 /// Each resolved address is pinned into the root the owner signs, so a rotated operator needs a
 /// new root. They are resolved at compose time and never persisted in [`CaliberDoc`].
-pub const SUBSCRIBER_RESOLVED_KEYS: [&str; 3] =
-    ["caliber_address", "operator_address", "guardian_address"];
+///
+/// `hyperliquid_signer_address` (DIA-3417) is Orbit's separate Hyperliquid key, so a package's
+/// Hyperliquid signer step registers that key and never the operator.
+pub const SUBSCRIBER_RESOLVED_KEYS: [&str; 4] = [
+    "caliber_address",
+    "operator_address",
+    "guardian_address",
+    "hyperliquid_signer_address",
+];
 
 /// The per-install identities [`SUBSCRIBER_RESOLVED_KEYS`] resolves from. `caliber_address` is
 /// not here (the Safe is the composition's subject and lives on [`CaliberDoc`]). `None` means the
@@ -542,6 +549,8 @@ pub const SUBSCRIBER_RESOLVED_KEYS: [&str; 3] =
 pub struct SubscriberIdentity {
     pub operator_address: Option<String>,
     pub guardian_address: Option<String>,
+    /// Orbit's separate Hyperliquid key (`hl_key`), made when a composition needs it.
+    pub hyperliquid_signer_address: Option<String>,
 }
 
 impl SubscriberIdentity {
@@ -552,6 +561,7 @@ impl SubscriberIdentity {
         Self {
             operator_address: Some("0x00000000000000000000000000000000a0d17e11".into()),
             guardian_address: Some("0x000000000000000000000000000000000a0d17ed".into()),
+            hyperliquid_signer_address: Some("0x00000000000000000000000000000000a0d1e7e1".into()),
         }
     }
 }
@@ -598,6 +608,10 @@ pub fn collect_config(
     for (key, value) in [
         ("operator_address", identity.operator_address.as_deref()),
         ("guardian_address", identity.guardian_address.as_deref()),
+        (
+            "hyperliquid_signer_address",
+            identity.hyperliquid_signer_address.as_deref(),
+        ),
     ] {
         if !required.remove(key) {
             continue;
@@ -944,7 +958,43 @@ mod tests {
             SubscriberIdentity {
                 operator_address: op.map(str::to_string),
                 guardian_address: gu.map(str::to_string),
+                hyperliquid_signer_address: Some(HL.into()),
             }
+        }
+
+        const HL: &str = "0x3333333333333333333333333333333333333333";
+
+        /// DIA-3417: a signer step naming the separate key gets this install's key; one naming the
+        /// operator still gets the operator; a manifest may supply neither.
+        #[test]
+        fn a_template_naming_the_separate_key_gets_it_and_the_operator_still_works() {
+            let repo = repo_needing(&["hyperliquid_signer_address"]);
+            let dir = repo.path().to_string_lossy();
+            let got = collect_config(&doc_needing(), &dir, &identity(Some(OP), Some(GU))).unwrap();
+            assert!(
+                got.iter()
+                    .any(|(k, _, v)| k == "hyperliquid_signer_address" && v == HL)
+            );
+            assert!(!got.iter().any(|(k, _, _)| k == "operator_address"));
+            let legacy = repo_needing(&["operator_address"]);
+            let got = collect_config(
+                &doc_needing(),
+                &legacy.path().to_string_lossy(),
+                &identity(Some(OP), Some(GU)),
+            )
+            .unwrap();
+            assert!(
+                got.iter()
+                    .any(|(k, _, v)| k == "operator_address" && v == OP)
+            );
+            let mut none = identity(Some(OP), Some(GU));
+            none.hyperliquid_signer_address = None;
+            let err = collect_config(&doc_needing(), &dir, &none).unwrap_err();
+            assert!(err.to_string().contains("hyperliquid_signer_address"));
+            let mut doc = doc_needing();
+            doc.package_config
+                .insert("hyperliquid_signer_address".into(), OP.into());
+            assert!(collect_config(&doc, &dir, &identity(Some(OP), Some(GU))).is_err());
         }
 
         const OP: &str = "0x1111111111111111111111111111111111111111";
@@ -1072,7 +1122,12 @@ mod tests {
         fn the_vocabulary_is_closed_and_named() {
             assert_eq!(
                 SUBSCRIBER_RESOLVED_KEYS,
-                ["caliber_address", "operator_address", "guardian_address"],
+                [
+                    "caliber_address",
+                    "operator_address",
+                    "guardian_address",
+                    "hyperliquid_signer_address"
+                ],
                 "the set is CLOSED and Orbit-owned; widening it is a ruling, not a refactor"
             );
         }

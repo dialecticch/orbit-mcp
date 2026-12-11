@@ -13,7 +13,9 @@
 //! - a leaf is sent automatically at most once (`sent` row in the ledger);
 //! - nothing is sent while execution is paused;
 //! - every `when` check must be true at the head block first;
-//! - the sending key must be the operator the leaf names;
+//! - the sending key must be the operator the leaf names; a Hyperliquid
+//!   signer step may instead name Orbit's separate Hyperliquid key (DIA-3417),
+//!   still sent by the operator;
 //! - an explicit retry of a sent leaf needs proof that a `when` check was
 //!   false at the block before it landed (M−1), which is the only proof that
 //!   the action was dropped for a missing precondition.
@@ -101,6 +103,19 @@ pub fn leaf_names(a: &Action, who: Address) -> bool {
         .state
         .iter()
         .any(|s| s.as_ref() == word.as_slice())
+}
+
+/// The identity rule: the operator sends, and the leaf names it, or names Orbit's separate
+/// Hyperliquid key in a Hyperliquid signer step. A leaf naming any other address is refused.
+pub fn sender_fits(ctx: &Ctx<'_>, d: &Declared, a: &Action) -> bool {
+    match (ctx.operator, ctx.signer) {
+        (Some(op), Some(signer)) if op == signer => {
+            leaf_names(a, signer)
+                || (d.instruction_key == crate::perp_markets::SIGNER_KEY
+                    && ctx.hyperliquid_key.is_some_and(|k| leaf_names(a, k)))
+        }
+        _ => false,
+    }
 }
 
 /// One declared step, as found in a library.
@@ -227,6 +242,9 @@ pub struct Ctx<'a> {
     pub operator: Option<Address>,
     /// The address of the key that signs and sends.
     pub signer: Option<Address>,
+    /// Orbit's separate Hyperliquid key (DIA-3417): a Hyperliquid signer step whose leaf names it
+    /// is Orbit's own, like one naming the operator.
+    pub hyperliquid_key: Option<Address>,
     /// Instruction keys the owner told Orbit to stop using for this Safe
     /// (supplied by the feature that owns the stop). Their steps never run.
     pub stopped: BTreeSet<String>,
@@ -451,10 +469,10 @@ async fn run_one(
     if chain.paused() {
         return base.with("paused", Some(PAUSED));
     }
-    // The key that sends is the operator the leaf names.
-    match (ctx.operator, ctx.signer) {
-        (Some(op), Some(signer)) if op == signer && leaf_names(action, signer) => {}
-        _ => return base.with("refused", Some(NOT_THE_OPERATOR)),
+    // The key that sends is the operator the leaf names, or, for the Hyperliquid signer step,
+    // the operator sends a leaf naming Orbit's separate Hyperliquid key.
+    if !sender_fits(ctx, d, action) {
+        return base.with("refused", Some(NOT_THE_OPERATOR));
     }
     // Due only when every check holds at the head block.
     let started = chain.now_ms();

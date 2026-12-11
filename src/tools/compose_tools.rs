@@ -2220,6 +2220,30 @@ impl Service {
                 .map(|a| a.to_checksum(None)),
             guardian_address: crate::settings::guardian_address_for(&cfg, &state_dir)
                 .map(|g| g.address.to_checksum(None)),
+            // DIA-3417: Orbit's separate Hyperliquid key. Made here, with no owner step, when the
+            // composition carries the Hyperliquid signer step (the owner signs the root that names
+            // it); otherwise only an existing key is named.
+            hyperliquid_signer_address: if doc
+                .positions
+                .iter()
+                .any(|p| p.instruction_key == crate::perp_markets::SIGNER_KEY)
+            {
+                Some(
+                    self.ensure_hl_key()
+                        .map_err(|why| {
+                            McpError::invalid_params(
+                                format!(
+                                    "Orbit couldn't create its Hyperliquid key on this computer, so nothing was prepared. Try again. ({})",
+                                    crate::redact::scrub(&why)
+                                ),
+                                None,
+                            )
+                        })?
+                        .to_checksum(None),
+                )
+            } else {
+                crate::hl_key::key_address(&state_dir).map(|a| a.to_checksum(None))
+            },
         };
         let gas_confirmation = if let Some(draft) = &gas_draft {
             if draft.skipped {
