@@ -336,7 +336,9 @@ Re-running is how it resumes. Nothing is remembered between runs: the state is
 re-derived from the chain and the on-disk receipts every time, so it is safe to
 re-run after a crash or a refusal. It SIGNS AND BROADCASTS, so it takes the
 single-instance lock and refuses while another Orbit process is acting on the
-same state directory.
+same state directory. For the same reason it runs only when a person is at the
+terminal. Anywhere else it does nothing and exits 2: agents and scripts call
+`run_quick_setup` through the MCP connection.
 
 STDOUT carries exactly one JSON document describing how the run ended; the
 run's own narration goes to stderr.";
@@ -785,7 +787,8 @@ USAGE
                                   (read-write build only; needs a recorded module
                                   factory on that chain). Re-run to resume. It deploys
                                   a NEW Safe — to adopt one you already have, use
-                                  `onboard`
+                                  `onboard`. Runs only when a person is at the
+                                  terminal; agents call `run_quick_setup` over MCP
   orbit-mcp <tool> [--key value…]  call ANY MCP tool from the shell over the same
                                   dispatch (`orbit-mcp call <tool> …` is the explicit
                                   form). Values are scalars OR JSON: a value that

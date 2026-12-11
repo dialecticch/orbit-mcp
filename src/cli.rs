@@ -1323,6 +1323,30 @@ pub fn needs_terminal(tool: &str) -> bool {
             .any(|(name, effect)| *name == tool && *effect == Effect::Broadcast)
 }
 
+/// DIA-3420: shell subcommands that do what a gated tool does, each with the
+/// MCP tool an agent calls instead. They take the same terminal check.
+/// `hyperliquid-stop` is deliberately absent: a brake only lowers risk.
+pub const GATED_SUBCOMMANDS: &[(&str, &str)] = &[("quick-setup", "run_quick_setup")];
+
+/// [`at_terminal`] for this process's own stdin and stdout.
+pub fn this_process_at_terminal() -> bool {
+    use std::io::IsTerminal as _;
+    at_terminal(
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+    )
+}
+
+/// DIA-3420: the one refusal for the shell gate. `command` is what was typed
+/// after `orbit-mcp`; `mcp_tool` is the tool the agent calls instead.
+fn terminal_refusal(command: &str, mcp_tool: &str) -> String {
+    format!(
+        "{command} signs, sends or makes keys, so from a shell it runs only at a person's \
+         terminal. Nothing was done. Call {mcp_tool} through your MCP connection instead, or ask \
+         the owner to run `orbit-mcp {command}` in their own terminal."
+    )
+}
+
 /// DIA-3420: why `orbit-mcp <tool>` from a shell refuses, if it does. An MCP
 /// host can ask the user before each tool call; a shell call skips that, so a
 /// tool that signs, sends or makes keys runs only with a person at the
@@ -1330,13 +1354,20 @@ pub fn needs_terminal(tool: &str) -> bool {
 /// This is friction, not a boundary: a program can fake a terminal. The
 /// owner's signatures and the on-chain limits are the boundaries.
 pub fn shell_refusal(tool: &str, attended: bool) -> Option<String> {
-    (!attended && needs_terminal(tool)).then(|| {
-        format!(
-            "{tool} signs, sends or makes keys, so from a shell it runs only at a person's \
-             terminal. Nothing was done. Call {tool} through your MCP connection instead, or ask \
-             the owner to run `orbit-mcp {tool}` in their own terminal."
-        )
-    })
+    (!attended && needs_terminal(tool)).then(|| terminal_refusal(tool, tool))
+}
+
+/// DIA-3420: [`shell_refusal`] for a [`GATED_SUBCOMMANDS`] entry, naming its
+/// MCP tool. `None` for any other subcommand, or with a person at the
+/// terminal.
+pub fn subcommand_refusal(command: &str, attended: bool) -> Option<String> {
+    if attended {
+        return None;
+    }
+    GATED_SUBCOMMANDS
+        .iter()
+        .find(|(name, _)| *name == command)
+        .map(|(name, tool)| terminal_refusal(name, tool))
 }
 
 /// Why `orbit-mcp quick-setup` refuses when another process holds `kit.lock`.
@@ -1807,6 +1838,11 @@ pub async fn try_run(argv: &[String]) -> Option<i32> {
     }
     #[cfg(feature = "write")]
     if name == "quick-setup" {
+        // DIA-3420: it deploys and signs like `run_quick_setup`.
+        if let Some(why) = subcommand_refusal(name, this_process_at_terminal()) {
+            eprintln!("orbit-mcp: {why}");
+            return Some(2);
+        }
         return Some(run_quick_setup_cli(&argv[1..]).await);
     }
     // `call` is the explicit form; a bare tool name works too, but only for a
@@ -1825,16 +1861,9 @@ pub async fn try_run(argv: &[String]) -> Option<i32> {
 
     // DIA-3420: before anything is read or written, a tool that signs, sends
     // or makes keys needs a person at the terminal.
-    {
-        use std::io::IsTerminal as _;
-        let attended = at_terminal(
-            std::io::stdin().is_terminal(),
-            std::io::stdout().is_terminal(),
-        );
-        if let Some(why) = shell_refusal(tool, attended) {
-            eprintln!("orbit-mcp: {why}");
-            return Some(2);
-        }
+    if let Some(why) = shell_refusal(tool, this_process_at_terminal()) {
+        eprintln!("orbit-mcp: {why}");
+        return Some(2);
     }
 
     let args = match parse_tool_args(tool, rest) {
@@ -2657,6 +2686,27 @@ mod shell_dispatch_tests {
             assert!(shell_refusal("execute_action", at).is_some());
         }
         assert!(shell_refusal("execute_action", at_terminal(true, true)).is_none());
+    }
+
+    /// A subcommand that does what a gated tool does refuses the same way and
+    /// names that tool; the brake and every other subcommand do not.
+    #[test]
+    fn gated_subcommands_refuse_like_their_tool_and_name_it() {
+        for (command, tool) in GATED_SUBCOMMANDS {
+            assert!(needs_terminal(tool), "{command} stands for gated {tool}");
+            let why = subcommand_refusal(command, false)
+                .unwrap_or_else(|| panic!("{command} must refuse an unattended shell"));
+            assert!(
+                why.contains(&format!("Call {tool} through your MCP connection")),
+                "{why}"
+            );
+            assert!(why.contains(&format!("`orbit-mcp {command}`")), "{why}");
+            assert!(why.contains("Nothing was done"), "{why}");
+            assert!(subcommand_refusal(command, true).is_none());
+        }
+        for other in ["hyperliquid-stop", "onboard", "init", "doctor", "owner-url"] {
+            assert!(subcommand_refusal(other, false).is_none(), "{other}");
+        }
     }
 
     /// `orbit-mcp call --help` says so before anyone meets the refusal.

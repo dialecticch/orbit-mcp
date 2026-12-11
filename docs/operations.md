@@ -255,9 +255,11 @@ the host and its shell run as the same OS user, so Orbit cannot tell them
 apart. Since 0.1.16 (DIA-3420), `orbit-mcp <tool>` from a shell refuses every
 tool that signs, sends or makes keys (the `Broadcast` class in
 `src/tools/annotations.rs`, plus `create_operator_keystore`) unless stdin and
-stdout are both a terminal. It does nothing, exits 2, and tells the caller to
-use the MCP connection or to ask the owner to run it in their own terminal.
-Read and local tools still run from the shell. A program can fake a terminal,
+stdout are both a terminal, and so does `orbit-mcp quick-setup`, which does
+what `run_quick_setup` does. It does nothing, exits 2, and tells the caller to
+use the MCP tool or to ask the owner to run the command in their own terminal.
+Read and local tools still run from the shell, and so does
+`orbit-mcp hyperliquid-stop`: a brake only lowers risk. A program can fake a terminal,
 so this is friction, not isolation; the boundaries are the on-chain limits and
 the owner's signatures. Running Orbit as its own OS user is tracked in
 DIA-3419.
