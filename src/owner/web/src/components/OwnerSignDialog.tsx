@@ -5,7 +5,8 @@
 import {useEffect,useId,useRef,useState} from 'react';
 import {useAccount,useSignMessage} from 'wagmi';
 import {useConnectModal} from '@rainbow-me/rainbowkit';
-import {beginOwnerSign,onOwnerSign,ownerProof,type OwnerQuestion,type OwnerSignRequest} from '../ownerSign';
+import {beginOwnerSign,forgetOpen,keepOpen,onOwnerSign,openAfterReload,ownerProof,sendAgain,type OwnerQuestion,type OwnerSignRequest} from '../ownerSign';
+import {forgetReads} from '../sharedReads';
 
 type View={kind:'loading'}|{kind:'failed';line:string}|{kind:'question';q:OwnerQuestion};
 
@@ -14,6 +15,9 @@ export const WALLET_WORDS={
  cancelled:'You cancelled in your wallet. Nothing was signed.',
  failed:'Your wallet didn’t sign. Nothing was changed; try again.',
 };
+
+/** When a request kept across a reload is refused, and the server gave no words of its own. */
+export const RESUMED_FAILED='That didn’t go through. Nothing was changed. Try again from the page.';
 
 export function OwnerSignDialog() {
  const id=useId();
@@ -34,11 +38,29 @@ export function OwnerSignDialog() {
 
  useEffect(()=>{
   onOwnerSign(r=>{setRequest(r);setLine(null);setBusy(false);setSig('');setSigner('');ask(r);});
+  // A card left open before a reload comes back while its confirmation is still valid. Its first
+  // caller is gone, so the card sends the request itself once the owner signs.
+  const open=openAfterReload();
+  if(open){
+   const r:OwnerSignRequest={path:open.path,body:open.body,resolve:proof=>{
+    if(!proof)return;
+    setRequest(r);setBusy(true);
+    sendAgain(open,proof).then(async res=>{
+     forgetOpen();
+     if(res.ok){forgetReads();setRequest(null);return;}
+     const b=await res.json().catch(()=>null);
+     setView({kind:'failed',line:typeof b?.error==='string'?b.error:RESUMED_FAILED});
+    },()=>{forgetOpen();setView({kind:'failed',line:RESUMED_FAILED});}).finally(()=>setBusy(false));
+   }};
+   setRequest(r);setView({kind:'question',q:open.q});
+  }
   return()=>onOwnerSign(null);
  },[]);
+ // Kept for a reload while the question is open; forgotten once answered or cancelled.
+ useEffect(()=>{if(request&&view.kind==='question')keepOpen({path:request.path,body:request.body,q:view.q});},[request,view]);
  useEffect(()=>{if(view.kind==='question')primary.current?.focus?.();},[view.kind]);
 
- const finish=(proof:string|null)=>{request?.resolve(proof);setRequest(null);};
+ const finish=(proof:string|null)=>{forgetOpen();const r=request;setRequest(null);r?.resolve(proof);};
 
  // A question that ran out of time is never signed: Orbit is asked again.
  const fresh=(q:OwnerQuestion)=>{

@@ -105,6 +105,86 @@ export async function ownerSignFetch(input: RequestInfo | URL, init?: RequestIni
   return nativeFetch(input, {...init, headers});
 }
 
+// After a reload the open confirm card comes back while its confirmation is still valid (the
+// plan's "What the owner sees"). Kept in this tab's sessionStorage: the question Orbit asked (its
+// confirm id and words) and the request to send again. Never a signature, never the token. A
+// request that carries a credential (an API key, a connection URL) or answers with a file is not
+// kept: after a reload the owner starts it again.
+const OPEN_KEY = 'orbit:owner-sign-open';
+const NOT_KEPT = ['/api/settings/safe-service', '/api/settings/rpcs', '/api/recovery/download'];
+
+/** A confirm card left open, as kept for a reload. */
+export interface OpenOwnerSign {
+  path: string;
+  body: string;
+  q: OwnerQuestion;
+}
+
+export function keepsAcrossReload(path: string): boolean {
+  return path.startsWith('/api/') && !NOT_KEPT.includes(path);
+}
+
+function storage(): Storage | null {
+  try {
+    return typeof sessionStorage === 'undefined' ? null : sessionStorage;
+  } catch {
+    return null;
+  }
+}
+
+/** Keep the open card for a reload. Without storage nothing is kept and nothing fails. */
+export function keepOpen(open: OpenOwnerSign) {
+  if (!keepsAcrossReload(open.path)) return forgetOpen();
+  const {sentence, message_to_sign, signing_link, confirm, expires_at} = open.q;
+  try {
+    storage()?.setItem(OPEN_KEY, JSON.stringify({path: open.path, body: open.body, q: {sentence, message_to_sign, signing_link, confirm, expires_at}}));
+  } catch {
+    // Full or blocked storage: the card simply won't come back after a reload.
+  }
+}
+
+export function forgetOpen() {
+  try {
+    storage()?.removeItem(OPEN_KEY);
+  } catch {
+    // Nothing kept, nothing to forget.
+  }
+}
+
+/** The card left open before a reload, if its confirmation is still valid; anything else is dropped. */
+export function openAfterReload(now = Date.now()): OpenOwnerSign | null {
+  let raw: string | null = null;
+  try {
+    raw = storage()?.getItem(OPEN_KEY) ?? null;
+  } catch {
+    return null;
+  }
+  if (!raw) return null;
+  try {
+    const o = JSON.parse(raw);
+    const q = o?.q;
+    const ok =
+      typeof o?.path === 'string' && keepsAcrossReload(o.path) && typeof o?.body === 'string' &&
+      typeof q?.sentence === 'string' && typeof q?.message_to_sign === 'string' && typeof q?.signing_link === 'string' &&
+      typeof q?.confirm === 'string' && typeof q?.expires_at === 'number' && q.expires_at * 1000 > now;
+    if (ok) return {path: o.path, body: o.body, q};
+  } catch {
+    // Unreadable: dropped below.
+  }
+  forgetOpen();
+  return null;
+}
+
+/** Send a request kept across a reload, once, with the owner's answer. */
+export function sendAgain(open: Pick<OpenOwnerSign, 'path' | 'body'>, proof: string): Promise<Response> {
+  return nativeFetch(open.path, {
+    method: 'POST',
+    cache: 'no-store',
+    headers: {Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json', [OWNER_SIGNATURE_HEADER]: proof},
+    ...(open.body ? {body: open.body} : {}),
+  });
+}
+
 /** Route every same-page POST through the wrapper. Called once at boot, before any request. */
 export function installOwnerSign() {
   if (typeof window === 'undefined') return;
