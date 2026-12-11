@@ -226,7 +226,7 @@ pub fn acknowledge_browser(state: &Path, revision: &str) -> Result<(), String> {
     Ok(())
 }
 
-const SAVE_NOW: &str = "Save the recovery backup using the authenticated owner page or your private terminal. With terminal access, run orbit-mcp recovery-export --output <private-file.json> and privately copy or save it to your password manager. A host private download is another option. The bundle includes encrypted keystores and their passwords, so treat the whole file as secret. Optional --recipient adds encryption; it is not required. Keep contents and bearer URLs out of chat and logs. Confirm saved_by_user only after you have actually saved it; creating a file alone is not acknowledgement. Setup never waits for it: ask for it once setup is done. If the user says they will do it later, call defer_recovery_backup for that choice; never call it for them.";
+const SAVE_NOW: &str = "The owner saves the recovery backup on the authenticated owner page or in their own private terminal. In the terminal they run orbit-mcp recovery-export --output <private-file.json>, type the confirmation it asks for, and privately copy or save the file to their password manager. You cannot run it for them: it refuses without a person typing at a terminal. A host private download is another option. The bundle includes encrypted keystores and their passwords, so treat the whole file as secret. Optional --recipient adds encryption; it is not required. Keep contents and bearer URLs out of chat and logs. Confirm saved_by_user only after the owner has actually saved it; creating a file alone is not acknowledgement. Setup never waits for it: ask for it once setup is done. If the user says they will do it later, call defer_recovery_backup for that choice; never call it for them.";
 
 const SAVED: &str = "The recovery backup is saved; nothing more to ask.";
 const SAVE_IN_WIZARD: &str = "The setup page asks the owner to save the recovery backup and confirms it there. Do not ask for it in chat; relay tell_the_user if the user asks.";
@@ -497,6 +497,39 @@ fn acknowledge_locked(state: &Path, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// What the owner types to confirm a terminal export.
+pub const EXPORT_WORD: &str = "export";
+
+/// Why a terminal export did not run: no person at an interactive terminal.
+pub const NOT_AT_TERMINAL: &str = "recovery-export writes your agent's keys and their passphrases to a file, so it runs only when you type the confirmation yourself at a terminal. Nothing was written. Run it in your own terminal window (over ssh is fine), or save the backup from your owner page. Your agent cannot run this for you.";
+
+/// Why a terminal export did not run: the answer was not [`EXPORT_WORD`].
+pub const NOT_CONFIRMED: &str = "That wasn't the confirmation, so nothing was written. Run the command again and type the word it asks for.";
+
+/// A terminal export needs a person at an interactive terminal (stdin and stdout both a terminal) who
+/// types [`EXPORT_WORD`]. Without one, nothing is asked and nothing is written.
+///
+/// This is friction, not isolation: a program with a shell can allocate a pseudo-terminal and type the
+/// word. Separating the keys from the agent needs Orbit running as its own OS user.
+pub fn confirm_at_terminal(
+    stdin_is_tty: bool,
+    stdout_is_tty: bool,
+    output: &Path,
+    ask: impl FnOnce(&str) -> std::io::Result<String>,
+) -> Result<(), &'static str> {
+    if !(stdin_is_tty && stdout_is_tty) {
+        return Err(NOT_AT_TERMINAL);
+    }
+    let prompt = format!(
+        "This writes both agent keys and their passphrases to {}. Anyone with that file controls the keys.\nType {EXPORT_WORD} to continue: ",
+        output.display()
+    );
+    match ask(&prompt) {
+        Ok(answer) if answer.trim() == EXPORT_WORD => Ok(()),
+        _ => Err(NOT_CONFIRMED),
+    }
+}
+
 /// Write a private downloadable backup, optionally wrapped in age encryption.
 /// The plain bundle contains encrypted keystores AND their paired passwords;
 /// it enables access to the keys and must never be returned through MCP/chat.
@@ -575,6 +608,61 @@ pub fn acknowledge_encrypted(state: &Path, code: &str) -> Result<(), String> {
         );
     }
     acknowledge_locked(state, code)
+}
+
+#[cfg(test)]
+mod terminal_export_tests {
+    use super::*;
+
+    /// Without a person typing at a terminal, nothing is asked and nothing is written.
+    #[test]
+    fn a_terminal_export_needs_a_tty_and_the_typed_word() {
+        let out = Path::new("/private/backup.json");
+        let never = |_: &str| -> std::io::Result<String> { panic!("must not ask") };
+        for (stdin, stdout) in [(false, false), (true, false), (false, true)] {
+            assert_eq!(
+                confirm_at_terminal(stdin, stdout, out, never),
+                Err(NOT_AT_TERMINAL)
+            );
+        }
+        for wrong in ["", "yes", "EXPORT", "export now", "y"] {
+            assert_eq!(
+                confirm_at_terminal(true, true, out, |_| Ok(wrong.to_string())),
+                Err(NOT_CONFIRMED),
+                "{wrong:?}"
+            );
+        }
+        assert_eq!(
+            confirm_at_terminal(true, true, out, |_| Err(
+                std::io::ErrorKind::UnexpectedEof.into()
+            )),
+            Err(NOT_CONFIRMED)
+        );
+        // Positive control.
+        let mut asked = String::new();
+        assert_eq!(
+            confirm_at_terminal(true, true, out, |p| {
+                asked = p.to_string();
+                Ok("export\n".into())
+            }),
+            Ok(())
+        );
+        assert!(asked.contains("/private/backup.json") && asked.contains("passphrases"));
+        assert!(
+            NOT_AT_TERMINAL.contains("owner page"),
+            "the refusal names what to do instead"
+        );
+    }
+
+    /// The agent is told the owner runs the export; it is never invited to run it.
+    #[test]
+    fn the_agent_is_told_it_cannot_run_the_export() {
+        assert!(
+            SAVE_NOW.contains("You cannot run it for them"),
+            "{SAVE_NOW}"
+        );
+        assert!(!SAVE_NOW.contains("With terminal access"), "{SAVE_NOW}");
+    }
 }
 
 #[cfg(test)]

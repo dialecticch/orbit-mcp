@@ -1253,6 +1253,21 @@ async fn run() -> eyre::Result<()> {
                 let output = args["output"]
                     .as_str()
                     .ok_or("Provide --output in the host's private download directory")?;
+                {
+                    use std::io::{BufRead as _, IsTerminal as _, Write as _};
+                    orbit_mcp::recovery::confirm_at_terminal(
+                        std::io::stdin().is_terminal(),
+                        std::io::stdout().is_terminal(),
+                        std::path::Path::new(output),
+                        |prompt| {
+                            eprint!("{prompt}");
+                            std::io::stderr().flush()?;
+                            let mut line = String::new();
+                            std::io::stdin().lock().read_line(&mut line)?;
+                            Ok(line)
+                        },
+                    )?;
+                }
                 orbit_mcp::recovery::export_private(
                     &orbit_mcp::settings::state_dir(),
                     recipient,

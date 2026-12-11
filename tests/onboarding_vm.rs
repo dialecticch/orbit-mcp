@@ -244,7 +244,19 @@ fn managed_chat_backup_allows_private_terminal_and_requires_real_acknowledgement
         "--output",
         output.to_str().unwrap(),
     ];
-    let exported = json(run(root.path(), Some(NO_DELIVERY), &args));
+    // A shell without a person at a terminal (the agent's) gets nothing: no prompt answered, no
+    // file written.
+    let refused = run(root.path(), Some(NO_DELIVERY), &args);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("type the confirmation yourself"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(!output.exists(), "nothing is written without the owner");
+    // The owner, at their terminal, gets the same bundle the command builds.
+    let exported =
+        orbit_mcp::recovery::export_private(&state, Some(recipient.as_str()), &output).unwrap();
     assert_eq!(exported["saved_by_user"], false);
     let ciphertext = std::fs::read(&output).unwrap();
     assert!(age::decrypt(&age::x25519::Identity::generate(), &ciphertext).is_err());

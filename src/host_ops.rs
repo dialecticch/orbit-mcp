@@ -269,6 +269,11 @@ Create a combined operator + guardian backup at a private path. Requires the
 read-write build; no host download declaration or public recipient is required.
 Refuses existing output files. Prints only file metadata, never recovery contents.
 
+Run it yourself in an interactive terminal: it asks you to type `export` and
+refuses when stdin or stdout is not a terminal, so an agent's shell cannot run
+it unattended. (A program can still fake a terminal; running Orbit as its own
+OS user is what keeps an agent away from the keys.)
+
 Anyone with the backup can access these keys: it contains encrypted keystores
 and their paired passphrases. Store it securely. Optional --recipient encrypts
 the whole file for an age public recipient from the user's device.
