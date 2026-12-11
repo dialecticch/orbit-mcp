@@ -334,6 +334,43 @@ fn persist(path: &Path, expected: &str, updated: &str) -> Result<()> {
 
 /// Pass the current authenticated owner's Settings snapshot. No raw request/errors
 /// should be logged by the caller. A missing/untouched row is NOT a request to save.
+/// The connection list of `edit.chain` now and the one `edit` asks for, read the way [`save`] reads
+/// them (same config file, same revision check, same retained entries). Nothing is saved or probed.
+/// The owner page uses it to tell whether the change needs the owner's signature.
+pub fn requested_lists(settings: &Settings, edit: &RpcEdit) -> Result<(Vec<String>, Vec<String>)> {
+    if environment_managed() {
+        return Err(
+            "RPC configuration is managed by environment variables; update that configuration first",
+        );
+    }
+    if !settings.rpc_urls.contains_key(&edit.chain) {
+        return Err("Select an existing configured network");
+    }
+    let raw = read_config(&settings.config_path())?;
+    if revision(&raw) != edit.revision {
+        return Err("Configuration changed; reload Settings before saving again");
+    }
+    let doc: Document = toml::from_str(&raw).map_err(|_| "RPC configuration is invalid")?;
+    let previous = endpoint_values(
+        doc.rpc_urls
+            .get(&edit.chain)
+            .ok_or("This chain has no editable RPC entry")?
+            .get_ref(),
+    )?;
+    let requested = edit
+        .endpoints
+        .iter()
+        .map(|entry| match entry {
+            RpcEndpoint::Replace(url) => Ok(url.clone()),
+            RpcEndpoint::Retain(entry) => previous
+                .get(entry.retain_index)
+                .cloned()
+                .ok_or("Retained RPC endpoint is missing; reload Settings"),
+        })
+        .collect::<Result<_>>()?;
+    Ok((previous, requested))
+}
+
 pub async fn save(settings: &Settings, edit: RpcEdit) -> Result<RpcSaved> {
     let _lock = SAVE_LOCK
         .get_or_init(|| tokio::sync::Mutex::new(()))

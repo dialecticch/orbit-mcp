@@ -92,12 +92,15 @@ impl OwnerAnswer<'_> {
     }
 }
 
+#[path = "owner_page_steps.rs"]
+pub(crate) mod page;
+
 pub(crate) fn refusal(r: Refused) -> McpError {
     McpError::invalid_params(r.message, Some(json!({"code": r.code})))
 }
 
 /// One configured Safe as the signed message names it.
-struct Named {
+pub(crate) struct Named {
     name: String,
     cfg: crate::settings::MachineConfig,
 }
@@ -287,27 +290,7 @@ impl Service {
         &self,
         ask: &OwnerSignedStep,
     ) -> Result<CallToolResult, Refused> {
-        let named = self.named_safes(&ask.safes)?;
-        let owners = self.owners_of(&named, ask.via_reference).await?;
-        let common = owners
-            .first()
-            .map(|first| {
-                first
-                    .iter()
-                    .any(|o| owners.iter().all(|set| set.contains(o)))
-            })
-            .unwrap_or(false);
-        if !common {
-            return Err(ask.no_common_owner);
-        }
-        let staged = chat_confirm::stage(
-            &self.settings().state_dir(),
-            ask.step,
-            ask.binding(&named),
-            now(),
-        )
-        .map_err(|_| chat_confirm::UNREADABLE)?;
-        let message = ask.message(&named, &staged);
+        let (named, message, staged) = self.stage_owner_signature(ask).await?;
         let link = crate::signing_page::message_link(&message);
         Ok(CallToolResult::success(vec![Content::text(
             json!({
@@ -333,6 +316,36 @@ impl Service {
             })
             .to_string(),
         )]))
+    }
+
+    /// Stage a class-A question and build the exact message the owner signs. Nothing changes.
+    /// Shared by chat and the owner page, so one verifier serves both.
+    pub(crate) async fn stage_owner_signature(
+        &self,
+        ask: &OwnerSignedStep,
+    ) -> Result<(Vec<Named>, String, chat_confirm::Staged), Refused> {
+        let named = self.named_safes(&ask.safes)?;
+        let owners = self.owners_of(&named, ask.via_reference).await?;
+        let common = owners
+            .first()
+            .map(|first| {
+                first
+                    .iter()
+                    .any(|o| owners.iter().all(|set| set.contains(o)))
+            })
+            .unwrap_or(false);
+        if !common {
+            return Err(ask.no_common_owner);
+        }
+        let staged = chat_confirm::stage(
+            &self.settings().state_dir(),
+            ask.step,
+            ask.binding(&named),
+            now(),
+        )
+        .map_err(|_| chat_confirm::UNREADABLE)?;
+        let message = ask.message(&named, &staged);
+        Ok((named, message, staged))
     }
 
     /// Second call of a class-A step: the owner's signature over exactly the
@@ -454,17 +467,7 @@ impl Service {
                 Some(json!({"code": "nothing_to_reset"})),
             ));
         }
-        let ask = OwnerSignedStep {
-            step: Step::LossBreakerReset,
-            safes: vec![safe.to_string()],
-            facts: facts.signed(),
-            sentence: format!(
-                "Orbit stopped trading on your Safe \"{safe}\" after losses, or after actions it couldn't check for losses. Signing this clears that stop, so Orbit may trade there again within the limits you set."
-            ),
-            call_again: "set_execution_paused with the same reset_loss_breaker",
-            no_common_owner: NOT_ITS_OWNER,
-            via_reference: false,
-        };
+        let ask = breaker_reset_ask(safe, &facts);
         if answer.is_empty() {
             return match self.ask_owner_signature(&ask).await {
                 Ok(asked) => {
@@ -646,16 +649,7 @@ impl Service {
         urls: &[String],
         args: &super::RecordRpcProfileArgs,
     ) -> Result<Option<CallToolResult>, McpError> {
-        let chain_id = crate::chain::chain_id_for(chain);
-        let safes: Vec<String> = configured_safes(settings)
-            .into_iter()
-            .filter(|n| {
-                settings
-                    .machines
-                    .get(n)
-                    .is_some_and(|c| crate::chain::chain_id_for(&c.chain) == chain_id)
-            })
-            .collect();
+        let safes = safes_on_chain(settings, chain);
         if safes.is_empty() {
             return Ok(None);
         }
@@ -671,27 +665,7 @@ impl Service {
         if crate::onboard::reference_rpc::adoption_check_skipped() {
             return Ok(None);
         }
-        // Each entry's place and scheme://host; path, query and anything after
-        // them (where API keys live) masked. The digests still bind the exact lists.
-        let readable = readable_connections(urls);
-        let ask = OwnerSignedStep {
-            step: Step::ConnectionChange,
-            safes,
-            facts: json!({
-                "chain": chain,
-                "before": list_digest(&before),
-                "after": list_digest(urls),
-                "new_list": readable,
-            }),
-            sentence: format!(
-                "Orbit will change the network connections it uses for your Safe on {}. The new list: {}. Signing this lets it go ahead.",
-                crate::kit_chain::display_name(chain),
-                readable.join("; ")
-            ),
-            call_again: "record_rpc_profile with the same request",
-            no_common_owner: NO_COMMON_OWNER,
-            via_reference: true,
-        };
+        let ask = connection_change_ask(chain, safes, &before, urls);
         let answer = OwnerAnswer {
             confirm: args.confirm.as_deref(),
             signature: args.signature.as_deref(),
@@ -718,31 +692,7 @@ impl Service {
         if loosened.is_empty() {
             return Ok(None);
         }
-        let mut safes: Vec<String> = covered
-            .into_iter()
-            .filter(|n| configured_safes(&settings).contains(n))
-            .collect();
-        if safes.is_empty() {
-            safes.push(edit.identity.safe.clone());
-        }
-        let ask = OwnerSignedStep {
-            step: Step::WatchdogLoosening,
-            safes,
-            facts: json!({
-                "revision": edit.revision,
-                "settings": edit.settings,
-                "loosens": loosened,
-            }),
-            // The new and old figure of each change, so the owner signs the numbers themselves.
-            sentence: format!(
-                "Orbit's watchdog will protect less: {}. Signing this lets it go ahead.",
-                crate::watchdog_settings::loosenings_with_figures(&before, &edit.settings)
-                    .join(", ")
-            ),
-            call_again: "apply_watchdog_settings with the same edit",
-            no_common_owner: NO_COMMON_OWNER,
-            via_reference: false,
-        };
+        let ask = watchdog_loosening_ask(&settings, &before, covered, edit, loosened);
         let answer = OwnerAnswer {
             confirm: edit.confirm.as_deref(),
             signature: edit.signature.as_deref(),
@@ -808,6 +758,165 @@ fn list_digest(list: &[String]) -> String {
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
+}
+
+/// The loss-breaker reset of one Safe: exactly the open trip and holds in `facts`.
+pub(crate) fn breaker_reset_ask(
+    safe: &str,
+    facts: &crate::pipeline::breaker::ResetFacts,
+) -> OwnerSignedStep {
+    OwnerSignedStep {
+        step: Step::LossBreakerReset,
+        safes: vec![safe.to_string()],
+        facts: facts.signed(),
+        sentence: format!(
+            "Orbit stopped trading on your Safe \"{safe}\" after losses, or after actions it couldn't check for losses. Signing this clears that stop, so Orbit may trade there again within the limits you set."
+        ),
+        call_again: "set_execution_paused with the same reset_loss_breaker",
+        no_common_owner: NOT_ITS_OWNER,
+        via_reference: false,
+    }
+}
+
+/// A change to the connection list of `chain`, signed by one wallet controlling every Safe in `safes`.
+pub(crate) fn connection_change_ask(
+    chain: &str,
+    safes: Vec<String>,
+    before: &[String],
+    after: &[String],
+) -> OwnerSignedStep {
+    // Each entry's place and scheme://host; path, query and anything after
+    // them (where API keys live) masked. The digests still bind the exact lists.
+    let readable = readable_connections(after);
+    OwnerSignedStep {
+        step: Step::ConnectionChange,
+        safes,
+        facts: json!({
+            "chain": chain,
+            "before": list_digest(before),
+            "after": list_digest(after),
+            "new_list": readable,
+        }),
+        sentence: format!(
+            "Orbit will change the network connections it uses for your Safe on {}. The new list: {}. Signing this lets it go ahead.",
+            crate::kit_chain::display_name(chain),
+            readable.join("; ")
+        ),
+        call_again: "record_rpc_profile with the same request",
+        no_common_owner: NO_COMMON_OWNER,
+        via_reference: true,
+    }
+}
+
+/// The configured Safes on `chain` (by chain id), sorted by name.
+pub(crate) fn safes_on_chain(settings: &crate::settings::Settings, chain: &str) -> Vec<String> {
+    let chain_id = crate::chain::chain_id_for(chain);
+    configured_safes(settings)
+        .into_iter()
+        .filter(|n| {
+            settings
+                .machines
+                .get(n)
+                .is_some_and(|c| crate::chain::chain_id_for(&c.chain) == chain_id)
+        })
+        .collect()
+}
+
+/// A watchdog change that protects less, signed by one wallet controlling every Safe it covers.
+pub(crate) fn watchdog_loosening_ask(
+    settings: &crate::settings::Settings,
+    before: &crate::watchdog_settings::LocalSettings,
+    covered: Vec<String>,
+    edit: &crate::watchdog_settings::Edit,
+    loosened: Vec<&'static str>,
+) -> OwnerSignedStep {
+    let mut safes: Vec<String> = covered
+        .into_iter()
+        .filter(|n| configured_safes(settings).contains(n))
+        .collect();
+    if safes.is_empty() {
+        safes.push(edit.identity.safe.clone());
+    }
+    OwnerSignedStep {
+        step: Step::WatchdogLoosening,
+        safes,
+        facts: json!({
+            "revision": edit.revision,
+            "settings": edit.settings,
+            "loosens": loosened,
+        }),
+        // The new and old figure of each change, so the owner signs the numbers themselves.
+        sentence: format!(
+            "Orbit's watchdog will protect less: {}. Signing this lets it go ahead.",
+            crate::watchdog_settings::loosenings_with_figures(before, &edit.settings).join(", ")
+        ),
+        call_again: "apply_watchdog_settings with the same edit",
+        no_common_owner: NO_COMMON_OWNER,
+        via_reference: false,
+    }
+}
+
+/// Clearing one failed attempt from the owner's Activity: the owner signs exactly this attempt.
+pub(crate) fn clear_failed_operation_ask(
+    settings: &crate::settings::Settings,
+    row: &crate::indexer::store::OperationRow,
+) -> OwnerSignedStep {
+    let configured = settings.machines.contains_key(&row.machine);
+    let what = row
+        .reason
+        .clone()
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| "it didn't go through".into());
+    let when = chrono::DateTime::from_timestamp(row.updated_unix, 0)
+        .map(|d| d.format("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_default();
+    OwnerSignedStep {
+        step: Step::ClearFailedOperation,
+        safes: if configured {
+            vec![row.machine.clone()]
+        } else {
+            configured_safes(settings)
+        },
+        facts: json!({
+            "operation_id": row.id,
+            "status": row.status,
+            "kind": row.kind,
+            "updated_unix": row.updated_unix,
+            "what_failed": what,
+        }),
+        sentence: format!(
+            "Clear this attempt from your Activity: {} ({}), {when}: {what}. It stays in your history as cleared by you.",
+            row.kind, row.status
+        ),
+        call_again: "clear_failed_operation with the same operation_id",
+        no_common_owner: NO_COMMON_OWNER,
+        via_reference: false,
+    }
+}
+
+/// Setting aside exactly the agent wallets saved here, signed by one wallet controlling every Safe.
+pub(crate) fn set_aside_wallets_ask(settings: &crate::settings::Settings) -> OwnerSignedStep {
+    let wallets: Vec<String> = ["operator", "guardian"]
+        .iter()
+        .filter_map(|role| {
+            crate::settings::keystore_recorded_address(
+                &settings
+                    .state_dir()
+                    .join("keystore")
+                    .join(format!("{role}.json")),
+            )
+            .map(|a| format!("{role}:{}", a.to_checksum(None)))
+        })
+        .collect();
+    OwnerSignedStep {
+        step: Step::SetAsideWallets,
+        safes: configured_safes(settings),
+        facts: json!({"wallets": wallets}),
+        sentence: "Orbit will set aside the agent wallets saved on this computer that it cannot unlock and that were never used, so setup can start fresh.".into(),
+        call_again: "owner_signed_step with step set_aside_wallets",
+        no_common_owner: NO_COMMON_OWNER,
+        via_reference: false,
+    }
 }
 
 /// `owner_signed_step`: the owner-page steps that need a Safe owner's
@@ -939,37 +1048,7 @@ impl Service {
             .ok_or_else(not_clearable)?;
         // Class A: clearing hides a refusal from Activity and can free a plan
         // quote, so the owner signs exactly this attempt.
-        let configured = self.settings().machines.contains_key(&row.machine);
-        let what = row
-            .reason
-            .clone()
-            .filter(|r| !r.is_empty())
-            .unwrap_or_else(|| "it didn't go through".into());
-        let when = chrono::DateTime::from_timestamp(row.updated_unix, 0)
-            .map(|d| d.format("%Y-%m-%d %H:%M UTC").to_string())
-            .unwrap_or_default();
-        let ask = OwnerSignedStep {
-            step: Step::ClearFailedOperation,
-            safes: if configured {
-                vec![row.machine.clone()]
-            } else {
-                configured_safes(&self.settings())
-            },
-            facts: json!({
-                "operation_id": row.id,
-                "status": row.status,
-                "kind": row.kind,
-                "updated_unix": row.updated_unix,
-                "what_failed": what,
-            }),
-            sentence: format!(
-                "Clear this attempt from your Activity: {} ({}), {when}: {what}. It stays in your history as cleared by you.",
-                row.kind, row.status
-            ),
-            call_again: "clear_failed_operation with the same operation_id",
-            no_common_owner: NO_COMMON_OWNER,
-            via_reference: false,
-        };
+        let ask = clear_failed_operation_ask(&self.settings(), &row);
         let answer = OwnerAnswer {
             confirm: args.confirm.as_deref(),
             signature: args.signature.as_deref(),
@@ -1174,28 +1253,7 @@ impl Service {
         &self,
         args: &OwnerSignedStepArgs,
     ) -> Result<CallToolResult, McpError> {
-        let settings = self.settings();
-        let wallets: Vec<String> = ["operator", "guardian"]
-            .iter()
-            .filter_map(|role| {
-                crate::settings::keystore_recorded_address(
-                    &settings
-                        .state_dir()
-                        .join("keystore")
-                        .join(format!("{role}.json")),
-                )
-                .map(|a| format!("{role}:{}", a.to_checksum(None)))
-            })
-            .collect();
-        let ask = OwnerSignedStep {
-            step: Step::SetAsideWallets,
-            safes: configured_safes(&settings),
-            facts: json!({"wallets": wallets}),
-            sentence: "Orbit will set aside the agent wallets saved on this computer that it cannot unlock and that were never used, so setup can start fresh.".into(),
-            call_again: "owner_signed_step with step set_aside_wallets",
-            no_common_owner: NO_COMMON_OWNER,
-            via_reference: false,
-        };
+        let ask = set_aside_wallets_ask(&self.settings());
         if let Some(asked) = self
             .owner_signed_gate("set_aside_unused_wallets", &ask, &Self::chat_answer(args))
             .await?

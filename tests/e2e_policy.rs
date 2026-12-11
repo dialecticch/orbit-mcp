@@ -564,7 +564,16 @@ mandate_path = "{mandate}"
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 200, "{:?}", r.text().await);
+    // DIA-3418: the owner token alone never approves; the approval then runs the function the
+    // route runs once the owner's signature passes (covered in tests/owner_endpoint.rs).
+    assert_eq!(r.status(), 403, "{:?}", r.text().await);
+    pipeline::run_confirmed(
+        &ctx,
+        &pending_id,
+        &pipeline::ReviewResolution::owner_page("approved"),
+    )
+    .await
+    .expect("the approved action runs");
     let row = indexer
         .lock()
         .unwrap()

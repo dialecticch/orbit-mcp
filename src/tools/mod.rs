@@ -10,6 +10,9 @@ mod bridge_refresh;
 pub mod diagnostic;
 #[cfg(feature = "write")]
 mod owner_chat_steps;
+/// DIA-3418: the owner page's signed steps (the same verifier as chat's class-A steps).
+#[cfg(feature = "write")]
+pub(crate) use owner_chat_steps::page as owner_page_steps;
 #[cfg(all(test, feature = "write"))]
 mod owner_chat_steps_tests;
 pub mod promote;

@@ -29,6 +29,7 @@ pub mod needs_you;
 #[cfg(feature = "write")]
 pub mod onchain_pause;
 pub(crate) mod owner_pin_gate;
+pub mod owner_signed;
 mod page;
 /// Pending changes from local records.
 pub mod pending_changes;
@@ -307,6 +308,10 @@ async fn guard_layer(
             Json(body),
         )
             .into_response();
+    }
+    // DIA-3418: the token alone never runs an owner-signed route.
+    if let Exposure::OwnerSigned(scope) = exposure {
+        return owner_signed::enforce(state, scope, request, next).await;
     }
     next.run(request).await
 }
@@ -5135,6 +5140,10 @@ pub enum Exposure {
     /// the handler), or is the narrow read that signing flow needs. What it discloses without a token
     /// is the proposed mandate's contents.
     SignatureGated,
+    /// DIA-3418: the bearer token and a Safe owner's wallet signature for exactly this request
+    /// (`owner_signed`), checked before the handler runs. The token alone shows nothing about who is
+    /// asking; a token-only request is refused with 403 `owner_signature_required`.
+    OwnerSigned(owner_signed::Scope),
 }
 
 /// The route registry. `router` builds from this table and `mount` panics on an undeclared entry, so
@@ -5175,19 +5184,42 @@ pub const ROUTES: &[(&str, &str, Exposure)] = &[
         Exposure::TokenGated,
     ),
     ("GET", "/api/settings/rpcs", Exposure::TokenGated),
-    ("POST", "/api/settings/rpcs", Exposure::TokenGated),
+    // DIA-3418: a changed connection list on a network with a Safe needs the owner's signature.
+    (
+        "POST",
+        "/api/settings/rpcs",
+        Exposure::OwnerSigned(owner_signed::Scope::Always),
+    ),
     ("GET", "/api/settings/safe-service", Exposure::TokenGated),
-    ("POST", "/api/settings/safe-service", Exposure::TokenGated),
+    (
+        "POST",
+        "/api/settings/safe-service",
+        Exposure::OwnerSigned(owner_signed::Scope::Always),
+    ),
     ("GET", "/api/settings/watchdog", Exposure::TokenGated),
-    ("POST", "/api/settings/watchdog", Exposure::TokenGated),
+    // DIA-3418: only a loosening needs the owner's signature; tightening stays one click.
+    (
+        "POST",
+        "/api/settings/watchdog",
+        Exposure::OwnerSigned(owner_signed::Scope::Always),
+    ),
     ("GET", "/api/recovery/status", Exposure::TokenGated),
-    ("POST", "/api/recovery/download", Exposure::TokenGated),
-    ("POST", "/api/recovery/acknowledge", Exposure::TokenGated),
+    (
+        "POST",
+        "/api/recovery/download",
+        Exposure::OwnerSigned(owner_signed::Scope::Always),
+    ),
+    // DIA-3545: "I saved it" with the download's own code stays one click; without it, the owner signs.
+    (
+        "POST",
+        "/api/recovery/acknowledge",
+        Exposure::OwnerSigned(owner_signed::Scope::UnlessBackupCode),
+    ),
     ("GET", "/api/pending", Exposure::TokenGated),
     (
         "POST",
         "/api/confirmations/{id}/approve",
-        Exposure::TokenGated,
+        Exposure::OwnerSigned(owner_signed::Scope::Always),
     ),
     (
         "POST",
@@ -5208,7 +5240,11 @@ pub const ROUTES: &[(&str, &str, Exposure)] = &[
         "/api/global-mandate/deactivate",
         Exposure::SignatureGated,
     ),
-    ("POST", "/api/breaker/{machine}/reset", Exposure::TokenGated),
+    (
+        "POST",
+        "/api/breaker/{machine}/reset",
+        Exposure::OwnerSigned(owner_signed::Scope::Always),
+    ),
     // The wizard's rail. The path is contract (`envelope::PATH`). Token-gated like every other
     // privileged read: the rail discloses the operator's address, the Safe under construction and the
     // reader's own receipts.
@@ -5231,14 +5267,19 @@ pub const ROUTES: &[(&str, &str, Exposure)] = &[
     (
         "POST",
         "/api/onboarding/set-aside-wallets",
-        Exposure::TokenGated,
+        Exposure::OwnerSigned(owner_signed::Scope::Always),
     ),
     // The owner's module-wait choice. Owner token and same origin.
     #[cfg(feature = "write")]
     ("POST", crate::setup::cooldowns::ROUTE, Exposure::TokenGated),
     // The owner approves the spending plan. Owner token and same origin; never an agent tool.
     #[cfg(feature = "write")]
-    ("POST", FUNDING_PLAN_APPROVE, Exposure::TokenGated),
+    // DIA-3418: outside first setup (one combined signature) the plan alone needs the owner's signature.
+    (
+        "POST",
+        FUNDING_PLAN_APPROVE,
+        Exposure::OwnerSigned(owner_signed::Scope::Always),
+    ),
     // The owner confirms the Base gas top-up amount shown when adding a network. Owner token and same
     // origin; never an agent tool.
     #[cfg(feature = "write")]
@@ -5269,7 +5310,12 @@ pub const ROUTES: &[(&str, &str, Exposure)] = &[
     // The owner's own update step. Installing a chosen version or going back is refused to the
     // agent's `self_update` tool (owner token and same origin).
     ("GET", SELF_UPDATE_ROUTE, Exposure::TokenGated),
-    ("POST", SELF_UPDATE_ROUTE, Exposure::TokenGated),
+    // DIA-3418: going back needs the owner's signature; moving forward stays one click.
+    (
+        "POST",
+        SELF_UPDATE_ROUTE,
+        Exposure::OwnerSigned(owner_signed::Scope::Always),
+    ),
     // The agent's running/paused state and the owner's Pause (owner token and same origin). The same
     // flag as `set_execution_paused`.
     #[cfg(feature = "write")]
@@ -5284,7 +5330,11 @@ pub const ROUTES: &[(&str, &str, Exposure)] = &[
     #[cfg(feature = "write")]
     ("GET", portal_routes::ACTIVITY_ROUTE, Exposure::TokenGated),
     #[cfg(feature = "write")]
-    ("POST", portal_routes::DISMISS_ROUTE, Exposure::TokenGated),
+    (
+        "POST",
+        portal_routes::DISMISS_ROUTE,
+        Exposure::OwnerSigned(owner_signed::Scope::Always),
+    ),
     // The Rules and Billing pages' reads.
     #[cfg(feature = "write")]
     ("GET", portal_routes::RULES_ROUTE, Exposure::TokenGated),
@@ -5308,6 +5358,8 @@ pub const ROUTES: &[(&str, &str, Exposure)] = &[
     ("GET", onchain_pause::ROUTE, Exposure::TokenGated),
     #[cfg(feature = "write")]
     ("POST", onchain_pause::ROUTE, Exposure::TokenGated),
+    // DIA-3418: the question for one owner-signed request (nothing changes).
+    ("POST", owner_signed::BEGIN_ROUTE, Exposure::TokenGated),
 ];
 
 /// The owner's update route (Settings, Wallet, Orbit version).
@@ -5538,7 +5590,7 @@ fn mount(r: Router<AppState>, method: &str, path: &str) -> Router<AppState> {
         ("POST", portal_routes::DISMISS_ROUTE) => r.route(
             path,
             post(portal_routes::dismiss_post)
-                .layer(axum::extract::DefaultBodyLimit::max(1024))
+                .layer(axum::extract::DefaultBodyLimit::max(8192))
                 .layer(axum::middleware::from_fn(console_no_store)),
         ),
         #[cfg(feature = "write")]
@@ -5551,6 +5603,14 @@ fn mount(r: Router<AppState>, method: &str, path: &str) -> Router<AppState> {
             path,
             post(onchain_pause::onchain_post)
                 .layer(axum::extract::DefaultBodyLimit::max(256))
+                .layer(axum::middleware::from_fn(console_no_store)),
+        ),
+        ("POST", owner_signed::BEGIN_ROUTE) => r.route(
+            path,
+            post(owner_signed::begin)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    owner_signed::MAX_BODY + 4096,
+                ))
                 .layer(axum::middleware::from_fn(console_no_store)),
         ),
         _ => panic!("route {method} {path} is in ROUTES but has no handler in mount()"),
@@ -7914,7 +7974,7 @@ mod origin_guard_tests {
             let r = portal_routes::dismiss_post(
                 State(test_app_state(&ctx)),
                 headers(origin),
-                Ok(Json(portal_routes::DismissBody { id: "op".into() })),
+                Ok(Json(serde_json::json!({"id": "op"}))),
             )
             .await;
             assert_eq!(r.status(), StatusCode::FORBIDDEN, "dismiss {origin:?}");
@@ -7932,7 +7992,7 @@ mod origin_guard_tests {
         let r = portal_routes::dismiss_post(
             State(test_app_state(&ctx)),
             headers(Some("http://127.0.0.1:7777")),
-            Ok(Json(portal_routes::DismissBody { id: "op".into() })),
+            Ok(Json(serde_json::json!({"id": "op"}))),
         )
         .await;
         assert_ne!(r.status(), StatusCode::FORBIDDEN);

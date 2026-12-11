@@ -55,6 +55,14 @@ pub enum Step {
     SetupApproval,
     /// Emptying the guardian's gas while protection is on: the guardian can no longer pause.
     GuardianGasReturn,
+    /// Approving one review item from the owner page (any review, not only one above the limits).
+    ReviewApproval,
+    /// Downloading the recovery backup from the owner page: it holds the agent's keys.
+    RecoveryDownload,
+    /// Saying on the owner page that the recovery backup was saved, without the download's own code.
+    RecoveryAcknowledge,
+    /// Changing the Safe service settings (its address or API key) from the owner page.
+    SafeServiceChange,
 }
 
 impl Step {
@@ -72,6 +80,10 @@ impl Step {
             Self::ClearFailedOperation => "clear-failed-operation",
             Self::SetupApproval => "setup-approval",
             Self::GuardianGasReturn => "guardian-gas-return",
+            Self::ReviewApproval => "review-approval",
+            Self::RecoveryDownload => "recovery-download",
+            Self::RecoveryAcknowledge => "recovery-acknowledge",
+            Self::SafeServiceChange => "safe-service-change",
         }
     }
 }

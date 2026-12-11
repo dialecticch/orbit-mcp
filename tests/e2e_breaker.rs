@@ -695,20 +695,8 @@ kyber = 2
     assert_eq!(trips.len(), 1, "trip report on the owner page: {pending}");
     assert!(trips[0]["human"].as_str().unwrap().contains("TRIPPED"));
 
-    let reset: serde_json::Value = http
-        .post(format!(
-            "http://127.0.0.1:{port}/api/breaker/{machine}/reset"
-        ))
-        .bearer_auth(token.trim())
-        .header("content-type", "application/json")
-        .body("{}")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(reset["reset"], true, "{reset}");
+    let reset = owner_reset(&http, port, token.trim(), &ctx, machine).await;
+    assert!(reset, "the owner reset clears the trip");
 
     // Post-reset: outbound swaps work again (window forgiven).
     let out = run_swap(
@@ -795,20 +783,8 @@ kyber = 2
     assert!(status.owner_reset_required);
 
     // Owner reset clears even the escalated trip.
-    let reset: serde_json::Value = http
-        .post(format!(
-            "http://127.0.0.1:{port}/api/breaker/{machine}/reset"
-        ))
-        .bearer_auth(token.trim())
-        .header("content-type", "application/json")
-        .body("{}")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(reset["reset"], true);
+    let reset = owner_reset(&http, port, token.trim(), &ctx, machine).await;
+    assert!(reset, "the owner reset clears the escalated trip");
     let status = pipeline::breaker_for(
         &ctx,
         machine,
@@ -823,4 +799,33 @@ kyber = 2
     println!(
         "breaker E2E complete: trip → deny(with evidence) → exit allowed → owner reset → escalated re-trip → owner reset"
     );
+}
+
+/// DIA-3418: the page's reset needs the owner's wallet signature, which this hand-built fork context
+/// cannot check (no tool substrate). The token alone is refused; the reset then runs the function the
+/// route runs once the signature passes (covered end to end in tests/owner_endpoint.rs).
+async fn owner_reset(
+    http: &reqwest::Client,
+    port: u16,
+    token: &str,
+    ctx: &orbit_mcp::pipeline::PipelineCtx,
+    machine: &str,
+) -> bool {
+    let r = http
+        .post(format!(
+            "http://127.0.0.1:{port}/api/breaker/{machine}/reset"
+        ))
+        .bearer_auth(token)
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status(),
+        403,
+        "the owner token alone never clears the breaker"
+    );
+    orbit_mcp::pipeline::breaker::owner_reset(&ctx.indexer, machine, chrono::Utc::now().timestamp())
+        .unwrap()
 }

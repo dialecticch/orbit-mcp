@@ -11,6 +11,9 @@ const ROOTFILE_FIXTURE: &str = concat!(
 
 use std::sync::{Arc, Mutex};
 
+#[path = "support/owner_sign.rs"]
+mod owner_sign;
+
 use orbit_mcp::{
     indexer::{IndexerStore, MandateProposal, PendingConfirmation},
     owner,
@@ -281,6 +284,24 @@ async fn boot_with_rpc(
     dir: &std::path::Path,
     rpc: &str,
 ) -> (u16, String, Arc<Mutex<IndexerStore>>, PipelineCtx) {
+    boot_with(dir, rpc, &[alloy::primitives::Address::repeat_byte(0x77)]).await
+}
+
+/// DIA-3418: a page whose demo Safe the test owner controls, so an owner-signed route can be
+/// confirmed with a real owner signature.
+async fn boot_with_owner(
+    dir: &std::path::Path,
+) -> (u16, String, Arc<Mutex<IndexerStore>>, PipelineCtx) {
+    let owners = vec![owner_sign::owner()];
+    let rpc = owner_sign::owners_rpc(owners.clone()).await;
+    boot_with(dir, &rpc, &owners).await
+}
+
+async fn boot_with(
+    dir: &std::path::Path,
+    rpc: &str,
+    owners: &[alloy::primitives::Address],
+) -> (u16, String, Arc<Mutex<IndexerStore>>, PipelineCtx) {
     let toml = format!(
         r#"
 [mcp]
@@ -318,7 +339,7 @@ mandate_path = "{mandate}"
     let pin = orbit_mcp::onboard::owner_pin::OwnerPin::new(
         1,
         alloy::primitives::Address::with_last_byte(1),
-        &[alloy::primitives::Address::repeat_byte(0x77)],
+        owners,
         1,
         orbit_mcp::onboard::owner_pin::PinSource::SetupBatch,
     )
@@ -429,8 +450,9 @@ async fn recovery_download_requires_a_fresh_user_acknowledgement() {
         )
         .unwrap();
     }
-    let (port, token, _, _) = boot(dir.path()).await;
+    let (port, token, _, _) = boot_with_owner(dir.path()).await;
     let client = reqwest::Client::new();
+    let origin = format!("http://127.0.0.1:{port}");
     let base = format!("http://127.0.0.1:{port}/api/recovery");
     assert_eq!(
         client
@@ -458,10 +480,28 @@ async fn recovery_download_requires_a_fresh_user_acknowledgement() {
             .status(),
         401
     );
+    // DIA-3545: a code that names no download is the handler's refusal; nothing is saved.
     assert_eq!(ack("unknown", true).send().await.unwrap().status(), 422);
+    // DIA-3418: the owner token alone never releases the keys, and no backup is prepared.
+    let token_only = client
+        .post(format!("{base}/download"))
+        .bearer_auth(token.trim())
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(token_only.status(), 403);
+    assert_eq!(
+        token_only.json::<serde_json::Value>().await.unwrap()["code"],
+        "owner_signature_required"
+    );
+    assert!(!dir.path().join("recovery-delivery.json").exists());
+    let proof = owner_sign::header(&client, &origin, &token, "/api/recovery/download", "{}").await;
     let response = client
         .post(format!("{base}/download"))
         .bearer_auth(token.trim())
+        .header(owner_sign::HEADER, &proof)
         .header("content-type", "application/json")
         .body("{}")
         .send()
@@ -513,9 +553,96 @@ async fn recovery_download_requires_a_fresh_user_acknowledgement() {
             .bearer_auth(token.trim())
             .json(&serde_json::json!({"delivery_revision":revision,"saved_by_user":saved}))
     };
-    assert_eq!(resume(false).send().await.unwrap().status(), 400);
-    assert_eq!(resume(true).send().await.unwrap().status(), 200);
+    // DIA-3545: without the download's own code, the token alone can't say the backup was saved.
+    let without_code = resume(true).send().await.unwrap();
+    assert_eq!(without_code.status(), 403);
+    assert_eq!(
+        without_code.json::<serde_json::Value>().await.unwrap()["code"],
+        "owner_signature_required"
+    );
+    assert_eq!(
+        orbit_mcp::recovery::status(dir.path())["saved_by_user"],
+        false
+    );
+    // The code right after the download stays one click: the token alone.
     assert_eq!(ack(&id, true).send().await.unwrap().status(), 200);
+    assert_eq!(
+        orbit_mcp::recovery::status(dir.path())["saved_by_user"],
+        true
+    );
+}
+
+/// DIA-3545: after a reload (no download code in the page), "I saved it" asks for the owner's
+/// signature, and with it the acknowledgement goes through.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_acknowledged_after_a_reload_needs_the_owner_signature() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, "[mcp]\n").unwrap();
+    for role in ["operator", "guardian"] {
+        orbit_mcp::keystore_wizard::provision(
+            &dir.path().join("keystore"),
+            orbit_mcp::keystore_wizard::parse_role(Some(role)).unwrap(),
+            None,
+            &config,
+            1,
+        )
+        .unwrap();
+    }
+    let (port, token, _, _) = boot_with_owner(dir.path()).await;
+    let client = reqwest::Client::new();
+    let origin = format!("http://127.0.0.1:{port}");
+    let proof = owner_sign::header(&client, &origin, &token, "/api/recovery/download", "{}").await;
+    let response = client
+        .post(format!("{origin}/api/recovery/download"))
+        .bearer_auth(token.trim())
+        .header(owner_sign::HEADER, &proof)
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let status: serde_json::Value = client
+        .get(format!("{origin}/api/recovery/status"))
+        .bearer_auth(token.trim())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let revision = status["delivery_revision"].as_str().unwrap();
+    let body =
+        serde_json::json!({"delivery_revision": revision, "saved_by_user": true}).to_string();
+    let send = |proof: Option<String>| {
+        let mut r = client
+            .post(format!("{origin}/api/recovery/acknowledge"))
+            .bearer_auth(token.trim())
+            .header("content-type", "application/json")
+            .body(body.clone());
+        if let Some(p) = proof {
+            r = r.header(owner_sign::HEADER, p);
+        }
+        r.send()
+    };
+    assert_eq!(send(None).await.unwrap().status(), 403);
+    // An empty code is no code.
+    let empty = client
+        .post(format!("{origin}/api/recovery/acknowledge"))
+        .bearer_auth(token.trim())
+        .json(&serde_json::json!({"download_id": " ", "saved_by_user": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty.status(), 403);
+    assert_eq!(
+        orbit_mcp::recovery::status(dir.path())["saved_by_user"],
+        false
+    );
+    let proof =
+        owner_sign::header(&client, &origin, &token, "/api/recovery/acknowledge", &body).await;
+    assert_eq!(send(Some(proof)).await.unwrap().status(), 200);
     assert_eq!(
         orbit_mcp::recovery::status(dir.path())["saved_by_user"],
         true
@@ -1225,7 +1352,7 @@ async fn route_exposure_is_declared_and_enforced() {
         let status = r.status();
         let body: serde_json::Value = r.json().await.unwrap_or_default();
         match exposure {
-            owner::Exposure::TokenGated => {
+            owner::Exposure::TokenGated | owner::Exposure::OwnerSigned(_) => {
                 assert_eq!(status, 401, "{method} {path} must 401 without the token");
                 // The access-code step shows `message`, so its 401 also says what
                 // to do; the error is the same.
@@ -2169,7 +2296,7 @@ async fn owner_utf8_and_private_add_chain_context_contract() {
 #[tokio::test(flavor = "multi_thread")]
 async fn owner_safe_service_key_settings_are_private_guarded_and_revision_bound() {
     let dir = tempfile::tempdir().unwrap();
-    let (port, token, _, _) = boot(dir.path()).await;
+    let (port, token, _, _) = boot_with_owner(dir.path()).await;
     let client = reqwest::Client::new();
     let origin = format!("http://127.0.0.1:{port}");
     let url = format!("{origin}/api/settings/safe-service");
@@ -2205,6 +2332,7 @@ async fn owner_safe_service_key_settings_are_private_guarded_and_revision_bound(
         assert_eq!(res.status(), 403);
         assert_eq!(res.headers()["cache-control"], "no-store");
     }
+    // DIA-3418: the same origin and the token alone save nothing.
     let res = client
         .post(&url)
         .bearer_auth(token.trim())
@@ -2213,6 +2341,14 @@ async fn owner_safe_service_key_settings_are_private_guarded_and_revision_bound(
         .send()
         .await
         .unwrap();
+    assert_eq!(res.status(), 403);
+    assert_eq!(
+        res.json::<serde_json::Value>().await.unwrap()["code"],
+        "owner_signature_required"
+    );
+    assert!(!dir.path().join("safe-service").exists());
+    let path = "/api/settings/safe-service";
+    let res = owner_sign::post_as_owner(&client, &origin, &token, path, &payload.to_string()).await;
     assert_eq!(res.status(), 200);
     assert_eq!(res.headers()["cache-control"], "no-store");
     let body = res.text().await.unwrap();
@@ -2221,14 +2357,8 @@ async fn owner_safe_service_key_settings_are_private_guarded_and_revision_bound(
     let saved: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(saved["configured"], true);
     assert_eq!(saved["verification"], "not_checked");
-    let stale = client
-        .post(&url)
-        .bearer_auth(token.trim())
-        .header("origin", &origin)
-        .json(&payload)
-        .send()
-        .await
-        .unwrap();
+    let stale =
+        owner_sign::post_as_owner(&client, &origin, &token, path, &payload.to_string()).await;
     assert_eq!(stale.status(), 422);
     assert_eq!(stale.headers()["cache-control"], "no-store");
     for body in ["{".to_string(), "x".repeat(8193)] {
@@ -2245,14 +2375,8 @@ async fn owner_safe_service_key_settings_are_private_guarded_and_revision_bound(
         assert_eq!(res.headers()["cache-control"], "no-store");
         assert!(!res.text().await.unwrap().contains("DISPOSABLE"));
     }
-    let removed = client
-        .post(&url)
-        .bearer_auth(token.trim())
-        .header("origin", &origin)
-        .json(&serde_json::json!({"action":"remove","revision":saved["revision"]}))
-        .send()
-        .await
-        .unwrap();
+    let remove = serde_json::json!({"action":"remove","revision":saved["revision"]}).to_string();
+    let removed = owner_sign::post_as_owner(&client, &origin, &token, path, &remove).await;
     assert_eq!(removed.status(), 200);
     let removed: serde_json::Value = removed.json().await.unwrap();
     assert_eq!(removed["configured"], false);
@@ -2267,7 +2391,7 @@ async fn owner_safe_service_key_settings_are_private_guarded_and_revision_bound(
 #[tokio::test(flavor = "multi_thread")]
 async fn owner_watchdog_settings_require_exact_scope_origin_and_revision() {
     let dir = tempfile::tempdir().unwrap();
-    let (port, token, _, ctx) = boot(dir.path()).await;
+    let (port, token, _, ctx) = boot_with_owner(dir.path()).await;
     let origin = format!("http://127.0.0.1:{port}");
     let url = format!("{origin}/api/settings/watchdog");
     let query =
@@ -2324,27 +2448,37 @@ async fn owner_watchdog_settings_require_exact_scope_origin_and_revision() {
         .unwrap();
     assert_eq!(r.status(), 403);
     assert_eq!(r.headers()["cache-control"], "no-store");
+    // DIA-3418: the owner's signature when this change protects less; none when it doesn't.
     let post = |value: serde_json::Value| {
-        client
-            .post(&url)
-            .bearer_auth(token.trim())
-            .header("origin", &origin)
-            .json(&value)
+        let (client, origin, token) = (client.clone(), origin.clone(), token.clone());
+        async move {
+            owner_sign::post_as_owner(
+                &client,
+                &origin,
+                &token,
+                "/api/settings/watchdog",
+                &value.to_string(),
+            )
+            .await
+        }
     };
     let mut wrong = payload.clone();
     wrong["identity"]["expected_chain_id"] = serde_json::json!(8453);
-    assert_eq!(post(wrong).send().await.unwrap().status(), 422);
+    assert_eq!(post(wrong).await.status(), 422);
     assert_eq!(orbit_mcp::watchdog_config::read(&path).unwrap(), bytes);
-    let r = post(payload.clone()).send().await.unwrap();
+    let r = post(payload.clone()).await;
     assert_eq!(r.status(), 200);
     assert_eq!(r.headers()["cache-control"], "no-store");
     let body = r.text().await.unwrap();
-    assert!(!body.contains("http://127.0.0.1:1"));
+    assert!(
+        !body.contains("127.0.0.1"),
+        "the connection never leaks: {body}"
+    );
     assert!(!body.contains("guardian.json"));
     let value: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(value["settings"]["poll_interval_s"], 5);
     assert_eq!(value["healthy"], false);
-    assert_eq!(post(payload).send().await.unwrap().status(), 422);
+    assert_eq!(post(payload).await.status(), 422);
     let r = client
         .post(&url)
         .bearer_auth(token.trim())
@@ -2720,7 +2854,7 @@ async fn a_loss_check_hold_is_listed_and_the_owner_reset_lifts_only_the_holds() 
     use orbit_mcp::indexer::BleedObsRow;
     use serde_json::{Value, json};
     let dir = tempfile::tempdir().unwrap();
-    let (port, token, indexer, _) = boot(dir.path()).await;
+    let (port, token, indexer, _) = boot_with_owner(dir.path()).await;
     let base = format!("http://127.0.0.1:{port}");
     let client = reqwest::Client::new();
     let pending = || async {
@@ -2733,14 +2867,7 @@ async fn a_loss_check_hold_is_listed_and_the_owner_reset_lifts_only_the_holds() 
         r.json::<Value>().await.unwrap()
     };
     let reset = || async {
-        client
-            .post(format!("{base}/api/breaker/demo/reset"))
-            .bearer_auth(token.trim())
-            .header("content-type", "application/json")
-            .body("{}")
-            .send()
-            .await
-            .unwrap()
+        owner_sign::post_as_owner(&client, &base, &token, "/api/breaker/demo/reset", "{}").await
     };
     assert!(
         pending().await["breaker_holds"]
@@ -2791,6 +2918,17 @@ async fn a_loss_check_hold_is_listed_and_the_owner_reset_lifts_only_the_holds() 
         .await
         .unwrap();
     assert_eq!(r.status(), 401);
+    // DIA-3418: the token alone does not lift it either.
+    let r = client
+        .post(format!("{base}/api/breaker/demo/reset"))
+        .bearer_auth(token.trim())
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    assert_eq!(pending().await["breaker_holds"][0]["positions"], 2);
     assert_eq!(reset().await.status(), 200);
     assert!(
         pending().await["breaker_holds"]
@@ -3039,5 +3177,225 @@ async fn hyperliquid_signer_reads_are_console_actions_with_the_console_guards() 
                 "{body}"
             );
         }
+    }
+}
+
+/// DIA-3418: the agent can read the owner token, so the token alone must not approve. An
+/// owner-signed request runs only with a Safe owner's signature over the question for exactly
+/// that request, once. Reject stays one click.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_token_alone_cannot_approve_and_a_signature_fits_one_request_once() {
+    let dir = tempfile::tempdir().unwrap();
+    // A wallet Orbit keeps here, which is also (wrongly) an owner of the Safe: it never counts.
+    let agent = alloy::signers::local::PrivateKeySigner::from_slice(&[0x33; 32]).unwrap();
+    std::fs::create_dir_all(dir.path().join("keystore")).unwrap();
+    std::fs::write(
+        dir.path().join("keystore/operator.json"),
+        serde_json::json!({"address": format!("{:x}", agent.address())}).to_string(),
+    )
+    .unwrap();
+    let owners = vec![owner_sign::owner(), agent.address()];
+    let rpc = owner_sign::owners_rpc(owners.clone()).await;
+    let (port, token, indexer, _) = boot_with(dir.path(), &rpc, &owners).await;
+    let base = format!("http://127.0.0.1:{port}");
+    let client = reqwest::Client::new();
+    let now = chrono::Utc::now().timestamp();
+    for id in ["p_a", "p_b"] {
+        indexer
+            .lock()
+            .unwrap()
+            .insert_pending(&PendingConfirmation {
+                id: id.into(),
+                machine: "demo".into(),
+                call_spec_json: r#"{"kind":"manage_position","mgmt_action":"aavev3.supply.USDC","mgmt_params":{"amount":"400000000"},"acct_action":null}"#.into(),
+                summary_json: "{}".into(),
+                sim_json: "{}".into(),
+                reason: "above review line".into(),
+                initiator: "agent".into(),
+                created_unix: now,
+                expires_unix: now + 3600,
+                status: "pending".into(),
+                result_json: None,
+                mode: "explicit_approval".into(),
+                resolve_after: None,
+                target: "mainnet".into(),
+            })
+            .unwrap();
+    }
+    let status_of = |id: &str| {
+        indexer
+            .lock()
+            .unwrap()
+            .get_pending(id)
+            .unwrap()
+            .unwrap()
+            .status
+    };
+    let approve = |id: &str, body: &str, proof: Option<String>| {
+        let mut r = client
+            .post(format!("{base}/api/confirmations/{id}/approve"))
+            .bearer_auth(token.trim())
+            .header("content-type", "application/json")
+            .body(body.to_string());
+        if let Some(p) = proof {
+            r = r.header(owner_sign::HEADER, p);
+        }
+        r.send()
+    };
+    let code = |r: reqwest::Response| async move {
+        let status = r.status().as_u16();
+        let body: serde_json::Value = r.json().await.unwrap_or_default();
+        (
+            status,
+            body["code"].as_str().unwrap_or_default().to_string(),
+        )
+    };
+    let path = |id: &str| format!("/api/confirmations/{id}/approve");
+
+    // The token alone: refused before the handler, nothing changes.
+    let r = approve("p_a", "{}", None).await.unwrap();
+    assert_eq!(code(r).await, (403, "owner_signature_required".to_string()));
+    assert_eq!(status_of("p_a"), "pending");
+
+    // The question names the one action in plain words, and the public signing link carries it.
+    let q = owner_sign::begin(&client, &base, &token, &path("p_a"), "{}")
+        .await
+        .unwrap();
+    let message = q["message_to_sign"].as_str().unwrap();
+    assert!(message.contains("Step: review-approval"), "{message}");
+    assert!(
+        message.contains("Approve one action on your Safe"),
+        "{message}"
+    );
+    assert!(
+        q["signing_link"].as_str().unwrap().contains("/sign#"),
+        "{q}"
+    );
+
+    // A wallet that does not control the Safe.
+    let stranger = alloy::signers::local::PrivateKeySigner::from_slice(&[0x22; 32]).unwrap();
+    let r = approve("p_a", "{}", Some(owner_sign::answer(&q, &stranger)))
+        .await
+        .unwrap();
+    assert_eq!(code(r).await, (403, "owner_signature_invalid".to_string()));
+    assert_eq!(status_of("p_a"), "pending");
+
+    // The agent's own wallet, even listed as an owner.
+    let r = approve("p_a", "{}", Some(owner_sign::answer(&q, &agent)))
+        .await
+        .unwrap();
+    assert_eq!(code(r).await, (403, "operator_signature".to_string()));
+    assert_eq!(status_of("p_a"), "pending");
+
+    // The owner's answer for one review never approves another.
+    let for_a = owner_sign::answer(&q, &owner_sign::owner_signer());
+    let r = approve("p_b", "{}", Some(for_a.clone())).await.unwrap();
+    assert_eq!(r.status(), 403);
+    assert_eq!(status_of("p_b"), "pending");
+    // Nor the same review with another body.
+    let r = approve("p_a", r#"{"x":1}"#, Some(for_a.clone()))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    assert_eq!(status_of("p_a"), "pending");
+
+    // Positive control: the owner's answer for exactly this request reaches the handler (which
+    // then runs the action; this offline fixture cannot, so the handler answers, not the gate).
+    let r = approve("p_a", "{}", Some(for_a.clone())).await.unwrap();
+    let (_, c) = code(r).await;
+    assert_ne!(c, "owner_signature_required");
+    assert_ne!(c, "owner_signature_invalid");
+    // A second use of that answer is refused (the question is used up, or the review is gone).
+    let r = approve("p_a", "{}", Some(for_a)).await.unwrap();
+    assert!(matches!(r.status().as_u16(), 403 | 409), "{}", r.status());
+
+    // Reject stays one click: it only reduces risk.
+    let r = client
+        .post(format!("{base}/api/confirmations/p_b/reject"))
+        .bearer_auth(token.trim())
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_ne!(status_of("p_b"), "pending");
+}
+
+/// DIA-3418: every POST is classified. A POST that runs on the token alone is one of the listed
+/// safer, neutral or separately signed actions; anything else is owner-signed, so a new route
+/// left off this list fails here until someone decides.
+#[test]
+fn every_post_is_owner_signed_unless_listed_as_token_only() {
+    const TOKEN_ONLY: &[&str] = &[
+        // Neutral: a name the page shows.
+        "/api/settings/safe/{machine}/label",
+        // Its own wallet signature over the wallets record, checked in the handler.
+        "/api/settings/safe/{machine}/wallets/confirm",
+        // Prepares Safe transactions the owner signs in the Safe app.
+        "/api/settings/module/{machine}",
+        // Safer: rejecting or objecting.
+        "/api/confirmations/{id}/reject",
+        "/api/proposals/{id}/reject",
+        // Setup steps the owner's own setup signature or file download covers.
+        "/api/onboarding/finalize",
+        "/api/onboarding/exported",
+        "/api/onboarding/protection-ack",
+        "/api/setup/module-cooldown",
+        "/api/onboarding/base-gas-top-up/confirm",
+        "/api/onboarding/setup-approval/question",
+        "/api/onboarding/setup-approval/approve",
+        // Billing: the access code, checkout (paid from the owner's wallet), renewal (signed).
+        "/api/owner/access-code",
+        "/api/owner/checkout",
+        "/api/owner/renewal-consent",
+        // Runs agent tools, which apply their own class-A gates.
+        "/api/console/{action}",
+        // Pause and resume: the agent can resume itself from chat, so gating the page adds nothing.
+        "/api/owner/agent",
+        "/api/owner/agent/onchain",
+        // The question for an owner-signed request; nothing changes.
+        "/api/owner-sign/begin",
+    ];
+    let mut unexpected = Vec::new();
+    for (method, path, exposure) in owner::ROUTES {
+        if *method != "POST" {
+            continue;
+        }
+        match exposure {
+            owner::Exposure::OwnerSigned(_) => {
+                assert!(
+                    !TOKEN_ONLY.contains(path),
+                    "{path} is listed as token-only but is owner-signed"
+                );
+            }
+            owner::Exposure::SignatureGated => {}
+            _ if TOKEN_ONLY.contains(path) => {}
+            _ => unexpected.push(*path),
+        }
+    }
+    assert!(
+        unexpected.is_empty(),
+        "POST routes that run on the token alone without a decision: {unexpected:?}"
+    );
+    for signed in [
+        "/api/confirmations/{id}/approve",
+        "/api/breaker/{machine}/reset",
+        "/api/recovery/download",
+        "/api/recovery/acknowledge",
+        "/api/settings/rpcs",
+        "/api/settings/safe-service",
+        "/api/settings/watchdog",
+        "/api/onboarding/set-aside-wallets",
+        "/api/onboarding/funding-plan/approve",
+        "/api/self-update",
+        "/api/owner/activity/dismiss",
+    ] {
+        assert!(
+            owner::ROUTES.iter().any(|(m, p, e)| *m == "POST"
+                && *p == signed
+                && matches!(e, owner::Exposure::OwnerSigned(_))),
+            "{signed} must need the owner's signature"
+        );
     }
 }
