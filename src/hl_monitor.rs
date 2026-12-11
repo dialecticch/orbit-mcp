@@ -129,12 +129,13 @@ pub struct Watch {
     pub dexes: BTreeSet<String>,
     /// The account's recent fills were read once to learn `dexes`.
     pub dexes_seeded: bool,
-    /// Module orders' ids, by execution key: only an order that matches its send exactly.
-    pub module_oids: BTreeMap<String, u64>,
-    /// Module sends no order matched (never re-asked): an order with their client id is foreign.
-    pub module_unmatched: BTreeSet<String>,
     /// Each module send's block time (ms), by execution key: no order before it is the send's.
     pub send_block_ms: BTreeMap<String, u64>,
+    /// The coin Hyperliquid names each asset by (read once).
+    pub coins: BTreeMap<u32, String>,
+    /// Rows the owner answered ("I placed these", or "Got it" on a notice): never judged again.
+    /// Watermarks only move past what someone judged.
+    pub answered: Vec<Foreign>,
     /// The open alert: orders and fills Orbit didn't send. Only the owner clears it.
     pub foreign: Vec<Foreign>,
     /// The alert engaged the stop on Orbit's key (it wasn't on before).
@@ -274,28 +275,31 @@ pub fn spot_coin(asset: u32) -> Option<String> {
     })
 }
 
+/// One order Orbit sent through the module: what it was, and the block time from which Hyperliquid
+/// could have placed it. Its client id is deterministic (`CLOID` and the asset and slot), so it
+/// only narrows the candidates: anyone holding a registered key can place an order with it.
 #[cfg(feature = "write")]
-/// A spot order Orbit sent without a client id (the HYPE buy and sale): what it was, and the block
-/// time from which Hyperliquid could have placed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SpotSend {
+pub struct SendClaim {
     pub coin: String,
     pub is_buy: bool,
+    pub cloid: u128,
     pub sz_wire: U256,
     pub limit_px_wire: U256,
     pub from_ms: u64,
 }
 
-#[cfg(feature = "write")]
 /// What Orbit itself sent on this account.
+#[cfg(feature = "write")]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Ours {
+    /// Stop-loss and take-profit order ids, from Orbit's own record of what it placed.
     pub oids: BTreeSet<u64>,
-    pub spot_sends: Vec<SpotSend>,
+    pub sends: Vec<SendClaim>,
 }
 
-#[cfg(feature = "write")]
 /// A Hyperliquid decimal string on the 8-decimal wire.
+#[cfg(feature = "write")]
 fn wire(text: Option<&str>) -> Option<U256> {
     crate::pipeline::core_perp::decimal_wire(text?).ok()
 }
@@ -306,59 +310,52 @@ fn side_is(row: &Value, is_buy: bool) -> bool {
 }
 
 #[cfg(feature = "write")]
-/// Whether the order `orderStatus` returned for a send's client id is that send: the same market,
-/// side, size and limit price, placed at or after the send's block. Anyone holding the key can
-/// reuse a client id, so the id alone never makes an order Orbit's.
-pub fn order_matches_send(order: &Value, send: &ModuleSend, coin: &str, block_ms: u64) -> bool {
-    order["coin"].as_str() == Some(coin)
-        && side_is(order, send.is_buy)
-        && wire(order["origSz"].as_str()) == Some(send.sz_wire)
-        && wire(order["limitPx"].as_str()) == Some(send.limit_px_wire)
-        && order["timestamp"].as_u64().is_some_and(|t| t >= block_ms)
+fn cloid_of(row: &Value) -> u128 {
+    row["cloid"]
+        .as_str()
+        .and_then(|c| c.strip_prefix("0x"))
+        .and_then(|h| u128::from_str_radix(h, 16).ok())
+        .unwrap_or(0)
 }
 
+/// The order ids Orbit's module sends claim: each send at most one, of its market, side and client
+/// id, placed from its block to the processing delay after it; an open order of exactly its size
+/// and limit price, or fills of one order adding up to no more than its size at its price or
+/// better. The earliest such order is the send's; any further one is foreign, and two placed at
+/// the same moment are both foreign (unclear). A client id alone is never proof.
 #[cfg(feature = "write")]
-fn no_client_id(row: &Value) -> bool {
-    row["cloid"].as_str().is_none_or(|c| {
-        c.strip_prefix("0x")
-            .and_then(|h| u128::from_str_radix(h, 16).ok())
-            == Some(0)
-    })
-}
-
-#[cfg(feature = "write")]
-/// The one order id each spot send without a client id can claim: its market and side, no client
-/// id, placed from its block to the processing delay after it, an open order of exactly its size
-/// and price, or fills that add up to no more than its size at its price or better. A send that
-/// two order ids fit claims neither: when the match is unclear, the order is foreign.
-fn spot_claims(
+pub fn claims(
     orders: &[Value],
     fills: &Value,
-    sends: &[SpotSend],
+    sends: &[SendClaim],
     window_ms: u64,
 ) -> BTreeSet<u64> {
     let mut claimed = BTreeSet::new();
     for send in sends {
-        let within = |t: Option<u64>| {
-            t.is_some_and(|t| t >= send.from_ms && t <= send.from_ms.saturating_add(window_ms))
-        };
+        let within = |t: u64| t >= send.from_ms && t <= send.from_ms.saturating_add(window_ms);
         let fits = |row: &Value| {
             row["coin"].as_str() == Some(send.coin.as_str())
                 && side_is(row, send.is_buy)
-                && no_client_id(row)
+                && cloid_of(row) == send.cloid
         };
-        let mut candidates: BTreeSet<u64> = orders
-            .iter()
-            .filter(|o| {
-                fits(o)
-                    && within(o["timestamp"].as_u64())
-                    && wire(o["origSz"].as_str()) == Some(send.sz_wire)
-                    && wire(o["limitPx"].as_str()) == Some(send.limit_px_wire)
-            })
-            .filter_map(|o| o["oid"].as_u64())
-            .collect();
-        let mut by_oid: BTreeMap<u64, Option<U256>> = BTreeMap::new();
-        for f in fills.as_array().into_iter().flatten() {
+        // order id -> placed at, for each candidate.
+        let mut candidates: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut spoiled: BTreeSet<u64> = BTreeSet::new();
+        for o in orders.iter().filter(|o| fits(o)) {
+            let (Some(oid), Some(t)) = (o["oid"].as_u64(), o["timestamp"].as_u64()) else {
+                continue;
+            };
+            if within(t)
+                && wire(o["origSz"].as_str()) == Some(send.sz_wire)
+                && wire(o["limitPx"].as_str()) == Some(send.limit_px_wire)
+            {
+                candidates.insert(oid, t);
+            } else {
+                spoiled.insert(oid);
+            }
+        }
+        let mut sums: BTreeMap<u64, (Option<U256>, u64)> = BTreeMap::new();
+        for f in fills.as_array().into_iter().flatten().filter(|f| fits(f)) {
             let Some(oid) = f["oid"].as_u64() else {
                 continue;
             };
@@ -369,22 +366,37 @@ fn spot_claims(
                     px >= send.limit_px_wire
                 }
             });
-            let ok = fits(f) && within(f["time"].as_u64()) && priced;
-            let entry = by_oid.entry(oid).or_insert(Some(U256::ZERO));
-            *entry = match (ok, *entry, wire(f["sz"].as_str())) {
+            let time = f["time"].as_u64();
+            let ok = priced && time.is_some_and(within);
+            let entry = sums.entry(oid).or_insert((Some(U256::ZERO), u64::MAX));
+            entry.0 = match (ok, entry.0, wire(f["sz"].as_str())) {
                 (true, Some(sum), Some(sz)) => sum.checked_add(sz),
                 _ => None,
             };
+            entry.1 = entry.1.min(time.unwrap_or(u64::MAX));
         }
-        candidates.extend(
-            by_oid
-                .into_iter()
-                .filter(|(_, sum)| sum.is_some_and(|s| !s.is_zero() && s <= send.sz_wire))
-                .map(|(oid, _)| oid),
-        );
-        candidates.retain(|o| !claimed.contains(o));
-        if candidates.len() == 1 {
-            claimed.extend(candidates);
+        for (oid, (sum, first)) in sums {
+            match sum {
+                Some(s) if !s.is_zero() && s <= send.sz_wire => {
+                    let t = candidates.get(&oid).copied().unwrap_or(first).min(first);
+                    candidates.insert(oid, t);
+                }
+                _ => {
+                    spoiled.insert(oid);
+                }
+            }
+        }
+        candidates.retain(|oid, _| !spoiled.contains(oid) && !claimed.contains(oid));
+        let Some(earliest) = candidates.values().min().copied() else {
+            continue;
+        };
+        let first: Vec<u64> = candidates
+            .iter()
+            .filter(|(_, t)| **t == earliest)
+            .map(|(o, _)| *o)
+            .collect();
+        if let [oid] = first.as_slice() {
+            claimed.insert(*oid);
         }
     }
     claimed
@@ -407,7 +419,7 @@ pub fn classify(
 ) -> Vec<Foreign> {
     let mut out = Vec::new();
     let mut mine = ours.oids.clone();
-    mine.extend(spot_claims(orders, fills, &ours.spot_sends, window_ms));
+    mine.extend(claims(orders, fills, &ours.sends, window_ms));
     let mut take = |kind: &str, row: &Value, time_key: &str| {
         let time_ms = row_time(row, time_key);
         if time_ms.is_some_and(|t| t < since_ms)
@@ -507,16 +519,28 @@ pub fn record_found(
     }
 }
 
-/// The owner answered "I placed these" (signed): the alert is cleared, earlier rows are no longer
-/// judged, and the stop the alert engaged is lifted. A stop the owner set themselves stays.
-pub fn acknowledge(state: &Path, safe: Address, w: &mut Watch, now_ms: u64) -> Result<(), String> {
+/// Move the rows the owner answered to `answered`, and the start past them only: never past a row
+/// nobody judged. `fills_from_ms` stays the last fill time a check read.
+fn answer(w: &mut Watch, rows: Vec<Foreign>) {
+    if let Some(latest) = rows.iter().map(|f| f.time_ms).max() {
+        w.since_ms = w.since_ms.max(latest.saturating_add(1));
+    }
+    w.answered.extend(rows);
+    let since = w.since_ms;
+    // A row before the start is never judged again; one without a readable time stays answered.
+    w.answered.retain(|f| f.time_ms == 0 || f.time_ms >= since);
+}
+
+/// The owner answered "I placed these" (signed, bound to exactly these rows): the alert is cleared,
+/// those rows are no longer judged, and the stop the alert engaged is lifted. A stop the owner set
+/// themselves stays. Anything after those rows is judged at the next check.
+pub fn acknowledge(state: &Path, safe: Address, w: &mut Watch) -> Result<(), String> {
     if w.stopped_by_alert {
         crate::hl_agent::LocalStop::for_safe(state, safe).release()?;
     }
-    w.foreign.clear();
+    let rows = std::mem::take(&mut w.foreign);
+    answer(w, rows);
     w.stopped_by_alert = false;
-    w.since_ms = now_ms;
-    w.fills_from_ms = now_ms;
     w.last_result = "clean".into();
     save_watch(state, safe, w)
 }
@@ -524,10 +548,9 @@ pub fn acknowledge(state: &Path, safe: Address, w: &mut Watch, now_ms: u64) -> R
 /// The owner dismissed the notice (one click): its rows are no longer judged. Never touches an
 /// open alert.
 pub fn dismiss_notice(state: &Path, safe: Address, w: &mut Watch) -> Result<(), String> {
-    if let Some(latest) = w.noticed.iter().map(|f| f.time_ms).max() {
-        w.since_ms = w.since_ms.max(latest.saturating_add(1));
-    }
-    w.noticed.clear();
+    // Never moves the start: an open alert's rows, or any row nobody judged, may be earlier.
+    let rows = std::mem::take(&mut w.noticed);
+    w.answered.extend(rows);
     if w.last_result == "notice" {
         w.last_result = "clean".into();
     }
@@ -760,14 +783,9 @@ where
         .map_err(|_| "record_unreadable")?;
     let sends = module_sends(&rows);
     let mut ours = Ours::default();
-    let mut pending = false;
-    let mut coins: BTreeMap<u32, String> = BTreeMap::new();
     for send in &sends {
-        if w.module_oids.contains_key(&send.key) || w.module_unmatched.contains(&send.key) {
-            continue;
-        }
         // No order before the send's own block is the send's: its time, read once per send. A
-        // send whose block isn't recorded matches nothing.
+        // send whose block isn't recorded claims nothing.
         let Some(block) = send.block else {
             continue;
         };
@@ -779,52 +797,22 @@ where
                 t
             }
         };
-        if send.cloid == 0 {
-            if let Some(coin) = spot_coin(send.asset) {
-                ours.spot_sends.push(SpotSend {
-                    coin,
-                    is_buy: send.is_buy,
-                    sz_wire: send.sz_wire,
-                    limit_px_wire: send.limit_px_wire,
-                    from_ms,
-                });
-            }
-            continue;
-        }
-        let status = crate::watchdog_hyperliquid::info(
-            &http,
-            &endpoint,
-            json!({"type":"orderStatus","user":user,"oid":format!("{:#034x}", send.cloid)}),
-        )
-        .await
-        .map_err(|_| "cant_check")?;
-        let order = &status["order"]["order"];
-        if order["oid"].as_u64().is_none() {
-            // Not known yet: a send within the processing delay is waited for; after it, the
-            // send matched nothing.
-            if now_ms.saturating_sub(from_ms) <= window_ms {
-                pending = true;
-            } else {
-                w.module_unmatched.insert(send.key.clone());
-            }
-            continue;
-        }
-        let coin = match coins.get(&send.asset) {
+        let coin = match w.coins.get(&send.asset) {
             Some(c) => c.clone(),
             None => {
                 let c = asset_coin(&http, &endpoint, send.asset).await?;
-                coins.insert(send.asset, c.clone());
+                w.coins.insert(send.asset, c.clone());
                 c
             }
         };
-        match order["oid"].as_u64() {
-            Some(oid) if order_matches_send(order, send, &coin, from_ms) => {
-                w.module_oids.insert(send.key.clone(), oid);
-            }
-            _ => {
-                w.module_unmatched.insert(send.key.clone());
-            }
-        }
+        ours.sends.push(SendClaim {
+            coin,
+            is_buy: send.is_buy,
+            cloid: send.cloid,
+            sz_wire: send.sz_wire,
+            limit_px_wire: send.limit_px_wire,
+            from_ms,
+        });
     }
     let fills = crate::watchdog_hyperliquid::info(
         &http,
@@ -862,8 +850,15 @@ where
         return Ok(Checked::Waiting);
     }
     ours.oids = protective_oids(state, safe)?;
-    ours.oids.extend(w.module_oids.values().copied());
-    let found = classify(&orders, &fills, &ours, w.since_ms, window_ms);
+    let found: Vec<Foreign> = classify(&orders, &fills, &ours, w.since_ms, window_ms)
+        .into_iter()
+        .filter(|f| !w.answered.iter().any(|a| a.same(f)))
+        .collect();
+    // A row from the last moments may be an order of Orbit's own whose send isn't recorded yet:
+    // judged at the next check, from the same watermarks.
+    let recent = found
+        .iter()
+        .any(|f| now_ms.saturating_sub(f.time_ms) <= window_ms);
     let latest_fill = fills
         .as_array()
         .into_iter()
@@ -881,18 +876,7 @@ where
     now.dexes = w.dexes.clone();
     now.dexes_seeded = w.dexes_seeded;
     let keys: BTreeSet<&String> = sends.iter().map(|s| &s.key).collect();
-    now.module_oids = w
-        .module_oids
-        .iter()
-        .filter(|(k, _)| keys.contains(k))
-        .map(|(k, v)| (k.clone(), *v))
-        .collect();
-    now.module_unmatched = w
-        .module_unmatched
-        .iter()
-        .filter(|k| keys.contains(k))
-        .cloned()
-        .collect();
+    now.coins = w.coins.clone();
     now.send_block_ms = w
         .send_block_ms
         .iter()
@@ -900,7 +884,7 @@ where
         .map(|(k, v)| (k.clone(), *v))
         .collect();
     now.last_checked_ms = now_ms;
-    if pending && !found.is_empty() {
+    if recent {
         now.last_result = "waiting".into();
         save_watch(state, safe, &now).map_err(|_| "record_unwritable")?;
         return Ok(Checked::Waiting);
@@ -935,13 +919,29 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// 0.5 at 30 on the 8-decimal wire.
-    fn spot_send() -> SpotSend {
-        SpotSend {
+    const CLOID_SPOT: &str = "0x434c4f494400000000000000000a0d70";
+    const CLOID_PERP: &str = "0x434c4f49440000000000000000000030";
+
+    /// The HYPE buy: 0.5 at 30 on the 8-decimal wire, with the template's client id.
+    fn spot_send() -> SendClaim {
+        SendClaim {
             coin: "@107".into(),
             is_buy: true,
+            cloid: u128::from_str_radix(&CLOID_SPOT[2..], 16).unwrap(),
             sz_wire: U256::from(50_000_000u64),
             limit_px_wire: U256::from(3_000_000_000u64),
+            from_ms: 5_000,
+        }
+    }
+
+    /// A perp order: buy 0.1 BTC at 3000.
+    fn perp_send() -> SendClaim {
+        SendClaim {
+            coin: "BTC".into(),
+            is_buy: true,
+            cloid: u128::from_str_radix(&CLOID_PERP[2..], 16).unwrap(),
+            sz_wire: U256::from(10_000_000u64),
+            limit_px_wire: U256::from(300_000_000_000u64),
             from_ms: 5_000,
         }
     }
@@ -949,7 +949,7 @@ mod tests {
     fn ours() -> Ours {
         Ours {
             oids: [7, 8].into(),
-            spot_sends: vec![spot_send()],
+            sends: vec![spot_send()],
         }
     }
 
@@ -984,11 +984,11 @@ mod tests {
     }
 
     /// A client id alone never makes an order Orbit's: the template's ids repeat, and anyone
-    /// holding the key can reuse one. Only the order id Hyperliquid gave Orbit's own order counts.
+    /// holding a registered key can reuse one.
     #[test]
     fn a_client_id_alone_is_never_proof() {
         let orders = vec![
-            json!({"coin": "ETH", "oid": 99, "cloid": "0x434C4F49440000000000000000000010", "side": "B", "sz": "1", "timestamp": 2000}),
+            json!({"coin": "@107", "oid": 99, "cloid": CLOID_SPOT, "side": "B", "origSz": "1", "limitPx": "30", "timestamp": 6000}),
         ];
         assert_eq!(
             classify(&orders, &json!([]), &ours(), 1000, 60_000).len(),
@@ -996,12 +996,11 @@ mod tests {
         );
     }
 
-    /// A spot order Orbit sent without a client id is one order id of its coin and side, placed from
-    /// its block to the processing delay after, at its price or better, adding up to no more than
-    /// its size. Anything else is foreign.
+    /// A module send claims one order of its market, side and client id, placed from its block to
+    /// the processing delay after, at its price or better, adding up to no more than its size.
     #[test]
-    fn a_spot_send_without_a_client_id_claims_one_exact_order() {
-        let fill = |coin: &str, side: &str, time: u64, sz: &str, px: &str| json!([{"coin": coin, "oid": 50, "tid": 9, "side": side, "sz": sz, "px": px, "time": time}]);
+    fn a_send_claims_one_exact_order() {
+        let fill = |coin: &str, side: &str, time: u64, sz: &str, px: &str| json!([{"coin": coin, "oid": 50, "tid": 9, "side": side, "sz": sz, "px": px, "time": time, "cloid": CLOID_SPOT}]);
         let none = |f: Value| classify(&[], &f, &ours(), 1000, 60_000).is_empty();
         assert!(none(fill("@107", "B", 6_000, "0.5", "29.9")));
         assert!(!none(fill("@107", "A", 6_000, "0.5", "29.9")), "other side");
@@ -1016,16 +1015,18 @@ mod tests {
         );
         assert!(
             !none(fill("@107", "B", 6_000, "0.6", "29.9")),
-            "larger than sent"
+            "size mismatch"
         );
         assert!(
             !none(fill("@107", "B", 6_000, "0.5", "30.1")),
             "worse than its limit"
         );
+        let no_cloid = json!([{"coin": "@107", "oid": 50, "tid": 9, "side": "B", "sz": "0.5", "px": "29", "time": 6_000}]);
+        assert!(!none(no_cloid), "another client id");
         // Fills of one order add up: over the size sent, the order is foreign.
         let two = json!([
-            {"coin": "@107", "oid": 50, "tid": 1, "side": "B", "sz": "0.3", "px": "29", "time": 6_000},
-            {"coin": "@107", "oid": 50, "tid": 2, "side": "B", "sz": "0.3", "px": "29", "time": 6_001}
+            {"coin": "@107", "oid": 50, "tid": 1, "side": "B", "sz": "0.3", "px": "29", "time": 6_000, "cloid": CLOID_SPOT},
+            {"coin": "@107", "oid": 50, "tid": 2, "side": "B", "sz": "0.3", "px": "29", "time": 6_001, "cloid": CLOID_SPOT}
         ]);
         assert_eq!(classify(&[], &two, &ours(), 1000, 60_000).len(), 2);
         assert_eq!(spot_coin(10_107).as_deref(), Some("@107"));
@@ -1033,59 +1034,68 @@ mod tests {
         assert_eq!(spot_coin(3), None);
     }
 
-    /// Two orders that both fit one send without a client id: the match is unclear, so neither is
-    /// Orbit's.
+    /// A second order reusing a module send's client id after the send is foreign, with the same
+    /// parameters or not; two placed at the same moment are both foreign (unclear).
     #[test]
-    fn two_orders_fitting_one_send_are_both_foreign() {
-        let fills = json!([
-            {"coin": "@107", "oid": 50, "tid": 1, "side": "B", "sz": "0.5", "px": "29", "time": 6_000},
-            {"coin": "@107", "oid": 51, "tid": 2, "side": "B", "sz": "0.5", "px": "29", "time": 6_000}
-        ]);
-        assert_eq!(classify(&[], &fills, &ours(), 1000, 60_000).len(), 2);
-    }
-
-    fn sent() -> ModuleSend {
-        ModuleSend {
-            key: "k".into(),
-            cloid: 0x10,
-            asset: 3,
-            is_buy: true,
-            sz_wire: U256::from(10_000_000u64),
-            limit_px_wire: U256::from(300_000_000_000u64),
-            block: Some(1),
-            at_ms: 9_000,
-        }
-    }
-
-    /// A client id anyone holding the key can reuse: the order `orderStatus` returns for it is
-    /// Orbit's only when it is the send itself.
-    #[test]
-    fn a_reused_client_id_on_another_order_still_alerts() {
-        let order = |coin: &str, side: &str, sz: &str, px: &str, t: u64| json!({"coin": coin, "side": side, "origSz": sz, "limitPx": px, "timestamp": t, "oid": 70, "cloid": "0x00000000000000000000000000000010"});
-        let m = |o: Value| order_matches_send(&o, &sent(), "BTC", 5_000);
-        assert!(m(order("BTC", "B", "0.1", "3000", 5_000)));
-        assert!(m(order("BTC", "B", "0.10", "3000.0", 6_000)));
-        assert!(!m(order("BTC", "B", "0.2", "3000", 6_000)), "size");
-        assert!(!m(order("BTC", "B", "0.1", "3001", 6_000)), "price");
-        assert!(!m(order("BTC", "A", "0.1", "3000", 6_000)), "side");
-        assert!(!m(order("ETH", "B", "0.1", "3000", 6_000)), "market");
-        assert!(
-            !m(order("BTC", "B", "0.1", "3000", 4_999)),
+    fn a_reused_client_id_after_the_send_is_foreign() {
+        let ours = Ours {
+            oids: BTreeSet::new(),
+            sends: vec![perp_send()],
+        };
+        let order = |oid: u64, sz: &str, px: &str, t: u64| json!({"coin": "BTC", "oid": oid, "cloid": CLOID_PERP, "side": "B", "origSz": sz, "limitPx": px, "timestamp": t});
+        let foreign = |orders: Vec<Value>| -> Vec<Option<u64>> {
+            classify(&orders, &json!([]), &ours, 1000, 60_000)
+                .iter()
+                .map(|f| f.oid)
+                .collect()
+        };
+        assert!(foreign(vec![order(70, "0.1", "3000", 5_500)]).is_empty());
+        assert_eq!(
+            foreign(vec![
+                order(70, "0.1", "3000", 5_500),
+                order(71, "0.1", "3000", 6_000)
+            ]),
+            vec![Some(71)],
+            "same parameters, later"
+        );
+        assert_eq!(
+            foreign(vec![
+                order(70, "0.1", "3000", 5_500),
+                order(71, "0.2", "3000", 6_000)
+            ]),
+            vec![Some(71)],
+            "other parameters"
+        );
+        assert_eq!(
+            foreign(vec![
+                order(70, "0.1", "3000", 5_500),
+                order(71, "0.1", "3000", 5_500)
+            ])
+            .len(),
+            2,
+            "unclear"
+        );
+        assert_eq!(
+            foreign(vec![order(70, "0.2", "3000", 5_500)]),
+            vec![Some(70)],
+            "size"
+        );
+        assert_eq!(
+            foreign(vec![order(70, "0.1", "3001", 5_500)]),
+            vec![Some(70)],
+            "price"
+        );
+        assert_eq!(
+            foreign(vec![order(70, "0.1", "3000", 4_999)]),
+            vec![Some(70)],
             "before the block"
         );
-        assert!(
-            !m(json!({"coin": "BTC", "side": "B", "origSz": "0.1", "limitPx": "3000"})),
-            "no time"
-        );
-        // Matched or not, a second order with the same client id has its own order id: foreign.
-        let orders = vec![
-            json!({"coin": "BTC", "oid": 7, "cloid": "0x00000000000000000000000000000010", "side": "B", "origSz": "0.1", "timestamp": 6_000}),
-            json!({"coin": "BTC", "oid": 71, "cloid": "0x00000000000000000000000000000010", "side": "B", "origSz": "0.1", "timestamp": 6_000}),
-        ];
-        let found = classify(&orders, &json!([]), &ours(), 1000, 60_000);
         assert_eq!(
-            found.iter().map(|f| f.oid).collect::<Vec<_>>(),
-            vec![Some(71)]
+            foreign(vec![
+                json!({"coin": "BTC", "oid": 70, "cloid": CLOID_PERP, "side": "B", "origSz": "0.1", "limitPx": "3000"})
+            ]),
+            vec![Some(70)],
+            "no time"
         );
     }
 
@@ -1150,16 +1160,21 @@ mod tests {
         assert_eq!(w.last_result, "alert");
         save_watch(d.path(), safe, &w).unwrap();
         assert_eq!(open_alerts(d.path()).len(), 1);
-        acknowledge(d.path(), safe, &mut w, 10).unwrap();
+        acknowledge(d.path(), safe, &mut w).unwrap();
         assert!(!stop.engaged(), "the alert's own stop is lifted");
         assert!(open_alerts(d.path()).is_empty());
-        assert_eq!(load_watch(d.path(), safe).unwrap().since_ms, 10);
+        let after = load_watch(d.path(), safe).unwrap();
+        assert_eq!(after.since_ms, 2001 + 1, "only past the rows the owner saw");
+        assert_eq!(
+            after.fills_from_ms, 0,
+            "the fills cursor stays where a check left it"
+        );
 
         // A stop the owner set before the alert stays after the answer.
         stop.engage().unwrap();
         record_found(&mut w, vec![row("open_order", 3)], false, &stop);
         assert!(!w.stopped_by_alert);
-        acknowledge(d.path(), safe, &mut w, 20).unwrap();
+        acknowledge(d.path(), safe, &mut w).unwrap();
         assert!(stop.engaged(), "the owner's own stop stays");
     }
 
@@ -1188,7 +1203,8 @@ mod tests {
         dismiss_notice(d.path(), safe, &mut w).unwrap();
         assert!(w.noticed.is_empty());
         assert_eq!(w.foreign.len(), 1);
-        assert_eq!(w.since_ms, 2004 + 1, "the noticed rows aren't judged again");
+        assert_eq!(w.since_ms, 0, "a dismissal never moves the start");
+        assert_eq!(w.answered.len(), 1, "the noticed rows aren't shown again");
         set_self_trading(d.path(), safe, false, None, 2).unwrap();
         assert!(!self_trading(d.path(), safe));
         set_self_trading(d.path(), safe, false, None, 3).unwrap();
@@ -1315,5 +1331,52 @@ mod tests {
         assert!(rows[1]["notice"]["sentence"].as_str().is_some());
         assert!(rows[1]["main_key_is_signer"].as_str().is_some());
         assert_eq!(open_alerts(d.path()).len(), 2);
+    }
+
+    /// A foreign order placed after the alert and before "I placed these" is judged at the next
+    /// check: the answer covers only the rows the owner saw, and Orbit stops again.
+    #[test]
+    fn an_order_placed_before_the_answer_still_alerts() {
+        let d = tempfile::tempdir().unwrap();
+        let safe = Address::repeat_byte(4);
+        let stop = crate::hl_agent::LocalStop::for_safe(d.path(), safe);
+        let mut w = Watch {
+            since_ms: 1000,
+            fills_from_ms: 1000,
+            ..Watch::default()
+        };
+        let first = json!({"coin": "ETH", "oid": 9, "side": "B", "origSz": "5", "timestamp": 2000});
+        let found = classify(
+            std::slice::from_ref(&first),
+            &json!([]),
+            &Ours::default(),
+            w.since_ms,
+            60_000,
+        );
+        record_found(&mut w, found, false, &stop);
+        assert!(stop.engaged());
+        // A new foreign order, after the alert, not yet checked.
+        let later =
+            json!({"coin": "ETH", "oid": 10, "side": "B", "origSz": "5", "timestamp": 2500});
+        acknowledge(d.path(), safe, &mut w).unwrap();
+        assert!(!stop.engaged());
+        // The next check reads both; the answered one is not judged again, the new one is.
+        let found: Vec<Foreign> = classify(
+            &[first, later],
+            &json!([]),
+            &Ours::default(),
+            w.since_ms,
+            60_000,
+        )
+        .into_iter()
+        .filter(|f| !w.answered.iter().any(|a| a.same(f)))
+        .collect();
+        assert_eq!(
+            found.iter().map(|f| f.oid).collect::<Vec<_>>(),
+            vec![Some(10)]
+        );
+        record_found(&mut w, found, false, &stop);
+        assert!(stop.engaged(), "Orbit stays stopped");
+        assert_eq!(w.last_result, "alert");
     }
 }

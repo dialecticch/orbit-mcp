@@ -189,8 +189,7 @@ impl Service {
         if facts.alert.is_some()
             && let Some(mut w) = crate::hl_monitor::load_watch(&state, safe)
         {
-            let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
-            crate::hl_monitor::acknowledge(&state, safe, &mut w, now_ms)
+            crate::hl_monitor::acknowledge(&state, safe, &mut w)
                 .map_err(|_| refused::UNWRITABLE)?;
         }
         crate::hl_agent::LocalStop::for_safe(&state, safe)
