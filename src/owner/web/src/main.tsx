@@ -129,6 +129,8 @@ function Root() {
   const [boot, setBoot] = useState<Boot | null>(null);
   const [error, setError] = useState<string | null>(null);
   const { pending, pollErr, setBusy } = usePending();
+  // Bumped when a confirm card kept across a reload sends its request: the views read again.
+  const [views, setViews] = useState(0);
 
   useEffect(() => {
     // Whether this page can act is answered by asking Orbit, not by the query string: the first load trades the token for a
@@ -174,8 +176,9 @@ function Root() {
         <QueryClientProvider client={queryClient}>
           <RainbowKitProvider theme={darkTheme({ fontStack: "system", accentColor: "#e92c2c", accentColorForeground: "#ffffff" })} modalSize="compact">
             {CRASH_PROBE && <BoundaryProbe />}
-            <OwnerSignDialog />
+            <OwnerSignDialog onResumed={() => setViews((n) => n + 1)} />
             <App
+              key={views}
               adapters={productionAdapters}
               pending={pending}
               pollErr={pollErr}

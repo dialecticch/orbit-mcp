@@ -58,13 +58,14 @@ it('without storage, or with storage that refuses, nothing is kept and nothing f
  expect(()=>o.forgetOpen()).not.toThrow();
 });
 
-it('after a reload the card is back; signing sends the kept request once and forgets it',async()=>{
+it('after a reload the card is back; signing sends the kept request once, forgets it and reads the views again',async()=>{
  const {m,s}=memoryStorage();
  m.set(KEY,JSON.stringify({path:'/api/confirmations/r1/approve',body:'',q:Q}));
  const f=page(s);
  sign.mockResolvedValue('0xsig');
  const {OwnerSignDialog}=await import('./components/OwnerSignDialog');
- await act(async()=>{view=create(<OwnerSignDialog/>);});
+ const onResumed=vi.fn();
+ await act(async()=>{view=create(<OwnerSignDialog onResumed={onResumed}/>);});
  await settle();
  expect(view!.root.findByProps({className:'owner-sign-sentence'}).children.join('')).toBe(Q.sentence);
  await act(async()=>{button('Sign with your wallet')!.props.onClick();});
@@ -81,6 +82,7 @@ it('after a reload the card is back; signing sends the kept request once and for
  expect(proof).toEqual({confirm:'c-1',signature:'0xsig'});
  expect(m.has(KEY)).toBe(false);
  expect(view!.toJSON()).toBeNull();
+ expect(onResumed).toHaveBeenCalledTimes(1);
 });
 
 it('an expired card does not come back',async()=>{

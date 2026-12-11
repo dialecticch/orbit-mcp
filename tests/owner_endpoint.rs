@@ -302,17 +302,19 @@ async fn boot_with(
     rpc: &str,
     owners: &[alloy::primitives::Address],
 ) -> (u16, String, Arc<Mutex<IndexerStore>>, PipelineCtx) {
-    boot_from(dir, rpc, owners, false).await
+    boot_from(dir, rpc, owners, false, true).await
 }
 
 /// Like [`boot_with_owner`], with the settings also written to a config file in `dir` that the page's
-/// connection editor reads and saves (never the real one).
+/// connection editor reads and saves (never the real one). Without `safe_set_up` the demo Safe's
+/// address is still zero, as before setup creates it.
 async fn boot_with_owner_and_config_file(
     dir: &std::path::Path,
+    safe_set_up: bool,
 ) -> (u16, String, Arc<Mutex<IndexerStore>>, PipelineCtx) {
     let owners = vec![owner_sign::owner()];
     let rpc = owner_sign::owners_rpc(owners.clone()).await;
-    boot_from(dir, &rpc, &owners, true).await
+    boot_from(dir, &rpc, &owners, true, safe_set_up).await
 }
 
 async fn boot_from(
@@ -320,7 +322,13 @@ async fn boot_from(
     rpc: &str,
     owners: &[alloy::primitives::Address],
     config_file: bool,
+    safe_set_up: bool,
 ) -> (u16, String, Arc<Mutex<IndexerStore>>, PipelineCtx) {
+    let safe = if safe_set_up {
+        "0x0000000000000000000000000000000000000001"
+    } else {
+        "0x0000000000000000000000000000000000000000"
+    };
     let toml = format!(
         r#"
 [mcp]
@@ -336,7 +344,7 @@ mainnet = "{rpc}"
 
 [safes.demo]
 chain = "mainnet"
-safe = "0x0000000000000000000000000000000000000001"
+safe = "{safe}"
 module = "0x0000000000000000000000000000000000000002"
 rootfile = "local:{rootfile}"
 mandate_path = "{mandate}"
@@ -3424,16 +3432,17 @@ fn every_post_is_owner_signed_unless_listed_as_token_only() {
     }
 }
 
-/// DIA-3418, plan §1: on the page, adding a connection behind the ones already there stays one
-/// click; removing (or replacing, or reordering) one needs the owner's wallet.
+/// DIA-3418 (owner decision, 11 Dec): once a Safe is set up, any change to a network's connection
+/// list on the page needs the owner's wallet, an added fallback included, as in chat: a token-only
+/// add would be recorded as approved. Before any Safe exists, adding one stays one click.
 #[tokio::test(flavor = "multi_thread")]
-async fn adding_a_connection_stays_one_click_and_removing_one_needs_the_owner() {
-    let dir = tempfile::tempdir().unwrap();
-    let (port, token, _, _) = boot_with_owner_and_config_file(dir.path()).await;
-    let client = reqwest::Client::new();
-    let origin = format!("http://127.0.0.1:{port}");
-    let url = format!("{origin}/api/settings/rpcs");
-    let revision = || async {
+async fn adding_a_connection_needs_the_owner_once_a_safe_is_set_up() {
+    for safe_set_up in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (port, token, _, _) = boot_with_owner_and_config_file(dir.path(), safe_set_up).await;
+        let client = reqwest::Client::new();
+        let origin = format!("http://127.0.0.1:{port}");
+        let url = format!("{origin}/api/settings/rpcs");
         let overview: serde_json::Value = client
             .get(&url)
             .bearer_auth(token.trim())
@@ -3443,35 +3452,26 @@ async fn adding_a_connection_stays_one_click_and_removing_one_needs_the_owner() 
             .json()
             .await
             .unwrap();
-        overview["revision"].as_str().unwrap().to_string()
-    };
-    let fallback = owner_sign::owners_rpc(vec![owner_sign::owner()]).await;
-    let added = client
-        .post(&url)
-        .bearer_auth(token.trim())
-        .header("origin", &origin)
-        .json(&serde_json::json!({"chain":"mainnet","endpoints":[{"retain_index":0},fallback],"revision":revision().await}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(added.status(), 200, "{:?}", added.text().await);
-    let saved = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
-    assert!(saved.contains(&fallback), "the added connection was saved");
-
-    let removed = client
-        .post(&url)
-        .bearer_auth(token.trim())
-        .header("origin", &origin)
-        .json(&serde_json::json!({"chain":"mainnet","endpoints":[{"retain_index":0}],"revision":revision().await}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(removed.status(), 403);
-    let body: serde_json::Value = removed.json().await.unwrap();
-    assert_eq!(body["code"], "owner_signature_required");
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("config.toml")).unwrap(),
-        saved,
-        "nothing was saved"
-    );
+        let revision = overview["revision"].as_str().unwrap().to_string();
+        let before = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        let fallback = owner_sign::owners_rpc(vec![owner_sign::owner()]).await;
+        let added = client
+            .post(&url)
+            .bearer_auth(token.trim())
+            .header("origin", &origin)
+            .json(&serde_json::json!({"chain":"mainnet","endpoints":[{"retain_index":0},fallback],"revision":revision}))
+            .send()
+            .await
+            .unwrap();
+        let saved = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        if safe_set_up {
+            assert_eq!(added.status(), 403);
+            let body: serde_json::Value = added.json().await.unwrap();
+            assert_eq!(body["code"], "owner_signature_required");
+            assert_eq!(saved, before, "nothing was saved");
+        } else {
+            assert_eq!(added.status(), 200, "{:?}", added.text().await);
+            assert!(saved.contains(&fallback), "the added connection was saved");
+        }
+    }
 }

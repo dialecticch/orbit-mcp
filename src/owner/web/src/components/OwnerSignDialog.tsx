@@ -19,7 +19,8 @@ export const WALLET_WORDS={
 /** When a request kept across a reload is refused, and the server gave no words of its own. */
 export const RESUMED_FAILED='That didn’t go through. Nothing was changed. Try again from the page.';
 
-export function OwnerSignDialog() {
+/** `onResumed`: a request kept across a reload went through; the page reads its views again. */
+export function OwnerSignDialog({onResumed}:{onResumed?:()=>void}={}) {
  const id=useId();
  const [request,setRequest]=useState<OwnerSignRequest|null>(null);
  const [view,setView]=useState<View>({kind:'loading'});
@@ -30,6 +31,7 @@ export function OwnerSignDialog() {
  const {signMessageAsync}=useSignMessage();
  const {openConnectModal}=useConnectModal();
  const primary=useRef<HTMLButtonElement>(null);
+ const resumed=useRef(onResumed);resumed.current=onResumed;
 
  const ask=(r:OwnerSignRequest)=>{
   setView({kind:'loading'});
@@ -47,7 +49,7 @@ export function OwnerSignDialog() {
     setRequest(r);setBusy(true);
     sendAgain(open,proof).then(async res=>{
      forgetOpen();
-     if(res.ok){forgetReads();setRequest(null);return;}
+     if(res.ok){forgetReads();setRequest(null);resumed.current?.();return;}
      const b=await res.json().catch(()=>null);
      setView({kind:'failed',line:typeof b?.error==='string'?b.error:RESUMED_FAILED});
     },()=>{forgetOpen();setView({kind:'failed',line:RESUMED_FAILED});}).finally(()=>setBusy(false));
