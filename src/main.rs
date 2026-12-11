@@ -1089,19 +1089,14 @@ async fn run() -> eyre::Result<()> {
             );
             std::process::exit(2);
         };
+        if resume {
+            // DIA-3544: only the Safe's owner lets Orbit use its Hyperliquid key again, with
+            // their wallet; a shell (an agent's too) can only stop it.
+            eprintln!("{}", orbit_mcp::host_ops::HYPERLIQUID_RESUME_REFUSAL);
+            std::process::exit(2);
+        }
         let stop = orbit_mcp::hl_agent::LocalStop::for_safe(&settings.state_dir(), cfg.safe);
-        let outcome = if resume {
-            stop.release()
-        } else {
-            stop.engage()
-        };
-        match outcome {
-            Ok(()) if resume => {
-                println!(
-                    "Orbit will make Hyperliquid account changes for `{safe}` again. Each one shows its consequence first."
-                );
-                return Ok(());
-            }
+        match stop.engage() {
             Ok(()) => {
                 println!(
                     "Stopped. Orbit refuses every Hyperliquid account change for `{safe}` from now on, and has read that back to be sure.\n\n\

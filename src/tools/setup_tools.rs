@@ -1128,6 +1128,9 @@ impl Service {
                 blocking.push(entry);
             }
         }
+        // DIA-3417: orders on a Safe's Hyperliquid account that Orbit didn't send.
+        let (hl_blocking, hyperliquid) = crate::hl_monitor::health(&settings.state_dir());
+        blocking.extend(hl_blocking);
         let gaps: Vec<PastActivityGap> = machines
             .iter_mut()
             .filter_map(|m| m.past_activity_gap.take())
@@ -1200,6 +1203,7 @@ impl Service {
             #[cfg(not(feature = "write"))]
             renewal: None,
             rules_advisories,
+            hyperliquid,
         };
         Ok(CallToolResult::success(vec![Content::text(json_pretty(
             &resp,

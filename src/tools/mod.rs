@@ -13,6 +13,8 @@ pub(crate) mod guardian_location;
 #[cfg(all(test, feature = "write"))]
 mod guardian_location_tests;
 #[cfg(feature = "write")]
+pub(crate) mod hl_owner_steps;
+#[cfg(feature = "write")]
 mod owner_chat_steps;
 /// DIA-3418: the owner page's signed steps (the same verifier as chat's class-A steps).
 #[cfg(feature = "write")]
@@ -5565,6 +5567,11 @@ struct HealthCheckResp {
     /// Advisory only: they keep working, and nothing here affects `blocking`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     rules_advisories: Vec<serde_json::Value>,
+    /// Per HyperEVM Safe the order check has seen: its last result, the owner's "I also trade this
+    /// account myself", a notice, and the note when Orbit's main key is still the Hyperliquid
+    /// signer. An open alert is in `blocking` too.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    hyperliquid: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]

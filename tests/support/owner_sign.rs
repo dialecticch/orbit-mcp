@@ -24,6 +24,11 @@ pub fn owner() -> Address {
 
 /// A JSON-RPC stand-in whose Safe owner list is exactly `owners`, threshold 1.
 pub async fn owners_rpc(owners: Vec<Address>) -> String {
+    owners_rpc_on(owners, "0x1").await
+}
+
+/// [`owners_rpc`] answering `eth_chainId` with `chain_id` (hex).
+pub async fn owners_rpc_on(owners: Vec<Address>, chain_id: &'static str) -> String {
     use alloy::sol_types::SolValue as _;
     let app = axum::Router::new().route(
         "/",
@@ -37,7 +42,7 @@ pub async fn owners_rpc(owners: Vec<Address>) -> String {
                     .unwrap_or_default()
                     .to_string();
                 let result = match req["method"].as_str().unwrap_or_default() {
-                    "eth_chainId" => serde_json::json!("0x1"),
+                    "eth_chainId" => serde_json::json!(chain_id),
                     "eth_blockNumber" => serde_json::json!("0x10"),
                     "eth_call" if data.starts_with("0xe75235b8") => serde_json::json!(format!(
                         "0x{}",

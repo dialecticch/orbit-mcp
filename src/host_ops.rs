@@ -252,15 +252,19 @@ pub const SUBCOMMANDS_WITH_HELP: &[&str] = &[
 /// reachable only through the thing it controls.
 pub const HYPERLIQUID_STOP_HELP: &str = "\
 USAGE  orbit-mcp hyperliquid-stop <safe>      stop Orbit signing for that Safe
-       orbit-mcp hyperliquid-stop <safe> --resume  let it act again
 
 Stops Orbit using its own Hyperliquid signer for one Safe. It takes effect
 at once, needs no running server, and is read back to be sure. Every account
-change for that Safe is refused until it is resumed.
+change for that Safe is refused until the Safe's owner lets Orbit act again,
+with their wallet: on the owner page, or through the agent
+(set_hyperliquid_agent_stopped), which asks the owner to sign.
 
 IT DOES NOT REMOVE THE REGISTRATION AT HYPERLIQUID. The key stays registered
 as an API wallet for the Safe until it is removed at the exchange, so anything
 else holding that key could still use it. This stops only Orbit.";
+
+/// DIA-3544: `hyperliquid-stop --resume` no longer resumes: only the owner does, with their wallet.
+pub const HYPERLIQUID_RESUME_REFUSAL: &str = "hyperliquid-stop: resuming needs the Safe owner's wallet, so it isn't done from a shell. Nothing was changed. Open the owner page and choose Hyperliquid, or ask your agent to resume it (set_hyperliquid_agent_stopped); it asks the owner to sign.";
 
 pub const RECOVERY_EXPORT_HELP: &str = "\
 USAGE  orbit-mcp recovery-export --output /private/path/recovery.json [--recipient age1…]
@@ -834,7 +838,7 @@ USAGE
                                   call `create_operator_keystore` over MCP
   orbit-mcp recovery-export --recipient <age1…> --output <backup.age>
                                   export recovery to a private file, with optional encryption (read-write)
-  orbit-mcp hyperliquid-stop <safe> [--resume]
+  orbit-mcp hyperliquid-stop <safe>
                                   stop Orbit using its own Hyperliquid signer for that Safe
                                   — immediate, needs no server, and does NOT remove the
                                   registration at the exchange

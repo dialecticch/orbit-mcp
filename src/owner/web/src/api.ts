@@ -671,6 +671,10 @@ export type GuardianKept='this_computer'|'another_device';
 export type GuardianPlace={kept_on:'this_computer'}|{kept_on:'another_device';guardian_address:string};
 /** Keep the protection wallet on another device, or on this computer again. Once a wallet is set up the
  *  owner confirms it with their wallet (ownerSign.ts asks, then repeats this request). */
+/** DIA-3417 / DIA-3544: the owner's answers about Orbit's Hyperliquid key. Resuming and turning "I also trade this account myself" on ask for the owner's wallet (the page's signing step); off and "Got it" are one click. */
+export const hyperliquidResume=(machine:string)=>api<{ok:boolean;sentence:string}>(`/api/hyperliquid/${encodeURIComponent(machine)}/resume`,{method:'POST',cache:'no-store',body:'{}'});
+export const hyperliquidSelfTrading=(machine:string,on:boolean)=>api<{ok:boolean;sentence:string}>(`/api/hyperliquid/${encodeURIComponent(machine)}/self-trading`,{method:'POST',cache:'no-store',body:JSON.stringify({on})});
+export const hyperliquidNoticeSeen=(machine:string)=>api<{ok:boolean;sentence:string}>(`/api/hyperliquid/${encodeURIComponent(machine)}/notice-seen`,{method:'POST',cache:'no-store',body:'{}'});
 export const saveGuardianPlace=(machine:string,place:GuardianPlace)=>api<{changed:boolean;kept_on:GuardianKept;tell_the_user:string;safe_change?:{needed:boolean;staged?:boolean}}>(`/api/settings/guardian/${encodeURIComponent(machine)}`,{method:'POST',cache:'no-store',body:JSON.stringify(place)});
 export interface WalletsConfirmation { confirmed:boolean; signature_required?:boolean; message_to_sign?:string; explanation?:string; error?:string }
 /** Confirm the wallets the page shows; a second call carries the signature when asked. */
@@ -789,7 +793,7 @@ export interface NeedItem {
   /** A change for the owner's Safe app (an on-chain pause or its lift). */
   batch?: { file_name: string; tx_builder_json: unknown; safe_app_url?: string | null } | null;
   /** Where the item's button goes. */
-  open?: "billing" | "wallets" | "connections" | "protection" | "layout" | null;
+  open?: "billing" | "wallets" | "connections" | "protection" | "layout" | "hyperliquid" | null;
   open_safe?: string | null;
   /** Orbit's own record, shown only behind "details". */
   technical?: unknown;

@@ -41,6 +41,7 @@ pub fn signer_config(state_dir: &Path) -> crate::settings::SignerConfig {
 }
 
 /// Create the key when it does not exist yet; return its address. Never touches `[signer]`.
+#[cfg(feature = "write")]
 pub fn ensure(state_dir: &Path, cfg_path: &Path) -> Result<Address, String> {
     if let Some(address) = key_address(state_dir) {
         return Ok(address);
@@ -126,23 +127,20 @@ mod tests {
     /// is registered, and is then named legacy.
     #[test]
     fn the_separate_key_wins_and_the_operator_is_legacy() {
-        let key = Some(Address::repeat_byte(1));
-        let op = Some(Address::repeat_byte(2));
+        let (k1, o2) = (Address::repeat_byte(1), Address::repeat_byte(2));
+        let (key, op) = (Some(k1), Some(o2));
         let id = |k, o, l: Option<&[ExtraAgent]>| identity(k, o, l).unwrap();
         // Both listed (a switch whose removal hasn't shown yet): the key.
         let both = [agent(1), agent(2)];
-        assert_eq!(id(key, op, Some(&both)).address, key.unwrap());
+        assert_eq!(id(key, op, Some(&both)).address, k1);
         assert!(!id(key, op, Some(&both)).legacy_operator);
         // Only the operator listed: it acts, flagged.
         let only_op = [agent(2)];
         let legacy = id(key, op, Some(&only_op));
-        assert_eq!(
-            (legacy.address, legacy.legacy_operator),
-            (op.unwrap(), true)
-        );
+        assert_eq!((legacy.address, legacy.legacy_operator), (o2, true));
         // Neither listed, or no list: the key when it exists.
-        assert_eq!(id(key, op, Some(&[])).address, key.unwrap());
-        assert_eq!(id(key, op, None).address, key.unwrap());
+        assert_eq!(id(key, op, Some(&[])).address, k1);
+        assert_eq!(id(key, op, None).address, k1);
         // No key yet: the operator, flagged.
         assert!(id(None, op, None).legacy_operator);
         assert_eq!(identity(None, None, None), None);
@@ -152,6 +150,7 @@ mod tests {
     }
 
     /// Made once, never over an existing key, and never wired into `[signer]`.
+    #[cfg(feature = "write")]
     #[test]
     fn the_key_is_made_once_and_never_becomes_orbits_signer() {
         let dir = tempfile::tempdir().unwrap();

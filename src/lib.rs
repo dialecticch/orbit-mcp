@@ -75,6 +75,8 @@ pub mod hl_agent;
 pub mod hl_exchange;
 /// DIA-3417: Orbit's own Hyperliquid key, kept apart from the operator.
 pub mod hl_key;
+/// DIA-3417: Hyperliquid orders and fills Orbit did not send.
+pub mod hl_monitor;
 pub mod host_ops;
 pub mod indexer;
 /// Minting a curator credential at install time, and reporting what happened.

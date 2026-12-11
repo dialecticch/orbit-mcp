@@ -954,6 +954,84 @@ async fn guardian_save(
     }
 }
 
+/// DIA-3417 / DIA-3544: the owner's answers about Orbit's Hyperliquid key (`hl_owner_steps`). The
+/// signed ones act on the gate's own decision, checked again under the monitor's lock.
+async fn hyperliquid_answer(
+    State(state): State<AppState>,
+    Path(machine): Path<String>,
+    gate: Option<axum::Extension<owner_signed::Gate>>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: Option<Json<serde_json::Value>>,
+) -> axum::response::Response {
+    require_auth!(state, headers);
+    if !owner_origin_matches(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error":"Open settings from this owner page before saving"})),
+        )
+            .into_response();
+    }
+    #[cfg(feature = "write")]
+    {
+        use owner_signed::Gate;
+        let Some(service) = state.service.as_ref() else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error":"This can't be changed from this page right now. Nothing was changed."})),
+            )
+                .into_response();
+        };
+        let gate = gate.map(|axum::Extension(g)| g);
+        let signed = match &gate {
+            Some(Gate::Signed { facts }) => Some(facts),
+            _ => None,
+        };
+        let done = match uri.path().rsplit('/').next() {
+            Some("resume") => match gate {
+                Some(Gate::Signed { .. } | Gate::NotNeeded) => {
+                    service.hl_resume_apply(&machine, signed)
+                }
+                _ => Err(crate::tools::hl_owner_steps::refused::NO_SIGNATURE),
+            },
+            Some("self-trading") => {
+                let Some(on) = body
+                    .as_ref()
+                    .and_then(|Json(v)| v.get("on"))
+                    .and_then(serde_json::Value::as_bool)
+                else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({"error":crate::owner::owner_signed::words::UNREADABLE_REQUEST})),
+                    )
+                        .into_response();
+                };
+                service.hl_self_trading_apply(&machine, on, signed, None)
+            }
+            _ => service.hl_notice_seen(&machine),
+        };
+        match done {
+            Ok(sentence) => {
+                Json(serde_json::json!({"ok": true, "sentence": sentence})).into_response()
+            }
+            Err(r) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({"error": r.message, "code": r.code})),
+            )
+                .into_response(),
+        }
+    }
+    #[cfg(not(feature = "write"))]
+    {
+        let _ = (machine, body, gate, uri);
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error":"This can't be changed from this page right now. Nothing was changed."})),
+        )
+            .into_response()
+    }
+}
+
 async fn watchdog_overview(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -5295,6 +5373,25 @@ pub const ROUTES: &[(&str, &str, Exposure)] = &[
         "/api/settings/guardian/{machine}",
         Exposure::OwnerSigned(owner_signed::Scope::Always),
     ),
+    // DIA-3417 / DIA-3544: only the owner lets Orbit use its stopped Hyperliquid key again
+    // ("I placed these" when Hyperliquid showed orders Orbit didn't send).
+    (
+        "POST",
+        "/api/hyperliquid/{machine}/resume",
+        Exposure::OwnerSigned(owner_signed::Scope::Always),
+    ),
+    // DIA-3417 (owner Q7 b): "I also trade this account myself" on is signed; off is one click.
+    (
+        "POST",
+        "/api/hyperliquid/{machine}/self-trading",
+        Exposure::OwnerSigned(owner_signed::Scope::Always),
+    ),
+    // The notice (with "I also trade this account myself") goes away; an alert never does.
+    (
+        "POST",
+        "/api/hyperliquid/{machine}/notice-seen",
+        Exposure::TokenGated,
+    ),
     ("GET", "/api/settings/watchdog", Exposure::TokenGated),
     // DIA-3418: only a loosening needs the owner's signature; tightening stays one click.
     (
@@ -5490,6 +5587,14 @@ fn mount(r: Router<AppState>, method: &str, path: &str) -> Router<AppState> {
         ("POST", "/api/settings/safe-service") => r.route(
             path,
             post(safe_service_save)
+                .layer(axum::extract::DefaultBodyLimit::max(8192))
+                .layer(axum::middleware::from_fn(console_no_store)),
+        ),
+        ("POST", "/api/hyperliquid/{machine}/resume")
+        | ("POST", "/api/hyperliquid/{machine}/self-trading")
+        | ("POST", "/api/hyperliquid/{machine}/notice-seen") => r.route(
+            path,
+            post(hyperliquid_answer)
                 .layer(axum::extract::DefaultBodyLimit::max(8192))
                 .layer(axum::middleware::from_fn(console_no_store)),
         ),

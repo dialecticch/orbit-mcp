@@ -923,6 +923,19 @@ impl Service {
                 "note": crate::hl_key::LEGACY_OPERATOR_NOTE,
             });
         }
+        // DIA-3417: the check for orders Orbit didn't send, the owner's "I also trade this
+        // account myself", and the alert or notice the owner page shows.
+        if let Ok(mut watch) = self.hl_watch_view(safe) {
+            watch["switch"] = Value::Null;
+            if let Some(alert) = crate::hl_monitor::load_watch(&state_dir, cfg.safe)
+                .filter(|w| !w.foreign.is_empty())
+            {
+                watch["alert"]["sentence"] =
+                    json!(crate::hl_monitor::sentence(alert.foreign.len()));
+                watch["alert"]["next"] = json!(crate::hl_monitor::ALERT_REMEDY);
+            }
+            body["order_check"] = watch;
+        }
         let lapsed = match &agents_seen {
             Some(agents) => crate::hl_agent::signer_view(agents, &owners, operator, now_ms).lapsed,
             None => vec![],

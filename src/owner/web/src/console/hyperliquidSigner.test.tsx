@@ -1,13 +1,14 @@
 import {act,create,type ReactTestRenderer} from 'react-test-renderer';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
-import {consoleCall} from '../api';
+import {consoleCall,hyperliquidNoticeSeen,hyperliquidResume,hyperliquidSelfTrading} from '../api';
 import {HyperliquidSigner,consentLine,pickerModel,signerNames,troubleFor,validSignerName,type SignerStatus} from './HyperliquidSigner';
 import {PerpPermissionsPanel} from './PerpPermissionsPanel';
 
 vi.mock('wagmi',()=>({useSignMessage:()=>({signMessageAsync:vi.fn()}),useAccount:()=>({address:undefined,isConnected:false}),useSignTypedData:()=>({signTypedDataAsync:vi.fn(),isPending:false})}));
-vi.mock('../api',async importOriginal=>({...await importOriginal<typeof import('../api')>(),consoleCall:vi.fn()}));
+vi.mock('../api',async importOriginal=>({...await importOriginal<typeof import('../api')>(),consoleCall:vi.fn(),hyperliquidResume:vi.fn(),hyperliquidSelfTrading:vi.fn(),hyperliquidNoticeSeen:vi.fn()}));
 const call=consoleCall as unknown as ReturnType<typeof vi.fn>;
+const resume=hyperliquidResume as unknown as ReturnType<typeof vi.fn>,selfTrading=hyperliquidSelfTrading as unknown as ReturnType<typeof vi.fn>,noticeSeen=hyperliquidNoticeSeen as unknown as ReturnType<typeof vi.fn>;
 beforeEach(()=>{vi.clearAllMocks();});
 afterEach(()=>{vi.useRealTimers();});
 
@@ -86,8 +87,8 @@ describe('Spec 2 section states',()=>{
  it('expired offers the register action; stopped says so and offers none (#79)',async()=>{
   const e=await mount(status({state:'expired',summary:'The Hyperliquid signer registration has expired, so changes can\'t be made. Register a signer again to restore it.'}));
   expect(flat(e)).toContain('has expired');expect(flat(e)).toContain('Register a signer');
-  const st=await mount(status({state:'stopped',summary:'You told Orbit to stop using its Hyperliquid signer for this Safe, so it won\'t make changes until you ask your assistant to let it act again.'}));
-  expect(flat(st)).toContain('stop using its Hyperliquid signer');expect(flat(st)).not.toContain('Register a signer');
+  const st=await mount(status({state:'stopped',summary:'Orbit has stopped using its Hyperliquid key here, so it makes no changes until you let it act again with your wallet.'}));
+  expect(flat(st)).toContain('stopped using its Hyperliquid key');expect(flat(st)).not.toContain('Register a signer');
  });
  it('a busy read shows the busy line with Check again; a refusal shows the shared card with one primary',async()=>{
   const busy=await mount(status({state:'read_failed',hyperliquid:{source:'unavailable',agents:[]},summary:'Hyperliquid is busy right now; the signer status will update when it answers.'}));
@@ -108,5 +109,31 @@ describe('Spec 2 section states',()=>{
   expect(on.indexOf('Hyperliquid signer')).toBeGreaterThan(-1);expect(on.indexOf('Hyperliquid signer')).toBeLessThan(on.indexOf('Markets your agent may trade.'));
   const off=renderToStaticMarkup(<PerpPermissionsPanel safe="base" safeAddress={safe} chainId={8453} onPackages={()=>{}}/>);
   expect(off).not.toContain('Hyperliquid signer');
+ });
+});
+
+describe('DIA-3417 orders Orbit did not send',()=>{
+ const check=(over:Partial<NonNullable<SignerStatus['order_check']>>={})=>({alert:null,notice:null,cant_check:null,stopped:false,self_trading:false,self_trading_words:'If Hyperliquid shows orders Orbit didn\'t send, Orbit stops using its key until you confirm you placed them.',...over});
+ it('an alert offers I placed these, which asks the owner through the signed route, then reads again',async()=>{
+  const r=await mount(status({state:'stopped',order_check:check({stopped:true,alert:{title:'Orders on your Hyperliquid account that Orbit didn\'t send',detail:'Orbit has stopped using its Hyperliquid key for this wallet.',count:2}})}));
+  expect(flat(r)).toContain('Orders on your Hyperliquid account that Orbit didn');expect(flat(r)).not.toContain('Let Orbit use it again');
+  resume.mockResolvedValueOnce({ok:true,sentence:'Done. Orbit uses its Hyperliquid key for this wallet again.'});call.mockResolvedValueOnce(status({state:'registered',order_check:check()}));
+  await click(r,'I placed these');
+  expect(resume).toHaveBeenCalledWith('hyper');expect(call).toHaveBeenLastCalledWith('get_hyperliquid_signer_status',expect.anything());
+ });
+ it('a stopped key without an alert offers Let Orbit use it again; a notice offers Got it',async()=>{
+  const r=await mount(status({state:'stopped',order_check:check({stopped:true,notice:{title:'t',detail:'You said you also trade this account yourself, so Orbit kept using its key.',count:1}})}));
+  const same=status({state:'stopped',order_check:check({stopped:true,notice:{title:'t',detail:'d',count:1}})});
+  resume.mockResolvedValueOnce({ok:true,sentence:'Done.'});call.mockResolvedValue(same);
+  await click(r,'Let Orbit use it again');expect(resume).toHaveBeenCalledWith('hyper');
+  noticeSeen.mockResolvedValueOnce({ok:true,sentence:'Got it.'});
+  await click(r,'Got it');expect(noticeSeen).toHaveBeenCalledWith('hyper');
+ });
+ it('I also trade this account myself turns on and off through one route',async()=>{
+  const r=await mount(status({state:'registered',order_check:check()}));
+  const box=r.root.findAll(n=>n.type==='input'&&n.props.type==='checkbox')[0];
+  selfTrading.mockResolvedValue({ok:true,sentence:'ok'});call.mockResolvedValue(status());
+  await act(async()=>{box.props.onChange({target:{checked:true}});});
+  expect(selfTrading).toHaveBeenCalledWith('hyper',true);
  });
 });

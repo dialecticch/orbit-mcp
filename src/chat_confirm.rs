@@ -63,6 +63,14 @@ pub enum Step {
     SafeServiceChange,
     /// DIA-3421: moving a Safe's guardian between this computer and another device.
     GuardianLocation,
+    /// DIA-3417: "I placed these": the owner says the orders Orbit didn't send on the Safe's
+    /// Hyperliquid account are theirs, and Orbit uses its Hyperliquid key again.
+    HyperliquidOrdersAck,
+    /// DIA-3544: letting Orbit use its stopped Hyperliquid key again.
+    HyperliquidResume,
+    /// DIA-3417 (owner Q7 b): "I also trade this account myself": orders Orbit didn't send are a
+    /// notice, and Orbit's key keeps working.
+    HyperliquidSelfTrading,
 }
 
 impl Step {
@@ -84,6 +92,9 @@ impl Step {
             Self::RecoveryAcknowledge => "recovery-acknowledge",
             Self::SafeServiceChange => "safe-service-change",
             Self::GuardianLocation => "guardian-location",
+            Self::HyperliquidOrdersAck => "hyperliquid-orders-ack",
+            Self::HyperliquidResume => "hyperliquid-resume",
+            Self::HyperliquidSelfTrading => "hyperliquid-self-trading",
         }
     }
 }

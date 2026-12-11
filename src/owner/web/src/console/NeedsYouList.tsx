@@ -54,7 +54,7 @@ export function BatchActions({batch,...look}:{batch:NonNullable<NeedItem['batch'
 }
 
 /** `changes`: an unfinished set of changes to approve for one Safe. */
-export const OPEN_LABELS:Record<NeedItemOpenV015,string>={billing:'Open Billing',wallets:'Confirm approval keys',connections:'Open connections',protection:'Open protection',layout:'See the new layout',changes:'Review changes'};
+export const OPEN_LABELS:Record<NeedItemOpenV015,string>={billing:'Open Billing',wallets:'Confirm approval keys',connections:'Open connections',protection:'Open protection',layout:'See the new layout',changes:'Review changes',hyperliquid:'Open Hyperliquid'};
 /** Where a server item's button goes, `changes` included. */
 export function openTarget(item:NeedItem):NeedItemOpenV015|null {const o=(item as {open?:unknown}).open;return typeof o==='string'&&o in OPEN_LABELS?o as NeedItemOpenV015:null;}
 

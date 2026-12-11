@@ -2075,7 +2075,7 @@ impl Service {
         if crate::hl_agent::LocalStop::for_safe(&self.settings().state_dir(), safe).engaged() {
             return Err(Refusal {
                 state: "stopped",
-                sentence: "You told Orbit to stop using its Hyperliquid signer for this Safe, so it placed nothing. Orders already resting stay as they are.".into(),
+                sentence: "Orbit has stopped using its Hyperliquid key for this Safe, so it placed nothing. Orders already resting stay as they are.".into(),
                 next: Some(crate::hl_agent::RESUME_NEXT.into()),
             });
         }
@@ -2166,10 +2166,7 @@ impl Service {
 
     /// Where Orbit records the protective orders it placed for a Safe.
     fn placed_registry(&self, safe: Address) -> std::path::PathBuf {
-        self.settings()
-            .state_dir()
-            .join("hyperliquid")
-            .join(format!("protective-{safe:x}.json"))
+        crate::hl_monitor::protective_registry(&self.settings().state_dir(), safe)
     }
 
     /// Settles earlier "didn't check" after-action rows for `machine`
@@ -2403,6 +2400,8 @@ impl Service {
                 }
             });
         };
+        // DIA-3417: from the send until the order ids are recorded, the monitor doesn't judge.
+        let _placing = crate::hl_monitor::placing();
         let nonces =
             crate::hl_agent::Nonces::for_agent(&self.settings().state_dir(), local.operator);
         let spent = SpentPreviews::at(self.spent_previews(local.cfg.safe));

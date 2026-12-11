@@ -461,9 +461,68 @@ pub fn collect(
             .iter()
             .map(super::onchain_pause::need_item),
     );
+    items.extend(hyperliquid_items(state, chains));
     order(&mut items);
     Ok(items)
 }
+
+/// DIA-3417: orders on a Safe's Hyperliquid account that Orbit didn't send. The alert (Orbit stopped
+/// using its key) and the notice ("I also trade this account myself") both open the Safe's
+/// Hyperliquid settings, where the owner answers.
+pub fn hyperliquid_items(
+    state: &std::path::Path,
+    chains: &std::collections::BTreeMap<String, String>,
+) -> Vec<NeedItem> {
+    use crate::hl_monitor::words;
+    let mut out = Vec::new();
+    for (safe, w) in crate::hl_monitor::open_alerts(state) {
+        if !chains.contains_key(&w.machine) {
+            continue;
+        }
+        let since = i64::try_from(w.last_checked_ms / 1000).unwrap_or_default();
+        let technical =
+            |rows: &[crate::hl_monitor::Foreign]| json!({"safe": safe, "orders_and_fills": rows});
+        if !w.foreign.is_empty() {
+            out.push(NeedItem {
+                id: format!("{HL_ORDERS_PREFIX}{safe:#x}"),
+                kind: "notice",
+                title: words::ALERT_TITLE.into(),
+                detail: Some(words::ALERT_DETAIL.into()),
+                network: chains.get(&w.machine).cloned(),
+                since,
+                review: None,
+                proposal_id: None,
+                reset_safe: None,
+                batch: None,
+                open: Some("hyperliquid"),
+                open_safe: Some(w.machine.clone()),
+                technical: technical(&w.foreign),
+            });
+        }
+        if !w.noticed.is_empty() {
+            out.push(NeedItem {
+                id: format!("{HL_NOTICE_PREFIX}{safe:#x}"),
+                kind: "notice",
+                title: words::ALERT_TITLE.into(),
+                detail: Some(words::NOTICE_DETAIL.into()),
+                network: chains.get(&w.machine).cloned(),
+                since,
+                review: None,
+                proposal_id: None,
+                reset_safe: None,
+                batch: None,
+                open: Some("hyperliquid"),
+                open_safe: Some(w.machine.clone()),
+                technical: technical(&w.noticed),
+            });
+        }
+    }
+    out
+}
+
+/// DIA-3417: the ids of the Hyperliquid alert and notice.
+pub const HL_ORDERS_PREFIX: &str = "hyperliquid-orders:";
+pub const HL_NOTICE_PREFIX: &str = "hyperliquid-notice:";
 
 /// The production lookup: token metadata from the indexer, actions from each
 /// Safe's instruction library.

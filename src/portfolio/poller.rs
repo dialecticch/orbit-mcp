@@ -772,12 +772,67 @@ pub fn spawn(
             }
         };
 
+        // DIA-3417: orders and fills on a HyperEVM Safe's Hyperliquid account that Orbit didn't
+        // send, once a minute per Safe where Hyperliquid lists one of Orbit's wallets.
+        #[cfg(feature = "write")]
+        let hl_watch = {
+            let settings = settings.clone();
+            let store = store.clone();
+            let signer = signer.clone();
+            async move {
+                loop {
+                    let (state, key, safes) = {
+                        let s = settings.read().unwrap();
+                        let state = s.state_dir();
+                        let key = crate::hl_key::key_address(&state);
+                        #[allow(clippy::type_complexity)]
+                        let safes: Vec<(
+                            String,
+                            alloy::primitives::Address,
+                            Option<alloy::primitives::Address>,
+                        )> = s
+                            .machines
+                            .iter()
+                            .filter(|(_, c)| {
+                                crate::chain::chain_id_for(&c.chain)
+                                    == Some(crate::watchdog_hyperliquid::CHAIN_ID)
+                                    && !c.safe.is_zero()
+                            })
+                            .map(|(name, c)| (name.clone(), c.safe, signer.read_operator(c)))
+                            .collect();
+                        (state, key, safes)
+                    };
+                    for (machine, safe, operator) in safes {
+                        if key.is_none() && operator.is_none() {
+                            continue;
+                        }
+                        let now_ms = u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0);
+                        match crate::hl_monitor::check(
+                            &state, &store, &machine, safe, key, operator, now_ms,
+                        )
+                        .await
+                        {
+                            Ok(_) => {}
+                            Err(why) => {
+                                crate::hl_monitor::record_cant_check(&state, safe, now_ms);
+                                tracing::debug!(%machine, why, "Hyperliquid order check did not run");
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(
+                        crate::watchdog_hyperliquid::READ_EVERY_S.unsigned_abs(),
+                    ))
+                    .await;
+                }
+            }
+        };
+
         tracing::info!(
             interval_s = interval,
-            "portfolio poller loops started (snapshot / bridges / veto)"
+            "portfolio poller loops started (snapshot / bridges / veto / hyperliquid watch)"
         );
         #[cfg(feature = "write")]
-        tokio::join!(snapshot, bridges, veto);
+        tokio::join!(snapshot, bridges, veto, hl_watch);
         #[cfg(not(feature = "write"))]
         tokio::join!(snapshot, bridges);
     });

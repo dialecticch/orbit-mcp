@@ -335,6 +335,28 @@ async fn boot_from(
     safe_set_up: bool,
     base_network: bool,
 ) -> (u16, String, Arc<Mutex<IndexerStore>>, PipelineCtx) {
+    boot_from_on(
+        dir,
+        rpc,
+        owners,
+        config_file,
+        safe_set_up,
+        base_network,
+        "mainnet",
+    )
+    .await
+}
+
+/// [`boot_from`] with the demo Safe on `chain`.
+async fn boot_from_on(
+    dir: &std::path::Path,
+    rpc: &str,
+    owners: &[alloy::primitives::Address],
+    config_file: bool,
+    safe_set_up: bool,
+    base_network: bool,
+    chain: &str,
+) -> (u16, String, Arc<Mutex<IndexerStore>>, PipelineCtx) {
     let safe = if safe_set_up {
         "0x0000000000000000000000000000000000000001"
     } else {
@@ -351,17 +373,18 @@ port = 0
 token_file = "{token}"
 
 [rpc_urls]
-mainnet = "{rpc}"
+{chain} = "{rpc}"
 {base}
 
 [safes.demo]
-chain = "mainnet"
+chain = "{chain}"
 safe = "{safe}"
 module = "0x0000000000000000000000000000000000000002"
 rootfile = "local:{rootfile}"
 mandate_path = "{mandate}"
 "#,
         rpc = rpc,
+        chain = chain,
         base = if base_network {
             // Never read here: only its list is changed.
             "base = \"http://127.0.0.1:9/base\"".to_string()
@@ -387,7 +410,7 @@ mandate_path = "{mandate}"
     // reports), so activation reaches the signature check without public
     // reference connections.
     let pin = orbit_mcp::onboard::owner_pin::OwnerPin::new(
-        1,
+        orbit_mcp::chain::chain_id_for(chain).unwrap(),
         alloy::primitives::Address::with_last_byte(1),
         owners,
         1,
@@ -395,7 +418,7 @@ mandate_path = "{mandate}"
     )
     .unwrap();
     // A second boot on the same folder finds the record already there.
-    if let Err(e) = orbit_mcp::onboard::owner_pin::save_first(dir, "mainnet", &pin) {
+    if let Err(e) = orbit_mcp::onboard::owner_pin::save_first(dir, chain, &pin) {
         assert!(e.contains("already has recorded wallets"), "{e}");
     }
     // The owner endpoint stands on the whole `Service`, as in production;
@@ -3426,6 +3449,8 @@ fn every_post_is_owner_signed_unless_listed_as_token_only() {
         "/api/owner/agent/onchain",
         // The question for an owner-signed request; nothing changes.
         "/api/owner-sign/begin",
+        // DIA-3417: a notice the owner chose to see goes away; an alert never does.
+        "/api/hyperliquid/{machine}/notice-seen",
     ];
     let mut unexpected = Vec::new();
     for (method, path, exposure) in owner::ROUTES {
@@ -3457,6 +3482,8 @@ fn every_post_is_owner_signed_unless_listed_as_token_only() {
         "/api/settings/safe-service",
         "/api/settings/watchdog",
         "/api/settings/guardian/{machine}",
+        "/api/hyperliquid/{machine}/resume",
+        "/api/hyperliquid/{machine}/self-trading",
         "/api/onboarding/set-aside-wallets",
         "/api/onboarding/funding-plan/approve",
         "/api/self-update",
@@ -3907,4 +3934,129 @@ async fn asking_for_confirmations_in_a_loop_is_rate_limited() {
     }
     assert!(statuses[..30].iter().all(|s| *s == 200), "{statuses:?}");
     assert_eq!(statuses[30], 429, "{statuses:?}");
+}
+
+/// DIA-3417 / DIA-3544: only the owner lets Orbit use its stopped Hyperliquid key again ("I placed
+/// these" clears the alert); "I also trade this account myself" on is signed, off is one click; the
+/// notice goes away in one click and never takes an alert with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_owner_lets_orbit_use_its_hyperliquid_key_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let owners = vec![owner_sign::owner()];
+    let rpc = owner_sign::owners_rpc_on(owners.clone(), "0x3e7").await;
+    let (port, token, _, _) =
+        boot_from_on(dir.path(), &rpc, &owners, true, true, false, "hyperevm").await;
+    let client = reqwest::Client::new();
+    let origin = format!("http://127.0.0.1:{port}");
+    let safe = alloy::primitives::Address::with_last_byte(1);
+    let stop = orbit_mcp::hl_agent::LocalStop::for_safe(dir.path(), safe);
+    let foreign = orbit_mcp::hl_monitor::Foreign {
+        kind: "open_order".into(),
+        coin: "BTC".into(),
+        oid: Some(7),
+        tid: None,
+        side: Some("B".into()),
+        size: Some("1".into()),
+        time_ms: 5,
+    };
+    // An alert that stopped Orbit's key, as the monitor leaves it.
+    stop.engage().unwrap();
+    let mut w = orbit_mcp::hl_monitor::Watch {
+        machine: "demo".into(),
+        foreign: vec![foreign.clone()],
+        stopped_by_alert: true,
+        last_result: "alert".into(),
+        ..Default::default()
+    };
+    orbit_mcp::hl_monitor::save(dir.path(), safe, &w).unwrap();
+    let post = |path: &'static str, body: &'static str| {
+        client
+            .post(format!("{origin}{path}"))
+            .bearer_auth(token.trim())
+            .header("origin", &origin)
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+    };
+    // The token alone never resumes.
+    let r = post("/api/hyperliquid/demo/resume", "{}").await.unwrap();
+    assert_eq!(r.status(), 403);
+    assert!(stop.engaged(), "still stopped");
+    // "Got it" on a notice never clears the alert.
+    let r = post("/api/hyperliquid/demo/notice-seen", "{}")
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "{:?}", r.text().await);
+    let kept = orbit_mcp::hl_monitor::load_watch(dir.path(), safe).unwrap();
+    assert_eq!(kept.foreign.len(), 1, "the alert stays");
+    // The owner's question names what they say they placed.
+    let q = owner_sign::begin(
+        &client,
+        &origin,
+        &token,
+        "/api/hyperliquid/demo/resume",
+        "{}",
+    )
+    .await
+    .unwrap();
+    assert!(
+        q["sentence"]
+            .as_str()
+            .unwrap()
+            .starts_with("I placed the order"),
+        "{q}"
+    );
+    // The owner's signature clears it and lets Orbit use its key again.
+    let r = owner_sign::post_as_owner(
+        &client,
+        &origin,
+        &token,
+        "/api/hyperliquid/demo/resume",
+        "{}",
+    )
+    .await;
+    assert_eq!(r.status(), 200, "{:?}", r.text().await);
+    assert!(!stop.engaged(), "resumed");
+    let after = orbit_mcp::hl_monitor::load_watch(dir.path(), safe).unwrap();
+    assert!(after.foreign.is_empty());
+    // Nothing stopped: nothing to sign, nothing changes.
+    let r = post("/api/hyperliquid/demo/resume", "{}").await.unwrap();
+    assert_eq!(r.status(), 200, "{:?}", r.text().await);
+
+    // "I also trade this account myself": on needs the owner, off is one click.
+    let r = post("/api/hyperliquid/demo/self-trading", r#"{"on":true}"#)
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    assert!(!orbit_mcp::hl_monitor::self_trading(dir.path(), safe));
+    let r = owner_sign::post_as_owner(
+        &client,
+        &origin,
+        &token,
+        "/api/hyperliquid/demo/self-trading",
+        r#"{"on":true}"#,
+    )
+    .await;
+    assert_eq!(r.status(), 200, "{:?}", r.text().await);
+    assert!(orbit_mcp::hl_monitor::self_trading(dir.path(), safe));
+    let r = post("/api/hyperliquid/demo/self-trading", r#"{"on":false}"#)
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "{:?}", r.text().await);
+    assert!(!orbit_mcp::hl_monitor::self_trading(dir.path(), safe));
+
+    // A notice goes away in one click.
+    w = orbit_mcp::hl_monitor::load_watch(dir.path(), safe).unwrap();
+    w.noticed = vec![foreign];
+    orbit_mcp::hl_monitor::save(dir.path(), safe, &w).unwrap();
+    let r = post("/api/hyperliquid/demo/notice-seen", "{}")
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(
+        orbit_mcp::hl_monitor::load_watch(dir.path(), safe)
+            .unwrap()
+            .noticed
+            .is_empty()
+    );
 }

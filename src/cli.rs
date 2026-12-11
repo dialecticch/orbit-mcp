@@ -1309,7 +1309,12 @@ pub fn at_terminal(stdin_is_tty: bool, stdout_is_tty: bool) -> bool {
 /// DIA-3420: tools that make keys. With every `Broadcast` tool in
 /// `tools::annotations::EFFECTS`, a one-shot shell call runs them only at a
 /// person's terminal.
-pub const KEY_CUSTODY_TOOLS: &[&str] = &["create_operator_keystore", "configure_guardian"];
+pub const KEY_CUSTODY_TOOLS: &[&str] = &[
+    "create_operator_keystore",
+    "configure_guardian",
+    // DIA-3417: makes Orbit's separate Hyperliquid key on first use.
+    "prepare_hyperliquid_signer",
+];
 
 /// DIA-3420: whether `orbit-mcp <tool>` from a shell needs a person at a
 /// terminal: every tool whose effect is `Broadcast` (signs, sends, or hands
@@ -1368,7 +1373,10 @@ pub const OPEN_SUBCOMMANDS: &[(&str, &str)] = &[
         "register-api-key",
         "stores a key the owner already has after a check with the curator; signs, sends and makes no key, and no MCP tool takes the key",
     ),
-    ("hyperliquid-stop", "a brake: it only lowers risk"),
+    (
+        "hyperliquid-stop",
+        "a brake: it only lowers risk; resuming needs the owner's wallet and is refused here (DIA-3544)",
+    ),
 ];
 
 /// [`at_terminal`] for this process's own stdin and stdout.

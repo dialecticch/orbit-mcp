@@ -212,8 +212,17 @@ pub struct SetAgentStoppedArgs {
     /// Safe's chain, nothing is done.
     pub expected_chain_id: u64,
     /// True stops Orbit from using its Hyperliquid signer for this Safe;
-    /// false lets it act again.
+    /// false lets it act again (the owner signs that).
     pub stopped: bool,
+    /// Resuming only: the `confirm` reference from the answer that gave the signing link.
+    #[serde(default)]
+    pub confirm: Option<String>,
+    /// Resuming only: the signature the owner pasted back from the signing link.
+    #[serde(default)]
+    pub signature: Option<String>,
+    /// Resuming only, for a contract-wallet owner (EIP-1271): its address.
+    #[serde(default)]
+    pub signer_address: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1103,7 +1112,7 @@ impl Service {
             return output(json!({
                 "state": "stopped",
                 "headline": "Orbit has been stopped from changing Hyperliquid settings",
-                "sentence": "You told Orbit to stop using its Hyperliquid signer for this Safe, so it made no change. Nothing was sent.",
+                "sentence": "Orbit has stopped using its Hyperliquid key for this Safe, so it made no change. Nothing was sent.",
                 "next": format!("{} Its registration at Hyperliquid stays as it is.", crate::hl_agent::RESUME_NEXT),
             }));
         }
@@ -1282,7 +1291,7 @@ impl Service {
             return output(json!({
                 "state": "stopped",
                 "headline": "Orbit was stopped while preparing the change",
-                "sentence": "You told Orbit to stop using its Hyperliquid signer for this Safe while it was preparing this change, so it did not send it.",
+                "sentence": "Orbit stopped using its Hyperliquid key for this Safe while it was preparing this change, so it did not send it.",
                 "next": crate::hl_agent::RESUME_NEXT,
             }));
         }
@@ -1298,7 +1307,7 @@ impl Service {
     }
 
     #[tool(
-        description = "WRITE. Stop or resume ORBIT's use of its own Hyperliquid signer for one Safe. Stopping is immediate, local and proven by reading it back: Orbit will refuse every account change for that Safe until resumed. IMPORTANT, and say this to the user verbatim: it does NOT remove Orbit's registration at Hyperliquid, which is a separate step at the exchange, so the answer reports whether Hyperliquid still lists it. Pass safe, expected_safe, expected_chain_id and stopped (true to stop, false to resume)."
+        description = "WRITE. Stop or resume ORBIT's use of its own Hyperliquid signer for one Safe. Stopping is immediate, local, needs no signature and is proven by reading it back: Orbit will refuse every account change for that Safe until resumed. Resuming needs the Safe owner's signature (two calls: the first returns a signing link for the owner; call again with confirm and signature). When Hyperliquid showed orders Orbit didn't send, Orbit stopped its key itself, and resuming is the owner saying they placed them. IMPORTANT, and say this to the user verbatim: it does NOT remove Orbit's registration at Hyperliquid, which is a separate step at the exchange, so the answer reports whether Hyperliquid still lists it. Pass safe, expected_safe, expected_chain_id and stopped (true to stop, false to resume)."
     )]
     pub(crate) async fn set_hyperliquid_agent_stopped(
         &self,
@@ -1309,20 +1318,44 @@ impl Service {
         if args.stopped {
             stop.engage().map_err(err)?;
         } else {
-            stop.release().map_err(err)?;
+            // DIA-3544: only the owner lets Orbit use its key again.
+            let facts =
+                super::hl_owner_steps::ResumeFacts::read(&self.settings().state_dir(), cfg.safe);
+            let Some(ask) = super::hl_owner_steps::resume_ask(&args.safe, &facts) else {
+                return output(json!({
+                    "state": "active",
+                    "headline": "Orbit can change Hyperliquid settings for this Safe",
+                    "sentence": super::hl_owner_steps::done::NOTHING_STOPPED,
+                }));
+            };
+            let answer = super::owner_chat_steps::OwnerAnswer {
+                confirm: args.confirm.as_deref(),
+                signature: args.signature.as_deref(),
+                signer_address: args.signer_address.as_deref(),
+            };
+            if let Err(asked) = self
+                .owner_signed_gate_by("set_hyperliquid_agent_stopped", &ask, &answer)
+                .await?
+            {
+                return Ok(asked);
+            }
+            self.hl_resume_apply(&args.safe, Some(&ask.facts))
+                .map_err(super::owner_chat_steps::refusal)?;
         }
         // What the exchange still says, so the answer never implies the registration
         // itself is gone. A read that fails is reported as a failed read, not as an
         // absence; a bare `null` would read as "not registered", so there are three
         // named answers.
-        let operator = cfg.read_operator(self.signer_operator());
+        let wallets = self.orbit_hl_wallets(&cfg);
+        let operator = (!wallets.is_empty()).then_some(());
         let (listed, listed_note) = match (
             operator,
             crate::reads::hypercore::extra_agents(cfg.safe).await,
         ) {
-            (Some(op), Ok((agents, _))) => {
-                (json!(agents.iter().any(|a| a.address == op)), Value::Null)
-            }
+            (Some(()), Ok((agents, _))) => (
+                json!(agents.iter().any(|a| wallets.contains(&a.address))),
+                Value::Null,
+            ),
             (Some(_), Err(_)) => (
                 Value::Null,
                 json!(
@@ -2590,6 +2623,57 @@ mod acceptance_stale_owner_set {
             &standing,
         );
         (body, vec![state])
+    }
+
+    /// DIA-3544: stopping is one call; resuming waits for the owner's signature, and with nothing
+    /// stopped there is nothing to sign.
+    #[tokio::test]
+    async fn only_the_owners_signature_resumes_orbits_hyperliquid_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let svc = crate::tools::tests::offline_service_with(&dir, |s| {
+            let mut cfg = s.machines.remove("demo").unwrap();
+            cfg.chain = "hyperevm".into();
+            s.rpc_urls.insert(
+                "hyperevm".into(),
+                crate::settings::Endpoints::One("http://127.0.0.1:1".into()),
+            );
+            s.machines.insert("demo".into(), cfg);
+        })
+        .await;
+        let safe = Address::with_last_byte(1);
+        let args = |stopped: bool| {
+            rmcp::handler::server::wrapper::Parameters(super::SetAgentStoppedArgs {
+                safe: "demo".into(),
+                expected_safe: safe,
+                expected_chain_id: 999,
+                stopped,
+                confirm: None,
+                signature: None,
+                signer_address: None,
+            })
+        };
+        let stop = crate::hl_agent::LocalStop::for_safe(&dir, safe);
+        // Nothing stopped: nothing to sign, nothing changes.
+        let r = svc
+            .set_hyperliquid_agent_stopped(args(false))
+            .await
+            .unwrap();
+        let text = format!("{r:?}");
+        assert!(
+            text.contains("NOTHING") || text.contains("already uses"),
+            "{text}"
+        );
+        assert!(!stop.engaged());
+        // Stopping is one call.
+        let _ = svc.set_hyperliquid_agent_stopped(args(true)).await;
+        assert!(stop.engaged());
+        // Resuming without the owner's signature asks for it (or refuses) and changes nothing.
+        let r = svc.set_hyperliquid_agent_stopped(args(false)).await;
+        assert!(stop.engaged(), "still stopped: {r:?}");
+        if let Ok(r) = r {
+            assert!(format!("{r:?}").contains("needs_owner_signature"), "{r:?}");
+        }
     }
 
     #[tokio::test]

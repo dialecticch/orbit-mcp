@@ -380,7 +380,7 @@ fn advance(
 static USDC_DEX: std::sync::LazyLock<std::sync::Mutex<BTreeMap<String, bool>>> =
     std::sync::LazyLock::new(Default::default);
 
-fn http() -> Result<reqwest::Client, &'static str> {
+pub(crate) fn http() -> Result<reqwest::Client, &'static str> {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(4))
         .redirect(reqwest::redirect::Policy::none())
@@ -388,7 +388,11 @@ fn http() -> Result<reqwest::Client, &'static str> {
         .map_err(|_| "client unavailable")
 }
 
-async fn info(http: &reqwest::Client, endpoint: &str, body: Value) -> Result<Value, &'static str> {
+pub(crate) async fn info(
+    http: &reqwest::Client,
+    endpoint: &str,
+    body: Value,
+) -> Result<Value, &'static str> {
     crate::reads::hypercore::public_info(http, endpoint, body)
         .await
         .map(|(v, _)| v)

@@ -1,7 +1,7 @@
 import {Address} from '../wizard/Address';
 import {chainName} from './ChainIcon';
 import {useEffect,useRef,useState} from 'react';
-import {consoleCall} from '../api';
+import {consoleCall,hyperliquidNoticeSeen,hyperliquidResume,hyperliquidSelfTrading} from '../api';
 import {Trouble} from '../wizard/Trouble';
 
 /** Who signs Hyperliquid account actions for this Safe. State comes from the backend, which reads it only from Hyperliquid's extraAgents list. */
@@ -14,6 +14,36 @@ export interface SignerStatus {
  deregistered?:string[];batch?:SignerBatch|null;batch_status?:string;execution?:unknown;
  state:SignerState;signers:{address:string;name:string;owner:boolean;state:string}[];summary:string;
  prepared?:boolean;message?:string;consent_line?:string[];
+ order_check?:OrderCheck;
+}
+/** DIA-3417: orders on the wallet's Hyperliquid account that Orbit didn't send (words from Orbit). */
+export interface OrderCheck {
+ alert?:{title:string;detail:string;count:number}|null;
+ notice?:{title:string;detail:string;count:number}|null;
+ cant_check?:string|null;stopped:boolean;self_trading:boolean;self_trading_words:string;
+}
+/** The order check's part of the panel: the alert with "I placed these", a stopped key with "Let Orbit use it again", the notice with "Got it", and "I also trade this account myself". */
+export function OrderCheckPart({safe,check,onDone}:{safe:string;check:OrderCheck;onDone:()=>void}) {
+ const [busy,setBusy]=useState(false);
+ const [said,setSaid]=useState<string|null>(null);
+ const [error,setError]=useState<string|null>(null);
+ const run=async(call:()=>Promise<{sentence:string}>)=>{setBusy(true);setError(null);try{const r=await call();setSaid(r.sentence);onDone();}catch(e){setError(e instanceof Error?e.message:String(e));}finally{setBusy(false);}};
+ return <div data-order-check>
+  {check.alert&&<div className="wz-stop" role="alert" data-order-alert>
+   <h4>{check.alert.title}</h4><p>{check.alert.detail}</p>
+   <button type="button" className="wz-primary" disabled={busy} onClick={()=>void run(()=>hyperliquidResume(safe))}>I placed these</button>
+  </div>}
+  {!check.alert&&check.stopped&&<button type="button" className="wz-ghost" disabled={busy} onClick={()=>void run(()=>hyperliquidResume(safe))}>Let Orbit use it again</button>}
+  {check.notice&&<div data-order-notice>
+   <h4>{check.notice.title}</h4><p>{check.notice.detail}</p>
+   <button type="button" className="wz-ghost" disabled={busy} onClick={()=>void run(()=>hyperliquidNoticeSeen(safe))}>Got it</button>
+  </div>}
+  {check.cant_check&&<p className="op-caption">{check.cant_check}</p>}
+  <label className="console-context" data-self-trading><input type="checkbox" checked={check.self_trading} disabled={busy} onChange={e=>{const on=e.target.checked;void run(()=>hyperliquidSelfTrading(safe,on));}}/> I also trade this account myself</label>
+  <p className="op-caption">{check.self_trading_words}</p>
+  {said&&<p role="status">{said}</p>}
+  {error&&<p role="alert">{error}</p>}
+ </div>;
 }
 // Must equal DEFAULT_NAME in src/owner/hyperliquid_signer.rs. It is 14 characters so the `-2`, `-3` suffixes still fit inside HyperCore's 16.
 export const DEFAULT_SIGNER_NAME='dialectic-safe';
@@ -80,6 +110,7 @@ export function HyperliquidSigner({safe,safeAddress,chainId,chainLabel,connected
   {trouble&&<Trouble sentence={trouble.sentence} primary={trouble.primary==='picker'?{label:'Back to picker',onClick:()=>{retry();setPhase('pick');}}:trouble.primary==='retry'?{label:'Try again',onClick:retry}:trouble.primary==='check'?{label:'Check again',onClick:()=>{retry();void read();}}:{label:'Back',onClick:()=>{retry();setPhase('pick');}}}/>}
   {status&&phase==='status'&&!trouble&&<>
    <p role="status" data-signer-summary>{status.summary}</p>
+   {status.order_check&&<OrderCheckPart safe={safe} check={status.order_check} onDone={()=>void read()}/>}
    {(status.state==='not_registered'||status.state==='expired')&&<button type="button" className="wz-primary" disabled={busy} onClick={()=>{setSelected([]);setPhase('pick');}}>Register a signer</button>}
    {status.state==='registering'&&status.batch&&<>
     <ol className="op-caption">{status.batch.items.map(item=><li key={item}>{item}</li>)}</ol>

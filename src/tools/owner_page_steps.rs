@@ -149,6 +149,22 @@ impl Service {
             ["api", "settings", "rpcs"] => self.page_connection_ask(&settings, body)?,
             ["api", "settings", "watchdog"] => self.page_watchdog_ask(&settings, body)?,
             ["api", "settings", "guardian", machine] => self.page_guardian_ask(machine, body)?,
+            ["api", "hyperliquid", machine, "resume"] => self
+                .hl_resume_page_ask(machine)
+                .map_err(|r| PageRefusal::new(r.code, r.message))?,
+            ["api", "hyperliquid", machine, "self-trading"] => {
+                // Off protects more: one click. A request it can't read is refused by the route.
+                if body.get("on") == Some(&Value::Bool(true)) {
+                    let safe = self
+                        .hl_safe(machine)
+                        .map_err(|r| PageRefusal::new(r.code, r.message))?;
+                    Some(crate::tools::hl_owner_steps::self_trading_ask(
+                        machine, safe,
+                    ))
+                } else {
+                    None
+                }
+            }
             ["api", "onboarding", "set-aside-wallets"] => Some(set_aside_wallets_ask(&settings)),
             ["api", "onboarding", "funding-plan", "approve"] => {
                 Some(self.page_funding_plan_ask(body)?)
