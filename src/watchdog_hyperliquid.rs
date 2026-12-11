@@ -7,14 +7,15 @@
 //! in its own `clearinghouseState{dex}`; a listed dex left unread is said in the
 //! status ([`read_account`]).
 //!
-//! What counts as a loss is realized only: a closing fill with
-//! `closedPnl - fee < 0`, a liquidation, a negative funding payment. Profits
-//! never offset. Unrealized loss is reported only, never counted.
+//! What counts as a loss is realized only: a perp fill whose
+//! `closedPnl - fee` is below zero (closed-trade loss and fees paid, a
+//! liquidation included) and a negative funding payment. Profits never
+//! offset. Unrealized loss is reported only, never counted.
 //!
-//! Whether these losses count toward the owner's loss limit (and so can pause
-//! the module) is an open owner decision; until it is made they are read,
-//! kept and reported, never fed to the breaker
-//! ([`LOSSES_COUNT_TOWARD_PAUSE`]).
+//! Realized losses count toward the owner's window loss limit and pause the
+//! module the same way as on-chain losses (owner decision, 11 Dec), when the
+//! Safe keeps its accounts in HyperEVM USDC ([`breaker_observations`]). Each
+//! counts once: by fill or funding id, after the saved cursors.
 //!
 //! Reads are Hyperliquid Info reads (rate-limit weight, no paid RPC) at most
 //! once a minute per Safe, the account snapshot once every five minutes, and
@@ -34,11 +35,6 @@ pub const READ_EVERY_S: i64 = 60;
 /// Positions on every dex, and the precompile cross-check, at most this
 /// often per Safe (seconds): one paid HyperEVM call each time.
 pub const ACCOUNT_EVERY_S: i64 = 300;
-
-/// Q10 seam, off: Hyperliquid losses are read and reported but never fed to
-/// the loss limit, so they can never pause the module. Turned on only once the
-/// owner decides that a Hyperliquid loss pauses the module like an on-chain one.
-pub const LOSSES_COUNT_TOWARD_PAUSE: bool = false;
 
 /// HyperEVM USDC. Hyperliquid losses map one to one into the Safe's
 /// accounting currency only when it is this token.
@@ -232,20 +228,6 @@ fn dex_of(coin: &str) -> Option<&str> {
     Some(coin.split_once(':').map_or("", |(dex, _)| dex))
 }
 
-/// A fill that closes (part of) a position: realized PnL, a flip, or a
-/// liquidation. Opening fees alone are not a realized loss.
-fn closing(row: &Value) -> bool {
-    let dir = row["dir"].as_str().unwrap_or_default();
-    row.get("liquidation").is_some_and(|l| !l.is_null())
-        || dir.contains("Close")
-        || dir.contains('>')
-        || dir.contains("Liquidat")
-        || row["closedPnl"]
-            .as_str()
-            .and_then(parse_e8)
-            .is_some_and(|(_, v)| !v.is_zero())
-}
-
 /// The realized losses in one `userFillsByTime` page, after the cursor
 /// (`from_ms`, ids in `seen` already taken). `usdc_dex` says whether a HIP-3
 /// dex is margined in USDC; a dex it doesn't know yet is returned for its
@@ -267,9 +249,6 @@ pub fn fills_losses(
         }
         let coin = row["coin"].as_str().ok_or("fill coin unreadable")?;
         let Some(dex) = dex_of(coin) else { continue };
-        if !closing(row) {
-            continue;
-        }
         let (pnl_neg, pnl) = row["closedPnl"]
             .as_str()
             .and_then(parse_e8)
@@ -814,17 +793,17 @@ fn usdc_raw(e8: U256) -> U256 {
     e8.div_ceil(div)
 }
 
-/// The losses as breaker observations: only when `counts` (the Q10 seam) is
-/// on and the Safe keeps its accounts in HyperEVM USDC, only losses quoted in
-/// USDC, and never a strike (no per-action allowance), so they add up toward
-/// the owner's window loss limit and nothing else.
+/// The losses as breaker observations: when the Safe keeps its accounts in
+/// HyperEVM USDC, every loss quoted in USDC, one to one; never a strike (no
+/// per-action allowance), so they add up toward the owner's window loss limit
+/// with the on-chain ones and nothing else. Another accounting currency: none
+/// (alert only; no conversion is invented).
 #[cfg(feature = "write")]
 pub fn breaker_observations(
     w: &Watch,
     acct_ccy: Address,
-    counts: bool,
 ) -> Vec<crate::policy::bleed::Observation> {
-    if !counts || acct_ccy != HYPEREVM_USDC {
+    if acct_ccy != HYPEREVM_USDC {
         return Vec::new();
     }
     w.losses
@@ -856,9 +835,9 @@ pub fn window_loss(w: &Watch, now: i64, window_s: i64) -> (U256, bool) {
 }
 
 /// What the owner is told about the account: one plain sentence per fact.
-pub fn status(w: &Watch, acct_ccy: Address, now: i64, window_s: i64, counts: bool) -> Status {
+pub fn status(w: &Watch, acct_ccy: Address, now: i64, window_s: i64) -> Status {
     let (total, other) = window_loss(w, now, window_s);
-    let counted = counts && acct_ccy == HYPEREVM_USDC;
+    let counted = acct_ccy == HYPEREVM_USDC;
     let mut words: Vec<String> = Vec::new();
     if w.unreadable {
         words.push(CANT_CHECK.into());
@@ -873,11 +852,9 @@ pub fn status(w: &Watch, acct_ccy: Address, now: i64, window_s: i64, counts: boo
             )
         };
         let how = if counted {
-            "They count toward your loss limit."
-        } else if acct_ccy != HYPEREVM_USDC {
-            "Your Safe keeps its accounts in another currency, so they are shown here and not counted toward your loss limit."
+            "They count toward your loss limit, like losses on your Safe."
         } else {
-            "They are shown here and not counted toward your loss limit."
+            "Your Safe keeps its accounts in another currency, so they are shown here and not counted toward your loss limit."
         };
         let more = if other && !total.is_zero() {
             " Some losses are on markets not settled in USDC and are not added up."
@@ -939,10 +916,7 @@ pub fn loss_alert(new: &[Loss], w: &Watch, acct_ccy: Address, now: i64, window_s
             e8_text(usdc)
         )
     };
-    format!(
-        "{head} {}",
-        status(w, acct_ccy, now, window_s, LOSSES_COUNT_TOWARD_PAUSE).note
-    )
+    format!("{head} {}", status(w, acct_ccy, now, window_s).note)
 }
 
 #[cfg(test)]

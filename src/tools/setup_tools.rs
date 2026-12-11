@@ -997,8 +997,9 @@ impl Service {
                 "heartbeats": heartbeats,
                 "loss_check": loss_check,
                 // Each HyperEVM Safe's Hyperliquid account as the watchdog last read
-                // it: realized losses in the loss window, open positions, and whether
-                // the losses count toward the loss limit (shown only for now).
+                // it: realized losses in the loss window (counted toward the loss limit
+                // when the Safe keeps its accounts in USDC), open positions and the
+                // unrealized loss (shown only).
                 "hyperliquid_watch": crate::watchdog_runtime::load(&self.state_dir())
                     .map(|c| c.hyperliquid_report())
                     .unwrap_or_default(),

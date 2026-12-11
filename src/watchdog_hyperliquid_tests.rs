@@ -36,14 +36,16 @@ fn decimals_parse_exactly_and_round_losses_up() {
 }
 
 #[test]
-fn closing_losses_count_and_profits_never_offset() {
+fn realized_losses_and_fees_count_and_profits_never_offset() {
     let rows = vec![
         // A closing loss: closedPnl - fee = -10.5.
         fill(1, 1_000, "ETH", "Close Long", "-10.0", "0.5"),
         // A closing profit: skipped, never netted against the loss.
         fill(2, 1_001, "ETH", "Close Short", "50.0", "0.5"),
-        // An opening fill: its fee alone is not a realized loss.
+        // An opening fill: its fee is realized, a loss of 0.7.
         fill(3, 1_002, "BTC", "Open Long", "0.0", "0.7"),
+        // A maker rebate (negative fee) on an opening fill is no loss.
+        fill(6, 1_002, "BTC", "Open Long", "0.0", "-0.01"),
         // A small profit eaten by its fee is a loss of 0.2.
         fill(4, 1_003, "BTC", "Close Long", "0.3", "0.5"),
         // Spot is not a perp position.
@@ -51,11 +53,12 @@ fn closing_losses_count_and_profits_never_offset() {
     ];
     let (losses, unknown) = fills_losses(&rows, 0, &[], &BTreeMap::new()).unwrap();
     assert!(unknown.is_empty());
-    assert_eq!(losses.len(), 2, "{losses:?}");
+    assert_eq!(losses.len(), 3, "{losses:?}");
     assert_eq!(losses[0].amount_e8, e8("10.5"));
     assert_eq!(losses[0].kind, "hl_fill");
     assert!(losses[0].in_usdc);
-    assert_eq!(losses[1].amount_e8, e8("0.2"));
+    assert_eq!(losses[1].amount_e8, e8("0.7"));
+    assert_eq!(losses[2].amount_e8, e8("0.2"));
 }
 
 #[test]
@@ -143,15 +146,7 @@ fn watch_with(losses: &[(i64, &str, bool)]) -> Watch {
 
 #[cfg(feature = "write")]
 #[test]
-fn the_q10_seam_is_off_so_losses_never_reach_the_breaker() {
-    const { assert!(!LOSSES_COUNT_TOWARD_PAUSE) };
-    let w = watch_with(&[(990, "100", true)]);
-    assert!(breaker_observations(&w, HYPEREVM_USDC, LOSSES_COUNT_TOWARD_PAUSE).is_empty());
-}
-
-#[cfg(feature = "write")]
-#[test]
-fn with_the_seam_on_losses_add_up_to_a_cumulative_trip_and_never_a_strike() {
+fn realized_losses_add_up_to_a_cumulative_trip_and_never_a_strike() {
     let w = watch_with(&[
         (990, "4", true),
         (991, "4", true),
@@ -159,7 +154,7 @@ fn with_the_seam_on_losses_add_up_to_a_cumulative_trip_and_never_a_strike() {
         (993, "4", true),
         (994, "99", false),
     ]);
-    let obs = breaker_observations(&w, HYPEREVM_USDC, true);
+    let obs = breaker_observations(&w, HYPEREVM_USDC);
     assert_eq!(obs.len(), 4, "a loss not in USDC is never counted");
     assert!(obs.iter().all(|o| o.max_allowed_loss_raw.is_zero()));
     assert_eq!(obs[0].realized_loss_raw, U256::from(4_000_000u64));
@@ -175,14 +170,14 @@ fn with_the_seam_on_losses_add_up_to_a_cumulative_trip_and_never_a_strike() {
         other => panic!("{other:?}"),
     }
     // Another accounting currency: alert only.
-    assert!(breaker_observations(&w, Address::repeat_byte(1), true).is_empty());
+    assert!(breaker_observations(&w, Address::repeat_byte(1)).is_empty());
 }
 
 #[cfg(feature = "write")]
 #[test]
 fn usdc_conversion_rounds_a_loss_up() {
     let w = watch_with(&[(990, "0.00000001", true)]);
-    let obs = breaker_observations(&w, HYPEREVM_USDC, true);
+    let obs = breaker_observations(&w, HYPEREVM_USDC);
     assert_eq!(obs[0].realized_loss_raw, U256::from(1u8));
 }
 
@@ -190,38 +185,34 @@ fn usdc_conversion_rounds_a_loss_up() {
 fn status_words_say_what_is_counted_and_what_is_only_shown() {
     let mut w = watch_with(&[(990, "12.5", true)]);
     w.unrealized_loss_e8 = e8("3");
-    let s = status(&w, HYPEREVM_USDC, 1_000, 600, false);
+    let s = status(&w, HYPEREVM_USDC, 1_000, 600);
     assert_eq!(s.realized_loss_usdc.as_deref(), Some("12.5"));
-    assert!(!s.counted);
+    assert!(s.counted);
     assert!(s.note.contains("lost 12.5 USDC"), "{}", s.note);
+    assert!(
+        s.note
+            .contains("They count toward your loss limit, like losses on your Safe."),
+        "{}",
+        s.note
+    );
+    assert!(s.note.contains("down 3 USDC"), "{}", s.note);
+    assert!(
+        s.note.contains("This is shown only and never counted."),
+        "{}",
+        s.note
+    );
+
+    let s = status(&w, Address::repeat_byte(1), 1_000, 600);
+    assert!(!s.counted);
+    assert!(s.note.contains("another currency"), "{}", s.note);
     assert!(
         s.note.contains("not counted toward your loss limit"),
         "{}",
         s.note
     );
-    assert!(s.note.contains("down 3 USDC"), "{}", s.note);
-    assert!(s.note.contains("never counted"), "{}", s.note);
-
-    let s = status(&w, Address::repeat_byte(1), 1_000, 600, true);
-    assert!(!s.counted);
-    assert!(s.note.contains("another currency"), "{}", s.note);
-
-    let s = status(&w, HYPEREVM_USDC, 1_000, 600, true);
-    assert!(s.counted);
-    assert!(
-        s.note.contains("They count toward your loss limit."),
-        "{}",
-        s.note
-    );
 
     // Out of the window: nothing to report.
-    let s = status(
-        &watch_with(&[(100, "5", true)]),
-        HYPEREVM_USDC,
-        1_000,
-        600,
-        false,
-    );
+    let s = status(&watch_with(&[(100, "5", true)]), HYPEREVM_USDC, 1_000, 600);
     assert_eq!(s.note, "No Hyperliquid losses in the current loss window.");
 
     let w = Watch {
@@ -229,7 +220,7 @@ fn status_words_say_what_is_counted_and_what_is_only_shown() {
         unreadable: true,
         ..Watch::default()
     };
-    let s = status(&w, HYPEREVM_USDC, 1_000, 600, false);
+    let s = status(&w, HYPEREVM_USDC, 1_000, 600);
     assert!(!s.readable);
     assert_eq!(s.note, CANT_CHECK);
     assert_eq!(s.realized_loss_usdc, None, "a failed read is never a zero");
@@ -334,6 +325,14 @@ async fn reads_every_dex_keeps_cursors_across_restarts_and_says_cant_check() {
     let found = read_losses(&mut w, safe, &url, 8_000).await;
     assert!(found.new_losses.is_empty(), "{:?}", found.new_losses);
     assert_eq!(w.losses.len(), 3);
+    // Counted once toward the loss limit: 10 + 2.5 + 0.5 USDC.
+    #[cfg(feature = "write")]
+    {
+        let obs = breaker_observations(&w, HYPEREVM_USDC);
+        assert_eq!(obs.len(), 3);
+        let total = obs.iter().fold(U256::ZERO, |a, o| a + o.realized_loss_raw);
+        assert_eq!(total, U256::from(13_000_000u64));
+    }
 
     // Positions on the HIP-3 dex are read; the precompile says the default
     // dex holds nothing, as Info does: no disagreement.
@@ -344,7 +343,7 @@ async fn reads_every_dex_keeps_cursors_across_restarts_and_says_cant_check() {
     // mock refuses it) and is said as not checked.
     assert!(w.dexes_seeded);
     assert_eq!(w.dexes_not_checked, 1);
-    let s = status(&w, HYPEREVM_USDC, 10, 3_600, false);
+    let s = status(&w, HYPEREVM_USDC, 10, 3_600);
     assert_eq!(s.dexes_not_checked, 1);
     assert!(s.note.contains(&not_checked_words(1)), "{}", s.note);
     assert_eq!(w.unrealized_loss_e8, e8("4.25"));
@@ -379,7 +378,7 @@ async fn reads_every_dex_keeps_cursors_across_restarts_and_says_cant_check() {
     assert!(w.account_unreadable);
     assert_eq!(w.positions, before.positions, "the last snapshot is kept");
     assert!(armed_stops(safe, &url, &w.positions).await.is_none());
-    let s = status(&w, HYPEREVM_USDC, 10, 3_600, false);
+    let s = status(&w, HYPEREVM_USDC, 10, 3_600);
     assert!(s.note.starts_with(CANT_CHECK), "{}", s.note);
 }
 
@@ -417,7 +416,18 @@ fn running_out_of_time_is_cant_check_never_a_loss_or_clean() {
         "never read as fresh"
     );
     assert!(!timed_out(&mut w, 2_060, true, false), "said once");
-    let s = status(&w, HYPEREVM_USDC, 2_060, 3_600, false);
+    let s = status(&w, HYPEREVM_USDC, 2_060, 3_600);
     assert!(s.note.starts_with(CANT_CHECK), "{}", s.note);
     assert!(!s.readable);
+}
+
+#[cfg(feature = "write")]
+#[test]
+fn a_timed_out_read_adds_nothing_to_the_breaker() {
+    let mut w = watch_with(&[(990, "4", true)]);
+    let before = breaker_observations(&w, HYPEREVM_USDC);
+    assert!(timed_out(&mut w, 2_000, true, true));
+    let after = breaker_observations(&w, HYPEREVM_USDC);
+    assert_eq!(after.len(), before.len());
+    assert_eq!(after[0].realized_loss_raw, before[0].realized_loss_raw);
 }

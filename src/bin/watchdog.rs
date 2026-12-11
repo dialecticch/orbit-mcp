@@ -416,12 +416,11 @@ fn detection(state: &MachineState, now: i64, rules: &bleed::CircuitBreaker) -> B
                     }
                 })
                 .collect();
-            // Hyperliquid's realized losses count toward the window loss limit
-            // only behind the Q10 seam (off): until then they are reported only.
+            // Hyperliquid's realized losses count toward the same window loss
+            // limit (owner decision, 11 Dec); unrealized loss never does.
             observations.extend(orbit_mcp::watchdog_hyperliquid::breaker_observations(
                 &state.hl,
                 state.acct_ccy,
-                orbit_mcp::watchdog_hyperliquid::LOSSES_COUNT_TOWARD_PAUSE,
             ));
             bleed::evaluate(
                 &observations,
@@ -934,7 +933,6 @@ async fn poll_all(
                         st.acct_ccy,
                         chrono::Utc::now().timestamp(),
                         window_s,
-                        orbit_mcp::watchdog_hyperliquid::LOSSES_COUNT_TOWARD_PAUSE,
                     )
                 }),
         });
@@ -4257,24 +4255,63 @@ mod checkpoint_tests {
         let back: MachineState = serde_json::from_value(v).unwrap();
         assert_eq!(back.hl, orbit_mcp::watchdog_hyperliquid::Watch::default());
     }
-    /// Q10 is open: Hyperliquid losses on a USDC Safe are kept and reported,
-    /// and the breaker never sees them, however large.
+    pub(super) fn hl_losses(
+        amounts_e8: &[u64],
+        ts: i64,
+    ) -> Vec<orbit_mcp::watchdog_hyperliquid::Loss> {
+        amounts_e8
+            .iter()
+            .enumerate()
+            .map(|(i, a)| orbit_mcp::watchdog_hyperliquid::Loss {
+                ts_unix: ts + i as i64,
+                ref_id: format!("hl:tid:{i}"),
+                kind: "hl_fill".into(),
+                coin: "ETH".into(),
+                amount_e8: U256::from(*a),
+                in_usdc: true,
+            })
+            .collect()
+    }
+    /// Realized Hyperliquid losses on a USDC Safe add up toward the owner's
+    /// window loss limit with the on-chain ones (owner decision, 11 Dec): never
+    /// a strike, and a trip is cumulative.
     #[test]
-    fn hyperliquid_losses_never_trip_the_breaker_while_q10_is_open() {
+    fn realized_hyperliquid_losses_count_toward_the_window_loss_limit() {
+        let (_, mut state) = fixture();
+        state.observations.clear();
+        state.acct_ccy = orbit_mcp::watchdog_hyperliquid::HYPEREVM_USDC;
+        // A 10 USDC limit (6 decimals); losses of 4 + 4 USDC stay under it.
+        state.max_window_loss_raw = Some(U256::from(10_000_000u64));
+        state.hl.losses = hl_losses(&[400_000_000, 400_000_000], 100);
+        let rules = bleed::CircuitBreaker::default();
+        assert!(matches!(detection(&state, 110, &rules), BleedState::Ok));
+        // A third 4 USDC loss reaches it.
+        state.hl.losses = hl_losses(&[400_000_000, 400_000_000, 400_000_000], 100);
+        match detection(&state, 110, &rules) {
+            BleedState::Tripped { evidence } => {
+                assert_eq!(evidence.trigger, "cumulative");
+                assert_eq!(evidence.actions.len(), 3);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Another accounting currency: shown, never counted.
+        state.acct_ccy = Address::repeat_byte(4);
+        assert!(matches!(detection(&state, 110, &rules), BleedState::Ok));
+    }
+    /// An unrealized drawdown alone never trips, however large.
+    #[test]
+    fn an_unrealized_drawdown_alone_never_trips() {
         let (_, mut state) = fixture();
         state.observations.clear();
         state.acct_ccy = orbit_mcp::watchdog_hyperliquid::HYPEREVM_USDC;
         state.max_window_loss_raw = Some(U256::from(1));
-        state.hl.losses = (0..5)
-            .map(|i| orbit_mcp::watchdog_hyperliquid::Loss {
-                ts_unix: 100 + i,
-                ref_id: format!("hl:tid:{i}"),
-                kind: "hl_liquidation".into(),
-                coin: "ETH".into(),
-                amount_e8: U256::from(1_000_000_000_000u64),
-                in_usdc: true,
-            })
-            .collect();
+        state.hl.unrealized_loss_e8 = U256::from(1_000_000_000_000u64);
+        state.hl.positions = vec![orbit_mcp::watchdog_hyperliquid::Position {
+            dex: String::new(),
+            coin: "ETH".into(),
+            size: "10".into(),
+            unrealized_pnl: "-10000".into(),
+        }];
         let state = detection(&state, 110, &bleed::CircuitBreaker::default());
         assert!(matches!(state, BleedState::Ok), "{state:?}");
     }
@@ -7547,12 +7584,19 @@ mod manage_measurement_tests {
 
     /// `age_s`: how long ago the actions' blocks were mined.
     async fn harness_aged(steps: &[Step], seen: bool, head: Option<u64>, age_s: u64) -> Harness {
+        harness_in(steps, seen, head, age_s, Address::repeat_byte(0x13)).await
+    }
+
+    /// `ccy`: the module's accounting currency.
+    async fn harness_in(
+        steps: &[Step],
+        seen: bool,
+        head: Option<u64>,
+        age_s: u64,
+        ccy: Address,
+    ) -> Harness {
         let signers: Vec<PrivateKeySigner> = (0..3).map(|_| PrivateKeySigner::random()).collect();
-        let (safe, module, ccy) = (
-            Address::repeat_byte(0x11),
-            Address::repeat_byte(0x12),
-            Address::repeat_byte(0x13),
-        );
+        let (safe, module) = (Address::repeat_byte(0x11), Address::repeat_byte(0x12));
         let acts = actions(&signers, module, ccy, steps);
         let operators = vec![signers[0].address(), signers[1].address()];
         let mock = Mock {
@@ -9447,13 +9491,7 @@ mod manage_measurement_tests {
         let w = &states["a-hyperliquid"].hl;
         assert!(w.unreadable && w.account_unreadable, "{w:?}");
         assert!(w.losses.is_empty(), "never a loss");
-        let s = hl::status(
-            w,
-            hl::HYPEREVM_USDC,
-            chrono::Utc::now().timestamp(),
-            3_600,
-            false,
-        );
+        let s = hl::status(w, hl::HYPEREVM_USDC, chrono::Utc::now().timestamp(), 3_600);
         assert!(s.note.starts_with(hl::CANT_CHECK), "{}", s.note);
         assert!(!s.readable, "never clean");
         held.abort();
@@ -9536,6 +9574,41 @@ mod manage_measurement_tests {
         let _ = h.poll().await;
         assert!(started.elapsed() < interval, "{:?}", started.elapsed());
         held.abort();
+    }
+
+    /// Realized Hyperliquid losses pause the module the same way as on-chain
+    /// ones: no on-chain loss at all, the Hyperliquid losses read before reach
+    /// the owner's window limit, and the next poll sends the pause.
+    #[tokio::test]
+    async fn realized_hyperliquid_losses_pause_the_module() {
+        use orbit_mcp::watchdog_hyperliquid as hl;
+        let mut h = harness_in(&[step(0, SIZE, 0)], true, None, 0, hl::HYPEREVM_USDC).await;
+        // HyperEVM USDC has 6 decimals; the owner's limit is 10 USDC.
+        DECIMALS_READ.lock().unwrap().insert(hl::HYPEREVM_USDC, 6);
+        h.cfg.max_window_loss = Some("10".into());
+        let mut saved = load_checkpoint(h.dir.path(), &h.scope).unwrap().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        saved.hl.losses = super::checkpoint_tests::hl_losses(&[600_000_000, 600_000_000], now - 30);
+        save_checkpoint(h.dir.path(), &h.scope, &saved).unwrap();
+        let (result, saved) = h.poll().await;
+        assert!(
+            saved
+                .observations
+                .iter()
+                .all(|o| o.realized_loss_raw.is_zero()),
+            "no on-chain loss"
+        );
+        assert!(
+            saved.pending_trip.is_some(),
+            "tripped on Hyperliquid losses"
+        );
+        assert!(h.pause_attempted(), "pause sent");
+        assert!(result.is_err());
+        let evidence = saved.pending_trip.unwrap();
+        assert!(
+            evidence.actions.iter().all(|a| a.kind == "hl_fill"),
+            "{evidence:?}"
+        );
     }
 
     /// When the state before stays unserved, the module's on-chain check stands
