@@ -274,6 +274,28 @@ pub fn review_terms(
     Ok(lines)
 }
 
+/// DIA-3422: what a review adds when the agent relayed the owner's yes from chat.
+pub const RELAYED_FROM_CHAT: &str =
+    "Your agent says you approved this in chat. It runs only when you approve it here.";
+
+/// DIA-3422: a review the agent relayed a yes for from chat says so; the owner confirms it here.
+#[cfg_attr(not(feature = "write"), allow(unused_variables, unused_mut))]
+fn relayed(mut item: NeedItem, c: &PendingConfirmation, state: &std::path::Path) -> NeedItem {
+    #[cfg(feature = "write")]
+    if let Some(r) = crate::pipeline::agent_approval::requested_for(state, c) {
+        item.detail = Some(match item.detail.take() {
+            Some(why) => format!("{why} {RELAYED_FROM_CHAT}"),
+            None => RELAYED_FROM_CHAT.to_string(),
+        });
+        item.technical["relayed_from_chat"] = json!({
+            "quote": r.user_message_quote,
+            "channel": r.channel,
+            "at": r.timestamp,
+        });
+    }
+    item
+}
+
 /// One review in the owner's words.
 pub fn review_item(c: &PendingConfirmation, chain: &str, look: &dyn Lookup) -> NeedItem {
     let summary: Value = serde_json::from_str(&c.summary_json).unwrap_or_default();
@@ -414,7 +436,7 @@ pub fn collect(
         .iter()
         // A practice run never waits for the owner.
         .filter(|c| c.target != "dev")
-        .map(|c| review_item(c, &chain(&c.machine), look))
+        .map(|c| relayed(review_item(c, &chain(&c.machine), look), c, state))
         .collect();
     items.extend(proposals.iter().map(proposal_item));
     for machine in chains.keys() {

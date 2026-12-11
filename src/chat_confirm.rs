@@ -42,8 +42,6 @@ pub enum Step {
     WatchdogLoosening,
     /// Setting aside the agent wallets saved here.
     SetAsideWallets,
-    /// Approving a review item above the signed limits.
-    ReviewOverLimits,
     /// Approving the one spending plan from chat.
     FundingPlanApproval,
     /// Moving a Safe to its next plan's parts or the new layout.
@@ -55,7 +53,7 @@ pub enum Step {
     SetupApproval,
     /// Emptying the guardian's gas while protection is on: the guardian can no longer pause.
     GuardianGasReturn,
-    /// Approving one review item from the owner page (any review, not only one above the limits).
+    /// Approving one review item, from chat or the owner page (DIA-3422: any review).
     ReviewApproval,
     /// Downloading the recovery backup from the owner page: it holds the agent's keys.
     RecoveryDownload,
@@ -74,7 +72,6 @@ impl Step {
             Self::ConnectionChange => "connection-change",
             Self::WatchdogLoosening => "watchdog-loosening",
             Self::SetAsideWallets => "set-aside-wallets",
-            Self::ReviewOverLimits => "review-over-limits",
             Self::FundingPlanApproval => "funding-plan-approval",
             Self::PlanMove => "plan-move",
             Self::ClearFailedOperation => "clear-failed-operation",
@@ -378,10 +375,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let a = json!({"safes_digest": "aa11", "facts": {"pending_id": "pc_1"}});
         let b = json!({"safes_digest": "aa11", "facts": {"pending_id": "pc_2"}});
-        let sa = stage(d.path(), Step::ReviewOverLimits, a.clone(), 100).unwrap();
-        let sb = stage(d.path(), Step::ReviewOverLimits, b.clone(), 100).unwrap();
-        redeem(d.path(), Step::ReviewOverLimits, &sa.reference, &a, 101).unwrap();
-        redeem(d.path(), Step::ReviewOverLimits, &sb.reference, &b, 101).unwrap();
+        let sa = stage(d.path(), Step::ReviewApproval, a.clone(), 100).unwrap();
+        let sb = stage(d.path(), Step::ReviewApproval, b.clone(), 100).unwrap();
+        redeem(d.path(), Step::ReviewApproval, &sa.reference, &a, 101).unwrap();
+        redeem(d.path(), Step::ReviewApproval, &sb.reference, &b, 101).unwrap();
         let c = json!({"safes_digest": "aa11", "facts": {"operation_id": "op1"}});
         let e = json!({"safes_digest": "aa11", "facts": {"operation_id": "op2"}});
         let sc = stage(d.path(), Step::ClearFailedOperation, c.clone(), 100).unwrap();

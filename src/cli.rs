@@ -1280,16 +1280,15 @@ async fn bootstrap_config(path: &std::path::Path) -> Result<Settings, i32> {
     Ok(settings)
 }
 
-/// Tools that can sign and broadcast a transaction from a one-shot CLI call:
-/// `execute_action` directly, `record_review_outcome` via an approval that
-/// re-executes the pending action. This is the set the cross-process send gate
+/// Tools that can sign and broadcast a transaction from a one-shot CLI call
+/// (`execute_action` directly; `record_review_outcome` no longer executes
+/// anything since DIA-3422). This is the set the cross-process send gate
 /// (`writes::send_gate`) serialises. Asserted against the write build's tool
 /// registry so a renamed signing tool cannot slip out. Read/simulate/config
 /// tools are deliberately absent.
 const SIGNING_TOOLS: &[&str] = &[
     "execute_subscription_approval",
     "execute_action",
-    "record_review_outcome",
     "fund_guardian",
     "execute_operator_guardian_funding",
     "send_prepared_gas",

@@ -760,6 +760,142 @@ async fn an_over_limit_review_runs_from_chat_on_the_owners_signature_over_the_de
     );
 }
 
+/// DIA-3422: the owner's yes relayed by the agent is a request, never
+/// authority. The review stays pending and the answer carries the signing link;
+/// a stranger's signature is refused; the owner's signature over the review
+/// passes the authority check; an objection still cancels at once.
+#[tokio::test]
+async fn a_yes_relayed_from_chat_waits_for_the_owners_signature() {
+    use super::owner_chat_steps::OwnerSignedStepArgs;
+    use super::write_tools::RecordReviewOutcomeArgs;
+    let dir = tempfile::tempdir().unwrap();
+    let svc = signed_service(dir.path()).await;
+    let now = chrono::Utc::now().timestamp();
+    let review = |id: &str| {
+        crate::indexer::PendingConfirmation {
+        id: id.into(),
+        machine: "north".into(),
+        call_spec_json: r#"{"kind":"manage_position","mgmt_action":"aavev3.supply.USDC","mgmt_params":{"amount":"100000000"},"acct_action":null}"#.into(),
+        summary_json: "{}".into(),
+        sim_json: "{}".into(),
+        reason: "notional 100 needs your approval (explicit approval)".into(),
+        initiator: "agent".into(),
+        created_unix: now,
+        expires_unix: now + 3_600,
+        status: "pending".into(),
+        result_json: None,
+        mode: "explicit_approval".into(),
+        resolve_after: None,
+        target: "mainnet".into(),
+    }
+    };
+    for id in ["pc_yes", "pc_no"] {
+        svc.pipeline()
+            .indexer
+            .lock()
+            .unwrap()
+            .insert_pending(&review(id))
+            .unwrap();
+    }
+    let relay = |id: &str, outcome: &str| {
+        Parameters(RecordReviewOutcomeArgs {
+            pending_id: id.into(),
+            outcome: outcome.into(),
+            user_message_quote: "yes, go ahead".into(),
+            channel: "telegram:@owner".into(),
+            timestamp: "2026-12-11T10:00:00Z".into(),
+        })
+    };
+    let status = |id: &str| {
+        svc.pipeline()
+            .indexer
+            .lock()
+            .unwrap()
+            .get_pending(id)
+            .unwrap()
+            .unwrap()
+            .status
+    };
+    let answered = body(
+        &svc.record_review_outcome(relay("pc_yes", "approved"))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        answered["status"], "awaiting_owner_confirmation",
+        "{answered}"
+    );
+    assert_eq!(answered["changed"], false);
+    assert!(
+        answered["signing_link"]
+            .as_str()
+            .unwrap()
+            .contains("/sign#"),
+        "{answered}"
+    );
+    assert_eq!(status("pc_yes"), "pending", "the agent's word ran nothing");
+    assert!(
+        crate::pipeline::agent_approval::requested_for(dir.path(), &review("pc_yes")).is_some(),
+        "Needs you says the agent relayed a yes"
+    );
+    let confirm = answered["confirm"].as_str().unwrap().to_string();
+    let message = answered["message_to_sign"].as_str().unwrap().to_string();
+    let args = |signature: String| {
+        Parameters(OwnerSignedStepArgs {
+            step: "approve_review".into(),
+            safe: None,
+            pending_id: Some("pc_yes".into()),
+            confirm: Some(confirm.clone()),
+            signature: Some(signature),
+            signer_address: None,
+        })
+    };
+    // Not a wallet that controls the Safe: refused, nothing runs.
+    let e = svc
+        .owner_signed_step(args(sign(&stranger(), &message).await))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), "owner_signature_invalid", "{e:?}");
+    assert_eq!(status("pc_yes"), "pending");
+    // The owner's signature over this review: authority (the offline stand-in
+    // can't simulate, so nothing is sent).
+    let asked = body(
+        &svc.owner_signed_step(Parameters(OwnerSignedStepArgs {
+            step: "approve_review".into(),
+            safe: None,
+            pending_id: Some("pc_yes".into()),
+            confirm: None,
+            signature: None,
+            signer_address: None,
+        }))
+        .await
+        .unwrap(),
+    );
+    let e = svc
+        .owner_signed_step(Parameters(OwnerSignedStepArgs {
+            step: "approve_review".into(),
+            safe: None,
+            pending_id: Some("pc_yes".into()),
+            confirm: Some(asked["confirm"].as_str().unwrap().to_string()),
+            signature: Some(sign(&owner(), asked["message_to_sign"].as_str().unwrap()).await),
+            signer_address: None,
+        }))
+        .await
+        .unwrap_err();
+    assert!(
+        !e.message.contains("cannot be approved from") && !e.message.contains("changed"),
+        "{e:?}"
+    );
+    // An objection still cancels at once.
+    let objected = body(
+        &svc.record_review_outcome(relay("pc_no", "objected"))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(objected["status"], "cancelled", "{objected}");
+    assert_eq!(status("pc_no"), "objected");
+}
+
 /// `set_aside_wallets` from chat: the signing link first; a reference alone
 /// never runs it.
 #[tokio::test]

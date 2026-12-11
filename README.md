@@ -482,8 +482,11 @@ strict fork-only.
 actions become pending reviews (`veto_window` auto-executes at
 `resolve_after` with a fresh quote+sim unless objected; `explicit_approval`
 waits). The agent relays reviews and may record the user's genuine, quoted
-decision via `record_review_outcome` (attestation mandatory + immutably
-logged). The authenticated owner page supports owner review. Obtain its
+reply via `record_review_outcome` (attestation mandatory + immutably
+logged). A "yes" relayed from chat is a request, not an approval: nothing runs
+until the owner signs for that review with their wallet, through the signing
+link it returns or on the owner page. An objection cancels at once. The
+authenticated owner page supports owner review. Obtain its
 configured local URL privately; do not copy its bearer into chat or logs.
 Mandate activation requires a Safe-owner EIP-191 signature over the presented
 message and decoded terms. Use the wallet-connected owner page or the supported

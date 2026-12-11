@@ -204,7 +204,7 @@ impl Service {
             &crate::owner::needs_you::CtxLookup(&ctx),
         )
         .map_err(|why| PageRefusal::new("action_not_fully_shown", why))?;
-        Ok(review_approval_ask(&pending, terms))
+        Ok(review_approval_ask(&pending, terms, "the owner page"))
     }
 
     fn page_connection_ask(
@@ -371,11 +371,12 @@ fn clear_failed_operations_ask(
     }
 }
 
-/// Approving one review, from the owner page: any review, not only one above the limits. The text
-/// names the one action in plain words; the digest of the stored call binds it exactly.
+/// Approving one review, from chat or the owner page (DIA-3422: the agent's word never approves).
+/// The text names the one action in plain words; the digest of the stored call binds it exactly.
 pub(crate) fn review_approval_ask(
     pending: &crate::indexer::PendingConfirmation,
     terms: Vec<String>,
+    call_again: &'static str,
 ) -> OwnerSignedStep {
     let call_digest = crate::pipeline::agent_approval::call_digest(&pending.call_spec_json);
     OwnerSignedStep {
@@ -392,7 +393,7 @@ pub(crate) fn review_approval_ask(
             pending.machine,
             terms.join("\n")
         ),
-        call_again: "the owner page",
+        call_again,
         no_common_owner: NOT_ITS_OWNER,
         via_reference: false,
     }

@@ -10,6 +10,11 @@ RC30 and then resumed at RC36; rc.31 through rc.35 are described in the release
 notes on their own tags, not here. Read an absence as "look at the tag", never
 as "nothing changed".
 
+## 0.1.16 (in progress)
+
+- A "yes" your agent passes on from chat no longer approves an action on its own. The action waits until you approve it with your wallet: through the link your agent pastes, or with Approve in Needs you on your owner page. Needs you says "Your agent says you approved this in chat" on that action. Saying no in chat still cancels at once, and an action with a review window still goes ahead by itself when the window ends.
+- For agents: `record_review_outcome` with `outcome: "approved"` records a request and never runs anything. It answers `status: "awaiting_owner_confirmation"`, `recorded: "approval_requested"`, `changed: false`, and (when Orbit can show the whole action) `signing_link`, `tell_the_user`, `message_to_sign` and a `confirm` reference: relay `tell_the_user` with the link complete, and only when the owner pastes a signature back call `owner_signed_step` with `step: "approve_review"`, the same `pending_id`, `confirm` and `signature`. `approve_review` now covers every pending review, not only one above the limits; its signed message names the step `review-approval`. The refusal codes `beyond_signed_limits`, `another_approval_waiting`, `review_would_expire` and `approval_no_longer_matches` are gone. Approvals waiting in `agent-approvals.json` from an earlier Orbit do not run after the upgrade: each still open becomes a request shown in Needs you, and the file is renamed aside. Looks new, not a bug: an approved review that used to run after its window now stays pending until the owner signs.
+
 ## 0.1.15-rc.1 (2026-12-11)
 
 - Safe moved its queue (proposals, and approvals of Orbit's proposal key) to a new service, the Safe Queue Service, and switches off the old one on 19 January 2027. Orbit now uses the new service. Older Orbit versions can't put changes in the Safe app queue after that date; the downloaded file keeps working. Approvals owners already gave are copied over by Safe, so nobody is asked again. Where Safe didn't copy one, the owner is asked once, with the same single approval as before. From 19 January 2027, proposal-key signing links made by an older Orbit no longer work; the agent makes a new one.

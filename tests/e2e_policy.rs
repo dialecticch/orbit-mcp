@@ -1076,34 +1076,60 @@ allow_debt_positions = false
     else {
         panic!("expected review")
     };
-    // The bare tool source does not execute; a guarded approval from chat is
-    // recorded (inside the signed limits), waits out the signed window, then
-    // runs under `agent_chat`.
-    pipeline::agent_approval::approve_from_chat(
+    // DIA-3422: the agent's relayed approval is a request, never authority:
+    // recorded with its quote, the review stays pending, the agent's source
+    // is refused, and only the owner's confirmation (here the owner page's
+    // path) runs it.
+    let pending_h3 = ctx
+        .indexer
+        .lock()
+        .unwrap()
+        .get_pending(&h3_id)
+        .unwrap()
+        .unwrap();
+    pipeline::agent_approval::request(
         &ctx,
-        &h3_id,
+        &pending_h3,
         pipeline::agent_approval::Attestation {
             user_message_quote: "yes, go ahead with the 300 supply".into(),
             channel: "telegram:@ale".into(),
             timestamp: "2026-07-09T10:00:00Z".into(),
         },
+        chrono::Utc::now().timestamp(),
+    )
+    .map_err(|r| r.sentence())
+    .expect("the request is recorded");
+    let relayed = pipeline::ReviewResolution {
+        source: pipeline::agent_approval::BY.into(),
+        outcome: "approved".into(),
+        user_message_quote: Some("yes, go ahead with the 300 supply".into()),
+        channel: Some("telegram:@ale".into()),
+        timestamp: Some("2026-07-09T10:00:00Z".into()),
+        signed_call_digest: None,
+    };
+    assert!(
+        pipeline::run_confirmed(&ctx, &h3_id, &relayed)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        ctx.indexer
+            .lock()
+            .unwrap()
+            .get_pending(&h3_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        "pending",
+        "the chat quote did not run"
+    );
+    let exec = pipeline::run_confirmed(
+        &ctx,
+        &h3_id,
+        &pipeline::ReviewResolution::owner_page("approved"),
     )
     .await
-    .map_err(|(r, _)| r.sentence())
-    .expect("the approval from chat is recorded");
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-    let due = pipeline::agent_approval::take_due(
-        &ctx.settings.state_dir(),
-        chrono::Utc::now().timestamp(),
-    );
-    let attested = due
-        .iter()
-        .find(|w| w.pending_id == h3_id)
-        .expect("the recorded approval is due after the window")
-        .resolution();
-    let exec = pipeline::run_confirmed(&ctx, &h3_id, &attested)
-        .await
-        .unwrap();
+    .unwrap();
     assert_eq!(exec.status, "success");
 
     // Explicit approval: nothing happens without a recorded approval; the

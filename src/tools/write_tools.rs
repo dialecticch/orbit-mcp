@@ -3326,9 +3326,9 @@ impl Service {
     }
 
     #[tool(
-        description = "REVIEW PROTOCOL. Records the user's decision on the pending review item named by `pending_id` (pc_…, from get_confirmation or the proposing call). outcome=approved is accepted only for an action inside the limits the owner signed, one at a time per Safe, and runs after the review window the owner signed (immediately when the mandate has none), unless the owner rejects it on the owner page first; anything else is refused and the owner approves on the owner page. outcome=objected cancels. ALL attestation fields are MANDATORY and stored verbatim in the immutable audit ledger: user_message_quote must be the user's GENUINE, QUOTED reply from your conversation (never fabricated, paraphrased-as-quote, or inferred — if uncertain what the user meant, ask again instead of interpreting), channel names where the reply happened, timestamp is when it happened. Veto-window items execute automatically at their deadline without this call; use it to record an early approval or an objection."
+        description = "REVIEW PROTOCOL. Records the user's reply to the pending review item named by `pending_id` (pc_…, from get_confirmation or the proposing call). outcome=objected cancels it at once. outcome=approved does NOT approve: your quote is not proof the owner said yes, so it is recorded as a request, the item stays pending, and the answer (status awaiting_owner_confirmation) carries a signing_link and confirm reference for the owner's wallet signature; paste the link, and only when the owner pastes a signature back call owner_signed_step with step approve_review. The owner can also approve on the owner page (Needs you, Approve). ALL attestation fields are MANDATORY and stored verbatim in the immutable audit ledger: user_message_quote must be the user's GENUINE, QUOTED reply from your conversation (never fabricated, paraphrased-as-quote, or inferred — if uncertain what the user meant, ask again instead of interpreting), channel names where the reply happened, timestamp is when it happened. Veto-window items execute automatically at their deadline without this call."
     )]
-    async fn record_review_outcome(
+    pub(crate) async fn record_review_outcome(
         &self,
         Parameters(args): Parameters<RecordReviewOutcomeArgs>,
     ) -> Result<CallToolResult, McpError> {
@@ -3442,32 +3442,51 @@ impl Service {
             )]));
         }
 
-        // Approved leads to guarded: only inside the signed limits, one per Safe, after
-        // the signed review window; recorded `by: agent_chat`.
-        match pipeline::agent_approval::approve_from_chat(
+        // DIA-3422: the agent's quote is a request, never authority. The review stays pending
+        // until the owner confirms it with their wallet's signature; the signing link is asked
+        // for here, so the agent can paste it at once.
+        if let Err(refusal) = pipeline::agent_approval::request(
             ctx,
-            &args.pending_id,
+            &pending,
             pipeline::agent_approval::Attestation {
                 user_message_quote: args.user_message_quote.clone(),
                 channel: args.channel.clone(),
                 timestamp: args.timestamp.clone(),
             },
-        )
-        .await
-        {
-            Ok(v) => Ok(CallToolResult::success(vec![Content::text(v.to_string())])),
-            Err((refusal, err)) => {
-                // A refused approval is logged as refused, with why.
-                pipeline::agent_approval::record_refusal(ctx, &pending, &refusal, err.as_ref());
-                match err {
-                    Some(e) => Err(self.map_exec_error(&pending.machine, e)),
-                    None => Err(McpError::invalid_params(
-                        refusal.sentence(),
-                        Some(serde_json::json!({ "code": refusal.code() })),
-                    )),
-                }
-            }
+            chrono::Utc::now().timestamp(),
+        ) {
+            return Err(McpError::invalid_params(
+                refusal.sentence(),
+                Some(serde_json::json!({ "code": refusal.code() })),
+            ));
         }
+        let mut answer = serde_json::json!({
+            "pending_id": args.pending_id,
+            "recorded": "approval_requested",
+            "status": "awaiting_owner_confirmation",
+            "changed": false,
+            "next": pipeline::agent_approval::OWNER_CONFIRMS,
+        });
+        if let Ok(ask) = Self::chat_review_ask(ctx, &pending)
+            && let Ok((_, message, staged)) = self.stage_owner_signature(&ask).await
+        {
+            let link = crate::signing_page::message_link(&message);
+            answer["owner_sentence"] = serde_json::json!(ask.sentence);
+            answer["message_to_sign"] = serde_json::json!(message);
+            answer["tell_the_user"] =
+                serde_json::json!(crate::signing_page::tell_the_user("approve this", &link));
+            answer["signing_link"] = serde_json::json!(link);
+            answer["paste_rule"] = serde_json::json!(crate::signing_page::PASTE_RULE);
+            answer["confirm"] = serde_json::json!(staged.reference);
+            answer["expires_at"] = serde_json::json!(staged.expires_at);
+            answer["valid_for_s"] = serde_json::json!(crate::chat_confirm::TTL_S);
+            answer["next"] = serde_json::json!(
+                "Nothing runs yet. Relay tell_the_user with signing_link complete, then wait. Only when the owner pastes a signature back, call owner_signed_step with step approve_review, the same pending_id, confirm set to this reference and signature set to what they pasted (signer_address only for a contract wallet). The owner can also approve it on the owner page (Needs you, Approve)."
+            );
+        }
+        Ok(CallToolResult::success(vec![Content::text(
+            answer.to_string(),
+        )]))
     }
 
     #[tool(

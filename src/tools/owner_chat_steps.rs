@@ -1087,7 +1087,7 @@ impl Service {
     }
 
     #[rmcp::tool(
-        description = "OWNER STEP FROM CHAT, signed by a Safe owner's own wallet (never the agent's). step: confirm_safe_wallets (safe: record the wallets that now control that Safe, after the owner changed them in the Safe app), end_global_limits (remove the global limits and return each Safe to its own), set_aside_wallets (set aside agent wallets saved here that Orbit cannot unlock and that were never used, so setup starts fresh), approve_review (pending_id: approve a review item that is above the signed limits). The first call changes nothing and answers status needs_owner_signature with signing_link (and for set_aside_wallets and approve_review a one-time confirm reference). Paste signing_link in chat complete; only when the owner pastes a signature back, call again with the same step and arguments plus signature (and confirm when one was given). A reply in chat alone never runs it."
+        description = "OWNER STEP FROM CHAT, signed by a Safe owner's own wallet (never the agent's). step: confirm_safe_wallets (safe: record the wallets that now control that Safe, after the owner changed them in the Safe app), end_global_limits (remove the global limits and return each Safe to its own), set_aside_wallets (set aside agent wallets saved here that Orbit cannot unlock and that were never used, so setup starts fresh), approve_review (pending_id: approve one pending review item; the owner's yes relayed in chat never approves it on its own). The first call changes nothing and answers status needs_owner_signature with signing_link (and for set_aside_wallets and approve_review a one-time confirm reference). Paste signing_link in chat complete; only when the owner pastes a signature back, call again with the same step and arguments plus signature (and confirm when one was given). A reply in chat alone never runs it."
     )]
     pub(crate) async fn owner_signed_step(
         &self,
@@ -1313,6 +1313,35 @@ impl Service {
         ))
     }
 
+    /// DIA-3422: the owner's signature over one review, asked from chat. The owner reads the action
+    /// itself, decoded on the server from the stored call (protocol, action, token and amount, where
+    /// it goes, the limit it is above and by how much); the digest still binds it exactly.
+    /// Completeness rule: every field shown, or no signature offered.
+    pub(crate) fn chat_review_ask(
+        ctx: &crate::pipeline::PipelineCtx,
+        pending: &crate::indexer::PendingConfirmation,
+    ) -> Result<OwnerSignedStep, McpError> {
+        let chain = ctx
+            .settings
+            .machines
+            .get(&pending.machine)
+            .map(|m| m.chain.clone())
+            .unwrap_or_default();
+        let terms = crate::owner::needs_you::review_terms(
+            pending,
+            &chain,
+            &crate::owner::needs_you::CtxLookup(ctx),
+        )
+        .map_err(|why| {
+            McpError::invalid_params(why, Some(json!({"code": "action_not_fully_shown"})))
+        })?;
+        Ok(page::review_approval_ask(
+            pending,
+            terms,
+            "owner_signed_step with step approve_review and the same pending_id",
+        ))
+    }
+
     async fn approve_review_from_chat(
         &self,
         args: &OwnerSignedStepArgs,
@@ -1327,43 +1356,8 @@ impl Service {
         // practice-target action) the practice ledger. It is approved and
         // run there, under that target's own store and rules.
         let (ctx, pending) = self.pending_review(id)?;
-        // The owner reads the action itself, decoded on the server from the
-        // stored call (protocol, action, token and amount, where it goes, the
-        // limit it is above and by how much); the digest still binds it exactly.
-        let chain = ctx
-            .settings
-            .machines
-            .get(&pending.machine)
-            .map(|m| m.chain.clone())
-            .unwrap_or_default();
-        // Completeness rule: every field shown, or no signature offered.
-        let terms = crate::owner::needs_you::review_terms(
-            &pending,
-            &chain,
-            &crate::owner::needs_you::CtxLookup(&ctx),
-        )
-        .map_err(|why| {
-            McpError::invalid_params(why, Some(json!({"code": "action_not_fully_shown"})))
-        })?;
+        let ask = Self::chat_review_ask(&ctx, &pending)?;
         let call_digest = crate::pipeline::agent_approval::call_digest(&pending.call_spec_json);
-        let ask = OwnerSignedStep {
-            step: Step::ReviewOverLimits,
-            safes: vec![pending.machine.clone()],
-            facts: json!({
-                "pending_id": pending.id,
-                "call_digest": call_digest,
-                "expires_unix": pending.expires_unix,
-                "action": terms,
-            }),
-            sentence: format!(
-                "Approve one action on your Safe \"{}\" that is above the limits you set:\n{}\nSigning this approves this one action, exactly as described.",
-                pending.machine,
-                terms.join("\n")
-            ),
-            call_again: "owner_signed_step with step approve_review and the same pending_id",
-            no_common_owner: NOT_ITS_OWNER,
-            via_reference: false,
-        };
         if let Some(asked) = self
             .owner_signed_gate("review_outcome", &ask, &Self::chat_answer(args))
             .await?

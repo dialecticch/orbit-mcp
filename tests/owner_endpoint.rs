@@ -3475,3 +3475,92 @@ async fn adding_a_connection_needs_the_owner_once_a_safe_is_set_up() {
         }
     }
 }
+
+/// DIA-3422 at upgrade: an approval from chat left waiting by an earlier Orbit
+/// does not run after boot. It shows in Needs you as the agent's word, and
+/// approving it on the page needs the owner's signature.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_left_waiting_before_the_upgrade_does_not_run_and_shows_in_needs_you() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let call = r#"{"kind":"manage_position","mgmt_action":"aavev3.supply.USDC","mgmt_params":{"amount":"100000000"},"acct_action":null}"#;
+    {
+        let store = IndexerStore::open(&dir.path().join("t.db")).unwrap();
+        store
+            .insert_pending(&PendingConfirmation {
+                id: "pc_old".into(),
+                machine: "demo".into(),
+                call_spec_json: call.into(),
+                summary_json: "{}".into(),
+                sim_json: "{}".into(),
+                reason: "above review line".into(),
+                initiator: "agent".into(),
+                created_unix: now,
+                expires_unix: now + 3600,
+                status: "pending".into(),
+                result_json: None,
+                mode: "explicit_approval".into(),
+                resolve_after: None,
+                target: "mainnet".into(),
+            })
+            .unwrap();
+    }
+    let binding = format!("{:?}|none", alloy::primitives::keccak256(call.as_bytes()));
+    std::fs::write(
+        dir.path().join("agent-approvals.json"),
+        serde_json::json!([{
+            "pending_id": "pc_old", "machine": "demo", "recorded_at": 0, "execute_after": 0,
+            "in_call": false, "user_message_quote": "yes do it", "channel": "telegram",
+            "timestamp": "t", "binding": binding
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let (port, token, indexer, _) = boot_with_owner(dir.path()).await;
+    let base = format!("http://127.0.0.1:{port}");
+    let client = reqwest::Client::new();
+    assert!(!dir.path().join("agent-approvals.json").exists());
+    let needs: serde_json::Value = client
+        .get(format!("{base}/api/owner/needs-you"))
+        .bearer_auth(token.trim())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let item = needs["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "review:pc_old")
+        .unwrap_or_else(|| panic!("{needs}"));
+    assert!(
+        item["detail"].as_str().unwrap().ends_with(
+            "Your agent says you approved this in chat. It runs only when you approve it here."
+        ),
+        "{item}"
+    );
+    let approve = client
+        .post(format!("{base}/api/confirmations/pc_old/approve"))
+        .bearer_auth(token.trim())
+        .header("origin", &base)
+        .header("content-type", "application/json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approve.status(), 403);
+    let body: serde_json::Value = approve.json().await.unwrap();
+    assert_eq!(body["code"], "owner_signature_required");
+    assert_eq!(
+        indexer
+            .lock()
+            .unwrap()
+            .get_pending("pc_old")
+            .unwrap()
+            .unwrap()
+            .status,
+        "pending",
+        "nothing ran"
+    );
+}

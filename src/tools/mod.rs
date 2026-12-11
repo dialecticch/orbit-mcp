@@ -1174,6 +1174,14 @@ impl Service {
         let indexer = Arc::new(Mutex::new(IndexerStore::open(
             &settings.mcp.position_index_db,
         )?));
+        // DIA-3422: approvals from chat left waiting by an earlier Orbit never run; each still open
+        // becomes a request the owner confirms in Needs you.
+        #[cfg(feature = "write")]
+        crate::pipeline::agent_approval::retire_waiting_approvals(
+            &settings.state_dir(),
+            &indexer,
+            chrono::Utc::now().timestamp(),
+        );
         // The practice ledger opens on the first practice run, so a file that cannot be opened never
         // blocks boot. Refused here only when it would be the live index itself.
         #[cfg(feature = "write")]

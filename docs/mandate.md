@@ -35,7 +35,9 @@ loosen its own constraints.**
    `policy::ever_governed`.
 2. **The agent's tools cannot fabricate approval or sign for an owner.**
    Action-review decisions can be relayed through `record_review_outcome` only
-   from the user’s genuine quoted response. Mandate activation requires a
+   from the user’s genuine quoted response, and a relayed "yes" is a request,
+   not an approval: the review runs only on the owner's own wallet signature
+   (the signing link, or the owner page) or when its signed veto window ends. Mandate activation requires a
    verified Safe-owner signature, submitted through the owner page or the
    supported headless present/submit tools. Tool transport does not grant
    signing authority. An agent with shell access can still use the owner-page
@@ -480,13 +482,14 @@ carries a mandatory attestation (the user's verbatim quoted reply, channel,
 timestamp) written to the append-only ledger before any state change.
 `veto_window` items auto-execute at `resolve_after` with a FRESH quote and
 simulation (no TTL/human-latency tension by design); `explicit_approval`
-items execute only on a recorded approval and expire otherwise. An approval
-the agent records from chat (#193) is accepted only for an action inside the
-signed hard limits, one at a time per Safe, and runs only after the signed
-`review.window_s` (at once when the mandate has no review rail); it is
-audited `by: agent_chat` and shown as such in the owner page's activity, and
-the owner can still reject it on the owner page while it waits. Approvals on
-the owner page are unchanged. Anything that
+items execute only on the owner's approval and expire otherwise. An approval
+the agent relays from chat (DIA-3422, 0.1.16) is a request, never authority:
+it is audited `by: agent_chat` with the quote, Needs you says "Your agent says
+you approved this in chat", and the review runs only when the owner signs for
+it with their wallet (the signing link `record_review_outcome` returns, or
+Approve on the owner page). Only three things execute a review: the owner
+page, the signed veto window ending, and a verified owner signature over the
+exact call. An objection relayed from chat still cancels at once. Anything that
 must be agent-PROOF needs a key the host never holds: mandate ACTIVATION
 requires an EIP-191 signature by a Safe owner.
 

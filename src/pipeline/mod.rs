@@ -4749,7 +4749,7 @@ pub(crate) fn review_hint(
             resolve_after.unwrap_or_default()
         ),
         _ => format!(
-            "explicit approval required: will NOT execute until approved (record_review_outcome with the user's quoted reply, or the owner page). {}",
+            "explicit approval required: will NOT execute until the owner approves it with their wallet's signature (record_review_outcome with the user's quoted reply asks for it, or the owner page). {}",
             approve_hint()
         ),
     }
@@ -4758,7 +4758,7 @@ pub(crate) fn review_hint(
 pub fn approve_hint() -> String {
     // Never the owner page's address or its token file in an agent answer; the agent opens the
     // page with the local opener.
-    "Ask the owner to review it: record_review_outcome with their quoted reply, or the owner page, which open_owner_wizard opens on the computer where Orbit runs (the owner may not be at that computer). Never put the owner page's address in chat.".to_string()
+    "Ask the owner to review it. If they say yes, call record_review_outcome with their quoted reply: it answers with a signing link for their wallet's signature, and nothing runs before they sign. They can also approve on the owner page, which open_owner_wizard opens on the computer where Orbit runs (the owner may not be at that computer). Never put the owner page's address in chat.".to_string()
 }
 
 /// Execute-time facts-sim backend order:
@@ -6316,7 +6316,8 @@ async fn record_spend_if_deployment(
 /// Owner-approval path: re-simulate fresh, re-evaluate policy with confirm thresholds bypassed
 /// (hard denies still deny: approval never overrides caps), then execute as human_confirmed.
 /// How a pending review was resolved, stored verbatim in the audit ledger.
-/// `source` is "owner_page" | "record_review_outcome" | "veto_window_elapsed".
+/// `source` is "owner_page" | "owner_signature" | "veto_window_elapsed" (DIA-3422: the agent's
+/// relayed yes is never a source).
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ReviewResolution {
     pub source: String,
@@ -6361,8 +6362,8 @@ pub async fn run_confirmed(
     pending_id: &str,
     resolution: &ReviewResolution,
 ) -> Result<ExecutionResult> {
-    // Only the owner page, the signed veto window, or a guarded approval from chat may execute a
-    // review (fully checked before claim).
+    // Only the owner page, the signed veto window, or a verified owner signature may execute a
+    // review (DIA-3422: never the agent's word; fully checked before claim).
     agent_approval::require_known_source(resolution)?;
     // Acquire before claiming the review: a busy gate must leave it reviewable and expiry/claim
     // checks must use state read after the wait.
@@ -6437,7 +6438,7 @@ pub async fn run_confirmed(
     // guard: three unsynchronized callers (owner page, tool, veto poller) can all pass it.
     // `claim_pending` moves the row out of `pending` in one statement, so exactly one caller
     // proceeds. A lost claim is reported as an in-progress conflict, not a failure of this action.
-    agent_approval::require_authority(&ctx.settings.state_dir(), Some(&pending), resolution, now)?;
+    agent_approval::require_authority(Some(&pending), resolution)?;
     if !ctx.indexer.lock().unwrap().claim_pending(pending_id)? {
         return Err(Error::InvalidParams(format!(
             "pending confirmation `{pending_id}` is already being executed by another approval \
@@ -6611,21 +6612,6 @@ pub async fn run_confirmed(
         matches!(target, ExecTarget::Dev),
     )
     .await?;
-    // An approval from chat still applies only to the same call under the same signed limits,
-    // inside them. Otherwise the review goes back to the owner, unchanged.
-    if let Err(e) = agent_approval::verify_at_execution(
-        ctx,
-        &pending,
-        resolution,
-        &sim.operating_mode,
-        &policy.verdict,
-    ) {
-        ctx.indexer
-            .lock()
-            .unwrap()
-            .set_pending_status(pending_id, "pending", None)?;
-        return Err(e);
-    }
     if let Verdict::Deny {
         rule,
         explanation,

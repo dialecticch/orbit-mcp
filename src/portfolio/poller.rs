@@ -734,42 +734,9 @@ pub fn spawn(
         let veto = {
             let store = store.clone();
             async move {
-                // Approvals from chat left by a dead process.
-                if let Some(p) = pipeline.as_ref() {
-                    let ctx = p.read().unwrap().clone();
-                    crate::pipeline::agent_approval::sweep_at_boot(&ctx);
-                }
                 let mut warned = std::collections::BTreeSet::new();
                 loop {
                     let pipeline = pipeline.as_ref().map(|p| p.read().unwrap().clone());
-                    // Approvals from chat whose signed window has passed.
-                    if let Some(ctx) = &pipeline {
-                        for w in crate::pipeline::agent_approval::take_due(
-                            &ctx.settings.state_dir(),
-                            Utc::now().timestamp(),
-                        ) {
-                            match tokio::time::timeout(
-                                Duration::from_secs(300),
-                                crate::pipeline::run_confirmed(ctx, &w.pending_id, &w.resolution()),
-                            )
-                            .await
-                            {
-                                Ok(Ok(r)) => {
-                                    tracing::info!(pending_id = %w.pending_id, status = %r.status, "approval from chat executed after its window")
-                                }
-                                Ok(Err(e)) => {
-                                    tracing::warn!(pending_id = %w.pending_id, error = %e, "approval from chat did not execute")
-                                }
-                                Err(_) => {
-                                    tracing::warn!(pending_id = %w.pending_id, "approval from chat exceeded 300s — the operations ledger + boot sweep recover it")
-                                }
-                            }
-                            crate::pipeline::agent_approval::forget_or_log(
-                                &ctx.settings.state_dir(),
-                                &w.pending_id,
-                            );
-                        }
-                    }
                     if let Some(ctx) = &pipeline {
                         let due = store
                             .lock()
