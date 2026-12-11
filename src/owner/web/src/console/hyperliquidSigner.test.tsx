@@ -137,3 +137,15 @@ describe('DIA-3417 orders Orbit did not send',()=>{
   expect(selfTrading).toHaveBeenCalledWith('hyper',true);
  });
 });
+
+describe('DIA-3417 Q6 the switch to a separate key',()=>{
+ it('shows the Settings line and prepares the one approval through the usual signer batch',async()=>{
+  const op='0x'+'4'.repeat(40);
+  const r=await mount(status({state:'registered',orbit_signer:op,switch:{line:'Orbit trades Hyperliquid with its main key. A separate key is safer: one approval in your wallet switches it.'}}));
+  expect(flat(r)).toContain('Orbit trades Hyperliquid with its main key.');
+  call.mockResolvedValueOnce(status({state:'registering',batch:batch(),switch_prepared:'Once you approve this in your wallet, Orbit uses a separate key on Hyperliquid, and its main key is removed there.'}));
+  await click(r,'Switch to a separate key');
+  expect(call).toHaveBeenLastCalledWith('prepare_hyperliquid_signer',expect.objectContaining({wallets:[op]}));
+  expect(flat(r)).toContain('its main key is removed there');expect(flat(r)).not.toContain('Switch to a separate key');
+ });
+});

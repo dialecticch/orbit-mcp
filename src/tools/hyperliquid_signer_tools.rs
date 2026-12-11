@@ -1699,6 +1699,17 @@ impl Service {
         // The plain sentence for Orbit's own signer.
         if signers.iter().any(|s| Some(s.address) == operator) {
             body["owner_sentence"] = json!(route::OPTION_B_SENTENCE);
+            // DIA-3417 (owner Q6): where Orbit's main key is listed under its reserved name, this
+            // one approval is the switch: the separate key takes that name, which Hyperliquid
+            // documents as replacing the entry, so the main key is removed in the same action.
+            let module_operator = cfg.read_operator(self.signer_operator());
+            if listed
+                .iter()
+                .any(|a| Some(a.address) == module_operator && route::is_reserved(&a.name))
+            {
+                body["switch_prepared"] = json!(crate::hl_key::SWITCH_PREPARED);
+                body["owner_sentence"] = json!(crate::hl_key::SWITCH_PREPARED);
+            }
         }
         body["message"] = json!(
             "Prepared. Show the consent line, then hand the batch to the user: they review and execute it in the Safe app; the state moves only when Hyperliquid lists the wallet."
