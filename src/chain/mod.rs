@@ -291,8 +291,9 @@ pub mod signer {
             {
                 makinax::ext::Error::Config(
                     "raw private_key signer is refused outside dev mode: keys in env vars are \
-                     unencrypted and easily exfiltrated. Use `type = \"keystore\"` (run \
-                     `orbit-mcp keystore-create`) or GCP KMS. If this is a disposable \
+                     unencrypted and easily exfiltrated. Use `type = \"keystore\"` \
+                     (`create_operator_keystore`, or `orbit-mcp keystore-create` in your own \
+                     terminal) or GCP KMS. If this is a disposable \
                      dev/test key, start the server with `--dev`."
                         .into(),
                 )
@@ -356,7 +357,7 @@ pub mod signer {
             && !k.path.exists()
         {
             info.note = format!(
-                "keystore file {} does NOT exist (run `orbit-mcp keystore-create`)",
+                "keystore file {} does NOT exist (create it with `create_operator_keystore`, or `orbit-mcp keystore-create` in your own terminal)",
                 k.path.display()
             );
         }
@@ -401,7 +402,7 @@ pub mod signer {
             assert_eq!(
                 info.note,
                 format!(
-                    "keystore file {} does NOT exist (run `orbit-mcp keystore-create`)",
+                    "keystore file {} does NOT exist (create it with `create_operator_keystore`, or `orbit-mcp keystore-create` in your own terminal)",
                     path.display()
                 )
             );
@@ -434,7 +435,7 @@ pub mod signer {
             let err = build_wallet(&cfg, false).await.unwrap_err();
             assert_eq!(
                 err.to_string(),
-                "config: raw private_key signer is refused outside dev mode: keys in env vars are unencrypted and easily exfiltrated. Use `type = \"keystore\"` (run `orbit-mcp keystore-create`) or GCP KMS. If this is a disposable dev/test key, start the server with `--dev`."
+                "config: raw private_key signer is refused outside dev mode: keys in env vars are unencrypted and easily exfiltrated. Use `type = \"keystore\"` (`create_operator_keystore`, or `orbit-mcp keystore-create` in your own terminal) or GCP KMS. If this is a disposable dev/test key, start the server with `--dev`."
             );
         }
     }

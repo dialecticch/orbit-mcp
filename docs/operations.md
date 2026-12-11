@@ -184,8 +184,9 @@ gate: nothing in the binary refuses a write on it.
 
 ## 5. Signer: keystore + keychain
 
-- The operator key lives in an encrypted keystore
-  (`orbit-mcp keystore-create`). Headless creation stores its generated
+- The operator key lives in an encrypted keystore (`create_operator_keystore`
+  over MCP, or `orbit-mcp keystore-create` in the owner's own terminal; from a
+  shell without a terminal the command refuses). Headless creation stores its generated
   passphrase privately beside the encrypted key; other configured signers may
   use Keychain or an environment source. Orbit's tools never show the
   passphrase. The passphrase file, the macOS Keychain and an environment
@@ -255,8 +256,9 @@ the host and its shell run as the same OS user, so Orbit cannot tell them
 apart. Since 0.1.16 (DIA-3420), `orbit-mcp <tool>` from a shell refuses every
 tool that signs, sends or makes keys (the `Broadcast` class in
 `src/tools/annotations.rs`, plus `create_operator_keystore`) unless stdin and
-stdout are both a terminal, and so does `orbit-mcp quick-setup`, which does
-what `run_quick_setup` does. It does nothing, exits 2, and tells the caller to
+stdout are both a terminal, and so do `orbit-mcp quick-setup`, which does
+what `run_quick_setup` does, and `orbit-mcp keystore-create`, which does what
+`create_operator_keystore` does. It does nothing, exits 2, and tells the caller to
 use the MCP tool or to ask the owner to run the command in their own terminal.
 Read and local tools still run from the shell, and so does
 `orbit-mcp hyperliquid-stop`: a brake only lowers risk. A program can fake a terminal,

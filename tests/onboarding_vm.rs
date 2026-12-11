@@ -275,6 +275,46 @@ fn chat_hyper_network_choice_offers_new_safe_and_refuses_paused_chain() {
     assert_eq!(hyper["requires_setup_plan"], true);
 }
 
+/// DIA-3420: `keystore-create` makes a key like `create_operator_keystore`, so
+/// a shell with no person at the terminal gets nothing: exit 2, the MCP tool
+/// named, no keystore. A passphrase piped in does not change that.
+#[test]
+fn keystore_create_from_an_unattended_shell_makes_no_key() {
+    let root = tempfile::tempdir().unwrap();
+    fixture(root.path());
+    let state = root.path().join("state");
+    for passphrase in [None, Some("a piped passphrase")] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_orbit-mcp"));
+        cmd.args(["keystore-create", "--role", "operator"])
+            .env("HOME", root.path().join("home"))
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("ORBIT_STATE_DIR", &state)
+            .env_remove("ORBIT_KEYSTORE_PASSPHRASE")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        {
+            use std::io::Write as _;
+            let mut stdin = child.stdin.take().unwrap();
+            if let Some(p) = passphrase {
+                let _ = writeln!(stdin, "{p}");
+            }
+        }
+        let out = child.wait_with_output().unwrap();
+        let why = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{why}");
+        assert!(
+            why.contains("Call create_operator_keystore through your MCP connection"),
+            "{why}"
+        );
+        assert!(why.contains("Nothing was done"), "{why}");
+        assert!(!state.join("keystore").exists(), "no key was made");
+        let config = std::fs::read_to_string(root.path().join("config/orbit/config.toml")).unwrap();
+        assert!(!config.contains("[signer]"), "no signer was wired");
+    }
+}
+
 #[test]
 fn managed_chat_backup_allows_private_terminal_and_requires_real_acknowledgement() {
     let root = tempfile::tempdir().unwrap();

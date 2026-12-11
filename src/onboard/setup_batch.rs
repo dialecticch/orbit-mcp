@@ -113,7 +113,8 @@ impl DropReason {
             Self::ChainDidNotAnswer => Some("re-run verify_setup once the chain answers"),
             // The one drop whose remedy is a config edit the owner can make now, so it names the exact key and command.
             Self::NotConfigured => Some(
-                "create the key with `orbit-mcp keystore-create --role guardian`, put its public \
+                "create the key with `create_operator_keystore` (role guardian), or the owner runs \
+                 `orbit-mcp keystore-create --role guardian` in their own terminal; put its public \
                  address in `[safes.<name>].guardian_address`, and re-run \
                  generate_onboarding_batch — the guardian is NOT deferrable, and adding it later \
                  costs a second owner signature",

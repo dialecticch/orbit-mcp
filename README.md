@@ -399,9 +399,8 @@ a fresh simulation receipt for its call. Setup, credential acquisition and
 owner-signature submission have their own documented authorization paths;
 do not infer permission to spend from successful setup or installation alone.
 
-**Operator key custody is headless.** `create_operator_keystore {role?}` (and
-`orbit-mcp keystore-create` without a TTY — the same function) generates the
-passphrase on the host, writes the encrypted keystore and the passphrase 0600
+**Operator key custody is headless.** `create_operator_keystore {role?}`, called
+through the MCP connection, generates the passphrase on the host, writes the encrypted keystore and the passphrase 0600
 under the state dir, wires `[signer]` (operator only), and answers with the
 PUBLIC address and the paths — never the passphrase, which must never be asked
 for or pasted in chat. Operator creation also creates a missing guardian and
@@ -409,6 +408,8 @@ attempts a live configuration refresh; follow the returned refresh result.
 Save recovery privately before deployment. Operator/guardian registration is
 included in the reviewed onboarding owner batch. Fund the operator with the
 returned native gas requirement. An existing keystore is never overwritten.
+A person at their own terminal can run `orbit-mcp keystore-create` instead (the
+same function); from a shell without a terminal it refuses and creates nothing.
 
 ```
 simulate_action ──> sim_receipt (valid 40 s)       ──> execute_action
@@ -438,8 +439,8 @@ simulate_action ──> sim_receipt (valid 40 s)       ──> execute_action
   money moved." "mainnet"/"dev" remain accepted aliases.
 
 **Custody defaults**: create an encrypted keystore with
-`orbit-mcp keystore-create` (passphrase via macOS Keychain or env
-var), or use GCP KMS (`type = "gcp"`). A raw `private_key` env signer is
+`create_operator_keystore`, or `orbit-mcp keystore-create` in your own terminal
+(passphrase via macOS Keychain or env var), or use GCP KMS (`type = "gcp"`). A raw `private_key` env signer is
 refused unless the server runs with `--dev`. Every signature request is
 audited before signing.
 

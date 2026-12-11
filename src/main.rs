@@ -7,8 +7,6 @@ use orbit_mcp::{settings::Settings, tools::Service};
 /// Interactive I/O only — the testable core lives in keystore_wizard.
 #[cfg(feature = "write")]
 fn keystore_create(dir_arg: Option<String>, role_arg: Option<String>) -> eyre::Result<()> {
-    use std::io::{IsTerminal, Read};
-
     use orbit_mcp::keystore_wizard as kw;
     let role = kw::parse_role(role_arg.as_deref())
         .map_err(|e| eyre::eyre!(orbit_mcp::redact::scrub(&e)))?;
@@ -16,33 +14,26 @@ fn keystore_create(dir_arg: Option<String>, role_arg: Option<String>) -> eyre::R
         .map(std::path::PathBuf::from)
         .unwrap_or_else(orbit_mcp::settings::default_keystore_dir);
 
-    // Without an interactive terminal (headless box, no keychain) the default is
-    // a self-contained custody flow: get-or-generate the passphrase, store it
-    // 0600 beside the keystore in the 0700 state dir, and wire the [signer] block.
-    //
-    // Passphrase source, in order: ORBIT_KEYSTORE_PASSPHRASE, piped stdin, a
-    // generated random one (headless), else the interactive prompt (TTY).
-    let tty = std::io::stdin().is_terminal();
+    // DIA-3420: `main` lets this run only with a person at the terminal, so the
+    // passphrase is $ORBIT_KEYSTORE_PASSPHRASE or that person's answer. An
+    // empty answer has Orbit make a strong one; either way it is stored 0600
+    // beside the keystore in the 0700 state dir and `[signer]` is wired.
     let pass: Option<String> = if let Ok(p) = std::env::var("ORBIT_KEYSTORE_PASSPHRASE") {
         Some(p)
-    } else if !tty {
-        let mut buf = String::new();
-        std::io::stdin().read_to_string(&mut buf).map_err(|e| {
-            eyre::eyre!(
-                "{}",
-                orbit_mcp::redact::scrub(&format!("reading passphrase from stdin: {e}"))
-            )
-        })?;
-        let piped = buf.trim_end_matches(['\n', '\r']).to_string();
-        // No source at all on a headless box: `provision` generates one.
-        (!piped.is_empty()).then_some(piped)
     } else {
-        let p = rpassword::prompt_password(format!("New {} keystore passphrase: ", role.name))?;
-        let c = rpassword::prompt_password("Confirm passphrase: ")?;
-        if p != c {
-            eyre::bail!("passphrases do not match");
+        let p = rpassword::prompt_password(format!(
+            "New {} keystore passphrase (press Enter to have Orbit make one): ",
+            role.name
+        ))?;
+        if p.is_empty() {
+            None
+        } else {
+            let c = rpassword::prompt_password("Confirm passphrase: ")?;
+            if p != c {
+                eyre::bail!("passphrases do not match");
+            }
+            Some(p)
         }
-        Some(p)
     };
 
     // One flow for every surface (this CLI, the `create_operator_keystore`
@@ -1297,6 +1288,14 @@ async fn run() -> eyre::Result<()> {
     if argv.get(1).map(String::as_str) == Some("keystore-create") {
         #[cfg(feature = "write")]
         {
+            // DIA-3420: it makes a key, like `create_operator_keystore`.
+            if let Some(why) = orbit_mcp::cli::subcommand_refusal(
+                "keystore-create",
+                orbit_mcp::cli::this_process_at_terminal(),
+            ) {
+                eprintln!("orbit-mcp: {why}");
+                std::process::exit(2);
+            }
             let dir = argv
                 .iter()
                 .position(|a| a == "--path")

@@ -699,7 +699,9 @@ pub const KEYSTORE_CREATE_HELP: &str = "\
 USAGE  orbit-mcp keystore-create [--path DIR] [--role operator|guardian]
 
 Create an encrypted keystore and wire it into your config. Read-write build
-only.
+only. It makes a key, so it runs only when a person is at the terminal.
+Anywhere else it does nothing and exits 2: agents call
+`create_operator_keystore` through the MCP connection instead.
 
   --role operator   the key that broadcasts every action and pays gas
   --role guardian   the key that pauses. It rides the same owner batch as the
@@ -707,11 +709,9 @@ only.
                     permanently without a watchdog
   --path DIR        where to write the keystore (default: the state directory)
 
-PASSPHRASE, in order: $ORBIT_KEYSTORE_PASSPHRASE, then piped stdin, then —
-on a box with no terminal — a generated strong one stored 0600 beside the
-keystore, else an interactive prompt with echo off. The headless default is
-self-contained on purpose: an agent driving this over SSH cannot answer a
-prompt, and a keystore is re-registerable.
+PASSPHRASE: $ORBIT_KEYSTORE_PASSPHRASE if it is set; otherwise you are asked,
+with echo off. Press Enter instead to have Orbit make a strong one. Either way
+it is stored 0600 beside the keystore.
 
 The key material never leaves this machine and is never shown to an agent.";
 
@@ -829,7 +829,9 @@ USAGE
                                   is damaged, or (--compact) give back its unused space; keeps
                                   the old file as a backup (stop Orbit first)
   orbit-mcp keystore-create [--path DIR] [--role operator|guardian]
-                                  create an encrypted keystore (read-write build only)
+                                  create an encrypted keystore (read-write build only).
+                                  Runs only when a person is at the terminal; agents
+                                  call `create_operator_keystore` over MCP
   orbit-mcp recovery-export --recipient <age1…> --output <backup.age>
                                   export recovery to a private file, with optional encryption (read-write)
   orbit-mcp hyperliquid-stop <safe> [--resume]

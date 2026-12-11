@@ -5043,7 +5043,7 @@ impl Service {
         };
         let Some(wallet) = self.signer_state().wallet.clone() else {
             return Err(McpError::invalid_params(
-                "Orbit has no operator signer, and quick setup deploys a Safe with it — create the operator keystore with `create_operator_keystore`, which makes it live in THIS running server immediately (no restart). If you create it another way (`orbit-mcp keystore-create`), call `refresh_state` afterwards and re-run quick setup",
+                "Orbit has no operator signer, and quick setup deploys a Safe with it — create the operator keystore with `create_operator_keystore`, which makes it live in THIS running server immediately (no restart). If the owner creates it in their own terminal instead (`orbit-mcp keystore-create`), call `refresh_state` afterwards and re-run quick setup",
                 None,
             ));
         };
@@ -5215,7 +5215,7 @@ impl Service {
                 })?
         else {
             return Err(McpError::invalid_params(
-                "Orbit has no operator signer, and quick setup registers the operator as the Safe's proposer — create the operator keystore with `create_operator_keystore`, which makes it live in THIS running server immediately (no restart). If you create it another way (`orbit-mcp keystore-create`), call `refresh_state` afterwards and re-run quick setup",
+                "Orbit has no operator signer, and quick setup registers the operator as the Safe's proposer — create the operator keystore with `create_operator_keystore`, which makes it live in THIS running server immediately (no restart). If the owner creates it in their own terminal instead (`orbit-mcp keystore-create`), call `refresh_state` afterwards and re-run quick setup",
                 None,
             ));
         };

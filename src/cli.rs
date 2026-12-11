@@ -1323,10 +1323,53 @@ pub fn needs_terminal(tool: &str) -> bool {
             .any(|(name, effect)| *name == tool && *effect == Effect::Broadcast)
 }
 
-/// DIA-3420: shell subcommands that do what a gated tool does, each with the
-/// MCP tool an agent calls instead. They take the same terminal check.
-/// `hyperliquid-stop` is deliberately absent: a brake only lowers risk.
-pub const GATED_SUBCOMMANDS: &[(&str, &str)] = &[("quick-setup", "run_quick_setup")];
+/// DIA-3420: shell subcommands that do what a gated tool does (sign, send or
+/// make keys), each with the MCP tool an agent calls instead. They take the
+/// same terminal check.
+pub const GATED_SUBCOMMANDS: &[(&str, &str)] = &[
+    ("quick-setup", "run_quick_setup"),
+    ("keystore-create", "create_operator_keystore"),
+];
+
+/// DIA-3420: every other shell subcommand, and why it stays open. A test
+/// fails when a subcommand `main` or [`try_run`] dispatches is on neither
+/// list, so a new one cannot slip past the gate.
+pub const OPEN_SUBCOMMANDS: &[(&str, &str)] = &[
+    (
+        "call",
+        "dispatches a tool by name; each tool takes its own check (shell_refusal)",
+    ),
+    (
+        "onboard",
+        "checks the access code, writes the starter config and reads the status; signs, sends and makes no key",
+    ),
+    ("init", "writes the starter config only"),
+    ("discover-module", "reads the chain only"),
+    (
+        "owner-serve",
+        "serves the owner page, where every step needs the owner's token and, once a Safe is set up, their wallet",
+    ),
+    ("owner-url", "prints the owner page's link"),
+    (
+        "self-update",
+        "swaps in a checked release, like the self_update tool, which is not gated; going back needs the owner's signature",
+    ),
+    (
+        "support-bundle",
+        "writes a private archive with secrets removed",
+    ),
+    ("doctor", "local checks only"),
+    ("repair-database", "repairs the local position database"),
+    (
+        "recovery-export",
+        "already needs a person at the terminal who types the confirmation (DIA-3416); no MCP tool does it",
+    ),
+    (
+        "register-api-key",
+        "stores a key the owner already has after a check with the curator; signs, sends and makes no key, and no MCP tool takes the key",
+    ),
+    ("hyperliquid-stop", "a brake: it only lowers risk"),
+];
 
 /// [`at_terminal`] for this process's own stdin and stdout.
 pub fn this_process_at_terminal() -> bool {
@@ -2704,8 +2747,54 @@ mod shell_dispatch_tests {
             assert!(why.contains("Nothing was done"), "{why}");
             assert!(subcommand_refusal(command, true).is_none());
         }
-        for other in ["hyperliquid-stop", "onboard", "init", "doctor", "owner-url"] {
+        for (other, _) in OPEN_SUBCOMMANDS {
             assert!(subcommand_refusal(other, false).is_none(), "{other}");
+        }
+    }
+
+    /// Every subcommand `main` and `try_run` dispatch is either gated or on
+    /// the open list with a reason, never both; a new one must be placed.
+    #[test]
+    fn every_subcommand_is_gated_or_open_with_a_reason() {
+        let mut dispatched = std::collections::BTreeSet::new();
+        for (source, marker) in [
+            (
+                include_str!("main.rs"),
+                "argv.get(1).map(String::as_str) == Some(\"",
+            ),
+            (include_str!("cli.rs"), "if name == \""),
+        ] {
+            for (at, _) in source.match_indices(marker) {
+                let rest = &source[at + marker.len()..];
+                let name = &rest[..rest.find('"').unwrap()];
+                dispatched.insert(name.to_string());
+            }
+        }
+        assert!(
+            dispatched.len() > 10,
+            "the scan found the dispatch: {dispatched:?}"
+        );
+        for name in &dispatched {
+            let gated = GATED_SUBCOMMANDS.iter().any(|(n, _)| n == name);
+            let open = OPEN_SUBCOMMANDS.iter().find(|(n, _)| n == name);
+            assert!(
+                gated != open.is_some(),
+                "`orbit-mcp {name}`: put it in GATED_SUBCOMMANDS (it signs, sends or makes keys) \
+                 or in OPEN_SUBCOMMANDS with the reason it stays open, not both"
+            );
+            if let Some((_, why)) = open {
+                assert!(!why.trim().is_empty(), "{name} needs a reason");
+            }
+        }
+        for (name, _) in GATED_SUBCOMMANDS.iter().chain(OPEN_SUBCOMMANDS) {
+            assert!(
+                dispatched.contains(*name),
+                "{name} is listed but not dispatched"
+            );
+            assert!(
+                crate::host_ops::SUBCOMMANDS_WITH_HELP.contains(name),
+                "{name} has no help"
+            );
         }
     }
 
