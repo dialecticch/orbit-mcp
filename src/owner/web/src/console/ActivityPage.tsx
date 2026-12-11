@@ -1,7 +1,7 @@
 // Console Activity: everything the agent did or tried and every change to the Safes, grouped by day,
 // filtered, and opened in a drawer. A change on chain that no Orbit action made shows under All and "Needs a look".
 import {Fragment,useEffect,useState} from 'react';
-import {clearOperation,getTimeline,type TimelineEntry} from '../api';
+import {clearOperations,getTimeline,type TimelineEntry} from '../api';
 import {useTimeline} from './homeReads';
 import {timelineDays,clock,type TimelineLine} from './timelineModel';
 import {LedgerPanel} from './LedgerPanel';
@@ -76,7 +76,7 @@ export function ActivityPage({safes,scope,onReview}:{safes:ManagedSafe[];
   Promise.resolve().then(()=>getTimeline(PAGE_DAYS,oldest)).then(page=>{setEarlier(e=>[...e,...page.entries]);setOldest(page.from);setEarlierComplete(c=>c&&page.complete);},()=>setEarlierFailed(true)).finally(()=>setBusy(false));
  };
  const clear=async(ids:string[])=>{
-  for(const id of ids)await clearOperation(id);
+  await clearOperations(ids);
   setCleared(c=>new Set([...c,...ids]));
  };
  // A cleared attempt stays in the history; it just stops counting as unfinished.

@@ -8,6 +8,11 @@ import "./styles.css";
 import "./quiet.css";
 import { consoleCall, getConfig, getPending, TOKEN, type Pending, type NetworkCapability } from "./api";
 import { forgetReadsOnEveryWrite } from "./sharedReads";
+import { installOwnerSign } from "./ownerSign";
+import { OwnerSignDialog } from "./components/OwnerSignDialog";
+
+// DIA-3418: before any request, so every change that needs the owner's wallet can ask for it.
+installOwnerSign();
 
 // Every write, from anywhere on the page, forgets kept reads (sharedReads.ts).
 forgetReadsOnEveryWrite();
@@ -169,6 +174,7 @@ function Root() {
         <QueryClientProvider client={queryClient}>
           <RainbowKitProvider theme={darkTheme({ fontStack: "system", accentColor: "#e92c2c", accentColorForeground: "#ffffff" })} modalSize="compact">
             {CRASH_PROBE && <BoundaryProbe />}
+            <OwnerSignDialog />
             <App
               adapters={productionAdapters}
               pending={pending}

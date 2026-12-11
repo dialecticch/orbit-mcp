@@ -17,7 +17,11 @@ async function send<T>(path: string, init?: RequestInit): Promise<T> {
     headers: {
       ...(init?.headers ?? {}),
       Authorization: `Bearer ${TOKEN}`,
-      ...(init?.body ? { "Content-Type": "application/json" } : {}),
+      // Every POST says JSON, with or without a body: the endpoint refuses any other POST (its
+      // browser guard), so a bodiless button would fail.
+      ...(init?.body || (init?.method ?? "GET").toUpperCase() === "POST"
+        ? { "Content-Type": "application/json" }
+        : {}),
     },
   });
   const text = await res.text();
@@ -810,6 +814,11 @@ export const getTimeline = (days = 7, before?: number) =>
 /** Clear a failed attempt that can no longer run. */
 export const clearOperation = (id: string) =>
   api<{ cleared: boolean }>("/api/owner/activity/dismiss", { method: "POST", body: JSON.stringify({ id }) });
+/** Clear the failed attempts one Activity line shows, with one confirmation. */
+export const clearOperations = (ids: string[]) =>
+  ids.length === 1
+    ? clearOperation(ids[0])
+    : api<{ cleared: boolean }>("/api/owner/activity/dismiss", { method: "POST", body: JSON.stringify({ ids }) });
 /** An action review, decided on the page (the same routes the chat's relay uses). */
 export const decideReview = (id: string, decision: "approve" | "reject") =>
   api<Record<string, unknown>>(`/api/confirmations/${encodeURIComponent(id)}/${decision}`, { method: "POST" });
