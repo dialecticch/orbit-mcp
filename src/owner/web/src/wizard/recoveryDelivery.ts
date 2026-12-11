@@ -1,12 +1,15 @@
 /** Secret-bearing bytes stay in this component's memory, never status/storage. */
 export interface RecoveryDelivery { id: string; bytes: string }
 
-export async function recoveryStatus(token:string,request:typeof fetch=fetch):Promise<{delivery_revision:string|null;saved_by_user:boolean;retryable:boolean;reason:string|null;downloaded_unix:number|null}> {
+/** The keys this computer keeps, by role; null when Orbit didn't say (an older Orbit, or unreadable). */
+export type RecoveryRoles = ('operator'|'guardian')[] | null;
+export async function recoveryStatus(token:string,request:typeof fetch=fetch):Promise<{delivery_revision:string|null;saved_by_user:boolean;retryable:boolean;reason:string|null;downloaded_unix:number|null;roles:RecoveryRoles}> {
   const response=await request('/api/recovery/status',{headers:{Authorization:`Bearer ${token}`},cache:'no-store'});
   if(!response.ok)throw new Error('Could not check the saved backup delivery. Reopen Recovery to retry.');
   const status=await response.json();
   return {delivery_revision:status.can_acknowledge===true&&status.saved_by_user===false&&typeof status.delivery_revision==='string'&&/^[0-9a-f]{64}$/.test(status.delivery_revision)?status.delivery_revision:null,
-    saved_by_user:status.saved_by_user===true,retryable:status.retryable===true,reason:typeof status.reason==='string'?status.reason:null,downloaded_unix:Number.isSafeInteger(status.downloaded_unix)&&status.downloaded_unix>0?status.downloaded_unix:null};
+    saved_by_user:status.saved_by_user===true,retryable:status.retryable===true,reason:typeof status.reason==='string'?status.reason:null,downloaded_unix:Number.isSafeInteger(status.downloaded_unix)&&status.downloaded_unix>0?status.downloaded_unix:null,
+    roles:Array.isArray(status.roles)&&status.roles.every((r:unknown)=>r==='operator'||r==='guardian')?status.roles:null};
 }
 
 export async function prepareRecovery(token: string, request: typeof fetch = fetch): Promise<RecoveryDelivery> {
@@ -30,6 +33,11 @@ export async function prepareRecovery(token: string, request: typeof fetch = fet
     throw new Error('The backup is incomplete. Try again.');
   }
   return { id, bytes };
+}
+
+/** The roles a prepared backup holds. */
+export function deliveryRoles(delivery: RecoveryDelivery): RecoveryRoles {
+  try { return JSON.parse(delivery.bytes).keys.map((key: {role:'operator'|'guardian'}) => key.role); } catch { return null; }
 }
 
 export function recoveryPart(delivery: RecoveryDelivery, role: 'operator' | 'guardian', part: 'keystore' | 'passphrase'): string {

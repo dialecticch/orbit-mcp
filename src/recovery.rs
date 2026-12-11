@@ -205,7 +205,9 @@ pub fn browser_status(state: &Path) -> serde_json::Value {
         "reason":reason,
         "retryable":keys.is_none() || (record.is_none() && delivery_path(state).exists()),
         "delivery_revision":record.as_ref().filter(|_|eligible).map(delivery_revision),
-        "downloaded_unix":record.as_ref().filter(|_|eligible).map(|record|record.downloaded_unix)})
+        "downloaded_unix":record.as_ref().filter(|_|eligible).map(|record|record.downloaded_unix),
+        // Which keys this computer keeps (roles only): the page offers copies only of those.
+        "roles":keys.as_ref().map(|keys|keys.iter().map(|k|k.role.clone()).collect::<Vec<_>>())})
 }
 
 /// Human-only continuation, never exposed through MCP. The revision is a
@@ -991,9 +993,18 @@ mod tests {
             .map(|k| k["role"].as_str().unwrap())
             .collect();
         assert_eq!(roles, ["operator"]);
+        // The page hears which keys are kept here, so it offers no guardian copies.
+        assert_eq!(
+            browser_status(state.path())["roles"],
+            serde_json::json!(["operator"])
+        );
         acknowledge(state.path(), &id).unwrap();
         assert_eq!(status(state.path())["saved_by_user"], true);
         make("guardian");
+        assert_eq!(
+            browser_status(state.path())["roles"],
+            serde_json::json!(["operator", "guardian"])
+        );
         assert_eq!(status(state.path())["saved_by_user"], false);
         assert_eq!(status(state.path())["required"], true);
     }
