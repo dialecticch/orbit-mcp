@@ -1320,6 +1320,7 @@ mod tests {
             counted: false,
             unrealized_loss_usdc: None,
             positions: vec![],
+            dexes_not_checked: 0,
             note: "n".into(),
         };
         cycle.scope_status = Some(vec![ScopeStatus {

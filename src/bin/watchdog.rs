@@ -695,12 +695,25 @@ async fn run() -> eyre::Result<()> {
             result.status,
             held,
         )?;
+        // Hyperliquid accounts last, under the cycle's own length: every Safe's
+        // on-chain check and pause above never waits on it, and its time comes
+        // out of the sleep below, so it never makes a cycle longer.
+        let interval = std::time::Duration::from_secs(cfg.poll_interval_s);
+        let spent = hyperliquid_phase(
+            &cfg,
+            &state_dir,
+            guardian_addr,
+            &mut states,
+            &orbit_mcp::reads::hypercore::info_url(),
+            interval,
+        )
+        .await;
         cycles += 1;
         if cfg.max_cycles.is_some_and(|max| cycles >= max) {
             tracing::info!(cycles, "max_cycles reached; exiting");
             return Ok(());
         }
-        tokio::time::sleep(std::time::Duration::from_secs(cfg.poll_interval_s)).await;
+        tokio::time::sleep(interval.saturating_sub(spent)).await;
     }
 }
 
@@ -1555,18 +1568,8 @@ async fn poll_machine(
     st.no_history = orbit_mcp::chain::block_tags::history(&m.chain, &endpoints.list()).await
         != orbit_mcp::chain::block_tags::History::Honours;
     st.rpc_endpoints = endpoints.list();
-    // A HyperEVM Safe's Hyperliquid account, read whether or not the module is
-    // paused (Hyperliquid trades don't wait on the module). Never an error of
-    // this poll: a failed read is said as "can't check" in the status.
-    if scope.chain_id == orbit_mcp::watchdog_hyperliquid::CHAIN_ID {
-        let window_s = cfg.circuit_breaker.window_s(st.cooldown_s) as i64;
-        watch_hyperliquid(cfg, name, m.safe, &provider, st, window_s).await;
-        // Kept even when a later step of this poll fails: its reads are all or
-        // nothing on their own, and their pace must hold.
-        if let Some(saved) = states.get_mut(name) {
-            saved.hl = st.hl.clone();
-        }
-    }
+    // A HyperEVM Safe's Hyperliquid account is read after every Safe's poll
+    // (`hyperliquid_phase`), never here: it can't hold up a pause.
 
     if reads.paused? {
         if !st.paused_notified {
@@ -2097,11 +2100,10 @@ async fn poll_machine(
                     None
                 }
             };
-            let hyperliquid = if scope.chain_id == orbit_mcp::watchdog_hyperliquid::CHAIN_ID {
-                Some(hyperliquid_evidence(&states[name].hl, m.safe).await)
-            } else {
-                None
-            };
+            // A HyperEVM Safe's trip also names its open positions and armed
+            // stops, read off the poll path (see `notify`).
+            let hyperliquid = (scope.chain_id == orbit_mcp::watchdog_hyperliquid::CHAIN_ID)
+                .then(|| (m.safe, states[name].hl.clone()));
             notify(cfg, name, evidence, pause_tx.as_deref(), hyperliquid).await;
             return Err(problem(
                 K::Pausing,
@@ -3922,9 +3924,9 @@ async fn notify(
     machine: &str,
     evidence: &bleed::TripEvidence,
     pause_tx: Option<&str>,
-    hyperliquid: Option<serde_json::Value>,
+    hyperliquid: Option<(Address, orbit_mcp::watchdog_hyperliquid::Watch)>,
 ) {
-    let mut body = serde_json::json!({
+    let body = serde_json::json!({
         "source": "orbit-watchdog",
         "machine": machine,
         "reason": evidence.reason,
@@ -3932,53 +3934,151 @@ async fn notify(
         "actions": evidence.actions,
         "pause_tx": pause_tx,
     });
-    if let Some(hl) = hyperliquid {
-        body["hyperliquid"] = hl;
-    }
-    post_webhook(cfg, machine, body).await;
+    let Some((safe, watch)) = hyperliquid else {
+        post_webhook(cfg, machine, body).await;
+        return;
+    };
+    // The armed stops are read in their own task: the poll (and every other
+    // Safe's pause) never waits on Hyperliquid.
+    let cfg = cfg.clone();
+    let machine = machine.to_owned();
+    tokio::spawn(async move {
+        let mut body = body;
+        body["hyperliquid"] =
+            hyperliquid_evidence(&watch, safe, &orbit_mcp::reads::hypercore::info_url()).await;
+        post_webhook(&cfg, &machine, body).await;
+    });
 }
 
+/// The owner's webhook lines one Hyperliquid check produced: (event, words).
+type HlAlerts = Vec<(&'static str, String)>;
+
 /// One HyperEVM Safe's Hyperliquid check (DIA-4131): fills and funding at
-/// most once a minute, positions on every dex and the precompile cross-check
-/// at most every five minutes. The owner's webhook hears of new losses, of a
-/// read that starts failing and of disagreeing sources. Never fails the poll
-/// and never pauses on its own.
+/// most once a minute, positions and the precompile cross-check at most every
+/// five minutes. Works on `w` and returns the webhook lines; the caller bounds
+/// it in time and sends them. Never pauses on its own.
 async fn watch_hyperliquid<P: Provider>(
-    cfg: &WatchdogConfig,
-    name: &str,
     safe: Address,
     provider: &P,
-    st: &mut MachineState,
+    endpoint: &str,
+    w: &mut orbit_mcp::watchdog_hyperliquid::Watch,
+    acct_ccy: Address,
     window_s: i64,
-) {
+    now_ms: u64,
+) -> HlAlerts {
     use orbit_mcp::watchdog_hyperliquid as hl;
-    let endpoint = orbit_mcp::reads::hypercore::info_url();
-    let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
     let now = i64::try_from(now_ms / 1000).unwrap_or(i64::MAX);
-    if hl::due(st.hl.last_try_unix, now, hl::READ_EVERY_S) {
-        let found = hl::read_losses(&mut st.hl, safe, &endpoint, now_ms).await;
+    let mut alerts = HlAlerts::new();
+    if hl::due(w.last_try_unix, now, hl::READ_EVERY_S) {
+        let found = hl::read_losses(w, safe, endpoint, now_ms).await;
+        hl::retain_window(w, now, window_s);
         if !found.new_losses.is_empty() {
-            let words = hl::loss_alert(&found.new_losses, &st.hl, st.acct_ccy, now, window_s);
-            tracing::warn!(machine = %name, "{words}");
-            alert(cfg, name, "hyperliquid_loss", &words).await;
+            alerts.push((
+                "hyperliquid_loss",
+                hl::loss_alert(&found.new_losses, w, acct_ccy, now, window_s),
+            ));
         }
         if found.became_unreadable {
-            alert(cfg, name, "hyperliquid_unreadable", hl::CANT_CHECK).await;
+            alerts.push(("hyperliquid_unreadable", hl::CANT_CHECK.into()));
         }
     }
-    hl::retain_window(&mut st.hl, now, window_s);
-    if hl::due(st.hl.account_try_unix, now, hl::ACCOUNT_EVERY_S) {
+    if hl::due(w.account_try_unix, now, hl::ACCOUNT_EVERY_S) {
         let holds = hl::precompile_holds(provider, safe).await;
-        if hl::read_account(&mut st.hl, safe, &endpoint, now, holds).await {
-            alert(
-                cfg,
-                name,
-                "hyperliquid_sources_disagree",
-                hl::SOURCES_DISAGREE,
-            )
-            .await;
+        if hl::read_account(w, safe, endpoint, now, holds).await {
+            alerts.push(("hyperliquid_sources_disagree", hl::SOURCES_DISAGREE.into()));
         }
     }
+    alerts
+}
+
+/// Every HyperEVM Safe's Hyperliquid check, after every Safe's poll so no
+/// on-chain detection or pause ever waits on it. The Safes are checked side by
+/// side, all under one `deadline`; a Safe whose check runs out of time keeps
+/// what it had and says it can't check (never a loss, never clean). Returns
+/// the time it took, which the loop takes out of its sleep, so a cycle is no
+/// longer than `poll_interval_s` because of it.
+async fn hyperliquid_phase(
+    cfg: &WatchdogConfig,
+    state_dir: &std::path::Path,
+    guardian_addr: Address,
+    states: &mut BTreeMap<String, MachineState>,
+    endpoint: &str,
+    deadline: std::time::Duration,
+) -> std::time::Duration {
+    use orbit_mcp::watchdog_hyperliquid as hl;
+    let started = std::time::Instant::now();
+    let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+    let now = i64::try_from(now_ms / 1000).unwrap_or(i64::MAX);
+    let jobs: Vec<_> = cfg
+        .machines
+        .iter()
+        .filter(|(_, m)| orbit_mcp::chain::chain_id_for(&m.chain) == Some(hl::CHAIN_ID))
+        .filter_map(|(name, m)| {
+            let st = states.get(name)?;
+            let window_s = cfg.circuit_breaker.window_s(st.cooldown_s) as i64;
+            let (watch, acct_ccy) = (st.hl.clone(), st.acct_ccy);
+            Some(async move {
+                let reads_due = hl::due(watch.last_try_unix, now, hl::READ_EVERY_S);
+                let account_due = hl::due(watch.account_try_unix, now, hl::ACCOUNT_EVERY_S);
+                let mut work = watch.clone();
+                let checked = tokio::time::timeout(deadline, async {
+                    let provider = cfg
+                        .rpc_urls
+                        .get(&m.chain)
+                        .and_then(|e| {
+                            orbit_mcp::chain::provider_from_endpoints(&e.list(), "rpc_urls").ok()
+                        })
+                        .ok_or(())?;
+                    Ok::<_, ()>(
+                        watch_hyperliquid(
+                            m.safe, &provider, endpoint, &mut work, acct_ccy, window_s, now_ms,
+                        )
+                        .await,
+                    )
+                })
+                .await;
+                let (watch, alerts) = match checked {
+                    Ok(Ok(alerts)) => (work, alerts),
+                    // Out of time, or no connection configured for the
+                    // cross-check: "can't check", what it had before kept.
+                    Ok(Err(())) | Err(_) => {
+                        let mut kept = watch;
+                        let newly = hl::timed_out(&mut kept, now, reads_due, account_due);
+                        let alerts = if newly {
+                            vec![("hyperliquid_unreadable", hl::CANT_CHECK.to_owned())]
+                        } else {
+                            Vec::new()
+                        };
+                        (kept, alerts)
+                    }
+                };
+                (name.clone(), m.clone(), watch, alerts)
+            })
+        })
+        .collect();
+    for (name, m, watch, alerts) in futures::future::join_all(jobs).await {
+        for (event, words) in &alerts {
+            tracing::warn!(machine = %name, "{words}");
+            alert(cfg, &name, event, words).await;
+        }
+        let Some(st) = states.get_mut(&name) else {
+            continue;
+        };
+        if st.hl == watch {
+            continue;
+        }
+        st.hl = watch;
+        let scope = orbit_mcp::watchdog_runtime::Scope {
+            chain_id: hl::CHAIN_ID,
+            safe: m.safe,
+            module: m.module,
+            guardian: guardian_addr,
+        };
+        if let Err(error) = save_checkpoint(state_dir, &scope, st) {
+            tracing::warn!(machine = %name, %error, "Hyperliquid check not saved; the next one reads again");
+        }
+    }
+    started.elapsed()
 }
 
 /// A trip's Hyperliquid evidence: the open positions last read and the
@@ -3986,9 +4086,9 @@ async fn watch_hyperliquid<P: Provider>(
 async fn hyperliquid_evidence(
     w: &orbit_mcp::watchdog_hyperliquid::Watch,
     safe: Address,
+    endpoint: &str,
 ) -> serde_json::Value {
-    let endpoint = orbit_mcp::reads::hypercore::info_url();
-    let stops = orbit_mcp::watchdog_hyperliquid::armed_stops(safe, &endpoint, &w.positions).await;
+    let stops = orbit_mcp::watchdog_hyperliquid::armed_stops(safe, endpoint, &w.positions).await;
     serde_json::json!({
         "positions": w.positions,
         "positions_read_unix": w.account_read_unix,
@@ -4107,7 +4207,7 @@ mod rate_limited_kind_tests {
 #[cfg(test)]
 mod checkpoint_tests {
     use super::*;
-    fn fixture() -> (orbit_mcp::watchdog_runtime::Scope, MachineState) {
+    pub(super) fn fixture() -> (orbit_mcp::watchdog_runtime::Scope, MachineState) {
         let scope = orbit_mcp::watchdog_runtime::Scope {
             chain_id: 1,
             safe: Address::repeat_byte(1),
@@ -9268,6 +9368,93 @@ mod manage_measurement_tests {
             before,
             "no log read before the time the RPC asked for"
         );
+    }
+
+    /// A Hyperliquid API that never answers can't hold up another Safe's
+    /// pause: every Safe's on-chain poll runs first and pauses at once, and the
+    /// Hyperliquid phase after it ends within one poll interval, saying it
+    /// can't check (never a loss, never clean).
+    #[tokio::test]
+    async fn a_stalled_hyperliquid_api_never_delays_another_safes_pause() {
+        use orbit_mcp::watchdog_hyperliquid as hl;
+        let lossy = step(0, SIZE, 1_000);
+        let mut h = harness(&[lossy, lossy, lossy], true, None).await;
+        h.cfg.poll_interval_s = 2;
+        // A HyperEVM Safe, sorted before the tripping one, with a dead RPC.
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_url = format!("http://{}", dead.local_addr().unwrap());
+        drop(dead);
+        h.cfg.rpc_urls.insert(
+            "hyperevm".into(),
+            serde_json::from_value(serde_json::json!(dead_url)).unwrap(),
+        );
+        let hl_safe = MachineEntry {
+            chain: "hyperevm".into(),
+            safe: Address::repeat_byte(0x21),
+            module: Address::repeat_byte(0x22),
+        };
+        h.cfg.machines.insert("a-hyperliquid".into(), hl_safe);
+        // A Hyperliquid API that accepts and never answers.
+        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_url = format!("http://{}/info", stalled.local_addr().unwrap());
+        let held = tokio::spawn(async move {
+            let mut open = Vec::new();
+            loop {
+                if let Ok((socket, _)) = stalled.accept().await {
+                    open.push(socket);
+                }
+            }
+        });
+        let (_, mut seeded) = super::checkpoint_tests::fixture();
+        seeded.acct_ccy = hl::HYPEREVM_USDC;
+        seeded.hl.last_read_unix = Some(1);
+        let mut states = BTreeMap::from([("a-hyperliquid".to_owned(), seeded)]);
+        let wallet = EthereumWallet::from(PrivateKeySigner::random());
+        let started = std::time::Instant::now();
+        let _ = poll_all(
+            &h.cfg,
+            h.dir.path(),
+            &wallet,
+            h.scope.guardian,
+            &mut states,
+            &mut BTreeMap::new(),
+            false,
+            &mut None,
+        )
+        .await;
+        assert!(h.pause_attempted(), "the other Safe paused");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(h.cfg.poll_interval_s),
+            "the pause waited {:?}",
+            started.elapsed()
+        );
+        let interval = std::time::Duration::from_secs(h.cfg.poll_interval_s);
+        let spent = hyperliquid_phase(
+            &h.cfg,
+            h.dir.path(),
+            h.scope.guardian,
+            &mut states,
+            &stalled_url,
+            interval,
+        )
+        .await;
+        assert!(
+            spent < interval + std::time::Duration::from_millis(500),
+            "the phase took {spent:?}"
+        );
+        let w = &states["a-hyperliquid"].hl;
+        assert!(w.unreadable && w.account_unreadable, "{w:?}");
+        assert!(w.losses.is_empty(), "never a loss");
+        let s = hl::status(
+            w,
+            hl::HYPEREVM_USDC,
+            chrono::Utc::now().timestamp(),
+            3_600,
+            false,
+        );
+        assert!(s.note.starts_with(hl::CANT_CHECK), "{}", s.note);
+        assert!(!s.readable, "never clean");
+        held.abort();
     }
 
     /// When the state before stays unserved, the module's on-chain check stands

@@ -280,7 +280,9 @@ async fn serve(fail: Arc<AtomicBool>) -> String {
                         assert_eq!(req["dex"], "xyz");
                         json!({"universe":[{"name":"xyz:TSLA","szDecimals":2}],"collateralToken":0})
                     }
-                    "perpDexs" => json!([null, {"name":"xyz"}]),
+                    // flx is listed, and this account never traded there.
+                    "perpDexs" => json!([null, {"name":"xyz"}, {"name":"flx"}]),
+                    "userFills" => json!([fill(9, 1_000, "xyz:TSLA", "Open Short", "0", "0.1")]),
                     "clearinghouseState" => match req["dex"].as_str() {
                         None | Some("") => json!({"marginSummary":{"accountValue":"100"},"assetPositions":[]}),
                         Some("xyz") => json!({"marginSummary":{"accountValue":"50"},"assetPositions":[
@@ -338,6 +340,13 @@ async fn reads_every_dex_keeps_cursors_across_restarts_and_says_cant_check() {
     assert!(!read_account(&mut w, safe, &url, 8, Some(false)).await);
     assert_eq!(w.positions.len(), 1);
     assert_eq!(w.positions[0].dex, "xyz");
+    // The cap: flx is listed but never traded here, so it is not read (the
+    // mock refuses it) and is said as not checked.
+    assert!(w.dexes_seeded);
+    assert_eq!(w.dexes_not_checked, 1);
+    let s = status(&w, HYPEREVM_USDC, 10, 3_600, false);
+    assert_eq!(s.dexes_not_checked, 1);
+    assert!(s.note.contains(&not_checked_words(1)), "{}", s.note);
     assert_eq!(w.unrealized_loss_e8, e8("4.25"));
     // The precompile says the default dex holds positions: flagged once.
     assert!(read_account(&mut w, safe, &url, 9, Some(true)).await);
@@ -372,4 +381,43 @@ async fn reads_every_dex_keeps_cursors_across_restarts_and_says_cant_check() {
     assert!(armed_stops(safe, &url, &w.positions).await.is_none());
     let s = status(&w, HYPEREVM_USDC, 10, 3_600, false);
     assert!(s.note.starts_with(CANT_CHECK), "{}", s.note);
+}
+
+#[test]
+fn only_dexes_the_account_uses_are_read_and_the_rest_are_counted() {
+    let used = BTreeSet::from(["xyz".to_owned(), "gone".to_owned()]);
+    let (names, skipped) = select_dexes(&["xyz", "flx", "km", "xyz"], &used);
+    assert_eq!(names, ["", "xyz"], "the default dex is always read");
+    assert_eq!(skipped, 2);
+    let (names, skipped) = select_dexes(&[], &used);
+    assert_eq!((names.len(), skipped), (1, 0));
+    assert_eq!(
+        not_checked_words(1),
+        "Orbit didn't check positions on 1 other Hyperliquid perp market, where this account hasn't traded."
+    );
+}
+
+#[test]
+fn running_out_of_time_is_cant_check_never_a_loss_or_clean() {
+    let mut w = watch_with(&[(990, "4", true)]);
+    w.positions = vec![Position {
+        dex: String::new(),
+        coin: "ETH".into(),
+        size: "1".into(),
+        unrealized_pnl: "-1".into(),
+    }];
+    let before = w.clone();
+    assert!(timed_out(&mut w, 2_000, true, true));
+    assert!(w.unreadable && w.account_unreadable);
+    assert_eq!(w.last_try_unix, Some(2_000), "the pace holds");
+    assert_eq!(w.losses, before.losses, "nothing added, nothing dropped");
+    assert_eq!(w.positions, before.positions);
+    assert_eq!(
+        w.last_read_unix, before.last_read_unix,
+        "never read as fresh"
+    );
+    assert!(!timed_out(&mut w, 2_060, true, false), "said once");
+    let s = status(&w, HYPEREVM_USDC, 2_060, 3_600, false);
+    assert!(s.note.starts_with(CANT_CHECK), "{}", s.note);
+    assert!(!s.readable);
 }

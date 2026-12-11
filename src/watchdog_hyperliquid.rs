@@ -1,10 +1,11 @@
 //! The watchdog's view of a HyperEVM Safe's Hyperliquid account (DIA-4131).
 //!
-//! The Safe's own address is its Hyperliquid account. Every perp dex is read:
-//! the default one and each HIP-3 dex the exchange lists (`perpDexs`), because
-//! a HIP-3 dex margins on its own and its positions are only in its own
-//! `clearinghouseState{dex}`. Fills and funding have no `dex` parameter and
-//! span every dex (HIP-3 coins are named `dex:COIN`).
+//! The Safe's own address is its Hyperliquid account. Fills and funding have
+//! no `dex` parameter and span every dex (HIP-3 coins are named `dex:COIN`).
+//! Positions are read on the default dex and on each HIP-3 dex the account has
+//! traded on, because a HIP-3 dex margins on its own and its positions are only
+//! in its own `clearinghouseState{dex}`; a listed dex left unread is said in the
+//! status ([`read_account`]).
 //!
 //! What counts as a loss is realized only: a closing fill with
 //! `closedPnl - fee < 0`, a liquidation, a negative funding payment. Profits
@@ -140,6 +141,16 @@ pub struct Watch {
     /// holds positions.
     #[serde(default)]
     pub sources_disagree: bool,
+    /// The HIP-3 dexes this account has traded on (from its own fills, funding
+    /// and positions). Only these are read for positions; see [`read_account`].
+    #[serde(default)]
+    pub dexes_used: BTreeSet<String>,
+    /// The account's recent fills were read once to learn `dexes_used`.
+    #[serde(default)]
+    pub dexes_seeded: bool,
+    /// HIP-3 dexes the exchange lists that the last snapshot did not read.
+    #[serde(default)]
+    pub dexes_not_checked: u32,
 }
 
 /// The Hyperliquid part of one Safe's watchdog status, in plain words.
@@ -160,6 +171,9 @@ pub struct Status {
     pub unrealized_loss_usdc: Option<String>,
     #[serde(default)]
     pub positions: Vec<Position>,
+    /// HIP-3 dexes the exchange lists that the last snapshot did not read.
+    #[serde(default)]
+    pub dexes_not_checked: u32,
     /// The owner's words for all of the above.
     pub note: String,
 }
@@ -445,6 +459,8 @@ async fn read_stream(
     page: usize,
     parse: Parse,
     id: fn(&Value) -> Option<String>,
+    coin: fn(&Value) -> Option<&str>,
+    dexes: &mut BTreeSet<String>,
 ) -> Result<Vec<Loss>, &'static str> {
     let mut found = Vec::new();
     for _ in 0..PAGES_PER_READ {
@@ -455,6 +471,7 @@ async fn read_stream(
         )
         .await?;
         let rows = body.as_array().ok_or("answer unreadable")?;
+        dexes.extend(hip3_dexes(rows, coin));
         let usdc = USDC_DEX.lock().map(|m| m.clone()).unwrap_or_default();
         let (_, unknown) = parse(rows, *from, seen, &usdc)?;
         let usdc = if unknown.is_empty() {
@@ -476,6 +493,16 @@ async fn read_stream(
         }
     }
     Ok(found)
+}
+
+/// The HIP-3 dexes named by the coins of `rows`.
+fn hip3_dexes(rows: &[Value], coin: fn(&Value) -> Option<&str>) -> BTreeSet<String> {
+    rows.iter()
+        .filter_map(coin)
+        .filter_map(dex_of)
+        .filter(|d| !d.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// What one check of fills and funding found.
@@ -509,6 +536,8 @@ pub async fn read_losses(w: &mut Watch, safe: Address, endpoint: &str, now_ms: u
             FILLS_PAGE,
             fills_losses,
             |r| r["tid"].as_u64().map(|t| format!("hl:tid:{t}")),
+            |r| r["coin"].as_str(),
+            &mut staged.dexes_used,
         )
         .await?;
         staged.fills_from_ms = Some(from);
@@ -531,6 +560,8 @@ pub async fn read_losses(w: &mut Watch, safe: Address, endpoint: &str, now_ms: u
                         r["delta"]["coin"].as_str()?,
                     ))
                 },
+                |r| r["delta"]["coin"].as_str(),
+                &mut staged.dexes_used,
             )
             .await?,
         );
@@ -565,11 +596,18 @@ pub async fn read_losses(w: &mut Watch, safe: Address, endpoint: &str, now_ms: u
     }
 }
 
-/// Every dex's positions from `perpDexs` and one `clearinghouseState{dex}`
-/// each, compared on the default dex with the precompile's answer
+/// Positions on the default dex and on the HIP-3 dexes this account has
+/// traded on, compared on the default dex with the precompile's answer
 /// (`precompile_holds`: `None` when that call failed, which is no
 /// disagreement). Returns whether the sources newly disagree. A failed read
 /// keeps the last snapshot and marks it unreadable.
+///
+/// The HIP-3 dexes read are capped at the ones the account itself is known to
+/// use: its recent fills (read once), and every fill, funding payment and
+/// position since. Every fill is read each minute, so a first trade on another
+/// dex adds it to the next snapshot. A dex the exchange lists beyond those is
+/// not read, and counted in `dexes_not_checked` for the status, never left out
+/// silently.
 pub async fn read_account(
     w: &mut Watch,
     safe: Address,
@@ -578,18 +616,27 @@ pub async fn read_account(
     precompile_holds: Option<bool>,
 ) -> bool {
     w.account_try_unix = Some(now);
-    let result: Result<(Vec<Position>, U256, bool), &'static str> = async {
+    let mut used = w.dexes_used.clone();
+    used.extend(
+        w.positions
+            .iter()
+            .filter(|p| !p.dex.is_empty())
+            .map(|p| p.dex.clone()),
+    );
+    let seeded = w.dexes_seeded;
+    let result: Result<(Vec<Position>, U256, bool, u32), &'static str> = async {
         let http = http()?;
-        let dexes = info(&http, endpoint, json!({"type":"perpDexs"})).await?;
-        let rows = dexes
-            .as_array()
-            .filter(|d| !d.is_empty() && d[0].is_null())
-            .ok_or("dex list unreadable")?;
-        let mut names = vec![String::new()];
-        for r in rows.iter().skip(1) {
-            names.push(r["name"].as_str().ok_or("dex list unreadable")?.to_owned());
+        if !seeded {
+            let fills = info(
+                &http,
+                endpoint,
+                json!({"type":"userFills","user":format!("{safe:#x}")}),
+            )
+            .await?;
+            let rows = fills.as_array().ok_or("fills unreadable")?;
+            used.extend(hip3_dexes(rows, |r| r["coin"].as_str()));
         }
-        let hip3: BTreeSet<String> = names.iter().filter(|n| !n.is_empty()).cloned().collect();
+        let (names, not_checked) = dexes_to_read(endpoint, &http, &used).await?;
         let mut positions = Vec::new();
         let mut down = U256::ZERO;
         let mut other_down = false;
@@ -611,7 +658,7 @@ pub async fn read_account(
                 let pnl = p["unrealizedPnl"].as_str().ok_or("position unreadable")?;
                 let (neg, v) = parse_e8(pnl).ok_or("position unreadable")?;
                 if neg {
-                    if !dex.is_empty() && !usdc.contains_key(dex) && hip3.contains(dex) {
+                    if !dex.is_empty() && !usdc.contains_key(dex) {
                         usdc = learn_dexes(&http, endpoint, &BTreeSet::from([dex.clone()])).await?;
                     }
                     if dex.is_empty() || usdc.get(dex) == Some(&true) {
@@ -628,14 +675,17 @@ pub async fn read_account(
                 });
             }
         }
-        Ok((positions, down, other_down))
+        Ok((positions, down, other_down, not_checked))
     }
     .await;
     match result {
-        Ok((positions, down, other_down)) => {
+        Ok((positions, down, other_down, not_checked)) => {
             let info_holds = positions.iter().any(|p| p.dex.is_empty());
             let disagree = precompile_holds.is_some_and(|holds| holds != info_holds);
             let newly = disagree && !w.sources_disagree;
+            w.dexes_used = used;
+            w.dexes_seeded = true;
+            w.dexes_not_checked = not_checked;
             w.positions = positions;
             w.unrealized_loss_e8 = down;
             w.unrealized_other = other_down;
@@ -650,6 +700,58 @@ pub async fn read_account(
             false
         }
     }
+}
+
+/// The dexes one snapshot reads: the default dex, then each HIP-3 dex the
+/// exchange lists (`perpDexs`) that is in `used`, in the exchange's order.
+/// Also how many listed HIP-3 dexes are left unread.
+async fn dexes_to_read(
+    endpoint: &str,
+    http: &reqwest::Client,
+    used: &BTreeSet<String>,
+) -> Result<(Vec<String>, u32), &'static str> {
+    let dexes = info(http, endpoint, json!({"type":"perpDexs"})).await?;
+    let rows = dexes
+        .as_array()
+        .filter(|d| !d.is_empty() && d[0].is_null())
+        .ok_or("dex list unreadable")?;
+    let listed: Vec<&str> = rows
+        .iter()
+        .skip(1)
+        .map(|r| r["name"].as_str().ok_or("dex list unreadable"))
+        .collect::<Result<_, _>>()?;
+    Ok(select_dexes(&listed, used))
+}
+
+/// [`dexes_to_read`]'s choice, pure.
+pub fn select_dexes(listed: &[&str], used: &BTreeSet<String>) -> (Vec<String>, u32) {
+    let mut names = vec![String::new()];
+    let mut skipped = 0u32;
+    for name in listed.iter().filter(|n| !n.is_empty()) {
+        if used.contains(*name) && !names.iter().any(|n| n == name) {
+            names.push((*name).to_owned());
+        } else if !used.contains(*name) {
+            skipped = skipped.saturating_add(1);
+        }
+    }
+    (names, skipped)
+}
+
+/// The reads due this cycle ran out of time: said as "can't check", never as
+/// a loss and never as clean, with everything read before left as it was.
+/// Returns whether the account newly reads as unreadable.
+pub fn timed_out(w: &mut Watch, now: i64, reads_due: bool, account_due: bool) -> bool {
+    let mut newly = false;
+    if reads_due {
+        w.last_try_unix = Some(now);
+        newly = !w.unreadable;
+        w.unreadable = true;
+    }
+    if account_due {
+        w.account_try_unix = Some(now);
+        w.account_unreadable = true;
+    }
+    newly
 }
 
 /// Whether the precompile (`accountMarginSummary` on the default dex, at the
@@ -793,6 +895,9 @@ pub fn status(w: &Watch, acct_ccy: Address, now: i64, window_s: i64, counts: boo
     if w.account_unreadable {
         words.push("Orbit can't read your open Hyperliquid positions right now.".into());
     }
+    if w.dexes_not_checked > 0 && !w.account_unreadable {
+        words.push(not_checked_words(w.dexes_not_checked));
+    }
     if w.sources_disagree {
         words.push(SOURCES_DISAGREE.into());
     }
@@ -807,8 +912,17 @@ pub fn status(w: &Watch, acct_ccy: Address, now: i64, window_s: i64, counts: boo
         unrealized_loss_usdc: (!w.unrealized_loss_e8.is_zero())
             .then(|| e8_text(w.unrealized_loss_e8)),
         positions: w.positions.clone(),
+        dexes_not_checked: w.dexes_not_checked,
         note: words.join(" "),
     }
+}
+
+/// The sentence for HIP-3 dexes a snapshot did not read.
+pub fn not_checked_words(n: u32) -> String {
+    let markets = if n == 1 { "market" } else { "markets" };
+    format!(
+        "Orbit didn't check positions on {n} other Hyperliquid perp {markets}, where this account hasn't traded."
+    )
 }
 
 /// The webhook line for new losses found in one check.
