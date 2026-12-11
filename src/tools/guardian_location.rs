@@ -123,6 +123,9 @@ pub(crate) mod refused {
     };
 }
 
+/// The move is saved but its Safe approval couldn't be put in Pending changes.
+pub(crate) const STAGING_FAILED: &str = "The move isn't in effect yet, and Orbit couldn't add it to Pending changes just now. Make the same choice again in a moment.";
+
 /// The signed sentences (owner rule: short, plain, at most a few lines).
 pub(crate) fn guardian_location_sentence(machine: &str, to: GuardianMove) -> String {
     match to {
@@ -249,8 +252,26 @@ impl Service {
         let settings = self.settings();
         if !checked.changes {
             drop(config_write);
-            return Ok(answer(machine, to, false, None, json!(null)));
+            // A move the owner already signed for that the Safe hasn't approved yet is put back in
+            // Pending changes (an item taken out, an expired review); nothing new is decided here.
+            let safe_change = self.restage_guardian_move(machine).await;
+            let mut done = answer(machine, to, false, None, json!(null));
+            if let Some(change) = safe_change {
+                if change["staged"] == true {
+                    done["tell_the_user"] = json!(format!(
+                        "Your protection wallet is already kept there. {}",
+                        crate::guardian_move::NOT_IN_EFFECT
+                    ));
+                }
+                done["safe_change"] = change;
+            }
+            return Ok(done);
         }
+        let guardian_before = settings
+            .machines
+            .get(machine)
+            .and_then(|cfg| crate::settings::guardian_address_for(cfg, &settings.state_dir()))
+            .map(|g| g.address);
         let mut created = None;
         if to == GuardianMove::ThisComputer
             && crate::settings::keystore_recorded_address(&crate::settings::guardian_keystore_path(
@@ -310,8 +331,216 @@ impl Service {
         );
         let refresh = self.apply_refresh().await;
         drop(config_write);
-        Ok(answer(machine, to, true, created, refresh))
+        let safe_change = self.stage_guardian_move(machine, guardian_before).await;
+        let mut done = answer(machine, to, true, created, refresh);
+        done["safe_change"] = safe_change;
+        if done["safe_change"]["needed"] == true {
+            let first = match to {
+                GuardianMove::AnotherDevice(_) => {
+                    "Saved. Your protection wallet is now the one on your other device, and Orbit keeps no key for it. Keep protection running on that device."
+                }
+                GuardianMove::ThisComputer => {
+                    "Saved. Your protection wallet is kept on this computer again."
+                }
+            };
+            let then = if done["safe_change"]["staged"] == true {
+                crate::guardian_move::NOT_IN_EFFECT
+            } else {
+                STAGING_FAILED
+            };
+            done["tell_the_user"] = json!(format!("{first} {then}"));
+            done["next"] = json!(if done["safe_change"]["staged"] == true {
+                "The Safe's module must agree: the change (addGuardian for the new guardian, removeGuardian for the old one while the module lists it) is in Pending changes for one approval in the Safe app. Until get_onboarding_status shows guardian_move.in_effect true the move is not in effect; never say the old guardian was removed while guardian_move.old_guardian_still_authorized is true."
+            } else {
+                "Saved, but the Safe change could not be put in Pending changes (safe_change.error). Call configure_guardian again with the same arguments to retry (no signature: nothing changes in Orbit's settings). Until get_onboarding_status shows guardian_move.in_effect true the move is not in effect."
+            });
+        } else if done["safe_change"]["staged"] == false && done["safe_change"].get("why").is_none()
+        {
+            // The module already lists only the guardian Orbit names now.
+            done["tell_the_user"] = json!(match to {
+                GuardianMove::AnotherDevice(_) => {
+                    "Saved. Your protection wallet is now the one on your other device, and Orbit keeps no key for it. Keep protection running on that device."
+                }
+                GuardianMove::ThisComputer => {
+                    "Saved. Your protection wallet is kept on this computer again."
+                }
+            });
+            done["next"] = json!(
+                "Nothing for the Safe to approve: its module already lists only this guardian."
+            );
+        }
+        Ok(done)
     }
+
+    /// After a move on a Safe whose module exists, stage the change the Safe must approve as
+    /// module-settings reviews in its Pending changes: add the guardian Orbit names now, and
+    /// remove the one it named before while the module still lists it. One approval in the Safe
+    /// app runs both. Earlier guardian items are replaced, so moving back undoes a pending move.
+    /// Before setup the onboarding batch adds the guardian instead, and nothing is staged here.
+    async fn stage_guardian_move(&self, machine: &str, from: Option<Address>) -> Value {
+        let settings = self.settings();
+        let Some(cfg) = settings.machines.get(machine).cloned() else {
+            return json!({"needed": false});
+        };
+        if cfg.module.is_zero() || cfg.safe.is_zero() {
+            return json!({"needed": false, "why": "no module yet: the setup batch adds the guardian"});
+        }
+        let Some(to) =
+            crate::settings::guardian_address_for(&cfg, &settings.state_dir()).map(|g| g.address)
+        else {
+            return json!({"needed": false});
+        };
+        // A module not created yet: the setup batch adds the guardian Orbit names when it runs.
+        if let Ok(provider) = self.providers().get(&cfg.chain) {
+            use alloy::providers::Provider;
+            let code = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                provider.get_code_at(cfg.module),
+            )
+            .await;
+            if let Ok(Ok(code)) = code
+                && code.is_empty()
+            {
+                return json!({"needed": false, "why": "no module yet: the setup batch adds the guardian"});
+            }
+        }
+        let prior = crate::guardian_move::read(&settings.state_dir(), machine, &cfg);
+        let record = crate::guardian_move::MoveRecord {
+            safe: cfg.safe,
+            module: cfg.module,
+            previous: crate::guardian_move::previous_for(prior.as_ref(), from, to),
+            to,
+            at_unix: chrono::Utc::now().timestamp(),
+        };
+        if let Err(e) = crate::guardian_move::record(&settings.state_dir(), machine, &record) {
+            return json!({"needed": true, "staged": false, "error": e});
+        }
+        self.stage_recorded(machine, &cfg, &record).await
+    }
+
+    /// Stage the recorded move again when there is one for this Safe; `None` without a record.
+    async fn restage_guardian_move(&self, machine: &str) -> Option<Value> {
+        let settings = self.settings();
+        let cfg = settings.machines.get(machine).cloned()?;
+        let record = crate::guardian_move::read(&settings.state_dir(), machine, &cfg)?;
+        let now = crate::settings::guardian_address_for(&cfg, &settings.state_dir())?.address;
+        (now == record.to).then_some(())?;
+        Some(self.stage_recorded(machine, &cfg, &record).await)
+    }
+
+    async fn stage_recorded(
+        &self,
+        machine: &str,
+        cfg: &crate::settings::MachineConfig,
+        record: &crate::guardian_move::MoveRecord,
+    ) -> Value {
+        stage_guardian_change(&self.pipeline(), machine, cfg, record).await
+    }
+}
+
+/// Put the Safe change for `record` in `machine`'s Pending changes, replacing earlier guardian
+/// items: `addGuardian` for the new guardian and `removeGuardian` for the old one, each only
+/// when the module doesn't already say so. One approval in the Safe app runs both.
+pub(crate) async fn stage_guardian_change(
+    ctx: &crate::pipeline::PipelineCtx,
+    machine: &str,
+    cfg: &crate::settings::MachineConfig,
+    record: &crate::guardian_move::MoveRecord,
+) -> Value {
+    use crate::owner::checkout_drafts::{self as drafts, Intent, Scope};
+    use crate::owner::module_settings::{self as ms, Edit};
+    let Some(chain_id) = crate::chain::chain_id_for(&cfg.chain) else {
+        return json!({"needed": true, "staged": false, "error": "Network identity is unavailable"});
+    };
+    let scope = Scope {
+        safe: machine.to_string(),
+        expected_safe: cfg.safe,
+        expected_chain_id: chain_id,
+        module: cfg.module,
+    };
+    let _send = ctx.send_lock.lock().await;
+    let mut draft = match drafts::load(ctx, &scope) {
+        Ok(d) => d,
+        Err(e) => return json!({"needed": true, "staged": false, "error": e.to_string()}),
+    };
+    // Earlier guardian items go: the record is the owner's latest choice.
+    let earlier: Vec<(String, String, Address, bool)> = draft
+        .items
+        .iter()
+        .filter_map(|item| match &item.intent {
+            Intent::ModuleControl { review_id } => {
+                match ms::load_for_checkout(ctx, machine, review_id).ok()?.edit {
+                    Edit::SetGuardian {
+                        guardian,
+                        authorized,
+                    } => Some((item.id.clone(), review_id.clone(), guardian, authorized)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect();
+    for (id, ..) in &earlier {
+        match drafts::remove(ctx, &scope, draft.revision, id) {
+            Ok(d) => draft = d,
+            Err(e) => return json!({"needed": true, "staged": false, "error": e.to_string()}),
+        }
+    }
+    let mut wanted = vec![(record.to, true)];
+    wanted.extend(
+        record
+            .previous
+            .iter()
+            .filter(|old| **old != record.to)
+            .map(|old| (*old, false)),
+    );
+    let mut staged = Vec::new();
+    for (guardian, authorized) in wanted {
+        let edit = Edit::SetGuardian {
+            guardian,
+            authorized,
+        };
+        let prepared = match ms::prepare(ctx, machine, edit, ms::Selection::default(), None).await {
+            Ok(review) => Ok(review.id),
+            // The same review made within the same second as one just taken out: put it back.
+            Err(e) if e.sentence == "Review already exists; reopen the existing review" => earlier
+                .iter()
+                .find(|(_, _, g, a)| *g == guardian && *a == authorized)
+                .map(|(_, review_id, ..)| review_id.clone())
+                .ok_or(e),
+            Err(e) => Err(e),
+        };
+        match prepared {
+            Ok(review_id) => match drafts::add(
+                ctx,
+                &scope,
+                draft.revision,
+                Intent::ModuleControl { review_id },
+            ) {
+                Ok(d) => {
+                    draft = d;
+                    staged.push(json!({
+                        "call": if authorized { "addGuardian" } else { "removeGuardian" },
+                        "guardian": guardian.to_checksum(None),
+                    }));
+                }
+                Err(e) => {
+                    return json!({"needed": true, "staged": false, "error": e.to_string()});
+                }
+            },
+            // Already as wanted on chain: nothing to approve for this one.
+            Err(e) if e.sentence == "These settings are already active" => {}
+            Err(e) => {
+                return json!({"needed": true, "staged": false, "error": e.sentence, "retry": e.retry});
+            }
+        }
+    }
+    json!({
+        "needed": !staged.is_empty(),
+        "staged": !staged.is_empty(),
+        "calls": staged,
+        "where": "Pending changes",
+    })
 }
 
 fn answer(

@@ -66,6 +66,7 @@ pub mod fork_diagnosis;
 pub mod gas_route;
 pub mod gas_top_up;
 pub mod governance;
+pub mod guardian_move;
 pub mod guides;
 /// Deep async paths keep their futures on the heap.
 pub mod heap_future;

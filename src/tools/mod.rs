@@ -5579,6 +5579,9 @@ struct SignerHealth {
 #[derive(Debug, Serialize)]
 struct MachineHealth {
     gas_status: serde_json::Value,
+    /// DIA-3421: the last protection wallet move and whether the module lists it yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guardian_move: Option<serde_json::Value>,
     name: String,
     chain: String,
     rpc_configured: bool,

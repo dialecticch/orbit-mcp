@@ -226,6 +226,7 @@ fn selection_for(change: &Change, selection: &mut Selection, extra: &mut Vec<Add
                     destination_chain_id: destination_chain_id.clone(),
                     recipient: *recipient,
                 }),
+                Edit::SetGuardian { guardian, .. } => selection.guardians.push(*guardian),
                 _ => (),
             }
         }
@@ -251,6 +252,13 @@ fn assignments(change: &Change) -> Result<Vec<(Key, Assigned)>> {
             } => vec![(
                 Key::Recipient(destination_chain_id.clone(), *recipient),
                 Assigned::Bool(*allowed),
+            )],
+            Edit::SetGuardian {
+                guardian,
+                authorized,
+            } => vec![(
+                Key::Role(Role::Guardian, *guardian),
+                Assigned::Bool(*authorized),
             )],
             Edit::SetFeed {
                 token,
@@ -328,11 +336,13 @@ fn stage(call: &OwnerCall) -> u8 {
         "setFeedRoute" | "clearFeedRoute" => 1,
         "setAccountingCurrency" => 2,
         "addOperator" => 3,
+        // A guardian move adds the new one before it removes the old one.
         "addGuardian" => 4,
-        "setSwapperTargets" => 5,
+        "removeGuardian" => 5,
+        "setSwapperTargets" => 6,
         "addRecipient" | "removeRecipient" => 8,
         "setMaxBridgeLossBps" => 9,
-        _ => 6,
+        _ => 7,
     }
 }
 fn same_calls(a: &[OwnerCall], b: &[OwnerCall]) -> bool {
@@ -362,6 +372,8 @@ fn subset_matches(current: &State, expected: &State) -> bool {
                 .iter()
                 .any(|v| v.recipient == r.recipient)
         });
+        c.guardians
+            .retain(|g| e.guardians.iter().any(|v| v.guardian == g.guardian));
     }
     selected == *expected
 }
@@ -458,6 +470,7 @@ pub async fn prepare(
         selection
             .bridge_recipients
             .extend(r.selection.bridge_recipients.clone());
+        selection.guardians.extend(&r.selection.guardians);
         extra.extend(r.before.state.feed_thresholds_seconds.keys());
         selection_for(
             &Change::Module(r.edit.clone(), None),
@@ -852,6 +865,7 @@ mod checkout_tests {
                     .collect(),
                 bridge_loss_bps: BTreeMap::new(),
                 bridge_recipients: vec![],
+                guardians: vec![],
             }),
             module_code_hash: keccak256([0x60, 0x00]),
             owners: vec![Address::repeat_byte(1)],
@@ -1110,7 +1124,16 @@ mod checkout_tests {
                         .and_then(|r| r.allowed)
                         .unwrap_or(false)
                         .abi_encode()
-                } else if is("isOperator(address)") || is("isGuardian(address)") {
+                } else if is("isGuardian(address)") {
+                    // A guardian the state lists answers from it (a guardian move); else the flag.
+                    s.state
+                        .controls
+                        .as_ref()
+                        .and_then(|c| c.guardians.iter().find(|g| g.guardian == arg_address(0)))
+                        .and_then(|g| g.authorized)
+                        .unwrap_or(s.role_enabled)
+                        .abi_encode()
+                } else if is("isOperator(address)") {
                     s.role_enabled.abi_encode()
                 } else if is("decimals()") {
                     U256::from(18).abi_encode()
@@ -1531,5 +1554,120 @@ mod checkout_tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// DIA-3421: a guardian move on a set-up Safe stages one Safe change in Pending changes:
+    /// addGuardian for the new guardian and removeGuardian for the old one the module lists. The
+    /// move is not in effect, and the old guardian is still reported, until the module says so.
+    #[tokio::test]
+    async fn a_guardian_move_is_one_safe_change_and_not_in_effect_until_the_module_agrees() {
+        let f = fixture().await;
+        let (old, new) = (Address::repeat_byte(0x31), Address::repeat_byte(0x32));
+        let listed = |s: &mut RpcState, g: Address, on: bool| {
+            let c = s.state.controls.as_mut().unwrap();
+            c.guardians.retain(|x| x.guardian != g);
+            c.guardians.push(controls::GuardianState {
+                guardian: g,
+                authorized: Some(on),
+            });
+        };
+        {
+            let mut rpc = f.rpc.lock().unwrap();
+            listed(&mut rpc, old, true);
+            listed(&mut rpc, new, false);
+        }
+        let cfg = f.ctx.settings.machines["demo"].clone();
+        let record = crate::guardian_move::MoveRecord {
+            safe: cfg.safe,
+            module: cfg.module,
+            previous: vec![old],
+            to: new,
+            at_unix: 1,
+        };
+        let staged =
+            crate::tools::guardian_location::stage_guardian_change(&f.ctx, "demo", &cfg, &record)
+                .await;
+        assert_eq!(staged["staged"], true, "{staged}");
+        assert_eq!(staged["calls"].as_array().unwrap().len(), 2, "{staged}");
+        // The draft holds both; the combined checkout is one batch, new guardian first.
+        let scope = crate::owner::checkout_drafts::Scope {
+            safe: "demo".into(),
+            expected_safe: cfg.safe,
+            expected_chain_id: 1,
+            module: cfg.module,
+        };
+        let draft = crate::owner::checkout_drafts::load(&f.ctx, &scope).unwrap();
+        let ids: Vec<String> = draft
+            .items
+            .iter()
+            .filter_map(|i| match &i.intent {
+                crate::owner::checkout_drafts::Intent::ModuleControl { review_id } => {
+                    Some(review_id.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids.len(), 2);
+        let plan = prepare(&f.ctx, "demo", &ids, &[]).await.unwrap();
+        let calls: Vec<(&str, &str)> = plan
+            .calls
+            .iter()
+            .map(|c| (c.sig.as_str(), c.args[0].as_str()))
+            .collect();
+        let (new_s, old_s) = (format!("{new:?}"), format!("{old:?}"));
+        assert_eq!(
+            calls,
+            vec![
+                ("addGuardian(address)", new_s.as_str()),
+                ("removeGuardian(address)", old_s.as_str()),
+            ]
+        );
+        assert!(plan.calls.iter().all(|c| c.to == cfg.module));
+        // Staging again replaces the items, never doubles them.
+        let again =
+            crate::tools::guardian_location::stage_guardian_change(&f.ctx, "demo", &cfg, &record)
+                .await;
+        assert_eq!(again["staged"], true, "{again}");
+        assert_eq!(
+            crate::owner::checkout_drafts::load(&f.ctx, &scope)
+                .unwrap()
+                .items
+                .len(),
+            2
+        );
+        // Not in effect until the module lists the new guardian; the old one is still reported.
+        let provider = f.ctx.providers.get("mainnet").unwrap();
+        let read = || crate::guardian_move::observe(provider, cfg.module, &record);
+        let s = crate::guardian_move::status(&record, &read().await);
+        assert_eq!(s["in_effect"], false, "{s}");
+        assert_eq!(s["old_guardian_still_authorized"], true, "{s}");
+        assert!(
+            s["tell_the_user"]
+                .as_str()
+                .unwrap()
+                .contains("Approve it in the Safe app")
+        );
+        // The Safe ran the batch: the stub now answers the plan's after-state.
+        f.rpc.lock().unwrap().state = plan.after.clone();
+        assert_on_provider(provider, &plan, None).await.unwrap();
+        let s = crate::guardian_move::status(&record, &read().await);
+        assert_eq!(s["in_effect"], true, "{s}");
+        assert_eq!(s["old_guardian_still_authorized"], false, "{s}");
+        assert!(s["tell_the_user"].is_null(), "{s}");
+        // Added but the old one left listed (say, approved separately): still reported.
+        listed(&mut f.rpc.lock().unwrap(), old, true);
+        let s = crate::guardian_move::status(&record, &read().await);
+        assert_eq!(s["in_effect"], true);
+        assert_eq!(s["old_guardian_still_authorized"], true);
+        assert_eq!(
+            s["old_guardians_still_authorized"],
+            serde_json::json!([old.to_checksum(None)])
+        );
+        // Nothing left to stage once the module agrees on both.
+        listed(&mut f.rpc.lock().unwrap(), old, false);
+        let again =
+            crate::tools::guardian_location::stage_guardian_change(&f.ctx, "demo", &cfg, &record)
+                .await;
+        assert_eq!(again["needed"], false, "{again}");
     }
 }

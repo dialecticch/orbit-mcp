@@ -638,6 +638,13 @@ async fn module_change(
                 .await
                 .map(|v| serde_json::json!(v))
         }
+        // A guardian change is staged only by the owner's signed move (Settings → Wallets).
+        ModuleSettingsRequest::Prepare {
+            edit: module_settings::Edit::SetGuardian { .. },
+            ..
+        } => Err(module_settings::Refusal::from(
+            "Move the protection wallet from its place in Settings.",
+        )),
         ModuleSettingsRequest::Prepare {
             edit,
             selection,
@@ -6778,6 +6785,7 @@ mod module_snapshot_roundtrip_tests {
                     values: BTreeMap::from([(controls::Control::SwapLossBps, Some("100".into()))]),
                     bridge_loss_bps: BTreeMap::from([(0, None), (u16::MAX, Some("125".into()))]),
                     bridge_recipients: vec![],
+                    guardians: vec![],
                 }),
                 module_code_hash: B256::repeat_byte(3),
                 owners: vec![Address::repeat_byte(4)],

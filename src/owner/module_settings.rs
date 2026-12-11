@@ -69,6 +69,9 @@ pub struct Selection {
     pub bridge_ids: Vec<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bridge_recipients: Vec<controls::Recipient>,
+    /// Guardian addresses whose module permission is read (DIA-3421: a guardian move).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guardians: Vec<Address>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -113,6 +116,12 @@ pub enum Edit {
     },
     RemoveSwapper {
         id: u16,
+    },
+    /// DIA-3421: add or remove one guardian on the module. Staged only by a guardian move the
+    /// owner signed for (the page's module-settings route refuses it).
+    SetGuardian {
+        guardian: Address,
+        authorized: bool,
     },
 }
 
@@ -208,6 +217,11 @@ fn clean_selection(mut selection: Selection) -> Result<Selection> {
     selection.bridge_ids.dedup();
     selection.bridge_recipients.sort();
     selection.bridge_recipients.dedup();
+    selection.guardians.sort();
+    selection.guardians.dedup();
+    if selection.guardians.len() > MAX_ITEMS || selection.guardians.iter().any(|g| g.is_zero()) {
+        return Err("Select at most 128 nonzero guardians per review".into());
+    }
     if selection.bridge_ids.len() > MAX_ITEMS || selection.bridge_recipients.len() > MAX_ITEMS {
         return Err("Select at most 128 bridge IDs and recipients per review".into());
     }
@@ -240,6 +254,7 @@ fn bound_selection(
         selection
             .bridge_recipients
             .extend(review.selection.bridge_recipients);
+        selection.guardians.extend(review.selection.guardians);
     }
     let cfg = ctx
         .settings
@@ -1054,9 +1069,10 @@ async fn validate_edit(ctx: &PipelineCtx, before: &Snapshot, edit: &Edit) -> Res
             })
         }
         Edit::RemoveSwapper { .. } => Ok(Validation::none()),
-        Edit::SetControl { .. } | Edit::SetBridgeLoss { .. } | Edit::SetBridgeRecipient { .. } => {
-            Ok(Validation::none())
-        }
+        Edit::SetControl { .. }
+        | Edit::SetBridgeLoss { .. }
+        | Edit::SetBridgeRecipient { .. }
+        | Edit::SetGuardian { .. } => Ok(Validation::none()),
     }
 }
 
@@ -1106,9 +1122,10 @@ fn expected_state(before: &State, edit: &Edit, targets: Option<Targets>) -> Resu
                 },
             );
         }
-        Edit::SetControl { .. } | Edit::SetBridgeLoss { .. } | Edit::SetBridgeRecipient { .. } => {
-            controls::apply(&mut after, edit)?
-        }
+        Edit::SetControl { .. }
+        | Edit::SetBridgeLoss { .. }
+        | Edit::SetBridgeRecipient { .. }
+        | Edit::SetGuardian { .. } => controls::apply(&mut after, edit)?,
     }
     if after == *before && !matches!(edit, Edit::SetSwapper { .. }) {
         return Err("These settings are already active".into());
@@ -1297,6 +1314,7 @@ pub async fn prepare(
             destination_chain_id: destination_chain_id.clone(),
             recipient: *recipient,
         }),
+        Edit::SetGuardian { guardian, .. } => selection.guardians.push(*guardian),
         Edit::SetControl { .. } => {}
     }
     let mut selection = bound_selection(ctx, machine, selection)?;
@@ -1331,6 +1349,7 @@ pub async fn prepare(
             warnings.push("This cap applies per bridge ID outside OPEN mode. It does not install an encoder, make a package route available, or send assets.".into());
             if *bps == 10000 { warnings.push("10000 bps permits a zero minimum output under this tolerance.".into()); }
         },
+        Edit::SetGuardian { authorized, .. } => warnings.push(if *authorized { "This lets this protection wallet pause your agent. It can't move funds." } else { "This protection wallet can no longer pause your agent." }.into()),
         Edit::SetBridgeRecipient { allowed, .. } => warnings.push(if *allowed { "This permits the exact recipient on the exact destination chain for guarded bridge transfers. It does not verify destination ownership or install a route." } else { "This removes permission for future guarded bridge transfers to this destination and recipient. In-flight transfers are not cancelled." }.into()),
     }
     let mut review = Review {
@@ -1392,9 +1411,10 @@ fn owner_call(review: &Review) -> Result<crate::owner_tx::OwnerCall> {
                 "Update the reviewed swapper approval and execution targets",
             )
         }
-        Edit::SetControl { .. } | Edit::SetBridgeLoss { .. } | Edit::SetBridgeRecipient { .. } => {
-            controls::call(&review.edit)?
-        }
+        Edit::SetControl { .. }
+        | Edit::SetBridgeLoss { .. }
+        | Edit::SetBridgeRecipient { .. }
+        | Edit::SetGuardian { .. } => controls::call(&review.edit)?,
     };
     Ok(crate::owner_tx::OwnerCall {
         to: review.before.module,
@@ -1618,6 +1638,10 @@ mod tests {
                     recipient: Address::repeat_byte(7),
                 },
                 allowed: Some(false),
+            }],
+            guardians: vec![controls::GuardianState {
+                guardian: Address::repeat_byte(8),
+                authorized: Some(true),
             }],
         });
         r

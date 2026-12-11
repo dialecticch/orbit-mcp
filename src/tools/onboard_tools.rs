@@ -3392,6 +3392,13 @@ impl Service {
                 body["safe_health"] = health;
             }
         }
+        // DIA-3421: a protection wallet move is in effect only once the module lists the new one.
+        if let Some(machine) = body["safe"].as_str().map(str::to_string)
+            && let Some(guardian_move) =
+                crate::guardian_move::read_status(&settings, &self.providers(), &machine).await
+        {
+            body["guardian_move"] = guardian_move;
+        }
         })
         .await;
         // `completion` is computed only for a rail about the Safe this status names, on either surface.

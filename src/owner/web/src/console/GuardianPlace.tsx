@@ -2,7 +2,7 @@
 // keeping it on another device is an optional choice here in Settings. Once a wallet is set up, either
 // move is confirmed with the owner's wallet: the server refuses the token alone and ownerSign.ts asks.
 import {useState} from 'react';
-import {saveGuardianPlace, type GuardianKept, type GuardianPlace as Place} from '../api';
+import {saveGuardianPlace, type GuardianKept, type GuardianMoveStatus, type GuardianPlace as Place} from '../api';
 
 export const GUARDIAN_HERE = 'Your protection wallet is kept on this computer.';
 export const GUARDIAN_ELSEWHERE = 'Your protection wallet is kept on another device.';
@@ -16,14 +16,22 @@ function said(e: unknown): string {
   return m && !/^HTTP \d+$/.test(m) ? m : GUARDIAN_NOT_SAVED;
 }
 
-export function GuardianPlace({machine, kept, onDone}: {machine: string; kept: GuardianKept | null | undefined; onDone: () => void}) {
+/** `move`: the last move and whether the wallet has agreed to it. Until it has, the move isn't in effect
+ *  and the server's own sentence says so (and names an old protection wallet that can still pause). */
+export function GuardianPlace({machine, kept, move, onDone}: {machine: string; kept: GuardianKept | null | undefined; move?: GuardianMoveStatus; onDone: () => void}) {
   const [editing, setEditing] = useState(false), [address, setAddress] = useState('');
   const [busy, setBusy] = useState(false), [error, setError] = useState<string | null>(null);
+  // The move saved but its approval couldn't be added to Pending changes: the server's sentence, and a retry.
+  const [notStaged, setNotStaged] = useState<{text: string; place: Place} | null>(null);
   if (!kept) return null;
   const save = async (place: Place) => {
     if (busy) return;
     setBusy(true); setError(null);
-    try { await saveGuardianPlace(machine, place); setEditing(false); setAddress(''); onDone(); }
+    try {
+      const done = await saveGuardianPlace(machine, place);
+      setNotStaged(done.safe_change?.needed && done.safe_change.staged === false ? {text: done.tell_the_user, place} : null);
+      setEditing(false); setAddress(''); onDone();
+    }
     catch (e) { setError(said(e)); }
     finally { setBusy(false); }
   };
@@ -38,6 +46,8 @@ export function GuardianPlace({machine, kept, onDone}: {machine: string; kept: G
         <button disabled={busy} onClick={() => { setEditing(false); setAddress(''); setError(null); }}>Cancel</button></div>
     </>}
     {kept === 'another_device' && <button disabled={busy} onClick={() => void save({kept_on: 'this_computer'})}>{busy ? 'Saving…' : 'Keep it on this computer'}</button>}
+    {notStaged ? <><p role="status">{notStaged.text}</p><button disabled={busy} onClick={() => void save(notStaged.place)}>Try again</button></>
+      : move?.tell_the_user && <p role="status">{move.tell_the_user}</p>}
     {error && <p role="alert">{error}</p>}
   </section>;
 }

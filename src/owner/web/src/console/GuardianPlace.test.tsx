@@ -37,6 +37,17 @@ describe('DIA-3421: where the protection wallet is kept', () => {
     expect(JSON.parse(calls[0][1].body as string)).toEqual({kept_on: 'another_device', guardian_address: address});
     expect(JSON.parse(calls[1][1].body as string)).toEqual({kept_on: 'this_computer'});
   });
+  it('says a move isn’t in effect until the wallet approves it, in the server’s words', () => {
+    const text = 'The move isn’t in effect yet. Approve it in the Safe app. Until then, the previous protection wallet can still pause your agent.';
+    const html = renderToStaticMarkup(<GuardianPlace machine="north" kept="another_device" onDone={() => {}}
+      move={{in_effect: false, new_guardian: '0x' + '7'.repeat(40), old_guardian_still_authorized: true, tell_the_user: text}}/>);
+    expect(html).toContain('The move isn’t in effect yet. Approve it in the Safe app.');
+    expect(html).toContain('can still pause your agent');
+    // In effect: nothing extra on screen.
+    const done = renderToStaticMarkup(<GuardianPlace machine="north" kept="another_device" onDone={() => {}}
+      move={{in_effect: true, new_guardian: '0x' + '7'.repeat(40), old_guardian_still_authorized: false, tell_the_user: null}}/>);
+    expect(done).not.toContain('role="status"');
+  });
   it('keeps the owner texts plain', () => {
     for (const text of [GUARDIAN_HERE, GUARDIAN_ELSEWHERE, GUARDIAN_WHY, GUARDIAN_NOT_SAVED]) {
       expect(text).not.toMatch(/guardian|_|key|Safe/);

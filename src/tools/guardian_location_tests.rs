@@ -152,6 +152,24 @@ async fn keeping_the_guardian_on_another_device_is_the_owners_signed_choice() {
     );
     assert_eq!(done["changed"], true, "{done}");
     assert_eq!(done["kept_on"], "another_device");
+    // Its module isn't created yet: the setup batch adds the guardian, so nothing is staged and
+    // there is no move to wait for (a created module: module_settings::checkout's guardian test).
+    assert_eq!(done["safe_change"]["needed"], false, "{done}");
+    let status: serde_json::Value = serde_json::from_str(
+        &svc.get_onboarding_status(Parameters(crate::tools::OnboardingStatusArgs {
+            detail: None,
+            machine: Some("north".into()),
+            chain: None,
+        }))
+        .await
+        .unwrap()
+        .content[0]
+            .as_text()
+            .unwrap()
+            .text,
+    )
+    .unwrap();
+    assert!(status.get("guardian_move").is_none(), "{status}");
     let written: toml::Value = toml::from_str(&config(dir.path())).unwrap();
     assert_eq!(
         written["safes"]["north"]["guardian_address"]
