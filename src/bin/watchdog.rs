@@ -91,6 +91,10 @@ struct MachineState {
     /// down" answer alone never confirms it.
     #[serde(skip)]
     read_to_head_unix: Option<i64>,
+    /// A HyperEVM Safe's Hyperliquid account: cursors, realized losses in the
+    /// window, and the last positions read. Empty on other networks.
+    #[serde(default)]
+    hl: orbit_mcp::watchdog_hyperliquid::Watch,
 }
 
 /// where the connection stopped serving logs, and for how long.
@@ -397,7 +401,7 @@ fn detection(state: &MachineState, now: i64, rules: &bleed::CircuitBreaker) -> B
             // An action that could not be valued is never a zero loss: it counts
             // as a bleeding action. Its loss stays unknown, so it adds the least amount
             // the detector can see.
-            let observations: Vec<Observation> = state
+            let mut observations: Vec<Observation> = state
                 .observations
                 .iter()
                 .map(|o| {
@@ -412,6 +416,13 @@ fn detection(state: &MachineState, now: i64, rules: &bleed::CircuitBreaker) -> B
                     }
                 })
                 .collect();
+            // Hyperliquid's realized losses count toward the window loss limit
+            // only behind the Q10 seam (off): until then they are reported only.
+            observations.extend(orbit_mcp::watchdog_hyperliquid::breaker_observations(
+                &state.hl,
+                state.acct_ccy,
+                orbit_mcp::watchdog_hyperliquid::LOSSES_COUNT_TOWARD_PAUSE,
+            ));
             bleed::evaluate(
                 &observations,
                 now,
@@ -899,6 +910,20 @@ async fn poll_all(
             confirmed_again_unix: saved.and_then(|st| {
                 skipped_in_window(st, chrono::Utc::now().timestamp(), window_s).map(|(_, at)| at)
             }),
+            hyperliquid: saved
+                .filter(|st| {
+                    chain_id == orbit_mcp::watchdog_hyperliquid::CHAIN_ID
+                        && st.hl.last_try_unix.is_some()
+                })
+                .map(|st| {
+                    orbit_mcp::watchdog_hyperliquid::status(
+                        &st.hl,
+                        st.acct_ccy,
+                        chrono::Utc::now().timestamp(),
+                        window_s,
+                        orbit_mcp::watchdog_hyperliquid::LOSSES_COUNT_TOWARD_PAUSE,
+                    )
+                }),
         });
         if ok {
             healthy_scopes.push(scope);
@@ -1510,6 +1535,7 @@ async fn poll_machine(
                 skipped: None,
                 earlier_skipped: Vec::new(),
                 read_to_head_unix: None,
+                hl: Default::default(),
             },
         );
     }
@@ -1529,6 +1555,18 @@ async fn poll_machine(
     st.no_history = orbit_mcp::chain::block_tags::history(&m.chain, &endpoints.list()).await
         != orbit_mcp::chain::block_tags::History::Honours;
     st.rpc_endpoints = endpoints.list();
+    // A HyperEVM Safe's Hyperliquid account, read whether or not the module is
+    // paused (Hyperliquid trades don't wait on the module). Never an error of
+    // this poll: a failed read is said as "can't check" in the status.
+    if scope.chain_id == orbit_mcp::watchdog_hyperliquid::CHAIN_ID {
+        let window_s = cfg.circuit_breaker.window_s(st.cooldown_s) as i64;
+        watch_hyperliquid(cfg, name, m.safe, &provider, st, window_s).await;
+        // Kept even when a later step of this poll fails: its reads are all or
+        // nothing on their own, and their pace must hold.
+        if let Some(saved) = states.get_mut(name) {
+            saved.hl = st.hl.clone();
+        }
+    }
 
     if reads.paused? {
         if !st.paused_notified {
@@ -1539,6 +1577,7 @@ async fn poll_machine(
             // The protective outcome is observed on-chain. A later explicit
             // owner unpause begins a new detection window, retaining baselines.
             st.observations.clear();
+            st.hl.losses.clear();
         }
         st.pause_attempt = None;
         save_checkpoint(state_dir, &scope, st)?;
@@ -2058,7 +2097,12 @@ async fn poll_machine(
                     None
                 }
             };
-            notify(cfg, name, evidence, pause_tx.as_deref()).await;
+            let hyperliquid = if scope.chain_id == orbit_mcp::watchdog_hyperliquid::CHAIN_ID {
+                Some(hyperliquid_evidence(&states[name].hl, m.safe).await)
+            } else {
+                None
+            };
+            notify(cfg, name, evidence, pause_tx.as_deref(), hyperliquid).await;
             return Err(problem(
                 K::Pausing,
                 if pause_tx.is_some() {
@@ -3878,8 +3922,9 @@ async fn notify(
     machine: &str,
     evidence: &bleed::TripEvidence,
     pause_tx: Option<&str>,
+    hyperliquid: Option<serde_json::Value>,
 ) {
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "source": "orbit-watchdog",
         "machine": machine,
         "reason": evidence.reason,
@@ -3887,7 +3932,69 @@ async fn notify(
         "actions": evidence.actions,
         "pause_tx": pause_tx,
     });
+    if let Some(hl) = hyperliquid {
+        body["hyperliquid"] = hl;
+    }
     post_webhook(cfg, machine, body).await;
+}
+
+/// One HyperEVM Safe's Hyperliquid check (DIA-4131): fills and funding at
+/// most once a minute, positions on every dex and the precompile cross-check
+/// at most every five minutes. The owner's webhook hears of new losses, of a
+/// read that starts failing and of disagreeing sources. Never fails the poll
+/// and never pauses on its own.
+async fn watch_hyperliquid<P: Provider>(
+    cfg: &WatchdogConfig,
+    name: &str,
+    safe: Address,
+    provider: &P,
+    st: &mut MachineState,
+    window_s: i64,
+) {
+    use orbit_mcp::watchdog_hyperliquid as hl;
+    let endpoint = orbit_mcp::reads::hypercore::info_url();
+    let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+    let now = i64::try_from(now_ms / 1000).unwrap_or(i64::MAX);
+    if hl::due(st.hl.last_try_unix, now, hl::READ_EVERY_S) {
+        let found = hl::read_losses(&mut st.hl, safe, &endpoint, now_ms).await;
+        if !found.new_losses.is_empty() {
+            let words = hl::loss_alert(&found.new_losses, &st.hl, st.acct_ccy, now, window_s);
+            tracing::warn!(machine = %name, "{words}");
+            alert(cfg, name, "hyperliquid_loss", &words).await;
+        }
+        if found.became_unreadable {
+            alert(cfg, name, "hyperliquid_unreadable", hl::CANT_CHECK).await;
+        }
+    }
+    hl::retain_window(&mut st.hl, now, window_s);
+    if hl::due(st.hl.account_try_unix, now, hl::ACCOUNT_EVERY_S) {
+        let holds = hl::precompile_holds(provider, safe).await;
+        if hl::read_account(&mut st.hl, safe, &endpoint, now, holds).await {
+            alert(
+                cfg,
+                name,
+                "hyperliquid_sources_disagree",
+                hl::SOURCES_DISAGREE,
+            )
+            .await;
+        }
+    }
+}
+
+/// A trip's Hyperliquid evidence: the open positions last read and the
+/// stops and take-profits armed on their dexes, read now.
+async fn hyperliquid_evidence(
+    w: &orbit_mcp::watchdog_hyperliquid::Watch,
+    safe: Address,
+) -> serde_json::Value {
+    let endpoint = orbit_mcp::reads::hypercore::info_url();
+    let stops = orbit_mcp::watchdog_hyperliquid::armed_stops(safe, &endpoint, &w.positions).await;
+    serde_json::json!({
+        "positions": w.positions,
+        "positions_read_unix": w.account_read_unix,
+        "armed_stops": stops,
+        "note": stops.is_none().then_some(orbit_mcp::watchdog_hyperliquid::CANT_CHECK),
+    })
 }
 
 /// A plain alert for the owner's webhook (not a trip).
@@ -4027,6 +4134,7 @@ mod checkpoint_tests {
             skipped: None,
             earlier_skipped: Vec::new(),
             read_to_head_unix: None,
+            hl: Default::default(),
             position_values: HashMap::from([("position".into(), U256::from(321))]),
             observations: vec![Observation {
                 ts_unix: 100,
@@ -4037,6 +4145,36 @@ mod checkpoint_tests {
             }],
         };
         (scope, state)
+    }
+    /// A checkpoint saved before the Hyperliquid watch loads with an empty one.
+    #[test]
+    fn a_checkpoint_without_the_hyperliquid_watch_still_loads() {
+        let (_, state) = fixture();
+        let mut v = serde_json::to_value(&state).unwrap();
+        v.as_object_mut().unwrap().remove("hl");
+        let back: MachineState = serde_json::from_value(v).unwrap();
+        assert_eq!(back.hl, orbit_mcp::watchdog_hyperliquid::Watch::default());
+    }
+    /// Q10 is open: Hyperliquid losses on a USDC Safe are kept and reported,
+    /// and the breaker never sees them, however large.
+    #[test]
+    fn hyperliquid_losses_never_trip_the_breaker_while_q10_is_open() {
+        let (_, mut state) = fixture();
+        state.observations.clear();
+        state.acct_ccy = orbit_mcp::watchdog_hyperliquid::HYPEREVM_USDC;
+        state.max_window_loss_raw = Some(U256::from(1));
+        state.hl.losses = (0..5)
+            .map(|i| orbit_mcp::watchdog_hyperliquid::Loss {
+                ts_unix: 100 + i,
+                ref_id: format!("hl:tid:{i}"),
+                kind: "hl_liquidation".into(),
+                coin: "ETH".into(),
+                amount_e8: U256::from(1_000_000_000_000u64),
+                in_usdc: true,
+            })
+            .collect();
+        let state = detection(&state, 110, &bleed::CircuitBreaker::default());
+        assert!(matches!(state, BleedState::Ok), "{state:?}");
     }
     /// The logs backend answers -32602 "block range extends beyond current
     /// head block" for the head the block-number backend just reported. One
@@ -7391,6 +7529,7 @@ mod manage_measurement_tests {
                 skipped: None,
                 earlier_skipped: Vec::new(),
                 read_to_head_unix: None,
+                hl: Default::default(),
             },
         )
         .unwrap();
@@ -9349,6 +9488,7 @@ mod manage_measurement_tests {
                 skipped: None,
                 earlier_skipped: Vec::new(),
                 read_to_head_unix: None,
+                hl: Default::default(),
             }
         }
 

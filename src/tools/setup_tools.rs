@@ -996,6 +996,12 @@ impl Service {
                 "heartbeat_stale_after_s": crate::reliability::HEARTBEAT_STALE_S,
                 "heartbeats": heartbeats,
                 "loss_check": loss_check,
+                // Each HyperEVM Safe's Hyperliquid account as the watchdog last read
+                // it: realized losses in the loss window, open positions, and whether
+                // the losses count toward the loss limit (shown only for now).
+                "hyperliquid_watch": crate::watchdog_runtime::load(&self.state_dir())
+                    .map(|c| c.hyperliquid_report())
+                    .unwrap_or_default(),
                 // How long the background network check has not been able to compare (empty
                 // when it always could).
                 "network_check_unconfirmed": network_check_unconfirmed_report(
