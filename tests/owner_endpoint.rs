@@ -302,6 +302,25 @@ async fn boot_with(
     rpc: &str,
     owners: &[alloy::primitives::Address],
 ) -> (u16, String, Arc<Mutex<IndexerStore>>, PipelineCtx) {
+    boot_from(dir, rpc, owners, false).await
+}
+
+/// Like [`boot_with_owner`], with the settings also written to a config file in `dir` that the page's
+/// connection editor reads and saves (never the real one).
+async fn boot_with_owner_and_config_file(
+    dir: &std::path::Path,
+) -> (u16, String, Arc<Mutex<IndexerStore>>, PipelineCtx) {
+    let owners = vec![owner_sign::owner()];
+    let rpc = owner_sign::owners_rpc(owners.clone()).await;
+    boot_from(dir, &rpc, &owners, true).await
+}
+
+async fn boot_from(
+    dir: &std::path::Path,
+    rpc: &str,
+    owners: &[alloy::primitives::Address],
+    config_file: bool,
+) -> (u16, String, Arc<Mutex<IndexerStore>>, PipelineCtx) {
     let toml = format!(
         r#"
 [mcp]
@@ -330,6 +349,11 @@ mandate_path = "{mandate}"
         mandate = dir.join("demo-mandate.toml").display(),
     );
     let mut settings: Settings = toml::from_str(&toml).unwrap();
+    if config_file {
+        let path = dir.join("config.toml");
+        std::fs::write(&path, &toml).unwrap();
+        settings.config_path = Some(path);
+    }
     // The Service's own state dir: without it the mandate resolvers read the
     // developer's real `~/.orbit`.
     settings.state_dir = Some(dir.to_path_buf());
@@ -3398,4 +3422,56 @@ fn every_post_is_owner_signed_unless_listed_as_token_only() {
             "{signed} must need the owner's signature"
         );
     }
+}
+
+/// DIA-3418, plan §1: on the page, adding a connection behind the ones already there stays one
+/// click; removing (or replacing, or reordering) one needs the owner's wallet.
+#[tokio::test(flavor = "multi_thread")]
+async fn adding_a_connection_stays_one_click_and_removing_one_needs_the_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let (port, token, _, _) = boot_with_owner_and_config_file(dir.path()).await;
+    let client = reqwest::Client::new();
+    let origin = format!("http://127.0.0.1:{port}");
+    let url = format!("{origin}/api/settings/rpcs");
+    let revision = || async {
+        let overview: serde_json::Value = client
+            .get(&url)
+            .bearer_auth(token.trim())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        overview["revision"].as_str().unwrap().to_string()
+    };
+    let fallback = owner_sign::owners_rpc(vec![owner_sign::owner()]).await;
+    let added = client
+        .post(&url)
+        .bearer_auth(token.trim())
+        .header("origin", &origin)
+        .json(&serde_json::json!({"chain":"mainnet","endpoints":[{"retain_index":0},fallback],"revision":revision().await}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(added.status(), 200, "{:?}", added.text().await);
+    let saved = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+    assert!(saved.contains(&fallback), "the added connection was saved");
+
+    let removed = client
+        .post(&url)
+        .bearer_auth(token.trim())
+        .header("origin", &origin)
+        .json(&serde_json::json!({"chain":"mainnet","endpoints":[{"retain_index":0}],"revision":revision().await}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), 403);
+    let body: serde_json::Value = removed.json().await.unwrap();
+    assert_eq!(body["code"], "owner_signature_required");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("config.toml")).unwrap(),
+        saved,
+        "nothing was saved"
+    );
 }

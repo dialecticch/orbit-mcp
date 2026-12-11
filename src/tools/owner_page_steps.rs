@@ -223,7 +223,9 @@ impl Service {
         }
         let (before, after) = crate::owner::rpc_settings::requested_lists(settings, &edit)
             .map_err(|why| PageRefusal::new("connections_unreadable", why))?;
-        if !connection_change_needs_owner(&before, &after) {
+        // On the page, adding a connection after the ones already there stays one
+        // click (plan §1); replacing, removing or reordering one needs the owner.
+        if !connection_change_needs_owner(&before, &after) || only_adds_fallbacks(&before, &after) {
             return Ok(None);
         }
         Ok(Some(connection_change_ask(
@@ -313,6 +315,12 @@ impl Service {
 
 /// The ids a clear request names: `{"id"}` or `{"ids": [...]}` (one signature for a group the page
 /// shows as one line). `None` when the request names none, too many, or the same one twice.
+/// True when `after` keeps every connection of `before` in its place and only
+/// adds more behind them. An empty list gains a primary, which is not an add.
+pub(crate) fn only_adds_fallbacks(before: &[String], after: &[String]) -> bool {
+    !before.is_empty() && after.len() > before.len() && after.starts_with(before)
+}
+
 pub(crate) fn dismiss_ids(body: &Value) -> Option<Vec<String>> {
     let ids: Vec<String> = match (body.get("id"), body.get("ids")) {
         (Some(Value::String(id)), None) => vec![id.clone()],
@@ -453,6 +461,29 @@ mod tests {
         ] {
             assert!(text.lines().count() <= 6, "{text}");
             assert!(!text.contains('_'), "no codes in owner text: {text}");
+        }
+    }
+
+    #[test]
+    fn only_adding_behind_the_current_connections_is_an_add() {
+        let l = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(super::only_adds_fallbacks(&l(&["a"]), &l(&["a", "b"])));
+        assert!(super::only_adds_fallbacks(
+            &l(&["a", "b"]),
+            &l(&["a", "b", "c", "d"])
+        ));
+        for (before, after) in [
+            (l(&["a", "b"]), l(&["a"])),
+            (l(&["a"]), l(&["b"])),
+            (l(&["a", "b"]), l(&["b", "a"])),
+            (l(&["a"]), l(&["b", "a"])),
+            (l(&["a"]), l(&["a"])),
+            (l(&[]), l(&["a"])),
+        ] {
+            assert!(
+                !super::only_adds_fallbacks(&before, &after),
+                "{before:?} -> {after:?}"
+            );
         }
     }
 }

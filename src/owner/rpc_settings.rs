@@ -332,8 +332,6 @@ fn persist(path: &Path, expected: &str, updated: &str) -> Result<()> {
     Ok(())
 }
 
-/// Pass the current authenticated owner's Settings snapshot. No raw request/errors
-/// should be logged by the caller. A missing/untouched row is NOT a request to save.
 /// The connection list of `edit.chain` now and the one `edit` asks for, read the way [`save`] reads
 /// them (same config file, same revision check, same retained entries). Nothing is saved or probed.
 /// The owner page uses it to tell whether the change needs the owner's signature.
@@ -371,6 +369,8 @@ pub fn requested_lists(settings: &Settings, edit: &RpcEdit) -> Result<(Vec<Strin
     Ok((previous, requested))
 }
 
+/// Pass the current authenticated owner's Settings snapshot. No raw request/errors
+/// should be logged by the caller. A missing/untouched row is NOT a request to save.
 pub async fn save(settings: &Settings, edit: RpcEdit) -> Result<RpcSaved> {
     let _lock = SAVE_LOCK
         .get_or_init(|| tokio::sync::Mutex::new(()))
