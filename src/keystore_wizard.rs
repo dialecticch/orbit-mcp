@@ -44,6 +44,17 @@ pub const ROLES: &[RoleSpec] = &[
     },
 ];
 
+/// DIA-3417: Orbit's own Hyperliquid key, never the operator. A Hyperliquid
+/// agent can place orders on the Safe's Hyperliquid account, which the Safe
+/// module does not limit, so it is kept apart from the module key. Not in
+/// [`ROLES`]: no person or agent makes it by hand; Orbit creates it the first
+/// time a registration names Orbit's wallet (`hl_key`).
+pub const HYPERLIQUID: RoleSpec = RoleSpec {
+    name: "hyperliquid",
+    keychain_service: "orbit-hyperliquid",
+    wires_kit_signer: false,
+};
+
 /// Resolve `--role`. Omitted means `operator`.
 pub fn parse_role(arg: Option<&str>) -> Result<&'static RoleSpec, String> {
     let name = arg.unwrap_or("operator");
@@ -196,6 +207,11 @@ pub fn report_custody(
             ks = keystore.display(),
             pf = pass_file.display(),
         ),
+        "hyperliquid" => "Orbit's [signer] was NOT touched. This is Orbit's own Hyperliquid \
+             key, kept apart from the operator: the Safe's owners register it once in one \
+             Safe approval, and Orbit uses it only for account settings and stop-loss and \
+             take-profit orders.\n"
+            .to_string(),
         _ => "Orbit's [signer] was NOT touched — this is a FEED-SIGNING key for whatever \
              serves your curator feed (data-feed spec v1 §3: JCS canonicalization, EIP-191 \
              over a per-domain string). This address is the feed's trust anchor — give it to \

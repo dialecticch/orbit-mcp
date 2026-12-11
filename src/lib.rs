@@ -73,6 +73,8 @@ pub mod heap_future;
 pub mod held_addresses;
 pub mod hl_agent;
 pub mod hl_exchange;
+/// DIA-3417: Orbit's own Hyperliquid key, kept apart from the operator.
+pub mod hl_key;
 pub mod host_ops;
 pub mod indexer;
 /// Minting a curator credential at install time, and reporting what happened.

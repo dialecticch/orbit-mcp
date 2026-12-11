@@ -2031,29 +2031,24 @@ impl Service {
         }
         // An executed signer removal stops Orbit here too.
         self.settle_signer_route(safe, &cfg).await;
-        let Some(operator) = cfg.read_operator(self.signer_operator()) else {
+        // DIA-3417: Orbit's separate Hyperliquid key, or the operator where it alone is registered
+        // (before 0.1.16). A list that can't be read leaves the choice to what exists here; the
+        // registration itself is checked before anything is placed.
+        let listed = crate::reads::hypercore::extra_agents(cfg.safe)
+            .await
+            .ok()
+            .map(|(agents, _)| agents);
+        let Some(identity) = self.hl_identity(&cfg, listed.as_deref()) else {
             return Ok(Err(refuse(
                 "signer_not_registered",
-                "Orbit has no operator wallet configured, so it has nothing registered with Hyperliquid. Nothing was placed.",
+                "Orbit has no Hyperliquid key or operator wallet set up here, so it has nothing registered with Hyperliquid. Nothing was placed.",
             )));
         };
-        let settings = self.settings();
-        let Some(signer) =
-            crate::chain::signer::build_hash_signer(&settings.signer, settings.mcp.dev_mode)
-                .await
-                .map_err(err)?
-        else {
-            return Ok(Err(refuse(
-                "signer_not_registered",
-                "Orbit has no signing key configured, so it cannot place orders itself. Nothing was placed.",
-            )));
+        let operator = identity.address;
+        let signer = match self.hl_signer(identity).await {
+            Ok(signer) => signer,
+            Err(why) => return Ok(Err(refuse("signer_not_registered", why))),
         };
-        if alloy::signers::Signer::address(signer.as_ref()) != operator {
-            return Ok(Err(refuse(
-                "signer_not_registered",
-                "Orbit's configured operator address is not the address its signing key holds, so it cannot act as the registered Hyperliquid signer. Nothing was placed.",
-            )));
-        }
         let machine = self
             .settings()
             .machines

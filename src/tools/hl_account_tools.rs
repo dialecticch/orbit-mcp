@@ -536,10 +536,18 @@ impl Service {
         &self,
         cfg: &crate::settings::MachineConfig,
     ) -> Option<&'static str> {
-        let operator = cfg.read_operator(self.signer_operator())?;
         let registered = self.registered(cfg).await.ok()?;
+        let operator = self.hl_identity(cfg, Some(&registered.agents))?.address;
+        // DIA-3417: Orbit's other wallet (the operator, mid-switch) is Orbit's, not a stranger.
+        let orbit = self.orbit_hl_wallets(cfg);
+        let agents: Vec<_> = registered
+            .agents
+            .iter()
+            .filter(|a| a.address == operator || !orbit.contains(&a.address))
+            .cloned()
+            .collect();
         let foreign = foreign_agents(
-            &registered.agents,
+            &agents,
             &registered.owners,
             operator,
             crate::reads::hypercore::now(),
@@ -715,7 +723,9 @@ impl Service {
                 // The same rule the signer-status view uses (`hl_agent::signer_view`), so
                 // Orbit's own operator signer counts, expiry applies, and the stop switch reads
                 // `stopped`.
-                let operator = cfg.read_operator(self.signer_operator());
+                let operator = self
+                    .hl_identity(cfg, Some(&registered.agents))
+                    .map(|i| i.address);
                 // The same stop rule the signer status uses (reads only).
                 let operator_listed =
                     operator.is_some_and(|op| registered.agents.iter().any(|a| a.address == op));
@@ -1097,14 +1107,17 @@ impl Service {
                 "next": format!("{} Its registration at Hyperliquid stays as it is.", crate::hl_agent::RESUME_NEXT),
             }));
         }
-        let operator = cfg
-            .read_operator(self.signer_operator())
-            .ok_or_else(|| err("Orbit has no operator wallet configured, so it has nothing registered with Hyperliquid."))?;
         let (agents, _) = crate::reads::hypercore::extra_agents(cfg.safe)
             .await
             .map_err(|_| {
                 err("Hyperliquid is busy right now. Try again in a minute; nothing was sent.")
             })?;
+        // DIA-3417: Orbit's separate Hyperliquid key, or the operator where it alone is
+        // registered (before 0.1.16).
+        let identity = self
+            .hl_identity(&cfg, Some(&agents))
+            .ok_or_else(|| err("Orbit has no Hyperliquid key or operator wallet set up here, so it has nothing registered with Hyperliquid."))?;
+        let operator = identity.address;
         let now_ms = crate::reads::hypercore::now();
         if let Err(why) = crate::hl_agent::operator_is_registered(&agents, operator, now_ms) {
             let (sentence, next) = self.signer_not_registered(&args.safe, &cfg).await;
@@ -1233,23 +1246,10 @@ impl Service {
         }
 
         let settings = self.settings();
-        let signer =
-            crate::chain::signer::build_hash_signer(&settings.signer, settings.mcp.dev_mode)
-                .await
-                .map_err(err)?
-                .ok_or_else(|| {
-                    err("Orbit has no signing key configured, so it cannot make the change itself.")
-                })?;
-        // The key that signs must be the key whose registration was just proved.
-        // `read_operator` prefers a machine-config field over the signer's own address,
-        // so a stale `operator_address` would otherwise prove registration for A and
-        // sign with B.
-        let signing_address = alloy::signers::Signer::address(signer.as_ref());
-        if signing_address != operator {
-            return Err(err(
-                "Orbit's configured operator address is not the address its signing key holds, so it cannot act as the registered Hyperliquid signer. Correct `operator_address` for this Safe; nothing was sent.",
-            ));
-        }
+        // The key that signs must be the key whose registration was just proved: `hl_signer`
+        // refuses any other (a stale `operator_address` would otherwise prove registration for A
+        // and sign with B).
+        let signer = self.hl_signer(identity).await.map_err(err)?;
         let nonces = crate::hl_agent::Nonces::for_agent(&settings.state_dir(), operator);
         let signed =
             crate::hl_agent::sign_account_action(&action, signer.as_ref(), &nonces, now_ms)
@@ -2519,7 +2519,7 @@ mod acceptance_stale_owner_set {
         // to the signer, which this test has none of.
         let e = apply(by_index.clone(), Some(id.clone())).await.unwrap_err();
         assert!(
-            e.message.contains("no signing key configured"),
+            e.message.contains("cannot act itself"),
             "the binding passed: {}",
             e.message
         );
