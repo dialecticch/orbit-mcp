@@ -1174,6 +1174,10 @@ impl Service {
         let indexer = Arc::new(Mutex::new(IndexerStore::open(
             &settings.mcp.position_index_db,
         )?));
+        // Record once that a Safe was set up here, so removing it from the file later doesn't turn
+        // the owner page's signatures off.
+        #[cfg(feature = "write")]
+        crate::owner::owner_signed::safe_was_set_up(&settings);
         // DIA-3422: approvals from chat left waiting by an earlier Orbit never run; each still open
         // becomes a request the owner confirms in Needs you.
         #[cfg(feature = "write")]

@@ -43,6 +43,7 @@ pub mod words {
     pub const UNREADABLE: &str = "That signature couldn't be read. Nothing was changed. Try again.";
     pub const UNAVAILABLE: &str = "Orbit couldn't check this confirmation right now. Nothing was changed. Try again in a moment.";
     pub const UNKNOWN_ROUTE: &str = "This change can't be confirmed here. Nothing was changed.";
+    pub const NO_SAFE_HERE: &str = "Orbit can't find your Safe right now, so it can't ask your wallet to confirm this. Nothing was changed.";
     pub const UNREADABLE_REQUEST: &str =
         "This request couldn't be read. Nothing was changed. Reload the page and try again.";
 }
@@ -149,12 +150,38 @@ fn unauthorized() -> axum::response::Response {
 
 /// Before any Safe is set up here there is no owner wallet to ask: the page works as before.
 fn no_owner_yet(state: &AppState) -> bool {
-    state
-        .ctx()
-        .settings
-        .machines
-        .values()
-        .all(|c| c.safe.is_zero())
+    !safe_was_set_up(&state.ctx().settings)
+}
+
+/// The sticky record that a Safe was set up on this host (`<state_dir>/owner-safe-set-up`).
+pub const SAFE_SET_UP_MARKER: &str = "owner-safe-set-up";
+
+/// Whether a Safe was ever set up here. Sticky: once a Safe is configured, removing it from the
+/// config file does not turn the owner's signature off again. Written the first time a Safe is
+/// seen; the approved-connections record's guarded networks count too.
+pub fn safe_was_set_up(settings: &crate::settings::Settings) -> bool {
+    let configured = settings.machines.values().any(|c| !c.safe.is_zero());
+    // A unit test's settings without their own state folder never touch the real one.
+    if cfg!(test) && settings.state_dir.is_none() {
+        return configured;
+    }
+    let dir = settings.state_dir();
+    let marker = dir.join(SAFE_SET_UP_MARKER);
+    if configured {
+        if !marker.exists() {
+            let written = std::fs::create_dir_all(&dir).and_then(|_| {
+                std::fs::write(
+                    &marker,
+                    b"A Safe was set up on this host; the owner page asks the owner's wallet for its owner-only actions.\n",
+                )
+            });
+            if let Err(e) = written {
+                tracing::warn!(error = %e, "could not record that a Safe was set up here");
+            }
+        }
+        return true;
+    }
+    marker.exists() || crate::connections_approved::any_guarded(settings)
 }
 
 /// Run a signed route's request only with the owner's answer to exactly it, unless its scope or its
@@ -286,11 +313,19 @@ pub(super) struct BeginBody {
 /// reference, the public signing link and when it lapses. Nothing changes.
 pub(super) async fn begin(
     State(state): State<AppState>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
     if !authed(&state, &headers) {
         return unauthorized();
+    }
+    // Each question stages a file and reads the Safe's owners on a paid connection.
+    if state
+        .owner_sign_begins
+        .charge(peer.ip(), chrono::Utc::now().timestamp())
+    {
+        return super::slow_down_response();
     }
     let Ok(b) = serde_json::from_slice::<BeginBody>(&body) else {
         return refuse(

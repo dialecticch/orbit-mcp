@@ -315,6 +315,7 @@ fn app_state(ctx: &PipelineCtx) -> AppState {
         guard: Arc::new(GuardConfig { hosts: vec![] }),
         read_bucket: Arc::new(RateBuckets::new(60, 60)),
         sig_failures: Arc::new(RateBuckets::new(60, 30)),
+        owner_sign_begins: Arc::new(RateBuckets::new(60, 30)),
     }
 }
 

@@ -302,7 +302,7 @@ async fn boot_with(
     rpc: &str,
     owners: &[alloy::primitives::Address],
 ) -> (u16, String, Arc<Mutex<IndexerStore>>, PipelineCtx) {
-    boot_from(dir, rpc, owners, false, true).await
+    boot_from(dir, rpc, owners, false, true, false).await
 }
 
 /// Like [`boot_with_owner`], with the settings also written to a config file in `dir` that the page's
@@ -314,7 +314,17 @@ async fn boot_with_owner_and_config_file(
 ) -> (u16, String, Arc<Mutex<IndexerStore>>, PipelineCtx) {
     let owners = vec![owner_sign::owner()];
     let rpc = owner_sign::owners_rpc(owners.clone()).await;
-    boot_from(dir, &rpc, &owners, true, safe_set_up).await
+    boot_from(dir, &rpc, &owners, true, safe_set_up, false).await
+}
+
+/// [`boot_with_owner_and_config_file`] with a Safe, plus a second network (`base`) that has a
+/// connection but no Safe here.
+async fn boot_with_owner_config_and_base(
+    dir: &std::path::Path,
+) -> (u16, String, Arc<Mutex<IndexerStore>>, PipelineCtx) {
+    let owners = vec![owner_sign::owner()];
+    let rpc = owner_sign::owners_rpc(owners.clone()).await;
+    boot_from(dir, &rpc, &owners, true, true, true).await
 }
 
 async fn boot_from(
@@ -323,6 +333,7 @@ async fn boot_from(
     owners: &[alloy::primitives::Address],
     config_file: bool,
     safe_set_up: bool,
+    base_network: bool,
 ) -> (u16, String, Arc<Mutex<IndexerStore>>, PipelineCtx) {
     let safe = if safe_set_up {
         "0x0000000000000000000000000000000000000001"
@@ -341,6 +352,7 @@ token_file = "{token}"
 
 [rpc_urls]
 mainnet = "{rpc}"
+{base}
 
 [safes.demo]
 chain = "mainnet"
@@ -350,6 +362,12 @@ rootfile = "local:{rootfile}"
 mandate_path = "{mandate}"
 "#,
         rpc = rpc,
+        base = if base_network {
+            // Never read here: only its list is changed.
+            "base = \"http://127.0.0.1:9/base\"".to_string()
+        } else {
+            String::new()
+        },
         db = dir.join("t.db").display(),
         audit = dir.join("audit.jsonl").display(),
         token = dir.join("owner-token").display(),
@@ -376,7 +394,10 @@ mandate_path = "{mandate}"
         orbit_mcp::onboard::owner_pin::PinSource::SetupBatch,
     )
     .unwrap();
-    orbit_mcp::onboard::owner_pin::save_first(dir, "mainnet", &pin).unwrap();
+    // A second boot on the same folder finds the record already there.
+    if let Err(e) = orbit_mcp::onboard::owner_pin::save_first(dir, "mainnet", &pin) {
+        assert!(e.contains("already has recorded wallets"), "{e}");
+    }
     // The owner endpoint stands on the whole `Service`, as in production;
     // `new_cli` spawns no feed pollers. The indexer handle is the one the server
     // uses (`PipelineCtx.indexer`), so a proposal inserted here is visible there.
@@ -3563,4 +3584,185 @@ async fn an_approval_left_waiting_before_the_upgrade_does_not_run_and_shows_in_n
         "pending",
         "nothing ran"
     );
+}
+
+/// Review F1: the page compares a connection change with the list in effect (the approved one),
+/// never the file alone. A file edited out of band, then saved as it is, needs the owner.
+#[tokio::test(flavor = "multi_thread")]
+async fn saving_a_connection_list_edited_outside_orbit_needs_the_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let (port, token, _, _) = boot_with_owner_and_config_file(dir.path(), true).await;
+    let client = reqwest::Client::new();
+    let origin = format!("http://127.0.0.1:{port}");
+    let url = format!("{origin}/api/settings/rpcs");
+    // Out of band: a second connection appears in the file only.
+    let path = dir.path().join("config.toml");
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let planted = "http://127.0.0.1:9/planted";
+    let (head, rest) = raw.split_once("mainnet = \"").unwrap();
+    let (first, tail) = rest.split_once('"').unwrap();
+    std::fs::write(
+        &path,
+        format!("{head}mainnet = [\"{first}\", \"{planted}\"]{tail}"),
+    )
+    .unwrap();
+    let edited = std::fs::read_to_string(&path).unwrap();
+    let overview: serde_json::Value = client
+        .get(&url)
+        .bearer_auth(token.trim())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // Every entry kept as it is in the file: no change against the file, but not the approved list.
+    let saved = client
+        .post(&url)
+        .bearer_auth(token.trim())
+        .header("origin", &origin)
+        .json(&serde_json::json!({"chain":"mainnet","endpoints":[{"retain_index":0},{"retain_index":1}],"revision":overview["revision"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), 403);
+    let body: serde_json::Value = saved.json().await.unwrap();
+    assert_eq!(body["code"], "owner_signature_required");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+    assert!(
+        !std::fs::read_to_string(dir.path().join("connections-approved.json"))
+            .unwrap_or_default()
+            .contains("planted"),
+        "the planted connection was not approved"
+    );
+}
+
+/// Review F1: a network that had a Safe stays guarded after its Safe is gone from the settings.
+/// Changing its connections needs the owner of the Safes still set up here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guarded_network_without_its_safe_still_needs_the_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_key = orbit_mcp::connections_approved::key("base");
+    std::fs::write(
+        dir.path().join("connections-approved.json"),
+        serde_json::json!({"chains": {}, "guarded": [base_key]}).to_string(),
+    )
+    .unwrap();
+    let (port, token, _, _) = boot_with_owner_config_and_base(dir.path()).await;
+    let client = reqwest::Client::new();
+    let origin = format!("http://127.0.0.1:{port}");
+    let url = format!("{origin}/api/settings/rpcs");
+    let overview: serde_json::Value = client
+        .get(&url)
+        .bearer_auth(token.trim())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let before = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+    let changed = client
+        .post(&url)
+        .bearer_auth(token.trim())
+        .header("origin", &origin)
+        .json(&serde_json::json!({"chain":"base","endpoints":[{"retain_index":0},"http://127.0.0.1:9/other"],"revision":overview["revision"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(changed.status(), 403);
+    let body: serde_json::Value = changed.json().await.unwrap();
+    assert_eq!(body["code"], "owner_signature_required");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("config.toml")).unwrap(),
+        before,
+        "nothing was saved"
+    );
+}
+
+/// Review F4: once a Safe was set up here, removing it from the config file doesn't turn the owner
+/// page's signatures off.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_safe_removed_from_the_file_still_keeps_signed_routes_signed() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let _ = boot_with_owner_and_config_file(dir.path(), true).await;
+    }
+    assert!(
+        dir.path()
+            .join(orbit_mcp::owner::owner_signed::SAFE_SET_UP_MARKER)
+            .exists()
+    );
+    // The same folder, now with the Safe's address zeroed in the file.
+    let (port, token, _, _) = boot_with_owner_and_config_file(dir.path(), false).await;
+    let client = reqwest::Client::new();
+    let origin = format!("http://127.0.0.1:{port}");
+    let r = client
+        .post(format!("{origin}/api/recovery/download"))
+        .bearer_auth(token.trim())
+        .header("origin", &origin)
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(
+        r.status(),
+        200,
+        "the backup is not released on the token alone"
+    );
+    assert!(r.status().is_client_error());
+    assert!(!dir.path().join("recovery-delivery.json").exists());
+}
+
+/// Review F8: guessing the backup's download code is charged like a failed signature.
+#[tokio::test(flavor = "multi_thread")]
+async fn guessing_the_download_code_is_rate_limited() {
+    let dir = tempfile::tempdir().unwrap();
+    let (port, token, _, _) = boot_with_owner(dir.path()).await;
+    let client = reqwest::Client::new();
+    let origin = format!("http://127.0.0.1:{port}");
+    let mut limited = false;
+    for i in 0..40 {
+        let r = client
+            .post(format!("{origin}/api/recovery/acknowledge"))
+            .bearer_auth(token.trim())
+            .header("origin", &origin)
+            .json(&serde_json::json!({"download_id": format!("guess-{i}"), "saved_by_user": true}))
+            .send()
+            .await
+            .unwrap();
+        if r.status() == 429 {
+            let body: serde_json::Value = r.json().await.unwrap();
+            assert_eq!(body["code"], "rate_limited");
+            assert!(!body["error"].as_str().unwrap().contains('_'), "{body}");
+            limited = true;
+            break;
+        }
+        assert_eq!(r.status(), 422, "a wrong code saves nothing");
+    }
+    assert!(limited, "wrong codes are limited");
+}
+
+/// Review F9: asking for owner confirmations in a loop is limited per source.
+#[tokio::test(flavor = "multi_thread")]
+async fn asking_for_confirmations_in_a_loop_is_rate_limited() {
+    let dir = tempfile::tempdir().unwrap();
+    let (port, token, _, _) = boot_with_owner(dir.path()).await;
+    let client = reqwest::Client::new();
+    let origin = format!("http://127.0.0.1:{port}");
+    let mut statuses = Vec::new();
+    for _ in 0..35 {
+        let r = client
+            .post(format!("{origin}/api/owner-sign/begin"))
+            .bearer_auth(token.trim())
+            .header("origin", &origin)
+            .json(&serde_json::json!({"path": "/api/recovery/download", "body": "{}"}))
+            .send()
+            .await
+            .unwrap();
+        statuses.push(r.status().as_u16());
+    }
+    assert!(statuses[..30].iter().all(|s| *s == 200), "{statuses:?}");
+    assert_eq!(statuses[30], 429, "{statuses:?}");
 }

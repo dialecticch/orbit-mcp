@@ -377,6 +377,7 @@ mod tests {
             }),
             read_bucket: std::sync::Arc::new(super::super::RateBuckets::new(60, 60)),
             sig_failures: std::sync::Arc::new(super::super::RateBuckets::new(60, 30)),
+            owner_sign_begins: std::sync::Arc::new(super::super::RateBuckets::new(60, 30)),
         };
         let url = serve(
             403,
@@ -421,6 +422,7 @@ mod tests {
             }),
             read_bucket: std::sync::Arc::new(super::super::RateBuckets::new(60, 60)),
             sig_failures: std::sync::Arc::new(super::super::RateBuckets::new(60, 30)),
+            owner_sign_begins: std::sync::Arc::new(super::super::RateBuckets::new(60, 30)),
         };
         let send = |token: Option<&str>, origin: Option<&str>, body: String| {
             let mut rq = axum::http::Request::builder()
@@ -519,6 +521,7 @@ mod tests {
             }),
             read_bucket: std::sync::Arc::new(super::super::RateBuckets::new(60, 60)),
             sig_failures: std::sync::Arc::new(super::super::RateBuckets::new(60, 30)),
+            owner_sign_begins: std::sync::Arc::new(super::super::RateBuckets::new(60, 30)),
         };
         let send = |url: String, body: String| {
             let app = super::super::router(state.clone());

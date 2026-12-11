@@ -83,6 +83,19 @@ pub(crate) const RECOVERY_ACKNOWLEDGE_SENTENCE: &str =
 pub(crate) const SAFE_SERVICE_SENTENCE: &str =
     "Change the Safe service settings Orbit uses to read and propose transactions for your Safes.";
 
+/// F2: from chat, changing which Safe service Orbit uses, or removing its saved key, once a Safe is
+/// set up. Bound to the change itself (never the key); every configured Safe's owner signs.
+pub(crate) fn safe_service_change_ask(
+    settings: &crate::settings::Settings,
+    change: Value,
+) -> OwnerSignedStep {
+    OwnerSignedStep {
+        facts: json!({ "change": change }),
+        call_again: "set_safe_api_key with the same arguments plus confirm and signature",
+        ..host_wide(settings, Step::SafeServiceChange, SAFE_SERVICE_SENTENCE)
+    }
+}
+
 /// The largest number of failed attempts cleared with one signature.
 pub(crate) const MAX_CLEARED_AT_ONCE: usize = 50;
 
@@ -93,6 +106,7 @@ impl Service {
     /// bound into the question, so the answer fits this request only.
     ///
     /// Before any Safe is set up here there is no owner wallet to ask, so the page works as before.
+    /// Once one was, that stays so (`owner_signed::safe_was_set_up`).
     pub(crate) async fn page_owner_step(
         &self,
         path: &str,
@@ -101,6 +115,11 @@ impl Service {
     ) -> Result<Option<OwnerSignedStep>, PageRefusal> {
         let settings = self.settings();
         if configured_safes(&settings).is_empty() {
+            // A Safe was set up here before (F4: sticky) but none is in the settings now: there is
+            // no wallet to ask, and the page doesn't fall back to the token alone.
+            if crate::owner::owner_signed::safe_was_set_up(&settings) {
+                return Err(PageRefusal::new("safe_not_found", words::NO_SAFE_HERE));
+            }
             return Ok(None);
         }
         let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
@@ -217,21 +236,37 @@ impl Service {
             // The route itself refuses a request it can't read.
             return Ok(None);
         };
-        let safes = safes_on_chain(settings, &edit.chain);
-        if safes.is_empty() {
+        // Only a guarded network (it has, or had, a Safe) needs the owner; the record is sticky.
+        if !crate::connections_approved::is_guarded(settings, &edit.chain) {
             return Ok(None);
         }
-        let (before, after) = crate::owner::rpc_settings::requested_lists(settings, &edit)
+        let (file, after) = crate::owner::rpc_settings::requested_lists(settings, &edit)
             .map_err(|why| PageRefusal::new("connections_unreadable", why))?;
-        // Any change to the list needs the owner, an added fallback included: a
-        // token-only add would be recorded as approved (owner decision, 11 Dec).
-        if !connection_change_needs_owner(&before, &after) {
+        // Compared with the list in effect (the approved one), never the file alone: a file edited
+        // out of band and then saved as it is would otherwise be approved on the token.
+        let approved: Vec<String> = settings
+            .rpc_urls
+            .get(&edit.chain)
+            .map(|v| v.list())
+            .unwrap_or_default();
+        // Any change to the list needs the owner, an added fallback included: a token-only add
+        // would be recorded as approved (owner decision, 11 Dec).
+        if !connection_change_needs_owner(&approved, &after) && file == approved {
             return Ok(None);
+        }
+        // A guarded network whose Safe is gone from the settings: every configured Safe's owner
+        // signs, as for the other host-wide steps.
+        let mut safes = safes_on_chain(settings, &edit.chain);
+        if safes.is_empty() {
+            safes = configured_safes(settings);
+        }
+        if safes.is_empty() {
+            return Err(PageRefusal::new("safe_not_found", words::NO_SAFE_HERE));
         }
         Ok(Some(connection_change_ask(
             &edit.chain,
             safes,
-            &before,
+            &approved,
             &after,
         )))
     }

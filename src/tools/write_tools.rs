@@ -40,6 +40,17 @@ pub struct SetSafeApiKeyArgs {
     /// in the owner page's settings). Pass api_key as "" with it.
     #[serde(default)]
     pub remove: Option<bool>,
+    /// Once a Safe is set up, removing the key or changing the origin needs the
+    /// owner's signature: the first call answers needs_owner_signature with
+    /// signing_link and this one-time reference.
+    #[serde(default)]
+    pub confirm: Option<String>,
+    /// The signature the owner pasted back from the signing page.
+    #[serde(default)]
+    pub signature: Option<String>,
+    /// Only when the Safe is owned by a contract wallet: its address.
+    #[serde(default)]
+    pub signer_address: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1022,8 +1033,29 @@ impl Service {
             crate::tools::json_pretty(&crate::recovery::status(&state)),
         )]))
     }
+    /// F2: removing the Safe service key or changing its origin is the owner's step once a Safe was
+    /// set up here (the same step the owner page asks for). `None`: go ahead.
+    async fn safe_service_owner_gate(
+        &self,
+        args: &SetSafeApiKeyArgs,
+        change: serde_json::Value,
+    ) -> Result<Option<CallToolResult>, McpError> {
+        let settings = self.settings();
+        if !crate::owner::owner_signed::safe_was_set_up(&settings) {
+            return Ok(None);
+        }
+        let ask = crate::tools::owner_page_steps::safe_service_change_ask(&settings, change);
+        let answer = super::owner_chat_steps::OwnerAnswer {
+            confirm: args.confirm.as_deref(),
+            signature: args.signature.as_deref(),
+            signer_address: args.signer_address.as_deref(),
+        };
+        self.owner_signed_gate("set_safe_api_key", &ask, &answer)
+            .await
+    }
+
     #[tool(
-        description = "LOCAL-STATE WRITE. Store the user's Safe transaction-service API key, given in chat. Treat it like an RPC URL, not like a private key: it is rotatable, it authorises nothing by itself, every action still needs the user's approval in the Safe, and setup works without one. Use it when the Safe service rate-limits the proposer step and the user chooses a key over owner export. Never ask for it unprompted, never repeat it back, and never put it in a summary — this tool returns the configuration WITHOUT the key. A free key comes from developer.safe.global; keys on one account share a quota, so a second key does not reset an exhausted one. Pass api_key. To remove a saved key when the user asks, pass remove=true with api_key \"\"."
+        description = "LOCAL-STATE WRITE. Store the user's Safe transaction-service API key, given in chat. Treat it like an RPC URL, not like a private key: it is rotatable, it authorises nothing by itself, every action still needs the user's approval in the Safe, and setup works without one. Use it when the Safe service rate-limits the proposer step and the user chooses a key over owner export. Never ask for it unprompted, never repeat it back, and never put it in a summary — this tool returns the configuration WITHOUT the key. A free key comes from developer.safe.global; keys on one account share a quota, so a second key does not reset an exhausted one. Pass api_key. To remove a saved key when the user asks, pass remove=true with api_key \"\". Once a Safe is set up, removing the key or changing origin is the owner's step: the first call answers status needs_owner_signature with signing_link and confirm; paste the link complete, and only when the owner pastes a signature back call again with the same arguments plus confirm and signature. A key for the service already in use needs no signature."
     )]
     pub(crate) async fn set_safe_api_key(
         &self,
@@ -1059,6 +1091,13 @@ impl Service {
             }
             let current = crate::onboard::service_credentials::overview(&state)
                 .map_err(|e| McpError::invalid_params(crate::redact::scrub(e), None))?;
+            if let Some(asked) = self
+                .safe_service_owner_gate(&args, serde_json::json!({"remove": true}))
+                .await?
+            {
+                audit("remove", Some("needs_owner_signature"));
+                return Ok(asked);
+            }
             let saved = crate::onboard::service_credentials::save(
                 &state,
                 crate::onboard::service_credentials::Edit::Remove {
@@ -1089,12 +1128,26 @@ impl Service {
         let current = crate::onboard::service_credentials::overview(&state)
             .map_err(|e| McpError::invalid_params(crate::redact::scrub(e), None))?;
         // The revision is Orbit's own: it catches a concurrent edit and is not asked of an agent.
+        let in_use = current
+            .origin
+            .clone()
+            .unwrap_or_else(|| "https://api.safe.global".into());
         let origin = args
             .origin
+            .as_deref()
             .map(|o| o.trim().to_owned())
             .filter(|o| !o.is_empty())
-            .or_else(|| current.origin.clone())
-            .unwrap_or_else(|| "https://api.safe.global".into());
+            .unwrap_or_else(|| in_use.clone());
+        // A key for the Safe service already in use stays on the owner's word; pointing Orbit at
+        // another service is the owner's own step once a Safe is set up.
+        if origin.trim_end_matches('/') != in_use.trim_end_matches('/')
+            && let Some(asked) = self
+                .safe_service_owner_gate(&args, serde_json::json!({"origin": origin}))
+                .await?
+        {
+            audit("set", Some("needs_owner_signature"));
+            return Ok(asked);
+        }
         let saved = crate::onboard::service_credentials::save(
             &state,
             crate::onboard::service_credentials::Edit::Set {

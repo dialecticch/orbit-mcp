@@ -923,7 +923,9 @@ async fn setting_aside_wallets_from_chat_needs_the_owners_signature() {
     assert_eq!(code(&e), "owner_signature_required");
 }
 
-/// `POST /api/onboarding/... safe-service` Remove from chat (class B).
+/// The Safe service key from chat: a key for the service in use is set on the
+/// owner's word (class B); removing it once a Safe is set up asks for the
+/// owner's signature first (review F2) and removes nothing.
 #[tokio::test]
 async fn a_saved_safe_api_key_can_be_removed_from_chat() {
     use super::write_tools::SetSafeApiKeyArgs;
@@ -934,6 +936,9 @@ async fn a_saved_safe_api_key_can_be_removed_from_chat() {
             api_key: api_key.into(),
             origin: None,
             remove,
+            confirm: None,
+            signature: None,
+            signer_address: None,
         })
     };
     assert_eq!(
@@ -945,13 +950,103 @@ async fn a_saved_safe_api_key_can_be_removed_from_chat() {
         .await
         .unwrap_err();
     assert_eq!(code(&e), "conflicting_request");
-    let removed = body(&svc.set_safe_api_key(set("", Some(true))).await.unwrap());
-    assert_eq!(removed["configured"], false);
+    // This offline stand-in can't read the Safe's owners, so it can't even ask;
+    // either way nothing is removed.
+    match svc.set_safe_api_key(set("", Some(true))).await {
+        Ok(asked) => assert_eq!(body(&asked)["status"], "needs_owner_signature"),
+        Err(e) => assert_eq!(code(&e), "owners_unreadable", "{e:?}"),
+    }
+    assert!(
+        crate::onboard::service_credentials::overview(dir.path())
+            .unwrap()
+            .configured
+    );
+    // The class-B rows say they were on the owner's word; the owner step's own
+    // row says who asked.
     let rows = audit(dir.path(), "set_safe_api_key");
     assert!(
-        rows.iter().all(|r| r.0 == "agent_on_owner_word"),
+        rows[..2].iter().all(|r| r.0 == "agent_on_owner_word"),
         "{rows:?}"
     );
+}
+
+/// F2: once a Safe is set up, removing the Safe service key or pointing Orbit
+/// at another Safe service is the owner's step (the owner page's
+/// SafeServiceChange). A key for the service in use stays on the owner's word.
+#[tokio::test]
+async fn removing_the_safe_service_key_or_changing_its_origin_needs_the_owners_signature() {
+    use super::write_tools::SetSafeApiKeyArgs;
+    let dir = tempfile::tempdir().unwrap();
+    let svc = signed_service(dir.path()).await;
+    let call = |api_key: &str,
+                origin: Option<&str>,
+                remove: Option<bool>,
+                answer: Option<(String, String)>| {
+        let (confirm, signature) = answer.unzip();
+        Parameters(SetSafeApiKeyArgs {
+            api_key: api_key.into(),
+            origin: origin.map(str::to_owned),
+            remove,
+            confirm,
+            signature,
+            signer_address: None,
+        })
+    };
+    let configured = || {
+        crate::onboard::service_credentials::overview(dir.path())
+            .unwrap()
+            .configured
+    };
+    // A key for the default service: no signature.
+    let set = body(
+        &svc.set_safe_api_key(call("k-1", None, None, None))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(set["configured"], true, "{set}");
+    // Removal: the signing link first; nothing removed.
+    let asked = body(
+        &svc.set_safe_api_key(call("", None, Some(true), None))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(asked["status"], "needs_owner_signature", "{asked}");
+    assert!(configured());
+    // A stranger's signature: refused, nothing removed.
+    let stranger_answer = Some((
+        asked["confirm"].as_str().unwrap().to_owned(),
+        sign(&stranger(), asked["message_to_sign"].as_str().unwrap()).await,
+    ));
+    let e = svc
+        .set_safe_api_key(call("", None, Some(true), stranger_answer))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), "owner_signature_invalid", "{e:?}");
+    assert!(configured());
+    // The owner's signature removes it.
+    let asked = body(
+        &svc.set_safe_api_key(call("", None, Some(true), None))
+            .await
+            .unwrap(),
+    );
+    let owner_answer = Some((
+        asked["confirm"].as_str().unwrap().to_owned(),
+        sign(&owner(), asked["message_to_sign"].as_str().unwrap()).await,
+    ));
+    let removed = body(
+        &svc.set_safe_api_key(call("", None, Some(true), owner_answer))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(removed["configured"], false, "{removed}");
+    // Another service: the owner's step too; nothing saved without the signature.
+    let asked = body(
+        &svc.set_safe_api_key(call("k-2", Some("https://safe.example.org"), None, None))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(asked["status"], "needs_owner_signature", "{asked}");
+    assert!(!configured());
 }
 
 fn step_args(

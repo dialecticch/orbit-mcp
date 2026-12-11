@@ -292,6 +292,11 @@ pub fn guarded_without_safe(settings: &Settings, chain: &str) -> bool {
         && current(&settings.state_dir()).guarded.contains(&key(chain))
 }
 
+/// Whether any network here ever had a Safe (the guarded record is sticky).
+pub fn any_guarded(settings: &Settings) -> bool {
+    !skip(settings) && !current(&settings.state_dir()).guarded.is_empty()
+}
+
 /// Whether only an approved route may change `chain`'s connections: it has
 /// a Safe in these settings or in the approved record.
 pub fn is_guarded(settings: &Settings, chain: &str) -> bool {

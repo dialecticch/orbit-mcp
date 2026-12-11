@@ -332,6 +332,10 @@ struct AppState {
     /// A valid or infra-unverifiable signature is never throttled.
     read_bucket: Arc<RateBuckets>,
     sig_failures: Arc<RateBuckets>,
+    /// Per-source limit on asking for an owner confirmation (`/api/owner-sign/begin`): each one
+    /// stages a file and reads the Safe's owners on a paid connection. 30 a minute; a person
+    /// clicking never reaches it.
+    owner_sign_begins: Arc<RateBuckets>,
 }
 
 impl AppState {
@@ -383,6 +387,20 @@ impl RateBuckets {
             None => false,
         }
     }
+}
+
+/// The rate limit's answer on the owner page's own actions, in plain words.
+fn slow_down_response() -> axum::response::Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({
+            "error": crate::access_code::SLOW_DOWN,
+            "code": "rate_limited",
+            "retry_after_s": 60,
+        })),
+    )
+        .into_response()
 }
 
 fn rate_limited_response() -> axum::response::Response {
@@ -1031,6 +1049,7 @@ struct RecoveryAcknowledgement {
 
 async fn recovery_acknowledge(
     State(state): State<AppState>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
     body: Option<Json<serde_json::Value>>,
 ) -> axum::response::Response {
@@ -1047,6 +1066,13 @@ async fn recovery_acknowledge(
             .into_response();
     }
     let dir = state.ctx().settings.state_dir();
+    let now = chrono::Utc::now().timestamp();
+    // A download code is a secret the owner's page holds: guessing it is charged like a failed
+    // signature, and a source over the limit is refused before any code is checked.
+    let by_code = input.download_id.is_some() && input.delivery_revision.is_none();
+    if by_code && state.sig_failures.exhausted(peer.ip(), now) {
+        return slow_down_response();
+    }
     let result = match (
         input.download_id.as_deref(),
         input.delivery_revision.as_deref(),
@@ -1057,6 +1083,7 @@ async fn recovery_acknowledge(
     };
     match result {
         Ok(()) => Json(crate::recovery::status(&dir)).into_response(),
+        Err(_) if by_code && state.sig_failures.charge(peer.ip(), now) => slow_down_response(),
         Err(error) => (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"error":error})),
@@ -5766,6 +5793,7 @@ pub async fn spawn(substrate: Substrate, port: u16) -> Result<u16> {
         read_bucket: Arc::new(RateBuckets::new(60, 60)),
         // Definitive signature failures: 30/min per source.
         sig_failures: Arc::new(RateBuckets::new(60, 30)),
+        owner_sign_begins: Arc::new(RateBuckets::new(60, 30)),
     };
     let app = router(state);
     // The bearer token is never logged: a log line goes wherever logs go (host capture, aggregators,
@@ -7115,6 +7143,7 @@ mod owner_session_tests {
             guard: Arc::new(GuardConfig { hosts: vec![] }),
             read_bucket: Arc::new(RateBuckets::new(60, 60)),
             sig_failures: Arc::new(RateBuckets::new(60, 30)),
+            owner_sign_begins: Arc::new(RateBuckets::new(60, 30)),
         }
     }
 
@@ -7637,6 +7666,7 @@ above_daily = "200"
             guard: Arc::new(GuardConfig { hosts: vec![] }),
             read_bucket: Arc::new(RateBuckets::new(60, 60)),
             sig_failures: Arc::new(RateBuckets::new(60, 30)),
+            owner_sign_begins: Arc::new(RateBuckets::new(60, 30)),
         }
     }
 
@@ -7945,6 +7975,7 @@ mod origin_guard_tests {
             guard: Arc::new(GuardConfig { hosts: vec![] }),
             read_bucket: Arc::new(RateBuckets::new(60, 60)),
             sig_failures: Arc::new(RateBuckets::new(60, 30)),
+            owner_sign_begins: Arc::new(RateBuckets::new(60, 30)),
         }
     }
     fn headers(origin: Option<&str>) -> HeaderMap {
