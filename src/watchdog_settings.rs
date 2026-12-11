@@ -177,6 +177,21 @@ pub fn current(settings: &Settings) -> Result<Option<(LocalSettings, Vec<String>
         cfg.machines.keys().cloned().collect(),
     )))
 }
+/// [`current`] with the revision of the same bytes, so a decision made on these settings can be
+/// bound to exactly them (`apply` refuses any other revision).
+pub(crate) fn current_with_revision(
+    settings: &Settings,
+) -> Result<Option<(LocalSettings, Vec<String>, String)>, String> {
+    let Some(bytes) = saved(settings)? else {
+        return Ok(None);
+    };
+    let cfg = config::parse(&bytes)?;
+    Ok(Some((
+        LocalSettings::from(&cfg),
+        cfg.machines.keys().cloned().collect(),
+        runtime::digest(&bytes),
+    )))
+}
 pub(crate) fn scope(settings: &Settings, identity: &Identity) -> Result<runtime::Scope, String> {
     let m = settings
         .machines

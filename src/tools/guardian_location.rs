@@ -57,6 +57,34 @@ impl GuardianMove {
     }
 }
 
+/// What allowed a move to run, as the owner-signature gate decided it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Approval {
+    /// No Safe was ever set up here, so there is no owner wallet to ask.
+    NoOwnerYet,
+    /// The gate found nothing to change: the move may write nothing.
+    NoChange,
+    /// The owner signed for a move from this declared address (`None`: none declared).
+    Signed { declared_now: Option<Address> },
+}
+
+impl Approval {
+    /// The page gate's decision for this request. A handler reached without one writes nothing.
+    pub(crate) fn from_gate(gate: Option<&crate::owner::owner_signed::Gate>) -> Self {
+        use crate::owner::owner_signed::Gate;
+        match gate {
+            Some(Gate::NoOwnerYet) => Self::NoOwnerYet,
+            Some(Gate::Signed { facts }) => Self::Signed {
+                declared_now: facts
+                    .get("declared_now")
+                    .and_then(Value::as_str)
+                    .and_then(|a| a.parse().ok()),
+            },
+            Some(Gate::Waived | Gate::NotNeeded) | None => Self::NoChange,
+        }
+    }
+}
+
 /// The owner's words for each refusal. Nothing is ever changed when one is returned.
 pub(crate) mod refused {
     use crate::chat_confirm::Refused;
@@ -83,6 +111,11 @@ pub(crate) mod refused {
     pub(crate) const NOT_SAVED: Refused = Refused {
         code: "guardian_not_saved",
         message: "Orbit couldn't save this change. Nothing was changed. Reload the page and try again.",
+    };
+    /// The state changed between the decision about a signature and the change itself.
+    pub(crate) const CHANGED: Refused = Refused {
+        code: "confirmation_changed",
+        message: "Something changed since you asked, so this wasn't done. Nothing was changed. Try again.",
     };
     pub(crate) const KEY_NOT_CREATED: Refused = Refused {
         code: "guardian_key_not_created",
@@ -197,13 +230,27 @@ impl Service {
         &self,
         machine: &str,
         to: GuardianMove,
+        approval: Approval,
     ) -> Result<Value, Refused> {
+        // Check and write under one lock, against what the gate decided: a change that appeared
+        // after a "no signature needed" decision, or a different starting point than the one the
+        // owner signed for, is refused, never written.
+        let config_write = self.config_write_guard().await;
         let checked = self.check_guardian_move(machine, to)?;
+        match approval {
+            Approval::NoOwnerYet => {}
+            Approval::NoChange if checked.changes => return Err(refused::CHANGED),
+            Approval::NoChange => {}
+            Approval::Signed { declared_now } if checked.declared_now != declared_now => {
+                return Err(refused::CHANGED);
+            }
+            Approval::Signed { .. } => {}
+        }
         let settings = self.settings();
         if !checked.changes {
+            drop(config_write);
             return Ok(answer(machine, to, false, None, json!(null)));
         }
-        let config_write = self.config_write_guard().await;
         let mut created = None;
         if to == GuardianMove::ThisComputer
             && crate::settings::keystore_recorded_address(&crate::settings::guardian_keystore_path(
@@ -353,6 +400,7 @@ mod tests {
             refused::UNKNOWN_SAFE,
             refused::NOT_SAVED,
             refused::KEY_NOT_CREATED,
+            refused::CHANGED,
         ] {
             assert!(r.message.contains("Nothing was"), "{}", r.message);
             assert!(!r.message.contains('_'), "{}", r.message);

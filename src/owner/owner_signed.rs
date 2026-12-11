@@ -41,11 +41,28 @@ pub mod words {
     pub const NOT_OWNER: &str = "That signature isn't from a wallet that controls your Safe, or it was made for a different change. Nothing was changed.";
     pub const NO_COMMON_OWNER: &str = "This change needs one wallet that controls every Safe it affects, and no single wallet does. Nothing was changed.";
     pub const UNREADABLE: &str = "That signature couldn't be read. Nothing was changed. Try again.";
+    /// The settings changed since the page read them, before any signature was asked.
+    pub const CHANGED_BEFORE_ASKING: &str = "Something changed since this page was loaded. Nothing was changed. Reload the page and try again.";
     pub const UNAVAILABLE: &str = "Orbit couldn't check this confirmation right now. Nothing was changed. Try again in a moment.";
     pub const UNKNOWN_ROUTE: &str = "This change can't be confirmed here. Nothing was changed.";
     pub const NO_SAFE_HERE: &str = "Orbit can't find your Safe right now, so it can't ask your wallet to confirm this. Nothing was changed.";
     pub const UNREADABLE_REQUEST: &str =
         "This request couldn't be read. Nothing was changed. Reload the page and try again.";
+}
+
+/// What the gate decided for one request, handed to the route's handler as a request extension.
+/// A handler whose change depends on state the gate read checks that state again under its own lock
+/// against this decision, so a change made in between never runs without the signature it needs.
+#[derive(Debug, Clone)]
+pub enum Gate {
+    /// No Safe was ever set up here: no owner wallet to ask.
+    NoOwnerYet,
+    /// The route's scope waived the signature for this body.
+    Waived,
+    /// The step said this request changes nothing that needs the owner.
+    NotNeeded,
+    /// The owner signed exactly this question; `facts` are what they signed for.
+    Signed { facts: Value },
 }
 
 /// When a signed route asks for the signature.
@@ -203,8 +220,13 @@ pub(super) async fn enforce(
             words::UNREADABLE_REQUEST,
         );
     };
-    let rebuilt =
-        || axum::extract::Request::from_parts(parts.clone(), axum::body::Body::from(bytes.clone()));
+    // The handler learns what the gate decided (`Gate`), so it can refuse a request whose state
+    // changed after a "no signature needed" decision instead of re-deciding on a later read.
+    let rebuilt = |gate: Gate| {
+        let mut parts = parts.clone();
+        parts.extensions.insert(gate);
+        axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes.clone()))
+    };
     // Not JSON: refused here, so a route that ignores its body never runs on one the digest can't name.
     let Some(value) = body_value(&bytes) else {
         return refuse(
@@ -213,8 +235,11 @@ pub(super) async fn enforce(
             words::UNREADABLE_REQUEST,
         );
     };
-    if scope.waived(&value) || no_owner_yet(&state) {
-        return next.run(rebuilt()).await;
+    if no_owner_yet(&state) {
+        return next.run(rebuilt(Gate::NoOwnerYet)).await;
+    }
+    if scope.waived(&value) {
+        return next.run(rebuilt(Gate::Waived)).await;
     }
     let path = parts.uri.path().to_string();
     let proof = parts
@@ -237,7 +262,7 @@ pub(super) async fn enforce(
         };
         let digest = request_digest(parts.method.as_str(), &path, &value);
         let ask = match service.page_owner_step(&path, &value, &digest).await {
-            Ok(None) => return next.run(rebuilt()).await,
+            Ok(None) => return next.run(rebuilt(Gate::NotNeeded)).await,
             Ok(Some(ask)) => ask,
             Err(r) => return refuse(StatusCode::CONFLICT, r.code, &r.message),
         };
@@ -264,7 +289,10 @@ pub(super) async fn enforce(
         {
             Ok(_) => {
                 audit(&state, &path, ask.step.name(), "owner_signature");
-                next.run(rebuilt()).await
+                next.run(rebuilt(Gate::Signed {
+                    facts: ask.facts.clone(),
+                }))
+                .await
             }
             Err(r) => {
                 audit(&state, &path, ask.step.name(), r.code);

@@ -683,11 +683,20 @@ impl Service {
         edit: &crate::watchdog_settings::Edit,
     ) -> Result<Option<CallToolResult>, McpError> {
         let settings = self.settings();
-        let Some((before, covered)) = crate::watchdog_settings::current(&settings)
-            .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?
+        let Some((before, covered, revision)) =
+            crate::watchdog_settings::current_with_revision(&settings)
+                .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?
         else {
             return Ok(None);
         };
+        // The "not a loosening" decision holds only for these exact settings; `apply` refuses any
+        // other revision, so binding it here leaves no gap between the check and the write.
+        if edit.revision != revision {
+            return Err(McpError::invalid_params(
+                crate::tools::guardian_location::refused::CHANGED.message,
+                None,
+            ));
+        }
         let loosened = crate::watchdog_settings::loosenings(&before, &edit.settings);
         if loosened.is_empty() {
             return Ok(None);

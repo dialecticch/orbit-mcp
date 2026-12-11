@@ -301,11 +301,22 @@ impl Service {
         else {
             return Ok(None);
         };
-        let Some((before, covered)) = crate::watchdog_settings::current(settings)
-            .map_err(|why| PageRefusal::new("watchdog_unreadable", crate::redact::scrub(&why)))?
+        let Some((before, covered, revision)) =
+            crate::watchdog_settings::current_with_revision(settings).map_err(|why| {
+                PageRefusal::new("watchdog_unreadable", crate::redact::scrub(&why))
+            })?
         else {
             return Ok(None);
         };
+        // The decision holds for exactly these settings: `apply` refuses any revision but the
+        // request's, so a request naming other settings than the ones judged here never runs on a
+        // "not a loosening" decision made against these.
+        if edit.revision != revision {
+            return Err(PageRefusal::new(
+                "confirmation_changed",
+                words::CHANGED_BEFORE_ASKING,
+            ));
+        }
         let loosened = crate::watchdog_settings::loosenings(&before, &edit.settings);
         if loosened.is_empty() {
             return Ok(None);

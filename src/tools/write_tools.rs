@@ -1103,7 +1103,16 @@ impl Service {
         };
         let refusal = super::owner_chat_steps::refusal;
         let checked = self.check_guardian_move(&machine, to).map_err(refusal)?;
-        if checked.changes && crate::owner::owner_signed::safe_was_set_up(&self.settings()) {
+        let set_up = crate::owner::owner_signed::safe_was_set_up(&self.settings());
+        // What the signature decision rests on; move_guardian checks it again under its lock.
+        let approval = match (set_up, checked.changes) {
+            (false, _) => super::guardian_location::Approval::NoOwnerYet,
+            (true, false) => super::guardian_location::Approval::NoChange,
+            (true, true) => super::guardian_location::Approval::Signed {
+                declared_now: checked.declared_now,
+            },
+        };
+        if checked.changes && set_up {
             let ask =
                 super::guardian_location::guardian_location_ask(&machine, checked.declared_now, to);
             let answer = super::owner_chat_steps::OwnerAnswer {
@@ -1118,7 +1127,10 @@ impl Service {
                 return Ok(asked);
             }
         }
-        let done = self.move_guardian(&machine, to).await.map_err(refusal)?;
+        let done = self
+            .move_guardian(&machine, to, approval)
+            .await
+            .map_err(refusal)?;
         Ok(CallToolResult::success(vec![Content::text(Self::stamped(
             &done, &machine, source,
         ))]))

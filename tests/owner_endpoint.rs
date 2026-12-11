@@ -2531,7 +2531,24 @@ async fn owner_watchdog_settings_require_exact_scope_origin_and_revision() {
     let value: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(value["settings"]["poll_interval_s"], 5);
     assert_eq!(value["healthy"], false);
-    assert_eq!(post(payload).await.status(), 422);
+    // A request for settings other than the saved ones is refused before any decision about a
+    // signature is made on them (the check and the write see the same settings).
+    let saved_now = orbit_mcp::watchdog_config::read(&path).unwrap();
+    let r = client
+        .post(&url)
+        .bearer_auth(token.trim())
+        .header("origin", &origin)
+        .header("content-type", "application/json")
+        .body(payload.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    assert_eq!(
+        r.json::<serde_json::Value>().await.unwrap()["code"],
+        "confirmation_changed"
+    );
+    assert_eq!(orbit_mcp::watchdog_config::read(&path).unwrap(), saved_now);
     let r = client
         .post(&url)
         .bearer_auth(token.trim())

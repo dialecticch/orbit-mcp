@@ -893,6 +893,7 @@ async fn safe_service_save(
 async fn guardian_save(
     State(state): State<AppState>,
     Path(machine): Path<String>,
+    gate: Option<axum::Extension<owner_signed::Gate>>,
     headers: HeaderMap,
     body: Option<Json<serde_json::Value>>,
 ) -> axum::response::Response {
@@ -922,7 +923,11 @@ async fn guardian_save(
             )
                 .into_response();
         };
-        match service.move_guardian(&machine, to).await {
+        // The gate's own decision, never a fresh one: see `owner_signed::Gate`.
+        let approval = crate::tools::guardian_location::Approval::from_gate(
+            gate.as_ref().map(|axum::Extension(g)| g),
+        );
+        match service.move_guardian(&machine, to, approval).await {
             Ok(value) => Json(value).into_response(),
             Err(r) => (
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -933,7 +938,7 @@ async fn guardian_save(
     }
     #[cfg(not(feature = "write"))]
     {
-        let _ = (machine, body);
+        let _ = (machine, body, gate);
         (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({"error":"This can't be changed from this page right now. Nothing was changed."})),

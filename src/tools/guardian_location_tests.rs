@@ -172,6 +172,44 @@ async fn keeping_the_guardian_on_another_device_is_the_owners_signed_choice() {
             .unwrap(),
     );
     assert_eq!(same["changed"], false, "{same}");
+
+    // Check-then-write: the page gate sees no change and asks for no signature; the config
+    // changes before the handler runs; the handler refuses and writes nothing.
+    let page_body = serde_json::json!({
+        "kept_on": "another_device",
+        "guardian_address": guardian.to_checksum(None),
+    });
+    let gate = svc
+        .page_owner_step("/api/settings/guardian/north", &page_body, "request")
+        .await
+        .unwrap();
+    assert!(gate.is_none(), "no change, so no signature asked");
+    write_config(dir.path(), &svc); // the declaration is gone: the guardian is back here
+    svc.apply_refresh().await;
+    let between = config(dir.path());
+    let e = svc
+        .move_guardian(
+            "north",
+            crate::tools::guardian_location::GuardianMove::AnotherDevice(guardian),
+            crate::tools::guardian_location::Approval::NoChange,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, "confirmation_changed");
+    assert_eq!(config(dir.path()), between, "nothing written");
+    // A signature given for another starting point is refused the same way.
+    let e = svc
+        .move_guardian(
+            "north",
+            crate::tools::guardian_location::GuardianMove::AnotherDevice(guardian),
+            crate::tools::guardian_location::Approval::Signed {
+                declared_now: Some(Address::repeat_byte(0x78)),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, "confirmation_changed");
+    assert_eq!(config(dir.path()), between, "nothing written");
 }
 
 /// The operator step states where the guardian is kept: on this computer by default, created with
