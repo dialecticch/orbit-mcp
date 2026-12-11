@@ -1414,6 +1414,23 @@ async fn run() -> eyre::Result<()> {
         dev_mode = settings.mcp.dev_mode,
         "loaded settings"
     );
+    // The environment chooses which keys and config load; say so when it moved them.
+    let paths = orbit_mcp::settings::ResolvedPaths::of(&settings);
+    if paths.redirected() {
+        tracing::warn!(
+            state_dir = %paths.state_dir.display(),
+            state_dir_set_by = paths.state_dir_set_by.unwrap_or("default"),
+            config = %paths.config.display(),
+            config_set_by = paths.config_set_by.unwrap_or("default"),
+            "an environment variable moved Orbit's state or config away from the default"
+        );
+    } else {
+        tracing::info!(
+            state_dir = %paths.state_dir.display(),
+            config = %paths.config.display(),
+            "resolved paths"
+        );
+    }
 
     // One acting Orbit per state directory, acquired before any daemon starts:
     // two processes sharing a state dir would both run pollers, and each

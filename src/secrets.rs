@@ -45,6 +45,12 @@ pub fn configured_passphrase_env(settings: &crate::settings::Settings) -> Option
     makinax::ext::secrets::configured_passphrase_env(&settings.signer)
 }
 
+/// Equality for secrets (bearer tokens, one-time codes, confirmation references) whose running time
+/// does not depend on where they differ. Length still shows; every caller compares fixed-length values.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

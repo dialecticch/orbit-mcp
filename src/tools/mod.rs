@@ -5489,6 +5489,9 @@ struct HealthCheckResp {
     /// still-running server serves an old build. The handshake's `serverInfo` carries the same string.
     version: &'static str,
     build: String, // "read-write" | "read-only"
+    /// The state folder (keys included) and config file this server loaded, and the environment
+    /// variable that chose each, if any.
+    paths: crate::settings::ResolvedPaths,
     /// Capabilities that are down, with holder/consequence/remedy (an Observing demotion or a
     /// failed owner-endpoint bind). Empty means nothing known blocking. First in the JSON after the identity fields.
     blocking: Vec<serde_json::Value>,

@@ -181,7 +181,8 @@ fn staged_elsewhere(state: &Path, step: Step, reference: &str) -> bool {
         })
         .filter_map(|e| read(&e.path()).ok().flatten())
         .any(|r| {
-            r.step == step.name() && constant_time_eq(r.reference.as_bytes(), reference.as_bytes())
+            r.step == step.name()
+                && crate::secrets::constant_time_eq(r.reference.as_bytes(), reference.as_bytes())
         })
 }
 
@@ -220,10 +221,6 @@ pub fn stage(
         expires_at: review.expires_at,
         nonce: review.nonce,
     })
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 fn read(path: &Path) -> Result<Option<Review>, Refused> {
@@ -278,7 +275,7 @@ pub fn check(
         }
     };
     let review = read(&path(state, step, binding))?.ok_or_else(unknown)?;
-    if !constant_time_eq(review.reference.as_bytes(), reference.as_bytes()) {
+    if !crate::secrets::constant_time_eq(review.reference.as_bytes(), reference.as_bytes()) {
         return Err(unknown());
     }
     judge(&review, step, binding, now)?;
@@ -301,7 +298,7 @@ pub fn staged_binding(
     let reference = reference.trim().to_ascii_lowercase();
     let review = read(&path(state, step, scope_of)).ok().flatten()?;
     (review.step == step.name()
-        && constant_time_eq(review.reference.as_bytes(), reference.as_bytes()))
+        && crate::secrets::constant_time_eq(review.reference.as_bytes(), reference.as_bytes()))
     .then_some(review.binding)
 }
 
@@ -316,7 +313,8 @@ pub fn redeem(
 ) -> Result<(), Refused> {
     let live = path(state, step, binding);
     let reference = reference.trim().to_ascii_lowercase();
-    let matches = |r: &Review| constant_time_eq(r.reference.as_bytes(), reference.as_bytes());
+    let matches =
+        |r: &Review| crate::secrets::constant_time_eq(r.reference.as_bytes(), reference.as_bytes());
     let unknown = || {
         if staged_elsewhere(state, step, &reference) {
             CHANGED

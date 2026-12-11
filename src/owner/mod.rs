@@ -435,7 +435,7 @@ fn bearer_matches(headers: &HeaderMap, token: &str) -> bool {
         .and_then(|v| v.strip_prefix("Bearer "))
         // Compared in constant time: how long a wrong token takes says nothing about the right one.
         .is_some_and(|offered| {
-            crate::owner_launch::constant_time_eq(offered.as_bytes(), token.as_bytes())
+            crate::secrets::constant_time_eq(offered.as_bytes(), token.as_bytes())
         })
 }
 

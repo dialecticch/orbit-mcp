@@ -46,9 +46,9 @@ pub fn redeem(state_dir: &Path, code: &str, now_unix: i64) -> bool {
         return false;
     };
     let matches = |record: &serde_json::Value| {
-        record["sha256"]
-            .as_str()
-            .is_some_and(|stored| constant_time_eq(stored.as_bytes(), digest(code).as_bytes()))
+        record["sha256"].as_str().is_some_and(|stored| {
+            crate::secrets::constant_time_eq(stored.as_bytes(), digest(code).as_bytes())
+        })
     };
     if !matches(&record) {
         return false;
@@ -76,10 +76,6 @@ pub fn redeem(state_dir: &Path, code: &str, now_unix: i64) -> bool {
         && record["expires_unix"]
             .as_i64()
             .is_some_and(|t| now_unix <= t)
-}
-
-pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// The URL the launcher opens: the owner page's origin, `/launch`, and the

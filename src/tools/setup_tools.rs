@@ -1160,6 +1160,7 @@ impl Service {
             } else {
                 "read-only".into()
             },
+            paths: crate::settings::ResolvedPaths::of(&settings),
             blocking,
             execution_paused,
             config: self.config_health(),

@@ -724,14 +724,11 @@ impl Settings {
     }
 
     pub fn default_path() -> PathBuf {
-        let xdg = std::env::var("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .ok()
-            .unwrap_or_else(|| {
-                dirs::home_dir()
-                    .unwrap_or_else(|| PathBuf::from("."))
-                    .join(".config")
-            });
+        let xdg = xdg_config_home().unwrap_or_else(|| {
+            dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".config")
+        });
         let new = xdg.join("orbit").join("config.toml");
         if new.exists() {
             return new;
@@ -1178,6 +1175,51 @@ pub fn state_dir() -> PathBuf {
     }
 }
 
+/// The env var that relocates the config folder.
+pub const XDG_CONFIG_HOME_ENV: &str = "XDG_CONFIG_HOME";
+
+/// `XDG_CONFIG_HOME` when it names an absolute folder. The XDG spec says an empty or relative value is
+/// ignored; honouring one would load a config from whatever the current directory happens to be.
+fn xdg_config_home() -> Option<PathBuf> {
+    absolute_xdg(std::env::var_os(XDG_CONFIG_HOME_ENV))
+}
+
+fn absolute_xdg(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value.map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
+/// Where this Orbit's state folder (keys included) and its config file resolved to, and which
+/// environment variable chose each. Whoever writes the host entry that starts Orbit controls these, so
+/// the answer is logged at startup and reported by `health_check` instead of being applied silently.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ResolvedPaths {
+    pub state_dir: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_dir_set_by: Option<&'static str>,
+    pub config: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_set_by: Option<&'static str>,
+}
+
+impl ResolvedPaths {
+    pub fn of(settings: &Settings) -> Self {
+        let state_env = std::env::var(STATE_DIR_ENV).is_ok_and(|v| !v.trim().is_empty());
+        let config = settings.config_path();
+        Self {
+            state_dir: settings.state_dir(),
+            state_dir_set_by: (settings.state_dir.is_none() && state_env).then_some(STATE_DIR_ENV),
+            config_set_by: (xdg_config_home().is_some() && config == Settings::default_path())
+                .then_some(XDG_CONFIG_HOME_ENV),
+            config,
+        }
+    }
+
+    /// True when an environment variable moved either location.
+    pub fn redirected(&self) -> bool {
+        self.state_dir_set_by.is_some() || self.config_set_by.is_some()
+    }
+}
+
 /// What a state directory with an Orbit setup in it has. A folder with none of these means "no setup found here".
 pub const SETUP_MARKERS: &[&str] = &["quick-setup", "packages", "keystore", "mandates"];
 
@@ -1588,6 +1630,20 @@ mod state_dir_isolation {
             "unset must fall back to ~/.orbit, got {home:?}"
         );
         assert_ne!(d, home);
+    }
+
+    /// An empty or relative `XDG_CONFIG_HOME` would load a config from the current directory. The XDG
+    /// spec says to ignore both.
+    #[test]
+    fn only_an_absolute_xdg_config_home_is_obeyed() {
+        for ignored in ["", "relative/xdg", "./xdg"] {
+            assert_eq!(absolute_xdg(Some(ignored.into())), None, "{ignored:?}");
+        }
+        assert_eq!(absolute_xdg(None), None);
+        assert_eq!(
+            absolute_xdg(Some("/abs/xdg".into())),
+            Some(PathBuf::from("/abs/xdg"))
+        );
     }
 
     /// An empty value is not a path: it would otherwise relocate state to the current directory.
