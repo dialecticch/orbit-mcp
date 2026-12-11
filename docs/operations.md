@@ -550,12 +550,26 @@ work precisely when Orbit cannot be trusted.
   positive costs a Safe transaction, not access to your funds.
 - A pause is not a rollback. Losses already realized stay realized.
 
-**Deployment:** a different host than Orbit is the point — a compromised
-host should not also hold the guardian key. Same host is still better than
-nothing: it covers a wedged Orbit and a runaway strategy. It does not survive
-an agent with shell access as the same user, which can stop it or read its
-guardian key, nor a compromised *machine*. Config
-template with every knob: `packaging/watchdog.example.toml`.
+**Where the guardian key lives (DIA-3421).** By default Orbit keeps it on
+this computer: setup creates it with the agent's key, adds no step, and the
+setup review says "Kept on: This computer". **On this computer the guardian
+does not hold against a program running as you.** Any program running as the
+same user, an agent with shell access included, can read the guardian key and
+its passphrase, or stop the watchdog. It still covers a wedged Orbit and a
+runaway strategy, but not that program, and not a compromised machine.
+
+Keeping it on another device is an optional choice: Settings → Wallets →
+Protection wallet → "Keep it on another device" on the owner page, or the
+agent's `configure_guardian` with the address the owner gives from that
+device. Once a Safe is set up, either move (and moving it back with "Keep it
+on this computer") is confirmed with the owner's wallet. Orbit refuses the
+zero address, the Safe itself and any wallet Orbit uses or keeps here, and
+keeps no key for the address it records. The watchdog has to run on that device, and the Safe's
+module has to list the new guardian: the owner approves `addGuardian` in the
+Safe app (`get_onboarding_status` shows it as `guardian_authorized` until
+then). The recovery backup holds only the keys on this computer, so with the
+guardian elsewhere it holds the agent's key alone. Config template with every
+knob: `packaging/watchdog.example.toml`.
 
 ## 10. Known operational gaps (deliberate, tracked)
 
