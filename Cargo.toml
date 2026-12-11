@@ -13,7 +13,7 @@ await_holding_refcell_ref = "deny"
 
 [package]
 name = "orbit-mcp"
-version = "0.1.14"
+version = "0.1.15-rc.1"
 edition = "2024"
 authors = ["Dialectic Atelier AG"]
 description = "Dialectic Orbit — MCP server exposing operator-callable functions on the makinaX module to agents"
