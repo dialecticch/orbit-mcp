@@ -1,0 +1,43 @@
+// DIA-3421: where the protection wallet is kept. On this computer by default (owner decision, 11 Dec);
+// keeping it on another device is an optional choice here in Settings. Once a wallet is set up, either
+// move is confirmed with the owner's wallet: the server refuses the token alone and ownerSign.ts asks.
+import {useState} from 'react';
+import {saveGuardianPlace, type GuardianKept, type GuardianPlace as Place} from '../api';
+
+export const GUARDIAN_HERE = 'Your protection wallet is kept on this computer.';
+export const GUARDIAN_ELSEWHERE = 'Your protection wallet is kept on another device.';
+/** The same-computer limit, said where the owner chooses. */
+export const GUARDIAN_WHY = 'On this computer, any program running as you could use it. On another device it can’t, but protection then has to run on that device.';
+export const GUARDIAN_NOT_SAVED = 'That didn’t save. Nothing was changed. Try again.';
+
+/** The server's own plain sentence when it gave one; a generic one otherwise. */
+function said(e: unknown): string {
+  const m = e instanceof Error ? e.message : '';
+  return m && !/^HTTP \d+$/.test(m) ? m : GUARDIAN_NOT_SAVED;
+}
+
+export function GuardianPlace({machine, kept, onDone}: {machine: string; kept: GuardianKept | null | undefined; onDone: () => void}) {
+  const [editing, setEditing] = useState(false), [address, setAddress] = useState('');
+  const [busy, setBusy] = useState(false), [error, setError] = useState<string | null>(null);
+  if (!kept) return null;
+  const save = async (place: Place) => {
+    if (busy) return;
+    setBusy(true); setError(null);
+    try { await saveGuardianPlace(machine, place); setEditing(false); setAddress(''); onDone(); }
+    catch (e) { setError(said(e)); }
+    finally { setBusy(false); }
+  };
+  const valid = /^0x[0-9a-fA-F]{40}$/.test(address.trim());
+  return <section data-guardian-kept={kept}><h4>Protection wallet</h4>
+    <p>{kept === 'this_computer' ? GUARDIAN_HERE : GUARDIAN_ELSEWHERE}</p>
+    {kept === 'this_computer' && !editing && <button disabled={busy} onClick={() => { setEditing(true); setError(null); }}>Keep it on another device</button>}
+    {kept === 'this_computer' && editing && <>
+      <p className="small">{GUARDIAN_WHY}</p>
+      <label className="field"><span>Address of the wallet on your other device</span><input disabled={busy} spellCheck={false} autoComplete="off" value={address} onChange={e => setAddress(e.target.value)} placeholder="0x…"/></label>
+      <div className="actions"><button className="primary" disabled={busy || !valid} onClick={() => void save({kept_on: 'another_device', guardian_address: address.trim()})}>{busy ? 'Saving…' : 'Save'}</button>
+        <button disabled={busy} onClick={() => { setEditing(false); setAddress(''); setError(null); }}>Cancel</button></div>
+    </>}
+    {kept === 'another_device' && <button disabled={busy} onClick={() => void save({kept_on: 'this_computer'})}>{busy ? 'Saving…' : 'Keep it on this computer'}</button>}
+    {error && <p role="alert">{error}</p>}
+  </section>;
+}

@@ -1260,6 +1260,39 @@ pub fn guardian_address_for(cfg: &MachineConfig, state_dir: &Path) -> Option<Gua
     })
 }
 
+/// DIA-3421: where a Safe's guardian key lives, as the owner reads it. On this computer by default
+/// (owner decision, 11 Dec); on another device only when the config declares an address Orbit's own
+/// guardian keystore does not hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardianKept {
+    ThisComputer,
+    AnotherDevice,
+}
+
+impl GuardianKept {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ThisComputer => "this_computer",
+            Self::AnotherDevice => "another_device",
+        }
+    }
+}
+
+/// Where `cfg`'s guardian is kept, or `None` when it has no guardian at all. A declared address that
+/// is the local guardian keystore's own is still this computer.
+pub fn guardian_kept(cfg: &MachineConfig, state_dir: &Path) -> Option<GuardianKept> {
+    let g = guardian_address_for(cfg, state_dir)?;
+    let local = keystore_recorded_address(&guardian_keystore_path(state_dir));
+    Some(
+        if g.source == GuardianSource::Keystore || local == Some(g.address) {
+            GuardianKept::ThisComputer
+        } else {
+            GuardianKept::AnotherDevice
+        },
+    )
+}
+
 /// A resolved guardian address, carrying where it came from: "the address in your config" and "the
 /// address of a key in Orbit's state directory" are different claims about who holds the brake.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1950,6 +1983,37 @@ retries = 7
         )
         .unwrap();
         assert!(guardian_address_for(&cfg, dir.path()).is_none());
+    }
+
+    /// DIA-3421: the guardian is on this computer when Orbit holds its key, declared or not; on
+    /// another device only when the declared address is not the local keystore's.
+    #[test]
+    fn where_the_guardian_is_kept_follows_who_holds_its_key() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg: MachineConfig = serde_json::from_value(serde_json::json!({"chain":"base","safe":Address::repeat_byte(1),"module":Address::repeat_byte(2)})).unwrap();
+        assert_eq!(guardian_kept(&cfg, dir.path()), None);
+        let key = guardian_keystore_path(dir.path());
+        std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+        std::fs::write(
+            &key,
+            serde_json::json!({"address":Address::repeat_byte(3)}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            guardian_kept(&cfg, dir.path()),
+            Some(GuardianKept::ThisComputer)
+        );
+        cfg.guardian_address = Some(Address::repeat_byte(3));
+        assert_eq!(
+            guardian_kept(&cfg, dir.path()),
+            Some(GuardianKept::ThisComputer)
+        );
+        cfg.guardian_address = Some(Address::repeat_byte(4));
+        assert_eq!(
+            guardian_kept(&cfg, dir.path()),
+            Some(GuardianKept::AnotherDevice)
+        );
     }
     use super::*;
 

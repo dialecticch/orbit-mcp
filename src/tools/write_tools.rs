@@ -27,6 +27,33 @@ pub struct AcknowledgeRecoveryArgs {
     pub saved_by_user: bool,
 }
 
+/// DIA-3421 / DIA-3547: where a Safe's guardian is kept.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigureGuardianArgs {
+    /// The Safe whose guardian moves. Omit for the default.
+    #[serde(rename = "safe", default)]
+    pub machine: Option<String>,
+    /// Keep it on another device: that wallet's address, as the user gave it from that device.
+    /// Never invented. Omit with this_computer=true.
+    #[serde(default)]
+    #[schemars(with = "Option<crate::tools::arg_schema::EvmAddress>")]
+    pub guardian_address: Option<alloy::primitives::Address>,
+    /// true: keep it on this computer again (the default place). Omit with guardian_address.
+    #[serde(default)]
+    pub this_computer: Option<bool>,
+    /// Once a Safe is set up, moving the guardian needs the owner's signature: the first call
+    /// answers needs_owner_signature with signing_link and this one-time reference.
+    #[serde(default)]
+    pub confirm: Option<String>,
+    /// The signature the owner pasted back from the signing page.
+    #[serde(default)]
+    pub signature: Option<String>,
+    /// Only when the Safe is owned by a contract wallet: its address.
+    #[serde(default)]
+    pub signer_address: Option<String>,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SetSafeApiKeyArgs {
@@ -1052,6 +1079,49 @@ impl Service {
         };
         self.owner_signed_gate("set_safe_api_key", &ask, &answer)
             .await
+    }
+
+    #[tool(
+        description = "LOCAL CONFIG WRITE. Where a Safe's guardian (the key that can only pause the agent; the owner page calls it the protection wallet) is kept. By default it is on this computer, created with the operator, and nothing needs calling. Only when the user chooses to keep it on another device: pass guardian_address with the address they give you from that device (never invent one); Orbit records it for that Safe and keeps no key for it, and the watchdog must run on that device. this_computer=true moves it back (creating the key here if none exists). Refuses the zero address, the Safe itself and any wallet Orbit uses or keeps here. Once a Safe is set up this is the owner's step: the first call answers status needs_owner_signature with signing_link and confirm; paste the link complete, and only when the owner pastes a signature back call again with the same arguments plus confirm and signature. Settings reload by themselves; follow next."
+    )]
+    pub(crate) async fn configure_guardian(
+        &self,
+        Parameters(args): Parameters<ConfigureGuardianArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        use super::guardian_location::GuardianMove;
+        let (machine, source) = self.resolve_machine(args.machine.clone())?;
+        self.machine_cfg(&machine)?;
+        let to = match (args.guardian_address, args.this_computer) {
+            (Some(address), None | Some(false)) => GuardianMove::AnotherDevice(address),
+            (None, Some(true)) => GuardianMove::ThisComputer,
+            _ => {
+                return Err(McpError::invalid_params(
+                    "Pass guardian_address (another device) or this_computer=true, not both and not neither. Nothing was saved.",
+                    Some(serde_json::json!({"code": "conflicting_request"})),
+                ));
+            }
+        };
+        let refusal = super::owner_chat_steps::refusal;
+        let checked = self.check_guardian_move(&machine, to).map_err(refusal)?;
+        if checked.changes && crate::owner::owner_signed::safe_was_set_up(&self.settings()) {
+            let ask =
+                super::guardian_location::guardian_location_ask(&machine, checked.declared_now, to);
+            let answer = super::owner_chat_steps::OwnerAnswer {
+                confirm: args.confirm.as_deref(),
+                signature: args.signature.as_deref(),
+                signer_address: args.signer_address.as_deref(),
+            };
+            if let Some(asked) = self
+                .owner_signed_gate("configure_guardian", &ask, &answer)
+                .await?
+            {
+                return Ok(asked);
+            }
+        }
+        let done = self.move_guardian(&machine, to).await.map_err(refusal)?;
+        Ok(CallToolResult::success(vec![Content::text(Self::stamped(
+            &done, &machine, source,
+        ))]))
     }
 
     #[tool(
@@ -3644,7 +3714,7 @@ impl Service {
         )]))
     }
     #[tool(
-        description = "LOCAL KEY CUSTODY, headless. Create the operator keystore, or a guardian/curator key with role, on this host. Operator creation also creates a missing guardian. Writes encrypted keystores and generated passphrases privately; refuses to overwrite existing keys. Returns public addresses, local file metadata (no key file paths), refresh results and recovery_backup guidance, NEVER secrets. Follow recovery_backup.next: the user may privately retrieve or copy the backup through their terminal, authenticated owner page, or private download, including on a VM. No public recipient ceremony or host capability declaration is required. Creating a file alone is not a saved acknowledgement. Do not read passphrase files or post keys in chat. Setup never waits for the backup (recovery_backup.blocks_setup is false): ask for it once setup is done; call defer_recovery_backup only when the user chooses later. Operator configuration refresh is attempted automatically; report its actual result. Registration rides the onboarding owner batch; this call changes no chain state."
+        description = "LOCAL KEY CUSTODY, headless. Create the operator keystore, or a guardian/curator key with role, on this host. Operator creation also creates a missing guardian on this computer, the default place (answer guardian.kept_on); not when every Safe keeps its guardian on another device (configure_guardian). Writes encrypted keystores and generated passphrases privately; refuses to overwrite existing keys. Returns public addresses, local file metadata (no key file paths), refresh results and recovery_backup guidance, NEVER secrets. Follow recovery_backup.next: the user may privately retrieve or copy the backup through their terminal, authenticated owner page, or private download, including on a VM. No public recipient ceremony or host capability declaration is required. Creating a file alone is not a saved acknowledgement. Do not read passphrase files or post keys in chat. Setup never waits for the backup (recovery_backup.blocks_setup is false): ask for it once setup is done; call defer_recovery_backup only when the user chooses later. Operator configuration refresh is attempted automatically; report its actual result. Registration rides the onboarding owner batch; this call changes no chain state."
     )]
     pub(crate) async fn create_operator_keystore(
         &self,
@@ -3675,9 +3745,12 @@ impl Service {
         let now = chrono::Utc::now().timestamp();
         let p = kw::provision(&ks_dir, role, None, &cfg_path, now)
             .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e.to_string()), None))?;
-        // The operator stop creates the guardian too: addGuardian reads the keystore
-        // address, and without this file the batch omits it.
-        let companion_guardian = if role.name == "operator" {
+        // DIA-3421 (owner decision, 11 Dec): the guardian is kept on this computer by default, so
+        // the operator step creates it too (addGuardian reads the keystore address, and without
+        // this file the batch omits it). Not when every Safe already keeps its guardian on another
+        // device (configure_guardian): then no key for it belongs here.
+        let elsewhere = guardian_kept_elsewhere(&settings);
+        let companion_guardian = if role.name == "operator" && !elsewhere {
             match kw::parse_role(Some("guardian"))
                 .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))
                 .and_then(|g| {
@@ -3788,12 +3861,14 @@ impl Service {
             ),
             "why_you_do_not_have_it": "you are an agent, and this tool does not hand the passphrase to an agent — it is not read on this path, so it is not in this response, this transcript, or anything derived from them. It is in the recovery backup; do not go and read it.",
         });
-        let guardian = companion_guardian.as_ref().map(|g| {
-            serde_json::json!({
-                "address": g.address.to_checksum(None),
-                "note": "addGuardian rides the onboarding batch. Its passphrase is in the \
-                         recovery backup, not in this response.",
-            })
+        let guardian = (role.name == "operator").then(|| {
+            guardian_answer(
+                companion_guardian.as_ref().map(|g| g.address),
+                crate::settings::keystore_recorded_address(
+                    &crate::settings::guardian_keystore_path(&settings.state_dir()),
+                ),
+                elsewhere,
+            )
         });
         Ok(CallToolResult::success(vec![Content::text(
             super::json_pretty(&serde_json::json!({
@@ -8862,6 +8937,47 @@ pub struct AddSwapperMappingArgs {
     /// The swapper id READ OFF THE MODULE (verify_setup / the swap refusal
     /// name it) — never invented.
     pub swapper_id: u16,
+}
+
+/// DIA-3421: every configured Safe keeps its guardian on another device, so the operator step
+/// creates no guardian key here. False with no Safe yet: the default is this computer.
+pub(crate) fn guardian_kept_elsewhere(settings: &crate::settings::Settings) -> bool {
+    let state = settings.state_dir();
+    !settings.machines.is_empty()
+        && settings.machines.values().all(|cfg| {
+            crate::settings::guardian_kept(cfg, &state)
+                == Some(crate::settings::GuardianKept::AnotherDevice)
+        })
+}
+
+/// DIA-3421: the operator answer's `guardian`: where it is kept, stated rather than left as a
+/// side effect. `created` is a key made by this call; `local` the guardian key on this computer.
+pub(crate) fn guardian_answer(
+    created: Option<alloy::primitives::Address>,
+    local: Option<alloy::primitives::Address>,
+    elsewhere: bool,
+) -> serde_json::Value {
+    if elsewhere {
+        return serde_json::json!({
+            "status": "not_created",
+            "kept_on": "another_device",
+            "tell_the_user": "Your protection wallet is kept on your other device, so Orbit made no key for it here.",
+        });
+    }
+    match created.or(local) {
+        Some(address) => serde_json::json!({
+            "status": if created.is_some() { "created" } else { "already_here" },
+            "kept_on": "this_computer",
+            "address": address.to_checksum(None),
+            "tell_the_user": "Your protection wallet is kept on this computer. You can keep it on another device instead in Settings.",
+            "note": "addGuardian rides the onboarding batch. Its passphrase is in the recovery backup, not in this response. Moving it to another device is the owner's choice (configure_guardian); never suggest it as a required step.",
+        }),
+        None => serde_json::json!({
+            "status": "not_created",
+            "kept_on": "this_computer",
+            "note": "The guardian key could not be created here. Call create_operator_keystore with role guardian; setup omits addGuardian until it exists.",
+        }),
+    }
 }
 
 #[cfg(test)]

@@ -349,12 +349,9 @@ fn download_locked(
     if keys.is_empty() {
         return Err("No managed operator or guardian keys exist on this host".into());
     }
-    if keys.iter().any(|k| k.role == "operator") && !keys.iter().any(|k| k.role == "guardian") {
-        return Err(
-            "Create the missing guardian key before downloading the combined recovery backup"
-                .into(),
-        );
-    }
+    // DIA-3421: the backup holds the keys on this computer. A guardian kept on another device has
+    // no key here, so the agent's key alone is a complete backup. A key added later changes the
+    // key list, which makes the backup required again (`status`).
     let mut entries = Vec::new();
     for key in &keys {
         let dir = state.join("keystore");
@@ -964,6 +961,41 @@ mod tests {
             defer(state).is_err(),
             "there is nothing to postpone once it is saved"
         );
+    }
+
+    /// DIA-3421: with the guardian kept on another device, the agent's key alone is the backup of
+    /// this computer. A guardian key made here later changes the key list, so the saved backup no
+    /// longer counts and the step is asked again.
+    #[test]
+    fn an_operator_only_backup_downloads_and_a_later_guardian_asks_again() {
+        let state = tempfile::tempdir().unwrap();
+        let config = state.path().join("config.toml");
+        std::fs::write(&config, "[mcp]\n").unwrap();
+        let make = |role: &str| {
+            crate::keystore_wizard::provision(
+                &state.path().join("keystore"),
+                crate::keystore_wizard::parse_role(Some(role)).unwrap(),
+                None,
+                &config,
+                1,
+            )
+            .unwrap()
+        };
+        make("operator");
+        let (id, bytes) = download(state.path()).unwrap();
+        let bundle: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let roles: Vec<&str> = bundle["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["operator"]);
+        acknowledge(state.path(), &id).unwrap();
+        assert_eq!(status(state.path())["saved_by_user"], true);
+        make("guardian");
+        assert_eq!(status(state.path())["saved_by_user"], false);
+        assert_eq!(status(state.path())["required"], true);
     }
 
     #[test]

@@ -389,6 +389,7 @@ const WRITE_ONLY_TOOLS: &[&str] = &[
     "add_swapper_mapping",
     "set_execution_paused",
     "create_operator_keystore",
+    "configure_guardian",
     "open_owner_wizard",
     "present_mandate_for_signing",
     "submit_mandate_signature",

@@ -9,6 +9,10 @@ mod bridge_refresh;
 /// The one-tool server that comes up when config cannot be loaded. Present in both build variants.
 pub mod diagnostic;
 #[cfg(feature = "write")]
+pub(crate) mod guardian_location;
+#[cfg(all(test, feature = "write"))]
+mod guardian_location_tests;
+#[cfg(feature = "write")]
 mod owner_chat_steps;
 /// DIA-3418: the owner page's signed steps (the same verifier as chat's class-A steps).
 #[cfg(feature = "write")]

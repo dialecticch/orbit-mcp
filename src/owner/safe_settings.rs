@@ -88,6 +88,9 @@ pub struct SafeSettings {
     /// this Safe; "needs_confirmation" offers the one-click confirmation;
     /// "unknown" when the chain could not be read.
     pub owners_record: &'static str,
+    /// DIA-3421: where this Safe's protection wallet is kept ("this_computer" or "another_device");
+    /// `None` when it has none.
+    pub guardian_kept: Option<crate::settings::GuardianKept>,
 }
 
 fn valid_owners(owners: &[Address], threshold: U256) -> bool {
@@ -312,6 +315,7 @@ pub async fn overview(
     );
     Ok(SafeSettings {
         owners_record,
+        guardian_kept: crate::settings::guardian_kept(config, &ctx.settings.state_dir()),
         machine: machine.into(),
         display_name: crate::safe_labels::get(&ctx.settings.state_dir(), config),
         kit_version: env!("CARGO_PKG_VERSION"),

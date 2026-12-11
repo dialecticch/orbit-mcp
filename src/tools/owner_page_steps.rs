@@ -148,6 +148,7 @@ impl Service {
             )),
             ["api", "settings", "rpcs"] => self.page_connection_ask(&settings, body)?,
             ["api", "settings", "watchdog"] => self.page_watchdog_ask(&settings, body)?,
+            ["api", "settings", "guardian", machine] => self.page_guardian_ask(machine, body)?,
             ["api", "onboarding", "set-aside-wallets"] => Some(set_aside_wallets_ask(&settings)),
             ["api", "onboarding", "funding-plan", "approve"] => {
                 Some(self.page_funding_plan_ask(body)?)
@@ -269,6 +270,26 @@ impl Service {
             &approved,
             &after,
         )))
+    }
+
+    /// DIA-3421: moving a Safe's protection wallet. A request that can't be right is refused before
+    /// anyone signs; one that changes nothing needs no signature.
+    fn page_guardian_ask(
+        &self,
+        machine: &str,
+        body: &Value,
+    ) -> Result<Option<OwnerSignedStep>, PageRefusal> {
+        use crate::tools::guardian_location::{GuardianMove, guardian_location_ask};
+        let Some(to) = GuardianMove::from_body(body) else {
+            // The route itself refuses a request it can't read.
+            return Ok(None);
+        };
+        let checked = self
+            .check_guardian_move(machine, to)
+            .map_err(|r| PageRefusal::new(r.code, r.message))?;
+        Ok(checked
+            .changes
+            .then(|| guardian_location_ask(machine, checked.declared_now, to)))
     }
 
     fn page_watchdog_ask(

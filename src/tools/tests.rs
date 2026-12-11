@@ -1421,6 +1421,7 @@ fn tool_surface_matches_build() {
         "acknowledge_recovery_backup",
         "defer_recovery_backup",
         "set_safe_api_key",
+        "configure_guardian",
         "select_setup_packages",
         "discard_setup_batch",
         "use_owner_export_for_setup",
@@ -10346,6 +10347,9 @@ mainnet = "http://127.0.0.1:1"
                     v["guardian"]["address"].as_str().is_some(),
                     "the operator response names the companion guardian: {v}"
                 );
+                // DIA-3421: kept on this computer by default, and the answer says so.
+                assert_eq!(v["guardian"]["status"], "created", "{v}");
+                assert_eq!(v["guardian"]["kept_on"], "this_computer", "{v}");
                 let gpass = std::fs::read_to_string(dir.path().join("keystore/guardian.pass"))
                     .expect("guardian passphrase file");
                 assert!(

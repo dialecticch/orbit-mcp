@@ -661,7 +661,14 @@ export interface SafeSettings {
   queried_delegator:string|null; proposers:DelegatePage; proposer_owner_check:'current_owners_verified'|'owner_membership_unknown';
   /** Whether the wallets shown are the ones Orbit has on record. */
   owners_record?:'confirmed'|'needs_confirmation'|'unknown';
+  /** Where the protection wallet is kept (this computer by default); null when there is none. */
+  guardian_kept?:GuardianKept|null;
 }
+export type GuardianKept='this_computer'|'another_device';
+export type GuardianPlace={kept_on:'this_computer'}|{kept_on:'another_device';guardian_address:string};
+/** Keep the protection wallet on another device, or on this computer again. Once a wallet is set up the
+ *  owner confirms it with their wallet (ownerSign.ts asks, then repeats this request). */
+export const saveGuardianPlace=(machine:string,place:GuardianPlace)=>api<{changed:boolean;kept_on:GuardianKept;tell_the_user:string}>(`/api/settings/guardian/${encodeURIComponent(machine)}`,{method:'POST',cache:'no-store',body:JSON.stringify(place)});
 export interface WalletsConfirmation { confirmed:boolean; signature_required?:boolean; message_to_sign?:string; explanation?:string; error?:string }
 /** Confirm the wallets the page shows; a second call carries the signature when asked. */
 export const confirmSafeWallets = (machine:string,owners:string[],threshold:number,signature?:string,signerAddress?:string) => api<WalletsConfirmation>(`/api/settings/safe/${encodeURIComponent(machine)}/wallets/confirm`,{method:'POST',body:JSON.stringify(signature?{owners,threshold,signature,...(signerAddress?{signer_address:signerAddress}:{})}:{owners,threshold})});

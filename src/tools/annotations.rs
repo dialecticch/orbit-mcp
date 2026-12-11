@@ -90,6 +90,8 @@ pub const EFFECTS: &[(&str, Effect)] = &[
     ("close_checkout", LocalReplace),
     ("complete_migration", LocalReplace),
     ("compose_root", LocalWrite),
+    // DIA-3421: where a Safe's guardian is kept; may make the guardian key here.
+    ("configure_guardian", LocalReplace),
     ("configure_safe", LocalReplace),
     ("confirm_subscription", LocalSettle),
     ("create_operator_keystore", LocalWrite),

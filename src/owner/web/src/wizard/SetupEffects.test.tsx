@@ -42,3 +42,14 @@ it('says the guardian is not included, in owner words, next to what is approved'
  const unknown={...artifact,body:{...artifact.body,omitted:['x'],requirements_dropped:[{label:'x',reason:'no_set_call',code:'no_set_call',detail:'raw'}]}};
  expect(renderToStaticMarkup(<SetupEffects artifact={unknown} exportMode/>)).toContain('Some setup isn’t included in this approval. Ask your agent before approving.');
 });
+// DIA-3421: the review says where the protection wallet is kept: this computer by default.
+it('says where the protection wallet is kept, in one line next to it',()=>{
+ const guardian='0x'+'4'.repeat(40);
+ const withGuardian=(kept:'this_computer'|'another_device'|null|undefined)=>({...artifact,body:{...artifact.body,effect_review:{...artifact.body.effect_review!,guardian,guardian_kept:kept,calls:[{to:'0x'+'3'.repeat(40),sig:'addGuardian(address)',args:[guardian],summary:'raw'}]}}});
+ const here=renderToStaticMarkup(<SetupEffects artifact={withGuardian('this_computer')} exportMode/>);
+ expect(here).toContain('Kept on');expect(here).toContain('This computer');
+ const elsewhere=renderToStaticMarkup(<SetupEffects artifact={withGuardian('another_device')} exportMode/>);
+ expect(elsewhere).toContain('Another device');expect(elsewhere).not.toContain('This computer');
+ // An older saved review says nothing rather than guess.
+ expect(renderToStaticMarkup(<SetupEffects artifact={withGuardian(undefined)} exportMode/>)).not.toContain('Kept on');
+});

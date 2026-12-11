@@ -61,6 +61,8 @@ pub enum Step {
     RecoveryAcknowledge,
     /// Changing the Safe service settings (its address or API key) from the owner page.
     SafeServiceChange,
+    /// DIA-3421: moving a Safe's guardian between this computer and another device.
+    GuardianLocation,
 }
 
 impl Step {
@@ -81,6 +83,7 @@ impl Step {
             Self::RecoveryDownload => "recovery-download",
             Self::RecoveryAcknowledge => "recovery-acknowledge",
             Self::SafeServiceChange => "safe-service-change",
+            Self::GuardianLocation => "guardian-location",
         }
     }
 }

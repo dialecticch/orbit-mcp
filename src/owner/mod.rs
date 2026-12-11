@@ -888,6 +888,60 @@ async fn safe_service_save(
     }
 }
 
+/// DIA-3421: keep a Safe's protection wallet on another device, or on this computer again. Owner-signed
+/// once a Safe is set up (`owner_signed`); the change itself is the one chat's `configure_guardian` runs.
+async fn guardian_save(
+    State(state): State<AppState>,
+    Path(machine): Path<String>,
+    headers: HeaderMap,
+    body: Option<Json<serde_json::Value>>,
+) -> axum::response::Response {
+    require_auth!(state, headers);
+    if !owner_origin_matches(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error":"Open settings from this owner page before saving"})),
+        )
+            .into_response();
+    }
+    #[cfg(feature = "write")]
+    {
+        let Some(service) = state.service.as_ref() else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error":"This can't be changed from this page right now. Nothing was changed."})),
+            )
+                .into_response();
+        };
+        let Some(to) = body.and_then(|Json(value)| {
+            crate::tools::guardian_location::GuardianMove::from_body(&value)
+        }) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error":crate::owner::owner_signed::words::UNREADABLE_REQUEST})),
+            )
+                .into_response();
+        };
+        match service.move_guardian(&machine, to).await {
+            Ok(value) => Json(value).into_response(),
+            Err(r) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({"error": r.message, "code": r.code})),
+            )
+                .into_response(),
+        }
+    }
+    #[cfg(not(feature = "write"))]
+    {
+        let _ = (machine, body);
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error":"This can't be changed from this page right now. Nothing was changed."})),
+        )
+            .into_response()
+    }
+}
+
 async fn watchdog_overview(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -5223,6 +5277,12 @@ pub const ROUTES: &[(&str, &str, Exposure)] = &[
         "/api/settings/safe-service",
         Exposure::OwnerSigned(owner_signed::Scope::Always),
     ),
+    // DIA-3421: where a Safe's protection wallet is kept changes who can pause the agent.
+    (
+        "POST",
+        "/api/settings/guardian/{machine}",
+        Exposure::OwnerSigned(owner_signed::Scope::Always),
+    ),
     ("GET", "/api/settings/watchdog", Exposure::TokenGated),
     // DIA-3418: only a loosening needs the owner's signature; tightening stays one click.
     (
@@ -5418,6 +5478,12 @@ fn mount(r: Router<AppState>, method: &str, path: &str) -> Router<AppState> {
         ("POST", "/api/settings/safe-service") => r.route(
             path,
             post(safe_service_save)
+                .layer(axum::extract::DefaultBodyLimit::max(8192))
+                .layer(axum::middleware::from_fn(console_no_store)),
+        ),
+        ("POST", "/api/settings/guardian/{machine}") => r.route(
+            path,
+            post(guardian_save)
                 .layer(axum::extract::DefaultBodyLimit::max(8192))
                 .layer(axum::middleware::from_fn(console_no_store)),
         ),

@@ -3439,6 +3439,7 @@ fn every_post_is_owner_signed_unless_listed_as_token_only() {
         "/api/settings/rpcs",
         "/api/settings/safe-service",
         "/api/settings/watchdog",
+        "/api/settings/guardian/{machine}",
         "/api/onboarding/set-aside-wallets",
         "/api/onboarding/funding-plan/approve",
         "/api/self-update",
@@ -3495,6 +3496,130 @@ async fn adding_a_connection_needs_the_owner_once_a_safe_is_set_up() {
             assert!(saved.contains(&fallback), "the added connection was saved");
         }
     }
+}
+
+/// DIA-3421: the protection wallet stays on this computer by default; keeping it on another device
+/// (or bringing it back) is the owner's step once a Safe is set up. A wrong address is refused before
+/// anyone signs, and the recovery backup then holds the agent's key alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn moving_the_protection_wallet_is_the_owners_step_and_the_backup_follows() {
+    let dir = tempfile::tempdir().unwrap();
+    // The agent's key on this computer, no guardian key yet. Its own config file, so the Safe's
+    // config below is the one the page edits.
+    orbit_mcp::keystore_wizard::provision(
+        &dir.path().join("keystore"),
+        orbit_mcp::keystore_wizard::parse_role(Some("operator")).unwrap(),
+        None,
+        &dir.path().join("provision.toml"),
+        1,
+    )
+    .unwrap();
+    let (port, token, _, _) = boot_with_owner_and_config_file(dir.path(), true).await;
+    let client = reqwest::Client::new();
+    let origin = format!("http://127.0.0.1:{port}");
+    let path = "/api/settings/guardian/demo";
+    let config = || std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+    let post = |body: String, proof: Option<String>| {
+        let mut r = client
+            .post(format!("{origin}{path}"))
+            .bearer_auth(token.trim())
+            .header("origin", &origin)
+            .header("content-type", "application/json")
+            .body(body);
+        if let Some(proof) = proof {
+            r = r.header(owner_sign::HEADER, proof);
+        }
+        r.send()
+    };
+    let elsewhere = |a: alloy::primitives::Address| {
+        serde_json::json!({"kept_on": "another_device", "guardian_address": format!("{a:?}")})
+            .to_string()
+    };
+    let before = config();
+    // The Safe itself is refused before anyone signs.
+    let safe = alloy::primitives::Address::with_last_byte(1);
+    let refused = owner_sign::begin(&client, &origin, &token, path, &elsewhere(safe))
+        .await
+        .unwrap_err();
+    assert_eq!(refused["code"], "guardian_is_safe", "{refused}");
+    // The agent's own wallet too.
+    let agent =
+        orbit_mcp::settings::keystore_recorded_address(&dir.path().join("keystore/operator.json"))
+            .unwrap();
+    let refused = owner_sign::begin(&client, &origin, &token, path, &elsewhere(agent))
+        .await
+        .unwrap_err();
+    assert_eq!(refused["code"], "guardian_is_orbits", "{refused}");
+    // The token alone never moves it.
+    let other = alloy::primitives::Address::repeat_byte(0x77);
+    let r = post(elsewhere(other), None).await.unwrap();
+    assert_eq!(r.status(), 403);
+    assert_eq!(
+        r.json::<serde_json::Value>().await.unwrap()["code"],
+        "owner_signature_required"
+    );
+    assert_eq!(config(), before, "nothing was saved");
+    // A stranger's signature doesn't either.
+    let stranger: alloy::signers::local::PrivateKeySigner =
+        "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"
+            .parse()
+            .unwrap();
+    let proof =
+        owner_sign::header_signed_by(&client, &origin, &token, path, &elsewhere(other), &stranger)
+            .await
+            .unwrap();
+    let r = post(elsewhere(other), Some(proof)).await.unwrap();
+    assert_eq!(r.status(), 403);
+    assert_eq!(config(), before, "nothing was saved");
+    // The owner's signature saves it.
+    let r = owner_sign::post_as_owner(&client, &origin, &token, path, &elsewhere(other)).await;
+    assert_eq!(r.status(), 200, "{:?}", r.text().await);
+    let saved: toml::Value = toml::from_str(&config()).unwrap();
+    assert_eq!(
+        saved["safes"]["demo"]["guardian_address"].as_str().unwrap(),
+        other.to_checksum(None)
+    );
+    assert!(!dir.path().join("keystore/guardian.json").exists());
+
+    // The backup of this computer now holds the agent's key alone, and the page accepts it.
+    let proof = owner_sign::header(&client, &origin, &token, "/api/recovery/download", "{}").await;
+    let r = client
+        .post(format!("{origin}/api/recovery/download"))
+        .bearer_auth(token.trim())
+        .header(owner_sign::HEADER, &proof)
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let bundle: serde_json::Value = r.json().await.unwrap();
+    let roles: Vec<&str> = bundle["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles, ["operator"]);
+
+    // Back to this computer: signed again; the line goes and the key is made here.
+    let back = serde_json::json!({"kept_on": "this_computer"}).to_string();
+    let r = post(back.clone(), None).await.unwrap();
+    assert_eq!(r.status(), 403);
+    let r = owner_sign::post_as_owner(&client, &origin, &token, path, &back).await;
+    assert_eq!(r.status(), 200, "{:?}", r.text().await);
+    let saved: toml::Value = toml::from_str(&config()).unwrap();
+    assert!(saved["safes"]["demo"].get("guardian_address").is_none());
+    assert!(dir.path().join("keystore/guardian.json").exists());
+    // Already there: nothing to sign, nothing changes.
+    let unchanged = config();
+    let r = post(back, None).await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.json::<serde_json::Value>().await.unwrap()["changed"],
+        false
+    );
+    assert_eq!(config(), unchanged);
 }
 
 /// DIA-3422 at upgrade: an approval from chat left waiting by an earlier Orbit

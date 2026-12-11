@@ -25,8 +25,8 @@ export async function prepareRecovery(token: string, request: typeof fetch = fet
       keys.some(k => !['operator', 'guardian'].includes(k?.role) ||
         typeof k?.address !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(k.address) ||
         !k?.keystore || typeof k.keystore !== 'object' || Array.isArray(k.keystore) ||
-        typeof k?.passphrase !== 'string' || !k.passphrase.length) ||
-      (keys.some(k => k.role === 'operator') && !keys.some(k => k.role === 'guardian'))) {
+        typeof k?.passphrase !== 'string' || !k.passphrase.length)) {
+    // A protection wallet kept on another device has no key here: the agent's key alone is complete.
     throw new Error('The backup is incomplete. Try again.');
   }
   return { id, bytes };
