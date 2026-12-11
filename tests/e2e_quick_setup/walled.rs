@@ -561,6 +561,7 @@ async fn initial_walled_root_executes_confirmed_native_and_erc20_permissions() {
             &SubscriberIdentity {
                 operator_address: Some(operator.to_checksum(None)),
                 guardian_address: Some(guardian.to_checksum(None)),
+                hyperliquid_signer_address: None,
             },
         )
         .unwrap();
@@ -1222,6 +1223,7 @@ async fn walled_signed_cbeth_morpho_borrow_and_repay() {
         &SubscriberIdentity {
             operator_address: Some(operator.to_checksum(None)),
             guardian_address: None,
+            hyperliquid_signer_address: None,
         },
     )
     .unwrap();

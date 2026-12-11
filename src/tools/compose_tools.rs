@@ -2223,6 +2223,7 @@ impl Service {
             // DIA-3417: Orbit's separate Hyperliquid key. Made here, with no owner step, when the
             // composition carries the Hyperliquid signer step (the owner signs the root that names
             // it); otherwise only an existing key is named.
+            #[cfg(feature = "write")]
             hyperliquid_signer_address: if doc
                 .positions
                 .iter()
@@ -2244,6 +2245,10 @@ impl Service {
             } else {
                 crate::hl_key::key_address(&state_dir).map(|a| a.to_checksum(None))
             },
+            // A read-only build makes no key: it names one only when one exists.
+            #[cfg(not(feature = "write"))]
+            hyperliquid_signer_address: crate::hl_key::key_address(&state_dir)
+                .map(|a| a.to_checksum(None)),
         };
         let gas_confirmation = if let Some(draft) = &gas_draft {
             if draft.skipped {
