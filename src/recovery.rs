@@ -226,7 +226,7 @@ pub fn acknowledge_browser(state: &Path, revision: &str) -> Result<(), String> {
     Ok(())
 }
 
-const SAVE_NOW: &str = "The owner saves the recovery backup on the authenticated owner page or in their own private terminal. In the terminal they run orbit-mcp recovery-export --output <private-file.json>, type the confirmation it asks for, and privately copy or save the file to their password manager. You cannot run it for them: it refuses without a person typing at a terminal. A host private download is another option. The bundle includes encrypted keystores and their passwords, so treat the whole file as secret. Optional --recipient adds encryption; it is not required. Keep contents and bearer URLs out of chat and logs. Confirm saved_by_user only after the owner has actually saved it; creating a file alone is not acknowledgement. Setup never waits for it: ask for it once setup is done. If the user says they will do it later, call defer_recovery_backup for that choice; never call it for them.";
+const SAVE_NOW: &str = "The owner saves the recovery backup on the authenticated owner page (once a Safe is set up, its download asks for the owner's wallet signature) or in their own private terminal. In the terminal they run orbit-mcp recovery-export --output <private-file.json>, type the confirmation it asks for, and privately copy or save the file to their password manager. You cannot run it for them: it refuses without a person typing at a terminal. A host private download is another option. The bundle includes encrypted keystores and their passwords, so treat the whole file as secret. Optional --recipient adds encryption; it is not required. Keep contents and bearer URLs out of chat and logs. Confirm saved_by_user only after the owner has actually saved it; creating a file alone is not acknowledgement. Setup never waits for it: ask for it once setup is done. If the user says they will do it later, call defer_recovery_backup for that choice; never call it for them.";
 
 const SAVED: &str = "The recovery backup is saved; nothing more to ask.";
 const SAVE_IN_WIZARD: &str = "The setup page asks the owner to save the recovery backup and confirms it there. Do not ask for it in chat; relay tell_the_user if the user asks.";
@@ -501,7 +501,7 @@ fn acknowledge_locked(state: &Path, id: &str) -> Result<(), String> {
 pub const EXPORT_WORD: &str = "export";
 
 /// Why a terminal export did not run: no person at an interactive terminal.
-pub const NOT_AT_TERMINAL: &str = "recovery-export writes your agent's keys and their passphrases to a file, so it runs only when you type the confirmation yourself at a terminal. Nothing was written. Run it in your own terminal window (over ssh is fine), or save the backup from your owner page. Your agent cannot run this for you.";
+pub const NOT_AT_TERMINAL: &str = "recovery-export writes your agent's keys and their passphrases to a file, so it runs only when you type the confirmation yourself at a terminal. Nothing was written. Run it in your own terminal window (over ssh is fine), or save the backup from your owner page, which asks for your wallet's signature once your Safe is set up. Your agent cannot run this for you.";
 
 /// Why a terminal export did not run: the answer was not [`EXPORT_WORD`].
 pub const NOT_CONFIRMED: &str = "That wasn't the confirmation, so nothing was written. Run the command again and type the word it asks for.";
