@@ -16,7 +16,7 @@ export interface SignerStatus {
  prepared?:boolean;message?:string;consent_line?:string[];
  order_check?:OrderCheck;
  /** DIA-3417 (Q6): Orbit's main key is still the wallet's Hyperliquid signer; one approval switches it. */
- orbit_signer?:string|null;switch?:{line:string;note?:string};switch_prepared?:string;
+ orbit_signer?:string|null;switch?:{line:string;note?:string};switch_prepared?:string;switch_partial?:string;
 }
 /** DIA-3417: orders on the wallet's Hyperliquid account that Orbit didn't send (words from Orbit). */
 export interface OrderCheck {
@@ -120,6 +120,7 @@ export function HyperliquidSigner({safe,safeAddress,chainId,chainLabel,connected
    </div>}
    {status.state==='registering'&&status.batch&&<>
     {status.switch_prepared&&<p data-switch-prepared>{status.switch_prepared}</p>}
+    {status.switch_partial&&<p role="alert" data-switch-partial>{status.switch_partial}</p>}
     <ol className="op-caption">{status.batch.items.map(item=><li key={item}>{item}</li>)}</ol>
     <p className="op-caption">{status.import_hint} Batch reference <code>{status.batch.safe_tx_hash}</code> · {status.batch.simulation}</p>
     <button type="button" className={downloaded===status.batch.safe_tx_hash?'wz-ghost':'wz-primary'} disabled={busy} onClick={()=>download(status.batch!)}>{downloaded===status.batch.safe_tx_hash?'Download batch again':'Download batch'}</button>

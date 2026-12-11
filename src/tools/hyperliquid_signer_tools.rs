@@ -1670,8 +1670,19 @@ impl Service {
                 name,
             });
         }
-        let calls = route::route_calls(&signers).map_err(err)?;
+        let mut calls = route::route_calls(&signers).map_err(err)?;
         route::verify_route(&calls).map_err(err)?;
+        // DIA-3417 (owner Q6): registering the separate key where Hyperliquid still lists Orbit's
+        // main key is the switch. The key takes the reserved name (replacing that entry); every
+        // other name the main key has is removed in the same batch.
+        let switch = if operator.is_some() && signers.iter().any(|s| Some(s.address) == operator) {
+            crate::hl_key::switch_plan(&listed, cfg.read_operator(self.signer_operator()))
+        } else {
+            crate::hl_key::SwitchPlan::default()
+        };
+        if !switch.removals.is_empty() {
+            calls.extend(route::removal_calls(&switch.removals).map_err(err)?);
+        }
         let artifact = self
             .signer_route_artifact(
                 &args.safe,
@@ -1699,16 +1710,14 @@ impl Service {
         // The plain sentence for Orbit's own signer.
         if signers.iter().any(|s| Some(s.address) == operator) {
             body["owner_sentence"] = json!(route::OPTION_B_SENTENCE);
-            // DIA-3417 (owner Q6): where Orbit's main key is listed under its reserved name, this
-            // one approval is the switch: the separate key takes that name, which Hyperliquid
-            // documents as replacing the entry, so the main key is removed in the same action.
-            let module_operator = cfg.read_operator(self.signer_operator());
-            if listed
-                .iter()
-                .any(|a| Some(a.address) == module_operator && route::is_reserved(&a.name))
-            {
+            // The switch (owner Q6): never claim more than the batch does.
+            if switch.complete() {
                 body["switch_prepared"] = json!(crate::hl_key::SWITCH_PREPARED);
                 body["owner_sentence"] = json!(crate::hl_key::SWITCH_PREPARED);
+            } else if switch.operator_listed {
+                let partial = crate::hl_key::switch_partial(&switch.left);
+                body["switch_partial"] = json!(partial);
+                body["owner_sentence"] = json!(partial);
             }
         }
         body["message"] = json!(

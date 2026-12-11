@@ -100,6 +100,72 @@ pub fn operator_is_agent(operator: Option<Address>, listed: &[ExtraAgent]) -> bo
     operator.is_some_and(|op| listed.iter().any(|a| a.address == op))
 }
 
+#[cfg(feature = "write")]
+/// What the switch batch does about the operator's listings (owner Q6).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SwitchPlan {
+    /// Hyperliquid lists the operator for this Safe: registering the key is the switch.
+    pub operator_listed: bool,
+    /// The names removed in the same batch (approving the zero address under each).
+    pub removals: Vec<String>,
+    /// Names the batch can't remove: the operator stays registered there.
+    pub left: Vec<String>,
+}
+
+#[cfg(feature = "write")]
+impl SwitchPlan {
+    /// The batch removes the operator under every name Hyperliquid lists it.
+    pub fn complete(&self) -> bool {
+        self.operator_listed && self.left.is_empty()
+    }
+}
+
+#[cfg(feature = "write")]
+/// The operator's listings and what the switch batch does with each: the reserved name is taken by
+/// the separate key, which Hyperliquid documents as replacing that entry (a zero-address removal of
+/// the same name in the same batch would race the registration); every other name is removed by
+/// approving the zero address under it; a name that can't be sent stays, and is said.
+pub fn switch_plan(listed: &[ExtraAgent], operator: Option<Address>) -> SwitchPlan {
+    let mut plan = SwitchPlan::default();
+    let Some(op) = operator else {
+        return plan;
+    };
+    for a in listed.iter().filter(|a| a.address == op) {
+        plan.operator_listed = true;
+        if crate::owner::hyperliquid_signer::is_reserved(&a.name) {
+            continue;
+        }
+        let bucket = if crate::owner::hyperliquid_signer::valid_name(&a.name)
+            && !plan
+                .removals
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(&a.name))
+        {
+            &mut plan.removals
+        } else {
+            &mut plan.left
+        };
+        bucket.push(a.name.clone());
+    }
+    plan
+}
+
+#[cfg(feature = "write")]
+/// For the owner: the switch batch leaves the main key registered under some names.
+pub fn switch_partial(left: &[String]) -> String {
+    format!(
+        "This approval registers Orbit's separate key, but Orbit's main key stays registered on your Hyperliquid account under {}. Remove it there on Hyperliquid.",
+        left.iter()
+            .map(|n| if n.is_empty() {
+                "no name".to_string()
+            } else {
+                format!("\"{n}\"")
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
 /// For agents (`health_check`, the signer status): the operator is still the Safe's Hyperliquid
 /// signer, and what switches it.
 pub const LEGACY_OPERATOR_NOTE: &str = "Orbit's main key is also this Safe's Hyperliquid signer. That key can trade the Safe's Hyperliquid account outside the Safe's limits, so a separate key is safer. When the owner wants it, prepare_hyperliquid_signer with Orbit's wallet prepares one Safe approval that registers a separate Hyperliquid key and removes the main key there. Nothing is blocked meanwhile.";
@@ -147,6 +213,34 @@ mod tests {
         assert!(operator_is_agent(op, &only_op));
         assert!(!operator_is_agent(op, &[agent(1)]));
         assert!(!operator_is_agent(None, &only_op));
+    }
+
+    #[cfg(feature = "write")]
+    /// The switch removes the operator under every name it is listed under; a name it can't
+    /// remove is said, and the switch isn't claimed.
+    #[test]
+    fn the_switch_removes_every_name_the_operator_has() {
+        let op = Address::repeat_byte(2);
+        let named = |name: &str| ExtraAgent {
+            address: op,
+            name: name.into(),
+            valid_until_ms: None,
+            expiry_unreadable: false,
+        };
+        let plan = switch_plan(
+            &[named("safe-operator"), named("trader"), agent(9)],
+            Some(op),
+        );
+        assert!(plan.complete());
+        assert_eq!(plan.removals, vec!["trader".to_string()]);
+        let plan = switch_plan(&[named("safe-operator"), named("")], Some(op));
+        assert!(!plan.complete());
+        assert_eq!(plan.left, vec![String::new()]);
+        assert!(switch_partial(&plan.left).contains("stays registered"));
+        assert_eq!(switch_plan(&[agent(9)], Some(op)), SwitchPlan::default());
+        // The status reads the list again: the main key is gone only when no name lists it.
+        assert!(operator_is_agent(Some(op), &[named("trader")]));
+        assert!(!operator_is_agent(Some(op), &[agent(9)]));
     }
 
     /// Made once, never over an existing key, and never wired into `[signer]`.

@@ -28,7 +28,7 @@
 //! the stop on its own key. The watchdog may run on another device without either, and its reads
 //! count realized losses (Q10), which this does not change.
 
-use alloy::primitives::Address;
+use alloy::primitives::{Address, U256};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -129,8 +129,12 @@ pub struct Watch {
     pub dexes: BTreeSet<String>,
     /// The account's recent fills were read once to learn `dexes`.
     pub dexes_seeded: bool,
-    /// Module orders' ids, by execution key.
+    /// Module orders' ids, by execution key: only an order that matches its send exactly.
     pub module_oids: BTreeMap<String, u64>,
+    /// Module sends no order matched (never re-asked): an order with their client id is foreign.
+    pub module_unmatched: BTreeSet<String>,
+    /// Each module send's block time (ms), by execution key: no order before it is the send's.
+    pub send_block_ms: BTreeMap<String, u64>,
     /// The open alert: orders and fills Orbit didn't send. Only the owner clears it.
     pub foreign: Vec<Foreign>,
     /// The alert engaged the stop on Orbit's key (it wasn't on before).
@@ -225,6 +229,12 @@ pub struct ModuleSend {
     pub cloid: u128,
     pub asset: u32,
     pub is_buy: bool,
+    /// Size and limit price as sent (8-decimal wire).
+    pub sz_wire: U256,
+    pub limit_px_wire: U256,
+    /// The HyperEVM block that carried it.
+    pub block: Option<u64>,
+    /// When Orbit recorded it.
     pub at_ms: u64,
 }
 
@@ -244,6 +254,9 @@ pub fn module_sends(rows: &[crate::indexer::store::ExecutionRow]) -> Vec<ModuleS
                 cloid,
                 asset: u32::try_from(order["asset"].as_u64()?).ok()?,
                 is_buy: order["is_buy"].as_bool()?,
+                sz_wire: order["sz_wire"].as_str()?.parse().ok()?,
+                limit_px_wire: order["limit_px_wire"].as_str()?.parse().ok()?,
+                block: r.block,
                 at_ms: u64::try_from(r.ts_unix).ok()?.saturating_mul(1000),
             })
         })
@@ -261,39 +274,128 @@ pub fn spot_coin(asset: u32) -> Option<String> {
     })
 }
 
+#[cfg(feature = "write")]
+/// A spot order Orbit sent without a client id (the HYPE buy and sale): what it was, and the block
+/// time from which Hyperliquid could have placed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpotSend {
+    pub coin: String,
+    pub is_buy: bool,
+    pub sz_wire: U256,
+    pub limit_px_wire: U256,
+    pub from_ms: u64,
+}
+
+#[cfg(feature = "write")]
 /// What Orbit itself sent on this account.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Ours {
     pub oids: BTreeSet<u64>,
-    /// Spot module orders without a client id: (coin, is_buy, sent at ms).
-    pub spot_sends: Vec<(String, bool, u64)>,
+    pub spot_sends: Vec<SpotSend>,
 }
 
-fn row_time(row: &Value, key: &str) -> Option<u64> {
-    row[key].as_u64()
+#[cfg(feature = "write")]
+/// A Hyperliquid decimal string on the 8-decimal wire.
+fn wire(text: Option<&str>) -> Option<U256> {
+    crate::pipeline::core_perp::decimal_wire(text?).ok()
 }
 
-fn row_is_ours(row: &Value, time_key: &str, ours: &Ours, window_ms: u64) -> bool {
-    if row["oid"].as_u64().is_some_and(|o| ours.oids.contains(&o)) {
-        return true;
-    }
-    let (Some(coin), Some(time)) = (row["coin"].as_str(), row_time(row, time_key)) else {
-        return false;
-    };
-    let side_buy = match row["side"].as_str() {
-        Some("B") => true,
-        Some("A") => false,
-        _ => return false,
-    };
+#[cfg(feature = "write")]
+fn side_is(row: &Value, is_buy: bool) -> bool {
+    row["side"].as_str() == Some(if is_buy { "B" } else { "A" })
+}
+
+#[cfg(feature = "write")]
+/// Whether the order `orderStatus` returned for a send's client id is that send: the same market,
+/// side, size and limit price, placed at or after the send's block. Anyone holding the key can
+/// reuse a client id, so the id alone never makes an order Orbit's.
+pub fn order_matches_send(order: &Value, send: &ModuleSend, coin: &str, block_ms: u64) -> bool {
+    order["coin"].as_str() == Some(coin)
+        && side_is(order, send.is_buy)
+        && wire(order["origSz"].as_str()) == Some(send.sz_wire)
+        && wire(order["limitPx"].as_str()) == Some(send.limit_px_wire)
+        && order["timestamp"].as_u64().is_some_and(|t| t >= block_ms)
+}
+
+#[cfg(feature = "write")]
+fn no_client_id(row: &Value) -> bool {
     row["cloid"].as_str().is_none_or(|c| {
         c.strip_prefix("0x")
             .and_then(|h| u128::from_str_radix(h, 16).ok())
             == Some(0)
-    }) && ours.spot_sends.iter().any(|(c, buy, at)| {
-        c == coin && *buy == side_buy && time >= *at && time <= at.saturating_add(window_ms)
     })
 }
 
+#[cfg(feature = "write")]
+/// The one order id each spot send without a client id can claim: its market and side, no client
+/// id, placed from its block to the processing delay after it, an open order of exactly its size
+/// and price, or fills that add up to no more than its size at its price or better. A send that
+/// two order ids fit claims neither: when the match is unclear, the order is foreign.
+fn spot_claims(
+    orders: &[Value],
+    fills: &Value,
+    sends: &[SpotSend],
+    window_ms: u64,
+) -> BTreeSet<u64> {
+    let mut claimed = BTreeSet::new();
+    for send in sends {
+        let within = |t: Option<u64>| {
+            t.is_some_and(|t| t >= send.from_ms && t <= send.from_ms.saturating_add(window_ms))
+        };
+        let fits = |row: &Value| {
+            row["coin"].as_str() == Some(send.coin.as_str())
+                && side_is(row, send.is_buy)
+                && no_client_id(row)
+        };
+        let mut candidates: BTreeSet<u64> = orders
+            .iter()
+            .filter(|o| {
+                fits(o)
+                    && within(o["timestamp"].as_u64())
+                    && wire(o["origSz"].as_str()) == Some(send.sz_wire)
+                    && wire(o["limitPx"].as_str()) == Some(send.limit_px_wire)
+            })
+            .filter_map(|o| o["oid"].as_u64())
+            .collect();
+        let mut by_oid: BTreeMap<u64, Option<U256>> = BTreeMap::new();
+        for f in fills.as_array().into_iter().flatten() {
+            let Some(oid) = f["oid"].as_u64() else {
+                continue;
+            };
+            let priced = wire(f["px"].as_str()).is_some_and(|px| {
+                if send.is_buy {
+                    px <= send.limit_px_wire
+                } else {
+                    px >= send.limit_px_wire
+                }
+            });
+            let ok = fits(f) && within(f["time"].as_u64()) && priced;
+            let entry = by_oid.entry(oid).or_insert(Some(U256::ZERO));
+            *entry = match (ok, *entry, wire(f["sz"].as_str())) {
+                (true, Some(sum), Some(sz)) => sum.checked_add(sz),
+                _ => None,
+            };
+        }
+        candidates.extend(
+            by_oid
+                .into_iter()
+                .filter(|(_, sum)| sum.is_some_and(|s| !s.is_zero() && s <= send.sz_wire))
+                .map(|(oid, _)| oid),
+        );
+        candidates.retain(|o| !claimed.contains(o));
+        if candidates.len() == 1 {
+            claimed.extend(candidates);
+        }
+    }
+    claimed
+}
+
+#[cfg(feature = "write")]
+fn row_time(row: &Value, key: &str) -> Option<u64> {
+    row[key].as_u64()
+}
+
+#[cfg(feature = "write")]
 /// Open orders and fills since `since_ms` that are not Orbit's. A row whose time can't be read is
 /// judged (an unreadable time is not "old"). A liquidation fill is the exchange's, not an order.
 pub fn classify(
@@ -304,9 +406,13 @@ pub fn classify(
     window_ms: u64,
 ) -> Vec<Foreign> {
     let mut out = Vec::new();
+    let mut mine = ours.oids.clone();
+    mine.extend(spot_claims(orders, fills, &ours.spot_sends, window_ms));
     let mut take = |kind: &str, row: &Value, time_key: &str| {
         let time_ms = row_time(row, time_key);
-        if time_ms.is_some_and(|t| t < since_ms) || row_is_ours(row, time_key, ours, window_ms) {
+        if time_ms.is_some_and(|t| t < since_ms)
+            || row["oid"].as_u64().is_some_and(|o| mine.contains(&o))
+        {
             return;
         }
         out.push(Foreign {
@@ -531,10 +637,53 @@ pub fn notice_sentence(count: usize) -> String {
     )
 }
 
+/// The coin Hyperliquid's orders name for `asset`: a spot pair, a default-dex perp from `meta`, or
+/// a HIP-3 perp from `perpDexs` and that dex's `meta` (named `dex:COIN`).
+#[cfg(feature = "write")]
+async fn asset_coin(
+    http: &reqwest::Client,
+    endpoint: &str,
+    asset: u32,
+) -> Result<String, &'static str> {
+    use serde_json::json;
+    if let Some(coin) = spot_coin(asset) {
+        return Ok(coin);
+    }
+    let info = |body: Value| crate::watchdog_hyperliquid::info(http, endpoint, body);
+    let (dex_name, index) = match crate::packages::dex_of_asset(asset) {
+        Some(0) => (String::new(), asset),
+        Some(dex) => {
+            let dexs = info(json!({"type": "perpDexs"}))
+                .await
+                .map_err(|_| "cant_check")?;
+            let name = dexs
+                .get(dex as usize)
+                .and_then(|d| d["name"].as_str())
+                .ok_or("cant_check")?
+                .to_string();
+            (name, (asset - 100_000) % 10_000)
+        }
+        None => return Err("cant_check"),
+    };
+    let meta = info(json!({"type": "meta", "dex": dex_name}))
+        .await
+        .map_err(|_| "cant_check")?;
+    let name = meta["universe"]
+        .get(index as usize)
+        .and_then(|m| m["name"].as_str())
+        .ok_or("cant_check")?;
+    Ok(if dex_name.is_empty() || name.contains(':') {
+        name.to_string()
+    } else {
+        format!("{dex_name}:{name}")
+    })
+}
+
 /// One check of one Safe: read what Hyperliquid shows, judge it against what Orbit sent, and on a
 /// new finding stop Orbit's key (or note it, with "I also trade this account myself").
 #[cfg(feature = "write")]
-pub async fn check(
+#[allow(clippy::too_many_arguments)]
+pub async fn check<B, F>(
     state: &Path,
     store: &std::sync::Mutex<crate::indexer::store::IndexerStore>,
     machine: &str,
@@ -542,7 +691,12 @@ pub async fn check(
     key: Option<Address>,
     operator: Option<Address>,
     now_ms: u64,
-) -> Result<Checked, &'static str> {
+    block_ms: B,
+) -> Result<Checked, &'static str>
+where
+    B: Fn(u64) -> F,
+    F: std::future::Future<Output = Option<u64>>,
+{
     let orbit: Vec<Address> = key.into_iter().chain(operator).collect();
     use serde_json::json;
     let window_s = crate::tools::perp_order::CORE_PROCESSING_DELAY_S;
@@ -607,14 +761,34 @@ pub async fn check(
     let sends = module_sends(&rows);
     let mut ours = Ours::default();
     let mut pending = false;
+    let mut coins: BTreeMap<u32, String> = BTreeMap::new();
     for send in &sends {
-        if send.cloid == 0 {
-            if let Some(coin) = spot_coin(send.asset) {
-                ours.spot_sends.push((coin, send.is_buy, send.at_ms));
-            }
+        if w.module_oids.contains_key(&send.key) || w.module_unmatched.contains(&send.key) {
             continue;
         }
-        if w.module_oids.contains_key(&send.key) {
+        // No order before the send's own block is the send's: its time, read once per send. A
+        // send whose block isn't recorded matches nothing.
+        let Some(block) = send.block else {
+            continue;
+        };
+        let from_ms = match w.send_block_ms.get(&send.key) {
+            Some(t) => *t,
+            None => {
+                let t = block_ms(block).await.ok_or("cant_check")?;
+                w.send_block_ms.insert(send.key.clone(), t);
+                t
+            }
+        };
+        if send.cloid == 0 {
+            if let Some(coin) = spot_coin(send.asset) {
+                ours.spot_sends.push(SpotSend {
+                    coin,
+                    is_buy: send.is_buy,
+                    sz_wire: send.sz_wire,
+                    limit_px_wire: send.limit_px_wire,
+                    from_ms,
+                });
+            }
             continue;
         }
         let status = crate::watchdog_hyperliquid::info(
@@ -624,13 +798,32 @@ pub async fn check(
         )
         .await
         .map_err(|_| "cant_check")?;
-        match status["order"]["order"]["oid"].as_u64() {
-            Some(oid) => {
+        let order = &status["order"]["order"];
+        if order["oid"].as_u64().is_none() {
+            // Not known yet: a send within the processing delay is waited for; after it, the
+            // send matched nothing.
+            if now_ms.saturating_sub(from_ms) <= window_ms {
+                pending = true;
+            } else {
+                w.module_unmatched.insert(send.key.clone());
+            }
+            continue;
+        }
+        let coin = match coins.get(&send.asset) {
+            Some(c) => c.clone(),
+            None => {
+                let c = asset_coin(&http, &endpoint, send.asset).await?;
+                coins.insert(send.asset, c.clone());
+                c
+            }
+        };
+        match order["oid"].as_u64() {
+            Some(oid) if order_matches_send(order, send, &coin, from_ms) => {
                 w.module_oids.insert(send.key.clone(), oid);
             }
-            // Not known yet: a send within the processing delay is waited for.
-            None if now_ms.saturating_sub(send.at_ms) <= window_ms => pending = true,
-            None => {}
+            _ => {
+                w.module_unmatched.insert(send.key.clone());
+            }
         }
     }
     let fills = crate::watchdog_hyperliquid::info(
@@ -694,6 +887,18 @@ pub async fn check(
         .filter(|(k, _)| keys.contains(k))
         .map(|(k, v)| (k.clone(), *v))
         .collect();
+    now.module_unmatched = w
+        .module_unmatched
+        .iter()
+        .filter(|k| keys.contains(k))
+        .cloned()
+        .collect();
+    now.send_block_ms = w
+        .send_block_ms
+        .iter()
+        .filter(|(k, _)| keys.contains(k))
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
     now.last_checked_ms = now_ms;
     if pending && !found.is_empty() {
         now.last_result = "waiting".into();
@@ -725,15 +930,26 @@ pub fn record_cant_check(state: &Path, safe: Address, now_ms: u64) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "write"))]
 mod tests {
     use super::*;
     use serde_json::json;
 
+    /// 0.5 at 30 on the 8-decimal wire.
+    fn spot_send() -> SpotSend {
+        SpotSend {
+            coin: "@107".into(),
+            is_buy: true,
+            sz_wire: U256::from(50_000_000u64),
+            limit_px_wire: U256::from(3_000_000_000u64),
+            from_ms: 5_000,
+        }
+    }
+
     fn ours() -> Ours {
         Ours {
             oids: [7, 8].into(),
-            spot_sends: vec![("@107".into(), true, 5_000)],
+            spot_sends: vec![spot_send()],
         }
     }
 
@@ -780,20 +996,97 @@ mod tests {
         );
     }
 
-    /// A spot order Orbit sent without a client id matches its coin and side, in the moments after
-    /// its send only.
+    /// A spot order Orbit sent without a client id is one order id of its coin and side, placed from
+    /// its block to the processing delay after, at its price or better, adding up to no more than
+    /// its size. Anything else is foreign.
     #[test]
-    fn a_spot_send_without_a_client_id_matches_its_coin_side_and_moment() {
-        let fill = |coin: &str, side: &str, time: u64| json!([{"coin": coin, "oid": 50, "tid": 9, "side": side, "sz": "0.5", "time": time}]);
+    fn a_spot_send_without_a_client_id_claims_one_exact_order() {
+        let fill = |coin: &str, side: &str, time: u64, sz: &str, px: &str| json!([{"coin": coin, "oid": 50, "tid": 9, "side": side, "sz": sz, "px": px, "time": time}]);
         let none = |f: Value| classify(&[], &f, &ours(), 1000, 60_000).is_empty();
-        assert!(none(fill("@107", "B", 6_000)));
-        assert!(!none(fill("@107", "A", 6_000)), "other side");
-        assert!(!none(fill("@108", "B", 6_000)), "other coin");
-        assert!(!none(fill("@107", "B", 4_000)), "before the send");
-        assert!(!none(fill("@107", "B", 70_000)), "after the window");
+        assert!(none(fill("@107", "B", 6_000, "0.5", "29.9")));
+        assert!(!none(fill("@107", "A", 6_000, "0.5", "29.9")), "other side");
+        assert!(!none(fill("@108", "B", 6_000, "0.5", "29.9")), "other coin");
+        assert!(
+            !none(fill("@107", "B", 4_000, "0.5", "29.9")),
+            "before the block"
+        );
+        assert!(
+            !none(fill("@107", "B", 70_000, "0.5", "29.9")),
+            "after the delay"
+        );
+        assert!(
+            !none(fill("@107", "B", 6_000, "0.6", "29.9")),
+            "larger than sent"
+        );
+        assert!(
+            !none(fill("@107", "B", 6_000, "0.5", "30.1")),
+            "worse than its limit"
+        );
+        // Fills of one order add up: over the size sent, the order is foreign.
+        let two = json!([
+            {"coin": "@107", "oid": 50, "tid": 1, "side": "B", "sz": "0.3", "px": "29", "time": 6_000},
+            {"coin": "@107", "oid": 50, "tid": 2, "side": "B", "sz": "0.3", "px": "29", "time": 6_001}
+        ]);
+        assert_eq!(classify(&[], &two, &ours(), 1000, 60_000).len(), 2);
         assert_eq!(spot_coin(10_107).as_deref(), Some("@107"));
         assert_eq!(spot_coin(10_000).as_deref(), Some("PURR/USDC"));
         assert_eq!(spot_coin(3), None);
+    }
+
+    /// Two orders that both fit one send without a client id: the match is unclear, so neither is
+    /// Orbit's.
+    #[test]
+    fn two_orders_fitting_one_send_are_both_foreign() {
+        let fills = json!([
+            {"coin": "@107", "oid": 50, "tid": 1, "side": "B", "sz": "0.5", "px": "29", "time": 6_000},
+            {"coin": "@107", "oid": 51, "tid": 2, "side": "B", "sz": "0.5", "px": "29", "time": 6_000}
+        ]);
+        assert_eq!(classify(&[], &fills, &ours(), 1000, 60_000).len(), 2);
+    }
+
+    fn sent() -> ModuleSend {
+        ModuleSend {
+            key: "k".into(),
+            cloid: 0x10,
+            asset: 3,
+            is_buy: true,
+            sz_wire: U256::from(10_000_000u64),
+            limit_px_wire: U256::from(300_000_000_000u64),
+            block: Some(1),
+            at_ms: 9_000,
+        }
+    }
+
+    /// A client id anyone holding the key can reuse: the order `orderStatus` returns for it is
+    /// Orbit's only when it is the send itself.
+    #[test]
+    fn a_reused_client_id_on_another_order_still_alerts() {
+        let order = |coin: &str, side: &str, sz: &str, px: &str, t: u64| json!({"coin": coin, "side": side, "origSz": sz, "limitPx": px, "timestamp": t, "oid": 70, "cloid": "0x00000000000000000000000000000010"});
+        let m = |o: Value| order_matches_send(&o, &sent(), "BTC", 5_000);
+        assert!(m(order("BTC", "B", "0.1", "3000", 5_000)));
+        assert!(m(order("BTC", "B", "0.10", "3000.0", 6_000)));
+        assert!(!m(order("BTC", "B", "0.2", "3000", 6_000)), "size");
+        assert!(!m(order("BTC", "B", "0.1", "3001", 6_000)), "price");
+        assert!(!m(order("BTC", "A", "0.1", "3000", 6_000)), "side");
+        assert!(!m(order("ETH", "B", "0.1", "3000", 6_000)), "market");
+        assert!(
+            !m(order("BTC", "B", "0.1", "3000", 4_999)),
+            "before the block"
+        );
+        assert!(
+            !m(json!({"coin": "BTC", "side": "B", "origSz": "0.1", "limitPx": "3000"})),
+            "no time"
+        );
+        // Matched or not, a second order with the same client id has its own order id: foreign.
+        let orders = vec![
+            json!({"coin": "BTC", "oid": 7, "cloid": "0x00000000000000000000000000000010", "side": "B", "origSz": "0.1", "timestamp": 6_000}),
+            json!({"coin": "BTC", "oid": 71, "cloid": "0x00000000000000000000000000000010", "side": "B", "origSz": "0.1", "timestamp": 6_000}),
+        ];
+        let found = classify(&orders, &json!([]), &ours(), 1000, 60_000);
+        assert_eq!(
+            found.iter().map(|f| f.oid).collect::<Vec<_>>(),
+            vec![Some(71)]
+        );
     }
 
     #[test]
@@ -929,7 +1222,7 @@ mod tests {
             ts_unix: 100,
             policy_json: None,
         };
-        let order = json!({"core_order": {"order": {"cloid": "0x00000000000000000000000000000011", "asset": 3, "is_buy": true}}});
+        let order = json!({"core_order": {"order": {"cloid": "0x00000000000000000000000000000011", "asset": 3, "is_buy": true, "sz_wire": "10000000", "limit_px_wire": "300000000000"}}});
         let sends = module_sends(&[
             r("a", "success", order.clone()),
             r("b", "reverted", order),
@@ -942,6 +1235,9 @@ mod tests {
                 cloid: 0x11,
                 asset: 3,
                 is_buy: true,
+                sz_wire: U256::from(10_000_000u64),
+                limit_px_wire: U256::from(300_000_000_000u64),
+                block: None,
                 at_ms: 100_000
             }]
         );

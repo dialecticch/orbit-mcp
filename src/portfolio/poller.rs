@@ -779,6 +779,7 @@ pub fn spawn(
             let settings = settings.clone();
             let store = store.clone();
             let signer = signer.clone();
+            let providers = providers.clone();
             async move {
                 loop {
                     let (state, key, safes) = {
@@ -787,6 +788,7 @@ pub fn spawn(
                         let key = crate::hl_key::key_address(&state);
                         #[allow(clippy::type_complexity)]
                         let safes: Vec<(
+                            String,
                             String,
                             alloy::primitives::Address,
                             Option<alloy::primitives::Address>,
@@ -798,17 +800,35 @@ pub fn spawn(
                                     == Some(crate::watchdog_hyperliquid::CHAIN_ID)
                                     && !c.safe.is_zero()
                             })
-                            .map(|(name, c)| (name.clone(), c.safe, signer.read_operator(c)))
+                            .map(|(name, c)| {
+                                (
+                                    name.clone(),
+                                    c.chain.clone(),
+                                    c.safe,
+                                    signer.read_operator(c),
+                                )
+                            })
                             .collect();
                         (state, key, safes)
                     };
-                    for (machine, safe, operator) in safes {
+                    for (machine, chain, safe, operator) in safes {
                         if key.is_none() && operator.is_none() {
                             continue;
                         }
                         let now_ms = u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0);
+                        // A module send's block time, read once per send (the monitor keeps it).
+                        let provider = providers.read().unwrap().get(&chain).ok().cloned();
+                        let block_ms = |number: u64| {
+                            let provider = provider.clone();
+                            async move {
+                                use alloy::providers::Provider;
+                                let block =
+                                    provider?.get_block_by_number(number.into()).await.ok()??;
+                                block.header.timestamp.checked_mul(1000)
+                            }
+                        };
                         match crate::hl_monitor::check(
-                            &state, &store, &machine, safe, key, operator, now_ms,
+                            &state, &store, &machine, safe, key, operator, now_ms, block_ms,
                         )
                         .await
                         {
