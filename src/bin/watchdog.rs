@@ -4059,6 +4059,8 @@ async fn hyperliquid_phase(
     for (name, m, watch, alerts) in futures::future::join_all(jobs).await {
         for (event, words) in &alerts {
             tracing::warn!(machine = %name, "{words}");
+            // Returns at once: `post_webhook` sends in its own spawned task, so a
+            // slow webhook never lengthens this phase or the cycle.
             alert(cfg, &name, event, words).await;
         }
         let Some(st) = states.get_mut(&name) else {
@@ -9454,6 +9456,85 @@ mod manage_measurement_tests {
         );
         assert!(s.note.starts_with(hl::CANT_CHECK), "{}", s.note);
         assert!(!s.readable, "never clean");
+        held.abort();
+    }
+
+    /// A webhook that never answers doesn't lengthen the Hyperliquid phase, so
+    /// the next on-chain poll is not pushed back: each alert is sent in its own
+    /// task. Three HyperEVM Safes each raise "can't check" here; sent one after
+    /// another against the 10 s webhook bound they would take 30 s.
+    #[tokio::test]
+    async fn a_slow_webhook_never_delays_the_next_poll() {
+        use orbit_mcp::watchdog_hyperliquid as hl;
+        let mut h = harness(&[step(0, SIZE, 0)], true, None).await;
+        h.cfg.poll_interval_s = 2;
+        // A webhook host that accepts and never answers.
+        let hook = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        h.cfg.webhook_url = Some(format!("http://{}/hook", hook.local_addr().unwrap()));
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let held = tokio::spawn({
+            let hits = hits.clone();
+            async move {
+                let mut open = Vec::new();
+                loop {
+                    if let Ok((socket, _)) = hook.accept().await {
+                        hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        open.push(socket);
+                    }
+                }
+            }
+        });
+        // No Hyperliquid API and no HyperEVM connection: every read fails fast.
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_url = format!("http://{}", dead.local_addr().unwrap());
+        drop(dead);
+        h.cfg.rpc_urls.insert(
+            "hyperevm".into(),
+            serde_json::from_value(serde_json::json!(dead_url.clone())).unwrap(),
+        );
+        let mut states = BTreeMap::new();
+        for i in 0..3u8 {
+            let name = format!("hl-{i}");
+            h.cfg.machines.insert(
+                name.clone(),
+                MachineEntry {
+                    chain: "hyperevm".into(),
+                    safe: Address::repeat_byte(0x30 + i),
+                    module: Address::repeat_byte(0x40 + i),
+                },
+            );
+            let (_, mut st) = super::checkpoint_tests::fixture();
+            st.acct_ccy = hl::HYPEREVM_USDC;
+            states.insert(name, st);
+        }
+        let interval = std::time::Duration::from_secs(h.cfg.poll_interval_s);
+        let spent = hyperliquid_phase(
+            &h.cfg,
+            h.dir.path(),
+            h.scope.guardian,
+            &mut states,
+            &format!("{dead_url}/info"),
+            interval,
+        )
+        .await;
+        assert!(
+            states.values().all(|st| st.hl.unreadable),
+            "each Safe raised its alert"
+        );
+        assert!(spent < interval, "the phase took {spent:?}");
+        // The alerts did go out (each reached the stalled host) while the
+        // phase had already returned.
+        let wait = std::time::Instant::now();
+        while hits.load(std::sync::atomic::Ordering::SeqCst) < 3
+            && wait.elapsed() < std::time::Duration::from_secs(5)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+        // The next on-chain poll starts within one interval of the last.
+        let started = std::time::Instant::now();
+        let _ = h.poll().await;
+        assert!(started.elapsed() < interval, "{:?}", started.elapsed());
         held.abort();
     }
 
