@@ -368,7 +368,11 @@ ARGUMENTS  `--key value`, or `--key=value`. A bare `--flag` is `true`.
 
 OUTPUT     the tool's own JSON on stdout. A REFUSAL is not a malfunction: the
            server's own message goes to stderr and the exit code is non-zero,
-           so a script can branch on it.";
+           so a script can branch on it.
+
+TERMINAL   a tool that signs, sends or makes keys runs from the shell only
+           when a person is at the terminal. Anywhere else it does nothing and
+           exits 2: agents and scripts call it through the MCP connection.";
 
 pub const INIT_HELP: &str = "\
 USAGE  orbit-mcp init [--force]
@@ -794,6 +798,9 @@ USAGE
                                   it cannot be simulated or executed from a second
                                   invocation. Swap from an MCP host session, where one
                                   process spans quote, simulate and execute.
+                                  A tool that signs, sends or makes keys runs here only
+                                  when a person is at the terminal; agents and scripts
+                                  call it through the MCP connection.
   orbit-mcp                       run the MCP server on stdio (what an MCP host launches)
   orbit-mcp --dev                 run with dev-mode relaxations (fork targets, severity override)
   orbit-mcp init [--force]        write a minimal VALID config.toml (0600, at the one

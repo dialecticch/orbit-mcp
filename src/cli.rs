@@ -1296,6 +1296,49 @@ const SIGNING_TOOLS: &[&str] = &[
     "run_quick_setup",
 ];
 
+/// Whether a person can be at this process's terminal: stdin and stdout are
+/// both a terminal. The one test for "a person at a terminal", shared by
+/// `recovery::confirm_at_terminal` (DIA-3416) and the shell gate on signing
+/// and key tools ([`shell_refusal`], DIA-3420). It lives here because the
+/// read-only build has the shell but not `recovery`. Friction, not isolation:
+/// a program can allocate a pseudo-terminal.
+pub fn at_terminal(stdin_is_tty: bool, stdout_is_tty: bool) -> bool {
+    stdin_is_tty && stdout_is_tty
+}
+
+/// DIA-3420: tools that make keys. With every `Broadcast` tool in
+/// `tools::annotations::EFFECTS`, a one-shot shell call runs them only at a
+/// person's terminal.
+pub const KEY_CUSTODY_TOOLS: &[&str] = &["create_operator_keystore"];
+
+/// DIA-3420: whether `orbit-mcp <tool>` from a shell needs a person at a
+/// terminal: every tool whose effect is `Broadcast` (signs, sends, or hands
+/// something to a service that will), plus [`KEY_CUSTODY_TOOLS`]. `EFFECTS`
+/// is the single source of truth.
+pub fn needs_terminal(tool: &str) -> bool {
+    use crate::tools::annotations::{EFFECTS, Effect};
+    KEY_CUSTODY_TOOLS.contains(&tool)
+        || EFFECTS
+            .iter()
+            .any(|(name, effect)| *name == tool && *effect == Effect::Broadcast)
+}
+
+/// DIA-3420: why `orbit-mcp <tool>` from a shell refuses, if it does. An MCP
+/// host can ask the user before each tool call; a shell call skips that, so a
+/// tool that signs, sends or makes keys runs only with a person at the
+/// terminal ([`at_terminal`], the same test `recovery-export` uses).
+/// This is friction, not a boundary: a program can fake a terminal. The
+/// owner's signatures and the on-chain limits are the boundaries.
+pub fn shell_refusal(tool: &str, attended: bool) -> Option<String> {
+    (!attended && needs_terminal(tool)).then(|| {
+        format!(
+            "{tool} signs, sends or makes keys, so from a shell it runs only at a person's \
+             terminal. Nothing was done. Call {tool} through your MCP connection instead, or ask \
+             the owner to run `orbit-mcp {tool}` in their own terminal."
+        )
+    })
+}
+
 /// Why `orbit-mcp quick-setup` refuses when another process holds `kit.lock`.
 /// Names the holder; leave `owner-serve` / an MCP host up and run there.
 #[cfg(feature = "write")]
@@ -1779,6 +1822,20 @@ pub async fn try_run(argv: &[String]) -> Option<i32> {
     } else {
         return None;
     };
+
+    // DIA-3420: before anything is read or written, a tool that signs, sends
+    // or makes keys needs a person at the terminal.
+    {
+        use std::io::IsTerminal as _;
+        let attended = at_terminal(
+            std::io::stdin().is_terminal(),
+            std::io::stdout().is_terminal(),
+        );
+        if let Some(why) = shell_refusal(tool, attended) {
+            eprintln!("orbit-mcp: {why}");
+            return Some(2);
+        }
+    }
 
     let args = match parse_tool_args(tool, rest) {
         Ok(a) => a,
@@ -2534,6 +2591,79 @@ mod choose_chains_tests {
         let got = choose_chains(&probes, &mut answers(&["", "mainnet"])).unwrap();
         assert_eq!(got, vec![pick("mainnet")]);
         assert!(choose_chains(&probes, &mut answers(&[])).is_none());
+    }
+}
+
+#[cfg(test)]
+mod shell_dispatch_tests {
+    use super::*;
+
+    /// DIA-3420: from a shell with no person at the terminal, every tool that
+    /// signs or sends (the `Broadcast` class) and every key tool refuses and
+    /// names the MCP path; every other tool runs. At a terminal, all run.
+    #[test]
+    fn signing_and_key_tools_refuse_an_unattended_shell_and_others_do_not() {
+        use crate::tools::annotations::{EFFECTS, Effect};
+        let mut refused = 0;
+        for (tool, effect) in EFFECTS {
+            let why = shell_refusal(tool, false);
+            if *effect == Effect::Broadcast || KEY_CUSTODY_TOOLS.contains(tool) {
+                let why = why.unwrap_or_else(|| panic!("{tool} must refuse an unattended shell"));
+                assert!(why.contains("MCP connection"), "{why}");
+                assert!(why.contains("Nothing was done"), "{why}");
+                assert!(why.contains("their own terminal"), "{why}");
+                refused += 1;
+            } else {
+                assert!(why.is_none(), "{tool} is not a signing tool: {why:?}");
+            }
+            assert!(
+                shell_refusal(tool, true).is_none(),
+                "{tool} at a terminal runs"
+            );
+        }
+        assert!(refused > 10, "the Broadcast class is not empty: {refused}");
+        for t in [
+            "execute_action",
+            "run_quick_setup",
+            "create_operator_keystore",
+        ] {
+            assert!(shell_refusal(t, false).is_some(), "{t}");
+        }
+        for t in ["health_check", "get_portfolio", "record_rpc_profile"] {
+            assert!(shell_refusal(t, false).is_none(), "{t}");
+        }
+    }
+
+    /// Every key tool is a real tool with an `EFFECTS` row, so a rename
+    /// cannot slip it out of the gate.
+    #[test]
+    fn every_key_custody_tool_is_classified() {
+        use crate::tools::annotations::EFFECTS;
+        for t in KEY_CUSTODY_TOOLS {
+            assert!(
+                EFFECTS.iter().any(|(n, _)| n == t),
+                "{t} has no EFFECTS row"
+            );
+        }
+    }
+
+    /// The gate is the same "person at a terminal" test `recovery-export`
+    /// uses: both streams must be a terminal.
+    #[test]
+    fn one_terminal_stream_is_not_enough() {
+        for (stdin, stdout) in [(true, false), (false, true), (false, false)] {
+            let at = at_terminal(stdin, stdout);
+            assert!(!at);
+            assert!(shell_refusal("execute_action", at).is_some());
+        }
+        assert!(shell_refusal("execute_action", at_terminal(true, true)).is_none());
+    }
+
+    /// `orbit-mcp call --help` says so before anyone meets the refusal.
+    #[test]
+    fn the_call_help_names_the_terminal_rule() {
+        assert!(crate::host_ops::CALL_HELP.contains("person is at the terminal"));
+        assert!(crate::host_ops::CALL_HELP.contains("MCP connection"));
     }
 }
 

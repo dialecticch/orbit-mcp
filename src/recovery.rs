@@ -517,7 +517,7 @@ pub fn confirm_at_terminal(
     output: &Path,
     ask: impl FnOnce(&str) -> std::io::Result<String>,
 ) -> Result<(), &'static str> {
-    if !(stdin_is_tty && stdout_is_tty) {
+    if !crate::cli::at_terminal(stdin_is_tty, stdout_is_tty) {
         return Err(NOT_AT_TERMINAL);
     }
     let prompt = format!(

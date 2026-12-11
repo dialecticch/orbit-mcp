@@ -19,6 +19,76 @@ use orbit_mcp::{
 };
 alloy::sol! { interface WalledAdmin { function setAllowedInstrRoot(bytes32 root) external; } }
 
+/// One tool call over MCP stdio against the built binary, the way the agent's
+/// host makes it (DIA-3420: a shell call to a signing tool needs a person at
+/// the terminal). The tool's JSON, or its refusal.
+fn mcp_call(
+    envs: &[(&str, &std::ffi::OsStr)],
+    tool: &str,
+    arguments: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    use std::io::{BufRead as _, Write as _};
+    use std::process::Stdio;
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_orbit-mcp"));
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            let Ok(line) = line else { return };
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
+                && tx.send(v).is_err()
+            {
+                return;
+            }
+        }
+    });
+    for frame in [
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2024-11-05", "capabilities": {},
+            "clientInfo": {"name": "walled", "version": "0"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments}}),
+    ] {
+        writeln!(stdin, "{frame}").map_err(|e| e.to_string())?;
+    }
+    stdin.flush().map_err(|e| e.to_string())?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    let answer = loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+            Ok(v) if v["id"] == 2 => break Ok(v),
+            Ok(_) => continue,
+            Err(_) => break Err(format!("{tool}: no MCP answer within 300 s")),
+        }
+    };
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    let answer = answer?;
+    if let Some(error) = answer.get("error") {
+        return Err(error.to_string());
+    }
+    let text = answer["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let value = serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text));
+    if answer["result"]["isError"] == true {
+        return Err(value.to_string());
+    }
+    Ok(value)
+}
+
 fn fresh_fork(chain: &str, upstream: String) -> alloy::node_bindings::AnvilInstance {
     let anvil = if chain == "base" {
         // Match the product's Base backend: native B20 tokens expose a 0xef
@@ -653,15 +723,20 @@ probe = "off"
         );
         orbit_mcp::perms::write_private(&config_dir.join("config.toml"), config.as_bytes())
             .unwrap();
+        // Over MCP stdio, as the agent's host calls it: a shell call to a
+        // signing tool needs a person at the terminal (DIA-3420).
+        let (home, xdg) = (temp.path().join("home"), temp.path().join("config"));
         let run = |tool: &str| {
-            std::process::Command::new(env!("CARGO_BIN_EXE_orbit-mcp"))
-                .args([tool, "--safe", "fixture"])
-                .env("HOME", temp.path().join("home"))
-                .env("XDG_CONFIG_HOME", temp.path().join("config"))
-                .env("ORBIT_STATE_DIR", &state)
-                .env("ORBIT_TX_SERVICE_URL", "http://127.0.0.1:1")
-                .output()
-                .unwrap()
+            mcp_call(
+                &[
+                    ("HOME", home.as_os_str()),
+                    ("XDG_CONFIG_HOME", xdg.as_os_str()),
+                    ("ORBIT_STATE_DIR", state.as_os_str()),
+                    ("ORBIT_TX_SERVICE_URL", "http://127.0.0.1:1".as_ref()),
+                ],
+                tool,
+                json!({"safe": "fixture"}),
+            )
         };
         assert_eq!(reader.get_balance(guardian).await.unwrap(), U256::ZERO);
         let funded = run("fund_guardian");
@@ -672,12 +747,7 @@ probe = "off"
             "native funding diagnostic: {}",
             json!({"chain":chain,"guardian_balance":reader.get_balance(guardian).await.unwrap().to_string(),"guardian_wrapped":IERC20::new(wrapped,&reader).balanceOf(guardian).call().await.unwrap().to_string(),"safe_wrapped":IERC20::new(wrapped,&reader).balanceOf(safe).call().await.unwrap().to_string(),"gas_price":reader.get_gas_price().await.unwrap(),"floor":orbit_mcp::setup::gas_floor_wei(orbit_mcp::setup::GasRole::Guardian,reader.get_gas_price().await.unwrap()).to_string()})
         );
-        assert!(
-            funded.status.success(),
-            "{}",
-            String::from_utf8_lossy(&funded.stderr)
-        );
-        let result: serde_json::Value = serde_json::from_slice(&funded.stdout).unwrap();
+        let result = funded.unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(result["token"], "native", "{result}");
         assert_eq!(result["watchdog"]["status"], "healthy", "{result}");
         assert_eq!(
@@ -691,11 +761,9 @@ probe = "off"
         let native = reader.get_balance(guardian).await.unwrap();
         assert!(native > U256::ZERO);
         let again = run("fund_guardian");
-        assert!(
-            again.status.success(),
-            "{}",
-            String::from_utf8_lossy(&again.stderr)
-        );
+        if let Err(e) = again {
+            panic!("{e}");
+        }
         assert_eq!(reader.get_balance(guardian).await.unwrap(), native);
         assert_eq!(
             IMakinaXModule::new(module, &reader)

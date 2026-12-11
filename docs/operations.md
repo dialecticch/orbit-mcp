@@ -250,6 +250,18 @@ Full reasoning in `docs/mandate.md`; the operational summary:
 | **Owner token** (bearer, `~/.orbit/owner-token`) | same machine, readable by any process of the same OS user, the agent included | the owner page: review approvals/objections, loss-breaker reset, recovery backup download (operator and guardian keystores with their passphrases), funding/spending plan approval, network and Safe-service settings, setting a wallet aside | an agent with shell access can read it and take any of these actions. The on-chain limits the owner signed still hold. This tier guards against *misjudgment*, not malice |
 | **Safe-owner EIP-191 signature** | the human's wallet (ideally another device) | mandate ACTIVATION + every Safe transaction (root rotation, operators, feeds, swappers) | the security rail — the host never holds this key |
 
+The MCP host's per-tool approval prompt is a convenience, not a security gate:
+the host and its shell run as the same OS user, so Orbit cannot tell them
+apart. Since 0.1.16 (DIA-3420), `orbit-mcp <tool>` from a shell refuses every
+tool that signs, sends or makes keys (the `Broadcast` class in
+`src/tools/annotations.rs`, plus `create_operator_keystore`) unless stdin and
+stdout are both a terminal. It does nothing, exits 2, and tells the caller to
+use the MCP connection or to ask the owner to run it in their own terminal.
+Read and local tools still run from the shell. A program can fake a terminal,
+so this is friction, not isolation; the boundaries are the on-chain limits and
+the owner's signatures. Running Orbit as its own OS user is tracked in
+DIA-3419.
+
 `owner-serve` prints one URL to the server's **stderr** at startup, for the
 human operator, and **which one depends on what is waiting**:
 

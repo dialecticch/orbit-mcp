@@ -54,9 +54,9 @@ fn seed_started_hyperevm(root: &Path) {
         .unwrap();
 }
 
-fn run(root: &Path, capabilities: Option<&str>, args: &[&str]) -> Output {
-    // These walks cover the steps after the private-beta access code, so the
-    // install already has one recorded.
+/// These walks cover the steps after the private-beta access code and the
+/// Terms, so the install already has both recorded.
+fn seed_access_and_terms(root: &Path) {
     let code = root.join("state/access-code.json");
     if !code.exists() {
         std::fs::create_dir_all(root.join("state")).unwrap();
@@ -78,6 +78,10 @@ fn run(root: &Path, capabilities: Option<&str>, args: &[&str]) -> Output {
         )
         .unwrap();
     }
+}
+
+fn run(root: &Path, capabilities: Option<&str>, args: &[&str]) -> Output {
+    seed_access_and_terms(root);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_orbit-mcp"));
     cmd.args(args)
         .env("HOME", root.join("home"))
@@ -88,6 +92,71 @@ fn run(root: &Path, capabilities: Option<&str>, args: &[&str]) -> Output {
         cmd.env("ORBIT_ONBOARDING_CAPABILITIES", capabilities);
     }
     cmd.output().unwrap()
+}
+
+/// One tool call over MCP stdio against the built binary, the way an MCP host
+/// makes it: start the server, initialize, call, stop. Returns the tool's JSON.
+fn mcp_call(
+    root: &Path,
+    capabilities: Option<&str>,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    use std::io::{BufRead as _, Write as _};
+    use std::process::Stdio;
+    seed_access_and_terms(root);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_orbit-mcp"));
+    cmd.env("HOME", root.join("home"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("ORBIT_STATE_DIR", root.join("state"))
+        .env_remove("ORBIT_ONBOARDING_CAPABILITIES")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(capabilities) = capabilities {
+        cmd.env("ORBIT_ONBOARDING_CAPABILITIES", capabilities);
+    }
+    let mut child = cmd.spawn().expect("orbit-mcp starts as an MCP server");
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            let Ok(line) = line else { return };
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
+                && tx.send(v).is_err()
+            {
+                return;
+            }
+        }
+    });
+    for frame in [
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2024-11-05", "capabilities": {},
+            "clientInfo": {"name": "onboarding-vm", "version": "0"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments}}),
+    ] {
+        writeln!(stdin, "{frame}").unwrap();
+    }
+    stdin.flush().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let answer = loop {
+        let v = rx
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .unwrap_or_else(|_| panic!("{tool}: no MCP answer within 120 s"));
+        if v["id"] == 2 {
+            break v;
+        }
+    };
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(answer.get("error").is_none(), "{tool}: {answer}");
+    assert_ne!(answer["result"]["isError"], true, "{tool}: {answer}");
+    let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+    serde_json::from_str(text).unwrap_or_else(|_| panic!("{tool}: not JSON: {text}"))
 }
 
 fn json(out: Output) -> serde_json::Value {
@@ -211,11 +280,23 @@ fn managed_chat_backup_allows_private_terminal_and_requires_real_acknowledgement
     let root = tempfile::tempdir().unwrap();
     fixture(root.path());
     let state = root.path().join("state");
-    let created = json(run(
+    // DIA-3420: a shell with no person at the terminal (the agent's) cannot
+    // make keys: it exits 2 and nothing is written.
+    let refused = run(root.path(), Some(MANAGED), &["create_operator_keystore"]);
+    assert_eq!(refused.status.code(), Some(2));
+    let why = String::from_utf8_lossy(&refused.stderr);
+    assert!(why.contains("MCP connection"), "{why}");
+    assert!(why.contains("Nothing was done"), "{why}");
+    assert!(!state.join("keystore").exists(), "no key was made");
+    // The same tool over MCP stdio, as the agent's host calls it, runs: the
+    // gate is shell-only.
+    let created = mcp_call(
         root.path(),
         Some(MANAGED),
-        &["create_operator_keystore"],
-    ));
+        "create_operator_keystore",
+        serde_json::json!({}),
+    );
+    assert!(state.join("keystore").exists(), "the MCP call made the key");
     assert_eq!(
         created["recovery_backup"]["delivery"],
         "private_browser_or_terminal"
