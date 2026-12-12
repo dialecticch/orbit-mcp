@@ -3904,6 +3904,7 @@ async fn proposal_reject(
 async fn breaker_reset(
     State(state): State<AppState>,
     Path(machine): Path<String>,
+    gate: Option<axum::Extension<owner_signed::Gate>>,
     headers: HeaderMap,
 ) -> axum::response::Response {
     require_auth!(state, headers);
@@ -3916,7 +3917,33 @@ async fn breaker_reset(
             .into_response();
     }
     let now = chrono::Utc::now().timestamp();
-    match crate::pipeline::breaker::owner_reset(&ctx.indexer, &machine, now) {
+    // M1: with a signature, exactly what the owner was shown and signed, under the clear's one
+    // lock; a hold that lands later stays. Without an owner wallet yet, the token's reset.
+    let cleared = match gate.map(|axum::Extension(g)| g) {
+        Some(owner_signed::Gate::Signed { facts }) => {
+            match crate::pipeline::breaker::owner_reset_as_signed(
+                &ctx.indexer,
+                &machine,
+                &facts,
+                now,
+            ) {
+                Ok(false) => {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({
+                            "reset": false,
+                            "code": "confirmation_changed",
+                            "error": owner_signed::words::CHANGED,
+                        })),
+                    )
+                        .into_response();
+                }
+                other => other,
+            }
+        }
+        _ => crate::pipeline::breaker::owner_reset(&ctx.indexer, &machine, now),
+    };
+    match cleared {
         Ok(true) => {
             ctx.audit.record(
                 "owner_endpoint",

@@ -484,6 +484,51 @@ async fn the_clear_compares_and_clears_in_one_step() {
     );
 }
 
+/// M1: the page's reset clears exactly what the owner signed. A hold that lands after the
+/// signature refuses the reset and stays; the signed set clears once signed again.
+#[tokio::test]
+async fn the_page_reset_clears_only_what_was_signed() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = signed_service(dir.path()).await;
+    let ctx = svc.pipeline();
+    ctx.indexer
+        .lock()
+        .unwrap()
+        .insert_breaker_trip("north", 100, "loss", "{}", true)
+        .unwrap();
+    ctx.indexer
+        .lock()
+        .unwrap()
+        .insert_bleed_observation(&hold("a1", "p1", 10))
+        .unwrap();
+    let shown = crate::pipeline::breaker::reset_facts(&ctx.indexer, "north").unwrap();
+    let signed = crate::tools::owner_chat_steps::breaker_reset_ask("north", &shown).facts;
+    ctx.indexer
+        .lock()
+        .unwrap()
+        .insert_bleed_observation(&hold("a2", "p2", 11))
+        .unwrap();
+    let now = chrono::Utc::now().timestamp();
+    assert!(
+        !crate::pipeline::breaker::owner_reset_as_signed(&ctx.indexer, "north", &signed, now)
+            .unwrap()
+    );
+    assert!(trip_open(&svc));
+    let left = crate::pipeline::breaker::reset_facts(&ctx.indexer, "north").unwrap();
+    assert_eq!(left.holds.len(), 2, "the later hold stays, nothing cleared");
+    let signed_again = crate::tools::owner_chat_steps::breaker_reset_ask("north", &left).facts;
+    assert!(
+        crate::pipeline::breaker::owner_reset_as_signed(&ctx.indexer, "north", &signed_again, now)
+            .unwrap()
+    );
+    assert!(!trip_open(&svc));
+    assert!(
+        crate::pipeline::breaker::reset_facts(&ctx.indexer, "north")
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// The agent's own wallet never counts, even where it is an owner of the
 /// Safe.
 #[tokio::test]
