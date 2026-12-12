@@ -14,7 +14,9 @@
 //!
 //! Realized losses count toward the owner's window loss limit and pause the
 //! module the same way as on-chain losses (owner decision, 11 Dec), when the
-//! Safe keeps its accounts in HyperEVM USDC ([`breaker_observations`]). Each
+//! Safe keeps its accounts in HyperEVM USDC or the oracle's US-dollar reference
+//! (address(0), Orbit's setup default; USDC counted as dollars)
+//! ([`breaker_observations`]). Each
 //! counts once: by fill or funding id, after the saved cursors.
 //!
 //! Reads are Hyperliquid Info reads (rate-limit weight, no paid RPC) at most
@@ -37,11 +39,11 @@ pub const READ_EVERY_S: i64 = 60;
 pub const ACCOUNT_EVERY_S: i64 = 300;
 
 /// HyperEVM USDC. Hyperliquid losses map one to one into the Safe's
-/// accounting currency only when it is this token.
+/// accounting currency when it is this token, or the oracle's US-dollar reference
+/// ([`counted_decimals`]).
 pub const HYPEREVM_USDC: Address =
     alloy::primitives::address!("b88339cb7199b77e23db6e890353e22632ba630f");
 /// That token's decimals (native USDC).
-#[cfg(feature = "write")]
 const HYPEREVM_USDC_DECIMALS: u32 = 6;
 
 /// Hyperliquid's own page sizes: a full page means more may follow.
@@ -789,27 +791,42 @@ pub fn retain_window(w: &mut Watch, now: i64, window_s: i64) {
     w.losses.retain(|l| l.ts_unix > now - window_s - 60);
 }
 
-/// 8 decimals to HyperEVM USDC's raw units, rounded up (a loss is never
-/// shown smaller than it is).
-#[cfg(feature = "write")]
-fn usdc_raw(e8: U256) -> U256 {
-    let div = U256::from(10u64).pow(U256::from(E8 - HYPEREVM_USDC_DECIMALS));
-    e8.div_ceil(div)
+/// The decimals a USDC-quoted loss is counted in, for an accounting currency that counts it: HyperEVM
+/// USDC (one to one), or the oracle's US-dollar reference, address(0) (USDC taken as one dollar, the
+/// same assumption the reference makes; owner decision Q10). Any other currency: `None` (shown and
+/// alerted only; no conversion is invented).
+pub fn counted_decimals(acct_ccy: Address) -> Option<u32> {
+    if acct_ccy == HYPEREVM_USDC {
+        Some(HYPEREVM_USDC_DECIMALS)
+    } else if acct_ccy.is_zero() {
+        Some(u32::from(crate::portfolio::ORACLE_REFERENCE_DECIMALS))
+    } else {
+        None
+    }
 }
 
-/// The losses as breaker observations: when the Safe keeps its accounts in
-/// HyperEVM USDC, every loss quoted in USDC, one to one; never a strike (no
-/// per-action allowance), so they add up toward the owner's window loss limit
-/// with the on-chain ones and nothing else. Another accounting currency: none
-/// (alert only; no conversion is invented).
+/// 8 decimals to `decimals` raw units, rounded up (a loss is never counted smaller than it is).
+#[cfg(feature = "write")]
+fn raw_in(e8: U256, decimals: u32) -> U256 {
+    if decimals >= E8 {
+        e8 * U256::from(10u64).pow(U256::from(decimals - E8))
+    } else {
+        e8.div_ceil(U256::from(10u64).pow(U256::from(E8 - decimals)))
+    }
+}
+
+/// The losses as breaker observations: when the Safe's accounting currency counts them
+/// ([`counted_decimals`]), every loss quoted in USDC, one to one in its raw units; never a strike
+/// (no per-action allowance), so they add up toward the owner's window loss limit with the on-chain
+/// ones and nothing else. Another accounting currency: none (alert only).
 #[cfg(feature = "write")]
 pub fn breaker_observations(
     w: &Watch,
     acct_ccy: Address,
 ) -> Vec<crate::policy::bleed::Observation> {
-    if acct_ccy != HYPEREVM_USDC {
+    let Some(decimals) = counted_decimals(acct_ccy) else {
         return Vec::new();
-    }
+    };
     w.losses
         .iter()
         .filter(|l| l.in_usdc)
@@ -817,7 +834,7 @@ pub fn breaker_observations(
             ts_unix: l.ts_unix,
             ref_id: l.ref_id.clone(),
             kind: l.kind.clone(),
-            realized_loss_raw: usdc_raw(l.amount_e8),
+            realized_loss_raw: raw_in(l.amount_e8, decimals),
             max_allowed_loss_raw: U256::ZERO,
         })
         .collect()
@@ -841,7 +858,7 @@ pub fn window_loss(w: &Watch, now: i64, window_s: i64) -> (U256, bool) {
 /// What the owner is told about the account: one plain sentence per fact.
 pub fn status(w: &Watch, acct_ccy: Address, now: i64, window_s: i64) -> Status {
     let (total, other) = window_loss(w, now, window_s);
-    let counted = acct_ccy == HYPEREVM_USDC;
+    let counted = counted_decimals(acct_ccy).is_some();
     let mut words: Vec<String> = Vec::new();
     if w.unreadable {
         words.push(CANT_CHECK.into());

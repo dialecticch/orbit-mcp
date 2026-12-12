@@ -431,3 +431,43 @@ fn a_timed_out_read_adds_nothing_to_the_breaker() {
     assert_eq!(after.len(), before.len());
     assert_eq!(after[0].realized_loss_raw, before[0].realized_loss_raw);
 }
+
+/// Owner decision Q10: a Safe Orbit set up keeps its accounts in the oracle's US-dollar reference
+/// (address(0), 18 decimals). Its USDC-quoted Hyperliquid losses count one to one as dollars,
+/// scaled to the reference's decimals, and trip the same window limit.
+#[cfg(feature = "write")]
+#[test]
+fn losses_count_for_a_safe_in_the_us_dollar_reference() {
+    let w = watch_with(&[(990, "4", true), (991, "12.5", true), (992, "99", false)]);
+    let obs = breaker_observations(&w, Address::ZERO);
+    assert_eq!(obs.len(), 2, "a loss not in USDC is never counted");
+    let dollar = U256::from(10u64).pow(U256::from(18u8));
+    assert_eq!(obs[0].realized_loss_raw, U256::from(4u8) * dollar);
+    assert_eq!(
+        obs[1].realized_loss_raw,
+        U256::from(125u8) * dollar / U256::from(10u8)
+    );
+    // The smallest Hyperliquid amount scales exactly (no rounding needed at 18 decimals).
+    let tiny = breaker_observations(&watch_with(&[(990, "0.00000001", true)]), Address::ZERO);
+    assert_eq!(tiny[0].realized_loss_raw, U256::from(10u64).pow(U256::from(10u8)));
+    // A 15 dollar window limit at 18 decimals: 16.5 trips it.
+    let rules = CircuitBreaker::default();
+    match bleed::evaluate(&obs, 1_000, 60, &rules, Some(U256::from(15u8) * dollar)) {
+        BleedState::Tripped { evidence } => assert_eq!(evidence.trigger, "cumulative"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(counted_decimals(Address::ZERO), Some(18));
+    assert_eq!(counted_decimals(Address::repeat_byte(1)), None);
+}
+
+#[test]
+fn status_says_counted_for_a_safe_in_the_us_dollar_reference() {
+    let s = status(&watch_with(&[(990, "12.5", true)]), Address::ZERO, 1_000, 600);
+    assert!(s.counted);
+    assert!(
+        s.note
+            .contains("They count toward your loss limit, like losses on your Safe."),
+        "{}",
+        s.note
+    );
+}
