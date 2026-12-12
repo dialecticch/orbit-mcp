@@ -2676,6 +2676,173 @@ mod acceptance_stale_owner_set {
         }
     }
 
+    /// An open alert with its stop file missing (the stop write failed): the check holds the key.
+    fn alert_without_stop(state: &std::path::Path, safe: Address) {
+        let w = crate::hl_monitor::Watch {
+            machine: "demo".into(),
+            foreign: vec![crate::hl_monitor::Foreign {
+                kind: "open_order".into(),
+                coin: "BTC".into(),
+                oid: Some(99),
+                tid: None,
+                side: Some("B".into()),
+                size: Some("1".into()),
+                price: None,
+                time_ms: 5,
+            }],
+            last_result: "alert".into(),
+            ..Default::default()
+        };
+        crate::hl_monitor::save(state, safe, &w).unwrap();
+        assert!(
+            !crate::hl_agent::LocalStop::for_safe(state, safe).engaged(),
+            "no stop file"
+        );
+    }
+
+    /// Review T3 (L10), the first check: an open alert alone refuses an account change.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the variable must stay set across the awaited work; that is the lock
+    async fn an_open_alert_without_a_stop_file_refuses_an_account_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let svc = crate::tools::tests::offline_service_with(&dir, |s| {
+            let mut cfg = s.machines.remove("demo").unwrap();
+            cfg.chain = "hyperevm".into();
+            s.rpc_urls.insert(
+                "hyperevm".into(),
+                crate::settings::Endpoints::One("http://127.0.0.1:1".into()),
+            );
+            s.machines.insert("demo".into(), cfg);
+        })
+        .await;
+        let safe = svc.settings().machines["demo"].safe;
+        alert_without_stop(&svc.settings().state_dir(), safe);
+        let _env = crate::reads::hypercore::INFO_URL_ENV
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::set_var("ORBIT_HYPERLIQUID_INFO_URL", "http://127.0.0.1:1") };
+        let args: super::ApplyAccountChangeArgs = serde_json::from_value(json!({
+            "safe": "demo",
+            "expected_safe": format!("{safe:#x}"),
+            "expected_chain_id": 999,
+            "action": {"action":"set_leverage","asset":"ETH","cross":true,"leverage":1},
+        }))
+        .unwrap();
+        let r = svc
+            .apply_hyperliquid_account_change(rmcp::handler::server::wrapper::Parameters(args))
+            .await;
+        unsafe { std::env::remove_var("ORBIT_HYPERLIQUID_INFO_URL") };
+        let r = r.unwrap();
+        let body: Value = serde_json::from_str(&r.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(body["state"], "stopped", "{body}");
+    }
+
+    /// Review T3 (L10), the check right before the send: an alert opened while the change was being
+    /// prepared (stop file missing) refuses it, and nothing is sent.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the variable must stay set across the awaited work; that is the lock
+    async fn an_alert_opened_while_preparing_refuses_the_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let safe = Address::repeat_byte(0x11);
+        let mut settings: crate::settings::Settings = toml::from_str(&format!(
+            "[mcp]\nposition_index_db = {:?}\naudit_log = {:?}\n[rpc_urls]\nhyperevm = \"http://127.0.0.1:1\"\n[safes.demo]\nchain = \"hyperevm\"\nsafe = \"{safe:#x}\"\nmodule = \"0x2222222222222222222222222222222222222222\"\noperator_address = \"{:#x}\"\n",
+            dir.join("t.db"),
+            dir.join("audit.jsonl"),
+            operator()
+        ))
+        .unwrap();
+        settings.state_dir = Some(dir.clone());
+        settings.owner.token_file = dir.join("owner-token");
+        settings.config_path = Some(dir.join("config.toml"));
+        let svc = crate::tools::Service::new(settings).await.unwrap();
+        let key = svc.ensure_hl_key().unwrap();
+        let far = crate::reads::hypercore::now() + 86_400_000;
+        let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (state, a, s) = (dir.clone(), armed.clone(), sent.clone());
+        let handler = move |axum::Json(req): axum::Json<Value>| {
+            let (state, a, s) = (state.clone(), a.clone(), s.clone());
+            async move {
+                if req.get("action").is_some() {
+                    s.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                let kind = req["type"].as_str();
+                // Armed: the first read after the first stop check opens the alert.
+                if kind != Some("extraAgents") && a.swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    alert_without_stop(&state, safe);
+                }
+                let body = match kind {
+                    Some("meta") => json!({"universe": [
+                        {"name": "BTC", "maxLeverage": 40},
+                        {"name": "ETH", "maxLeverage": 25},
+                    ]}),
+                    Some("extraAgents") => {
+                        json!([{"address": format!("{key:#x}"), "name": "orbit", "validUntil": far}])
+                    }
+                    Some("clearinghouseState") => json!({
+                        "time": crate::reads::hypercore::now(),
+                        "marginSummary": {"accountValue": "0"},
+                        "assetPositions": [],
+                    }),
+                    _ => json!(null),
+                };
+                (axum::http::StatusCode::OK, axum::Json(body))
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let info = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new()
+            .route("/", axum::routing::post(handler.clone()))
+            .route("/info", axum::routing::post(handler.clone()))
+            .route("/exchange", axum::routing::post(handler));
+        let _server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let _env = crate::reads::hypercore::INFO_URL_ENV
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::set_var("ORBIT_HYPERLIQUID_INFO_URL", &info) };
+        // Should the check fail, the send reaches this mock, never Hyperliquid.
+        unsafe { std::env::set_var("ORBIT_HYPERLIQUID_EXCHANGE_URL", format!("{info}/exchange")) };
+        let apply = |confirmation_id: Option<String>| {
+            let args: super::ApplyAccountChangeArgs = serde_json::from_value(json!({
+                "safe": "demo",
+                "expected_safe": format!("{safe:#x}"),
+                "expected_chain_id": 999,
+                "action": {"action":"set_leverage","asset":"ETH","cross":false,"leverage":5},
+                "confirmation_id": confirmation_id,
+            }))
+            .unwrap();
+            svc.apply_hyperliquid_account_change(rmcp::handler::server::wrapper::Parameters(args))
+        };
+        let card = |r: rmcp::model::CallToolResult| -> Value {
+            serde_json::from_str(&r.content[0].as_text().unwrap().text).unwrap()
+        };
+        let first = card(apply(None).await.unwrap());
+        assert_eq!(first["state"], "confirmation_required", "{first}");
+        let id = first["confirmation_id"].as_str().unwrap().to_string();
+        armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let r = apply(Some(id)).await;
+        unsafe { std::env::remove_var("ORBIT_HYPERLIQUID_INFO_URL") };
+        unsafe { std::env::remove_var("ORBIT_HYPERLIQUID_EXCHANGE_URL") };
+        let body = card(r.unwrap());
+        assert_eq!(body["state"], "stopped", "{body}");
+        assert_eq!(
+            body["headline"],
+            "Orbit was stopped while preparing the change"
+        );
+        assert!(
+            !armed.load(std::sync::atomic::Ordering::SeqCst),
+            "the alert opened mid-way"
+        );
+        assert!(
+            !sent.load(std::sync::atomic::Ordering::SeqCst),
+            "nothing sent"
+        );
+        assert!(!crate::hl_agent::LocalStop::for_safe(&dir, safe).engaged());
+    }
+
     #[tokio::test]
     async fn settings_recognise_orbits_own_operator_signer() {
         let (body, status) = settings_for(rows(&[(operator(), Some(FUTURE))]), false).await;
