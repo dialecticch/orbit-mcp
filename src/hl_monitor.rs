@@ -220,10 +220,61 @@ pub const HOLD_CHECKS: u32 = 2;
 pub const CLAIM_KEPT_MS: u64 = 30 * 24 * 3600 * 1000;
 
 pub fn load_watch(state: &Path, safe: Address) -> Option<Watch> {
-    std::fs::read(watch_path(state, safe))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
+    read_watch(state, safe).ok().flatten()
 }
+
+/// The record, telling a missing one (`Ok(None)`) from one that can't be read (`Err`: review
+/// LOW 11, never started over: its open rows would be lost).
+pub fn read_watch(state: &Path, safe: Address) -> Result<Option<Watch>, ()> {
+    match std::fs::read(watch_path(state, safe)) {
+        Ok(b) => serde_json::from_slice(&b).map(Some).map_err(|_| ()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+/// Whether Orbit's Hyperliquid key must not sign for `safe` because of this check: an open alert
+/// (even if its stop couldn't be written, review LOW 10) or a record that can't be read (LOW 11).
+/// The signing paths ask this together with the owner's stop (`LocalStop`).
+pub fn holds_key(state: &Path, safe: Address) -> bool {
+    match read_watch(state, safe) {
+        Ok(Some(w)) => !w.foreign.is_empty(),
+        Ok(None) => false,
+        Err(()) => true,
+    }
+}
+
+/// A fills answer that isn't a list is not "no fills": the check can't run (review LOW 9).
+pub fn fills_list(fills: &Value) -> Result<&Vec<Value>, &'static str> {
+    fills.as_array().ok_or("cant_check")
+}
+
+/// Whether Orbit's Hyperliquid key may not sign for `safe`: the stop (`LocalStop`) is on, or this
+/// check holds it ([`holds_key`]). Every signing path asks this.
+pub fn key_stopped(state: &Path, safe: Address) -> bool {
+    crate::hl_agent::LocalStop::for_safe(state, safe).engaged() || holds_key(state, safe)
+}
+
+/// Start the record over, now: only on the owner's signed answer to an unreadable record.
+pub fn start_over(state: &Path, safe: Address, machine: &str, now_ms: u64) -> Result<(), String> {
+    save_watch(
+        state,
+        safe,
+        &Watch {
+            machine: machine.into(),
+            since_ms: now_ms,
+            fills_from_ms: now_ms,
+            last_checked_ms: now_ms,
+            last_result: "clean".into(),
+            ..Watch::default()
+        },
+    )
+}
+
+/// For agents: the record of this Safe's check can't be read (review LOW 11).
+pub const RECORD_UNREADABLE: &str = "Orbit can't read its record of the check for orders it didn't send on this Safe's Hyperliquid account, so it doesn't use its Hyperliquid key there.";
+/// What the owner does about it.
+pub const RECORD_UNREADABLE_REMEDY: &str = "The owner lets Orbit use its key again with their wallet: on the owner page (Let Orbit use it again), or here with set_hyperliquid_agent_stopped stopped false and their signature. The check then starts over from that moment.";
 
 fn save_watch(state: &Path, safe: Address, w: &Watch) -> Result<(), String> {
     std::fs::create_dir_all(dir(state)).map_err(|e| e.to_string())?;
@@ -657,6 +708,8 @@ pub mod words {
     pub const SELF_TRADING_OFF: &str = "If Hyperliquid shows orders Orbit didn't send, Orbit stops using its key until you confirm you placed them.";
     pub const CANT_CHECK: &str =
         "Orbit can't check your Hyperliquid account for orders it didn't send right now.";
+    /// Review LOW 11.
+    pub const RECORD_UNREADABLE: &str = "Orbit can't read its record of this check, so it doesn't use its Hyperliquid key for this wallet. Let Orbit use it again to start the check over.";
 }
 
 /// For agents (`health_check`, the signer status).
@@ -674,6 +727,15 @@ pub fn sentence(count: usize) -> String {
 pub fn health(state: &Path) -> (Vec<Value>, Vec<Value>) {
     let mut blocking = Vec::new();
     let mut rows = Vec::new();
+    for safe in unreadable(state) {
+        blocking.push(serde_json::json!({
+            "what": "hyperliquid_check_record_unreadable",
+            "safe_address": safe.to_checksum(None),
+            "status": "stopped",
+            "consequence": RECORD_UNREADABLE,
+            "remedy": RECORD_UNREADABLE_REMEDY,
+        }));
+    }
     for (safe, w) in watched(state) {
         if !w.foreign.is_empty() {
             blocking.push(serde_json::json!({
@@ -709,6 +771,24 @@ pub fn health(state: &Path) -> (Vec<Value>, Vec<Value>) {
         rows.push(row);
     }
     (blocking, rows)
+}
+
+/// Every Safe whose record can't be read.
+fn unreadable(state: &Path) -> Vec<Address> {
+    let Ok(entries) = std::fs::read_dir(dir(state)) else {
+        return Vec::new();
+    };
+    let mut out: Vec<Address> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let hex = name.strip_prefix("watch-")?.strip_suffix(".json")?;
+            format!("0x{hex}").parse().ok()
+        })
+        .filter(|safe| read_watch(state, *safe).is_err())
+        .collect();
+    out.sort();
+    out
 }
 
 /// Every Safe's record.
@@ -811,10 +891,13 @@ where
     use serde_json::json;
     let window_s = crate::tools::perp_order::CORE_PROCESSING_DELAY_S;
     let window_ms = u64::try_from(window_s).unwrap_or_default() * 1000;
-    let Some(mut w) = load_watch(state, safe) else {
+    let Some(mut w) = read_watch(state, safe).map_err(|_| "record_unreadable")? else {
         // The monitor starts now: nothing before it is judged.
         let _l = lock();
-        if load_watch(state, safe).is_none() {
+        if read_watch(state, safe)
+            .map_err(|_| "record_unreadable")?
+            .is_none()
+        {
             save_watch(
                 state,
                 safe,
@@ -884,6 +967,7 @@ where
     )
     .await
     .map_err(|_| "cant_check")?;
+    fills_list(&fills)?;
     w.dexes.extend(dexes_in(&fills));
     if !w.dexes_seeded {
         let recent = crate::watchdog_hyperliquid::info(
@@ -893,6 +977,7 @@ where
         )
         .await
         .map_err(|_| "cant_check")?;
+        fills_list(&recent)?;
         w.dexes.extend(dexes_in(&recent));
         w.dexes_seeded = true;
     }
@@ -1628,6 +1713,52 @@ mod tests {
             "the older order is caught"
         );
         assert_eq!(w.last_result, "alert");
+    }
+
+    /// Review LOW 9: a fills answer that isn't a list can't be read as "no fills".
+    #[test]
+    fn a_fills_answer_that_is_not_a_list_cant_be_checked() {
+        assert!(fills_list(&json!([])).unwrap().is_empty());
+        for bad in [json!(null), json!({"error": "busy"}), json!("rate limited")] {
+            assert_eq!(fills_list(&bad).unwrap_err(), "cant_check", "{bad}");
+        }
+    }
+
+    /// Review LOW 10: an open alert holds Orbit's key even when its stop couldn't be written.
+    #[test]
+    fn an_open_alert_holds_the_key_without_the_stop_file() {
+        let d = tempfile::tempdir().unwrap();
+        let safe = Address::repeat_byte(5);
+        assert!(!key_stopped(d.path(), safe));
+        let w = Watch {
+            machine: "hl".into(),
+            foreign: vec![foreign_at("open_order", 1, 5)],
+            last_result: "alert".into(),
+            ..Watch::default()
+        };
+        save(d.path(), safe, &w).unwrap();
+        assert!(!crate::hl_agent::LocalStop::for_safe(d.path(), safe).engaged());
+        assert!(holds_key(d.path(), safe) && key_stopped(d.path(), safe));
+    }
+
+    /// Review LOW 11: a damaged record is never started over by the check: it holds the key,
+    /// health names it, and only the owner's answer starts it over.
+    #[test]
+    fn a_damaged_record_fails_closed_until_the_owner_starts_it_over() {
+        let d = tempfile::tempdir().unwrap();
+        let safe = Address::repeat_byte(6);
+        std::fs::create_dir_all(dir(d.path())).unwrap();
+        std::fs::write(watch_path(d.path(), safe), b"{not json").unwrap();
+        assert!(read_watch(d.path(), safe).is_err());
+        assert!(key_stopped(d.path(), safe));
+        record_cant_check(d.path(), safe, 9);
+        assert!(read_watch(d.path(), safe).is_err(), "never written over");
+        let (blocking, _) = health(d.path());
+        assert_eq!(blocking[0]["what"], "hyperliquid_check_record_unreadable");
+        assert_eq!(blocking[0]["consequence"], RECORD_UNREADABLE);
+        start_over(d.path(), safe, "hl", 10).unwrap();
+        assert_eq!(read_watch(d.path(), safe).unwrap().unwrap().since_ms, 10);
+        assert!(!key_stopped(d.path(), safe));
     }
 
     /// Review H1: a row inside the window waits, but at most two more checks unclaimed.

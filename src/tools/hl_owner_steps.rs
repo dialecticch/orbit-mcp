@@ -46,11 +46,15 @@ pub(crate) struct ResumeFacts {
     pub stopped: bool,
     /// M3: every row of the open alert as the owner reads it (the digest binds them all).
     pub orders: Vec<String>,
+    /// Review LOW 11: the check's record can't be read; the owner's answer starts it over.
+    pub unreadable: bool,
 }
 
 impl ResumeFacts {
     pub(crate) fn read(state: &std::path::Path, safe: Address) -> Self {
-        let w = crate::hl_monitor::load_watch(state, safe).filter(|w| !w.foreign.is_empty());
+        let read = crate::hl_monitor::read_watch(state, safe);
+        let unreadable = read.is_err();
+        let w = read.ok().flatten().filter(|w| !w.foreign.is_empty());
         let alert = w
             .as_ref()
             .map(|w| (crate::hl_monitor::alert_digest(w), w.foreign.len()));
@@ -62,30 +66,41 @@ impl ResumeFacts {
                     .collect()
             })
             .unwrap_or_default();
-        let stopped = crate::hl_agent::LocalStop::for_safe(state, safe).engaged();
+        let stopped = crate::hl_agent::LocalStop::for_safe(state, safe).engaged() || unreadable;
         Self {
             safe,
             alert,
             stopped,
             orders,
+            unreadable,
         }
     }
 
     fn json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "safe_address": self.safe.to_checksum(None),
             "alert": self.alert.as_ref().map(|(d, _)| d),
             "count": self.alert.as_ref().map(|(_, n)| n),
             "stopped": self.stopped,
-        })
+        });
+        if self.unreadable {
+            v["record_unreadable"] = json!(true);
+        }
+        v
     }
 
     /// The signed facts still describe the account now (the page adds `request`).
     pub(crate) fn matches(&self, signed: &Value) -> bool {
         let now = self.json();
-        ["safe_address", "alert", "count", "stopped"]
-            .iter()
-            .all(|k| signed.get(*k) == now.get(*k))
+        [
+            "safe_address",
+            "alert",
+            "count",
+            "stopped",
+            "record_unreadable",
+        ]
+        .iter()
+        .all(|k| signed.get(*k) == now.get(*k))
     }
 }
 
@@ -238,6 +253,11 @@ impl Service {
             crate::hl_monitor::acknowledge(&state, safe, &mut w)
                 .map_err(|_| refused::UNWRITABLE)?;
         }
+        if facts.unreadable {
+            let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default();
+            crate::hl_monitor::start_over(&state, safe, machine, now_ms)
+                .map_err(|_| refused::UNWRITABLE)?;
+        }
         crate::hl_agent::LocalStop::for_safe(&state, safe)
             .release()
             .map_err(|_| refused::UNWRITABLE)?;
@@ -291,7 +311,9 @@ impl Service {
     pub(crate) fn hl_watch_view(&self, machine: &str) -> Result<Value, Refused> {
         let safe = self.hl_safe(machine)?;
         let state = self.settings().state_dir();
-        let w = crate::hl_monitor::load_watch(&state, safe).unwrap_or_default();
+        let read = crate::hl_monitor::read_watch(&state, safe);
+        let unreadable = read.is_err();
+        let w = read.ok().flatten().unwrap_or_default();
         let self_trading = crate::hl_monitor::self_trading(&state, safe);
         Ok(json!({
             "alert": (!w.foreign.is_empty()).then(|| json!({
@@ -305,9 +327,12 @@ impl Service {
                 "detail": crate::hl_monitor::words::NOTICE_DETAIL,
                 "count": w.noticed.len(),
             })),
-            "cant_check": (w.last_result == "cant_check")
-                .then_some(crate::hl_monitor::words::CANT_CHECK),
-            "stopped": crate::hl_agent::LocalStop::for_safe(&state, safe).engaged(),
+            "cant_check": if unreadable {
+                Some(crate::hl_monitor::words::RECORD_UNREADABLE)
+            } else {
+                (w.last_result == "cant_check").then_some(crate::hl_monitor::words::CANT_CHECK)
+            },
+            "stopped": crate::hl_agent::LocalStop::for_safe(&state, safe).engaged() || unreadable,
             "self_trading": self_trading,
             "self_trading_words": if self_trading {
                 crate::hl_monitor::words::SELF_TRADING_ON
@@ -335,6 +360,7 @@ mod tests {
                         .collect()
                 })
                 .unwrap_or_default(),
+            unreadable: false,
         }
     }
 
@@ -409,6 +435,31 @@ mod tests {
         let text = orders_ack_text("hl", rows.len(), &rows);
         assert_eq!(text.lines().count(), 1 + rows.len(), "{text}");
         assert!(!text.contains('\u{202E}'));
+    }
+
+    /// Review LOW 11: an unreadable record asks the owner to let Orbit use its key again, and
+    /// that answer is bound to the record being unreadable.
+    #[test]
+    fn an_unreadable_record_asks_to_resume_and_binds_it() {
+        let d = tempfile::tempdir().unwrap();
+        let safe = Address::repeat_byte(6);
+        let f = ResumeFacts::read(d.path(), safe);
+        assert!(!f.unreadable && !f.stopped);
+        crate::hl_monitor::save(d.path(), safe, &crate::hl_monitor::Watch::default()).unwrap();
+        let file = std::fs::read_dir(d.path())
+            .unwrap()
+            .flatten()
+            .flat_map(|e| std::fs::read_dir(e.path()).into_iter().flatten().flatten())
+            .find(|e| e.file_name().to_string_lossy().starts_with("watch-"))
+            .unwrap()
+            .path();
+        std::fs::write(&file, b"{not json").unwrap();
+        let f = ResumeFacts::read(d.path(), safe);
+        assert!(f.unreadable && f.stopped);
+        let ask = resume_ask("hl", &f).unwrap();
+        assert_eq!(ask.step, Step::HyperliquidResume);
+        assert_eq!(ask.facts["record_unreadable"], true);
+        assert!(!facts(None, true).matches(&ask.facts));
     }
 
     #[test]

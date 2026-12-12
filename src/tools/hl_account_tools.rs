@@ -1098,7 +1098,7 @@ impl Service {
         // stopped. An executed signer removal stops Orbit here too.
         self.settle_signer_route(&args.safe, &cfg).await;
         let stop = crate::hl_agent::LocalStop::for_safe(&self.settings().state_dir(), cfg.safe);
-        if stop.engaged() {
+        if stop.engaged() || crate::hl_monitor::holds_key(&self.settings().state_dir(), cfg.safe) {
             // The real cause, from Hyperliquid's own list. The stop is still the answer
             // when that list can't be read.
             if self.stop_cause(&cfg).await == crate::hl_agent::StopCause::NotRegistered {
@@ -1287,7 +1287,7 @@ impl Service {
         // The stop is read again immediately before the send: the first read was
         // several network round trips and a possible KMS call ago, and the stop
         // promises Orbit "will refuse every account change for that Safe". One `stat()`.
-        if stop.engaged() {
+        if stop.engaged() || crate::hl_monitor::holds_key(&self.settings().state_dir(), cfg.safe) {
             return output(json!({
                 "state": "stopped",
                 "headline": "Orbit was stopped while preparing the change",

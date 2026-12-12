@@ -2072,7 +2072,7 @@ impl Service {
         safe: Address,
         need_mandate: bool,
     ) -> Result<(), Refusal> {
-        if crate::hl_agent::LocalStop::for_safe(&self.settings().state_dir(), safe).engaged() {
+        if crate::hl_monitor::key_stopped(&self.settings().state_dir(), safe) {
             return Err(Refusal {
                 state: "stopped",
                 sentence: "Orbit has stopped using its Hyperliquid key for this Safe, so it placed nothing. Orders already resting stay as they are.".into(),
@@ -2807,7 +2807,7 @@ impl Service {
         let nothing_left = || async {
             matches!(open_orders_across(&venue, placed.keys().copied()).await, Ok(book) if !leftover_ours(&placed, close_ms, &book))
         };
-        if crate::hl_agent::LocalStop::for_safe(&self.settings().state_dir(), cfg.safe).engaged() {
+        if crate::hl_monitor::key_stopped(&self.settings().state_dir(), cfg.safe) {
             if nothing_left().await {
                 self.settle_unchecked_sweeps(machine);
                 return;
