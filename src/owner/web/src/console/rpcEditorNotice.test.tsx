@@ -25,4 +25,10 @@ describe('network connection notice',()=>{
   const html=renderToStaticMarkup(<RpcEditor row={{...(row as object),activation_pending:true} as never} revision="r" onSaved={()=>{}}/>);
   expect(html).toContain('Restart Orbit to use the new endpoints');
  });
+ // F3: connections no owner signature has shown yet say so on their row.
+ it('says when the wallet has not approved the connections yet',()=>{
+  const words='Your wallet hasn’t approved these connections yet. Save them and approve with your wallet.';
+  const html=renderToStaticMarkup(<RpcEditor row={{...(row as object),awaiting_owner:true} as never} revision="r" onSaved={()=>{}} changedOutside={words}/>);
+  expect(html).toContain('approve with your wallet');
+ });
 });

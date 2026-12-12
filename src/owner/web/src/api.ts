@@ -647,8 +647,8 @@ export function quickSetupChains(status: OnboardingStatus | null): string[] {
     status?.networks?.find((network) => network.chain === chain)?.quick_setup !== false);
 }
 
-export interface RpcSettingsRow { chain: string; chain_id: number | null; active_endpoints: string[]; saved_endpoints: string[]; activation_pending: boolean; editable: boolean; /** sf-conngate: the saved list was changed outside Orbit; the approved one stays in use. */ not_approved?: boolean; /** From the last health read; null before the first. */ reachable: boolean | null }
-export interface RpcSettingsOverview { revision: string; rows: RpcSettingsRow[]; environment_managed: boolean; /** sf-conngate: one quiet sentence when a row is `not_approved`. */ notice?: string }
+export interface RpcSettingsRow { chain: string; chain_id: number | null; active_endpoints: string[]; saved_endpoints: string[]; activation_pending: boolean; editable: boolean; /** sf-conngate: the saved list was changed outside Orbit; the approved one stays in use. */ not_approved?: boolean; /** F3: no owner signature has shown these connections yet; saving them asks for the wallet. */ awaiting_owner?: boolean; /** From the last health read; null before the first. */ reachable: boolean | null }
+export interface RpcSettingsOverview { revision: string; rows: RpcSettingsRow[]; environment_managed: boolean; /** sf-conngate: one quiet sentence when a row is `not_approved` (or, F3, `awaiting_owner`). */ notice?: string }
 export const getRpcSettings = () => api<RpcSettingsOverview>('/api/settings/rpcs', {cache:'no-store'});
 export interface Observation<T> { status: 'observed' | 'unknown'; value: T | null; reason: string | null }
 export interface RoleWallet { address: string | null; registered: Observation<boolean>; native_balance_wei: Observation<string> }
@@ -960,6 +960,8 @@ export interface SetupApprovalQuestion {
   currency_by_safe: string[];
   who_signs: string;
   check_code_parts: SetupApprovalParts;
+  /** The connections this signature approves, for networks it first covers: hosts only. `not_shown`: networks whose connections didn't fit; the owner approves them with their wallet later. */
+  connections?: { shown: { network: string; chain_id: number; hosts: string[]; line: string }[]; not_shown: string[] };
   /** The spending plan, in the same shape get_funding_plan answers (wizard/FundingPlanCard's FundingPlan). */
   plan: unknown;
   proposal_id: string;
