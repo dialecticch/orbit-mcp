@@ -1314,6 +1314,8 @@ pub const KEY_CUSTODY_TOOLS: &[&str] = &[
     "configure_guardian",
     // DIA-3417: makes Orbit's separate Hyperliquid key on first use.
     "prepare_hyperliquid_signer",
+    // Review LOW 18: composing a Hyperliquid root makes that key too, when there is none yet.
+    "compose_root",
 ];
 
 /// DIA-3420: whether `orbit-mcp <tool>` from a shell needs a person at a
@@ -2741,6 +2743,17 @@ mod shell_dispatch_tests {
                 EFFECTS.iter().any(|(n, _)| n == t),
                 "{t} has no EFFECTS row"
             );
+        }
+    }
+
+    /// Review LOW 16 / 18: a tool that sends after the owner's signature, and one that can make
+    /// the Hyperliquid key, both take the terminal check from a shell.
+    #[test]
+    fn signed_steps_and_root_composing_take_the_shell_gate() {
+        for tool in ["owner_signed_step", "compose_root"] {
+            assert!(needs_terminal(tool), "{tool}");
+            assert!(shell_refusal(tool, false).is_some(), "{tool}");
+            assert!(shell_refusal(tool, true).is_none(), "{tool}");
         }
     }
 

@@ -189,7 +189,8 @@ pub const EFFECTS: &[(&str, Effect)] = &[
     ("list_packages", Read),
     ("list_safes", ReadLocal),
     ("open_owner_wizard", LocalWrite),
-    ("owner_signed_step", LocalReplace),
+    // Review LOW 16: approving a review runs the action, and the guardian gas return sends.
+    ("owner_signed_step", Broadcast),
     ("package_health", Read),
     ("prepare_checkout", LocalWrite),
     ("prepare_core_hype_top_up", LocalWrite),
