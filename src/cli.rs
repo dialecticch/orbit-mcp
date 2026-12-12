@@ -1357,7 +1357,7 @@ pub const OPEN_SUBCOMMANDS: &[(&str, &str)] = &[
     ("owner-url", "prints the owner page's link"),
     (
         "self-update",
-        "moving to a newer checked release stays open, like the self_update tool; going back (--rollback, an older or the same --tag, a lower --floor) runs only at a person's terminal (self_update_refusal)",
+        "moving to a newer checked release stays open, like the self_update tool; going back (--rollback, an older or the same --tag, a lower --floor) runs only at a person's terminal (self_update_shell_args)",
     ),
     (
         "support-bundle",
@@ -1408,16 +1408,21 @@ pub fn shell_refusal(tool: &str, attended: bool) -> Option<String> {
     (!attended && needs_terminal(tool)).then(|| terminal_refusal(tool, tool))
 }
 
-/// M6: `orbit-mcp self-update` going back to an older Orbit (`update_policy::goes_back`) from a
-/// shell runs only at a person's terminal, as the gated subcommands do. Moving to a newer release
-/// stays open. `None`: go ahead.
-pub fn self_update_refusal(args: &[String], attended: bool) -> Option<String> {
-    (!attended && crate::update_policy::goes_back(args)).then(|| {
-        "Going back to an earlier Orbit version from a shell runs only at a person's terminal. \
-         Nothing was done. Ask the owner to run `orbit-mcp self-update` with the same options in \
-         their own terminal, or to go back from the owner page."
-            .to_string()
-    })
+/// M6: `orbit-mcp self-update` going back to an older Orbit from a shell runs only at a person's
+/// terminal, as the gated subcommands do.
+pub const SELF_UPDATE_BACK_REFUSAL: &str = "Going back to an earlier Orbit version from a shell runs only at a person's terminal. Nothing was done. Ask the owner to run `orbit-mcp self-update` with the same options in their own terminal, or to go back from the owner page.";
+
+/// M6: the updater's arguments for `orbit-mcp self-update` from this shell
+/// (`update_policy::shell_script_args`): one parse for the check and the run; going back needs a
+/// person at the terminal; an unattended `--tag` run is floored and must be newer than the
+/// installed binary. Moving to a newer release stays open. `Err`: nothing runs (exit 2).
+pub fn self_update_shell_args(args: &[String], attended: bool) -> Result<Vec<String>, String> {
+    crate::update_policy::shell_script_args(
+        args,
+        attended,
+        crate::update_policy::ReleaseVersion::running(),
+        SELF_UPDATE_BACK_REFUSAL,
+    )
 }
 
 /// DIA-3420: [`shell_refusal`] for a [`GATED_SUBCOMMANDS`] entry, naming its
@@ -2773,10 +2778,13 @@ mod shell_dispatch_tests {
     }
 
     /// M6: `self-update` is open for a newer release, and going back is refused from a shell
-    /// unless a person is at the terminal.
+    /// unless a person is at the terminal. One parse feeds the check and the run: a repeated
+    /// option is refused. An unattended `--tag` run carries the floor and the installed check.
     #[test]
     fn self_update_going_back_needs_a_terminal() {
-        use crate::update_policy::{ReleaseVersion, goes_back_from};
+        use crate::update_policy::{
+            NEWER_THAN_INSTALLED, ReleaseVersion, goes_back_from, shell_script_args,
+        };
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let running = ReleaseVersion::parse("0.1.16").unwrap();
         for back in [
@@ -2786,14 +2794,48 @@ mod shell_dispatch_tests {
             &["--floor", "0.1.0"],
         ] {
             assert!(goes_back_from(&args(back), running), "{back:?}");
+            let shell = shell_script_args(&args(back), false, running, "back");
+            assert_eq!(shell, Err("back".to_string()), "{back:?}");
+            assert!(shell_script_args(&args(back), true, running, "back").is_ok());
         }
         for forward in [&[][..], &["--tag", "v0.1.17"], &["--floor", "0.1.16"]] {
             assert!(!goes_back_from(&args(forward), running), "{forward:?}");
         }
-        let why = self_update_refusal(&args(&["--rollback"]), false).unwrap();
+        // Parser differential: a newer value first and an older one second never runs.
+        for repeated in [
+            &["--tag", "v0.1.17", "--tag", "v0.1.10"][..],
+            &["--floor", "0.1.16", "--floor", "0.1.0"],
+            &[
+                "--triple",
+                "aarch64-apple-darwin",
+                "--triple",
+                "aarch64-apple-darwin",
+            ],
+        ] {
+            for attended in [false, true] {
+                let e = shell_script_args(&args(repeated), attended, running, "back")
+                    .expect_err("a repeated option is refused");
+                assert!(e.contains("more than once"), "{e}");
+            }
+        }
+        // Unattended --tag: floored at the running version, and newer than the installed binary.
+        let run = shell_script_args(&args(&["--tag", "v0.1.17"]), false, running, "back").unwrap();
+        assert_eq!(
+            run,
+            args(&[
+                "--tag",
+                "v0.1.17",
+                "--floor",
+                "0.1.16",
+                NEWER_THAN_INSTALLED
+            ])
+        );
+        let attended = shell_script_args(&args(&["--tag", "v0.1.17"]), true, running, "back");
+        assert_eq!(attended.unwrap(), args(&["--tag", "v0.1.17"]));
+        let why = self_update_shell_args(&args(&["--rollback"]), false).unwrap_err();
         assert!(why.contains("Nothing was done"), "{why}");
-        assert!(self_update_refusal(&args(&["--rollback"]), true).is_none());
-        assert!(self_update_refusal(&args(&[]), false).is_none());
+        assert!(self_update_shell_args(&args(&["--rollback"]), true).is_ok());
+        assert!(self_update_shell_args(&args(&[]), false).is_ok());
     }
 
     /// Every subcommand `main` and `try_run` dispatch is either gated or on
@@ -2832,9 +2874,9 @@ mod shell_dispatch_tests {
             // M6: open for a newer release only; going back takes the terminal check.
             if name == "self-update" {
                 let reason = open.map(|(_, why)| *why).unwrap_or_default();
-                assert!(reason.contains("self_update_refusal"), "{reason}");
+                assert!(reason.contains("self_update_shell_args"), "{reason}");
                 assert!(
-                    self_update_refusal(&["--rollback".to_string()], false).is_some(),
+                    self_update_shell_args(&["--rollback".to_string()], false).is_err(),
                     "self-update --rollback must refuse an unattended shell"
                 );
             }

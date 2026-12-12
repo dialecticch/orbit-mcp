@@ -232,6 +232,54 @@ fn a_floored_update_never_moves_orbit_backwards() {
     assert_eq!(out.status.code(), Some(3), "{}", text(&out));
 }
 
+/// M6: an unattended shell's `--tag` run (floored, `--newer-than-installed`) installs only a
+/// release newer than the installed binary, compared by version: the same one or an older one is
+/// refused (exit 3) with no URL built.
+#[test]
+fn an_unattended_tag_run_must_be_newer_than_the_installed_binary() {
+    let installed = "orbit-mcp (Dialectic Orbit) 0.1.17 (abc123def456) [read-write]";
+    let tag_run = |tag: &str| {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        exec(
+            &bin.join("orbit-mcp"),
+            &format!("#!/bin/sh\necho \"{installed}\"\n"),
+        );
+        let out = Command::new("bash")
+            .arg(script())
+            .args([
+                "--triple",
+                TRIPLE,
+                "--tag",
+                tag,
+                "--floor",
+                "0.1.16",
+                "--newer-than-installed",
+            ])
+            .env("ORBIT_PRINT_URL", "1")
+            .env("ORBIT_BIN_DIR", &bin)
+            .env("ORBIT_SKIP_SERVICES", "1")
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        drop(tmp);
+        out
+    };
+    for not_newer in ["v0.1.17", "v0.1.17-rc.2"] {
+        let out = tag_run(not_newer);
+        assert_eq!(out.status.code(), Some(3), "{not_newer}: {}", text(&out));
+        assert!(out.stdout.is_empty(), "no URL: {}", text(&out));
+    }
+    let out = tag_run("v0.1.18");
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("/download/v0.1.18/"),
+        "{}",
+        text(&out)
+    );
+}
+
 #[test]
 fn a_floored_run_never_rolls_back() {
     let tmp = tempfile::tempdir().unwrap();

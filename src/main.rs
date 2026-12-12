@@ -601,16 +601,20 @@ async fn run() -> eyre::Result<()> {
         std::process::exit(code);
     }
     if argv.get(1).map(String::as_str) == Some("self-update") {
-        // M6: going back to an older Orbit from a shell needs a person at the terminal.
-        if let Some(why) = orbit_mcp::cli::self_update_refusal(
+        // M6: one parse feeds the check and the run; going back from a shell needs a person at
+        // the terminal, and an unattended --tag run is floored and newer than the installed one.
+        let script_args = match orbit_mcp::cli::self_update_shell_args(
             &argv[2..],
             orbit_mcp::cli::this_process_at_terminal(),
         ) {
-            eprintln!("orbit-mcp: {why}");
-            std::process::exit(2);
-        }
+            Ok(args) => args,
+            Err(why) => {
+                eprintln!("orbit-mcp: {why}");
+                std::process::exit(2);
+            }
+        };
         // Prebuilt-only, deterministic — never a compile.
-        let run = orbit_mcp::host_ops::run_self_update(&argv[2..]);
+        let run = orbit_mcp::host_ops::run_self_update(&script_args);
         // One audit row per attempt, at the configured audit log or the default
         // one. The read-only distribution has none, and says so.
         #[cfg(feature = "write")]

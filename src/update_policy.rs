@@ -260,8 +260,18 @@ pub fn checked_script_args(args: &[String]) -> Result<Vec<String>, String> {
     let mut out = Vec::with_capacity(args.len());
     let mut it = args.iter();
     let (mut tag, mut rollback) = (false, false);
+    let mut seen: Vec<&str> = Vec::new();
     while let Some(flag) = it.next() {
+        // M6: one value per option. The script would act on a later one than a check read, so a
+        // repeated option is refused and nothing runs.
+        if seen.contains(&flag.as_str()) {
+            return Err(format!(
+                "{flag} was given more than once. Give each option once. Nothing was changed."
+            ));
+        }
+        seen.push(flag.as_str());
         match flag.as_str() {
+            "--newer-than-installed" => out.push(NEWER_THAN_INSTALLED.into()),
             "--tag" => {
                 let tag_value = it
                     .next()
@@ -307,6 +317,10 @@ pub fn checked_script_args(args: &[String]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// M6: the updater option that refuses (exit 3) a chosen release not newer than the installed
+/// binary, compared by version. The unattended shell adds it to every `--tag` run.
+pub const NEWER_THAN_INSTALLED: &str = "--newer-than-installed";
+
 /// M6: whether the shell's `self-update` arguments may go back to an older Orbit: `--rollback`, a
 /// `--tag` not newer than `running`, or a `--floor` below it. Moving to a newer release is not.
 pub fn goes_back_from(args: &[String], running: ReleaseVersion) -> bool {
@@ -324,9 +338,33 @@ pub fn goes_back_from(args: &[String], running: ReleaseVersion) -> bool {
             .is_some_and(|f| f < running)
 }
 
-/// [`goes_back_from`] the running version.
-pub fn goes_back(args: &[String]) -> bool {
-    goes_back_from(args, ReleaseVersion::running())
+/// M6: the updater's arguments for `orbit-mcp self-update` from a shell, from ONE parse
+/// ([`checked_script_args`], which refuses a repeated option) that both the check and the run
+/// use. Without a person at the terminal, going back ([`goes_back_from`]) is refused with
+/// `refusal`, and a `--tag` run always carries `--floor <running>` and
+/// [`NEWER_THAN_INSTALLED`], as the agent's does. `Err`: nothing runs (exit 2).
+pub fn shell_script_args(
+    args: &[String],
+    attended: bool,
+    running: ReleaseVersion,
+    refusal: &str,
+) -> Result<Vec<String>, String> {
+    let mut out = checked_script_args(args)?;
+    if attended {
+        return Ok(out);
+    }
+    if goes_back_from(&out, running) {
+        return Err(refusal.to_string());
+    }
+    if out.iter().any(|a| a == "--tag") {
+        if !out.iter().any(|a| a == "--floor") {
+            out.extend(["--floor".to_string(), running.to_string()]);
+        }
+        if !out.iter().any(|a| a == NEWER_THAN_INSTALLED) {
+            out.push(NEWER_THAN_INSTALLED.into());
+        }
+    }
+    Ok(out)
 }
 
 /// One update at a time within this process, held for the whole run; a
