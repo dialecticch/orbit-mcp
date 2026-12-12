@@ -1702,8 +1702,6 @@ fn global_counters_for(
     // a silently smaller global spend is a cap that stopped binding.
     let mut unscalable: Vec<String> = Vec::new();
     let mut internal: BTreeMap<String, (U256, Vec<String>)> = BTreeMap::new();
-    // One scan for the fleet, not one per safe.
-    let pending_ops = guard.pending_operations()?;
     for safe in &g1.mandate.safes {
         // A governed Safe this Orbit no longer has in config (removed while the signed limits still
         // name it) is not skipped: the ledger keeps its rows under the signed name, so its spend is
@@ -1738,21 +1736,15 @@ fn global_counters_for(
             continue;
         }
         // Bridge sends whose destination is a safe this document governs are internal transfers,
-        // matched on chain id exactly as the stage-1 double-count check does.
-        let mut internal_raw = U256::ZERO;
-        let mut ops = Vec::new();
-        for op in &pending_ops {
-            if op.machine != *safe || op.kind != "bridge" {
-                continue;
-            }
-            if let Ok(p) = serde_json::from_str::<crate::bridges::PendingBridge>(&op.detail_json)
-                && governed_chain_ids.contains(&p.dest_chain_id)
-                && let Ok(v) = p.input_amount.parse::<U256>()
-            {
-                internal_raw += v;
-                ops.push(op.id.clone());
-            }
-        }
+        // matched on chain id exactly as the stage-1 double-count check does. What is left out is
+        // that send's own charge in this window (its `policy_spend` row, joined by op id = ref_id,
+        // net of its own releases), already in this Safe's accounting units; never the bridged
+        // token amount, whose units differ. It stays left out once the send has arrived.
+        let (internal_raw, ops) = internal_bridge_charges(
+            &rows,
+            |ref_id| guard.get_operation(ref_id).ok().flatten(),
+            &governed_chain_ids,
+        );
         if !internal_raw.is_zero() {
             internal.insert(safe.clone(), (internal_raw, ops));
         }
@@ -1800,6 +1792,49 @@ fn global_counters_for(
     Ok(crate::policy::g1_runtime::aggregate_spend(
         &per_safe, &internal, unscalable,
     ))
+}
+
+/// The internal bridge sends in a Safe's 24 h window and what they were charged: each charge row
+/// (`ref_id` = the send's op id) whose op is a bridge to a governed network that went out (in
+/// flight or arrived), net of that send's own releases in the window, in the Safe's accounting
+/// units. A send that failed or was refunded is not an internal transfer: its charge and release
+/// stand as they are.
+fn internal_bridge_charges(
+    rows: &[crate::indexer::SpendRow],
+    op: impl Fn(&str) -> Option<crate::indexer::store::OperationRow>,
+    governed_chain_ids: &std::collections::BTreeSet<u64>,
+) -> (U256, Vec<String>) {
+    use crate::reliability::status as st;
+    let mut total = U256::ZERO;
+    let mut ops = Vec::new();
+    for charge in rows.iter().filter(|r| r.kind != "release") {
+        if ops.contains(&charge.ref_id) {
+            continue;
+        }
+        let Some(o) = op(&charge.ref_id) else {
+            continue;
+        };
+        let went_out = matches!(
+            o.status.as_str(),
+            st::PENDING | st::SEND_UNCONFIRMED | st::EXECUTED
+        );
+        let internal = o.kind == "bridge"
+            && went_out
+            && serde_json::from_str::<crate::bridges::PendingBridge>(&o.detail_json)
+                .is_ok_and(|p| governed_chain_ids.contains(&p.dest_chain_id));
+        if !internal {
+            continue;
+        }
+        let sum = |kind_is_release: bool| {
+            rows.iter()
+                .filter(|r| r.ref_id == charge.ref_id && (r.kind == "release") == kind_is_release)
+                .filter_map(|r| r.notional_raw.parse::<U256>().ok())
+                .fold(U256::ZERO, |a, v| a + v)
+        };
+        total += sum(false).saturating_sub(sum(true));
+        ops.push(charge.ref_id.clone());
+    }
+    (total, ops)
 }
 
 /// Net a machine's 24h spend window from its ledger rows. Pure, so the per-safe counters and

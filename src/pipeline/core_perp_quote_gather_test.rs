@@ -2240,3 +2240,86 @@ async fn a_created_safe_counting_in_another_currency_is_not_covered() {
     ));
     h.server.abort();
 }
+
+/// Triage item 3: an internal bridge (to a network the limits govern) leaves the daily cap. A
+/// Safe counting in US dollars (18 decimals) bridges 6-decimal USDC: what is left out is that
+/// send's own charge, in the Safe's units, while it is in flight and after it arrives; a send that
+/// was refunded counts as any spend does.
+#[tokio::test]
+async fn an_internal_bridge_leaves_the_daily_cap_by_its_own_charge_and_stays_out_after_arrival() {
+    let _info = INFO_LOCK.lock().await;
+    let mut h = harness().await;
+    fleet_with_second(&mut h, &[LOWER_KEY], 0).await;
+    let now = chrono::Utc::now().timestamp();
+    let chain_id = crate::chain::chain_id_for(&h.cfg.chain).unwrap();
+    let spend = |ref_id: &str, kind: &str, dollars: u64| crate::indexer::SpendRow {
+        machine: "demo".into(),
+        ts_unix: now,
+        kind: kind.into(),
+        notional_raw: usd(dollars).to_string(),
+        ref_id: ref_id.into(),
+        recipient: None,
+    };
+    let bridge = |status: &str| {
+        let p: crate::bridges::PendingBridge = serde_json::from_value(serde_json::json!({
+            "bridge":"cctp_v2","bridge_id":3,"source_chain":"base","dest_chain":"other","dest_chain_id":chain_id,
+            "input_token":"0x0303030303030303030303030303030303030303","output_token":"0x0404040404040404040404040404040404040404",
+            "input_amount":"50000000","min_output_amount":"50000000","output_amount":"50000000",
+            "recipient":"0x2222222222222222222222222222222222222222","sent_unix":1,"state":"sent"})).unwrap();
+        crate::indexer::store::OperationRow {
+            id: "op-bridge".into(),
+            machine: "demo".into(),
+            kind: "bridge".into(),
+            status: status.into(),
+            reason_code: None,
+            reason: None,
+            remediation: None,
+            tx_hash: None,
+            detail_json: serde_json::to_string(&p).unwrap(),
+            created_unix: now,
+            updated_unix: now,
+        }
+    };
+    {
+        let g = h.ctx.indexer.lock().unwrap();
+        g.record_spend(&spend("op-bridge", "increase", 50)).unwrap();
+        g.record_spend(&spend("other-deposit", "increase", 7))
+            .unwrap();
+        g.record_operation(&bridge("pending")).unwrap();
+    }
+    let demo = |h: &Harness| {
+        let g = h.ctx.mandates.active_global().unwrap();
+        let s = super::super::global_counters_for(&h.ctx, &g).unwrap();
+        (
+            s.per_safe
+                .iter()
+                .find(|(n, _)| n == "demo")
+                .map(|(_, v)| v.clone())
+                .unwrap(),
+            s.excluded_internal,
+        )
+    };
+    let (spent, excluded) = demo(&h);
+    assert_eq!(spent.parse::<f64>().unwrap(), 7.0, "in flight: {spent}");
+    assert_eq!(excluded, vec!["op-bridge".to_string()]);
+    // Arrived: still left out.
+    h.ctx
+        .indexer
+        .lock()
+        .unwrap()
+        .record_operation(&bridge("executed"))
+        .unwrap();
+    let (spent, _) = demo(&h);
+    assert_eq!(spent.parse::<f64>().unwrap(), 7.0, "arrived: {spent}");
+    // Refunded: not an internal transfer; its charge counts as recorded.
+    h.ctx
+        .indexer
+        .lock()
+        .unwrap()
+        .record_operation(&bridge("refunded"))
+        .unwrap();
+    let (spent, excluded) = demo(&h);
+    assert_eq!(spent.parse::<f64>().unwrap(), 57.0, "refunded: {spent}");
+    assert!(excluded.is_empty());
+    h.server.abort();
+}
