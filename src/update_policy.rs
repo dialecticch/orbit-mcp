@@ -307,6 +307,28 @@ pub fn checked_script_args(args: &[String]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// M6: whether the shell's `self-update` arguments may go back to an older Orbit: `--rollback`, a
+/// `--tag` not newer than `running`, or a `--floor` below it. Moving to a newer release is not.
+pub fn goes_back_from(args: &[String], running: ReleaseVersion) -> bool {
+    let value = |flag: &str| {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+    };
+    args.iter().any(|a| a == "--rollback")
+        || value("--tag")
+            .and_then(|t| ReleaseTag::parse(t))
+            .is_some_and(|t| t.0 <= running)
+        || value("--floor")
+            .and_then(|f| ReleaseVersion::parse(f))
+            .is_some_and(|f| f < running)
+}
+
+/// [`goes_back_from`] the running version.
+pub fn goes_back(args: &[String]) -> bool {
+    goes_back_from(args, ReleaseVersion::running())
+}
+
 /// One update at a time within this process, held for the whole run; a
 /// second request is refused rather than queued. Across processes (several
 /// MCP servers, the owner page, the CLI) the script's own lock decides

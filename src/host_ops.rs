@@ -473,6 +473,9 @@ checksum-verified, installed atomically, and the previous binary is kept.
   --tag vX.Y.Z   install a specific release instead of the latest
   --rollback     restore the kept previous binary
 
+Going back (--rollback, or a --tag not newer than the running version) runs
+only with a person at this terminal; from a script it is refused.
+
 Installs to ~/.orbit/bin/ (and its docs and skills to ~/.orbit/share/).
 An upgrade writes only those two directories: it never touches your keys,
 mandates or anything else under ~/.orbit.";

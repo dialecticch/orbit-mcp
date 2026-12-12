@@ -1357,7 +1357,7 @@ pub const OPEN_SUBCOMMANDS: &[(&str, &str)] = &[
     ("owner-url", "prints the owner page's link"),
     (
         "self-update",
-        "swaps in a checked release, like the self_update tool, which is not gated; going back needs the owner's signature",
+        "moving to a newer checked release stays open, like the self_update tool; going back (--rollback, an older or the same --tag, a lower --floor) runs only at a person's terminal (self_update_refusal)",
     ),
     (
         "support-bundle",
@@ -1406,6 +1406,18 @@ fn terminal_refusal(command: &str, mcp_tool: &str) -> String {
 /// owner's signatures and the on-chain limits are the boundaries.
 pub fn shell_refusal(tool: &str, attended: bool) -> Option<String> {
     (!attended && needs_terminal(tool)).then(|| terminal_refusal(tool, tool))
+}
+
+/// M6: `orbit-mcp self-update` going back to an older Orbit (`update_policy::goes_back`) from a
+/// shell runs only at a person's terminal, as the gated subcommands do. Moving to a newer release
+/// stays open. `None`: go ahead.
+pub fn self_update_refusal(args: &[String], attended: bool) -> Option<String> {
+    (!attended && crate::update_policy::goes_back(args)).then(|| {
+        "Going back to an earlier Orbit version from a shell runs only at a person's terminal. \
+         Nothing was done. Ask the owner to run `orbit-mcp self-update` with the same options in \
+         their own terminal, or to go back from the owner page."
+            .to_string()
+    })
 }
 
 /// DIA-3420: [`shell_refusal`] for a [`GATED_SUBCOMMANDS`] entry, naming its
@@ -2760,6 +2772,30 @@ mod shell_dispatch_tests {
         }
     }
 
+    /// M6: `self-update` is open for a newer release, and going back is refused from a shell
+    /// unless a person is at the terminal.
+    #[test]
+    fn self_update_going_back_needs_a_terminal() {
+        use crate::update_policy::{ReleaseVersion, goes_back_from};
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let running = ReleaseVersion::parse("0.1.16").unwrap();
+        for back in [
+            &["--rollback"][..],
+            &["--tag", "v0.1.15"],
+            &["--tag", "v0.1.16"],
+            &["--floor", "0.1.0"],
+        ] {
+            assert!(goes_back_from(&args(back), running), "{back:?}");
+        }
+        for forward in [&[][..], &["--tag", "v0.1.17"], &["--floor", "0.1.16"]] {
+            assert!(!goes_back_from(&args(forward), running), "{forward:?}");
+        }
+        let why = self_update_refusal(&args(&["--rollback"]), false).unwrap();
+        assert!(why.contains("Nothing was done"), "{why}");
+        assert!(self_update_refusal(&args(&["--rollback"]), true).is_none());
+        assert!(self_update_refusal(&args(&[]), false).is_none());
+    }
+
     /// Every subcommand `main` and `try_run` dispatch is either gated or on
     /// the open list with a reason, never both; a new one must be placed.
     #[test]
@@ -2792,6 +2828,15 @@ mod shell_dispatch_tests {
             );
             if let Some((_, why)) = open {
                 assert!(!why.trim().is_empty(), "{name} needs a reason");
+            }
+            // M6: open for a newer release only; going back takes the terminal check.
+            if name == "self-update" {
+                let reason = open.map(|(_, why)| *why).unwrap_or_default();
+                assert!(reason.contains("self_update_refusal"), "{reason}");
+                assert!(
+                    self_update_refusal(&["--rollback".to_string()], false).is_some(),
+                    "self-update --rollback must refuse an unattended shell"
+                );
             }
         }
         for (name, _) in GATED_SUBCOMMANDS.iter().chain(OPEN_SUBCOMMANDS) {
