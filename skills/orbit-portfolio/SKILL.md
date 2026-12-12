@@ -57,6 +57,8 @@ How value moves (packages decide what this Safe may do; confirm with `list_actio
   Safe's wrapped native token, and a held token can be swapped into it first.
 - From outside: the user sends funds to a Safe or the agent's wallet; only they can do that.
 
+Swaps never appear in `list_actions`; when it carries `swaps_available`, token swaps between price-fed
+tokens are available on this Safe: get_swap_quote, then simulate_action with {kind: swap, quote_id}.
 The only swap path is `get_swap_quote` → `simulate_action` → `execute_action`,
 promptly within the quote's returned `get_swap_quote.expires_in_s`, in the same persistent MCP session.
 A quote's raw `expected_out` and `min_out` are in the output token's base units: tell the user

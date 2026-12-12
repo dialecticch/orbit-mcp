@@ -2998,31 +2998,49 @@ impl Service {
             })
             .collect();
 
-        Ok(CallToolResult::success(vec![Content::text(json_pretty(
-            &serde_json::json!({
-                "safe": machine,
-                "safe_source": machine_source,
-                "library_root": format!("{:?}", lib.root()),
-                "count": entries.len(),
-                "actions": entries,
-                // How amount params are read: base units, not token units.
-                "amount_units": LIST_ACTIONS_AMOUNT_UNITS,
-                // What `kind` is, and is not.
-                "kind_meaning": LIST_ACTIONS_KIND_MEANING,
-                // This list is what the root governs, and a root governs
-                // positions; whether a swap can run is a different question
-                // with its own answer.
-                "not_listed_here": {
-                    "swaps": "not rooted actions — availability on this Safe is get_swap_quote's `executable` field, checked against the module's feed routes",
-                    // Say how a bridge is actually sent, per build.
-                    "bridges": if cfg!(feature = "write") {
-                        "not rooted actions — check the route with get_setup_bridge_eligibility, then send with simulate_action kind:\"bridge\" and execute_action (see orbit-portfolio)"
-                    } else {
-                        "not rooted actions — moving money between networks needs the read-write build"
-                    },
-                    "meaning": "absence from this list is not a permission verdict",
+        // Swaps are not rooted actions, so they never show here. When this Safe's installed
+        // packages give it a swapper and price-fed tokens (manifests on disk; no chain read), say
+        // where swaps are, so an empty list doesn't read as "no swap".
+        let settings = self.settings();
+        let swaps = settings
+            .machines
+            .get(&machine)
+            .and_then(|cfg| crate::chain::chain_id_for(&cfg.chain))
+            .is_some_and(|chain_id| {
+                crate::setup::requirements::swaps_declared(
+                    chain_id,
+                    &self.inner.packages.list(&machine).unwrap_or_default(),
+                )
+            });
+        let mut answer = serde_json::json!({
+            "safe": machine,
+            "safe_source": machine_source,
+            "library_root": format!("{:?}", lib.root()),
+            "count": entries.len(),
+            "actions": entries,
+            // How amount params are read: base units, not token units.
+            "amount_units": LIST_ACTIONS_AMOUNT_UNITS,
+            // What `kind` is, and is not.
+            "kind_meaning": LIST_ACTIONS_KIND_MEANING,
+            // This list is what the root governs, and a root governs
+            // positions; whether a swap can run is a different question
+            // with its own answer.
+            "not_listed_here": {
+                "swaps": "not rooted actions — availability on this Safe is get_swap_quote's `executable` field, checked against the module's feed routes",
+                // Say how a bridge is actually sent, per build.
+                "bridges": if cfg!(feature = "write") {
+                    "not rooted actions — check the route with get_setup_bridge_eligibility, then send with simulate_action kind:\"bridge\" and execute_action (see orbit-portfolio)"
+                } else {
+                    "not rooted actions — moving money between networks needs the read-write build"
                 },
-            }),
+                "meaning": "absence from this list is not a permission verdict",
+            },
+        });
+        if swaps && cfg!(feature = "write") {
+            answer["swaps_available"] = serde_json::json!(LIST_ACTIONS_SWAPS_NOTE);
+        }
+        Ok(CallToolResult::success(vec![Content::text(json_pretty(
+            &answer,
         ))]))
     }
 
@@ -4424,6 +4442,9 @@ mod rpc_usage_tests {
 }
 
 /// What `kind` on a listed action is, and is not.
+/// `list_actions.swaps_available`: said when the Safe's packages give it a swapper and price-fed
+/// tokens. The same sentence is in the orbit-portfolio skill.
+pub(crate) const LIST_ACTIONS_SWAPS_NOTE: &str = "Token swaps between price-fed tokens are available on this Safe, though they are not listed here: get_swap_quote, then simulate_action with {kind: swap, quote_id}.";
 pub(crate) const LIST_ACTIONS_KIND_MEANING: &str = "`kind` is the module's instruction type, which decides how simulate_action sends the action (pass it as the call's kind); it does not say what the action does. Hyperliquid orders, cancels, closes and account transfers are instruction type harvest. Only an entry with `claims_rewards: true` claims rewards.";
 /// What `list_actions` says about amount params, and the one sentence the tool description points to.
 pub(crate) const LIST_ACTIONS_AMOUNT_UNITS: &str = "A param that is a token amount (a `uint` whose name says amount, such as amount_to_deposit) takes BASE UNITS of the action's token (its smallest unit), not token units: with 6 decimals, 20 USDC is \"20000000\" and \"20\" is 0.00002 USDC. The token's decimals are in get_balances or get_portfolio (`decimals`). Other `uint` params (a price, a size, an index) keep their own scale. Hyperliquid's withdraw to HyperEVM (`withdraw_usdc_to_evm`; its amount param is called `withdraw_amount_wei` in older package versions) takes HyperCore's 8-decimal USDC units whatever the param's name says: \"100000000\" is 1 USDC, not wei. The perp-to-spot transfer before it takes 6-decimal USDC. The moves between Hyperliquid trading venues (`move_usdc_to_dex`, `move_usdc_from_dex`) take the same 8-decimal USDC units as the withdraw.";
