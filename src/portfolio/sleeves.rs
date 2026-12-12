@@ -320,7 +320,11 @@ pub fn summary(sleeves: &Sleeves, core: &[ManagedCore]) -> Vec<String> {
             if account.native_perps.reported_equity_usd.is_some() {
                 margin_only = true;
             }
-            for p in &account.native_perps.positions.rows {
+            // The default dex, then each declared HIP-3 venue (its coins carry the venue's
+            // prefix, e.g. `xyz:NVDA`).
+            let books = std::iter::once(&account.native_perps)
+                .chain(account.venues.iter().map(|v| &v.perps));
+            for p in books.flat_map(|b| &b.positions.rows) {
                 let size = units(&p.signed_size);
                 if size == "0" {
                     continue;

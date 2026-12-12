@@ -703,9 +703,13 @@ fn apply(snapshot: &mut CoreSnapshot, captured: &Captured) {
             .mode_provenance
             .as_ref()
             .is_some_and(|p| p.freshness == Freshness::Fresh);
+    // A declared HIP-3 venue that holds anything, or wasn't read, keeps its own accounting.
     let flat = snapshot.native_perps.positions.complete
         && snapshot.native_perps.positions.rows.iter().all(|p| {
             parts(p.signed_size.trim_start_matches('-')).is_some_and(|(v, _)| v.is_zero())
+        })
+        && snapshot.venues.iter().all(|v| {
+            v.perps.positions.source == "fresh" && !super::hypercore::holds_anything(&v.perps)
         });
     let separate_empty = matches!(snapshot.mode, AccountMode::Default | AccountMode::Disabled)
         && snapshot
