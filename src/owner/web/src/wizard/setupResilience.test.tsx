@@ -42,7 +42,7 @@ describe('a limits signature Orbit could not check just now',()=>{
   for(let i=0;i<4;i++)await flush();
   expect(words()).toContain('Sign your limits first.');
  }
- const sign=async()=>{await act(async()=>{void button('Sign your limits')!.props.onClick();});await flush();};
+ const sign=async()=>{await act(async()=>{void button('Approve with your wallet')!.props.onClick();});await flush();};
  const wait=async(ms:number)=>{await act(async()=>{await vi.advanceTimersByTimeAsync(ms);});await flush();};
 
  it('is sent again by itself, without asking the wallet again, and the setup goes on',async()=>{

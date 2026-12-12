@@ -27,9 +27,37 @@ export class Owner {
     return this.page.getByRole('button', { name, exact: typeof name === 'string' });
   }
 
-  /** The limits signature: “Sign your limits”, or “Sign and approve” where the spending plan goes in the same signature. */
+  /**
+   * The limits signature: “Approve with your wallet” (step 1 of 2; step 2, the setup, follows without another click),
+   * or “Sign and approve” where the spending plan goes in the same signature.
+   */
   signButton() {
-    return this.button(/^Sign (your limits|and approve)$/);
+    return this.button(/^(Approve with your wallet|Sign and approve)$/);
+  }
+
+  /** The owner's clicks on the page, by the words on what they pressed (buttons and links, trusted clicks only). */
+  readonly clicks: string[] = [];
+
+  /** The limits were signed from “Approve with your wallet”: the setup signature (step 2 of 2) asks by itself. */
+  private stepTwoBySelf = false;
+  /** The wallet's signature count once the limits were signed (the setup's signature is the next one). */
+  private limitsSignedAt = 0;
+
+  /** Start counting the owner's clicks; call before `open`. Survives reloads (the script runs on every document). */
+  async countClicks() {
+    await this.page.exposeBinding('__orbitClick', (_source, label: string) => { this.clicks.push(label); });
+    await this.page.addInitScript(() => {
+      document.addEventListener('click', e => {
+        if (!e.isTrusted) return;
+        const hit = (e.target as Element | null)?.closest?.('button, a, [role="button"]') as HTMLElement | null;
+        if (hit) (window as unknown as { __orbitClick: (l: string) => void }).__orbitClick((hit.innerText || hit.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim());
+      }, true);
+    });
+  }
+
+  /** The wallet's message signatures so far (the limits text, the setup's code). */
+  signatures() {
+    return this.wallet.calls.filter(c => c.method === 'personal_sign').length;
   }
 
   /** The test wallet in the wallet list; the list animates in, so a click that finds it moving is tried once more by force. */
@@ -131,20 +159,36 @@ export class Owner {
    * spending plan in the same signature).
    */
   async signSetupApproval() {
-    const before = this.wallet.calls.filter(c => c.method === 'personal_sign').length;
+    const before = this.signatures();
     const sign = this.signButton();
     await expect(sign).toBeVisible({ timeout: 300_000 });
-    await sign.click();
-    await expect.poll(() => this.wallet.calls.filter(c => c.method === 'personal_sign').length, { message: 'the wallet signed the limits' }).toBeGreaterThan(before);
+    const label = (await sign.first().innerText()).trim();
+    await sign.first().click();
+    this.stepTwoBySelf = label === 'Approve with your wallet';
+    await expect.poll(() => this.signatures(), { message: 'the wallet signed the limits' }).toBeGreaterThan(before);
+    this.limitsSignedAt = before + 1;
   }
 
-  /** The setup batch, approved from the connected wallet: the owner signs, the agent sends and pays. */
+  /**
+   * The setup batch, approved from the connected wallet: the owner signs, the agent sends and pays. After the limits were
+   * signed from “Approve with your wallet”, the wallet is asked by itself once the setup is prepared (step 2 of 2), so
+   * nothing is pressed; otherwise the owner presses it.
+   */
   async approveBatch() {
-    await expect(this.button('Approve with your wallet')).toBeVisible({ timeout: 600_000 });
     const signed = () => this.wallet.calls.filter(c => /^(personal_sign|eth_signTypedData_v4|eth_sendTransaction)$/.test(c.method)).length;
+    if (this.stepTwoBySelf) {
+      this.stepTwoBySelf = false;
+      // The next message signature after the limits is the setup's, however fast Orbit prepared it.
+      const asked = await expect.poll(() => this.signatures(), { message: 'the wallet was asked for the setup by itself (step 2 of 2)', timeout: 600_000 }).toBeGreaterThan(this.limitsSignedAt).then(() => true, () => false);
+      if (asked) return;
+      this.faults.push('after the limits were signed from “Approve with your wallet”, the setup (step 2 of 2) was not asked by itself; the owner had to press again');
+    }
+    await expect(this.button('Approve with your wallet')).toBeVisible({ timeout: 600_000 });
+    // On the limits-first screen the same button signs the limits, then the setup once Orbit has prepared it.
+    const both = await this.page.getByRole('heading', { name: 'Sign your limits first.' }).isVisible();
     const before = signed();
     await this.button('Approve with your wallet').click();
-    await expect.poll(signed, { message: 'the wallet approved the setup batch', timeout: 120_000 }).toBeGreaterThan(before);
+    await expect.poll(signed, { message: 'the wallet approved the setup batch', timeout: both ? 600_000 : 120_000 }).toBeGreaterThan(before + (both ? 1 : 0));
   }
 
   readyHeading() {

@@ -1,7 +1,7 @@
 // "Approve once" in the owner's wallet. The page shows the setup batch's exact digest (from Orbit's own presentation of the
 // reviewed batch), the wallet signs it, and at the Safe's threshold the agent sends the approved batch and pays the gas, so
 // the owner needs no gas on any network. The agent never signs for anyone; the Safe-app route stays available.
-import {useEffect,useState} from 'react';
+import {useEffect,useRef,useState} from 'react';
 import {useAccount,useSignMessage,useSwitchChain} from 'wagmi';
 import {useConnectModal} from '@rainbow-me/rainbowkit';
 import {consoleCall} from '../api';
@@ -14,6 +14,9 @@ function declined(e:unknown):boolean{
  const x=e as {code?:number;name?:string;cause?:{code?:number}};
  return x?.code===4001||x?.cause?.code===4001||x?.name==='UserRejectedRequestError';
 }
+
+/** Step 2 of the one "Approve with your wallet" button. */
+export const STEP_TWO='Step 2 of 2: approve your setup in your wallet.';
 
 /** The plain sentence for what Orbit answered after a signature. */
 export function approvalWords(a:SubmitAnswer):{done:boolean;sentence:string} {
@@ -41,7 +44,10 @@ export function notOwnerWords(owners:string[]|null|undefined):string{
 /** Orbit's refusal when the signature recovers an account that isn't an owner (admit_signer). */
 export const notOwnerRefusal=(e:unknown)=>/not an owner of this safe/i.test(String((e as Error)?.message??''));
 
-export function WalletApproveSetup({safe,chainId,onDone,before,expectedSafeTxHash,acknowledge,owners}:{safe:string;chainId:number;onDone:()=>void;
+export function WalletApproveSetup({safe,chainId,onDone,before,expectedSafeTxHash,acknowledge,owners,autoStart=false}:{safe:string;chainId:number;onDone:()=>void;
+ /** Step 2 of 2 of the button the owner already pressed (their limits are signed): the wallet is asked once, as soon as
+  *  this reviewed setup is on screen, without another click. Never again after that: a cancel leaves "Try again". */
+ autoStart?:boolean;
  /** The wallet's owners when the page knows them; a connected account that isn't one is never asked to sign. */
  owners?:string[]|null;
  /** Records the owner's acknowledgement of the protection line, first; never blocks the approval. */
@@ -63,14 +69,17 @@ export function WalletApproveSetup({safe,chainId,onDone,before,expectedSafeTxHas
  const [nextWallet,setNextWallet]=useState(false),[failed,setFailed]=useState(false);
  // A different reviewed transaction never reuses an earlier presentation ("Sign with the next wallet").
  useEffect(()=>{setPresented(null);setNextWallet(false);setFailed(false);},[expectedSafeTxHash]);
- const approve=async()=>{
+ const started=useRef(false);
+ useEffect(()=>{if(!autoStart||started.current)return;started.current=true;void approve(true);},[autoStart]); // eslint-disable-line react-hooks/exhaustive-deps
+ const approve=async(secondStep=false)=>{
   if(!isConnected){openConnectModal?.();return;}
   const known=(owners??[]).filter(o=>/^0x[0-9a-fA-F]{40}$/.test(o));
   if(address&&known.length&&!known.some(o=>o.toLowerCase()===address.toLowerCase())){setLine(notOwnerWords(known));setFailed(true);return;}
   setBusy(true);setLine(null);setSent(false);setFailed(false);
   try{
    await acknowledge?.();
-   if(before){setLine('Step 1 of 2: sign your agent’s limits in your wallet.');if(!await before.run()){setLine(null);return;}setLine('Step 2 of 2: approve your setup in your wallet.');}
+   if(before){setLine('Step 1 of 2: sign your agent’s limits in your wallet.');if(!await before.run()){setLine(null);return;}setLine(STEP_TWO);}
+   else if(secondStep)setLine(STEP_TWO);
    if(walletChain!==chainId)await switchChainAsync({chainId});
    // One presentation per sitting: every wallet signs the same digest.
    const p=presented??await consoleCall<Presented>('present_batch_for_signing',{safe});
