@@ -48,6 +48,8 @@ pub mod words {
     pub const NO_SAFE_HERE: &str = "Orbit can't find your Safe right now, so it can't ask your wallet to confirm this. Nothing was changed.";
     pub const UNREADABLE_REQUEST: &str =
         "This request couldn't be read. Nothing was changed. Reload the page and try again.";
+    /// Review LOW 5: the record that a Safe was set up here couldn't be saved.
+    pub const RECORD_UNSAVED: &str = "Orbit couldn't save a record on this computer, so it can't take owner steps from this page right now. Nothing was changed. Check that the computer has free space, then try again.";
 }
 
 /// What the gate decided for one request, handed to the route's handler as a request extension.
@@ -177,10 +179,16 @@ pub const SAFE_SET_UP_MARKER: &str = "owner-safe-set-up";
 /// config file does not turn the owner's signature off again. Written the first time a Safe is
 /// seen; the approved-connections record's guarded networks count too.
 pub fn safe_was_set_up(settings: &crate::settings::Settings) -> bool {
+    set_up_record(settings).unwrap_or(true)
+}
+
+/// [`safe_was_set_up`], with `Err` when a Safe is configured but the sticky record couldn't be
+/// written (review LOW 5): the signed routes then refuse rather than rely on the config alone.
+pub fn set_up_record(settings: &crate::settings::Settings) -> Result<bool, ()> {
     let configured = settings.machines.values().any(|c| !c.safe.is_zero());
     // A unit test's settings without their own state folder never touch the real one.
     if cfg!(test) && settings.state_dir.is_none() {
-        return configured;
+        return Ok(configured);
     }
     let dir = settings.state_dir();
     let marker = dir.join(SAFE_SET_UP_MARKER);
@@ -194,11 +202,12 @@ pub fn safe_was_set_up(settings: &crate::settings::Settings) -> bool {
             });
             if let Err(e) = written {
                 tracing::warn!(error = %e, "could not record that a Safe was set up here");
+                return Err(());
             }
         }
-        return true;
+        return Ok(true);
     }
-    marker.exists() || crate::connections_approved::any_guarded(settings)
+    Ok(marker.exists() || crate::connections_approved::any_guarded(settings))
 }
 
 /// Run a signed route's request only with the owner's answer to exactly it, unless its scope or its
@@ -235,6 +244,14 @@ pub(super) async fn enforce(
             words::UNREADABLE_REQUEST,
         );
     };
+    // Review LOW 5: fail closed when the record that a Safe was set up here can't be saved.
+    if set_up_record(&state.ctx().settings).is_err() {
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "record_unsaved",
+            words::RECORD_UNSAVED,
+        );
+    }
     if no_owner_yet(&state) {
         return next.run(rebuilt(Gate::NoOwnerYet)).await;
     }
@@ -433,6 +450,28 @@ pub(super) async fn begin(
 mod tests {
     use super::*;
 
+    /// Review LOW 5: a Safe configured but the sticky record can't be written: the record reads
+    /// as an error (the signed routes refuse with plain words), never as "no owner yet".
+    #[test]
+    fn an_unwritable_set_up_record_fails_closed() {
+        let d = tempfile::tempdir().unwrap();
+        let blocker = d.path().join("a-file");
+        std::fs::write(&blocker, b"x").unwrap();
+        let toml = format!(
+            "[safes.a]\nchain = \"base\"\nsafe = \"{}\"\nmodule = \"{}\"\n",
+            alloy::primitives::Address::repeat_byte(1),
+            alloy::primitives::Address::repeat_byte(3),
+        );
+        let mut settings: crate::settings::Settings = toml::from_str(&toml).unwrap();
+        settings.state_dir = Some(blocker.join("state"));
+        assert_eq!(set_up_record(&settings), Err(()));
+        assert!(safe_was_set_up(&settings), "still asks the owner's wallet");
+        settings.state_dir = Some(d.path().join("state"));
+        assert_eq!(set_up_record(&settings), Ok(true));
+        assert!(d.path().join("state").join(SAFE_SET_UP_MARKER).exists());
+        assert!(!words::RECORD_UNSAVED.contains('_'));
+    }
+
     #[test]
     fn the_digest_names_method_path_and_canonical_body() {
         let a = request_digest("POST", "/api/x", &json!({"b": 1, "a": 2}));
@@ -518,6 +557,7 @@ mod tests {
             words::UNREADABLE,
             words::UNAVAILABLE,
             words::UNKNOWN_ROUTE,
+            words::RECORD_UNSAVED,
             words::UNREADABLE_REQUEST,
         ] {
             assert!(text.lines().count() <= 6, "{text}");
