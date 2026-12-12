@@ -1091,6 +1091,13 @@ async fn removing_the_safe_service_key_or_changing_its_origin_needs_the_owners_s
             .unwrap(),
     );
     assert_eq!(asked["status"], "needs_owner_signature", "{asked}");
+    // M2: the signed text names the new service's address, never the key.
+    let message = asked["message_to_sign"].as_str().unwrap();
+    assert!(
+        message.contains("Safe service at https://safe.example.org."),
+        "{message}"
+    );
+    assert!(!message.contains("k-2"), "{message}");
     assert!(!configured());
 }
 

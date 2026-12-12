@@ -1071,7 +1071,16 @@ impl Service {
         if !crate::owner::owner_signed::safe_was_set_up(&settings) {
             return Ok(None);
         }
-        let ask = crate::tools::owner_page_steps::safe_service_change_ask(&settings, change);
+        let Some(ask) = crate::tools::owner_page_steps::safe_service_change_ask(
+            &settings,
+            change,
+            "set_safe_api_key with the same arguments plus confirm and signature",
+        ) else {
+            return Err(McpError::invalid_params(
+                "Invalid Safe service origin. Nothing was saved.",
+                Some(serde_json::json!({"code": "invalid_origin"})),
+            ));
+        };
         let answer = super::owner_chat_steps::OwnerAnswer {
             confirm: args.confirm.as_deref(),
             signature: args.signature.as_deref(),

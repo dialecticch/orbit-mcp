@@ -80,19 +80,44 @@ fn host_wide(settings: &crate::settings::Settings, step: Step, sentence: &str) -
 pub(crate) const RECOVERY_DOWNLOAD_SENTENCE: &str = "Download the recovery backup of your agent's wallets. It holds their keys and passphrases, so keep it somewhere safe.";
 pub(crate) const RECOVERY_ACKNOWLEDGE_SENTENCE: &str =
     "You saved the recovery backup of your agent's wallets somewhere safe.";
-pub(crate) const SAFE_SERVICE_SENTENCE: &str =
-    "Change the Safe service settings Orbit uses to read and propose transactions for your Safes.";
+/// M2: what the owner reads for a Safe service change: the service's address (no path) and what
+/// happens to the saved key. `change` is `{"remove": true}` or `{"origin": ...}`. `None`: the address
+/// can't be read, so it is never signed.
+pub(crate) fn safe_service_sentence(change: &Value) -> Option<String> {
+    if change["remove"] == Value::Bool(true) {
+        return Some(
+            "Orbit will remove its saved Safe service key and read and propose transactions for your wallets without one."
+                .into(),
+        );
+    }
+    let shown = crate::connections_shown::address(change["origin"].as_str()?)?;
+    Some(format!(
+        "Orbit will read and propose transactions for your wallets through the Safe service at {shown}. The key you entered replaces the saved one."
+    ))
+}
 
-/// F2: from chat, changing which Safe service Orbit uses, or removing its saved key, once a Safe is
-/// set up. Bound to the change itself (never the key); every configured Safe's owner signs.
+/// F2 / M2: changing which Safe service Orbit uses, or removing its saved key, once a Safe is set
+/// up, from chat or the page. Bound to the change itself (never the key); every configured Safe's
+/// owner signs. `None`: the change can't be shown.
 pub(crate) fn safe_service_change_ask(
     settings: &crate::settings::Settings,
     change: Value,
-) -> OwnerSignedStep {
-    OwnerSignedStep {
+    call_again: &'static str,
+) -> Option<OwnerSignedStep> {
+    let sentence = safe_service_sentence(&change)?;
+    Some(OwnerSignedStep {
         facts: json!({ "change": change }),
-        call_again: "set_safe_api_key with the same arguments plus confirm and signature",
-        ..host_wide(settings, Step::SafeServiceChange, SAFE_SERVICE_SENTENCE)
+        call_again,
+        ..host_wide(settings, Step::SafeServiceChange, &sentence)
+    })
+}
+
+/// The page's Safe service request as the change the owner signs.
+fn page_safe_service_change(body: &Value) -> Option<Value> {
+    match body["action"].as_str()? {
+        "remove" => Some(json!({"remove": true})),
+        "set" => Some(json!({"origin": body["origin"].as_str()?.trim()})),
+        _ => None,
     }
 }
 
@@ -141,11 +166,13 @@ impl Service {
                 Step::RecoveryAcknowledge,
                 RECOVERY_ACKNOWLEDGE_SENTENCE,
             )),
-            ["api", "settings", "safe-service"] => Some(host_wide(
-                &settings,
-                Step::SafeServiceChange,
-                SAFE_SERVICE_SENTENCE,
-            )),
+            ["api", "settings", "safe-service"] => Some(
+                page_safe_service_change(body)
+                    .and_then(|change| safe_service_change_ask(&settings, change, "the owner page"))
+                    .ok_or_else(|| {
+                        PageRefusal::new("unreadable_request", words::UNREADABLE_REQUEST)
+                    })?,
+            ),
             ["api", "settings", "rpcs"] => self.page_connection_ask(&settings, body)?,
             ["api", "settings", "watchdog"] => self.page_watchdog_ask(&settings, body)?,
             ["api", "settings", "guardian", machine] => self.page_guardian_ask(machine, body)?,
@@ -535,12 +562,45 @@ mod tests {
         }
     }
 
+    /// M2: the owner reads the new service's address (no path) or that the key is removed.
+    #[test]
+    fn the_safe_service_text_names_the_address_or_the_removal() {
+        let set = page_safe_service_change(
+            &json!({"action": "set", "origin": "https://safe.example/", "api_key": "k", "revision": "r"}),
+        )
+        .unwrap();
+        let text = safe_service_sentence(&set).unwrap();
+        assert!(text.contains("https://safe.example."), "{text}");
+        assert!(!text.contains("k\""), "never the key: {text}");
+        let remove =
+            page_safe_service_change(&json!({"action": "remove", "revision": "r"})).unwrap();
+        assert!(
+            safe_service_sentence(&remove)
+                .unwrap()
+                .contains("remove its saved Safe service key")
+        );
+        let pathy =
+            safe_service_sentence(&json!({"origin": "http://safe.example:8080/api"})).unwrap();
+        assert!(
+            pathy.contains("http://safe.example:8080 (not encrypted)") && !pathy.contains("/api"),
+            "{pathy}"
+        );
+        assert_eq!(
+            safe_service_sentence(&json!({"origin": "not an address"})),
+            None
+        );
+        assert_eq!(page_safe_service_change(&json!({"action": "other"})), None);
+    }
+
     #[test]
     fn the_page_texts_are_short_and_plain() {
+        let removal = safe_service_sentence(&json!({"remove": true})).unwrap();
+        let change = safe_service_sentence(&json!({"origin": "https://safe.example"})).unwrap();
         for text in [
             RECOVERY_DOWNLOAD_SENTENCE,
             RECOVERY_ACKNOWLEDGE_SENTENCE,
-            SAFE_SERVICE_SENTENCE,
+            removal.as_str(),
+            change.as_str(),
         ] {
             assert!(text.lines().count() <= 6, "{text}");
             assert!(!text.contains('_'), "no codes in owner text: {text}");
