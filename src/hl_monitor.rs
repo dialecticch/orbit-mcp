@@ -194,7 +194,24 @@ pub struct Watch {
     /// Orbit's own sends the last check couldn't resolve (block or market unreadable): they claim
     /// nothing, so their orders read as not Orbit's (review M7).
     pub unresolved_sends: Vec<String>,
+    /// Checks in a row that waited because Orbit was placing an order (review R1).
+    pub placing_waits: u32,
+    /// When the checks started failing to read Hyperliquid, while they still do (review R2).
+    pub cant_check_since_ms: u64,
 }
+
+/// Review R1: wait for an order Orbit is placing at most [`HOLD_CHECKS`] checks in a row; the
+/// next check judges everything as it is. `true`: this check waits.
+pub fn wait_for_placing(w: &mut Watch) -> bool {
+    if w.placing_waits >= HOLD_CHECKS {
+        return false;
+    }
+    w.placing_waits += 1;
+    true
+}
+
+/// Review R2: how long a check may keep failing before it is a blocking health item (ms).
+pub const CANT_CHECK_BLOCKING_MS: u64 = 30 * 60 * 1000;
 
 /// A row from inside the processing window, waiting (review H1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,11 +222,41 @@ pub struct Held {
 }
 
 /// An order id one of Orbit's sends placed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Claimed {
     /// The send's execution key.
     pub send: String,
     pub at_ms: u64,
+    /// Review N1: what the send placed. The order stays Orbit's only while it still is exactly
+    /// this; its fills only up to this size at this price or better.
+    #[serde(default)]
+    pub coin: String,
+    #[serde(default)]
+    pub is_buy: bool,
+    /// On the 8-decimal wire, as decimal text.
+    #[serde(default)]
+    pub sz_wire: String,
+    #[serde(default)]
+    pub limit_px_wire: String,
+    /// The fills counted as Orbit's (fill id -> size on the wire, as decimal text).
+    #[serde(default)]
+    pub filled: BTreeMap<u64, String>,
+}
+
+impl Claimed {
+    /// A claim for the order `send` placed, at `at_ms`.
+    #[cfg(feature = "write")]
+    pub fn of(send: &SendClaim, at_ms: u64) -> Self {
+        Self {
+            send: send.key.clone(),
+            at_ms,
+            coin: send.coin.clone(),
+            is_buy: send.is_buy,
+            sz_wire: send.sz_wire.to_string(),
+            limit_px_wire: send.limit_px_wire.to_string(),
+            filled: BTreeMap::new(),
+        }
+    }
 }
 
 /// A row from inside the processing window waits at most this many more checks unclaimed, then
@@ -423,6 +470,108 @@ pub struct Ours {
     /// Stop-loss and take-profit order ids, from Orbit's own record of what it placed.
     pub oids: BTreeSet<u64>,
     pub sends: Vec<SendClaim>,
+    /// Review N1: fills of a claimed order beyond what the send placed (by fill id): foreign.
+    pub excess_tids: BTreeSet<u64>,
+}
+
+/// Review M4 / N1: what this check's sends claim is added to the kept claims (with what each send
+/// placed), and every kept claim still exactly as placed counts as Orbit's in `ours`; fills beyond
+/// it are marked foreign. One function, so `check` and the tests share the wiring (review T1).
+#[cfg(feature = "write")]
+pub fn apply_claims(
+    w: &mut Watch,
+    ours: &mut Ours,
+    orders: &[Value],
+    fills: &Value,
+    window_ms: u64,
+    now_ms: u64,
+) {
+    for (oid, key) in claims(orders, fills, &ours.sends, window_ms) {
+        if let Some(send) = ours.sends.iter().find(|s| s.key == key) {
+            w.claimed
+                .entry(oid)
+                .or_insert_with(|| Claimed::of(send, now_ms));
+        }
+    }
+    w.claimed
+        .retain(|_, c| c.at_ms.saturating_add(CLAIM_KEPT_MS) >= now_ms);
+    let (kept, excess) = claimed_still_ours(&mut w.claimed, orders, fills);
+    ours.oids.extend(kept);
+    ours.excess_tids = excess;
+}
+
+/// Review N1: of the claimed orders, those still exactly what their send placed (`oids`), and the
+/// fills beyond what the send placed (`excess_tids`). An open row of a claimed order whose market,
+/// side, size or limit price differs makes that whole order foreign. Fills are counted once each
+/// (kept in `filled`), oldest first, up to the send's size, at its price or better; the rest are
+/// foreign.
+#[cfg(feature = "write")]
+pub fn claimed_still_ours(
+    claimed: &mut BTreeMap<u64, Claimed>,
+    orders: &[Value],
+    fills: &Value,
+) -> (BTreeSet<u64>, BTreeSet<u64>) {
+    let mut oids = BTreeSet::new();
+    let mut excess = BTreeSet::new();
+    for (oid, c) in claimed.iter_mut() {
+        let parse = |t: &str| t.parse::<U256>().ok();
+        let (Some(sz), Some(px)) = (parse(&c.sz_wire), parse(&c.limit_px_wire)) else {
+            // A claim without what its send placed: never trusted.
+            continue;
+        };
+        let same =
+            |row: &Value| row["coin"].as_str() == Some(c.coin.as_str()) && side_is(row, c.is_buy);
+        let changed = orders
+            .iter()
+            .filter(|o| o["oid"].as_u64() == Some(*oid))
+            .any(|o| {
+                !same(o)
+                    || wire(o["origSz"].as_str()) != Some(sz)
+                    || wire(o["limitPx"].as_str()) != Some(px)
+            });
+        if changed {
+            continue;
+        }
+        oids.insert(*oid);
+        let mut counted = c
+            .filled
+            .values()
+            .filter_map(|v| v.parse::<U256>().ok())
+            .fold(U256::ZERO, |a, v| a.saturating_add(v));
+        let mut rows: Vec<&Value> = fills
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|f| f["oid"].as_u64() == Some(*oid))
+            .collect();
+        rows.sort_by_key(|f| {
+            (
+                f["time"].as_u64().unwrap_or(0),
+                f["tid"].as_u64().unwrap_or(0),
+            )
+        });
+        for f in rows {
+            let Some(tid) = f["tid"].as_u64() else {
+                continue;
+            };
+            if c.filled.contains_key(&tid) {
+                continue;
+            }
+            let priced =
+                wire(f["px"].as_str()).is_some_and(|p| if c.is_buy { p <= px } else { p >= px });
+            let size = wire(f["sz"].as_str());
+            match size.and_then(|v| counted.checked_add(v)) {
+                Some(total) if same(f) && priced && total <= sz => {
+                    counted = total;
+                    c.filled.insert(tid, size.unwrap_or_default().to_string());
+                }
+                _ => {
+                    excess.insert(tid);
+                }
+            }
+        }
+    }
+    (oids, excess)
 }
 
 /// A Hyperliquid decimal string on the 8-decimal wire.
@@ -549,8 +698,12 @@ pub fn classify(
     mine.extend(claims(orders, fills, &ours.sends, window_ms).into_keys());
     let mut take = |kind: &str, row: &Value, time_key: &str| {
         let time_ms = row_time(row, time_key);
+        let excess = kind == "fill"
+            && row["tid"]
+                .as_u64()
+                .is_some_and(|t| ours.excess_tids.contains(&t));
         if time_ms.is_some_and(|t| t < since_ms)
-            || row["oid"].as_u64().is_some_and(|o| mine.contains(&o))
+            || (!excess && row["oid"].as_u64().is_some_and(|o| mine.contains(&o)))
         {
             return;
         }
@@ -758,6 +911,15 @@ pub fn health(state: &Path) -> (Vec<Value>, Vec<Value>) {
         if w.last_result == "cant_check" {
             row["note"] = CANT_CHECK_NOTE.into();
         }
+        if cant_check_too_long(&w) {
+            blocking.push(serde_json::json!({
+                "what": "hyperliquid_check_not_running",
+                "safe": w.machine,
+                "status": "not_checked",
+                "consequence": CANT_CHECK_LONG,
+                "remedy": CANT_CHECK_LONG_REMEDY,
+            }));
+        }
         if !w.unresolved_sends.is_empty() {
             row["unresolved_sends"] = unresolved_note(w.unresolved_sends.len()).into();
         }
@@ -810,6 +972,18 @@ fn watched(state: &Path) -> Vec<(Address, Watch)> {
     out.sort_by_key(|(safe, _)| *safe);
     out
 }
+
+/// Review R2: the check has failed to read Hyperliquid for longer than
+/// [`CANT_CHECK_BLOCKING_MS`]. Orbit's key is not stopped for it.
+pub fn cant_check_too_long(w: &Watch) -> bool {
+    w.cant_check_since_ms != 0
+        && w.last_checked_ms.saturating_sub(w.cant_check_since_ms) > CANT_CHECK_BLOCKING_MS
+}
+
+/// For agents: the check has not run for a while (review R2).
+pub const CANT_CHECK_LONG: &str = "For over 30 minutes Orbit hasn't been able to check this Safe's Hyperliquid account for orders it didn't send. Orbit still uses its key there, but nothing is being checked.";
+/// What to do about it.
+pub const CANT_CHECK_LONG_REMEDY: &str = "Check that this computer can reach Hyperliquid, and tell the owner. If it keeps failing, the owner can stop Orbit's Hyperliquid key from the owner page until it checks again.";
 
 /// For agents: the last check could not read Hyperliquid.
 pub const CANT_CHECK_NOTE: &str = "The last check for orders Orbit didn't send couldn't read Hyperliquid; it runs again by itself.";
@@ -871,6 +1045,20 @@ async fn asset_coin(
     })
 }
 
+/// [`wait_for_placing`] on the saved record, under [`lock`].
+#[cfg(feature = "write")]
+fn placing_wait(state: &Path, safe: Address) -> Result<bool, &'static str> {
+    let _l = lock();
+    let Some(mut now) = read_watch(state, safe)? else {
+        return Ok(true);
+    };
+    let wait = wait_for_placing(&mut now);
+    if wait {
+        save_watch(state, safe, &now).map_err(|_| "record_unwritable")?;
+    }
+    Ok(wait)
+}
+
 /// One check of one Safe: read what Hyperliquid shows, judge it against what Orbit sent, and on a
 /// new finding stop Orbit's key (or note it, with "I also trade this account myself").
 #[cfg(feature = "write")]
@@ -918,7 +1106,7 @@ where
     };
     let started = w.since_ms;
     let marker = placing_marker();
-    if marker.0 > 0 {
+    if marker.0 > 0 && placing_wait(state, safe)? {
         return Ok(Checked::Waiting);
     }
     let agents = crate::reads::hypercore::extra_agents(safe)
@@ -996,14 +1184,13 @@ where
         orders.extend(rows.as_array().ok_or("cant_check")?.iter().cloned());
     }
     // An order of Orbit's own placed while reading is judged next time, with its record.
-    if placing_marker() != marker {
+    if placing_marker() != marker && placing_wait(state, safe)? {
         return Ok(Checked::Waiting);
     }
     ours.oids = protective_oids(state, safe)?;
-    // Orders Orbit's sends placed stay Orbit's: their later fills too (review M4).
-    let fresh = claims(&orders, &fills, &ours.sends, window_ms);
-    ours.oids.extend(w.claimed.keys().copied());
-    ours.oids.extend(fresh.keys().copied());
+    // Orders Orbit's sends placed stay Orbit's, their later fills too (review M4), but only while
+    // each is still exactly what its send placed and its fills stay within it (review N1).
+    apply_claims(&mut w, &mut ours, &orders, &fills, window_ms, now_ms);
     let found: Vec<Foreign> = classify(&orders, &fills, &ours, w.since_ms, window_ms)
         .into_iter()
         .filter(|f| !w.answered.iter().any(|a| a.same(f)))
@@ -1033,15 +1220,17 @@ where
         .map(|(k, v)| (k.clone(), *v))
         .collect();
     now.last_checked_ms = now_ms;
-    for (oid, send) in fresh {
-        now.claimed.entry(oid).or_insert(Claimed {
-            send,
-            at_ms: now_ms,
-        });
+    // The claims as this check left them: new ones, and the fills each counted.
+    for (oid, c) in &w.claimed {
+        let entry = now.claimed.entry(*oid).or_insert_with(|| c.clone());
+        entry.filled.extend(c.filled.clone());
     }
     now.claimed
         .retain(|_, c| c.at_ms.saturating_add(CLAIM_KEPT_MS) >= now_ms);
     now.unresolved_sends = unresolved;
+    // A check that ran: the waits and the failing reads start over.
+    now.placing_waits = 0;
+    now.cant_check_since_ms = 0;
     let result = judge(
         &mut now,
         found,
@@ -1180,6 +1369,9 @@ pub fn record_cant_check(state: &Path, safe: Address, now_ms: u64) {
     let _l = lock();
     if let Some(mut w) = load_watch(state, safe) {
         w.last_checked_ms = now_ms;
+        if w.cant_check_since_ms == 0 {
+            w.cant_check_since_ms = now_ms;
+        }
         if w.last_result != "alert" && w.last_result != "notice" {
             w.last_result = "cant_check".into();
         }
@@ -1225,6 +1417,7 @@ mod tests {
         Ours {
             oids: [7, 8].into(),
             sends: vec![spot_send()],
+            ..Ours::default()
         }
     }
 
@@ -1316,6 +1509,7 @@ mod tests {
         let ours = Ours {
             oids: BTreeSet::new(),
             sends: vec![perp_send()],
+            ..Ours::default()
         };
         let order = |oid: u64, sz: &str, px: &str, t: u64| json!({"coin": "BTC", "oid": oid, "cloid": CLOID_PERP, "side": "B", "origSz": sz, "limitPx": px, "timestamp": t});
         let foreign = |orders: Vec<Value>| -> Vec<Option<u64>> {
@@ -1839,10 +2033,105 @@ mod tests {
         let ours = Ours {
             oids: claimed.keys().copied().collect(),
             sends: vec![],
+            ..Ours::default()
         };
         let found = classify(&[], &late, &ours, 1_000, 60_000);
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].oid, Some(78), "the unclaimed fill stays foreign");
+    }
+
+    /// Review R1: Orbit placing an order makes a check wait at most two checks in a row; the next
+    /// one judges everything as it is, and a check that ran starts the count over.
+    #[test]
+    fn waiting_for_orbits_own_order_escalates_after_two_more_checks() {
+        let mut w = Watch::default();
+        assert!(wait_for_placing(&mut w));
+        assert!(wait_for_placing(&mut w));
+        assert!(!wait_for_placing(&mut w), "the third check judges");
+        w.placing_waits = 0;
+        assert!(wait_for_placing(&mut w));
+    }
+
+    /// Review R2: a check failing for over 30 minutes is a blocking health item in plain words;
+    /// the key is not stopped for it.
+    #[test]
+    fn a_check_failing_for_half_an_hour_is_blocking_but_keeps_the_key() {
+        let d = tempfile::tempdir().unwrap();
+        let safe = Address::repeat_byte(7);
+        save(
+            d.path(),
+            safe,
+            &Watch {
+                machine: "hl".into(),
+                last_result: "clean".into(),
+                ..Watch::default()
+            },
+        )
+        .unwrap();
+        record_cant_check(d.path(), safe, 1_000);
+        record_cant_check(d.path(), safe, 1_000 + CANT_CHECK_BLOCKING_MS);
+        assert!(health(d.path()).0.is_empty(), "not yet");
+        record_cant_check(d.path(), safe, 2_000 + CANT_CHECK_BLOCKING_MS);
+        let (blocking, _) = health(d.path());
+        assert_eq!(blocking[0]["what"], "hyperliquid_check_not_running");
+        assert_eq!(blocking[0]["consequence"], CANT_CHECK_LONG);
+        assert!(!key_stopped(d.path(), safe));
+    }
+
+    /// Review T1 / M4 / N1, through the same wiring `check` uses: a claimed resting order that
+    /// fills later stays Orbit's; the same order modified (size or price) is foreign; fills beyond
+    /// the send's size are foreign for the excess.
+    #[test]
+    fn a_claimed_order_stays_orbits_only_while_it_is_what_was_sent() {
+        let resting = |sz: &str, px: &str| json!({"coin": "BTC", "oid": 77, "cloid": CLOID_PERP, "side": "B", "origSz": sz, "limitPx": px, "timestamp": 6_000});
+        let fill = |tid: u64, sz: &str, t: u64| json!({"coin": "BTC", "oid": 77, "tid": tid, "side": "B", "sz": sz, "px": "3000", "time": t, "cloid": CLOID_PERP});
+        let first = |w: &mut Watch| {
+            let mut ours = Ours {
+                sends: vec![perp_send()],
+                ..Ours::default()
+            };
+            apply_claims(
+                w,
+                &mut ours,
+                &[resting("0.1", "3000")],
+                &json!([]),
+                60_000,
+                7_000,
+            );
+            assert!(ours.oids.contains(&77));
+            assert_eq!(w.claimed[&77].sz_wire, perp_send().sz_wire.to_string());
+        };
+        let later = |w: &mut Watch, orders: &[Value], fills: Value| {
+            // A later check: the send already holds its claim, so it claims nothing new.
+            let mut ours = Ours::default();
+            apply_claims(w, &mut ours, orders, &fills, 60_000, 400_000);
+            classify(orders, &fills, &ours, 1_000, 60_000)
+        };
+        // Unchanged, filled five minutes later: Orbit's.
+        let mut w = Watch::default();
+        first(&mut w);
+        assert!(later(&mut w, &[], json!([fill(1, "0.1", 305_000)])).is_empty());
+        // Modified size: the open order is foreign.
+        let mut w = Watch::default();
+        first(&mut w);
+        let found = later(&mut w, &[resting("5", "3000")], json!([]));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].oid, Some(77));
+        // Modified price: foreign too.
+        let mut w = Watch::default();
+        first(&mut w);
+        assert_eq!(later(&mut w, &[resting("0.1", "9000")], json!([])).len(), 1);
+        // Overfill: the fill past the send's size is foreign, across checks too.
+        let mut w = Watch::default();
+        first(&mut w);
+        assert!(later(&mut w, &[], json!([fill(1, "0.06", 300_000)])).is_empty());
+        let found = later(
+            &mut w,
+            &[],
+            json!([fill(1, "0.06", 300_000), fill(2, "0.06", 310_000)]),
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].tid, Some(2), "only the excess is foreign");
     }
 
     /// Review M7: a send whose block or market can't be read claims nothing and is named; the
@@ -1887,6 +2176,7 @@ mod tests {
             Claimed {
                 send: "ok".into(),
                 at_ms: 0,
+                ..Claimed::default()
             },
         );
         let (claims, _) = resolve_sends(&sends[..1], &mut w, &block_ms, |_| async {
