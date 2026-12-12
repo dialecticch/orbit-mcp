@@ -112,6 +112,10 @@ pub(crate) fn resume_ask(machine: &str, facts: &ResumeFacts) -> Option<OwnerSign
             Step::HyperliquidOrdersAck,
             orders_ack_text(machine, n, &facts.orders),
         ),
+        None if facts.unreadable => (
+            Step::HyperliquidResume,
+            format!("{}\n{}", resume_sentence(machine), START_OVER_LINE),
+        ),
         None if facts.stopped => (Step::HyperliquidResume, resume_sentence(machine)),
         None => return None,
     };
@@ -176,11 +180,15 @@ pub(crate) fn orders_ack_text(machine: &str, count: usize, orders: &[String]) ->
         .filter(|t| t.lines().count() <= ORDERS_ACK_LINES)
         .unwrap_or_else(|| {
             format!(
-                "{}\nand {count} more, shown on your page",
+                "{}\nAll {count} are listed on your page. Orbit won't check these orders again.",
                 orders_ack_sentence("this wallet", count)
             )
         })
 }
+
+/// Review R8: what letting Orbit use its key again after an unreadable record skips.
+pub(crate) const START_OVER_LINE: &str =
+    "Orders placed on that account before now won't be checked.";
 
 pub(crate) fn resume_sentence(machine: &str) -> String {
     format!("Let Orbit use its Hyperliquid key for {machine} again.")
@@ -432,6 +440,14 @@ mod tests {
         assert!(rows[1].starts_with("BTC?CTB buy"), "{}", rows[1]);
         assert!(rows[2].len() < 110, "{}", rows[2]);
         assert_eq!(rows[3], crate::hl_monitor::UNREADABLE_ROW);
+        // Review R6: when the text can't be shown line by line, it says plainly where they are.
+        let fallback = orders_ack_text("hl\u{202E}", 2, &rows[..2]);
+        assert!(
+            fallback
+                .ends_with("All 2 are listed on your page. Orbit won't check these orders again."),
+            "{fallback}"
+        );
+        assert!(!fallback.contains('\u{202E}'));
         let text = orders_ack_text("hl", rows.len(), &rows);
         assert_eq!(text.lines().count(), 1 + rows.len(), "{text}");
         assert!(!text.contains('\u{202E}'));
@@ -459,6 +475,7 @@ mod tests {
         let ask = resume_ask("hl", &f).unwrap();
         assert_eq!(ask.step, Step::HyperliquidResume);
         assert_eq!(ask.facts["record_unreadable"], true);
+        assert!(ask.sentence.ends_with(START_OVER_LINE), "{}", ask.sentence);
         assert!(!facts(None, true).matches(&ask.facts));
     }
 
