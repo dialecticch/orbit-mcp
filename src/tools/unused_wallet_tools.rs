@@ -137,13 +137,29 @@ impl Service {
     pub(crate) async fn set_aside_unused_wallets_for_owner(
         &self,
     ) -> Result<serde_json::Value, SetAsideRefused> {
+        self.set_aside_unused_wallets_as_signed(None).await
+    }
+
+    /// Review LOW 3: with the owner's signed facts, only while the wallets saved here are still
+    /// the ones they list (checked under the set-aside lock). `None`: no signature was needed.
+    pub(crate) async fn set_aside_unused_wallets_as_signed(
+        &self,
+        signed: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value, SetAsideRefused> {
         let state_dir = self.settings().state_dir();
         let networks = self.configured_networks();
-        let result = uw::set_aside_if_never_used(
+        let still_signed = || {
+            signed.is_none_or(|facts| {
+                facts["wallets"]
+                    == serde_json::json!(super::owner_chat_steps::set_aside_wallet_list(&state_dir))
+            })
+        };
+        let result = uw::set_aside_as_signed(
             &state_dir,
             &networks,
             || self.wallet_bindings(),
             || self.operator_signer_state() == "locked",
+            still_signed,
             |n, a| self.wallet_usage(n, a),
             chrono::Utc::now(),
             &uw::RealFiles,

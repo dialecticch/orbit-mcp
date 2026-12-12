@@ -246,6 +246,8 @@ pub enum Refusal {
     Busy,
     Used,
     Unconfirmed,
+    /// Review LOW 3: the wallets saved here are no longer the ones the owner signed for.
+    Changed,
     /// The move failed and every file moved so far was put back.
     Move(String),
     /// The move failed AND some files could not be put back. They are in
@@ -264,6 +266,7 @@ impl Refusal {
             Self::Busy => "set_aside_busy",
             Self::Used => "wallets_used",
             Self::Unconfirmed => "wallets_unconfirmed",
+            Self::Changed => "confirmation_changed",
             Self::Move(_) => "set_aside_failed",
             Self::Stranded { .. } => "set_aside_incomplete",
         }
@@ -279,6 +282,9 @@ impl Refusal {
             }
             Self::Used => USED.into(),
             Self::Unconfirmed => UNCONFIRMED.into(),
+            Self::Changed => "The wallets saved here changed since you were asked, so that \
+                 signature no longer fits. Nothing was set aside. Try again."
+                .into(),
             Self::Move(_) => "Orbit couldn’t move the old wallet files, so nothing changed. \
                  Try again, or ask your agent for help."
                 .into(),
@@ -437,7 +443,43 @@ where
     R: Fn(String, Address) -> F,
     F: Future<Output = Result<Usage, String>>,
 {
+    set_aside_as_signed(
+        state_dir,
+        networks,
+        bindings,
+        still_locked,
+        || true,
+        read,
+        now,
+        ops,
+    )
+    .await
+}
+
+/// [`set_aside_if_never_used`], first checking under the lock that the wallets saved here are
+/// still the ones the owner signed for (`still_signed`, review LOW 3). `Changed`: nothing moved.
+#[allow(clippy::too_many_arguments)]
+pub async fn set_aside_as_signed<B, L, S, R, F>(
+    state_dir: &Path,
+    networks: &[String],
+    bindings: B,
+    still_locked: L,
+    still_signed: S,
+    read: R,
+    now: chrono::DateTime<chrono::Utc>,
+    ops: &dyn FileOps,
+) -> Result<(Check, SetAside), Refusal>
+where
+    B: FnOnce() -> Bindings,
+    L: FnOnce() -> bool,
+    S: FnOnce() -> bool,
+    R: Fn(String, Address) -> F,
+    F: Future<Output = Result<Usage, String>>,
+{
     let _lock = lock(state_dir)?;
+    if !still_signed() {
+        return Err(Refusal::Changed);
+    }
     if !still_locked() {
         return Err(Refusal::NotLocked);
     }

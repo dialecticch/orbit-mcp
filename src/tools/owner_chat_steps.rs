@@ -908,19 +908,21 @@ pub(crate) fn clear_failed_operation_ask(
 }
 
 /// Setting aside exactly the agent wallets saved here, signed by one wallet controlling every Safe.
-pub(crate) fn set_aside_wallets_ask(settings: &crate::settings::Settings) -> OwnerSignedStep {
-    let wallets: Vec<String> = ["operator", "guardian"]
+/// The agent wallets saved here, as the set-aside question names them (`role:address`).
+pub(crate) fn set_aside_wallet_list(state_dir: &std::path::Path) -> Vec<String> {
+    ["operator", "guardian"]
         .iter()
         .filter_map(|role| {
             crate::settings::keystore_recorded_address(
-                &settings
-                    .state_dir()
-                    .join("keystore")
-                    .join(format!("{role}.json")),
+                &state_dir.join("keystore").join(format!("{role}.json")),
             )
             .map(|a| format!("{role}:{}", a.to_checksum(None)))
         })
-        .collect();
+        .collect()
+}
+
+pub(crate) fn set_aside_wallets_ask(settings: &crate::settings::Settings) -> OwnerSignedStep {
+    let wallets = set_aside_wallet_list(&settings.state_dir());
     OwnerSignedStep {
         step: Step::SetAsideWallets,
         safes: configured_safes(settings),
@@ -1273,7 +1275,10 @@ impl Service {
         {
             return Ok(asked);
         }
-        match self.set_aside_unused_wallets_for_owner().await {
+        match self
+            .set_aside_unused_wallets_as_signed(Some(&ask.facts))
+            .await
+        {
             Ok(v) => answer_json(v),
             Err(r) => Err(McpError::invalid_params(
                 r.message,

@@ -4949,6 +4949,7 @@ async fn onboarding_confirm_base_gas_top_up(
 #[cfg(feature = "write")]
 async fn onboarding_set_aside_wallets(
     State(state): State<AppState>,
+    gate: Option<axum::Extension<owner_signed::Gate>>,
     headers: HeaderMap,
 ) -> axum::response::Response {
     require_auth!(state, headers);
@@ -4966,7 +4967,15 @@ async fn onboarding_set_aside_wallets(
         )
             .into_response();
     };
-    match service.set_aside_unused_wallets_for_owner().await {
+    // Review LOW 3: exactly the wallets the owner signed for, checked under the set-aside lock.
+    let signed = match gate.map(|axum::Extension(g)| g) {
+        Some(owner_signed::Gate::Signed { facts }) => Some(facts),
+        _ => None,
+    };
+    match service
+        .set_aside_unused_wallets_as_signed(signed.as_ref())
+        .await
+    {
         Ok(v) => Json(v).into_response(),
         Err(r) => (
             StatusCode::CONFLICT,
