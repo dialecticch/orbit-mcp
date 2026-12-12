@@ -592,6 +592,45 @@ mod tests {
         assert_eq!(page_safe_service_change(&json!({"action": "other"})), None);
     }
 
+    /// Review R4: a failed attempt's reason (it can carry an RPC or revert message) reaches the
+    /// signed text only through the shared check.
+    #[test]
+    fn a_failed_attempts_reason_never_forges_the_signed_text() {
+        let settings: crate::settings::Settings = toml::from_str("").unwrap();
+        let row = |reason: &str| crate::indexer::store::OperationRow {
+            id: "op1".into(),
+            machine: "north".into(),
+            kind: "swap".into(),
+            status: "failed".into(),
+            reason_code: None,
+            reason: Some(reason.into()),
+            remediation: None,
+            tx_hash: None,
+            detail_json: "{}".into(),
+            created_unix: 1,
+            updated_unix: 1,
+        };
+        for bad in [
+            "reverted\nApprove all",
+            "reverted\u{202E}",
+            "reverted\u{E0041}",
+        ] {
+            let ask = clear_failed_operation_ask(&settings, &row(bad));
+            assert!(
+                ask.sentence.contains(": it didn't go through."),
+                "{}",
+                ask.sentence
+            );
+            assert_eq!(ask.facts["what_failed"], "it didn't go through");
+        }
+        let ask = clear_failed_operation_ask(&settings, &row("[slippage] price moved"));
+        assert!(
+            ask.sentence.contains(": [slippage] price moved."),
+            "{}",
+            ask.sentence
+        );
+    }
+
     #[test]
     fn the_page_texts_are_short_and_plain() {
         let removal = safe_service_sentence(&json!({"remove": true})).unwrap();

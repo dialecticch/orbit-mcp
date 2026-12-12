@@ -159,7 +159,9 @@ pub fn signed_decimal(raw: &str) -> Option<String> {
 fn unseen(c: char) -> bool {
     c.is_control()
         || matches!(c as u32,
-            0x00AD | 0x061C | 0x180E | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0xFEFF)
+            0x00AD | 0x034F | 0x061C | 0x115F | 0x1160 | 0x180E | 0x200B..=0x200F | 0x2028..=0x202E
+            | 0x2060..=0x206F | 0x3164 | 0xFE00..=0xFE0F | 0xFEFF | 0xFFA0 | 0xE0000..=0xE007F
+            | 0xE0100..=0xE01EF)
 }
 
 /// Free text from outside Orbit (a package name, a position's description) for a row the owner
@@ -280,6 +282,11 @@ mod tests {
         assert_eq!(shown_text("BTC\nApprove all", 64), None);
         assert_eq!(shown_text("BTC\u{202E}", 64), None);
         assert_eq!(shown_text(&"A".repeat(65), 64), None);
+        // Review R5: tag characters (invisible, readable by a model) and variation selectors.
+        assert_eq!(shown_text("BTC\u{E0041}\u{E0042}", 64), None);
+        assert_eq!(shown_text("BTC\u{FE0F}", 64), None);
+        assert_eq!(shown_text("BTC\u{E0100}", 64), None);
+        assert_eq!(signed_lines(&["a\u{E0061}".to_string()]), None);
         let rows = vec!["one".to_string(), "two".to_string()];
         assert_eq!(signed_lines(&rows).as_deref(), Some("one\ntwo"));
         assert_eq!(signed_lines(&["a\nb".to_string()]), None);

@@ -73,10 +73,23 @@ pub(crate) fn plan_move_step(
         .iter()
         .filter_map(|a| a["package_id"].as_str())
         .collect();
-    let names: Vec<&str> = adds.iter().filter_map(|a| a["name"].as_str()).collect();
+    // Review R5: names reach the signed text only through the shared check (`owner_text`).
+    let names: Vec<String> = adds
+        .iter()
+        .map(|a| {
+            a["name"]
+                .as_str()
+                .and_then(|n| crate::owner_text::shown_text(n, 120))
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    crate::owner_text::signed_name(a["package_id"].as_str().unwrap_or("a package"))
+                })
+        })
+        .collect();
     let to = if which == "upgrade" {
         layout["upgrade"]["words"]
             .as_str()
+            .and_then(|w| crate::owner_text::shown_text(w, 120))
             .unwrap_or("Move to the next plan")
             .trim_start_matches("Move to ")
             .to_string()

@@ -875,11 +875,14 @@ pub(crate) fn clear_failed_operation_ask(
     row: &crate::indexer::store::OperationRow,
 ) -> OwnerSignedStep {
     let configured = settings.machines.contains_key(&row.machine);
+    // Review R4: the reason can carry an RPC or revert message; it reaches the signed text only
+    // through the shared check (`owner_text`).
     let what = row
         .reason
-        .clone()
-        .filter(|r| !r.is_empty())
-        .unwrap_or_else(|| "it didn't go through".into());
+        .as_deref()
+        .and_then(|r| crate::owner_text::shown_text(r, 120))
+        .unwrap_or("it didn't go through")
+        .to_string();
     let when = chrono::DateTime::from_timestamp(row.updated_unix, 0)
         .map(|d| d.format("%Y-%m-%d %H:%M UTC").to_string())
         .unwrap_or_default();
