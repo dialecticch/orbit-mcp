@@ -157,6 +157,42 @@ pub fn stuck_from_store(ctx: &PipelineCtx) -> Vec<NeedItem> {
         .collect()
 }
 
+/// F3: a network whose connections wait for the owner's wallet: its Safe arrived without a
+/// signature that showed them, or with a list other than the one the owner's signature showed.
+pub fn connections(machine: &str, chain: &str, since: i64) -> NeedItem {
+    let network = network_name(chain);
+    item(
+        format!("connections:{}", crate::connections_approved::key(chain)),
+        format!("Approve the connections Orbit uses on {network}"),
+        "Your wallet hasn’t approved them yet. Open them, save, and approve with your wallet.",
+        Some(crate::kit_chain::canonicalize(chain)),
+        "connections",
+        Some(machine.to_string()),
+        since,
+    )
+}
+
+/// F3: one item per network whose connections wait for the owner (see [`connections`]).
+pub fn connections_from_settings(ctx: &PipelineCtx, now: i64) -> Vec<NeedItem> {
+    let settings = &ctx.settings;
+    let waiting = crate::connections_approved::awaiting_owner_ids(settings);
+    let mut seen = std::collections::BTreeSet::new();
+    settings
+        .machines
+        .iter()
+        .filter(|(_, c)| !c.safe.is_zero())
+        .filter_map(|(m, c)| {
+            let id = crate::connections_approved::key(&c.chain);
+            let saved = crate::owner::rpc_settings::saved_list(settings, &c.chain);
+            let differs = saved.as_deref().is_some_and(|saved| {
+                crate::connections_approved::differs_from_approved(settings, &c.chain, saved)
+            });
+            ((waiting.contains(&id) || differs) && seen.insert(id))
+                .then(|| connections(m, &c.chain, now))
+        })
+        .collect()
+}
+
 /// The wallets that control this Safe are not the confirmed record:
 /// they changed (`changed`), or none was recorded yet.
 pub fn wallets(machine: &str, chain: &str, changed: bool, now: i64) -> NeedItem {

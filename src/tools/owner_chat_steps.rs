@@ -658,7 +658,11 @@ impl Service {
             .get(chain)
             .map(|v| v.list())
             .unwrap_or_default();
-        if !connection_change_needs_owner(&before, urls) {
+        // F3: connections no owner signature showed yet need the owner even when recorded
+        // unchanged; that is how the owner approves them from chat.
+        if !connection_change_needs_owner(&before, urls)
+            && !crate::connections_approved::awaiting_owner(settings, chain)
+        {
             return Ok(None);
         }
         #[cfg(test)]

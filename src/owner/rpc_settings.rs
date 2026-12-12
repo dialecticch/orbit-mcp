@@ -50,6 +50,9 @@ pub struct RpcRow {
     /// The saved list was changed outside the approved routes,
     /// so Orbit keeps using the approved one (`active_endpoints`).
     pub not_approved: bool,
+    /// F3: no owner signature has shown these connections yet; saving them asks for the wallet.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub awaiting_owner: bool,
     /// From the last health read (`poller::chain_reachability`); `None`
     /// before the first.
     pub reachable: Option<bool>,
@@ -72,6 +75,10 @@ pub struct RpcOverview {
 pub const RECORD_CHANGED_NOTICE: &str = "Orbit's record of the connections you approved was \
                                          changed outside Orbit. Check the connections below; \
                                          saving here confirms them.";
+
+/// F3: a network's connections no owner signature has shown yet.
+pub const AWAITING_OWNER_NOTICE: &str = "Your wallet hasn’t approved these connections yet. Save \
+                                         them and approve with your wallet.";
 
 /// The owner page's sentence for connections changed outside the approved
 /// routes. Plain and calm: nothing stopped working.
@@ -173,6 +180,16 @@ fn summaries(endpoints: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The list saved in the config file for `chain` (what a save with every entry kept would write),
+/// or `None` when it can't be read.
+pub fn saved_list(settings: &Settings, chain: &str) -> Option<Vec<String>> {
+    let raw = read_config(&settings.config_path()).ok()?;
+    let doc: Document = toml::from_str(&raw).ok()?;
+    doc.rpc_urls
+        .get(chain)
+        .and_then(|v| endpoint_values(v.get_ref()).ok())
+}
+
 pub fn overview(
     settings: &Settings,
     reachable: &dyn Fn(&str) -> Option<bool>,
@@ -194,6 +211,7 @@ pub fn overview(
                 crate::connections_approved::differs_from_approved(settings, chain, &saved);
             RpcRow {
                 not_approved,
+                awaiting_owner: crate::connections_approved::awaiting_owner(settings, chain),
                 chain: chain.clone(),
                 chain_id: crate::chain::chain_id_for(chain),
                 active_endpoints: summaries(&active),
@@ -208,6 +226,8 @@ pub fn overview(
         .collect::<Vec<RpcRow>>();
     let notice = if rows.iter().any(|r| r.not_approved) {
         Some(NOT_APPROVED_NOTICE.to_string())
+    } else if rows.iter().any(|r| r.awaiting_owner) {
+        Some(AWAITING_OWNER_NOTICE.to_string())
     } else if crate::connections_approved::record_changed_outside(settings) {
         Some(RECORD_CHANGED_NOTICE.to_string())
     } else {

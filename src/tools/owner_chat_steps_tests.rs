@@ -1490,3 +1490,41 @@ async fn the_spending_plan_is_signed_as_a_short_text_bound_by_its_digest() {
     let ok = svc.owner_signed_gate_by("t", &step, &answer).await.unwrap();
     assert!(ok.is_ok(), "the exact short text approves");
 }
+
+/// F3 (chat parity): connections no owner signature has shown yet wait for the owner's wallet.
+/// `record_rpc_profile` with the same list asks for the signature (as the page's Save does); an
+/// unchanged list on a network that isn't waiting stays plain.
+#[cfg(feature = "write")]
+#[tokio::test]
+async fn connections_waiting_for_the_owner_are_asked_even_unchanged_from_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = signed_service(dir.path()).await;
+    let settings = svc.settings();
+    let urls = settings.rpc_urls["base"].list();
+    let args = super::RecordRpcProfileArgs {
+        replace_private: None,
+        confirm: None,
+        signature: None,
+        signer_address: None,
+        setup_scope: None,
+        kind: "private".into(),
+        url: None,
+        urls: urls.clone(),
+        chain: Some("base".into()),
+    };
+    assert!(
+        svc.rpc_change_owner_gate(&settings, "base", &urls, &args)
+            .await
+            .unwrap()
+            .is_none(),
+        "unchanged and not waiting: plain"
+    );
+    crate::connections_approved::mark_awaiting_owner(&settings, "base").unwrap();
+    let asked = svc
+        .rpc_change_owner_gate(&settings, "base", &urls, &args)
+        .await
+        .unwrap()
+        .expect("the owner is asked");
+    let v = serde_json::to_value(&asked).unwrap().to_string();
+    assert!(v.contains("needs_owner_signature"), "{v}");
+}

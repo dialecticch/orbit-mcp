@@ -88,6 +88,7 @@ async fn needs(
     ));
     items.extend(needs_sources::layout_from_ctx(ctx, now));
     items.extend(needs_sources::stuck_from_store(ctx));
+    items.extend(needs_sources::connections_from_settings(ctx, now));
     items.extend(needs_sources::wallets_live(ctx, now).await);
     items.extend(needs_sources::earlier_addresses_live(ctx, now).await);
     // Unfinished checkouts (local files only).

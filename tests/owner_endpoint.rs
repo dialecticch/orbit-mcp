@@ -4060,3 +4060,57 @@ async fn only_the_owner_lets_orbit_use_its_hyperliquid_key_again() {
             .is_empty()
     );
 }
+
+/// F3: connections no owner signature has shown yet (a limits text had no room for them) wait for
+/// the owner's wallet: the page says so, and saving them even unchanged asks for the signature.
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_waiting_for_the_owner_need_the_wallet_even_saved_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let mainnet = orbit_mcp::connections_approved::key("mainnet");
+    std::fs::write(
+        dir.path().join("connections-approved.json"),
+        serde_json::json!({"chains": {}, "guarded": [], "awaiting_owner": [mainnet]}).to_string(),
+    )
+    .unwrap();
+    let (port, token, _, _) = boot_with_owner_and_config_file(dir.path(), true).await;
+    let client = reqwest::Client::new();
+    let origin = format!("http://127.0.0.1:{port}");
+    let url = format!("{origin}/api/settings/rpcs");
+    let overview: serde_json::Value = client
+        .get(&url)
+        .bearer_auth(token.trim())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let row = overview["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["chain"] == "mainnet")
+        .unwrap()
+        .clone();
+    assert_eq!(row["awaiting_owner"], true, "{overview}");
+    assert_eq!(
+        overview["notice"],
+        orbit_mcp::owner::rpc_settings::AWAITING_OWNER_NOTICE
+    );
+    let before = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+    let saved = client
+        .post(&url)
+        .bearer_auth(token.trim())
+        .header("origin", &origin)
+        .json(&serde_json::json!({"chain":"mainnet","endpoints":[{"retain_index":0}],"revision":overview["revision"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), 403);
+    let body: serde_json::Value = saved.json().await.unwrap();
+    assert_eq!(body["code"], "owner_signature_required");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("config.toml")).unwrap(),
+        before
+    );
+}

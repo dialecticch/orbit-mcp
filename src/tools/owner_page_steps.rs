@@ -268,7 +268,12 @@ impl Service {
             .unwrap_or_default();
         // Any change to the list needs the owner, an added fallback included: a token-only add
         // would be recorded as approved (owner decision, 11 Dec).
-        if !connection_change_needs_owner(&approved, &after) && file == approved {
+        // F3: connections no owner signature showed yet (the network's Safe arrived without them)
+        // need the wallet even when saved unchanged; that save is how the owner approves them.
+        if !connection_change_needs_owner(&approved, &after)
+            && file == approved
+            && !crate::connections_approved::awaiting_owner(settings, &edit.chain)
+        {
             return Ok(None);
         }
         // A guarded network whose Safe is gone from the settings: every configured Safe's owner
