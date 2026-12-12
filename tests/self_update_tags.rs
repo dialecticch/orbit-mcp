@@ -237,8 +237,7 @@ fn a_floored_update_never_moves_orbit_backwards() {
 /// refused (exit 3) with no URL built.
 #[test]
 fn an_unattended_tag_run_must_be_newer_than_the_installed_binary() {
-    let installed = "orbit-mcp (Dialectic Orbit) 0.1.17 (abc123def456) [read-write]";
-    let tag_run = |tag: &str| {
+    let tag_run_with = |tag: &str, installed: &str| {
         let tmp = tempfile::tempdir().unwrap();
         let bin = tmp.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -266,6 +265,16 @@ fn an_unattended_tag_run_must_be_newer_than_the_installed_binary() {
         drop(tmp);
         out
     };
+    let tag_run = |tag: &str| {
+        tag_run_with(
+            tag,
+            "orbit-mcp (Dialectic Orbit) 0.1.17 (abc123def456) [read-write]",
+        )
+    };
+    // Review R3: an installed version that can't be read refuses.
+    let out = tag_run_with("v0.1.18", "something else");
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+    assert!(out.stdout.is_empty(), "no URL: {}", text(&out));
     for not_newer in ["v0.1.17", "v0.1.17-rc.2"] {
         let out = tag_run(not_newer);
         assert_eq!(out.status.code(), Some(3), "{not_newer}: {}", text(&out));

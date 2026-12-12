@@ -23,7 +23,8 @@
 #             older than the installed binary, and refuse --rollback. The agent
 #             surface always passes it: only the user moves Orbit back.
 #   --newer-than-installed  refuse (exit 3) a --tag not newer than the installed
-#             binary, by version (an unattended shell run adds it)
+#             binary, by version, or when its version can't be read (an
+#             unattended shell run adds it)
 # Env seams (tests/ops):
 #   ORBIT_BIN_DIR        install dir (default ~/.orbit/bin)
 #   ORBIT_VARIANT        "read-only" | "read-write" (default: detected from
@@ -423,7 +424,12 @@ if [ -n "$FLOOR" ] && version_older "$VER_TAG" "$FLOOR"; then
   exit 3
 fi
 # A chosen release from an unattended shell must be newer than the installed binary, by version.
-if [ "$NEWER_ONLY" = "1" ] && [ -n "$INSTALLED_VER" ] && ! version_older "$INSTALLED_VER" "$VER_TAG"; then
+# An installed version that can't be read refuses too.
+if [ "$NEWER_ONLY" = "1" ] && [ -z "$INSTALLED_VER" ]; then
+  echo "Orbit couldn't read the version installed, so it can't tell whether $VER_TAG is newer. Nothing was changed." >&2
+  exit 3
+fi
+if [ "$NEWER_ONLY" = "1" ] && ! version_older "$INSTALLED_VER" "$VER_TAG"; then
   echo "Orbit $VER_TAG is not newer than the version installed ($INSTALLED_VER). Nothing was changed." >&2
   exit 3
 fi
