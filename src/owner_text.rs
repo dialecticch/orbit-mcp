@@ -115,13 +115,7 @@ pub fn signed_name(raw: &str) -> String {
     let mut out: String = raw
         .chars()
         .take(SIGNED_FIELD_MAX)
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || ":/@._-".contains(c) {
-                c
-            } else {
-                '?'
-            }
-        })
+        .map(|c| if allowed_in_name(c) { c } else { '?' })
         .collect();
     if raw.chars().count() > SIGNED_FIELD_MAX {
         out.push_str("...");
@@ -130,6 +124,21 @@ pub fn signed_name(raw: &str) -> String {
         out.push('?');
     }
     out
+}
+
+/// The longest host a signed text shows. A longer one is never cut: it is not shown at all.
+pub const SIGNED_HOST_MAX: usize = 80;
+
+fn allowed_in_name(c: char) -> bool {
+    c.is_ascii_alphanumeric() || ":/@._-".contains(c)
+}
+
+/// A host from outside Orbit for an owner-signed text, exactly as it is or not at all: never cut
+/// (a cut `rpc.good.com.evil.xyz` would read as the good one) and never rendered from punycode.
+/// `None` when it is longer than [`SIGNED_HOST_MAX`] or holds anything outside the names' set.
+pub fn signed_host(raw: &str) -> Option<String> {
+    (!raw.is_empty() && raw.len() <= SIGNED_HOST_MAX && raw.chars().all(allowed_in_name))
+        .then(|| raw.to_string())
 }
 
 /// A size or price from outside Orbit for an owner-signed text: a plain decimal (`12`, `0.5`,
@@ -253,6 +262,9 @@ mod tests {
         ] {
             assert_eq!(signed_decimal(bad), None, "{bad:?}");
         }
+        assert_eq!(signed_host("rpc.example").as_deref(), Some("rpc.example"));
+        assert_eq!(signed_host(&"a".repeat(SIGNED_HOST_MAX + 1)), None);
+        assert_eq!(signed_host("rpc.exa!mple"), None);
         let rows = vec!["one".to_string(), "two".to_string()];
         assert_eq!(signed_lines(&rows).as_deref(), Some("one\ntwo"));
         assert_eq!(signed_lines(&["a\nb".to_string()]), None);

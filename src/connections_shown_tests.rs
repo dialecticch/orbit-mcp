@@ -185,17 +185,28 @@ fn approve_writes_what_the_signature_showed() {
     );
 }
 
-/// Security review: a host reaches a signed line only through the shared sanitizer; an overlong
-/// one is cut, and the digest still binds the full address.
+/// Security review: a host is shown whole or not at all. A long lookalike is never cut into the
+/// good provider's name; punycode is shown as it is; a host just under the cap shows in full.
 #[test]
-fn a_host_is_shown_through_the_shared_sanitizer() {
-    let long = format!("https://{}.example", "a".repeat(80));
-    let shown = address(&long).unwrap();
-    assert!(shown.ends_with("..."), "{shown}");
-    assert!(shown.len() < 90, "{shown}");
+fn a_host_is_shown_whole_or_not_at_all() {
+    let lookalike = format!(
+        "https://rpc.good.com.{}.evil.xyz/key",
+        "a".repeat(crate::owner_text::SIGNED_HOST_MAX)
+    );
+    assert_eq!(address(&lookalike), None);
+    assert_eq!(addresses(&[lookalike]), None, "the list is unreadable");
     assert_eq!(
         address("https://xn--bcher-kva.example/rpc").as_deref(),
         Some("https://xn--bcher-kva.example")
+    );
+    let host = format!(
+        "{}.example",
+        "a".repeat(crate::owner_text::SIGNED_HOST_MAX - 8)
+    );
+    assert_eq!(host.len(), crate::owner_text::SIGNED_HOST_MAX);
+    assert_eq!(
+        address(&format!("https://{host}/rpc")),
+        Some(format!("https://{host}"))
     );
     assert_eq!(
         address("https://[::1]:8545/").as_deref(),

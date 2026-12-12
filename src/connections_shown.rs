@@ -104,10 +104,11 @@ pub fn address(raw: &str) -> Option<String> {
         url::Host::Ipv4(ip) => ip.is_loopback(),
         url::Host::Ipv6(ip) => ip.is_loopback(),
     };
-    // A domain goes through the shared sanitizer for owner-signed text (`owner_text`); an IP
-    // address is Orbit's own formatting.
+    // A domain is shown whole or not at all (`owner_text::signed_host`): never cut, punycode as
+    // it is. One that can't be shown makes the entry unreadable, so it waits for the owner's
+    // wallet. An IP address is Orbit's own formatting.
     let host = match &host {
-        url::Host::Domain(d) => crate::owner_text::signed_name(d),
+        url::Host::Domain(d) => crate::owner_text::signed_host(d)?,
         other => other.to_string(),
     };
     let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
