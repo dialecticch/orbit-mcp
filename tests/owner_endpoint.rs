@@ -4115,3 +4115,97 @@ async fn connections_waiting_for_the_owner_need_the_wallet_even_saved_unchanged(
         before
     );
 }
+
+/// Review T6 (M1): the reset clears only what the owner signed. A hold that lands between the
+/// signature and the POST is refused as changed and every hold stays. Review T5 (L5): when the record
+/// that a Safe was set up here can't be saved, the signed route answers 503 `record_unsaved`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_signed_before_a_new_hold_is_refused_and_an_unsaved_record_refuses_the_route() {
+    use orbit_mcp::indexer::BleedObsRow;
+    use serde_json::{Value, json};
+    let dir = tempfile::tempdir().unwrap();
+    let (port, token, indexer, _) = boot_with_owner(dir.path()).await;
+    let base = format!("http://127.0.0.1:{port}");
+    let client = reqwest::Client::new();
+    let now = chrono::Utc::now().timestamp();
+    let hold = |ts: i64, r: &str, position: &str| BleedObsRow {
+        machine: "demo".into(),
+        ts_unix: ts,
+        ref_id: r.into(),
+        kind: "unmeasured".into(),
+        realized_loss_raw: "0".into(),
+        max_allowed_loss_raw: "0".into(),
+        detail_json: json!({ "position_id": position, "tx_block": 10 }).to_string(),
+    };
+    let holds = || async {
+        let r = client
+            .get(format!("{base}/api/pending"))
+            .bearer_auth(token.trim())
+            .send()
+            .await
+            .unwrap();
+        r.json::<Value>().await.unwrap()["breaker_holds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["positions"].as_u64().unwrap())
+            .sum::<u64>()
+    };
+    let path = "/api/breaker/demo/reset";
+    indexer
+        .lock()
+        .unwrap()
+        .insert_bleed_observation(&hold(now - 5, "r1", "7"))
+        .unwrap();
+    // The owner signs the reset of the one hold shown.
+    let signed = owner_sign::header(&client, &base, &token, path, "{}").await;
+    // Another hold lands before the POST.
+    indexer
+        .lock()
+        .unwrap()
+        .insert_bleed_observation(&hold(now - 4, "r2", "8"))
+        .unwrap();
+    let post = |header: Option<String>| {
+        let mut r = client
+            .post(format!("{base}{path}"))
+            .bearer_auth(token.trim())
+            .header("origin", &base)
+            .header("content-type", "application/json")
+            .body("{}");
+        if let Some(h) = header {
+            r = r.header(owner_sign::HEADER, h);
+        }
+        r.send()
+    };
+    // The gate reads the holds again and refuses first (403); the handler's own compare (409) is
+    // for a hold landing between that read and the clear, tested on `owner_reset_as_signed`.
+    let r = post(Some(signed)).await.unwrap();
+    let status = r.status();
+    let body: Value = r.json().await.unwrap();
+    assert!(status == 403 || status == 409, "{status} {body}");
+    assert_eq!(body["code"], "confirmation_changed", "{body}");
+    assert_eq!(holds().await, 2, "every hold stays");
+
+    // L5: the record can't be saved (its folder refuses new files).
+    use std::os::unix::fs::PermissionsExt as _;
+    let marker = dir
+        .path()
+        .join(orbit_mcp::owner::owner_signed::SAFE_SET_UP_MARKER);
+    std::fs::remove_file(&marker).unwrap();
+    let before = std::fs::metadata(dir.path()).unwrap().permissions();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let probe = dir.path().join("probe");
+    // Run as a user the folder can't refuse (root): nothing to show here.
+    let refuses = std::fs::write(&probe, b"x").is_err();
+    let r = post(None).await.unwrap();
+    let status = r.status();
+    let body: Value = r.json().await.unwrap_or(Value::Null);
+    std::fs::set_permissions(dir.path(), before).unwrap();
+    let _ = std::fs::remove_file(&probe);
+    if refuses {
+        assert_eq!(status, 503, "{body}");
+        assert_eq!(body["code"], "record_unsaved", "{body}");
+        assert!(!marker.exists());
+    }
+    assert_eq!(holds().await, 2, "nothing cleared");
+}
