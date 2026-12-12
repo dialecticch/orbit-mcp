@@ -1689,12 +1689,13 @@ fn global_counters_for(
     let now = chrono::Utc::now().timestamp();
     let guard = ctx.indexer.lock().unwrap();
 
-    let governed_chain_ids: std::collections::BTreeSet<u64> = g1
+    // M5: where an internal bridge may land: each governed Safe's own address on its network.
+    let governed_safes: std::collections::BTreeSet<(u64, alloy::primitives::Address)> = g1
         .mandate
         .safes
         .iter()
         .filter_map(|s| ctx.settings.machines.get(s))
-        .filter_map(|m| crate::chain::chain_id_for(&m.chain))
+        .filter_map(|m| crate::chain::chain_id_for(&m.chain).map(|id| (id, m.safe)))
         .collect();
 
     let mut per_safe = Vec::new();
@@ -1743,7 +1744,8 @@ fn global_counters_for(
         let (internal_raw, ops) = internal_bridge_charges(
             &rows,
             |ref_id| guard.get_operation(ref_id).ok().flatten(),
-            &governed_chain_ids,
+            ctx.settings.machines.get(safe).map(|m| m.safe),
+            &governed_safes,
         );
         if !internal_raw.is_zero() {
             internal.insert(safe.clone(), (internal_raw, ops));
@@ -1798,12 +1800,17 @@ fn global_counters_for(
 /// (`ref_id` = the send's op id) whose op is a bridge to a governed network that went out (in
 /// flight or arrived), net of that send's own releases in the window, in the Safe's accounting
 /// units. A send that failed or was refunded is not an internal transfer: its charge and release
-/// stand as they are.
+/// stand as they are. M5: only a send to this same Safe's own address (`own`) on a governed network
+/// is internal; any other recipient counts in full.
 fn internal_bridge_charges(
     rows: &[crate::indexer::SpendRow],
     op: impl Fn(&str) -> Option<crate::indexer::store::OperationRow>,
-    governed_chain_ids: &std::collections::BTreeSet<u64>,
+    own: Option<alloy::primitives::Address>,
+    governed_safes: &std::collections::BTreeSet<(u64, alloy::primitives::Address)>,
 ) -> (U256, Vec<String>) {
+    let Some(own) = own else {
+        return (U256::ZERO, Vec::new());
+    };
     use crate::reliability::status as st;
     let mut total = U256::ZERO;
     let mut ops = Vec::new();
@@ -1820,8 +1827,12 @@ fn internal_bridge_charges(
         );
         let internal = o.kind == "bridge"
             && went_out
-            && serde_json::from_str::<crate::bridges::PendingBridge>(&o.detail_json)
-                .is_ok_and(|p| governed_chain_ids.contains(&p.dest_chain_id));
+            && serde_json::from_str::<crate::bridges::PendingBridge>(&o.detail_json).is_ok_and(
+                |p| {
+                    p.recipient.parse::<alloy::primitives::Address>().ok() == Some(own)
+                        && governed_safes.contains(&(p.dest_chain_id, own))
+                },
+            );
         if !internal {
             continue;
         }

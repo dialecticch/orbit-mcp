@@ -2260,12 +2260,14 @@ async fn an_internal_bridge_leaves_the_daily_cap_by_its_own_charge_and_stays_out
         ref_id: ref_id.into(),
         recipient: None,
     };
-    let bridge = |status: &str| {
+    // M5: internal means this same Safe's own address on a governed network.
+    let own = h.cfg.safe.to_string();
+    let bridge_to = |status: &str, recipient: &str| {
         let p: crate::bridges::PendingBridge = serde_json::from_value(serde_json::json!({
             "bridge":"cctp_v2","bridge_id":3,"source_chain":"base","dest_chain":"other","dest_chain_id":chain_id,
             "input_token":"0x0303030303030303030303030303030303030303","output_token":"0x0404040404040404040404040404040404040404",
             "input_amount":"50000000","min_output_amount":"50000000","output_amount":"50000000",
-            "recipient":"0x2222222222222222222222222222222222222222","sent_unix":1,"state":"sent"})).unwrap();
+            "recipient":recipient,"sent_unix":1,"state":"sent"})).unwrap();
         crate::indexer::store::OperationRow {
             id: "op-bridge".into(),
             machine: "demo".into(),
@@ -2280,6 +2282,7 @@ async fn an_internal_bridge_leaves_the_daily_cap_by_its_own_charge_and_stays_out
             updated_unix: now,
         }
     };
+    let bridge = |status: &str| bridge_to(status, &own);
     {
         let g = h.ctx.indexer.lock().unwrap();
         g.record_spend(&spend("op-bridge", "increase", 50)).unwrap();
@@ -2320,6 +2323,23 @@ async fn an_internal_bridge_leaves_the_daily_cap_by_its_own_charge_and_stays_out
         .unwrap();
     let (spent, excluded) = demo(&h);
     assert_eq!(spent.parse::<f64>().unwrap(), 57.0, "refunded: {spent}");
+    assert!(excluded.is_empty());
+    // M5: a bridge to a governed network but an outside recipient counts in full.
+    h.ctx
+        .indexer
+        .lock()
+        .unwrap()
+        .record_operation(&bridge_to(
+            "pending",
+            "0x2222222222222222222222222222222222222222",
+        ))
+        .unwrap();
+    let (spent, excluded) = demo(&h);
+    assert_eq!(
+        spent.parse::<f64>().unwrap(),
+        57.0,
+        "outside recipient: {spent}"
+    );
     assert!(excluded.is_empty());
     h.server.abort();
 }
