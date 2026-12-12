@@ -22,6 +22,13 @@
 //! - Limit: this guards against mistakes and casual edits, not a malicious process running as
 //!   the same OS user.
 //! - Out of scope: connections set by environment variables, and `[dev_rpc_urls]`.
+//! - F3 (0.1.16): a limits signature that first covers a network shows its connections (hosts
+//!   only, `connections_shown`). On a network with a Safe it writes the approved entry and guards
+//!   the network ([`record_by_signature`]). On a network whose Safe isn't created yet it keeps the
+//!   list it showed ([`remember_signed`]); when that Safe arrives (a load), the kept list becomes
+//!   the approved one, so a list changed on the token alone in between is not used. A network the
+//!   signature named without its hosts (the text had no room) waits for the owner's wallet
+//!   ([`awaiting_owner`]) once its Safe arrives: saving its connections asks for it.
 
 use crate::settings::{Endpoints, Settings};
 use serde::{Deserialize, Serialize};
@@ -50,6 +57,13 @@ struct Record {
     /// approved change.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     changed_outside: bool,
+    /// F3: networks a limits signature named before their Safe existed, with the list it showed
+    /// (`None`: named, its hosts not shown). Used once, when the network's Safe arrives.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    signed: BTreeMap<String, Option<Vec<String>>>,
+    /// F3: guarded networks whose list no owner signature showed; any save asks for the wallet.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    awaiting_owner: BTreeSet<String>,
 }
 
 pub fn path(state_dir: &Path) -> PathBuf {
@@ -110,6 +124,8 @@ fn by_chain_id(r: Record) -> Record {
         chains,
         guarded: r.guarded.iter().map(|k| key(k)).collect(),
         changed_outside: r.changed_outside,
+        signed: r.signed.into_iter().map(|(k, v)| (key(&k), v)).collect(),
+        awaiting_owner: r.awaiting_owner.iter().map(|k| key(k)).collect(),
     }
 }
 
@@ -222,6 +238,7 @@ fn write_entry(
     chain: &str,
     urls: &[String],
     unguard_without_safe: bool,
+    guard: bool,
 ) -> std::io::Result<Option<Endpoints>> {
     if skip(settings) {
         return Ok(None);
@@ -233,7 +250,14 @@ fn write_entry(
     let previous = record
         .chains
         .insert(id.clone(), Endpoints::Many(urls.to_vec()));
-    if has_safe(settings, chain) {
+    // A guarded network is only written after the owner's wallet (or their limits signature), so
+    // nothing waits any more. A list kept for a Safe not created yet is replaced only by another
+    // signature: before that Safe exists, saves run on the token alone.
+    record.awaiting_owner.remove(&id);
+    if guard {
+        record.signed.remove(&id);
+    }
+    if has_safe(settings, chain) || guard {
         record.guarded.insert(id);
     } else if unguard_without_safe {
         record.guarded.remove(&id);
@@ -251,7 +275,7 @@ pub fn record(
     chain: &str,
     urls: &[String],
 ) -> std::io::Result<Option<Endpoints>> {
-    write_entry(settings, chain, urls, false)
+    write_entry(settings, chain, urls, false, false)
 }
 
 /// The owner page's save (owner token): the new approved list, and the only
@@ -261,7 +285,68 @@ pub fn record_by_owner(
     chain: &str,
     urls: &[String],
 ) -> std::io::Result<Option<Endpoints>> {
-    write_entry(settings, chain, urls, true)
+    write_entry(settings, chain, urls, true, false)
+}
+
+/// F3: a limits signature showed `chain`'s connections (hosts) and bound the exact list: that list
+/// is approved and the network guarded, so a later change needs the owner's wallet.
+pub fn record_by_signature(
+    settings: &Settings,
+    chain: &str,
+    urls: &[String],
+) -> std::io::Result<Option<Endpoints>> {
+    write_entry(settings, chain, urls, false, true)
+}
+
+/// F3: a limits signature named `chain` before its Safe exists. `Some(list)`: the exact list it
+/// showed, approved when the Safe arrives (whatever the list then is); `None`: its hosts weren't
+/// shown, so its connections wait for the owner's wallet once the Safe arrives.
+pub fn remember_signed(
+    settings: &Settings,
+    chain: &str,
+    urls: Option<&[String]>,
+) -> std::io::Result<()> {
+    if skip(settings) {
+        return Ok(());
+    }
+    let state_dir = &settings.state_dir();
+    let _w = WRITE.lock().unwrap_or_else(|p| p.into_inner());
+    let mut record = current(state_dir);
+    record
+        .signed
+        .insert(key(chain), urls.map(<[String]>::to_vec));
+    save(state_dir, &record)
+}
+
+/// F3: a guarded network with a Safe whose connections the signature covering it didn't show.
+pub fn mark_awaiting_owner(settings: &Settings, chain: &str) -> std::io::Result<()> {
+    if skip(settings) {
+        return Ok(());
+    }
+    let state_dir = &settings.state_dir();
+    let _w = WRITE.lock().unwrap_or_else(|p| p.into_inner());
+    let mut record = current(state_dir);
+    record.awaiting_owner.insert(key(chain));
+    save(state_dir, &record)
+}
+
+/// F3: `chain`'s connections wait for the owner's wallet: saving them, even unchanged, asks for it.
+pub fn awaiting_owner(settings: &Settings, chain: &str) -> bool {
+    active(settings)
+        && current(&settings.state_dir())
+            .awaiting_owner
+            .contains(&key(chain))
+}
+
+/// F3: the networks (record keys) whose connections wait for the owner's wallet.
+pub fn awaiting_owner_ids(settings: &Settings) -> Vec<String> {
+    if !active(settings) {
+        return Vec::new();
+    }
+    current(&settings.state_dir())
+        .awaiting_owner
+        .into_iter()
+        .collect()
 }
 
 /// Undo [`record`] after the config write it preceded failed.
@@ -324,6 +409,8 @@ pub struct Outcome {
     pub not_used: Vec<String>,
     /// The approved record was removed or damaged outside Orbit.
     pub record_changed: bool,
+    /// F3: networks whose connections wait for the owner's wallet, in name order.
+    pub awaiting_owner: Vec<String>,
 }
 
 /// Apply the gate to settings just loaded from the file. `previous`: the
@@ -351,7 +438,7 @@ pub fn enforce(fresh: &mut Settings, previous: Option<&Settings>) -> Outcome {
                     by_chain_id(Record {
                         chains: prev.rpc_urls.clone(),
                         guarded: guarded_ids(prev),
-                        changed_outside: false,
+                        ..Record::default()
                     }),
                     true,
                     false,
@@ -368,6 +455,24 @@ pub fn enforce(fresh: &mut Settings, previous: Option<&Settings>) -> Outcome {
     guarded.extend(guarded_ids(fresh));
     if let Some(prev) = previous {
         guarded.extend(guarded_ids(prev));
+    }
+    // F3: a network whose Safe arrives now, named earlier by a limits signature. The list that
+    // signature showed is the approved one (a list changed on the token alone since is not used);
+    // a network it named without its hosts waits for the owner's wallet.
+    for id in &guarded {
+        if record.guarded.contains(id) {
+            continue;
+        }
+        match record.signed.remove(id) {
+            Some(Some(list)) => {
+                record.chains.insert(id.clone(), Endpoints::Many(list));
+                record.awaiting_owner.remove(id);
+            }
+            Some(None) => {
+                record.awaiting_owner.insert(id.clone());
+            }
+            None => {}
+        }
     }
     let homes: Vec<&Settings> = std::iter::once(&*fresh).chain(previous).collect();
     let homes: Vec<(String, String)> = guarded
@@ -427,6 +532,12 @@ pub fn enforce(fresh: &mut Settings, previous: Option<&Settings>) -> Outcome {
     Outcome {
         not_used,
         record_changed: record.changed_outside,
+        awaiting_owner: record
+            .awaiting_owner
+            .iter()
+            .filter(|id| guarded.contains(*id))
+            .map(|id| name_for(id))
+            .collect(),
     }
 }
 
@@ -455,11 +566,15 @@ pub const RECORD_CHANGED_NEXT: &str = "Ask the owner to check the connections on
 
 /// `refresh_state.connections_not_used` / `health_check.connections_not_used`.
 pub fn report(outcome: &Outcome) -> Option<serde_json::Value> {
-    if outcome.not_used.is_empty() && !outcome.record_changed {
+    if outcome.not_used.is_empty() && !outcome.record_changed && outcome.awaiting_owner.is_empty() {
         return None;
     }
     let mut message = Vec::new();
     let mut next = Vec::new();
+    if !outcome.awaiting_owner.is_empty() {
+        message.push(awaiting_message(&outcome.awaiting_owner));
+        next.push(AWAITING_NEXT);
+    }
     if !outcome.not_used.is_empty() {
         message.push(self::message(&outcome.not_used));
         next.push(NEXT_ACTION);
@@ -476,8 +591,27 @@ pub fn report(outcome: &Outcome) -> Option<serde_json::Value> {
     if outcome.record_changed {
         v["record_changed"] = serde_json::json!(true);
     }
+    if !outcome.awaiting_owner.is_empty() {
+        v["awaiting_owner"] = serde_json::json!(outcome.awaiting_owner);
+    }
     Some(v)
 }
+
+/// F3: the plain sentence for networks whose connections wait for the owner, by name, never a URL.
+pub fn awaiting_message(chains: &[String]) -> String {
+    let names: Vec<String> = chains
+        .iter()
+        .map(|c| crate::kit_chain::display_name(c))
+        .collect();
+    format!(
+        "The owner's wallet hasn't approved the connections Orbit uses for {} yet.",
+        names.join(", ")
+    )
+}
+
+pub const AWAITING_NEXT: &str = "Ask the owner to approve them with their wallet: on the owner \
+                                 page (Settings, Networks, Save), or with record_rpc_profile and \
+                                 the same list, which asks for their signature.";
 
 /// For the owner page: whether a guarded `chain`'s saved list is not the
 /// approved one.
@@ -691,6 +825,7 @@ mod tests {
         let r = report(&Outcome {
             not_used: vec!["hyperevm".to_string()],
             record_changed: false,
+            ..Outcome::default()
         })
         .unwrap();
         let text = r.to_string();
@@ -704,6 +839,7 @@ mod tests {
         let r = report(&Outcome {
             not_used: vec![],
             record_changed: true,
+            ..Outcome::default()
         })
         .unwrap();
         assert_eq!(r["record_changed"], true);
@@ -766,5 +902,87 @@ mod tests {
         assert_eq!(raw["guarded"], serde_json::json!(["999"]), "{raw}");
         assert!(differs_from_approved(&s, "hyperevm", &[OTHER.to_string()]));
         assert!(is_guarded(&s, "999"));
+    }
+
+    /// F3: the list a limits signature showed before the Safe existed is approved when the Safe
+    /// arrives; unchanged, nothing else is asked.
+    #[test]
+    fn a_signed_list_is_approved_when_the_safe_arrives() {
+        let dir = tempfile::tempdir().unwrap();
+        let (before, _) = start(dir.path(), KEYED, false);
+        remember_signed(&before, "hyperevm", Some(&[KEYED.to_string()])).unwrap();
+        let mut arrived = settings(dir.path(), KEYED, true);
+        let o = enforce(&mut arrived, Some(&before));
+        assert_eq!(o, Outcome::default());
+        assert!(!awaiting_owner(&arrived, "hyperevm"));
+        assert!(is_guarded(&arrived, "999"));
+        assert_eq!(approved(dir.path())[&key("hyperevm")].list(), vec![KEYED]);
+        // Kept once: the record no longer holds it.
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path(dir.path())).unwrap()).unwrap();
+        assert!(raw.get("signed").is_none(), "{raw}");
+    }
+
+    /// F3: a list changed on the token alone between the signature and the Safe's arrival is not
+    /// used; changing it needs the owner's wallet.
+    #[test]
+    fn a_token_only_change_before_the_safe_arrives_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let (before, _) = start(dir.path(), KEYED, false);
+        remember_signed(&before, "hyperevm", Some(&[KEYED.to_string()])).unwrap();
+        // The owner page's token-only save, while no Safe guards the network.
+        record_by_owner(&before, "hyperevm", &[OTHER.to_string()]).unwrap();
+        let mut arrived = settings(dir.path(), OTHER, true);
+        let o = enforce(&mut arrived, Some(&before));
+        assert_eq!(o.not_used, vec!["hyperevm".to_string()]);
+        assert_eq!(arrived.rpc_urls["hyperevm"].list(), vec![KEYED]);
+        assert!(differs_from_approved(
+            &arrived,
+            "hyperevm",
+            &[OTHER.to_string()]
+        ));
+        // Only an approved write (after the owner's wallet) changes it.
+        record(&arrived, "hyperevm", &[OTHER.to_string()]).unwrap();
+        let mut again = settings(dir.path(), OTHER, true);
+        assert_eq!(enforce(&mut again, Some(&arrived)), Outcome::default());
+    }
+
+    /// F3: a network the signature named without its hosts waits for the owner's wallet once its
+    /// Safe arrives, and an approved write ends the wait.
+    #[test]
+    fn hosts_not_shown_wait_for_the_owner_after_the_safe_arrives() {
+        let dir = tempfile::tempdir().unwrap();
+        let (before, _) = start(dir.path(), KEYED, false);
+        remember_signed(&before, "hyperevm", None).unwrap();
+        assert!(!awaiting_owner(&before, "hyperevm"), "no Safe yet");
+        let mut arrived = settings(dir.path(), KEYED, true);
+        let o = enforce(&mut arrived, Some(&before));
+        assert_eq!(o.awaiting_owner, vec!["hyperevm".to_string()]);
+        assert!(o.not_used.is_empty());
+        assert!(awaiting_owner(&arrived, "hyperevm"));
+        let r = report(&o).unwrap();
+        assert_eq!(r["awaiting_owner"], serde_json::json!(["hyperevm"]));
+        let text = r.to_string();
+        assert!(!text.contains("secret-key"), "{text}");
+        record(&arrived, "hyperevm", &[KEYED.to_string()]).unwrap();
+        assert!(!awaiting_owner(&arrived, "hyperevm"));
+        let mut again = settings(dir.path(), KEYED, true);
+        assert_eq!(enforce(&mut again, Some(&arrived)), Outcome::default());
+    }
+
+    /// F3: a signature that showed a network with a Safe approves and guards its list at once.
+    #[test]
+    fn record_by_signature_approves_and_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, _) = start(dir.path(), KEYED, false);
+        mark_awaiting_owner(&first, "hyperevm").unwrap();
+        record_by_signature(&first, "hyperevm", &[OTHER.to_string()]).unwrap();
+        assert!(!awaiting_owner(&first, "hyperevm"));
+        assert!(is_guarded(&first, "999"));
+        assert_eq!(approved(dir.path())[&key("hyperevm")].list(), vec![OTHER]);
+        let mut edited = settings(dir.path(), KEYED, false);
+        let o = enforce(&mut edited, Some(&first));
+        assert_eq!(o.not_used, vec!["hyperevm".to_string()]);
+        assert_eq!(edited.rpc_urls["hyperevm"].list(), vec![OTHER]);
     }
 }
