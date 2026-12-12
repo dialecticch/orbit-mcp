@@ -99,10 +99,33 @@ pub struct Foreign {
     pub tid: Option<u64>,
     pub side: Option<String>,
     pub size: Option<String>,
+    /// The order's limit price or the fill's price (M3). Absent in records written before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<String>,
     pub time_ms: u64,
 }
 
 impl Foreign {
+    /// M3: one row as the owner reads it: market, side, size, price and time.
+    pub fn line(&self) -> String {
+        let side = match self.side.as_deref() {
+            Some("B") => "buy",
+            Some("A") => "sell",
+            _ => "?",
+        };
+        let time = chrono::DateTime::from_timestamp_millis(self.time_ms as i64)
+            .filter(|_| self.time_ms != 0)
+            .map(|d| d.format("%-d %b %H:%M UTC").to_string())
+            .unwrap_or_else(|| "time unknown".into());
+        let filled = if self.kind == "fill" { ", filled" } else { "" };
+        format!(
+            "{} {side} {} at {}, {time}{filled}",
+            self.coin,
+            self.size.as_deref().unwrap_or("?"),
+            self.price.as_deref().unwrap_or("?"),
+        )
+    }
+
     fn same(&self, other: &Foreign) -> bool {
         self.kind == other.kind
             && match (self.tid, other.tid) {
@@ -469,6 +492,9 @@ pub fn classify(
             tid: (kind == "fill").then(|| row["tid"].as_u64()).flatten(),
             side: row["side"].as_str().map(str::to_string),
             size: row["sz"].as_str().map(str::to_string),
+            price: row[if kind == "fill" { "px" } else { "limitPx" }]
+                .as_str()
+                .map(str::to_string),
             time_ms: time_ms.unwrap_or(0),
         });
     };
@@ -1275,6 +1301,7 @@ mod tests {
             tid: (kind == "fill").then_some(oid),
             side: None,
             size: None,
+            price: None,
             time_ms: 2000 + oid,
         }
     }
@@ -1444,6 +1471,7 @@ mod tests {
             tid: Some(2),
             side: None,
             size: None,
+            price: None,
             time_ms: 1,
         };
         save(
@@ -1534,6 +1562,7 @@ mod tests {
             tid: (kind == "fill").then_some(oid),
             side: Some("B".into()),
             size: Some("0.1".into()),
+            price: None,
             time_ms,
         }
     }

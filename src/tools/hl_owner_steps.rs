@@ -44,18 +44,30 @@ pub(crate) struct ResumeFacts {
     pub alert: Option<(String, usize)>,
     /// The stop on Orbit's key is on.
     pub stopped: bool,
+    /// M3: every row of the open alert as the owner reads it (the digest binds them all).
+    pub orders: Vec<String>,
 }
 
 impl ResumeFacts {
     pub(crate) fn read(state: &std::path::Path, safe: Address) -> Self {
-        let alert = crate::hl_monitor::load_watch(state, safe)
-            .filter(|w| !w.foreign.is_empty())
-            .map(|w| (crate::hl_monitor::alert_digest(&w), w.foreign.len()));
+        let w = crate::hl_monitor::load_watch(state, safe).filter(|w| !w.foreign.is_empty());
+        let alert = w
+            .as_ref()
+            .map(|w| (crate::hl_monitor::alert_digest(w), w.foreign.len()));
+        let orders = w
+            .map(|w| {
+                w.foreign
+                    .iter()
+                    .map(crate::hl_monitor::Foreign::line)
+                    .collect()
+            })
+            .unwrap_or_default();
         let stopped = crate::hl_agent::LocalStop::for_safe(state, safe).engaged();
         Self {
             safe,
             alert,
             stopped,
+            orders,
         }
     }
 
@@ -81,7 +93,10 @@ impl ResumeFacts {
 /// alert is open (nothing to sign).
 pub(crate) fn resume_ask(machine: &str, facts: &ResumeFacts) -> Option<OwnerSignedStep> {
     let (step, sentence) = match facts.alert {
-        Some((_, n)) => (Step::HyperliquidOrdersAck, orders_ack_sentence(machine, n)),
+        Some((_, n)) => (
+            Step::HyperliquidOrdersAck,
+            orders_ack_text(machine, n, &facts.orders),
+        ),
         None if facts.stopped => (Step::HyperliquidResume, resume_sentence(machine)),
         None => return None,
     };
@@ -119,6 +134,28 @@ pub(crate) fn orders_ack_sentence(machine: &str, count: usize) -> String {
     format!(
         "I placed {what} on the Hyperliquid account of {machine} that Orbit didn't send. Orbit may use its Hyperliquid key for this wallet again."
     )
+}
+
+/// The most lines the "I placed these" text holds (owner rule).
+pub(crate) const ORDERS_ACK_LINES: usize = 8;
+
+/// M3: the "I placed these" text: the sentence, then the orders one per line. When they don't fit
+/// in [`ORDERS_ACK_LINES`], the last line says how many more the page shows. The signed digest
+/// binds the full list.
+pub(crate) fn orders_ack_text(machine: &str, count: usize, orders: &[String]) -> String {
+    let room = ORDERS_ACK_LINES - 1;
+    let mut lines = vec![orders_ack_sentence(machine, count)];
+    if orders.len() <= room {
+        lines.extend(orders.iter().cloned());
+    } else {
+        let shown = room - 1;
+        lines.extend(orders[..shown].iter().cloned());
+        lines.push(format!(
+            "and {} more, shown on your page",
+            orders.len() - shown
+        ));
+    }
+    lines.join("\n")
 }
 
 pub(crate) fn resume_sentence(machine: &str) -> String {
@@ -252,6 +289,7 @@ impl Service {
                 "title": crate::hl_monitor::words::ALERT_TITLE,
                 "detail": crate::hl_monitor::words::ALERT_DETAIL,
                 "count": w.foreign.len(),
+                "orders": w.foreign.iter().map(crate::hl_monitor::Foreign::line).collect::<Vec<_>>(),
             })),
             "notice": (!w.noticed.is_empty()).then(|| json!({
                 "title": crate::hl_monitor::words::ALERT_TITLE,
@@ -281,7 +319,48 @@ mod tests {
             safe: Address::repeat_byte(7),
             alert: alert.map(|(d, n)| (d.to_string(), n)),
             stopped,
+            orders: alert
+                .map(|(_, n)| {
+                    (0..n)
+                        .map(|i| format!("BTC buy 0.{i} at 1, 1 Jan 00:00 UTC"))
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
+    }
+
+    /// M3: the signed text lists the orders within the line cap; past it, the last line says how
+    /// many more the page shows. The digest (`alert`) still binds the full list.
+    #[test]
+    fn i_placed_these_lists_the_orders_within_the_cap() {
+        let few = resume_ask("hl", &facts(Some(("ab", 3)), true)).unwrap();
+        assert_eq!(few.sentence.lines().count(), 4, "{}", few.sentence);
+        assert!(few.sentence.contains("BTC buy 0.2 at 1, 1 Jan 00:00 UTC"));
+        let fits = resume_ask("hl", &facts(Some(("ab", 7)), true)).unwrap();
+        assert_eq!(fits.sentence.lines().count(), ORDERS_ACK_LINES);
+        assert!(!fits.sentence.contains("more, shown"));
+        let many = resume_ask("hl", &facts(Some(("ab", 12)), true)).unwrap();
+        let lines: Vec<&str> = many.sentence.lines().collect();
+        assert_eq!(lines.len(), ORDERS_ACK_LINES, "{}", many.sentence);
+        assert_eq!(lines[7], "and 6 more, shown on your page");
+        assert_eq!(many.facts["alert"], "ab");
+        assert_eq!(many.facts["count"], 12);
+    }
+
+    /// M3: one row reads as market, side, size, price and time.
+    #[test]
+    fn an_order_line_reads_market_side_size_price_and_time() {
+        let row = crate::hl_monitor::Foreign {
+            kind: "open_order".into(),
+            coin: "ETH".into(),
+            oid: Some(1),
+            tid: None,
+            side: Some("A".into()),
+            size: Some("0.5".into()),
+            price: Some("3000.5".into()),
+            time_ms: 1_700_000_000_000,
+        };
+        assert_eq!(row.line(), "ETH sell 0.5 at 3000.5, 14 Nov 22:13 UTC");
     }
 
     #[test]

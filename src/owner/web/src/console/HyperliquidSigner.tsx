@@ -20,7 +20,7 @@ export interface SignerStatus {
 }
 /** DIA-3417: orders on the wallet's Hyperliquid account that Orbit didn't send (words from Orbit). */
 export interface OrderCheck {
- alert?:{title:string;detail:string;count:number}|null;
+ alert?:{title:string;detail:string;count:number;orders?:string[]}|null;
  notice?:{title:string;detail:string;count:number}|null;
  cant_check?:string|null;stopped:boolean;self_trading:boolean;self_trading_words:string;
 }
@@ -33,6 +33,7 @@ export function OrderCheckPart({safe,check,onDone}:{safe:string;check:OrderCheck
  return <div data-order-check>
   {check.alert&&<div className="wz-stop" role="alert" data-order-alert>
    <h4>{check.alert.title}</h4><p>{check.alert.detail}</p>
+   {check.alert.orders&&check.alert.orders.length>0&&<ul data-order-list>{check.alert.orders.map((line,i)=><li key={i}>{line}</li>)}</ul>}
    <button type="button" className="wz-primary" disabled={busy} onClick={()=>void run(()=>hyperliquidResume(safe))}>I placed these</button>
   </div>}
   {!check.alert&&check.stopped&&<button type="button" className="wz-ghost" disabled={busy} onClick={()=>void run(()=>hyperliquidResume(safe))}>Let Orbit use it again</button>}

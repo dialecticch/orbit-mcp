@@ -121,6 +121,12 @@ describe('DIA-3417 orders Orbit did not send',()=>{
   await click(r,'I placed these');
   expect(resume).toHaveBeenCalledWith('hyper');expect(call).toHaveBeenLastCalledWith('get_hyperliquid_signer_status',expect.anything());
  });
+ it('an alert lists every order it is about, beyond what the signed text holds',async()=>{
+  const orders=Array.from({length:10},(_,i)=>`BTC buy 0.${i} at 1, 1 Jan 00:00 UTC`);
+  const r=await mount(status({state:'stopped',order_check:check({stopped:true,alert:{title:'t',detail:'d',count:10,orders}})}));
+  expect(r.root.findAll(n=>n.type==='li')).toHaveLength(10);
+  expect(flat(r)).toContain('BTC buy 0.9 at 1, 1 Jan 00:00 UTC');
+ });
  it('a stopped key without an alert offers Let Orbit use it again; a notice offers Got it',async()=>{
   const r=await mount(status({state:'stopped',order_check:check({stopped:true,notice:{title:'t',detail:'You said you also trade this account yourself, so Orbit kept using its key.',count:1}})}));
   const same=status({state:'stopped',order_check:check({stopped:true,notice:{title:'t',detail:'d',count:1}})});
