@@ -50,6 +50,8 @@ pub mod compose;
 /// The last approved connection list per network, and the
 /// reload gate that keeps it in effect.
 pub mod connections_approved;
+#[cfg(feature = "write")]
+pub mod connections_shown;
 /// Curator feed credentials, stored beside the curator — the local surface
 /// that keeps a bearer secret out of the agent's transcript.
 pub mod credentials;

@@ -89,8 +89,8 @@ const WHO_SIGNS: &str = "One wallet that controls every Safe in the message sign
 const WHO_SIGNS_WITH_NEW: &str = "One wallet that controls every Safe in the message signs, including a Safe not created yet. Your agent's own wallet never counts.";
 
 /// What the agent does after presenting.
-const SHOW_THEN_LINK: &str = "Show the owner the spending plan, limits_change and every row of `mandate` word for word before anything else. Then relay tell_the_user with signing_link complete, and wait. Only when the owner pastes a signature back, call submit_setup_approval_signature with confirm set to this reference and signature set to what they pasted (signer_address only for a contract wallet). If they say no, do nothing: nothing was changed.";
-const SHOW_THEN_PAGE: &str = "Show the owner the spending plan, limits_change and every row of `mandate` word for word. Before their first Safe exists this is approved on their owner page, not from chat: call open_owner_wizard and relay its tell_the_user. If it couldn't open the page, tell the owner to open their owner page in a browser on the computer where Orbit runs. Never ask for or send a link. Nothing was changed.";
+const SHOW_THEN_LINK: &str = "Show the owner the spending plan, limits_change, every row of `mandate` and each `connections.shown` line word for word before anything else. Then relay tell_the_user with signing_link complete, and wait. Only when the owner pastes a signature back, call submit_setup_approval_signature with confirm set to this reference and signature set to what they pasted (signer_address only for a contract wallet). If they say no, do nothing: nothing was changed.";
+const SHOW_THEN_PAGE: &str = "Show the owner the spending plan, limits_change, every row of `mandate` and each `connections.shown` line word for word. Before their first Safe exists this is approved on their owner page, not from chat: call open_owner_wizard and relay its tell_the_user. If it couldn't open the page, tell the owner to open their owner page in a browser on the computer where Orbit runs. Never ask for or send a link. Nothing was changed.";
 
 /// One answer at a time per install. Two submits of the same
 /// question run one after the other; the second gets the first's answer
@@ -157,9 +157,25 @@ pub(crate) struct Combined {
     /// read once when the question is asked and bound into it (empty until
     /// then).
     pub denomination: String,
+    /// F3: the networks these limits first cover, with their connections.
+    pub connections: Vec<crate::connections_shown::Shown>,
 }
 
 impl Combined {
+    /// F3: the networks whose connections fit in the text (shown), in order, and those that don't
+    /// (named, their hosts not shown; they wait for the owner's wallet once their Safe exists).
+    pub(crate) fn connections_split(
+        &self,
+    ) -> (
+        Vec<crate::connections_shown::Shown>,
+        Vec<crate::connections_shown::Shown>,
+    ) {
+        let room = sa::MAX_LINES.saturating_sub(sa::base_lines(&self.parts, &self.plan_lines));
+        let mut shown = self.connections.clone();
+        let not_shown = shown.split_off(room.min(shown.len()));
+        (shown, not_shown)
+    }
+
     /// What the staged question binds: the Safe list (scoping the question),
     /// every part of the check code, and what the text says the limits do.
     fn binding(&self) -> Value {
@@ -177,9 +193,16 @@ impl Combined {
             .collect();
         let canonical = serde_jcs::to_vec(&safes).unwrap_or_default();
         let digest = keccak256([b"orbit-setup-approval-safes/1\n".as_slice(), &canonical].concat());
+        // F3: the exact lists of the networks shown, and which were named without their hosts.
+        let (shown, not_shown) = self.connections_split();
         json!({
             "safes": safes,
             "safes_digest": format!("{digest:x}"),
+            "connections": {
+                "shown": format!("{:#x}", crate::connections_shown::digest(&shown)),
+                "networks": shown.iter().map(|c| c.chain_id).collect::<Vec<_>>(),
+                "not_shown": not_shown.iter().map(|c| c.chain_id).collect::<Vec<_>>(),
+            },
             "facts": {
                 "bundle": format!("{:#x}", self.parts.bundle()),
                 "plan_digest": format!("{:#x}", self.parts.plan_digest),
@@ -205,9 +228,30 @@ impl Combined {
             parts: self.parts.clone(),
             plan_lines: self.plan_lines.clone(),
             limits_head: self.limits_head.clone(),
+            connection_lines: self
+                .connections_split()
+                .0
+                .iter()
+                .map(crate::connections_shown::line)
+                .collect(),
             nonce: nonce.to_string(),
         }
     }
+}
+
+/// F3: the connections the question shows, as the page and chat show them: per network, its hosts
+/// (the text's own line), and the networks named without their hosts.
+fn connections_shown_json(combined: &Combined) -> Value {
+    let (shown, not_shown) = combined.connections_split();
+    json!({
+        "shown": shown.iter().map(|c| json!({
+            "network": c.network,
+            "chain_id": c.chain_id,
+            "hosts": crate::connections_shown::hosts(&c.urls),
+            "line": crate::connections_shown::line(c),
+        })).collect::<Vec<_>>(),
+        "not_shown": not_shown.iter().map(|c| c.network.clone()).collect::<Vec<_>>(),
+    })
 }
 
 /// The Safes not created yet a question covers.
@@ -592,7 +636,13 @@ impl Service {
                 return Err(sa::NOT_AVAILABLE);
             }
         }
+        let connections = crate::connections_shown::newly_covered(
+            &settings,
+            self.pipeline().mandates.active_global().as_ref(),
+            &doc,
+        );
         Ok(Combined {
+            connections,
             plan_lines: fp::signed_lines(&record.terms.lines),
             parts: sa::Parts {
                 plan_digest: record.digest,
@@ -961,6 +1011,7 @@ impl Service {
             "currency_by_safe": currency_by_safe,
             "who_signs": who_signs,
             "check_code_parts": parts,
+            "connections": connections_shown_json(&combined),
             "plan": fp::public(&combined.record, now()),
             "proposal_id": combined.proposal.id,
             "limits_version": combined.doc.mandate.version,
@@ -1155,6 +1206,10 @@ impl Service {
         )
         .await
         .map_err(activation_refusal)?;
+        // F3: the connections the text showed, bound by the question just used up, are approved
+        // (or kept for a Safe not created yet); those it had no room for wait for the owner.
+        let (shown, not_shown) = combined.connections_split();
+        crate::connections_shown::approve(&self.settings(), &shown, &not_shown);
         // (b) The plan, with who signed.
         let plan = self
             .approve_funding_plan_by(combined.record.digest, Some(signer))

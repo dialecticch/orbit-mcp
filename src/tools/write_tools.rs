@@ -1782,7 +1782,11 @@ impl Service {
         // to sign are refused here, before anything is stored.
         let message_to_sign = crate::policy::global::parse_global(&mandate_toml)
             .map_err(|e| e.to_string())
-            .and_then(|stored| crate::owner::global_limits_message(&stored, &mandate_toml))
+            .and_then(|stored| {
+                let ctx = self.pipeline();
+                let cx = crate::owner::LimitsTextCx::of(&ctx);
+                crate::owner::global_limits_message_with(&stored, &mandate_toml, &cx.shown(&stored))
+            })
             .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?;
 
         let mut review_record = serde_json::to_value(&values)
@@ -3965,8 +3969,12 @@ impl Service {
         }
         // The served message: the same construction the owner page serves and the verify
         // recovers against.
-        let message = crate::owner::message_for_proposal(&proposal)
-            .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?;
+        let ctx = self.pipeline();
+        let message = crate::owner::message_for_proposal_in(
+            &proposal,
+            Some(&crate::owner::LimitsTextCx::of(&ctx)),
+        )
+        .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?;
         let digest = crate::owner::activation::mandate_hash(&message);
         // The document, from the same producer the owner page uses: the `mandate_toml`
         // whose keccak the message above binds. Refused, never presented bare: a
@@ -4134,8 +4142,14 @@ impl Service {
                 None,
             ));
         }
-        let current_message = crate::owner::message_for_proposal(&proposal)
-            .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?;
+        let current_message = {
+            let ctx = self.pipeline();
+            crate::owner::message_for_proposal_in(
+                &proposal,
+                Some(&crate::owner::LimitsTextCx::of(&ctx)),
+            )
+        }
+        .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?;
         let shown = String::from_utf8(presentation.preimage.clone()).unwrap_or_default();
         if current_message != shown {
             return Err(McpError::invalid_params(

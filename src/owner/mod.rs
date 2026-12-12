@@ -1239,8 +1239,44 @@ async fn recovery_acknowledge(
 /// The message for a stored proposal. One function, so the string the page displays and the string
 /// the server verifies cannot differ; the domain (per-chain or global) is decided here, keyed on the
 /// proposal's own identity.
+// Without connections lines: the form tests read (the source checks split on a test attribute).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn message_for_proposal(
     p: &crate::indexer::MandateProposal,
+) -> std::result::Result<String, String> {
+    message_for_proposal_in(p, None)
+}
+
+/// What a limits text needs to show the connections of the networks it first covers (F3): the
+/// settings in effect and the limits in force.
+pub(crate) struct LimitsTextCx<'a> {
+    pub settings: &'a crate::settings::Settings,
+    pub active: Option<crate::policy::global::GlobalMandate>,
+}
+
+impl<'a> LimitsTextCx<'a> {
+    pub(crate) fn of(ctx: &'a PipelineCtx) -> Self {
+        Self {
+            settings: &ctx.settings,
+            active: ctx.mandates.active_global(),
+        }
+    }
+
+    /// The connections a text for `doc` shows.
+    pub(crate) fn shown(
+        &self,
+        doc: &crate::policy::global::GlobalMandate,
+    ) -> Vec<crate::connections_shown::Shown> {
+        crate::connections_shown::newly_covered(self.settings, self.active.as_ref(), doc)
+    }
+}
+
+/// [`message_for_proposal`] with the connections of every network the limits first cover (F3).
+/// Every production surface (the page, the present tool, the approve routes) builds the text
+/// here with `cx`, and activation rebuilds it the same way, so what is shown is what verifies.
+pub(crate) fn message_for_proposal_in(
+    p: &crate::indexer::MandateProposal,
+    cx: Option<&LimitsTextCx<'_>>,
 ) -> std::result::Result<String, String> {
     if p.machine == crate::policy::g1_runtime::GLOBAL_PROPOSAL_KEY {
         let doc = crate::policy::global::parse_global(&p.mandate_toml)
@@ -1250,7 +1286,8 @@ pub(crate) fn message_for_proposal(
         }
         // Binds the SORTED safe set — adding a safe changes which funds the
         // caps govern, so it must invalidate an earlier signature.
-        return global_limits_message(&doc, &p.mandate_toml);
+        let shown = cx.map(|c| c.shown(&doc)).unwrap_or_default();
+        return global_limits_message_with(&doc, &p.mandate_toml, &shown);
     }
     Ok(activation::activation_message(&p.machine, &p.mandate_toml))
 }
@@ -1260,11 +1297,28 @@ pub(crate) fn message_for_proposal(
 /// document's hash. Built from the document alone, so the page, the present tool and every
 /// verifier get the same text. Refused when the rows can't be put into a signable text or the
 /// text would pass the signing page's size; never shortened and never offered without the rows.
+// Without connections lines: the form tests read (the source checks split on a test attribute).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn global_limits_message(
     doc: &crate::policy::global::GlobalMandate,
     mandate_toml: &str,
 ) -> std::result::Result<String, String> {
-    let limits = rows::signed_limit_lines(doc)?;
+    global_limits_message_with(doc, mandate_toml, &[])
+}
+
+/// [`global_limits_message`] showing `shown` networks' connections (F3): one
+/// `Connections on <Network>: hosts` line each after the limits rows, and `connections_keccak`
+/// binding their exact lists. With nothing shown the text is exactly [`global_limits_message`].
+pub(crate) fn global_limits_message_with(
+    doc: &crate::policy::global::GlobalMandate,
+    mandate_toml: &str,
+    shown: &[crate::connections_shown::Shown],
+) -> std::result::Result<String, String> {
+    let mut limits = rows::signed_limit_lines(doc)?;
+    if !shown.is_empty() {
+        limits.extend(shown.iter().map(crate::connections_shown::line));
+        limits.push(crate::connections_shown::keccak_line(shown));
+    }
     let message = activation::global_activation_message_with_limits(
         &doc.mandate.safes,
         &limits,
@@ -1357,6 +1411,31 @@ async fn activate_g1_locked(
                 serde_json::json!({ "approved": false, "error": format!("stored G1 proposal no longer parses: {e}") }),
             ));
         }
+    };
+    // F3: the connections the limits' own text shows for the networks it first covers, read now
+    // under `send_lock` against the limits in force before this activation. The text the caller
+    // served must be the one these lists make: a list changed since the owner was shown it is not
+    // approved. (The combined setup approval binds its lists in its staged question.)
+    let connections = match mode {
+        G1Signature::Limits => {
+            let shown = LimitsTextCx::of(&ctx).shown(&doc);
+            let expected = global_limits_message_with(&doc, &proposal.mandate_toml, &shown)
+                .map_err(|e| {
+                    G1ActivationRefusal::Unprocessable(
+                        serde_json::json!({"approved": false, "error": e}),
+                    )
+                })?;
+            if expected != served_message {
+                return Err(G1ActivationRefusal::Unprocessable(serde_json::json!({
+                    "approved": false,
+                    "outcome": "changed_since_review",
+                    "error": "connections_changed",
+                    "explanation": CONNECTIONS_CHANGED,
+                })));
+            }
+            shown
+        }
+        G1Signature::SetupApproval { .. } => Vec::new(),
     };
     // Verification is its own part (the limits' own text, or the combined setup-approval text);
     // everything below is the commit part, shared by both.
@@ -1547,6 +1626,8 @@ async fn activate_g1_locked(
         tracing::warn!(error = %e, "could not record the currency the limits were signed in");
     }
     proposal_records::finish(&ctx, proposal).map_err(|e| G1ActivationRefusal::Unprocessable(serde_json::json!({"approved":false,"error":"activation_recovery_required","explanation":e.to_string(),"proposal_id":proposal.id})))?;
+    // F3: the connections this signature showed are approved (or kept for a Safe not created yet).
+    crate::connections_shown::approve(&ctx.settings, &connections, &[]);
     crate::activity::mandate_event(
         &ctx,
         &doc.mandate.safes,
@@ -1575,6 +1656,9 @@ async fn activate_g1_locked(
     mark_g1_activated(&mut answer, doc.mandate.version);
     Ok((answer, doc.mandate.safes.clone()))
 }
+
+/// F3: the limits text no longer matches the connections in effect.
+pub(crate) const CONNECTIONS_CHANGED: &str = "The connections shown with these limits changed since you were asked, so nothing was changed. Check your limits again, then sign.";
 
 /// How an activation's signature is checked.
 #[derive(Clone, Copy)]
@@ -2278,6 +2362,14 @@ async fn require_signer_owns_every_governed_safe_within(
     Ok(())
 }
 
+/// F3: one network's connections as a limits row, in the signed line's words.
+fn connections_row(s: &crate::connections_shown::Shown) -> rows::Row {
+    rows::Row {
+        label: format!("Connections on {}", s.network),
+        value: crate::connections_shown::hosts(&s.urls).join(", "),
+    }
+}
+
 /// Each proposal carries the exact message the server will verify, so no wallet UI reconstructs the
 /// format; `message_for_proposal` is the single place the domain is decided. On the error path the
 /// field is omitted rather than filled with a plausible-looking string. Shared by the token-gated
@@ -2287,6 +2379,7 @@ fn render_proposals(
     proposals: &[crate::indexer::MandateProposal],
     currencies: &[rows::SigningCurrency],
     perps: bool,
+    cx: Option<&LimitsTextCx<'_>>,
 ) -> Vec<serde_json::Value> {
     proposals
         .iter()
@@ -2298,7 +2391,7 @@ fn render_proposals(
                 .unwrap_or(rows::SigningCurrency::Unread);
             let mut v = serde_json::to_value(pr).unwrap_or_default();
             if let Some(obj) = v.as_object_mut() {
-                match message_for_proposal(pr) {
+                match message_for_proposal_in(pr, cx) {
                     Ok(m) => {
                         obj.insert("message_to_sign".into(), serde_json::Value::String(m));
                     }
@@ -2320,7 +2413,16 @@ fn render_proposals(
                 // pages cannot show a different explanation. Same omit-rather-than-fabricate rule as
                 // `message_to_sign`: a mandate this server cannot read gets an error, never a partial list.
                 match rows::mandate_rows_for(&pr.mandate_toml, &currency, perps) {
-                    Ok(r) => {
+                    Ok(mut r) => {
+                        // F3: the connections the text shows, one row each, in the same words.
+                        if let (Some(cx), Ok(doc)) = (
+                            cx.filter(|_| {
+                                pr.machine == crate::policy::g1_runtime::GLOBAL_PROPOSAL_KEY
+                            }),
+                            crate::policy::global::parse_global(&pr.mandate_toml),
+                        ) {
+                            r.extend(cx.shown(&doc).iter().map(connections_row));
+                        }
                         obj.insert("rows".into(), serde_json::to_value(r).unwrap_or_default());
                     }
                     Err(e) => {
@@ -2497,7 +2599,12 @@ async fn render_proposals_with_currency(
         currencies.push(c);
         denominations.push(d);
     }
-    let mut rendered = render_proposals(proposals, &currencies, perps_in_use(ctx));
+    let mut rendered = render_proposals(
+        proposals,
+        &currencies,
+        perps_in_use(ctx),
+        Some(&LimitsTextCx::of(ctx)),
+    );
     for (value, denominations) in rendered.iter_mut().zip(denominations) {
         if let Some(rows) = value
             .get_mut("rows")
@@ -2574,8 +2681,12 @@ async fn api_proposal_record(
     match stored {
         Ok(Some(p)) => {
             let (currency, _) = limits_currency(&ctx, &p.machine, &p.mandate_toml).await;
-            let mut values =
-                render_proposals(std::slice::from_ref(&p), &[currency], perps_in_use(&ctx));
+            let mut values = render_proposals(
+                std::slice::from_ref(&p),
+                &[currency],
+                perps_in_use(&ctx),
+                Some(&LimitsTextCx::of(&ctx)),
+            );
             let mut value = values.remove(0);
             if proposal_records::enrich(&ctx, &p, &mut value).is_err() {
                 return pending_storage_error();
@@ -3362,7 +3473,7 @@ async fn proposal_approve(
     // The message, resolved once for this request: the "what should I sign?" refusal body, the
     // per-chain verification and the global verification all use this exact String, the one
     // `/api/pending` served the page.
-    let served_message = match message_for_proposal(&proposal) {
+    let served_message = match message_for_proposal_in(&proposal, Some(&LimitsTextCx::of(&ctx))) {
         Ok(m) => m,
         Err(e) => {
             return (
@@ -6348,11 +6459,11 @@ above_daily = "613.12"
         );
         // Both paths take their string from the same call.
         assert!(
-            src.contains("match message_for_proposal(pr)"),
+            src.contains("match message_for_proposal_in(pr, cx)"),
             "the display path"
         );
         assert!(
-            src.contains("match message_for_proposal(&proposal)"),
+            src.contains("match message_for_proposal_in(&proposal, Some(&LimitsTextCx::of(&ctx)))"),
             "the verify path"
         );
         assert!(
@@ -6577,6 +6688,7 @@ above_daily = "1000"
             &[proposal(MANDATE, "base-safe")],
             &[rows::SigningCurrency::Dollars],
             true,
+            None,
         );
         let rows = rendered[0]["rows"]
             .as_array()
@@ -6607,7 +6719,7 @@ above_daily = "1000"
         let ps = std::slice::from_ref(&p);
         let shown: Vec<serde_json::Value> = [Dollars, Ticker("EURC".into()), Unread, Mixed]
             .into_iter()
-            .map(|c| render_proposals(ps, &[c], true).remove(0))
+            .map(|c| render_proposals(ps, &[c], true, None).remove(0))
             .collect();
         let message = shown[0]["message_to_sign"]
             .as_str()
@@ -6632,6 +6744,7 @@ above_daily = "1000"
             &[proposal(MANDATE, "base-safe")],
             &[rows::SigningCurrency::Dollars],
             true,
+            None,
         );
         assert!(
             rendered[0].get("message_to_sign").is_some()
