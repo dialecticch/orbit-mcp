@@ -145,7 +145,40 @@ pub struct Watch {
     /// Hyperliquid lists Orbit's operator (its main key) as an agent of this Safe: a setup from
     /// before the separate key (owner Q6: a health note and a Settings line, never blocking).
     pub operator_is_agent: bool,
+    /// Rows from inside the processing window, held for a later check, with how many checks have
+    /// seen each one unclaimed. Older rows are judged at once; a held row is judged once it has
+    /// waited [`HOLD_CHECKS`] more checks (review H1).
+    pub held: Vec<Held>,
+    /// The order ids Orbit's own sends placed (claimed once, by the send's key): later fills of
+    /// these orders are Orbit's, however late they come (review M4).
+    pub claimed: BTreeMap<u64, Claimed>,
+    /// Orbit's own sends the last check couldn't resolve (block or market unreadable): they claim
+    /// nothing, so their orders read as not Orbit's (review M7).
+    pub unresolved_sends: Vec<String>,
 }
+
+/// A row from inside the processing window, waiting (review H1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    pub row: Foreign,
+    /// Checks that saw it unclaimed.
+    pub checks: u32,
+}
+
+/// An order id one of Orbit's sends placed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Claimed {
+    /// The send's execution key.
+    pub send: String,
+    pub at_ms: u64,
+}
+
+/// A row from inside the processing window waits at most this many more checks unclaimed, then
+/// it is judged as any row is.
+pub const HOLD_CHECKS: u32 = 2;
+
+/// Claimed order ids are kept this long (ms): a resting order Orbit placed may fill much later.
+pub const CLAIM_KEPT_MS: u64 = 30 * 24 * 3600 * 1000;
 
 pub fn load_watch(state: &Path, safe: Address) -> Option<Watch> {
     std::fs::read(watch_path(state, safe))
@@ -281,6 +314,8 @@ pub fn spot_coin(asset: u32) -> Option<String> {
 #[cfg(feature = "write")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendClaim {
+    /// The send's execution key (what a claim is kept under).
+    pub key: String,
     pub coin: String,
     pub is_buy: bool,
     pub cloid: u128,
@@ -329,8 +364,8 @@ pub fn claims(
     fills: &Value,
     sends: &[SendClaim],
     window_ms: u64,
-) -> BTreeSet<u64> {
-    let mut claimed = BTreeSet::new();
+) -> BTreeMap<u64, String> {
+    let mut claimed: BTreeMap<u64, String> = BTreeMap::new();
     for send in sends {
         let within = |t: u64| t >= send.from_ms && t <= send.from_ms.saturating_add(window_ms);
         let fits = |row: &Value| {
@@ -386,7 +421,7 @@ pub fn claims(
                 }
             }
         }
-        candidates.retain(|oid, _| !spoiled.contains(oid) && !claimed.contains(oid));
+        candidates.retain(|oid, _| !spoiled.contains(oid) && !claimed.contains_key(oid));
         let Some(earliest) = candidates.values().min().copied() else {
             continue;
         };
@@ -396,7 +431,7 @@ pub fn claims(
             .map(|(o, _)| *o)
             .collect();
         if let [oid] = first.as_slice() {
-            claimed.insert(*oid);
+            claimed.insert(*oid, send.key.clone());
         }
     }
     claimed
@@ -419,7 +454,7 @@ pub fn classify(
 ) -> Vec<Foreign> {
     let mut out = Vec::new();
     let mut mine = ours.oids.clone();
-    mine.extend(claims(orders, fills, &ours.sends, window_ms));
+    mine.extend(claims(orders, fills, &ours.sends, window_ms).into_keys());
     let mut take = |kind: &str, row: &Value, time_key: &str| {
         let time_ms = row_time(row, time_key);
         if time_ms.is_some_and(|t| t < since_ms)
@@ -617,6 +652,9 @@ pub fn health(state: &Path) -> (Vec<Value>, Vec<Value>) {
         if w.last_result == "cant_check" {
             row["note"] = CANT_CHECK_NOTE.into();
         }
+        if !w.unresolved_sends.is_empty() {
+            row["unresolved_sends"] = unresolved_note(w.unresolved_sends.len()).into();
+        }
         if !w.noticed.is_empty() {
             row["notice"] = serde_json::json!({
                 "sentence": notice_sentence(w.noticed.len()),
@@ -651,6 +689,13 @@ fn watched(state: &Path) -> Vec<(Address, Watch)> {
 
 /// For agents: the last check could not read Hyperliquid.
 pub const CANT_CHECK_NOTE: &str = "The last check for orders Orbit didn't send couldn't read Hyperliquid; it runs again by itself.";
+
+/// For agents: sends of Orbit's own the check couldn't resolve (review M7).
+pub fn unresolved_note(n: usize) -> String {
+    format!(
+        "Orbit couldn't read {n} of its own Hyperliquid sends (their block or market), so orders they may have placed are treated as not Orbit's; everything else was checked."
+    )
+}
 
 /// For agents: what the owner chose to see as a notice.
 pub fn notice_sentence(count: usize) -> String {
@@ -783,37 +828,13 @@ where
         .map_err(|_| "record_unreadable")?;
     let sends = module_sends(&rows);
     let mut ours = Ours::default();
-    for send in &sends {
-        // No order before the send's own block is the send's: its time, read once per send. A
-        // send whose block isn't recorded claims nothing.
-        let Some(block) = send.block else {
-            continue;
-        };
-        let from_ms = match w.send_block_ms.get(&send.key) {
-            Some(t) => *t,
-            None => {
-                let t = block_ms(block).await.ok_or("cant_check")?;
-                w.send_block_ms.insert(send.key.clone(), t);
-                t
-            }
-        };
-        let coin = match w.coins.get(&send.asset) {
-            Some(c) => c.clone(),
-            None => {
-                let c = asset_coin(&http, &endpoint, send.asset).await?;
-                w.coins.insert(send.asset, c.clone());
-                c
-            }
-        };
-        ours.sends.push(SendClaim {
-            coin,
-            is_buy: send.is_buy,
-            cloid: send.cloid,
-            sz_wire: send.sz_wire,
-            limit_px_wire: send.limit_px_wire,
-            from_ms,
-        });
-    }
+    // A send that can't be resolved claims nothing (its orders read as not Orbit's) and is named;
+    // the rest is checked as normal (review M7).
+    let (claims_of_sends, unresolved) = resolve_sends(&sends, &mut w, &block_ms, |asset| {
+        asset_coin(&http, &endpoint, asset)
+    })
+    .await;
+    ours.sends = claims_of_sends;
     let fills = crate::watchdog_hyperliquid::info(
         &http,
         &endpoint,
@@ -850,15 +871,14 @@ where
         return Ok(Checked::Waiting);
     }
     ours.oids = protective_oids(state, safe)?;
+    // Orders Orbit's sends placed stay Orbit's: their later fills too (review M4).
+    let fresh = claims(&orders, &fills, &ours.sends, window_ms);
+    ours.oids.extend(w.claimed.keys().copied());
+    ours.oids.extend(fresh.keys().copied());
     let found: Vec<Foreign> = classify(&orders, &fills, &ours, w.since_ms, window_ms)
         .into_iter()
         .filter(|f| !w.answered.iter().any(|a| a.same(f)))
         .collect();
-    // A row from the last moments may be an order of Orbit's own whose send isn't recorded yet:
-    // judged at the next check, from the same watermarks.
-    let recent = found
-        .iter()
-        .any(|f| now_ms.saturating_sub(f.time_ms) <= window_ms);
     let latest_fill = fills
         .as_array()
         .into_iter()
@@ -884,22 +904,146 @@ where
         .map(|(k, v)| (k.clone(), *v))
         .collect();
     now.last_checked_ms = now_ms;
-    if recent {
-        now.last_result = "waiting".into();
-        save_watch(state, safe, &now).map_err(|_| "record_unwritable")?;
-        return Ok(Checked::Waiting);
+    for (oid, send) in fresh {
+        now.claimed.entry(oid).or_insert(Claimed {
+            send,
+            at_ms: now_ms,
+        });
     }
-    let result = record_found(
+    now.claimed
+        .retain(|_, c| c.at_ms.saturating_add(CLAIM_KEPT_MS) >= now_ms);
+    now.unresolved_sends = unresolved;
+    let result = judge(
         &mut now,
         found,
+        now_ms,
+        window_ms,
+        latest_fill,
         self_trading(state, safe),
         &crate::hl_agent::LocalStop::for_safe(state, safe),
     );
-    if let Some(t) = latest_fill {
-        now.fills_from_ms = now.fills_from_ms.max(t);
-    }
     save_watch(state, safe, &now).map_err(|_| "record_unwritable")?;
     Ok(result)
+}
+
+/// The claims Orbit's recorded sends can make, each from its block's time and its market's name
+/// (read once each and kept). A send whose block or market can't be read claims nothing and is
+/// returned by key, so its orders read as not Orbit's while every other send is checked as normal.
+/// A send that already placed its order (a kept claim) claims nothing more.
+#[cfg(feature = "write")]
+pub async fn resolve_sends<B, F, C, G>(
+    sends: &[ModuleSend],
+    w: &mut Watch,
+    block_ms: &B,
+    coin_of: C,
+) -> (Vec<SendClaim>, Vec<String>)
+where
+    B: Fn(u64) -> F,
+    F: std::future::Future<Output = Option<u64>>,
+    C: Fn(u32) -> G,
+    G: std::future::Future<Output = Result<String, &'static str>>,
+{
+    let mut out = Vec::new();
+    let mut unresolved = Vec::new();
+    for send in sends {
+        if w.claimed.values().any(|c| c.send == send.key) {
+            continue;
+        }
+        // No order before the send's own block is the send's. A send whose block isn't recorded
+        // claims nothing.
+        let Some(block) = send.block else {
+            continue;
+        };
+        let from_ms = match w.send_block_ms.get(&send.key) {
+            Some(t) => *t,
+            None => match block_ms(block).await {
+                Some(t) => {
+                    w.send_block_ms.insert(send.key.clone(), t);
+                    t
+                }
+                None => {
+                    unresolved.push(send.key.clone());
+                    continue;
+                }
+            },
+        };
+        let coin = match w.coins.get(&send.asset) {
+            Some(c) => c.clone(),
+            None => match coin_of(send.asset).await {
+                Ok(c) => {
+                    w.coins.insert(send.asset, c.clone());
+                    c
+                }
+                Err(_) => {
+                    unresolved.push(send.key.clone());
+                    continue;
+                }
+            },
+        };
+        out.push(SendClaim {
+            key: send.key.clone(),
+            coin,
+            is_buy: send.is_buy,
+            cloid: send.cloid,
+            sz_wire: send.sz_wire,
+            limit_px_wire: send.limit_px_wire,
+            from_ms,
+        });
+    }
+    (out, unresolved)
+}
+
+/// Judge what one check found (review H1). A row older than the processing window is judged now,
+/// whatever else is recent. A row inside the window may be an order of Orbit's own whose send
+/// isn't recorded yet: it is held, and judged once it has waited [`HOLD_CHECKS`] more checks
+/// unclaimed. The fills cursor never moves past a held fill.
+pub fn judge(
+    now: &mut Watch,
+    found: Vec<Foreign>,
+    now_ms: u64,
+    window_ms: u64,
+    latest_fill: Option<u64>,
+    self_trading: bool,
+    stop: &crate::hl_agent::LocalStop,
+) -> Checked {
+    let mut judged = Vec::new();
+    let mut held = Vec::new();
+    for f in found {
+        let young = f.time_ms != 0 && now_ms.saturating_sub(f.time_ms) <= window_ms;
+        if !young {
+            judged.push(f);
+            continue;
+        }
+        let checks = now
+            .held
+            .iter()
+            .find(|h| h.row.same(&f))
+            .map_or(1, |h| h.checks.saturating_add(1));
+        if checks > HOLD_CHECKS {
+            judged.push(f);
+        } else {
+            held.push(Held { row: f, checks });
+        }
+    }
+    now.held = held;
+    let result = record_found(now, judged, self_trading, stop);
+    if let Some(t) = latest_fill {
+        let first_held = now
+            .held
+            .iter()
+            .filter(|h| h.row.kind == "fill")
+            .map(|h| h.row.time_ms)
+            .min();
+        let t = first_held.map_or(t, |h| t.min(h));
+        now.fills_from_ms = now.fills_from_ms.max(t);
+    }
+    if result == Checked::Clean && !now.held.is_empty() {
+        if now.last_result == "clean" {
+            now.last_result = "waiting".into();
+        }
+        return Checked::Waiting;
+    }
+    result
 }
 
 /// Note a check that couldn't read, so the status says "can't check" rather than an old "clean".
@@ -925,6 +1069,7 @@ mod tests {
     /// The HYPE buy: 0.5 at 30 on the 8-decimal wire, with the template's client id.
     fn spot_send() -> SendClaim {
         SendClaim {
+            key: "spot-send".into(),
             coin: "@107".into(),
             is_buy: true,
             cloid: u128::from_str_radix(&CLOID_SPOT[2..], 16).unwrap(),
@@ -937,6 +1082,7 @@ mod tests {
     /// A perp order: buy 0.1 BTC at 3000.
     fn perp_send() -> SendClaim {
         SendClaim {
+            key: "perp-send".into(),
             coin: "BTC".into(),
             is_buy: true,
             cloid: u128::from_str_radix(&CLOID_PERP[2..], 16).unwrap(),
@@ -1378,5 +1524,198 @@ mod tests {
         record_found(&mut w, found, false, &stop);
         assert!(stop.engaged(), "Orbit stays stopped");
         assert_eq!(w.last_result, "alert");
+    }
+
+    fn foreign_at(kind: &str, oid: u64, time_ms: u64) -> Foreign {
+        Foreign {
+            kind: kind.into(),
+            coin: "BTC".into(),
+            oid: Some(oid),
+            tid: (kind == "fill").then_some(oid),
+            side: Some("B".into()),
+            size: Some("0.1".into()),
+            time_ms,
+        }
+    }
+
+    /// Review H1: an order placed every 30 s never hides an older one. Rows older than the
+    /// processing window are judged at once; only rows inside it wait.
+    #[test]
+    fn a_new_order_every_half_minute_never_hides_an_older_foreign_order() {
+        let d = tempfile::tempdir().unwrap();
+        let stop = crate::hl_agent::LocalStop::for_safe(d.path(), Address::repeat_byte(3));
+        let mut w = Watch {
+            since_ms: 1,
+            last_result: "clean".into(),
+            ..Watch::default()
+        };
+        let window = 60_000;
+        let old = foreign_at("open_order", 1, 1_000_000);
+        let mut now = 1_000_000 + 10 * 60_000;
+        // Every check sees a fresh order placed 30 s ago, beside the old one.
+        let mut caught = false;
+        for i in 0..4u64 {
+            let fresh = foreign_at("open_order", 100 + i, now - 30_000);
+            let r = judge(
+                &mut w,
+                vec![old.clone(), fresh],
+                now,
+                window,
+                None,
+                false,
+                &stop,
+            );
+            if i == 0 {
+                assert_eq!(
+                    r,
+                    Checked::Found {
+                        new: 1,
+                        stopped: true
+                    }
+                );
+                caught = true;
+            }
+            now += 30_000;
+        }
+        assert!(caught && stop.engaged());
+        assert!(
+            w.foreign.iter().any(|f| f.same(&old)),
+            "the older order is caught"
+        );
+        assert_eq!(w.last_result, "alert");
+    }
+
+    /// Review H1: a row inside the window waits, but at most two more checks unclaimed.
+    #[test]
+    fn a_held_row_still_unclaimed_after_two_more_checks_is_foreign() {
+        let d = tempfile::tempdir().unwrap();
+        let stop = crate::hl_agent::LocalStop::for_safe(d.path(), Address::repeat_byte(4));
+        let mut w = Watch {
+            since_ms: 1,
+            last_result: "clean".into(),
+            ..Watch::default()
+        };
+        // A row with a time inside the window at every check (the clock read the same).
+        let row = foreign_at("fill", 9, 100_000);
+        let judge_now = |w: &mut Watch| {
+            judge(
+                w,
+                vec![row.clone()],
+                120_000,
+                60_000,
+                Some(100_000),
+                false,
+                &stop,
+            )
+        };
+        assert_eq!(judge_now(&mut w), Checked::Waiting);
+        assert_eq!(w.last_result, "waiting");
+        assert_eq!(
+            w.fills_from_ms, 100_000,
+            "the cursor stays at the held fill"
+        );
+        assert_eq!(judge_now(&mut w), Checked::Waiting);
+        assert_eq!(
+            judge_now(&mut w),
+            Checked::Found {
+                new: 1,
+                stopped: true
+            },
+            "the third sighting is judged"
+        );
+        assert!(w.held.is_empty());
+        // A held row that was claimed meanwhile (no longer found) is simply dropped.
+        let mut w = Watch {
+            since_ms: 1,
+            ..Watch::default()
+        };
+        judge(
+            &mut w,
+            vec![row.clone()],
+            120_000,
+            60_000,
+            None,
+            false,
+            &stop,
+        );
+        assert_eq!(
+            judge(&mut w, vec![], 180_000, 60_000, None, false, &stop),
+            Checked::Clean
+        );
+        assert!(w.held.is_empty());
+    }
+
+    /// Review M4: a resting limit order Orbit placed and claimed stays Orbit's: its fill five
+    /// minutes after the send is not flagged. A fill of another order is.
+    #[test]
+    fn a_resting_order_that_fills_later_stays_orbits() {
+        let send = perp_send();
+        let resting = json!({"coin": "BTC", "oid": 77, "cloid": CLOID_PERP, "side": "B", "origSz": "0.1", "limitPx": "3000", "timestamp": 6_000});
+        let claimed = claims(&[resting], &json!([]), std::slice::from_ref(&send), 60_000);
+        assert_eq!(claimed.get(&77).map(String::as_str), Some("perp-send"));
+        // Five minutes later the order filled and is no longer open.
+        let late = json!([
+            {"coin": "BTC", "oid": 77, "tid": 1, "side": "B", "sz": "0.1", "px": "3000", "time": 5_000 + 300_000, "cloid": CLOID_PERP},
+            {"coin": "BTC", "oid": 78, "tid": 2, "side": "B", "sz": "0.1", "px": "3000", "time": 5_000 + 300_000}
+        ]);
+        let ours = Ours {
+            oids: claimed.keys().copied().collect(),
+            sends: vec![],
+        };
+        let found = classify(&[], &late, &ours, 1_000, 60_000);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].oid, Some(78), "the unclaimed fill stays foreign");
+    }
+
+    /// Review M7: a send whose block or market can't be read claims nothing and is named; the
+    /// other sends are resolved as normal.
+    #[tokio::test]
+    async fn a_send_that_cant_be_resolved_claims_nothing_and_the_rest_is_checked() {
+        let send = |key: &str, asset: u32, block: u64| ModuleSend {
+            key: key.into(),
+            cloid: 1,
+            asset,
+            is_buy: true,
+            sz_wire: U256::from(1u8),
+            limit_px_wire: U256::from(1u8),
+            block: Some(block),
+            at_ms: 0,
+        };
+        let sends = vec![
+            send("ok", 0, 10),
+            send("bad-block", 0, 11),
+            send("bad-asset", 999_999, 12),
+        ];
+        let mut w = Watch::default();
+        let block_ms = |b: u64| async move { (b != 11).then_some(b * 1000) };
+        let (claims, unresolved) = resolve_sends(&sends, &mut w, &block_ms, |asset| async move {
+            if asset == 0 {
+                Ok("BTC".to_string())
+            } else {
+                Err("cant_check")
+            }
+        })
+        .await;
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].key, "ok");
+        assert_eq!(
+            unresolved,
+            vec!["bad-block".to_string(), "bad-asset".to_string()]
+        );
+        assert!(!w.coins.contains_key(&999_999), "a failed read is not kept");
+        // A send that already placed its order claims nothing more.
+        w.claimed.insert(
+            5,
+            Claimed {
+                send: "ok".into(),
+                at_ms: 0,
+            },
+        );
+        let (claims, _) = resolve_sends(&sends[..1], &mut w, &block_ms, |_| async {
+            Ok("BTC".to_string())
+        })
+        .await;
+        assert!(claims.is_empty());
+        assert!(unresolved_note(2).contains("2 of its own"));
     }
 }
