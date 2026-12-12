@@ -184,3 +184,21 @@ fn approve_writes_what_the_signature_showed() {
         serde_json::json!(["https://base.invalid/signed"])
     );
 }
+
+/// Security review: a host reaches a signed line only through the shared sanitizer; an overlong
+/// one is cut, and the digest still binds the full address.
+#[test]
+fn a_host_is_shown_through_the_shared_sanitizer() {
+    let long = format!("https://{}.example", "a".repeat(80));
+    let shown = address(&long).unwrap();
+    assert!(shown.ends_with("..."), "{shown}");
+    assert!(shown.len() < 90, "{shown}");
+    assert_eq!(
+        address("https://xn--bcher-kva.example/rpc").as_deref(),
+        Some("https://xn--bcher-kva.example")
+    );
+    assert_eq!(
+        address("https://[::1]:8545/").as_deref(),
+        Some("https://[::1]:8545")
+    );
+}

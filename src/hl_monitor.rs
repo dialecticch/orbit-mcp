@@ -106,8 +106,16 @@ pub struct Foreign {
 }
 
 impl Foreign {
-    /// M3: one row as the owner reads it: market, side, size, price and time.
-    pub fn line(&self) -> String {
+    /// M3: one row as the owner reads it: market, side, size, price and time. Every field from
+    /// Hyperliquid goes through the shared sanitizer (`owner_text`): the market is a plain name;
+    /// a size or price that isn't a plain decimal makes the row unreadable (`None`), never shown.
+    pub fn line(&self) -> Option<String> {
+        use crate::owner_text::{signed_decimal, signed_name};
+        let number = |v: &Option<String>| match v {
+            None => Some("?".to_string()),
+            Some(raw) => signed_decimal(raw),
+        };
+        let (size, price) = (number(&self.size)?, number(&self.price)?);
         let side = match self.side.as_deref() {
             Some("B") => "buy",
             Some("A") => "sell",
@@ -118,14 +126,22 @@ impl Foreign {
             .map(|d| d.format("%-d %b %H:%M UTC").to_string())
             .unwrap_or_else(|| "time unknown".into());
         let filled = if self.kind == "fill" { ", filled" } else { "" };
-        format!(
-            "{} {side} {} at {}, {time}{filled}",
-            self.coin,
-            self.size.as_deref().unwrap_or("?"),
-            self.price.as_deref().unwrap_or("?"),
-        )
+        Some(format!(
+            "{} {side} {size} at {price}, {time}{filled}",
+            signed_name(&self.coin),
+        ))
     }
 
+    /// [`Self::line`], or the fixed words for a row that can't be read.
+    pub fn line_or_unreadable(&self) -> String {
+        self.line().unwrap_or_else(|| UNREADABLE_ROW.to_string())
+    }
+}
+
+/// A row whose size or price isn't a plain number: never shown as itself.
+pub const UNREADABLE_ROW: &str = "An order Orbit can't read; your Hyperliquid account shows it";
+
+impl Foreign {
     fn same(&self, other: &Foreign) -> bool {
         self.kind == other.kind
             && match (self.tid, other.tid) {

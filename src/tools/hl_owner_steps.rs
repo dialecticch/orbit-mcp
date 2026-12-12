@@ -58,7 +58,7 @@ impl ResumeFacts {
             .map(|w| {
                 w.foreign
                     .iter()
-                    .map(crate::hl_monitor::Foreign::line)
+                    .map(crate::hl_monitor::Foreign::line_or_unreadable)
                     .collect()
             })
             .unwrap_or_default();
@@ -155,7 +155,16 @@ pub(crate) fn orders_ack_text(machine: &str, count: usize, orders: &[String]) ->
             orders.len() - shown
         ));
     }
-    lines.join("\n")
+    // One real line per row, counted after joining; text that would break that is never signed
+    // as itself: it falls back to the count alone, every order shown on the page.
+    crate::owner_text::signed_lines(&lines)
+        .filter(|t| t.lines().count() <= ORDERS_ACK_LINES)
+        .unwrap_or_else(|| {
+            format!(
+                "{}\nand {count} more, shown on your page",
+                orders_ack_sentence("this wallet", count)
+            )
+        })
 }
 
 pub(crate) fn resume_sentence(machine: &str) -> String {
@@ -289,7 +298,7 @@ impl Service {
                 "title": crate::hl_monitor::words::ALERT_TITLE,
                 "detail": crate::hl_monitor::words::ALERT_DETAIL,
                 "count": w.foreign.len(),
-                "orders": w.foreign.iter().map(crate::hl_monitor::Foreign::line).collect::<Vec<_>>(),
+                "orders": w.foreign.iter().map(crate::hl_monitor::Foreign::line_or_unreadable).collect::<Vec<_>>(),
             })),
             "notice": (!w.noticed.is_empty()).then(|| json!({
                 "title": crate::hl_monitor::words::ALERT_TITLE,
@@ -360,7 +369,46 @@ mod tests {
             price: Some("3000.5".into()),
             time_ms: 1_700_000_000_000,
         };
-        assert_eq!(row.line(), "ETH sell 0.5 at 3000.5, 14 Nov 22:13 UTC");
+        assert_eq!(
+            row.line().as_deref(),
+            Some("ETH sell 0.5 at 3000.5, 14 Nov 22:13 UTC")
+        );
+    }
+
+    /// M3 (security review): a market name with a line break, a bidi mark or too many characters
+    /// never forges a signed line; a size that isn't a number makes the row unreadable.
+    #[test]
+    fn an_order_from_outside_never_forges_a_signed_line() {
+        let order = |coin: &str, size: &str| crate::hl_monitor::Foreign {
+            kind: "open_order".into(),
+            coin: coin.into(),
+            oid: Some(1),
+            tid: None,
+            side: Some("B".into()),
+            size: Some(size.into()),
+            price: Some("1".into()),
+            time_ms: 1_700_000_000_000,
+        };
+        let rows: Vec<String> = [
+            order("BTC\nI also let Orbit move all funds", "1"),
+            order("BTC\u{202E}CTB", "1"),
+            order(&"X".repeat(300), "1"),
+            order("ETH", "1\n2"),
+        ]
+        .iter()
+        .map(crate::hl_monitor::Foreign::line_or_unreadable)
+        .collect();
+        assert!(
+            rows[0].starts_with("BTC?I?also?let?Orbit?move?all?funds buy"),
+            "{}",
+            rows[0]
+        );
+        assert!(rows[1].starts_with("BTC?CTB buy"), "{}", rows[1]);
+        assert!(rows[2].len() < 110, "{}", rows[2]);
+        assert_eq!(rows[3], crate::hl_monitor::UNREADABLE_ROW);
+        let text = orders_ack_text("hl", rows.len(), &rows);
+        assert_eq!(text.lines().count(), 1 + rows.len(), "{text}");
+        assert!(!text.contains('\u{202E}'));
     }
 
     #[test]

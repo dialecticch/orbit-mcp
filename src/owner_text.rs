@@ -105,6 +105,64 @@ pub fn safe_clause(text: &str) -> Option<String> {
     Some(t.to_string())
 }
 
+/// The longest field from outside Orbit a signed text shows.
+pub const SIGNED_FIELD_MAX: usize = 64;
+
+/// A name from outside Orbit (a Hyperliquid market, a host) for any owner-signed text: only
+/// `A-Z a-z 0-9 : / @ . _ -`; anything else reads `?`, so no line break, control, bidi or format
+/// character can reach a signed line. At most [`SIGNED_FIELD_MAX`] characters, then `...`.
+pub fn signed_name(raw: &str) -> String {
+    let mut out: String = raw
+        .chars()
+        .take(SIGNED_FIELD_MAX)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || ":/@._-".contains(c) {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect();
+    if raw.chars().count() > SIGNED_FIELD_MAX {
+        out.push_str("...");
+    }
+    if out.is_empty() {
+        out.push('?');
+    }
+    out
+}
+
+/// A size or price from outside Orbit for an owner-signed text: a plain decimal (`12`, `0.5`,
+/// `-3.25`) of at most [`SIGNED_FIELD_MAX`] characters, or `None` (the row is not shown).
+pub fn signed_decimal(raw: &str) -> Option<String> {
+    let digits = raw.strip_prefix('-').unwrap_or(raw);
+    let (whole, frac) = digits.split_once('.').unwrap_or((digits, "0"));
+    (raw.len() <= SIGNED_FIELD_MAX
+        && !whole.is_empty()
+        && !frac.is_empty()
+        && whole.bytes().all(|b| b.is_ascii_digit())
+        && frac.bytes().all(|b| b.is_ascii_digit()))
+    .then(|| raw.to_string())
+}
+
+/// A character that changes how a line reads without being seen: a control (line breaks
+/// included) or a bidi / format mark.
+fn unseen(c: char) -> bool {
+    c.is_control()
+        || matches!(c as u32,
+            0x00AD | 0x061C | 0x180E | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0xFEFF)
+}
+
+/// Rows of an owner-signed text joined one per line. `None` when a row holds a line break or an
+/// unseen character, or the joined text doesn't have exactly one line per row.
+pub fn signed_lines(rows: &[String]) -> Option<String> {
+    if rows.iter().any(|r| r.is_empty() || r.chars().any(unseen)) {
+        return None;
+    }
+    let text = rows.join("\n");
+    (text.lines().count() == rows.len()).then_some(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,5 +226,37 @@ mod tests {
         ] {
             assert_eq!(safe_label(spoof), None, "{spoof:?}");
         }
+    }
+
+    /// The shared sanitizer for owner-signed text: a line break, a bidi mark or an overlong name
+    /// never reaches a signed line as itself.
+    #[test]
+    fn signed_fields_never_carry_a_line_break_or_an_unseen_mark() {
+        assert_eq!(signed_name("BTC\nI also approve"), "BTC?I?also?approve");
+        assert_eq!(signed_name("BTC\u{202E}CTB"), "BTC?CTB");
+        let long = signed_name(&"A".repeat(200));
+        assert_eq!(long.len(), SIGNED_FIELD_MAX + 3);
+        assert!(long.ends_with("..."));
+        assert_eq!(signed_name("xyz:ETH"), "xyz:ETH");
+        assert_eq!(signed_name(""), "?");
+        assert_eq!(signed_decimal("3000.5").as_deref(), Some("3000.5"));
+        assert_eq!(signed_decimal("-0.25").as_deref(), Some("-0.25"));
+        for bad in [
+            "",
+            "1\n2",
+            "1e5",
+            ".5",
+            "5.",
+            "1,000",
+            "0x10",
+            &"9".repeat(70),
+        ] {
+            assert_eq!(signed_decimal(bad), None, "{bad:?}");
+        }
+        let rows = vec!["one".to_string(), "two".to_string()];
+        assert_eq!(signed_lines(&rows).as_deref(), Some("one\ntwo"));
+        assert_eq!(signed_lines(&["a\nb".to_string()]), None);
+        assert_eq!(signed_lines(&["a\u{202E}b".to_string()]), None);
+        assert_eq!(signed_lines(&["a\rb".to_string()]), None);
     }
 }

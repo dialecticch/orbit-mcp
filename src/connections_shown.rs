@@ -104,6 +104,12 @@ pub fn address(raw: &str) -> Option<String> {
         url::Host::Ipv4(ip) => ip.is_loopback(),
         url::Host::Ipv6(ip) => ip.is_loopback(),
     };
+    // A domain goes through the shared sanitizer for owner-signed text (`owner_text`); an IP
+    // address is Orbit's own formatting.
+    let host = match &host {
+        url::Host::Domain(d) => crate::owner_text::signed_name(d),
+        other => other.to_string(),
+    };
     let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
     let warning = if plain && !loopback {
         " (not encrypted)"
