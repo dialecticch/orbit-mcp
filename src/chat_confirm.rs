@@ -178,8 +178,9 @@ fn scope(binding: &serde_json::Value) -> String {
         .map(|d| format!("-{}", &d[..d.len().min(16)]))
         .unwrap_or_default();
     // A step about one item of a Safe (a review, a failed attempt) is also scoped by that item, so
-    // two items never replace each other.
-    let item = ["pending_id", "operation_id"]
+    // two items never replace each other. A page question is scoped by its request's digest: a
+    // question begun for another request never replaces the owner's (review LOW 1).
+    let item = ["pending_id", "operation_id", "request"]
         .iter()
         .find_map(|k| binding["facts"][*k].as_str())
         .map(|id| {
@@ -515,6 +516,18 @@ mod tests {
             Err(UNKNOWN)
         );
         redeem(d.path(), STEP, &second.reference, &binding(), 201).unwrap();
+    }
+
+    /// Review LOW 1: a page question begun for another request (another body) never replaces the
+    /// owner's question; each redeems with its own request.
+    #[test]
+    fn a_question_for_another_page_request_never_replaces_the_owners() {
+        let d = tempfile::tempdir().unwrap();
+        let page = |request: &str| json!({"safes_digest": "ab", "facts": {"request": request}});
+        let owners = stage(d.path(), STEP, page("r-owner"), 100).unwrap();
+        let other = stage(d.path(), STEP, page("r-agent"), 150).unwrap();
+        redeem(d.path(), STEP, &owners.reference, &page("r-owner"), 201).unwrap();
+        redeem(d.path(), STEP, &other.reference, &page("r-agent"), 201).unwrap();
     }
 
     #[test]
