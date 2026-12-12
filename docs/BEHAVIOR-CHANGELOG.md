@@ -10,7 +10,9 @@ RC30 and then resumed at RC36; rc.31 through rc.35 are described in the release
 notes on their own tags, not here. Read an absence as "look at the tag", never
 as "nothing changed".
 
-## 0.1.15-rc.2 (unreleased)
+## 0.1.15-rc.2 (2026-12-12)
+
+- Hyperliquid USDC funding and withdrawal now runs through an audited encoder contract. What it does is unchanged. When updating from 0.1.15, your agent will be asked to accept this changed position; that is expected.
 
 - Your portfolio now counts the money and positions on the Hyperliquid venues your packages use (for example the xyz venue). Before, USDC you had moved to a venue and the positions there were left out of the total, and the total wasn't marked as partial. If Orbit can't read a venue just now, the total is marked partial and names the venue. Nothing to sign or approve.
 - For agents: `get_portfolio` on a HyperEVM Safe reads one `clearinghouseState` with `dex` for each venue the installed packages' `chains."999".hyperliquid.dexes` declare, beside the main account. Each account in `core_accounts[].accounts[]` gains `venues[]`, one per declared venue: `venue` (Hyperliquid's own name for it, from `perpDexs`), `dex`, and the same fields as `native_perps` (`reported_equity_usd`, `withdrawable_usd`, `positions`, …). The venue's account value is added to `perps_equity_usd` and the total, like the main account's. A venue that can't be read (or comes from an earlier read) makes `nav.partial` true with a note naming it. In a unified account mode (`unifiedAccount`, `portfolioMargin`, `dexAbstraction`) or an unknown one, the venue is shown with `counts_toward_nav: false` and not added, so nothing is counted twice; a venue holding anything then makes the total partial. Venue positions in `list_known_positions` carry `perp_venue` and `perp_dex`. Limits are unchanged: they never used this total. Looks new, not a bug: a HyperEVM Safe with USDC on a venue shows a higher total than in rc.1; that is the venue's money now counted.
