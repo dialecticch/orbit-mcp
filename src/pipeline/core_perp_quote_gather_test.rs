@@ -2343,3 +2343,72 @@ async fn an_internal_bridge_leaves_the_daily_cap_by_its_own_charge_and_stays_out
     assert!(excluded.is_empty());
     h.server.abort();
 }
+
+/// Review T4 (M5): two bridges that are not internal count in full: one to another configured Safe
+/// the limits don't govern, one to this Safe's own address on a network where no governed Safe is.
+#[tokio::test]
+async fn a_bridge_outside_the_governed_safes_counts_in_full() {
+    let _info = INFO_LOCK.lock().await;
+    let mut h = harness().await;
+    // The second Safe is configured but not named in the limits.
+    fleet_with_second(&mut h, &[], 0).await;
+    let now = chrono::Utc::now().timestamp();
+    let chain_id = crate::chain::chain_id_for(&h.cfg.chain).unwrap();
+    let elsewhere = if chain_id == 424_242 {
+        424_243
+    } else {
+        424_242
+    };
+    let bridge_to = |id: &str, dest_chain_id: u64, recipient: Address| {
+        let p: crate::bridges::PendingBridge = serde_json::from_value(serde_json::json!({
+            "bridge":"cctp_v2","bridge_id":3,"source_chain":"base","dest_chain":"other","dest_chain_id":dest_chain_id,
+            "input_token":"0x0303030303030303030303030303030303030303","output_token":"0x0404040404040404040404040404040404040404",
+            "input_amount":"50000000","min_output_amount":"50000000","output_amount":"50000000",
+            "recipient":recipient.to_string(),"sent_unix":1,"state":"sent"})).unwrap();
+        crate::indexer::store::OperationRow {
+            id: id.into(),
+            machine: "demo".into(),
+            kind: "bridge".into(),
+            status: "pending".into(),
+            reason_code: None,
+            reason: None,
+            remediation: None,
+            tx_hash: None,
+            detail_json: serde_json::to_string(&p).unwrap(),
+            created_unix: now,
+            updated_unix: now,
+        }
+    };
+    let spend = |ref_id: &str| crate::indexer::SpendRow {
+        machine: "demo".into(),
+        ts_unix: now,
+        kind: "increase".into(),
+        notional_raw: usd(50).to_string(),
+        ref_id: ref_id.into(),
+        recipient: None,
+    };
+    {
+        let g = h.ctx.indexer.lock().unwrap();
+        g.record_spend(&spend("to-ungoverned")).unwrap();
+        g.record_operation(&bridge_to(
+            "to-ungoverned",
+            chain_id,
+            Address::repeat_byte(8),
+        ))
+        .unwrap();
+        g.record_spend(&spend("own-elsewhere")).unwrap();
+        g.record_operation(&bridge_to("own-elsewhere", elsewhere, h.cfg.safe))
+            .unwrap();
+    }
+    let g = h.ctx.mandates.active_global().unwrap();
+    let s = super::super::global_counters_for(&h.ctx, &g).unwrap();
+    let spent = s
+        .per_safe
+        .iter()
+        .find(|(n, _)| n == "demo")
+        .map(|(_, v)| v.clone())
+        .unwrap();
+    assert_eq!(spent.parse::<f64>().unwrap(), 100.0, "both count: {spent}");
+    assert!(s.excluded_internal.is_empty(), "{:?}", s.excluded_internal);
+    h.server.abort();
+}
