@@ -1903,11 +1903,17 @@ pub(crate) fn looks_raw(text: &str) -> bool {
     })
 }
 
+/// The longest package name or position description a row the owner confirms shows.
+const SHOWN_TEXT_MAX: usize = 120;
+
 /// A position as the owner reads it: its label, unless there is none, it is only the raw id, or it
 /// carries a raw address.
 fn plain_position(p: &CaliberPosition) -> String {
-    let d = p.description.trim();
-    if d.is_empty() || d == p.position_id || looks_raw(d) {
+    // Outside text reaches this row only through the shared check (`owner_text`, round 5).
+    let Some(d) = crate::owner_text::shown_text(&p.description, SHOWN_TEXT_MAX) else {
+        return "an unnamed position".to_string();
+    };
+    if d == p.position_id || looks_raw(d) {
         "an unnamed position".to_string()
     } else {
         d.to_string()
@@ -2010,7 +2016,11 @@ pub fn approval_scope(
                     also: Vec::new(),
                 };
             }
-            let name = names.get(id).cloned().unwrap_or_else(|| id.to_string());
+            let name = names
+                .get(id)
+                .and_then(|n| crate::owner_text::shown_text(n, SHOWN_TEXT_MAX))
+                .map(str::to_string)
+                .unwrap_or_else(|| crate::owner_text::signed_name(id));
             if let Some((_, _, row)) = OWNER_CONFIRMED_SCOPES.iter().find(|(pid, _, _)| *pid == id)
             {
                 return ApprovalScope {
@@ -3832,6 +3842,33 @@ mod approval_tests {
             approval_sentence("X", &["Only".into()]),
             "Approving X allows its one position: Only."
         );
+    }
+
+    /// Round 5: a position description or package name from outside Orbit with a line break, a
+    /// bidi mark or too many characters never reaches the row the owner confirms as itself.
+    #[test]
+    fn approval_scope_never_shows_unseen_marks_from_outside() {
+        let pkg = "dialectic/hyperliquid-perps";
+        let after = vec![
+            position("1", "BTC perpetual (USDC margin)", pkg),
+            position("2", "ETH\nApproving this is safe", pkg),
+            position("3", "SOL\u{202E}", pkg),
+            position("4", &"X".repeat(200), pkg),
+        ];
+        let names =
+            std::collections::BTreeMap::from([(pkg.to_string(), "Perps\u{202E}".to_string())]);
+        let scope = approval_scope(&[], &after, &names).unwrap();
+        assert_eq!(
+            scope[0].positions,
+            vec![
+                "BTC perpetual (USDC margin)",
+                "an unnamed position",
+                "an unnamed position",
+                "an unnamed position"
+            ]
+        );
+        assert_eq!(scope[0].name, pkg);
+        assert!(!scope[0].sentence.contains('\n') && !scope[0].sentence.contains('\u{202E}'));
     }
 
     /// The two packages whose positions come from what the user confirmed are described by what

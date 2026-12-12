@@ -162,6 +162,14 @@ fn unseen(c: char) -> bool {
             0x00AD | 0x061C | 0x180E | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0xFEFF)
 }
 
+/// Free text from outside Orbit (a package name, a position's description) for a row the owner
+/// confirms: as it is when it has no line break, control, bidi or format mark and is at most
+/// `max` characters; `None` otherwise, so the caller shows its own fixed words.
+pub fn shown_text(raw: &str, max: usize) -> Option<&str> {
+    let t = raw.trim();
+    (!t.is_empty() && t.chars().count() <= max && !t.chars().any(unseen)).then_some(t)
+}
+
 /// Rows of an owner-signed text joined one per line. `None` when a row holds a line break or an
 /// unseen character, or the joined text doesn't have exactly one line per row.
 pub fn signed_lines(rows: &[String]) -> Option<String> {
@@ -265,6 +273,13 @@ mod tests {
         assert_eq!(signed_host("rpc.example").as_deref(), Some("rpc.example"));
         assert_eq!(signed_host(&"a".repeat(SIGNED_HOST_MAX + 1)), None);
         assert_eq!(signed_host("rpc.exa!mple"), None);
+        assert_eq!(
+            shown_text(" BTC perpetual (USDC margin) ", 64),
+            Some("BTC perpetual (USDC margin)")
+        );
+        assert_eq!(shown_text("BTC\nApprove all", 64), None);
+        assert_eq!(shown_text("BTC\u{202E}", 64), None);
+        assert_eq!(shown_text(&"A".repeat(65), 64), None);
         let rows = vec!["one".to_string(), "two".to_string()];
         assert_eq!(signed_lines(&rows).as_deref(), Some("one\ntwo"));
         assert_eq!(signed_lines(&["a\nb".to_string()]), None);
