@@ -509,19 +509,30 @@ async fn the_page_reset_clears_only_what_was_signed() {
         .insert_bleed_observation(&hold("a2", "p2", 11))
         .unwrap();
     let now = chrono::Utc::now().timestamp();
-    assert!(
-        !crate::pipeline::breaker::owner_reset_as_signed(&ctx.indexer, "north", &signed, now)
-            .unwrap()
+    assert_eq!(
+        crate::pipeline::breaker::owner_reset_as_signed(&ctx.indexer, "north", &signed, now)
+            .unwrap(),
+        None,
+        "changed since signed"
     );
     assert!(trip_open(&svc));
     let left = crate::pipeline::breaker::reset_facts(&ctx.indexer, "north").unwrap();
     assert_eq!(left.holds.len(), 2, "the later hold stays, nothing cleared");
-    let signed_again = crate::tools::owner_chat_steps::breaker_reset_ask("north", &left).facts;
-    assert!(
+    let mut signed_again = crate::tools::owner_chat_steps::breaker_reset_ask("north", &left).facts;
+    // As the page's gate hands it over: with its own request digest.
+    signed_again["request"] = serde_json::json!("r-1");
+    assert_eq!(
         crate::pipeline::breaker::owner_reset_as_signed(&ctx.indexer, "north", &signed_again, now)
-            .unwrap()
+            .unwrap(),
+        Some(true)
     );
     assert!(!trip_open(&svc));
+    assert_eq!(
+        crate::pipeline::breaker::owner_reset_as_signed(&ctx.indexer, "north", &signed_again, now)
+            .unwrap(),
+        Some(false),
+        "nothing open: nothing to reset"
+    );
     assert!(
         crate::pipeline::breaker::reset_facts(&ctx.indexer, "north")
             .unwrap()

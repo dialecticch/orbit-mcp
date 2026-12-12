@@ -3957,6 +3957,7 @@ async fn only_the_owner_lets_orbit_use_its_hyperliquid_key_again() {
         tid: None,
         side: Some("B".into()),
         size: Some("1".into()),
+        price: None,
         time_ms: 5,
     };
     // An alert that stopped Orbit's key, as the monitor leaves it.

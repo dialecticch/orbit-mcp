@@ -3927,7 +3927,7 @@ async fn breaker_reset(
                 &facts,
                 now,
             ) {
-                Ok(false) => {
+                Ok(None) => {
                     return (
                         StatusCode::CONFLICT,
                         Json(serde_json::json!({
@@ -3938,7 +3938,8 @@ async fn breaker_reset(
                     )
                         .into_response();
                 }
-                other => other,
+                Ok(Some(cleared)) => Ok(cleared),
+                Err(e) => Err(e),
             }
         }
         _ => crate::pipeline::breaker::owner_reset(&ctx.indexer, &machine, now),
