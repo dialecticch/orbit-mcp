@@ -247,3 +247,46 @@ fn a_pending_signer_step_keeps_the_stale_sentence_away() {
         Some(route::REGISTRATION_STALE)
     );
 }
+
+/// Bench S2 triage item 1: a registered signer's answer leads with the state and the sentence; the
+/// old batch is a small `previous_batch`, with no import hint and no calls to import.
+#[test]
+fn a_registered_answer_leads_with_the_state_and_keeps_only_a_small_previous_batch() {
+    let body = json!({
+        "batch": {"safe_tx_hash": "0xabc", "created_at_ms": 7, "calls": ["c"], "tx_builder_json": "{}", "items": ["i"]},
+        "batch_status": "listed",
+        "execution": null,
+        "import_hint": "Import the batch file …",
+        "route": "r",
+        "state": "registered",
+        "summary": "Registered: …",
+    });
+    let view = registered_view(body);
+    assert!(view.get("import_hint").is_none());
+    assert!(view.get("batch").is_none() && view.get("batch_status").is_none());
+    assert_eq!(
+        view["previous_batch"],
+        json!({"id": "0xabc", "created_at_ms": 7, "status": "listed"})
+    );
+    let text = lead_first(&view, &["state", "summary"]).unwrap();
+    let parsed: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(parsed, view, "still the same JSON");
+    let state = text.find("\"state\"").unwrap();
+    let summary = text.find("\"summary\"").unwrap();
+    let previous = text.find("\"previous_batch\"").unwrap();
+    assert!(state < summary && summary < previous, "{text}");
+    assert!(text.trim_start().starts_with("{\n  \"state\""), "{text}");
+}
+
+/// While registering, the batch and the import hint stay: they are the step to take.
+#[test]
+fn a_registering_answer_keeps_the_batch_and_the_hint() {
+    let body = json!({
+        "batch": {"safe_tx_hash": "0xabc", "calls": ["c"]},
+        "batch_status": "pending",
+        "import_hint": "Import the batch file …",
+        "state": "registering",
+        "summary": "s",
+    });
+    assert_eq!(registered_view(body.clone()), body);
+}

@@ -8,7 +8,7 @@ import {Trouble} from '../wizard/Trouble';
 export type SignerState='unavailable'|'not_registered'|'registering'|'approved_waiting'|'registered'|'expired'|'stopped'|'read_failed';
 export interface SignerBatch {safe_tx_hash:string;nonce:number;signers:{address:string;name:string}[];items:string[];calls:string[];tx_builder_json:string;simulation:string;created_at_ms:number}
 export interface SignerStatus {
- route:string;safe:string;safe_address:string;chain:string;chain_id:number|null;route_available:boolean;safe_url:string|null;import_hint:string;default_name:string;consent_second_line:string;
+ route:string;safe:string;safe_address:string;chain:string;chain_id:number|null;route_available:boolean;safe_url:string|null;import_hint?:string;default_name:string;consent_second_line:string;
  owners?:string[];threshold?:number;
  hyperliquid?:{source:'fresh'|'unavailable';observed_at_ms?:number;reason?:string;agents:{address:string;name:string;valid_until_ms?:number|null}[]};
  deregistered?:string[];batch?:SignerBatch|null;batch_status?:string;execution?:unknown;

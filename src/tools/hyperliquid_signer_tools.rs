@@ -59,6 +59,66 @@ fn output(value: Value) -> Result<CallToolResult, McpError> {
     )]))
 }
 
+/// Triage (Bench S2 day one): once the state is `registered`, the latest batch is history. No
+/// import hint, and only a small `previous_batch` (its id, when it was made, its status) instead
+/// of the full batch, so nothing reads as a step to take.
+pub(crate) fn registered_view(mut body: Value) -> Value {
+    if body["state"] != "registered" {
+        return body;
+    }
+    let Some(obj) = body.as_object_mut() else {
+        return body;
+    };
+    obj.remove("import_hint");
+    let batch = obj.remove("batch");
+    let status = obj.remove("batch_status");
+    obj.remove("execution");
+    if let Some(batch) = batch.filter(|b| b.is_object()) {
+        obj.insert(
+            "previous_batch".into(),
+            json!({
+                "id": batch["safe_tx_hash"],
+                "created_at_ms": batch["created_at_ms"],
+                "status": status.unwrap_or(Value::Null),
+            }),
+        );
+    }
+    body
+}
+
+/// The status answer with `state` and `summary` first, then the rest in key order. Built in order
+/// here (this result only); serde_json's maps stay sorted everywhere else.
+pub(crate) fn status_output(value: Value) -> Result<CallToolResult, McpError> {
+    Ok(CallToolResult::success(vec![Content::text(
+        lead_first(&value, &["state", "summary"]).map_err(err)?,
+    )]))
+}
+
+/// Pretty JSON for an object with the `lead` keys first, in that order. Anything else: as is.
+pub(crate) fn lead_first(value: &Value, lead: &[&str]) -> serde_json::Result<String> {
+    let Some(obj) = value.as_object() else {
+        return serde_json::to_string_pretty(value);
+    };
+    let keys = lead
+        .iter()
+        .copied()
+        .filter(|k| obj.contains_key(*k))
+        .chain(obj.keys().map(String::as_str).filter(|k| !lead.contains(k)));
+    let mut lines = Vec::with_capacity(obj.len());
+    for k in keys {
+        lines.push(format!(
+            "  {}: {}",
+            serde_json::to_string(k)?,
+            serde_json::to_string_pretty(&obj[k])?.replace('\n', "\n  ")
+        ));
+    }
+    Ok(if lines.is_empty() {
+        "{}".into()
+    } else {
+        format!("{{\n{}\n}}", lines.join(",\n"))
+    })
+}
+
 /// A refusal returned as a tool result (`isError`) with its plain message, so hosts show it to
 /// the agent as tool output.
 pub(crate) fn refusal_result(e: McpError) -> CallToolResult {
@@ -1467,7 +1527,7 @@ impl Service {
             Err(e) => return Ok(refusal_result(e)),
         };
         match self.signer_status_for(&args.safe, &cfg).await {
-            Ok(body) => output(body),
+            Ok(body) => status_output(registered_view(body)),
             Err(e) => Ok(refusal_result(e)),
         }
     }
