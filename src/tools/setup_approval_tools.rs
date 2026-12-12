@@ -163,7 +163,7 @@ pub(crate) struct Combined {
 
 impl Combined {
     /// F3: the networks whose connections fit in the text (shown), in order, and those that don't
-    /// (named, their hosts not shown; they wait for the owner's wallet once their Safe exists).
+    /// (named, their connections not shown: no room, or an entry Orbit can't read; they wait for the owner's wallet once their Safe exists).
     pub(crate) fn connections_split(
         &self,
     ) -> (
@@ -171,8 +171,11 @@ impl Combined {
         Vec<crate::connections_shown::Shown>,
     ) {
         let room = sa::MAX_LINES.saturating_sub(sa::base_lines(&self.parts, &self.plan_lines));
-        let mut shown = self.connections.clone();
-        let not_shown = shown.split_off(room.min(shown.len()));
+        // A network with an entry Orbit can't read is never shown, nor approved by this signature.
+        let (mut shown, unreadable) =
+            crate::connections_shown::split_readable(self.connections.clone());
+        let mut not_shown = shown.split_off(room.min(shown.len()));
+        not_shown.extend(unreadable);
         (shown, not_shown)
     }
 
@@ -193,7 +196,7 @@ impl Combined {
             .collect();
         let canonical = serde_jcs::to_vec(&safes).unwrap_or_default();
         let digest = keccak256([b"orbit-setup-approval-safes/1\n".as_slice(), &canonical].concat());
-        // F3: the exact lists of the networks shown, and which were named without their hosts.
+        // F3: the exact lists of the networks shown, and which were named without their connections.
         let (shown, not_shown) = self.connections_split();
         json!({
             "safes": safes,
@@ -239,15 +242,15 @@ impl Combined {
     }
 }
 
-/// F3: the connections the question shows, as the page and chat show them: per network, its hosts
-/// (the text's own line), and the networks named without their hosts.
+/// F3: the connections the question shows, as the page and chat show them: per network, its addresses without paths
+/// (the text's own line), and the networks named without their connections.
 fn connections_shown_json(combined: &Combined) -> Value {
     let (shown, not_shown) = combined.connections_split();
     json!({
         "shown": shown.iter().map(|c| json!({
             "network": c.network,
             "chain_id": c.chain_id,
-            "hosts": crate::connections_shown::hosts(&c.urls),
+            "addresses": crate::connections_shown::addresses(&c.urls).unwrap_or_default(),
             "line": crate::connections_shown::line(c),
         })).collect::<Vec<_>>(),
         "not_shown": not_shown.iter().map(|c| c.network.clone()).collect::<Vec<_>>(),

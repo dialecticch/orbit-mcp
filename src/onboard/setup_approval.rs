@@ -375,7 +375,7 @@ pub fn base_lines(parts: &Parts, plan_lines: &[String]) -> usize {
 }
 
 /// [`combined_text`] with the connections of the networks the limits first cover (F3), one
-/// `Connections on <Network>: hosts` line each, after the limits line. The caller only passes the
+/// `Connections on <Network>: addresses` line each, after the limits line. The caller only passes the
 /// lines that fit in [`MAX_LINES`] (`base_lines`); the exact lists are bound in the staged question.
 pub fn combined_text_with(
     parts: &Parts,
@@ -418,7 +418,7 @@ pub struct Signed {
     pub parts: Parts,
     pub plan_lines: Vec<String>,
     pub limits_head: String,
-    /// F3: `Connections on <Network>: hosts`, one per network shown.
+    /// F3: `Connections on <Network>: addresses`, one per network shown.
     pub connection_lines: Vec<String>,
     pub nonce: String,
 }

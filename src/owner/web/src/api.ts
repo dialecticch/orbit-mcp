@@ -960,8 +960,8 @@ export interface SetupApprovalQuestion {
   currency_by_safe: string[];
   who_signs: string;
   check_code_parts: SetupApprovalParts;
-  /** The connections this signature approves, for networks it first covers: hosts only. `not_shown`: networks whose connections didn't fit; the owner approves them with their wallet later. */
-  connections?: { shown: { network: string; chain_id: number; hosts: string[]; line: string }[]; not_shown: string[] };
+  /** The connections this signature approves, for networks it first covers: each entry's address without its path (scheme, host, a port that isn't the default; "(not encrypted)" for plain http/ws to another computer). `not_shown`: networks whose connections didn't fit or couldn't be read; the owner approves them with their wallet later. */
+  connections?: { shown: { network: string; chain_id: number; addresses: string[]; line: string }[]; not_shown: string[] };
   /** The spending plan, in the same shape get_funding_plan answers (wizard/FundingPlanCard's FundingPlan). */
   plan: unknown;
   proposal_id: string;

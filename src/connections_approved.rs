@@ -22,12 +22,12 @@
 //! - Limit: this guards against mistakes and casual edits, not a malicious process running as
 //!   the same OS user.
 //! - Out of scope: connections set by environment variables, and `[dev_rpc_urls]`.
-//! - F3 (0.1.16): a limits signature that first covers a network shows its connections (hosts
-//!   only, `connections_shown`). On a network with a Safe it writes the approved entry and guards
+//! - F3 (0.1.16): a limits signature that first covers a network shows its connections (addresses
+//!   without paths, `connections_shown`). On a network with a Safe it writes the approved entry and guards
 //!   the network ([`record_by_signature`]). On a network whose Safe isn't created yet it keeps the
 //!   list it showed ([`remember_signed`]); when that Safe arrives (a load), the kept list becomes
 //!   the approved one, so a list changed on the token alone in between is not used. A network the
-//!   signature named without its hosts (the text had no room) waits for the owner's wallet
+//!   signature named without its connections (no room, or unreadable) waits for the owner's wallet
 //!   ([`awaiting_owner`]) once its Safe arrives: saving its connections asks for it.
 
 use crate::settings::{Endpoints, Settings};
@@ -58,7 +58,7 @@ struct Record {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     changed_outside: bool,
     /// F3: networks a limits signature named before their Safe existed, with the list it showed
-    /// (`None`: named, its hosts not shown). Used once, when the network's Safe arrives.
+    /// (`None`: named, its connections not shown). Used once, when the network's Safe arrives.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     signed: BTreeMap<String, Option<Vec<String>>>,
     /// F3: guarded networks whose list no owner signature showed; any save asks for the wallet.
@@ -288,7 +288,7 @@ pub fn record_by_owner(
     write_entry(settings, chain, urls, true, false)
 }
 
-/// F3: a limits signature showed `chain`'s connections (hosts) and bound the exact list: that list
+/// F3: a limits signature showed `chain`'s connections (addresses without paths) and bound the exact list: that list
 /// is approved and the network guarded, so a later change needs the owner's wallet.
 pub fn record_by_signature(
     settings: &Settings,
@@ -299,7 +299,7 @@ pub fn record_by_signature(
 }
 
 /// F3: a limits signature named `chain` before its Safe exists. `Some(list)`: the exact list it
-/// showed, approved when the Safe arrives (whatever the list then is); `None`: its hosts weren't
+/// showed, approved when the Safe arrives (whatever the list then is); `None`: its connections weren't
 /// shown, so its connections wait for the owner's wallet once the Safe arrives.
 pub fn remember_signed(
     settings: &Settings,
@@ -458,7 +458,7 @@ pub fn enforce(fresh: &mut Settings, previous: Option<&Settings>) -> Outcome {
     }
     // F3: a network whose Safe arrives now, named earlier by a limits signature. The list that
     // signature showed is the approved one (a list changed on the token alone since is not used);
-    // a network it named without its hosts waits for the owner's wallet.
+    // a network it named without its connections waits for the owner's wallet.
     for id in &guarded {
         if record.guarded.contains(id) {
             continue;
@@ -947,7 +947,7 @@ mod tests {
         assert_eq!(enforce(&mut again, Some(&arrived)), Outcome::default());
     }
 
-    /// F3: a network the signature named without its hosts waits for the owner's wallet once its
+    /// F3: a network the signature named without its connections waits for the owner's wallet once its
     /// Safe arrives, and an approved write ends the wait.
     #[test]
     fn hosts_not_shown_wait_for_the_owner_after_the_safe_arrives() {

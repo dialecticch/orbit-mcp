@@ -4,8 +4,10 @@
 //!   yet, when another network is already governed (a carry-over adding a network), or when its
 //!   Safe isn't created yet (named by its predicted address). A first setup's own existing Safe is
 //!   not one: no other network is guarded, and before any Safe there is no owner to ask.
-//! - What the owner reads: `Connections on <Network>: host, host`, hosts only, in order (never a
-//!   scheme, port, path, query or user info, where keys live).
+//! - What the owner reads: `Connections on <Network>: https://host, http://host:8545 (not
+//!   encrypted)`, addresses without paths, in order: the scheme, the host and a port that isn't the
+//!   scheme's default; never a path, query, fragment or user info, where keys live. A list with an
+//!   entry Orbit can't read is never shown nor approved by a signature.
 //! - What binds the exact lists: a digest over every shown network's full list. The plain limits
 //!   text carries it as `connections_keccak`; the combined setup approval binds it in its staged
 //!   question. A list changed after the owner was shown it no longer fits, so nothing is approved.
@@ -85,28 +87,60 @@ fn list_for(settings: &Settings, chain: &str) -> Option<(String, Vec<String>)> {
     (!urls.is_empty()).then(|| (found.0.clone(), urls))
 }
 
-/// Each entry's host, in order: never the scheme, a port, a path, a query or user info.
-pub fn hosts(urls: &[String]) -> Vec<String> {
-    urls.iter()
-        .map(|u| {
-            url::Url::parse(u)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_string))
-                .unwrap_or_else(|| "(an address Orbit could not read)".into())
-        })
-        .collect()
+/// One entry as the owner reads it: `scheme://host`, with the port only when it isn't the
+/// scheme's default. Never a path, a query, a fragment or user info (where keys live). Plain `http`
+/// or `ws` to a host other than this computer says `(not encrypted)`. `None`: Orbit can't read it,
+/// so it is never shown nor approved by a signature (no raw fallback).
+pub fn address(raw: &str) -> Option<String> {
+    let u = url::Url::parse(raw).ok()?;
+    let plain = match u.scheme() {
+        "https" | "wss" => false,
+        "http" | "ws" => true,
+        _ => return None,
+    };
+    let host = u.host()?;
+    let loopback = match &host {
+        url::Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+    };
+    let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+    let warning = if plain && !loopback {
+        " (not encrypted)"
+    } else {
+        ""
+    };
+    Some(format!("{}://{host}{port}{warning}", u.scheme()))
 }
 
-/// The line the owner signs: `Connections on HyperEVM: rpc.example, other.example`.
+/// Every entry as the owner reads it, in order ([`address`]); `None` when any can't be read. The
+/// one function the signed line, the page rows and the chat answer all show.
+pub fn addresses(urls: &[String]) -> Option<Vec<String>> {
+    urls.iter().map(|u| address(u)).collect()
+}
+
+/// Whether every entry of `s` can be shown.
+pub fn readable(s: &Shown) -> bool {
+    addresses(&s.urls).is_some()
+}
+
+/// Split into the networks whose connections can be shown and those that can't (they are never
+/// approved by a signature; they wait for the owner's wallet like a network with no room).
+pub fn split_readable(all: Vec<Shown>) -> (Vec<Shown>, Vec<Shown>) {
+    all.into_iter().partition(readable)
+}
+
+/// The line the owner signs: `Connections on HyperEVM: https://rpc.example, http://other:8545
+/// (not encrypted)`. Only for a readable network ([`readable`]).
 pub fn line(s: &Shown) -> String {
     format!(
         "Connections on {}: {}",
         s.network,
-        hosts(&s.urls).join(", ")
+        addresses(&s.urls).unwrap_or_default().join(", ")
     )
 }
 
-/// The digest over every shown network's exact list: what binds the lists the hosts stand for.
+/// The digest over every shown network's exact list: what binds the lists the addresses stand for (a path-only change fails it).
 pub fn digest(shown: &[Shown]) -> B256 {
     let lists: Vec<serde_json::Value> = shown
         .iter()
@@ -123,7 +157,7 @@ pub fn keccak_line(shown: &[Shown]) -> String {
 
 /// What an approval writes, once the limits it covers are active: a shown network with a Safe is
 /// approved and guarded; one whose Safe isn't created yet keeps the list for the Safe's arrival.
-/// A covered network whose hosts weren't shown (`not_shown`, the text had no room) waits for the
+/// A covered network whose connections weren't shown (`not_shown`: no room, or an entry Orbit can't read) waits for the
 /// owner's wallet. Never fails the approval: a write that fails is logged, and the network keeps
 /// today's rule (its list is not approved by this signature).
 pub fn approve(settings: &Settings, shown: &[Shown], not_shown: &[Shown]) {

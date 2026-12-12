@@ -207,10 +207,10 @@ it('shows a created wallet’s recorded keys and calls out the one that is not t
  expect(text()).not.toContain('Needs ');expect(text()).not.toContain('Its owner: ');expect(text()).not.toContain('Not the wallet connected here');
 });
 
-it('shows one row with the hosts of a network the approval first covers, never the full address',async()=>{
- const f=vi.fn(async()=>reply(question({connections:{shown:[{network:'HyperEVM',chain_id:999,hosts:['rpc.one.invalid','rpc.two.invalid'],line:'Connections on HyperEVM: rpc.one.invalid, rpc.two.invalid'}],not_shown:[]}})));await mount(f);
+it('shows one row with the addresses of a network the approval first covers, never a path',async()=>{
+ const f=vi.fn(async()=>reply(question({connections:{shown:[{network:'HyperEVM',chain_id:999,addresses:['https://rpc.one.invalid','http://rpc.two.invalid:8545 (not encrypted)'],line:'Connections on HyperEVM: https://rpc.one.invalid, http://rpc.two.invalid:8545 (not encrypted)'}],not_shown:[]}})));await mount(f);
  const t=text();
- expect(t).toContain('Connections on HyperEVM');expect(t).toContain('rpc.one.invalid, rpc.two.invalid');
+ expect(t).toContain('Connections on HyperEVM');expect(t).toContain('https://rpc.one.invalid, http://rpc.two.invalid:8545 (not encrypted)');
  expect(view!.root.findAll(n=>n.props['data-connections-rows']!==undefined)).toHaveLength(1);
  expect(t.indexOf('rpc.one.invalid')).toBeLessThan(t.indexOf('Sign and approve'));
 });

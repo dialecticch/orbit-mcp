@@ -11,19 +11,18 @@ fn shown(chain_id: u64, urls: &[&str]) -> Shown {
 }
 
 #[test]
-fn hosts_never_carry_a_key_a_port_a_path_or_user_info() {
+fn addresses_show_scheme_host_and_port_never_a_key_a_path_or_user_info() {
     let urls = [
-        "https://user:pass@rpc.one.invalid:8545/v2/secret-key-123?token=abc".to_string(),
-        "wss://rpc.two.invalid/ws/another-secret".to_string(),
-        "not a url".to_string(),
+        "https://user:pass@rpc.one.invalid:8545/v2/secret-key-123?token=abc#frag".to_string(),
+        "wss://rpc.two.invalid:443/ws/another-secret".to_string(),
+        "http://127.0.0.1:8545/".to_string(),
     ];
-    let hosts = hosts(&urls);
     assert_eq!(
-        hosts,
+        addresses(&urls).unwrap(),
         vec![
-            "rpc.one.invalid",
-            "rpc.two.invalid",
-            "(an address Orbit could not read)"
+            "https://rpc.one.invalid:8545",
+            "wss://rpc.two.invalid",
+            "http://127.0.0.1:8545"
         ]
     );
     let line = line(&Shown {
@@ -32,18 +31,84 @@ fn hosts_never_carry_a_key_a_port_a_path_or_user_info() {
     });
     assert_eq!(
         line,
-        "Connections on HyperEVM: rpc.one.invalid, rpc.two.invalid, (an address Orbit could not read)"
+        "Connections on HyperEVM: https://rpc.one.invalid:8545, wss://rpc.two.invalid, http://127.0.0.1:8545"
     );
     for secret in [
         "secret-key-123",
         "token",
         "pass",
-        "8545",
+        "user",
         "another-secret",
         "v2",
+        "frag",
     ] {
         assert!(!line.contains(secret), "{line}");
     }
+}
+
+/// A swap to plain http, or to another port on the same host, reads differently in the text.
+#[test]
+fn a_scheme_or_port_change_reads_differently() {
+    let https = address("https://rpc.invalid/key").unwrap();
+    let http = address("http://rpc.invalid/key").unwrap();
+    let port = address("https://rpc.invalid:8545/key").unwrap();
+    assert_eq!(https, "https://rpc.invalid");
+    assert_eq!(http, "http://rpc.invalid (not encrypted)");
+    assert_eq!(port, "https://rpc.invalid:8545");
+    assert_ne!(https, http);
+    assert_ne!(https, port);
+    // The scheme's default port is the same address.
+    assert_eq!(address("https://rpc.invalid:443/").unwrap(), https);
+}
+
+/// Plain http or ws to another computer says so; to this computer it doesn't.
+#[test]
+fn plain_connections_to_another_computer_say_not_encrypted() {
+    assert_eq!(
+        address("ws://rpc.invalid:8546").unwrap(),
+        "ws://rpc.invalid:8546 (not encrypted)"
+    );
+    assert_eq!(
+        address("http://10.0.0.5:8545").unwrap(),
+        "http://10.0.0.5:8545 (not encrypted)"
+    );
+    for local in [
+        "http://localhost:8545",
+        "http://127.0.0.1:8545",
+        "http://[::1]:8545",
+    ] {
+        assert!(
+            !address(local).unwrap().contains("not encrypted"),
+            "{local}"
+        );
+    }
+    assert!(
+        !address("https://rpc.invalid")
+            .unwrap()
+            .contains("not encrypted")
+    );
+}
+
+/// An entry Orbit can't read is never shown (no raw fallback) and the network isn't shown at all.
+#[test]
+fn an_unreadable_entry_is_never_shown_nor_approved() {
+    for raw in [
+        "not a url secret-key",
+        "file:///etc/secret",
+        "unix:/tmp/sock",
+        "https://",
+    ] {
+        assert_eq!(address(raw), None, "{raw}");
+    }
+    let bad = shown(999, &["https://rpc.invalid/k", "not a url secret-key"]);
+    assert!(!readable(&bad));
+    let good = Shown {
+        chain_id: 1,
+        ..shown(1, &["https://rpc.invalid/k"])
+    };
+    let (shown, not_shown) = split_readable(vec![bad.clone(), good.clone()]);
+    assert_eq!(shown, vec![good]);
+    assert_eq!(not_shown, vec![bad]);
 }
 
 #[test]
@@ -52,6 +117,7 @@ fn the_digest_binds_the_exact_list_not_only_the_hosts() {
     let same_host = shown(999, &["https://rpc.invalid/key-two"]);
     let reordered = shown(999, &["https://b.invalid/", "https://a.invalid/"]);
     let ordered = shown(999, &["https://a.invalid/", "https://b.invalid/"]);
+    // A path-only change: the same text, another binding.
     assert_eq!(line(&a), line(&same_host));
     assert_ne!(digest(std::slice::from_ref(&a)), digest(&[same_host]));
     assert_ne!(digest(&[ordered]), digest(&[reordered]));

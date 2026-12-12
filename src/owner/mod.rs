@@ -1262,12 +1262,29 @@ impl<'a> LimitsTextCx<'a> {
         }
     }
 
-    /// The connections a text for `doc` shows.
+    /// The connections a text for `doc` shows: the newly covered networks whose every entry Orbit
+    /// can read.
     pub(crate) fn shown(
         &self,
         doc: &crate::policy::global::GlobalMandate,
     ) -> Vec<crate::connections_shown::Shown> {
-        crate::connections_shown::newly_covered(self.settings, self.active.as_ref(), doc)
+        self.split(doc).0
+    }
+
+    /// (shown, not shown): a newly covered network with an entry Orbit can't read is never shown
+    /// nor approved by the signature; it waits for the owner's wallet.
+    pub(crate) fn split(
+        &self,
+        doc: &crate::policy::global::GlobalMandate,
+    ) -> (
+        Vec<crate::connections_shown::Shown>,
+        Vec<crate::connections_shown::Shown>,
+    ) {
+        crate::connections_shown::split_readable(crate::connections_shown::newly_covered(
+            self.settings,
+            self.active.as_ref(),
+            doc,
+        ))
     }
 }
 
@@ -1418,7 +1435,7 @@ async fn activate_g1_locked(
     // approved. (The combined setup approval binds its lists in its staged question.)
     let connections = match mode {
         G1Signature::Limits => {
-            let shown = LimitsTextCx::of(&ctx).shown(&doc);
+            let (shown, unreadable) = LimitsTextCx::of(&ctx).split(&doc);
             let expected = global_limits_message_with(&doc, &proposal.mandate_toml, &shown)
                 .map_err(|e| {
                     G1ActivationRefusal::Unprocessable(
@@ -1433,9 +1450,9 @@ async fn activate_g1_locked(
                     "explanation": CONNECTIONS_CHANGED,
                 })));
             }
-            shown
+            (shown, unreadable)
         }
-        G1Signature::SetupApproval { .. } => Vec::new(),
+        G1Signature::SetupApproval { .. } => (Vec::new(), Vec::new()),
     };
     // Verification is its own part (the limits' own text, or the combined setup-approval text);
     // everything below is the commit part, shared by both.
@@ -1627,7 +1644,7 @@ async fn activate_g1_locked(
     }
     proposal_records::finish(&ctx, proposal).map_err(|e| G1ActivationRefusal::Unprocessable(serde_json::json!({"approved":false,"error":"activation_recovery_required","explanation":e.to_string(),"proposal_id":proposal.id})))?;
     // F3: the connections this signature showed are approved (or kept for a Safe not created yet).
-    crate::connections_shown::approve(&ctx.settings, &connections, &[]);
+    crate::connections_shown::approve(&ctx.settings, &connections.0, &connections.1);
     crate::activity::mandate_event(
         &ctx,
         &doc.mandate.safes,
@@ -2366,7 +2383,9 @@ async fn require_signer_owns_every_governed_safe_within(
 fn connections_row(s: &crate::connections_shown::Shown) -> rows::Row {
     rows::Row {
         label: format!("Connections on {}", s.network),
-        value: crate::connections_shown::hosts(&s.urls).join(", "),
+        value: crate::connections_shown::addresses(&s.urls)
+            .unwrap_or_default()
+            .join(", "),
     }
 }
 
