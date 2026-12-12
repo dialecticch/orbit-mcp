@@ -258,6 +258,18 @@ pub fn running_with_previous_rpc(settings: &Settings, chain: &str) -> bool {
         })
 }
 
+/// What the agent does when the watchdog runs older connections than Orbit's (triage item 6).
+pub const RESTART_REQUIRED_NEXT: &str = "The watchdog still uses older connections than Orbit's. \
+    Call restart_watchdog with restart.call_args exactly as given; no owner signature is needed. If \
+    its answer says a service runs the watchdog, the owner restarts that service.";
+
+/// `rpc_settings.next` for `restart_required`; words only, nothing else changes.
+fn with_rpc_next(rpc: &mut serde_json::Value) {
+    if rpc["status"] == "restart_required" {
+        rpc["next"] = serde_json::json!(RESTART_REQUIRED_NEXT);
+    }
+}
+
 pub fn overview(settings: &Settings, identity: &Identity) -> Result<serde_json::Value, String> {
     let expected = scope(settings, identity)?;
     let bytes = saved(settings)?;
@@ -303,6 +315,7 @@ pub fn overview(settings: &Settings, identity: &Identity) -> Result<serde_json::
         }
         rpc_settings["note"] = serde_json::json!(p.note);
     }
+    with_rpc_next(&mut rpc_settings);
     let mut value = serde_json::json!({
         "rpc_settings":rpc_settings,
         "restart":crate::watchdog_restart::review(settings,identity,bytes.as_deref()),
@@ -585,5 +598,21 @@ mod tests {
         );
         runtime::record(dir.path(), &runtime::digest(&after), vec![exact], None).unwrap();
         assert_eq!(overview(&settings, &identity).unwrap()["healthy"], true);
+    }
+
+    /// Triage item 6: `restart_required` names the step that clears it; other statuses don't.
+    #[test]
+    fn restart_required_names_restart_watchdog_with_its_call_args() {
+        let mut rpc =
+            serde_json::json!({"status": "restart_required", "affected_chains": ["mainnet"]});
+        with_rpc_next(&mut rpc);
+        let next = rpc["next"].as_str().unwrap();
+        assert!(next.contains("restart_watchdog") && next.contains("restart.call_args"));
+        assert!(!next.contains("http"));
+        for status in ["matches", "restart_pending", "unavailable"] {
+            let mut rpc = serde_json::json!({"status": status});
+            with_rpc_next(&mut rpc);
+            assert!(rpc.get("next").is_none(), "{status}");
+        }
     }
 }
