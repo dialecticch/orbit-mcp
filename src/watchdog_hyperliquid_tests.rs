@@ -449,7 +449,10 @@ fn losses_count_for_a_safe_in_the_us_dollar_reference() {
     );
     // The smallest Hyperliquid amount scales exactly (no rounding needed at 18 decimals).
     let tiny = breaker_observations(&watch_with(&[(990, "0.00000001", true)]), Address::ZERO);
-    assert_eq!(tiny[0].realized_loss_raw, U256::from(10u64).pow(U256::from(10u8)));
+    assert_eq!(
+        tiny[0].realized_loss_raw,
+        U256::from(10u64).pow(U256::from(10u8))
+    );
     // A 15 dollar window limit at 18 decimals: 16.5 trips it.
     let rules = CircuitBreaker::default();
     match bleed::evaluate(&obs, 1_000, 60, &rules, Some(U256::from(15u8) * dollar)) {
@@ -462,7 +465,12 @@ fn losses_count_for_a_safe_in_the_us_dollar_reference() {
 
 #[test]
 fn status_says_counted_for_a_safe_in_the_us_dollar_reference() {
-    let s = status(&watch_with(&[(990, "12.5", true)]), Address::ZERO, 1_000, 600);
+    let s = status(
+        &watch_with(&[(990, "12.5", true)]),
+        Address::ZERO,
+        1_000,
+        600,
+    );
     assert!(s.counted);
     assert!(
         s.note
