@@ -184,7 +184,7 @@ pub fn safe_was_set_up(settings: &crate::settings::Settings) -> bool {
 
 /// [`safe_was_set_up`], with `Err` when a Safe is configured but the sticky record couldn't be
 /// written (review LOW 5): the signed routes then refuse rather than rely on the config alone.
-pub fn set_up_record(settings: &crate::settings::Settings) -> Result<bool, ()> {
+pub fn set_up_record(settings: &crate::settings::Settings) -> Result<bool, &'static str> {
     let configured = settings.machines.values().any(|c| !c.safe.is_zero());
     // A unit test's settings without their own state folder never touch the real one.
     if cfg!(test) && settings.state_dir.is_none() {
@@ -202,7 +202,7 @@ pub fn set_up_record(settings: &crate::settings::Settings) -> Result<bool, ()> {
             });
             if let Err(e) = written {
                 tracing::warn!(error = %e, "could not record that a Safe was set up here");
-                return Err(());
+                return Err("record_unsaved");
             }
         }
         return Ok(true);
@@ -464,7 +464,7 @@ mod tests {
         );
         let mut settings: crate::settings::Settings = toml::from_str(&toml).unwrap();
         settings.state_dir = Some(blocker.join("state"));
-        assert_eq!(set_up_record(&settings), Err(()));
+        assert_eq!(set_up_record(&settings), Err("record_unsaved"));
         assert!(safe_was_set_up(&settings), "still asks the owner's wallet");
         settings.state_dir = Some(d.path().join("state"));
         assert_eq!(set_up_record(&settings), Ok(true));

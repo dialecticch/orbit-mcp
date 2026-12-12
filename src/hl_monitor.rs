@@ -225,11 +225,13 @@ pub fn load_watch(state: &Path, safe: Address) -> Option<Watch> {
 
 /// The record, telling a missing one (`Ok(None)`) from one that can't be read (`Err`: review
 /// LOW 11, never started over: its open rows would be lost).
-pub fn read_watch(state: &Path, safe: Address) -> Result<Option<Watch>, ()> {
+pub fn read_watch(state: &Path, safe: Address) -> Result<Option<Watch>, &'static str> {
     match std::fs::read(watch_path(state, safe)) {
-        Ok(b) => serde_json::from_slice(&b).map(Some).map_err(|_| ()),
+        Ok(b) => serde_json::from_slice(&b)
+            .map(Some)
+            .map_err(|_| "record_unreadable"),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(()),
+        Err(_) => Err("record_unreadable"),
     }
 }
 
@@ -240,7 +242,7 @@ pub fn holds_key(state: &Path, safe: Address) -> bool {
     match read_watch(state, safe) {
         Ok(Some(w)) => !w.foreign.is_empty(),
         Ok(None) => false,
-        Err(()) => true,
+        Err(_) => true,
     }
 }
 

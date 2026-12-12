@@ -134,6 +134,8 @@ impl Service {
     /// The owner page's set-aside. NOT an MCP tool: only the owner route
     /// calls it. Re-checks everything under a lock, moves exactly the
     /// checked wallets' files, and records the outcome in the audit log.
+    /// Without signed facts (tests, and a page with no owner wallet yet).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn set_aside_unused_wallets_for_owner(
         &self,
     ) -> Result<serde_json::Value, SetAsideRefused> {
