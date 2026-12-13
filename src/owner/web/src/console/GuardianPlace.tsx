@@ -4,16 +4,16 @@
 import {useState} from 'react';
 import {saveGuardianPlace, type GuardianKept, type GuardianMoveStatus, type GuardianPlace as Place} from '../api';
 
-export const GUARDIAN_HERE = 'Your protection wallet is kept on this computer.';
-export const GUARDIAN_ELSEWHERE = 'Your protection wallet is kept on another device.';
+export const KEPT_HERE_TEXT = 'Your protection wallet is kept on this computer.';
+export const KEPT_ELSEWHERE_TEXT = 'Your protection wallet is kept on another device.';
 /** The same-computer limit, said where the owner chooses. */
-export const GUARDIAN_WHY = 'On this computer, any program running as you could use it. On another device it can’t, but protection then has to run on that device.';
-export const GUARDIAN_NOT_SAVED = 'That didn’t save. Nothing was changed. Try again.';
+export const KEPT_WHY_TEXT = 'On this computer, any program running as you could use it. On another device it can’t, but protection then has to run on that device.';
+export const KEPT_NOT_SAVED_TEXT = 'That didn’t save. Nothing was changed. Try again.';
 
 /** The server's own plain sentence when it gave one; a generic one otherwise. */
 function said(e: unknown): string {
   const m = e instanceof Error ? e.message : '';
-  return m && !/^HTTP \d+$/.test(m) ? m : GUARDIAN_NOT_SAVED;
+  return m && !/^HTTP \d+$/.test(m) ? m : KEPT_NOT_SAVED_TEXT;
 }
 
 /** `move`: the last move and whether the wallet has agreed to it. Until it has, the move isn't in effect
@@ -37,10 +37,10 @@ export function GuardianPlace({machine, kept, move, onDone}: {machine: string; k
   };
   const valid = /^0x[0-9a-fA-F]{40}$/.test(address.trim());
   return <section data-guardian-kept={kept}><h4>Protection wallet</h4>
-    <p>{kept === 'this_computer' ? GUARDIAN_HERE : GUARDIAN_ELSEWHERE}</p>
+    <p>{kept === 'this_computer' ? KEPT_HERE_TEXT : KEPT_ELSEWHERE_TEXT}</p>
     {kept === 'this_computer' && !editing && <button disabled={busy} onClick={() => { setEditing(true); setError(null); }}>Keep it on another device</button>}
     {kept === 'this_computer' && editing && <>
-      <p className="small">{GUARDIAN_WHY}</p>
+      <p className="small">{KEPT_WHY_TEXT}</p>
       <label className="field"><span>Address of the wallet on your other device</span><input disabled={busy} spellCheck={false} autoComplete="off" value={address} onChange={e => setAddress(e.target.value)} placeholder="0x…"/></label>
       <div className="actions"><button className="primary" disabled={busy || !valid} onClick={() => void save({kept_on: 'another_device', guardian_address: address.trim()})}>{busy ? 'Saving…' : 'Save'}</button>
         <button disabled={busy} onClick={() => { setEditing(false); setAddress(''); setError(null); }}>Cancel</button></div>

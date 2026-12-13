@@ -1,21 +1,21 @@
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {renderToStaticMarkup} from 'react-dom/server';
-import {GuardianPlace, GUARDIAN_ELSEWHERE, GUARDIAN_HERE, GUARDIAN_WHY, GUARDIAN_NOT_SAVED} from './GuardianPlace';
+import {GuardianPlace, KEPT_ELSEWHERE_TEXT, KEPT_HERE_TEXT, KEPT_WHY_TEXT, KEPT_NOT_SAVED_TEXT} from './GuardianPlace';
 import {saveGuardianPlace} from '../api';
 
 afterEach(() => vi.unstubAllGlobals());
 describe('DIA-3421: where the protection wallet is kept', () => {
   it('says this computer by default, with one optional move and nothing else to do', () => {
     const html = renderToStaticMarkup(<GuardianPlace machine="north" kept="this_computer" onDone={() => {}}/>);
-    expect(html).toContain(GUARDIAN_HERE);
+    expect(html).toContain(KEPT_HERE_TEXT);
     expect(html).toContain('Keep it on another device');
     // The form opens only when asked: nothing more on screen by default.
     expect(html).not.toContain('<input');
-    expect(html).not.toContain(GUARDIAN_WHY);
+    expect(html).not.toContain(KEPT_WHY_TEXT);
   });
   it('says another device and offers the way back', () => {
     const html = renderToStaticMarkup(<GuardianPlace machine="north" kept="another_device" onDone={() => {}}/>);
-    expect(html).toContain(GUARDIAN_ELSEWHERE);
+    expect(html).toContain(KEPT_ELSEWHERE_TEXT);
     expect(html).toContain('Keep it on this computer');
   });
   it('shows nothing when the wallet has no protection wallet', () => {
@@ -49,7 +49,7 @@ describe('DIA-3421: where the protection wallet is kept', () => {
     expect(done).not.toContain('role="status"');
   });
   it('keeps the owner texts plain', () => {
-    for (const text of [GUARDIAN_HERE, GUARDIAN_ELSEWHERE, GUARDIAN_WHY, GUARDIAN_NOT_SAVED]) {
+    for (const text of [KEPT_HERE_TEXT, KEPT_ELSEWHERE_TEXT, KEPT_WHY_TEXT, KEPT_NOT_SAVED_TEXT]) {
       expect(text).not.toMatch(/guardian|_|key|Safe/);
     }
   });
