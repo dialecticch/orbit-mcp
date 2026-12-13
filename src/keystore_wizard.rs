@@ -208,7 +208,7 @@ pub fn report_custody(
             pf = pass_file.display(),
         ),
         "hyperliquid" => "Orbit's [signer] was NOT touched. This is Orbit's own Hyperliquid \
-             key, kept apart from the operator: the Safe's owners register it once in one \
+             key, kept apart from the operator: you register it once with one \
              Safe approval, and Orbit uses it only for account settings and stop-loss and \
              take-profit orders.\n"
             .to_string(),
