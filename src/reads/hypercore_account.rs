@@ -2,8 +2,8 @@
 //!
 //! The caller resolves the configured master/subaccount (never the agent signer), binds every
 //! response to that address and supplies observation times. Spot and perpetuals stay separate:
-//! position notional is not equity, and unified-mode collateral is not counted twice. Native-perp
-//! coverage only.
+//! position notional is not equity, and unified-mode collateral is not counted twice. Native perps,
+//! plus each HIP-3 venue the installed packages declare (`VenueAccount`).
 
 use serde::Serialize;
 use serde_json::Value;
@@ -291,10 +291,27 @@ pub struct CoreSnapshot {
     /// fields `openOrders` omits). Read separately from mode/spot/perps so its failure never marks
     /// them partial.
     pub open_orders: Surface<OpenOrder>,
+    /// One entry per HIP-3 venue the installed packages declare, read from that venue's own
+    /// `clearinghouseState{dex}`, in the same shape as `native_perps`. Each venue keeps its own
+    /// margin, so its account value is not inside `native_perps`. Absent when none is declared.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub venues: Vec<VenueAccount>,
     /// Indicative spot plus native perps subtotal only for supported account modes
     /// without open positions; other Core products and EVM balances are excluded.
     pub combined_nav_usd: Option<String>,
     pub aggregation_status: &'static str,
+}
+
+/// One HIP-3 venue's perp account (`clearinghouseState` with `dex`), labelled by the exchange's
+/// own name for the venue (`perpDexs`; the package's informational name is never read).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VenueAccount {
+    /// The exchange's name, e.g. `xyz`; empty when Hyperliquid's venue list could not be read.
+    pub venue: String,
+    /// Hyperliquid's perp dex index.
+    pub dex: u32,
+    #[serde(flatten)]
+    pub perps: PerpAccount,
 }
 
 // Validate API decimal strings without floating point or lossy unit conversion.
@@ -414,6 +431,27 @@ pub(super) fn apply_overlap(mode: &AccountMode, rows: &mut [SpotBalance]) {
     }
 }
 
+/// A venue's account value is added to the total only in the modes where each venue's margin is
+/// plainly its own (`default`, `disabled`: USDC reaches a venue only by an explicit move). In the
+/// unified modes the main account may already hold it, and an unknown mode cannot say: there the
+/// venue is shown and not added, and a venue holding anything makes the total partial (never a
+/// guess either way). Re-run when a cached account mode replaces an unreadable one.
+pub(super) fn apply_venue_overlap(mode: &AccountMode, venues: &mut [VenueAccount]) {
+    let overlap = match mode {
+        AccountMode::UnifiedAccount
+        | AccountMode::PortfolioMargin
+        | AccountMode::DexAbstraction => {
+            Some("The account mode may already count this venue in the main account")
+        }
+        AccountMode::Unknown => Some("Account mode unknown; this venue may already be counted"),
+        AccountMode::Default | AccountMode::Disabled => None,
+    };
+    for venue in venues {
+        venue.perps.counts_toward_nav = overlap.is_none();
+        venue.perps.overlap_reason = overlap;
+    }
+}
+
 /// The one definition of "isolated" for a Hyperliquid leverage type, shared by the perp cap
 /// (`pipeline::core_perp::isolated_anywhere`) and the account-settings rows.
 pub fn leverage_is_isolated(kind: Option<&str>) -> bool {
@@ -445,97 +483,14 @@ fn percent_of_ratio(ratio: &str) -> Option<String> {
     })
 }
 
-/// Parse independently available responses. Bad spot data cannot hide usable
-/// native-perp data, or vice versa. Freshness is advisory display provenance;
-/// these values never authorize execution or replace EVM oracle risk checks.
-pub fn parse_account(
-    account: AccountIdentity,
-    mode_observation: Option<&Observation<'_>>,
-    spot_observation: Option<&Observation<'_>>,
+/// One `clearinghouseState` answer as a perp account: the default dex's (no `dex`) or one HIP-3
+/// venue's (`dex` named). The same parse for both, so a venue reads in the same shape.
+pub(super) fn parse_perps(
+    account: &AccountIdentity,
     perp_observation: Option<&Observation<'_>>,
     now_ms: u64,
     max_age_ms: u64,
-) -> CoreSnapshot {
-    let mut mode_issues = vec![];
-    let mode_observation = bound(&account, mode_observation, &mut mode_issues);
-    let mode_provenance =
-        mode_observation.map(|o| provenance(o, "userAbstraction", None, now_ms, max_age_ms));
-    let mode = match mode_observation.and_then(|o| o.body.as_str()) {
-        Some("disabled") => AccountMode::Disabled,
-        Some("default") => AccountMode::Default,
-        Some("dexAbstraction") => AccountMode::DexAbstraction,
-        Some("unifiedAccount") => AccountMode::UnifiedAccount,
-        Some("portfolioMargin") => AccountMode::PortfolioMargin,
-        _ => {
-            issue(&mut mode_issues, "account_mode_unknown");
-            AccountMode::Unknown
-        }
-    };
-    if mode_provenance
-        .as_ref()
-        .is_some_and(|p| p.freshness != Freshness::Fresh)
-    {
-        issue(&mut mode_issues, "account_mode_not_fresh");
-    }
-
-    let mut spot = empty();
-    if let Some(o) = bound(&account, spot_observation, &mut spot.issues) {
-        spot.provenance = Some(provenance(
-            o,
-            "spotClearinghouseState",
-            None,
-            now_ms,
-            max_age_ms,
-        ));
-        spot.source = "fresh";
-        if let Some(rows) = o.body.get("balances").and_then(Value::as_array) {
-            let mut seen = BTreeSet::new();
-            let mut duplicates = BTreeSet::new();
-            for row in rows {
-                let parsed = (
-                    row["token"].as_u64(),
-                    label(&row["coin"]),
-                    decimal(&row["total"], false),
-                    decimal(&row["hold"], false),
-                );
-                if let (Some(token), Some(coin), Some(total_units), Some(held_units)) = parsed {
-                    if !seen.insert(token) {
-                        duplicates.insert(token);
-                    }
-                    spot.rows.push(SpotBalance {
-                        evm_link: None,
-                        value_usd: None,
-                        usd_value_issue: Some("core_usd_conversion_unverified"),
-                        valuation: None,
-                        valuation_issue: Some("spot_market_metadata_unavailable"),
-                        token,
-                        coin,
-                        total_units,
-                        held_units,
-                        counts_toward_nav: true,
-                        overlap_reason: None,
-                    });
-                } else {
-                    issue(&mut spot.issues, "invalid_spot_balance");
-                }
-            }
-            if !duplicates.is_empty() {
-                spot.rows.retain(|row| !duplicates.contains(&row.token));
-                issue(&mut spot.issues, "duplicate_spot_identity");
-            }
-        } else {
-            issue(&mut spot.issues, "spot_balances_unavailable");
-        }
-        if spot
-            .provenance
-            .as_ref()
-            .is_some_and(|p| p.freshness != Freshness::Fresh)
-        {
-            issue(&mut spot.issues, "spot_not_fresh");
-        }
-        spot.complete = spot.issues.is_empty();
-    }
-
+) -> PerpAccount {
     let mut perps = PerpAccount {
         positions: empty(),
         reported_equity_usd: None,
@@ -551,7 +506,7 @@ pub fn parse_account(
         positions_observed_at_ms: None,
         rate_limited_until_ms: None,
     };
-    if let Some(o) = bound(&account, perp_observation, &mut perps.positions.issues) {
+    if let Some(o) = bound(account, perp_observation, &mut perps.positions.issues) {
         let source_time = o.body.get("time").and_then(Value::as_u64);
         perps.positions.provenance = Some(provenance(
             o,
@@ -659,6 +614,101 @@ pub fn parse_account(
         }
         perps.positions.complete = perps.positions.issues.is_empty();
     }
+    perps
+}
+
+/// Parse independently available responses. Bad spot data cannot hide usable
+/// native-perp data, or vice versa. Freshness is advisory display provenance;
+/// these values never authorize execution or replace EVM oracle risk checks.
+pub fn parse_account(
+    account: AccountIdentity,
+    mode_observation: Option<&Observation<'_>>,
+    spot_observation: Option<&Observation<'_>>,
+    perp_observation: Option<&Observation<'_>>,
+    now_ms: u64,
+    max_age_ms: u64,
+) -> CoreSnapshot {
+    let mut mode_issues = vec![];
+    let mode_observation = bound(&account, mode_observation, &mut mode_issues);
+    let mode_provenance =
+        mode_observation.map(|o| provenance(o, "userAbstraction", None, now_ms, max_age_ms));
+    let mode = match mode_observation.and_then(|o| o.body.as_str()) {
+        Some("disabled") => AccountMode::Disabled,
+        Some("default") => AccountMode::Default,
+        Some("dexAbstraction") => AccountMode::DexAbstraction,
+        Some("unifiedAccount") => AccountMode::UnifiedAccount,
+        Some("portfolioMargin") => AccountMode::PortfolioMargin,
+        _ => {
+            issue(&mut mode_issues, "account_mode_unknown");
+            AccountMode::Unknown
+        }
+    };
+    if mode_provenance
+        .as_ref()
+        .is_some_and(|p| p.freshness != Freshness::Fresh)
+    {
+        issue(&mut mode_issues, "account_mode_not_fresh");
+    }
+
+    let mut spot = empty();
+    if let Some(o) = bound(&account, spot_observation, &mut spot.issues) {
+        spot.provenance = Some(provenance(
+            o,
+            "spotClearinghouseState",
+            None,
+            now_ms,
+            max_age_ms,
+        ));
+        spot.source = "fresh";
+        if let Some(rows) = o.body.get("balances").and_then(Value::as_array) {
+            let mut seen = BTreeSet::new();
+            let mut duplicates = BTreeSet::new();
+            for row in rows {
+                let parsed = (
+                    row["token"].as_u64(),
+                    label(&row["coin"]),
+                    decimal(&row["total"], false),
+                    decimal(&row["hold"], false),
+                );
+                if let (Some(token), Some(coin), Some(total_units), Some(held_units)) = parsed {
+                    if !seen.insert(token) {
+                        duplicates.insert(token);
+                    }
+                    spot.rows.push(SpotBalance {
+                        evm_link: None,
+                        value_usd: None,
+                        usd_value_issue: Some("core_usd_conversion_unverified"),
+                        valuation: None,
+                        valuation_issue: Some("spot_market_metadata_unavailable"),
+                        token,
+                        coin,
+                        total_units,
+                        held_units,
+                        counts_toward_nav: true,
+                        overlap_reason: None,
+                    });
+                } else {
+                    issue(&mut spot.issues, "invalid_spot_balance");
+                }
+            }
+            if !duplicates.is_empty() {
+                spot.rows.retain(|row| !duplicates.contains(&row.token));
+                issue(&mut spot.issues, "duplicate_spot_identity");
+            }
+        } else {
+            issue(&mut spot.issues, "spot_balances_unavailable");
+        }
+        if spot
+            .provenance
+            .as_ref()
+            .is_some_and(|p| p.freshness != Freshness::Fresh)
+        {
+            issue(&mut spot.issues, "spot_not_fresh");
+        }
+        spot.complete = spot.issues.is_empty();
+    }
+
+    let perps = parse_perps(&account, perp_observation, now_ms, max_age_ms);
     apply_overlap(&mode, &mut spot.rows);
     CoreSnapshot {
         spot_subtotal_usd: None,
@@ -673,6 +723,8 @@ pub fn parse_account(
         // `apply_perp_marks`/`derive_account_figures`, so the `parse_account` signature stays
         // unchanged.
         open_orders: empty(),
+        // Assigned by the caller, which reads the declared venues.
+        venues: vec![],
         combined_nav_usd: None,
         aggregation_status: "separate_surfaces_unreconciled",
     }

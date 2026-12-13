@@ -132,6 +132,7 @@ fn read(equity: &str, hype_quote: &str) -> ManagedCore {
             issues: vec![],
             source: "unavailable",
         },
+        venues: vec![],
         combined_nav_usd: None,
         aggregation_status: "separate_surfaces_unreconciled",
     };

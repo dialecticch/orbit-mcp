@@ -147,6 +147,7 @@ fn scope(
                 issues: vec![],
                 source: "unavailable",
             },
+            venues: vec![],
             combined_nav_usd: None,
             aggregation_status: "separate_surfaces_unreconciled",
         }],

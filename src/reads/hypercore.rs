@@ -4,7 +4,8 @@
 //! Sources: Hyperliquid Docs, Info endpoint and Interacting with HyperCore.
 use super::hypercore_account::{
     AccountIdentity, AccountKind, AccountMode, CoreSnapshot, Freshness, Observation, PerpAccount,
-    Provenance, SpotBalance, Surface, parse_account,
+    Provenance, SpotBalance, Surface, VenueAccount, apply_venue_overlap, parse_account,
+    parse_perps,
 };
 use alloy::primitives::Address;
 use serde::Serialize;
@@ -212,12 +213,9 @@ pub fn core_sleeves(scopes: &[ManagedCore], now_ms: u64) -> CoreSleeves {
         // An unreadable balance counts as held (fail closed). A USD quote issue is never
         // exempt, because the quote values the whole Core sleeve, perp equity included.
         let margin_held = scope.accounts.iter().any(|a| {
-            let p = &a.native_perps;
-            !p.positions.rows.is_empty()
-                || p.reported_equity_usd.as_deref().is_some_and(|v| {
-                    super::hypercore_prices::parts(v.trim_start_matches('-'))
-                        .is_none_or(|(v, _)| !v.is_zero())
-                })
+            std::iter::once(&a.native_perps)
+                .chain(a.venues.iter().map(|v| &v.perps))
+                .any(holds_anything)
         });
         let held = |t: &super::hypercore_evm::TokenIssue| {
             (margin_held && (t.token == 0 || t.coin.as_deref() == Some("USDC")))
@@ -291,6 +289,13 @@ pub fn core_sleeves(scopes: &[ManagedCore], now_ms: u64) -> CoreSleeves {
                 )
             }) {
                 note("Hyperliquid Core could not be fully read.".into());
+            }
+            if scope.issues.contains(&VENUES_UNREADABLE) {
+                note(
+                    "Orbit couldn't check which Hyperliquid venues your packages use, so money \
+                     on those venues may be missing from the total."
+                        .into(),
+                );
             }
         }
         for account in &scope.accounts {
@@ -377,6 +382,59 @@ pub fn core_sleeves(scopes: &[ManagedCore], now_ms: u64) -> CoreSleeves {
                     None => {}
                 }
             }
+            for venue in &account.venues {
+                let label = venue_label(venue);
+                let perp = &venue.perps;
+                match perp.positions.source {
+                    "cached" => {
+                        partial = true;
+                        cached = true;
+                        note(format!(
+                            "Hyperliquid was busy; figures for {label} are from {}.",
+                            ago_text(perp.positions_observed_at_ms, now_ms)
+                        ));
+                    }
+                    "fresh" if !fresh(&perp.positions.provenance) => {
+                        partial = true;
+                        note(format!("Figures for {label} are from an earlier read."));
+                    }
+                    "fresh" => {}
+                    _ => {
+                        partial = true;
+                        note(format!(
+                            "Orbit couldn't read {label} on Hyperliquid just now, so the total \
+                             leaves out its money and positions."
+                        ));
+                    }
+                }
+                if !perp.counts_toward_nav {
+                    // Shown, never added: the account mode may already hold it in the main account.
+                    if holds_anything(perp) {
+                        partial = true;
+                        note(format!(
+                            "Your Hyperliquid account mode may already count {label} in your \
+                             main account, so the total leaves it out rather than count it twice."
+                        ));
+                    }
+                    continue;
+                }
+                match perp
+                    .reported_equity_usd
+                    .as_deref()
+                    .and_then(|v| Signed::parse_humanized(v, 18).ok())
+                {
+                    Some(v) => perps = Signed::sum([perps, v]),
+                    None if perp.reported_equity_usd.is_some()
+                        || !perp.positions.rows.is_empty() =>
+                    {
+                        partial = true;
+                        note(format!(
+                            "Money on {label} is unavailable while positions are open."
+                        ));
+                    }
+                    None => {}
+                }
+            }
         }
     }
     CoreSleeves {
@@ -388,6 +446,26 @@ pub fn core_sleeves(scopes: &[ManagedCore], now_ms: u64) -> CoreSleeves {
         unconfirmed_tokens,
         spot,
         perps,
+    }
+}
+
+/// Whether a perp account holds anything: an open position, or a non-zero (or unreadable)
+/// account value.
+pub(super) fn holds_anything(p: &PerpAccount) -> bool {
+    !p.positions.rows.is_empty()
+        || p.reported_equity_usd.as_deref().is_some_and(|v| {
+            super::hypercore_prices::parts(v.trim_start_matches('-'))
+                .is_none_or(|(v, _)| !v.is_zero())
+        })
+}
+
+/// A venue in plain words: "the xyz venue", or "venue 1" when the exchange's name for it could not
+/// be read.
+pub(crate) fn venue_label(venue: &VenueAccount) -> String {
+    if venue.venue.is_empty() {
+        format!("venue {}", venue.dex)
+    } else {
+        format!("the {} venue", venue.venue)
     }
 }
 
@@ -426,30 +504,40 @@ pub fn known_positions(scopes: &[ManagedCore]) -> (Vec<Value>, &'static str) {
             {
                 source = perps.positions_source;
             }
-            let observed = perps.positions_observed_at_ms;
-            for p in &perps.positions.rows {
-                if super::hypercore_prices::parts(p.signed_size.trim_start_matches('-'))
-                    .is_none_or(|(v, _)| v.is_zero())
-                {
-                    continue;
+            // The default dex first, then each declared HIP-3 venue (named in `perp_venue`).
+            let books = std::iter::once((None, perps))
+                .chain(account.venues.iter().map(|v| (Some(v), &v.perps)));
+            for (venue, perps) in books {
+                let observed = perps.positions_observed_at_ms;
+                for p in &perps.positions.rows {
+                    if super::hypercore_prices::parts(p.signed_size.trim_start_matches('-'))
+                        .is_none_or(|(v, _)| v.is_zero())
+                    {
+                        continue;
+                    }
+                    let mut row = json!({
+                        "venue": "hypercore",
+                        "kind": "perp",
+                        "safe": scope.safe,
+                        "account": account.account.address(),
+                        "coin": p.coin,
+                        "market": format!("{}-PERP", p.coin),
+                        "signed_size": p.signed_size,
+                        "notional_usd": p.notional_usd,
+                        "equity_share_usd": p.margin_used_usd,
+                        "unrealized_pnl_usd": p.unrealized_pnl_usd,
+                        "leverage": p.leverage,
+                        "account_equity_usd": perps.reported_equity_usd,
+                        "source": perps.positions_source,
+                        "observed_at_ms": observed,
+                        "note": "Size and notional are exposure; only the account equity counts toward portfolio value.",
+                    });
+                    if let Some(v) = venue {
+                        row["perp_venue"] = json!(v.venue);
+                        row["perp_dex"] = json!(v.dex);
+                    }
+                    out.push(row);
                 }
-                out.push(json!({
-                    "venue": "hypercore",
-                    "kind": "perp",
-                    "safe": scope.safe,
-                    "account": account.account.address(),
-                    "coin": p.coin,
-                    "market": format!("{}-PERP", p.coin),
-                    "signed_size": p.signed_size,
-                    "notional_usd": p.notional_usd,
-                    "equity_share_usd": p.margin_used_usd,
-                    "unrealized_pnl_usd": p.unrealized_pnl_usd,
-                    "leverage": p.leverage,
-                    "account_equity_usd": perps.reported_equity_usd,
-                    "source": perps.positions_source,
-                    "observed_at_ms": observed,
-                    "note": "Size and notional are exposure; only the account equity counts toward portfolio value.",
-                }));
             }
             let usd = account
                 .quote_usd
@@ -1198,6 +1286,8 @@ pub(super) struct LastGood {
     perps: Option<PerpAccount>,
     /// Cached the same way as `spot`/`perps`, and substituted independently of them.
     orders: Option<Surface<super::hypercore_account::OpenOrder>>,
+    /// Each HIP-3 venue's last complete read, by dex index, substituted per venue.
+    venues: BTreeMap<u32, VenueAccount>,
 }
 fn last_good() -> &'static Mutex<BTreeMap<String, LastGood>> {
     static CACHE: OnceLock<Mutex<BTreeMap<String, LastGood>>> = OnceLock::new();
@@ -1270,6 +1360,27 @@ pub(super) fn reconcile(
             orders.issues = vec!["open_orders_from_last_good_read"];
             account.open_orders = orders;
         }
+        for venue in &mut account.venues {
+            if unavailable(
+                &venue.perps.positions.issues,
+                &venue.perps.positions.provenance,
+            ) && let Some(cached) = entry.venues.get(&venue.dex)
+            {
+                let mut perps = cached.perps.clone();
+                stale(&mut perps.positions.provenance);
+                perps.positions.source = "cached";
+                perps.positions_source = "cached";
+                perps.positions.complete = false;
+                perps.positions.issues = vec!["perps_from_last_good_read"];
+                perps.rate_limited_until_ms = venue.perps.rate_limited_until_ms;
+                if venue.venue.is_empty() {
+                    venue.venue = cached.venue.clone();
+                }
+                venue.perps = perps;
+            }
+        }
+        // The mode may have come from the cache above; a cached venue takes today's rule.
+        apply_venue_overlap(&account.mode, &mut account.venues);
         if account.mode_provenance.is_some() && account.mode_issues.is_empty() {
             entry.mode = Some((
                 account.mode.clone(),
@@ -1288,6 +1399,15 @@ pub(super) fn reconcile(
         }
         if account.open_orders.source == "fresh" && account.open_orders.complete {
             entry.orders = Some(account.open_orders.clone());
+        }
+        for venue in &account.venues {
+            if venue.perps.positions.source == "fresh"
+                && venue.perps.positions.complete
+                && venue.perps.reported_equity_usd.is_some()
+                && !venue.venue.is_empty()
+            {
+                entry.venues.insert(venue.dex, venue.clone());
+            }
         }
     }
 }
@@ -1312,14 +1432,33 @@ pub fn timed_out(name: &str, safe: Address) -> ManagedCore {
 /// The issue a timed-out HyperCore read carries.
 pub const READ_TIMED_OUT: &str = "read_timed_out";
 
+/// The HIP-3 venues (dex index 1 and up) the installed packages' signed `hyperliquid` block
+/// declares for HyperEVM, or why that could not be established (an unreadable package store, two
+/// packages declaring different blocks). The default dex is `native_perps`, never listed here.
+pub type DeclaredVenues = Result<Vec<u32>, &'static str>;
+
+/// [`DeclaredVenues`] from [`crate::packages::declared_hyperliquid`]'s answer.
+pub fn declared_venues(
+    block: Result<Option<crate::packages::HyperliquidBlock>, &'static str>,
+) -> DeclaredVenues {
+    block.map(|b| {
+        b.map(|b| b.dex_indices().into_iter().filter(|d| *d != 0).collect())
+            .unwrap_or_default()
+    })
+}
+
+/// The scope issue a [`DeclaredVenues`] error carries: the total may leave out venue money.
+pub const VENUES_UNREADABLE: &str = "venues_unreadable";
+
 pub async fn read_safe(
     name: &str,
     safe: Address,
     evm: Option<super::hypercore_evm::EvmScope>,
     escrow: Option<EscrowScope>,
+    venues: DeclaredVenues,
 ) -> ManagedCore {
     let info = info_url();
-    let mut result = read_at(name, safe, &info, escrow).await;
+    let mut result = read_at_in(name, safe, &info, escrow, venues).await;
     if let Some(prices) = result.price_source.take() {
         let pinned = evm
             .as_ref()
@@ -1471,11 +1610,125 @@ fn subaccount_rows(body: &Value) -> Option<&[Value]> {
         _ => None,
     }
 }
+/// [`read_at_in`] with no HIP-3 venue declared.
+#[cfg(test)]
 async fn read_at(
     name: &str,
     safe: Address,
     endpoint: &str,
     escrow: Option<EscrowScope>,
+) -> ManagedCore {
+    read_at_in(name, safe, endpoint, escrow, Ok(vec![])).await
+}
+
+/// How long the exchange's venue names (`perpDexs`) are reused. A listed venue keeps its index
+/// and name; the window only bounds how long a newly declared index waits for its first read.
+const VENUE_NAMES_TTL_MS: u64 = 3_600_000;
+
+/// The exchange's venue names by dex index from a `perpDexs` answer (index 0, the default dex, is
+/// `null`). A row whose name fails `check_dex_name` is `None`. Pure.
+fn venue_name_list(body: &Value) -> Option<Vec<Option<String>>> {
+    let rows = body
+        .as_array()
+        .filter(|r| !r.is_empty() && r.len() <= 256 && r[0].is_null())?;
+    Some(
+        rows.iter()
+            .map(|r| {
+                r["name"]
+                    .as_str()
+                    .filter(|n| !n.is_empty() && crate::perp_markets::check_dex_name(n).is_ok())
+                    .map(str::to_owned)
+            })
+            .collect(),
+    )
+}
+
+fn venue_names_cache() -> &'static Mutex<BTreeMap<String, (u64, Vec<Option<String>>)>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<String, (u64, Vec<Option<String>>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// The exchange's name for each declared venue: from the in-memory list while it is under
+/// [`VENUE_NAMES_TTL_MS`] old and names every declared venue, else one `perpDexs` read. A failed
+/// read falls back to the last list held. A venue with no name is left out (read as unavailable).
+async fn venue_names(
+    http: &reqwest::Client,
+    endpoint: &str,
+    dexes: &[u32],
+) -> BTreeMap<u32, String> {
+    let pick = |list: &[Option<String>]| -> BTreeMap<u32, String> {
+        dexes
+            .iter()
+            .filter_map(|d| Some((*d, list.get(*d as usize)?.clone()?)))
+            .collect()
+    };
+    let held = venue_names_cache()
+        .lock()
+        .ok()
+        .and_then(|c| c.get(endpoint).cloned());
+    if let Some((at, list)) = &held
+        && now().saturating_sub(*at) < VENUE_NAMES_TTL_MS
+        && pick(list).len() == dexes.len()
+    {
+        return pick(list);
+    }
+    match query_body(http, endpoint, json!({"type":"perpDexs"}))
+        .await
+        .ok()
+        .and_then(|o| venue_name_list(&o.body))
+    {
+        Some(list) => {
+            let names = pick(&list);
+            if let Ok(mut c) = venue_names_cache().lock() {
+                c.insert(endpoint.to_owned(), (now(), list));
+            }
+            names
+        }
+        None => held.map(|(_, list)| pick(&list)).unwrap_or_default(),
+    }
+}
+
+/// Each declared venue's perp account from its `clearinghouseState{dex}` answer (`None` for a
+/// venue with no name or no answer), in the same shape as `native_perps`, then the mode's
+/// counting rule. Pure over the answers.
+fn venue_accounts(
+    account: &AccountIdentity,
+    mode: &AccountMode,
+    dexes: &[u32],
+    names: &BTreeMap<u32, String>,
+    answers: &BTreeMap<u32, &Fetched>,
+    now_ms: u64,
+) -> Vec<VenueAccount> {
+    let mut out: Vec<VenueAccount> = dexes
+        .iter()
+        .map(|dex| {
+            let fetched = answers.get(dex).copied();
+            let observed = fetched.and_then(|f| observation(account.address(), f));
+            let mut perps = parse_perps(account, observed.as_ref(), now_ms, 60_000);
+            perps.rate_limited_until_ms = fetched
+                .and_then(|f| f.as_ref().err())
+                .and_then(|r| r.retry_after_ms);
+            if !names.contains_key(dex) {
+                perps.positions.issues.push("venue_name_unavailable");
+            }
+            derive_account_figures(&mut perps);
+            VenueAccount {
+                venue: names.get(dex).cloned().unwrap_or_default(),
+                dex: *dex,
+                perps,
+            }
+        })
+        .collect();
+    apply_venue_overlap(mode, &mut out);
+    out
+}
+
+async fn read_at_in(
+    name: &str,
+    safe: Address,
+    endpoint: &str,
+    escrow: Option<EscrowScope>,
+    venues: DeclaredVenues,
 ) -> ManagedCore {
     let mut result = ManagedCore {
         price_source: None,
@@ -1508,7 +1761,19 @@ async fn read_at(
         .as_ref()
         .map(|e| e.forwarders.iter().map(|f| format!("{f:#x}")).collect())
         .unwrap_or_default();
-    let (mode, spot, perps, sub, transfers, prices, perp_meta, forwarder_spot) = tokio::join!(
+    // HIP-3 venues: their names (held in memory, so usually no read), then one
+    // `clearinghouseState{dex}` per declared venue alongside the reads below. None declared: no
+    // read at all, as before.
+    let dexes = venues.unwrap_or_else(|_| {
+        result.issues.push(VENUES_UNREADABLE);
+        vec![]
+    });
+    let names = if dexes.is_empty() {
+        BTreeMap::new()
+    } else {
+        venue_names(&http, endpoint, &dexes).await
+    };
+    let (mode, spot, perps, sub, transfers, prices, perp_meta, forwarder_spot, venue_reads) = tokio::join!(
         query(&http, endpoint, "userAbstraction", &address),
         query(&http, endpoint, "spotClearinghouseState", &address),
         query(&http, endpoint, "clearinghouseState", &address),
@@ -1521,7 +1786,22 @@ async fn read_at(
             endpoint,
             "spotClearinghouseState",
             user
-        )),)
+        )),),
+        futures::future::join_all(names.iter().map(|(dex, venue)| {
+            let http = &http;
+            let address = &address;
+            async move {
+                (
+                    *dex,
+                    query_body(
+                        http,
+                        endpoint,
+                        json!({"type":"clearinghouseState","user":address,"dex":venue}),
+                    )
+                    .await,
+                )
+            }
+        }))
     );
     if let Some(scope) = &escrow {
         let seen: Vec<Option<(&Value, u64)>> = forwarder_spot
@@ -1547,6 +1827,15 @@ async fn read_at(
         .max();
     apply_perp_marks(&mut master.native_perps, &marks);
     derive_account_figures(&mut master.native_perps);
+    let answers: BTreeMap<u32, &Fetched> = venue_reads.iter().map(|(d, f)| (*d, f)).collect();
+    master.venues = venue_accounts(
+        &master.account,
+        &master.mode,
+        &dexes,
+        &names,
+        &answers,
+        now(),
+    );
     // Resolves an `@<index>` spot order's base/quote names. Captured now, before
     // `prices` below is shadowed by the parsed `SpotPrices` it feeds.
     let spot_meta_body = prices.as_ref().ok().map(|p| &p.body);
@@ -2729,6 +3018,9 @@ mod hypercore_nav_determinism_tests;
 #[cfg(test)]
 #[path = "hypercore_v18i_tests.rs"]
 mod hypercore_v18i_tests;
+#[cfg(test)]
+#[path = "hypercore_venue_tests.rs"]
+mod hypercore_venue_tests;
 #[cfg(test)]
 #[path = "zz_acceptance_r28_11.rs"]
 mod zz_acceptance_r28_11;

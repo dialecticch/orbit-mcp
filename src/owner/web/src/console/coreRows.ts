@@ -10,7 +10,9 @@ export interface CoreSpotRow {evm_link?:EvmLink|null;value_usd?:string|null;usd_
 /** Leverage is the exchange's margin schedule, a different thing from the mandate's perp cap. */
 export interface CorePerpPosition {coin:string;signed_size:string;notional_usd:string|null;entry_price_usd?:string|null;unrealized_pnl_usd?:string|null;liquidation_price_usd?:string|null;mark_price_usd?:string|null;leverage?:{type:string;value:number}|null;margin_used_usd?:string|null;funding_paid_usd?:string|null;return_on_equity_pct?:string|null;max_leverage?:number|null;perp_index?:number|null}
 export interface CorePerpAccount {positions:Surface<CorePerpPosition>;reported_equity_usd:string|null;withdrawable_usd?:string|null;margin_used_usd?:string|null;counts_toward_nav?:boolean;overlap_reason?:string|null;equity_check?:{status:string;precompile_usd?:string|null;block?:number|null}|null;gross_notional_usd?:string|null;account_leverage?:string|null;funding_paid_usd?:string|null;positions_source?:string;positions_observed_at_ms?:number|null;rate_limited_until_ms?:number|null}
-export interface CoreAccount {account:{address:string;kind:string};mode:string;mode_issues:string[];spot:Surface<CoreSpotRow>;native_perps:CorePerpAccount;spot_subtotal_usd?:string|null;quote_usd?:QuoteUsd|null;combined_nav_usd:string|null;aggregation_status:string}
+/** One HIP-3 venue the installed packages declare: Hyperliquid's own name for it (empty when its venue list could not be read), its dex index, and the same fields as `native_perps`. Each venue keeps its own margin. */
+export interface CoreVenueAccount extends CorePerpAccount {venue:string;dex:number}
+export interface CoreAccount {account:{address:string;kind:string};mode:string;mode_issues:string[];spot:Surface<CoreSpotRow>;native_perps:CorePerpAccount;/** Absent when no venue is declared. */venues?:CoreVenueAccount[];spot_subtotal_usd?:string|null;quote_usd?:QuoteUsd|null;combined_nav_usd:string|null;aggregation_status:string}
 export interface ForwarderEscrow {forwarder:string;attributed_units:string;harvest_count:number;forwarder_core_hype_units:string|null;forwarder_balance_source?:string|null;observed_at_ms:number|null;status:string;note:string}
 export interface ManagedCore {
  safe:string;safe_address:string;chain_id:number;source:string;issues:string[];
@@ -43,6 +45,7 @@ export function issueSentence(code:string):string {
   case 'subaccount_relationship_invalid':return 'A listed subaccount does not belong to this wallet and was ignored.';
   case 'subaccount_limit_reached':return 'Only the first eight subaccounts are shown.';
   case 'invalid_safe_identity':return 'The wallet address could not be used as a Core account.';
+  case 'venues_unreadable':return 'Orbit couldn’t check which Hyperliquid venues your packages use, so money on those venues may be missing from the total.';
   default:return 'Some Core data could not be read.';
  }
 }
@@ -59,6 +62,14 @@ export function spotEstimateUsd(row:CoreSpotRow,account:CoreAccount):bigint|null
  if(amount===null||rate===null||amount<0n||rate<=0n)return null;
  return amount*rate/10n**18n;
 }
+/** The chat answer's wording for when a read was taken ("moments ago", "5 minutes ago"). */
+export function agoText(ms:number|null|undefined,now=Date.now()):string{
+ if(!ms||!Number.isFinite(ms)||ms<=0||ms>now)return 'an earlier read';
+ const s=Math.floor((now-ms)/1000);
+ return s<60?'moments ago':s<120?'1 minute ago':s<3600?`${Math.floor(s/60)} minutes ago`:s<7200?'1 hour ago':`${Math.floor(s/3600)} hours ago`;
+}
+/** A venue in plain words, as the chat answer names it. */
+export const venueWords=(v:CoreVenueAccount)=>v.venue?`the ${v.venue} venue`:`venue ${v.dex}`;
 const signedQuantity=(size:string,coin:string)=>{const shown=humanQuantity(size.replace(/^-/,''));return shown===null?null:`${size.startsWith('-')?'−':''}${shown} ${coin}`;};
 
 /** Core holdings as portfolio rows. Backend flags decide what counts; nothing is re-derived here. */
@@ -118,9 +129,43 @@ export function coreAccountModels(scope:ManagedCore,now=Date.now()):CoreAccountM
     rows.push({id:`${prefix}:position:${position.coin}`,name:`${position.coin}-PERP · ${side}`,detail,quantity:signedQuantity(position.signed_size,position.coin),value:pnl,category:'perps',debt:false,holdingId:group,holdingLabel:label,chain:'hyperevm',currency:'USD',venue:'core',kind:'exposure',counted:false,countedNote:'Included in perp equity',exposureUsd:notional===null?null:(notional<0n?-notional:notional),indicative:perpsStale&&pnl!==null,displayEligible:true});
    }
   }
+  // Each declared HIP-3 venue: its own account row and positions, counted exactly as the server counts it
+  // (`counts_toward_nav`), and the same plain sentence whenever it makes the total partial.
+  let venueCached=false,venueCachedAt:number|null|undefined=null;
+  const note=(text:string)=>{const sentence=`${source}: ${text}`;if(!warnings.includes(sentence))warnings.push(sentence);};
+  for(const venue of account.venues??[]){
+   const words=venueWords(venue),title=venue.venue?`${venue.venue} venue`:`Venue ${venue.dex}`;
+   const vgroup=`${prefix}:venue:${venue.dex}`,vlabel=`${CORE_VENUE} ${title} · ${scope.safe}`;
+   const src=venue.positions.source,vStale=venue.positions.provenance?.freshness!=='fresh';
+   const observed=venue.positions_observed_at_ms??venue.positions.provenance?.observed_at_ms;
+   const unread=src!=='fresh'&&src!=='cached';
+   const vEquity=usdValue(venue.reported_equity_usd);
+   const counts=venue.counts_toward_nav!==false;
+   const holds=venue.positions.rows.length>0||(venue.reported_equity_usd!=null&&vEquity!==0n);
+   if(src==='cached'){venueCached=true;venueCachedAt??=observed;partialInputs=true;note(`Hyperliquid was busy; figures for ${words} are from ${agoText(observed,now)}.`);}
+   else if(src==='fresh'&&vStale){partialInputs=true;note(`Figures for ${words} are from an earlier read.`);}
+   else if(unread){partialInputs=true;note(`Orbit couldn’t read ${words} on Hyperliquid just now, so the total leaves out its money and positions.`);}
+   if(!counts&&holds){partialInputs=true;note(`Your Hyperliquid account mode may already count ${words} in your main account, so the total leaves it out rather than count it twice.`);}
+   if(counts&&vEquity===null&&(venue.reported_equity_usd!=null||venue.positions.rows.length>0)){partialInputs=true;note(`Money on ${words} is unavailable while positions are open.`);}
+   if(!holds&&!unread)continue;
+   const age=ago(observed,now),shownStale=vStale&&!unread;
+   const bits=[`${CORE_VENUE} ${title}`,venue.withdrawable_usd!=null?`Withdrawable ${money(usdValue(venue.withdrawable_usd),'USD')}`:null,venue.margin_used_usd!=null?`Margin used ${money(usdValue(venue.margin_used_usd),'USD')}`:null].filter(Boolean);
+   const detail=unread?`${CORE_VENUE} ${title} · Could not be read just now`:`${bits.join(' · ')}${shownStale?` · Stale · Last observed ${age??'time unknown'}`:''}${!counts?` · ${venue.overlap_reason??'Not counted'}`:''}`;
+   rows.push({id:`${vgroup}:account`,name:`${title} account`,detail,quantity:null,value:unread?null:vEquity,category:'perps',debt:vEquity!==null&&vEquity<0n,holdingId:vgroup,holdingLabel:vlabel,chain:'hyperevm',currency:'USD',venue:'core',kind:'value',counted:counts,countedNote:counts?undefined:(venue.overlap_reason??'Not counted'),indicative:shownStale&&vEquity!==null,displayEligible:true});
+   if(!unread&&vEquity!==null&&counts){counted+=vEquity;if(vEquity>0n)countedAssets+=vEquity;else countedDebt+=-vEquity;perpsEquity+=vEquity;holdings.push({id:vgroup,name:vlabel,value:vEquity,category:'perps'});}
+   for(const position of venue.positions.rows){
+    const size=decimal(position.signed_size);
+    if(size===null||size===0n)continue;
+    const notional=usdValue(position.notional_usd),pnl=usdValue(position.unrealized_pnl_usd);
+    const side=size<0n?'Short':'Long';
+    const pdetail=`${position.entry_price_usd?`Entry ${money(usdValue(position.entry_price_usd),'USD')} · `:''}Notional ${notional===null?'unavailable':money(notional,'USD')} · ${CORE_VENUE} ${title} · Included in the venue’s account${shownStale?` · Stale · Last observed ${age??'time unknown'}`:''}`;
+    rows.push({id:`${vgroup}:position:${position.coin}`,name:`${position.coin}-PERP · ${side}`,detail:pdetail,quantity:signedQuantity(position.signed_size,position.coin),value:pnl,category:'perps',debt:false,holdingId:vgroup,holdingLabel:vlabel,chain:'hyperevm',currency:'USD',venue:'core',kind:'exposure',counted:false,countedNote:'Included in the venue’s account',exposureUsd:notional===null?null:(notional<0n?-notional:notional),indicative:shownStale&&pnl!==null,displayEligible:true});
+   }
+  }
   const stale=(account.spot.rows.length>0&&spotStale)||(hasPerps&&perpsStale);
   const surfacesStale=(account.spot.provenance?.freshness!=='fresh')||(perps.positions.provenance?.freshness!=='fresh');
-  const cachedAt=perps.positions.source==='cached'||perps.positions_source==='cached'?(perps.positions_observed_at_ms??perps.positions.provenance?.observed_at_ms):account.spot.source==='cached'?account.spot.provenance?.observed_at_ms:null;
-  return {id:prefix,label,rows,counted,countedAssets,countedDebt,spot,perps:perpsEquity,defi:0n,holdings,warnings,reason,observedAge:ago(account.spot.provenance?.observed_at_ms??perps.positions.provenance?.observed_at_ms,now),stale,cached,cachedAge:cached?ago(cachedAt,now):null,partial:stale||surfacesStale||partialInputs||cached};
+  const cachedAt=perps.positions.source==='cached'||perps.positions_source==='cached'?(perps.positions_observed_at_ms??perps.positions.provenance?.observed_at_ms):account.spot.source==='cached'?account.spot.provenance?.observed_at_ms:venueCachedAt;
+  const anyCached=cached||venueCached;
+  return {id:prefix,label,rows,counted,countedAssets,countedDebt,spot,perps:perpsEquity,defi:0n,holdings,warnings,reason,observedAge:ago(account.spot.provenance?.observed_at_ms??perps.positions.provenance?.observed_at_ms,now),stale,cached:anyCached,cachedAge:anyCached?ago(cachedAt,now):null,partial:stale||surfacesStale||partialInputs||anyCached};
  });
 }

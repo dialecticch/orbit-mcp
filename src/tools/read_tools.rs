@@ -598,10 +598,11 @@ impl Service {
                     let cfg = &configured[name];
                     let evm = self.evm_scope_for(name, cfg);
                     let escrow = self.core_escrow_scope(name);
+                    let venues = self.core_venues_for(name);
                     async move {
                         tokio::time::timeout(
                             budget,
-                            crate::reads::hypercore::read_safe(name, *safe, evm, escrow),
+                            crate::reads::hypercore::read_safe(name, *safe, evm, escrow, venues),
                         )
                         .await
                         .unwrap_or_else(|_| crate::reads::hypercore::timed_out(name, *safe))
@@ -1051,6 +1052,23 @@ impl Service {
         })
     }
 
+    /// The HIP-3 venues the Safe's installed packages declare for HyperEVM (schema 6
+    /// `chains."999".hyperliquid.dexes`), each read on Core beside the default dex.
+    fn core_venues_for(&self, machine: &str) -> crate::reads::hypercore::DeclaredVenues {
+        crate::reads::hypercore::declared_venues(
+            self.inner
+                .packages
+                .list(machine)
+                .map_err(|_| "hyperliquid_packages_unreadable")
+                .and_then(|installed| {
+                    crate::packages::declared_hyperliquid(
+                        installed.iter().map(|p| &p.manifest),
+                        999,
+                    )
+                }),
+        )
+    }
+
     /// The Core read for one HyperEVM Safe (empty for every other chain),
     /// through the last-good cache so a busy Hyperliquid never reads as flat.
     /// Held to `limit`; a read cut off is [`crate::reads::hypercore::timed_out`].
@@ -1071,6 +1089,7 @@ impl Service {
                     cfg.safe,
                     self.evm_scope_for(machine, cfg),
                     self.core_escrow_scope(machine),
+                    self.core_venues_for(machine),
                 ),
             )
             .await
