@@ -398,6 +398,31 @@ pub fn owner_reset_exact(
     Ok(true)
 }
 
+/// The page's reset: clears exactly the trip and holds the owner was shown and signed (`signed` is
+/// [`ResetFacts::signed`] as the signed question carried it), compared again inside the clear's one
+/// transaction. `Some(false)`: nothing is open, nothing to clear. `None`: something changed since,
+/// nothing was cleared, a later hold stays.
+pub fn owner_reset_as_signed(
+    store: &Mutex<IndexerStore>,
+    machine: &str,
+    signed: &serde_json::Value,
+    now: i64,
+) -> Result<Option<bool>> {
+    let live = reset_facts(store, machine)?;
+    if live.is_empty() {
+        return Ok(Some(false));
+    }
+    // The page adds its own `request` to the facts; the trip and the holds are what was shown.
+    let shown = live.signed();
+    let same = ["trip", "holds"]
+        .iter()
+        .all(|k| signed.get(*k) == shown.get(*k));
+    if !same || !owner_reset_exact(store, machine, &live, now)? {
+        return Ok(None);
+    }
+    Ok(Some(true))
+}
+
 /// Record one executed action's realized-loss observation (oracle-priced —
 /// the SAME estimation posture as the watchdog, so the two consumers agree
 /// on what "bleeding" means). Best-effort by design: an estimation that

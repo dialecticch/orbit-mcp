@@ -1242,7 +1242,7 @@ impl Service {
     /// terms, paying Safe and network, a one-time nonce, expiry). A current owner of
     /// the Safe signs it through a sign link; the reference alone never approves, and
     /// the agent's own wallet never counts.
-    fn funding_plan_step(&self, record: &Record) -> Result<OwnerSignedStep> {
+    pub(crate) fn funding_plan_step(&self, record: &Record) -> Result<OwnerSignedStep> {
         let (machine, _) = self.plan_safe(BASE).ok_or(
             "The Safe on Base that this plan pays from isn't set up here yet, so it can't be approved from chat. Approve it on your owner page, or finish setting up that Safe first and ask again.",
         )?;

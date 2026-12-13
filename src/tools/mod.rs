@@ -9,7 +9,16 @@ mod bridge_refresh;
 /// The one-tool server that comes up when config cannot be loaded. Present in both build variants.
 pub mod diagnostic;
 #[cfg(feature = "write")]
+pub(crate) mod guardian_location;
+#[cfg(all(test, feature = "write"))]
+mod guardian_location_tests;
+#[cfg(feature = "write")]
+pub(crate) mod hl_owner_steps;
+#[cfg(feature = "write")]
 mod owner_chat_steps;
+/// DIA-3418: the owner page's signed steps (the same verifier as chat's class-A steps).
+#[cfg(feature = "write")]
+pub(crate) use owner_chat_steps::page as owner_page_steps;
 #[cfg(all(test, feature = "write"))]
 mod owner_chat_steps_tests;
 pub mod promote;
@@ -1171,6 +1180,18 @@ impl Service {
         let indexer = Arc::new(Mutex::new(IndexerStore::open(
             &settings.mcp.position_index_db,
         )?));
+        // Record once that a Safe was set up here, so removing it from the file later doesn't turn
+        // the owner page's signatures off.
+        #[cfg(feature = "write")]
+        crate::owner::owner_signed::safe_was_set_up(&settings);
+        // DIA-3422: approvals from chat left waiting by an earlier Orbit never run; each still open
+        // becomes a request the owner confirms in Needs you.
+        #[cfg(feature = "write")]
+        crate::pipeline::agent_approval::retire_waiting_approvals(
+            &settings.state_dir(),
+            &indexer,
+            chrono::Utc::now().timestamp(),
+        );
         // The practice ledger opens on the first practice run, so a file that cannot be opened never
         // blocks boot. Refused here only when it would be the live index itself.
         #[cfg(feature = "write")]
@@ -5022,7 +5043,7 @@ impl ServerHandler for Service {
              \"Running unattended\", says what you keep running yourself, including \
              renew_subscription once a day and agent and guardian gas. \
              Orbit's guides: call get_guide (they match this build and supersede copied orbit-* skills). \
-             Reference docs for this version: https://docs.orbit.dialectic.com/0.1.15/llms.txt (fetch single pages, not the whole site; the guides are enough to act)."
+             Reference docs for this version: https://docs.orbit.dialectic.com/0.1.16/llms.txt (fetch single pages, not the whole site; the guides are enough to act)."
                 .to_string()
         } else {
             "MCP server for the makinaX operator surface (read-only build). \
@@ -5030,7 +5051,7 @@ impl ServerHandler for Service {
              execute, rebalance, swap, or move funds. Call health_check first to \
              see machines and data freshness. \
              Orbit's guides: call get_guide (they match this build and supersede copied orbit-* skills). \
-             Reference docs for this version: https://docs.orbit.dialectic.com/0.1.15/llms.txt (fetch single pages, not the whole site; the guides are enough to act)."
+             Reference docs for this version: https://docs.orbit.dialectic.com/0.1.16/llms.txt (fetch single pages, not the whole site; the guides are enough to act)."
                 .to_string()
         });
         info
@@ -5489,6 +5510,9 @@ struct HealthCheckResp {
     /// still-running server serves an old build. The handshake's `serverInfo` carries the same string.
     version: &'static str,
     build: String, // "read-write" | "read-only"
+    /// The state folder (keys included) and config file this server loaded, and the environment
+    /// variable that chose each, if any.
+    paths: crate::settings::ResolvedPaths,
     /// Capabilities that are down, with holder/consequence/remedy (an Observing demotion or a
     /// failed owner-endpoint bind). Empty means nothing known blocking. First in the JSON after the identity fields.
     blocking: Vec<serde_json::Value>,
@@ -5543,6 +5567,11 @@ struct HealthCheckResp {
     /// Advisory only: they keep working, and nothing here affects `blocking`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     rules_advisories: Vec<serde_json::Value>,
+    /// Per HyperEVM Safe the order check has seen: its last result, the owner's "I also trade this
+    /// account myself", a notice, and the note when Orbit's main key is still the Hyperliquid
+    /// signer. An open alert is in `blocking` too.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    hyperliquid: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -5557,6 +5586,9 @@ struct SignerHealth {
 #[derive(Debug, Serialize)]
 struct MachineHealth {
     gas_status: serde_json::Value,
+    /// DIA-3421: the last protection wallet move and whether the module lists it yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guardian_move: Option<serde_json::Value>,
     name: String,
     chain: String,
     rpc_configured: bool,

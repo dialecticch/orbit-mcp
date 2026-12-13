@@ -252,15 +252,19 @@ pub const SUBCOMMANDS_WITH_HELP: &[&str] = &[
 /// reachable only through the thing it controls.
 pub const HYPERLIQUID_STOP_HELP: &str = "\
 USAGE  orbit-mcp hyperliquid-stop <safe>      stop Orbit signing for that Safe
-       orbit-mcp hyperliquid-stop <safe> --resume  let it act again
 
 Stops Orbit using its own Hyperliquid signer for one Safe. It takes effect
 at once, needs no running server, and is read back to be sure. Every account
-change for that Safe is refused until it is resumed.
+change for that Safe is refused until the Safe's owner lets Orbit act again,
+with their wallet: on the owner page, or through the agent
+(set_hyperliquid_agent_stopped), which asks the owner to sign.
 
 IT DOES NOT REMOVE THE REGISTRATION AT HYPERLIQUID. The key stays registered
 as an API wallet for the Safe until it is removed at the exchange, so anything
 else holding that key could still use it. This stops only Orbit.";
+
+/// DIA-3544: `hyperliquid-stop --resume` no longer resumes: only the owner does, with their wallet.
+pub const HYPERLIQUID_RESUME_REFUSAL: &str = "hyperliquid-stop: resuming needs the Safe owner's wallet, so it isn't done from a shell. Nothing was changed. Open the owner page and choose Hyperliquid, or ask your agent to resume it (set_hyperliquid_agent_stopped); it asks the owner to sign.";
 
 pub const RECOVERY_EXPORT_HELP: &str = "\
 USAGE  orbit-mcp recovery-export --output /private/path/recovery.json [--recipient age1…]
@@ -268,6 +272,11 @@ USAGE  orbit-mcp recovery-export --output /private/path/recovery.json [--recipie
 Create a combined operator + guardian backup at a private path. Requires the
 read-write build; no host download declaration or public recipient is required.
 Refuses existing output files. Prints only file metadata, never recovery contents.
+
+Run it yourself in an interactive terminal: it asks you to type `export` and
+refuses when stdin or stdout is not a terminal, so an agent's shell cannot run
+it unattended. (A program can still fake a terminal; running Orbit as its own
+OS user is what keeps an agent away from the keys.)
 
 Anyone with the backup can access these keys: it contains encrypted keystores
 and their paired passphrases. Store it securely. Optional --recipient encrypts
@@ -331,7 +340,9 @@ Re-running is how it resumes. Nothing is remembered between runs: the state is
 re-derived from the chain and the on-disk receipts every time, so it is safe to
 re-run after a crash or a refusal. It SIGNS AND BROADCASTS, so it takes the
 single-instance lock and refuses while another Orbit process is acting on the
-same state directory.
+same state directory. For the same reason it runs only when a person is at the
+terminal. Anywhere else it does nothing and exits 2: agents and scripts call
+`run_quick_setup` through the MCP connection.
 
 STDOUT carries exactly one JSON document describing how the run ended; the
 run's own narration goes to stderr.";
@@ -363,7 +374,11 @@ ARGUMENTS  `--key value`, or `--key=value`. A bare `--flag` is `true`.
 
 OUTPUT     the tool's own JSON on stdout. A REFUSAL is not a malfunction: the
            server's own message goes to stderr and the exit code is non-zero,
-           so a script can branch on it.";
+           so a script can branch on it.
+
+TERMINAL   a tool that signs, sends or makes keys runs from the shell only
+           when a person is at the terminal. Anywhere else it does nothing and
+           exits 2: agents and scripts call it through the MCP connection.";
 
 pub const INIT_HELP: &str = "\
 USAGE  orbit-mcp init [--force]
@@ -457,6 +472,9 @@ checksum-verified, installed atomically, and the previous binary is kept.
 
   --tag vX.Y.Z   install a specific release instead of the latest
   --rollback     restore the kept previous binary
+
+Going back (--rollback, or a --tag not newer than the running version) runs
+only with a person at this terminal; from a script it is refused.
 
 Installs to ~/.orbit/bin/ (and its docs and skills to ~/.orbit/share/).
 An upgrade writes only those two directories: it never touches your keys,
@@ -688,7 +706,9 @@ pub const KEYSTORE_CREATE_HELP: &str = "\
 USAGE  orbit-mcp keystore-create [--path DIR] [--role operator|guardian]
 
 Create an encrypted keystore and wire it into your config. Read-write build
-only.
+only. It makes a key, so it runs only when a person is at the terminal.
+Anywhere else it does nothing and exits 2: agents call
+`create_operator_keystore` through the MCP connection instead.
 
   --role operator   the key that broadcasts every action and pays gas
   --role guardian   the key that pauses. It rides the same owner batch as the
@@ -696,11 +716,9 @@ only.
                     permanently without a watchdog
   --path DIR        where to write the keystore (default: the state directory)
 
-PASSPHRASE, in order: $ORBIT_KEYSTORE_PASSPHRASE, then piped stdin, then —
-on a box with no terminal — a generated strong one stored 0600 beside the
-keystore, else an interactive prompt with echo off. The headless default is
-self-contained on purpose: an agent driving this over SSH cannot answer a
-prompt, and a keystore is re-registerable.
+PASSPHRASE: $ORBIT_KEYSTORE_PASSPHRASE if it is set; otherwise you are asked,
+with echo off. Press Enter instead to have Orbit make a strong one. Either way
+it is stored 0600 beside the keystore.
 
 The key material never leaves this machine and is never shown to an agent.";
 
@@ -776,7 +794,8 @@ USAGE
                                   (read-write build only; needs a recorded module
                                   factory on that chain). Re-run to resume. It deploys
                                   a NEW Safe — to adopt one you already have, use
-                                  `onboard`
+                                  `onboard`. Runs only when a person is at the
+                                  terminal; agents call `run_quick_setup` over MCP
   orbit-mcp <tool> [--key value…]  call ANY MCP tool from the shell over the same
                                   dispatch (`orbit-mcp call <tool> …` is the explicit
                                   form). Values are scalars OR JSON: a value that
@@ -789,6 +808,9 @@ USAGE
                                   it cannot be simulated or executed from a second
                                   invocation. Swap from an MCP host session, where one
                                   process spans quote, simulate and execute.
+                                  A tool that signs, sends or makes keys runs here only
+                                  when a person is at the terminal; agents and scripts
+                                  call it through the MCP connection.
   orbit-mcp                       run the MCP server on stdio (what an MCP host launches)
   orbit-mcp --dev                 run with dev-mode relaxations (fork targets, severity override)
   orbit-mcp init [--force]        write a minimal VALID config.toml (0600, at the one
@@ -814,10 +836,12 @@ USAGE
                                   is damaged, or (--compact) give back its unused space; keeps
                                   the old file as a backup (stop Orbit first)
   orbit-mcp keystore-create [--path DIR] [--role operator|guardian]
-                                  create an encrypted keystore (read-write build only)
+                                  create an encrypted keystore (read-write build only).
+                                  Runs only when a person is at the terminal; agents
+                                  call `create_operator_keystore` over MCP
   orbit-mcp recovery-export --recipient <age1…> --output <backup.age>
                                   export recovery to a private file, with optional encryption (read-write)
-  orbit-mcp hyperliquid-stop <safe> [--resume]
+  orbit-mcp hyperliquid-stop <safe>
                                   stop Orbit using its own Hyperliquid signer for that Safe
                                   — immediate, needs no server, and does NOT remove the
                                   registration at the exchange

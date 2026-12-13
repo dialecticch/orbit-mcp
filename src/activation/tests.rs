@@ -159,6 +159,7 @@ fn ctx(state: &Path) -> Ctx<'_> {
         module: MODULE,
         operator: Some(OP),
         signer: Some(OP),
+        hyperliquid_key: None,
         stopped: Default::default(),
     }
 }
@@ -319,6 +320,40 @@ async fn the_sending_key_must_be_the_operator_the_leaf_names() {
     assert_eq!(out[0].state, "refused");
     assert_eq!(out[0].reason.as_deref(), Some(NOT_THE_OPERATOR));
     assert!(chain.sends().is_empty());
+}
+
+/// DIA-3417: a signer step naming Orbit's separate Hyperliquid key is sent by the operator; one
+/// naming the operator (an older package) still is; one naming any other key is refused.
+#[tokio::test]
+async fn a_signer_step_may_name_the_separate_key_and_the_operator_still_works() {
+    const HL: Address = alloy::primitives::address!("3333333333333333333333333333333333333333");
+    let dir = tempfile::tempdir().unwrap();
+    let pkgs = installed();
+    let lib = library(&rootfile(HL, false)).await;
+    let c = candidates(&pkgs, 999, &lib);
+    let mut with_key = ctx(dir.path());
+    with_key.hyperliquid_key = Some(HL);
+    // Without the key on this machine, a leaf naming it is not Orbit's.
+    let chain = Script::new(100, 0);
+    let out = run_due(&ctx(dir.path()), &chain, &c, Mode::Explicit).await;
+    assert_eq!(out[0].reason.as_deref(), Some(NOT_THE_OPERATOR));
+    let out = run_due(&with_key, &chain, &c, Mode::Explicit).await;
+    assert_eq!(out[0].state, "sent", "{out:?}");
+    assert_eq!(chain.sends().len(), 1);
+    // The operator's leaf keeps today's behaviour.
+    let legacy_dir = tempfile::tempdir().unwrap();
+    let legacy = library(&rootfile(OP, false)).await;
+    let chain = Script::new(100, 0);
+    let mut ctx2 = ctx(legacy_dir.path());
+    ctx2.hyperliquid_key = Some(HL);
+    let out = run_due(
+        &ctx2,
+        &chain,
+        &candidates(&pkgs, 999, &legacy),
+        Mode::Explicit,
+    )
+    .await;
+    assert_eq!(out[0].state, "sent", "{out:?}");
 }
 
 #[tokio::test]

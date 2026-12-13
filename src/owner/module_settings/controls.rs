@@ -43,12 +43,21 @@ pub struct RecipientState {
     pub recipient: Recipient,
     pub allowed: Option<bool>,
 }
+/// One guardian's module permission (`isGuardian`); `None` when it could not be read.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct GuardianState {
+    pub guardian: Address,
+    pub authorized: Option<bool>,
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ControlState {
     pub values: BTreeMap<Control, Option<String>>,
     #[serde(deserialize_with = "super::deserialize_u16_map")]
     pub bridge_loss_bps: BTreeMap<u16, Option<String>>,
     pub bridge_recipients: Vec<RecipientState>,
+    /// Read only for the guardians a review selects (absent from older reviews).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guardians: Vec<GuardianState>,
 }
 pub fn uint(value: &str) -> Result<U256> {
     if value.is_empty() || value.len() > 78 || !value.bytes().all(|b| b.is_ascii_digit()) {
@@ -86,6 +95,9 @@ pub fn shape(edit: &Edit) -> Result<()> {
                 destination_chain_id: destination_chain_id.clone(),
                 recipient: *recipient,
             })?;
+        }
+        Edit::SetGuardian { guardian, .. } if guardian.is_zero() => {
+            return Err("Guardian must be nonzero".into());
         }
         _ => {}
     }
@@ -168,6 +180,17 @@ pub async fn read(
             allowed,
         });
     }
+    for guardian in &selection.guardians {
+        state.guardians.push(GuardianState {
+            guardian: *guardian,
+            authorized: m
+                .isGuardian(*guardian)
+                .block(block.into())
+                .call()
+                .await
+                .ok(),
+        });
+    }
     state
 }
 pub fn apply(state: &mut State, edit: &Edit) -> Result<()> {
@@ -218,6 +241,18 @@ pub fn apply(state: &mut State, edit: &Edit) -> Result<()> {
                 .filter(|r| r.allowed.is_some())
                 .ok_or("Inspect this destination and recipient before editing")?;
             current.allowed = Some(*allowed);
+        }
+        Edit::SetGuardian {
+            guardian,
+            authorized,
+        } => {
+            let current = controls
+                .guardians
+                .iter_mut()
+                .find(|g| g.guardian == *guardian)
+                .filter(|g| g.authorized.is_some())
+                .ok_or("Inspect this guardian before editing")?;
+            current.authorized = Some(*authorized);
         }
         _ => return Err("Unsupported on-chain control".into()),
     }
@@ -271,6 +306,22 @@ pub fn call(edit: &Edit) -> Result<(&'static str, Vec<String>, &'static str)> {
             },
             vec![destination_chain_id.clone(), format!("{recipient:?}")],
             "Update the reviewed destination-chain recipient permission; no bridge is sent",
+        ),
+        Edit::SetGuardian {
+            guardian,
+            authorized,
+        } => (
+            if *authorized {
+                "addGuardian(address)"
+            } else {
+                "removeGuardian(address)"
+            },
+            vec![format!("{guardian:?}")],
+            if *authorized {
+                "Let this protection wallet pause the agent"
+            } else {
+                "Stop this protection wallet from pausing the agent"
+            },
         ),
         _ => return Err("Unsupported on-chain control".into()),
     })

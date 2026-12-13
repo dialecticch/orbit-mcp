@@ -1286,7 +1286,7 @@ mod wiring_tests {
         // 2. The owner endpoint branches on that key and verifies the GLOBAL domain.
         assert!(OWNER.contains("crate::policy::g1_runtime::GLOBAL_PROPOSAL_KEY"));
         assert!(
-            OWNER.contains("message_for_proposal(&proposal)"),
+            OWNER.contains("message_for_proposal_in(&proposal"),
             "activation must verify the SERVED message — the string /api/pending handed the page"
         );
         assert!(

@@ -50,6 +50,8 @@ pub mod compose;
 /// The last approved connection list per network, and the
 /// reload gate that keeps it in effect.
 pub mod connections_approved;
+#[cfg(feature = "write")]
+pub mod connections_shown;
 /// Curator feed credentials, stored beside the curator — the local surface
 /// that keeps a bearer secret out of the agent's transcript.
 pub mod credentials;
@@ -66,12 +68,17 @@ pub mod fork_diagnosis;
 pub mod gas_route;
 pub mod gas_top_up;
 pub mod governance;
+pub mod guardian_move;
 pub mod guides;
 /// Deep async paths keep their futures on the heap.
 pub mod heap_future;
 pub mod held_addresses;
 pub mod hl_agent;
 pub mod hl_exchange;
+/// DIA-3417: Orbit's own Hyperliquid key, kept apart from the operator.
+pub mod hl_key;
+/// DIA-3417: Hyperliquid orders and fills Orbit did not send.
+pub mod hl_monitor;
 pub mod host_ops;
 pub mod indexer;
 /// Minting a curator credential at install time, and reporting what happened.
@@ -188,6 +195,7 @@ pub mod upgrade_011;
 pub mod vat_checkout;
 #[cfg(feature = "write")]
 pub mod watchdog_config;
+pub mod watchdog_hyperliquid;
 #[cfg(feature = "write")]
 pub mod watchdog_restart;
 pub mod watchdog_runtime;

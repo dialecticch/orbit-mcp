@@ -1555,7 +1555,7 @@ fn wire_notional(price: U256, size: U256) -> Result<U256> {
         U256::from(10_000_000_000u64),
     )
 }
-fn decimal_wire(text: &str) -> Result<U256> {
+pub(crate) fn decimal_wire(text: &str) -> Result<U256> {
     let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
     if whole.is_empty()
         || whole.len() > 30

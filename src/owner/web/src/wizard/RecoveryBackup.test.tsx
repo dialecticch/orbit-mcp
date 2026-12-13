@@ -54,3 +54,16 @@ it.each([
  await act(async()=>{view=create(<RecoveryBackup onSaved={()=>{}}/>);});
  expect(acknowledgement()).toBeUndefined();
 });
+// DIA-3421: a protection wallet kept on another device has no key here, so its copy buttons don't show.
+it.each([
+ {roles:['operator'],guardian:false},
+ {roles:['operator','guardian'],guardian:true},
+ {roles:undefined,guardian:true},
+])('offers the protection wallet copies only when its key is kept here ($roles)',async({roles,guardian})=>{
+ vi.stubGlobal('fetch',vi.fn().mockResolvedValue(response({can_acknowledge:true,saved_by_user:false,delivery_revision:revision,...(roles?{roles}:{})})));
+ await act(async()=>{view=create(<RecoveryBackup onSaved={()=>{}}/>);});
+ const labels=view!.root.findAllByType('button').map(b=>b.props['aria-label']).filter(Boolean);
+ expect(labels).toContain('Copy operator keystore');
+ expect(labels.includes('Copy guardian keystore')).toBe(guardian);
+ expect(labels.includes('Copy guardian passphrase')).toBe(guardian);
+});

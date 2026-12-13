@@ -772,8 +772,9 @@ impl Service {
         match guardian.zip(guardian_registered.zip(guardian_balance)) {
             None => {
                 let why = "no guardian address is configured or recorded in the keystore, so the guardian cannot be \
-                           checked — run `orbit-mcp keystore-create --role guardian` and record \
-                           its public address";
+                           checked — create it with `create_operator_keystore` (role guardian), or the \
+                           owner runs `orbit-mcp keystore-create --role guardian` in their own \
+                           terminal; then record its public address";
                 f.guardian_registered = Tri::unknown(why);
                 f.guardian_gas = crate::setup::GasSufficiency::unknown(why);
             }

@@ -212,8 +212,17 @@ pub struct SetAgentStoppedArgs {
     /// Safe's chain, nothing is done.
     pub expected_chain_id: u64,
     /// True stops Orbit from using its Hyperliquid signer for this Safe;
-    /// false lets it act again.
+    /// false lets it act again (the owner signs that).
     pub stopped: bool,
+    /// Resuming only: the `confirm` reference from the answer that gave the signing link.
+    #[serde(default)]
+    pub confirm: Option<String>,
+    /// Resuming only: the signature the owner pasted back from the signing link.
+    #[serde(default)]
+    pub signature: Option<String>,
+    /// Resuming only, for a contract-wallet owner (EIP-1271): its address.
+    #[serde(default)]
+    pub signer_address: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -536,10 +545,18 @@ impl Service {
         &self,
         cfg: &crate::settings::MachineConfig,
     ) -> Option<&'static str> {
-        let operator = cfg.read_operator(self.signer_operator())?;
         let registered = self.registered(cfg).await.ok()?;
+        let operator = self.hl_identity(cfg, Some(&registered.agents))?.address;
+        // DIA-3417: Orbit's other wallet (the operator, mid-switch) is Orbit's, not a stranger.
+        let orbit = self.orbit_hl_wallets(cfg);
+        let agents: Vec<_> = registered
+            .agents
+            .iter()
+            .filter(|a| a.address == operator || !orbit.contains(&a.address))
+            .cloned()
+            .collect();
         let foreign = foreign_agents(
-            &registered.agents,
+            &agents,
             &registered.owners,
             operator,
             crate::reads::hypercore::now(),
@@ -715,7 +732,9 @@ impl Service {
                 // The same rule the signer-status view uses (`hl_agent::signer_view`), so
                 // Orbit's own operator signer counts, expiry applies, and the stop switch reads
                 // `stopped`.
-                let operator = cfg.read_operator(self.signer_operator());
+                let operator = self
+                    .hl_identity(cfg, Some(&registered.agents))
+                    .map(|i| i.address);
                 // The same stop rule the signer status uses (reads only).
                 let operator_listed =
                     operator.is_some_and(|op| registered.agents.iter().any(|a| a.address == op));
@@ -1079,7 +1098,7 @@ impl Service {
         // stopped. An executed signer removal stops Orbit here too.
         self.settle_signer_route(&args.safe, &cfg).await;
         let stop = crate::hl_agent::LocalStop::for_safe(&self.settings().state_dir(), cfg.safe);
-        if stop.engaged() {
+        if stop.engaged() || crate::hl_monitor::holds_key(&self.settings().state_dir(), cfg.safe) {
             // The real cause, from Hyperliquid's own list. The stop is still the answer
             // when that list can't be read.
             if self.stop_cause(&cfg).await == crate::hl_agent::StopCause::NotRegistered {
@@ -1093,18 +1112,21 @@ impl Service {
             return output(json!({
                 "state": "stopped",
                 "headline": "Orbit has been stopped from changing Hyperliquid settings",
-                "sentence": "You told Orbit to stop using its Hyperliquid signer for this Safe, so it made no change. Nothing was sent.",
+                "sentence": "Orbit has stopped using its Hyperliquid key for this Safe, so it made no change. Nothing was sent.",
                 "next": format!("{} Its registration at Hyperliquid stays as it is.", crate::hl_agent::RESUME_NEXT),
             }));
         }
-        let operator = cfg
-            .read_operator(self.signer_operator())
-            .ok_or_else(|| err("Orbit has no operator wallet configured, so it has nothing registered with Hyperliquid."))?;
         let (agents, _) = crate::reads::hypercore::extra_agents(cfg.safe)
             .await
             .map_err(|_| {
                 err("Hyperliquid is busy right now. Try again in a minute; nothing was sent.")
             })?;
+        // DIA-3417: Orbit's separate Hyperliquid key, or the operator where it alone is
+        // registered (before 0.1.16).
+        let identity = self
+            .hl_identity(&cfg, Some(&agents))
+            .ok_or_else(|| err("Orbit has no Hyperliquid key or operator wallet set up here, so it has nothing registered with Hyperliquid."))?;
+        let operator = identity.address;
         let now_ms = crate::reads::hypercore::now();
         if let Err(why) = crate::hl_agent::operator_is_registered(&agents, operator, now_ms) {
             let (sentence, next) = self.signer_not_registered(&args.safe, &cfg).await;
@@ -1233,23 +1255,10 @@ impl Service {
         }
 
         let settings = self.settings();
-        let signer =
-            crate::chain::signer::build_hash_signer(&settings.signer, settings.mcp.dev_mode)
-                .await
-                .map_err(err)?
-                .ok_or_else(|| {
-                    err("Orbit has no signing key configured, so it cannot make the change itself.")
-                })?;
-        // The key that signs must be the key whose registration was just proved.
-        // `read_operator` prefers a machine-config field over the signer's own address,
-        // so a stale `operator_address` would otherwise prove registration for A and
-        // sign with B.
-        let signing_address = alloy::signers::Signer::address(signer.as_ref());
-        if signing_address != operator {
-            return Err(err(
-                "Orbit's configured operator address is not the address its signing key holds, so it cannot act as the registered Hyperliquid signer. Correct `operator_address` for this Safe; nothing was sent.",
-            ));
-        }
+        // The key that signs must be the key whose registration was just proved: `hl_signer`
+        // refuses any other (a stale `operator_address` would otherwise prove registration for A
+        // and sign with B).
+        let signer = self.hl_signer(identity).await.map_err(err)?;
         let nonces = crate::hl_agent::Nonces::for_agent(&settings.state_dir(), operator);
         let signed =
             crate::hl_agent::sign_account_action(&action, signer.as_ref(), &nonces, now_ms)
@@ -1278,11 +1287,11 @@ impl Service {
         // The stop is read again immediately before the send: the first read was
         // several network round trips and a possible KMS call ago, and the stop
         // promises Orbit "will refuse every account change for that Safe". One `stat()`.
-        if stop.engaged() {
+        if stop.engaged() || crate::hl_monitor::holds_key(&self.settings().state_dir(), cfg.safe) {
             return output(json!({
                 "state": "stopped",
                 "headline": "Orbit was stopped while preparing the change",
-                "sentence": "You told Orbit to stop using its Hyperliquid signer for this Safe while it was preparing this change, so it did not send it.",
+                "sentence": "Orbit stopped using its Hyperliquid key for this Safe while it was preparing this change, so it did not send it.",
                 "next": crate::hl_agent::RESUME_NEXT,
             }));
         }
@@ -1298,7 +1307,7 @@ impl Service {
     }
 
     #[tool(
-        description = "WRITE. Stop or resume ORBIT's use of its own Hyperliquid signer for one Safe. Stopping is immediate, local and proven by reading it back: Orbit will refuse every account change for that Safe until resumed. IMPORTANT, and say this to the user verbatim: it does NOT remove Orbit's registration at Hyperliquid, which is a separate step at the exchange, so the answer reports whether Hyperliquid still lists it. Pass safe, expected_safe, expected_chain_id and stopped (true to stop, false to resume)."
+        description = "WRITE. Stop or resume ORBIT's use of its own Hyperliquid signer for one Safe. Stopping is immediate, local, needs no signature and is proven by reading it back: Orbit will refuse every account change for that Safe until resumed. Resuming needs the Safe owner's signature (two calls: the first returns a signing link for the owner; call again with confirm and signature). When Hyperliquid showed orders Orbit didn't send, Orbit stopped its key itself, and resuming is the owner saying they placed them. IMPORTANT, and say this to the user verbatim: it does NOT remove Orbit's registration at Hyperliquid, which is a separate step at the exchange, so the answer reports whether Hyperliquid still lists it. Pass safe, expected_safe, expected_chain_id and stopped (true to stop, false to resume)."
     )]
     pub(crate) async fn set_hyperliquid_agent_stopped(
         &self,
@@ -1309,20 +1318,44 @@ impl Service {
         if args.stopped {
             stop.engage().map_err(err)?;
         } else {
-            stop.release().map_err(err)?;
+            // DIA-3544: only the owner lets Orbit use its key again.
+            let facts =
+                super::hl_owner_steps::ResumeFacts::read(&self.settings().state_dir(), cfg.safe);
+            let Some(ask) = super::hl_owner_steps::resume_ask(&args.safe, &facts) else {
+                return output(json!({
+                    "state": "active",
+                    "headline": "Orbit can change Hyperliquid settings for this Safe",
+                    "sentence": super::hl_owner_steps::done::NOTHING_STOPPED,
+                }));
+            };
+            let answer = super::owner_chat_steps::OwnerAnswer {
+                confirm: args.confirm.as_deref(),
+                signature: args.signature.as_deref(),
+                signer_address: args.signer_address.as_deref(),
+            };
+            if let Err(asked) = self
+                .owner_signed_gate_by("set_hyperliquid_agent_stopped", &ask, &answer)
+                .await?
+            {
+                return Ok(asked);
+            }
+            self.hl_resume_apply(&args.safe, Some(&ask.facts))
+                .map_err(super::owner_chat_steps::refusal)?;
         }
         // What the exchange still says, so the answer never implies the registration
         // itself is gone. A read that fails is reported as a failed read, not as an
         // absence; a bare `null` would read as "not registered", so there are three
         // named answers.
-        let operator = cfg.read_operator(self.signer_operator());
+        let wallets = self.orbit_hl_wallets(&cfg);
+        let operator = (!wallets.is_empty()).then_some(());
         let (listed, listed_note) = match (
             operator,
             crate::reads::hypercore::extra_agents(cfg.safe).await,
         ) {
-            (Some(op), Ok((agents, _))) => {
-                (json!(agents.iter().any(|a| a.address == op)), Value::Null)
-            }
+            (Some(()), Ok((agents, _))) => (
+                json!(agents.iter().any(|a| wallets.contains(&a.address))),
+                Value::Null,
+            ),
             (Some(_), Err(_)) => (
                 Value::Null,
                 json!(
@@ -2519,7 +2552,7 @@ mod acceptance_stale_owner_set {
         // to the signer, which this test has none of.
         let e = apply(by_index.clone(), Some(id.clone())).await.unwrap_err();
         assert!(
-            e.message.contains("no signing key configured"),
+            e.message.contains("cannot act itself"),
             "the binding passed: {}",
             e.message
         );
@@ -2590,6 +2623,224 @@ mod acceptance_stale_owner_set {
             &standing,
         );
         (body, vec![state])
+    }
+
+    /// DIA-3544: stopping is one call; resuming waits for the owner's signature, and with nothing
+    /// stopped there is nothing to sign.
+    #[tokio::test]
+    async fn only_the_owners_signature_resumes_orbits_hyperliquid_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let svc = crate::tools::tests::offline_service_with(&dir, |s| {
+            let mut cfg = s.machines.remove("demo").unwrap();
+            cfg.chain = "hyperevm".into();
+            s.rpc_urls.insert(
+                "hyperevm".into(),
+                crate::settings::Endpoints::One("http://127.0.0.1:1".into()),
+            );
+            s.machines.insert("demo".into(), cfg);
+        })
+        .await;
+        let safe = Address::with_last_byte(1);
+        let args = |stopped: bool| {
+            rmcp::handler::server::wrapper::Parameters(super::SetAgentStoppedArgs {
+                safe: "demo".into(),
+                expected_safe: safe,
+                expected_chain_id: 999,
+                stopped,
+                confirm: None,
+                signature: None,
+                signer_address: None,
+            })
+        };
+        let stop = crate::hl_agent::LocalStop::for_safe(&dir, safe);
+        // Nothing stopped: nothing to sign, nothing changes.
+        let r = svc
+            .set_hyperliquid_agent_stopped(args(false))
+            .await
+            .unwrap();
+        let text = format!("{r:?}");
+        assert!(
+            text.contains("NOTHING") || text.contains("already uses"),
+            "{text}"
+        );
+        assert!(!stop.engaged());
+        // Stopping is one call.
+        let _ = svc.set_hyperliquid_agent_stopped(args(true)).await;
+        assert!(stop.engaged());
+        // Resuming without the owner's signature asks for it (or refuses) and changes nothing.
+        let r = svc.set_hyperliquid_agent_stopped(args(false)).await;
+        assert!(stop.engaged(), "still stopped: {r:?}");
+        if let Ok(r) = r {
+            assert!(format!("{r:?}").contains("needs_owner_signature"), "{r:?}");
+        }
+    }
+
+    /// An open alert with its stop file missing (the stop write failed): the check holds the key.
+    fn alert_without_stop(state: &std::path::Path, safe: Address) {
+        let w = crate::hl_monitor::Watch {
+            machine: "demo".into(),
+            foreign: vec![crate::hl_monitor::Foreign {
+                kind: "open_order".into(),
+                coin: "BTC".into(),
+                oid: Some(99),
+                tid: None,
+                side: Some("B".into()),
+                size: Some("1".into()),
+                price: None,
+                time_ms: 5,
+            }],
+            last_result: "alert".into(),
+            ..Default::default()
+        };
+        crate::hl_monitor::save(state, safe, &w).unwrap();
+        assert!(
+            !crate::hl_agent::LocalStop::for_safe(state, safe).engaged(),
+            "no stop file"
+        );
+    }
+
+    /// Review T3 (L10), the first check: an open alert alone refuses an account change.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the variable must stay set across the awaited work; that is the lock
+    async fn an_open_alert_without_a_stop_file_refuses_an_account_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let svc = crate::tools::tests::offline_service_with(&dir, |s| {
+            let mut cfg = s.machines.remove("demo").unwrap();
+            cfg.chain = "hyperevm".into();
+            s.rpc_urls.insert(
+                "hyperevm".into(),
+                crate::settings::Endpoints::One("http://127.0.0.1:1".into()),
+            );
+            s.machines.insert("demo".into(), cfg);
+        })
+        .await;
+        let safe = svc.settings().machines["demo"].safe;
+        alert_without_stop(&svc.settings().state_dir(), safe);
+        let _env = crate::reads::hypercore::INFO_URL_ENV
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::set_var("ORBIT_HYPERLIQUID_INFO_URL", "http://127.0.0.1:1") };
+        let args: super::ApplyAccountChangeArgs = serde_json::from_value(json!({
+            "safe": "demo",
+            "expected_safe": format!("{safe:#x}"),
+            "expected_chain_id": 999,
+            "action": {"action":"set_leverage","asset":"ETH","cross":true,"leverage":1},
+        }))
+        .unwrap();
+        let r = svc
+            .apply_hyperliquid_account_change(rmcp::handler::server::wrapper::Parameters(args))
+            .await;
+        unsafe { std::env::remove_var("ORBIT_HYPERLIQUID_INFO_URL") };
+        let r = r.unwrap();
+        let body: Value = serde_json::from_str(&r.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(body["state"], "stopped", "{body}");
+    }
+
+    /// Review T3 (L10), the check right before the send: an alert opened while the change was being
+    /// prepared (stop file missing) refuses it, and nothing is sent.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the variable must stay set across the awaited work; that is the lock
+    async fn an_alert_opened_while_preparing_refuses_the_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let safe = Address::repeat_byte(0x11);
+        let mut settings: crate::settings::Settings = toml::from_str(&format!(
+            "[mcp]\nposition_index_db = {:?}\naudit_log = {:?}\n[rpc_urls]\nhyperevm = \"http://127.0.0.1:1\"\n[safes.demo]\nchain = \"hyperevm\"\nsafe = \"{safe:#x}\"\nmodule = \"0x2222222222222222222222222222222222222222\"\noperator_address = \"{:#x}\"\n",
+            dir.join("t.db"),
+            dir.join("audit.jsonl"),
+            operator()
+        ))
+        .unwrap();
+        settings.state_dir = Some(dir.clone());
+        settings.owner.token_file = dir.join("owner-token");
+        settings.config_path = Some(dir.join("config.toml"));
+        let svc = crate::tools::Service::new(settings).await.unwrap();
+        let key = svc.ensure_hl_key().unwrap();
+        let far = crate::reads::hypercore::now() + 86_400_000;
+        let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (state, a, s) = (dir.clone(), armed.clone(), sent.clone());
+        let handler = move |axum::Json(req): axum::Json<Value>| {
+            let (state, a, s) = (state.clone(), a.clone(), s.clone());
+            async move {
+                if req.get("action").is_some() {
+                    s.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                let kind = req["type"].as_str();
+                // Armed: the first read after the first stop check opens the alert.
+                if kind != Some("extraAgents") && a.swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    alert_without_stop(&state, safe);
+                }
+                let body = match kind {
+                    Some("meta") => json!({"universe": [
+                        {"name": "BTC", "maxLeverage": 40},
+                        {"name": "ETH", "maxLeverage": 25},
+                    ]}),
+                    Some("extraAgents") => {
+                        json!([{"address": format!("{key:#x}"), "name": "orbit", "validUntil": far}])
+                    }
+                    Some("clearinghouseState") => json!({
+                        "time": crate::reads::hypercore::now(),
+                        "marginSummary": {"accountValue": "0"},
+                        "assetPositions": [],
+                    }),
+                    _ => json!(null),
+                };
+                (axum::http::StatusCode::OK, axum::Json(body))
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let info = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new()
+            .route("/", axum::routing::post(handler.clone()))
+            .route("/info", axum::routing::post(handler.clone()))
+            .route("/exchange", axum::routing::post(handler));
+        let _server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let _env = crate::reads::hypercore::INFO_URL_ENV
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::set_var("ORBIT_HYPERLIQUID_INFO_URL", &info) };
+        // Should the check fail, the send reaches this mock, never Hyperliquid.
+        unsafe { std::env::set_var("ORBIT_HYPERLIQUID_EXCHANGE_URL", format!("{info}/exchange")) };
+        let apply = |confirmation_id: Option<String>| {
+            let args: super::ApplyAccountChangeArgs = serde_json::from_value(json!({
+                "safe": "demo",
+                "expected_safe": format!("{safe:#x}"),
+                "expected_chain_id": 999,
+                "action": {"action":"set_leverage","asset":"ETH","cross":false,"leverage":5},
+                "confirmation_id": confirmation_id,
+            }))
+            .unwrap();
+            svc.apply_hyperliquid_account_change(rmcp::handler::server::wrapper::Parameters(args))
+        };
+        let card = |r: rmcp::model::CallToolResult| -> Value {
+            serde_json::from_str(&r.content[0].as_text().unwrap().text).unwrap()
+        };
+        let first = card(apply(None).await.unwrap());
+        assert_eq!(first["state"], "confirmation_required", "{first}");
+        let id = first["confirmation_id"].as_str().unwrap().to_string();
+        armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let r = apply(Some(id)).await;
+        unsafe { std::env::remove_var("ORBIT_HYPERLIQUID_INFO_URL") };
+        unsafe { std::env::remove_var("ORBIT_HYPERLIQUID_EXCHANGE_URL") };
+        let body = card(r.unwrap());
+        assert_eq!(body["state"], "stopped", "{body}");
+        assert_eq!(
+            body["headline"],
+            "Orbit was stopped while preparing the change"
+        );
+        assert!(
+            !armed.load(std::sync::atomic::Ordering::SeqCst),
+            "the alert opened mid-way"
+        );
+        assert!(
+            !sent.load(std::sync::atomic::Ordering::SeqCst),
+            "nothing sent"
+        );
+        assert!(!crate::hl_agent::LocalStop::for_safe(&dir, safe).engaged());
     }
 
     #[tokio::test]

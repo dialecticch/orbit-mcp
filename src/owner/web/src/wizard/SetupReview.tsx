@@ -171,6 +171,10 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  const [keptWords,setKeptWords]=useState<string|null>(null);
  useEffect(()=>{if(currentId)setKeptWords(null);},[currentId]);const installStarted=useRef(false);
  const [limitsFirst,setLimitsFirst]=useState(!!live.limitsFirst);
+ // One button for both signatures: the limits (step 1) were just signed from "Approve with your wallet", so once the setup
+ // is prepared the wallet is asked for step 2 without another click. A reload starts at step 2 by itself (limits active).
+ const [secondStep,setSecondStep]=useState(false);
+ const [stepLine,setStepLine]=useState<string|null>(null);
  useEffect(()=>{if(live.limitsFirst)setLimitsFirst(true);},[live.limitsFirst]);
  // Orbit has no default wait, so an unchosen one is asked before anything is prepared,
  // not only when generating refuses. Saved here, it counts as chosen until Orbit's next read says so.
@@ -420,6 +424,13 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
    setLimitsLine(r.error==='owner_signature_invalid'?'This wallet doesn’t own your Orbit wallet. Switch to the wallet that does, then approve again.':'Your limits couldn’t be activated. Nothing else was signed; try again.');return false;
   }catch(e){setLimitsLine(/rejected|cancel/i.test(String((e as Error).message))?'You cancelled in your wallet. Nothing was signed.':'Your limits couldn’t be signed. Nothing else was signed; try again.');return false;}
  };
+ // Step 1 of 2 from the one button: a cancel or a refusal sends nothing, and the next click starts at step 1 again.
+ const approveLimitsFirst=async()=>{
+  setStepLine(STEP_ONE);
+  const ok=await signLimits();
+  if(!ok){setStepLine(null);return;}
+  setStepLine(null);setSecondStep(true);setLimitsFirst(false);void prepare();
+ };
  const limitsOwed=!!limits&&!limitsDone;
  // The same check the signer applies (scope, rows, rows error), so nothing signable-looking fails on click.
  const limitsShown=limitsOwed&&mandateReviewError(limits!)===null;
@@ -442,6 +453,7 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  </section>;
  if(quietPrepare)return <section className="wz-stop wz-working" data-stop="setup-review" data-preparing="">
   <h2 className="wz-h">Preparing your setup.</h2>
+  {secondStep&&<p className="wz-small" role="status" data-step="2">{STEP_TWO_PREPARING}</p>}
   <LateLine normal={RUNNING_LEDE} onCheck={()=>live.recheck()}/>
   <PreparationProgress stage={installing?PREP_INSTALL(true):PREP_APPROVAL(true)} stages={[PREP_INSTALL(installing,!installing),PREP_APPROVAL(!installing,false)]}/>
  </section>;
@@ -450,11 +462,12 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  const addedName=context.source&&scope?chainName(scope.chain).replace(/ mainnet$/,''):null;
  const restView=limitsFirst&&!currentId?<section className="wz-stop" data-stop="setup-review" data-limits-first="">
   <h2 className="wz-h">Sign your limits first.</h2>
-  <p className="wz-lede">{carried?`Your limits stay the same. You sign them again so they also cover ${addedName??'this wallet'}. Then Orbit prepares the setup for you to confirm.`:`Your limits need to cover ${addedName??'this wallet'} first. Check them below and sign; then Orbit prepares the setup for you to confirm.`}</p>
+  <p className="wz-lede">{carried?`Your limits stay the same. You sign them again so they also cover ${addedName??'this wallet'}. Your wallet asks you to sign them, then to approve the setup.`:`Your limits need to cover ${addedName??'this wallet'} first. Check them below. Your wallet asks you to sign them, then to approve the setup.`}</p>
   {limitsOwed&&<YourLimits proposal={limits!} onRetry={retryLimits} adding={carried?addedName:null} addingNetwork={!!addedName}/>}
   {!limits&&<p className="wz-small" role="status">{limitsAmbiguous?'More than one set of limits is waiting, so Orbit can’t tell which to sign. Ask your agent which one is for this setup.':!limitsPendingFlag?'Your limits aren’t ready to sign yet. Checking again…':'Reading your limits…'} <button type="button" className="wz-text-link" onClick={()=>{retryLimits();live.recheck();live.retryCarryOver?.();}}>Check again</button></p>}
   {limitsLine&&<p className="wz-small" role="status">{limitsLine}</p>}
-  <div className="wz-actions"><button type="button" className="wz-primary" disabled={busy||limitsSigning||!limitsShown} onClick={()=>void signLimits().then(ok=>{if(ok){setLimitsFirst(false);prepare();}})}>Sign your limits</button></div>
+  <div className="wz-actions"><button type="button" className="wz-primary wz-wallet" disabled={busy||limitsSigning||!limitsShown} onClick={()=>void approveLimitsFirst()}>{limitsSigning?'Waiting for your wallet…':'Approve with your wallet'}</button></div>
+  {stepLine&&<p className="wz-small" role="status" data-step="1">{stepLine}</p>}
  </section>:<section className="wz-stop" data-stop="setup-review"><h2 className="wz-h">{askWait?'One choice before you approve.':performed?(status?.local_root_active?'Your setup is approved.':'Approved. Finishing up.'):executed?'Setup transaction history':dead?'Your setup didn’t go through.':currentId?(signing?'Waiting for you.':'Approve your setup.'):keptWords&&!currentId?'Your earlier update is still waiting.':error?'Your setup couldn’t be prepared.':live.stopped&&!currentId?'Your setup is waiting.':live.readiness?.can_generate?'Preparing your setup…':'Prepare your packages.'}</h2><p className="wz-lede">{askWait?'Choose it, and Orbit prepares your setup with it.':performed?(status?.local_root_active?'Your permissions are active.':'You approved it; Orbit is activating the change.'):executed?'This setup transaction has executed. Current setup readiness is checked separately.':dead?'It was turned down in your Safe app, so nothing changed. Prepare it again to approve a fresh one.':signing?'Sign and execute it in your Safe app. This page updates by itself.':currentId?'Check what your agent will be allowed to do, then approve it once with your wallet.':error?'Nothing was sent.':live.stopped&&!currentId?'Nothing was sent.':live.readiness?.can_generate?'Getting the approval ready for you.':'Orbit installs the packages you chose and gets your setup ready to approve.'}</p>{scope&&currentId&&signing&&<div className="wz-proposer-safe"><Address label="Wallet" value={scope.address} chain={scope.chain}/></div>}
   {/* The Safe transaction number this review is bound to, as the Safe app shows it. */}
   {currentId&&!executed&&signing&&status&&typeof status.reviewed_nonce==='number'&&<p className="wz-small">In your Safe app this is transaction #{status.reviewed_nonce}.</p>}
@@ -463,6 +476,7 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
   {error&&<Trouble sentence="That step did not complete. Nothing was sent twice."/>}
   {/* Said once: while the setup page shows the run's own stop card, this one stays away. */}
   {unchecked&&!currentId&&!live.stopped&&<Trouble sentence="Orbit couldn’t check your setup safely just now, so nothing was prepared and nothing was sent." note={unchecked.retry?'Try again in a moment.':UNCHECKED_LATER} primary={unchecked.retry?{label:'Try again',onClick:()=>{setUnchecked(null);void prepare();},disabled:busy}:{label:'Check again',onClick:()=>{setUnchecked(null);live.recheck();void prepare();},disabled:busy}}/>}
+  {secondStep&&!currentId&&!error&&<p className="wz-small" role="status" data-step="2">{STEP_TWO_PREPARING}</p>}
   {keptWords&&!currentId&&<p className="wz-small" role="status" data-kept-update="">{keptWords}</p>}
   {keptWords&&!currentId&&transport?.discardBatch&&<div className="wz-actions"><button className="wz-primary" disabled={busy} onClick={()=>void prepareAgain()}>Prepare again</button></div>}
   {keptWords&&!currentId&&againLine&&<p className="wz-small" role="status">{againLine}</p>}
@@ -489,7 +503,7 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
   {currentId&&<div className="setup-owner-actions">{performed?<>{status?.local_root_active?<p role="status">Your setup is active.</p>:error?<button className="wz-primary" disabled={busy||!transport} onClick={()=>void finalize()}>{busy?'Finishing…':'Finish'}</button>:<p role="status">{busy?'Finishing…':'Activating your setup.'}</p>}</>:executed?<><p>Check the current setup in the console. Do not sign or execute this historical batch again.</p><button className="wz-ghost" disabled={busy} onClick={()=>void check()}>{busy?'Checking current state…':'Check current state'}</button></>:<>
     {/* The same gates as every other approve action — a ready
         artifact, complete requirements, a known route, nothing in flight. */}
-    {walletApprove&&!limitsBlock&&<WalletApproveSetup key={currentId.safe_tx_hash} owners={live.status?.predicted_safe?.owners??null} acknowledge={ackProtection} expectedSafeTxHash={currentId.safe_tx_hash} before={limitsOwed?{run:signLimits}:undefined} safe={scope.safe} chainId={context.chainId} onDone={()=>{live.recheck();void check();}}/>}
+    {walletApprove&&!limitsBlock&&<WalletApproveSetup key={currentId.safe_tx_hash} autoStart={secondStep} owners={live.status?.predicted_safe?.owners??null} acknowledge={ackProtection} expectedSafeTxHash={currentId.safe_tx_hash} before={limitsOwed?{run:signLimits}:undefined} safe={scope.safe} chainId={context.chainId} onDone={()=>{live.recheck();void check();}}/>}
     {!signing&&!dead&&(!routeKnown?(routeLate?<><p role="status">We couldn’t confirm how you approve.</p><button className="wz-primary" onClick={()=>live.recheck()}>Check again</button><button className="wz-ghost" disabled={busy} onClick={()=>setOwnerExport(true)}>Download for your Safe app instead</button></>:<p className="wz-small" role="status">Checking how you approve…</p>):exportMode?<><p>Download the transaction, then import it under New transaction → Transaction Builder in your Safe app.</p>{exportMode&&scope&&!downloaded&&status?.owner_exported!==true&&(context.chainId===1||context.chainId===8453)&&<div className="setup-proposer-offer"><p className="wz-small">Rather not import files? Approve Orbit’s proposal key once with your approval key. After that, changes wait in the queue of your wallet, a Safe smart wallet that you control, for you to approve; the file stays available if the queue can’t be used.</p><ProposerApprove safe={scope.safe} safeAddress={scope.address} chain={context.chain} chainId={context.chainId} label="Approve once with your approval key" className="wz-ghost" onDone={async()=>{try{await consoleCall('use_safe_service_for_setup',{chain:context.chain,safe:scope.safe,expected_safe:scope.address,expected_chain_id:context.chainId});setOwnerExport(false);}catch{/* not confirmed yet: the file route stays */}live.recheck();}}/></div>}<button className="wz-primary" disabled={busy||!artifact||missingRequirements} onClick={()=>void download()}>Download for your Safe app</button></>:(()=>{const safeRoutes=<>{proposerApproved||!scope?<button className={walletApprove?"wz-ghost":"wz-primary"} disabled={busy||pending||!artifact||!attemptReady||live.registrationUnknown||missingRequirements} onClick={()=>void propose()}>Send to your Safe app instead</button>
       // The proposal key isn't approved at first setup; choosing the Safe app asks for it once here, and Orbit then
       // sends the waiting setup to the queue itself (submit_proposer_signature).
@@ -578,3 +592,7 @@ export function YourLimits({proposal,onRetry,adding=null,addingNetwork=false}:{p
   <p className="setup-allows-line">{adding?`Your limits stay the same. You sign them again so they also cover ${adding}. You can change them at any time later.`:'You sign these first, then the setup. You can change these limits at any time later.'}</p>
  </section>;
 }
+
+/** The one button's two steps, as the owner reads them. */
+export const STEP_ONE='Step 1 of 2: sign your agent’s limits in your wallet.';
+export const STEP_TWO_PREPARING='Step 2 of 2: Orbit is preparing your setup. Your wallet asks you to approve it next.';

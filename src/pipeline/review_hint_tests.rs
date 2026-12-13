@@ -26,8 +26,9 @@ fn a_live_explicit_review_says_it_will_not_execute_and_how_to_approve() {
     assert_eq!(
         hint,
         format!(
-            "explicit approval required: will NOT execute until approved \
-             (record_review_outcome with the user's quoted reply, or the owner page). {}",
+            "explicit approval required: will NOT execute until the owner approves it with \
+             their wallet's signature (record_review_outcome with the user's quoted reply asks \
+             for it, or the owner page). {}",
             approve_hint()
         )
     );

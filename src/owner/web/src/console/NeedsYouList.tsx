@@ -12,6 +12,16 @@ import type {NeedItemOpenV015} from '../contracts/v015';
 export const DECIDE_FAILED='That didn’t go through. Nothing changed; check Activity, then try again.';
 export const RESET_FAILED='Nothing changed. Orbit couldn’t restart it just now. Try again.';
 
+/** What a refused review or restart shows. A cancelled wallet confirmation shows nothing new; a
+ * signature Orbit refused (another wallet, an expired confirmation) shows Orbit's own words; anything
+ * else keeps the fixed line. */
+export function refusalLine(e:unknown,fixed:string):string|null {
+ const err=e as {status?:number;body?:{code?:unknown;error?:unknown}}|null;
+ if(err?.status!==403&&err?.status!==409)return fixed;
+ if(err.body?.code==='owner_signature_required')return null;
+ return typeof err.body?.error==='string'&&err.body.error.trim()?err.body.error:fixed;
+}
+
 /** The same actions as buttons, for the Overview card. `primary` marks the first item's main action. */
 interface Look {v15?:boolean;primary?:boolean}
 const cls=(look:Look,main=false)=>look.v15?`v-btn${main&&look.primary?' primary':''}`:'op-link';
@@ -20,7 +30,7 @@ const Fail=({look,text}:{look:Look;text:string})=><p role="alert" className={loo
 
 export function ReviewActions({item,onDone,...look}:{item:NeedItem;onDone:()=>void}&Look) {
  const [busy,setBusy]=useState<'approve'|'reject'|null>(null),[error,setError]=useState<string|null>(null);
- const decide=(d:'approve'|'reject')=>{setBusy(d);setError(null);Promise.resolve().then(()=>decideReview(item.review!.id,d)).then(onDone,()=>setError(DECIDE_FAILED)).finally(()=>setBusy(null));};
+ const decide=(d:'approve'|'reject')=>{setBusy(d);setError(null);Promise.resolve().then(()=>decideReview(item.review!.id,d)).then(onDone,e=>setError(refusalLine(e,DECIDE_FAILED))).finally(()=>setBusy(null));};
  return <><div className={look.v15?'v-need-actions':'op-need-actions'}>
   <button type="button" className={cls(look,true)} disabled={!!busy} onClick={()=>decide('approve')}>{busy==='approve'?'Approving…':'Approve'}</button>
   <Sep look={look}/>
@@ -30,7 +40,7 @@ export function ReviewActions({item,onDone,...look}:{item:NeedItem;onDone:()=>vo
 
 export function ResetAction({safe,onDone,...look}:{safe:string;onDone:()=>void}&Look) {
  const [busy,setBusy]=useState(false),[error,setError]=useState<string|null>(null);
- return <><button type="button" className={cls(look,true)} disabled={busy} onClick={()=>{setBusy(true);setError(null);Promise.resolve().then(()=>resetLossLimit(safe)).then(onDone,()=>setError(RESET_FAILED)).finally(()=>setBusy(false));}}>{busy?'Restarting…':'Restart now'}</button>{error&&<Fail look={look} text={error}/>}</>;
+ return <><button type="button" className={cls(look,true)} disabled={busy} onClick={()=>{setBusy(true);setError(null);Promise.resolve().then(()=>resetLossLimit(safe)).then(onDone,e=>setError(refusalLine(e,RESET_FAILED))).finally(()=>setBusy(false));}}>{busy?'Restarting…':'Restart now'}</button>{error&&<Fail look={look} text={error}/>}</>;
 }
 
 /** A change for the owner's Safe app: the file to import, and the app itself. */
@@ -44,7 +54,7 @@ export function BatchActions({batch,...look}:{batch:NonNullable<NeedItem['batch'
 }
 
 /** `changes`: an unfinished set of changes to approve for one Safe. */
-export const OPEN_LABELS:Record<NeedItemOpenV015,string>={billing:'Open Billing',wallets:'Confirm approval keys',connections:'Open connections',protection:'Open protection',layout:'See the new layout',changes:'Review changes'};
+export const OPEN_LABELS:Record<NeedItemOpenV015,string>={billing:'Open Billing',wallets:'Confirm approval keys',connections:'Open connections',protection:'Open protection',layout:'See the new layout',changes:'Review changes',hyperliquid:'Open Hyperliquid'};
 /** Where a server item's button goes, `changes` included. */
 export function openTarget(item:NeedItem):NeedItemOpenV015|null {const o=(item as {open?:unknown}).open;return typeof o==='string'&&o in OPEN_LABELS?o as NeedItemOpenV015:null;}
 

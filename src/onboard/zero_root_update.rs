@@ -38,6 +38,34 @@ pub fn is_update_from_zero(bytes: &[u8]) -> bool {
     root_kind && previous_zero
 }
 
+/// The root a reviewed root UPDATE for `machine` installs while it waits for
+/// finalize_root_update: a root binding with a previous root that is not yet
+/// finalized, bound to this `safe` and `module` (the identity finalize itself
+/// checks). Anything else (absent, unreadable, first setup, owner change,
+/// finalized, another Safe or module) is `None`.
+pub(crate) fn waiting_update_root(
+    state: &Path,
+    machine: &str,
+    safe: Address,
+    module: Address,
+) -> Option<B256> {
+    let bytes = std::fs::read(binding_path(state, machine)).ok()?;
+    let v = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+    let root_kind = v.get("kind").is_none_or(|k| k == "root");
+    let has_previous = v.get("previous").is_some_and(|p| !p.is_null());
+    let finalized = v
+        .get("finalized")
+        .and_then(|f| f.as_bool())
+        .unwrap_or(false);
+    let is = |field: &str, want: Address| {
+        v[field].as_str().and_then(|a| a.parse::<Address>().ok()) == Some(want)
+    };
+    if !(root_kind && has_previous) || finalized || !is("safe", safe) || !is("module", module) {
+        return None;
+    }
+    v["root"].as_str()?.parse::<B256>().ok()
+}
+
 /// Whether a FIRST setup batch is bound for `machine`: the binding exists and
 /// is not an update from no permissions. An unreadable binding counts as
 /// bound (fail closed), never as absent.

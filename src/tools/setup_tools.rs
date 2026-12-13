@@ -799,8 +799,16 @@ impl Service {
                         let g = self.inner.indexer.lock().unwrap();
                         crate::indexer::event_sync::deploy_block_mismatch(&g, name, m)
                     };
+                    let guardian_move = tokio::time::timeout(
+                        left(),
+                        crate::guardian_move::read_status(settings, providers, name),
+                    )
+                    .await
+                    .ok()
+                    .flatten();
                     MachineHealth {
                     gas_status,
+                    guardian_move,
                     name: name.clone(),
                     chain: m.chain.clone(),
                     rpc_configured: settings.rpc_urls.contains_key(&m.chain),
@@ -996,6 +1004,13 @@ impl Service {
                 "heartbeat_stale_after_s": crate::reliability::HEARTBEAT_STALE_S,
                 "heartbeats": heartbeats,
                 "loss_check": loss_check,
+                // Each HyperEVM Safe's Hyperliquid account as the watchdog last read
+                // it: realized losses in the loss window (counted toward the loss limit
+                // when the Safe keeps its accounts in USDC), open positions and the
+                // unrealized loss (shown only).
+                "hyperliquid_watch": crate::watchdog_runtime::load(&self.state_dir())
+                    .map(|c| c.hyperliquid_report())
+                    .unwrap_or_default(),
                 // How long the background network check has not been able to compare (empty
                 // when it always could).
                 "network_check_unconfirmed": network_check_unconfirmed_report(
@@ -1113,6 +1128,9 @@ impl Service {
                 blocking.push(entry);
             }
         }
+        // DIA-3417: orders on a Safe's Hyperliquid account that Orbit didn't send.
+        let (hl_blocking, hyperliquid) = crate::hl_monitor::health(&settings.state_dir());
+        blocking.extend(hl_blocking);
         let gaps: Vec<PastActivityGap> = machines
             .iter_mut()
             .filter_map(|m| m.past_activity_gap.take())
@@ -1160,6 +1178,7 @@ impl Service {
             } else {
                 "read-only".into()
             },
+            paths: crate::settings::ResolvedPaths::of(&settings),
             blocking,
             execution_paused,
             config: self.config_health(),
@@ -1184,6 +1203,7 @@ impl Service {
             #[cfg(not(feature = "write"))]
             renewal: None,
             rules_advisories,
+            hyperliquid,
         };
         Ok(CallToolResult::success(vec![Content::text(json_pretty(
             &resp,

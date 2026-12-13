@@ -1,19 +1,52 @@
 import {Address} from '../wizard/Address';
 import {chainName} from './ChainIcon';
 import {useEffect,useRef,useState} from 'react';
-import {consoleCall} from '../api';
+import {consoleCall,hyperliquidNoticeSeen,hyperliquidResume,hyperliquidSelfTrading} from '../api';
 import {Trouble} from '../wizard/Trouble';
 
 /** Who signs Hyperliquid account actions for this Safe. State comes from the backend, which reads it only from Hyperliquid's extraAgents list. */
 export type SignerState='unavailable'|'not_registered'|'registering'|'approved_waiting'|'registered'|'expired'|'stopped'|'read_failed';
 export interface SignerBatch {safe_tx_hash:string;nonce:number;signers:{address:string;name:string}[];items:string[];calls:string[];tx_builder_json:string;simulation:string;created_at_ms:number}
 export interface SignerStatus {
- route:string;safe:string;safe_address:string;chain:string;chain_id:number|null;route_available:boolean;safe_url:string|null;import_hint:string;default_name:string;consent_second_line:string;
+ route:string;safe:string;safe_address:string;chain:string;chain_id:number|null;route_available:boolean;safe_url:string|null;import_hint?:string;default_name:string;consent_second_line:string;
  owners?:string[];threshold?:number;
  hyperliquid?:{source:'fresh'|'unavailable';observed_at_ms?:number;reason?:string;agents:{address:string;name:string;valid_until_ms?:number|null}[]};
  deregistered?:string[];batch?:SignerBatch|null;batch_status?:string;execution?:unknown;
  state:SignerState;signers:{address:string;name:string;owner:boolean;state:string}[];summary:string;
  prepared?:boolean;message?:string;consent_line?:string[];
+ order_check?:OrderCheck;
+ /** DIA-3417 (Q6): Orbit's main key is still the wallet's Hyperliquid signer; one approval switches it. */
+ orbit_signer?:string|null;switch?:{line:string;note?:string};switch_prepared?:string;switch_partial?:string;
+}
+/** DIA-3417: orders on the wallet's Hyperliquid account that Orbit didn't send (words from Orbit). */
+export interface OrderCheck {
+ alert?:{title:string;detail:string;count:number;orders?:string[]}|null;
+ notice?:{title:string;detail:string;count:number}|null;
+ cant_check?:string|null;stopped:boolean;self_trading:boolean;self_trading_words:string;
+}
+/** The order check's part of the panel: the alert with "I placed these", a stopped key with "Let Orbit use it again", the notice with "Got it", and "I also trade this account myself". */
+export function OrderCheckPart({safe,check,onDone}:{safe:string;check:OrderCheck;onDone:()=>void}) {
+ const [busy,setBusy]=useState(false);
+ const [said,setSaid]=useState<string|null>(null);
+ const [error,setError]=useState<string|null>(null);
+ const run=async(call:()=>Promise<{sentence:string}>)=>{setBusy(true);setError(null);try{const r=await call();setSaid(r.sentence);onDone();}catch(e){setError(e instanceof Error?e.message:String(e));}finally{setBusy(false);}};
+ return <div data-order-check>
+  {check.alert&&<div className="wz-stop" role="alert" data-order-alert>
+   <h4>{check.alert.title}</h4><p>{check.alert.detail}</p>
+   {check.alert.orders&&check.alert.orders.length>0&&<ul data-order-list>{check.alert.orders.map((line,i)=><li key={i}>{line}</li>)}</ul>}
+   <button type="button" className="wz-primary" disabled={busy} onClick={()=>void run(()=>hyperliquidResume(safe))}>I placed these</button>
+  </div>}
+  {!check.alert&&check.stopped&&<button type="button" className="wz-ghost" disabled={busy} onClick={()=>void run(()=>hyperliquidResume(safe))}>Let Orbit use it again</button>}
+  {check.notice&&<div data-order-notice>
+   <h4>{check.notice.title}</h4><p>{check.notice.detail}</p>
+   <button type="button" className="wz-ghost" disabled={busy} onClick={()=>void run(()=>hyperliquidNoticeSeen(safe))}>Got it</button>
+  </div>}
+  {check.cant_check&&<p className="op-caption">{check.cant_check}</p>}
+  <label className="console-context" data-self-trading><input type="checkbox" checked={check.self_trading} disabled={busy} onChange={e=>{const on=e.target.checked;void run(()=>hyperliquidSelfTrading(safe,on));}}/> I also trade this account myself</label>
+  <p className="op-caption">{check.self_trading_words}</p>
+  {said&&<p role="status">{said}</p>}
+  {error&&<p role="alert">{error}</p>}
+ </div>;
 }
 // Must equal DEFAULT_NAME in src/owner/hyperliquid_signer.rs. It is 14 characters so the `-2`, `-3` suffixes still fit inside HyperCore's 16.
 export const DEFAULT_SIGNER_NAME='dialectic-safe';
@@ -80,8 +113,15 @@ export function HyperliquidSigner({safe,safeAddress,chainId,chainLabel,connected
   {trouble&&<Trouble sentence={trouble.sentence} primary={trouble.primary==='picker'?{label:'Back to picker',onClick:()=>{retry();setPhase('pick');}}:trouble.primary==='retry'?{label:'Try again',onClick:retry}:trouble.primary==='check'?{label:'Check again',onClick:()=>{retry();void read();}}:{label:'Back',onClick:()=>{retry();setPhase('pick');}}}/>}
   {status&&phase==='status'&&!trouble&&<>
    <p role="status" data-signer-summary>{status.summary}</p>
+   {status.order_check&&<OrderCheckPart safe={safe} check={status.order_check} onDone={()=>void read()}/>}
    {(status.state==='not_registered'||status.state==='expired')&&<button type="button" className="wz-primary" disabled={busy} onClick={()=>{setSelected([]);setPhase('pick');}}>Register a signer</button>}
+   {status.switch&&status.orbit_signer&&status.state!=='registering'&&<div data-signer-switch>
+    <p>{status.switch.line}</p>
+    <button type="button" className="wz-ghost" disabled={busy} onClick={()=>void prepare([status.orbit_signer!])}>Switch to a separate key</button>
+   </div>}
    {status.state==='registering'&&status.batch&&<>
+    {status.switch_prepared&&<p data-switch-prepared>{status.switch_prepared}</p>}
+    {status.switch_partial&&<p role="alert" data-switch-partial>{status.switch_partial}</p>}
     <ol className="op-caption">{status.batch.items.map(item=><li key={item}>{item}</li>)}</ol>
     <p className="op-caption">{status.import_hint} Batch reference <code>{status.batch.safe_tx_hash}</code> · {status.batch.simulation}</p>
     <button type="button" className={downloaded===status.batch.safe_tx_hash?'wz-ghost':'wz-primary'} disabled={busy} onClick={()=>download(status.batch!)}>{downloaded===status.batch.safe_tx_hash?'Download batch again':'Download batch'}</button>

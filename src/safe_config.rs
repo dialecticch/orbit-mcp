@@ -473,7 +473,63 @@ pub fn rewrite_module(
         ));
     }
     entry.insert("module", toml_edit::value(new.to_checksum(None)));
-    let out = doc.to_string();
+    persist_edit(path, &raw, &doc.to_string())
+}
+
+/// DIA-3421: set or clear `[safes.<machine>].guardian_address`, nothing else touched, with the same
+/// staged write and unique backup as [`rewrite_module`]. `expected` is the declared address the
+/// caller read (`None`: none declared); the write refuses when the file says otherwise, so a change
+/// made in between is never overwritten. `new = None` removes the declaration (the guardian on this
+/// computer). Returns the backup path.
+pub fn set_guardian_address(
+    path: &std::path::Path,
+    machine: &str,
+    expected: Option<alloy::primitives::Address>,
+    new: Option<alloy::primitives::Address>,
+) -> std::io::Result<String> {
+    let raw = std::fs::read_to_string(path)?;
+    let mut doc = raw
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| std::io::Error::other("Existing Safe configuration is invalid"))?;
+    let entry = doc
+        .get_mut("safes")
+        .and_then(|s| s.as_table_like_mut())
+        .and_then(|s| s.get_mut(machine))
+        .and_then(|m| m.as_table_like_mut())
+        .ok_or_else(|| std::io::Error::other("This Safe is not in the configuration"))?;
+    let current = match entry.get("guardian_address") {
+        None => None,
+        Some(v) => Some(
+            v.as_str()
+                .and_then(|v| v.parse::<alloy::primitives::Address>().ok())
+                .ok_or_else(|| {
+                    std::io::Error::other("Configuration changed; retry with current settings")
+                })?,
+        ),
+    }
+    .filter(|a| !a.is_zero());
+    if current != expected.filter(|a| !a.is_zero()) {
+        return Err(std::io::Error::other(
+            "Configuration changed; retry with current settings",
+        ));
+    }
+    match new {
+        Some(address) => {
+            entry.insert(
+                "guardian_address",
+                toml_edit::value(address.to_checksum(None)),
+            );
+        }
+        None => {
+            entry.remove("guardian_address");
+        }
+    }
+    persist_edit(path, &raw, &doc.to_string())
+}
+
+/// Write `out` over `path` (still holding `raw`) through a staged file, after a unique backup of
+/// `raw`. Refuses when `out` is not valid TOML or the file changed since it was read.
+fn persist_edit(path: &std::path::Path, raw: &str, out: &str) -> std::io::Result<String> {
     out.parse::<toml::Value>()
         .map_err(|_| std::io::Error::other("Updated Safe configuration is invalid"))?;
     use std::io::Write;
@@ -811,5 +867,41 @@ mod rewrite_module_tests {
         assert!(rewrite_module(&p, "base-safe", old, new).is_err());
         assert_eq!(std::fs::read_to_string(&p).unwrap(), after);
         assert!(rewrite_module(&p, "nope", new, old).is_err());
+    }
+
+    /// DIA-3421: the guardian line is set, replaced and removed in its own Safe only; a stale
+    /// expectation refuses and changes nothing; every write keeps a backup.
+    #[test]
+    fn the_guardian_line_changes_in_its_own_safe_only() {
+        use super::set_guardian_address;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        let body = "# keep me\n[safes.north]\nchain = \"base\"\nsafe = \"0x00000000000000000000000000000000000000a1\"\n\n[safes.south]\nchain = \"base\"\n";
+        std::fs::write(&p, body).unwrap();
+        let g = Address::repeat_byte(0x42);
+        let read = || toml::from_str::<toml::Value>(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let backup = set_guardian_address(&p, "north", None, Some(g)).unwrap();
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), body);
+        assert_eq!(
+            read()["safes"]["north"]["guardian_address"]
+                .as_str()
+                .unwrap(),
+            g.to_checksum(None)
+        );
+        assert!(read()["safes"]["south"].get("guardian_address").is_none());
+        assert!(
+            std::fs::read_to_string(&p)
+                .unwrap()
+                .starts_with("# keep me\n")
+        );
+        // Stale: the file declares `g`, the caller expected none.
+        let before = std::fs::read_to_string(&p).unwrap();
+        assert!(set_guardian_address(&p, "north", None, Some(Address::repeat_byte(7))).is_err());
+        assert!(set_guardian_address(&p, "west", None, Some(g)).is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), before);
+        // Back to this computer: the line goes, the rest stays.
+        set_guardian_address(&p, "north", Some(g), None).unwrap();
+        assert!(read()["safes"]["north"].get("guardian_address").is_none());
+        assert_eq!(read()["safes"]["north"]["chain"].as_str().unwrap(), "base");
     }
 }

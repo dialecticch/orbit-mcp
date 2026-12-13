@@ -724,14 +724,11 @@ impl Settings {
     }
 
     pub fn default_path() -> PathBuf {
-        let xdg = std::env::var("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .ok()
-            .unwrap_or_else(|| {
-                dirs::home_dir()
-                    .unwrap_or_else(|| PathBuf::from("."))
-                    .join(".config")
-            });
+        let xdg = xdg_config_home().unwrap_or_else(|| {
+            dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".config")
+        });
         let new = xdg.join("orbit").join("config.toml");
         if new.exists() {
             return new;
@@ -1178,6 +1175,51 @@ pub fn state_dir() -> PathBuf {
     }
 }
 
+/// The env var that relocates the config folder.
+pub const XDG_CONFIG_HOME_ENV: &str = "XDG_CONFIG_HOME";
+
+/// `XDG_CONFIG_HOME` when it names an absolute folder. The XDG spec says an empty or relative value is
+/// ignored; honouring one would load a config from whatever the current directory happens to be.
+fn xdg_config_home() -> Option<PathBuf> {
+    absolute_xdg(std::env::var_os(XDG_CONFIG_HOME_ENV))
+}
+
+fn absolute_xdg(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value.map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
+/// Where this Orbit's state folder (keys included) and its config file resolved to, and which
+/// environment variable chose each. Whoever writes the host entry that starts Orbit controls these, so
+/// the answer is logged at startup and reported by `health_check` instead of being applied silently.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ResolvedPaths {
+    pub state_dir: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_dir_set_by: Option<&'static str>,
+    pub config: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_set_by: Option<&'static str>,
+}
+
+impl ResolvedPaths {
+    pub fn of(settings: &Settings) -> Self {
+        let state_env = std::env::var(STATE_DIR_ENV).is_ok_and(|v| !v.trim().is_empty());
+        let config = settings.config_path();
+        Self {
+            state_dir: settings.state_dir(),
+            state_dir_set_by: (settings.state_dir.is_none() && state_env).then_some(STATE_DIR_ENV),
+            config_set_by: (xdg_config_home().is_some() && config == Settings::default_path())
+                .then_some(XDG_CONFIG_HOME_ENV),
+            config,
+        }
+    }
+
+    /// True when an environment variable moved either location.
+    pub fn redirected(&self) -> bool {
+        self.state_dir_set_by.is_some() || self.config_set_by.is_some()
+    }
+}
+
 /// What a state directory with an Orbit setup in it has. A folder with none of these means "no setup found here".
 pub const SETUP_MARKERS: &[&str] = &["quick-setup", "packages", "keystore", "mandates"];
 
@@ -1216,6 +1258,39 @@ pub fn guardian_address_for(cfg: &MachineConfig, state_dir: &Path) -> Option<Gua
         address,
         source: GuardianSource::Keystore,
     })
+}
+
+/// DIA-3421: where a Safe's guardian key lives, as the owner reads it. On this computer by default
+/// (owner decision, 11 Dec); on another device only when the config declares an address Orbit's own
+/// guardian keystore does not hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardianKept {
+    ThisComputer,
+    AnotherDevice,
+}
+
+impl GuardianKept {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ThisComputer => "this_computer",
+            Self::AnotherDevice => "another_device",
+        }
+    }
+}
+
+/// Where `cfg`'s guardian is kept, or `None` when it has no guardian at all. A declared address that
+/// is the local guardian keystore's own is still this computer.
+pub fn guardian_kept(cfg: &MachineConfig, state_dir: &Path) -> Option<GuardianKept> {
+    let g = guardian_address_for(cfg, state_dir)?;
+    let local = keystore_recorded_address(&guardian_keystore_path(state_dir));
+    Some(
+        if g.source == GuardianSource::Keystore || local == Some(g.address) {
+            GuardianKept::ThisComputer
+        } else {
+            GuardianKept::AnotherDevice
+        },
+    )
 }
 
 /// A resolved guardian address, carrying where it came from: "the address in your config" and "the
@@ -1590,6 +1665,20 @@ mod state_dir_isolation {
         assert_ne!(d, home);
     }
 
+    /// An empty or relative `XDG_CONFIG_HOME` would load a config from the current directory. The XDG
+    /// spec says to ignore both.
+    #[test]
+    fn only_an_absolute_xdg_config_home_is_obeyed() {
+        for ignored in ["", "relative/xdg", "./xdg"] {
+            assert_eq!(absolute_xdg(Some(ignored.into())), None, "{ignored:?}");
+        }
+        assert_eq!(absolute_xdg(None), None);
+        assert_eq!(
+            absolute_xdg(Some("/abs/xdg".into())),
+            Some(PathBuf::from("/abs/xdg"))
+        );
+    }
+
     /// An empty value is not a path: it would otherwise relocate state to the current directory.
     #[test]
     fn an_empty_override_is_ignored_not_obeyed() {
@@ -1894,6 +1983,37 @@ retries = 7
         )
         .unwrap();
         assert!(guardian_address_for(&cfg, dir.path()).is_none());
+    }
+
+    /// DIA-3421: the guardian is on this computer when Orbit holds its key, declared or not; on
+    /// another device only when the declared address is not the local keystore's.
+    #[test]
+    fn where_the_guardian_is_kept_follows_who_holds_its_key() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg: MachineConfig = serde_json::from_value(serde_json::json!({"chain":"base","safe":Address::repeat_byte(1),"module":Address::repeat_byte(2)})).unwrap();
+        assert_eq!(guardian_kept(&cfg, dir.path()), None);
+        let key = guardian_keystore_path(dir.path());
+        std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+        std::fs::write(
+            &key,
+            serde_json::json!({"address":Address::repeat_byte(3)}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            guardian_kept(&cfg, dir.path()),
+            Some(GuardianKept::ThisComputer)
+        );
+        cfg.guardian_address = Some(Address::repeat_byte(3));
+        assert_eq!(
+            guardian_kept(&cfg, dir.path()),
+            Some(GuardianKept::ThisComputer)
+        );
+        cfg.guardian_address = Some(Address::repeat_byte(4));
+        assert_eq!(
+            guardian_kept(&cfg, dir.path()),
+            Some(GuardianKept::AnotherDevice)
+        );
     }
     use super::*;
 

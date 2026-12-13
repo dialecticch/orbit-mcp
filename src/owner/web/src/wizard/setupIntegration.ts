@@ -46,6 +46,8 @@ export interface SetupEffectReview {
  calls:{to:string;sig:string;args:string[];summary:string;protocol?:string}[];
  permissions:{position_id:string;description:string;instruction_key:string;source:string;vars:Record<string,string>}[]|null;
  operator:string|null;guardian:string|null;
+ /** Where the protection wallet is kept: this computer by default. Older saved reviews lack it. */
+ guardian_kept?:'this_computer'|'another_device'|null;
  /** The Orbit module this batch configures Older saved reviews lack it: then no call on it gets a friendly label. */
  module?:string|null;
 }

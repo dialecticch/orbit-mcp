@@ -16,6 +16,9 @@
 
 #![cfg(feature = "write")]
 
+#[path = "support/owner_sign.rs"]
+mod owner_sign;
+
 use std::path::{Path, PathBuf};
 
 use alloy::primitives::{Address, U256};
@@ -382,14 +385,31 @@ async fn approve_on_page(w: &Walk, plan: &serde_json::Value) -> serde_json::Valu
         }
     } else {
         let token = std::fs::read_to_string(w.state.join("owner-token")).unwrap();
-        let r = reqwest::Client::new()
+        let client = reqwest::Client::new();
+        let body = serde_json::json!({"digest": plan["digest"]}).to_string();
+        // DIA-3418: the owner confirms with their wallet on the page.
+        let key: alloy::signers::local::PrivateKeySigner = OWNER_KEY.parse().unwrap();
+        let mut req = client
             .post(format!("{base}{}", orbit_mcp::owner::FUNDING_PLAN_APPROVE))
             .bearer_auth(token.trim())
             .header("origin", &base)
-            .json(&serde_json::json!({"digest": plan["digest"]}))
-            .send()
-            .await
-            .unwrap();
+            .header("content-type", "application/json")
+            .body(body.clone());
+        match owner_sign::header_signed_by(
+            &client,
+            &base,
+            &token,
+            orbit_mcp::owner::FUNDING_PLAN_APPROVE,
+            &body,
+            &key,
+        )
+        .await
+        {
+            Ok(proof) => req = req.header(owner_sign::HEADER, proof),
+            Err(v) if v["code"] == "owner_signature_not_needed" => {}
+            Err(v) => panic!("the owner's question was refused: {v}"),
+        }
+        let r = req.send().await.unwrap();
         assert!(
             r.status().is_success(),
             "{}",

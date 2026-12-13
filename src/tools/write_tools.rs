@@ -27,6 +27,33 @@ pub struct AcknowledgeRecoveryArgs {
     pub saved_by_user: bool,
 }
 
+/// DIA-3421 / DIA-3547: where a Safe's guardian is kept.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigureGuardianArgs {
+    /// The Safe whose guardian moves. Omit for the default.
+    #[serde(rename = "safe", default)]
+    pub machine: Option<String>,
+    /// Keep it on another device: that wallet's address, as the user gave it from that device.
+    /// Never invented. Omit with this_computer=true.
+    #[serde(default)]
+    #[schemars(with = "Option<crate::tools::arg_schema::EvmAddress>")]
+    pub guardian_address: Option<alloy::primitives::Address>,
+    /// true: keep it on this computer again (the default place). Omit with guardian_address.
+    #[serde(default)]
+    pub this_computer: Option<bool>,
+    /// Once a Safe is set up, moving the guardian needs the owner's signature: the first call
+    /// answers needs_owner_signature with signing_link and this one-time reference.
+    #[serde(default)]
+    pub confirm: Option<String>,
+    /// The signature the owner pasted back from the signing page.
+    #[serde(default)]
+    pub signature: Option<String>,
+    /// Only when the Safe is owned by a contract wallet: its address.
+    #[serde(default)]
+    pub signer_address: Option<String>,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SetSafeApiKeyArgs {
@@ -40,6 +67,17 @@ pub struct SetSafeApiKeyArgs {
     /// in the owner page's settings). Pass api_key as "" with it.
     #[serde(default)]
     pub remove: Option<bool>,
+    /// Once a Safe is set up, removing the key or changing the origin needs the
+    /// owner's signature: the first call answers needs_owner_signature with
+    /// signing_link and this one-time reference.
+    #[serde(default)]
+    pub confirm: Option<String>,
+    /// The signature the owner pasted back from the signing page.
+    #[serde(default)]
+    pub signature: Option<String>,
+    /// Only when the Safe is owned by a contract wallet: its address.
+    #[serde(default)]
+    pub signer_address: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1022,8 +1060,93 @@ impl Service {
             crate::tools::json_pretty(&crate::recovery::status(&state)),
         )]))
     }
+    /// F2: removing the Safe service key or changing its origin is the owner's step once a Safe was
+    /// set up here (the same step the owner page asks for). `None`: go ahead.
+    async fn safe_service_owner_gate(
+        &self,
+        args: &SetSafeApiKeyArgs,
+        change: serde_json::Value,
+    ) -> Result<Option<CallToolResult>, McpError> {
+        let settings = self.settings();
+        if !crate::owner::owner_signed::safe_was_set_up(&settings) {
+            return Ok(None);
+        }
+        let Some(ask) = crate::tools::owner_page_steps::safe_service_change_ask(
+            &settings,
+            change,
+            "set_safe_api_key with the same arguments plus confirm and signature",
+        ) else {
+            return Err(McpError::invalid_params(
+                "Invalid Safe service origin. Nothing was saved.",
+                Some(serde_json::json!({"code": "invalid_origin"})),
+            ));
+        };
+        let answer = super::owner_chat_steps::OwnerAnswer {
+            confirm: args.confirm.as_deref(),
+            signature: args.signature.as_deref(),
+            signer_address: args.signer_address.as_deref(),
+        };
+        self.owner_signed_gate("set_safe_api_key", &ask, &answer)
+            .await
+    }
+
     #[tool(
-        description = "LOCAL-STATE WRITE. Store the user's Safe transaction-service API key, given in chat. Treat it like an RPC URL, not like a private key: it is rotatable, it authorises nothing by itself, every action still needs the user's approval in the Safe, and setup works without one. Use it when the Safe service rate-limits the proposer step and the user chooses a key over owner export. Never ask for it unprompted, never repeat it back, and never put it in a summary — this tool returns the configuration WITHOUT the key. A free key comes from developer.safe.global; keys on one account share a quota, so a second key does not reset an exhausted one. Pass api_key. To remove a saved key when the user asks, pass remove=true with api_key \"\"."
+        description = "LOCAL CONFIG WRITE. Where a Safe's guardian (the key that can only pause the agent; the owner page calls it the protection wallet) is kept. By default it is on this computer, created with the operator, and nothing needs calling. Only when the user chooses to keep it on another device: pass guardian_address with the address they give you from that device (never invent one); Orbit records it for that Safe and keeps no key for it, and the watchdog must run on that device. this_computer=true moves it back (creating the key here if none exists). Refuses the zero address, the Safe itself and any wallet Orbit uses or keeps here. Once the Safe's module exists, a move puts one Safe change in Pending changes (add the new guardian, remove the old one) and is in effect only after the owner approves it in the Safe app: read guardian_move in get_onboarding_status. Once a Safe is set up this is the owner's step: the first call answers status needs_owner_signature with signing_link and confirm; paste the link complete, and only when the owner pastes a signature back call again with the same arguments plus confirm and signature. Settings reload by themselves; follow next."
+    )]
+    pub(crate) async fn configure_guardian(
+        &self,
+        Parameters(args): Parameters<ConfigureGuardianArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        use super::guardian_location::GuardianMove;
+        let (machine, source) = self.resolve_machine(args.machine.clone())?;
+        self.machine_cfg(&machine)?;
+        let to = match (args.guardian_address, args.this_computer) {
+            (Some(address), None | Some(false)) => GuardianMove::AnotherDevice(address),
+            (None, Some(true)) => GuardianMove::ThisComputer,
+            _ => {
+                return Err(McpError::invalid_params(
+                    "Pass guardian_address (another device) or this_computer=true, not both and not neither. Nothing was saved.",
+                    Some(serde_json::json!({"code": "conflicting_request"})),
+                ));
+            }
+        };
+        let refusal = super::owner_chat_steps::refusal;
+        let checked = self.check_guardian_move(&machine, to).map_err(refusal)?;
+        let set_up = crate::owner::owner_signed::safe_was_set_up(&self.settings());
+        // What the signature decision rests on; move_guardian checks it again under its lock.
+        let approval = match (set_up, checked.changes) {
+            (false, _) => super::guardian_location::Approval::NoOwnerYet,
+            (true, false) => super::guardian_location::Approval::NoChange,
+            (true, true) => super::guardian_location::Approval::Signed {
+                declared_now: checked.declared_now,
+            },
+        };
+        if checked.changes && set_up {
+            let ask =
+                super::guardian_location::guardian_location_ask(&machine, checked.declared_now, to);
+            let answer = super::owner_chat_steps::OwnerAnswer {
+                confirm: args.confirm.as_deref(),
+                signature: args.signature.as_deref(),
+                signer_address: args.signer_address.as_deref(),
+            };
+            if let Some(asked) = self
+                .owner_signed_gate("configure_guardian", &ask, &answer)
+                .await?
+            {
+                return Ok(asked);
+            }
+        }
+        let done = self
+            .move_guardian(&machine, to, approval)
+            .await
+            .map_err(refusal)?;
+        Ok(CallToolResult::success(vec![Content::text(Self::stamped(
+            &done, &machine, source,
+        ))]))
+    }
+
+    #[tool(
+        description = "LOCAL-STATE WRITE. Store the user's Safe transaction-service API key, given in chat. Treat it like an RPC URL, not like a private key: it is rotatable, it authorises nothing by itself, every action still needs the user's approval in the Safe, and setup works without one. Use it when the Safe service rate-limits the proposer step and the user chooses a key over owner export. Never ask for it unprompted, never repeat it back, and never put it in a summary — this tool returns the configuration WITHOUT the key. A free key comes from developer.safe.global; keys on one account share a quota, so a second key does not reset an exhausted one. Pass api_key. To remove a saved key when the user asks, pass remove=true with api_key \"\". Once a Safe is set up, removing the key or changing origin is the owner's step: the first call answers status needs_owner_signature with signing_link and confirm; paste the link complete, and only when the owner pastes a signature back call again with the same arguments plus confirm and signature. A key for the service already in use needs no signature."
     )]
     pub(crate) async fn set_safe_api_key(
         &self,
@@ -1059,6 +1182,13 @@ impl Service {
             }
             let current = crate::onboard::service_credentials::overview(&state)
                 .map_err(|e| McpError::invalid_params(crate::redact::scrub(e), None))?;
+            if let Some(asked) = self
+                .safe_service_owner_gate(&args, serde_json::json!({"remove": true}))
+                .await?
+            {
+                audit("remove", Some("needs_owner_signature"));
+                return Ok(asked);
+            }
             let saved = crate::onboard::service_credentials::save(
                 &state,
                 crate::onboard::service_credentials::Edit::Remove {
@@ -1089,12 +1219,26 @@ impl Service {
         let current = crate::onboard::service_credentials::overview(&state)
             .map_err(|e| McpError::invalid_params(crate::redact::scrub(e), None))?;
         // The revision is Orbit's own: it catches a concurrent edit and is not asked of an agent.
+        let in_use = current
+            .origin
+            .clone()
+            .unwrap_or_else(|| "https://api.safe.global".into());
         let origin = args
             .origin
+            .as_deref()
             .map(|o| o.trim().to_owned())
             .filter(|o| !o.is_empty())
-            .or_else(|| current.origin.clone())
-            .unwrap_or_else(|| "https://api.safe.global".into());
+            .unwrap_or_else(|| in_use.clone());
+        // A key for the Safe service already in use stays on the owner's word; pointing Orbit at
+        // another service is the owner's own step once a Safe is set up.
+        if origin.trim_end_matches('/') != in_use.trim_end_matches('/')
+            && let Some(asked) = self
+                .safe_service_owner_gate(&args, serde_json::json!({"origin": origin}))
+                .await?
+        {
+            audit("set", Some("needs_owner_signature"));
+            return Ok(asked);
+        }
         let saved = crate::onboard::service_credentials::save(
             &state,
             crate::onboard::service_credentials::Edit::Set {
@@ -1647,7 +1791,11 @@ impl Service {
         // to sign are refused here, before anything is stored.
         let message_to_sign = crate::policy::global::parse_global(&mandate_toml)
             .map_err(|e| e.to_string())
-            .and_then(|stored| crate::owner::global_limits_message(&stored, &mandate_toml))
+            .and_then(|stored| {
+                let ctx = self.pipeline();
+                let cx = crate::owner::LimitsTextCx::of(&ctx);
+                crate::owner::global_limits_message_with(&stored, &mandate_toml, &cx.shown(&stored))
+            })
             .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?;
 
         let mut review_record = serde_json::to_value(&values)
@@ -3326,9 +3474,9 @@ impl Service {
     }
 
     #[tool(
-        description = "REVIEW PROTOCOL. Records the user's decision on the pending review item named by `pending_id` (pc_…, from get_confirmation or the proposing call). outcome=approved is accepted only for an action inside the limits the owner signed, one at a time per Safe, and runs after the review window the owner signed (immediately when the mandate has none), unless the owner rejects it on the owner page first; anything else is refused and the owner approves on the owner page. outcome=objected cancels. ALL attestation fields are MANDATORY and stored verbatim in the immutable audit ledger: user_message_quote must be the user's GENUINE, QUOTED reply from your conversation (never fabricated, paraphrased-as-quote, or inferred — if uncertain what the user meant, ask again instead of interpreting), channel names where the reply happened, timestamp is when it happened. Veto-window items execute automatically at their deadline without this call; use it to record an early approval or an objection."
+        description = "REVIEW PROTOCOL. Records the user's reply to the pending review item named by `pending_id` (pc_…, from get_confirmation or the proposing call). outcome=objected cancels it at once. outcome=approved does NOT approve: your quote is not proof the owner said yes, so it is recorded as a request, the item stays pending, and the answer (status awaiting_owner_confirmation) carries a signing_link and confirm reference for the owner's wallet signature; paste the link, and only when the owner pastes a signature back call owner_signed_step with step approve_review. The owner can also approve on the owner page (Needs you, Approve). ALL attestation fields are MANDATORY and stored verbatim in the immutable audit ledger: user_message_quote must be the user's GENUINE, QUOTED reply from your conversation (never fabricated, paraphrased-as-quote, or inferred — if uncertain what the user meant, ask again instead of interpreting), channel names where the reply happened, timestamp is when it happened. Veto-window items execute automatically at their deadline without this call."
     )]
-    async fn record_review_outcome(
+    pub(crate) async fn record_review_outcome(
         &self,
         Parameters(args): Parameters<RecordReviewOutcomeArgs>,
     ) -> Result<CallToolResult, McpError> {
@@ -3442,32 +3590,51 @@ impl Service {
             )]));
         }
 
-        // Approved leads to guarded: only inside the signed limits, one per Safe, after
-        // the signed review window; recorded `by: agent_chat`.
-        match pipeline::agent_approval::approve_from_chat(
+        // DIA-3422: the agent's quote is a request, never authority. The review stays pending
+        // until the owner confirms it with their wallet's signature; the signing link is asked
+        // for here, so the agent can paste it at once.
+        if let Err(refusal) = pipeline::agent_approval::request(
             ctx,
-            &args.pending_id,
+            &pending,
             pipeline::agent_approval::Attestation {
                 user_message_quote: args.user_message_quote.clone(),
                 channel: args.channel.clone(),
                 timestamp: args.timestamp.clone(),
             },
-        )
-        .await
-        {
-            Ok(v) => Ok(CallToolResult::success(vec![Content::text(v.to_string())])),
-            Err((refusal, err)) => {
-                // A refused approval is logged as refused, with why.
-                pipeline::agent_approval::record_refusal(ctx, &pending, &refusal, err.as_ref());
-                match err {
-                    Some(e) => Err(self.map_exec_error(&pending.machine, e)),
-                    None => Err(McpError::invalid_params(
-                        refusal.sentence(),
-                        Some(serde_json::json!({ "code": refusal.code() })),
-                    )),
-                }
-            }
+            chrono::Utc::now().timestamp(),
+        ) {
+            return Err(McpError::invalid_params(
+                refusal.sentence(),
+                Some(serde_json::json!({ "code": refusal.code() })),
+            ));
         }
+        let mut answer = serde_json::json!({
+            "pending_id": args.pending_id,
+            "recorded": "approval_requested",
+            "status": "awaiting_owner_confirmation",
+            "changed": false,
+            "next": pipeline::agent_approval::OWNER_CONFIRMS,
+        });
+        if let Ok(ask) = Self::chat_review_ask(ctx, &pending)
+            && let Ok((_, message, staged)) = self.stage_owner_signature(&ask).await
+        {
+            let link = crate::signing_page::message_link(&message);
+            answer["owner_sentence"] = serde_json::json!(ask.sentence);
+            answer["message_to_sign"] = serde_json::json!(message);
+            answer["tell_the_user"] =
+                serde_json::json!(crate::signing_page::tell_the_user("approve this", &link));
+            answer["signing_link"] = serde_json::json!(link);
+            answer["paste_rule"] = serde_json::json!(crate::signing_page::PASTE_RULE);
+            answer["confirm"] = serde_json::json!(staged.reference);
+            answer["expires_at"] = serde_json::json!(staged.expires_at);
+            answer["valid_for_s"] = serde_json::json!(crate::chat_confirm::TTL_S);
+            answer["next"] = serde_json::json!(
+                "Nothing runs yet. Relay tell_the_user with signing_link complete, then wait. Only when the owner pastes a signature back, call owner_signed_step with step approve_review, the same pending_id, confirm set to this reference and signature set to what they pasted (signer_address only for a contract wallet). The owner can also approve it on the owner page (Needs you, Approve)."
+            );
+        }
+        Ok(CallToolResult::success(vec![Content::text(
+            answer.to_string(),
+        )]))
     }
 
     #[tool(
@@ -3572,7 +3739,7 @@ impl Service {
         )]))
     }
     #[tool(
-        description = "LOCAL KEY CUSTODY, headless. Create the operator keystore, or a guardian/curator key with role, on this host. Operator creation also creates a missing guardian. Writes encrypted keystores and generated passphrases privately; refuses to overwrite existing keys. Returns public addresses, local file metadata (no key file paths), refresh results and recovery_backup guidance, NEVER secrets. Follow recovery_backup.next: the user may privately retrieve or copy the backup through their terminal, authenticated owner page, or private download, including on a VM. No public recipient ceremony or host capability declaration is required. Creating a file alone is not a saved acknowledgement. Do not read passphrase files or post keys in chat. Setup never waits for the backup (recovery_backup.blocks_setup is false): ask for it once setup is done; call defer_recovery_backup only when the user chooses later. Operator configuration refresh is attempted automatically; report its actual result. Registration rides the onboarding owner batch; this call changes no chain state."
+        description = "LOCAL KEY CUSTODY, headless. Create the operator keystore, or a guardian/curator key with role, on this host. Operator creation also creates a missing guardian on this computer, the default place (answer guardian.kept_on); not when every Safe keeps its guardian on another device (configure_guardian). Writes encrypted keystores and generated passphrases privately; refuses to overwrite existing keys. Returns public addresses, local file metadata (no key file paths), refresh results and recovery_backup guidance, NEVER secrets. Follow recovery_backup.next: the user may privately retrieve or copy the backup through their terminal, authenticated owner page, or private download, including on a VM. No public recipient ceremony or host capability declaration is required. Creating a file alone is not a saved acknowledgement. Do not read passphrase files or post keys in chat. Setup never waits for the backup (recovery_backup.blocks_setup is false): ask for it once setup is done; call defer_recovery_backup only when the user chooses later. Operator configuration refresh is attempted automatically; report its actual result. Registration rides the onboarding owner batch; this call changes no chain state."
     )]
     pub(crate) async fn create_operator_keystore(
         &self,
@@ -3603,9 +3770,12 @@ impl Service {
         let now = chrono::Utc::now().timestamp();
         let p = kw::provision(&ks_dir, role, None, &cfg_path, now)
             .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e.to_string()), None))?;
-        // The operator stop creates the guardian too: addGuardian reads the keystore
-        // address, and without this file the batch omits it.
-        let companion_guardian = if role.name == "operator" {
+        // DIA-3421 (owner decision, 11 Dec): the guardian is kept on this computer by default, so
+        // the operator step creates it too (addGuardian reads the keystore address, and without
+        // this file the batch omits it). Not when every Safe already keeps its guardian on another
+        // device (configure_guardian): then no key for it belongs here.
+        let elsewhere = guardian_kept_elsewhere(&settings);
+        let companion_guardian = if role.name == "operator" && !elsewhere {
             match kw::parse_role(Some("guardian"))
                 .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))
                 .and_then(|g| {
@@ -3716,12 +3886,14 @@ impl Service {
             ),
             "why_you_do_not_have_it": "you are an agent, and this tool does not hand the passphrase to an agent — it is not read on this path, so it is not in this response, this transcript, or anything derived from them. It is in the recovery backup; do not go and read it.",
         });
-        let guardian = companion_guardian.as_ref().map(|g| {
-            serde_json::json!({
-                "address": g.address.to_checksum(None),
-                "note": "addGuardian rides the onboarding batch. Its passphrase is in the \
-                         recovery backup, not in this response.",
-            })
+        let guardian = (role.name == "operator").then(|| {
+            guardian_answer(
+                companion_guardian.as_ref().map(|g| g.address),
+                crate::settings::keystore_recorded_address(
+                    &crate::settings::guardian_keystore_path(&settings.state_dir()),
+                ),
+                elsewhere,
+            )
         });
         Ok(CallToolResult::success(vec![Content::text(
             super::json_pretty(&serde_json::json!({
@@ -3806,8 +3978,12 @@ impl Service {
         }
         // The served message: the same construction the owner page serves and the verify
         // recovers against.
-        let message = crate::owner::message_for_proposal(&proposal)
-            .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?;
+        let ctx = self.pipeline();
+        let message = crate::owner::message_for_proposal_in(
+            &proposal,
+            Some(&crate::owner::LimitsTextCx::of(&ctx)),
+        )
+        .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?;
         let digest = crate::owner::activation::mandate_hash(&message);
         // The document, from the same producer the owner page uses: the `mandate_toml`
         // whose keccak the message above binds. Refused, never presented bare: a
@@ -3975,8 +4151,14 @@ impl Service {
                 None,
             ));
         }
-        let current_message = crate::owner::message_for_proposal(&proposal)
-            .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?;
+        let current_message = {
+            let ctx = self.pipeline();
+            crate::owner::message_for_proposal_in(
+                &proposal,
+                Some(&crate::owner::LimitsTextCx::of(&ctx)),
+            )
+        }
+        .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?;
         let shown = String::from_utf8(presentation.preimage.clone()).unwrap_or_default();
         if current_message != shown {
             return Err(McpError::invalid_params(
@@ -4971,7 +5153,7 @@ impl Service {
         };
         let Some(wallet) = self.signer_state().wallet.clone() else {
             return Err(McpError::invalid_params(
-                "Orbit has no operator signer, and quick setup deploys a Safe with it — create the operator keystore with `create_operator_keystore`, which makes it live in THIS running server immediately (no restart). If you create it another way (`orbit-mcp keystore-create`), call `refresh_state` afterwards and re-run quick setup",
+                "Orbit has no operator signer, and quick setup deploys a Safe with it — create the operator keystore with `create_operator_keystore`, which makes it live in THIS running server immediately (no restart). If the owner creates it in their own terminal instead (`orbit-mcp keystore-create`), call `refresh_state` afterwards and re-run quick setup",
                 None,
             ));
         };
@@ -5143,7 +5325,7 @@ impl Service {
                 })?
         else {
             return Err(McpError::invalid_params(
-                "Orbit has no operator signer, and quick setup registers the operator as the Safe's proposer — create the operator keystore with `create_operator_keystore`, which makes it live in THIS running server immediately (no restart). If you create it another way (`orbit-mcp keystore-create`), call `refresh_state` afterwards and re-run quick setup",
+                "Orbit has no operator signer, and quick setup registers the operator as the Safe's proposer — create the operator keystore with `create_operator_keystore`, which makes it live in THIS running server immediately (no restart). If the owner creates it in their own terminal instead (`orbit-mcp keystore-create`), call `refresh_state` afterwards and re-run quick setup",
                 None,
             ));
         };
@@ -7491,6 +7673,10 @@ mod preparation_failure_tests {
             ("perp_withdrawable_insufficient", false),
             ("core_transfer_ambiguous", false),
             ("core_transfer_unverified", false),
+            (
+                crate::pipeline::core_transfer::CORE_TRANSFER_NOT_TESTED,
+                true,
+            ),
             ("core_hype_missing", false),
             (
                 crate::pipeline::core_transfer::CORE_ACTIVATION_FEE_NEEDED,
@@ -7507,7 +7693,7 @@ mod preparation_failure_tests {
             seen.insert(next);
         }
         // The two unreadable-Core reasons share a step; the rest differ.
-        assert_eq!(seen.len(), 8);
+        assert_eq!(seen.len(), 9);
         // Without a top-up the zero-HYPE step is the owner sentence; with one, the
         // refusal's own step names it.
         let owner = payload("core_hype_missing")["next"]
@@ -8790,6 +8976,47 @@ pub struct AddSwapperMappingArgs {
     /// The swapper id READ OFF THE MODULE (verify_setup / the swap refusal
     /// name it) — never invented.
     pub swapper_id: u16,
+}
+
+/// DIA-3421: every configured Safe keeps its guardian on another device, so the operator step
+/// creates no guardian key here. False with no Safe yet: the default is this computer.
+pub(crate) fn guardian_kept_elsewhere(settings: &crate::settings::Settings) -> bool {
+    let state = settings.state_dir();
+    !settings.machines.is_empty()
+        && settings.machines.values().all(|cfg| {
+            crate::settings::guardian_kept(cfg, &state)
+                == Some(crate::settings::GuardianKept::AnotherDevice)
+        })
+}
+
+/// DIA-3421: the operator answer's `guardian`: where it is kept, stated rather than left as a
+/// side effect. `created` is a key made by this call; `local` the guardian key on this computer.
+pub(crate) fn guardian_answer(
+    created: Option<alloy::primitives::Address>,
+    local: Option<alloy::primitives::Address>,
+    elsewhere: bool,
+) -> serde_json::Value {
+    if elsewhere {
+        return serde_json::json!({
+            "status": "not_created",
+            "kept_on": "another_device",
+            "tell_the_user": "Your protection wallet is kept on your other device, so Orbit made no key for it here.",
+        });
+    }
+    match created.or(local) {
+        Some(address) => serde_json::json!({
+            "status": if created.is_some() { "created" } else { "already_here" },
+            "kept_on": "this_computer",
+            "address": address.to_checksum(None),
+            "tell_the_user": "Your protection wallet is kept on this computer. You can keep it on another device instead in Settings.",
+            "note": "addGuardian rides the onboarding batch. Its passphrase is in the recovery backup, not in this response. Moving it to another device is the owner's choice (configure_guardian); never suggest it as a required step.",
+        }),
+        None => serde_json::json!({
+            "status": "not_created",
+            "kept_on": "this_computer",
+            "note": "The guardian key could not be created here. Call create_operator_keystore with role guardian; setup omits addGuardian until it exists.",
+        }),
+    }
 }
 
 #[cfg(test)]

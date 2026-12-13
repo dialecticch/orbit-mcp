@@ -1,7 +1,7 @@
 import {UtilityButton} from "./UtilityButton";
 import { useEffect, useRef, useState } from "react";
 import { Trouble } from "./Trouble";
-import { copyRecoveryPart, prepareRecovery, recoveryBlob, recoveryStatus, type RecoveryDelivery } from './recoveryDelivery';
+import { copyRecoveryPart, deliveryRoles, prepareRecovery, recoveryBlob, recoveryStatus, type RecoveryDelivery, type RecoveryRoles } from './recoveryDelivery';
 
 /** Whether an unsaved backup still holds setup up. Unread: wait for Orbit.
  *  An older Orbit without the field keeps today's gate; blocks_setup:false asks for it after setup instead. */
@@ -49,7 +49,10 @@ export function RecoveryBackup({ onSaved, afterCreate = false, onLater, settings
   const [error, setError] = useState<string | null>(null);
   const [revision,setRevision]=useState<string|null>(null);
   const [alreadySaved,setAlreadySaved]=useState(false);
+  // The keys kept here; the guardian's copy buttons show only when its key is kept on this computer.
+  const [roles,setRoles]=useState<RecoveryRoles>(null);
   const showStatus=(status:Awaited<ReturnType<typeof recoveryStatus>>)=>{
+    if(status.roles)setRoles(status.roles);
     setRevision(status.delivery_revision);
     setAlreadySaved(status.saved_by_user);
     setMessage(status.reason??(status.delivery_revision&&status.downloaded_unix?`Backup delivered ${new Date(status.downloaded_unix*1000).toLocaleString()}.`:null));
@@ -77,6 +80,8 @@ export function RecoveryBackup({ onSaved, afterCreate = false, onLater, settings
       generation.current++;setRevision(null);setDelivered(false);if(!settings)setAlreadySaved(false);
       const { TOKEN } = await import('../api');
       delivery.current = await prepareRecovery(TOKEN);
+      const held = deliveryRoles(delivery.current);
+      if (held) setRoles(held);
     }
     return delivery.current;
   };
@@ -134,7 +139,7 @@ export function RecoveryBackup({ onSaved, afterCreate = false, onLater, settings
     {canContinue && !alreadySaved && <button type="button" className="wz-ghost" disabled={busy} onClick={() => void download()}>Download again</button>}
     {onLater && !alreadySaved && <p className="wz-small"><button type="button" className="wz-text-link" disabled={busy} onClick={onLater}>I’ll do it later</button></p>}
     <details className="wz-details"><summary>Other ways to save</summary>
-      {(['operator','guardian'] as const).map(role => <section key={role} aria-label={`${role} recovery`}>
+      {(['operator','guardian'] as const).filter(role => role === 'operator' || !roles || roles.includes('guardian')).map(role => <section key={role} aria-label={`${role} recovery`}>
         <h3 className="wz-small">{role === 'operator' ? 'Your agent’s wallet' : 'Protection wallet'}</h3>
         {(['keystore','passphrase'] as const).map(part => <div key={part} className="console-context">
           <span>{part === 'keystore' ? 'Keystore file' : 'Passphrase'}</span>

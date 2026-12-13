@@ -271,6 +271,9 @@ fn resolve(ctx: &PipelineCtx, scope: &Scope, intent: &Intent) -> Result<Meaning>
                 Edit::SetSwapper { id, .. } | Edit::RemoveSwapper { id } => {
                     keys.insert(format!("swapper:{id}"));
                 }
+                Edit::SetGuardian { guardian, .. } => {
+                    keys.insert(format!("guardian:{guardian:x}"));
+                }
             }
             for feed in review
                 .before

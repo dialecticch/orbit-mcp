@@ -557,3 +557,20 @@
 @keyframes wz-quiet-later { from { opacity: 0; } to { opacity: 1; } }
 .wz-quiet-later { animation: wz-quiet-later .2s ease-out .8s both; }
 @media (prefers-reduced-motion: reduce) { .wz-quiet-later { animation: wz-quiet-later 0s linear .8s both; } }
+
+/* DIA-3418: the owner's confirm card. One task, one primary action. Not a modal <dialog>: the wallet
+   connect dialog has to stay usable above it. */
+.owner-sign-scrim {position:fixed;inset:0;z-index:1000;display:grid;place-items:center;padding:24px;background:rgba(28,27,32,.6);}
+.owner-sign {color-scheme:light dark;--bg:light-dark(#f7f7f7,#1c1b20);--fg:light-dark(#26252b,#d9d9d9);--line:light-dark(#d9d9d9,#404042);max-width:480px;width:100%;max-height:calc(100vh - 48px);overflow:auto;padding:32px;border:1px solid var(--line);border-radius:16px;background:var(--bg);color:var(--fg);font:15px/1.5 "Britti Sans",sans-serif;}
+.owner-sign h2 {margin:0 0 12px;font-size:20px;font-weight:500;}
+.owner-sign p {margin:0 0 12px;}
+.owner-sign .owner-sign-sentence {white-space:pre-line;}
+.owner-sign label {display:block;font-size:13px;}
+.owner-sign input {width:100%;min-height:48px;margin:4px 0 12px;padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--bg);color:var(--fg);font-size:16px;}
+.owner-sign .actions {display:flex;flex-wrap:wrap;gap:8px;margin:12px 0;}
+.owner-sign button {min-height:48px;padding:12px 26px;border:1px solid var(--line);border-radius:26px;background:transparent;color:var(--fg);font-weight:500;}
+.owner-sign button.primary {border:0;background:var(--fg);color:var(--bg);}
+.owner-sign button:disabled {opacity:.5;}
+.owner-sign details summary {cursor:pointer;font-size:13px;margin:8px 0;}
+.owner-sign a {color:var(--fg);}
+.owner-sign [role="alert"] {color:light-dark(#bd2020,#ef5252);}

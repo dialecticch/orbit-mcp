@@ -17,7 +17,11 @@ async function send<T>(path: string, init?: RequestInit): Promise<T> {
     headers: {
       ...(init?.headers ?? {}),
       Authorization: `Bearer ${TOKEN}`,
-      ...(init?.body ? { "Content-Type": "application/json" } : {}),
+      // Every POST says JSON, with or without a body: the endpoint refuses any other POST (its
+      // browser guard), so a bodiless button would fail.
+      ...(init?.body || (init?.method ?? "GET").toUpperCase() === "POST"
+        ? { "Content-Type": "application/json" }
+        : {}),
     },
   });
   const text = await res.text();
@@ -643,8 +647,8 @@ export function quickSetupChains(status: OnboardingStatus | null): string[] {
     status?.networks?.find((network) => network.chain === chain)?.quick_setup !== false);
 }
 
-export interface RpcSettingsRow { chain: string; chain_id: number | null; active_endpoints: string[]; saved_endpoints: string[]; activation_pending: boolean; editable: boolean; /** sf-conngate: the saved list was changed outside Orbit; the approved one stays in use. */ not_approved?: boolean; /** From the last health read; null before the first. */ reachable: boolean | null }
-export interface RpcSettingsOverview { revision: string; rows: RpcSettingsRow[]; environment_managed: boolean; /** sf-conngate: one quiet sentence when a row is `not_approved`. */ notice?: string }
+export interface RpcSettingsRow { chain: string; chain_id: number | null; active_endpoints: string[]; saved_endpoints: string[]; activation_pending: boolean; editable: boolean; /** sf-conngate: the saved list was changed outside Orbit; the approved one stays in use. */ not_approved?: boolean; /** F3: no owner signature has shown these connections yet; saving them asks for the wallet. */ awaiting_owner?: boolean; /** From the last health read; null before the first. */ reachable: boolean | null }
+export interface RpcSettingsOverview { revision: string; rows: RpcSettingsRow[]; environment_managed: boolean; /** sf-conngate: one quiet sentence when a row is `not_approved` (or, F3, `awaiting_owner`). */ notice?: string }
 export const getRpcSettings = () => api<RpcSettingsOverview>('/api/settings/rpcs', {cache:'no-store'});
 export interface Observation<T> { status: 'observed' | 'unknown'; value: T | null; reason: string | null }
 export interface RoleWallet { address: string | null; registered: Observation<boolean>; native_balance_wei: Observation<string> }
@@ -657,7 +661,21 @@ export interface SafeSettings {
   queried_delegator:string|null; proposers:DelegatePage; proposer_owner_check:'current_owners_verified'|'owner_membership_unknown';
   /** Whether the wallets shown are the ones Orbit has on record. */
   owners_record?:'confirmed'|'needs_confirmation'|'unknown';
+  /** Where the protection wallet is kept (this computer by default); null when there is none. */
+  guardian_kept?:GuardianKept|null;
+  /** The last protection wallet move and whether the wallet's module has agreed to it; absent without one. */
+  guardian_move?:GuardianMoveStatus;
 }
+export interface GuardianMoveStatus { in_effect:boolean|null; new_guardian:string; old_guardian_still_authorized:boolean|null; tell_the_user:string|null }
+export type GuardianKept='this_computer'|'another_device';
+export type GuardianPlace={kept_on:'this_computer'}|{kept_on:'another_device';guardian_address:string};
+/** Keep the protection wallet on another device, or on this computer again. Once a wallet is set up the
+ *  owner confirms it with their wallet (ownerSign.ts asks, then repeats this request). */
+/** DIA-3417 / DIA-3544: the owner's answers about Orbit's Hyperliquid key. Resuming and turning "I also trade this account myself" on ask for the owner's wallet (the page's signing step); off and "Got it" are one click. */
+export const hyperliquidResume=(machine:string)=>api<{ok:boolean;sentence:string}>(`/api/hyperliquid/${encodeURIComponent(machine)}/resume`,{method:'POST',cache:'no-store',body:'{}'});
+export const hyperliquidSelfTrading=(machine:string,on:boolean)=>api<{ok:boolean;sentence:string}>(`/api/hyperliquid/${encodeURIComponent(machine)}/self-trading`,{method:'POST',cache:'no-store',body:JSON.stringify({on})});
+export const hyperliquidNoticeSeen=(machine:string)=>api<{ok:boolean;sentence:string}>(`/api/hyperliquid/${encodeURIComponent(machine)}/notice-seen`,{method:'POST',cache:'no-store',body:'{}'});
+export const saveGuardianPlace=(machine:string,place:GuardianPlace)=>api<{changed:boolean;kept_on:GuardianKept;tell_the_user:string;safe_change?:{needed:boolean;staged?:boolean}}>(`/api/settings/guardian/${encodeURIComponent(machine)}`,{method:'POST',cache:'no-store',body:JSON.stringify(place)});
 export interface WalletsConfirmation { confirmed:boolean; signature_required?:boolean; message_to_sign?:string; explanation?:string; error?:string }
 /** Confirm the wallets the page shows; a second call carries the signature when asked. */
 export const confirmSafeWallets = (machine:string,owners:string[],threshold:number,signature?:string,signerAddress?:string) => api<WalletsConfirmation>(`/api/settings/safe/${encodeURIComponent(machine)}/wallets/confirm`,{method:'POST',body:JSON.stringify(signature?{owners,threshold,signature,...(signerAddress?{signer_address:signerAddress}:{})}:{owners,threshold})});
@@ -775,7 +793,7 @@ export interface NeedItem {
   /** A change for the owner's Safe app (an on-chain pause or its lift). */
   batch?: { file_name: string; tx_builder_json: unknown; safe_app_url?: string | null } | null;
   /** Where the item's button goes. */
-  open?: "billing" | "wallets" | "connections" | "protection" | "layout" | null;
+  open?: "billing" | "wallets" | "connections" | "protection" | "layout" | "hyperliquid" | null;
   open_safe?: string | null;
   /** Orbit's own record, shown only behind "details". */
   technical?: unknown;
@@ -810,6 +828,11 @@ export const getTimeline = (days = 7, before?: number) =>
 /** Clear a failed attempt that can no longer run. */
 export const clearOperation = (id: string) =>
   api<{ cleared: boolean }>("/api/owner/activity/dismiss", { method: "POST", body: JSON.stringify({ id }) });
+/** Clear the failed attempts one Activity line shows, with one confirmation. */
+export const clearOperations = (ids: string[]) =>
+  ids.length === 1
+    ? clearOperation(ids[0])
+    : api<{ cleared: boolean }>("/api/owner/activity/dismiss", { method: "POST", body: JSON.stringify({ ids }) });
 /** An action review, decided on the page (the same routes the chat's relay uses). */
 export const decideReview = (id: string, decision: "approve" | "reject") =>
   api<Record<string, unknown>>(`/api/confirmations/${encodeURIComponent(id)}/${decision}`, { method: "POST" });
@@ -937,6 +960,8 @@ export interface SetupApprovalQuestion {
   currency_by_safe: string[];
   who_signs: string;
   check_code_parts: SetupApprovalParts;
+  /** The connections this signature approves, for networks it first covers: each entry's address without its path (scheme, host, a port that isn't the default; "(not encrypted)" for plain http/ws to another computer). `not_shown`: networks whose connections didn't fit or couldn't be read; the owner approves them with their wallet later. */
+  connections?: { shown: { network: string; chain_id: number; addresses: string[]; line: string }[]; not_shown: string[] };
   /** The spending plan, in the same shape get_funding_plan answers (wizard/FundingPlanCard's FundingPlan). */
   plan: unknown;
   proposal_id: string;

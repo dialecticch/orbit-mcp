@@ -184,8 +184,9 @@ gate: nothing in the binary refuses a write on it.
 
 ## 5. Signer: keystore + keychain
 
-- The operator key lives in an encrypted keystore
-  (`orbit-mcp keystore-create`). Headless creation stores its generated
+- The operator key lives in an encrypted keystore (`create_operator_keystore`
+  over MCP, or `orbit-mcp keystore-create` in the owner's own terminal; from a
+  shell without a terminal the command refuses). Headless creation stores its generated
   passphrase privately beside the encrypted key; other configured signers may
   use Keychain or an environment source. Orbit's tools never show the
   passphrase. The passphrase file, the macOS Keychain and an environment
@@ -247,8 +248,23 @@ Full reasoning in `docs/mandate.md`; the operational summary:
 | Tier | Held by | Gates | Honest failure mode |
 |---|---|---|---|
 | **Operator key** (keystore) | Orbit's host machine | every module action, *inside* the merkle whitelist + on-chain checks | host compromise = attacker operates the machine within the whitelist (see bleed math below) |
-| **Owner token** (bearer, `~/.orbit/owner-token`) | same machine, readable by any process of the same OS user, the agent included | the owner page: review approvals/objections, loss-breaker reset, recovery backup download (operator and guardian keystores with their passphrases), funding/spending plan approval, network and Safe-service settings, setting a wallet aside | an agent with shell access can read it and take any of these actions. The on-chain limits the owner signed still hold. This tier guards against *misjudgment*, not malice |
-| **Safe-owner EIP-191 signature** | the human's wallet (ideally another device) | mandate ACTIVATION + every Safe transaction (root rotation, operators, feeds, swappers) | the security rail — the host never holds this key |
+| **Owner token** (bearer, `~/.orbit/owner-token`) | same machine, readable by any process of the same OS user, the agent included | opening the owner page and its one-click steps that only protect (such as pausing). Before any Safe is set up, every page step | an agent with shell access can read it and take these steps. Once a Safe is set up, review approvals, loss-breaker reset, recovery backup download, plan approval, network and Safe service changes, setting a wallet aside and the other page steps that approve, loosen or release a secret also need the Safe owner's wallet signature (below). The on-chain limits the owner signed still hold |
+| **Safe-owner EIP-191 signature** | the human's wallet (ideally another device) | mandate ACTIVATION + every Safe transaction (root rotation, operators, feeds, swappers) + the owner page and chat steps that approve, loosen or release a secret, once a Safe is set up | the security rail — the host never holds this key |
+
+The MCP host's per-tool approval prompt is a convenience, not a security gate:
+the host and its shell run as the same OS user, so Orbit cannot tell them
+apart. Since 0.1.16 (DIA-3420), `orbit-mcp <tool>` from a shell refuses every
+tool that signs, sends or makes keys (the `Broadcast` class in
+`src/tools/annotations.rs`, plus `create_operator_keystore`) unless stdin and
+stdout are both a terminal, and so do `orbit-mcp quick-setup`, which does
+what `run_quick_setup` does, and `orbit-mcp keystore-create`, which does what
+`create_operator_keystore` does. It does nothing, exits 2, and tells the caller to
+use the MCP tool or to ask the owner to run the command in their own terminal.
+Read and local tools still run from the shell, and so does
+`orbit-mcp hyperliquid-stop`: a brake only lowers risk. A program can fake a terminal,
+so this is friction, not isolation; the boundaries are the on-chain limits and
+the owner's signatures. Running Orbit as its own OS user is tracked in
+DIA-3419.
 
 `owner-serve` prints one URL to the server's **stderr** at startup, for the
 human operator, and **which one depends on what is waiting**:
@@ -534,12 +550,26 @@ work precisely when Orbit cannot be trusted.
   positive costs a Safe transaction, not access to your funds.
 - A pause is not a rollback. Losses already realized stay realized.
 
-**Deployment:** a different host than Orbit is the point — a compromised
-host should not also hold the guardian key. Same host is still better than
-nothing: it covers a wedged Orbit and a runaway strategy. It does not survive
-an agent with shell access as the same user, which can stop it or read its
-guardian key, nor a compromised *machine*. Config
-template with every knob: `packaging/watchdog.example.toml`.
+**Where the guardian key lives (DIA-3421).** By default Orbit keeps it on
+this computer: setup creates it with the agent's key, adds no step, and the
+setup review says "Kept on: This computer". **On this computer the guardian
+does not hold against a program running as you.** Any program running as the
+same user, an agent with shell access included, can read the guardian key and
+its passphrase, or stop the watchdog. It still covers a wedged Orbit and a
+runaway strategy, but not that program, and not a compromised machine.
+
+Keeping it on another device is an optional choice: Settings → Wallets →
+Protection wallet → "Keep it on another device" on the owner page, or the
+agent's `configure_guardian` with the address the owner gives from that
+device. Once a Safe is set up, either move (and moving it back with "Keep it
+on this computer") is confirmed with the owner's wallet. Orbit refuses the
+zero address, the Safe itself and any wallet Orbit uses or keeps here, and
+keeps no key for the address it records. The watchdog has to run on that device, and the Safe's
+module has to list the new guardian: the owner approves `addGuardian` in the
+Safe app (`get_onboarding_status` shows it as `guardian_authorized` until
+then). The recovery backup holds only the keys on this computer, so with the
+guardian elsewhere it holds the agent's key alone. Config template with every
+knob: `packaging/watchdog.example.toml`.
 
 ## 10. Known operational gaps (deliberate, tracked)
 

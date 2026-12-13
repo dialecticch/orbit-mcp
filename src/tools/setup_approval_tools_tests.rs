@@ -1789,3 +1789,262 @@ async fn a_safe_that_is_not_the_predicted_one_keeps_the_scope_refused() {
     assert!(!refresh_created_scope(&other_module, &p).unwrap());
     assert!(check_scope(&other_module, &p).is_err());
 }
+
+/// F3: limits signed on their own that name a Safe not created yet. Draft `north`'s next limits,
+/// adding a HyperEVM Safe at its predicted address, as a pending proposal.
+async fn limits_adding_a_predicted_hyperevm_safe(svc: &Service) -> crate::indexer::MandateProposal {
+    let raw = std::fs::read_to_string(svc.pipeline().mandates.global_mandate_path()).unwrap();
+    let mut doc = crate::policy::global::parse_global(&raw).unwrap();
+    doc.mandate.version += 1;
+    doc.mandate.activated_at = None;
+    doc.mandate.activated_by = None;
+    doc.mandate.activation_keccak = None;
+    doc.mandate.caps_unvalidated = None;
+    doc.mandate.safes.push("hyperevm-safe".into());
+    let scope = doc.overlay_scope.as_mut().unwrap();
+    scope.version = crate::policy::overlay_scope::PREDICTED_SCOPE_VERSION;
+    scope.safes.insert(
+        "hyperevm-safe".into(),
+        crate::policy::overlay_scope::SafeBinding {
+            chain: "hyperevm".into(),
+            chain_id: 999,
+            safe: Address::repeat_byte(0xb9),
+            predicted: true,
+        },
+    );
+    let ctx = svc.pipeline();
+    let p = crate::indexer::MandateProposal {
+        id: "gp_connections".into(),
+        machine: crate::policy::g1_runtime::GLOBAL_PROPOSAL_KEY.into(),
+        mandate_toml: toml::to_string_pretty(&doc).unwrap(),
+        diff_json: "{}".into(),
+        created_unix: now(),
+        expires_unix: now() + 600,
+        status: "pending".into(),
+    };
+    ctx.indexer
+        .lock()
+        .unwrap()
+        .insert_scoped_proposal(
+            &p,
+            "agent_mcp",
+            &crate::owner::proposal_records::scope_for_names(
+                &ctx,
+                &["north".to_string(), "hyperevm-safe".to_string()],
+            )
+            .to_string(),
+        )
+        .unwrap();
+    p
+}
+
+const HYPER_RPC: &str = "https://rpc.hyper.invalid/v1/secret-key-123";
+
+fn with_hyperevm(ctx: &mut crate::pipeline::PipelineCtx, url: &str) {
+    ctx.settings.rpc_urls.insert(
+        "hyperevm".into(),
+        crate::settings::Endpoints::One(url.into()),
+    );
+}
+
+fn kept_for_arrival(dir: &std::path::Path) -> Value {
+    std::fs::read(crate::connections_approved::path(dir))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .map(|v| v["signed"].clone())
+        .unwrap_or(Value::Null)
+}
+
+/// F3: the limits text that names a Safe not created yet shows its network's connections (hosts
+/// only, one line) and binds the exact list (`connections_keccak`). A list changed after the
+/// owner was shown it (even to the same host) no longer fits: refused, nothing written.
+#[tokio::test]
+async fn limits_naming_a_safe_not_created_yet_show_and_bind_its_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let (svc, _) = setup(dir.path()).await;
+    approve_once(&svc).await;
+    let version = svc
+        .pipeline()
+        .mandates
+        .active_global()
+        .unwrap()
+        .mandate
+        .version;
+    let p = limits_adding_a_predicted_hyperevm_safe(&svc).await;
+    let mut ctx = svc.pipeline();
+    with_hyperevm(&mut ctx, HYPER_RPC);
+    let cx = crate::owner::LimitsTextCx::of(&ctx);
+    let message = crate::owner::message_for_proposal_in(&p, Some(&cx)).unwrap();
+    assert!(
+        message.contains("Connections on HyperEVM: https://rpc.hyper.invalid\n"),
+        "{message}"
+    );
+    assert!(message.contains("connections_keccak: 0x"), "{message}");
+    assert!(!message.contains("secret-key-123"), "{message}");
+    // Without the list (no connection for the network) the text has no such line.
+    assert!(
+        !crate::owner::message_for_proposal_in(
+            &p,
+            Some(&crate::owner::LimitsTextCx::of(&svc.pipeline()))
+        )
+        .unwrap()
+        .contains("Connections on")
+    );
+
+    // The list changes on the token alone after the owner was shown it: same host, other key.
+    let mut changed = ctx.clone();
+    with_hyperevm(&mut changed, "https://rpc.hyper.invalid/v1/other-key");
+    let o = sign(&owner(), &message).await;
+    let raw_sig = crate::onboard::paste::parse_pasted_signature(&o).unwrap();
+    let e = crate::owner::activate_g1_with_signature(&changed, &p, &message, &raw_sig.0, None)
+        .await
+        .expect_err("refused");
+    let crate::owner::G1ActivationRefusal::Unprocessable(body) = e else {
+        panic!("unprocessable")
+    };
+    assert_eq!(body["error"], "connections_changed", "{body}");
+    assert_eq!(
+        svc.pipeline()
+            .mandates
+            .active_global()
+            .unwrap()
+            .mandate
+            .version,
+        version
+    );
+    assert_eq!(kept_for_arrival(dir.path()), Value::Null);
+
+    // The text built without the connections is refused the same way.
+    let plain = crate::owner::message_for_proposal(&p).unwrap();
+    let o = sign(&owner(), &plain).await;
+    let raw_sig = crate::onboard::paste::parse_pasted_signature(&o).unwrap();
+    let e = crate::owner::activate_g1_with_signature(&ctx, &p, &plain, &raw_sig.0, None)
+        .await
+        .expect_err("refused");
+    let crate::owner::G1ActivationRefusal::Unprocessable(body) = e else {
+        panic!("unprocessable")
+    };
+    assert_eq!(body["error"], "connections_changed", "{body}");
+
+    // The text the owner was shown, unchanged, passes the connections check. (Limits signed on
+    // their own can't name a Safe this computer doesn't run yet: refused next, as before.)
+    let o = sign(&owner(), &message).await;
+    let raw_sig = crate::onboard::paste::parse_pasted_signature(&o).unwrap();
+    let e = crate::owner::activate_g1_with_signature(&ctx, &p, &message, &raw_sig.0, None)
+        .await
+        .expect_err("a Safe not run here");
+    let (crate::owner::G1ActivationRefusal::Unprocessable(body)
+    | crate::owner::G1ActivationRefusal::Forbidden(body)) = e;
+    assert_eq!(body["error"], "safe_not_run_here", "{body}");
+}
+
+/// F3: the combined setup approval that adds a network whose Safe isn't created yet shows the
+/// network's connections (hosts only) on the page and in chat, and binds the exact list in its
+/// question: a list changed on the token alone after asking is refused and nothing is kept.
+#[tokio::test]
+async fn the_combined_approval_shows_the_new_networks_connections_and_binds_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (svc, _) = setup(dir.path()).await;
+    approve_once(&svc).await;
+    let version = svc
+        .pipeline()
+        .mandates
+        .active_global()
+        .unwrap()
+        .mandate
+        .version;
+    save_plan(
+        dir.path(),
+        OPERATOR,
+        vec![
+            line(),
+            line_for("hyperevm", 999, Address::repeat_byte(0xb9)),
+        ],
+        now() + 1,
+    );
+    record_plan(dir.path(), "hyperevm");
+    record_inputs(dir.path(), "hyperevm", &[owner().address()]);
+    let set_list = |url: &str| {
+        svc.inner.settings.write().unwrap().rpc_urls.insert(
+            "hyperevm".into(),
+            crate::settings::Endpoints::One(url.into()),
+        );
+        with_hyperevm(&mut svc.inner.pipeline.write().unwrap(), url);
+    };
+    set_list(HYPER_RPC);
+    for surface in [CHAT, PAGE] {
+        let asked = svc.present_setup_approval(surface).await.unwrap();
+        let message = asked["message_to_sign"].as_str().unwrap();
+        assert!(
+            message.contains("\nConnections on HyperEVM: https://rpc.hyper.invalid\n"),
+            "{message}"
+        );
+        assert!(!message.contains("secret-key-123"), "{message}");
+        assert!(message.lines().count() <= sa::MAX_LINES);
+        assert_eq!(
+            asked["connections"]["shown"],
+            json!([{"network": "HyperEVM", "chain_id": 999, "addresses": ["https://rpc.hyper.invalid"],
+                    "line": "Connections on HyperEVM: https://rpc.hyper.invalid"}])
+        );
+        assert_eq!(asked["connections"]["not_shown"], json!([]));
+        assert!(!asked.to_string().contains("secret-key-123"));
+    }
+    let asked = svc.present_setup_approval(CHAT).await.unwrap();
+    set_list("https://rpc.hyper.invalid/v1/other-key");
+    let o = sign(&owner(), asked["message_to_sign"].as_str().unwrap()).await;
+    let e = svc
+        .submit_setup_approval(CHAT, asked["confirm"].as_str().unwrap(), &o, None)
+        .await
+        .unwrap_err();
+    assert!(
+        ["confirmation_unknown", "confirmation_changed"].contains(&code(&e).as_str()),
+        "{}",
+        e.message
+    );
+    assert_eq!(
+        svc.pipeline()
+            .mandates
+            .active_global()
+            .unwrap()
+            .mandate
+            .version,
+        version
+    );
+    assert_eq!(kept_for_arrival(dir.path()), Value::Null);
+}
+
+/// F3 cap: the text never passes its line limit. Networks whose connections don't fit are named
+/// `not_shown` (bound into the question) and wait for the owner's wallet once their Safe arrives.
+#[tokio::test]
+async fn connections_that_dont_fit_are_not_shown_and_bound_as_such() {
+    let dir = tempfile::tempdir().unwrap();
+    let (svc, _) = setup(dir.path()).await;
+    svc.present_setup_approval(CHAT).await.unwrap();
+    let mut combined = svc.setup_approval_now().unwrap();
+    let many: Vec<crate::connections_shown::Shown> = (0..sa::MAX_LINES as u64)
+        .map(|i| crate::connections_shown::Shown {
+            chain: format!("net{i}"),
+            chain_id: 70_000 + i,
+            network: format!("Network {i}"),
+            urls: vec![format!("https://rpc{i}.invalid/key")],
+            predicted: true,
+        })
+        .collect();
+    combined.connections = many.clone();
+    let (shown, not_shown) = combined.connections_split();
+    assert!(!not_shown.is_empty(), "eight networks never fit");
+    assert_eq!(shown.len() + not_shown.len(), many.len());
+    let text = combined.signed("n").text().unwrap();
+    assert!(text.lines().count() <= sa::MAX_LINES, "{text}");
+    for s in &not_shown {
+        assert!(!text.contains(&s.network), "{text}");
+    }
+    let binding = combined.binding();
+    assert_eq!(
+        binding["connections"]["not_shown"],
+        json!(not_shown.iter().map(|s| s.chain_id).collect::<Vec<_>>())
+    );
+    // Dropping the networks not shown is another question.
+    combined.connections.truncate(shown.len());
+    assert_ne!(combined.binding()["connections"], binding["connections"]);
+}

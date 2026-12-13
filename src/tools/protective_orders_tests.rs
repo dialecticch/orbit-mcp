@@ -3285,3 +3285,106 @@ async fn the_sweep_book_covers_every_dex_orbit_placed_on() {
     assert_eq!(open_orders_across(&venue, [159]).await.unwrap().len(), 1);
     assert_eq!(*venue.dexes_read.lock().unwrap(), vec![String::new()]);
 }
+
+/// An open alert with its stop file missing (the stop write failed): the check holds the key.
+fn alert_without_stop(state: &std::path::Path, safe: Address) {
+    let foreign = crate::hl_monitor::Foreign {
+        kind: "open_order".into(),
+        coin: "BTC".into(),
+        oid: Some(99),
+        tid: None,
+        side: Some("B".into()),
+        size: Some("1".into()),
+        price: None,
+        time_ms: 5,
+    };
+    let w = crate::hl_monitor::Watch {
+        machine: "demo".into(),
+        foreign: vec![foreign],
+        last_result: "alert".into(),
+        ..Default::default()
+    };
+    crate::hl_monitor::save(state, safe, &w).unwrap();
+    assert!(
+        !crate::hl_agent::LocalStop::for_safe(state, safe).engaged(),
+        "no stop file"
+    );
+}
+
+/// Review T3 (L10): placing or cancelling a stop-loss asks the check too, so an open alert alone
+/// refuses with `stopped`.
+#[tokio::test]
+async fn an_open_alert_without_a_stop_file_refuses_protective_orders() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = crate::tools::tests::offline_service_with(dir.path(), |s| {
+        s.machines.get_mut("demo").unwrap().chain = "hyperevm".into();
+    })
+    .await;
+    let safe = svc.settings().machines["demo"].safe;
+    alert_without_stop(&svc.settings().state_dir(), safe);
+    for need_mandate in [true, false] {
+        let why = svc.protective_gate("demo", safe, need_mandate).unwrap_err();
+        assert_eq!(why.state, "stopped");
+    }
+}
+
+/// Review T3 (L10): the cleanup after a close asks the check too: with an open alert and no stop
+/// file it cancels nothing and records `stopped` while an order Orbit placed is still open.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the variable must stay set across the awaited work; that is the lock
+async fn an_open_alert_without_a_stop_file_stops_the_cleanup_after_a_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = crate::tools::tests::offline_service_with(dir.path(), |s| {
+        s.machines.get_mut("demo").unwrap().chain = "hyperevm".into();
+    })
+    .await;
+    let safe = svc.settings().machines["demo"].safe;
+    let state = svc.settings().state_dir();
+    let now = crate::reads::hypercore::now();
+    registry_add(&svc.placed_registry(safe), 0, &[7], now - 60_000).unwrap();
+    alert_without_stop(&state, safe);
+    let handler = |axum::Json(req): axum::Json<Value>| async move {
+        let body = match req["type"].as_str() {
+            Some("frontendOpenOrders") => json!([{
+                "coin": "BTC", "oid": 7, "side": "A", "orderType": "Stop Market",
+                "isTrigger": true, "triggerPx": "70000", "reduceOnly": true,
+                "sz": "0.001", "timestamp": 1,
+            }]),
+            _ => json!(null),
+        };
+        (axum::http::StatusCode::OK, axum::Json(body))
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let info = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().route("/", axum::routing::post(handler));
+    let _server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let _env = crate::reads::hypercore::INFO_URL_ENV
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    unsafe { std::env::set_var("ORBIT_HYPERLIQUID_INFO_URL", &info) };
+    svc.protection_sweep_after_action("demo", now).await;
+    unsafe { std::env::remove_var("ORBIT_HYPERLIQUID_INFO_URL") };
+    let rows = svc
+        .inner
+        .indexer
+        .lock()
+        .unwrap()
+        .operations_of_kind("hyperliquid_protective_order")
+        .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(
+        rows[0]
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("signer is stopped")),
+        "{rows:?}"
+    );
+    assert!(left_registered(&svc, safe), "nothing cancelled");
+}
+
+fn left_registered(svc: &crate::tools::Service, safe: Address) -> bool {
+    registry_read(&svc.placed_registry(safe))
+        .unwrap()
+        .get(&0)
+        .is_some_and(|p| p.contains_key(&7))
+}

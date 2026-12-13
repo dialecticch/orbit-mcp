@@ -83,6 +83,7 @@ async fn gas_package_pins_both_recipients_and_amounts() {
     let identity = SubscriberIdentity {
         operator_address: Some(fixture["operator"].as_str().unwrap().into()),
         guardian_address: Some(fixture["guardian"].as_str().unwrap().into()),
+        hyperliquid_signer_address: None,
     };
     let mut doc = CaliberDoc {
         chain_id: chain,

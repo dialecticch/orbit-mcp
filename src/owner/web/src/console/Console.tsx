@@ -162,7 +162,7 @@ function ControlledConsole({route,navigate,safes,scopes,safesError=null,onboardi
   else if(action.kind==='root-update')navigate(settingsRoute('pending-changes',action.scope));
   else if(action.kind==='open'){
    const at=action.scope??scopes.find(s=>s.safe===action.safe)??planScope(scopes);
-   const item:Record<typeof action.to,SettingsItem>={/* billing opens the Billing page above */billing:'catalog',wallets:'owners-networks',connections:'endpoints',protection:'watchdog',layout:'catalog',changes:'pending-changes',recovery:'recovery'};
+   const item:Record<typeof action.to,SettingsItem>={/* billing opens the Billing page above */billing:'catalog',wallets:'owners-networks',connections:'endpoints',protection:'watchdog',layout:'catalog',changes:'pending-changes',recovery:'recovery',hyperliquid:'perp-markets'};
    if(action.to==='changes'){navigate(CHANGES_ROUTE);return;}
    // A plan notice opens Billing (its Renew is there), never the old subscription screen.
    if(action.to==='billing'){navigate({page:'billing',...(scope?{scope}:{})});return;}

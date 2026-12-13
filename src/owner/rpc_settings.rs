@@ -50,6 +50,9 @@ pub struct RpcRow {
     /// The saved list was changed outside the approved routes,
     /// so Orbit keeps using the approved one (`active_endpoints`).
     pub not_approved: bool,
+    /// F3: no owner signature has shown these connections yet; saving them asks for the wallet.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub awaiting_owner: bool,
     /// From the last health read (`poller::chain_reachability`); `None`
     /// before the first.
     pub reachable: Option<bool>,
@@ -72,6 +75,10 @@ pub struct RpcOverview {
 pub const RECORD_CHANGED_NOTICE: &str = "Orbit's record of the connections you approved was \
                                          changed outside Orbit. Check the connections below; \
                                          saving here confirms them.";
+
+/// F3: a network's connections no owner signature has shown yet.
+pub const AWAITING_OWNER_NOTICE: &str = "Your wallet hasn’t approved these connections yet. Save \
+                                         them and approve with your wallet.";
 
 /// The owner page's sentence for connections changed outside the approved
 /// routes. Plain and calm: nothing stopped working.
@@ -173,6 +180,16 @@ fn summaries(endpoints: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The list saved in the config file for `chain` (what a save with every entry kept would write),
+/// or `None` when it can't be read.
+pub fn saved_list(settings: &Settings, chain: &str) -> Option<Vec<String>> {
+    let raw = read_config(&settings.config_path()).ok()?;
+    let doc: Document = toml::from_str(&raw).ok()?;
+    doc.rpc_urls
+        .get(chain)
+        .and_then(|v| endpoint_values(v.get_ref()).ok())
+}
+
 pub fn overview(
     settings: &Settings,
     reachable: &dyn Fn(&str) -> Option<bool>,
@@ -194,6 +211,7 @@ pub fn overview(
                 crate::connections_approved::differs_from_approved(settings, chain, &saved);
             RpcRow {
                 not_approved,
+                awaiting_owner: crate::connections_approved::awaiting_owner(settings, chain),
                 chain: chain.clone(),
                 chain_id: crate::chain::chain_id_for(chain),
                 active_endpoints: summaries(&active),
@@ -208,6 +226,8 @@ pub fn overview(
         .collect::<Vec<RpcRow>>();
     let notice = if rows.iter().any(|r| r.not_approved) {
         Some(NOT_APPROVED_NOTICE.to_string())
+    } else if rows.iter().any(|r| r.awaiting_owner) {
+        Some(AWAITING_OWNER_NOTICE.to_string())
     } else if crate::connections_approved::record_changed_outside(settings) {
         Some(RECORD_CHANGED_NOTICE.to_string())
     } else {
@@ -330,6 +350,43 @@ fn persist(path: &Path, expected: &str, updated: &str) -> Result<()> {
     tmp.persist(path)
         .map_err(|_| "Could not save RPC configuration")?;
     Ok(())
+}
+
+/// The connection list of `edit.chain` now and the one `edit` asks for, read the way [`save`] reads
+/// them (same config file, same revision check, same retained entries). Nothing is saved or probed.
+/// The owner page uses it to tell whether the change needs the owner's signature.
+pub fn requested_lists(settings: &Settings, edit: &RpcEdit) -> Result<(Vec<String>, Vec<String>)> {
+    if environment_managed() {
+        return Err(
+            "RPC configuration is managed by environment variables; update that configuration first",
+        );
+    }
+    if !settings.rpc_urls.contains_key(&edit.chain) {
+        return Err("Select an existing configured network");
+    }
+    let raw = read_config(&settings.config_path())?;
+    if revision(&raw) != edit.revision {
+        return Err("Configuration changed; reload Settings before saving again");
+    }
+    let doc: Document = toml::from_str(&raw).map_err(|_| "RPC configuration is invalid")?;
+    let previous = endpoint_values(
+        doc.rpc_urls
+            .get(&edit.chain)
+            .ok_or("This chain has no editable RPC entry")?
+            .get_ref(),
+    )?;
+    let requested = edit
+        .endpoints
+        .iter()
+        .map(|entry| match entry {
+            RpcEndpoint::Replace(url) => Ok(url.clone()),
+            RpcEndpoint::Retain(entry) => previous
+                .get(entry.retain_index)
+                .cloned()
+                .ok_or("Retained RPC endpoint is missing; reload Settings"),
+        })
+        .collect::<Result<_>>()?;
+    Ok((previous, requested))
 }
 
 /// Pass the current authenticated owner's Settings snapshot. No raw request/errors

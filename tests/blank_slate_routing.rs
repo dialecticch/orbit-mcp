@@ -10,16 +10,27 @@ use std::process::{Command, Output, Stdio};
 /// A HOME and an XDG config root that contain nothing, so "no config" is the
 /// state under test rather than an accident of the developer's machine — and
 /// so a run that WRITES is visible as a non-empty directory afterwards.
-fn run_blank(args: &[&str], home: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_orbit-mcp"))
-        .args(args)
+fn blank(args: &[&str], home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_orbit-mcp"));
+    cmd.args(args)
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join("xdg"))
-        .env("ORBIT_STATE_DIR", home.join("state"))
+        .env("ORBIT_STATE_DIR", home.join("state"));
+    cmd
+}
+
+fn run_blank(args: &[&str], home: &Path) -> Output {
+    blank(args, home)
         .stdin(Stdio::null())
         .output()
         .expect("binary spawns")
 }
+
+// `quick-setup` runs only with a person at the terminal (DIA-3420), and this
+// file tests its own words to that person.
+#[cfg(feature = "write")]
+#[path = "support/pty.rs"]
+mod pty;
 
 /// The generic `Settings::load` remedy, which must not appear beside
 /// the quick-setup correction. Kept as the literal substring the reader sees.
@@ -35,7 +46,7 @@ const ADOPT_REMEDY: &str = "`orbit-mcp onboard` adopts it";
 #[test]
 fn blank_slate_quick_setup_offers_exactly_one_remedy() {
     let home = tempfile::tempdir().unwrap();
-    let out = run_blank(
+    let out = pty::output_at_terminal(blank(
         &[
             "quick-setup",
             "--chain",
@@ -44,7 +55,7 @@ fn blank_slate_quick_setup_offers_exactly_one_remedy() {
             "0x0000000000000000000000000000000000000001",
         ],
         home.path(),
-    );
+    ));
     let stderr = String::from_utf8_lossy(&out.stderr);
 
     assert_eq!(

@@ -54,9 +54,9 @@ fn seed_started_hyperevm(root: &Path) {
         .unwrap();
 }
 
-fn run(root: &Path, capabilities: Option<&str>, args: &[&str]) -> Output {
-    // These walks cover the steps after the private-beta access code, so the
-    // install already has one recorded.
+/// These walks cover the steps after the private-beta access code and the
+/// Terms, so the install already has both recorded.
+fn seed_access_and_terms(root: &Path) {
     let code = root.join("state/access-code.json");
     if !code.exists() {
         std::fs::create_dir_all(root.join("state")).unwrap();
@@ -78,6 +78,10 @@ fn run(root: &Path, capabilities: Option<&str>, args: &[&str]) -> Output {
         )
         .unwrap();
     }
+}
+
+fn run(root: &Path, capabilities: Option<&str>, args: &[&str]) -> Output {
+    seed_access_and_terms(root);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_orbit-mcp"));
     cmd.args(args)
         .env("HOME", root.join("home"))
@@ -88,6 +92,71 @@ fn run(root: &Path, capabilities: Option<&str>, args: &[&str]) -> Output {
         cmd.env("ORBIT_ONBOARDING_CAPABILITIES", capabilities);
     }
     cmd.output().unwrap()
+}
+
+/// One tool call over MCP stdio against the built binary, the way an MCP host
+/// makes it: start the server, initialize, call, stop. Returns the tool's JSON.
+fn mcp_call(
+    root: &Path,
+    capabilities: Option<&str>,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    use std::io::{BufRead as _, Write as _};
+    use std::process::Stdio;
+    seed_access_and_terms(root);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_orbit-mcp"));
+    cmd.env("HOME", root.join("home"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("ORBIT_STATE_DIR", root.join("state"))
+        .env_remove("ORBIT_ONBOARDING_CAPABILITIES")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(capabilities) = capabilities {
+        cmd.env("ORBIT_ONBOARDING_CAPABILITIES", capabilities);
+    }
+    let mut child = cmd.spawn().expect("orbit-mcp starts as an MCP server");
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            let Ok(line) = line else { return };
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
+                && tx.send(v).is_err()
+            {
+                return;
+            }
+        }
+    });
+    for frame in [
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2024-11-05", "capabilities": {},
+            "clientInfo": {"name": "onboarding-vm", "version": "0"}}}),
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments}}),
+    ] {
+        writeln!(stdin, "{frame}").unwrap();
+    }
+    stdin.flush().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let answer = loop {
+        let v = rx
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .unwrap_or_else(|_| panic!("{tool}: no MCP answer within 120 s"));
+        if v["id"] == 2 {
+            break v;
+        }
+    };
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(answer.get("error").is_none(), "{tool}: {answer}");
+    assert_ne!(answer["result"]["isError"], true, "{tool}: {answer}");
+    let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+    serde_json::from_str(text).unwrap_or_else(|_| panic!("{tool}: not JSON: {text}"))
 }
 
 fn json(out: Output) -> serde_json::Value {
@@ -206,16 +275,76 @@ fn chat_hyper_network_choice_offers_new_safe_and_refuses_paused_chain() {
     assert_eq!(hyper["requires_setup_plan"], true);
 }
 
+/// DIA-3420: `keystore-create` makes a key like `create_operator_keystore`, so
+/// a shell with no person at the terminal gets nothing: exit 2, the MCP tool
+/// named, no keystore. A passphrase piped in does not change that.
+#[test]
+fn keystore_create_from_an_unattended_shell_makes_no_key() {
+    let root = tempfile::tempdir().unwrap();
+    fixture(root.path());
+    let state = root.path().join("state");
+    for passphrase in [None, Some("a piped passphrase")] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_orbit-mcp"));
+        cmd.args(["keystore-create", "--role", "operator"])
+            .env("HOME", root.path().join("home"))
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("ORBIT_STATE_DIR", &state)
+            .env_remove("ORBIT_KEYSTORE_PASSPHRASE")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        {
+            use std::io::Write as _;
+            let mut stdin = child.stdin.take().unwrap();
+            if let Some(p) = passphrase {
+                let _ = writeln!(stdin, "{p}");
+            }
+        }
+        let out = child.wait_with_output().unwrap();
+        let why = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{why}");
+        assert!(
+            why.contains("Call create_operator_keystore through your MCP connection"),
+            "{why}"
+        );
+        assert!(why.contains("Nothing was done"), "{why}");
+        assert!(!state.join("keystore").exists(), "no key was made");
+        let config = std::fs::read_to_string(root.path().join("config/orbit/config.toml")).unwrap();
+        assert!(!config.contains("[signer]"), "no signer was wired");
+    }
+}
+
 #[test]
 fn managed_chat_backup_allows_private_terminal_and_requires_real_acknowledgement() {
     let root = tempfile::tempdir().unwrap();
     fixture(root.path());
+    // The MCP call below starts a real server; with the owner page on, it would bind the
+    // default port and write `owner-token` wherever that port is free (CI) but not where it
+    // is taken (a machine running Orbit). The page is off here so the last assertion means
+    // the same on every machine: nothing in the backup flow mints an owner token.
+    let config = root.path().join("config/orbit/config.toml");
+    let mut toml = std::fs::read_to_string(&config).unwrap();
+    toml.push_str("[owner]\nenabled = false\n");
+    std::fs::write(&config, toml).unwrap();
     let state = root.path().join("state");
-    let created = json(run(
+    // DIA-3420: a shell with no person at the terminal (the agent's) cannot
+    // make keys: it exits 2 and nothing is written.
+    let refused = run(root.path(), Some(MANAGED), &["create_operator_keystore"]);
+    assert_eq!(refused.status.code(), Some(2));
+    let why = String::from_utf8_lossy(&refused.stderr);
+    assert!(why.contains("MCP connection"), "{why}");
+    assert!(why.contains("Nothing was done"), "{why}");
+    assert!(!state.join("keystore").exists(), "no key was made");
+    // The same tool over MCP stdio, as the agent's host calls it, runs: the
+    // gate is shell-only.
+    let created = mcp_call(
         root.path(),
         Some(MANAGED),
-        &["create_operator_keystore"],
-    ));
+        "create_operator_keystore",
+        serde_json::json!({}),
+    );
+    assert!(state.join("keystore").exists(), "the MCP call made the key");
     assert_eq!(
         created["recovery_backup"]["delivery"],
         "private_browser_or_terminal"
@@ -244,7 +373,19 @@ fn managed_chat_backup_allows_private_terminal_and_requires_real_acknowledgement
         "--output",
         output.to_str().unwrap(),
     ];
-    let exported = json(run(root.path(), Some(NO_DELIVERY), &args));
+    // A shell without a person at a terminal (the agent's) gets nothing: no prompt answered, no
+    // file written.
+    let refused = run(root.path(), Some(NO_DELIVERY), &args);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("type the confirmation yourself"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(!output.exists(), "nothing is written without the owner");
+    // The owner, at their terminal, gets the same bundle the command builds.
+    let exported =
+        orbit_mcp::recovery::export_private(&state, Some(recipient.as_str()), &output).unwrap();
     assert_eq!(exported["saved_by_user"], false);
     let ciphertext = std::fs::read(&output).unwrap();
     assert!(age::decrypt(&age::x25519::Identity::generate(), &ciphertext).is_err());

@@ -65,6 +65,9 @@ pub struct ScopeStatus {
     /// While a skipped stretch is inside the loss window, the unix time it leaves the window and protection is confirmed again.
     #[serde(default)]
     pub confirmed_again_unix: Option<i64>,
+    /// A HyperEVM Safe's Hyperliquid account as the watchdog last read it. Absent for other networks and in older files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hyperliquid: Option<crate::watchdog_hyperliquid::Status>,
 }
 /// What ended a Safe's poll. Unknown kinds read as `Other`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -443,6 +446,24 @@ impl Cycle {
             .as_ref()?
             .iter()
             .find(|s| s.scope == *scope)
+    }
+    /// Each HyperEVM Safe's Hyperliquid account as the watchdog last read it,
+    /// for health_check: the Safe, then the watchdog's own status for it.
+    pub fn hyperliquid_report(&self) -> Vec<serde_json::Value> {
+        self.scope_status
+            .iter()
+            .flatten()
+            .filter_map(|s| {
+                let hl = s.hyperliquid.as_ref()?;
+                let mut v = serde_json::json!({"chain_id": s.scope.chain_id, "safe": s.scope.safe});
+                if let (Some(out), Ok(serde_json::Value::Object(fields))) =
+                    (v.as_object_mut(), serde_json::to_value(hl))
+                {
+                    out.extend(fields);
+                }
+                Some(v)
+            })
+            .collect()
     }
     /// This Safe's open unmeasured count, when the watchdog reports one.
     pub fn unmeasured_for(&self, scope: &Scope) -> Option<&ScopeUnmeasured> {
@@ -1020,6 +1041,7 @@ mod tests {
             skipped: None,
             earlier_skipped: vec![],
             confirmed_again_unix: None,
+            hyperliquid: None,
         };
         let check_with = |s: ScopeStatus| {
             let _lock = RuntimeLock::acquire(dir.path()).unwrap();
@@ -1065,6 +1087,7 @@ mod tests {
             skipped: Some(gap.clone()),
             earlier_skipped: vec![],
             confirmed_again_unix: Some(now + 3600),
+            hyperliquid: None,
             ..status(
                 ProblemKind::SkippedInWindow,
                 "The watchdog could not read blocks 3001 to 6999.",
@@ -1092,6 +1115,7 @@ mod tests {
             skipped: Some(gap.clone()),
             earlier_skipped: vec![],
             confirmed_again_unix: None,
+            hyperliquid: None,
         });
         assert_eq!(
             c.status,
@@ -1114,6 +1138,7 @@ mod tests {
                 skipped: Some(gap),
                 earlier_skipped: vec![],
                 confirmed_again_unix: None,
+                hyperliquid: None,
             }],
         )
         .unwrap();
@@ -1156,6 +1181,7 @@ mod tests {
                 }),
                 earlier_skipped: vec![earlier],
                 confirmed_again_unix: None,
+                hyperliquid: None,
             }],
         )
         .unwrap();
@@ -1266,5 +1292,45 @@ mod tests {
             }
             .matches(&scope, now)
         );
+    }
+    /// A HyperEVM Safe's Hyperliquid status reaches health_check with its Safe;
+    /// a status written by an older watchdog has none and reports nothing.
+    #[test]
+    fn hyperliquid_status_is_reported_per_safe_and_absent_in_older_files() {
+        let scope = Scope {
+            chain_id: 999,
+            safe: Address::repeat_byte(1),
+            module: Address::repeat_byte(2),
+            guardian: Address::repeat_byte(3),
+        };
+        let old = serde_json::json!({"scope": scope, "ok": true, "kind": "none"});
+        let status: ScopeStatus = serde_json::from_value(old).unwrap();
+        assert_eq!(status.hyperliquid, None);
+        let mut cycle: Cycle = serde_json::from_value(serde_json::json!({
+            "pid": 1, "process_start": null, "config_digest": "d", "scopes": [scope],
+            "observed_unix": 1, "healthy": true, "error": null,
+            "scope_status": [status.clone()]
+        }))
+        .unwrap();
+        assert!(cycle.hyperliquid_report().is_empty());
+        let hl = crate::watchdog_hyperliquid::Status {
+            checked_unix: Some(1),
+            readable: true,
+            realized_loss_usdc: Some("2.5".into()),
+            counted: false,
+            unrealized_loss_usdc: None,
+            positions: vec![],
+            dexes_not_checked: 0,
+            note: "n".into(),
+        };
+        cycle.scope_status = Some(vec![ScopeStatus {
+            hyperliquid: Some(hl),
+            ..status
+        }]);
+        let report = cycle.hyperliquid_report();
+        assert_eq!(report.len(), 1);
+        assert_eq!(report[0]["chain_id"], 999);
+        assert_eq!(report[0]["realized_loss_usdc"], "2.5");
+        assert_eq!(report[0]["counted"], false);
     }
 }

@@ -734,42 +734,9 @@ pub fn spawn(
         let veto = {
             let store = store.clone();
             async move {
-                // Approvals from chat left by a dead process.
-                if let Some(p) = pipeline.as_ref() {
-                    let ctx = p.read().unwrap().clone();
-                    crate::pipeline::agent_approval::sweep_at_boot(&ctx);
-                }
                 let mut warned = std::collections::BTreeSet::new();
                 loop {
                     let pipeline = pipeline.as_ref().map(|p| p.read().unwrap().clone());
-                    // Approvals from chat whose signed window has passed.
-                    if let Some(ctx) = &pipeline {
-                        for w in crate::pipeline::agent_approval::take_due(
-                            &ctx.settings.state_dir(),
-                            Utc::now().timestamp(),
-                        ) {
-                            match tokio::time::timeout(
-                                Duration::from_secs(300),
-                                crate::pipeline::run_confirmed(ctx, &w.pending_id, &w.resolution()),
-                            )
-                            .await
-                            {
-                                Ok(Ok(r)) => {
-                                    tracing::info!(pending_id = %w.pending_id, status = %r.status, "approval from chat executed after its window")
-                                }
-                                Ok(Err(e)) => {
-                                    tracing::warn!(pending_id = %w.pending_id, error = %e, "approval from chat did not execute")
-                                }
-                                Err(_) => {
-                                    tracing::warn!(pending_id = %w.pending_id, "approval from chat exceeded 300s — the operations ledger + boot sweep recover it")
-                                }
-                            }
-                            crate::pipeline::agent_approval::forget_or_log(
-                                &ctx.settings.state_dir(),
-                                &w.pending_id,
-                            );
-                        }
-                    }
                     if let Some(ctx) = &pipeline {
                         let due = store
                             .lock()
@@ -805,12 +772,87 @@ pub fn spawn(
             }
         };
 
+        // DIA-3417: orders and fills on a HyperEVM Safe's Hyperliquid account that Orbit didn't
+        // send, once a minute per Safe where Hyperliquid lists one of Orbit's wallets.
+        #[cfg(feature = "write")]
+        let hl_watch = {
+            let settings = settings.clone();
+            let store = store.clone();
+            let signer = signer.clone();
+            let providers = providers.clone();
+            async move {
+                loop {
+                    let (state, key, safes) = {
+                        let s = settings.read().unwrap();
+                        let state = s.state_dir();
+                        let key = crate::hl_key::key_address(&state);
+                        #[allow(clippy::type_complexity)]
+                        let safes: Vec<(
+                            String,
+                            String,
+                            alloy::primitives::Address,
+                            Option<alloy::primitives::Address>,
+                        )> = s
+                            .machines
+                            .iter()
+                            .filter(|(_, c)| {
+                                crate::chain::chain_id_for(&c.chain)
+                                    == Some(crate::watchdog_hyperliquid::CHAIN_ID)
+                                    && !c.safe.is_zero()
+                            })
+                            .map(|(name, c)| {
+                                (
+                                    name.clone(),
+                                    c.chain.clone(),
+                                    c.safe,
+                                    signer.read_operator(c),
+                                )
+                            })
+                            .collect();
+                        (state, key, safes)
+                    };
+                    for (machine, chain, safe, operator) in safes {
+                        if key.is_none() && operator.is_none() {
+                            continue;
+                        }
+                        let now_ms = u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0);
+                        // A module send's block time, read once per send (the monitor keeps it).
+                        let provider = providers.read().unwrap().get(&chain).ok().cloned();
+                        let block_ms = |number: u64| {
+                            let provider = provider.clone();
+                            async move {
+                                use alloy::providers::Provider;
+                                let block =
+                                    provider?.get_block_by_number(number.into()).await.ok()??;
+                                block.header.timestamp.checked_mul(1000)
+                            }
+                        };
+                        match crate::hl_monitor::check(
+                            &state, &store, &machine, safe, key, operator, now_ms, block_ms,
+                        )
+                        .await
+                        {
+                            Ok(_) => {}
+                            Err(why) => {
+                                crate::hl_monitor::record_cant_check(&state, safe, now_ms);
+                                tracing::debug!(%machine, why, "Hyperliquid order check did not run");
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(
+                        crate::watchdog_hyperliquid::READ_EVERY_S.unsigned_abs(),
+                    ))
+                    .await;
+                }
+            }
+        };
+
         tracing::info!(
             interval_s = interval,
-            "portfolio poller loops started (snapshot / bridges / veto)"
+            "portfolio poller loops started (snapshot / bridges / veto / hyperliquid watch)"
         );
         #[cfg(feature = "write")]
-        tokio::join!(snapshot, bridges, veto);
+        tokio::join!(snapshot, bridges, veto, hl_watch);
         #[cfg(not(feature = "write"))]
         tokio::join!(snapshot, bridges);
     });

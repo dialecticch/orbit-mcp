@@ -65,7 +65,7 @@ export function agentWord(state:AgentRunState|null):string|null {
 export type NeedsYouAction={kind:'proposal';id:string}|{kind:'root-update';scope:SafeScope}|{kind:'setup';scope?:SafeScope}
  /** Renew a due plan (Change plan, with that plan picked). */
  |{kind:'renew';tier:'basic'|'pro'}
- |{kind:'open';to:'billing'|'wallets'|'connections'|'protection'|'layout'|'changes'|'recovery';safe?:string|null;scope?:SafeScope};
+ |{kind:'open';to:'billing'|'wallets'|'connections'|'protection'|'layout'|'changes'|'recovery'|'hyperliquid';safe?:string|null;scope?:SafeScope};
 export interface NeedsYouItem {id:string;title:string;detail?:string;action?:{label:string;to:NeedsYouAction}}
 
 /** A due plan, in Billing's words: "Your Pro plan needs renewing. Payment was due on 22 November 2026." The date is

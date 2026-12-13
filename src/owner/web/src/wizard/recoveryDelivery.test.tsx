@@ -24,9 +24,15 @@ describe('private recovery delivery',()=>{
   it('refuses unauthorized and incomplete responses without exposing their bodies',async()=>{
     const denied=vi.fn().mockResolvedValue(new Response('secret-error-content',{status:401}));
     await expect(prepareRecovery('synthetic-token',denied)).rejects.toThrow('Could not prepare credentials. Try again.');
-    for(const bad of [null,{format:bundle.format,keys:[]},{...bundle,keys:[bundle.keys[0]]},{...bundle,keys:[{...bundle.keys[0],passphrase:''},bundle.keys[1]]}]){
+    for(const bad of [null,{format:bundle.format,keys:[]},{...bundle,keys:[bundle.keys[0],bundle.keys[0]]},{...bundle,keys:[{...bundle.keys[0],passphrase:''},bundle.keys[1]]}]){
       await expect(prepareRecovery('token',vi.fn().mockResolvedValue(new Response(JSON.stringify(bad),{headers:{'x-recovery-id':'test'}})))).rejects.toThrow('The backup is incomplete');
     }
+  });
+  it('accepts the agent key alone when the protection wallet is kept on another device',async()=>{
+    const operatorOnly=JSON.stringify({...bundle,keys:[bundle.keys[0]]});
+    const delivery=await prepareRecovery('token',vi.fn().mockResolvedValue(new Response(operatorOnly,{headers:{'x-recovery-id':'test'}})));
+    expect(recoveryPart(delivery,'operator','passphrase')).toBe(bundle.keys[0].passphrase);
+    expect(()=>recoveryPart(delivery,'guardian','passphrase')).toThrow('unavailable');
   });
   it('reports clipboard refusal with no secret content and never copies implicitly',async()=>{
     const delivery=await prepareRecovery('token',vi.fn().mockResolvedValue(response()));

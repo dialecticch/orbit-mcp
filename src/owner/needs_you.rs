@@ -274,6 +274,28 @@ pub fn review_terms(
     Ok(lines)
 }
 
+/// DIA-3422: what a review adds when the agent relayed the owner's yes from chat.
+pub const RELAYED_FROM_CHAT: &str =
+    "Your agent says you approved this in chat. It runs only when you approve it here.";
+
+/// DIA-3422: a review the agent relayed a yes for from chat says so; the owner confirms it here.
+#[cfg_attr(not(feature = "write"), allow(unused_variables, unused_mut))]
+fn relayed(mut item: NeedItem, c: &PendingConfirmation, state: &std::path::Path) -> NeedItem {
+    #[cfg(feature = "write")]
+    if let Some(r) = crate::pipeline::agent_approval::requested_for(state, c) {
+        item.detail = Some(match item.detail.take() {
+            Some(why) => format!("{why} {RELAYED_FROM_CHAT}"),
+            None => RELAYED_FROM_CHAT.to_string(),
+        });
+        item.technical["relayed_from_chat"] = json!({
+            "quote": r.user_message_quote,
+            "channel": r.channel,
+            "at": r.timestamp,
+        });
+    }
+    item
+}
+
 /// One review in the owner's words.
 pub fn review_item(c: &PendingConfirmation, chain: &str, look: &dyn Lookup) -> NeedItem {
     let summary: Value = serde_json::from_str(&c.summary_json).unwrap_or_default();
@@ -414,7 +436,7 @@ pub fn collect(
         .iter()
         // A practice run never waits for the owner.
         .filter(|c| c.target != "dev")
-        .map(|c| review_item(c, &chain(&c.machine), look))
+        .map(|c| relayed(review_item(c, &chain(&c.machine), look), c, state))
         .collect();
     items.extend(proposals.iter().map(proposal_item));
     for machine in chains.keys() {
@@ -439,9 +461,68 @@ pub fn collect(
             .iter()
             .map(super::onchain_pause::need_item),
     );
+    items.extend(hyperliquid_items(state, chains));
     order(&mut items);
     Ok(items)
 }
+
+/// DIA-3417: orders on a Safe's Hyperliquid account that Orbit didn't send. The alert (Orbit stopped
+/// using its key) and the notice ("I also trade this account myself") both open the Safe's
+/// Hyperliquid settings, where the owner answers.
+pub fn hyperliquid_items(
+    state: &std::path::Path,
+    chains: &std::collections::BTreeMap<String, String>,
+) -> Vec<NeedItem> {
+    use crate::hl_monitor::words;
+    let mut out = Vec::new();
+    for (safe, w) in crate::hl_monitor::open_alerts(state) {
+        if !chains.contains_key(&w.machine) {
+            continue;
+        }
+        let since = i64::try_from(w.last_checked_ms / 1000).unwrap_or_default();
+        let technical =
+            |rows: &[crate::hl_monitor::Foreign]| json!({"safe": safe, "orders_and_fills": rows});
+        if !w.foreign.is_empty() {
+            out.push(NeedItem {
+                id: format!("{HL_ORDERS_PREFIX}{safe:#x}"),
+                kind: "notice",
+                title: words::ALERT_TITLE.into(),
+                detail: Some(words::ALERT_DETAIL.into()),
+                network: chains.get(&w.machine).cloned(),
+                since,
+                review: None,
+                proposal_id: None,
+                reset_safe: None,
+                batch: None,
+                open: Some("hyperliquid"),
+                open_safe: Some(w.machine.clone()),
+                technical: technical(&w.foreign),
+            });
+        }
+        if !w.noticed.is_empty() {
+            out.push(NeedItem {
+                id: format!("{HL_NOTICE_PREFIX}{safe:#x}"),
+                kind: "notice",
+                title: words::ALERT_TITLE.into(),
+                detail: Some(words::NOTICE_DETAIL.into()),
+                network: chains.get(&w.machine).cloned(),
+                since,
+                review: None,
+                proposal_id: None,
+                reset_safe: None,
+                batch: None,
+                open: Some("hyperliquid"),
+                open_safe: Some(w.machine.clone()),
+                technical: technical(&w.noticed),
+            });
+        }
+    }
+    out
+}
+
+/// DIA-3417: the ids of the Hyperliquid alert and notice.
+pub const HL_ORDERS_PREFIX: &str = "hyperliquid-orders:";
+pub const HL_NOTICE_PREFIX: &str = "hyperliquid-notice:";
 
 /// The production lookup: token metadata from the indexer, actions from each
 /// Safe's instruction library.

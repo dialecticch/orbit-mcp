@@ -1,5 +1,6 @@
 import { test, expect, knownFaults, note } from '../src/fixtures.js';
 import { OWNER } from '../src/world.js';
+import { WALLET_NAME } from '../src/wallet.js';
 import { setupDoneByOrbit } from '../src/onboard.js';
 import { eventually, safeOf, isOwner, moduleEnabled, installed } from '../src/chain.js';
 
@@ -12,6 +13,7 @@ test.use({ chains: ['base'] });
  * state is read from the fork and from Orbit, not from the page.
  */
 test('first setup on the owner page reaches ready', async ({ owner, world }) => {
+  await owner.countClicks();
   await owner.open();
   await owner.accessCode();
   await owner.connectWallet();
@@ -29,6 +31,19 @@ test('first setup on the owner page reaches ready', async ({ owner, world }) => 
   await owner.signSetupApproval();
   await owner.approveBatch();
   await eventually('Orbit to finish setup with protection on', async () => (await setupDoneByOrbit(world, 'base')) || null, 600_000);
+
+  // DIA-4130: 10 clicks and 2 signatures (the limits, then the setup, from one “Approve with your wallet”). Counted
+  // without this flow's own detours (its own connection, the package Change) and the gas send, which is a wallet
+  // transaction counted apart. Any added click or signature fails here.
+  const detours = ['Use your own network connection', 'Save connection', 'Change', 'Continue'];
+  const send = /^Send .+ from your wallet$/;
+  const path = owner.clicks.filter(c => !detours.includes(c) && !send.test(c));
+  const pinned = [/^Accept Terms and continue$/, /^Connect wallet$/, new RegExp(WALLET_NAME), /^Continue with this wallet$/, /^Create my agent’s wallet$/,
+    /^Download backup$/, /^I’ve saved it, continue$/, /^Start Orbit setup$/, /^Continue to approve$/, /^Approve with your wallet$/];
+  expect(path, `the owner's clicks: ${path.join(' · ')}`).toHaveLength(10);
+  pinned.forEach((p, i) => expect(path[i], `click ${i + 1}`).toMatch(p));
+  expect(owner.signatures(), 'message signatures: the limits, then the setup').toBe(2);
+  expect(owner.wallet.calls.filter(c => c.method === 'eth_signTypedData_v4')).toHaveLength(0);
 
   // The end state: the module is on, the chosen packages (Gas Top Up among them) are installed.
   expect(await moduleEnabled(world, 'base', safe)).toBe(true);

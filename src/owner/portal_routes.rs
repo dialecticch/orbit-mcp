@@ -88,6 +88,7 @@ async fn needs(
     ));
     items.extend(needs_sources::layout_from_ctx(ctx, now));
     items.extend(needs_sources::stuck_from_store(ctx));
+    items.extend(needs_sources::connections_from_settings(ctx, now));
     items.extend(needs_sources::wallets_live(ctx, now).await);
     items.extend(needs_sources::earlier_addresses_live(ctx, now).await);
     // Unfinished checkouts (local files only).
@@ -584,17 +585,12 @@ pub(super) async fn home_get(
     .into_response()
 }
 
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DismissBody {
-    /// The operation id an Activity entry offered to clear.
-    pub id: String,
-}
-
+/// `{"id"}` for one failed attempt, or `{"ids": [...]}` for the attempts the page shows as one line,
+/// so one owner signature clears the group (DIA-3418).
 pub(super) async fn dismiss_post(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Result<Json<DismissBody>, axum::extract::rejection::JsonRejection>,
+    body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
 ) -> axum::response::Response {
     if !authed(&state, &headers) {
         return unauthorized();
@@ -603,7 +599,10 @@ pub(super) async fn dismiss_post(
     if !super::owner_origin_matches(&headers) {
         return super::wrong_origin();
     }
-    let Ok(Json(DismissBody { id })) = body else {
+    let Some(ids) = body
+        .ok()
+        .and_then(|Json(v)| crate::tools::owner_page_steps::dismiss_ids(&v))
+    else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "Nothing changed. The request was not understood."})),
@@ -612,14 +611,15 @@ pub(super) async fn dismiss_post(
     };
     let ctx = state.ctx();
     let now = chrono::Utc::now().timestamp();
-    let result = ctx
-        .indexer
-        .lock()
-        .map_err(|_| ())
-        .and_then(|s| crate::reliability::settle_one(&s, &id, now).map_err(|_| ()));
-    match result {
-        Ok(true) => {
-            ctx.audit.record(
+    let mut all = true;
+    for id in &ids {
+        let result = ctx
+            .indexer
+            .lock()
+            .map_err(|_| ())
+            .and_then(|s| crate::reliability::settle_one(&s, id, now).map_err(|_| ()));
+        match result {
+            Ok(true) => ctx.audit.record(
                 "owner_endpoint",
                 "all",
                 "n/a",
@@ -629,15 +629,19 @@ pub(super) async fn dismiss_post(
                 None,
                 None,
                 None,
-            );
-            Json(json!({"cleared": true})).into_response()
+            ),
+            Ok(false) => all = false,
+            Err(()) => return unavailable(),
         }
-        Ok(false) => (
+    }
+    if all {
+        Json(json!({"cleared": true})).into_response()
+    } else {
+        (
             StatusCode::CONFLICT,
             Json(json!({"cleared": false, "error": "This can’t be cleared: it may still be running, or it’s already done."})),
         )
-            .into_response(),
-        Err(()) => unavailable(),
+            .into_response()
     }
 }
 

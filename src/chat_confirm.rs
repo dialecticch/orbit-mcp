@@ -42,8 +42,6 @@ pub enum Step {
     WatchdogLoosening,
     /// Setting aside the agent wallets saved here.
     SetAsideWallets,
-    /// Approving a review item above the signed limits.
-    ReviewOverLimits,
     /// Approving the one spending plan from chat.
     FundingPlanApproval,
     /// Moving a Safe to its next plan's parts or the new layout.
@@ -55,6 +53,24 @@ pub enum Step {
     SetupApproval,
     /// Emptying the guardian's gas while protection is on: the guardian can no longer pause.
     GuardianGasReturn,
+    /// Approving one review item, from chat or the owner page (DIA-3422: any review).
+    ReviewApproval,
+    /// Downloading the recovery backup from the owner page: it holds the agent's keys.
+    RecoveryDownload,
+    /// Saying on the owner page that the recovery backup was saved, without the download's own code.
+    RecoveryAcknowledge,
+    /// Changing the Safe service settings (its address or API key) from the owner page.
+    SafeServiceChange,
+    /// DIA-3421: moving a Safe's guardian between this computer and another device.
+    GuardianLocation,
+    /// DIA-3417: "I placed these": the owner says the orders Orbit didn't send on the Safe's
+    /// Hyperliquid account are theirs, and Orbit uses its Hyperliquid key again.
+    HyperliquidOrdersAck,
+    /// DIA-3544: letting Orbit use its stopped Hyperliquid key again.
+    HyperliquidResume,
+    /// DIA-3417 (owner Q7 b): "I also trade this account myself": orders Orbit didn't send are a
+    /// notice, and Orbit's key keeps working.
+    HyperliquidSelfTrading,
 }
 
 impl Step {
@@ -66,12 +82,19 @@ impl Step {
             Self::ConnectionChange => "connection-change",
             Self::WatchdogLoosening => "watchdog-loosening",
             Self::SetAsideWallets => "set-aside-wallets",
-            Self::ReviewOverLimits => "review-over-limits",
             Self::FundingPlanApproval => "funding-plan-approval",
             Self::PlanMove => "plan-move",
             Self::ClearFailedOperation => "clear-failed-operation",
             Self::SetupApproval => "setup-approval",
             Self::GuardianGasReturn => "guardian-gas-return",
+            Self::ReviewApproval => "review-approval",
+            Self::RecoveryDownload => "recovery-download",
+            Self::RecoveryAcknowledge => "recovery-acknowledge",
+            Self::SafeServiceChange => "safe-service-change",
+            Self::GuardianLocation => "guardian-location",
+            Self::HyperliquidOrdersAck => "hyperliquid-orders-ack",
+            Self::HyperliquidResume => "hyperliquid-resume",
+            Self::HyperliquidSelfTrading => "hyperliquid-self-trading",
         }
     }
 }
@@ -155,8 +178,9 @@ fn scope(binding: &serde_json::Value) -> String {
         .map(|d| format!("-{}", &d[..d.len().min(16)]))
         .unwrap_or_default();
     // A step about one item of a Safe (a review, a failed attempt) is also scoped by that item, so
-    // two items never replace each other.
-    let item = ["pending_id", "operation_id"]
+    // two items never replace each other. A page question is scoped by its request's digest: a
+    // question begun for another request never replaces the owner's (review LOW 1).
+    let item = ["pending_id", "operation_id", "request"]
         .iter()
         .find_map(|k| binding["facts"][*k].as_str())
         .map(|id| {
@@ -181,7 +205,8 @@ fn staged_elsewhere(state: &Path, step: Step, reference: &str) -> bool {
         })
         .filter_map(|e| read(&e.path()).ok().flatten())
         .any(|r| {
-            r.step == step.name() && constant_time_eq(r.reference.as_bytes(), reference.as_bytes())
+            r.step == step.name()
+                && crate::secrets::constant_time_eq(r.reference.as_bytes(), reference.as_bytes())
         })
 }
 
@@ -220,10 +245,6 @@ pub fn stage(
         expires_at: review.expires_at,
         nonce: review.nonce,
     })
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 fn read(path: &Path) -> Result<Option<Review>, Refused> {
@@ -278,7 +299,7 @@ pub fn check(
         }
     };
     let review = read(&path(state, step, binding))?.ok_or_else(unknown)?;
-    if !constant_time_eq(review.reference.as_bytes(), reference.as_bytes()) {
+    if !crate::secrets::constant_time_eq(review.reference.as_bytes(), reference.as_bytes()) {
         return Err(unknown());
     }
     judge(&review, step, binding, now)?;
@@ -301,7 +322,7 @@ pub fn staged_binding(
     let reference = reference.trim().to_ascii_lowercase();
     let review = read(&path(state, step, scope_of)).ok().flatten()?;
     (review.step == step.name()
-        && constant_time_eq(review.reference.as_bytes(), reference.as_bytes()))
+        && crate::secrets::constant_time_eq(review.reference.as_bytes(), reference.as_bytes()))
     .then_some(review.binding)
 }
 
@@ -316,7 +337,8 @@ pub fn redeem(
 ) -> Result<(), Refused> {
     let live = path(state, step, binding);
     let reference = reference.trim().to_ascii_lowercase();
-    let matches = |r: &Review| constant_time_eq(r.reference.as_bytes(), reference.as_bytes());
+    let matches =
+        |r: &Review| crate::secrets::constant_time_eq(r.reference.as_bytes(), reference.as_bytes());
     let unknown = || {
         if staged_elsewhere(state, step, &reference) {
             CHANGED
@@ -368,10 +390,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let a = json!({"safes_digest": "aa11", "facts": {"pending_id": "pc_1"}});
         let b = json!({"safes_digest": "aa11", "facts": {"pending_id": "pc_2"}});
-        let sa = stage(d.path(), Step::ReviewOverLimits, a.clone(), 100).unwrap();
-        let sb = stage(d.path(), Step::ReviewOverLimits, b.clone(), 100).unwrap();
-        redeem(d.path(), Step::ReviewOverLimits, &sa.reference, &a, 101).unwrap();
-        redeem(d.path(), Step::ReviewOverLimits, &sb.reference, &b, 101).unwrap();
+        let sa = stage(d.path(), Step::ReviewApproval, a.clone(), 100).unwrap();
+        let sb = stage(d.path(), Step::ReviewApproval, b.clone(), 100).unwrap();
+        redeem(d.path(), Step::ReviewApproval, &sa.reference, &a, 101).unwrap();
+        redeem(d.path(), Step::ReviewApproval, &sb.reference, &b, 101).unwrap();
         let c = json!({"safes_digest": "aa11", "facts": {"operation_id": "op1"}});
         let e = json!({"safes_digest": "aa11", "facts": {"operation_id": "op2"}});
         let sc = stage(d.path(), Step::ClearFailedOperation, c.clone(), 100).unwrap();
@@ -494,6 +516,18 @@ mod tests {
             Err(UNKNOWN)
         );
         redeem(d.path(), STEP, &second.reference, &binding(), 201).unwrap();
+    }
+
+    /// Review LOW 1: a page question begun for another request (another body) never replaces the
+    /// owner's question; each redeems with its own request.
+    #[test]
+    fn a_question_for_another_page_request_never_replaces_the_owners() {
+        let d = tempfile::tempdir().unwrap();
+        let page = |request: &str| json!({"safes_digest": "ab", "facts": {"request": request}});
+        let owners = stage(d.path(), STEP, page("r-owner"), 100).unwrap();
+        let other = stage(d.path(), STEP, page("r-agent"), 150).unwrap();
+        redeem(d.path(), STEP, &owners.reference, &page("r-owner"), 201).unwrap();
+        redeem(d.path(), STEP, &other.reference, &page("r-agent"), 201).unwrap();
     }
 
     #[test]

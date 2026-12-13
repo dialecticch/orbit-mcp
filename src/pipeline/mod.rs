@@ -1689,12 +1689,13 @@ fn global_counters_for(
     let now = chrono::Utc::now().timestamp();
     let guard = ctx.indexer.lock().unwrap();
 
-    let governed_chain_ids: std::collections::BTreeSet<u64> = g1
+    // M5: where an internal bridge may land: each governed Safe's own address on its network.
+    let governed_safes: std::collections::BTreeSet<(u64, alloy::primitives::Address)> = g1
         .mandate
         .safes
         .iter()
         .filter_map(|s| ctx.settings.machines.get(s))
-        .filter_map(|m| crate::chain::chain_id_for(&m.chain))
+        .filter_map(|m| crate::chain::chain_id_for(&m.chain).map(|id| (id, m.safe)))
         .collect();
 
     let mut per_safe = Vec::new();
@@ -1702,8 +1703,6 @@ fn global_counters_for(
     // a silently smaller global spend is a cap that stopped binding.
     let mut unscalable: Vec<String> = Vec::new();
     let mut internal: BTreeMap<String, (U256, Vec<String>)> = BTreeMap::new();
-    // One scan for the fleet, not one per safe.
-    let pending_ops = guard.pending_operations()?;
     for safe in &g1.mandate.safes {
         // A governed Safe this Orbit no longer has in config (removed while the signed limits still
         // name it) is not skipped: the ledger keeps its rows under the signed name, so its spend is
@@ -1738,21 +1737,16 @@ fn global_counters_for(
             continue;
         }
         // Bridge sends whose destination is a safe this document governs are internal transfers,
-        // matched on chain id exactly as the stage-1 double-count check does.
-        let mut internal_raw = U256::ZERO;
-        let mut ops = Vec::new();
-        for op in &pending_ops {
-            if op.machine != *safe || op.kind != "bridge" {
-                continue;
-            }
-            if let Ok(p) = serde_json::from_str::<crate::bridges::PendingBridge>(&op.detail_json)
-                && governed_chain_ids.contains(&p.dest_chain_id)
-                && let Ok(v) = p.input_amount.parse::<U256>()
-            {
-                internal_raw += v;
-                ops.push(op.id.clone());
-            }
-        }
+        // matched on chain id exactly as the stage-1 double-count check does. What is left out is
+        // that send's own charge in this window (its `policy_spend` row, joined by op id = ref_id,
+        // net of its own releases), already in this Safe's accounting units; never the bridged
+        // token amount, whose units differ. It stays left out once the send has arrived.
+        let (internal_raw, ops) = internal_bridge_charges(
+            &rows,
+            |ref_id| guard.get_operation(ref_id).ok().flatten(),
+            ctx.settings.machines.get(safe).map(|m| m.safe),
+            &governed_safes,
+        );
         if !internal_raw.is_zero() {
             internal.insert(safe.clone(), (internal_raw, ops));
         }
@@ -1800,6 +1794,58 @@ fn global_counters_for(
     Ok(crate::policy::g1_runtime::aggregate_spend(
         &per_safe, &internal, unscalable,
     ))
+}
+
+/// The internal bridge sends in a Safe's 24 h window and what they were charged: each charge row
+/// (`ref_id` = the send's op id) whose op is a bridge to a governed network that went out (in
+/// flight or arrived), net of that send's own releases in the window, in the Safe's accounting
+/// units. A send that failed or was refunded is not an internal transfer: its charge and release
+/// stand as they are. M5: only a send to this same Safe's own address (`own`) on a governed network
+/// is internal; any other recipient counts in full.
+fn internal_bridge_charges(
+    rows: &[crate::indexer::SpendRow],
+    op: impl Fn(&str) -> Option<crate::indexer::store::OperationRow>,
+    own: Option<alloy::primitives::Address>,
+    governed_safes: &std::collections::BTreeSet<(u64, alloy::primitives::Address)>,
+) -> (U256, Vec<String>) {
+    let Some(own) = own else {
+        return (U256::ZERO, Vec::new());
+    };
+    use crate::reliability::status as st;
+    let mut total = U256::ZERO;
+    let mut ops = Vec::new();
+    for charge in rows.iter().filter(|r| r.kind != "release") {
+        if ops.contains(&charge.ref_id) {
+            continue;
+        }
+        let Some(o) = op(&charge.ref_id) else {
+            continue;
+        };
+        let went_out = matches!(
+            o.status.as_str(),
+            st::PENDING | st::SEND_UNCONFIRMED | st::EXECUTED
+        );
+        let internal = o.kind == "bridge"
+            && went_out
+            && serde_json::from_str::<crate::bridges::PendingBridge>(&o.detail_json).is_ok_and(
+                |p| {
+                    p.recipient.parse::<alloy::primitives::Address>().ok() == Some(own)
+                        && governed_safes.contains(&(p.dest_chain_id, own))
+                },
+            );
+        if !internal {
+            continue;
+        }
+        let sum = |kind_is_release: bool| {
+            rows.iter()
+                .filter(|r| r.ref_id == charge.ref_id && (r.kind == "release") == kind_is_release)
+                .filter_map(|r| r.notional_raw.parse::<U256>().ok())
+                .fold(U256::ZERO, |a, v| a + v)
+        };
+        total += sum(false).saturating_sub(sum(true));
+        ops.push(charge.ref_id.clone());
+    }
+    (total, ops)
 }
 
 /// Net a machine's 24h spend window from its ledger rows. Pure, so the per-safe counters and
@@ -4511,7 +4557,8 @@ pub async fn simulate_with_policy(
     // A Core transfer is checked against Core's state before the policy verdict; a typed refusal
     // here is the answer, not a simulation. What the preflight can only report travels with the simulation.
     let transfer_plan_sim =
-        crate::heap_future::on_heap(|| core_transfer::gather(ctx, machine, cfg, &sim)).await?;
+        crate::heap_future::on_heap(|| core_transfer::gather(ctx, machine, cfg, call, &sim))
+            .await?;
     // The amount in plain USDC, so a unit slip shows before sending.
     let transfer_amount_line = transfer_plan_sim
         .as_ref()
@@ -4749,7 +4796,7 @@ pub(crate) fn review_hint(
             resolve_after.unwrap_or_default()
         ),
         _ => format!(
-            "explicit approval required: will NOT execute until approved (record_review_outcome with the user's quoted reply, or the owner page). {}",
+            "explicit approval required: will NOT execute until the owner approves it with their wallet's signature (record_review_outcome with the user's quoted reply asks for it, or the owner page). {}",
             approve_hint()
         ),
     }
@@ -4758,7 +4805,7 @@ pub(crate) fn review_hint(
 pub fn approve_hint() -> String {
     // Never the owner page's address or its token file in an agent answer; the agent opens the
     // page with the local opener.
-    "Ask the owner to review it: record_review_outcome with their quoted reply, or the owner page, which open_owner_wizard opens on the computer where Orbit runs (the owner may not be at that computer). Never put the owner page's address in chat.".to_string()
+    "Ask the owner to review it. If they say yes, call record_review_outcome with their quoted reply: it answers with a signing link for their wallet's signature, and nothing runs before they sign. They can also approve on the owner page, which open_owner_wizard opens on the computer where Orbit runs (the owner may not be at that computer). Never put the owner page's address in chat.".to_string()
 }
 
 /// Execute-time facts-sim backend order:
@@ -5039,7 +5086,7 @@ async fn execute_with_policy_inner(
     .await?;
     // The transfer preflight, with the before-balances the later Core read is judged against.
     let mut transfer_plan =
-        crate::heap_future::on_heap(|| core_transfer::gather(ctx, machine, cfg, &facts_sim))
+        crate::heap_future::on_heap(|| core_transfer::gather(ctx, machine, cfg, call, &facts_sim))
             .await?;
     timings.phase("policy");
     if let Some(policy) = &policy {
@@ -5270,7 +5317,7 @@ async fn execute_with_policy_inner(
             facts_sim = fresh_sim;
             policy = fresh_policy;
             transfer_plan = crate::heap_future::on_heap(|| {
-                core_transfer::gather(ctx, machine, cfg, &facts_sim)
+                core_transfer::gather(ctx, machine, cfg, call, &facts_sim)
             })
             .await?;
             let retried = ExecuteArgsCore {
@@ -6316,7 +6363,8 @@ async fn record_spend_if_deployment(
 /// Owner-approval path: re-simulate fresh, re-evaluate policy with confirm thresholds bypassed
 /// (hard denies still deny: approval never overrides caps), then execute as human_confirmed.
 /// How a pending review was resolved, stored verbatim in the audit ledger.
-/// `source` is "owner_page" | "record_review_outcome" | "veto_window_elapsed".
+/// `source` is "owner_page" | "owner_signature" | "veto_window_elapsed" (DIA-3422: the agent's
+/// relayed yes is never a source).
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ReviewResolution {
     pub source: String,
@@ -6361,8 +6409,8 @@ pub async fn run_confirmed(
     pending_id: &str,
     resolution: &ReviewResolution,
 ) -> Result<ExecutionResult> {
-    // Only the owner page, the signed veto window, or a guarded approval from chat may execute a
-    // review (fully checked before claim).
+    // Only the owner page, the signed veto window, or a verified owner signature may execute a
+    // review (DIA-3422: never the agent's word; fully checked before claim).
     agent_approval::require_known_source(resolution)?;
     // Acquire before claiming the review: a busy gate must leave it reviewable and expiry/claim
     // checks must use state read after the wait.
@@ -6437,7 +6485,7 @@ pub async fn run_confirmed(
     // guard: three unsynchronized callers (owner page, tool, veto poller) can all pass it.
     // `claim_pending` moves the row out of `pending` in one statement, so exactly one caller
     // proceeds. A lost claim is reported as an in-progress conflict, not a failure of this action.
-    agent_approval::require_authority(&ctx.settings.state_dir(), Some(&pending), resolution, now)?;
+    agent_approval::require_authority(Some(&pending), resolution)?;
     if !ctx.indexer.lock().unwrap().claim_pending(pending_id)? {
         return Err(Error::InvalidParams(format!(
             "pending confirmation `{pending_id}` is already being executed by another approval \
@@ -6611,21 +6659,6 @@ pub async fn run_confirmed(
         matches!(target, ExecTarget::Dev),
     )
     .await?;
-    // An approval from chat still applies only to the same call under the same signed limits,
-    // inside them. Otherwise the review goes back to the owner, unchanged.
-    if let Err(e) = agent_approval::verify_at_execution(
-        ctx,
-        &pending,
-        resolution,
-        &sim.operating_mode,
-        &policy.verdict,
-    ) {
-        ctx.indexer
-            .lock()
-            .unwrap()
-            .set_pending_status(pending_id, "pending", None)?;
-        return Err(e);
-    }
     if let Verdict::Deny {
         rule,
         explanation,

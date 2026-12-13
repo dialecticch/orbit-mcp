@@ -301,6 +301,29 @@ pub fn declared_swapper(r: &crate::packages::RuntimeRequirement) -> Option<(u16,
     Some((a.swapper_id, a.router()))
 }
 
+/// Whether the installed packages give this chain's Safe a swapper and at least two price-fed
+/// tokens, from the manifests already on disk (no chain read): what makes a token swap worth
+/// naming to the agent. Whether a given pair can run is still `get_swap_quote`'s `executable`.
+pub fn swaps_declared(
+    chain_id: u64,
+    installed: &[crate::packages::registry::InstalledPackage],
+) -> bool {
+    let mut swapper = false;
+    let mut fed = std::collections::BTreeSet::new();
+    for pkg in installed {
+        let Some(section) = pkg.manifest.chain_section(chain_id) else {
+            continue;
+        };
+        for r in &section.runtime_requirements {
+            swapper |= declared_swapper(r).is_some();
+            if let Some(token) = feed_route_target(r) {
+                fed.insert(token);
+            }
+        }
+    }
+    swapper && fed.len() >= 2
+}
+
 /// Declared requirements for a chain: every `runtime_requirements[]` entry of the chain section plus `bridges[].requirements[]` for bridges departing it. Pure, like `derive`.
 ///
 /// `root_tokens` scopes feed routes to what the composed root needs (`Some(feed_required_tokens(..))`); `None` means do not scope.
@@ -1281,6 +1304,53 @@ output_token = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
             content_hash: None,
             signed_manifest: None,
         }
+    }
+
+    /// Bench S2 item 5: a swapper and two price-fed tokens, from the installed manifests alone,
+    /// make swaps worth naming in list_actions; a swapper alone, or another chain, does not.
+    #[test]
+    fn swaps_are_declared_by_a_swapper_and_two_fed_tokens() {
+        let mut pkg = installed_pkg(&crate::packages::test_support::demo_manifest(
+            "dialectic/usd-yield",
+            None,
+        ));
+        let req = |v: serde_json::Value| -> crate::packages::RuntimeRequirement {
+            serde_json::from_value(v).unwrap()
+        };
+        let swapper = req(serde_json::json!({
+            "type": "swapper", "who": "safe_owner",
+            "check": { "fn": "getSwapperTargets(uint16)", "args": ["1"], "expect": "nonzero" },
+        }));
+        let feed = |token: &str| {
+            req(serde_json::json!({
+                "type": "feed_route", "who": "safe_owner",
+                "check": { "fn": "isFeedRouteRegistered(address)", "args": [token], "expect": "true" },
+                "set": { "fn": "setFeedRoute(address,address)", "args": [token, token] },
+            }))
+        };
+        let section = pkg.manifest.chains.get_mut("8453").unwrap();
+        section.runtime_requirements = vec![swapper.clone()];
+        assert!(
+            !swaps_declared(8453, std::slice::from_ref(&pkg)),
+            "no fed tokens"
+        );
+        let section = pkg.manifest.chains.get_mut("8453").unwrap();
+        section.runtime_requirements = vec![
+            swapper,
+            feed("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"),
+            feed("0x4200000000000000000000000000000000000006"),
+        ];
+        assert!(swaps_declared(8453, std::slice::from_ref(&pkg)));
+        assert!(
+            !swaps_declared(1, std::slice::from_ref(&pkg)),
+            "another chain"
+        );
+        let section = pkg.manifest.chains.get_mut("8453").unwrap();
+        section.runtime_requirements.remove(0);
+        assert!(
+            !swaps_declared(8453, std::slice::from_ref(&pkg)),
+            "no swapper"
+        );
     }
 
     /// A package installed with no position in the root has its declared routes marked pending, not counted;

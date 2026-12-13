@@ -29,6 +29,7 @@ pub mod needs_you;
 #[cfg(feature = "write")]
 pub mod onchain_pause;
 pub(crate) mod owner_pin_gate;
+pub mod owner_signed;
 mod page;
 /// Pending changes from local records.
 pub mod pending_changes;
@@ -308,6 +309,10 @@ async fn guard_layer(
         )
             .into_response();
     }
+    // DIA-3418: the token alone never runs an owner-signed route.
+    if let Exposure::OwnerSigned(scope) = exposure {
+        return owner_signed::enforce(state, scope, request, next).await;
+    }
     next.run(request).await
 }
 
@@ -327,6 +332,10 @@ struct AppState {
     /// A valid or infra-unverifiable signature is never throttled.
     read_bucket: Arc<RateBuckets>,
     sig_failures: Arc<RateBuckets>,
+    /// Per-source limit on asking for an owner confirmation (`/api/owner-sign/begin`): each one
+    /// stages a file and reads the Safe's owners on a paid connection. 30 a minute; a person
+    /// clicking never reaches it.
+    owner_sign_begins: Arc<RateBuckets>,
 }
 
 impl AppState {
@@ -378,6 +387,20 @@ impl RateBuckets {
             None => false,
         }
     }
+}
+
+/// The rate limit's answer on the owner page's own actions, in plain words.
+fn slow_down_response() -> axum::response::Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({
+            "error": crate::access_code::SLOW_DOWN,
+            "code": "rate_limited",
+            "retry_after_s": 60,
+        })),
+    )
+        .into_response()
 }
 
 fn rate_limited_response() -> axum::response::Response {
@@ -435,7 +458,7 @@ fn bearer_matches(headers: &HeaderMap, token: &str) -> bool {
         .and_then(|v| v.strip_prefix("Bearer "))
         // Compared in constant time: how long a wrong token takes says nothing about the right one.
         .is_some_and(|offered| {
-            crate::owner_launch::constant_time_eq(offered.as_bytes(), token.as_bytes())
+            crate::secrets::constant_time_eq(offered.as_bytes(), token.as_bytes())
         })
 }
 
@@ -615,6 +638,13 @@ async fn module_change(
                 .await
                 .map(|v| serde_json::json!(v))
         }
+        // A guardian change is staged only by the owner's signed move (Settings → Wallets).
+        ModuleSettingsRequest::Prepare {
+            edit: module_settings::Edit::SetGuardian { .. },
+            ..
+        } => Err(module_settings::Refusal::from(
+            "Move the protection wallet from its place in Settings.",
+        )),
         ModuleSettingsRequest::Prepare {
             edit,
             selection,
@@ -865,6 +895,143 @@ async fn safe_service_save(
     }
 }
 
+/// DIA-3421: keep a Safe's protection wallet on another device, or on this computer again. Owner-signed
+/// once a Safe is set up (`owner_signed`); the change itself is the one chat's `configure_guardian` runs.
+async fn guardian_save(
+    State(state): State<AppState>,
+    Path(machine): Path<String>,
+    gate: Option<axum::Extension<owner_signed::Gate>>,
+    headers: HeaderMap,
+    body: Option<Json<serde_json::Value>>,
+) -> axum::response::Response {
+    require_auth!(state, headers);
+    if !owner_origin_matches(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error":"Open settings from this owner page before saving"})),
+        )
+            .into_response();
+    }
+    #[cfg(feature = "write")]
+    {
+        let Some(service) = state.service.as_ref() else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error":"This can't be changed from this page right now. Nothing was changed."})),
+            )
+                .into_response();
+        };
+        let Some(to) = body.and_then(|Json(value)| {
+            crate::tools::guardian_location::GuardianMove::from_body(&value)
+        }) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error":crate::owner::owner_signed::words::UNREADABLE_REQUEST})),
+            )
+                .into_response();
+        };
+        // The gate's own decision, never a fresh one: see `owner_signed::Gate`.
+        let approval = crate::tools::guardian_location::Approval::from_gate(
+            gate.as_ref().map(|axum::Extension(g)| g),
+        );
+        match service.move_guardian(&machine, to, approval).await {
+            Ok(value) => Json(value).into_response(),
+            Err(r) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({"error": r.message, "code": r.code})),
+            )
+                .into_response(),
+        }
+    }
+    #[cfg(not(feature = "write"))]
+    {
+        let _ = (machine, body, gate);
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error":"This can't be changed from this page right now. Nothing was changed."})),
+        )
+            .into_response()
+    }
+}
+
+/// DIA-3417 / DIA-3544: the owner's answers about Orbit's Hyperliquid key (`hl_owner_steps`). The
+/// signed ones act on the gate's own decision, checked again under the monitor's lock.
+async fn hyperliquid_answer(
+    State(state): State<AppState>,
+    Path(machine): Path<String>,
+    gate: Option<axum::Extension<owner_signed::Gate>>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: Option<Json<serde_json::Value>>,
+) -> axum::response::Response {
+    require_auth!(state, headers);
+    if !owner_origin_matches(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error":"Open settings from this owner page before saving"})),
+        )
+            .into_response();
+    }
+    #[cfg(feature = "write")]
+    {
+        use owner_signed::Gate;
+        let Some(service) = state.service.as_ref() else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error":"This can't be changed from this page right now. Nothing was changed."})),
+            )
+                .into_response();
+        };
+        let gate = gate.map(|axum::Extension(g)| g);
+        let signed = match &gate {
+            Some(Gate::Signed { facts }) => Some(facts),
+            _ => None,
+        };
+        let done = match uri.path().rsplit('/').next() {
+            Some("resume") => match gate {
+                Some(Gate::Signed { .. } | Gate::NotNeeded) => {
+                    service.hl_resume_apply(&machine, signed)
+                }
+                _ => Err(crate::tools::hl_owner_steps::refused::NO_SIGNATURE),
+            },
+            Some("self-trading") => {
+                let Some(on) = body
+                    .as_ref()
+                    .and_then(|Json(v)| v.get("on"))
+                    .and_then(serde_json::Value::as_bool)
+                else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({"error":crate::owner::owner_signed::words::UNREADABLE_REQUEST})),
+                    )
+                        .into_response();
+                };
+                service.hl_self_trading_apply(&machine, on, signed, None)
+            }
+            _ => service.hl_notice_seen(&machine),
+        };
+        match done {
+            Ok(sentence) => {
+                Json(serde_json::json!({"ok": true, "sentence": sentence})).into_response()
+            }
+            Err(r) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({"error": r.message, "code": r.code})),
+            )
+                .into_response(),
+        }
+    }
+    #[cfg(not(feature = "write"))]
+    {
+        let _ = (machine, body, gate, uri);
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error":"This can't be changed from this page right now. Nothing was changed."})),
+        )
+            .into_response()
+    }
+}
+
 async fn watchdog_overview(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1026,6 +1193,7 @@ struct RecoveryAcknowledgement {
 
 async fn recovery_acknowledge(
     State(state): State<AppState>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
     body: Option<Json<serde_json::Value>>,
 ) -> axum::response::Response {
@@ -1042,6 +1210,13 @@ async fn recovery_acknowledge(
             .into_response();
     }
     let dir = state.ctx().settings.state_dir();
+    let now = chrono::Utc::now().timestamp();
+    // A download code is a secret the owner's page holds: guessing it is charged like a failed
+    // signature, and a source over the limit is refused before any code is checked.
+    let by_code = input.download_id.is_some() && input.delivery_revision.is_none();
+    if by_code && state.sig_failures.exhausted(peer.ip(), now) {
+        return slow_down_response();
+    }
     let result = match (
         input.download_id.as_deref(),
         input.delivery_revision.as_deref(),
@@ -1052,6 +1227,7 @@ async fn recovery_acknowledge(
     };
     match result {
         Ok(()) => Json(crate::recovery::status(&dir)).into_response(),
+        Err(_) if by_code && state.sig_failures.charge(peer.ip(), now) => slow_down_response(),
         Err(error) => (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({"error":error})),
@@ -1063,8 +1239,61 @@ async fn recovery_acknowledge(
 /// The message for a stored proposal. One function, so the string the page displays and the string
 /// the server verifies cannot differ; the domain (per-chain or global) is decided here, keyed on the
 /// proposal's own identity.
+// Without connections lines: the form tests read (the source checks split on a test attribute).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn message_for_proposal(
     p: &crate::indexer::MandateProposal,
+) -> std::result::Result<String, String> {
+    message_for_proposal_in(p, None)
+}
+
+/// What a limits text needs to show the connections of the networks it first covers (F3): the
+/// settings in effect and the limits in force.
+pub(crate) struct LimitsTextCx<'a> {
+    pub settings: &'a crate::settings::Settings,
+    pub active: Option<crate::policy::global::GlobalMandate>,
+}
+
+impl<'a> LimitsTextCx<'a> {
+    pub(crate) fn of(ctx: &'a PipelineCtx) -> Self {
+        Self {
+            settings: &ctx.settings,
+            active: ctx.mandates.active_global(),
+        }
+    }
+
+    /// The connections a text for `doc` shows: the newly covered networks whose every entry Orbit
+    /// can read.
+    pub(crate) fn shown(
+        &self,
+        doc: &crate::policy::global::GlobalMandate,
+    ) -> Vec<crate::connections_shown::Shown> {
+        self.split(doc).0
+    }
+
+    /// (shown, not shown): a newly covered network with an entry Orbit can't read is never shown
+    /// nor approved by the signature; it waits for the owner's wallet.
+    pub(crate) fn split(
+        &self,
+        doc: &crate::policy::global::GlobalMandate,
+    ) -> (
+        Vec<crate::connections_shown::Shown>,
+        Vec<crate::connections_shown::Shown>,
+    ) {
+        crate::connections_shown::split_readable(crate::connections_shown::newly_covered(
+            self.settings,
+            self.active.as_ref(),
+            doc,
+        ))
+    }
+}
+
+/// [`message_for_proposal`] with the connections of every network the limits first cover (F3).
+/// Every production surface (the page, the present tool, the approve routes) builds the text
+/// here with `cx`, and activation rebuilds it the same way, so what is shown is what verifies.
+pub(crate) fn message_for_proposal_in(
+    p: &crate::indexer::MandateProposal,
+    cx: Option<&LimitsTextCx<'_>>,
 ) -> std::result::Result<String, String> {
     if p.machine == crate::policy::g1_runtime::GLOBAL_PROPOSAL_KEY {
         let doc = crate::policy::global::parse_global(&p.mandate_toml)
@@ -1074,7 +1303,8 @@ pub(crate) fn message_for_proposal(
         }
         // Binds the SORTED safe set — adding a safe changes which funds the
         // caps govern, so it must invalidate an earlier signature.
-        return global_limits_message(&doc, &p.mandate_toml);
+        let shown = cx.map(|c| c.shown(&doc)).unwrap_or_default();
+        return global_limits_message_with(&doc, &p.mandate_toml, &shown);
     }
     Ok(activation::activation_message(&p.machine, &p.mandate_toml))
 }
@@ -1084,11 +1314,28 @@ pub(crate) fn message_for_proposal(
 /// document's hash. Built from the document alone, so the page, the present tool and every
 /// verifier get the same text. Refused when the rows can't be put into a signable text or the
 /// text would pass the signing page's size; never shortened and never offered without the rows.
+// Without connections lines: the form tests read (the source checks split on a test attribute).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn global_limits_message(
     doc: &crate::policy::global::GlobalMandate,
     mandate_toml: &str,
 ) -> std::result::Result<String, String> {
-    let limits = rows::signed_limit_lines(doc)?;
+    global_limits_message_with(doc, mandate_toml, &[])
+}
+
+/// [`global_limits_message`] showing `shown` networks' connections (F3): one
+/// `Connections on <Network>: hosts` line each after the limits rows, and `connections_keccak`
+/// binding their exact lists. With nothing shown the text is exactly [`global_limits_message`].
+pub(crate) fn global_limits_message_with(
+    doc: &crate::policy::global::GlobalMandate,
+    mandate_toml: &str,
+    shown: &[crate::connections_shown::Shown],
+) -> std::result::Result<String, String> {
+    let mut limits = rows::signed_limit_lines(doc)?;
+    if !shown.is_empty() {
+        limits.extend(shown.iter().map(crate::connections_shown::line));
+        limits.push(crate::connections_shown::keccak_line(shown));
+    }
     let message = activation::global_activation_message_with_limits(
         &doc.mandate.safes,
         &limits,
@@ -1181,6 +1428,31 @@ async fn activate_g1_locked(
                 serde_json::json!({ "approved": false, "error": format!("stored G1 proposal no longer parses: {e}") }),
             ));
         }
+    };
+    // F3: the connections the limits' own text shows for the networks it first covers, read now
+    // under `send_lock` against the limits in force before this activation. The text the caller
+    // served must be the one these lists make: a list changed since the owner was shown it is not
+    // approved. (The combined setup approval binds its lists in its staged question.)
+    let connections = match mode {
+        G1Signature::Limits => {
+            let (shown, unreadable) = LimitsTextCx::of(&ctx).split(&doc);
+            let expected = global_limits_message_with(&doc, &proposal.mandate_toml, &shown)
+                .map_err(|e| {
+                    G1ActivationRefusal::Unprocessable(
+                        serde_json::json!({"approved": false, "error": e}),
+                    )
+                })?;
+            if expected != served_message {
+                return Err(G1ActivationRefusal::Unprocessable(serde_json::json!({
+                    "approved": false,
+                    "outcome": "changed_since_review",
+                    "error": "connections_changed",
+                    "explanation": CONNECTIONS_CHANGED,
+                })));
+            }
+            (shown, unreadable)
+        }
+        G1Signature::SetupApproval { .. } => (Vec::new(), Vec::new()),
     };
     // Verification is its own part (the limits' own text, or the combined setup-approval text);
     // everything below is the commit part, shared by both.
@@ -1371,6 +1643,8 @@ async fn activate_g1_locked(
         tracing::warn!(error = %e, "could not record the currency the limits were signed in");
     }
     proposal_records::finish(&ctx, proposal).map_err(|e| G1ActivationRefusal::Unprocessable(serde_json::json!({"approved":false,"error":"activation_recovery_required","explanation":e.to_string(),"proposal_id":proposal.id})))?;
+    // F3: the connections this signature showed are approved (or kept for a Safe not created yet).
+    crate::connections_shown::approve(&ctx.settings, &connections.0, &connections.1);
     crate::activity::mandate_event(
         &ctx,
         &doc.mandate.safes,
@@ -1399,6 +1673,9 @@ async fn activate_g1_locked(
     mark_g1_activated(&mut answer, doc.mandate.version);
     Ok((answer, doc.mandate.safes.clone()))
 }
+
+/// F3: the limits text no longer matches the connections in effect.
+pub(crate) const CONNECTIONS_CHANGED: &str = "The connections shown with these limits changed since you were asked, so nothing was changed. Check your limits again, then sign.";
 
 /// How an activation's signature is checked.
 #[derive(Clone, Copy)]
@@ -2102,6 +2379,16 @@ async fn require_signer_owns_every_governed_safe_within(
     Ok(())
 }
 
+/// F3: one network's connections as a limits row, in the signed line's words.
+fn connections_row(s: &crate::connections_shown::Shown) -> rows::Row {
+    rows::Row {
+        label: format!("Connections on {}", s.network),
+        value: crate::connections_shown::addresses(&s.urls)
+            .unwrap_or_default()
+            .join(", "),
+    }
+}
+
 /// Each proposal carries the exact message the server will verify, so no wallet UI reconstructs the
 /// format; `message_for_proposal` is the single place the domain is decided. On the error path the
 /// field is omitted rather than filled with a plausible-looking string. Shared by the token-gated
@@ -2111,6 +2398,7 @@ fn render_proposals(
     proposals: &[crate::indexer::MandateProposal],
     currencies: &[rows::SigningCurrency],
     perps: bool,
+    cx: Option<&LimitsTextCx<'_>>,
 ) -> Vec<serde_json::Value> {
     proposals
         .iter()
@@ -2122,7 +2410,7 @@ fn render_proposals(
                 .unwrap_or(rows::SigningCurrency::Unread);
             let mut v = serde_json::to_value(pr).unwrap_or_default();
             if let Some(obj) = v.as_object_mut() {
-                match message_for_proposal(pr) {
+                match message_for_proposal_in(pr, cx) {
                     Ok(m) => {
                         obj.insert("message_to_sign".into(), serde_json::Value::String(m));
                     }
@@ -2144,7 +2432,16 @@ fn render_proposals(
                 // pages cannot show a different explanation. Same omit-rather-than-fabricate rule as
                 // `message_to_sign`: a mandate this server cannot read gets an error, never a partial list.
                 match rows::mandate_rows_for(&pr.mandate_toml, &currency, perps) {
-                    Ok(r) => {
+                    Ok(mut r) => {
+                        // F3: the connections the text shows, one row each, in the same words.
+                        if let (Some(cx), Ok(doc)) = (
+                            cx.filter(|_| {
+                                pr.machine == crate::policy::g1_runtime::GLOBAL_PROPOSAL_KEY
+                            }),
+                            crate::policy::global::parse_global(&pr.mandate_toml),
+                        ) {
+                            r.extend(cx.shown(&doc).iter().map(connections_row));
+                        }
                         obj.insert("rows".into(), serde_json::to_value(r).unwrap_or_default());
                     }
                     Err(e) => {
@@ -2321,7 +2618,12 @@ async fn render_proposals_with_currency(
         currencies.push(c);
         denominations.push(d);
     }
-    let mut rendered = render_proposals(proposals, &currencies, perps_in_use(ctx));
+    let mut rendered = render_proposals(
+        proposals,
+        &currencies,
+        perps_in_use(ctx),
+        Some(&LimitsTextCx::of(ctx)),
+    );
     for (value, denominations) in rendered.iter_mut().zip(denominations) {
         if let Some(rows) = value
             .get_mut("rows")
@@ -2398,8 +2700,12 @@ async fn api_proposal_record(
     match stored {
         Ok(Some(p)) => {
             let (currency, _) = limits_currency(&ctx, &p.machine, &p.mandate_toml).await;
-            let mut values =
-                render_proposals(std::slice::from_ref(&p), &[currency], perps_in_use(&ctx));
+            let mut values = render_proposals(
+                std::slice::from_ref(&p),
+                &[currency],
+                perps_in_use(&ctx),
+                Some(&LimitsTextCx::of(&ctx)),
+            );
             let mut value = values.remove(0);
             if proposal_records::enrich(&ctx, &p, &mut value).is_err() {
                 return pending_storage_error();
@@ -3186,7 +3492,7 @@ async fn proposal_approve(
     // The message, resolved once for this request: the "what should I sign?" refusal body, the
     // per-chain verification and the global verification all use this exact String, the one
     // `/api/pending` served the page.
-    let served_message = match message_for_proposal(&proposal) {
+    let served_message = match message_for_proposal_in(&proposal, Some(&LimitsTextCx::of(&ctx))) {
         Ok(m) => m,
         Err(e) => {
             return (
@@ -3598,6 +3904,7 @@ async fn proposal_reject(
 async fn breaker_reset(
     State(state): State<AppState>,
     Path(machine): Path<String>,
+    gate: Option<axum::Extension<owner_signed::Gate>>,
     headers: HeaderMap,
 ) -> axum::response::Response {
     require_auth!(state, headers);
@@ -3610,7 +3917,34 @@ async fn breaker_reset(
             .into_response();
     }
     let now = chrono::Utc::now().timestamp();
-    match crate::pipeline::breaker::owner_reset(&ctx.indexer, &machine, now) {
+    // M1: with a signature, exactly what the owner was shown and signed, under the clear's one
+    // lock; a hold that lands later stays. Without an owner wallet yet, the token's reset.
+    let cleared = match gate.map(|axum::Extension(g)| g) {
+        Some(owner_signed::Gate::Signed { facts }) => {
+            match crate::pipeline::breaker::owner_reset_as_signed(
+                &ctx.indexer,
+                &machine,
+                &facts,
+                now,
+            ) {
+                Ok(None) => {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({
+                            "reset": false,
+                            "code": "confirmation_changed",
+                            "error": owner_signed::words::CHANGED,
+                        })),
+                    )
+                        .into_response();
+                }
+                Ok(Some(cleared)) => Ok(cleared),
+                Err(e) => Err(e),
+            }
+        }
+        _ => crate::pipeline::breaker::owner_reset(&ctx.indexer, &machine, now),
+    };
+    match cleared {
         Ok(true) => {
             ctx.audit.record(
                 "owner_endpoint",
@@ -4615,6 +4949,7 @@ async fn onboarding_confirm_base_gas_top_up(
 #[cfg(feature = "write")]
 async fn onboarding_set_aside_wallets(
     State(state): State<AppState>,
+    gate: Option<axum::Extension<owner_signed::Gate>>,
     headers: HeaderMap,
 ) -> axum::response::Response {
     require_auth!(state, headers);
@@ -4632,7 +4967,15 @@ async fn onboarding_set_aside_wallets(
         )
             .into_response();
     };
-    match service.set_aside_unused_wallets_for_owner().await {
+    // Review LOW 3: exactly the wallets the owner signed for, checked under the set-aside lock.
+    let signed = match gate.map(|axum::Extension(g)| g) {
+        Some(owner_signed::Gate::Signed { facts }) => Some(facts),
+        _ => None,
+    };
+    match service
+        .set_aside_unused_wallets_as_signed(signed.as_ref())
+        .await
+    {
         Ok(v) => Json(v).into_response(),
         Err(r) => (
             StatusCode::CONFLICT,
@@ -5135,6 +5478,10 @@ pub enum Exposure {
     /// the handler), or is the narrow read that signing flow needs. What it discloses without a token
     /// is the proposed mandate's contents.
     SignatureGated,
+    /// DIA-3418: the bearer token and a Safe owner's wallet signature for exactly this request
+    /// (`owner_signed`), checked before the handler runs. The token alone shows nothing about who is
+    /// asking; a token-only request is refused with 403 `owner_signature_required`.
+    OwnerSigned(owner_signed::Scope),
 }
 
 /// The route registry. `router` builds from this table and `mount` panics on an undeclared entry, so
@@ -5175,19 +5522,67 @@ pub const ROUTES: &[(&str, &str, Exposure)] = &[
         Exposure::TokenGated,
     ),
     ("GET", "/api/settings/rpcs", Exposure::TokenGated),
-    ("POST", "/api/settings/rpcs", Exposure::TokenGated),
+    // DIA-3418: a changed connection list on a network with a Safe needs the owner's signature.
+    (
+        "POST",
+        "/api/settings/rpcs",
+        Exposure::OwnerSigned(owner_signed::Scope::Always),
+    ),
     ("GET", "/api/settings/safe-service", Exposure::TokenGated),
-    ("POST", "/api/settings/safe-service", Exposure::TokenGated),
+    (
+        "POST",
+        "/api/settings/safe-service",
+        Exposure::OwnerSigned(owner_signed::Scope::Always),
+    ),
+    // DIA-3421: where a Safe's protection wallet is kept changes who can pause the agent.
+    (
+        "POST",
+        "/api/settings/guardian/{machine}",
+        Exposure::OwnerSigned(owner_signed::Scope::Always),
+    ),
+    // DIA-3417 / DIA-3544: only the owner lets Orbit use its stopped Hyperliquid key again
+    // ("I placed these" when Hyperliquid showed orders Orbit didn't send).
+    (
+        "POST",
+        "/api/hyperliquid/{machine}/resume",
+        Exposure::OwnerSigned(owner_signed::Scope::Always),
+    ),
+    // DIA-3417 (owner Q7 b): "I also trade this account myself" on is signed; off is one click.
+    (
+        "POST",
+        "/api/hyperliquid/{machine}/self-trading",
+        Exposure::OwnerSigned(owner_signed::Scope::Always),
+    ),
+    // The notice (with "I also trade this account myself") goes away; an alert never does.
+    (
+        "POST",
+        "/api/hyperliquid/{machine}/notice-seen",
+        Exposure::TokenGated,
+    ),
     ("GET", "/api/settings/watchdog", Exposure::TokenGated),
-    ("POST", "/api/settings/watchdog", Exposure::TokenGated),
+    // DIA-3418: only a loosening needs the owner's signature; tightening stays one click.
+    (
+        "POST",
+        "/api/settings/watchdog",
+        Exposure::OwnerSigned(owner_signed::Scope::Always),
+    ),
     ("GET", "/api/recovery/status", Exposure::TokenGated),
-    ("POST", "/api/recovery/download", Exposure::TokenGated),
-    ("POST", "/api/recovery/acknowledge", Exposure::TokenGated),
+    (
+        "POST",
+        "/api/recovery/download",
+        Exposure::OwnerSigned(owner_signed::Scope::Always),
+    ),
+    // DIA-3545: "I saved it" with the download's own code stays one click; without it, the owner signs.
+    (
+        "POST",
+        "/api/recovery/acknowledge",
+        Exposure::OwnerSigned(owner_signed::Scope::UnlessBackupCode),
+    ),
     ("GET", "/api/pending", Exposure::TokenGated),
     (
         "POST",
         "/api/confirmations/{id}/approve",
-        Exposure::TokenGated,
+        Exposure::OwnerSigned(owner_signed::Scope::Always),
     ),
     (
         "POST",
@@ -5208,7 +5603,11 @@ pub const ROUTES: &[(&str, &str, Exposure)] = &[
         "/api/global-mandate/deactivate",
         Exposure::SignatureGated,
     ),
-    ("POST", "/api/breaker/{machine}/reset", Exposure::TokenGated),
+    (
+        "POST",
+        "/api/breaker/{machine}/reset",
+        Exposure::OwnerSigned(owner_signed::Scope::Always),
+    ),
     // The wizard's rail. The path is contract (`envelope::PATH`). Token-gated like every other
     // privileged read: the rail discloses the operator's address, the Safe under construction and the
     // reader's own receipts.
@@ -5231,14 +5630,19 @@ pub const ROUTES: &[(&str, &str, Exposure)] = &[
     (
         "POST",
         "/api/onboarding/set-aside-wallets",
-        Exposure::TokenGated,
+        Exposure::OwnerSigned(owner_signed::Scope::Always),
     ),
     // The owner's module-wait choice. Owner token and same origin.
     #[cfg(feature = "write")]
     ("POST", crate::setup::cooldowns::ROUTE, Exposure::TokenGated),
     // The owner approves the spending plan. Owner token and same origin; never an agent tool.
     #[cfg(feature = "write")]
-    ("POST", FUNDING_PLAN_APPROVE, Exposure::TokenGated),
+    // DIA-3418: outside first setup (one combined signature) the plan alone needs the owner's signature.
+    (
+        "POST",
+        FUNDING_PLAN_APPROVE,
+        Exposure::OwnerSigned(owner_signed::Scope::Always),
+    ),
     // The owner confirms the Base gas top-up amount shown when adding a network. Owner token and same
     // origin; never an agent tool.
     #[cfg(feature = "write")]
@@ -5269,7 +5673,12 @@ pub const ROUTES: &[(&str, &str, Exposure)] = &[
     // The owner's own update step. Installing a chosen version or going back is refused to the
     // agent's `self_update` tool (owner token and same origin).
     ("GET", SELF_UPDATE_ROUTE, Exposure::TokenGated),
-    ("POST", SELF_UPDATE_ROUTE, Exposure::TokenGated),
+    // DIA-3418: going back needs the owner's signature; moving forward stays one click.
+    (
+        "POST",
+        SELF_UPDATE_ROUTE,
+        Exposure::OwnerSigned(owner_signed::Scope::Always),
+    ),
     // The agent's running/paused state and the owner's Pause (owner token and same origin). The same
     // flag as `set_execution_paused`.
     #[cfg(feature = "write")]
@@ -5284,7 +5693,11 @@ pub const ROUTES: &[(&str, &str, Exposure)] = &[
     #[cfg(feature = "write")]
     ("GET", portal_routes::ACTIVITY_ROUTE, Exposure::TokenGated),
     #[cfg(feature = "write")]
-    ("POST", portal_routes::DISMISS_ROUTE, Exposure::TokenGated),
+    (
+        "POST",
+        portal_routes::DISMISS_ROUTE,
+        Exposure::OwnerSigned(owner_signed::Scope::Always),
+    ),
     // The Rules and Billing pages' reads.
     #[cfg(feature = "write")]
     ("GET", portal_routes::RULES_ROUTE, Exposure::TokenGated),
@@ -5308,6 +5721,8 @@ pub const ROUTES: &[(&str, &str, Exposure)] = &[
     ("GET", onchain_pause::ROUTE, Exposure::TokenGated),
     #[cfg(feature = "write")]
     ("POST", onchain_pause::ROUTE, Exposure::TokenGated),
+    // DIA-3418: the question for one owner-signed request (nothing changes).
+    ("POST", owner_signed::BEGIN_ROUTE, Exposure::TokenGated),
 ];
 
 /// The owner's update route (Settings, Wallet, Orbit version).
@@ -5339,6 +5754,20 @@ fn mount(r: Router<AppState>, method: &str, path: &str) -> Router<AppState> {
         ("POST", "/api/settings/safe-service") => r.route(
             path,
             post(safe_service_save)
+                .layer(axum::extract::DefaultBodyLimit::max(8192))
+                .layer(axum::middleware::from_fn(console_no_store)),
+        ),
+        ("POST", "/api/hyperliquid/{machine}/resume")
+        | ("POST", "/api/hyperliquid/{machine}/self-trading")
+        | ("POST", "/api/hyperliquid/{machine}/notice-seen") => r.route(
+            path,
+            post(hyperliquid_answer)
+                .layer(axum::extract::DefaultBodyLimit::max(8192))
+                .layer(axum::middleware::from_fn(console_no_store)),
+        ),
+        ("POST", "/api/settings/guardian/{machine}") => r.route(
+            path,
+            post(guardian_save)
                 .layer(axum::extract::DefaultBodyLimit::max(8192))
                 .layer(axum::middleware::from_fn(console_no_store)),
         ),
@@ -5538,7 +5967,7 @@ fn mount(r: Router<AppState>, method: &str, path: &str) -> Router<AppState> {
         ("POST", portal_routes::DISMISS_ROUTE) => r.route(
             path,
             post(portal_routes::dismiss_post)
-                .layer(axum::extract::DefaultBodyLimit::max(1024))
+                .layer(axum::extract::DefaultBodyLimit::max(8192))
                 .layer(axum::middleware::from_fn(console_no_store)),
         ),
         #[cfg(feature = "write")]
@@ -5551,6 +5980,14 @@ fn mount(r: Router<AppState>, method: &str, path: &str) -> Router<AppState> {
             path,
             post(onchain_pause::onchain_post)
                 .layer(axum::extract::DefaultBodyLimit::max(256))
+                .layer(axum::middleware::from_fn(console_no_store)),
+        ),
+        ("POST", owner_signed::BEGIN_ROUTE) => r.route(
+            path,
+            post(owner_signed::begin)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    owner_signed::MAX_BODY + 4096,
+                ))
                 .layer(axum::middleware::from_fn(console_no_store)),
         ),
         _ => panic!("route {method} {path} is in ROUTES but has no handler in mount()"),
@@ -5706,6 +6143,7 @@ pub async fn spawn(substrate: Substrate, port: u16) -> Result<u16> {
         read_bucket: Arc::new(RateBuckets::new(60, 60)),
         // Definitive signature failures: 30/min per source.
         sig_failures: Arc::new(RateBuckets::new(60, 30)),
+        owner_sign_begins: Arc::new(RateBuckets::new(60, 30)),
     };
     let app = router(state);
     // The bearer token is never logged: a log line goes wherever logs go (host capture, aggregators,
@@ -6077,11 +6515,11 @@ above_daily = "613.12"
         );
         // Both paths take their string from the same call.
         assert!(
-            src.contains("match message_for_proposal(pr)"),
+            src.contains("match message_for_proposal_in(pr, cx)"),
             "the display path"
         );
         assert!(
-            src.contains("match message_for_proposal(&proposal)"),
+            src.contains("match message_for_proposal_in(&proposal, Some(&LimitsTextCx::of(&ctx)))"),
             "the verify path"
         );
         assert!(
@@ -6306,6 +6744,7 @@ above_daily = "1000"
             &[proposal(MANDATE, "base-safe")],
             &[rows::SigningCurrency::Dollars],
             true,
+            None,
         );
         let rows = rendered[0]["rows"]
             .as_array()
@@ -6336,7 +6775,7 @@ above_daily = "1000"
         let ps = std::slice::from_ref(&p);
         let shown: Vec<serde_json::Value> = [Dollars, Ticker("EURC".into()), Unread, Mixed]
             .into_iter()
-            .map(|c| render_proposals(ps, &[c], true).remove(0))
+            .map(|c| render_proposals(ps, &[c], true, None).remove(0))
             .collect();
         let message = shown[0]["message_to_sign"]
             .as_str()
@@ -6361,6 +6800,7 @@ above_daily = "1000"
             &[proposal(MANDATE, "base-safe")],
             &[rows::SigningCurrency::Dollars],
             true,
+            None,
         );
         assert!(
             rendered[0].get("message_to_sign").is_some()
@@ -6619,6 +7059,7 @@ mod module_snapshot_roundtrip_tests {
                     values: BTreeMap::from([(controls::Control::SwapLossBps, Some("100".into()))]),
                     bridge_loss_bps: BTreeMap::from([(0, None), (u16::MAX, Some("125".into()))]),
                     bridge_recipients: vec![],
+                    guardians: vec![],
                 }),
                 module_code_hash: B256::repeat_byte(3),
                 owners: vec![Address::repeat_byte(4)],
@@ -7055,6 +7496,7 @@ mod owner_session_tests {
             guard: Arc::new(GuardConfig { hosts: vec![] }),
             read_bucket: Arc::new(RateBuckets::new(60, 60)),
             sig_failures: Arc::new(RateBuckets::new(60, 30)),
+            owner_sign_begins: Arc::new(RateBuckets::new(60, 30)),
         }
     }
 
@@ -7577,6 +8019,7 @@ above_daily = "200"
             guard: Arc::new(GuardConfig { hosts: vec![] }),
             read_bucket: Arc::new(RateBuckets::new(60, 60)),
             sig_failures: Arc::new(RateBuckets::new(60, 30)),
+            owner_sign_begins: Arc::new(RateBuckets::new(60, 30)),
         }
     }
 
@@ -7885,6 +8328,7 @@ mod origin_guard_tests {
             guard: Arc::new(GuardConfig { hosts: vec![] }),
             read_bucket: Arc::new(RateBuckets::new(60, 60)),
             sig_failures: Arc::new(RateBuckets::new(60, 30)),
+            owner_sign_begins: Arc::new(RateBuckets::new(60, 30)),
         }
     }
     fn headers(origin: Option<&str>) -> HeaderMap {
@@ -7914,7 +8358,7 @@ mod origin_guard_tests {
             let r = portal_routes::dismiss_post(
                 State(test_app_state(&ctx)),
                 headers(origin),
-                Ok(Json(portal_routes::DismissBody { id: "op".into() })),
+                Ok(Json(serde_json::json!({"id": "op"}))),
             )
             .await;
             assert_eq!(r.status(), StatusCode::FORBIDDEN, "dismiss {origin:?}");
@@ -7932,7 +8376,7 @@ mod origin_guard_tests {
         let r = portal_routes::dismiss_post(
             State(test_app_state(&ctx)),
             headers(Some("http://127.0.0.1:7777")),
-            Ok(Json(portal_routes::DismissBody { id: "op".into() })),
+            Ok(Json(serde_json::json!({"id": "op"}))),
         )
         .await;
         assert_ne!(r.status(), StatusCode::FORBIDDEN);

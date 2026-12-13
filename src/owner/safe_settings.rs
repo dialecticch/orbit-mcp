@@ -88,6 +88,13 @@ pub struct SafeSettings {
     /// this Safe; "needs_confirmation" offers the one-click confirmation;
     /// "unknown" when the chain could not be read.
     pub owners_record: &'static str,
+    /// DIA-3421: where this Safe's protection wallet is kept ("this_computer" or "another_device");
+    /// `None` when it has none.
+    pub guardian_kept: Option<crate::settings::GuardianKept>,
+    /// DIA-3421: the last protection wallet move and whether the Safe has agreed to it; absent
+    /// without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guardian_move: Option<serde_json::Value>,
 }
 
 fn valid_owners(owners: &[Address], threshold: U256) -> bool {
@@ -310,8 +317,12 @@ pub async fn overview(
         machine,
         onchain.owners.value.as_deref().zip(onchain.threshold.value),
     );
+    let guardian_move =
+        crate::guardian_move::read_status(&ctx.settings, &ctx.providers, machine).await;
     Ok(SafeSettings {
+        guardian_move,
         owners_record,
+        guardian_kept: crate::settings::guardian_kept(config, &ctx.settings.state_dir()),
         machine: machine.into(),
         display_name: crate::safe_labels::get(&ctx.settings.state_dir(), config),
         kit_version: env!("CARGO_PKG_VERSION"),

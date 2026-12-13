@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import { formatUnits } from 'viem';
 import { getSafeSettings, type SafeSettings, type RoleWallet } from '../api';
 import { ConfirmWallets } from './ConfirmWallets';
+import { GuardianPlace } from './GuardianPlace';
 
 function Address({value}: {value:string}) {
   const [copied,setCopied]=useState(false);
@@ -32,6 +33,7 @@ export function SafeSettingsView({value,busy,error,onRefresh,onNext,onOwner,onAp
     <div className="actions">{value.settings_url&&<a href={value.settings_url} target="_blank" rel="noreferrer">Edit in Safe app settings ↗</a>}{value.explorer_url&&<a href={value.explorer_url} target="_blank" rel="noreferrer">Explorer ↗</a>}</div>
     <section><h4>Approval keys that control the wallet</h4><p><strong>{onchain.threshold.status==='observed'&&onchain.owners.status==='observed' ? (onchain.owners.value!.length===1?`Approvals needed: ${onchain.threshold.value}`:`Approvals needed: ${onchain.threshold.value} of your ${onchain.owners.value!.length} approval keys`):'The approval keys that control the wallet couldn’t be read.'}</strong></p>{onchain.owners.value?.map(address=><p key={address}><Address value={address}/></p>)}{value.owners_record==='needs_confirmation'&&onchain.owners.value&&onchain.threshold.value!==null&&<ConfirmWallets machine={value.machine} owners={onchain.owners.value} threshold={onchain.threshold.value} onDone={onRefresh}/>}</section>
     <section data-agent-proposal={proposal}><h4>Agent can propose: {proposal}</h4><p>{proposalSentence[proposal]}{proposal==='unknown'&&<> Adding a {onApiKey?<button type="button" className="link" onClick={onApiKey}>Safe API key</button>:'Safe API key'} usually fixes this.</>}</p></section>
+    <GuardianPlace machine={value.machine} kept={value.guardian_kept} move={value.guardian_move} onDone={onRefresh}/>
     <details className="advanced"><summary>Module and approval keys</summary><Address value={value.module}/><p className="small">Operator {onchain.operator.registered.status==='observed'?(onchain.operator.registered.value?'registered':'not registered'):'unknown'} · Guardian {onchain.guardian.registered.status==='observed'?(onchain.guardian.registered.value?'registered':'not registered'):'unknown'}</p><p className="small">{onchain.module_enabled.status==='observed' ? (onchain.module_enabled.value?'Module enabled':'Module not enabled'):'Module status unknown'}</p><Wallet title="Operator" wallet={onchain.operator} symbol={value.native_symbol}/><Wallet title="Guardian" wallet={onchain.guardian} symbol={value.native_symbol}/><p className="small">Watchdog: {value.watchdog?.status==='observed'&&value.watchdog.value?'Healthy cycle verified for this wallet':'Health unverified'}</p></details>
     <details className="advanced"><summary>Proposer registrations</summary>
       {proposers.status==='unknown'&&<p className="small" role="status">{proposers.reason??'Proposer status is unknown.'}</p>}

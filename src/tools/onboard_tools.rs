@@ -1975,7 +1975,7 @@ impl Service {
         } else {
             None
         };
-        let effect_review = crate::onboard::review::effects(
+        let mut effect_review = crate::onboard::review::effects(
             &plan.calls,
             review_packages,
             review_permissions,
@@ -1983,6 +1983,9 @@ impl Service {
             crate::settings::guardian_address_for(&cfg, &settings.state_dir()).map(|g| g.address),
             cfg.module,
         );
+        // DIA-3421: the review says where the protection wallet is kept (this computer by default).
+        effect_review["guardian_kept"] =
+            serde_json::json!(crate::settings::guardian_kept(&cfg, &settings.state_dir()));
         // A batch that installs no root is complete, not a gap, when every installed package declares no
         // positions on this chain (feed routes, swapper targets and bridge settings only).
         let nothing_to_root = crate::packages::configuration_only(&declaring, chain_id);
@@ -3388,6 +3391,13 @@ impl Service {
             if let Some(health) = health {
                 body["safe_health"] = health;
             }
+        }
+        // DIA-3421: a protection wallet move is in effect only once the module lists the new one.
+        if let Some(machine) = body["safe"].as_str().map(str::to_string)
+            && let Some(guardian_move) =
+                crate::guardian_move::read_status(&settings, &self.providers(), &machine).await
+        {
+            body["guardian_move"] = guardian_move;
         }
         })
         .await;

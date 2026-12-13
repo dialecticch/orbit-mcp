@@ -97,6 +97,7 @@ pub async fn compile_for(
     let identity = crate::compose::SubscriberIdentity {
         operator_address: Some(format!("{operator:?}")),
         guardian_address: Some(format!("{guardian:?}")),
+        hyperliquid_signer_address: None,
     };
     let yaml = crate::compose::render_caliber_yaml(&doc, FIXTURE_DIR, &identity)?;
     let work = tempfile::tempdir().expect("tempdir");

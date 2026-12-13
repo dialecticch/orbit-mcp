@@ -484,6 +484,62 @@ async fn the_clear_compares_and_clears_in_one_step() {
     );
 }
 
+/// M1: the page's reset clears exactly what the owner signed. A hold that lands after the
+/// signature refuses the reset and stays; the signed set clears once signed again.
+#[tokio::test]
+async fn the_page_reset_clears_only_what_was_signed() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = signed_service(dir.path()).await;
+    let ctx = svc.pipeline();
+    ctx.indexer
+        .lock()
+        .unwrap()
+        .insert_breaker_trip("north", 100, "loss", "{}", true)
+        .unwrap();
+    ctx.indexer
+        .lock()
+        .unwrap()
+        .insert_bleed_observation(&hold("a1", "p1", 10))
+        .unwrap();
+    let shown = crate::pipeline::breaker::reset_facts(&ctx.indexer, "north").unwrap();
+    let signed = crate::tools::owner_chat_steps::breaker_reset_ask("north", &shown).facts;
+    ctx.indexer
+        .lock()
+        .unwrap()
+        .insert_bleed_observation(&hold("a2", "p2", 11))
+        .unwrap();
+    let now = chrono::Utc::now().timestamp();
+    assert_eq!(
+        crate::pipeline::breaker::owner_reset_as_signed(&ctx.indexer, "north", &signed, now)
+            .unwrap(),
+        None,
+        "changed since signed"
+    );
+    assert!(trip_open(&svc));
+    let left = crate::pipeline::breaker::reset_facts(&ctx.indexer, "north").unwrap();
+    assert_eq!(left.holds.len(), 2, "the later hold stays, nothing cleared");
+    let mut signed_again = crate::tools::owner_chat_steps::breaker_reset_ask("north", &left).facts;
+    // As the page's gate hands it over: with its own request digest.
+    signed_again["request"] = serde_json::json!("r-1");
+    assert_eq!(
+        crate::pipeline::breaker::owner_reset_as_signed(&ctx.indexer, "north", &signed_again, now)
+            .unwrap(),
+        Some(true)
+    );
+    assert!(!trip_open(&svc));
+    assert_eq!(
+        crate::pipeline::breaker::owner_reset_as_signed(&ctx.indexer, "north", &signed_again, now)
+            .unwrap(),
+        Some(false),
+        "nothing open: nothing to reset"
+    );
+    assert!(
+        crate::pipeline::breaker::reset_facts(&ctx.indexer, "north")
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// The agent's own wallet never counts, even where it is an owner of the
 /// Safe.
 #[tokio::test]
@@ -760,6 +816,142 @@ async fn an_over_limit_review_runs_from_chat_on_the_owners_signature_over_the_de
     );
 }
 
+/// DIA-3422: the owner's yes relayed by the agent is a request, never
+/// authority. The review stays pending and the answer carries the signing link;
+/// a stranger's signature is refused; the owner's signature over the review
+/// passes the authority check; an objection still cancels at once.
+#[tokio::test]
+async fn a_yes_relayed_from_chat_waits_for_the_owners_signature() {
+    use super::owner_chat_steps::OwnerSignedStepArgs;
+    use super::write_tools::RecordReviewOutcomeArgs;
+    let dir = tempfile::tempdir().unwrap();
+    let svc = signed_service(dir.path()).await;
+    let now = chrono::Utc::now().timestamp();
+    let review = |id: &str| {
+        crate::indexer::PendingConfirmation {
+        id: id.into(),
+        machine: "north".into(),
+        call_spec_json: r#"{"kind":"manage_position","mgmt_action":"aavev3.supply.USDC","mgmt_params":{"amount":"100000000"},"acct_action":null}"#.into(),
+        summary_json: "{}".into(),
+        sim_json: "{}".into(),
+        reason: "notional 100 needs your approval (explicit approval)".into(),
+        initiator: "agent".into(),
+        created_unix: now,
+        expires_unix: now + 3_600,
+        status: "pending".into(),
+        result_json: None,
+        mode: "explicit_approval".into(),
+        resolve_after: None,
+        target: "mainnet".into(),
+    }
+    };
+    for id in ["pc_yes", "pc_no"] {
+        svc.pipeline()
+            .indexer
+            .lock()
+            .unwrap()
+            .insert_pending(&review(id))
+            .unwrap();
+    }
+    let relay = |id: &str, outcome: &str| {
+        Parameters(RecordReviewOutcomeArgs {
+            pending_id: id.into(),
+            outcome: outcome.into(),
+            user_message_quote: "yes, go ahead".into(),
+            channel: "telegram:@owner".into(),
+            timestamp: "2026-12-11T10:00:00Z".into(),
+        })
+    };
+    let status = |id: &str| {
+        svc.pipeline()
+            .indexer
+            .lock()
+            .unwrap()
+            .get_pending(id)
+            .unwrap()
+            .unwrap()
+            .status
+    };
+    let answered = body(
+        &svc.record_review_outcome(relay("pc_yes", "approved"))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        answered["status"], "awaiting_owner_confirmation",
+        "{answered}"
+    );
+    assert_eq!(answered["changed"], false);
+    assert!(
+        answered["signing_link"]
+            .as_str()
+            .unwrap()
+            .contains("/sign#"),
+        "{answered}"
+    );
+    assert_eq!(status("pc_yes"), "pending", "the agent's word ran nothing");
+    assert!(
+        crate::pipeline::agent_approval::requested_for(dir.path(), &review("pc_yes")).is_some(),
+        "Needs you says the agent relayed a yes"
+    );
+    let confirm = answered["confirm"].as_str().unwrap().to_string();
+    let message = answered["message_to_sign"].as_str().unwrap().to_string();
+    let args = |signature: String| {
+        Parameters(OwnerSignedStepArgs {
+            step: "approve_review".into(),
+            safe: None,
+            pending_id: Some("pc_yes".into()),
+            confirm: Some(confirm.clone()),
+            signature: Some(signature),
+            signer_address: None,
+        })
+    };
+    // Not a wallet that controls the Safe: refused, nothing runs.
+    let e = svc
+        .owner_signed_step(args(sign(&stranger(), &message).await))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), "owner_signature_invalid", "{e:?}");
+    assert_eq!(status("pc_yes"), "pending");
+    // The owner's signature over this review: authority (the offline stand-in
+    // can't simulate, so nothing is sent).
+    let asked = body(
+        &svc.owner_signed_step(Parameters(OwnerSignedStepArgs {
+            step: "approve_review".into(),
+            safe: None,
+            pending_id: Some("pc_yes".into()),
+            confirm: None,
+            signature: None,
+            signer_address: None,
+        }))
+        .await
+        .unwrap(),
+    );
+    let e = svc
+        .owner_signed_step(Parameters(OwnerSignedStepArgs {
+            step: "approve_review".into(),
+            safe: None,
+            pending_id: Some("pc_yes".into()),
+            confirm: Some(asked["confirm"].as_str().unwrap().to_string()),
+            signature: Some(sign(&owner(), asked["message_to_sign"].as_str().unwrap()).await),
+            signer_address: None,
+        }))
+        .await
+        .unwrap_err();
+    assert!(
+        !e.message.contains("cannot be approved from") && !e.message.contains("changed"),
+        "{e:?}"
+    );
+    // An objection still cancels at once.
+    let objected = body(
+        &svc.record_review_outcome(relay("pc_no", "objected"))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(objected["status"], "cancelled", "{objected}");
+    assert_eq!(status("pc_no"), "objected");
+}
+
 /// `set_aside_wallets` from chat: the signing link first; a reference alone
 /// never runs it.
 #[tokio::test]
@@ -787,7 +979,9 @@ async fn setting_aside_wallets_from_chat_needs_the_owners_signature() {
     assert_eq!(code(&e), "owner_signature_required");
 }
 
-/// `POST /api/onboarding/... safe-service` Remove from chat (class B).
+/// The Safe service key from chat: a key for the service in use is set on the
+/// owner's word (class B); removing it once a Safe is set up asks for the
+/// owner's signature first (review F2) and removes nothing.
 #[tokio::test]
 async fn a_saved_safe_api_key_can_be_removed_from_chat() {
     use super::write_tools::SetSafeApiKeyArgs;
@@ -798,6 +992,9 @@ async fn a_saved_safe_api_key_can_be_removed_from_chat() {
             api_key: api_key.into(),
             origin: None,
             remove,
+            confirm: None,
+            signature: None,
+            signer_address: None,
         })
     };
     assert_eq!(
@@ -809,13 +1006,110 @@ async fn a_saved_safe_api_key_can_be_removed_from_chat() {
         .await
         .unwrap_err();
     assert_eq!(code(&e), "conflicting_request");
-    let removed = body(&svc.set_safe_api_key(set("", Some(true))).await.unwrap());
-    assert_eq!(removed["configured"], false);
+    // This offline stand-in can't read the Safe's owners, so it can't even ask;
+    // either way nothing is removed.
+    match svc.set_safe_api_key(set("", Some(true))).await {
+        Ok(asked) => assert_eq!(body(&asked)["status"], "needs_owner_signature"),
+        Err(e) => assert_eq!(code(&e), "owners_unreadable", "{e:?}"),
+    }
+    assert!(
+        crate::onboard::service_credentials::overview(dir.path())
+            .unwrap()
+            .configured
+    );
+    // The class-B rows say they were on the owner's word; the owner step's own
+    // row says who asked.
     let rows = audit(dir.path(), "set_safe_api_key");
     assert!(
-        rows.iter().all(|r| r.0 == "agent_on_owner_word"),
+        rows[..2].iter().all(|r| r.0 == "agent_on_owner_word"),
         "{rows:?}"
     );
+}
+
+/// F2: once a Safe is set up, removing the Safe service key or pointing Orbit
+/// at another Safe service is the owner's step (the owner page's
+/// SafeServiceChange). A key for the service in use stays on the owner's word.
+#[tokio::test]
+async fn removing_the_safe_service_key_or_changing_its_origin_needs_the_owners_signature() {
+    use super::write_tools::SetSafeApiKeyArgs;
+    let dir = tempfile::tempdir().unwrap();
+    let svc = signed_service(dir.path()).await;
+    let call = |api_key: &str,
+                origin: Option<&str>,
+                remove: Option<bool>,
+                answer: Option<(String, String)>| {
+        let (confirm, signature) = answer.unzip();
+        Parameters(SetSafeApiKeyArgs {
+            api_key: api_key.into(),
+            origin: origin.map(str::to_owned),
+            remove,
+            confirm,
+            signature,
+            signer_address: None,
+        })
+    };
+    let configured = || {
+        crate::onboard::service_credentials::overview(dir.path())
+            .unwrap()
+            .configured
+    };
+    // A key for the default service: no signature.
+    let set = body(
+        &svc.set_safe_api_key(call("k-1", None, None, None))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(set["configured"], true, "{set}");
+    // Removal: the signing link first; nothing removed.
+    let asked = body(
+        &svc.set_safe_api_key(call("", None, Some(true), None))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(asked["status"], "needs_owner_signature", "{asked}");
+    assert!(configured());
+    // A stranger's signature: refused, nothing removed.
+    let stranger_answer = Some((
+        asked["confirm"].as_str().unwrap().to_owned(),
+        sign(&stranger(), asked["message_to_sign"].as_str().unwrap()).await,
+    ));
+    let e = svc
+        .set_safe_api_key(call("", None, Some(true), stranger_answer))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), "owner_signature_invalid", "{e:?}");
+    assert!(configured());
+    // The owner's signature removes it.
+    let asked = body(
+        &svc.set_safe_api_key(call("", None, Some(true), None))
+            .await
+            .unwrap(),
+    );
+    let owner_answer = Some((
+        asked["confirm"].as_str().unwrap().to_owned(),
+        sign(&owner(), asked["message_to_sign"].as_str().unwrap()).await,
+    ));
+    let removed = body(
+        &svc.set_safe_api_key(call("", None, Some(true), owner_answer))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(removed["configured"], false, "{removed}");
+    // Another service: the owner's step too; nothing saved without the signature.
+    let asked = body(
+        &svc.set_safe_api_key(call("k-2", Some("https://safe.example.org"), None, None))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(asked["status"], "needs_owner_signature", "{asked}");
+    // M2: the signed text names the new service's address, never the key.
+    let message = asked["message_to_sign"].as_str().unwrap();
+    assert!(
+        message.contains("Safe service at https://safe.example.org."),
+        "{message}"
+    );
+    assert!(!message.contains("k-2"), "{message}");
+    assert!(!configured());
 }
 
 fn step_args(
@@ -1258,4 +1552,42 @@ async fn the_spending_plan_is_signed_as_a_short_text_bound_by_its_digest() {
     };
     let ok = svc.owner_signed_gate_by("t", &step, &answer).await.unwrap();
     assert!(ok.is_ok(), "the exact short text approves");
+}
+
+/// F3 (chat parity): connections no owner signature has shown yet wait for the owner's wallet.
+/// `record_rpc_profile` with the same list asks for the signature (as the page's Save does); an
+/// unchanged list on a network that isn't waiting stays plain.
+#[cfg(feature = "write")]
+#[tokio::test]
+async fn connections_waiting_for_the_owner_are_asked_even_unchanged_from_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = signed_service(dir.path()).await;
+    let settings = svc.settings();
+    let urls = settings.rpc_urls["base"].list();
+    let args = super::RecordRpcProfileArgs {
+        replace_private: None,
+        confirm: None,
+        signature: None,
+        signer_address: None,
+        setup_scope: None,
+        kind: "private".into(),
+        url: None,
+        urls: urls.clone(),
+        chain: Some("base".into()),
+    };
+    assert!(
+        svc.rpc_change_owner_gate(&settings, "base", &urls, &args)
+            .await
+            .unwrap()
+            .is_none(),
+        "unchanged and not waiting: plain"
+    );
+    crate::connections_approved::mark_awaiting_owner(&settings, "base").unwrap();
+    let asked = svc
+        .rpc_change_owner_gate(&settings, "base", &urls, &args)
+        .await
+        .unwrap()
+        .expect("the owner is asked");
+    let v = serde_json::to_value(&asked).unwrap().to_string();
+    assert!(v.contains("needs_owner_signature"), "{v}");
 }

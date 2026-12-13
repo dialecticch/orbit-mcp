@@ -94,6 +94,7 @@ export function SetupApprovalOne({onApproved,onPartial,fallback,question}:{onApp
   <p className="wz-small">{q.limits_change}</p>
   <dl className="readable-details" data-limits-rows="">{q.mandate.map((row,i)=><div key={i}><dt>{row.label}</dt><dd>{row.value}</dd></div>)}</dl>
   <p className="wz-small wz-muted">Your limits stay until you sign new ones.</p>
+  {q.connections?.shown?.length?<dl className="readable-details" data-connections-rows="">{q.connections.shown.map(c=><div key={c.chain_id}><dt>{`Connections on ${c.network}`}</dt><dd>{c.addresses.join(', ')}</dd></div>)}</dl>:null}
 
   <h3 className="wz-label">Wallets this covers</h3>
   <ul className="wz-list" data-approval-safes="">{parts.safes.map(s=><li key={`${s.chain_id}:${s.address}`}>

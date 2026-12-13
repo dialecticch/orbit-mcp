@@ -36,11 +36,9 @@ mainnet = "http://127.0.0.1:1"
 
 #[test]
 fn the_approval_is_an_owner_route_not_a_tool_or_console_action() {
-    assert!(
-        owner::ROUTES
-            .iter()
-            .any(|(m, p, e)| *m == "POST" && *p == ROUTE && *e == owner::Exposure::TokenGated)
-    );
+    assert!(owner::ROUTES.iter().any(|(m, p, e)| *m == "POST"
+        && *p == ROUTE
+        && matches!(e, owner::Exposure::OwnerSigned(_))));
     for name in ["approve_funding_plan", "approve_spending_plan"] {
         assert_eq!(ConsoleAction::from_name(name), None);
     }

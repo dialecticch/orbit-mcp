@@ -1,8 +1,8 @@
 # Dialectic Orbit (`orbit-mcp`)
 
-An MCP server for agentic DeFi: your AI agent uses DeFi from a Safe wallet you own, inside limits you sign.
+Dialectic Orbit is an MCP server for agentic DeFi: your AI agent uses DeFi from a Safe wallet you own, inside limits you sign.
 
-[![Release](https://img.shields.io/static/v1?label=release&message=0.1.15&color=3b4a5a)](https://github.com/dialecticch/homebrew-orbit/releases)
+[![Release](https://img.shields.io/static/v1?label=release&message=0.1.16-rc.1&color=3b4a5a)](https://github.com/dialecticch/homebrew-orbit/releases)
 [![License: BSL 1.1](https://img.shields.io/badge/license-BSL%201.1-3b4a5a)](LICENSE)
 [![Platforms: macOS arm64, Linux x86_64](https://img.shields.io/badge/platforms-macOS%20arm64%20%7C%20Linux%20x86__64-3b4a5a)](docs/INSTALL.md)
 [![Docs](https://img.shields.io/badge/docs-docs.orbit.dialectic.com-3b4a5a)](https://docs.orbit.dialectic.com/latest/)
@@ -399,9 +399,8 @@ a fresh simulation receipt for its call. Setup, credential acquisition and
 owner-signature submission have their own documented authorization paths;
 do not infer permission to spend from successful setup or installation alone.
 
-**Operator key custody is headless.** `create_operator_keystore {role?}` (and
-`orbit-mcp keystore-create` without a TTY — the same function) generates the
-passphrase on the host, writes the encrypted keystore and the passphrase 0600
+**Operator key custody is headless.** `create_operator_keystore {role?}`, called
+through the MCP connection, generates the passphrase on the host, writes the encrypted keystore and the passphrase 0600
 under the state dir, wires `[signer]` (operator only), and answers with the
 PUBLIC address and the paths — never the passphrase, which must never be asked
 for or pasted in chat. Operator creation also creates a missing guardian and
@@ -409,6 +408,8 @@ attempts a live configuration refresh; follow the returned refresh result.
 Save recovery privately before deployment. Operator/guardian registration is
 included in the reviewed onboarding owner batch. Fund the operator with the
 returned native gas requirement. An existing keystore is never overwritten.
+A person at their own terminal can run `orbit-mcp keystore-create` instead (the
+same function); from a shell without a terminal it refuses and creates nothing.
 
 ```
 simulate_action ──> sim_receipt (valid 40 s)       ──> execute_action
@@ -438,8 +439,8 @@ simulate_action ──> sim_receipt (valid 40 s)       ──> execute_action
   money moved." "mainnet"/"dev" remain accepted aliases.
 
 **Custody defaults**: create an encrypted keystore with
-`orbit-mcp keystore-create` (passphrase via macOS Keychain or env
-var), or use GCP KMS (`type = "gcp"`). A raw `private_key` env signer is
+`create_operator_keystore`, or `orbit-mcp keystore-create` in your own terminal
+(passphrase via macOS Keychain or env var), or use GCP KMS (`type = "gcp"`). A raw `private_key` env signer is
 refused unless the server runs with `--dev`. Every signature request is
 audited before signing.
 
@@ -482,8 +483,11 @@ strict fork-only.
 actions become pending reviews (`veto_window` auto-executes at
 `resolve_after` with a fresh quote+sim unless objected; `explicit_approval`
 waits). The agent relays reviews and may record the user's genuine, quoted
-decision via `record_review_outcome` (attestation mandatory + immutably
-logged). The authenticated owner page supports owner review. Obtain its
+reply via `record_review_outcome` (attestation mandatory + immutably
+logged). A "yes" relayed from chat is a request, not an approval: nothing runs
+until the owner signs for that review with their wallet, through the signing
+link it returns or on the owner page. An objection cancels at once. The
+authenticated owner page supports owner review. Obtain its
 configured local URL privately; do not copy its bearer into chat or logs.
 Mandate activation requires a Safe-owner EIP-191 signature over the presented
 message and decoded terms. Use the wallet-connected owner page or the supported

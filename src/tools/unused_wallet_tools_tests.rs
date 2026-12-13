@@ -330,3 +330,27 @@ async fn nothing_is_offered_unless_the_saved_wallet_is_locked() {
     assert!(svc.set_aside_unused_wallets_for_owner().await.is_err());
     assert!(dir.path().join("keystore/operator.json").exists());
 }
+
+/// Review LOW 3: the set-aside runs only while the wallets saved here are the ones the owner
+/// signed for. A different list refuses `confirmation_changed` and nothing moves.
+#[tokio::test]
+async fn set_aside_moves_only_the_wallets_the_owner_signed_for() {
+    let f = fixture().await;
+    let listed = crate::tools::owner_chat_steps::set_aside_wallet_list(f.dir.path());
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    let other = json!({"wallets": [listed[0].clone()]});
+    let refused = f
+        .svc
+        .set_aside_unused_wallets_as_signed(Some(&other))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "confirmation_changed");
+    assert!(f.dir.path().join("keystore/operator.json").is_file());
+    let signed = json!({"wallets": listed, "request": "r-1"});
+    let done = f
+        .svc
+        .set_aside_unused_wallets_as_signed(Some(&signed))
+        .await
+        .unwrap();
+    assert_eq!(done["set_aside"], true, "{done}");
+}

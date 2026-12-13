@@ -103,6 +103,7 @@ fn expected_tools() -> Vec<&'static str> {
             "acknowledge_recovery_backup",
             "defer_recovery_backup",
             "set_safe_api_key",
+            "configure_guardian",
             "add_swapper_mapping",
             "create_operator_keystore",
             // Sets aside never-used saved wallets from the owner page.

@@ -365,6 +365,25 @@ pub fn combined_text(
     limits_head: &str,
     nonce: &str,
 ) -> Result<String, TooLong> {
+    combined_text_with(parts, plan_lines, limits_head, &[], nonce)
+}
+
+/// The lines a combined text takes before any connections line: the first line, the address
+/// lines, the plan lines, the limits line and the check code.
+pub fn base_lines(parts: &Parts, plan_lines: &[String]) -> usize {
+    FIXED_LINES + address_lines(&parts.safes).len() + plan_lines.len()
+}
+
+/// [`combined_text`] with the connections of the networks the limits first cover (F3), one
+/// `Connections on <Network>: addresses` line each, after the limits line. The caller only passes the
+/// lines that fit in [`MAX_LINES`] (`base_lines`); the exact lists are bound in the staged question.
+pub fn combined_text_with(
+    parts: &Parts,
+    plan_lines: &[String],
+    limits_head: &str,
+    connection_lines: &[String],
+    nonce: &str,
+) -> Result<String, TooLong> {
     let mut lines = vec![FIRST_LINE.to_string()];
     lines.extend(address_lines(&parts.safes));
     lines.extend(plan_lines.iter().cloned());
@@ -378,6 +397,7 @@ pub fn combined_text(
             "{limits_head}. Plan valid until {until}; limits stay until you sign new ones."
         )
     });
+    lines.extend(connection_lines.iter().cloned());
     lines.push(format!("Check code: {:#x}/{nonce}", parts.bundle()));
     if lines.len() > MAX_LINES {
         return Err(TooLong { lines: lines.len() });
@@ -398,15 +418,18 @@ pub struct Signed {
     pub parts: Parts,
     pub plan_lines: Vec<String>,
     pub limits_head: String,
+    /// F3: `Connections on <Network>: addresses`, one per network shown.
+    pub connection_lines: Vec<String>,
     pub nonce: String,
 }
 
 impl Signed {
     pub fn text(&self) -> Result<String, TooLong> {
-        combined_text(
+        combined_text_with(
             &self.parts,
             &self.plan_lines,
             &self.limits_head,
+            &self.connection_lines,
             &self.nonce,
         )
     }

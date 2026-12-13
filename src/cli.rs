@@ -1280,22 +1280,122 @@ async fn bootstrap_config(path: &std::path::Path) -> Result<Settings, i32> {
     Ok(settings)
 }
 
-/// Tools that can sign and broadcast a transaction from a one-shot CLI call:
-/// `execute_action` directly, `record_review_outcome` via an approval that
-/// re-executes the pending action. This is the set the cross-process send gate
+/// Tools that can sign and broadcast a transaction from a one-shot CLI call
+/// (`execute_action` directly; `record_review_outcome` no longer executes
+/// anything since DIA-3422). This is the set the cross-process send gate
 /// (`writes::send_gate`) serialises. Asserted against the write build's tool
 /// registry so a renamed signing tool cannot slip out. Read/simulate/config
 /// tools are deliberately absent.
 const SIGNING_TOOLS: &[&str] = &[
     "execute_subscription_approval",
     "execute_action",
-    "record_review_outcome",
     "fund_guardian",
     "execute_operator_guardian_funding",
     "send_prepared_gas",
     "enable_guardian_protection",
     "run_quick_setup",
 ];
+
+/// Whether a person can be at this process's terminal: stdin and stdout are
+/// both a terminal. The one test for "a person at a terminal", shared by
+/// `recovery::confirm_at_terminal` (DIA-3416) and the shell gate on signing
+/// and key tools ([`shell_refusal`], DIA-3420). It lives here because the
+/// read-only build has the shell but not `recovery`. Friction, not isolation:
+/// a program can allocate a pseudo-terminal.
+pub fn at_terminal(stdin_is_tty: bool, stdout_is_tty: bool) -> bool {
+    stdin_is_tty && stdout_is_tty
+}
+
+/// DIA-3420: tools that make keys. With every `Broadcast` tool in
+/// `tools::annotations::EFFECTS`, a one-shot shell call runs them only at a
+/// person's terminal.
+pub const KEY_CUSTODY_TOOLS: &[&str] = &[
+    "create_operator_keystore",
+    "configure_guardian",
+    // DIA-3417: makes Orbit's separate Hyperliquid key on first use.
+    "prepare_hyperliquid_signer",
+    // Review LOW 18: composing a Hyperliquid root makes that key too, when there is none yet.
+    "compose_root",
+];
+
+/// DIA-3420: whether `orbit-mcp <tool>` from a shell needs a person at a
+/// terminal: every tool whose effect is `Broadcast` (signs, sends, or hands
+/// something to a service that will), plus [`KEY_CUSTODY_TOOLS`]. `EFFECTS`
+/// is the single source of truth.
+pub fn needs_terminal(tool: &str) -> bool {
+    use crate::tools::annotations::{EFFECTS, Effect};
+    KEY_CUSTODY_TOOLS.contains(&tool)
+        || EFFECTS
+            .iter()
+            .any(|(name, effect)| *name == tool && *effect == Effect::Broadcast)
+}
+
+/// DIA-3420: shell subcommands that do what a gated tool does (sign, send or
+/// make keys), each with the MCP tool an agent calls instead. They take the
+/// same terminal check.
+pub const GATED_SUBCOMMANDS: &[(&str, &str)] = &[
+    ("quick-setup", "run_quick_setup"),
+    ("keystore-create", "create_operator_keystore"),
+];
+
+/// [`at_terminal`] for this process's own stdin and stdout.
+pub fn this_process_at_terminal() -> bool {
+    use std::io::IsTerminal as _;
+    at_terminal(
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+    )
+}
+
+/// DIA-3420: the one refusal for the shell gate. `command` is what was typed
+/// after `orbit-mcp`; `mcp_tool` is the tool the agent calls instead.
+fn terminal_refusal(command: &str, mcp_tool: &str) -> String {
+    format!(
+        "{command} signs, sends or makes keys, so from a shell it runs only at a person's \
+         terminal. Nothing was done. Call {mcp_tool} through your MCP connection instead, or ask \
+         the owner to run `orbit-mcp {command}` in their own terminal."
+    )
+}
+
+/// DIA-3420: why `orbit-mcp <tool>` from a shell refuses, if it does. An MCP
+/// host can ask the user before each tool call; a shell call skips that, so a
+/// tool that signs, sends or makes keys runs only with a person at the
+/// terminal ([`at_terminal`], the same test `recovery-export` uses).
+/// This is friction, not a boundary: a program can fake a terminal. The
+/// owner's signatures and the on-chain limits are the boundaries.
+pub fn shell_refusal(tool: &str, attended: bool) -> Option<String> {
+    (!attended && needs_terminal(tool)).then(|| terminal_refusal(tool, tool))
+}
+
+/// M6: `orbit-mcp self-update` going back to an older Orbit from a shell runs only at a person's
+/// terminal, as the gated subcommands do.
+pub const SELF_UPDATE_BACK_REFUSAL: &str = "Going back to an earlier Orbit version from a shell runs only at a person's terminal. Nothing was done. Ask the owner to run `orbit-mcp self-update` with the same options in their own terminal, or to go back from the owner page.";
+
+/// M6: the updater's arguments for `orbit-mcp self-update` from this shell
+/// (`update_policy::shell_script_args`): one parse for the check and the run; going back needs a
+/// person at the terminal; an unattended `--tag` run is floored and must be newer than the
+/// installed binary. Moving to a newer release stays open. `Err`: nothing runs (exit 2).
+pub fn self_update_shell_args(args: &[String], attended: bool) -> Result<Vec<String>, String> {
+    crate::update_policy::shell_script_args(
+        args,
+        attended,
+        crate::update_policy::ReleaseVersion::running(),
+        SELF_UPDATE_BACK_REFUSAL,
+    )
+}
+
+/// DIA-3420: [`shell_refusal`] for a [`GATED_SUBCOMMANDS`] entry, naming its
+/// MCP tool. `None` for any other subcommand, or with a person at the
+/// terminal.
+pub fn subcommand_refusal(command: &str, attended: bool) -> Option<String> {
+    if attended {
+        return None;
+    }
+    GATED_SUBCOMMANDS
+        .iter()
+        .find(|(name, _)| *name == command)
+        .map(|(name, tool)| terminal_refusal(name, tool))
+}
 
 /// Why `orbit-mcp quick-setup` refuses when another process holds `kit.lock`.
 /// Names the holder; leave `owner-serve` / an MCP host up and run there.
@@ -1765,6 +1865,11 @@ pub async fn try_run(argv: &[String]) -> Option<i32> {
     }
     #[cfg(feature = "write")]
     if name == "quick-setup" {
+        // DIA-3420: it deploys and signs like `run_quick_setup`.
+        if let Some(why) = subcommand_refusal(name, this_process_at_terminal()) {
+            eprintln!("orbit-mcp: {why}");
+            return Some(2);
+        }
         return Some(run_quick_setup_cli(&argv[1..]).await);
     }
     // `call` is the explicit form; a bare tool name works too, but only for a
@@ -1780,6 +1885,13 @@ pub async fn try_run(argv: &[String]) -> Option<i32> {
     } else {
         return None;
     };
+
+    // DIA-3420: before anything is read or written, a tool that signs, sends
+    // or makes keys needs a person at the terminal.
+    if let Some(why) = shell_refusal(tool, this_process_at_terminal()) {
+        eprintln!("orbit-mcp: {why}");
+        return Some(2);
+    }
 
     let args = match parse_tool_args(tool, rest) {
         Ok(a) => a,
@@ -2535,6 +2647,270 @@ mod choose_chains_tests {
         let got = choose_chains(&probes, &mut answers(&["", "mainnet"])).unwrap();
         assert_eq!(got, vec![pick("mainnet")]);
         assert!(choose_chains(&probes, &mut answers(&[])).is_none());
+    }
+}
+
+#[cfg(test)]
+mod shell_dispatch_tests {
+    use super::*;
+
+    /// DIA-3420: every other shell subcommand, and why it stays open. A test
+    /// fails when a subcommand `main` or [`try_run`] dispatches is on neither
+    /// list, so a new one cannot slip past the gate.
+    const OPEN_SUBCOMMANDS: &[(&str, &str)] = &[
+        (
+            "call",
+            "dispatches a tool by name; each tool takes its own check (shell_refusal)",
+        ),
+        (
+            "onboard",
+            "checks the access code, writes the starter config and reads the status; signs, sends and makes no key",
+        ),
+        ("init", "writes the starter config only"),
+        ("discover-module", "reads the chain only"),
+        (
+            "owner-serve",
+            "serves the owner page, where every step needs the owner's token and, once a Safe is set up, their wallet",
+        ),
+        ("owner-url", "prints the owner page's link"),
+        (
+            "self-update",
+            "moving to a newer checked release stays open, like the self_update tool; going back (--rollback, an older or the same --tag, a lower --floor) runs only at a person's terminal (self_update_shell_args)",
+        ),
+        (
+            "support-bundle",
+            "writes a private archive with secrets removed",
+        ),
+        ("doctor", "local checks only"),
+        ("repair-database", "repairs the local position database"),
+        (
+            "recovery-export",
+            "already needs a person at the terminal who types the confirmation (DIA-3416); no MCP tool does it",
+        ),
+        (
+            "register-api-key",
+            "stores a key the owner already has after a check with the curator; signs, sends and makes no key, and no MCP tool takes the key",
+        ),
+        (
+            "hyperliquid-stop",
+            "a brake: it only lowers risk; resuming needs the owner's wallet and is refused here (DIA-3544)",
+        ),
+    ];
+
+    /// DIA-3420: from a shell with no person at the terminal, every tool that
+    /// signs or sends (the `Broadcast` class) and every key tool refuses and
+    /// names the MCP path; every other tool runs. At a terminal, all run.
+    #[test]
+    fn signing_and_key_tools_refuse_an_unattended_shell_and_others_do_not() {
+        use crate::tools::annotations::{EFFECTS, Effect};
+        let mut refused = 0;
+        for (tool, effect) in EFFECTS {
+            let why = shell_refusal(tool, false);
+            if *effect == Effect::Broadcast || KEY_CUSTODY_TOOLS.contains(tool) {
+                let why = why.unwrap_or_else(|| panic!("{tool} must refuse an unattended shell"));
+                assert!(why.contains("MCP connection"), "{why}");
+                assert!(why.contains("Nothing was done"), "{why}");
+                assert!(why.contains("their own terminal"), "{why}");
+                refused += 1;
+            } else {
+                assert!(why.is_none(), "{tool} is not a signing tool: {why:?}");
+            }
+            assert!(
+                shell_refusal(tool, true).is_none(),
+                "{tool} at a terminal runs"
+            );
+        }
+        assert!(refused > 10, "the Broadcast class is not empty: {refused}");
+        for t in [
+            "execute_action",
+            "run_quick_setup",
+            "create_operator_keystore",
+        ] {
+            assert!(shell_refusal(t, false).is_some(), "{t}");
+        }
+        for t in ["health_check", "get_portfolio", "record_rpc_profile"] {
+            assert!(shell_refusal(t, false).is_none(), "{t}");
+        }
+    }
+
+    /// Every key tool is a real tool with an `EFFECTS` row, so a rename
+    /// cannot slip it out of the gate.
+    #[test]
+    fn every_key_custody_tool_is_classified() {
+        use crate::tools::annotations::EFFECTS;
+        for t in KEY_CUSTODY_TOOLS {
+            assert!(
+                EFFECTS.iter().any(|(n, _)| n == t),
+                "{t} has no EFFECTS row"
+            );
+        }
+    }
+
+    /// Review LOW 16 / 18: a tool that sends after the owner's signature, and one that can make
+    /// the Hyperliquid key, both take the terminal check from a shell.
+    #[test]
+    fn signed_steps_and_root_composing_take_the_shell_gate() {
+        for tool in ["owner_signed_step", "compose_root"] {
+            assert!(needs_terminal(tool), "{tool}");
+            assert!(shell_refusal(tool, false).is_some(), "{tool}");
+            assert!(shell_refusal(tool, true).is_none(), "{tool}");
+        }
+    }
+
+    /// The gate is the same "person at a terminal" test `recovery-export`
+    /// uses: both streams must be a terminal.
+    #[test]
+    fn one_terminal_stream_is_not_enough() {
+        for (stdin, stdout) in [(true, false), (false, true), (false, false)] {
+            let at = at_terminal(stdin, stdout);
+            assert!(!at);
+            assert!(shell_refusal("execute_action", at).is_some());
+        }
+        assert!(shell_refusal("execute_action", at_terminal(true, true)).is_none());
+    }
+
+    /// A subcommand that does what a gated tool does refuses the same way and
+    /// names that tool; the brake and every other subcommand do not.
+    #[test]
+    fn gated_subcommands_refuse_like_their_tool_and_name_it() {
+        for (command, tool) in GATED_SUBCOMMANDS {
+            assert!(needs_terminal(tool), "{command} stands for gated {tool}");
+            let why = subcommand_refusal(command, false)
+                .unwrap_or_else(|| panic!("{command} must refuse an unattended shell"));
+            assert!(
+                why.contains(&format!("Call {tool} through your MCP connection")),
+                "{why}"
+            );
+            assert!(why.contains(&format!("`orbit-mcp {command}`")), "{why}");
+            assert!(why.contains("Nothing was done"), "{why}");
+            assert!(subcommand_refusal(command, true).is_none());
+        }
+        for (other, _) in OPEN_SUBCOMMANDS {
+            assert!(subcommand_refusal(other, false).is_none(), "{other}");
+        }
+    }
+
+    /// M6: `self-update` is open for a newer release, and going back is refused from a shell
+    /// unless a person is at the terminal. One parse feeds the check and the run: a repeated
+    /// option is refused. An unattended `--tag` run carries the floor and the installed check.
+    #[test]
+    fn self_update_going_back_needs_a_terminal() {
+        use crate::update_policy::{
+            NEWER_THAN_INSTALLED, ReleaseVersion, goes_back_from, shell_script_args,
+        };
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let running = ReleaseVersion::parse("0.1.16").unwrap();
+        for back in [
+            &["--rollback"][..],
+            &["--tag", "v0.1.15"],
+            &["--tag", "v0.1.16"],
+            &["--floor", "0.1.0"],
+        ] {
+            assert!(goes_back_from(&args(back), running), "{back:?}");
+            let shell = shell_script_args(&args(back), false, running, "back");
+            assert_eq!(shell, Err("back".to_string()), "{back:?}");
+            assert!(shell_script_args(&args(back), true, running, "back").is_ok());
+        }
+        for forward in [&[][..], &["--tag", "v0.1.17"], &["--floor", "0.1.16"]] {
+            assert!(!goes_back_from(&args(forward), running), "{forward:?}");
+        }
+        // Parser differential: a newer value first and an older one second never runs.
+        for repeated in [
+            &["--tag", "v0.1.17", "--tag", "v0.1.10"][..],
+            &["--floor", "0.1.16", "--floor", "0.1.0"],
+            &[
+                "--triple",
+                "aarch64-apple-darwin",
+                "--triple",
+                "aarch64-apple-darwin",
+            ],
+        ] {
+            for attended in [false, true] {
+                let e = shell_script_args(&args(repeated), attended, running, "back")
+                    .expect_err("a repeated option is refused");
+                assert!(e.contains("more than once"), "{e}");
+            }
+        }
+        // Unattended --tag: floored at the running version, and newer than the installed binary.
+        let run = shell_script_args(&args(&["--tag", "v0.1.17"]), false, running, "back").unwrap();
+        assert_eq!(
+            run,
+            args(&[
+                "--tag",
+                "v0.1.17",
+                "--floor",
+                "0.1.16",
+                NEWER_THAN_INSTALLED
+            ])
+        );
+        let attended = shell_script_args(&args(&["--tag", "v0.1.17"]), true, running, "back");
+        assert_eq!(attended.unwrap(), args(&["--tag", "v0.1.17"]));
+        let why = self_update_shell_args(&args(&["--rollback"]), false).unwrap_err();
+        assert!(why.contains("Nothing was done"), "{why}");
+        assert!(self_update_shell_args(&args(&["--rollback"]), true).is_ok());
+        assert!(self_update_shell_args(&args(&[]), false).is_ok());
+    }
+
+    /// Every subcommand `main` and `try_run` dispatch is either gated or on
+    /// the open list with a reason, never both; a new one must be placed.
+    #[test]
+    fn every_subcommand_is_gated_or_open_with_a_reason() {
+        let mut dispatched = std::collections::BTreeSet::new();
+        for (source, marker) in [
+            (
+                include_str!("main.rs"),
+                "argv.get(1).map(String::as_str) == Some(\"",
+            ),
+            (include_str!("cli.rs"), "if name == \""),
+        ] {
+            for (at, _) in source.match_indices(marker) {
+                let rest = &source[at + marker.len()..];
+                let name = &rest[..rest.find('"').unwrap()];
+                dispatched.insert(name.to_string());
+            }
+        }
+        assert!(
+            dispatched.len() > 10,
+            "the scan found the dispatch: {dispatched:?}"
+        );
+        for name in &dispatched {
+            let gated = GATED_SUBCOMMANDS.iter().any(|(n, _)| n == name);
+            let open = OPEN_SUBCOMMANDS.iter().find(|(n, _)| n == name);
+            assert!(
+                gated != open.is_some(),
+                "`orbit-mcp {name}`: put it in GATED_SUBCOMMANDS (it signs, sends or makes keys) \
+                 or in OPEN_SUBCOMMANDS with the reason it stays open, not both"
+            );
+            if let Some((_, why)) = open {
+                assert!(!why.trim().is_empty(), "{name} needs a reason");
+            }
+            // M6: open for a newer release only; going back takes the terminal check.
+            if name == "self-update" {
+                let reason = open.map(|(_, why)| *why).unwrap_or_default();
+                assert!(reason.contains("self_update_shell_args"), "{reason}");
+                assert!(
+                    self_update_shell_args(&["--rollback".to_string()], false).is_err(),
+                    "self-update --rollback must refuse an unattended shell"
+                );
+            }
+        }
+        for (name, _) in GATED_SUBCOMMANDS.iter().chain(OPEN_SUBCOMMANDS) {
+            assert!(
+                dispatched.contains(*name),
+                "{name} is listed but not dispatched"
+            );
+            assert!(
+                crate::host_ops::SUBCOMMANDS_WITH_HELP.contains(name),
+                "{name} has no help"
+            );
+        }
+    }
+
+    /// `orbit-mcp call --help` says so before anyone meets the refusal.
+    #[test]
+    fn the_call_help_names_the_terminal_rule() {
+        assert!(crate::host_ops::CALL_HELP.contains("person is at the terminal"));
+        assert!(crate::host_ops::CALL_HELP.contains("MCP connection"));
     }
 }
 

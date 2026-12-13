@@ -7,7 +7,7 @@ use std::process::{Command, Output, Stdio};
 
 const QUESTION: &str = "Do you have an Orbit access code?";
 
-fn run(home: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+fn command(home: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_orbit-mcp"));
     cmd.args(args)
         .env("HOME", home)
@@ -16,13 +16,25 @@ fn run(home: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
         // Offline: the check goes to a loopback address that refuses.
         .env("ORBIT_TEST_CURATOR_URL", "http://127.0.0.1:1")
         .env_remove("ORBIT_ACCESS_CODE")
-        .env_remove("ORBIT_ONBOARDING_CAPABILITIES")
-        .stdin(Stdio::null());
+        .env_remove("ORBIT_ONBOARDING_CAPABILITIES");
     for (k, v) in env {
         cmd.env(k, v);
     }
-    cmd.output().expect("binary spawns")
+    cmd
 }
+
+fn run(home: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    command(home, args, env)
+        .stdin(Stdio::null())
+        .output()
+        .expect("binary spawns")
+}
+
+// `quick-setup` runs only with a person at the terminal (DIA-3420); its access
+// code refusal is asked of that person.
+#[cfg(feature = "write")]
+#[path = "support/pty.rs"]
+mod pty;
 
 fn text(o: &Output) -> String {
     format!(
@@ -71,19 +83,26 @@ fn a_fresh_quick_setup_is_refused_before_any_write() {
         token = home.path().join("owner-token").display(),
     );
     std::fs::write(cfg_dir.join("config.toml"), &config).unwrap();
-    let out = run(
-        home.path(),
-        &[
-            "quick-setup",
-            "--chain",
-            "base",
-            "--signers",
-            "0x00000000000000000000000000000000000000Aa",
-            "--owner-started",
-            "true",
-        ],
-        &[],
+    let args = [
+        "quick-setup",
+        "--chain",
+        "base",
+        "--signers",
+        "0x00000000000000000000000000000000000000Aa",
+        "--owner-started",
+        "true",
+    ];
+    // DIA-3420: from a shell with no person at the terminal it refuses first,
+    // names the MCP tool, and writes nothing.
+    let unattended = run(home.path(), &args, &[]);
+    let t = text(&unattended);
+    assert_eq!(unattended.status.code(), Some(2), "{t}");
+    assert!(
+        t.contains("Call run_quick_setup through your MCP connection"),
+        "{t}"
     );
+    assert!(!home.path().join("state").exists(), "nothing is written");
+    let out = pty::output_at_terminal(command(home.path(), &args, &[]));
     let t = text(&out);
     assert_eq!(out.status.code(), Some(3), "{t}");
     assert!(

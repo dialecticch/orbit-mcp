@@ -117,7 +117,7 @@ it('signs the limits first when Orbit asks, then prepares the setup',async()=>{
  expect(words()).toContain('Your limits stay the same. You sign them again so they also cover HyperEVM.');
  expect(text()).not.toContain('couldn’t be prepared');
  const before=vi.mocked(raw).mock.calls.length;
- const sign=view!.root.findAllByType('button').find(b=>b.children.join('')==='Sign your limits')!;
+ const sign=view!.root.findAllByType('button').find(b=>b.children.join('')==='Approve with your wallet')!;
  await act(async()=>{await sign.props.onClick();});
  for(let i=0;i<4;i++)await flush();
  expect(vi.mocked(raw).mock.calls.length).toBeGreaterThan(before);
@@ -135,7 +135,7 @@ it('a failed limits signature never prepares the setup',async()=>{
  vi.mocked(signAndApproveMandate).mockResolvedValueOnce({status:'pending',error:'owner_signature_invalid'} as never);
  const raw=await addingFirstTime();
  const before=vi.mocked(raw).mock.calls.length;
- const sign=view!.root.findAllByType('button').find(b=>b.children.join('')==='Sign your limits')!;
+ const sign=view!.root.findAllByType('button').find(b=>b.children.join('')==='Approve with your wallet')!;
  await act(async()=>{await sign.props.onClick();});
  for(let i=0;i<4;i++)await flush();
  expect(vi.mocked(raw).mock.calls.length).toBe(before);
@@ -224,7 +224,7 @@ it('signs the limits in place when the setup can’t be prepared yet (D4)',async
  await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={null} live={live} transport={transport} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
  await flush();
  expect(words()).toContain('Sign your limits first.');
- expect(buttons()).toContain('Sign your limits');
+ expect(buttons()).toContain('Approve with your wallet');
 });
 
 // After the limits were signed, generation was refused because the packages weren't installed yet: it's a wait, not
@@ -323,7 +323,7 @@ it('asks to connect the wallet before signing the limits',async()=>{
  const {signAndApproveMandate}=await import('../components/SignCeremony');
  const before=vi.mocked(signAndApproveMandate).mock.calls.length;
  await addingFirstTime();
- const sign=view!.root.findAll(n=>n.type==='button'&&/Sign/.test(String(n.children.join?n.children.join(''):'')))[0];
+ const sign=view!.root.findAll(n=>n.type==='button'&&/^Approve with your wallet$/.test(String(n.children.join?n.children.join(''):'')))[0];
  await act(async()=>{sign.props.onClick();});
  for(let i=0;i<3;i++)await flush();
  expect(connectModal.open).toHaveBeenCalled();

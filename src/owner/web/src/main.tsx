@@ -8,6 +8,11 @@ import "./styles.css";
 import "./quiet.css";
 import { consoleCall, getConfig, getPending, TOKEN, type Pending, type NetworkCapability } from "./api";
 import { forgetReadsOnEveryWrite } from "./sharedReads";
+import { installOwnerSign } from "./ownerSign";
+import { OwnerSignDialog } from "./components/OwnerSignDialog";
+
+// DIA-3418: before any request, so every change that needs the owner's wallet can ask for it.
+installOwnerSign();
 
 // Every write, from anywhere on the page, forgets kept reads (sharedReads.ts).
 forgetReadsOnEveryWrite();
@@ -124,6 +129,8 @@ function Root() {
   const [boot, setBoot] = useState<Boot | null>(null);
   const [error, setError] = useState<string | null>(null);
   const { pending, pollErr, setBusy } = usePending();
+  // Bumped when a confirm card kept across a reload sends its request: the views read again.
+  const [views, setViews] = useState(0);
 
   useEffect(() => {
     // Whether this page can act is answered by asking Orbit, not by the query string: the first load trades the token for a
@@ -169,7 +176,9 @@ function Root() {
         <QueryClientProvider client={queryClient}>
           <RainbowKitProvider theme={darkTheme({ fontStack: "system", accentColor: "#e92c2c", accentColorForeground: "#ffffff" })} modalSize="compact">
             {CRASH_PROBE && <BoundaryProbe />}
+            <OwnerSignDialog onResumed={() => setViews((n) => n + 1)} />
             <App
+              key={views}
               adapters={productionAdapters}
               pending={pending}
               pollErr={pollErr}

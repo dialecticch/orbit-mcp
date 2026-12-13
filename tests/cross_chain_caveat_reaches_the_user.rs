@@ -29,16 +29,27 @@ fn home_with_config() -> tempfile::TempDir {
     home
 }
 
-fn run(args: &[&str], home: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_orbit-mcp"))
-        .args(args)
+fn command(args: &[&str], home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_orbit-mcp"));
+    cmd.args(args)
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join("xdg"))
-        .env("ORBIT_STATE_DIR", home.join("state"))
+        .env("ORBIT_STATE_DIR", home.join("state"));
+    cmd
+}
+
+fn run(args: &[&str], home: &Path) -> Output {
+    command(args, home)
         .stdin(Stdio::null())
         .output()
         .expect("binary spawns")
 }
+
+// `quick-setup` runs only with a person at the terminal (DIA-3420); surface 1
+// below is that person.
+#[cfg(feature = "write")]
+#[path = "support/pty.rs"]
+mod pty;
 
 /// Reach the input response through its real scoped setup contract. The
 /// destination fixture below represents an existing Orbit deployment receipt;
@@ -163,7 +174,7 @@ fn assert_says_the_consequence(text: &str, surface: &str) {
 #[test]
 fn the_cli_warns_before_it_deploys_a_second_safe_on_another_chain() {
     let home = home_with_config();
-    let out = run(
+    let out = pty::output_at_terminal(command(
         &[
             "quick-setup",
             "--chain",
@@ -172,7 +183,7 @@ fn the_cli_warns_before_it_deploys_a_second_safe_on_another_chain() {
             "0x0000000000000000000000000000000000000001",
         ],
         home.path(),
-    );
+    ));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_says_the_consequence(&stderr, "cli");
     // It still stops for its own reasons (no RPC, no signer); the caveat comes

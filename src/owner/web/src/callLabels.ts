@@ -19,7 +19,7 @@ const MODULE_LABELS = new Map<string, string>([
   ["setAccountingCurrency", "Set the accounting currency"], ["setSwapperTargets", "Configure a swap router"],
   ["setAllowedInstrRoot", "Turn on the new instructions for your agent"],
   ["setOperatingMode", "Set the operating mode"], ["setLockdownMode", "Set lockdown mode"],
-  ["removeRecipient", "Remove a bridge recipient"],
+  ["removeRecipient", "Remove a bridge recipient"], ["removeGuardian", "Remove a protection wallet"],
 ]);
 const LOSS = new Map<string, string>([["setMaxPositionIncreaseLossBps", "Position increase"], ["setMaxPositionDecreaseLossBps", "Position decrease"], ["setMaxSwapLossBps", "Swap"]]);
 const WAIT = new Map<string, string>([["setInstrCooldownDuration", "Instruction wait"], ["setSwapCooldownDuration", "Swap wait"], ["setBridgeCooldownDuration", "Bridge transfer wait"]]);

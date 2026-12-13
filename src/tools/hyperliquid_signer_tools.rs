@@ -59,6 +59,66 @@ fn output(value: Value) -> Result<CallToolResult, McpError> {
     )]))
 }
 
+/// Triage (Bench S2 day one): once the state is `registered`, the latest batch is history. No
+/// import hint, and only a small `previous_batch` (its id, when it was made, its status) instead
+/// of the full batch, so nothing reads as a step to take.
+pub(crate) fn registered_view(mut body: Value) -> Value {
+    if body["state"] != "registered" {
+        return body;
+    }
+    let Some(obj) = body.as_object_mut() else {
+        return body;
+    };
+    obj.remove("import_hint");
+    let batch = obj.remove("batch");
+    let status = obj.remove("batch_status");
+    obj.remove("execution");
+    if let Some(batch) = batch.filter(|b| b.is_object()) {
+        obj.insert(
+            "previous_batch".into(),
+            json!({
+                "id": batch["safe_tx_hash"],
+                "created_at_ms": batch["created_at_ms"],
+                "status": status.unwrap_or(Value::Null),
+            }),
+        );
+    }
+    body
+}
+
+/// The status answer with `state` and `summary` first, then the rest in key order. Built in order
+/// here (this result only); serde_json's maps stay sorted everywhere else.
+pub(crate) fn status_output(value: Value) -> Result<CallToolResult, McpError> {
+    Ok(CallToolResult::success(vec![Content::text(
+        lead_first(&value, &["state", "summary"]).map_err(err)?,
+    )]))
+}
+
+/// Pretty JSON for an object with the `lead` keys first, in that order. Anything else: as is.
+pub(crate) fn lead_first(value: &Value, lead: &[&str]) -> serde_json::Result<String> {
+    let Some(obj) = value.as_object() else {
+        return serde_json::to_string_pretty(value);
+    };
+    let keys = lead
+        .iter()
+        .copied()
+        .filter(|k| obj.contains_key(*k))
+        .chain(obj.keys().map(String::as_str).filter(|k| !lead.contains(k)));
+    let mut lines = Vec::with_capacity(obj.len());
+    for k in keys {
+        lines.push(format!(
+            "  {}: {}",
+            serde_json::to_string(k)?,
+            serde_json::to_string_pretty(&obj[k])?.replace('\n', "\n  ")
+        ));
+    }
+    Ok(if lines.is_empty() {
+        "{}".into()
+    } else {
+        format!("{{\n{}\n}}", lines.join(",\n"))
+    })
+}
+
 /// A refusal returned as a tool result (`isError`) with its plain message, so hosts show it to
 /// the agent as tool output.
 pub(crate) fn refusal_result(e: McpError) -> CallToolResult {
@@ -272,6 +332,29 @@ pub(crate) fn decide_with(
 /// in `landed`: the account must exist before the block is built, so the state after `landed - 1`.
 pub(crate) fn account_check_block(landed: u64) -> u64 {
     landed.saturating_sub(1)
+}
+
+/// DIA-3417: whether a registration request names Orbit's own wallet: its operator (how agents
+/// have always named it) or its separate Hyperliquid key.
+pub(crate) fn names_orbit(wallets: &[Address], orbit: &[Address]) -> bool {
+    wallets.iter().any(|w| orbit.contains(w))
+}
+
+/// DIA-3417: the wallets a registration actually names: Orbit's own wallet, however it was named,
+/// becomes its separate Hyperliquid `key`. The operator is never registered.
+pub(crate) fn registered_wallets(
+    wallets: &[Address],
+    orbit: &[Address],
+    key: Address,
+) -> Vec<Address> {
+    let mut out: Vec<Address> = Vec::with_capacity(wallets.len());
+    for w in wallets {
+        let w = if orbit.contains(w) { key } else { *w };
+        if !out.contains(&w) {
+            out.push(w);
+        }
+    }
+    out
 }
 
 /// The signer step must not run while the owner's stop is engaged, the perps draft declines the
@@ -510,6 +593,65 @@ pub(crate) fn with_step(
     };
     signers.push(json!({"address": operator, "name": route::OPERATOR_NAME, "owner": false, "state": "approved_waiting"}));
     ("approved_waiting".to_owned(), signers, sentence.to_owned())
+}
+
+impl Service {
+    /// DIA-3417: Orbit's wallets that may be a Safe's Hyperliquid agent: its separate Hyperliquid
+    /// key (once made) and, from before 0.1.16, the operator.
+    pub(crate) fn orbit_hl_wallets(&self, cfg: &crate::settings::MachineConfig) -> Vec<Address> {
+        let key = crate::hl_key::key_address(&self.settings().state_dir());
+        key.into_iter()
+            .chain(cfg.read_operator(self.signer_operator()))
+            .fold(Vec::new(), |mut out, a| {
+                if !out.contains(&a) {
+                    out.push(a);
+                }
+                out
+            })
+    }
+
+    /// DIA-3417: which of Orbit's wallets acts for this Safe on Hyperliquid
+    /// ([`crate::hl_key::identity`]). `listed`: Hyperliquid's list of the Safe's agents, when read.
+    pub(crate) fn hl_identity(
+        &self,
+        cfg: &crate::settings::MachineConfig,
+        listed: Option<&[crate::reads::hypercore::ExtraAgent]>,
+    ) -> Option<crate::hl_key::Identity> {
+        crate::hl_key::identity(
+            crate::hl_key::key_address(&self.settings().state_dir()),
+            cfg.read_operator(self.signer_operator()),
+            listed,
+        )
+    }
+
+    /// DIA-3417: Orbit's Hyperliquid key, created the first time a registration names Orbit's
+    /// wallet. Never the operator.
+    pub(crate) fn ensure_hl_key(&self) -> Result<Address, String> {
+        let settings = self.settings();
+        crate::hl_key::ensure(&settings.state_dir(), &settings.config_path())
+    }
+
+    /// DIA-3417: the signer for `identity`, checked to hold exactly that address: the separate key,
+    /// or the operator for a registration from before 0.1.16.
+    pub(crate) async fn hl_signer(
+        &self,
+        identity: crate::hl_key::Identity,
+    ) -> Result<Box<dyn alloy::signers::Signer + Send + Sync>, String> {
+        let settings = self.settings();
+        let config = if identity.legacy_operator {
+            settings.signer.clone()
+        } else {
+            crate::hl_key::signer_config(&settings.state_dir())
+        };
+        let signer = crate::chain::signer::build_hash_signer(&config, settings.mcp.dev_mode)
+            .await
+            .map_err(|e| crate::redact::scrub(&e.to_string()))?
+            .ok_or("Orbit has no Hyperliquid key set up here, so it cannot act itself. Nothing was sent.")?;
+        if alloy::signers::Signer::address(signer.as_ref()) != identity.address {
+            return Err("Orbit's Hyperliquid key does not hold the address Hyperliquid lists for it, so it cannot act as the registered signer. Nothing was sent.".into());
+        }
+        Ok(signer)
+    }
 }
 
 impl Service {
@@ -822,7 +964,38 @@ impl Service {
             }
             _ => false,
         };
-        let operator = cfg.read_operator(self.signer_operator());
+        // DIA-3417: Orbit's signer is its separate Hyperliquid key, or the operator where it alone
+        // is registered (before 0.1.16).
+        let identity = self.hl_identity(cfg, agents_seen.as_deref());
+        let operator = identity.map(|i| i.address);
+        let module_operator = cfg.read_operator(self.signer_operator());
+        let operator_is_agent = agents_seen
+            .as_deref()
+            .is_some_and(|l| crate::hl_key::operator_is_agent(module_operator, l));
+        body["orbit_signer"] = json!(operator);
+        body["operator_is_hyperliquid_agent"] = match &agents_seen {
+            Some(_) => json!(operator_is_agent),
+            None => Value::Null,
+        };
+        if operator_is_agent {
+            body["switch"] = json!({
+                "line": crate::hl_key::SWITCH_LINE,
+                "note": crate::hl_key::LEGACY_OPERATOR_NOTE,
+            });
+        }
+        // DIA-3417: the check for orders Orbit didn't send, the owner's "I also trade this
+        // account myself", and the alert or notice the owner page shows.
+        if let Ok(mut watch) = self.hl_watch_view(safe) {
+            watch["switch"] = Value::Null;
+            if let Some(alert) = crate::hl_monitor::load_watch(&state_dir, cfg.safe)
+                .filter(|w| !w.foreign.is_empty())
+            {
+                watch["alert"]["sentence"] =
+                    json!(crate::hl_monitor::sentence(alert.foreign.len()));
+                watch["alert"]["next"] = json!(crate::hl_monitor::ALERT_REMEDY);
+            }
+            body["order_check"] = watch;
+        }
         let lapsed = match &agents_seen {
             Some(agents) => crate::hl_agent::signer_view(agents, &owners, operator, now_ms).lapsed,
             None => vec![],
@@ -871,7 +1044,8 @@ impl Service {
         let (mut state, mut signers, mut summary) = with_step(
             decided,
             step.as_ref().map(|(facts, _)| facts),
-            operator,
+            // The package step names the operator (`${config.operator_address}`).
+            module_operator,
             listed.as_deref(),
             now_ms,
         );
@@ -995,7 +1169,7 @@ impl Service {
             .map(|(a, _)| a);
         crate::hl_agent::stop_cause(
             agents.as_deref(),
-            cfg.read_operator(self.signer_operator()),
+            self.hl_identity(cfg, agents.as_deref()).map(|i| i.address),
             crate::reads::hypercore::now(),
         )
     }
@@ -1158,13 +1332,15 @@ impl Service {
         let Some(operator) = cfg.read_operator(self.signer_operator()) else {
             return;
         };
+        // Orbit's wallets: its separate Hyperliquid key and the operator (DIA-3417).
+        let orbit = self.orbit_hl_wallets(cfg);
         // Safety net: the owner declined Orbit's signer, the permissions no longer carry the
-        // step, and Hyperliquid lists the operator anyway. Orbit stops using it; the status
-        // offers the removal.
+        // step, and Hyperliquid lists one of Orbit's wallets anyway. Orbit stops using it; the
+        // status offers the removal.
         if self.signer_declined(cfg)
             && !self.live_signer_step(machine)
             && let Ok((agents, _)) = crate::reads::hypercore::extra_agents(cfg.safe).await
-            && agents.iter().any(|a| a.address == operator)
+            && agents.iter().any(|a| orbit.contains(&a.address))
         {
             let _ = crate::hl_agent::LocalStop::for_safe(&state_dir, cfg.safe).engage();
         }
@@ -1201,12 +1377,13 @@ impl Service {
         }
     }
 
-    /// The names Hyperliquid lists for Orbit's operator on this Safe. Fails
-    /// closed: an unreadable list prepares nothing.
+    /// The names Hyperliquid lists for Orbit's wallets on this Safe (DIA-3417: the operator from
+    /// before 0.1.16 first, then the separate key). Fails closed: an unreadable list prepares
+    /// nothing.
     async fn operator_listed_names(
         &self,
         cfg: &crate::settings::MachineConfig,
-        operator: Address,
+        wallets: &[Address],
     ) -> Result<Vec<String>, McpError> {
         let (agents, _) = crate::reads::hypercore::extra_agents(cfg.safe)
             .await
@@ -1221,7 +1398,10 @@ impl Service {
                 name: a.name.clone(),
             })
             .collect();
-        Ok(route::listed_names(&listed, operator))
+        Ok(wallets
+            .iter()
+            .flat_map(|w| route::listed_names(&listed, *w))
+            .collect())
     }
 
     /// The owner's saved perps choice is "without Orbit's signer".
@@ -1281,10 +1461,12 @@ impl Service {
         if !removes_step || crate::perp_markets::declined_step_packages(draft).is_empty() {
             return Ok(None);
         }
-        let Some(operator) = cfg.read_operator(self.signer_operator()) else {
+        let mut orbit = self.orbit_hl_wallets(cfg);
+        let Some(operator) = self.hl_identity(cfg, None).map(|i| i.address) else {
             return Ok(None);
         };
-        let listed = self.operator_listed_names(cfg, operator).await?;
+        orbit.reverse();
+        let listed = self.operator_listed_names(cfg, &orbit).await?;
         // `Some(sent_at)` for a sent step (its time, when recorded).
         let step_sent = self
             .signer_step(machine, cfg)
@@ -1345,13 +1527,13 @@ impl Service {
             Err(e) => return Ok(refusal_result(e)),
         };
         match self.signer_status_for(&args.safe, &cfg).await {
-            Ok(body) => output(body),
+            Ok(body) => status_output(registered_view(body)),
             Err(e) => Ok(refusal_result(e)),
         }
     }
 
     #[tool(
-        description = "LOCAL FILES + fork simulation. Prepare the owner batch that registers owner wallets, or Orbit's own operator wallet, as the Safe's Hyperliquid signers. A registered wallet can place and close trades, and move funds into a trading pool someone else runs (a Hyperliquid vault), on the Safe's Hyperliquid account outside the mandate, but can't withdraw to another wallet (CoreWriter action 9, one call per wallet); the user reviews and executes it in the Safe app, Orbit never executes it. Show `consent_line` and get the owner's explicit approval before proposing. Refuses wallets that do not own the Safe, wallets Hyperliquid already lists, wallets it removed before, a clashing name, a Safe with no Hyperliquid trading account yet (move USDC to it first), and any request while an earlier batch awaits execution; also refuses Orbit's operator wallet while a removal of Orbit's signer still awaits the owner (code signer_removal_pending): only on the owner's word, discard_prepared_removal: true discards that removal once the new batch is prepared, or when nothing new needs preparing (nothing on chain changes; removal_discarded is the sentence to relay). A removal that can't run any more is set aside the same way, and one whose state can't be checked refuses (code signer_removal_unreadable, retry). When the account can't be confirmed it warns in core_account_warning. Pass safe, expected_safe, expected_chain_id, wallets[] and an optional name."
+        description = "LOCAL FILES + fork simulation. Prepare the owner batch that registers owner wallets, or Orbit's own wallet, as the Safe's Hyperliquid signers. Naming Orbit's wallet (its operator address, as before) registers Orbit's separate Hyperliquid key, created here on first use; the operator itself is never registered. A registered wallet can place and close trades, and move funds into a trading pool someone else runs (a Hyperliquid vault), on the Safe's Hyperliquid account outside the mandate, but can't withdraw to another wallet (CoreWriter action 9, one call per wallet); the user reviews and executes it in the Safe app, Orbit never executes it. Show `consent_line` and get the owner's explicit approval before proposing. Refuses wallets that do not own the Safe, wallets Hyperliquid already lists, wallets it removed before, a clashing name, a Safe with no Hyperliquid trading account yet (move USDC to it first), and any request while an earlier batch awaits execution; also refuses Orbit's wallet while a removal of Orbit's signer still awaits the owner (code signer_removal_pending): only on the owner's word, discard_prepared_removal: true discards that removal once the new batch is prepared, or when nothing new needs preparing (nothing on chain changes; removal_discarded is the sentence to relay). A removal that can't run any more is set aside the same way, and one whose state can't be checked refuses (code signer_removal_unreadable, retry). When the account can't be confirmed it warns in core_account_warning. Pass safe, expected_safe, expected_chain_id, wallets[] and an optional name."
     )]
     pub(crate) async fn prepare_hyperliquid_signer(
         &self,
@@ -1366,7 +1548,11 @@ impl Service {
         }
         // An executed removal is recorded before anything is offered.
         self.settle_signer_route(&args.safe, &cfg).await;
-        let operator = cfg.read_operator(self.signer_operator());
+        // DIA-3417: Orbit's own wallet (its operator, as agents name it, or its separate key)
+        // always means the separate Hyperliquid key, created here the first time. The operator is
+        // never put in a registration.
+        let orbit = self.orbit_hl_wallets(&cfg);
+        let names_orbit = names_orbit(&args.wallets, &orbit);
         // A removal of Orbit's signer that still waits for the owner and adding Orbit's signer
         // would be two contradictory owner batches: refused, unless the owner asked to discard the
         // removal. A removal that can never run (superseded) or would do nothing (stale) is set
@@ -1388,7 +1574,7 @@ impl Service {
                 Some((removal_state, _)) => {
                     if args.discard_prepared_removal {
                         discard = Some(route::REMOVAL_DISCARDED);
-                    } else if args.wallets.iter().any(|w| Some(*w) == operator) {
+                    } else if names_orbit {
                         return Err(McpError::invalid_params(
                             route::REMOVAL_PENDING,
                             Some(json!({
@@ -1417,11 +1603,7 @@ impl Service {
                 route::OPERATOR_NAME
             )));
         }
-        let owner_wallets = args
-            .wallets
-            .iter()
-            .filter(|w| Some(**w) != operator)
-            .count();
+        let owner_wallets = args.wallets.iter().filter(|w| !orbit.contains(w)).count();
         // Validate the names that will be sent, not the base plus a guess at the suffix.
         let proposed = route::signer_names(base, owner_wallets);
         if let Some(bad) = proposed.iter().find(|n| !route::valid_name(n)) {
@@ -1456,31 +1638,18 @@ impl Service {
         let core_account_warning =
             core_account_gate(self.core_account_exists(&cfg, None).await).map_err(err)?;
         let (owners, _) = self.signer_owners(&cfg).await?;
-        // Orbit's own operator wallet is registerable too, and it is the path the product offers
-        // first. It is not an owner, so owner-ness alone cannot be the rule: the owners approving
-        // this batch are choosing who may act, and the operator is the agent they already trust
-        // with the module.
-        // If the owner already approved Orbit's signer as a package step that can still run, take
-        // it, never a second signer batch.
-        if args.wallets.iter().any(|w| Some(*w) == operator)
-            && let Some(tool) = self
-                .activation_next(&args.safe, crate::perp_markets::SIGNER_KEY)
-                .await
-        {
-            return Err(McpError::invalid_params(
-                format!(
-                    "Orbit's signer is already approved with your Safe's permissions, so no second approval is needed. Call {tool}; it adds the signer once your first deposit reaches the Hyperliquid account."
-                ),
-                Some(json!({"code": "signer_step_approved", "next_action": {"tool": tool}})),
-            ));
-        }
+        // Orbit's own wallet is registerable too, and it is the path the product offers first. It
+        // is not an owner, so owner-ness alone cannot be the rule: the owners approving this batch
+        // are choosing who may act. Since 0.1.16 that wallet is Orbit's separate Hyperliquid key,
+        // never the operator the module trusts (DIA-3417); a package step naming the operator is
+        // never taken instead.
         if let Some(stranger) = args
             .wallets
             .iter()
-            .find(|w| !owners.contains(w) && Some(**w) != operator)
+            .find(|w| !owners.contains(w) && !orbit.contains(w))
         {
             return Err(err(format!(
-                "That wallet is neither one of your approval keys nor Orbit's operator, so registering it would hand Hyperliquid authority to something you have not chosen. Pick one of your approval keys, or Orbit's operator wallet. ({})",
+                "That wallet is neither one of your approval keys nor Orbit's own wallet, so registering it would hand Hyperliquid authority to something you have not chosen. Pick one of your approval keys, or Orbit's wallet. ({})",
                 short(*stranger)
             )));
         }
@@ -1489,6 +1658,17 @@ impl Service {
             .map_err(|_| {
                 err("Hyperliquid is busy right now; the signer status will update when it answers.")
             })?;
+        // The key is made only once the request is known to be one Orbit will prepare.
+        let (wallets, operator) = if names_orbit {
+            let key = self.ensure_hl_key().map_err(|why| {
+                err(format!(
+                    "Orbit couldn't create its Hyperliquid key on this computer, so nothing was prepared. Try again. ({why})"
+                ))
+            })?;
+            (registered_wallets(&args.wallets, &orbit, key), Some(key))
+        } else {
+            (args.wallets.clone(), None)
+        };
         let listed_signers: Vec<route::Signer> = listed
             .iter()
             .map(|a| route::Signer {
@@ -1499,14 +1679,13 @@ impl Service {
         let now_ms = crate::reads::hypercore::now();
         route::record_seen(&state, &args.safe, &listed_signers, now_ms).map_err(err)?;
         let removed = route::deregistered(&route::load_seen(&state, &args.safe), &listed_signers);
-        if let Some(gone) = args.wallets.iter().find(|w| removed.contains(w)) {
+        if let Some(gone) = wallets.iter().find(|w| removed.contains(w)) {
             return Err(err(format!(
                 "This wallet was a signer before and was removed; Hyperliquid can't reuse it. Pick a different wallet of yours. ({})",
                 short(*gone)
             )));
         }
-        let fresh: Vec<Address> = args
-            .wallets
+        let fresh: Vec<Address> = wallets
             .iter()
             .copied()
             .filter(|w| !listed.iter().any(|a| a.address == *w))
@@ -1551,8 +1730,19 @@ impl Service {
                 name,
             });
         }
-        let calls = route::route_calls(&signers).map_err(err)?;
+        let mut calls = route::route_calls(&signers).map_err(err)?;
         route::verify_route(&calls).map_err(err)?;
+        // DIA-3417 (owner Q6): registering the separate key where Hyperliquid still lists Orbit's
+        // main key is the switch. The key takes the reserved name (replacing that entry); every
+        // other name the main key has is removed in the same batch.
+        let switch = if operator.is_some() && signers.iter().any(|s| Some(s.address) == operator) {
+            crate::hl_key::switch_plan(&listed, cfg.read_operator(self.signer_operator()))
+        } else {
+            crate::hl_key::SwitchPlan::default()
+        };
+        if !switch.removals.is_empty() {
+            calls.extend(route::removal_calls(&switch.removals).map_err(err)?);
+        }
         let artifact = self
             .signer_route_artifact(
                 &args.safe,
@@ -1574,12 +1764,21 @@ impl Service {
         body["consent_line"] = json!(
             signers
                 .iter()
-                .map(|s| route::consent_line(s.address, Some(s.address) == self.signer_operator()))
+                .map(|s| route::consent_line(s.address, Some(s.address) == operator))
                 .collect::<Vec<_>>()
         );
         // The plain sentence for Orbit's own signer.
         if signers.iter().any(|s| Some(s.address) == operator) {
             body["owner_sentence"] = json!(route::OPTION_B_SENTENCE);
+            // The switch (owner Q6): never claim more than the batch does.
+            if switch.complete() {
+                body["switch_prepared"] = json!(crate::hl_key::SWITCH_PREPARED);
+                body["owner_sentence"] = json!(crate::hl_key::SWITCH_PREPARED);
+            } else if switch.operator_listed {
+                let partial = crate::hl_key::switch_partial(&switch.left);
+                body["switch_partial"] = json!(partial);
+                body["owner_sentence"] = json!(partial);
+            }
         }
         body["message"] = json!(
             "Prepared. Show the consent line, then hand the batch to the user: they review and execute it in the Safe app; the state moves only when Hyperliquid lists the wallet."
@@ -1602,15 +1801,19 @@ impl Service {
                 crate::kit_chain::display_name(&cfg.chain)
             )));
         }
-        let operator = cfg.read_operator(self.signer_operator()).ok_or_else(|| {
-            err("Orbit has no operator wallet configured for this Safe, so there is no signer of Orbit's to remove.")
+        // DIA-3417: Orbit's wallets are its separate Hyperliquid key and, from before 0.1.16, the
+        // operator. Both are removed, the operator's names first.
+        let mut orbit = self.orbit_hl_wallets(&cfg);
+        let operator = self.hl_identity(&cfg, None).map(|i| i.address).ok_or_else(|| {
+            err("Orbit has no Hyperliquid key or operator wallet set up here, so there is no signer of Orbit's to remove.")
         })?;
+        orbit.reverse();
         self.settle_signer_route(&args.safe, &cfg).await;
         let state = self.settings().state_dir();
         let now_ms = crate::reads::hypercore::now();
-        // Every name Hyperliquid lists for the operator, and no other: a name that isn't listed
+        // Every name Hyperliquid lists for Orbit's wallets, and no other: a name that isn't listed
         // has nothing to remove.
-        let names = self.operator_listed_names(&cfg, operator).await?;
+        let names = self.operator_listed_names(&cfg, &orbit).await?;
         // The signer step positions the live root carries (dropped in the same signature).
         let step_ids: Vec<String> = {
             let installed = self.inner.packages.list(&args.safe).unwrap_or_default();
@@ -1892,6 +2095,37 @@ mod tests {
         let (state, _, summary) = decide(None, &owners, None, 0, false);
         assert_eq!(state, "read_failed");
         assert!(summary.starts_with("Hyperliquid is busy right now"));
+    }
+
+    /// DIA-3417: a package's signer step names `${config.operator_address}`, which would make the
+    /// operator the Safe's Hyperliquid agent. No reviewed source may carry it until the step names
+    /// Orbit's separate Hyperliquid key instead.
+    #[test]
+    fn no_package_step_can_register_the_operator() {
+        assert!(crate::perp_markets::SIGNER_STEP_SOURCES.is_empty());
+    }
+
+    /// DIA-3417: Orbit's wallet, however it is named, becomes its separate Hyperliquid key; the
+    /// operator is never in a registration and owner wallets are untouched.
+    #[test]
+    fn the_operator_is_never_in_a_registration() {
+        let operator = Address::repeat_byte(0x0a);
+        let key = Address::repeat_byte(0x0b);
+        let owner = Address::repeat_byte(0x0c);
+        let orbit = [key, operator];
+        assert!(names_orbit(&[owner, operator], &orbit));
+        assert!(names_orbit(&[key], &orbit));
+        assert!(!names_orbit(&[owner], &orbit));
+        assert_eq!(registered_wallets(&[operator], &orbit, key), vec![key]);
+        assert_eq!(
+            registered_wallets(&[owner, operator, key], &orbit, key),
+            vec![owner, key],
+            "named twice, registered once"
+        );
+        assert_eq!(registered_wallets(&[owner], &orbit, key), vec![owner]);
+        for wallets in [vec![operator], vec![owner, operator], vec![key, operator]] {
+            assert!(!registered_wallets(&wallets, &orbit, key).contains(&operator));
+        }
     }
 
     #[test]

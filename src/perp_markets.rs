@@ -1225,7 +1225,11 @@ pub fn bind(
             .0,
         )
         .to_string();
-        p.description = format!("{} perpetual (USDC margin)", market.market.name);
+        // The name comes from Hyperliquid: only through the shared sanitizer (`owner_text`).
+        p.description = format!(
+            "{} perpetual (USDC margin)",
+            crate::owner_text::signed_name(&market.market.name)
+        );
         p.vars.insert("label".into(), p.description.clone());
         p.vars.insert("asset".into(), asset);
         p.vars.insert("sz_scale_factor".into(), scale);

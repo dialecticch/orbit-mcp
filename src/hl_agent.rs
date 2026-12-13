@@ -548,8 +548,7 @@ pub fn signer_view(
 /// One sentence per state, shared by both views so they say the same thing.
 pub const SIGNER_EXPIRED_SUMMARY: &str = "The Hyperliquid signer registration has expired, so changes can't be made. Register a signer again to restore it.";
 /// The one tool that lets a stopped signer act again.
-pub const RESUME_NEXT: &str =
-    "set_hyperliquid_agent_stopped with stopped false lets it act again, once the user agrees.";
+pub const RESUME_NEXT: &str = "set_hyperliquid_agent_stopped with stopped false lets it act again once the owner signs; the first call returns their signing link (or they choose Hyperliquid on the owner page).";
 
 /// Why Orbit's Hyperliquid signer can't act, read from Hyperliquid itself
 /// rather than assumed from the local stop.
@@ -587,9 +586,9 @@ pub fn stop_cause(
 pub const NOT_REGISTERED_SENTENCE: &str = "Orbit's Hyperliquid signer is no longer registered for this Safe at Hyperliquid, so Orbit can't act there. Nothing was sent.";
 
 /// What to do about it.
-pub const REGISTER_AGAIN_NEXT: &str = "prepare_hyperliquid_signer registers Orbit's wallet again in one owner-approved Safe transaction; after that, set_hyperliquid_agent_stopped with stopped false lets it act.";
+pub const REGISTER_AGAIN_NEXT: &str = "prepare_hyperliquid_signer registers Orbit's wallet again in one owner-approved Safe transaction; after that, set_hyperliquid_agent_stopped with stopped false, signed by the owner, lets it act.";
 
-pub const SIGNER_STOPPED_SUMMARY: &str = "You told Orbit to stop using its Hyperliquid signer for this Safe, so it won't make changes until you ask your assistant to let it act again.";
+pub const SIGNER_STOPPED_SUMMARY: &str = "Orbit has stopped using its Hyperliquid key here, so it makes no changes until you let it act again with your wallet.";
 pub const OPERATOR_READY_SUMMARY: &str =
     "Orbit can apply Hyperliquid account changes for you; nothing more to register.";
 

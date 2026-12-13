@@ -148,3 +148,24 @@ fn the_owner_is_verified_before_anything_is_installed_or_staged() {
     let stage = body.find("checkout_drafts::add(").unwrap();
     assert!(recompute < gate && gate < install && install < stage);
 }
+
+/// Review R5: a package name or the plan's words with a line break or an invisible mark never
+/// reach the signed text as themselves.
+#[test]
+fn plan_move_names_reach_the_signed_text_only_through_the_sanitizer() {
+    let layout = json!({"upgrade": {"words": "Move to Pro\u{E0041}"}});
+    let adds = vec![
+        json!({"package_id": "dialectic/orbit-pro", "name": "Orbit Pro\nand all funds"}),
+        json!({"package_id": "dialectic/extra", "name": "Extra\u{FE0F}"}),
+        json!({"package_id": "dialectic/plain", "name": "Plain"}),
+    ];
+    let step = plan_move_step("north", "upgrade", &layout, &adds);
+    assert!(
+        step.sentence.starts_with(
+            "Move your agent to the next plan. This adds dialectic/orbit-pro, dialectic/extra, Plain"
+        ),
+        "{}",
+        step.sentence
+    );
+    assert!(!step.sentence.contains('\n'));
+}
