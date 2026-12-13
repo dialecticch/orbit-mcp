@@ -536,3 +536,9 @@ country_not_supported
 excluded_market
 # ── 0.1.9: the note on record_quick_setup_inputs when the defaults are recorded before the catalog can be read, in the onboarding guide (not a tool) ──
 default_packages_note
+# ── 0.1.16: a watchdog connection status, a signed step name, a list_actions field, a signer-switch answer field and a health_check blocker the guides name (not tools) ──
+restart_required
+approve_review
+swaps_available
+switch_prepared
+hyperliquid_foreign_orders
