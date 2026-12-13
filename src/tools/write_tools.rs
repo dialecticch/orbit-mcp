@@ -7673,6 +7673,10 @@ mod preparation_failure_tests {
             ("perp_withdrawable_insufficient", false),
             ("core_transfer_ambiguous", false),
             ("core_transfer_unverified", false),
+            (
+                crate::pipeline::core_transfer::CORE_TRANSFER_NOT_TESTED,
+                true,
+            ),
             ("core_hype_missing", false),
             (
                 crate::pipeline::core_transfer::CORE_ACTIVATION_FEE_NEEDED,
@@ -7689,7 +7693,7 @@ mod preparation_failure_tests {
             seen.insert(next);
         }
         // The two unreadable-Core reasons share a step; the rest differ.
-        assert_eq!(seen.len(), 8);
+        assert_eq!(seen.len(), 9);
         // Without a top-up the zero-HYPE step is the owner sentence; with one, the
         // refusal's own step names it.
         let owner = payload("core_hype_missing")["next"]

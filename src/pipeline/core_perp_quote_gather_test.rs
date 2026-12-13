@@ -2412,3 +2412,81 @@ async fn a_bridge_outside_the_governed_safes_counts_in_full() {
     assert!(s.excluded_internal.is_empty(), "{:?}", s.excluded_internal);
     h.server.abort();
 }
+
+/// A declared Hyperliquid transfer simulated without the fork (a fallback to eth_call captures no
+/// CoreWriter actions) is refused as untested and retryable, never read as "no transfer"; the
+/// same call simulated on the fork passes this rule, and a HyperEVM deposit is untouched.
+#[tokio::test]
+async fn a_core_transfer_simulated_without_the_fork_is_refused() {
+    use crate::pipeline::core_transfer::{CORE_TRANSFER_NOT_TESTED, gather, refusal_next};
+    let h = harness().await;
+    let (_, _, forked) = inputs(&h, "place_limit_order", false);
+    let mut fallback = forked.clone();
+    fallback.backend = "eth_call".into();
+    fallback.core_writer = None;
+    let mut no_transfer = forked.clone();
+    no_transfer.core_writer = Some(crate::writes::corewriter::CoreWriterEvidence {
+        dropped_ours: false,
+        account: h.cfg.safe,
+        actions: vec![],
+        complete: true,
+    });
+    let lib = h.ctx.lib("demo").unwrap();
+    let call = |verb: &str| CallSpec::Harvest {
+        action: lib
+            .iter()
+            .find(|a| a.action == verb)
+            .unwrap_or_else(|| panic!("fixture has {verb}"))
+            .qualified_name
+            .clone(),
+        params: serde_json::from_value(json!({"amount": "100000000"})).unwrap(),
+        swap_orders: vec![],
+    };
+    for verb in [
+        "withdraw_usdc_to_evm",
+        "transfer_usdc_perp_to_spot",
+        "transfer_usdc_spot_to_perp",
+    ] {
+        match gather(&h.ctx, "demo", &h.cfg, &call(verb), &fallback).await {
+            Err(crate::Error::CoreTransferRefused {
+                reason_code,
+                message,
+                ..
+            }) => {
+                assert_eq!(reason_code, CORE_TRANSFER_NOT_TESTED, "{verb}");
+                assert!(message.contains("Nothing was sent"), "{verb}: {message}");
+            }
+            other => panic!("{verb}: a fallback sim must be refused, got {other:?}"),
+        }
+        let mut evidence_missing = forked.clone();
+        evidence_missing.core_writer = None;
+        assert!(
+            gather(&h.ctx, "demo", &h.cfg, &call(verb), &evidence_missing)
+                .await
+                .is_err(),
+            "{verb}: a fork sim without a capture is refused too"
+        );
+        assert!(
+            gather(&h.ctx, "demo", &h.cfg, &call(verb), &no_transfer)
+                .await
+                .unwrap()
+                .is_none(),
+            "{verb}: with the fork's capture this rule does not refuse"
+        );
+    }
+    assert_eq!(refusal_next(CORE_TRANSFER_NOT_TESTED).1, Some(true));
+    assert!(
+        gather(
+            &h.ctx,
+            "demo",
+            &h.cfg,
+            &call("deposit_usdc_for_perp"),
+            &fallback
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "a HyperEVM deposit is not a CoreWriter transfer"
+    );
+    h.server.abort();
+}

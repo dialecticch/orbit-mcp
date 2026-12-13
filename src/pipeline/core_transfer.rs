@@ -295,8 +295,38 @@ pub fn transfer_intent(
 /// A move to the Safe that is not between the default perp dex and a dex the package declares.
 pub const DEX_MOVE_UNSUPPORTED: &str = "This would move USDC to a Hyperliquid venue your installed package doesn't include, so Orbit won't send it. Nothing was sent.";
 
+/// A declared Hyperliquid transfer whose simulation captured no HyperCore actions (it fell back
+/// from the fork): nothing it would move can be checked, so it is refused, as an order is.
+pub const CORE_TRANSFER_NOT_TESTED: &str = "core_transfer_not_tested";
+
+/// The Hyperliquid package verbs that write a USDC transfer to HyperCore through CoreWriter.
+/// `deposit_usdc_for_perp` is a HyperEVM transfer with its own path and is not one of them.
+pub const CORE_TRANSFER_VERBS: [&str; 5] = [
+    "withdraw_usdc_to_evm",
+    "transfer_usdc_perp_to_spot",
+    "transfer_usdc_spot_to_perp",
+    crate::packages::MOVE_TO_DEX_VERB,
+    crate::packages::MOVE_FROM_DEX_VERB,
+];
+
+/// Whether `call` names a rooted Hyperliquid action that writes a transfer to HyperCore.
+fn declares_core_transfer(
+    ctx: &super::PipelineCtx,
+    machine: &str,
+    call: &crate::writes::build::CallSpec,
+) -> Result<bool> {
+    use crate::writes::build::CallSpec;
+    let name = match call {
+        CallSpec::ManagePosition { mgmt_action, .. } => mgmt_action,
+        CallSpec::Harvest { action, .. } => action,
+        _ => return Ok(false),
+    };
+    let action = ctx.lib(machine)?.get(name)?;
+    Ok(action.protocol == "hyperliquid" && CORE_TRANSFER_VERBS.contains(&action.action.as_str()))
+}
+
 /// The agent's next step for each refusal reason, and whether the same call can pass later
-/// (`retry`). Only an unreadable Core can change on its own.
+/// (`retry`). Only an unreadable Core, or a simulator that could not run, can change on its own.
 pub(crate) fn refusal_next(reason_code: &str) -> (&'static str, Option<bool>) {
     match reason_code {
         SPOT_BUY_USDC_SHORT => (
@@ -330,6 +360,10 @@ pub(crate) fn refusal_next(reason_code: &str) -> (&'static str, Option<bool>) {
         DEX_MOVE_OVER_LEVERAGE => (
             "Nothing was sent; moving this much would leave the venue it leaves above the leverage limit. Move less, or reduce positions or resting orders on that venue first, then simulate again.",
             Some(false),
+        ),
+        CORE_TRANSFER_NOT_TESTED => (
+            "Nothing was sent; Orbit couldn't test-run this Hyperliquid move on its full simulator just now, so it couldn't check it. Wait a few minutes, then simulate the same call again.",
+            Some(true),
         ),
         "core_transfer_unverified" => (
             "Nothing was sent; Orbit can't check this HyperCore transfer (it checks a USDC withdraw to HyperEVM, or a nonzero USDC move between spot and perp, sent by this Safe). Change the call; the same call is refused every time.",
@@ -894,15 +928,27 @@ fn class_transfer_preflight(
 
 /// The preflight for one simulated call: a typed refusal, the plan for a
 /// withdraw, or `None` when the call places no Core transfer. HyperEVM only;
-/// the intent comes from the captured CoreWriter evidence.
+/// the intent comes from the captured CoreWriter evidence, so a declared
+/// Hyperliquid transfer simulated without it (a fallback from the fork) is
+/// refused rather than read as "no transfer".
 pub async fn gather(
     ctx: &super::PipelineCtx,
     machine: &str,
     cfg: &crate::settings::MachineConfig,
+    call: &crate::writes::build::CallSpec,
     sim: &crate::writes::simulate::SimulationResult,
 ) -> Result<Option<TransferPlan>> {
     if crate::chain::chain_id_for(&cfg.chain) != Some(999) || !sim.success {
         return Ok(None);
+    }
+    if (sim.backend != "fork" || sim.core_writer.is_none())
+        && declares_core_transfer(ctx, machine, call)?
+    {
+        return Err(refused(
+            CORE_TRANSFER_NOT_TESTED,
+            "Orbit couldn't test-run this Hyperliquid move just now, so it couldn't check it. Nothing was sent. Try again in a few minutes.",
+            "a declared HyperCore transfer was simulated without the fork's CoreWriter evidence",
+        ));
     }
     // A spot buy is checked against spot USDC before, and judged by spot HYPE after, through the
     // same plan.

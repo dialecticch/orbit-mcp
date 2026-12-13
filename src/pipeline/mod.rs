@@ -4557,7 +4557,8 @@ pub async fn simulate_with_policy(
     // A Core transfer is checked against Core's state before the policy verdict; a typed refusal
     // here is the answer, not a simulation. What the preflight can only report travels with the simulation.
     let transfer_plan_sim =
-        crate::heap_future::on_heap(|| core_transfer::gather(ctx, machine, cfg, &sim)).await?;
+        crate::heap_future::on_heap(|| core_transfer::gather(ctx, machine, cfg, call, &sim))
+            .await?;
     // The amount in plain USDC, so a unit slip shows before sending.
     let transfer_amount_line = transfer_plan_sim
         .as_ref()
@@ -5085,7 +5086,7 @@ async fn execute_with_policy_inner(
     .await?;
     // The transfer preflight, with the before-balances the later Core read is judged against.
     let mut transfer_plan =
-        crate::heap_future::on_heap(|| core_transfer::gather(ctx, machine, cfg, &facts_sim))
+        crate::heap_future::on_heap(|| core_transfer::gather(ctx, machine, cfg, call, &facts_sim))
             .await?;
     timings.phase("policy");
     if let Some(policy) = &policy {
@@ -5316,7 +5317,7 @@ async fn execute_with_policy_inner(
             facts_sim = fresh_sim;
             policy = fresh_policy;
             transfer_plan = crate::heap_future::on_heap(|| {
-                core_transfer::gather(ctx, machine, cfg, &facts_sim)
+                core_transfer::gather(ctx, machine, cfg, call, &facts_sim)
             })
             .await?;
             let retried = ExecuteArgsCore {
