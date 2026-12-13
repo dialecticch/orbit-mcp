@@ -10,6 +10,10 @@ RC30 and then resumed at RC36; rc.31 through rc.35 are described in the release
 notes on their own tags, not here. Read an absence as "look at the tag", never
 as "nothing changed".
 
+## 0.1.15 (2026-12-13)
+
+- The stable release. Everything under the 0.1.15-rc.2 and 0.1.15-rc.1 headings below ships in 0.1.15; read them as one release. Nothing changed after rc.2.
+
 ## 0.1.15-rc.2 (2026-12-12)
 
 - Hyperliquid USDC funding and withdrawal now runs through an audited encoder contract. What it does is unchanged. When updating from 0.1.15, your agent will be asked to accept this changed position; that is expected.
