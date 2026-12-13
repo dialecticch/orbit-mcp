@@ -10,7 +10,7 @@ RC30 and then resumed at RC36; rc.31 through rc.35 are described in the release
 notes on their own tags, not here. Read an absence as "look at the tag", never
 as "nothing changed".
 
-## 0.1.16 (in progress)
+## 0.1.16-rc.1 (2026-12-13)
 
 - A Hyperliquid money move (to or from a Hyperliquid venue, between spot and perp, or out to HyperEVM) is now sent only after Orbit's full test run of it. When that test run can't run just now, Orbit says it couldn't check the move, sends nothing, and the agent tries again a few minutes later. Before, such a move could still be sent without the checks on the venue it leaves and without the confirmation from Hyperliquid's ledger.
 - For agents: `simulate_action` and `execute_action` refuse `withdraw_usdc_to_evm`, `transfer_usdc_perp_to_spot`, `transfer_usdc_spot_to_perp`, `move_usdc_to_dex` and `move_usdc_from_dex` with `code: core_transfer_refused`, `reason_code: core_transfer_not_tested`, `retry: true` when the simulation did not run on the fork (`backend` other than `fork`, so no HyperCore actions were captured). Simulate the same call again with `backend: "fork"` or no backend; if it is refused again, wait a few minutes and retry. Orders were already refused this way.
