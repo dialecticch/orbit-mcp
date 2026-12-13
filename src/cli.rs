@@ -1338,49 +1338,6 @@ pub const GATED_SUBCOMMANDS: &[(&str, &str)] = &[
     ("keystore-create", "create_operator_keystore"),
 ];
 
-/// DIA-3420: every other shell subcommand, and why it stays open. A test
-/// fails when a subcommand `main` or [`try_run`] dispatches is on neither
-/// list, so a new one cannot slip past the gate.
-pub const OPEN_SUBCOMMANDS: &[(&str, &str)] = &[
-    (
-        "call",
-        "dispatches a tool by name; each tool takes its own check (shell_refusal)",
-    ),
-    (
-        "onboard",
-        "checks the access code, writes the starter config and reads the status; signs, sends and makes no key",
-    ),
-    ("init", "writes the starter config only"),
-    ("discover-module", "reads the chain only"),
-    (
-        "owner-serve",
-        "serves the owner page, where every step needs the owner's token and, once a Safe is set up, their wallet",
-    ),
-    ("owner-url", "prints the owner page's link"),
-    (
-        "self-update",
-        "moving to a newer checked release stays open, like the self_update tool; going back (--rollback, an older or the same --tag, a lower --floor) runs only at a person's terminal (self_update_shell_args)",
-    ),
-    (
-        "support-bundle",
-        "writes a private archive with secrets removed",
-    ),
-    ("doctor", "local checks only"),
-    ("repair-database", "repairs the local position database"),
-    (
-        "recovery-export",
-        "already needs a person at the terminal who types the confirmation (DIA-3416); no MCP tool does it",
-    ),
-    (
-        "register-api-key",
-        "stores a key the owner already has after a check with the curator; signs, sends and makes no key, and no MCP tool takes the key",
-    ),
-    (
-        "hyperliquid-stop",
-        "a brake: it only lowers risk; resuming needs the owner's wallet and is refused here (DIA-3544)",
-    ),
-];
-
 /// [`at_terminal`] for this process's own stdin and stdout.
 pub fn this_process_at_terminal() -> bool {
     use std::io::IsTerminal as _;
@@ -2696,6 +2653,49 @@ mod choose_chains_tests {
 #[cfg(test)]
 mod shell_dispatch_tests {
     use super::*;
+
+    /// DIA-3420: every other shell subcommand, and why it stays open. A test
+    /// fails when a subcommand `main` or [`try_run`] dispatches is on neither
+    /// list, so a new one cannot slip past the gate.
+    const OPEN_SUBCOMMANDS: &[(&str, &str)] = &[
+        (
+            "call",
+            "dispatches a tool by name; each tool takes its own check (shell_refusal)",
+        ),
+        (
+            "onboard",
+            "checks the access code, writes the starter config and reads the status; signs, sends and makes no key",
+        ),
+        ("init", "writes the starter config only"),
+        ("discover-module", "reads the chain only"),
+        (
+            "owner-serve",
+            "serves the owner page, where every step needs the owner's token and, once a Safe is set up, their wallet",
+        ),
+        ("owner-url", "prints the owner page's link"),
+        (
+            "self-update",
+            "moving to a newer checked release stays open, like the self_update tool; going back (--rollback, an older or the same --tag, a lower --floor) runs only at a person's terminal (self_update_shell_args)",
+        ),
+        (
+            "support-bundle",
+            "writes a private archive with secrets removed",
+        ),
+        ("doctor", "local checks only"),
+        ("repair-database", "repairs the local position database"),
+        (
+            "recovery-export",
+            "already needs a person at the terminal who types the confirmation (DIA-3416); no MCP tool does it",
+        ),
+        (
+            "register-api-key",
+            "stores a key the owner already has after a check with the curator; signs, sends and makes no key, and no MCP tool takes the key",
+        ),
+        (
+            "hyperliquid-stop",
+            "a brake: it only lowers risk; resuming needs the owner's wallet and is refused here (DIA-3544)",
+        ),
+    ];
 
     /// DIA-3420: from a shell with no person at the terminal, every tool that
     /// signs or sends (the `Broadcast` class) and every key tool refuses and
