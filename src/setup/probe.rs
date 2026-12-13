@@ -1454,7 +1454,12 @@ async fn check_one(
                 lib.root(),
                 &onchain,
                 cfg.module,
-                crate::onboard::zero_root_update::waiting_update_root(&settings.state_dir(), machine),
+                crate::onboard::zero_root_update::waiting_update_root(
+                    &settings.state_dir(),
+                    machine,
+                    cfg.safe,
+                    cfg.module,
+                ),
             ),
             (onchain, _) => unverified(req, onchain.unwrap_or_else(|| "root read failed".into())),
         },

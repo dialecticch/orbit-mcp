@@ -40,9 +40,15 @@ pub fn is_update_from_zero(bytes: &[u8]) -> bool {
 
 /// The root a reviewed root UPDATE for `machine` installs while it waits for
 /// finalize_root_update: a root binding with a previous root that is not yet
-/// finalized. Anything else (absent, unreadable, first setup, owner change,
-/// finalized) is `None`.
-pub(crate) fn waiting_update_root(state: &Path, machine: &str) -> Option<B256> {
+/// finalized, bound to this `safe` and `module` (the identity finalize itself
+/// checks). Anything else (absent, unreadable, first setup, owner change,
+/// finalized, another Safe or module) is `None`.
+pub(crate) fn waiting_update_root(
+    state: &Path,
+    machine: &str,
+    safe: Address,
+    module: Address,
+) -> Option<B256> {
     let bytes = std::fs::read(binding_path(state, machine)).ok()?;
     let v = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
     let root_kind = v.get("kind").is_none_or(|k| k == "root");
@@ -51,7 +57,10 @@ pub(crate) fn waiting_update_root(state: &Path, machine: &str) -> Option<B256> {
         .get("finalized")
         .and_then(|f| f.as_bool())
         .unwrap_or(false);
-    if !(root_kind && has_previous) || finalized {
+    let is = |field: &str, want: Address| {
+        v[field].as_str().and_then(|a| a.parse::<Address>().ok()) == Some(want)
+    };
+    if !(root_kind && has_previous) || finalized || !is("safe", safe) || !is("module", module) {
         return None;
     }
     v["root"].as_str()?.parse::<B256>().ok()

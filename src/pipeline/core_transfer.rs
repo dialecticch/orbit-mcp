@@ -362,7 +362,7 @@ pub(crate) fn refusal_next(reason_code: &str) -> (&'static str, Option<bool>) {
             Some(false),
         ),
         CORE_TRANSFER_NOT_TESTED => (
-            "Nothing was sent; Orbit couldn't test-run this Hyperliquid move on its full simulator just now, so it couldn't check it. Wait a few minutes, then simulate the same call again.",
+            "Nothing was sent; Orbit couldn't test-run this Hyperliquid move on its full simulator just now, so it couldn't check it. Simulate the same call again with backend \"fork\" or no backend; if it is refused again, wait a few minutes, then try again.",
             Some(true),
         ),
         "core_transfer_unverified" => (

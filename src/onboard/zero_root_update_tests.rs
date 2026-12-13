@@ -5,6 +5,7 @@ use crate::onboard::quick_setup::{QuickSetupState, Receipt, Store};
 
 const SAFE: Address = Address::repeat_byte(0xA1);
 const OTHER: Address = Address::repeat_byte(0xB2);
+const MODULE: Address = Address::repeat_byte(0xC3);
 
 fn put(state: &Path, step: QuickSetupState) {
     put_actual(state, step, None);
@@ -120,29 +121,32 @@ fn only_an_unfinalized_root_update_names_its_waiting_root() {
     let state = dir.path();
     let new = B256::repeat_byte(0x22);
     let prev = B256::repeat_byte(0x11);
-    assert_eq!(waiting_update_root(state, "demo"), None);
+    assert_eq!(waiting_update_root(state, "demo", SAFE, MODULE), None);
 
     bind(
         state,
-        serde_json::json!({ "root": new, "previous": { "root": prev }, "finalized": false }),
+        serde_json::json!({ "safe": SAFE, "module": MODULE, "root": new, "previous": { "root": prev }, "finalized": false }),
     );
-    assert_eq!(waiting_update_root(state, "demo"), Some(new));
+    assert_eq!(waiting_update_root(state, "demo", SAFE, MODULE), Some(new));
+    // Another Safe's or another module's update is not this one's to finalize.
+    assert_eq!(waiting_update_root(state, "demo", OTHER, MODULE), None);
+    assert_eq!(waiting_update_root(state, "demo", SAFE, OTHER), None);
 
     bind(
         state,
-        serde_json::json!({ "root": new, "previous": { "root": prev }, "finalized": true }),
+        serde_json::json!({ "safe": SAFE, "module": MODULE, "root": new, "previous": { "root": prev }, "finalized": true }),
     );
-    assert_eq!(waiting_update_root(state, "demo"), None);
+    assert_eq!(waiting_update_root(state, "demo", SAFE, MODULE), None);
 
     bind(
         state,
-        serde_json::json!({ "root": new, "previous": null, "finalized": false }),
+        serde_json::json!({ "safe": SAFE, "module": MODULE, "root": new, "previous": null, "finalized": false }),
     );
-    assert_eq!(waiting_update_root(state, "demo"), None);
+    assert_eq!(waiting_update_root(state, "demo", SAFE, MODULE), None);
 
     bind(
         state,
-        serde_json::json!({ "root": new, "previous": { "root": prev }, "finalized": false, "kind": "owner_change" }),
+        serde_json::json!({ "safe": SAFE, "module": MODULE, "root": new, "previous": { "root": prev }, "finalized": false, "kind": "owner_change" }),
     );
-    assert_eq!(waiting_update_root(state, "demo"), None);
+    assert_eq!(waiting_update_root(state, "demo", SAFE, MODULE), None);
 }
