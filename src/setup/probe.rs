@@ -109,6 +109,45 @@ fn safe_owner_fix(action: String, params: serde_json::Value) -> Fix {
     }
 }
 
+/// The root check when the loaded rootfile and the on-chain root differ. When the on-chain root
+/// is the one a reviewed root update installs while it waits for finalize_root_update, the owner
+/// already ran the update and Orbit only has to finish it: rotating back would undo the owner's
+/// signed change, so that advice is never given then.
+fn root_mismatch(
+    req: &Requirement,
+    loaded: B256,
+    onchain: &str,
+    module: Address,
+    waiting_update: Option<B256>,
+) -> Check {
+    let params = serde_json::json!({ "local_root": format!("{loaded:?}"), "onchain_root": onchain, "module": format!("{module:?}") });
+    if waiting_update.is_some_and(|w| onchain.parse::<B256>().ok() == Some(w)) {
+        return missing(
+            req,
+            format!(
+                "the Safe already runs the reviewed permission update ({onchain}); Orbit still has \
+                 the previous rootfile ({loaded:?}) loaded until finalize_root_update finishes it"
+            ),
+            Fix {
+                owner: Fixer::HostAgent,
+                action: "call finalize_root_update for this Safe. Do not rotate the root: the owner already approved this update".into(),
+                params,
+                where_: "host agent".into(),
+            },
+        );
+    }
+    missing(
+        req,
+        format!("loaded rootfile root {loaded:?} != on-chain {onchain}"),
+        safe_owner_fix(
+            format!(
+                "rotate the root: setAllowedInstrRoot({loaded:?}) — or update the local rootfile to the curator's current one and refresh_state"
+            ),
+            params,
+        ),
+    )
+}
+
 /// Probe one package-declared requirement. The check is the manifest's generic eth_call; a failed expectation renders the manifest's exact `set` call
 /// (Tx-Builder calldata for `who:"safe_owner"`, a coordination note for `who:"makina"`/`"provider"`/`"curator"`).
 /// The package's own declared position tokens are reported as informational only: they never drop a call or gate.
@@ -1410,13 +1449,12 @@ async fn check_one(
                  by compose_root, at composition time; nothing re-proves it as the world moves",
                 lib.root()
             )),
-            (Some(onchain), RootMatch::Known(false)) => missing(
+            (Some(onchain), RootMatch::Known(false)) => root_mismatch(
                 req,
-                format!("loaded rootfile root {:?} != on-chain {onchain}", lib.root()),
-                safe_owner_fix(
-                    format!("rotate the root: setAllowedInstrRoot({:?}) — or update the local rootfile to the curator's current one and refresh_state", lib.root()),
-                    serde_json::json!({ "local_root": format!("{:?}", lib.root()), "onchain_root": onchain, "module": format!("{:?}", cfg.module) }),
-                ),
+                lib.root(),
+                &onchain,
+                cfg.module,
+                crate::onboard::zero_root_update::waiting_update_root(&settings.state_dir(), machine),
             ),
             (onchain, _) => unverified(req, onchain.unwrap_or_else(|| "root read failed".into())),
         },
@@ -2024,6 +2062,31 @@ mod u2_module_presence {
 mod tests {
     use super::*;
     use crate::setup::{CheckStatus, requirements};
+
+    /// #75: a mismatch where the chain already runs the waiting reviewed update tells the host
+    /// agent to finalize it, never the owner to rotate back to the loaded (old) root. Any other
+    /// mismatch keeps the rotate advice.
+    #[test]
+    fn a_root_update_awaiting_finalize_is_never_rotated_back() {
+        let req = Requirement::RootMatches;
+        let old = B256::repeat_byte(0x11);
+        let new = B256::repeat_byte(0x22);
+        let onchain = format!("{new:?}");
+
+        let c = root_mismatch(&req, old, &onchain, Address::ZERO, Some(new));
+        assert_eq!(c.status, CheckStatus::Missing);
+        let fix = c.fix.expect("a fix");
+        assert_eq!(fix.owner, Fixer::HostAgent);
+        assert!(fix.action.contains("finalize_root_update"));
+        assert!(!fix.action.contains("setAllowedInstrRoot"));
+
+        for waiting in [None, Some(B256::repeat_byte(0x33))] {
+            let c = root_mismatch(&req, old, &onchain, Address::ZERO, waiting);
+            let fix = c.fix.expect("a fix");
+            assert_eq!(fix.owner, Fixer::SafeOwner);
+            assert!(fix.action.contains("setAllowedInstrRoot"));
+        }
+    }
 
     /// The `FallbackHandlerSet` probe arm. An empty slot is `missing` with the Safe self-call fix in plain words;
     /// a set handler (any) is `ok`; a failed read is `unverified`, never `missing`.

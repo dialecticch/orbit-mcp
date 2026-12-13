@@ -110,3 +110,39 @@ fn another_safes_receipts_keep_the_onboarding_path() {
         Ok(false)
     );
 }
+
+/// Only an unfinalized root UPDATE (a previous root is set) names the root it
+/// installs; a first setup, an owner change, a finalized update or no binding
+/// names none (#75).
+#[test]
+fn only_an_unfinalized_root_update_names_its_waiting_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let new = B256::repeat_byte(0x22);
+    let prev = B256::repeat_byte(0x11);
+    assert_eq!(waiting_update_root(state, "demo"), None);
+
+    bind(
+        state,
+        serde_json::json!({ "root": new, "previous": { "root": prev }, "finalized": false }),
+    );
+    assert_eq!(waiting_update_root(state, "demo"), Some(new));
+
+    bind(
+        state,
+        serde_json::json!({ "root": new, "previous": { "root": prev }, "finalized": true }),
+    );
+    assert_eq!(waiting_update_root(state, "demo"), None);
+
+    bind(
+        state,
+        serde_json::json!({ "root": new, "previous": null, "finalized": false }),
+    );
+    assert_eq!(waiting_update_root(state, "demo"), None);
+
+    bind(
+        state,
+        serde_json::json!({ "root": new, "previous": { "root": prev }, "finalized": false, "kind": "owner_change" }),
+    );
+    assert_eq!(waiting_update_root(state, "demo"), None);
+}
