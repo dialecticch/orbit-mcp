@@ -13,16 +13,22 @@ import {SWAP_FEE_LINE,markSwapFeeSaid} from './Signing';
 /** Where the Add click's go-ahead is kept, for this network and source wallet. */
 export const addNetworkStartKey=(chain:string,sourceAddress:string)=>`orbit:add-network-start:${chain}:${sourceAddress.toLowerCase()}`;
 const SHORT_CODES=['source_reserve_short','source_gas_short'];
+/** A plan Orbit can't work out for a moment (a refusal with `retry: true`) is read again by the page itself, this often and
+ *  this far apart, before the page says so and offers Check again. A page wait, not a protocol limit. */
+export const PLAN_READ_RETRY_MS=5000,PLAN_READ_TRIES=4;
 
 type Read={kind:'reading'}|{kind:'plan';plan:FundingPlan}|{kind:'short';orbitWallet:boolean;why?:string}|{kind:'refused';code?:string;retry:boolean;message:string};
 
 export function AddNetworkPlan({chain,sourceAddress,onContinue}:{chain:string;sourceAddress:string;onContinue:()=>void}) {
  const [read,setRead]=useState<Read>({kind:'reading'});
  const [round,setRound]=useState(0),[busy,setBusy]=useState(false),[line,setLine]=useState<string|null>(null);
+ const readTries=useRef(0);
+ useEffect(()=>{readTries.current=0;},[chain]);
  useEffect(()=>{
+  let again:ReturnType<typeof setTimeout>|undefined;
   // A new network clears the last line; re-reading after a refused approval keeps it, so the owner sees why.
   let alive=true;setRead({kind:'reading'});
-  consoleCall<FundingPlan>('get_funding_plan',{chains:[chain],refresh:true}).then(plan=>{if(alive)setRead({kind:'plan',plan});},(e:unknown)=>{
+  consoleCall<FundingPlan>('get_funding_plan',{chains:[chain],refresh:true}).then(plan=>{if(alive){readTries.current=0;setRead({kind:'plan',plan});}},(e:unknown)=>{
    if(!alive)return;
    const data=refusalData(e);
    if(data?.code&&SHORT_CODES.includes(data.code)){
@@ -32,9 +38,11 @@ export function AddNetworkPlan({chain,sourceAddress,onContinue}:{chain:string;so
     const safeFix=Array.isArray(options)&&(options.includes('install_gas_top_up')||options.includes('fund_safe'));
     setRead({kind:'short',orbitWallet:Array.isArray(options)&&options.includes('orbit_wallet'),why:safeFix&&e instanceof Error&&e.message?e.message:undefined});return;
    }
+   // Temporary by Orbit's own word: the page reads again by itself and keeps "Checking…" up meanwhile.
+   if(data?.retry===true&&readTries.current<PLAN_READ_TRIES){readTries.current+=1;again=setTimeout(()=>setRound(n=>n+1),PLAN_READ_RETRY_MS);return;}
    setRead({kind:'refused',code:data?.code,retry:data?.retry!==false,message:e instanceof Error?e.message:''});
   });
-  return()=>{alive=false;};
+  return()=>{alive=false;clearTimeout(again);};
  },[chain,round]);
  useEffect(()=>{setLine(null);},[chain]);
  const name=chainName(chain);
@@ -70,7 +78,7 @@ export function AddNetworkPlan({chain,sourceAddress,onContinue}:{chain:string;so
   // Limits active, the plan not: read the plan again; the next Add approves it on its own.
   onPartial={r=>{setCombined(null);setLine(r.owner_sentence);setRound(n=>n+1);}}
   fallback={<div className="wz-actions"><button className="wz-primary" disabled={busy} onClick={()=>{setCombined(null);void add(true);}}>{`Add ${name}`}</button></div>}/>;
- const checkAgain=<button type="button" className="wz-text-link" onClick={()=>setRound(n=>n+1)}>Check again</button>;
+ const checkAgain=<button type="button" className="wz-text-link" onClick={()=>{readTries.current=0;setRound(n=>n+1);}}>Check again</button>;
  if(read.kind==='reading')return <div className="setup-add-plan" data-add-plan="reading">
   <p className="wz-small wz-muted" role="status">Checking what this costs…</p>
   <div className="wz-actions"><button className="wz-primary" disabled>{`Add ${name}`}</button></div>
