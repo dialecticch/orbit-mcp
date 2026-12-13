@@ -319,6 +319,14 @@ fn keystore_create_from_an_unattended_shell_makes_no_key() {
 fn managed_chat_backup_allows_private_terminal_and_requires_real_acknowledgement() {
     let root = tempfile::tempdir().unwrap();
     fixture(root.path());
+    // The MCP call below starts a real server; with the owner page on, it would bind the
+    // default port and write `owner-token` wherever that port is free (CI) but not where it
+    // is taken (a machine running Orbit). The page is off here so the last assertion means
+    // the same on every machine: nothing in the backup flow mints an owner token.
+    let config = root.path().join("config/orbit/config.toml");
+    let mut toml = std::fs::read_to_string(&config).unwrap();
+    toml.push_str("[owner]\nenabled = false\n");
+    std::fs::write(&config, toml).unwrap();
     let state = root.path().join("state");
     // DIA-3420: a shell with no person at the terminal (the agent's) cannot
     // make keys: it exits 2 and nothing is written.
