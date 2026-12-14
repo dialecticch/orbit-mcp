@@ -980,7 +980,8 @@ mod known {
                 && u.fragment().is_none()
                 && u.username().is_empty()
                 && u.password().is_none()
-                && u.host_str().is_some_and(super::shown_host);
+                && u.host_str()
+                    .is_some_and(|h| super::shown_host(h) || super::orbit_origin(h));
             if !pieces.is_empty() || host_label.is_some() || (label.is_some() && !bare_shown) {
                 pieces.push(raw.to_string());
                 pieces.push(u.as_str().to_string());
@@ -1063,11 +1064,44 @@ mod known {
         k.labels.get(&host.to_ascii_lowercase()).cloned()
     }
 
+    /// Whether `secret` (in any of its [`forms`]) is an address that ends with its host or port.
+    fn ends_with_host(secret: &str) -> bool {
+        ["://", "%3a%2f%2f", "%253a%252f%252f", ":\\/\\/"]
+            .iter()
+            .find_map(|sep| secret.split_once(sep))
+            .is_some_and(|(_, rest)| {
+                let rest = rest.replace("%253a", ":").replace("%3a", ":");
+                rest.ends_with(|c: char| c.is_ascii_alphanumeric())
+                    && rest
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+            })
+    }
+
+    /// Where `secret` occurs in `lower` (both lower-case). An address that ends with its host
+    /// matches only where the host ends too: `https://o` is not part of `https://orbit.example`.
+    fn occurrences(lower: &str, secret: &str) -> Vec<(usize, usize)> {
+        let host_last = ends_with_host(secret);
+        let goes_on = |end: usize| {
+            let mut next = lower[end..].chars();
+            match next.next() {
+                Some('.') => next.next().is_some_and(|c| c.is_ascii_alphanumeric()),
+                Some(c) => c.is_ascii_alphanumeric() || c == '-',
+                None => false,
+            }
+        };
+        lower
+            .match_indices(secret)
+            .map(|(at, _)| (at, at + secret.len()))
+            .filter(|(_, end)| !(host_last && goes_on(*end)))
+            .collect()
+    }
+
     /// Whether any known secret occurs in `text` (any case).
     pub(super) fn contains(text: &str) -> bool {
         let k = KNOWN.read().unwrap_or_else(|e| e.into_inner());
         let lower = text.to_ascii_lowercase();
-        k.secrets.iter().any(|s| lower.contains(s.as_str()))
+        k.secrets.iter().any(|s| !occurrences(&lower, s).is_empty())
     }
 
     /// Every known secret, in any case, replaced by `[endpoint]`.
@@ -1082,12 +1116,7 @@ mod known {
         {
             let k = KNOWN.read().unwrap_or_else(|e| e.into_inner());
             for s in &k.secrets {
-                let mut from = 0;
-                while let Some(i) = lower[from..].find(s.as_str()) {
-                    let at = from + i;
-                    hits.push((at, at + s.len()));
-                    from = at + s.len().max(1);
-                }
+                hits.extend(occurrences(&lower, s));
             }
         }
         if hits.is_empty() {
@@ -1423,12 +1452,63 @@ mod two_layer_tests {
         for empty in ["https://", "HTTP://", " wss:// ", "https:///", "ftp://:"] {
             register_endpoint(empty, Some("your Base endpoint"));
         }
-        for link in ["https://a.example/x", "http://a.example", "wss://a.example"] {
+        for link in [
+            "https://empty-a.invalid/x",
+            "http://empty-a.invalid",
+            "wss://empty-a.invalid",
+            "file at https:///",
+            "ftp://:",
+        ] {
             assert_eq!(super::known_secrets(link), link);
             assert!(!super::known::contains(link), "{link}");
         }
         register_endpoint("https://?half-typed-key-0123456789", None);
         assert!(super::known::contains("https://?half-typed-key-0123456789"));
+    }
+
+    /// A half-typed address is the start of other links, the signing link among them. It is hidden
+    /// where it stands whole, in every form, and never matches a longer address.
+    #[test]
+    fn a_half_typed_address_matches_only_itself() {
+        let link = crate::signing_page::message_link("Orbit asks");
+        for typed in ["https://o", "https://orbit", "https://orbit.dialectic.com"] {
+            register_endpoint(typed, Some("your Base endpoint"));
+        }
+        assert!(link.starts_with("https://orbit.dialectic.com/"), "{link}");
+        assert!(!super::known::contains(&link));
+        assert_eq!(super::known_secrets(&link), link);
+
+        register_endpoint("https://hlf.invalid", Some("your Base endpoint"));
+        register_endpoint("http://hlf.invalid:85", Some("your Base endpoint"));
+        for longer in [
+            "https://hlf.invalidated.example",
+            "https://hlf.invalid.example",
+            "https://hlf.invalid-two.example",
+            "https%3A%2F%2Fhlf.invalidated.example",
+            "http://hlf.invalid:8545",
+        ] {
+            assert_eq!(super::known_secrets(longer), longer);
+        }
+        for whole in [
+            "https://hlf.invalid",
+            "HTTPS://HLF.invalid/",
+            "Saved for https://hlf.invalid.",
+            "(https://hlf.invalid), then",
+            "https://hlf.invalid:8545",
+            "https://hlf.invalid?x=1",
+            "https%3A%2F%2Fhlf.invalid%2Frpc",
+            "https%253A%252F%252Fhlf.invalid",
+            "https:\\/\\/hlf.invalid\\/rpc",
+            "http://hlf.invalid:85/",
+        ] {
+            assert!(super::known::contains(whole), "{whole}");
+            assert!(
+                !super::known_secrets(whole)
+                    .to_lowercase()
+                    .contains("hlf.invalid"),
+                "{whole}"
+            );
+        }
     }
 
     /// Integrity by structure: every string is scrubbed, including error text inside generic
