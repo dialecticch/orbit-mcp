@@ -86,3 +86,30 @@ fn the_signer_step_comes_with_an_update_of_a_safe_that_already_has_markets() {
         "no markets"
     );
 }
+
+#[test]
+fn markets_stay_unless_the_saved_list_is_empty() {
+    let mut d = Draft {
+        chain_id: 999,
+        safe: Address::ZERO,
+        package_hash: String::new(),
+        baseline_root: B256::ZERO,
+        markets: vec![],
+        metadata_snapshot_digest: String::new(),
+        revision: String::new(),
+        confirmed_revision: None,
+        skipped: false,
+        without_signer: false,
+    };
+    assert!(markets_stay(None, &[perp()]));
+    assert!(!markets_stay(None, &[cash()]));
+    assert!(
+        !markets_stay(Some(&d), &[perp()]),
+        "removing every market brings no signer step"
+    );
+    d.skipped = true;
+    assert!(
+        markets_stay(Some(&d), &[perp()]),
+        "skipped: the active ones stay"
+    );
+}

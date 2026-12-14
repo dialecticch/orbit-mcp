@@ -1308,6 +1308,14 @@ pub fn carried_draft_changes_root(d: &Draft, removes_live_step: bool) -> bool {
     !declined_step_packages(Some(d)).is_empty() && removes_live_step
 }
 
+/// Whether the permissions hold perp markets once this compose is approved: the saved list when the
+/// owner chose one (an empty list removes them all), otherwise the active ones.
+pub fn markets_stay(d: Option<&Draft>, existing: &[CaliberPosition]) -> bool {
+    match d.filter(|d| !d.skipped) {
+        Some(d) => !d.markets.is_empty(),
+        None => has_active_markets(existing),
+    }
+}
 /// Whether this Safe's root has active perp markets.
 pub fn has_active_markets(existing: &[CaliberPosition]) -> bool {
     existing

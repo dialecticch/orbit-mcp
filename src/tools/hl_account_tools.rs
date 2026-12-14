@@ -2771,14 +2771,30 @@ mod acceptance_stale_owner_set {
             let name = |on: Option<&[crate::reads::hypercore::ExtraAgent]>| {
                 svc.step_hl_key_from("other", other, on)
             };
+            let in_place = |on: Option<&[crate::reads::hypercore::ExtraAgent]>| {
+                svc.own_key_in_place("other", other, on)
+            };
             let first = name(None).unwrap();
             assert_ne!(first, key, "each Safe has its own");
+            assert!(!in_place(None), "never listed: the step is offered");
+            assert!(!in_place(Some(&[])));
             let on = [crate::reads::hypercore::ExtraAgent {
                 address: first,
                 ..listed[0].clone()
             }];
             assert_eq!(name(Some(&on)).unwrap(), first);
             assert!(name(None).is_err());
+            assert!(in_place(Some(&on)), "it works: nothing to approve");
+            assert!(
+                in_place(None),
+                "nobody can say: an unrelated update leaves the step out"
+            );
+            let unreadable = [crate::reads::hypercore::ExtraAgent {
+                expiry_unreadable: true,
+                ..on[0].clone()
+            }];
+            assert!(in_place(Some(&unreadable)), "it is registered");
+            assert!(!in_place(Some(&[])), "dropped: the step is offered");
             let second = name(Some(&[])).unwrap();
             assert_ne!(second, first, "a used key is never offered again");
             assert_eq!(
@@ -2798,6 +2814,36 @@ mod acceptance_stale_owner_set {
                 second,
                 "never one the owner removed, even while it is still listed"
             );
+        }
+        // A decline holds the step back, also after the market list is skipped without a signature.
+        {
+            let state = svc.settings().state_dir();
+            let other = Address::repeat_byte(0x55);
+            let s = crate::perp_markets::Snapshot {
+                digest: "d".into(),
+                candidates: Vec::new(),
+            };
+            let save = |without| {
+                crate::perp_markets::save_at_root(
+                    &state,
+                    other,
+                    "hash".into(),
+                    &[],
+                    &s,
+                    alloy::primitives::B256::ZERO,
+                    without,
+                )
+                .unwrap()
+            };
+            let removes_all = save(false);
+            assert!(!svc.signer_step_refused("other", other));
+            assert!(!crate::perp_markets::markets_stay(Some(&removes_all), &[]));
+            save(true);
+            assert!(svc.signer_step_refused("other", other));
+            crate::perp_markets::skip(&state, other, "hash".into()).unwrap();
+            assert!(svc.signer_step_refused("other", other));
+            save(false);
+            assert!(!svc.signer_step_refused("other", other));
         }
         let far = crate::reads::hypercore::now() + 86_400_000;
         let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
