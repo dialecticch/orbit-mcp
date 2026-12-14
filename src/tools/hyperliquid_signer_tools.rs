@@ -1500,31 +1500,10 @@ impl Service {
         }
         // A step naming a key Hyperliquid already lists has nothing left to do.
         if let Some(key) = crate::hl_key::current(&state_dir, cfg.safe)
-            && self.live_signer_step(machine)
+            && self.record_listed_step(machine, cfg, key, None, now_ms)
             && let Ok((agents, _)) = crate::reads::hypercore::extra_agents(cfg.safe).await
-            && matches!(
-                crate::hl_key_life::key_life(key, &agents, false, None, now_ms),
-                crate::hl_key_life::KeyLife::Working { .. }
-                    | crate::hl_key_life::KeyLife::ExpiringSoon { .. }
-            )
         {
-            let installed = self.inner.packages.list(machine).unwrap_or_default();
-            let libs = self.libraries();
-            if let Some(lib) = libs.get(machine) {
-                for step in crate::activation::candidates(&installed, 999, lib) {
-                    if let crate::activation::Candidate::Live {
-                        declared, action, ..
-                    } = &step
-                        && declared.instruction_key == crate::perp_markets::SIGNER_KEY
-                        && crate::perp_markets::is_template_package(&declared.package_id)
-                        && crate::activation::leaf_names(action, key)
-                    {
-                        let _ = crate::activation::already_in_effect(
-                            &state_dir, cfg.safe, 999, &step, now_ms,
-                        );
-                    }
-                }
-            }
+            self.record_listed_step(machine, cfg, key, Some(&agents), now_ms);
         }
         let Some((facts, record, Some(named))) = self.signer_step(machine, cfg).await else {
             return;
@@ -1543,6 +1522,51 @@ impl Service {
         {
             let _ = crate::activation::store::mark_effect_confirmed(&state_dir, &record, now_ms);
         }
+    }
+
+    /// Whether the live permissions carry a step naming `key` that Orbit hasn't sent (`listed`:
+    /// `None`, so the list is only read when it matters). With a list that shows `key` working, that
+    /// step is recorded as done.
+    fn record_listed_step(
+        &self,
+        machine: &str,
+        cfg: &crate::settings::MachineConfig,
+        key: Address,
+        listed: Option<&[crate::reads::hypercore::ExtraAgent]>,
+        now_ms: u64,
+    ) -> bool {
+        use crate::{
+            activation::{Candidate, store},
+            hl_key_life::{KeyLife, key_life},
+        };
+        let state = self.settings().state_dir();
+        let installed = self.inner.packages.list(machine).unwrap_or_default();
+        let libs = self.libraries();
+        let Some(lib) = libs.get(machine) else {
+            return false;
+        };
+        let Some(step) = crate::activation::candidates(&installed, 999, lib)
+            .into_iter()
+            .find(|c| {
+                matches!(c, Candidate::Live { declared, action, digest, .. }
+                    if declared.instruction_key == crate::perp_markets::SIGNER_KEY
+                        && crate::perp_markets::is_template_package(&declared.package_id)
+                        && crate::activation::leaf_names(action, key)
+                        && store::load(&state, cfg.safe, 999, *digest)
+                            .is_ok_and(|r| r.is_none_or(|r| r.status != store::Status::Sent)))
+            })
+        else {
+            return false;
+        };
+        if let Some(listed) = listed
+            && matches!(
+                key_life(key, listed, false, None, now_ms),
+                KeyLife::Working { .. } | KeyLife::ExpiringSoon { .. }
+            )
+        {
+            let _ = crate::activation::already_in_effect(&state, cfg.safe, 999, &step, now_ms);
+        }
+        true
     }
 
     /// The instruction keys whose steps must not run: Orbit's signer step while the owner's
