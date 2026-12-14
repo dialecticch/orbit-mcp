@@ -728,8 +728,7 @@ pub fn removed_wallets(removal: &Removal, orbit: &[Address], seen: &Seen) -> Vec
         .chain(orbit.iter().copied().filter(|w| {
             *w != removal.operator
                 && seen.agents.get(w).is_some_and(|s| {
-                    s.first_seen_ms <= removal.created_at_ms
-                        && removal.names.iter().any(|n| *n == s.name)
+                    s.first_seen_ms <= removal.created_at_ms && removal.names.contains(&s.name)
                 })
         }))
         .collect()
