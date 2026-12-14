@@ -2461,9 +2461,16 @@ pub(crate) fn root_removal_set(
             .map(str::to_owned)
             .collect();
         let speaking = installed.speaking_for(&p.position_id, &named);
+        // The markets of the perps package are the owner's own list, not the manifest's: an update
+        // never takes one away, whether or not the new version names it. Removing the package does.
+        let owners_market = p.instruction_key == "hyperliquid-perp"
+            && sources
+                .iter()
+                .all(|s| crate::perp_markets::is_template_source(s));
         let leaving = !speaking.is_empty()
             && speaking.iter().all(|id| {
-                removed.contains(id) || (updated.contains(id) && !declares(id, &p.position_id))
+                removed.contains(id)
+                    || (updated.contains(id) && !owners_market && !declares(id, &p.position_id))
             });
         if leaving {
             out.push((p.position_id.clone(), speaking));
