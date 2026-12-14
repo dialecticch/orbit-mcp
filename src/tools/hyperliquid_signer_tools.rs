@@ -597,10 +597,10 @@ pub(crate) fn with_step(
 
 impl Service {
     /// DIA-3417: Orbit's wallets that may be a Safe's Hyperliquid agent: its separate Hyperliquid
-    /// key (once made) and, from before 0.1.16, the operator.
+    /// keys (once made) and, from before 0.1.16, the operator.
     pub(crate) fn orbit_hl_wallets(&self, cfg: &crate::settings::MachineConfig) -> Vec<Address> {
-        let key = crate::hl_key::key_address(&self.settings().state_dir());
-        key.into_iter()
+        crate::hl_key::keys(&self.settings().state_dir(), cfg.safe)
+            .into_iter()
             .chain(cfg.read_operator(self.signer_operator()))
             .fold(Vec::new(), |mut out, a| {
                 if !out.contains(&a) {
@@ -618,30 +618,32 @@ impl Service {
         listed: Option<&[crate::reads::hypercore::ExtraAgent]>,
     ) -> Option<crate::hl_key::Identity> {
         crate::hl_key::identity(
-            crate::hl_key::key_address(&self.settings().state_dir()),
+            &crate::hl_key::keys(&self.settings().state_dir(), cfg.safe),
             cfg.read_operator(self.signer_operator()),
             listed,
         )
     }
 
-    /// DIA-3417: Orbit's Hyperliquid key, created the first time a registration names Orbit's
-    /// wallet. Never the operator.
-    pub(crate) fn ensure_hl_key(&self) -> Result<Address, String> {
+    /// DIA-3417: Orbit's Hyperliquid key for one Safe, created the first time a registration for it
+    /// names Orbit's wallet. Never the operator, never another Safe's key.
+    pub(crate) fn ensure_hl_key(&self, safe: Address) -> Result<Address, String> {
         let settings = self.settings();
-        crate::hl_key::ensure(&settings.state_dir(), &settings.config_path())
+        crate::hl_key::ensure(&settings.state_dir(), safe, &settings.config_path())
     }
 
     /// DIA-3417: the signer for `identity`, checked to hold exactly that address: the separate key,
     /// or the operator for a registration from before 0.1.16.
     pub(crate) async fn hl_signer(
         &self,
+        safe: Address,
         identity: crate::hl_key::Identity,
     ) -> Result<Box<dyn alloy::signers::Signer + Send + Sync>, String> {
         let settings = self.settings();
         let config = if identity.legacy_operator {
             settings.signer.clone()
         } else {
-            crate::hl_key::signer_config(&settings.state_dir())
+            crate::hl_key::signer_config(&settings.state_dir(), safe, identity.address)
+                .ok_or("Orbit has no Hyperliquid key set up here for this Safe, so it cannot act itself. Nothing was sent.")?
         };
         let signer = crate::chain::signer::build_hash_signer(&config, settings.mcp.dev_mode)
             .await
@@ -1660,7 +1662,7 @@ impl Service {
             })?;
         // The key is made only once the request is known to be one Orbit will prepare.
         let (wallets, operator) = if names_orbit {
-            let key = self.ensure_hl_key().map_err(|why| {
+            let key = self.ensure_hl_key(cfg.safe).map_err(|why| {
                 err(format!(
                     "Orbit couldn't create its Hyperliquid key on this computer, so nothing was prepared. Try again. ({why})"
                 ))

@@ -1258,7 +1258,7 @@ impl Service {
         // The key that signs must be the key whose registration was just proved: `hl_signer`
         // refuses any other (a stale `operator_address` would otherwise prove registration for A
         // and sign with B).
-        let signer = self.hl_signer(identity).await.map_err(err)?;
+        let signer = self.hl_signer(cfg.safe, identity).await.map_err(err)?;
         let nonces = crate::hl_agent::Nonces::for_agent(&settings.state_dir(), operator);
         let signed =
             crate::hl_agent::sign_account_action(&action, signer.as_ref(), &nonces, now_ms)
@@ -2757,7 +2757,7 @@ mod acceptance_stale_owner_set {
         settings.owner.token_file = dir.join("owner-token");
         settings.config_path = Some(dir.join("config.toml"));
         let svc = crate::tools::Service::new(settings).await.unwrap();
-        let key = svc.ensure_hl_key().unwrap();
+        let key = svc.ensure_hl_key(safe).unwrap();
         let far = crate::reads::hypercore::now() + 86_400_000;
         let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

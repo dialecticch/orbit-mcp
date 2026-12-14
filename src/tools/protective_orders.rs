@@ -2045,7 +2045,7 @@ impl Service {
             )));
         };
         let operator = identity.address;
-        let signer = match self.hl_signer(identity).await {
+        let signer = match self.hl_signer(cfg.safe, identity).await {
             Ok(signer) => signer,
             Err(why) => return Ok(Err(refuse("signer_not_registered", why))),
         };

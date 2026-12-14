@@ -61,6 +61,12 @@ impl HeldAddresses {
             held.extend(recorded(&k.path)?);
         }
         held.extend(keystores(&state.join("keystore"))?);
+        // Orbit's Hyperliquid keys, one or more per Safe (`hl_key`).
+        for safe in subdirectories(&state.join("keystore").join("hyperliquid"))? {
+            for number in subdirectories(&safe)? {
+                held.extend(keystores(&number)?);
+            }
+        }
         held.extend(proposer_keys(&state.join("proposer-keys"))?);
         held.extend(watchdog_guardian(&state)?);
         held.remove(&Address::ZERO);
@@ -156,6 +162,23 @@ fn recorded(path: &Path) -> Result<Option<Address>> {
             .map(Some)
             .ok_or_else(unreadable),
     }
+}
+
+/// The directories directly in `dir`. A missing directory is empty; an unlistable one is refused.
+fn subdirectories(dir: &Path) -> Result<Vec<std::path::PathBuf>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(unreadable()),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| unreadable())?;
+        if entry.file_type().map_err(|_| unreadable())?.is_dir() {
+            out.push(entry.path());
+        }
+    }
+    Ok(out)
 }
 
 /// `*.json` files directly in `dir`, in a stable order. A missing directory

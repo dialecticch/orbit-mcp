@@ -2230,7 +2230,7 @@ impl Service {
                 .any(|p| p.instruction_key == crate::perp_markets::SIGNER_KEY)
             {
                 Some(
-                    self.ensure_hl_key()
+                    self.ensure_hl_key(cfg.safe)
                         .map_err(|why| {
                             McpError::invalid_params(
                                 format!(
@@ -2243,11 +2243,11 @@ impl Service {
                         .to_checksum(None),
                 )
             } else {
-                crate::hl_key::key_address(&state_dir).map(|a| a.to_checksum(None))
+                crate::hl_key::current(&state_dir, cfg.safe).map(|a| a.to_checksum(None))
             },
             // A read-only build makes no key: it names one only when one exists.
             #[cfg(not(feature = "write"))]
-            hyperliquid_signer_address: crate::hl_key::key_address(&state_dir)
+            hyperliquid_signer_address: crate::hl_key::current(&state_dir, cfg.safe)
                 .map(|a| a.to_checksum(None)),
         };
         let gas_confirmation = if let Some(draft) = &gas_draft {

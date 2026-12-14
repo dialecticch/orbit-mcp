@@ -782,10 +782,9 @@ pub fn spawn(
             let providers = providers.clone();
             async move {
                 loop {
-                    let (state, key, safes) = {
+                    let (state, safes) = {
                         let s = settings.read().unwrap();
                         let state = s.state_dir();
-                        let key = crate::hl_key::key_address(&state);
                         #[allow(clippy::type_complexity)]
                         let safes: Vec<(
                             String,
@@ -809,10 +808,11 @@ pub fn spawn(
                                 )
                             })
                             .collect();
-                        (state, key, safes)
+                        (state, safes)
                     };
                     for (machine, chain, safe, operator) in safes {
-                        if key.is_none() && operator.is_none() {
+                        let keys = crate::hl_key::keys(&state, safe);
+                        if keys.is_empty() && operator.is_none() {
                             continue;
                         }
                         let now_ms = u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0);
@@ -828,7 +828,7 @@ pub fn spawn(
                             }
                         };
                         match crate::hl_monitor::check(
-                            &state, &store, &machine, safe, key, operator, now_ms, block_ms,
+                            &state, &store, &machine, safe, &keys, operator, now_ms, block_ms,
                         )
                         .await
                         {
