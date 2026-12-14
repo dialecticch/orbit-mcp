@@ -345,11 +345,32 @@ fn persist(path: &Path, expected: &str, updated: &str) -> Result<()> {
         .and_then(|_| tmp.as_file().sync_all())
         .map_err(|_| "Could not stage RPC configuration")?;
     if read_config(path)? != expected {
-        return Err("Configuration changed; reload Settings before saving again");
+        return Err(CHANGED);
     }
     tmp.persist(path)
         .map_err(|_| "Could not save RPC configuration")?;
     Ok(())
+}
+
+const CHANGED: &str = "Configuration changed; reload Settings before saving again";
+
+/// The refusal as the owner reads it, for the ones written for them: what the checks of the new
+/// connections found, and a settings file that changed meanwhile. `None` for the rest, whose words
+/// are about files and formats; the page then keeps its own line. Every refusal here is a fixed
+/// text, so none can carry an endpoint.
+pub fn owner_sentence(error: &'static str) -> Option<&'static str> {
+    use crate::onboard::reference_rpc::AdoptionRefusal as R;
+    [
+        R::CandidateUnreadable,
+        R::NoReference,
+        R::DifferentChain,
+        R::DifferentOwners,
+        R::CandidateRateLimited,
+    ]
+    .into_iter()
+    .map(R::sentence)
+    .chain([CHANGED])
+    .find(|s| *s == error)
 }
 
 /// The connection list of `edit.chain` now and the one `edit` asks for, read the way [`save`] reads
@@ -366,7 +387,7 @@ pub fn requested_lists(settings: &Settings, edit: &RpcEdit) -> Result<(Vec<Strin
     }
     let raw = read_config(&settings.config_path())?;
     if revision(&raw) != edit.revision {
-        return Err("Configuration changed; reload Settings before saving again");
+        return Err(CHANGED);
     }
     let doc: Document = toml::from_str(&raw).map_err(|_| "RPC configuration is invalid")?;
     let previous = endpoint_values(
@@ -412,7 +433,7 @@ pub async fn save(settings: &Settings, edit: RpcEdit) -> Result<RpcSaved> {
     let path = settings.config_path();
     let raw = read_config(&path)?;
     if revision(&raw) != edit.revision {
-        return Err("Configuration changed; reload Settings before saving again");
+        return Err(CHANGED);
     }
     let doc: Document = toml::from_str(&raw).map_err(|_| "RPC configuration is invalid")?;
     let previous = endpoint_values(
@@ -488,6 +509,26 @@ pub async fn save(settings: &Settings, edit: RpcEdit) -> Result<RpcSaved> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The reason a connection wasn't saved reaches the owner only in words written for them.
+    #[test]
+    fn only_owner_ready_refusals_carry_a_sentence() {
+        use crate::onboard::reference_rpc::AdoptionRefusal as R;
+        for said in [
+            R::CandidateRateLimited.sentence(),
+            R::DifferentOwners.sentence(),
+            CHANGED,
+        ] {
+            assert_eq!(owner_sentence(said), Some(said));
+        }
+        for technical in [
+            "RPC configuration is not a bounded regular file",
+            "Invalid saved RPC list",
+            "RPC chain identity could not be verified",
+        ] {
+            assert_eq!(owner_sentence(technical), None, "{technical}");
+        }
+    }
 
     async fn rpc_fixture(status: &str, body: &str) -> (String, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

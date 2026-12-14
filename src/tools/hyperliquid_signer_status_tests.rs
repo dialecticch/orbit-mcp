@@ -29,6 +29,7 @@ fn artifact(signers: Vec<route::Signer>) -> route::Artifact {
         from_block: 1,
         created_at_ms: 1,
         simulation: "test".into(),
+        replaces: None,
     }
 }
 

@@ -2757,7 +2757,7 @@ mod acceptance_stale_owner_set {
         settings.owner.token_file = dir.join("owner-token");
         settings.config_path = Some(dir.join("config.toml"));
         let svc = crate::tools::Service::new(settings).await.unwrap();
-        let key = svc.ensure_hl_key(safe).unwrap();
+        let key = svc.step_hl_key("demo", safe).unwrap();
         let far = crate::reads::hypercore::now() + 86_400_000;
         let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

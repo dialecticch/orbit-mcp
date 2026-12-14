@@ -125,6 +125,23 @@ pub fn ensure(state_dir: &Path, safe: Address, cfg_path: &Path) -> Result<Addres
     }
 }
 
+/// The key a new registration may name: the Safe's newest own key unless it is in `spent`
+/// (Hyperliquid listed it before, or the owner removed it: it never takes such a key again), else a
+/// new one. A key prepared for a batch that never ran is used again, so asking twice makes one key.
+#[cfg(feature = "write")]
+pub fn ensure_fresh(
+    state_dir: &Path,
+    safe: Address,
+    cfg_path: &Path,
+    spent: &[Address],
+) -> Result<Address, String> {
+    let _one = CREATING.lock().unwrap_or_else(|e| e.into_inner());
+    match current(state_dir, safe) {
+        Some(address) if !spent.contains(&address) => Ok(address),
+        _ => create_next(state_dir, safe, cfg_path),
+    }
+}
+
 /// Make the Safe's next key under a number never used before, so no key file is ever overwritten.
 #[cfg(feature = "write")]
 fn create_next(state_dir: &Path, safe: Address, cfg_path: &Path) -> Result<Address, String> {
@@ -180,37 +197,35 @@ pub fn operator_is_agent(operator: Option<Address>, listed: &[ExtraAgent]) -> bo
 }
 
 #[cfg(feature = "write")]
-/// What the switch batch does about the operator's listings (owner Q6).
+/// What the batch that registers a new key does about the listings of the wallets it replaces: the
+/// operator (the switch, owner Q6), or every older wallet of Orbit's (a replacement).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SwitchPlan {
-    /// Hyperliquid lists the operator for this Safe: registering the key is the switch.
-    pub operator_listed: bool,
+    /// Hyperliquid lists a wallet this batch replaces.
+    pub old_listed: bool,
     /// The names removed in the same batch (approving the zero address under each).
     pub removals: Vec<String>,
-    /// Names the batch can't remove: the operator stays registered there.
+    /// Names the batch can't remove: the old wallet stays registered there.
     pub left: Vec<String>,
 }
 
 #[cfg(feature = "write")]
 impl SwitchPlan {
-    /// The batch removes the operator under every name Hyperliquid lists it.
+    /// The batch removes the old wallets under every name Hyperliquid lists them.
     pub fn complete(&self) -> bool {
-        self.operator_listed && self.left.is_empty()
+        self.old_listed && self.left.is_empty()
     }
 }
 
 #[cfg(feature = "write")]
-/// The operator's listings and what the switch batch does with each: the reserved name is taken by
+/// The old wallets' listings and what the batch does with each: the reserved name is taken by
 /// the separate key, which Hyperliquid documents as replacing that entry (a zero-address removal of
 /// the same name in the same batch would race the registration); every other name is removed by
 /// approving the zero address under it; a name that can't be sent stays, and is said.
-pub fn switch_plan(listed: &[ExtraAgent], operator: Option<Address>) -> SwitchPlan {
+pub fn switch_plan(listed: &[ExtraAgent], old: &[Address]) -> SwitchPlan {
     let mut plan = SwitchPlan::default();
-    let Some(op) = operator else {
-        return plan;
-    };
-    for a in listed.iter().filter(|a| a.address == op) {
-        plan.operator_listed = true;
+    for a in listed.iter().filter(|a| old.contains(&a.address)) {
+        plan.old_listed = true;
         if crate::owner::hyperliquid_signer::is_reserved(&a.name) {
             continue;
         }
@@ -229,7 +244,6 @@ pub fn switch_plan(listed: &[ExtraAgent], operator: Option<Address>) -> SwitchPl
     plan
 }
 
-#[cfg(feature = "write")]
 /// For the owner: the switch batch leaves the main key registered under some names.
 pub fn switch_partial(left: &[String]) -> String {
     format!(
@@ -310,17 +324,15 @@ mod tests {
             valid_until_ms: None,
             expiry_unreadable: false,
         };
-        let plan = switch_plan(
-            &[named("safe-operator"), named("trader"), agent(9)],
-            Some(op),
-        );
+        let plan = switch_plan(&[named("safe-operator"), named("trader"), agent(9)], &[op]);
         assert!(plan.complete());
         assert_eq!(plan.removals, vec!["trader".to_string()]);
-        let plan = switch_plan(&[named("safe-operator"), named("")], Some(op));
+        let plan = switch_plan(&[named("safe-operator"), named("")], &[op]);
         assert!(!plan.complete());
         assert_eq!(plan.left, vec![String::new()]);
         assert!(switch_partial(&plan.left).contains("stays registered"));
-        assert_eq!(switch_plan(&[agent(9)], Some(op)), SwitchPlan::default());
+        assert_eq!(switch_plan(&[agent(9)], &[op]), SwitchPlan::default());
+        assert_eq!(switch_plan(&[named("trader")], &[]), SwitchPlan::default());
         // The status reads the list again: the main key is gone only when no name lists it.
         assert!(operator_is_agent(Some(op), &[named("trader")]));
         assert!(!operator_is_agent(Some(op), &[agent(9)]));
@@ -352,6 +364,25 @@ mod tests {
         assert!(!config.contains("hyperliquid"), "{config}");
         // No one makes it by hand.
         assert!(crate::keystore_wizard::parse_role(Some("hyperliquid")).is_err());
+    }
+
+    /// A replacement names a new key, once: asking again before its batch ran gives the same one. A
+    /// key Hyperliquid listed before is never named again, and its file stays.
+    #[cfg(feature = "write")]
+    #[test]
+    fn a_spent_key_is_followed_by_one_new_key() {
+        let (dir, cfg) = install();
+        let safe = Address::repeat_byte(0x11);
+        let a = ensure_fresh(dir.path(), safe, &cfg, &[]).unwrap();
+        assert_eq!(ensure(dir.path(), safe, &cfg).unwrap(), a);
+        let b = ensure_fresh(dir.path(), safe, &cfg, &[a]).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(ensure_fresh(dir.path(), safe, &cfg, &[a]).unwrap(), b);
+        assert_eq!(keys(dir.path(), safe), vec![b, a]);
+        assert!(
+            signer_config(dir.path(), safe, a).is_some(),
+            "still signs until replaced"
+        );
     }
 
     /// Hyperliquid keeps a named key on one account only: each Safe has its own, and no Safe can

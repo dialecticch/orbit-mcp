@@ -72,6 +72,72 @@ pub fn key_life(
     }
 }
 
+/// The wallet of Orbit's whose standing is told: the one Hyperliquid lists (`orbit` in the order
+/// they act: the Safe's keys newest first, then the operator), else the one it listed last, unless
+/// the owner removed it. A key made for a replacement that isn't listed yet is never it, so the
+/// notice about the old key stays until the new one works.
+pub fn told_about(
+    orbit: &[Address],
+    listed: &[ExtraAgent],
+    seen: &crate::owner::hyperliquid_signer::Seen,
+) -> Option<Address> {
+    orbit
+        .iter()
+        .find(|o| listed.iter().any(|a| a.address == **o))
+        .or_else(|| {
+            orbit
+                .iter()
+                .filter(|o| seen.agents.contains_key(*o))
+                .max_by_key(|o| seen.agents[*o].last_seen_ms)
+                .filter(|o| !seen.removed.contains_key(*o))
+        })
+        .copied()
+}
+
+/// How long the page says the new key is ready, from when Orbit first saw it listed: a day.
+pub const DONE_SHOWN_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Where a replacement stands, for the page: the state's word and its text. `batch_status` is what
+/// the chain says about the batch. `None`: nothing to say about one (never prepared, can't run any
+/// more, long finished, or approved for so long without Hyperliquid listing the key that the plain
+/// status says more).
+pub fn replacement(
+    replaces: &crate::owner::hyperliquid_signer::Replaces,
+    batch_status: &str,
+    executed_at_ms: Option<u64>,
+    listed: &[ExtraAgent],
+    first_seen_ms: Option<u64>,
+    now_ms: u64,
+    waiting_max_ms: u64,
+) -> Option<(&'static str, String)> {
+    if let Some(row) = listed.iter().find(|a| a.address == replaces.key) {
+        return (first_seen_ms.is_some_and(|at| now_ms.saturating_sub(at) <= DONE_SHOWN_MS))
+            .then(|| row.valid_until_ms.and_then(replaced))
+            .flatten()
+            .map(|text| ("done", text));
+    }
+    match batch_status {
+        "awaiting_owner_execution" => Some(("prepared", prepared(replaces))),
+        "executed"
+            if executed_at_ms.is_none_or(|at| now_ms.saturating_sub(at) <= waiting_max_ms) =>
+        {
+            Some(("waiting", REPLACE_WAITING.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+/// What the prepared approval does. It never claims more than the batch does.
+pub fn prepared(replaces: &crate::owner::hyperliquid_signer::Replaces) -> String {
+    if !replaces.left.is_empty() {
+        crate::hl_key::switch_partial(&replaces.left)
+    } else if replaces.old_listed {
+        REPLACE_PREPARED.to_owned()
+    } else {
+        REPLACE_PREPARED_NO_OLD.to_owned()
+    }
+}
+
 /// What the owner page shows for a standing.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct OwnerNotice {
@@ -296,5 +362,93 @@ mod tests {
         for quiet in [KeyLife::Never, KeyLife::Working { until_ms: None }] {
             assert!(quiet.owner_notice().is_none() && quiet.agent_line().is_none());
         }
+    }
+
+    fn at(address: Address, until: Option<u64>) -> ExtraAgent {
+        ExtraAgent {
+            address,
+            ..row(until, false)
+        }
+    }
+
+    /// The notice stays about the key that worked until the new one is listed; a wallet the owner
+    /// removed is never the subject, and neither is a key that was never listed.
+    #[test]
+    fn the_standing_told_is_the_key_that_acts_or_acted_last() {
+        use crate::owner::hyperliquid_signer::{load_seen, record_agents, record_removed};
+        let dir = tempfile::tempdir().unwrap();
+        let (new, old, main) = (
+            Address::repeat_byte(3),
+            Address::repeat_byte(2),
+            Address::repeat_byte(1),
+        );
+        let orbit = [new, old, main];
+        let seen = || load_seen(dir.path(), "m");
+        assert_eq!(told_about(&orbit, &[], &seen()), None, "never listed");
+        record_agents(dir.path(), "m", &[at(main, None)], 1).unwrap();
+        record_agents(dir.path(), "m", &[at(old, Some(EXPIRY))], 2).unwrap();
+        assert_eq!(
+            told_about(&orbit, &[at(old, Some(EXPIRY))], &seen()),
+            Some(old)
+        );
+        assert_eq!(told_about(&orbit, &[], &seen()), Some(old), "dropped");
+        // Dropped at its expiry: expired, because the expiry is remembered.
+        let last = seen().agents[&old].valid_until_ms;
+        assert_eq!(last, Some(EXPIRY));
+        assert_eq!(key_life(old, &[], true, last, EXPIRY), KeyLife::Expired);
+        assert_eq!(
+            key_life(old, &[], true, last, EXPIRY - DAY),
+            KeyLife::NoLongerListed
+        );
+        assert_eq!(
+            told_about(&orbit, &[at(old, Some(EXPIRY)), at(new, None)], &seen()),
+            Some(new)
+        );
+        record_removed(dir.path(), "m", old, 3).unwrap();
+        assert_eq!(
+            told_about(&orbit, &[], &seen()),
+            None,
+            "the owner removed it"
+        );
+    }
+
+    /// A replacement says prepared, waiting, done, and nothing once it can't run, has waited too
+    /// long or finished a day ago. It never claims the old key goes where the batch can't do it.
+    #[test]
+    fn a_replacement_says_where_it_stands() {
+        use crate::owner::hyperliquid_signer::Replaces;
+        let new = Address::repeat_byte(3);
+        let mut r = Replaces {
+            key: new,
+            old_listed: true,
+            left: vec![],
+        };
+        let say = |r: &Replaces, status: &str, ran, listed: &[ExtraAgent], first, now| {
+            replacement(r, status, ran, listed, first, now, 100)
+        };
+        assert_eq!(
+            say(&r, "awaiting_owner_execution", None, &[], None, 0),
+            Some(("prepared", REPLACE_PREPARED.into()))
+        );
+        assert_eq!(
+            say(&r, "executed", Some(10), &[], None, 50),
+            Some(("waiting", REPLACE_WAITING.into()))
+        );
+        assert_eq!(say(&r, "executed", Some(10), &[], None, 111), None);
+        for over in ["stale", "superseded", "reverted"] {
+            assert_eq!(say(&r, over, None, &[], None, 0), None, "{over}");
+        }
+        let listed = [at(new, Some(EXPIRY))];
+        let (state, text) = say(&r, "listed", None, &listed, Some(5), 6).unwrap();
+        assert_eq!(state, "done");
+        assert_eq!(Some(text), replaced(EXPIRY));
+        assert_eq!(
+            say(&r, "listed", None, &listed, Some(5), 6 + DONE_SHOWN_MS),
+            None
+        );
+        r.old_listed = false;
+        assert_eq!(prepared(&r), REPLACE_PREPARED_NO_OLD);
+        r.left = vec![String::new()];
+        assert!(prepared(&r).contains("stays registered"));
     }
 }

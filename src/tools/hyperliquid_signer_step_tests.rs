@@ -595,6 +595,7 @@ fn the_status_after_a_removal_is_no_longer_listed_and_stopped() {
         from_block: 0,
         created_at_ms: 0,
         simulation: String::new(),
+        replaces: None,
     };
     let none = listed(&[]);
     let stopped = Standing {
@@ -691,6 +692,7 @@ fn plain_removal(
             from_block: 1,
             created_at_ms: 1,
             simulation: String::new(),
+            replaces: None,
         }),
         created_at_ms: 1,
         agent,

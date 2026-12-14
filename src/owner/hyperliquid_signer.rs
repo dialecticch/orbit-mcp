@@ -404,6 +404,21 @@ pub struct Artifact {
     pub from_block: u64,
     pub created_at_ms: u64,
     pub simulation: String,
+    /// Set when this batch replaces Orbit's key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<Replaces>,
+}
+
+/// What a batch that replaces Orbit's Hyperliquid key does about the old one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Replaces {
+    /// The new key.
+    pub key: Address,
+    /// Hyperliquid listed the old one when the batch was prepared, so the batch removes it.
+    pub old_listed: bool,
+    /// Names the batch can't remove the old one under.
+    #[serde(default)]
+    pub left: Vec<String>,
 }
 
 pub fn artifact_dir(state: &Path, machine: &str) -> PathBuf {
@@ -482,6 +497,10 @@ pub struct SeenAgent {
     pub name: String,
     pub first_seen_ms: u64,
     pub last_seen_ms: u64,
+    /// The expiry Hyperliquid last reported for it. A key dropped from the list at its expiry
+    /// then reads as expired, not as removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until_ms: Option<u64>,
 }
 
 pub fn seen_path(state: &Path, machine: &str) -> PathBuf {
@@ -512,6 +531,7 @@ pub fn record_seen(
             name: signer.name.clone(),
             first_seen_ms: now_ms,
             last_seen_ms: now_ms,
+            valid_until_ms: None,
         });
         entry.name = signer.name.clone();
         entry.last_seen_ms = now_ms;
@@ -531,6 +551,46 @@ pub fn record_seen(
         serde_json::to_vec(&seen).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
+    Ok(gone)
+}
+
+/// [`record_seen`] for a list with expiries: each wallet's last readable one is remembered too.
+pub fn record_agents(
+    state: &Path,
+    machine: &str,
+    agents: &[crate::reads::hypercore::ExtraAgent],
+    now_ms: u64,
+) -> Result<Vec<Address>, String> {
+    let listed: Vec<Signer> = agents
+        .iter()
+        .map(|a| Signer {
+            address: a.address,
+            name: a.name.clone(),
+        })
+        .collect();
+    let gone = record_seen(state, machine, &listed, now_ms)?;
+    let mut seen = load_seen(state, machine);
+    let before = seen.clone();
+    for (address, entry) in &mut seen.agents {
+        let mut rows = agents
+            .iter()
+            .filter(|a| a.address == *address && !a.expiry_unreadable)
+            .map(|a| a.valid_until_ms)
+            .peekable();
+        if rows.peek().is_some() {
+            // Under several names, the longest counts; no expiry is the longest.
+            entry.valid_until_ms = rows
+                .collect::<Option<Vec<u64>>>()
+                .and_then(|all| all.into_iter().max());
+        }
+    }
+    if seen != before {
+        std::fs::write(
+            seen_path(state, machine),
+            serde_json::to_vec(&seen).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+    }
     Ok(gone)
 }
 

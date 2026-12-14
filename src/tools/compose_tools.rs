@@ -2230,7 +2230,7 @@ impl Service {
                 .any(|p| p.instruction_key == crate::perp_markets::SIGNER_KEY)
             {
                 Some(
-                    self.ensure_hl_key(cfg.safe)
+                    self.step_hl_key(&machine, cfg.safe)
                         .map_err(|why| {
                             McpError::invalid_params(
                                 format!(

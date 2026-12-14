@@ -105,15 +105,16 @@ pub fn leaf_names(a: &Action, who: Address) -> bool {
         .any(|s| s.as_ref() == word.as_slice())
 }
 
-/// The identity rule: the operator sends, and the leaf names it, or names Orbit's separate
-/// Hyperliquid key in a Hyperliquid signer step. A leaf naming any other address is refused.
+/// The identity rule: the operator sends, and the leaf names it. A Hyperliquid signer step names
+/// the Safe's current Hyperliquid key instead once there is one: a step that names an older key, or
+/// the operator, would put back a wallet the owner replaced. A leaf naming any other address is
+/// refused.
 pub fn sender_fits(ctx: &Ctx<'_>, d: &Declared, a: &Action) -> bool {
     match (ctx.operator, ctx.signer) {
-        (Some(op), Some(signer)) if op == signer => {
-            leaf_names(a, signer)
-                || (d.instruction_key == crate::perp_markets::SIGNER_KEY
-                    && ctx.hyperliquid_key.is_some_and(|k| leaf_names(a, k)))
-        }
+        (Some(op), Some(signer)) if op == signer => match ctx.hyperliquid_key {
+            Some(key) if d.instruction_key == crate::perp_markets::SIGNER_KEY => leaf_names(a, key),
+            _ => leaf_names(a, signer),
+        },
         _ => false,
     }
 }

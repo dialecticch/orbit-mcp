@@ -10,6 +10,15 @@ RC30 and then resumed at RC36; rc.31 through rc.35 are described in the release
 notes on their own tags, not here. Read an absence as "look at the tag", never
 as "nothing changed".
 
+## 0.1.16-rc.3 (unreleased)
+
+- Each Safe has its own Hyperliquid key. Hyperliquid keeps a named key on one account only, so two Safes can no longer share one. A key made by an earlier 0.1.16 release candidate keeps working where Hyperliquid lists it.
+- Orbit says when its Hyperliquid key for a wallet is about to expire, has expired or is no longer listed, and the owner page offers "Replace key": one approval registers a new key and removes the old one. Nothing is replaced on its own.
+- For agents: `get_hyperliquid_signer_status` has `key_life` (`state`, `notice` for the owner, `note` for you) and `key_replacement`. `prepare_hyperliquid_signer` takes `replace: true`, only on the owner's word and with Orbit's wallet as the only wallet. When Orbit's last key has expired or is no longer listed, preparing Orbit's wallet names a new key without it.
+- A signer step in the permissions that names the operator, or an older key, is refused once the Safe has its own Hyperliquid key: running it would put back a wallet the owner replaced.
+- When a network connection isn't saved, the owner page gives the reason where Orbit has a plain sentence for it.
+- Edit markets shows the markets of every venue the installed perps package declares.
+
 ## 0.1.16-rc.2 (2026-12-14)
 
 - Changing a network connection on the owner page no longer fails with a signature error when one of the connections is a plain web address. The text you confirm with your wallet now names each connection by its site name only (for one Orbit keeps hidden, "a private address" and the provider's name), says which connections are new and which are unchanged, and says when a connection is not encrypted. Changing the Safe service says the same: whether it is new or the one you already use.

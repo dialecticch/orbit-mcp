@@ -1131,11 +1131,13 @@ async fn rpc_save(
     let current = state.ctx();
     match rpc_settings::save(&current.settings, edit).await {
         Ok(value) => ([("cache-control", "no-store")], Json(value)).into_response(),
-        Err(error) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({"error":error})),
-        )
-            .into_response(),
+        Err(error) => {
+            let mut body = serde_json::json!({"error": error});
+            if let Some(sentence) = rpc_settings::owner_sentence(error) {
+                body["sentence"] = sentence.into();
+            }
+            (StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response()
+        }
     }
 }
 

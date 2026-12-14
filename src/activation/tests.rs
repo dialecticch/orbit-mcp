@@ -340,12 +340,23 @@ async fn a_signer_step_may_name_the_separate_key_and_the_operator_still_works() 
     let out = run_due(&with_key, &chain, &c, Mode::Explicit).await;
     assert_eq!(out[0].state, "sent", "{out:?}");
     assert_eq!(chain.sends().len(), 1);
-    // The operator's leaf keeps today's behaviour.
+    // Once the Safe has its key, a step that names the operator would put the operator back.
     let legacy_dir = tempfile::tempdir().unwrap();
     let legacy = library(&rootfile(OP, false)).await;
     let chain = Script::new(100, 0);
     let mut ctx2 = ctx(legacy_dir.path());
     ctx2.hyperliquid_key = Some(HL);
+    let out = run_due(
+        &ctx2,
+        &chain,
+        &candidates(&pkgs, 999, &legacy),
+        Mode::Explicit,
+    )
+    .await;
+    assert_eq!(out[0].reason.as_deref(), Some(NOT_THE_OPERATOR), "{out:?}");
+    assert!(chain.sends().is_empty());
+    // Before that the operator's leaf runs as it did.
+    ctx2.hyperliquid_key = None;
     let out = run_due(
         &ctx2,
         &chain,
