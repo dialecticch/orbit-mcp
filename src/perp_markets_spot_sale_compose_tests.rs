@@ -68,3 +68,21 @@ fn spot_sale_present_then_markets_picked_still_adds_the_cash_prototype() {
     assert!(!initialize_cash(&[perp()]));
     assert!(initialize_cash(&[]));
 }
+
+#[test]
+fn the_signer_step_comes_with_an_update_of_a_safe_that_already_has_markets() {
+    let step = proto(SIGNER_KEY, "1106", SOURCE);
+    assert!(keep_template_prototype(&step, false, true, true), "update");
+    assert!(
+        keep_template_prototype(&step, true, true, true),
+        "first use"
+    );
+    assert!(
+        !keep_template_prototype(&step, false, true, false),
+        "a settings-only change"
+    );
+    assert!(
+        !keep_template_prototype(&step, false, false, true),
+        "no markets"
+    );
+}

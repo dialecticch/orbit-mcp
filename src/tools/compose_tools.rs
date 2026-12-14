@@ -2058,6 +2058,18 @@ impl Service {
             perp_draft = Some(d.clone());
         }
         add.retain(|p| !step_changes.excludes(p));
+        // Nothing to approve where a key of Orbit's already works, or where the owner stopped or
+        // removed the signer: the step is neither offered again nor brought back by an update.
+        #[cfg(feature = "write")]
+        {
+            let step = |p: &crate::compose::CaliberPosition| {
+                p.instruction_key == crate::perp_markets::SIGNER_KEY
+                    && crate::perp_markets::is_template_source(&p.source)
+            };
+            if add.iter().any(step) && self.signer_step_not_needed(&machine, &cfg).await {
+                add.retain(|p| !step(p));
+            }
+        }
         remove.extend(step_changes.remove.iter().cloned());
         // Declining a live signer step is a removal: the same batch
         // also removes Orbit's signer under every name Hyperliquid lists for it.

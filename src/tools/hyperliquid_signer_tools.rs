@@ -660,16 +660,7 @@ impl Service {
             route::observe_agents(&state, machine, safe, listed, now_ms)?;
             // One that works stays the one to name, also while a replacement waits for the owner:
             // only the replacement's own approval switches keys.
-            // Never one the owner removed, even while Hyperliquid still lists it.
-            let removed = route::load_seen(&state, machine).removed;
-            let working = crate::hl_key::keys(&state, safe).into_iter().find(|key| {
-                !removed.contains_key(key)
-                    && matches!(
-                        crate::hl_key_life::key_life(*key, listed, true, None, now_ms),
-                        crate::hl_key_life::KeyLife::Working { .. }
-                            | crate::hl_key_life::KeyLife::ExpiringSoon { .. }
-                    )
-            });
+            let working = self.working_own_key(machine, safe, listed);
             if let Some(key) = working {
                 return Ok(key);
             }
@@ -1643,6 +1634,45 @@ impl Service {
             .ok()
             .flatten()
             .is_some_and(|d| d.without_signer && !d.skipped)
+    }
+
+    /// Whether new permissions leave the signer step out: the owner stopped or removed Orbit's
+    /// signer, or Hyperliquid lists one of the Safe's own keys and it works. An unreadable list
+    /// leaves the answer to [`Self::step_hl_key`].
+    pub(crate) async fn signer_step_not_needed(
+        &self,
+        machine: &str,
+        cfg: &crate::settings::MachineConfig,
+    ) -> bool {
+        let state = self.settings().state_dir();
+        if crate::hl_agent::LocalStop::for_safe(&state, cfg.safe).engaged() {
+            return true;
+        }
+        let Ok((agents, _)) = crate::reads::hypercore::extra_agents(cfg.safe).await else {
+            return false;
+        };
+        self.working_own_key(machine, cfg.safe, &agents).is_some()
+    }
+
+    /// The Safe's own key that Hyperliquid lists and takes orders from. Never one the owner removed,
+    /// even while Hyperliquid still lists it.
+    fn working_own_key(
+        &self,
+        machine: &str,
+        safe: Address,
+        listed: &[crate::reads::hypercore::ExtraAgent],
+    ) -> Option<Address> {
+        let state = self.settings().state_dir();
+        let now_ms = crate::reads::hypercore::now();
+        let removed = route::load_seen(&state, machine).removed;
+        crate::hl_key::keys(&state, safe).into_iter().find(|key| {
+            !removed.contains_key(key)
+                && matches!(
+                    crate::hl_key_life::key_life(*key, listed, true, None, now_ms),
+                    crate::hl_key_life::KeyLife::Working { .. }
+                        | crate::hl_key_life::KeyLife::ExpiringSoon { .. }
+                )
+        })
     }
 
     /// Do the live permissions carry Orbit's signer step?

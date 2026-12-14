@@ -294,7 +294,6 @@ pub fn is_reviewed_source(source: &str) -> bool {
 /// does not list it. Agent-facing (a search row's reason).
 pub const UNLISTED_DEX_MARKET: &str =
     "This market is not in the signed package's market list for its venue";
-const INFO: &str = "https://api.hyperliquid.xyz/info";
 const DEPOSIT_WALLET: &str = "0x6b9e773128f453f5c2c60935ee2de2cbc5390a24";
 fn bad(s: impl Into<String>) -> Error {
     Error::InvalidParams(s.into())
@@ -525,9 +524,16 @@ pub fn parse_snapshot_declared(
         candidates,
     })
 }
+/// Hyperliquid's Info endpoint. Only test builds may read a loopback stand-in.
+fn info_endpoint() -> String {
+    #[cfg(any(test, feature = "acceptance-fixtures"))]
+    return crate::reads::hypercore::info_url();
+    #[cfg(not(any(test, feature = "acceptance-fixtures")))]
+    "https://api.hyperliquid.xyz/info".to_owned()
+}
 async fn info(client: &reqwest::Client, body: Value) -> Result<Value> {
     let mut response = client
-        .post(INFO)
+        .post(info_endpoint())
         .json(&body)
         .send()
         .await
@@ -865,6 +871,9 @@ pub fn keep_template_prototype(
         // Added with the markets of its dex (`keep_dex_margin_prototype`).
         crate::packages::DEX_MARGIN_KEY => false,
         SPOT_SALE_KEY | SPOT_BUY_KEY => markets_in_play && names_package,
+        // Also for a Safe whose markets are older than the step. The compose leaves it out again
+        // where nothing needs it (`signer_step_not_needed`).
+        SIGNER_KEY => initialize_cash || (markets_in_play && names_package),
         _ => initialize_cash,
     }
 }
