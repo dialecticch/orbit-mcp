@@ -766,13 +766,23 @@ pub fn host_shown_alone(host: &str) -> bool {
 /// Orbit's own public origins, named in plain copy: the owner signing page and the curator feed.
 /// Never secrets.
 fn orbit_origin(host: &str) -> bool {
+    orbit_hosts().any(|h| h.eq_ignore_ascii_case(host))
+}
+
+/// Whether `host` is the start of one of Orbit's own public hosts (`orbit.dialectic.`, half-typed):
+/// it names nothing private, and remembered it would be part of every signing link.
+fn starts_orbit_origin(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    orbit_hosts().any(|h| h.starts_with(&host))
+}
+
+fn orbit_hosts() -> impl Iterator<Item = String> {
     [
         crate::signing_page::SIGNING_PAGE_URL,
         crate::packages::catalog::DIALECTIC_FEED_ENDPOINT,
     ]
-    .iter()
+    .into_iter()
     .filter_map(|u| url::Url::parse(u).ok()?.host_str().map(str::to_string))
-    .any(|h| h.eq_ignore_ascii_case(host))
 }
 
 fn public_hosts() -> &'static [String] {
@@ -966,6 +976,7 @@ mod known {
             // address is a host however short (`10.77.0.5` names a private node).
             if let Some(h) = u.host_str()
                 && !super::host_shown_alone(h)
+                && !super::starts_orbit_origin(h)
             {
                 // A private RPC host is remembered whole: it can be the
                 // credential (QuickNode with token auth off) or name a
@@ -980,9 +991,14 @@ mod known {
                 && u.fragment().is_none()
                 && u.username().is_empty()
                 && u.password().is_none()
-                && u.host_str()
-                    .is_some_and(|h| super::shown_host(h) || super::orbit_origin(h));
-            if !pieces.is_empty() || host_label.is_some() || (label.is_some() && !bare_shown) {
+                && u.host_str().is_some_and(super::shown_host);
+            // Orbit's own pages are public whatever the path: `pieces` already holds anything in
+            // the address that could be a key.
+            let own_page = u.host_str().is_some_and(super::orbit_origin);
+            if !pieces.is_empty()
+                || host_label.is_some()
+                || (label.is_some() && !bare_shown && !own_page)
+            {
                 pieces.push(raw.to_string());
                 pieces.push(u.as_str().to_string());
                 pieces.push(u.as_str().trim_end_matches('/').to_string());
@@ -1071,7 +1087,7 @@ mod known {
             .find_map(|sep| secret.split_once(sep))
             .is_some_and(|(_, rest)| {
                 let rest = rest.replace("%253a", ":").replace("%3a", ":");
-                rest.ends_with(|c: char| c.is_ascii_alphanumeric())
+                !rest.is_empty()
                     && rest
                         .chars()
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
@@ -1471,7 +1487,17 @@ mod two_layer_tests {
     #[test]
     fn a_half_typed_address_matches_only_itself() {
         let link = crate::signing_page::message_link("Orbit asks");
-        for typed in ["https://o", "https://orbit", "https://orbit.dialectic.com"] {
+        for typed in [
+            "https://o",
+            "https://orbit",
+            "https://orbit.",
+            "https://orbit.dialectic.",
+            "https://orbit.dialectic.c",
+            "https://feed.dialectic.co",
+            "https://orbit.dialectic.com",
+            "https://orbit.dialectic.com/s",
+            "https://orbit.dialectic.com/sign",
+        ] {
             register_endpoint(typed, Some("your Base endpoint"));
         }
         assert!(link.starts_with("https://orbit.dialectic.com/"), "{link}");
