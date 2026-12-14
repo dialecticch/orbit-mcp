@@ -514,19 +514,61 @@ pub fn load_seen(state: &Path, machine: &str) -> Seen {
         .unwrap_or_default()
 }
 
-/// Record a fresh `extraAgents` answer; returns the wallets seen before that
-/// the answer no longer lists.
-pub fn record_seen(
+/// One change of the record at a time: in this process by the mutex, and between processes sharing
+/// the state directory by a file lock. A record that exists and can't be read is an error, never an
+/// empty one: writing over it would forget which keys Hyperliquid will not take again. The new
+/// record replaces the old one whole.
+fn update_seen(
     state: &Path,
     machine: &str,
-    listed: &[Signer],
-    now_ms: u64,
-) -> Result<Vec<Address>, String> {
-    let mut seen = load_seen(state, machine);
+    change: impl FnOnce(&mut Seen),
+) -> Result<Seen, String> {
+    static SEEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = artifact_dir(state, machine);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut tries = 0;
+    let _file = loop {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join("seen.lock"))
+            .map_err(|e| e.to_string())?;
+        match crate::file_lock::ExclusiveFileLock::try_lock(file).map_err(|e| e.to_string())? {
+            Some(held) => break held,
+            None if tries < 100 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            None => return Err("the record of Hyperliquid signers is in use".into()),
+        }
+    };
+    let path = seen_path(state, machine);
+    let before = match std::fs::read(&path) {
+        Ok(bytes) => Some(serde_json::from_slice::<Seen>(&bytes).map_err(|e| e.to_string())?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut seen = before.clone().unwrap_or_default();
+    change(&mut seen);
+    if before.as_ref() != Some(&seen) {
+        use std::io::Write as _;
+        let mut temp = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
+        temp.write_all(&serde_json::to_vec(&seen).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        temp.as_file().sync_all().map_err(|e| e.to_string())?;
+        temp.persist(&path).map_err(|e| e.to_string())?;
+    }
+    Ok(seen)
+}
+
+/// Put a fresh list into the record: every wallet on it, with the time.
+fn note_listed(seen: &mut Seen, listed: &[Signer], now_ms: u64) {
     // The zero address is what a removal approves; it is no one's signer and is never
     // remembered as one.
-    let listed: Vec<&Signer> = listed.iter().filter(|s| !s.address.is_zero()).collect();
-    for signer in &listed {
+    for signer in listed.iter().filter(|s| !s.address.is_zero()) {
         let entry = seen.agents.entry(signer.address).or_insert(SeenAgent {
             name: signer.name.clone(),
             first_seen_ms: now_ms,
@@ -536,22 +578,27 @@ pub fn record_seen(
         entry.name = signer.name.clone();
         entry.last_seen_ms = now_ms;
     }
-    let listed_set: std::collections::BTreeSet<Address> =
-        listed.iter().map(|s| s.address).collect();
-    let gone = seen
-        .agents
+}
+
+/// The wallets seen before that `listed` omits.
+fn gone(seen: &Seen, listed: &[Signer]) -> Vec<Address> {
+    seen.agents
         .keys()
-        .filter(|a| !a.is_zero() && !listed_set.contains(*a))
+        .filter(|a| !a.is_zero() && !listed.iter().any(|s| s.address == **a))
         .copied()
-        .collect();
-    let dir = artifact_dir(state, machine);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    std::fs::write(
-        seen_path(state, machine),
-        serde_json::to_vec(&seen).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(gone)
+        .collect()
+}
+
+/// Record a fresh `extraAgents` answer; returns the wallets seen before that
+/// the answer no longer lists.
+pub fn record_seen(
+    state: &Path,
+    machine: &str,
+    listed: &[Signer],
+    now_ms: u64,
+) -> Result<Vec<Address>, String> {
+    let seen = update_seen(state, machine, |seen| note_listed(seen, listed, now_ms))?;
+    Ok(gone(&seen, listed))
 }
 
 /// [`record_seen`] for a list with expiries: each wallet's last readable one is remembered too.
@@ -568,30 +615,38 @@ pub fn record_agents(
             name: a.name.clone(),
         })
         .collect();
-    let gone = record_seen(state, machine, &listed, now_ms)?;
-    let mut seen = load_seen(state, machine);
-    let before = seen.clone();
-    for (address, entry) in &mut seen.agents {
-        let mut rows = agents
-            .iter()
-            .filter(|a| a.address == *address && !a.expiry_unreadable)
-            .map(|a| a.valid_until_ms)
-            .peekable();
-        if rows.peek().is_some() {
-            // Under several names, the longest counts; no expiry is the longest.
-            entry.valid_until_ms = rows
-                .collect::<Option<Vec<u64>>>()
-                .and_then(|all| all.into_iter().max());
+    let seen = update_seen(state, machine, |seen| {
+        note_listed(seen, &listed, now_ms);
+        for (address, entry) in &mut seen.agents {
+            let mut rows = agents
+                .iter()
+                .filter(|a| a.address == *address && !a.expiry_unreadable)
+                .map(|a| a.valid_until_ms)
+                .peekable();
+            if rows.peek().is_some() {
+                // Under several names, the longest counts; no expiry is the longest.
+                entry.valid_until_ms = rows
+                    .collect::<Option<Vec<u64>>>()
+                    .and_then(|all| all.into_iter().max());
+            }
         }
-    }
-    if seen != before {
-        std::fs::write(
-            seen_path(state, machine),
-            serde_json::to_vec(&seen).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    Ok(gone)
+    })?;
+    Ok(gone(&seen, &listed))
+}
+
+/// Remember a list Orbit just read for a Safe, wherever it was read: in the Safe's record, and
+/// beside each key of Orbit's on it, so a key Hyperliquid listed once stays known as used even
+/// when the record is lost or the Safe is added again under another name.
+pub fn observe_agents(
+    state: &Path,
+    machine: &str,
+    safe: Address,
+    agents: &[crate::reads::hypercore::ExtraAgent],
+    now_ms: u64,
+) -> Result<Vec<Address>, String> {
+    let listed: Vec<Address> = agents.iter().map(|a| a.address).collect();
+    crate::hl_key::mark_listed(state, safe, &listed)?;
+    record_agents(state, machine, agents, now_ms)
 }
 
 /// Wallets seen before that the current list omits, and wallets whose
@@ -622,19 +677,26 @@ pub fn record_removed(
     if wallet.is_zero() {
         return Err("the zero address is no one's signer".into());
     }
-    let mut seen = load_seen(state, machine);
-    // The newest execution seen, so each removal record can tell whether it is the one that ran.
-    if seen.removed.get(&wallet).is_some_and(|at| *at >= now_ms) {
-        return Ok(());
-    }
-    seen.removed.insert(wallet, now_ms);
-    let dir = artifact_dir(state, machine);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    std::fs::write(
-        seen_path(state, machine),
-        serde_json::to_vec(&seen).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())
+    update_seen(state, machine, |seen| {
+        // The newest execution seen, so each removal record can tell whether it is the one that ran.
+        let at = seen.removed.entry(wallet).or_insert(now_ms);
+        *at = (*at).max(now_ms);
+    })
+    .map(|_| ())
+}
+
+/// The wallets an executed removal took off: the one it was prepared for, and every other wallet
+/// of Orbit's last listed under a name it removed.
+pub fn removed_wallets(removal: &Removal, orbit: &[Address], seen: &Seen) -> Vec<Address> {
+    std::iter::once(removal.operator)
+        .chain(orbit.iter().copied().filter(|w| {
+            *w != removal.operator
+                && seen.agents.get(w).is_some_and(|s| {
+                    s.first_seen_ms <= removal.created_at_ms
+                        && removal.names.iter().any(|n| *n == s.name)
+                })
+        }))
+        .collect()
 }
 
 #[cfg(test)]

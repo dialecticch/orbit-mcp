@@ -159,7 +159,8 @@ fn ctx(state: &Path) -> Ctx<'_> {
         module: MODULE,
         operator: Some(OP),
         signer: Some(OP),
-        hyperliquid_key: None,
+        // These steps name OP: here it stands for the Safe's own Hyperliquid key.
+        hyperliquid_key: Some(OP),
         stopped: Default::default(),
     }
 }
@@ -322,10 +323,10 @@ async fn the_sending_key_must_be_the_operator_the_leaf_names() {
     assert!(chain.sends().is_empty());
 }
 
-/// DIA-3417: a signer step naming Orbit's separate Hyperliquid key is sent by the operator; one
-/// naming the operator (an older package) still is; one naming any other key is refused.
+/// DIA-3417: a signer step naming the Safe's own Hyperliquid key is sent by the operator; one
+/// naming the operator or any other key is refused, also while the Safe has no key of its own.
 #[tokio::test]
-async fn a_signer_step_may_name_the_separate_key_and_the_operator_still_works() {
+async fn a_signer_step_names_the_safes_own_key_and_never_the_operator() {
     const HL: Address = alloy::primitives::address!("3333333333333333333333333333333333333333");
     let dir = tempfile::tempdir().unwrap();
     let pkgs = installed();
@@ -355,7 +356,7 @@ async fn a_signer_step_may_name_the_separate_key_and_the_operator_still_works() 
     .await;
     assert_eq!(out[0].reason.as_deref(), Some(NOT_THE_OPERATOR), "{out:?}");
     assert!(chain.sends().is_empty());
-    // Before that the operator's leaf runs as it did.
+    // Also before the Safe has one: the operator is never registered at Hyperliquid.
     ctx2.hyperliquid_key = None;
     let out = run_due(
         &ctx2,
@@ -364,7 +365,8 @@ async fn a_signer_step_may_name_the_separate_key_and_the_operator_still_works() 
         Mode::Explicit,
     )
     .await;
-    assert_eq!(out[0].state, "sent", "{out:?}");
+    assert_eq!(out[0].reason.as_deref(), Some(NOT_THE_OPERATOR), "{out:?}");
+    assert!(chain.sends().is_empty());
 }
 
 #[tokio::test]
@@ -380,6 +382,7 @@ async fn a_rotation_is_a_new_leaf_that_runs_once_in_its_turn() {
     let mut rotated = ctx(dir.path());
     rotated.operator = Some(OTHER);
     rotated.signer = Some(OTHER);
+    rotated.hyperliquid_key = Some(OTHER);
     let second = run_due(&rotated, &chain, &c, Mode::Background).await;
     assert_eq!(second[0].state, "sent");
     assert_ne!(first[0].digest, second[0].digest);

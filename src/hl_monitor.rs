@@ -1113,6 +1113,12 @@ where
         .await
         .map_err(|_| "cant_check")?
         .0;
+    // Remembered here too: a key may be listed and dropped again without anyone opening its status.
+    if let Err(why) =
+        crate::owner::hyperliquid_signer::observe_agents(state, machine, safe, &agents, now_ms)
+    {
+        tracing::warn!(%why, "Hyperliquid's list of signers could not be recorded");
+    }
     let operator_is_agent = crate::hl_key::operator_is_agent(operator, &agents);
     if !agents.iter().any(|a| orbit.contains(&a.address)) {
         let _l = lock();

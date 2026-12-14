@@ -94,6 +94,31 @@ pub fn told_about(
         .copied()
 }
 
+/// The keys a permissions step must not name, because Hyperliquid won't take them again: those the
+/// owner removed, and those listed once that don't work any more. `used`: every key known to have
+/// been listed. A key that is listed and working stays the one to name. When the list can't be read
+/// (`None`), a key past its last known expiry counts as used up.
+pub fn spent_for_step(
+    used: &[Address],
+    listed: Option<&[ExtraAgent]>,
+    seen: &crate::owner::hyperliquid_signer::Seen,
+    now_ms: u64,
+) -> Vec<Address> {
+    let until = |a: &Address| seen.agents.get(a).and_then(|s| s.valid_until_ms);
+    used.iter()
+        .chain(seen.agents.keys())
+        .filter(|a| match listed {
+            Some(listed) => matches!(
+                key_life(**a, listed, true, until(a), now_ms),
+                KeyLife::Expired | KeyLife::NoLongerListed
+            ),
+            None => until(a).is_some_and(|at| at <= now_ms),
+        })
+        .chain(seen.removed.keys())
+        .copied()
+        .collect()
+}
+
 /// How long the page says the new key is ready, from when Orbit first saw it listed: a day.
 pub const DONE_SHOWN_MS: u64 = 24 * 60 * 60 * 1000;
 
@@ -111,6 +136,10 @@ pub fn replacement(
     waiting_max_ms: u64,
 ) -> Option<(&'static str, String)> {
     if let Some(row) = listed.iter().find(|a| a.address == replaces.key) {
+        // Listed some other way while the batch still waits: the replacement hasn't happened.
+        if batch_status == "awaiting_owner_execution" {
+            return None;
+        }
         return (first_seen_ms.is_some_and(|at| now_ms.saturating_sub(at) <= DONE_SHOWN_MS))
             .then(|| row.valid_until_ms.and_then(replaced))
             .flatten()
@@ -412,6 +441,91 @@ mod tests {
         );
     }
 
+    /// A key Hyperliquid listed once is remembered even when the Safe's record is lost, a working one
+    /// stays the one to name, and one that expired or was dropped is never named again.
+    #[test]
+    fn a_used_up_key_is_never_named_in_a_step() {
+        use crate::owner::hyperliquid_signer::{load_seen, observe_agents, seen_path};
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let cfg = state.join("config.toml");
+        std::fs::write(&cfg, "").unwrap();
+        let safe = Address::repeat_byte(0x5a);
+        let key = crate::hl_key::ensure(state, safe, &cfg).unwrap();
+        let spent = |listed: Option<&[ExtraAgent]>, machine: &str, now| {
+            spent_for_step(
+                &crate::hl_key::once_listed(state, safe),
+                listed,
+                &load_seen(state, machine),
+                now,
+            )
+        };
+        assert!(spent(Some(&[]), "m", 1).is_empty(), "never listed: usable");
+        let on = [at(key, Some(EXPIRY))];
+        observe_agents(state, "m", safe, &on, 1).unwrap();
+        assert!(spent(Some(&on), "m", 2).is_empty(), "listed and working");
+        assert_eq!(spent(Some(&on), "m", EXPIRY)[0], key, "expired");
+        assert_eq!(spent(Some(&[]), "m", 2)[0], key, "dropped");
+        // The list can't be read: only a key past its known expiry counts as used up.
+        assert!(spent(None, "m", 2).is_empty());
+        assert_eq!(spent(None, "m", EXPIRY)[0], key);
+        // Added again under another name, with no record of its own.
+        assert_eq!(spent(Some(&[]), "again", 2), vec![key]);
+        // A record that can't be read is never overwritten with an empty one.
+        std::fs::write(seen_path(state, "m"), b"{").unwrap();
+        assert!(observe_agents(state, "m", safe, &on, 3).is_err());
+        assert_eq!(std::fs::read(seen_path(state, "m")).unwrap(), b"{");
+        // The next key is a new one, and the used one keeps its file.
+        let next = crate::hl_key::ensure_fresh(state, safe, &cfg, &[key]).unwrap();
+        assert_ne!(next, key);
+        assert_eq!(crate::hl_key::keys(state, safe), vec![next, key]);
+    }
+
+    /// A removal takes off every wallet of Orbit's listed under the names it removed, and not a key
+    /// first seen after it was prepared.
+    #[test]
+    fn a_removal_records_every_wallet_it_took_off() {
+        use crate::owner::hyperliquid_signer::{
+            Removal, load_seen, record_agents, removed_wallets,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (acting, main, later, other) = (
+            Address::repeat_byte(1),
+            Address::repeat_byte(2),
+            Address::repeat_byte(3),
+            Address::repeat_byte(4),
+        );
+        let named = |a, name: &str| ExtraAgent {
+            name: name.into(),
+            ..at(a, None)
+        };
+        let before = [
+            named(acting, "safe-operator"),
+            named(main, "trader"),
+            named(other, "mine"),
+        ];
+        record_agents(dir.path(), "m", &before, 5).unwrap();
+        record_agents(dir.path(), "m", &[named(later, "safe-operator")], 20).unwrap();
+        let removal = Removal {
+            machine: "m".into(),
+            safe: Address::repeat_byte(0x5a),
+            operator: acting,
+            names: vec!["trader".into(), "safe-operator".into()],
+            root: None,
+            batch: None,
+            created_at_ms: 10,
+            agent: None,
+        };
+        assert_eq!(
+            removed_wallets(
+                &removal,
+                &[later, acting, main],
+                &load_seen(dir.path(), "m")
+            ),
+            vec![acting, main]
+        );
+    }
+
     /// A replacement says prepared, waiting, done, and nothing once it can't run, has waited too
     /// long or finished a day ago. It never claims the old key goes where the batch can't do it.
     #[test]
@@ -439,6 +553,11 @@ mod tests {
             assert_eq!(say(&r, over, None, &[], None, 0), None, "{over}");
         }
         let listed = [at(new, Some(EXPIRY))];
+        // Listed by the permissions step while the batch still waits: nothing was replaced.
+        assert_eq!(
+            say(&r, "awaiting_owner_execution", None, &listed, Some(5), 6),
+            None
+        );
         let (state, text) = say(&r, "listed", None, &listed, Some(5), 6).unwrap();
         assert_eq!(state, "done");
         assert_eq!(Some(text), replaced(EXPIRY));

@@ -629,14 +629,39 @@ impl Service {
     }
 
     /// DIA-3417: the Safe's own Hyperliquid key as a signer step in new permissions names it, created
-    /// the first time. Never the operator, never another Safe's key, and never one the owner
-    /// removed, which Hyperliquid would not take again.
-    pub(crate) fn step_hl_key(&self, machine: &str, safe: Address) -> Result<Address, String> {
-        let removed: Vec<Address> = route::load_seen(&self.settings().state_dir(), machine)
-            .removed
-            .into_keys()
-            .collect();
-        self.fresh_hl_key(safe, &removed)
+    /// the first time. Never the operator, never another Safe's key, and never one Hyperliquid would
+    /// not take again ([`crate::hl_key_life::spent_for_step`]).
+    pub(crate) async fn step_hl_key(
+        &self,
+        machine: &str,
+        safe: Address,
+    ) -> Result<Address, String> {
+        let listed = crate::reads::hypercore::extra_agents(safe)
+            .await
+            .ok()
+            .map(|(agents, _)| agents);
+        self.step_hl_key_from(machine, safe, listed.as_deref())
+    }
+
+    /// [`Self::step_hl_key`] with Hyperliquid's list already read (`None`: it couldn't be).
+    pub(crate) fn step_hl_key_from(
+        &self,
+        machine: &str,
+        safe: Address,
+        listed: Option<&[crate::reads::hypercore::ExtraAgent]>,
+    ) -> Result<Address, String> {
+        let state = self.settings().state_dir();
+        let now_ms = crate::reads::hypercore::now();
+        if let Some(listed) = listed {
+            route::observe_agents(&state, machine, safe, listed, now_ms)?;
+        }
+        let spent = crate::hl_key_life::spent_for_step(
+            &crate::hl_key::once_listed(&state, safe),
+            listed,
+            &route::load_seen(&state, machine),
+            now_ms,
+        );
+        self.fresh_hl_key(safe, &spent)
     }
 
     /// [`crate::hl_key::ensure_fresh`] for one Safe.
@@ -923,7 +948,8 @@ impl Service {
                         name: a.name.clone(),
                     })
                     .collect();
-                let gone = route::record_agents(&state_dir, safe, &agents, now_ms).map_err(err)?;
+                let gone = route::observe_agents(&state_dir, safe, cfg.safe, &agents, now_ms)
+                    .map_err(err)?;
                 body["hyperliquid"] =
                     json!({"source": "fresh", "observed_at_ms": at, "agents": agents});
                 body["deregistered"] = json!(gone);
@@ -1106,7 +1132,13 @@ impl Service {
         let step = if removal_executed || declined || removal.is_some() {
             None
         } else {
-            self.signer_step(safe, cfg).await
+            // A step naming a key the Safe has replaced since can't run, so nothing waits on it.
+            let current = crate::hl_key::current(&state_dir, cfg.safe);
+            self.signer_step(safe, cfg)
+                .await
+                .filter(|(facts, _, named)| {
+                    facts.status == crate::activation::store::Status::Sent || *named == current
+                })
         };
         let (mut state, mut signers, mut summary) = with_step(
             decided,
@@ -1388,6 +1420,26 @@ impl Service {
         ))
     }
 
+    /// An executed removal, recorded: Orbit's key stops for this Safe, and every wallet the removal
+    /// took off is never registered again.
+    fn record_executed_removal(
+        &self,
+        machine: &str,
+        cfg: &crate::settings::MachineConfig,
+        removal: &route::Removal,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let state_dir = self.settings().state_dir();
+        crate::hl_agent::LocalStop::for_safe(&state_dir, cfg.safe)
+            .engage()
+            .map_err(|e| e.to_string())?;
+        let seen = route::load_seen(&state_dir, machine);
+        for wallet in route::removed_wallets(removal, &self.orbit_hl_wallets(cfg), &seen) {
+            route::record_removed(&state_dir, machine, wallet, now_ms)?;
+        }
+        Ok(())
+    }
+
     /// What the Hyperliquid route writes, on the write paths (the runner, finalize, compose, the
     /// route's own write tools), never from the status read:
     /// - an executed removal: Orbit stops using its signer for this Safe (once; a later resume
@@ -1407,8 +1459,7 @@ impl Service {
         if let Some(("executed", removal)) = self.signer_removal_state(machine, cfg).await
             && !removal_seen_executed(&state_dir, machine, &removal)
         {
-            let _ = crate::hl_agent::LocalStop::for_safe(&state_dir, cfg.safe).engage();
-            let _ = route::record_removed(&state_dir, machine, removal.operator, now_ms);
+            let _ = self.record_executed_removal(machine, cfg, &removal, now_ms);
         }
         // Orbit's wallets: its separate Hyperliquid key and the operator (DIA-3417).
         let orbit = self.orbit_hl_wallets(cfg);
@@ -1428,8 +1479,14 @@ impl Service {
         if facts.status != crate::activation::store::Status::Sent {
             return;
         }
-        if let Ok((agents, _)) = crate::reads::hypercore::extra_agents(cfg.safe).await
-            && agents.iter().any(|a| a.address == named)
+        if let Ok((agents, _)) = crate::reads::hypercore::extra_agents(cfg.safe).await {
+            let _ = route::observe_agents(&state_dir, machine, cfg.safe, &agents, now_ms);
+        }
+        // Listed now, or at any time since: a key the owner replaced before Orbit looked again was
+        // added all the same, and its step never needs to run again.
+        if route::load_seen(&state_dir, machine)
+            .agents
+            .contains_key(&named)
         {
             let _ = crate::activation::store::mark_effect_confirmed(&state_dir, &record, now_ms);
         }
@@ -1456,13 +1513,14 @@ impl Service {
     }
 
     /// The names Hyperliquid lists for Orbit's wallets on this Safe (DIA-3417: the operator from
-    /// before 0.1.16 first, then the separate key). Fails closed: an unreadable list prepares
-    /// nothing.
+    /// before 0.1.16 first, then the separate key), and the wallet of Orbit's that acts by that
+    /// list. Fails closed: an unreadable list prepares nothing.
     async fn operator_listed_names(
         &self,
+        machine: &str,
         cfg: &crate::settings::MachineConfig,
         wallets: &[Address],
-    ) -> Result<Vec<String>, McpError> {
+    ) -> Result<(Vec<String>, Option<Address>), McpError> {
         let (agents, _) = crate::reads::hypercore::extra_agents(cfg.safe)
             .await
             .map_err(|_| {
@@ -1476,10 +1534,21 @@ impl Service {
                 name: a.name.clone(),
             })
             .collect();
-        Ok(wallets
-            .iter()
-            .flat_map(|w| route::listed_names(&listed, *w))
-            .collect())
+        route::observe_agents(
+            &self.settings().state_dir(),
+            machine,
+            cfg.safe,
+            &agents,
+            crate::reads::hypercore::now(),
+        )
+        .map_err(err)?;
+        Ok((
+            wallets
+                .iter()
+                .flat_map(|w| route::listed_names(&listed, *w))
+                .collect(),
+            self.hl_identity(cfg, Some(&agents)).map(|i| i.address),
+        ))
     }
 
     /// The owner's saved perps choice is "without Orbit's signer".
@@ -1540,11 +1609,14 @@ impl Service {
             return Ok(None);
         }
         let mut orbit = self.orbit_hl_wallets(cfg);
-        let Some(operator) = self.hl_identity(cfg, None).map(|i| i.address) else {
+        if orbit.is_empty() {
+            return Ok(None);
+        }
+        orbit.reverse();
+        let (listed, acting) = self.operator_listed_names(machine, cfg, &orbit).await?;
+        let Some(operator) = acting else {
             return Ok(None);
         };
-        orbit.reverse();
-        let listed = self.operator_listed_names(cfg, &orbit).await?;
         // `Some(sent_at)` for a sent step (its time, when recorded).
         let step_sent = self
             .signer_step(machine, cfg)
@@ -1643,6 +1715,7 @@ impl Service {
         // closed, retryable). An executed removal is never discarded. Discarding happens only
         // once the new batch is saved.
         let mut discard: Option<&'static str> = None;
+        let mut executed_removal: Option<route::Removal> = None;
         let state_dir = self.settings().state_dir();
         if route::load_removal(&state_dir, &args.safe).is_some_and(|r| r.safe == cfg.safe) {
             match self.signer_removal_state(&args.safe, &cfg).await {
@@ -1652,7 +1725,7 @@ impl Service {
                         Some(json!({"code": "signer_removal_unreadable", "retry": true})),
                     ));
                 }
-                Some(("executed", _)) => {}
+                Some(("executed", removal)) => executed_removal = Some(removal),
                 Some(("superseded" | "stale", _)) => discard = Some(route::REMOVAL_SET_ASIDE),
                 Some((removal_state, _)) => {
                     if args.discard_prepared_removal {
@@ -1742,7 +1815,7 @@ impl Service {
                 err("Hyperliquid is busy right now; the signer status will update when it answers.")
             })?;
         let now_ms = crate::reads::hypercore::now();
-        route::record_agents(&state, &args.safe, &listed, now_ms).map_err(err)?;
+        route::observe_agents(&state, &args.safe, cfg.safe, &listed, now_ms).map_err(err)?;
         let seen = route::load_seen(&state, &args.safe);
         let on = |w: &Address| listed.iter().any(|a| a.address == *w);
         // Orbit's key is replaced when the owner asks, and when the one it had can't act any more:
@@ -1762,19 +1835,35 @@ impl Service {
                             | crate::hl_key_life::KeyLife::NoLongerListed
                     )
                 }));
+        // A step the owner already approved was just sent and Hyperliquid doesn't list its key yet:
+        // a batch now would name that same key and call it new.
+        if names_orbit
+            && let Some((facts, _, Some(named))) = self.signer_step(&args.safe, &cfg).await
+            && facts.status == crate::activation::store::Status::Sent
+            && !facts.ignored_for_no_account
+            && !on(&named)
+        {
+            decline_plan(Vec::new(), Some(facts.sent_at_ms), now_ms).map_err(|sentence| {
+                McpError::invalid_params(
+                    sentence,
+                    Some(json!({"code": "signer_still_being_added", "retry": true})),
+                )
+            })?;
+        }
         // The key is made only once the request is known to be one Orbit will prepare.
         let (wallets, operator) = if names_orbit {
             let main = cfg.read_operator(self.signer_operator());
             let working = orbit
                 .iter()
                 .copied()
-                .find(|w| !replace && Some(*w) != main && on(w));
+                .find(|w| !replace && Some(*w) != main && on(w) && !seen.removed.contains_key(w));
             // Hyperliquid never takes a key again that it listed or the owner removed.
             let spent: Vec<Address> = seen
                 .agents
                 .keys()
                 .chain(seen.removed.keys())
                 .copied()
+                .chain(crate::hl_key::once_listed(&state, cfg.safe))
                 .collect();
             let key = match working {
                 Some(key) => Ok(key),
@@ -1893,6 +1982,18 @@ impl Service {
         if discard.is_some() {
             route::discard_removal(&state, &args.safe).map_err(err)?;
         }
+        // The owner is adding Orbit's signer again after an earlier removal ran. That removal is
+        // over: its stop and its wallets stay recorded, and its file goes, or the status would go
+        // on judging the new key by it. Kept when the record couldn't be written.
+        if names_orbit
+            && let Some(removal) = &executed_removal
+            && (removal_seen_executed(&state, &args.safe, removal)
+                || self
+                    .record_executed_removal(&args.safe, &cfg, removal, now_ms)
+                    .is_ok())
+        {
+            route::discard_removal(&state, &args.safe).map_err(err)?;
+        }
         let mut body = self.signer_status_for(&args.safe, &cfg).await?;
         body["core_account_warning"] = json!(core_account_warning);
         body["prepared"] = json!(true);
@@ -1941,16 +2042,22 @@ impl Service {
         // DIA-3417: Orbit's wallets are its separate Hyperliquid key and, from before 0.1.16, the
         // operator. Both are removed, the operator's names first.
         let mut orbit = self.orbit_hl_wallets(&cfg);
-        let operator = self.hl_identity(&cfg, None).map(|i| i.address).ok_or_else(|| {
-            err("Orbit has no Hyperliquid key or operator wallet set up here, so there is no signer of Orbit's to remove.")
-        })?;
+        let nothing_here = || {
+            err(
+                "Orbit has no Hyperliquid key or operator wallet set up here, so there is no signer of Orbit's to remove.",
+            )
+        };
+        if orbit.is_empty() {
+            return Err(nothing_here());
+        }
         orbit.reverse();
         self.settle_signer_route(&args.safe, &cfg).await;
         let state = self.settings().state_dir();
         let now_ms = crate::reads::hypercore::now();
         // Every name Hyperliquid lists for Orbit's wallets, and no other: a name that isn't listed
         // has nothing to remove.
-        let names = self.operator_listed_names(&cfg, &orbit).await?;
+        let (names, acting) = self.operator_listed_names(&args.safe, &cfg, &orbit).await?;
+        let operator = acting.ok_or_else(nothing_here)?;
         // The signer step positions the live root carries (dropped in the same signature).
         let step_ids: Vec<String> = {
             let installed = self.inner.packages.list(&args.safe).unwrap_or_default();

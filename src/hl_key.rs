@@ -87,6 +87,36 @@ pub fn keys(state_dir: &Path, safe: Address) -> Vec<Address> {
         .collect()
 }
 
+/// The mark beside a key file once Hyperliquid has listed the key.
+#[cfg(feature = "write")]
+const LISTED_MARK: &str = "listed";
+
+/// Mark each of the Safe's own keys that is in `listed`. Hyperliquid takes a key once: whatever
+/// happens to the other records, a marked key is never registered again.
+#[cfg(feature = "write")]
+pub fn mark_listed(state_dir: &Path, safe: Address, listed: &[Address]) -> Result<(), String> {
+    for (_, path) in own_keys(state_dir, safe)
+        .into_iter()
+        .filter(|(a, _)| listed.contains(a))
+    {
+        let mark = path.with_file_name(LISTED_MARK);
+        if !mark.exists() {
+            std::fs::write(&mark, b"").map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// The Safe's own keys Hyperliquid has listed at some point.
+#[cfg(feature = "write")]
+pub fn once_listed(state_dir: &Path, safe: Address) -> Vec<Address> {
+    own_keys(state_dir, safe)
+        .into_iter()
+        .filter(|(_, path)| path.with_file_name(LISTED_MARK).exists())
+        .map(|(a, _)| a)
+        .collect()
+}
+
 /// The signer config for the key of this Safe's that holds `address`: the keystore and the
 /// passphrase file beside it. Another Safe's key is never returned.
 pub fn signer_config(

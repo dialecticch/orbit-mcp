@@ -77,6 +77,7 @@ pub mod hl_agent;
 pub mod hl_exchange;
 /// DIA-3417: Orbit's own Hyperliquid key, kept apart from the operator.
 pub mod hl_key;
+#[cfg(feature = "write")]
 pub mod hl_key_life;
 /// DIA-3417: Hyperliquid orders and fills Orbit did not send.
 pub mod hl_monitor;

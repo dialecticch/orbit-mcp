@@ -2231,6 +2231,7 @@ impl Service {
             {
                 Some(
                     self.step_hl_key(&machine, cfg.safe)
+                        .await
                         .map_err(|why| {
                             McpError::invalid_params(
                                 format!(

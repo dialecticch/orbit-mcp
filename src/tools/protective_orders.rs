@@ -2032,13 +2032,19 @@ impl Service {
         // An executed signer removal stops Orbit here too.
         self.settle_signer_route(safe, &cfg).await;
         // DIA-3417: Orbit's separate Hyperliquid key, or the operator where it alone is registered
-        // (before 0.1.16). A list that can't be read leaves the choice to what exists here; the
-        // registration itself is checked before anything is placed.
-        let listed = crate::reads::hypercore::extra_agents(cfg.safe)
-            .await
-            .ok()
-            .map(|(agents, _)| agents);
-        let Some(identity) = self.hl_identity(&cfg, listed.as_deref()) else {
+        // (before 0.1.16). Only the list says which one acts: without it Orbit would guess, and a
+        // wrong guess reads as "not registered".
+        let Ok((listed, _)) = crate::reads::hypercore::extra_agents(cfg.safe).await else {
+            return Ok(Err(busy()));
+        };
+        let _ = crate::owner::hyperliquid_signer::observe_agents(
+            &self.settings().state_dir(),
+            safe,
+            cfg.safe,
+            &listed,
+            crate::reads::hypercore::now(),
+        );
+        let Some(identity) = self.hl_identity(&cfg, Some(&listed)) else {
             return Ok(Err(refuse(
                 "signer_not_registered",
                 "Orbit has no Hyperliquid key or operator wallet set up here, so it has nothing registered with Hyperliquid. Nothing was placed.",

@@ -15,8 +15,11 @@ as "nothing changed".
 - Each Safe has its own Hyperliquid key. Hyperliquid keeps a named key on one account only, so two Safes can no longer share one. A key made by an earlier 0.1.16 release candidate keeps working where Hyperliquid lists it.
 - Orbit says when its Hyperliquid key for a wallet is about to expire, has expired or is no longer listed, and the owner page offers "Replace key": one approval registers a new key and removes the old one. Nothing is replaced on its own.
 - For agents: `get_hyperliquid_signer_status` has `key_life` (`state`, `notice` for the owner, `note` for you) and `key_replacement`. `prepare_hyperliquid_signer` takes `replace: true`, only on the owner's word and with Orbit's wallet as the only wallet. When Orbit's last key has expired or is no longer listed, preparing Orbit's wallet names a new key without it.
-- A signer step in the permissions that names the operator, or an older key, is refused once the Safe has its own Hyperliquid key: running it would put back a wallet the owner replaced.
+- A signer step in the permissions runs only when it names the Safe's own current Hyperliquid key. One that names the operator, or an older key, is refused, and the status offers `prepare_hyperliquid_signer` instead.
+- Orbit remembers every Hyperliquid key it has seen listed, also beside the key itself, and never registers one again. `prepare_hyperliquid_signer` answers `signer_still_being_added` while a step that was just sent isn't listed yet: try again in a minute.
+- When Hyperliquid can't say which signer acts, stop-loss and take-profit calls answer `busy`, not `signer_not_registered`.
 - When a network connection isn't saved, the owner page gives the reason where Orbit has a plain sentence for it.
+- Saving a connection no longer fails at once when one on the list is busy. Orbit waits as long as that connection asks, within limits, and asks again. Every connection still has to pass the same checks.
 - Edit markets shows the markets of every venue the installed perps package declares.
 
 ## 0.1.16-rc.2 (2026-12-14)
