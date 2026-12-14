@@ -658,6 +658,18 @@ impl Service {
         let now_ms = crate::reads::hypercore::now();
         if let Some(listed) = listed {
             route::observe_agents(&state, machine, safe, listed, now_ms)?;
+            // One that works stays the one to name, also while a replacement waits for the owner:
+            // only the replacement's own approval switches keys.
+            let working = crate::hl_key::keys(&state, safe).into_iter().find(|key| {
+                matches!(
+                    crate::hl_key_life::key_life(*key, listed, true, None, now_ms),
+                    crate::hl_key_life::KeyLife::Working { .. }
+                        | crate::hl_key_life::KeyLife::ExpiringSoon { .. }
+                )
+            });
+            if let Some(key) = working {
+                return Ok(key);
+            }
         }
         let used = crate::hl_key::once_listed(&state, safe);
         let seen = route::load_seen(&state, machine);

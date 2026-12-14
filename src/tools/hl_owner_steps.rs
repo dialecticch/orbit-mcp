@@ -266,11 +266,9 @@ impl Service {
             crate::hl_monitor::start_over(&state, safe, machine, now_ms)
                 .map_err(|_| refused::UNWRITABLE)?;
         }
-        crate::hl_agent::LocalStop::for_safe(&state, safe)
-            .release()
-            .map_err(|_| refused::UNWRITABLE)?;
         // An earlier removal that ran is over too: its file would go on stopping the signer the
-        // owner wants back. What it removed stays recorded.
+        // owner wants back. What it removed stays recorded. Before the stop itself, so a failure
+        // leaves Orbit stopped and the owner can try again.
         use crate::owner::hyperliquid_signer as route;
         if let Some(removal) = route::load_removal(&state, machine)
             && removal.safe == safe
@@ -278,6 +276,9 @@ impl Service {
         {
             route::discard_removal(&state, machine).map_err(|_| refused::UNWRITABLE)?;
         }
+        crate::hl_agent::LocalStop::for_safe(&state, safe)
+            .release()
+            .map_err(|_| refused::UNWRITABLE)?;
         Ok(done::RESUMED)
     }
 

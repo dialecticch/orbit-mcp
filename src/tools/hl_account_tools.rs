@@ -2786,6 +2786,11 @@ mod acceptance_stale_owner_set {
                 second,
                 "asking twice makes one key"
             );
+            assert_eq!(
+                name(Some(&on)).unwrap(),
+                first,
+                "a waiting replacement changes nothing while the old key works"
+            );
         }
         let far = crate::reads::hypercore::now() + 86_400_000;
         let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
