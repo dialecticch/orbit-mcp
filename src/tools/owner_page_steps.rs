@@ -570,7 +570,7 @@ mod tests {
         )
         .unwrap();
         let text = safe_service_sentence(&set).unwrap();
-        assert!(text.contains("https://safe.example."), "{text}");
+        assert!(text.contains("Safe service at safe.example."), "{text}");
         assert!(!text.contains("k\""), "never the key: {text}");
         let remove =
             page_safe_service_change(&json!({"action": "remove", "revision": "r"})).unwrap();
@@ -582,7 +582,7 @@ mod tests {
         let pathy =
             safe_service_sentence(&json!({"origin": "http://safe.example:8080/api"})).unwrap();
         assert!(
-            pathy.contains("http://safe.example:8080 (not encrypted)") && !pathy.contains("/api"),
+            pathy.contains("at safe.example:8080 (not encrypted)") && !pathy.contains("/api"),
             "{pathy}"
         );
         assert_eq!(

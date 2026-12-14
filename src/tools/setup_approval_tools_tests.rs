@@ -1876,7 +1876,7 @@ async fn limits_naming_a_safe_not_created_yet_show_and_bind_its_connections() {
     let cx = crate::owner::LimitsTextCx::of(&ctx);
     let message = crate::owner::message_for_proposal_in(&p, Some(&cx)).unwrap();
     assert!(
-        message.contains("Connections on HyperEVM: https://rpc.hyper.invalid\n"),
+        message.contains("Connections on HyperEVM: a private address\n"),
         "{message}"
     );
     assert!(message.contains("connections_keccak: 0x"), "{message}");
@@ -1976,15 +1976,15 @@ async fn the_combined_approval_shows_the_new_networks_connections_and_binds_them
         let asked = svc.present_setup_approval(surface).await.unwrap();
         let message = asked["message_to_sign"].as_str().unwrap();
         assert!(
-            message.contains("\nConnections on HyperEVM: https://rpc.hyper.invalid\n"),
+            message.contains("\nConnections on HyperEVM: a private address\n"),
             "{message}"
         );
         assert!(!message.contains("secret-key-123"), "{message}");
         assert!(message.lines().count() <= sa::MAX_LINES);
         assert_eq!(
             asked["connections"]["shown"],
-            json!([{"network": "HyperEVM", "chain_id": 999, "addresses": ["https://rpc.hyper.invalid"],
-                    "line": "Connections on HyperEVM: https://rpc.hyper.invalid"}])
+            json!([{"network": "HyperEVM", "chain_id": 999, "addresses": ["a private address"],
+                    "line": "Connections on HyperEVM: a private address"}])
         );
         assert_eq!(asked["connections"]["not_shown"], json!([]));
         assert!(!asked.to_string().contains("secret-key-123"));

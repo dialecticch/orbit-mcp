@@ -6007,9 +6007,9 @@ async fn no_referrer(
     response
 }
 
-/// Every string of a JSON answer the owner page gets (except pure hex and payload fields) loses the
-/// exact secrets Orbit knows; an error answer's lose every endpoint besides. A payload carrying a
-/// secret refuses the answer instead of being rewritten. Pages, files and other bodies pass untouched.
+/// Every string of a JSON answer the owner page gets (except pure hex, payload fields and the texts
+/// the owner signs) loses the exact secrets Orbit knows; an error answer's lose every endpoint
+/// besides. A payload or signed text carrying a secret refuses the answer instead of being rewritten. Pages, files and other bodies pass untouched.
 async fn scrub_json_body(
     request: axum::extract::Request,
     next: axum::middleware::Next,
@@ -6044,9 +6044,9 @@ async fn scrub_json_body(
         } else {
             crate::redact::known_secrets
         };
-    // Every string but pure hex and payload fields, never re-serialized; a payload the owner signs is
-    // byte-identical, or the answer is refused.
-    let out = match crate::redact::scrub_answer_text(&text, scrub) {
+    // Every string but pure hex, payload fields and the texts the owner signs, never re-serialized;
+    // a payload or text the owner signs is byte-identical, or the answer is refused.
+    let out = match crate::redact::scrub_owner_answer_text(&text, scrub) {
         Ok(out) => out,
         Err(p) => {
             crate::redact::payload_secret_found(&p);
@@ -8563,5 +8563,84 @@ mod residence_link_page_tests {
         );
         assert_eq!(v["error"], crate::residence::owner_words(LINK));
         assert!(!v.to_string().contains("[endpoint]"), "{v}");
+    }
+}
+
+/// The page's answer scrub never rewrites a text the owner signs: kept byte for byte, or the
+/// answer is refused when it would carry a configured secret.
+#[cfg(test)]
+mod signed_text_scrub_tests {
+    use super::*;
+
+    async fn through_the_scrub(answer: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        use tower::ServiceExt as _;
+        let page = Router::new()
+            .route(
+                "/answer",
+                axum::routing::post(move || {
+                    let answer = answer.clone();
+                    async move { Json(answer) }
+                }),
+            )
+            .layer(axum::middleware::from_fn(scrub_json_body));
+        let resp = page
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/answer")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_signed_text_with_a_configured_secret_is_refused_not_rewritten() {
+        let configured = "https://page-scrub.invalid/v2/PAGESCRUBSECRET123456";
+        crate::redact::register_endpoint(configured, Some("your Base endpoint"));
+        let message = format!("The new list: primary {configured}");
+        let (status, v) = through_the_scrub(serde_json::json!({
+            "sentence": "fine",
+            "message_to_sign": message,
+            "signing_link": crate::signing_page::message_link(&message),
+            "confirm": "c",
+        }))
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+        assert!(v.get("message_to_sign").is_none(), "{v}");
+        assert!(!v.to_string().contains("PAGESCRUBSECRET"), "{v}");
+        assert!(v["error"].as_str().unwrap().contains("Safe app"), "{v}");
+    }
+
+    #[tokio::test]
+    async fn a_signed_text_without_a_secret_is_kept_byte_for_byte() {
+        // Configured without a path: the whole address is a known secret, its bare host is not.
+        crate::redact::register_endpoint("https://skeep.invalid", Some("your Base endpoint"));
+        let message = "The new list: primary skeep.invalid.".to_string();
+        let (status, v) = through_the_scrub(serde_json::json!({
+            "sentence": "Saved for https://skeep.invalid",
+            "message_to_sign": message,
+            "signing_link": crate::signing_page::message_link(&message),
+        }))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["message_to_sign"], message.as_str());
+        assert_eq!(
+            v["signing_link"],
+            crate::signing_page::message_link(&message).as_str()
+        );
+        assert!(
+            !v["sentence"]
+                .as_str()
+                .unwrap()
+                .contains("https://skeep.invalid"),
+            "{v}"
+        );
     }
 }

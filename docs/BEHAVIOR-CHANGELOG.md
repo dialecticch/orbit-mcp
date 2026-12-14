@@ -10,6 +10,10 @@ RC30 and then resumed at RC36; rc.31 through rc.35 are described in the release
 notes on their own tags, not here. Read an absence as "look at the tag", never
 as "nothing changed".
 
+## 0.1.16-rc.2 (unreleased)
+
+- Changing a network connection on the owner page no longer fails with a signature error when one of the connections is a plain web address. The text you confirm with your wallet now names each connection by its site name only (or "a private address" for one Orbit keeps hidden), so it never shows a full address.
+
 ## 0.1.16-rc.1 (2026-12-13)
 
 - A Hyperliquid money move (to or from a Hyperliquid venue, between spot and perp, or out to HyperEVM) is now sent only after Orbit's full test run of it. When that test run can't run just now, Orbit says it couldn't check the move, sends nothing, and the agent tries again a few minutes later. Before, such a move could still be sent without the checks on the venue it leaves and without the confirmation from Hyperliquid's ledger.

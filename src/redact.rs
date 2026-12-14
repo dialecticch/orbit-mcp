@@ -359,13 +359,24 @@ pub fn scrub_strings(
     v: &mut serde_json::Value,
     scrub: fn(&str) -> String,
 ) -> Result<(), PayloadCarriesSecret> {
-    walk(v, "answer", scrub)
+    walk(v, "answer", scrub, &[])
 }
+
+/// The fields of an owner-page answer the owner's wallet signs byte for byte (the question's text
+/// and its deactivation twin) and the link that carries the same text. Orbit verifies the text it
+/// builds itself, so a rewritten one could never be signed: the owner page's exit checks these like
+/// a payload and never rewrites them. With a known secret inside, the answer is withheld.
+pub const OWNER_SIGNED_TEXTS: &[&str] = &[
+    "message_to_sign",
+    "deactivation_message_to_sign",
+    "signing_link",
+];
 
 fn walk(
     v: &mut serde_json::Value,
     at: &str,
     scrub: fn(&str) -> String,
+    signed: &[&str],
 ) -> Result<(), PayloadCarriesSecret> {
     fn check(v: &serde_json::Value, at: &str) -> Result<(), PayloadCarriesSecret> {
         match v {
@@ -384,12 +395,16 @@ fn walk(
         serde_json::Value::String(s) if !is_pure_hex(s) => *s = scrub(s),
         serde_json::Value::Array(a) => {
             for x in a.iter_mut() {
-                walk(x, at, scrub)?;
+                walk(x, at, scrub, signed)?;
             }
         }
         serde_json::Value::Object(o) => {
             for (k, x) in o.iter_mut() {
-                walk(x, k, scrub)?;
+                if signed.contains(&k.as_str()) {
+                    check(x, k)?;
+                } else {
+                    walk(x, k, scrub, signed)?;
+                }
             }
         }
         _ => {}
@@ -405,11 +420,28 @@ pub fn scrub_answer_text(
     text: &str,
     scrub: fn(&str) -> String,
 ) -> Result<String, PayloadCarriesSecret> {
+    scrub_text_keeping(text, scrub, &[])
+}
+
+/// [`scrub_answer_text`] for an owner-page answer: the texts the owner signs
+/// ([`OWNER_SIGNED_TEXTS`]) are checked, never rewritten.
+pub fn scrub_owner_answer_text(
+    text: &str,
+    scrub: fn(&str) -> String,
+) -> Result<String, PayloadCarriesSecret> {
+    scrub_text_keeping(text, scrub, OWNER_SIGNED_TEXTS)
+}
+
+fn scrub_text_keeping(
+    text: &str,
+    scrub: fn(&str) -> String,
+    signed: &[&str],
+) -> Result<String, PayloadCarriesSecret> {
     let Ok(original) = serde_json::from_str::<serde_json::Value>(text) else {
         return Ok(scrub(text));
     };
     let mut scrubbed = original.clone();
-    scrub_strings(&mut scrubbed, scrub)?;
+    walk(&mut scrubbed, "answer", scrub, signed)?;
     if scrubbed == original {
         return Ok(text.to_string());
     }
@@ -714,6 +746,19 @@ fn shown_host(host: &str) -> bool {
     public_hosts().iter().any(|h| h.eq_ignore_ascii_case(host))
 }
 
+/// Whether a configured endpoint's host may be shown on its own (no scheme, port, path or query)
+/// in a text the owner reads or signs: exactly the hosts Layer 1 never remembers as secret
+/// (loopback, a measured public RPC, Orbit's own, or a name too short to be a credential). A
+/// private host (it can be the credential, or name a private node) or an IP address never is.
+pub fn host_shown_alone(host: &str) -> bool {
+    let ip = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .is_ok();
+    shown_host(host) || orbit_origin(host) || !(known::worth_keeping(host) || ip)
+}
+
 /// Orbit's own public origins, named in plain copy: the owner signing page and the curator feed.
 /// Never secrets.
 fn orbit_origin(host: &str) -> bool {
@@ -731,7 +776,12 @@ fn public_hosts() -> &'static [String] {
         crate::kit_chain::SUPPORTED
             .iter()
             .chain(crate::kit_chain::EXISTING_SAFE_NETWORKS.iter())
-            .filter_map(|c| c.public_rpc)
+            // Every entry of Orbit's own free list, its fallbacks included (`mainnet.base.org`).
+            .flat_map(|c| {
+                c.public_rpc
+                    .into_iter()
+                    .chain(crate::kit_chain::public_rpcs_for(c.key))
+            })
             // makinax's own public endpoints stay public hosts, so a config written before an Orbit
             // override still shows its host.
             .chain(
@@ -808,7 +858,7 @@ mod known {
             .is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
     }
 
-    fn worth_keeping(p: &str) -> bool {
+    pub(super) fn worth_keeping(p: &str) -> bool {
         p.chars().count() >= MIN_PIECE && !is_plain_word(p) && !is_public_datum(p)
     }
 
@@ -904,16 +954,8 @@ mod known {
             // own origins (the signing page, the curator feed) is remembered, labelled or not: a
             // self-hosted Safe service or RPC hostname never shows. The label only names it. An IP
             // address is a host however short (`10.77.0.5` names a private node).
-            let ip = |h: &str| {
-                h.trim_start_matches('[')
-                    .trim_end_matches(']')
-                    .parse::<std::net::IpAddr>()
-                    .is_ok()
-            };
             if let Some(h) = u.host_str()
-                && !super::shown_host(h)
-                && !super::orbit_origin(h)
-                && (worth_keeping(h) || ip(h))
+                && !super::host_shown_alone(h)
             {
                 // A private RPC host is remembered whole: it can be the
                 // credential (QuickNode with token auth off) or name a
@@ -1077,6 +1119,13 @@ mod tests {
     fn hyperevm_public_hosts_are_shown() {
         assert!(super::shown_host("hyperliquid-rpc.publicnode.com"));
         assert!(super::shown_host("rpc.hyperliquid.xyz"));
+        // A fallback of Orbit's own free list is as public as its primary.
+        assert!(super::shown_host("mainnet.base.org"));
+        assert!(super::host_shown_alone("mainnet.base.org"));
+        assert!(super::host_shown_alone("base.drpc.org"));
+        assert!(!super::host_shown_alone("my-own-node.example.com"));
+        assert!(!super::host_shown_alone("10.0.0.5"));
+        assert!(super::host_shown_alone("127.0.0.1"));
     }
 
     /// Text an agent may relay names no endpoint at all: a host can identify a private endpoint and
@@ -1439,6 +1488,45 @@ mod two_layer_tests {
             serde_json::json!({"tx_builder_json": {"note": format!("via {keyed}")}});
         assert!(super::scrub_strings(&mut lookalike, url).is_ok());
         assert!(!lookalike.to_string().contains(seg));
+    }
+
+    /// The owner page's signed texts are never rewritten: kept byte for byte when they carry no
+    /// known secret (the rest of the answer is still scrubbed), and the whole answer withheld when
+    /// one does. Other answers keep today's walk.
+    #[test]
+    fn owner_signed_texts_are_kept_or_the_answer_withheld() {
+        register_endpoint("http://sgn.invalid", Some("your Base endpoint"));
+        let configured = "http://sgn.invalid";
+        let clean = serde_json::json!({
+            "sentence": format!("via {configured}"),
+            "message_to_sign": "Orbit will change the network connections: primary sgn.invalid",
+            "signing_link": "https://orbit.dialectic.com/sign#v=1&kind=message&text=T3JiaXQ",
+        })
+        .to_string();
+        let out = super::scrub_owner_answer_text(&clean, super::known_secrets).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let before: serde_json::Value = serde_json::from_str(&clean).unwrap();
+        assert_eq!(v["message_to_sign"], before["message_to_sign"], "{out}");
+        assert_eq!(v["signing_link"], before["signing_link"], "{out}");
+        assert!(
+            !v["sentence"].as_str().unwrap().contains(configured),
+            "{out}"
+        );
+        for key in super::OWNER_SIGNED_TEXTS {
+            let leaky = serde_json::json!({
+                "sentence": "fine",
+                *key: format!("The new list: primary {configured}"),
+            })
+            .to_string();
+            assert_eq!(
+                super::scrub_owner_answer_text(&leaky, super::known_secrets),
+                Err(super::PayloadCarriesSecret((*key).to_string())),
+                "{key}"
+            );
+            // Elsewhere the same field is an ordinary string.
+            let out = super::scrub_answer_text(&leaky, super::known_secrets).unwrap();
+            assert!(!out.contains(configured), "{out}");
+        }
     }
 
     /// The log writer scrubs each event before it reaches the sink.

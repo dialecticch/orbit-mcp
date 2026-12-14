@@ -4,10 +4,11 @@
 //!   yet, when another network is already governed (a carry-over adding a network), or when its
 //!   Safe isn't created yet (named by its predicted address). A first setup's own existing Safe is
 //!   not one: no other network is guarded, and before any Safe there is no owner to ask.
-//! - What the owner reads: `Connections on <Network>: https://host, http://host:8545 (not
-//!   encrypted)`, addresses without paths, in order: the scheme, the host and a port that isn't the
-//!   scheme's default; never a path, query, fragment or user info, where keys live. A list with an
-//!   entry Orbit can't read is never shown nor approved by a signature.
+//! - What the owner reads: `Connections on <Network>: host, host:8545 (not encrypted)`, in order:
+//!   the host and a port that isn't the scheme's default; never a scheme, path, query, fragment or
+//!   user info, so an entry never equals a configured address and keys never show. A private host
+//!   (`redact::host_shown_alone`) reads [`PRIVATE_ADDRESS`]. A list with an entry Orbit can't read
+//!   is never shown nor approved by a signature.
 //! - What binds the exact lists: a digest over every shown network's full list. The plain limits
 //!   text carries it as `connections_keccak`; the combined setup approval binds it in its staged
 //!   question. A list changed after the owner was shown it no longer fits, so nothing is approved.
@@ -87,10 +88,16 @@ fn list_for(settings: &Settings, chain: &str) -> Option<(String, Vec<String>)> {
     (!urls.is_empty()).then(|| (found.0.clone(), urls))
 }
 
-/// One entry as the owner reads it: `scheme://host`, with the port only when it isn't the
-/// scheme's default. Never a path, a query, a fragment or user info (where keys live). Plain `http`
-/// or `ws` to a host other than this computer says `(not encrypted)`. `None`: Orbit can't read it,
-/// so it is never shown nor approved by a signature (no raw fallback).
+/// How a signed or shown text names a connection whose host Orbit keeps hidden (it can be the key,
+/// or name a private node).
+pub const PRIVATE_ADDRESS: &str = "a private address";
+
+/// One entry as the owner reads it: the host, with the port only when it isn't the scheme's
+/// default. Never the scheme (so it never equals a configured address, which the owner page would
+/// hide inside the text the owner signs), a path, a query, a fragment or user info (where keys
+/// live); a private host reads [`PRIVATE_ADDRESS`]. Plain `http` or `ws` to a host other than this
+/// computer says `(not encrypted)`. `None`: Orbit can't read it, so it is never shown nor approved
+/// by a signature (no raw fallback).
 pub fn address(raw: &str) -> Option<String> {
     let u = url::Url::parse(raw).ok()?;
     let plain = match u.scheme() {
@@ -117,7 +124,10 @@ pub fn address(raw: &str) -> Option<String> {
     } else {
         ""
     };
-    Some(format!("{}://{host}{port}{warning}", u.scheme()))
+    if !u.host_str().is_some_and(crate::redact::host_shown_alone) {
+        return Some(format!("{PRIVATE_ADDRESS}{warning}"));
+    }
+    Some(format!("{host}{port}{warning}"))
 }
 
 /// Every entry as the owner reads it, in order ([`address`]); `None` when any can't be read. The
@@ -137,8 +147,8 @@ pub fn split_readable(all: Vec<Shown>) -> (Vec<Shown>, Vec<Shown>) {
     all.into_iter().partition(readable)
 }
 
-/// The line the owner signs: `Connections on HyperEVM: https://rpc.example, http://other:8545
-/// (not encrypted)`. Only for a readable network ([`readable`]).
+/// The line the owner signs: `Connections on HyperEVM: rpc.example, other:8545 (not
+/// encrypted)`. Only for a readable network ([`readable`]).
 pub fn line(s: &Shown) -> String {
     format!(
         "Connections on {}: {}",

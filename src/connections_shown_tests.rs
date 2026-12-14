@@ -11,7 +11,7 @@ fn shown(chain_id: u64, urls: &[&str]) -> Shown {
 }
 
 #[test]
-fn addresses_show_scheme_host_and_port_never_a_key_a_path_or_user_info() {
+fn addresses_show_host_and_port_never_a_key_a_path_or_user_info() {
     let urls = [
         "https://user:pass@rpc.one.invalid:8545/v2/secret-key-123?token=abc#frag".to_string(),
         "wss://rpc.two.invalid:443/ws/another-secret".to_string(),
@@ -19,11 +19,7 @@ fn addresses_show_scheme_host_and_port_never_a_key_a_path_or_user_info() {
     ];
     assert_eq!(
         addresses(&urls).unwrap(),
-        vec![
-            "https://rpc.one.invalid:8545",
-            "wss://rpc.two.invalid",
-            "http://127.0.0.1:8545"
-        ]
+        vec!["rpc.one.invalid:8545", "rpc.two.invalid", "127.0.0.1:8545"]
     );
     let line = line(&Shown {
         urls: urls.to_vec(),
@@ -31,7 +27,7 @@ fn addresses_show_scheme_host_and_port_never_a_key_a_path_or_user_info() {
     });
     assert_eq!(
         line,
-        "Connections on HyperEVM: https://rpc.one.invalid:8545, wss://rpc.two.invalid, http://127.0.0.1:8545"
+        "Connections on HyperEVM: rpc.one.invalid:8545, rpc.two.invalid, 127.0.0.1:8545"
     );
     for secret in [
         "secret-key-123",
@@ -47,14 +43,15 @@ fn addresses_show_scheme_host_and_port_never_a_key_a_path_or_user_info() {
 }
 
 /// A swap to plain http, or to another port on the same host, reads differently in the text.
+/// No entry carries a scheme, so none can equal a configured address.
 #[test]
 fn a_scheme_or_port_change_reads_differently() {
     let https = address("https://rpc.invalid/key").unwrap();
     let http = address("http://rpc.invalid/key").unwrap();
     let port = address("https://rpc.invalid:8545/key").unwrap();
-    assert_eq!(https, "https://rpc.invalid");
-    assert_eq!(http, "http://rpc.invalid (not encrypted)");
-    assert_eq!(port, "https://rpc.invalid:8545");
+    assert_eq!(https, "rpc.invalid");
+    assert_eq!(http, "rpc.invalid (not encrypted)");
+    assert_eq!(port, "rpc.invalid:8545");
     assert_ne!(https, http);
     assert_ne!(https, port);
     // The scheme's default port is the same address.
@@ -66,11 +63,12 @@ fn a_scheme_or_port_change_reads_differently() {
 fn plain_connections_to_another_computer_say_not_encrypted() {
     assert_eq!(
         address("ws://rpc.invalid:8546").unwrap(),
-        "ws://rpc.invalid:8546 (not encrypted)"
+        "rpc.invalid:8546 (not encrypted)"
     );
+    // An IP address can name a private node: never shown.
     assert_eq!(
         address("http://10.0.0.5:8545").unwrap(),
-        "http://10.0.0.5:8545 (not encrypted)"
+        "a private address (not encrypted)"
     );
     for local in [
         "http://localhost:8545",
@@ -196,20 +194,56 @@ fn a_host_is_shown_whole_or_not_at_all() {
     assert_eq!(address(&lookalike), None);
     assert_eq!(addresses(&[lookalike]), None, "the list is unreadable");
     assert_eq!(
-        address("https://xn--bcher-kva.example/rpc").as_deref(),
-        Some("https://xn--bcher-kva.example")
+        address("https://xn--fa-hia.de/rpc").as_deref(),
+        Some("xn--fa-hia.de")
     );
+    // A host long enough to be a credential is never shown, cut or whole.
     let host = format!(
         "{}.example",
         "a".repeat(crate::owner_text::SIGNED_HOST_MAX - 8)
     );
     assert_eq!(host.len(), crate::owner_text::SIGNED_HOST_MAX);
     assert_eq!(
-        address(&format!("https://{host}/rpc")),
-        Some(format!("https://{host}"))
+        address(&format!("https://{host}/rpc")).as_deref(),
+        Some("a private address")
     );
     assert_eq!(
         address("https://[::1]:8545/").as_deref(),
-        Some("https://[::1]:8545")
+        Some("[::1]:8545")
     );
+}
+
+/// No shown address equals or contains a configured one: a path-less public address reads as its
+/// host, so the owner page's scrub has nothing to change in the text the owner signs.
+#[test]
+fn no_address_quotes_a_configured_one() {
+    let urls: Vec<String> = [
+        "https://base.drpc.org",
+        "https://base.drpc.org/",
+        "https://mainnet.base.org",
+        "http://127.0.0.1:8545",
+        "https://rpc.one.invalid:8545",
+        "wss://my-own-node.example.com",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let shown = addresses(&urls).unwrap();
+    assert_eq!(
+        shown,
+        vec![
+            "base.drpc.org",
+            "base.drpc.org",
+            "mainnet.base.org",
+            "127.0.0.1:8545",
+            "rpc.one.invalid:8545",
+            "a private address",
+        ]
+    );
+    for a in &shown {
+        assert!(!a.contains("://"), "{a}");
+        for u in &urls {
+            assert!(!a.contains(u.trim_end_matches('/')), "{a} quotes {u}");
+        }
+    }
 }

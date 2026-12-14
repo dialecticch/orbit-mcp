@@ -103,12 +103,12 @@ async fn a_matching_connection_is_adopted_from_mcp() {
         // the digests bind it exactly; the key never shows.
         assert!(!asked.to_string().contains("TESTKEY"), "{asked}");
         let message = asked["message_to_sign"].as_str().unwrap();
-        assert!(message.contains("primary http://127.0.0.1/…"), "{message}");
+        assert!(message.contains("primary 127.0.0.1/…"), "{message}");
         assert!(
             asked["owner_sentence"]
                 .as_str()
                 .unwrap()
-                .contains("The new list: primary http://127.0.0.1/…")
+                .contains("The new list: primary 127.0.0.1/…")
         );
         assert_eq!(saved(&svc), before);
         use alloy::signers::Signer as _;
@@ -159,7 +159,7 @@ async fn adding_a_fallback_needs_the_owners_signature_too() {
             asked["message_to_sign"]
                 .as_str()
                 .unwrap()
-                .contains("fallback 1 http://127.0.0.1/…")
+                .contains("fallback 1 127.0.0.1/…")
         );
         assert_eq!(
             svc.settings().rpc_urls["mainnet"].list(),

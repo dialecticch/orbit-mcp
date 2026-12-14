@@ -724,8 +724,10 @@ pub(crate) fn connection_change_needs_owner(before: &[String], after: &[String])
 }
 
 /// A connection list as the owner reads it: each entry's place (primary or
-/// fallback) and scheme://host[:port], with any path, query or fragment masked
-/// and any user info dropped, so no API key is ever shown.
+/// fallback) and its host alone, `/…` marking a port, path, query or fragment
+/// left out and user info dropped, so no API key is ever shown. A private host
+/// reads "a private address". No scheme, so an entry can never equal (or quote)
+/// a configured address: the owner page never has a reason to touch the text.
 pub(crate) fn readable_connections(list: &[String]) -> Vec<String> {
     list.iter()
         .enumerate()
@@ -747,6 +749,10 @@ fn masked_origin(raw: &str) -> String {
     let Some(host) = u.host_str() else {
         return "(an address Orbit could not read)".into();
     };
+    // A host that can be the key, or names a private node, never shows.
+    if !crate::redact::host_shown_alone(host) {
+        return crate::connections_shown::PRIVATE_ADDRESS.into();
+    }
     // Only the host; a port, path, query or fragment is masked, user info
     // dropped.
     let rest = if u.port().is_some()
@@ -758,7 +764,7 @@ fn masked_origin(raw: &str) -> String {
     } else {
         ""
     };
-    format!("{}://{host}{rest}", u.scheme())
+    format!("{host}{rest}")
 }
 
 fn list_digest(list: &[String]) -> String {
@@ -798,7 +804,7 @@ pub(crate) fn connection_change_ask(
     before: &[String],
     after: &[String],
 ) -> OwnerSignedStep {
-    // Each entry's place and scheme://host; path, query and anything after
+    // Each entry's place and host; port, path, query and anything after
     // them (where API keys live) masked. The digests still bind the exact lists.
     let readable = readable_connections(after);
     OwnerSignedStep {

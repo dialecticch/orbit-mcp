@@ -59,6 +59,15 @@ pub(crate) async fn signed_service_stub(
     dir: &std::path::Path,
     safes: &[(&str, Address, Vec<Address>)],
 ) -> (super::Service, rpc::Stub) {
+    signed_service_stub_and(dir, safes, &[]).await
+}
+
+/// [`signed_service_stub`] with `fallbacks` configured after the stand-in on Base.
+pub(crate) async fn signed_service_stub_and(
+    dir: &std::path::Path,
+    safes: &[(&str, Address, Vec<Address>)],
+    fallbacks: &[&str],
+) -> (super::Service, rpc::Stub) {
     let stub = rpc::state(16, 0x11);
     for (_, safe, owners) in safes {
         stub.lock()
@@ -75,8 +84,17 @@ position_index_db = "{db}"
 audit_log = "{audit}"
 
 [rpc_urls]
-base = "{url}"
+base = {list}
 "#,
+        list = if fallbacks.is_empty() {
+            format!("\"{url}\"")
+        } else {
+            let all: Vec<String> = std::iter::once(url.as_str())
+                .chain(fallbacks.iter().copied())
+                .map(|u| format!("\"{u}\""))
+                .collect();
+            format!("[{}]", all.join(", "))
+        },
         db = dir.join("t.db").display(),
         audit = dir.join("audit.jsonl").display(),
     );
@@ -102,6 +120,10 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
     settings.state_dir = Some(dir.to_path_buf());
     settings.owner.token_file = dir.join("owner-token");
     settings.config_path = Some(dir.join("config.toml"));
+    if !fallbacks.is_empty() {
+        // The owner page's connection editor reads and saves this file.
+        std::fs::write(dir.join("config.toml"), &toml).unwrap();
+    }
     (super::Service::new(settings).await.unwrap(), stub)
 }
 
@@ -580,8 +602,8 @@ fn any_change_to_a_safes_connections_needs_the_owner() {
     assert!(needs(&s(&["a", "b"]), &s(&["a"])));
 }
 
-/// The owner reads the new list (place and scheme://host); a path, query,
-/// fragment or user info, where keys live, never shows.
+/// The owner reads the new list (place and host); a path, query, fragment, port or user info,
+/// where keys live, never shows, and a private host (it can be the key) reads as a private address.
 #[test]
 fn the_signed_connection_list_is_readable_and_never_shows_a_key() {
     use super::owner_chat_steps::readable_connections as show;
@@ -589,21 +611,66 @@ fn the_signed_connection_list_is_readable_and_never_shows_a_key() {
         "https://base-mainnet.g.alchemy.com/v2/SECRETKEY".to_string(),
         "https://user:pw@rpc.example.org:8443/?apikey=SECRET2#x".to_string(),
         "https://mainnet.base.org".to_string(),
+        "https://base.drpc.org".to_string(),
+        "http://10.0.0.5:8545".to_string(),
         "not a url SECRET3".to_string(),
     ];
     let shown = show(&list);
     assert_eq!(
         shown,
         vec![
-            "primary https://base-mainnet.g.alchemy.com/…",
-            "fallback 1 https://rpc.example.org/…",
-            "fallback 2 https://mainnet.base.org",
-            "fallback 3 (an address Orbit could not read)",
+            "primary a private address",
+            "fallback 1 rpc.example.org/…",
+            "fallback 2 mainnet.base.org",
+            "fallback 3 base.drpc.org",
+            "fallback 4 a private address",
+            "fallback 5 (an address Orbit could not read)",
         ]
     );
     let all = shown.join(" ");
-    for secret in ["SECRET", "user", "pw", "8443"] {
+    for secret in ["SECRET", "user", "pw", "8443", "alchemy", "10.0.0.5"] {
         assert!(!all.contains(secret), "{all}");
+    }
+}
+
+/// The signed list never quotes a configured address: no entry equals or contains any input URL,
+/// and none carries a scheme, path or query, so the owner page's scrub never has a reason to
+/// touch the text the owner signs.
+#[test]
+fn the_signed_connection_list_never_quotes_a_configured_address() {
+    use super::owner_chat_steps::readable_connections as show;
+    let list: Vec<String> = [
+        "https://base.drpc.org",
+        "https://base.drpc.org/",
+        "https://mainnet.base.org",
+        "http://127.0.0.1:8545",
+        "http://localhost:8545/",
+        "wss://rpc.example.org",
+        "https://rpc.example.org:8443",
+        "https://base-rpc.publicnode.com/?x=1",
+        "https://my-own-node.example.com",
+        "https://[::1]:8545",
+        "https://rpc.example.org#frag",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let shown = show(&list);
+    for entry in &shown {
+        for url in &list {
+            assert_ne!(entry, url);
+            assert!(!entry.contains(url.as_str()), "{entry} quotes {url}");
+            assert!(
+                !entry.contains(url.trim_end_matches('/')),
+                "{entry} quotes {url}"
+            );
+        }
+        assert!(!entry.contains("://"), "{entry}");
+        assert!(!entry.contains('?') && !entry.contains('#'), "{entry}");
+        assert!(
+            !entry.trim_end_matches("/…").contains('/'),
+            "no path: {entry}"
+        );
     }
 }
 
@@ -1102,10 +1169,11 @@ async fn removing_the_safe_service_key_or_changing_its_origin_needs_the_owners_s
             .unwrap(),
     );
     assert_eq!(asked["status"], "needs_owner_signature", "{asked}");
-    // M2: the signed text names the new service's address, never the key.
+    // M2: the signed text names the new service's address (a host this long is kept hidden),
+    // never the key.
     let message = asked["message_to_sign"].as_str().unwrap();
     assert!(
-        message.contains("Safe service at https://safe.example.org."),
+        message.contains("Safe service at a private address."),
         "{message}"
     );
     assert!(!message.contains("k-2"), "{message}");
@@ -1590,4 +1658,112 @@ async fn connections_waiting_for_the_owner_are_asked_even_unchanged_from_chat() 
         .expect("the owner is asked");
     let v = serde_json::to_value(&asked).unwrap().to_string();
     assert!(v.contains("needs_owner_signature"), "{v}");
+}
+
+/// Staging, 0.1.16-rc.1: a connection configured without a path (`https://base.drpc.org`) was
+/// quoted whole in the text the owner signs, so the owner page's answer scrub rewrote it there
+/// while the signing link kept the real text, and the owner's signature never verified. Through
+/// the real page router: the text the page signs is the text the link carries and Orbit verifies,
+/// it quotes no configured address, and the owner's signature over it passes the gate.
+#[tokio::test]
+async fn a_path_less_connection_keeps_the_page_signed_text_intact() {
+    use base64::Engine as _;
+    let dir = tempfile::tempdir().unwrap();
+    let plain = "https://quiet.invalid";
+    let other = "https://other-quiet.invalid";
+    let (svc, _stub) = signed_service_stub_and(
+        dir.path(),
+        &[("north", NORTH, vec![owner().address()])],
+        &[plain, other],
+    )
+    .await;
+    // Registered at start, as on staging: the whole path-less address is a known secret.
+    assert_eq!(crate::redact::known_secrets(plain), "[endpoint]");
+    let port = crate::owner::spawn(crate::owner::Substrate::Orbit(svc.clone()), 0)
+        .await
+        .unwrap();
+    let token = std::fs::read_to_string(dir.path().join("owner-token")).unwrap();
+    let client = reqwest::Client::new();
+    let origin = format!("http://127.0.0.1:{port}");
+    let url = format!("{origin}/api/settings/rpcs");
+    let overview: serde_json::Value = client
+        .get(&url)
+        .bearer_auth(token.trim())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // The staging change: the third connection removed, the path-less one kept.
+    let request = serde_json::json!({
+        "chain": "base",
+        "endpoints": [{"retain_index": 0}, {"retain_index": 1}],
+        "revision": overview["revision"],
+    })
+    .to_string();
+    let q: serde_json::Value = client
+        .post(format!(
+            "{origin}{}",
+            crate::owner::owner_signed::BEGIN_ROUTE
+        ))
+        .bearer_auth(token.trim())
+        .json(&serde_json::json!({"path": "/api/settings/rpcs", "body": request}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let message = q["message_to_sign"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{q}"));
+    let link = q["signing_link"].as_str().expect("a signing link");
+    let encoded = link.split("text=").nth(1).expect("the text in the link");
+    let linked = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded)
+        .unwrap();
+    assert_eq!(
+        message,
+        String::from_utf8(linked).unwrap(),
+        "the page signs what the link carries"
+    );
+    assert!(message.contains("fallback 1 quiet.invalid"), "{message}");
+    assert!(!message.contains("[endpoint]"), "{message}");
+    for configured in [plain, other] {
+        assert!(
+            !message.contains(configured),
+            "{message} quotes {configured}"
+        );
+    }
+    // The owner's signature over that text passes the gate: what answers is the save itself,
+    // whose own check can't reach the made-up address here, never a signature refusal.
+    let sig = owner().sign_message(message.as_bytes()).await.unwrap();
+    let proof = serde_json::json!({
+        "confirm": q["confirm"],
+        "signature": format!("0x{}", hex::encode(sig.as_bytes())),
+    });
+    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(serde_json::to_vec(&proof).unwrap());
+    let saved = client
+        .post(&url)
+        .bearer_auth(token.trim())
+        .header("origin", &origin)
+        .header("content-type", "application/json")
+        .header("x-orbit-owner-signature", header)
+        .body(request)
+        .send()
+        .await
+        .unwrap();
+    let status = saved.status();
+    let answer: serde_json::Value = saved.json().await.unwrap_or_default();
+    assert_ne!(answer["code"], "owner_signature_invalid", "{answer}");
+    assert_eq!(status, 422, "the gate let the save run: {answer}");
+    assert!(
+        answer["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("RPC connection failed"),
+        "{answer}"
+    );
 }
