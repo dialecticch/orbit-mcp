@@ -2802,6 +2802,10 @@ mod acceptance_stale_owner_set {
                 second,
                 "asking twice makes one key"
             );
+            assert!(
+                in_place(None),
+                "a waiting replacement is not approved by an unrelated update"
+            );
             assert_eq!(
                 name(Some(&on)).unwrap(),
                 first,

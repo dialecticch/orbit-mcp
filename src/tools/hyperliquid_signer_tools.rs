@@ -669,7 +669,10 @@ impl Service {
         let seen = route::load_seen(&state, machine);
         // Only the list says whether a key that was listed before still works. Without it the step
         // could name one that is used up, and the owner would approve a step that does nothing.
-        if listed.is_none() && self.current_key_once_listed(machine, safe) {
+        if listed.is_none()
+            && let Some(key) = crate::hl_key::current(&state, safe)
+            && self.key_once_listed(machine, safe, &[key])
+        {
             return Err("Hyperliquid is busy right now".into());
         }
         let spent = crate::hl_key_life::spent_for_step(&used, listed, &seen, now_ms);
@@ -1628,7 +1631,8 @@ impl Service {
 
     /// The signer step stays out of new permissions and is not sent: the owner stopped, declined or
     /// is removing Orbit's signer. Skipping the market list afterwards needs no signature, so it
-    /// doesn't take the decline back.
+    /// doesn't take back a decline the Safe approved. It does cancel one the Safe never approved:
+    /// then the permissions still carry the step.
     pub(crate) fn signer_step_refused(&self, machine: &str, safe: Address) -> bool {
         let state = self.settings().state_dir();
         signer_step_held(
@@ -1636,7 +1640,9 @@ impl Service {
             crate::perp_markets::load(&state, safe)
                 .ok()
                 .flatten()
-                .is_some_and(|d| d.without_signer),
+                .is_some_and(|d| {
+                    d.without_signer && (!d.skipped || !self.live_signer_step(machine))
+                }),
             route::load_removal(&state, machine).is_some_and(|r| r.safe == safe),
         )
     }
@@ -1661,11 +1667,12 @@ impl Service {
         safe: Address,
         listed: Option<&[crate::reads::hypercore::ExtraAgent]>,
     ) -> bool {
+        let state = self.settings().state_dir();
         let Some(listed) = listed else {
-            return self.current_key_once_listed(machine, safe);
+            // Any of them: the current one can be a replacement that still waits for the owner.
+            return self.key_once_listed(machine, safe, &crate::hl_key::keys(&state, safe));
         };
         // A key whose expiry can't be read is registered: a step would name it again.
-        let state = self.settings().state_dir();
         let now_ms = crate::reads::hypercore::now();
         self.working_own_key(machine, safe, listed).is_some()
             || crate::hl_key::current(&state, safe).is_some_and(|key| {
@@ -1674,15 +1681,14 @@ impl Service {
             })
     }
 
-    /// Hyperliquid listed the Safe's current key before, and the owner hasn't removed it. Whether it
-    /// still works, only Hyperliquid's list says.
-    fn current_key_once_listed(&self, machine: &str, safe: Address) -> bool {
+    /// Hyperliquid listed one of these keys of the Safe before, and the owner hasn't removed it.
+    /// Whether it still works, only Hyperliquid's list says.
+    fn key_once_listed(&self, machine: &str, safe: Address, keys: &[Address]) -> bool {
         let state = self.settings().state_dir();
         let seen = route::load_seen(&state, machine);
-        crate::hl_key::current(&state, safe).is_some_and(|key| {
-            !seen.removed.contains_key(&key)
-                && (seen.agents.contains_key(&key)
-                    || crate::hl_key::once_listed(&state, safe).contains(&key))
+        let used = crate::hl_key::once_listed(&state, safe);
+        keys.iter().any(|key| {
+            !seen.removed.contains_key(key) && (seen.agents.contains_key(key) || used.contains(key))
         })
     }
 
