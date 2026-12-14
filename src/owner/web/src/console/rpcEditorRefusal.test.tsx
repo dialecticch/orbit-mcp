@@ -44,6 +44,25 @@ it('a cancelled wallet confirmation is left as it was: its answer carries no sen
  expect(flat(r)).toContain(LINE);expect(flat(r)).not.toContain('Confirm this with your wallet');
 });
 
+// A signature Orbit refused: its answer's text is one of Orbit's own owner sentences, so it is shown alone.
+it.each(['owner_signature_invalid','owner_signature_unreadable','confirmation_expired','confirmation_unknown','confirmation_changed','no_common_owner'])('a refused signature (%s) shows Orbit’s sentence alone',async code=>{
+ const words='That signature couldn’t be read. Nothing was changed. Try again.';
+ const r=await saveOnce(refused(403,{code,error:words}));
+ expect(flat(r)).toContain(words);expect(flat(r)).not.toContain(LINE);expect(flat(r)).not.toContain('Error:');expect(flat(r)).not.toContain(code);
+});
+
+it('any other code on a 403 keeps the page’s line',async()=>{
+ const r=await saveOnce(refused(403,{code:'something_else',error:'Open settings from this owner page before saving'}));
+ expect(flat(r)).toContain(LINE);expect(flat(r)).not.toContain('Open settings');
+ expect(flat(await saveOnce(refused(403,{error:'Open settings from this owner page before saving'})))).toContain(LINE);
+});
+
+it('a listed code counts only on a 403, and only with text',async()=>{
+ expect(flat(await saveOnce(refused(422,{code:'owner_signature_invalid',error:'bounded regular file'})))).toContain(LINE);
+ expect(flat(await saveOnce(refused(403,{code:'owner_signature_invalid',error:'  '})))).toContain(LINE);
+ expect(flat(await saveOnce(refused(403,{code:'owner_signature_invalid',error:{a:1}})))).toContain(LINE);
+});
+
 it('a sentence is taken only from a refused save, and only when it is text',async()=>{
  expect(flat(await saveOnce(refused(500,{error:'x',sentence:'Something else entirely.'})))).toContain(LINE);
  expect(flat(await saveOnce(refused(422,{error:'x',sentence:{text:'no'}})))).toContain(LINE);

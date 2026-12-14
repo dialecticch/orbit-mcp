@@ -21,10 +21,15 @@ export function endpointStatus(row:{active_endpoints:string[];reachable:boolean|
  return row.reachable===true?`Connected · ${count}`:`Not checked yet · ${count}`;
 }
 const SAVE_FAILED='Couldn’t save these endpoints.';
+/** A signature Orbit refused: for these its answer's text is one of Orbit's own owner sentences. */
+const REFUSED_SIGNATURE=new Set(['owner_signature_invalid','owner_signature_unreadable','confirmation_expired','confirmation_unknown','confirmation_changed','no_common_owner']);
+const text=(v:unknown):string|null=>typeof v==='string'&&v.trim()?v:null;
 /** Orbit's own sentence for a refused save, when its answer carries one; every other failure keeps the page's line. */
 function refusalSentence(e:unknown):string|null {
- const {status,body}=(e??{}) as {status?:number;body?:{sentence?:unknown}};
- return status===422&&typeof body?.sentence==='string'&&body.sentence.trim()?body.sentence:null;
+ const {status,body}=(e??{}) as {status?:number;body?:{sentence?:unknown;code?:unknown;error?:unknown}};
+ if(status===422)return text(body?.sentence);
+ if(status===403&&typeof body?.code==='string'&&REFUSED_SIGNATURE.has(body.code))return text(body.error);
+ return null;
 }
 export function RpcEditor({row,revision,onSaved,notice,changedOutside}: {row:RpcSettingsRow;revision:string;onSaved:(notice?:string)=>void;notice?:string;changedOutside?:string}) {
  const [editing,setEditing]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState<string|null>(null);
