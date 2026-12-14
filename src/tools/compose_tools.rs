@@ -102,6 +102,10 @@ fn composition_sources(
         default_ref,
     )?;
     if let Some(retained) = retained_ref {
+        let (old_name, new_name) = crate::perp_markets::MOVED_SOURCE;
+        // What the selected packages bring, before any kept pin joins it.
+        let selected_old = sources.contains_key(old_name);
+        let selected_new = sources.get(new_name).cloned();
         // A stored field without `@` is a bare SHA from a single-source composition.
         let legacy;
         let retained = if retained.contains('@') {
@@ -116,6 +120,29 @@ fn composition_sources(
             if !crate::compose::source_is_allowlisted(&source) {
                 return Err(format!(
                     "Retained root source `{source}` is not allowlisted"
+                ));
+            }
+            // The Hyperliquid repository has a new name, so its two names are one source. A live
+            // root composed under the old name moves to the selected package's pin under the new
+            // one. That direction only, and only between two reviewed refs: keeping both would put
+            // the same instructions in the new root twice.
+            if source == old_name
+                && let Some(selected) = &selected_new
+            {
+                if selected_old
+                    || !crate::perp_markets::is_reviewed_source(&format!("{source}@{}", pin.sha))
+                    || !crate::perp_markets::is_reviewed_source(&format!("{new_name}@{selected}"))
+                {
+                    return Err(format!(
+                        "Retained root source `{source}` at {} cannot move to `{new_name}` at {selected}; review an explicit source migration",
+                        pin.sha
+                    ));
+                }
+                continue;
+            }
+            if source == new_name && selected_old {
+                return Err(format!(
+                    "Retained root source `{source}` cannot move back to `{old_name}`; select a package published from `{source}`"
                 ));
             }
             if let Some(selected) = sources.get(&source) {
@@ -4212,6 +4239,77 @@ mod checkout_effect_tests {
             "c".repeat(40)
         );
         assert!(composition_sources(&selected, &default, revision, Some(&unreviewed)).is_err());
+    }
+
+    /// The reviewed Hyperliquid repository has a new name. Every reviewed ref under the old name
+    /// moves to a package published under the new one, and the new root records only the new name.
+    /// Nothing moves back, and an unreviewed ref on either side refuses.
+    #[test]
+    fn a_retained_hyperliquid_source_moves_to_its_new_name_and_never_back() {
+        let default = crate::compose::default_source();
+        let revision = crate::compose::REVIEWED_INTEGRATIONS_REF;
+        let (old_name, new_name) = crate::perp_markets::MOVED_SOURCE;
+        let new = crate::perp_markets::SIGNER_STEP_SOURCES[0];
+        let new_sha = new
+            .strip_prefix(new_name)
+            .unwrap()
+            .strip_prefix('@')
+            .unwrap();
+        let with_source = |source: String| {
+            let mut perps = starter();
+            perps.package_id = crate::perp_markets::PACKAGE.into();
+            perps.manifest.package_id = crate::perp_markets::PACKAGE.into();
+            perps.manifest.metadata.integrations_ref = Some(source);
+            vec![perps]
+        };
+        let retained = |source: &str| format!("{default}@{revision}+{source}");
+        let moved = with_source(new.into());
+        let old_refs: Vec<&str> = crate::perp_markets::REVIEWED_SOURCES
+            .into_iter()
+            .chain(crate::perp_markets::SPOT_SALE_SOURCES)
+            .chain(crate::perp_markets::DEX_MARGIN_SOURCES)
+            .filter(|s| s.starts_with(old_name))
+            .collect();
+        assert_eq!(old_refs.len(), 6);
+        for old in old_refs {
+            let sources =
+                composition_sources(&moved, &default, revision, Some(&retained(old))).unwrap();
+            assert_eq!(
+                sources,
+                BTreeMap::from([
+                    (default.clone(), revision.to_string()),
+                    (new_name.to_string(), new_sha.to_string()),
+                ]),
+                "{old}"
+            );
+        }
+        // An unreviewed ref, kept or selected.
+        let unreviewed = "c".repeat(40);
+        for (selected, kept) in [
+            (moved.clone(), format!("{old_name}@{unreviewed}")),
+            (
+                with_source(format!("{new_name}@{unreviewed}")),
+                crate::perp_markets::DEX_MARGIN_SOURCES[0].to_string(),
+            ),
+        ] {
+            assert!(
+                composition_sources(&selected, &default, revision, Some(&retained(&kept))).is_err(),
+                "{kept}"
+            );
+        }
+        // Back to the old name.
+        let back = with_source(crate::perp_markets::DEX_MARGIN_SOURCES[0].into());
+        let err = composition_sources(&back, &default, revision, Some(&retained(new))).unwrap_err();
+        assert!(err.contains("cannot move back"), "{err}");
+        // With nothing selected, a kept root stays on the name it was composed under.
+        let kept = composition_sources(
+            &[],
+            &default,
+            revision,
+            Some(&retained(crate::perp_markets::DEX_MARGIN_SOURCES[0])),
+        )
+        .unwrap();
+        assert!(kept.contains_key(old_name) && !kept.contains_key(new_name));
     }
 
     #[test]

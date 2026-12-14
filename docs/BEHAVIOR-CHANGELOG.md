@@ -21,6 +21,7 @@ as "nothing changed".
 - When a network connection isn't saved, the owner page gives the reason where Orbit has a plain sentence for it.
 - Saving a connection no longer fails at once when one on the list is busy. Orbit waits as long as that connection asks, within limits, and asks again. Every connection still has to pass the same checks.
 - Edit markets shows the markets of every venue the installed perps package declares.
+- The reviewed Hyperliquid source has a new repository name, and Orbit treats both names as one source. Updating to a package published under the new name moves a Safe's permissions to it in one approval; nothing moves back. Instructions that change are still listed for the owner to confirm.
 
 ## 0.1.16-rc.2 (2026-12-14)
 

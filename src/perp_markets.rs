@@ -40,11 +40,13 @@ pub const REVIEWED_SOURCES: [&str; 3] = [
     // 8-decimal USDC units. 46beab2 stays so installed packages keep working.
     "Meph1587/hypercore-integrations@d5da29b5ae72ed621e64cf6ec7f2cf6c4a39df68",
 ];
-/// Reviewed sources whose tree adds the operator-signer prototype
+/// Reviewed sources whose tree adds the signer prototype
 /// (`blueprints-x/hyperliquid/agent.yaml`, `instructions-x/hyperliquid-signer.yaml`,
-/// no input slots). Empty until that template commit is reviewed and pinned;
-/// until then no package can declare the step.
-pub const SIGNER_STEP_SOURCES: [&str; 0] = [];
+/// no input slots). Its wallet is `${config.hyperliquid_signer_address}`, Orbit's
+/// separate Hyperliquid key, never the operator. `57fa418..4018d7c` adds these two
+/// files and changes nothing else.
+pub const SIGNER_STEP_SOURCES: [&str; 1] =
+    ["dialecticch/hypercore-integrations@4018d7cf092c7604b162fc218585586c13e40d40"];
 /// A stand-in source the unit tests use for a manifest that declares the step.
 #[cfg(test)]
 pub const TEST_SIGNER_STEP_SOURCE: &str =
@@ -185,8 +187,11 @@ pub fn is_spot_buy_source(source: &str) -> bool {
 /// a spot-sale, spot-buy and reviewed template source. The earlier refs stay
 /// reviewed: an owner who does not take HIP-3 keeps the helper-built cash
 /// actions (the transition, §4).
-pub const DEX_MARGIN_SOURCES: [&str; 1] =
-    ["Meph1587/hypercore-integrations@57fa41842bf21c450c84546522b8f6f1c3fb31df"];
+/// `4018d7c` carries the same instruction and adds only the signer step.
+pub const DEX_MARGIN_SOURCES: [&str; 2] = [
+    "Meph1587/hypercore-integrations@57fa41842bf21c450c84546522b8f6f1c3fb31df",
+    "dialecticch/hypercore-integrations@4018d7cf092c7604b162fc218585586c13e40d40",
+];
 
 /// Does this source carry the reviewed dex-margin instruction? Exact match.
 pub fn is_dex_margin_source(source: &str) -> bool {
@@ -269,6 +274,12 @@ pub fn core_hype_step(top_up: Option<&str>) -> String {
         None => "Ask the owner to send HYPE to the Safe's address on Hyperliquid spot".into(),
     }
 }
+
+/// The reviewed Hyperliquid repository's earlier name and its current one.
+pub const MOVED_SOURCE: (&str, &str) = (
+    "Meph1587/hypercore-integrations",
+    "dialecticch/hypercore-integrations",
+);
 
 /// Is this a reviewed Hyperliquid template source (with or without the
 /// signer prototype, the spot sale or the spot buy)?

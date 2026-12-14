@@ -2364,12 +2364,15 @@ mod tests {
         assert!(summary.starts_with("Hyperliquid is busy right now"));
     }
 
-    /// DIA-3417: a package's signer step names `${config.operator_address}`, which would make the
-    /// operator the Safe's Hyperliquid agent. No reviewed source may carry it until the step names
-    /// Orbit's separate Hyperliquid key instead.
+    /// The one reviewed source with a signer step names Orbit's separate Hyperliquid key
+    /// (`${config.hyperliquid_signer_address}`). Adding another here means reading its instruction
+    /// first: one that names `${config.operator_address}` would register the operator.
     #[test]
-    fn no_package_step_can_register_the_operator() {
-        assert!(crate::perp_markets::SIGNER_STEP_SOURCES.is_empty());
+    fn only_the_reviewed_signer_step_source_is_accepted() {
+        assert_eq!(
+            crate::perp_markets::SIGNER_STEP_SOURCES,
+            ["dialecticch/hypercore-integrations@4018d7cf092c7604b162fc218585586c13e40d40"]
+        );
     }
 
     /// DIA-3417: Orbit's wallet, however it is named, becomes its separate Hyperliquid key; the
