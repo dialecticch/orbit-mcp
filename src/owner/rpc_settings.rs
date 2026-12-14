@@ -263,7 +263,47 @@ fn validated_url(s: &str) -> Result<reqwest::Url> {
     Ok(u)
 }
 
-async fn probe(client: &reqwest::Client, endpoint: &str, expected: u64) -> Result<()> {
+/// The connection's chain id must be this network's. One that asks Orbit to slow down is waited
+/// out and asked again, as the later checks do ([`crate::onboard::reference_reads::Tuning`]), so a
+/// saved connection that is busy for a moment doesn't stop the owner from changing the list. Past
+/// the tries or the time, it is refused as busy; nothing is ever saved unchecked.
+async fn probe(
+    client: &reqwest::Client,
+    endpoint: &str,
+    expected: u64,
+    tuning: crate::onboard::reference_reads::Tuning,
+) -> Result<()> {
+    const BUSY: &str =
+        crate::onboard::reference_rpc::AdoptionRefusal::CandidateRateLimited.sentence();
+    let deadline = tokio::time::Instant::now() + tuning.budget;
+    let mut tries = 0;
+    loop {
+        let asked = tokio::time::timeout_at(deadline, probe_once(client, endpoint, expected));
+        let wait = match asked.await {
+            Ok(Ok(Probed::Matches)) => return Ok(()),
+            Ok(Ok(Probed::Busy(wait))) => wait.unwrap_or(tuning.backoff),
+            Ok(Err(why)) => return Err(why),
+            // Out of time after a "slow down" is still a busy connection.
+            Err(_) if tries > 0 => return Err(BUSY),
+            Err(_) => return Err("RPC connection failed; nothing was saved"),
+        };
+        tries += 1;
+        if tries > tuning.retries
+            || wait >= deadline.saturating_duration_since(tokio::time::Instant::now())
+        {
+            return Err(BUSY);
+        }
+        tokio::time::sleep(wait).await;
+    }
+}
+
+enum Probed {
+    Matches,
+    /// It asked Orbit to slow down, with the wait it named, if any.
+    Busy(Option<std::time::Duration>),
+}
+
+async fn probe_once(client: &reqwest::Client, endpoint: &str, expected: u64) -> Result<Probed> {
     let url = validated_url(endpoint)?;
     crate::chain::pacing::wait_turn(endpoint).await;
     let mut response = client
@@ -272,6 +312,11 @@ async fn probe(client: &reqwest::Client, endpoint: &str, expected: u64) -> Resul
         .send()
         .await
         .map_err(|_| "RPC connection failed; nothing was saved")?;
+    let wait = crate::onboard::reference_reads::provider_wait(response.headers());
+    if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        crate::chain::pacing::note_rate_limited(endpoint, wait);
+        return Ok(Probed::Busy(wait));
+    }
     if !response.status().is_success() {
         return Err("RPC returned an HTTP error or redirect; nothing was saved");
     }
@@ -288,6 +333,12 @@ async fn probe(client: &reqwest::Client, endpoint: &str, expected: u64) -> Resul
     }
     let v: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|_| "RPC returned an invalid response")?;
+    if v.get("error")
+        .is_some_and(|e| crate::onboard::reference_reads::is_rate_limit("eth_chainId", e))
+    {
+        crate::chain::pacing::note_rate_limited(endpoint, wait);
+        return Ok(Probed::Busy(wait));
+    }
     if v["jsonrpc"] != "2.0" || v["id"] != 1 || v.get("error").is_some() {
         return Err("RPC chain identity could not be verified");
     }
@@ -298,7 +349,7 @@ async fn probe(client: &reqwest::Client, endpoint: &str, expected: u64) -> Resul
     if id != Some(expected) {
         return Err("RPC chain ID does not match the selected network; nothing was saved");
     }
-    Ok(())
+    Ok(Probed::Matches)
 }
 
 fn replacement(raw: &str, chain: &str, endpoints: &[String]) -> Result<String> {
@@ -462,15 +513,16 @@ pub async fn save(settings: &Settings, edit: RpcEdit) -> Result<RpcSaved> {
         .timeout(std::time::Duration::from_secs(8))
         .build()
         .map_err(|_| "Could not initialize RPC validation")?;
+    let tuning = crate::onboard::reference_reads::Tuning::from_fork(&settings.fork);
     for endpoint in &endpoints {
-        probe(&client, endpoint, expected).await?;
+        probe(&client, endpoint, expected, tuning).await?;
     }
     // The same reference check the agent's route runs.
     crate::onboard::reference_rpc::check_adoption_tuned(
         &endpoints,
         &edit.chain,
         &crate::onboard::reference_rpc::safes_on_chain(settings, &edit.chain),
-        crate::onboard::reference_reads::Tuning::from_fork(&settings.fork),
+        tuning,
     )
     .await
     .map_err(|r| r.sentence())?;
@@ -726,6 +778,77 @@ mod tests {
         let mut reloaded: Settings = toml::from_str(&raw).unwrap();
         reloaded.config_path = Some(settings.config_path());
         assert!(!overview(&reloaded, &|_| None).unwrap().rows[0].activation_pending);
+    }
+
+    /// Serves `answers` in order, one connection each, and the last one from then on.
+    async fn answers(
+        list: Vec<(&'static str, &'static str)>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/k", server.local_addr().unwrap());
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = server.accept().await {
+                let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (status, body) = list[n.min(list.len() - 1)];
+                let mut request = String::new();
+                while !request.contains("eth_chainId") {
+                    let mut chunk = [0u8; 2048];
+                    let read = stream.read(&mut chunk).await.unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    request.push_str(&String::from_utf8_lossy(&chunk[..read]));
+                }
+                let _ = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        (url, asked)
+    }
+
+    /// A connection that says "slow down" for a moment is asked again; one that keeps saying it is
+    /// refused with the owner's sentence; one on another network is refused however often it was
+    /// busy first.
+    #[tokio::test]
+    async fn a_busy_connection_is_asked_again_and_still_has_to_pass() {
+        const BUSY: (&str, &str) = ("429 Too Many Requests", "");
+        const BUSY_BODY: (&str, &str) = (
+            "200 OK",
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"slow down"}}"#,
+        );
+        const BASE: (&str, &str) = ("200 OK", r#"{"jsonrpc":"2.0","id":1,"result":"0x2105"}"#);
+        const OTHER: (&str, &str) = ("200 OK", r#"{"jsonrpc":"2.0","id":1,"result":"0x1"}"#);
+        let quick = crate::onboard::reference_reads::Tuning {
+            retries: 3,
+            backoff: std::time::Duration::from_millis(5),
+            budget: std::time::Duration::from_secs(60),
+        };
+        let client = reqwest::Client::new();
+        let (url, asked) = answers(vec![BUSY, BUSY_BODY, BASE]).await;
+        assert_eq!(probe(&client, &url, 8453, quick).await, Ok(()));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        let (url, asked) = answers(vec![BUSY]).await;
+        let refused = probe(&client, &url, 8453, quick).await.unwrap_err();
+        assert_eq!(
+            owner_sentence(refused),
+            Some(crate::onboard::reference_rpc::AdoptionRefusal::CandidateRateLimited.sentence())
+        );
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 4);
+
+        let (url, _) = answers(vec![BUSY, OTHER]).await;
+        let refused = probe(&client, &url, 8453, quick).await.unwrap_err();
+        assert!(refused.contains("chain ID does not match"), "{refused}");
     }
 
     #[tokio::test]

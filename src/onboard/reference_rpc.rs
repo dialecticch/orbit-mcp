@@ -321,7 +321,7 @@ pub enum AdoptionRefusal {
 }
 
 impl AdoptionRefusal {
-    pub fn sentence(self) -> &'static str {
+    pub const fn sentence(self) -> &'static str {
         match self {
             AdoptionRefusal::CandidateUnreadable => {
                 "The new network connection did not answer Orbit's checks, so it was not saved. \
