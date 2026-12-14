@@ -465,9 +465,10 @@ impl Service {
             .as_ref()
             .and_then(|m| m.chain_section(999))
             .and_then(|s| s.hyperliquid.clone());
-        let snapshot = crate::perp_markets::fetch_in(&args.dex, declared.as_ref())
-            .await
-            .map_err(error)?;
+        let (snapshot, declared_dexes) =
+            crate::perp_markets::fetch_in_with_dexes(&args.dex, declared.as_ref())
+                .await
+                .map_err(error)?;
         let query = args.query.trim().to_ascii_lowercase();
         let rows: Vec<Value> = snapshot
             .candidates
@@ -487,6 +488,9 @@ impl Service {
             .collect();
         Ok(CallToolResult::success(vec![Content::text(json_pretty(
             &json!({"environment":"mainnet","dex":args.dex,"metadata_snapshot_digest":snapshot.digest,
+                // The other dexes the installed package declares, by name; null when one of them
+                // can't be named, so a reader stops instead of assuming there are none.
+                "declared_dexes":declared_dexes,
                 "template_source": source.label(),"markets":rows}),
         ))]))
     }

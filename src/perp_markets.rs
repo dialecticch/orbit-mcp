@@ -639,6 +639,15 @@ pub async fn fetch_in(
     dex: &str,
     declared: Option<&crate::packages::HyperliquidBlock>,
 ) -> Result<Snapshot> {
+    Ok(fetch_in_with_dexes(dex, declared).await?.0)
+}
+
+/// [`fetch_in`], plus the names of the other dexes the package declares, read from the same
+/// `perpDexs` answer (see [`declared_dexes`]).
+pub async fn fetch_in_with_dexes(
+    dex: &str,
+    declared: Option<&crate::packages::HyperliquidBlock>,
+) -> Result<(Snapshot, Option<Vec<String>>)> {
     check_dex_name(dex)?;
     let client = client()?;
     let (ds, meta, spot) = tokio::try_join!(
@@ -646,7 +655,23 @@ pub async fn fetch_in(
         info(&client, json!({"type":"meta","dex":dex})),
         info(&client, json!({"type":"spotMeta"}))
     )?;
-    parse_snapshot_declared(dex, &ds, &meta, &spot, declared)
+    let snapshot = parse_snapshot_declared(dex, &ds, &meta, &spot, declared)?;
+    Ok((snapshot, declared_dexes(&ds, declared)))
+}
+
+/// The names of the dexes the package declares besides the default one, in declared order.
+/// Empty when it declares none, or when no package is given. `None` when a declared dex is
+/// not in the exchange's list: a caller must treat that as unreadable, never as "none".
+pub fn declared_dexes(
+    dexs: &Value,
+    declared: Option<&crate::packages::HyperliquidBlock>,
+) -> Option<Vec<String>> {
+    let Some(block) = declared else {
+        return Some(Vec::new());
+    };
+    declared_dex_names(dexs, block)
+        .ok()
+        .map(|names| names.into_iter().map(|(_, name)| name).collect())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1771,5 +1796,48 @@ mod cancel_slot_tests {
         }
         assert!(check("hyperliquid", "place_limit_order", Some("7")).is_ok());
         assert!(check("other", "cancel_order", Some("7")).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod declared_dexes_tests {
+    use super::*;
+    use crate::packages::{HyperliquidBlock, HyperliquidDex};
+
+    fn block(indices: &[u32]) -> HyperliquidBlock {
+        HyperliquidBlock {
+            dexes: indices
+                .iter()
+                .map(|&dex| HyperliquidDex {
+                    dex,
+                    name: "never read".into(),
+                    collateral_token: 0,
+                    margin_position: (dex != 0).then(|| format!("margin-{dex}")),
+                })
+                .collect(),
+            markets: vec![],
+        }
+    }
+
+    #[test]
+    fn the_declared_dexes_are_named_from_the_exchange_without_the_default_one() {
+        let dexs = json!([null, {"name":"xyz"}, {"name":"abc"}]);
+        assert_eq!(
+            declared_dexes(&dexs, Some(&block(&[0, 2, 1]))),
+            Some(vec!["xyz".to_string(), "abc".to_string()])
+        );
+    }
+
+    #[test]
+    fn no_package_or_no_other_dex_is_an_empty_list() {
+        let dexs = json!([null, {"name":"xyz"}]);
+        assert_eq!(declared_dexes(&dexs, None), Some(vec![]));
+        assert_eq!(declared_dexes(&dexs, Some(&block(&[0]))), Some(vec![]));
+    }
+
+    #[test]
+    fn a_declared_dex_the_exchange_does_not_list_is_unreadable_not_empty() {
+        let dexs = json!([null, {"name":"xyz"}]);
+        assert_eq!(declared_dexes(&dexs, Some(&block(&[0, 1, 2]))), None);
     }
 }
