@@ -925,6 +925,12 @@ mod known {
         let mut pieces: Vec<String> = Vec::new();
         let mut host_label = None;
         let Ok(u) = url::Url::parse(raw) else {
+            // Nothing after the scheme (`https://`): no address at all, and part of every link, so
+            // remembering it would withhold or garble each one.
+            let rest = raw.split_once("://").map_or("", |(_, rest)| rest);
+            if !rest.chars().any(char::is_alphanumeric) {
+                return;
+            }
             // Not parseable (a network scheme, then garbage): the whole
             // string is all there is to remember.
             let mut k = KNOWN.write().unwrap_or_else(|e| e.into_inner());
@@ -1407,6 +1413,22 @@ mod two_layer_tests {
         register_endpoint("http://127.0.0.1:8545", None);
         let text = "ethereum and base-mainnet at http://127.0.0.1:8545";
         assert_eq!(super::known_secrets(text), text);
+    }
+
+    /// An address with nothing after its scheme names nothing. Remembered, it would be part of every
+    /// link, and the owner page would refuse every text its owner is asked to sign. An address that
+    /// doesn't parse but does say something is still a secret.
+    #[test]
+    fn an_address_with_nothing_after_its_scheme_is_not_a_secret() {
+        for empty in ["https://", "HTTP://", " wss:// ", "https:///", "ftp://:"] {
+            register_endpoint(empty, Some("your Base endpoint"));
+        }
+        for link in ["https://a.example/x", "http://a.example", "wss://a.example"] {
+            assert_eq!(super::known_secrets(link), link);
+            assert!(!super::known::contains(link), "{link}");
+        }
+        register_endpoint("https://?half-typed-key-0123456789", None);
+        assert!(super::known::contains("https://?half-typed-key-0123456789"));
     }
 
     /// Integrity by structure: every string is scrubbed, including error text inside generic

@@ -14,6 +14,7 @@ as "nothing changed".
 
 - Changing a network connection on the owner page no longer fails with a signature error when one of the connections is a plain web address. The text you confirm with your wallet now names each connection by its site name only (for one Orbit keeps hidden, "a private address" and the provider's name), says which connections are new and which are unchanged, and says when a connection is not encrypted. Changing the Safe service says the same: whether it is new or the one you already use.
 - A request to approve something with your wallet that was shown before this update must be approved again after it: the text you sign has changed.
+- Entering a connection address with nothing after `https://` no longer stops the owner page from showing the texts you sign with your wallet until Orbit restarts.
 
 ## 0.1.16-rc.1 (2026-12-13)
 
