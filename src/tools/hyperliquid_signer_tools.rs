@@ -1498,6 +1498,34 @@ impl Service {
         {
             let _ = crate::hl_agent::LocalStop::for_safe(&state_dir, cfg.safe).engage();
         }
+        // A step naming a key Hyperliquid already lists has nothing left to do.
+        if let Some(key) = crate::hl_key::current(&state_dir, cfg.safe)
+            && self.live_signer_step(machine)
+            && let Ok((agents, _)) = crate::reads::hypercore::extra_agents(cfg.safe).await
+            && matches!(
+                crate::hl_key_life::key_life(key, &agents, false, None, now_ms),
+                crate::hl_key_life::KeyLife::Working { .. }
+                    | crate::hl_key_life::KeyLife::ExpiringSoon { .. }
+            )
+        {
+            let installed = self.inner.packages.list(machine).unwrap_or_default();
+            let libs = self.libraries();
+            if let Some(lib) = libs.get(machine) {
+                for step in crate::activation::candidates(&installed, 999, lib) {
+                    if let crate::activation::Candidate::Live {
+                        declared, action, ..
+                    } = &step
+                        && declared.instruction_key == crate::perp_markets::SIGNER_KEY
+                        && crate::perp_markets::is_template_package(&declared.package_id)
+                        && crate::activation::leaf_names(action, key)
+                    {
+                        let _ = crate::activation::already_in_effect(
+                            &state_dir, cfg.safe, 999, &step, now_ms,
+                        );
+                    }
+                }
+            }
+        }
         let Some((facts, record, Some(named))) = self.signer_step(machine, cfg).await else {
             return;
         };
