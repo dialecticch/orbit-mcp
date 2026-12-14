@@ -94,10 +94,24 @@ pub fn told_about(
         .copied()
 }
 
+/// The keys a new registration must not name: every one Hyperliquid listed at some point or the
+/// owner removed. It takes a key once. `used`: those marked beside their files.
+pub fn spent_for_batch(
+    used: &[Address],
+    seen: &crate::owner::hyperliquid_signer::Seen,
+) -> Vec<Address> {
+    seen.agents
+        .keys()
+        .chain(seen.removed.keys())
+        .chain(used)
+        .copied()
+        .collect()
+}
+
 /// The keys a permissions step must not name, because Hyperliquid won't take them again: those the
 /// owner removed, and those listed once that don't work any more. `used`: every key known to have
-/// been listed. A key that is listed and working stays the one to name. When the list can't be read
-/// (`None`), a key past its last known expiry counts as used up.
+/// been listed. One that is listed and working isn't spent. When the list can't be read (`None`), a
+/// key past its last known expiry counts as used up.
 pub fn spent_for_step(
     used: &[Address],
     listed: Option<&[ExtraAgent]>,
@@ -471,14 +485,21 @@ mod tests {
         assert_eq!(spent(None, "m", EXPIRY)[0], key);
         // Added again under another name, with no record of its own.
         assert_eq!(spent(Some(&[]), "again", 2), vec![key]);
-        // A record that can't be read is never overwritten with an empty one.
-        std::fs::write(seen_path(state, "m"), b"{").unwrap();
-        assert!(observe_agents(state, "m", safe, &on, 3).is_err());
-        assert_eq!(std::fs::read(seen_path(state, "m")).unwrap(), b"{");
+        // A new registration: the mark alone is enough.
+        let used = crate::hl_key::once_listed(state, safe);
+        assert_eq!(spent_for_batch(&used, &load_seen(state, "again")), [key]);
         // The next key is a new one, and the used one keeps its file.
-        let next = crate::hl_key::ensure_fresh(state, safe, &cfg, &[key]).unwrap();
+        let next = crate::hl_key::ensure_fresh(state, safe, &cfg, &used).unwrap();
         assert_ne!(next, key);
         assert_eq!(crate::hl_key::keys(state, safe), vec![next, key]);
+        // A record that can't be read is kept aside, and every key counts as used from then on.
+        std::fs::write(seen_path(state, "m"), b"{").unwrap();
+        observe_agents(state, "m", safe, &[], 3).unwrap();
+        assert_eq!(
+            std::fs::read(seen_path(state, "m").with_extension("json.bad")).unwrap(),
+            b"{"
+        );
+        assert_eq!(crate::hl_key::once_listed(state, safe), vec![next, key]);
     }
 
     /// A removal takes off every wallet of Orbit's listed under the names it removed, and not a key

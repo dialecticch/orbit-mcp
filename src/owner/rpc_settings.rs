@@ -514,7 +514,14 @@ pub async fn save(settings: &Settings, edit: RpcEdit) -> Result<RpcSaved> {
         .build()
         .map_err(|_| "Could not initialize RPC validation")?;
     let tuning = crate::onboard::reference_reads::Tuning::from_fork(&settings.fork);
+    // All of them share one limit: Orbit sends nothing while a save is being checked.
+    let until = tokio::time::Instant::now() + 3 * tuning.budget;
     for endpoint in &endpoints {
+        let left = until.saturating_duration_since(tokio::time::Instant::now());
+        let tuning = crate::onboard::reference_reads::Tuning {
+            budget: tuning.budget.min(left),
+            ..tuning
+        };
         probe(&client, endpoint, expected, tuning).await?;
     }
     // The same reference check the agent's route runs.

@@ -403,7 +403,11 @@ pub(crate) fn declined_still_listed(
 }
 
 /// Was an execution recorded for this removal (at or after it was prepared)?
-fn removal_seen_executed(state: &std::path::Path, machine: &str, removal: &route::Removal) -> bool {
+pub(super) fn removal_seen_executed(
+    state: &std::path::Path,
+    machine: &str,
+    removal: &route::Removal,
+) -> bool {
     route::load_seen(state, machine)
         .removed
         .get(&removal.operator)
@@ -655,12 +659,19 @@ impl Service {
         if let Some(listed) = listed {
             route::observe_agents(&state, machine, safe, listed, now_ms)?;
         }
-        let spent = crate::hl_key_life::spent_for_step(
-            &crate::hl_key::once_listed(&state, safe),
-            listed,
-            &route::load_seen(&state, machine),
-            now_ms,
-        );
+        let used = crate::hl_key::once_listed(&state, safe);
+        let seen = route::load_seen(&state, machine);
+        // Only the list says whether a key that was listed before still works. Without it the step
+        // could name one that is used up, and the owner would approve a step that does nothing.
+        if listed.is_none()
+            && crate::hl_key::current(&state, safe).is_some_and(|key| {
+                (used.contains(&key) || seen.agents.contains_key(&key))
+                    && !seen.removed.contains_key(&key)
+            })
+        {
+            return Err("Hyperliquid is busy right now".into());
+        }
+        let spent = crate::hl_key_life::spent_for_step(&used, listed, &seen, now_ms);
         self.fresh_hl_key(safe, &spent)
     }
 
@@ -948,8 +959,12 @@ impl Service {
                         name: a.name.clone(),
                     })
                     .collect();
+                // The answer comes from the list just read, whether or not it could be recorded.
                 let gone = route::observe_agents(&state_dir, safe, cfg.safe, &agents, now_ms)
-                    .map_err(err)?;
+                    .unwrap_or_else(|why| {
+                        tracing::warn!(%why, "Hyperliquid's list of signers could not be recorded");
+                        route::deregistered(&route::load_seen(&state_dir, safe), &signers)
+                    });
                 body["hyperliquid"] =
                     json!({"source": "fresh", "observed_at_ms": at, "agents": agents});
                 body["deregistered"] = json!(gone);
@@ -1137,7 +1152,10 @@ impl Service {
             self.signer_step(safe, cfg)
                 .await
                 .filter(|(facts, _, named)| {
-                    facts.status == crate::activation::store::Status::Sent || *named == current
+                    // One that was sent and took effect, or still may, is told whatever it names.
+                    (facts.status == crate::activation::store::Status::Sent
+                        && !facts.ignored_for_no_account)
+                        || (named.is_some() && *named == current)
                 })
         };
         let (mut state, mut signers, mut summary) = with_step(
@@ -1424,7 +1442,6 @@ impl Service {
     /// took off is never registered again.
     fn record_executed_removal(
         &self,
-        machine: &str,
         cfg: &crate::settings::MachineConfig,
         removal: &route::Removal,
         now_ms: u64,
@@ -1433,11 +1450,7 @@ impl Service {
         crate::hl_agent::LocalStop::for_safe(&state_dir, cfg.safe)
             .engage()
             .map_err(|e| e.to_string())?;
-        let seen = route::load_seen(&state_dir, machine);
-        for wallet in route::removed_wallets(removal, &self.orbit_hl_wallets(cfg), &seen) {
-            route::record_removed(&state_dir, machine, wallet, now_ms)?;
-        }
-        Ok(())
+        route::record_removal(&state_dir, removal, &self.orbit_hl_wallets(cfg), now_ms)
     }
 
     /// What the Hyperliquid route writes, on the write paths (the runner, finalize, compose, the
@@ -1459,7 +1472,7 @@ impl Service {
         if let Some(("executed", removal)) = self.signer_removal_state(machine, cfg).await
             && !removal_seen_executed(&state_dir, machine, &removal)
         {
-            let _ = self.record_executed_removal(machine, cfg, &removal, now_ms);
+            let _ = self.record_executed_removal(cfg, &removal, now_ms);
         }
         // Orbit's wallets: its separate Hyperliquid key and the operator (DIA-3417).
         let orbit = self.orbit_hl_wallets(cfg);
@@ -1534,14 +1547,16 @@ impl Service {
                 name: a.name.clone(),
             })
             .collect();
-        route::observe_agents(
+        // A removal goes by the list just read, whether or not it could be recorded.
+        if let Err(why) = route::observe_agents(
             &self.settings().state_dir(),
             machine,
             cfg.safe,
             &agents,
             crate::reads::hypercore::now(),
-        )
-        .map_err(err)?;
+        ) {
+            tracing::warn!(%why, "Hyperliquid's list of signers could not be recorded");
+        }
         Ok((
             wallets
                 .iter()
@@ -1858,13 +1873,10 @@ impl Service {
                 .copied()
                 .find(|w| !replace && Some(*w) != main && on(w) && !seen.removed.contains_key(w));
             // Hyperliquid never takes a key again that it listed or the owner removed.
-            let spent: Vec<Address> = seen
-                .agents
-                .keys()
-                .chain(seen.removed.keys())
-                .copied()
-                .chain(crate::hl_key::once_listed(&state, cfg.safe))
-                .collect();
+            let spent = crate::hl_key_life::spent_for_batch(
+                &crate::hl_key::once_listed(&state, cfg.safe),
+                &seen,
+            );
             let key = match working {
                 Some(key) => Ok(key),
                 None => self.fresh_hl_key(cfg.safe, &spent),
@@ -1988,9 +2000,7 @@ impl Service {
         if names_orbit
             && let Some(removal) = &executed_removal
             && (removal_seen_executed(&state, &args.safe, removal)
-                || self
-                    .record_executed_removal(&args.safe, &cfg, removal, now_ms)
-                    .is_ok())
+                || self.record_executed_removal(&cfg, removal, now_ms).is_ok())
         {
             route::discard_removal(&state, &args.safe).map_err(err)?;
         }

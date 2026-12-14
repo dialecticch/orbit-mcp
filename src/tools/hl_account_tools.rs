@@ -2758,6 +2758,35 @@ mod acceptance_stale_owner_set {
         settings.config_path = Some(dir.join("config.toml"));
         let svc = crate::tools::Service::new(settings).await.unwrap();
         let key = svc.step_hl_key_from("demo", safe, None).unwrap();
+        // A step names that key until Hyperliquid has listed it and dropped it; then a new one, and
+        // none at all while nobody can say whether the used one still works.
+        {
+            let listed = [crate::reads::hypercore::ExtraAgent {
+                address: key,
+                name: "safe-operator".into(),
+                valid_until_ms: None,
+                expiry_unreadable: false,
+            }];
+            let other = Address::repeat_byte(0x44);
+            let name = |on: Option<&[crate::reads::hypercore::ExtraAgent]>| {
+                svc.step_hl_key_from("other", other, on)
+            };
+            let first = name(None).unwrap();
+            assert_ne!(first, key, "each Safe has its own");
+            let on = [crate::reads::hypercore::ExtraAgent {
+                address: first,
+                ..listed[0].clone()
+            }];
+            assert_eq!(name(Some(&on)).unwrap(), first);
+            assert!(name(None).is_err());
+            let second = name(Some(&[])).unwrap();
+            assert_ne!(second, first, "a used key is never offered again");
+            assert_eq!(
+                name(Some(&[])).unwrap(),
+                second,
+                "asking twice makes one key"
+            );
+        }
         let far = crate::reads::hypercore::now() + 86_400_000;
         let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

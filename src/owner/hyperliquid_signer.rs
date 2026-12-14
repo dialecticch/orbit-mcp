@@ -516,8 +516,8 @@ pub fn load_seen(state: &Path, machine: &str) -> Seen {
 
 /// One change of the record at a time: in this process by the mutex, and between processes sharing
 /// the state directory by a file lock. A record that exists and can't be read is an error, never an
-/// empty one: writing over it would forget which keys Hyperliquid will not take again. The new
-/// record replaces the old one whole.
+/// empty one: writing over it would forget which keys Hyperliquid will not take again
+/// ([`set_aside_unreadable`] is the way on). The new record replaces the old one whole.
 fn update_seen(
     state: &Path,
     machine: &str,
@@ -538,7 +538,7 @@ fn update_seen(
             .map_err(|e| e.to_string())?;
         match crate::file_lock::ExclusiveFileLock::try_lock(file).map_err(|e| e.to_string())? {
             Some(held) => break held,
-            None if tries < 100 => {
+            None if tries < 50 => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
@@ -634,6 +634,24 @@ pub fn record_agents(
     Ok(gone(&seen, &listed))
 }
 
+/// A record cut off by an older version's write says nothing any more. It is kept beside the new one
+/// as `seen.json.bad`, and every key this Safe has counts as used from then on, so none of them is
+/// registered a second time. A key Hyperliquid lists goes on working.
+fn set_aside_unreadable(state: &Path, machine: &str, safe: Address) -> Result<(), String> {
+    let path = seen_path(state, machine);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Ok(());
+    };
+    if serde_json::from_slice::<Seen>(&bytes).is_ok() {
+        return Ok(());
+    }
+    crate::hl_key::mark_listed(state, safe, &crate::hl_key::keys(state, safe))?;
+    match std::fs::rename(&path, path.with_extension("json.bad")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+        _ => Ok(()),
+    }
+}
+
 /// Remember a list Orbit just read for a Safe, wherever it was read: in the Safe's record, and
 /// beside each key of Orbit's on it, so a key Hyperliquid listed once stays known as used even
 /// when the record is lost or the Safe is added again under another name.
@@ -645,6 +663,7 @@ pub fn observe_agents(
     now_ms: u64,
 ) -> Result<Vec<Address>, String> {
     let listed: Vec<Address> = agents.iter().map(|a| a.address).collect();
+    set_aside_unreadable(state, machine, safe)?;
     crate::hl_key::mark_listed(state, safe, &listed)?;
     record_agents(state, machine, agents, now_ms)
 }
@@ -681,6 +700,23 @@ pub fn record_removed(
         // The newest execution seen, so each removal record can tell whether it is the one that ran.
         let at = seen.removed.entry(wallet).or_insert(now_ms);
         *at = (*at).max(now_ms);
+    })
+    .map(|_| ())
+}
+
+/// Record an executed removal: every wallet it took off, in one write.
+pub fn record_removal(
+    state: &Path,
+    removal: &Removal,
+    orbit: &[Address],
+    now_ms: u64,
+) -> Result<(), String> {
+    set_aside_unreadable(state, &removal.machine, removal.safe)?;
+    update_seen(state, &removal.machine, |seen| {
+        for wallet in removed_wallets(removal, orbit, seen) {
+            let at = seen.removed.entry(wallet).or_insert(now_ms);
+            *at = (*at).max(now_ms);
+        }
     })
     .map(|_| ())
 }

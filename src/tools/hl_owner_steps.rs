@@ -269,6 +269,15 @@ impl Service {
         crate::hl_agent::LocalStop::for_safe(&state, safe)
             .release()
             .map_err(|_| refused::UNWRITABLE)?;
+        // An earlier removal that ran is over too: its file would go on stopping the signer the
+        // owner wants back. What it removed stays recorded.
+        use crate::owner::hyperliquid_signer as route;
+        if let Some(removal) = route::load_removal(&state, machine)
+            && removal.safe == safe
+            && super::hyperliquid_signer_tools::removal_seen_executed(&state, machine, &removal)
+        {
+            route::discard_removal(&state, machine).map_err(|_| refused::UNWRITABLE)?;
+        }
         Ok(done::RESUMED)
     }
 
