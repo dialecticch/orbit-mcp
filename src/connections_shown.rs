@@ -7,7 +7,7 @@
 //! - What the owner reads: `Connections on <Network>: host, host:8545 (not encrypted)`, in order:
 //!   the host and a port that isn't the scheme's default; never a scheme, path, query, fragment or
 //!   user info, so an entry never equals a configured address and keys never show. A private host
-//!   (`redact::host_shown_alone`) reads [`PRIVATE_ADDRESS`]. A list with an entry Orbit can't read
+//!   (`redact::host_shown_alone`) reads as [`hidden_address`] (its provider's domain only). A list with an entry Orbit can't read
 //!   is never shown nor approved by a signature.
 //! - What binds the exact lists: a digest over every shown network's full list. The plain limits
 //!   text carries it as `connections_keccak`; the combined setup approval binds it in its staged
@@ -95,39 +95,92 @@ pub const PRIVATE_ADDRESS: &str = "a private address";
 /// One entry as the owner reads it: the host, with the port only when it isn't the scheme's
 /// default. Never the scheme (so it never equals a configured address, which the owner page would
 /// hide inside the text the owner signs), a path, a query, a fragment or user info (where keys
-/// live); a private host reads [`PRIVATE_ADDRESS`]. Plain `http` or `ws` to a host other than this
-/// computer says `(not encrypted)`. `None`: Orbit can't read it, so it is never shown nor approved
-/// by a signature (no raw fallback).
+/// live); a private host reads as [`hidden_address`]. Plain `http` or `ws` to a host other than
+/// this computer says `(not encrypted)`. `None`: Orbit can't read it, so it is never shown nor
+/// approved by a signature (no raw fallback).
 pub fn address(raw: &str) -> Option<String> {
+    let (shown, plain) = address_parts(raw)?;
+    Some(if plain {
+        format!("{shown} (not encrypted)")
+    } else {
+        shown
+    })
+}
+
+/// [`address`] without its warning, and whether it is plain http or ws to another computer.
+pub fn address_parts(raw: &str) -> Option<(String, bool)> {
     let u = url::Url::parse(raw).ok()?;
-    let plain = match u.scheme() {
-        "https" | "wss" => false,
-        "http" | "ws" => true,
-        _ => return None,
-    };
+    if !matches!(u.scheme(), "https" | "wss" | "http" | "ws") {
+        return None;
+    }
     let host = u.host()?;
-    let loopback = match &host {
-        url::Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
-        url::Host::Ipv4(ip) => ip.is_loopback(),
-        url::Host::Ipv6(ip) => ip.is_loopback(),
-    };
     // A domain is shown whole or not at all (`owner_text::signed_host`): never cut, punycode as
     // it is. One that can't be shown makes the entry unreadable, so it waits for the owner's
     // wallet. An IP address is Orbit's own formatting.
-    let host = match &host {
+    let shown = match &host {
         url::Host::Domain(d) => crate::owner_text::signed_host(d)?,
         other => other.to_string(),
     };
-    let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
-    let warning = if plain && !loopback {
-        " (not encrypted)"
-    } else {
-        ""
-    };
+    let plain = not_encrypted(&u);
     if !u.host_str().is_some_and(crate::redact::host_shown_alone) {
-        return Some(format!("{PRIVATE_ADDRESS}{warning}"));
+        return Some((hidden_address(&host), plain));
     }
-    Some(format!("{host}{port}{warning}"))
+    let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+    Some((format!("{shown}{port}"), plain))
+}
+
+/// Plain `http` or `ws` to a host other than this computer.
+pub fn not_encrypted(u: &url::Url) -> bool {
+    let loopback = match u.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    matches!(u.scheme(), "http" | "ws") && !loopback
+}
+
+/// How a host Orbit keeps hidden reads: [`PRIVATE_ADDRESS`] at its provider's domain
+/// (`a private address at quiknode.pro`), so two private connections at different providers read
+/// differently while no subdomain label, where a key can live, ever shows. An IP address, or a
+/// host that is its own provider's domain (`my-node.io`: the name itself), reads
+/// [`PRIVATE_ADDRESS`] alone.
+pub fn hidden_address(host: &url::Host<&str>) -> String {
+    match host {
+        url::Host::Domain(d) => provider_domain(d)
+            .map(|p| format!("{PRIVATE_ADDRESS} at {p}"))
+            .unwrap_or_else(|| PRIVATE_ADDRESS.to_string()),
+        _ => PRIVATE_ADDRESS.to_string(),
+    }
+}
+
+/// Public suffixes of two labels a provider registers under (`co.uk`), so its domain is the last
+/// three labels there. Kept short on purpose: a suffix missing here only shows one label less.
+const TWO_LABEL_SUFFIXES: &[&str] = &[
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "ltd.uk", "plc.uk", "me.uk", "com.au", "net.au",
+    "org.au", "co.nz", "net.nz", "org.nz", "co.jp", "ne.jp", "or.jp", "co.kr", "com.br", "com.cn",
+    "net.cn", "com.hk", "com.sg", "com.tw", "co.in", "co.il", "co.za", "com.mx", "com.tr",
+];
+
+/// The provider's registrable domain of `host` (its last two labels, three under a
+/// [`TWO_LABEL_SUFFIXES`] suffix), only when the host has a label before it. `None` when the host
+/// is that domain itself, or the domain can't be shown whole.
+fn provider_domain(host: &str) -> Option<String> {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.iter().any(|l| l.is_empty()) {
+        return None;
+    }
+    let tail2 = labels[labels.len().saturating_sub(2)..].join(".");
+    let keep = if TWO_LABEL_SUFFIXES.contains(&tail2.as_str()) {
+        3
+    } else {
+        2
+    };
+    if labels.len() <= keep {
+        return None;
+    }
+    crate::owner_text::signed_host(&labels[labels.len() - keep..].join("."))
 }
 
 /// Every entry as the owner reads it, in order ([`address`]); `None` when any can't be read. The

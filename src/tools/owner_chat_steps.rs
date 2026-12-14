@@ -723,12 +723,14 @@ pub(crate) fn connection_change_needs_owner(before: &[String], after: &[String])
     before != after
 }
 
-/// A connection list as the owner reads it: each entry's place (primary or
-/// fallback) and its host alone, `/…` marking a port, path, query or fragment
-/// left out and user info dropped, so no API key is ever shown. A private host
-/// reads "a private address". No scheme, so an entry can never equal (or quote)
-/// a configured address: the owner page never has a reason to touch the text.
-pub(crate) fn readable_connections(list: &[String]) -> Vec<String> {
+/// A connection list as the owner reads it: each entry's place (primary or fallback), its host
+/// alone (`/…` marking a port, path, query or fragment left out, user info dropped), and whether
+/// it is new or unchanged against `before` (the approved list), so a substituted entry reads
+/// "new" even where its host is hidden. A private host reads as
+/// [`crate::connections_shown::hidden_address`]; plain http or ws to another computer says "not
+/// encrypted". No scheme, so an entry can never equal (or quote) a configured address: the owner
+/// page never has a reason to touch the text.
+pub(crate) fn readable_connections(list: &[String], before: &[String]) -> Vec<String> {
     list.iter()
         .enumerate()
         .map(|(i, u)| {
@@ -737,21 +739,35 @@ pub(crate) fn readable_connections(list: &[String]) -> Vec<String> {
             } else {
                 format!("fallback {i}")
             };
-            format!("{place} {}", masked_origin(u))
+            let status = if before.contains(u) {
+                "unchanged"
+            } else {
+                "new"
+            };
+            let (shown, plain) = masked_origin(u);
+            let notes = if plain {
+                format!("{status}, not encrypted")
+            } else {
+                status.to_string()
+            };
+            format!("{place} {shown} ({notes})")
         })
         .collect()
 }
 
-fn masked_origin(raw: &str) -> String {
+/// The entry's shown form, and whether it is plain http or ws to another computer.
+fn masked_origin(raw: &str) -> (String, bool) {
+    const UNREADABLE: &str = "an address Orbit could not read";
     let Ok(u) = url::Url::parse(raw) else {
-        return "(an address Orbit could not read)".into();
+        return (UNREADABLE.into(), false);
     };
-    let Some(host) = u.host_str() else {
-        return "(an address Orbit could not read)".into();
+    let (Some(host), Some(host_str)) = (u.host(), u.host_str()) else {
+        return (UNREADABLE.into(), false);
     };
-    // A host that can be the key, or names a private node, never shows.
-    if !crate::redact::host_shown_alone(host) {
-        return crate::connections_shown::PRIVATE_ADDRESS.into();
+    let plain = crate::connections_shown::not_encrypted(&u);
+    // A host that can be the key, or names a private node, never shows: only its provider.
+    if !crate::redact::host_shown_alone(host_str) {
+        return (crate::connections_shown::hidden_address(&host), plain);
     }
     // Only the host; a port, path, query or fragment is masked, user info
     // dropped.
@@ -764,7 +780,7 @@ fn masked_origin(raw: &str) -> String {
     } else {
         ""
     };
-    format!("{host}{rest}")
+    (format!("{host_str}{rest}"), plain)
 }
 
 fn list_digest(list: &[String]) -> String {
@@ -806,7 +822,7 @@ pub(crate) fn connection_change_ask(
 ) -> OwnerSignedStep {
     // Each entry's place and host; port, path, query and anything after
     // them (where API keys live) masked. The digests still bind the exact lists.
-    let readable = readable_connections(after);
+    let readable = readable_connections(after, before);
     OwnerSignedStep {
         step: Step::ConnectionChange,
         safes,

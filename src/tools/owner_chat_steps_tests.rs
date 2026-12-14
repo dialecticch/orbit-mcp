@@ -602,8 +602,9 @@ fn any_change_to_a_safes_connections_needs_the_owner() {
     assert!(needs(&s(&["a", "b"]), &s(&["a"])));
 }
 
-/// The owner reads the new list (place and host); a path, query, fragment, port or user info,
-/// where keys live, never shows, and a private host (it can be the key) reads as a private address.
+/// The owner reads the new list (place, host, and whether each entry is new); a path, query,
+/// fragment, port or user info, where keys live, never shows, and a private host (it can be the
+/// key) reads as a private address at its provider's domain.
 #[test]
 fn the_signed_connection_list_is_readable_and_never_shows_a_key() {
     use super::owner_chat_steps::readable_connections as show;
@@ -615,20 +616,21 @@ fn the_signed_connection_list_is_readable_and_never_shows_a_key() {
         "http://10.0.0.5:8545".to_string(),
         "not a url SECRET3".to_string(),
     ];
-    let shown = show(&list);
+    let before = vec!["https://mainnet.base.org".to_string()];
+    let shown = show(&list, &before);
     assert_eq!(
         shown,
         vec![
-            "primary a private address",
-            "fallback 1 rpc.example.org/…",
-            "fallback 2 mainnet.base.org",
-            "fallback 3 base.drpc.org",
-            "fallback 4 a private address",
-            "fallback 5 (an address Orbit could not read)",
+            "primary a private address at alchemy.com (new)",
+            "fallback 1 rpc.example.org/… (new)",
+            "fallback 2 mainnet.base.org (unchanged)",
+            "fallback 3 base.drpc.org (new)",
+            "fallback 4 a private address (new, not encrypted)",
+            "fallback 5 an address Orbit could not read (new)",
         ]
     );
     let all = shown.join(" ");
-    for secret in ["SECRET", "user", "pw", "8443", "alchemy", "10.0.0.5"] {
+    for secret in ["SECRET", "user", "pw", "8443", "base-mainnet", "10.0.0.5"] {
         assert!(!all.contains(secret), "{all}");
     }
 }
@@ -655,7 +657,7 @@ fn the_signed_connection_list_never_quotes_a_configured_address() {
     .iter()
     .map(|s| s.to_string())
     .collect();
-    let shown = show(&list);
+    let shown = show(&list, &list[..3]);
     for entry in &shown {
         for url in &list {
             assert_ne!(entry, url);
@@ -667,10 +669,87 @@ fn the_signed_connection_list_never_quotes_a_configured_address() {
         }
         assert!(!entry.contains("://"), "{entry}");
         assert!(!entry.contains('?') && !entry.contains('#'), "{entry}");
-        assert!(
-            !entry.trim_end_matches("/…").contains('/'),
-            "no path: {entry}"
-        );
+        assert!(!entry.replace("/…", "").contains('/'), "no path: {entry}");
+    }
+}
+
+/// Round 1: a move from an encrypted connection to plain http to another computer shows in the
+/// signed text.
+#[test]
+fn a_switch_to_plain_http_reads_differently_and_is_marked() {
+    use super::owner_chat_steps::readable_connections as show;
+    let https = vec!["https://rpc.example".to_string()];
+    let http = vec!["http://rpc.example".to_string()];
+    let before = vec!["https://rpc.example".to_string()];
+    assert_eq!(show(&https, &before), ["primary rpc.example (unchanged)"]);
+    assert_eq!(
+        show(&http, &before),
+        ["primary rpc.example (new, not encrypted)"]
+    );
+    // This computer is not another one: no warning.
+    let local = vec!["http://127.0.0.1:8545".to_string()];
+    assert_eq!(show(&local, &local), ["primary 127.0.0.1/… (unchanged)"]);
+}
+
+/// Round 1 (security): hidden hosts at different providers read differently, by the provider's
+/// domain only; an entry swapped for another (even at the same provider, or another key on the
+/// same host) reads "new"; no subdomain label (where a key can live) ever shows.
+#[test]
+fn private_connections_are_told_apart_and_a_substitute_reads_new() {
+    use super::owner_chat_steps::readable_connections as show;
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let quick = "https://k3y5ecr3t-abc.base-mainnet.quiknode.pro/tok3n/";
+    let alchemy = "https://base-mainnet.g.alchemy.com/v2/alch3mykey";
+    let approved = s(&[quick, alchemy]);
+    let a = show(&approved, &approved);
+    assert_eq!(
+        a,
+        [
+            "primary a private address at quiknode.pro (unchanged)",
+            "fallback 1 a private address at alchemy.com (unchanged)",
+        ]
+    );
+    // The agent's own node in place of the owner's, same provider.
+    let swapped = s(&[
+        "https://ag3ntnode-xyz.base-mainnet.quiknode.pro/other/",
+        alchemy,
+    ]);
+    let b = show(&swapped, &approved);
+    assert_eq!(b[0], "primary a private address at quiknode.pro (new)");
+    assert_eq!(b[1], a[1]);
+    // Another key on the same host is another entry too.
+    let rekeyed = s(&[quick, "https://base-mainnet.g.alchemy.com/v2/n3wkey"]);
+    assert_eq!(
+        show(&rekeyed, &approved)[1],
+        "fallback 1 a private address at alchemy.com (new)"
+    );
+    // A two-part public suffix keeps the provider's own name; a bare two-label host is itself
+    // the name, so it stays hidden.
+    let more = s(&[
+        "https://rpc.my-company-nodes.co.uk/k",
+        "https://my-private-node-host.io/k",
+        "https://10.1.2.3:8545",
+    ]);
+    assert_eq!(
+        show(&more, &[]),
+        [
+            "primary a private address at my-company-nodes.co.uk (new)",
+            "fallback 1 a private address (new)",
+            "fallback 2 a private address (new)",
+        ]
+    );
+    let all = [a, b, show(&more, &[])].concat().join(" ");
+    for label in [
+        "k3y5ecr3t",
+        "ag3ntnode",
+        "base-mainnet",
+        "tok3n",
+        "alch3my",
+        "my-private-node-host",
+        "10.1.2.3",
+        "rpc.my-company",
+    ] {
+        assert!(!all.contains(label), "{label}: {all}");
     }
 }
 
@@ -1169,11 +1248,11 @@ async fn removing_the_safe_service_key_or_changing_its_origin_needs_the_owners_s
             .unwrap(),
     );
     assert_eq!(asked["status"], "needs_owner_signature", "{asked}");
-    // M2: the signed text names the new service's address (a host this long is kept hidden),
-    // never the key.
+    // M2: the signed text names the new service's address (a host this long by its provider's
+    // domain only) and that it is new, never the key.
     let message = asked["message_to_sign"].as_str().unwrap();
     assert!(
-        message.contains("Safe service at a private address."),
+        message.contains("this Safe service: a private address at example.org (new)."),
         "{message}"
     );
     assert!(!message.contains("k-2"), "{message}");

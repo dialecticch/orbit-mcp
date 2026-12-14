@@ -80,19 +80,39 @@ fn host_wide(settings: &crate::settings::Settings, step: Step, sentence: &str) -
 pub(crate) const RECOVERY_DOWNLOAD_SENTENCE: &str = "Download the recovery backup of your agent's wallets. It holds their keys and passphrases, so keep it somewhere safe.";
 pub(crate) const RECOVERY_ACKNOWLEDGE_SENTENCE: &str =
     "You saved the recovery backup of your agent's wallets somewhere safe.";
-/// M2: what the owner reads for a Safe service change: the service's address (no path) and what
-/// happens to the saved key. `change` is `{"remove": true}` or `{"origin": ...}`. `None`: the address
-/// can't be read, so it is never signed.
-pub(crate) fn safe_service_sentence(change: &Value) -> Option<String> {
+/// M2: what the owner reads for a Safe service change: the service's address (no path), whether it
+/// is the one saved now (`saved`) or another, and what happens to the saved key. `change` is
+/// `{"remove": true}` or `{"origin": ...}`. `None`: the address can't be read, so it is never
+/// signed.
+pub(crate) fn safe_service_sentence(change: &Value, saved: Option<&str>) -> Option<String> {
     if change["remove"] == Value::Bool(true) {
         return Some(
             "Orbit will remove its saved Safe service key and read and propose transactions for your wallets without one."
                 .into(),
         );
     }
-    let shown = crate::connections_shown::address(change["origin"].as_str()?)?;
+    let origin = change["origin"].as_str()?;
+    let (shown, plain) = crate::connections_shown::address_parts(origin)?;
+    let origin_of = |s: &str| {
+        url::Url::parse(s)
+            .ok()
+            .map(|u| u.origin().ascii_serialization())
+    };
+    let status = if saved
+        .and_then(origin_of)
+        .is_some_and(|o| Some(o) == origin_of(origin))
+    {
+        "unchanged"
+    } else {
+        "new"
+    };
+    let notes = if plain {
+        format!("{status}, not encrypted")
+    } else {
+        status.to_string()
+    };
     Some(format!(
-        "Orbit will read and propose transactions for your wallets through the Safe service at {shown}. The key you entered replaces the saved one."
+        "Orbit will read and propose transactions for your wallets through this Safe service: {shown} ({notes}). The key you entered replaces the saved one."
     ))
 }
 
@@ -104,7 +124,10 @@ pub(crate) fn safe_service_change_ask(
     change: Value,
     call_again: &'static str,
 ) -> Option<OwnerSignedStep> {
-    let sentence = safe_service_sentence(&change)?;
+    let saved = crate::onboard::service_credentials::overview(&settings.state_dir())
+        .ok()
+        .and_then(|o| o.origin);
+    let sentence = safe_service_sentence(&change, saved.as_deref())?;
     Some(OwnerSignedStep {
         facts: json!({ "change": change }),
         call_again,
@@ -569,24 +592,27 @@ mod tests {
             &json!({"action": "set", "origin": "https://safe.example/", "api_key": "k", "revision": "r"}),
         )
         .unwrap();
-        let text = safe_service_sentence(&set).unwrap();
-        assert!(text.contains("Safe service at safe.example."), "{text}");
+        let text = safe_service_sentence(&set, None).unwrap();
+        assert!(
+            text.contains("through this Safe service: safe.example (new)."),
+            "{text}"
+        );
         assert!(!text.contains("k\""), "never the key: {text}");
         let remove =
             page_safe_service_change(&json!({"action": "remove", "revision": "r"})).unwrap();
         assert!(
-            safe_service_sentence(&remove)
+            safe_service_sentence(&remove, Some("https://safe.example"))
                 .unwrap()
                 .contains("remove its saved Safe service key")
         );
-        let pathy =
-            safe_service_sentence(&json!({"origin": "http://safe.example:8080/api"})).unwrap();
+        let pathy = safe_service_sentence(&json!({"origin": "http://safe.example:8080/api"}), None)
+            .unwrap();
         assert!(
-            pathy.contains("at safe.example:8080 (not encrypted)") && !pathy.contains("/api"),
+            pathy.contains(": safe.example:8080 (new, not encrypted).") && !pathy.contains("/api"),
             "{pathy}"
         );
         assert_eq!(
-            safe_service_sentence(&json!({"origin": "not an address"})),
+            safe_service_sentence(&json!({"origin": "not an address"}), None),
             None
         );
         assert_eq!(page_safe_service_change(&json!({"action": "other"})), None);
@@ -631,10 +657,39 @@ mod tests {
         );
     }
 
+    /// Round 1 (security): the owner sees whether the service is the one saved (only the key
+    /// changes) or another one, even when both hide behind the same provider's domain.
+    #[test]
+    fn the_safe_service_text_says_whether_the_service_is_new() {
+        let saved = Some("https://my-safe-svc-one.corp-example.com");
+        let same = safe_service_sentence(
+            &json!({"origin": "https://my-safe-svc-one.corp-example.com/"}),
+            saved,
+        )
+        .unwrap();
+        assert!(
+            same.contains("this Safe service: a private address at corp-example.com (unchanged)."),
+            "{same}"
+        );
+        let other = safe_service_sentence(
+            &json!({"origin": "https://agents-own-svc-xyz.corp-example.com"}),
+            saved,
+        )
+        .unwrap();
+        assert!(
+            other.contains("this Safe service: a private address at corp-example.com (new)."),
+            "{other}"
+        );
+        for label in ["my-safe-svc-one", "agents-own-svc-xyz"] {
+            assert!(!same.contains(label) && !other.contains(label), "{label}");
+        }
+    }
+
     #[test]
     fn the_page_texts_are_short_and_plain() {
-        let removal = safe_service_sentence(&json!({"remove": true})).unwrap();
-        let change = safe_service_sentence(&json!({"origin": "https://safe.example"})).unwrap();
+        let removal = safe_service_sentence(&json!({"remove": true}), None).unwrap();
+        let change =
+            safe_service_sentence(&json!({"origin": "https://safe.example"}), None).unwrap();
         for text in [
             RECOVERY_DOWNLOAD_SENTENCE,
             RECOVERY_ACKNOWLEDGE_SENTENCE,

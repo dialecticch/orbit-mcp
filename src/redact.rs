@@ -378,6 +378,10 @@ fn walk(
     scrub: fn(&str) -> String,
     signed: &[&str],
 ) -> Result<(), PayloadCarriesSecret> {
+    /// The verbatim check is stricter than the scrub on purpose: no shown-link exception (a
+    /// checkout or residence link that the scrub keeps whole still withholds a payload or signed
+    /// text when a known secret is inside it), and only the exact-secrets layer, also on error
+    /// answers, where the scrub runs the generic endpoint detector as well.
     fn check(v: &serde_json::Value, at: &str) -> Result<(), PayloadCarriesSecret> {
         match v {
             serde_json::Value::String(s) if !is_pure_hex(s) && known::contains(s) => {

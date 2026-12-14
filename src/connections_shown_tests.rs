@@ -237,7 +237,7 @@ fn no_address_quotes_a_configured_one() {
             "mainnet.base.org",
             "127.0.0.1:8545",
             "rpc.one.invalid:8545",
-            "a private address",
+            "a private address at example.com",
         ]
     );
     for a in &shown {
@@ -246,4 +246,36 @@ fn no_address_quotes_a_configured_one() {
             assert!(!a.contains(u.trim_end_matches('/')), "{a} quotes {u}");
         }
     }
+}
+
+/// Round 1 (security): a hidden host names its provider's domain, never a subdomain label (where
+/// a key can live), so two private connections at different providers read differently. An IP
+/// address or a two-label host (the name itself) stays a private address.
+#[test]
+fn a_hidden_host_names_its_provider_only() {
+    assert_eq!(
+        address("https://k3y-abc.base-mainnet.quiknode.pro/t/").as_deref(),
+        Some("a private address at quiknode.pro")
+    );
+    assert_eq!(
+        address("https://base-mainnet.g.alchemy.com/v2/k").as_deref(),
+        Some("a private address at alchemy.com")
+    );
+    assert_eq!(
+        address("https://node.my-company-nodes.co.uk").as_deref(),
+        Some("a private address at my-company-nodes.co.uk")
+    );
+    assert_eq!(
+        address("https://my-private-node-host.io").as_deref(),
+        Some("a private address")
+    );
+    assert_eq!(
+        address("http://10.0.0.5:8545").as_deref(),
+        Some("a private address (not encrypted)")
+    );
+    let shown = address("https://k3y-abc.base-mainnet.quiknode.pro/t/").unwrap();
+    assert!(
+        !shown.contains("k3y") && !shown.contains("base-mainnet"),
+        "{shown}"
+    );
 }
