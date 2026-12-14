@@ -22,6 +22,7 @@ as "nothing changed".
 - Saving a connection no longer fails at once when one on the list is busy. Orbit waits as long as that connection asks, within limits, and asks again. Every connection still has to pass the same checks.
 - Edit markets shows the markets of every venue the installed perps package declares.
 - Updating the Hyperliquid perps package from the owner page works for a wallet with a market you added yourself, and keeps that market. Before, Orbit counted it as removed and refused the update.
+- The Hyperliquid perps package can be updated from the owner page again after you removed all your markets. Before, the update was refused.
 - When an update asks you to confirm changed permissions, confirming works at once. Before, it could fail until Orbit was restarted.
 
 ## 0.1.16-rc.2 (2026-12-14)

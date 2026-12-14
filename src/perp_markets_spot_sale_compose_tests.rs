@@ -68,3 +68,29 @@ fn spot_sale_present_then_markets_picked_still_adds_the_cash_prototype() {
     assert!(!initialize_cash(&[perp()]));
     assert!(initialize_cash(&[]));
 }
+
+#[test]
+fn an_approved_empty_list_is_unchanged_and_blocks_no_later_update() {
+    let mut d = Draft {
+        chain_id: 999,
+        safe: Address::ZERO,
+        package_hash: String::new(),
+        baseline_root: B256::ZERO,
+        markets: vec![],
+        metadata_snapshot_digest: String::new(),
+        revision: String::new(),
+        confirmed_revision: None,
+        skipped: false,
+        without_signer: false,
+    };
+    d.revision = revision(&d).unwrap();
+    assert!(markets_unchanged(&d, &[perp()], &[cash(), spot()]));
+    assert!(
+        !markets_unchanged(&d, &[perp()], &[cash(), perp()]),
+        "it still has a market to remove"
+    );
+    assert!(
+        !markets_unchanged(&d, &[perp()], &[]),
+        "the package was never set up here"
+    );
+}
