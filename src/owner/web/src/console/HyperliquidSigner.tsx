@@ -17,6 +17,10 @@ export interface SignerStatus {
  order_check?:OrderCheck;
  /** DIA-3417 (Q6): Orbit's main key is still the wallet's Hyperliquid signer; one approval switches it. */
  orbit_signer?:string|null;switch?:{line:string;note?:string};switch_prepared?:string;switch_partial?:string;
+ /** Where Orbit's key for this wallet stands on Hyperliquid, and what to say about it (words from Orbit). No notice: nothing to say. */
+ key_life?:{state:'never_registered'|'working'|'expiring_soon'|'expired'|'expiry_unreadable'|'no_longer_listed';notice:{title?:string;text:string;replace:boolean}|null}|null;
+ /** A key replacement under way or just done (words from Orbit); shown in place of the notice. */
+ key_replacement?:{state:'prepared'|'waiting'|'done';text:string}|null;
 }
 /** DIA-3417: orders on the wallet's Hyperliquid account that Orbit didn't send (words from Orbit). */
 export interface OrderCheck {
@@ -100,7 +104,7 @@ export function HyperliquidSigner({safe,safeAddress,chainId,chainLabel,connected
  const read=async()=>{setBusy(true);try{const next=await consoleCall<SignerStatus>('get_hyperliquid_signer_status',identity);if(alive.current){accept(next);setError(null);}}catch(e){if(alive.current)setError(e instanceof Error?e.message:String(e));}finally{if(alive.current)setBusy(false);}};
  useEffect(()=>{alive.current=true;void read();return()=>{alive.current=false;};},[safe,safeAddress,chainId]);
  useEffect(()=>{if(!status||!(status.state==='registering'||status.state==='approved_waiting'))return;const t=setInterval(()=>{void read();},POLL_MS);return()=>clearInterval(t);},[status?.state,safe]);
- const prepare=async(wallets:string[])=>{setBusy(true);setError(null);try{const next=await consoleCall<SignerStatus>('prepare_hyperliquid_signer',{...identity,wallets,name});if(alive.current){accept(next);setPhase('status');}}catch(e){if(alive.current)setError(e instanceof Error?e.message:String(e));}finally{if(alive.current)setBusy(false);}};
+ const prepare=async(wallets:string[],replace=false)=>{setBusy(true);setError(null);try{const next=await consoleCall<SignerStatus>('prepare_hyperliquid_signer',replace?{...identity,wallets,replace:true}:{...identity,wallets,name});if(alive.current){accept(next);setPhase('status');}}catch(e){if(alive.current)setError(e instanceof Error?e.message:String(e));}finally{if(alive.current)setBusy(false);}};
  function download(batch:SignerBatch){const url=URL.createObjectURL(new Blob([batch.tx_builder_json],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download=`${safe}-hyperliquid-signer.json`;a.click();URL.revokeObjectURL(url);setDownloaded(batch.safe_tx_hash);}
  if(!status&&!error)return <section className="op-card" aria-label="Hyperliquid signer" data-console-panel="hl-signer"><h3>Hyperliquid signer</h3><p className="op-caption" role="status">Checking who can sign for this wallet on Hyperliquid…</p></section>;
  if(status&&!status.route_available)return null;
@@ -108,14 +112,24 @@ export function HyperliquidSigner({safe,safeAddress,chainId,chainLabel,connected
  const names=picker?signerNames(name,picker.chosen.length):[];
  const trouble=error?troubleFor(error):null;
  const retry=()=>{setError(null);};
+ // The key's standing: a replacement under way speaks in place of the notice. With Replace key on offer it is the one
+ // action, so the switch and the expired state's Register a signer step aside.
+ const replacement=status?.key_replacement??null;
+ const notice=replacement?null:status?.key_life?.notice??null;
+ const replaceKey=!!notice?.replace&&!!status?.orbit_signer;
  return <section className="op-card" aria-label="Hyperliquid signer" data-console-panel="hl-signer" data-signer-state={status?.state}>
   <div className="op-section-head"><h3>Hyperliquid signer</h3>{status?.state==='registered'&&<span className="op-pill" data-pill="registered">Registered</span>}</div>
   {trouble&&<Trouble sentence={trouble.sentence} primary={trouble.primary==='picker'?{label:'Back to picker',onClick:()=>{retry();setPhase('pick');}}:trouble.primary==='retry'?{label:'Try again',onClick:retry}:trouble.primary==='check'?{label:'Check again',onClick:()=>{retry();void read();}}:{label:'Back',onClick:()=>{retry();setPhase('pick');}}}/>}
   {status&&phase==='status'&&!trouble&&<>
    <p role="status" data-signer-summary>{status.summary}</p>
    {status.order_check&&<OrderCheckPart safe={safe} check={status.order_check} onDone={()=>void read()}/>}
-   {(status.state==='not_registered'||status.state==='expired')&&<button type="button" className="wz-primary" disabled={busy} onClick={()=>{setSelected([]);setPhase('pick');}}>Register a signer</button>}
-   {status.switch&&status.orbit_signer&&status.state!=='registering'&&<div data-signer-switch>
+   {notice&&<div data-key-notice={status.key_life?.state}>
+    {notice.title&&<h4>{notice.title}</h4>}<p>{notice.text}</p>
+    {replaceKey&&<button type="button" className="wz-primary" disabled={busy} onClick={()=>void prepare([status.orbit_signer!],true)}>Replace key</button>}
+   </div>}
+   {replacement&&!(replacement.state==='prepared'&&status.switch_partial)&&<p role="status" data-key-replacement={replacement.state}>{replacement.text}</p>}
+   {(status.state==='not_registered'||(status.state==='expired'&&!replaceKey))&&<button type="button" className="wz-primary" disabled={busy} onClick={()=>{setSelected([]);setPhase('pick');}}>Register a signer</button>}
+   {status.switch&&status.orbit_signer&&status.state!=='registering'&&!replaceKey&&<div data-signer-switch>
     <p>{status.switch.line}</p>
     <button type="button" className="wz-ghost" disabled={busy} onClick={()=>void prepare([status.orbit_signer!])}>Switch to a separate key</button>
    </div>}

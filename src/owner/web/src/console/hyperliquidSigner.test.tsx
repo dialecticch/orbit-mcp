@@ -155,3 +155,84 @@ describe('DIA-3417 Q6 the switch to a separate key',()=>{
   expect(flat(r)).toContain('its main key is removed there');expect(flat(r)).not.toContain('Switch to a separate key');
  });
 });
+
+describe('Replace key and key expiry',()=>{
+ // Orbit sends these texts; the page shows them as they arrive and holds only the button's label.
+ const op='0x'+'4'.repeat(40);
+ const AFTER="After that, Orbit can't set stop-loss or take-profit orders there, or change leverage or margin. Stop-losses already in place may stop working too, so replace the key before then. It takes one approval, signed the usual way for this wallet.";
+ const CANT="Orbit can't set stop-loss or take-profit orders there, or change leverage or margin. Stop-losses already in place may no longer work, so check your open positions on Hyperliquid. Replacing the key takes one approval, signed the usual way for this wallet.";
+ const SOON={state:'expiring_soon' as const,notice:{title:"Orbit's Hyperliquid key for this wallet expires on 3 March 2027",text:AFTER,replace:true}};
+ const EXPIRED={state:'expired' as const,notice:{title:"Orbit's Hyperliquid key for this wallet has expired",text:CANT,replace:true}};
+ const GONE={state:'no_longer_listed' as const,notice:{title:"Hyperliquid no longer lists Orbit's key for this wallet",text:CANT,replace:true}};
+ const UNREADABLE={state:'expiry_unreadable' as const,notice:{text:"Orbit couldn't check when its Hyperliquid key for this wallet expires. It will try again. Until then, Orbit won't make changes there. If this lasts, check for an Orbit update.",replace:false}};
+ const PREPARED='Once this is approved, Orbit uses a new key for this wallet on Hyperliquid, and the old one is removed there.';
+ const PREPARED_NO_OLD='Once this is approved, Orbit uses a new key for this wallet on Hyperliquid.';
+ const WAITING='The new key is approved. Waiting for Hyperliquid to confirm it.';
+ const DONE="Orbit's new Hyperliquid key for this wallet is ready. It expires on 3 March 2027.";
+ const buttons=(r:ReactTestRenderer)=>r.root.findAll(n=>n.type==='button').map(n=>n.children.join(''));
+ const registered=(over:Partial<SignerStatus>={})=>status({state:'registered',orbit_signer:op,signers:[{address:op,name:'dialectic-safe',owner:false,state:'registered'}],summary:'Orbit signs for this wallet on Hyperliquid.',...over});
+
+ it('case 1, expiring soon: title, text and one Replace key button that prepares the replacement',async()=>{
+  const r=await mount(registered({key_life:SOON}));
+  expect(flat(r)).toContain(SOON.notice.title);expect(flat(r)).toContain(AFTER);
+  expect(buttons(r).filter(b=>b==='Replace key')).toHaveLength(1);
+  call.mockResolvedValueOnce(registered({state:'registering',batch:batch(),key_life:SOON,key_replacement:{state:'prepared',text:PREPARED}}));
+  await click(r,'Replace key');
+  expect(call).toHaveBeenLastCalledWith('prepare_hyperliquid_signer',{safe:'hyper',expected_safe:safe,expected_chain_id:999,wallets:[op],replace:true});
+ });
+ it('case 2, approval ready: its text takes the place of the notice, with the usual batch steps',async()=>{
+  const r=await mount(registered({state:'registering',batch:batch(),key_life:SOON,key_replacement:{state:'prepared',text:PREPARED}}));
+  expect(flat(r)).toContain(PREPARED);expect(flat(r)).not.toContain(AFTER);expect(flat(r)).not.toContain(SOON.notice.title);
+  expect(buttons(r)).toContain('Download batch');expect(buttons(r)).not.toContain('Replace key');
+  const none=await mount(registered({state:'registering',batch:batch(),key_life:GONE,key_replacement:{state:'prepared',text:PREPARED_NO_OLD}}));
+  expect(flat(none)).toContain(PREPARED_NO_OLD);expect(flat(none)).not.toContain('the old one is removed');
+ });
+ it('case 2, an old name that cannot be removed this way: the separate text stands in place of the prepared one',async()=>{
+  const partial='Orbit keeps its older key listed on Hyperliquid for now.';
+  const r=await mount(registered({state:'registering',batch:batch(),key_life:SOON,key_replacement:{state:'prepared',text:PREPARED},switch_partial:partial}));
+  expect(flat(r)).toContain(partial);expect(flat(r)).not.toContain(PREPARED);
+ });
+ it('case 3, approved and waiting: its text, and the panel keeps checking',async()=>{
+  vi.useFakeTimers();
+  const waiting=registered({state:'approved_waiting',key_life:EXPIRED,key_replacement:{state:'waiting',text:WAITING}});
+  const r=await mount(waiting);
+  expect(flat(r)).toContain(WAITING);expect(flat(r)).not.toContain(CANT);expect(buttons(r)).not.toContain('Replace key');
+  call.mockResolvedValueOnce(registered({key_life:{state:'working',notice:null},key_replacement:{state:'done',text:DONE}}));
+  await act(async()=>{await vi.advanceTimersByTimeAsync(15_000);});
+  expect(flat(r)).toContain(DONE);
+ });
+ it('case 4, done: the ready text and no Replace key button',async()=>{
+  const r=await mount(registered({key_life:{state:'working',notice:null},key_replacement:{state:'done',text:DONE}}));
+  expect(flat(r)).toContain(DONE);expect(buttons(r)).not.toContain('Replace key');expect(buttons(r)).toContain('Add another signer');
+ });
+ it('case 5, expired: Replace key is the one action; Register a signer and the switch are hidden',async()=>{
+  const r=await mount(status({state:'expired',orbit_signer:op,key_life:EXPIRED,switch:{line:'Orbit trades Hyperliquid with its main key.'}}));
+  expect(flat(r)).toContain(EXPIRED.notice.title);expect(flat(r)).toContain(CANT);
+  expect(buttons(r)).toContain('Replace key');expect(buttons(r)).not.toContain('Register a signer');expect(buttons(r)).not.toContain('Switch to a separate key');
+  expect(flat(r)).not.toContain('Orbit trades Hyperliquid with its main key.');
+ });
+ it('case 6, expiry unreadable: the text alone, no title and no Replace key',async()=>{
+  const r=await mount(registered({key_life:UNREADABLE}));
+  expect(flat(r)).toContain(UNREADABLE.notice.text);expect(buttons(r)).not.toContain('Replace key');expect(r.root.findAll(n=>n.props['data-key-notice']!==undefined&&n.type==='div')[0].findAll(n=>n.type==='h4')).toHaveLength(0);
+ });
+ it('case 7, no longer listed: title, text and Replace key; Add another signer stays',async()=>{
+  const r=await mount(registered({key_life:GONE}));
+  expect(flat(r)).toContain(GONE.notice.title);expect(flat(r)).toContain(CANT);
+  expect(buttons(r)).toContain('Replace key');expect(buttons(r)).toContain('Add another signer');
+ });
+ it('no key_life, or no notice: the panel is as it was',async()=>{
+  const plain=flat(await mount(registered({switch:{line:'Orbit trades Hyperliquid with its main key.'}})));
+  const quiet=flat(await mount(registered({switch:{line:'Orbit trades Hyperliquid with its main key.'},key_life:{state:'working',notice:null},key_replacement:null})));
+  expect(quiet).toBe(plain);expect(plain).toContain('Switch to a separate key');expect(plain).not.toContain('Replace key');
+  const expired=await mount(status({state:'expired'}));
+  expect(buttons(expired)).toContain('Register a signer');
+ });
+ it('a failed prepare: says nothing was sent, and Try again brings the notice and the button back',async()=>{
+  const r=await mount(registered({key_life:EXPIRED}));
+  call.mockRejectedValueOnce(new Error('upstream unavailable'));
+  await click(r,'Replace key');
+  expect(flat(r)).toContain('Nothing was sent.');expect(flat(r)).not.toContain('upstream unavailable"');
+  await click(r,'Try again');
+  expect(flat(r)).toContain(CANT);expect(buttons(r)).toContain('Replace key');
+ });
+});
