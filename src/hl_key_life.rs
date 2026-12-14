@@ -1,0 +1,300 @@
+//! DIA-3417: how long Orbit's Hyperliquid key for a Safe still works, and the words for it.
+//!
+//! Hyperliquid stops accepting a key at the expiry it lists for it. Orbit says so ahead of time, on
+//! the owner page and to the agent, and the owner replaces the key with one approval. Nothing is
+//! replaced on its own.
+//!
+//! The texts are the owner's approved wording: change none of them here without their approval.
+
+use crate::reads::hypercore::ExtraAgent;
+use alloy::primitives::Address;
+
+/// How long before the expiry the notice starts: two weeks.
+pub const NOTICE_MS: u64 = 14 * 24 * 60 * 60 * 1000;
+
+/// Where Orbit's key for one Safe stands at Hyperliquid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyLife {
+    /// Orbit has never seen a key of its own listed for this Safe.
+    Never,
+    /// Listed and working. `None`: Hyperliquid reports no expiry.
+    Working { until_ms: Option<u64> },
+    /// Listed and working, with the expiry close.
+    ExpiringSoon { until_ms: u64 },
+    /// Past its expiry, whether Hyperliquid still lists it or not.
+    Expired,
+    /// Listed with an expiry Orbit can't read. Orbit doesn't use the key meanwhile.
+    ExpiryUnreadable,
+    /// Orbit saw it listed before, and Hyperliquid no longer lists it.
+    NoLongerListed,
+}
+
+/// Where the key stands. `address`: the wallet of Orbit's that acts for the Safe
+/// ([`crate::hl_key::identity`]). `listed`: a list that was read; a failed read has no answer here.
+/// `seen_before`: Orbit has seen `address` listed for this Safe. `last_expiry_ms`: the expiry
+/// Hyperliquid last reported for it, so a key dropped from the list at its expiry reads as expired.
+pub fn key_life(
+    address: Address,
+    listed: &[ExtraAgent],
+    seen_before: bool,
+    last_expiry_ms: Option<u64>,
+    now_ms: u64,
+) -> KeyLife {
+    let rows: Vec<&ExtraAgent> = listed.iter().filter(|a| a.address == address).collect();
+    if rows.is_empty() {
+        return match (seen_before, last_expiry_ms) {
+            (false, _) => KeyLife::Never,
+            (true, Some(until)) if until <= now_ms => KeyLife::Expired,
+            (true, _) => KeyLife::NoLongerListed,
+        };
+    }
+    // Listed under several names, the key works for as long as the longest of them.
+    let readable: Vec<Option<u64>> = rows
+        .iter()
+        .filter(|a| !a.expiry_unreadable)
+        .map(|a| a.valid_until_ms)
+        .collect();
+    if readable.contains(&None) {
+        return KeyLife::Working { until_ms: None };
+    }
+    match readable.into_iter().flatten().max() {
+        Some(until) if until > now_ms => {
+            if until - now_ms <= NOTICE_MS {
+                KeyLife::ExpiringSoon { until_ms: until }
+            } else {
+                KeyLife::Working {
+                    until_ms: Some(until),
+                }
+            }
+        }
+        _ if rows.iter().any(|a| a.expiry_unreadable) => KeyLife::ExpiryUnreadable,
+        _ => KeyLife::Expired,
+    }
+}
+
+/// What the owner page shows for a standing.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct OwnerNotice {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub text: String,
+    /// The "Replace key" button is offered.
+    pub replace: bool,
+}
+
+/// The "Replace key" button.
+pub const REPLACE_BUTTON: &str = "Replace key";
+/// The approval is ready, and the old key is removed by it.
+pub const REPLACE_PREPARED: &str = "Once this is approved, Orbit uses a new key for this wallet on Hyperliquid, and the old one is removed there.";
+/// The approval is ready, and Hyperliquid lists no old key to remove.
+pub const REPLACE_PREPARED_NO_OLD: &str =
+    "Once this is approved, Orbit uses a new key for this wallet on Hyperliquid.";
+/// Approved, and Hyperliquid doesn't list the new key yet.
+pub const REPLACE_WAITING: &str = "The new key is approved. Waiting for Hyperliquid to confirm it.";
+
+const CANT: &str = "Orbit can't set stop-loss or take-profit orders there, or change leverage or margin. Stop-losses already in place may no longer work, so check your open positions on Hyperliquid. Replacing the key takes one approval, signed the usual way for this wallet.";
+
+/// The expiry as a date, e.g. "3 March 2027" (UTC).
+pub fn date(ms: u64) -> Option<String> {
+    i64::try_from(ms)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|d| d.format("%-d %B %Y").to_string())
+}
+
+/// The new key works. `None` when Hyperliquid reports no readable date for it.
+pub fn replaced(until_ms: u64) -> Option<String> {
+    date(until_ms).map(|d| {
+        format!("Orbit's new Hyperliquid key for this wallet is ready. It expires on {d}.")
+    })
+}
+
+impl KeyLife {
+    /// The word agents and the page read.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Never => "never_registered",
+            Self::Working { .. } => "working",
+            Self::ExpiringSoon { .. } => "expiring_soon",
+            Self::Expired => "expired",
+            Self::ExpiryUnreadable => "expiry_unreadable",
+            Self::NoLongerListed => "no_longer_listed",
+        }
+    }
+
+    /// What the owner page says; nothing while the key works and its expiry isn't close.
+    pub fn owner_notice(&self) -> Option<OwnerNotice> {
+        let notice = |title: Option<String>, text: &str, replace| {
+            Some(OwnerNotice {
+                title,
+                text: text.to_owned(),
+                replace,
+            })
+        };
+        match self {
+            Self::Never | Self::Working { .. } => None,
+            Self::ExpiringSoon { until_ms } => notice(
+                Some(format!(
+                    "Orbit's Hyperliquid key for this wallet expires on {}",
+                    date(*until_ms)?
+                )),
+                "After that, Orbit can't set stop-loss or take-profit orders there, or change leverage or margin. Stop-losses already in place may stop working too, so replace the key before then. It takes one approval, signed the usual way for this wallet.",
+                true,
+            ),
+            Self::Expired => notice(
+                Some("Orbit's Hyperliquid key for this wallet has expired".into()),
+                CANT,
+                true,
+            ),
+            Self::ExpiryUnreadable => notice(
+                None,
+                "Orbit couldn't check when its Hyperliquid key for this wallet expires. It will try again. Until then, Orbit won't make changes there. If this lasts, check for an Orbit update.",
+                false,
+            ),
+            Self::NoLongerListed => notice(
+                Some("Hyperliquid no longer lists Orbit's key for this wallet".into()),
+                CANT,
+                true,
+            ),
+        }
+    }
+
+    /// What the agent reads in status answers.
+    pub fn agent_line(&self) -> Option<String> {
+        match self {
+            Self::Never | Self::Working { .. } => None,
+            Self::ExpiringSoon { until_ms } => Some(format!(
+                "Orbit's Hyperliquid key for this wallet expires on {}; after that Orbit can't set stop-losses or take-profits there or change leverage or margin, and stop-losses already in place may stop working. The owner can replace it with one approval.",
+                date(*until_ms)?
+            )),
+            Self::Expired => Some("Orbit's Hyperliquid key for this wallet has expired: Orbit can't set stop-losses or take-profits there or change leverage or margin, and stop-losses already in place may no longer work. The owner can replace it with one approval.".into()),
+            Self::ExpiryUnreadable => Some("Orbit couldn't check when its Hyperliquid key for this wallet expires, so it won't make changes there until it can. It will try again; if this lasts, check for an Orbit update.".into()),
+            Self::NoLongerListed => Some("Hyperliquid no longer lists Orbit's key for this wallet: Orbit can't set stop-losses or take-profits there or change leverage or margin, and stop-losses already in place may no longer work. The owner can replace it with one approval.".into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DAY: u64 = 24 * 60 * 60 * 1000;
+    /// 3 March 2027, 17:35 UTC.
+    const EXPIRY: u64 = 1_804_095_300_000;
+
+    fn key() -> Address {
+        Address::repeat_byte(1)
+    }
+
+    fn row(until: Option<u64>, unreadable: bool) -> ExtraAgent {
+        ExtraAgent {
+            address: key(),
+            name: "safe-operator".into(),
+            valid_until_ms: until,
+            expiry_unreadable: unreadable,
+        }
+    }
+
+    #[test]
+    fn the_notice_starts_two_weeks_before_the_expiry() {
+        let at = |now| key_life(key(), &[row(Some(EXPIRY), false)], true, None, now);
+        assert_eq!(
+            at(EXPIRY - 14 * DAY - 1),
+            KeyLife::Working {
+                until_ms: Some(EXPIRY)
+            }
+        );
+        let soon = KeyLife::ExpiringSoon { until_ms: EXPIRY };
+        assert_eq!(at(EXPIRY - 14 * DAY), soon);
+        assert_eq!(at(EXPIRY - 1), soon);
+        assert_eq!(at(EXPIRY), KeyLife::Expired);
+    }
+
+    #[test]
+    fn a_key_missing_from_the_list_is_told_apart() {
+        let other = ExtraAgent {
+            address: Address::repeat_byte(9),
+            ..row(Some(EXPIRY), false)
+        };
+        let gone = |seen, last, now| key_life(key(), std::slice::from_ref(&other), seen, last, now);
+        assert_eq!(gone(false, None, 1), KeyLife::Never);
+        assert_eq!(gone(true, None, 1), KeyLife::NoLongerListed);
+        assert_eq!(
+            gone(true, Some(EXPIRY), EXPIRY - 1),
+            KeyLife::NoLongerListed
+        );
+        assert_eq!(gone(true, Some(EXPIRY), EXPIRY), KeyLife::Expired);
+    }
+
+    #[test]
+    fn an_unreadable_expiry_is_never_called_expired_or_working() {
+        let life = |rows: &[ExtraAgent]| key_life(key(), rows, true, None, EXPIRY);
+        assert_eq!(life(&[row(None, true)]), KeyLife::ExpiryUnreadable);
+        assert_eq!(
+            life(&[row(Some(EXPIRY - 1), false), row(None, true)]),
+            KeyLife::ExpiryUnreadable
+        );
+        assert_eq!(
+            life(&[row(None, false)]),
+            KeyLife::Working { until_ms: None }
+        );
+        // Two names: the longer one decides.
+        assert_eq!(
+            life(&[
+                row(Some(EXPIRY - 1), false),
+                row(Some(EXPIRY + 30 * DAY), false)
+            ]),
+            KeyLife::Working {
+                until_ms: Some(EXPIRY + 30 * DAY)
+            }
+        );
+    }
+
+    /// The approved wording, word for word.
+    #[test]
+    fn the_words_are_the_approved_ones() {
+        let soon = KeyLife::ExpiringSoon { until_ms: EXPIRY };
+        let n = soon.owner_notice().unwrap();
+        assert_eq!(
+            n.title.as_deref(),
+            Some("Orbit's Hyperliquid key for this wallet expires on 3 March 2027")
+        );
+        assert_eq!(
+            n.text,
+            "After that, Orbit can't set stop-loss or take-profit orders there, or change leverage or margin. Stop-losses already in place may stop working too, so replace the key before then. It takes one approval, signed the usual way for this wallet."
+        );
+        assert_eq!(
+            soon.agent_line().as_deref(),
+            Some(
+                "Orbit's Hyperliquid key for this wallet expires on 3 March 2027; after that Orbit can't set stop-losses or take-profits there or change leverage or margin, and stop-losses already in place may stop working. The owner can replace it with one approval."
+            )
+        );
+        let cant = "Orbit can't set stop-loss or take-profit orders there, or change leverage or margin. Stop-losses already in place may no longer work, so check your open positions on Hyperliquid. Replacing the key takes one approval, signed the usual way for this wallet.";
+        for (life, title) in [
+            (
+                KeyLife::Expired,
+                "Orbit's Hyperliquid key for this wallet has expired",
+            ),
+            (
+                KeyLife::NoLongerListed,
+                "Hyperliquid no longer lists Orbit's key for this wallet",
+            ),
+        ] {
+            let n = life.owner_notice().unwrap();
+            assert_eq!((n.title.as_deref(), n.text.as_str()), (Some(title), cant));
+            assert!(n.replace);
+            assert!(life.agent_line().unwrap().starts_with(title));
+        }
+        let n = KeyLife::ExpiryUnreadable.owner_notice().unwrap();
+        assert_eq!((n.title, n.replace), (None, false));
+        assert_eq!(
+            replaced(EXPIRY).as_deref(),
+            Some(
+                "Orbit's new Hyperliquid key for this wallet is ready. It expires on 3 March 2027."
+            )
+        );
+        for quiet in [KeyLife::Never, KeyLife::Working { until_ms: None }] {
+            assert!(quiet.owner_notice().is_none() && quiet.agent_line().is_none());
+        }
+    }
+}
