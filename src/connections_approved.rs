@@ -613,6 +613,22 @@ pub const AWAITING_NEXT: &str = "Ask the owner to approve them with their wallet
                                  page (Settings, Networks, Save), or with record_rpc_profile and \
                                  the same list, which asks for their signature.";
 
+/// The list a signed connection text marks each entry "new" or "unchanged" against: the approved
+/// record's list for `chain`. Empty while the network waits for the owner's first approval, or when
+/// the record has no list for it, so nothing the owner never approved reads "unchanged". Where
+/// Orbit keeps no record (connections set through the environment), the list in effect.
+pub fn owner_baseline(settings: &Settings, chain: &str, in_effect: &[String]) -> Vec<String> {
+    if !active(settings) {
+        return in_effect.to_vec();
+    }
+    let r = current(&settings.state_dir());
+    let id = key(chain);
+    if r.awaiting_owner.contains(&id) {
+        return Vec::new();
+    }
+    r.chains.get(&id).map(|e| e.list()).unwrap_or_default()
+}
+
 /// For the owner page: whether a guarded `chain`'s saved list is not the
 /// approved one.
 pub fn differs_from_approved(settings: &Settings, chain: &str, saved: &[String]) -> bool {

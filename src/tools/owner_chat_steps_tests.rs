@@ -121,8 +121,10 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
     settings.owner.token_file = dir.join("owner-token");
     settings.config_path = Some(dir.join("config.toml"));
     if !fallbacks.is_empty() {
-        // The owner page's connection editor reads and saves this file.
+        // The owner page's connection editor reads and saves this file, and the approved record
+        // is written as a load writes it.
         std::fs::write(dir.join("config.toml"), &toml).unwrap();
+        crate::connections_approved::enforce(&mut settings, None);
     }
     (super::Service::new(settings).await.unwrap(), stub)
 }
@@ -1739,6 +1741,70 @@ async fn connections_waiting_for_the_owner_are_asked_even_unchanged_from_chat() 
     assert!(v.contains("needs_owner_signature"), "{v}");
 }
 
+/// Round 2 (re-review): while a network waits for the owner's first approval, the list in effect
+/// is the file's, which the owner never approved, so nothing in it reads "unchanged". Saving the
+/// file list as it is, from chat or the page, marks every entry new.
+#[cfg(feature = "write")]
+#[tokio::test]
+async fn connections_waiting_for_the_owner_all_read_new() {
+    let dir = tempfile::tempdir().unwrap();
+    let (svc, _stub) = signed_service_stub_and(
+        dir.path(),
+        &[("north", NORTH, vec![owner().address()])],
+        &[
+            "https://quiet.invalid",
+            "https://k3y-node.base-mainnet.quiknode.pro/t/",
+        ],
+    )
+    .await;
+    let settings = svc.settings();
+    crate::connections_approved::mark_awaiting_owner(&settings, "base").unwrap();
+    let urls = settings.rpc_urls["base"].list();
+    assert_eq!(urls.len(), 3);
+    let assert_all_new = |text: &str| {
+        assert!(!text.contains("unchanged"), "{text}");
+        for entry in [
+            "primary 127.0.0.1/… (new)",
+            "fallback 1 quiet.invalid (new)",
+            "fallback 2 a private address at quiknode.pro (new)",
+        ] {
+            assert!(text.contains(entry), "{entry}: {text}");
+        }
+    };
+    // Chat: record_rpc_profile with the same list.
+    let args = super::RecordRpcProfileArgs {
+        replace_private: None,
+        confirm: None,
+        signature: None,
+        signer_address: None,
+        setup_scope: None,
+        kind: "private".into(),
+        url: None,
+        urls: urls.clone(),
+        chain: Some("base".into()),
+    };
+    let asked = svc
+        .rpc_change_owner_gate(&settings, "base", &urls, &args)
+        .await
+        .unwrap()
+        .expect("the owner is asked");
+    assert_all_new(body(&asked)["message_to_sign"].as_str().unwrap());
+    // Page: Save with every entry kept as it is.
+    let overview = crate::owner::rpc_settings::overview(&settings, &|_| None).unwrap();
+    let revision = serde_json::to_value(&overview).unwrap()["revision"].clone();
+    let request = serde_json::json!({
+        "chain": "base",
+        "endpoints": [{"retain_index": 0}, {"retain_index": 1}, {"retain_index": 2}],
+        "revision": revision,
+    });
+    let ask = svc
+        .page_owner_step("/api/settings/rpcs", &request, "digest")
+        .await
+        .unwrap_or_else(|r| panic!("{}", r.message))
+        .expect("the owner is asked");
+    assert_all_new(&ask.sentence);
+}
+
 /// Staging, 0.1.16-rc.1: a connection configured without a path (`https://base.drpc.org`) was
 /// quoted whole in the text the owner signs, so the owner page's answer scrub rewrote it there
 /// while the signing link kept the real text, and the owner's signature never verified. Through
@@ -1807,7 +1873,10 @@ async fn a_path_less_connection_keeps_the_page_signed_text_intact() {
         String::from_utf8(linked).unwrap(),
         "the page signs what the link carries"
     );
-    assert!(message.contains("fallback 1 quiet.invalid"), "{message}");
+    assert!(
+        message.contains("fallback 1 quiet.invalid (unchanged)"),
+        "{message}"
+    );
     assert!(!message.contains("[endpoint]"), "{message}");
     for configured in [plain, other] {
         assert!(

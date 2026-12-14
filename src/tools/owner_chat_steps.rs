@@ -669,7 +669,8 @@ impl Service {
         if crate::onboard::reference_rpc::adoption_check_skipped() {
             return Ok(None);
         }
-        let ask = connection_change_ask(chain, safes, &before, urls);
+        let baseline = crate::connections_approved::owner_baseline(settings, chain, &before);
+        let ask = connection_change_ask(chain, safes, &before, urls, &baseline);
         let answer = OwnerAnswer {
             confirm: args.confirm.as_deref(),
             signature: args.signature.as_deref(),
@@ -814,15 +815,19 @@ pub(crate) fn breaker_reset_ask(
 }
 
 /// A change to the connection list of `chain`, signed by one wallet controlling every Safe in `safes`.
+/// `before` is the list in effect (bound by digest); `baseline` the one the owner approved
+/// ([`crate::connections_approved::owner_baseline`]), which each entry is marked new or unchanged
+/// against.
 pub(crate) fn connection_change_ask(
     chain: &str,
     safes: Vec<String>,
     before: &[String],
     after: &[String],
+    baseline: &[String],
 ) -> OwnerSignedStep {
     // Each entry's place and host; port, path, query and anything after
     // them (where API keys live) masked. The digests still bind the exact lists.
-    let readable = readable_connections(after, before);
+    let readable = readable_connections(after, baseline);
     OwnerSignedStep {
         step: Step::ConnectionChange,
         safes,

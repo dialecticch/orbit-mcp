@@ -335,11 +335,14 @@ impl Service {
         if safes.is_empty() {
             return Err(PageRefusal::new("safe_not_found", words::NO_SAFE_HERE));
         }
+        let baseline =
+            crate::connections_approved::owner_baseline(settings, &edit.chain, &approved);
         Ok(Some(connection_change_ask(
             &edit.chain,
             safes,
             &approved,
             &after,
+            &baseline,
         )))
     }
 
