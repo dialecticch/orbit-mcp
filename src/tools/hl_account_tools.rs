@@ -2791,6 +2791,13 @@ mod acceptance_stale_owner_set {
                 first,
                 "a waiting replacement changes nothing while the old key works"
             );
+            let state = svc.settings().state_dir();
+            crate::owner::hyperliquid_signer::record_removed(&state, "other", first, 9).unwrap();
+            assert_eq!(
+                name(Some(&on)).unwrap(),
+                second,
+                "never one the owner removed, even while it is still listed"
+            );
         }
         let far = crate::reads::hypercore::now() + 86_400_000;
         let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

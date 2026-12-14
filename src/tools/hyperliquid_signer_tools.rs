@@ -660,12 +660,15 @@ impl Service {
             route::observe_agents(&state, machine, safe, listed, now_ms)?;
             // One that works stays the one to name, also while a replacement waits for the owner:
             // only the replacement's own approval switches keys.
+            // Never one the owner removed, even while Hyperliquid still lists it.
+            let removed = route::load_seen(&state, machine).removed;
             let working = crate::hl_key::keys(&state, safe).into_iter().find(|key| {
-                matches!(
-                    crate::hl_key_life::key_life(*key, listed, true, None, now_ms),
-                    crate::hl_key_life::KeyLife::Working { .. }
-                        | crate::hl_key_life::KeyLife::ExpiringSoon { .. }
-                )
+                !removed.contains_key(key)
+                    && matches!(
+                        crate::hl_key_life::key_life(*key, listed, true, None, now_ms),
+                        crate::hl_key_life::KeyLife::Working { .. }
+                            | crate::hl_key_life::KeyLife::ExpiringSoon { .. }
+                    )
             });
             if let Some(key) = working {
                 return Ok(key);
@@ -1499,8 +1502,12 @@ impl Service {
             let _ = crate::hl_agent::LocalStop::for_safe(&state_dir, cfg.safe).engage();
         }
         // A step naming a key Hyperliquid already lists has nothing left to do.
-        if let Some(key) = crate::hl_key::current(&state_dir, cfg.safe)
-            && self.record_listed_step(machine, cfg, key, None, now_ms)
+        // Any of the Safe's keys: the step names the one that worked when it was composed, also
+        // while a newer one waits for the owner.
+        let named = crate::hl_key::keys(&state_dir, cfg.safe)
+            .into_iter()
+            .find(|key| self.record_listed_step(machine, cfg, *key, None, now_ms));
+        if let Some(key) = named
             && let Ok((agents, _)) = crate::reads::hypercore::extra_agents(cfg.safe).await
         {
             self.record_listed_step(machine, cfg, key, Some(&agents), now_ms);
