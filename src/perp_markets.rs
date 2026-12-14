@@ -1290,13 +1290,14 @@ pub fn bind(
 pub const CHECKOUT_MARKETS_CHANGED: &str = "The saved market list is not the one this change was staged with. Compose the update again (it names the saved list) and add it to Pending changes again; nothing was prepared.";
 
 /// Whether this Safe's root already carries exactly the draft's
-/// market list (binding it would add and remove nothing).
+/// market list (binding it would add and remove nothing). An empty list counts once the perps
+/// package is set up there: the owner removed every market.
 pub fn markets_unchanged(
     d: &Draft,
     prototypes: &[CaliberPosition],
     existing: &[CaliberPosition],
 ) -> bool {
-    has_active_markets(existing)
+    (has_active_markets(existing) || (d.markets.is_empty() && !initialize_cash(existing)))
         && plan_binding(d, prototypes, existing)
             .is_ok_and(|(add, remove)| add.is_empty() && remove.is_empty())
 }
