@@ -117,18 +117,21 @@ export function HyperliquidSigner({safe,safeAddress,chainId,chainLabel,connected
  const replacement=status?.key_replacement??null;
  const notice=replacement?null:status?.key_life?.notice??null;
  const replaceKey=!!notice?.replace&&!!status?.orbit_signer;
+ // The summary speaks of registering a signer; beside a notice that offers a replacement, or a replacement that
+ // waits, it would say something else about the same key.
+ const quietSummary=(!!notice?.replace&&status?.state!=='registered')||replacement?.state==='waiting';
  return <section className="op-card" aria-label="Hyperliquid signer" data-console-panel="hl-signer" data-signer-state={status?.state}>
   <div className="op-section-head"><h3>Hyperliquid signer</h3>{status?.state==='registered'&&<span className="op-pill" data-pill="registered">Registered</span>}</div>
   {trouble&&<Trouble sentence={trouble.sentence} primary={trouble.primary==='picker'?{label:'Back to picker',onClick:()=>{retry();setPhase('pick');}}:trouble.primary==='retry'?{label:'Try again',onClick:retry}:trouble.primary==='check'?{label:'Check again',onClick:()=>{retry();void read();}}:{label:'Back',onClick:()=>{retry();setPhase('pick');}}}/>}
   {status&&phase==='status'&&!trouble&&<>
-   <p role="status" data-signer-summary>{status.summary}</p>
+   {!quietSummary&&<p role="status" data-signer-summary>{status.summary}</p>}
    {status.order_check&&<OrderCheckPart safe={safe} check={status.order_check} onDone={()=>void read()}/>}
    {notice&&<div data-key-notice={status.key_life?.state}>
     {notice.title&&<h4>{notice.title}</h4>}<p>{notice.text}</p>
     {replaceKey&&<button type="button" className="wz-primary" disabled={busy} onClick={()=>void prepare([status.orbit_signer!],true)}>Replace key</button>}
    </div>}
    {replacement&&!(replacement.state==='prepared'&&status.switch_partial)&&<p role="status" data-key-replacement={replacement.state}>{replacement.text}</p>}
-   {(status.state==='not_registered'||(status.state==='expired'&&!replaceKey))&&<button type="button" className="wz-primary" disabled={busy} onClick={()=>{setSelected([]);setPhase('pick');}}>Register a signer</button>}
+   {(status.state==='not_registered'||status.state==='expired')&&!replaceKey&&<button type="button" className="wz-primary" disabled={busy} onClick={()=>{setSelected([]);setPhase('pick');}}>Register a signer</button>}
    {status.switch&&status.orbit_signer&&status.state!=='registering'&&!replaceKey&&<div data-signer-switch>
     <p>{status.switch.line}</p>
     <button type="button" className="wz-ghost" disabled={busy} onClick={()=>void prepare([status.orbit_signer!])}>Switch to a separate key</button>

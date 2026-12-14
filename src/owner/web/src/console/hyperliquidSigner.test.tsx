@@ -220,6 +220,27 @@ describe('Replace key and key expiry',()=>{
   expect(flat(r)).toContain(GONE.notice.title);expect(flat(r)).toContain(CANT);
   expect(buttons(r)).toContain('Replace key');expect(buttons(r)).toContain('Add another signer');
  });
+ const primaries=(r:ReactTestRenderer)=>r.root.findAll(n=>n.type==='button'&&n.props.className==='wz-primary').map(n=>n.children.join(''));
+ const OLD_NONE='No signer yet. Register an owner wallet so it can adjust leverage and margin for this Safe.',OLD_EXPIRED='The signer has expired. Register a signer again.';
+ it('case 7 on a wallet Orbit reads as not registered: Replace key is the one primary action, and the old summary is gone',async()=>{
+  const r=await mount(status({state:'not_registered',orbit_signer:op,key_life:GONE,summary:OLD_NONE}));
+  expect(primaries(r)).toEqual(['Replace key']);expect(buttons(r)).not.toContain('Register a signer');
+  expect(flat(r)).toContain(GONE.notice.title);expect(flat(r)).not.toContain(OLD_NONE);
+ });
+ it('case 5 with the expired state: Replace key is the one primary action, and the old summary is gone',async()=>{
+  const r=await mount(status({state:'expired',orbit_signer:op,key_life:EXPIRED,summary:OLD_EXPIRED}));
+  expect(primaries(r)).toEqual(['Replace key']);expect(buttons(r)).not.toContain('Register a signer');
+  expect(flat(r)).toContain(EXPIRED.notice.title);expect(flat(r)).not.toContain(OLD_EXPIRED);
+ });
+ it('the summary stays wherever it says nothing against the notice, and steps aside while a replacement waits',async()=>{
+  const SUMMARY='Orbit signs for this wallet on Hyperliquid.';
+  for(const life of [SOON,EXPIRED,GONE,UNREADABLE])expect(flat(await mount(registered({key_life:life}))),life.state).toContain(SUMMARY);
+  expect(flat(await mount(status({state:'expired',key_life:UNREADABLE,summary:OLD_EXPIRED})))).toContain(OLD_EXPIRED);
+  expect(flat(await mount(registered({state:'registering',batch:batch(),key_life:SOON,key_replacement:{state:'prepared',text:PREPARED}})))).toContain(SUMMARY);
+  expect(flat(await mount(registered({key_life:{state:'working',notice:null},key_replacement:{state:'done',text:DONE}})))).toContain(SUMMARY);
+  const waiting=flat(await mount(registered({state:'approved_waiting',key_life:EXPIRED,key_replacement:{state:'waiting',text:WAITING},summary:'Approved. Waiting for Hyperliquid to list the signer.'})));
+  expect(waiting).toContain(WAITING);expect(waiting).not.toContain('Waiting for Hyperliquid to list the signer.');
+ });
  it('no key_life, or no notice: the panel is as it was',async()=>{
   const plain=flat(await mount(registered({switch:{line:'Orbit trades Hyperliquid with its main key.'}})));
   const quiet=flat(await mount(registered({switch:{line:'Orbit trades Hyperliquid with its main key.'},key_life:{state:'working',notice:null},key_replacement:null})));
