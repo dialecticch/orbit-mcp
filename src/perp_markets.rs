@@ -641,7 +641,8 @@ fn client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
-        .https_only(true)
+        // The loopback stand-in of `info_endpoint` speaks plain HTTP; a release build never reaches it.
+        .https_only(!cfg!(any(test, feature = "acceptance-fixtures")))
         .build()
         .map_err(|e| bad(e.to_string()))
 }
