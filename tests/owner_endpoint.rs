@@ -4209,3 +4209,104 @@ async fn a_reset_signed_before_a_new_hold_is_refused_and_an_unsaved_record_refus
     }
     assert_eq!(holds().await, 2, "nothing cleared");
 }
+
+/// Clearing a failed attempt from Activity is the owner's step, end to end: the page's token alone
+/// clears nothing, a signature from anyone but the owner clears nothing, the owner's signature clears
+/// exactly the attempt it names, and that answer is good once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_attempt_is_cleared_only_by_the_owners_signature() {
+    use orbit_mcp::indexer::store::OperationRow;
+    use orbit_mcp::reliability::status as st;
+    const PATH: &str = "/api/owner/activity/dismiss";
+
+    let dir = tempfile::tempdir().unwrap();
+    let (port, token, store, _) = boot_with_owner_and_config_file(dir.path(), true).await;
+    let client = reqwest::Client::new();
+    let origin = format!("http://127.0.0.1:{port}");
+    let at = chrono::Utc::now().timestamp() - 3600;
+    for id in ["first", "second"] {
+        store
+            .lock()
+            .unwrap()
+            .record_operation(&OperationRow {
+                id: id.into(),
+                machine: "demo".into(),
+                kind: "execute".into(),
+                status: st::POLICY_DENIED.into(),
+                reason_code: Some("caps.per_tx".into()),
+                reason: Some("notional exceeds the cap".into()),
+                remediation: None,
+                tx_hash: None,
+                detail_json: "{}".into(),
+                created_unix: at,
+                updated_unix: at,
+            })
+            .unwrap();
+    }
+    let status_of = |id: &str| {
+        store
+            .lock()
+            .unwrap()
+            .get_operation(id)
+            .unwrap()
+            .unwrap()
+            .status
+    };
+    let send = |body: &'static str, proof: Option<String>| {
+        let mut r = client
+            .post(format!("{origin}{PATH}"))
+            .bearer_auth(token.trim())
+            .header("origin", &origin)
+            .header("content-type", "application/json")
+            .body(body);
+        if let Some(proof) = proof {
+            r = r.header(owner_sign::HEADER, proof);
+        }
+        r.send()
+    };
+    const FIRST: &str = r#"{"id":"first"}"#;
+    const SECOND: &str = r#"{"id":"second"}"#;
+
+    // The page's token and origin alone: refused, and nothing is cleared.
+    let r = send(FIRST, None).await.unwrap();
+    assert_eq!(r.status(), 403);
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(body["code"], "owner_signature_required", "{body}");
+    assert_eq!(status_of("first"), st::POLICY_DENIED);
+
+    // A signature from a wallet that is not an owner: refused, and the attempt stays.
+    let stranger = alloy::signers::local::PrivateKeySigner::random();
+    let proof = owner_sign::header_signed_by(&client, &origin, &token, PATH, FIRST, &stranger)
+        .await
+        .expect("the question is asked whoever answers");
+    let r = send(FIRST, Some(proof)).await.unwrap();
+    assert_ne!(r.status(), 200, "{:?}", r.text().await);
+    assert_eq!(status_of("first"), st::POLICY_DENIED);
+
+    // The owner's answer for one attempt does not clear another.
+    let q = owner_sign::begin(&client, &origin, &token, PATH, FIRST)
+        .await
+        .expect("a question for the first attempt");
+    let proof = owner_sign::answer(&q, &owner_sign::owner_signer());
+    let r = send(SECOND, Some(proof.clone())).await.unwrap();
+    assert_ne!(r.status(), 200, "{:?}", r.text().await);
+    assert_eq!(status_of("second"), st::POLICY_DENIED);
+
+    // The owner's signature clears the attempt it names, and only that one.
+    let r = send(FIRST, Some(proof.clone())).await.unwrap();
+    assert_eq!(r.status(), 200, "{:?}", r.text().await);
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(body["cleared"], true, "{body}");
+    assert_eq!(status_of("first"), st::SETTLED);
+    assert_eq!(status_of("second"), st::POLICY_DENIED);
+
+    // The same answer is good once; an attempt already cleared has no question left to ask.
+    let r = send(FIRST, Some(proof)).await.unwrap();
+    assert_ne!(r.status(), 200, "{:?}", r.text().await);
+    let again = owner_sign::begin(&client, &origin, &token, PATH, FIRST).await;
+    assert_eq!(
+        again.expect_err("nothing to clear")["code"],
+        "not_clearable"
+    );
+    assert_eq!(status_of("second"), st::POLICY_DENIED);
+}
