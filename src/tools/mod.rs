@@ -135,6 +135,7 @@ mod read_tools;
 #[cfg(feature = "write")]
 pub(crate) mod setup_approval_tools;
 mod short_answer;
+pub(crate) mod tool_groups;
 mod value_history;
 mod vat_checkout_tools;
 pub(crate) mod wait_next;
@@ -1947,6 +1948,7 @@ impl Service {
                 + Self::owner_console_read_tool_router()
                 + Self::vat_checkout_tool_router()
                 + Self::vat_receipt_tool_router()
+                + Self::open_tools_tool_router()
         }
         #[cfg(not(feature = "write"))]
         {
@@ -5093,6 +5095,26 @@ impl ServerHandler for Service {
         )
     }
 
+    /// Written out so a finished setup lists fewer tools (`tool_groups`); every
+    /// tool still answers when called by name.
+    async fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, McpError> {
+        let hidden = self.hidden_tools();
+        Ok(rmcp::model::ListToolsResult {
+            tools: self
+                .tool_router
+                .list_all()
+                .into_iter()
+                .filter(|t| !hidden.contains(t.name.as_ref()))
+                .collect(),
+            meta: None,
+            next_cursor: None,
+        })
+    }
+
     fn get_info(&self) -> ServerInfo {
         let mut info = ServerInfo::default();
         // listChanged, so a host refreshes a tool catalog it cached from an older Orbit (see `on_initialized`).
@@ -5128,6 +5150,7 @@ impl ServerHandler for Service {
              (target=fork) happens only when Orbit runs in developer mode (--dev); every \
              result says ran_on. \
              Call health_check first to see machines, signer, and gate state. \
+             Once setup is done the tool list is shorter: open_tools brings a group back, and every tool still works when called by name. \
              Running on a schedule with no owner replying: get_guide orbit-operations, section \
              \"Running unattended\", says what you keep running yourself, including \
              renew_subscription once a day and agent and guardian gas. \

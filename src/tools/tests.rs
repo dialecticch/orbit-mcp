@@ -1517,6 +1517,7 @@ fn tool_surface_matches_build() {
         "present_batch_for_signing",
         "submit_batch_signature",
         "record_review_outcome",
+        "open_tools",
         "resolve_operation",
         "cancel_unresolved_send",
         "set_execution_paused",
