@@ -5385,9 +5385,7 @@ async fn onboarding_finalize(
             if let Some(machine) = args.reviewed_batch.as_ref().map(|id| id.safe.clone()) {
                 let service = service.clone();
                 tokio::spawn(async move {
-                    let _ = service
-                        .enable_protection_under_setup_consent(&machine)
-                        .await;
+                    let _ = service.enable_protection_after_setup(&machine).await;
                 });
             }
             Json(v).into_response()
