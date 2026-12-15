@@ -21,6 +21,7 @@ use crate::update_policy::{ReleaseTag, ReleaseVersion};
 pub const VERSION_ROUTE: &str = "/api/settings/version";
 
 const READ_EVERY_SECS: i64 = 24 * 60 * 60;
+const RETRY_AFTER_FAILURE_SECS: i64 = 60 * 60;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
@@ -43,10 +44,17 @@ struct ReleaseRead {
 /// The last read. Held across a read, so requests that arrive together share one.
 static LAST_READ: tokio::sync::Mutex<Option<ReleaseRead>> = tokio::sync::Mutex::const_new(None);
 
-/// Whether a new read may run: none yet, or the last one a day old (or from
-/// a clock that went back).
+/// Whether a new read may run: none yet, the last one a day old, a failed one
+/// an hour old, or a clock that went back.
 fn due(last: Option<ReleaseRead>, now: i64) -> bool {
-    last.is_none_or(|r| now - r.at >= READ_EVERY_SECS || now < r.at)
+    last.is_none_or(|r| {
+        let every = if r.newest.is_some() {
+            READ_EVERY_SECS
+        } else {
+            RETRY_AFTER_FAILURE_SECS
+        };
+        now - r.at >= every || now < r.at
+    })
 }
 
 /// The newest release a build on `running` compares against: any release for a
@@ -102,9 +110,13 @@ async fn read_release_list() -> Option<Value> {
     {
         return None;
     }
-    let bytes = response.bytes().await.ok()?;
-    if bytes.len() > MAX_BODY_BYTES {
-        return None;
+    let mut response = response;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if bytes.len() + chunk.len() > MAX_BODY_BYTES {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
     }
     serde_json::from_slice(&bytes).ok()
 }
@@ -217,12 +229,22 @@ mod tests {
     fn the_list_is_read_at_most_once_a_day() {
         let read = Some(ReleaseRead {
             at: 1_000,
-            newest: None,
+            newest: Some(v("0.1.16")),
         });
         assert!(due(None, 1_000));
         assert!(!due(read, 1_000 + READ_EVERY_SECS - 1));
         assert!(due(read, 1_000 + READ_EVERY_SECS));
         assert!(due(read, 999));
+    }
+
+    #[test]
+    fn a_failed_read_is_retried_after_an_hour() {
+        let failed = Some(ReleaseRead {
+            at: 1_000,
+            newest: None,
+        });
+        assert!(!due(failed, 1_000 + RETRY_AFTER_FAILURE_SECS - 1));
+        assert!(due(failed, 1_000 + RETRY_AFTER_FAILURE_SECS));
     }
 
     #[test]
