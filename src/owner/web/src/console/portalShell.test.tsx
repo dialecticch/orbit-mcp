@@ -1,7 +1,7 @@
 import {act,create,type ReactTestRenderer} from 'react-test-renderer';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
-import {AgentStatus,NeedsBell,OnchainStep,OwnerShell,PauseDialog,SafeSwitcher,Sidebar,shellSafes} from './OwnerShell';
+import {AgentStatus,NeedsBell,OwnerShell,PauseDialog,SafeSwitcher,Sidebar,shellSafes} from './OwnerShell';
 import {HomeView,type HomeViewProps} from './HomePage';
 import {OnchainSection} from './OnchainPause';
 import type {AgentControl} from './shellContext';
@@ -178,25 +178,55 @@ describe('shell behaviour',()=>{
   expect(JSON.stringify(view!.toJSON())).toContain('Nothing changed. Orbit couldn’t pause your agent just now. Try again.');
   await act(async()=>confirm().props.onClick());
   expect(view!.root.findByProps({'data-agent-state':'paused'})).toBeTruthy();
-  // Paused: the same dialog now offers the optional on-chain step; Done closes it.
-  expect(view!.root.findByProps({'data-dialog':'pause'}).props['data-step']).toBe('onchain');
-  expect(setOnchain).not.toHaveBeenCalled();
-  await act(async()=>view!.root.findAllByType('button').find(b=>text(b)==='Done')!.props.onClick());
-  expect(view!.root.findAllByProps({'data-dialog':'pause'})).toHaveLength(0);
+  // Only the agent was asked to pause, so the window closes and nothing goes on-chain.
+  expect(view!.root.findAllByProps({'data-dialog':'pause'})).toHaveLength(0);expect(setOnchain).not.toHaveBeenCalled();
  });
- it('the on-chain step pauses each network only when asked, and says what happened in plain words',async()=>{
+ const openPause=async()=>{
+  vi.mocked(getAgentState).mockResolvedValue({state:'running'});vi.mocked(setAgentPaused).mockResolvedValue({state:'paused'});
+  await act(async()=>{view=create(<OwnerShell route={{page:'home'}} navigate={vi.fn()}><p>page</p></OwnerShell>);});
+  await act(async()=>button('Pause').props.onClick());
+  await act(async()=>view!.root.findByProps({type:'checkbox'}).props.onChange({target:{checked:true}}));
+ };
+ it('also pauses on-chain in the same step when ticked, and says what happened per network',async()=>{
   vi.mocked(setOnchain).mockResolvedValueOnce({networks:[
    {safe:'base-safe',network:'base',state:'sent',sentence:'Base: the pause was sent by your protection key. No signature needed.'},
    {safe:'eth-safe',network:'mainnet',state:'waiting_for_you',sentence:'Ethereum: approve the pause in your Safe app. It’s waiting under Needs you.'},
   ]});
-  const done=vi.fn();
-  await act(async()=>{view=create(<OnchainStep onDone={done}/>);});
-  expect(JSON.stringify(view!.toJSON())).toContain('Only you can lift an on-chain pause.');
-  await act(async()=>view!.root.findAllByType('button').find(b=>text(b)==='Also pause on-chain')!.props.onClick());
-  expect(setOnchain).toHaveBeenCalledWith('pause');
+  await openPause();
+  // Ticking says what an on-chain pause also stops, before anything is sent.
+  expect(JSON.stringify(view!.toJSON())).toContain('your agent can’t close positions or pay back loans either');expect(setOnchain).not.toHaveBeenCalled();
+  await act(async()=>button('Pause agent').props.onClick());
+  expect(setAgentPaused).toHaveBeenCalledWith(true);expect(setOnchain).toHaveBeenCalledTimes(1);expect(setOnchain).toHaveBeenCalledWith('pause');
   const json=JSON.stringify(view!.toJSON());
-  expect(json).toContain('Base: the pause was sent by your protection key.');expect(json).toContain('Ethereum: approve the pause in your Safe app.');
-  expect(view!.root.findAllByType('button').map(b=>text(b))).toEqual(['Done']);
+  expect(json).toContain('Your agent is paused.');expect(json).toContain('Base: the pause was sent by your protection key.');expect(json).toContain('Ethereum: approve the pause in your Safe app.');
+  await act(async()=>button('Done').props.onClick());
+  expect(view!.root.findAllByProps({'data-dialog':'pause'})).toHaveLength(0);
+ });
+ it('an on-chain pause that fails leaves the agent paused, says so, and can be tried again',async()=>{
+  vi.mocked(setOnchain).mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({networks:[{safe:'base-safe',network:'base',state:'sent',sentence:'Base: the pause was sent by your protection key.'}]});
+  await openPause();await act(async()=>button('Pause agent').props.onClick());
+  expect(JSON.stringify(view!.toJSON())).toContain('Your agent is paused.');expect(JSON.stringify(view!.toJSON())).toContain('Nothing was sent. Orbit couldn’t reach your networks just now; try again.');
+  await act(async()=>button('Try again').props.onClick());
+  expect(setOnchain).toHaveBeenCalledTimes(2);expect(JSON.stringify(view!.toJSON())).toContain('Base: the pause was sent');
+ });
+ it('a pause that fails sends nothing on-chain',async()=>{
+  await openPause();vi.mocked(setAgentPaused).mockReset().mockRejectedValueOnce(new Error('HTTP 503'));
+  await act(async()=>button('Pause agent').props.onClick());
+  expect(setOnchain).not.toHaveBeenCalled();expect(JSON.stringify(view!.toJSON())).toContain('Nothing changed.');
+ });
+ it('one wallet shown: its network’s mark is on the menu and its full address can be copied',async()=>{
+  vi.mocked(getAgentState).mockResolvedValue({state:'running'});const writeText=vi.fn(async()=>{});vi.stubGlobal('navigator',{clipboard:{writeText}});
+  await act(async()=>{view=create(<OwnerShell route={{page:'home',scope:eth}} navigate={vi.fn()} safes={safes}><p>page</p></OwnerShell>);});
+  await act(async()=>button('Copy address: Ethereum').props.onClick());
+  expect(writeText).toHaveBeenCalledWith(eth.address);
+  expect(JSON.stringify(view!.toJSON())).toContain('Address copied');
+  await act(async()=>{view!.update(<OwnerShell route={{page:'home'}} navigate={vi.fn()} safes={safes}><p>page</p></OwnerShell>);});
+  expect(view!.root.findAllByType('button').some(b=>String(b.props['aria-label']).startsWith('Copy address'))).toBe(false);
+ });
+ it('starts with a link to the page itself',async()=>{
+  vi.mocked(getAgentState).mockResolvedValue({state:'running'});
+  await act(async()=>{view=create(<OwnerShell route={{page:'home'}} navigate={vi.fn()}><p>page</p></OwnerShell>);});
+  const a=view!.root.findByType('a');expect(a.props.href).toBe('#page');expect(text(a)).toBe('Skip to the page');expect(view!.root.findByType('main').props.id).toBe('page');
  });
  it('a waiting Safe-app change offers the file and the app; the Agent page offers to prepare the lift',()=>{
   const item:NeedItem={id:'onchain:base-safe',kind:'signature',title:'Approve the on-chain pause on Base',since:T,batch:{file_name:'base-safe-pause.json',tx_builder_json:{},safe_app_url:'https://app.safe.global/transactions/queue?safe=base:0x1'}};
@@ -286,5 +316,6 @@ describe('Overview notices and the Pause dialog',()=>{
  it('asks plainly and offers a way out',()=>{
   const html=renderToStaticMarkup(<PauseDialog busy={false} error={null} onConfirm={vi.fn()} onCancel={vi.fn()}/>);
   expect(html).toContain('Pause your agent?');expect(html).toContain('Keep running');expect(html).toContain('role="alertdialog"');
+  expect(html).toContain('It can still close positions.');expect(html).toContain('An agent that can run commands on this computer could undo the pause.');
  });
 });

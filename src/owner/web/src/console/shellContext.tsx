@@ -28,14 +28,14 @@ export function useAgentControl(pollMs=30_000) {
  // Promise.resolve first: a read that throws before it returns is still a failed read.
  const read=useCallback(()=>Promise.resolve().then(getAgentState).then(r=>{if(alive.current)setState(r.state);}).catch(()=>{if(alive.current)setState('unknown');}),[]);
  useEffect(()=>{alive.current=true;void read();const t=setInterval(()=>void read(),pollMs);return()=>{alive.current=false;clearInterval(t);};},[read,pollMs]);
- const change=(paused:boolean)=>{
+ const change=(paused:boolean,onchain=false)=>{
   setBusy(true);setError(null);
-  // A failed Pause keeps its confirmation open with the reason. A successful
-  // Pause turns the dialog to its second, optional step (on-chain).
-  Promise.resolve().then(()=>setAgentPaused(paused)).then(r=>{if(alive.current){setState(r.state);if(paused&&confirming)setPausedNow(true);else setConfirming(false);}})
+  // A failed Pause keeps its confirmation open with the reason. A successful one closes it, or goes on to the
+  // on-chain part when the owner ticked that too.
+  Promise.resolve().then(()=>setAgentPaused(paused)).then(r=>{if(alive.current){setState(r.state);if(paused&&onchain)setPausedNow(true);else setConfirming(false);}})
    .catch(()=>{if(alive.current){setError(paused?PAUSE_FAILED:RESUME_FAILED);void read();}})
    .finally(()=>{if(alive.current)setBusy(false);});
  };
  const control:AgentControl={state,busy,error,requestPause:()=>{setError(null);setPausedNow(false);setConfirming(true);},resume:()=>change(false)};
- return {control,confirming,pausedNow,confirm:()=>change(true),cancel:()=>{setConfirming(false);setPausedNow(false);}};
+ return {control,confirming,pausedNow,confirm:(onchain:boolean)=>change(true,onchain),cancel:()=>{setConfirming(false);setPausedNow(false);}};
 }

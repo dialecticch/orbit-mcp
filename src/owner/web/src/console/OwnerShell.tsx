@@ -10,7 +10,8 @@ import {chainName} from './ChainIcon';
 import {setOnchain,type OnchainLine} from '../api';
 import {onchainFailure} from './OnchainPause';
 import {Icon,type IconName} from './ui/icons';
-import {NetworkLabel} from './ui/NetworkLabel';
+import {NetworkIcon} from '../blocks/tokenIcons';
+import '../blocks/blocks.css';
 import './shell.css';
 import './ui/v15.css';
 
@@ -62,14 +63,14 @@ export function SafeSwitcher({safes,current,open,onToggle,onSelect,onManage}:{sa
  const chosen=safes.find(s=>sameSafe(s.scope,current));
  return <div className="v-switcher" data-switcher="safes">
   <button type="button" className="v-switch-btn" aria-expanded={open} aria-controls="v-safe-menu" onClick={onToggle}>
-   <span className="v-sr">Showing </span><span className="v-switch-text">{chosen?chosen.label:'All chains'}</span><Icon name="chev"/>
+   <span className="v-sr">Showing </span>{chosen?<NetworkIcon chain={chosen.scope.chainId}/>:<Icon name="layers" className="v-icon v-all"/>}<span className="v-switch-text">{chosen?chosen.label:'All chains'}</span><Icon name="chev"/>
   </button>
   {open&&<div className="v-menu" id="v-safe-menu" role="group" aria-label="Choose a wallet">
    <ul>
-    <li><button type="button" data-safe-option="all" aria-current={!chosen?'true':undefined} onClick={()=>onSelect(undefined)}>All chains</button></li>
+    <li><button type="button" data-safe-option="all" aria-current={!chosen?'true':undefined} onClick={()=>onSelect(undefined)}><Icon name="layers" className="v-icon v-all"/><span>All chains</span></button></li>
    </ul><hr/><ul>
     {safes.map(s=><li key={`${s.scope.safe}:${s.scope.chainId}`}><button type="button" data-safe-option={s.scope.safe} aria-current={chosen===s?'true':undefined} onClick={()=>onSelect(s.scope)}>
-     <NetworkLabel chain={s.scope.chain} iconOnly/><span>{s.label}</span>
+     <NetworkIcon chain={s.scope.chainId}/><span>{s.label}</span>
     </button></li>)}
    </ul>
    {onManage&&<><hr/><ul><li><button type="button" onClick={onManage}>Manage your wallets</button></li></ul></>}
@@ -104,35 +105,55 @@ export function AgentStatus({agent,settingUp=false}:{agent:AgentControl;/** A wa
  </>;
 }
 
-/** The optional second step after Pause: also pause on-chain, per network. */
+/** What an on-chain pause also stops. Shown wherever a wallet is, or is about to be, paused on-chain. */
+export const ONCHAIN_STOPS='While it’s paused on-chain, your agent can’t close positions or pay back loans either. You can still do that yourself in your Safe app. Stop-losses already placed on Hyperliquid stay active.';
+
+/** The on-chain part the owner ticked: sent once when this opens, then what happened on each network. */
 export function OnchainStep({onDone,run=()=>setOnchain('pause')}:{onDone:()=>void;run?:()=>Promise<{networks:OnchainLine[]}>}) {
- const [busy,setBusy]=useState(false),[lines,setLines]=useState<OnchainLine[]|null>(null),[failed,setFailed]=useState<string|null>(null);
+ const [busy,setBusy]=useState(true),[lines,setLines]=useState<OnchainLine[]|null>(null),[failed,setFailed]=useState<string|null>(null);
+ const sent=useRef(false);
  const go=()=>{setBusy(true);setFailed(null);Promise.resolve().then(run).then(r=>setLines(r.networks),e=>setFailed(onchainFailure(e))).finally(()=>setBusy(false));};
+ useEffect(()=>{if(!sent.current){sent.current=true;go();}},[]); // eslint-disable-line react-hooks/exhaustive-deps
  return <>
   <h2 id="op-pause-title">Your agent is paused.</h2>
-  {!lines?<p>For an emergency, you can also pause it on-chain on each network. Where Orbit’s protection key can do it, nothing else is needed; otherwise you approve it in your Safe app. Only you can lift an on-chain pause.</p>
-   :<ul className="op-onchain-lines">{lines.map(l=><li key={l.safe} data-onchain={l.state}>{l.sentence}</li>)}{!lines.length&&<li>No network to pause on-chain.</li>}</ul>}
+  <div role="status">
+   {busy&&<p>Pausing on-chain…</p>}
+   {lines&&<ul className="op-onchain-lines">{lines.map(l=><li key={l.safe} data-onchain={l.state}>{l.sentence}</li>)}{!lines.length&&<li>No network to pause on-chain.</li>}</ul>}
+  </div>
+  {!!lines?.length&&<p>{ONCHAIN_STOPS}</p>}
   {failed&&<p role="alert" className="op-error-line">{failed}</p>}
-  <div className="op-dialog-actions">
-   {!lines&&<button type="button" className="op-button op-button-danger" disabled={busy} onClick={go}>{busy?'Pausing on-chain…':'Also pause on-chain'}</button>}
-   <button type="button" className="op-button" disabled={busy} onClick={onDone}>Done</button>
+  <div className="v-dialog-actions">
+   {failed&&<button type="button" className="v-btn primary lg" disabled={busy} onClick={go}>Try again</button>}
+   <button type="button" className={failed?'v-btn lg':'v-btn primary lg'} disabled={busy} onClick={onDone}>Done</button>
   </div>
  </>;
 }
 
-/** Asked before pausing. Resuming needs no confirmation. After a pause, the
- * same dialog offers the optional on-chain step. */
-export function PauseDialog({busy,error,onConfirm,onCancel,pausedNow=false}:{busy:boolean;error:string|null;onConfirm:()=>void;onCancel:()=>void;pausedNow?:boolean}) {
- return <div className="op-dialog-scrim"><section className="op-dialog" role="alertdialog" aria-modal="true" aria-labelledby="op-pause-title" data-dialog="pause" data-step={pausedNow?'onchain':'confirm'}>
+/** Asked before pausing; resuming needs no confirmation. One tick also pauses on-chain, and the same window then says
+ * what happened on each network. */
+export function PauseDialog({busy,error,onConfirm,onCancel,pausedNow=false}:{busy:boolean;error:string|null;onConfirm:(onchain:boolean)=>void;onCancel:()=>void;/** The agent is paused and the on-chain part was ticked. */pausedNow?:boolean}) {
+ const [onchain,setOnchainToo]=useState(false);
+ return <div className="op-dialog-scrim v-dialog-scrim"><section className="v-dialog" role="alertdialog" aria-modal="true" aria-labelledby="op-pause-title" data-dialog="pause" data-step={pausedNow?'onchain':'confirm'}>
   {pausedNow?<OnchainStep onDone={onCancel}/>:<>
   <h2 id="op-pause-title">Pause your agent?</h2>
-  <p>It won’t open or add to positions until you resume. Closing a position still works, and your limits stay as they are.</p>
+  <p>Pause stops your agent from opening positions and from changing orders or leverage on Hyperliquid. It can still close positions.</p>
+  <p>An agent that can run commands on this computer could undo the pause. For a hard stop, also pause on-chain.</p>
+  <label className="v-check"><input type="checkbox" checked={onchain} disabled={busy} onChange={e=>setOnchainToo(e.target.checked)}/><span>Also pause on-chain<small>Where Orbit can’t send the pause itself, you approve it in your Safe app.</small></span></label>
+  <div role="status">{onchain&&<p className="v-dialog-note">{ONCHAIN_STOPS}</p>}</div>
   {error&&<p role="alert" className="op-error-line">{error}</p>}
-  <div className="op-dialog-actions">
-   <button type="button" className="op-button op-button-danger" disabled={busy} onClick={onConfirm}>{busy?'Pausing…':'Pause agent'}</button>
-   <button type="button" className="op-button" disabled={busy} onClick={onCancel}>Keep running</button>
+  <div className="v-dialog-actions">
+   <button type="button" autoFocus className="v-btn primary lg" disabled={busy} onClick={()=>onConfirm(onchain)}>{busy?'Pausing…':'Pause agent'}</button>
+   <button type="button" className="v-btn lg" disabled={busy} onClick={onCancel}>Keep running</button>
   </div></>}
  </section></div>;
+}
+
+/** Copies the full address of the one wallet shown; the address itself is on Settings. */
+function CopyAddress({address,label}:{address:string;label:string}) {
+ const [said,setSaid]=useState('');
+ useEffect(()=>{setSaid('');},[address]);
+ const copy=()=>{Promise.resolve().then(()=>navigator.clipboard.writeText(address)).then(()=>setSaid('Address copied'),()=>setSaid('Copy failed.'));};
+ return <><button type="button" className="v-icon-btn" aria-label={`Copy address: ${label}`} title={said||'Copy address'} onClick={copy}><Icon name={said==='Address copied'?'check':'copy'}/></button><span className="v-sr" role="status">{said}</span></>;
 }
 
 export function OwnerShell({route,navigate,waiting=0,plan=null,defaultScope,safes=[],needs,changesChip,children,settingUp=false,agentHidden=false}:{route:OwnerRoute;navigate:Navigate;waiting?:number;
@@ -154,6 +175,7 @@ export function OwnerShell({route,navigate,waiting=0,plan=null,defaultScope,safe
  const current=sidebarItemOf(route);
  const top=useRef<HTMLElement>(null),menuButton=useRef<HTMLButtonElement>(null),closeButton=useRef<HTMLButtonElement>(null);
  const count=needs?needs.length:waiting;
+ const shown=safes.find(s=>sameSafe(s.scope,route.scope));
  // Escape closes the open list first, then the phone drawer.
  useEffect(()=>{
   if((!drawer&&!menu)||typeof window==='undefined')return;
@@ -179,6 +201,7 @@ export function OwnerShell({route,navigate,waiting=0,plan=null,defaultScope,safe
  const closeDrawer=()=>{setDrawer(false);menuButton.current?.focus?.();};
  return <ShellContext.Provider value={{agent:control,plan}}>
   <div className="owner-portfolio op-app v15 v-shell" data-drawer={drawer?'open':'closed'}>
+   <a className="v-skip" href="#page" onClick={e=>{e.preventDefault();document.getElementById('page')?.focus();}}>Skip to the page</a>
    <Sidebar current={current} onNavigate={go} onClose={closeDrawer} waiting={count} closeRef={closeButton}/>
    <div className="v-side-scrim" onClick={closeDrawer} aria-hidden="true"/>
    <div className="v-main op-content">
@@ -186,12 +209,13 @@ export function OwnerShell({route,navigate,waiting=0,plan=null,defaultScope,safe
      <button ref={menuButton} type="button" className="v-icon-btn v-menu-btn" onClick={()=>setDrawer(true)} aria-label="Open the menu" aria-expanded={drawer}><Icon name="menu"/></button>
      {safes.length>0&&<SafeSwitcher safes={safes} current={route.scope} open={menu==='safes'} onToggle={()=>toggle('safes')} onSelect={selectSafe}
       onManage={()=>{setMenu(null);navigate({page:'settings',group:'safe',item:'owners-networks',...(route.scope?{scope:route.scope}:{})});}}/>}
+     {shown&&<CopyAddress address={shown.scope.address} label={shown.label}/>}
      <div className="v-spacer"/>
      {changesChip}
      {!agentHidden&&<AgentStatus agent={control} settingUp={settingUp}/>}
      <NeedsBell needs={needs} waiting={waiting} open={menu==='needs'} onToggle={()=>toggle('needs')} onOverview={()=>{setMenu(null);go('home');}}/>
     </header>
-    <main className="v-content">{children}</main>
+    <main className="v-content" id="page" tabIndex={-1}>{children}</main>
    </div>
    {confirming&&<PauseDialog busy={control.busy} error={control.error} onConfirm={confirm} onCancel={cancel} pausedNow={pausedNow}/>}
   </div>
