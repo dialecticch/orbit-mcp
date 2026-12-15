@@ -53,6 +53,7 @@ async fn portfolio(svc: &Service, machine: &str) -> Value {
             fresh: false,
             tokens: None,
             saved_only: false,
+            detail: None,
         }))
         .await
         .expect("portfolio answer"),
@@ -980,6 +981,7 @@ async fn homes_portfolio_never_reads_the_chain() {
                 fresh: false,
                 tokens: None,
                 saved_only: true,
+                detail: None,
             }))
             .await
             .expect("portfolio answer"),

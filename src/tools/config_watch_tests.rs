@@ -1,7 +1,7 @@
 //! A config change made outside the running Orbit reaches it, and
 //! `health_check` says when what is loaded is not what is saved.
+use super::Service;
 use super::config_watch::Tick;
-use super::{EmptyArgs, Service};
 use crate::onboard::rpc_stub_tests_support as rpc;
 use rmcp::handler::server::wrapper::Parameters;
 
@@ -272,7 +272,10 @@ async fn health_check_carries_the_config_field_and_entry() {
     assert_eq!(svc.apply_refresh().await["config"], "reloaded");
     std::fs::write(svc.settings().config_path(), "[safes.demo\nnot toml").unwrap();
     reloaded(tick(&svc).await);
-    let res = svc.health_check(Parameters(EmptyArgs {})).await.unwrap();
+    let res = svc
+        .health_check(Parameters(crate::tools::HealthCheckArgs::default()))
+        .await
+        .unwrap();
     let h: serde_json::Value =
         serde_json::from_str(&res.content[0].as_text().unwrap().text).unwrap();
     assert_eq!(h["config"]["loaded_digest_matches_disk"], false, "{h}");
@@ -607,7 +610,10 @@ async fn health_check_shows_the_soft_pause() {
     let read = |svc: &Service| {
         let svc = svc.clone();
         async move {
-            let res = svc.health_check(Parameters(EmptyArgs {})).await.unwrap();
+            let res = svc
+                .health_check(Parameters(crate::tools::HealthCheckArgs::default()))
+                .await
+                .unwrap();
             serde_json::from_str::<serde_json::Value>(&res.content[0].as_text().unwrap().text)
                 .unwrap()
         }

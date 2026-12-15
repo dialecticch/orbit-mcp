@@ -260,7 +260,7 @@ async fn two_health_checks_in_a_row_check_the_simulator_at_most_once() {
     .await;
     for _ in 0..2 {
         svc.health_check(rmcp::handler::server::wrapper::Parameters(
-            crate::tools::EmptyArgs {},
+            crate::tools::HealthCheckArgs::default(),
         ))
         .await
         .unwrap();

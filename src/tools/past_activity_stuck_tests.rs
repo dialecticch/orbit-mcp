@@ -66,7 +66,11 @@ async fn an_rpc_that_always_refuses_gives_up_in_time_and_health_check_says_stuck
     assert!(mock.read_q().is_empty());
     tokio::time::resume();
 
-    let v = text_of(&svc.health_check(Parameters(EmptyArgs {})).await.unwrap());
+    let v = text_of(
+        &svc.health_check(Parameters(crate::tools::HealthCheckArgs::default()))
+            .await
+            .unwrap(),
+    );
     let row = v["machines"]
         .as_array()
         .expect("machines")

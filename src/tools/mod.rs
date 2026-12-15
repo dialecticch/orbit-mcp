@@ -132,6 +132,7 @@ mod queue_route;
 mod read_tools;
 #[cfg(feature = "write")]
 pub(crate) mod setup_approval_tools;
+mod short_answer;
 mod value_history;
 mod vat_checkout_tools;
 #[cfg(feature = "write")]
@@ -3797,6 +3798,17 @@ impl Service {
 #[serde(deny_unknown_fields)]
 pub struct EmptyArgs {}
 
+/// `health_check`: only whether to give the full answer.
+#[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
+pub struct HealthCheckArgs {
+    /// Pass true for the full answer. By default the answer is short: anything
+    /// wrong, partial, stale, missing or unreadable is always in it, and
+    /// `left_out` says what was left out.
+    #[serde(default)]
+    pub detail: Option<bool>,
+}
+
 /// `get_onboarding_status`: a safe, a chain, or neither.
 ///
 /// Quick Setup is keyed by CHAIN — the safe does not exist yet while it runs —
@@ -4141,6 +4153,11 @@ pub struct GetPortfolioArgs {
     /// addresses a swap quote returned in `input.token` and `output.token`).
     #[serde(default)]
     pub tokens: Option<Vec<String>>,
+    /// Pass true for the full answer. By default the answer is short: anything
+    /// wrong, partial, stale, missing or unreadable is always in it, and
+    /// `left_out` says what was left out.
+    #[serde(default)]
+    pub detail: Option<bool>,
     /// Internal (the owner page's Home), never part of the tool's input:
     /// serve each Safe's saved reading only, never reading the chain.
     #[serde(skip)]
@@ -4176,6 +4193,11 @@ pub struct GetMarketContextArgs {
     /// process already holds.
     #[serde(default)]
     pub refresh: Option<bool>,
+    /// Pass true for the full answer. By default the answer is short: anything
+    /// wrong, partial, stale, missing or unreadable is always in it, and
+    /// `left_out` says what was left out.
+    #[serde(default)]
+    pub detail: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -4217,6 +4239,11 @@ pub struct ListActionsArgs {
     pub protocol: Option<String>,
     /// Optional filter on instruction kind: "management" | "accounting" | "harvest" | "flashloan_management".
     pub kind: Option<String>,
+    /// Pass true for the full answer. By default the answer is short: anything
+    /// wrong, partial, stale, missing or unreadable is always in it, and
+    /// `left_out` says what was left out.
+    #[serde(default)]
+    pub detail: Option<bool>,
 }
 
 /// `get_billing_status`: the curator's billing picture for one safe.
@@ -4295,6 +4322,10 @@ pub struct IncompleteOpsArgs {
     /// Cap on rows returned. Default 50, maximum 500 — the ledger grows
     /// without limit, so this read is always bounded.
     pub limit: Option<u32>,
+    /// Pass true to also list the action attempts that never reached the
+    /// chain (left out by default, with their count in `never_sent_left_out`).
+    #[serde(default)]
+    pub detail: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

@@ -667,8 +667,13 @@ async fn run() -> eyre::Result<()> {
                 "list_packages",
                 "package_health",
             ] {
-                let r =
-                    orbit_mcp::cli::call_tool(settings.clone(), tool, serde_json::json!({})).await;
+                // Support needs the whole health answer, not the short one.
+                let args = if tool == "health_check" {
+                    serde_json::json!({"detail": true})
+                } else {
+                    serde_json::json!({})
+                };
+                let r = orbit_mcp::cli::call_tool(settings.clone(), tool, args).await;
                 transcripts.push((
                     tool,
                     match r {

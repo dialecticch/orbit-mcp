@@ -77,7 +77,7 @@ fn health_paths(run: Run) -> (serde_json::Value, String) {
                     "\n",
                     r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
                     "\n",
-                    r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"health_check","arguments":{}}}"#,
+                    r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"health_check","arguments":{"detail":true}}}"#,
                     "\n",
                 )
                 .as_bytes(),

@@ -49,7 +49,10 @@ async fn past_activity_row(checkpoint: u64, head: u64) -> serde_json::Value {
         )
         .unwrap();
     }
-    let res = svc.health_check(Parameters(EmptyArgs {})).await.unwrap();
+    let res = svc
+        .health_check(Parameters(crate::tools::HealthCheckArgs::default()))
+        .await
+        .unwrap();
     let v: serde_json::Value = match &res.content[0].raw {
         rmcp::model::RawContent::Text(t) => serde_json::from_str(&t.text).unwrap(),
         _ => panic!("expected text"),
@@ -136,7 +139,11 @@ async fn an_unchecked_history_start_says_could_not_check() {
         )
         .unwrap();
     }
-    let v = read(svc.health_check(Parameters(EmptyArgs {})).await.unwrap());
+    let v = read(
+        svc.health_check(Parameters(crate::tools::HealthCheckArgs::default()))
+            .await
+            .unwrap(),
+    );
     assert_eq!(row(&v)["history_start"], "could_not_check", "{}", row(&v));
     assert!(
         !v["blocking"]
@@ -151,7 +158,11 @@ async fn an_unchecked_history_start_says_could_not_check() {
         let g = svc.inner.indexer.lock().unwrap();
         g.set_flag("deploy_block_checked:demo", "900").unwrap();
     }
-    let v = read(svc.health_check(Parameters(EmptyArgs {})).await.unwrap());
+    let v = read(
+        svc.health_check(Parameters(crate::tools::HealthCheckArgs::default()))
+            .await
+            .unwrap(),
+    );
     assert!(row(&v).get("history_start").is_none(), "{}", row(&v));
     server.abort();
 }
@@ -204,7 +215,10 @@ async fn a_configured_start_above_the_checked_creation_block_is_named() {
     let row = |svc: &Service| {
         let svc = svc.clone();
         async move {
-            let res = svc.health_check(Parameters(EmptyArgs {})).await.unwrap();
+            let res = svc
+                .health_check(Parameters(crate::tools::HealthCheckArgs::default()))
+                .await
+                .unwrap();
             let v: serde_json::Value = match &res.content[0].raw {
                 rmcp::model::RawContent::Text(t) => serde_json::from_str(&t.text).unwrap(),
                 _ => panic!("expected text"),

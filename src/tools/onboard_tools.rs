@@ -8926,7 +8926,7 @@ mod watchdog_start_tests {
         };
         let health = async || {
             let v = text(
-                &svc.health_check(Parameters(super::super::EmptyArgs {}))
+                &svc.health_check(Parameters(crate::tools::HealthCheckArgs::default()))
                     .await
                     .unwrap(),
             );

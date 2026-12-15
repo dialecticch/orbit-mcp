@@ -80,7 +80,7 @@ async fn the_last_setup_checks_route_findings_reach_health_and_onboarding() {
 
     // Health says it, as verify_setup did.
     let health: serde_json::Value = serde_json::from_str(
-        &svc.health_check(Parameters(EmptyArgs {}))
+        &svc.health_check(Parameters(crate::tools::HealthCheckArgs::default()))
             .await
             .unwrap()
             .content[0]

@@ -229,6 +229,34 @@ pub fn is_closed(status: &str) -> bool {
 /// The SQL fragment matching [`is_closed`], so the query and the predicate cannot drift (guard-tested).
 pub const CLOSED_STATUSES_SQL: &str = "('executed','dev_completed','executed_attested','not_executed_attested','cancelled','not_on_chain','settled')";
 
+/// Does this status prove that nothing reached the chain? Refused, denied, expired or failed in
+/// simulation before any send, or a send whose nonce was never used. `rpc_unavailable` is not here:
+/// it can't tell whether a send went out.
+pub fn never_reached_chain(status: &str) -> bool {
+    matches!(
+        status,
+        status::SIM_FAILED
+            | status::PRECONDITION_MISSING
+            | status::POLICY_DENIED
+            | status::REVIEW_EXPIRED
+            | status::NEVER_BROADCAST
+    )
+}
+
+/// The kinds the action pipeline records for the call that made them, so the caller had the
+/// refusal in that call's answer. Rows other work writes (Hyperliquid order checks, gas, setup)
+/// are not among them.
+pub const CALLER_KINDS: &[&str] = &["execute", "swap", "bridge"];
+
+/// Does this row leave the agent's open list? Only an attempt from an action call that never
+/// reached the chain, with no transaction hash. The row itself is unchanged: `list_operations`, the
+/// owner page and the week-long settle still see it.
+pub fn leaves_open_list(row: &OperationRow) -> bool {
+    CALLER_KINDS.contains(&row.kind.as_str())
+        && never_reached_chain(&row.status)
+        && row.tx_hash.is_none()
+}
+
 /// Settle a policy hold once an operation's outcome is established: proven
 /// non-execution releases it, execution commits it, anything else keeps it.
 /// A confirmed revert (a status-0 receipt) moved nothing, so it releases too.

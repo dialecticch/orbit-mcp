@@ -2447,7 +2447,7 @@ impl Service {
     }
 
     #[tool(
-        description = "READ. Every ATTEMPTED operation that has not completed, each with its decoded reason, remediation hint, and a `disposition` saying how to treat it: `notify` (needs a human — money may have moved, or a wanted action did not happen for a fixable reason: reverted, never_broadcast, sim_failed, rpc_unavailable, precondition_missing, refunded), `inform` (the system behaved correctly and nobody need be interrupted: policy_denied — a mandate cap or cadence limit doing its job — review_expired, and still-pending rows), `silent` (completed). READ `disposition` RATHER THAN MATCHING ON STATUS: the taxonomy grows, and a guardrail that held is not an incident — treating every row as an alarm trains the user to ignore this surface. `notify_count` is the number of RETURNED rows that actually warrant raising; if `truncated` is true, page with `cursor` before treating it as the total. Filter with `safe`; bounded by `since` (default 14 days) and `limit` (default and maximum 500). Rows are reconciled against chain state at startup AND periodically while the server runs, so a status can change without a restart — re-read rather than assuming it is final."
+        description = "READ. Every ATTEMPTED operation that has not completed, each with its decoded reason, remediation hint, and a `disposition` saying how to treat it: `notify` (needs a human — money may have moved, or a wanted action did not happen for a fixable reason: reverted, never_broadcast, sim_failed, rpc_unavailable, precondition_missing, refunded), `inform` (the system behaved correctly and nobody need be interrupted: policy_denied — a mandate cap or cadence limit doing its job — review_expired, and still-pending rows), `silent` (completed). READ `disposition` RATHER THAN MATCHING ON STATUS: the taxonomy grows, and a guardrail that held is not an incident — treating every row as an alarm trains the user to ignore this surface. `notify_count` is the number of RETURNED rows that actually warrant raising; if `truncated` is true, page with `cursor` before treating it as the total. Filter with `safe`; bounded by `since` (default 14 days) and `limit` (default and maximum 500). Rows are reconciled against chain state at startup AND periodically while the server runs, so a status can change without a restart — re-read rather than assuming it is final. An attempt from an action call that never reached the chain (failed in simulation, refused, denied, expired or never sent) was answered in that call and is left out; `never_sent_left_out` counts them, and detail=true lists them too."
     )]
     pub(crate) async fn list_incomplete_operations(
         &self,
@@ -2470,11 +2470,18 @@ impl Service {
             args.limit.or(Some(INCOMPLETE_OPS_DEFAULT_LIMIT)),
         )?;
         let OperationsPage {
-            rows: ops,
+            rows: mut ops,
             since,
             limit,
             next_cursor,
         } = page;
+        // An action attempt that never reached the chain was answered in its own call and nothing
+        // can change it, so it leaves this list unless the caller asks for it.
+        let before = ops.len();
+        if args.detail != Some(true) {
+            ops.retain(|o| !crate::reliability::leaves_open_list(o));
+        }
+        let never_sent_left_out = before - ops.len();
         // Each row carries how a reader should treat it. The class spans facts
         // with different semantics (a guardrail that held is not an
         // incident), so a blanket "notify" would train the user to ignore this
@@ -2531,6 +2538,7 @@ impl Service {
                 "limit": limit,
                 "count": ops.len(),
                 "notify_count": notify,
+                "never_sent_left_out": never_sent_left_out,
                 "next_cursor": next_cursor,
                 "truncated": next_cursor.is_some(),
                 "disposition_legend": {
@@ -2556,6 +2564,9 @@ impl Service {
         // Which positions SHOULD be covered: everything the rootfile can act on.
         let libs = self.library_map(&machine)?;
         let expected: Vec<String> = libs[machine.as_str()].position_ids();
+        // Each position's name, so an answer about it needs no second call: its accounting
+        // instruction's description, as get_portfolio shows it.
+        let names = position_names(&libs[machine.as_str()]);
         let chain_id = crate::chain::chain_id_for(&cfg.chain);
         let installed = self.inner.packages.list(&machine).unwrap_or_default();
 
@@ -2717,6 +2728,7 @@ impl Service {
                         });
                         positions.push(serde_json::json!({
                             "position_id": pid,
+                            "name": names.get(pid),
                             "risk_status": sev.as_str(),
                             "risk_score": feed.risk_scores.get(pid).copied().or(p.risk_score),
                             "as_of": p.as_of,
@@ -2760,6 +2772,7 @@ impl Service {
                     None if src.by_design.contains(pid) => {
                         positions.push(serde_json::json!({
                             "position_id": pid,
+                            "name": names.get(pid),
                             // Only a status the curator does serve for it.
                             "risk_status": feed.severities.get(pid).map(|s| s.as_str()),
                             "no_curator_data_by_design": true,
@@ -2776,6 +2789,7 @@ impl Service {
                         ));
                         positions.push(serde_json::json!({
                             "position_id": pid,
+                            "name": names.get(pid),
                             "risk_status": sev.as_str(),
                             "missing_from_feed": true,
                             "absent_for_s": absent_for,
@@ -4320,6 +4334,7 @@ mod list_actions_kind_meaning_tests {
                 machine: None,
                 protocol: None,
                 kind: None,
+                detail: None,
             }))
             .await
             .unwrap();
@@ -4454,7 +4469,7 @@ mod rpc_usage_tests {
         );
         let health = body(
             &restarted
-                .health_check(Parameters(crate::tools::EmptyArgs::default()))
+                .health_check(Parameters(crate::tools::HealthCheckArgs::default()))
                 .await
                 .unwrap(),
         );
@@ -4536,6 +4551,26 @@ pub(crate) const WITHDRAW_AMOUNT_UNIT: &str = "The amount is in HyperCore's 8-de
 /// The perp/spot class transfer's amount is raw 6-decimal USDC.
 pub(crate) const CLASS_AMOUNT_UNIT: &str =
     "The amount is in 6-decimal USDC units: \"1000000\" is 1 USDC.";
+
+/// Each position id's name: the description of its accounting instruction (or, without one,
+/// "protocol token" of an action on it), as get_portfolio names its positions.
+fn position_names(lib: &crate::instructions::InstructionLibrary) -> BTreeMap<String, String> {
+    let mut names = BTreeMap::new();
+    for a in lib.iter() {
+        let pid = a.instruction.position_id.to_string();
+        let accounting = a.kind == ActionKind::Accounting;
+        if accounting || !names.contains_key(&pid) {
+            let name = a
+                .instruction
+                .description
+                .clone()
+                .filter(|d| accounting && !d.is_empty())
+                .unwrap_or_else(|| format!("{} {}", a.protocol, a.token));
+            names.insert(pid, name);
+        }
+    }
+    names
+}
 
 /// The unit line `list_actions` adds to a Hyperliquid transfer action.
 pub(crate) fn listed_amount_unit(action: &str) -> Option<&'static str> {
