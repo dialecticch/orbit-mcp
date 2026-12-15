@@ -139,6 +139,7 @@ pub(crate) mod tool_groups;
 mod value_history;
 mod vat_checkout_tools;
 pub(crate) mod wait_next;
+pub(crate) mod what_changed;
 #[cfg(feature = "write")]
 pub(crate) use read_tools::WITHDRAW_AMOUNT_UNIT;
 #[cfg(all(test, feature = "write"))]
@@ -1949,6 +1950,7 @@ impl Service {
                 + Self::vat_checkout_tool_router()
                 + Self::vat_receipt_tool_router()
                 + Self::open_tools_tool_router()
+                + Self::what_changed_tool_router()
         }
         #[cfg(not(feature = "write"))]
         {
@@ -1966,6 +1968,7 @@ impl Service {
                 + Self::compose_tool_router()
                 + Self::owner_tool_router()
                 + Self::vat_receipt_tool_router()
+                + Self::what_changed_tool_router()
         }
     }
 

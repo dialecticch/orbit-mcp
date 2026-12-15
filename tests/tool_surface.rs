@@ -67,6 +67,7 @@ fn expected_tools() -> Vec<&'static str> {
         "set_history_retention",
         "set_rpc_usage_mode",
         "verify_setup",
+        "what_changed",
         "get_add_chain_context",
         "set_aside_add_chain",
         "get_gas_top_up",
