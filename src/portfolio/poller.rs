@@ -622,6 +622,26 @@ pub fn spawn(
                                     }
                                 }
                             }
+                            // Hyperliquid Core readings follow the same rule; at most one an hour, so one step.
+                            let core_store = store.clone();
+                            let core_name = name.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                core_store.lock().unwrap().thin_core_points(
+                                    &core_name,
+                                    cutoff,
+                                    crate::indexer::integrity::THIN_BUCKET_S,
+                                )
+                            })
+                            .await
+                            {
+                                Ok(Ok(n)) => removed += n,
+                                Ok(Err(e)) => {
+                                    tracing::warn!(machine = %name, error = %e, "old readings could not be thinned")
+                                }
+                                Err(e) => {
+                                    tracing::warn!(machine = %name, error = %e, "old readings could not be thinned")
+                                }
+                            }
                             if removed > 0 {
                                 tracing::info!(machine = %name, removed, "old readings thinned to one a day");
                             }

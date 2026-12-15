@@ -1,0 +1,121 @@
+//! The hourly Hyperliquid Core reading behind `get_history`: one stored USD
+//! total per HyperEVM wallet, so the value series counts Core next to EVM.
+
+use super::Service;
+use super::value_history::{ValueParts, core_for, value_parts};
+use crate::indexer::{CorePoint, SnapshotRow};
+
+/// How often the watch looks; a reading is taken only when the last is older
+/// than [`READING_AGE_S`], so at most one an hour per wallet.
+const LOOK_EVERY_S: u64 = 600;
+/// A wallet's last reading older than this gets a new one.
+pub(crate) const READING_AGE_S: i64 = 55 * 60;
+/// One Core read is held to this.
+const READ_LIMIT_S: u64 = 20;
+
+impl Service {
+    /// For the life of the process: every HyperEVM wallet gets one Core
+    /// reading an hour, stored next to its snapshots.
+    pub fn spawn_core_history_watch(&self) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let svc = self.clone();
+        handle.spawn(async move {
+            loop {
+                svc.core_history_once().await;
+                tokio::time::sleep(std::time::Duration::from_secs(LOOK_EVERY_S)).await;
+            }
+        });
+    }
+
+    /// One pass: a reading for every HyperEVM wallet whose last one is due.
+    pub(crate) async fn core_history_once(&self) -> usize {
+        let settings = self.settings();
+        let now = chrono::Utc::now().timestamp();
+        let mut taken = 0;
+        for (machine, cfg) in &settings.machines {
+            if crate::chain::chain_id_for(&cfg.chain) != Some(999) || cfg.safe.is_zero() {
+                continue;
+            }
+            let last = self
+                .inner
+                .indexer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .latest_core_point_unix(machine);
+            match last {
+                Ok(Some(at)) if now - at < READING_AGE_S => continue,
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(machine = %machine, error = %e, "Core reading skipped");
+                    continue;
+                }
+            }
+            let scopes = self
+                .core_accounts_for(machine, cfg, std::time::Duration::from_secs(READ_LIMIT_S))
+                .await;
+            let (usd, partial) = crate::reads::hypercore::counted_core_usd(&scopes);
+            let point = CorePoint {
+                ts_unix: chrono::Utc::now().timestamp(),
+                usd: usd.map(|v| v.to_raw_string()),
+                partial,
+            };
+            let stored = self
+                .inner
+                .indexer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert_core_point(machine, &point);
+            match stored {
+                Ok(()) => taken += 1,
+                Err(e) => tracing::warn!(machine = %machine, error = %e, "Core reading not stored"),
+            }
+        }
+        taken
+    }
+
+    /// One wallet's snapshots over `[from, to]`, the last per bucket, with
+    /// their value parts. With `same_currency`, a wallet whose EVM value is
+    /// not in USD gives no EVM value or total, so wallets can be added up.
+    pub(crate) fn wallet_value_parts(
+        &self,
+        machine: &str,
+        cfg: &crate::settings::MachineConfig,
+        range: (i64, i64),
+        bucket_s: i64,
+        same_currency: bool,
+    ) -> eyre::Result<(Vec<SnapshotRow>, Vec<ValueParts>)> {
+        let has_core = crate::chain::chain_id_for(&cfg.chain) == Some(999) && !cfg.safe.is_zero();
+        let (rows, core) = {
+            let guard = self
+                .inner
+                .indexer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let rows = guard.snapshots_between(machine, range.0, range.1)?;
+            let core = if has_core {
+                guard.core_points(machine, range.0 - 86_400, range.1 + 3_600)?
+            } else {
+                Vec::new()
+            };
+            (rows, core)
+        };
+        let sampled = super::bucket_last(rows, bucket_s);
+        let parts = sampled
+            .iter()
+            .map(|r| {
+                let usd = crate::portfolio::snapshot_currency(r, cfg, r.block)
+                    .is_some_and(|c| c.is_zero());
+                let mut p = value_parts(r, has_core, usd, core_for(&core, r.ts_unix, bucket_s));
+                if same_currency && !usd {
+                    p.evm = None;
+                    p.total = None;
+                    p.partial = true;
+                }
+                p
+            })
+            .collect();
+        Ok((sampled, parts))
+    }
+}

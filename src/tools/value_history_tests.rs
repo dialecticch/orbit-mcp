@@ -1,0 +1,140 @@
+use super::*;
+
+fn usd(s: &str) -> Signed {
+    Signed::parse_humanized(s, BASIS).unwrap()
+}
+
+fn row(ts: i64, nav: &str) -> SnapshotRow {
+    SnapshotRow {
+        machine: "m".into(),
+        block: 1,
+        ts_unix: ts,
+        nav: nav.into(),
+        nav_currency: "USD".into(),
+        positions_json: "[]".into(),
+        balances_json: "[]".into(),
+        guardrails_json: "{}".into(),
+        warnings_json: "[]".into(),
+        nav_decimals: Some(6),
+    }
+}
+
+fn point(ts: i64, usd_value: Option<&str>, partial: bool) -> CorePoint {
+    CorePoint {
+        ts_unix: ts,
+        usd: usd_value.map(|v| usd(v).to_raw_string()),
+        partial,
+    }
+}
+
+#[test]
+fn core_for_matches_nearest_hour_and_last_of_day() {
+    let pts = [
+        point(3_600, Some("1"), false),
+        point(7_000, Some("2"), false),
+    ];
+    assert_eq!(core_for(&pts, 7_200, 3_600).unwrap().ts_unix, 7_000);
+    assert!(core_for(&pts, 20_000, 3_600).is_none());
+    assert_eq!(core_for(&pts, 0, 86_400).unwrap().ts_unix, 7_000);
+    assert!(core_for(&pts, 86_400, 86_400).is_none());
+}
+
+#[test]
+fn evm_only_wallet_is_complete_with_zero_core() {
+    let p = value_parts(&row(100, "1234.567"), false, false, None);
+    assert!(!p.partial);
+    assert_eq!(p.total, Some(usd("1234.567")));
+    let j = parts_json(&p);
+    assert_eq!(j["total"], "1234.56");
+    assert_eq!(j["core"], "0.00");
+    assert_eq!(j["in_flight"], "0.00");
+}
+
+#[test]
+fn core_adds_to_usd_reference_total() {
+    let c = point(100, Some("2200"), false);
+    let p = value_parts(&row(100, "8034.10"), true, true, Some(&c));
+    assert!(!p.partial);
+    assert_eq!(parts_json(&p)["total"], "10234.10");
+}
+
+#[test]
+fn missing_core_or_other_currency_is_partial() {
+    let p = value_parts(&row(100, "10"), true, true, None);
+    assert!(p.partial);
+    assert_eq!(p.core, None);
+    assert_eq!(p.total, None);
+    let c = point(100, Some("5"), false);
+    let p = value_parts(&row(100, "10"), true, false, Some(&c));
+    assert!(p.partial);
+    assert_eq!(p.total, None);
+    let c = point(100, Some("5"), true);
+    let p = value_parts(&row(100, "10"), true, true, Some(&c));
+    assert!(p.partial);
+    assert_eq!(p.total, Some(usd("15")));
+}
+
+#[test]
+fn in_flight_scales_and_unvalued_marks_partial() {
+    let mut r = row(100, "10");
+    r.guardrails_json = r#"{"in_flight_valuation":[{"op_id":"a","value_raw":"2500000"}]}"#.into();
+    let p = value_parts(&r, false, true, None);
+    assert!(!p.partial);
+    assert_eq!(shown(p.in_flight), "2.50");
+    r.guardrails_json = r#"{"in_flight_unvalued":["b"]}"#.into();
+    assert!(value_parts(&r, false, true, None).partial);
+    r.guardrails_json = r#"{"in_flight_valuation":[{"op_id":"a","value_raw":"1"}]}"#.into();
+    r.nav_decimals = None;
+    assert!(value_parts(&r, false, true, None).partial);
+}
+
+#[test]
+fn warnings_mark_partial() {
+    let mut r = row(100, "10");
+    r.warnings_json = r#"["price stale"]"#.into();
+    assert!(value_parts(&r, false, true, None).partial);
+}
+
+#[test]
+fn shown_cuts_and_never_shows_negative_zero() {
+    assert_eq!(shown(usd("1.999")), "1.99");
+    assert_eq!(shown(usd("-1.5")), "-1.50");
+    assert_eq!(shown(usd("-0.001")), "0.00");
+    assert_eq!(shown(Signed::ZERO), "0.00");
+}
+
+#[test]
+fn sum_wallets_marks_missing_wallet_partial() {
+    let a = vec![
+        value_parts(&row(3_600, "1"), false, true, None),
+        value_parts(&row(7_300, "2"), false, true, None),
+    ];
+    let b = vec![value_parts(&row(7_250, "3"), false, true, None)];
+    let s = sum_wallets(&[a, b], 3_600);
+    assert_eq!(s.len(), 2);
+    assert!(s[0].partial);
+    assert_eq!(s[1].at, 7_300);
+    assert!(!s[1].partial);
+    assert_eq!(s[1].total, Some(usd("5")));
+}
+
+#[test]
+fn since_yesterday_needs_a_reading_twenty_hours_old() {
+    let now = 200_000;
+    let young = vec![value_parts(&row(now - 3_600, "5"), false, true, None)];
+    assert!(since_yesterday(&young, now).is_null());
+    let pts = vec![
+        value_parts(&row(now - 25 * 3_600, "100"), false, true, None),
+        value_parts(&row(now - 24 * 3_600, "90"), false, true, None),
+        value_parts(&row(now - 60, "95.5"), false, true, None),
+    ];
+    let j = since_yesterday(&pts, now);
+    assert_eq!(j["change"], "5.50");
+    assert_eq!(j["from_at"], now - 24 * 3_600);
+    assert_eq!(j["partial"], false);
+    let down = vec![
+        pts[1].clone(),
+        value_parts(&row(now, "80"), false, true, None),
+    ];
+    assert_eq!(since_yesterday(&down, now)["change"], "-10.00");
+}

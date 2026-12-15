@@ -16,13 +16,14 @@ use crate::chain::module::IMakinaXModule;
 use crate::instructions::{builder, library::ActionKind};
 use crate::reads::oracle;
 
+use super::value_history;
 use super::{
     ActionListEntry, BillingStatusArgs, CheckNowArgs, EmptyArgs, GetBalancesArgs,
     GetConfirmationArgs, GetHistoryArgs, GetMarketContextArgs, GetOraclePriceArgs,
     GetPortfolioArgs, GetPositionValueArgs, IncompleteOpsArgs, ListActionsArgs, ListExecutionsArgs,
     ListOperationsArgs, MachineArg, MachineListEntry, PreviewActionArgs, ResetIndexArgs, Service,
-    SetContextArgs, SetHistoryRetentionArgs, SetRpcUsageModeArgs, bucket_last, history_point,
-    json_pretty, parse_kind, parse_token_address, parse_ts_arg,
+    SetContextArgs, SetHistoryRetentionArgs, SetRpcUsageModeArgs, history_point, json_pretty,
+    parse_kind, parse_token_address, parse_ts_arg,
 };
 
 fn parse_portfolio_tokens(
@@ -1072,7 +1073,7 @@ impl Service {
     /// The Core read for one HyperEVM Safe (empty for every other chain),
     /// through the last-good cache so a busy Hyperliquid never reads as flat.
     /// Held to `limit`; a read cut off is [`crate::reads::hypercore::timed_out`].
-    async fn core_accounts_for(
+    pub(super) async fn core_accounts_for(
         &self,
         machine: &str,
         cfg: &crate::settings::MachineConfig,
@@ -1125,13 +1126,14 @@ impl Service {
         &self,
         Parameters(args): Parameters<GetHistoryArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let fleet = args.machine.as_deref() == Some("*") && args.view.as_deref() == Some("events");
-        let (machine, machine_source) = if fleet {
+        let wildcard = args.machine.as_deref() == Some("*");
+        let fleet = wildcard && args.view.as_deref() == Some("events");
+        let (machine, machine_source) = if wildcard {
             ("*".to_string(), "wildcard")
         } else {
             self.resolve_machine(args.machine)?
         };
-        if !fleet {
+        if !wildcard {
             let _ = self.machine_cfg(&machine)?;
         }
         let now = chrono::Utc::now().timestamp();
@@ -1295,14 +1297,55 @@ impl Service {
             }
         };
 
-        let rows = self
-            .inner
-            .indexer
-            .lock()
-            .unwrap()
-            .snapshots_between(&machine, from, to)
-            .map_err(|e| McpError::internal_error(crate::redact::scrub(&e.to_string()), None))?;
-        let sampled = bucket_last(rows, bucket_s);
+        let internal =
+            |e: eyre::Report| McpError::internal_error(crate::redact::scrub(&e.to_string()), None);
+        // The hourly readings of the last 30 hours, for the change since yesterday.
+        let recent_range = (now - 30 * 3_600, now);
+        if wildcard {
+            let settings = self.settings();
+            let mut seen = std::collections::BTreeSet::new();
+            let (mut wallets, mut recent) = (Vec::new(), Vec::new());
+            for (name, cfg) in &settings.machines {
+                if cfg.safe.is_zero() || !seen.insert((cfg.chain.clone(), cfg.safe)) {
+                    continue;
+                }
+                let (_, parts) = self
+                    .wallet_value_parts(name, cfg, (from, to), bucket_s, true)
+                    .map_err(internal)?;
+                wallets.push(parts);
+                let (_, parts) = self
+                    .wallet_value_parts(name, cfg, recent_range, 3_600, true)
+                    .map_err(internal)?;
+                recent.push(parts);
+            }
+            let summed = value_history::sum_wallets(&wallets, bucket_s);
+            let series: Vec<serde_json::Value> =
+                summed.iter().map(value_history::parts_json).collect();
+            let recent = value_history::sum_wallets(&recent, 3_600);
+            return Ok(CallToolResult::success(vec![Content::text(
+                serde_json::to_string(&serde_json::json!({
+                    "safe": "*",
+                    "safe_source": machine_source,
+                    "scope": "all",
+                    "wallets": wallets.len(),
+                    "currency": "USD",
+                    "resolution": args.resolution.unwrap_or_else(|| "daily".into()),
+                    "from_unix": from,
+                    "to_unix": to,
+                    "points": series.len(),
+                    "series": series,
+                    "since_yesterday": value_history::since_yesterday(&recent, now),
+                }))
+                .unwrap_or_default(),
+            )]));
+        }
+        let cfg = self.machine_cfg(&machine)?;
+        let (sampled, parts) = self
+            .wallet_value_parts(&machine, &cfg, (from, to), bucket_s, false)
+            .map_err(internal)?;
+        let (_, recent) = self
+            .wallet_value_parts(&machine, &cfg, recent_range, 3_600, false)
+            .map_err(internal)?;
         // Say where kept history starts, and where readings are kept
         // one a day only.
         let (history_note, kept_from, one_a_day_before) = {
@@ -1326,7 +1369,19 @@ impl Service {
             )
         };
 
-        let series: Vec<serde_json::Value> = sampled.iter().map(history_point).collect();
+        let series: Vec<serde_json::Value> = sampled
+            .iter()
+            .zip(&parts)
+            .map(|(r, p)| {
+                let mut point = history_point(r);
+                if let (Some(fields), serde_json::Value::Object(extra)) =
+                    (point.as_object_mut(), value_history::parts_json(p))
+                {
+                    fields.extend(extra);
+                }
+                point
+            })
+            .collect();
 
         Ok(CallToolResult::success(vec![Content::text(
             serde_json::to_string(&serde_json::json!({
@@ -1339,6 +1394,7 @@ impl Service {
                 "synced_through_block": synced_through_block,
                 "points": series.len(),
                 "series": series,
+                "since_yesterday": value_history::since_yesterday(&recent, now),
                 "history_starts_unix": kept_from,
                 "history_starts_at": kept_from.and_then(|t| chrono::DateTime::from_timestamp(t, 0)).map(|d| d.to_rfc3339()),
                 "one_reading_a_day_before_unix": one_a_day_before,

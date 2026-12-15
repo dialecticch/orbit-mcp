@@ -54,6 +54,7 @@ mod config_watch_tests;
 #[cfg(test)]
 mod conngate_tests;
 mod cooldown_tools;
+mod core_history;
 #[cfg(feature = "write")]
 mod core_hype_tools;
 #[cfg(feature = "write")]
@@ -126,6 +127,7 @@ mod queue_route;
 mod read_tools;
 #[cfg(feature = "write")]
 pub(crate) mod setup_approval_tools;
+mod value_history;
 mod vat_checkout_tools;
 #[cfg(feature = "write")]
 pub(crate) use read_tools::WITHDRAW_AMOUNT_UNIT;
@@ -3161,6 +3163,8 @@ impl Service {
         // Checkouts that ran, read again until settled.
         #[cfg(feature = "write")]
         self.spawn_checkout_settle_watch();
+        // One Hyperliquid Core reading an hour per HyperEVM wallet, for `get_history`.
+        self.spawn_core_history_watch();
         crate::portfolio::poller::spawn(
             self.inner.settings.clone(),
             self.inner.providers.clone(),
