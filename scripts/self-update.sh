@@ -239,6 +239,18 @@ if [ -d "$BIN_DIR" ] && [ ! -w "$BIN_DIR" ]; then
   echo "ERROR: Orbit can't write to its own folder, $BIN_DIR, so it can't update itself. Nothing was changed. Unpack the new release there with an account that can." >&2
   exit 6
 fi
+# Only a folder (and an Orbit file) of this user's own, which no one else can write to: in a shared
+# folder another account could put a link where the update writes, and the swap would follow it.
+# Group write is fine only for the user's own group (the usual umask 002 on Linux).
+own_and_closed() {
+  [ -n "$(find "$1" -maxdepth 0 -user "$(id -u)" ! -perm -o+w \( ! -perm -g+w -o -group "$(id -g)" \) 2>/dev/null)" ]
+}
+for path in "$BIN_DIR" "$MAIN"; do
+  if [ -e "$path" ] && ! own_and_closed "$path"; then
+    echo "ERROR: $path belongs to another account or others can change it, so Orbit won't update itself there. Nothing was changed. Keep Orbit in a folder of your own." >&2
+    exit 6
+  fi
+done
 if [ "$UNPACKED" = "1" ]; then
   for entry in "$SHARE_DIR"/* "$SHARE_DIR"/.[!.]*; do
     [ -e "$entry" ] || [ -L "$entry" ] || continue
@@ -390,6 +402,13 @@ if [ "$ROLLBACK" = "1" ]; then
   for bin in orbit-watchdog orbit-mcp; do
     at=$(installed "$bin")
     if [ -f "$at.prev" ]; then
+      # The kept copy must be this install's variant: going back never changes read-only to read-write.
+      if [ "$bin" = "orbit-mcp" ]; then
+        case "$("$at.prev" --version 2>/dev/null || true)" in
+          *"[$VARIANT]"*) ;;
+          *) echo "ERROR: the kept previous version in $BIN_DIR is not the [$VARIANT] Orbit, so Orbit won't go back to it. Nothing was changed." >&2; exit 6 ;;
+        esac
+      fi
       mv -f "$at" "$at.rolledback" 2>/dev/null || true
       mv -f "$at.prev" "$at"
       restored=1
@@ -739,14 +758,18 @@ fi
 for bin in $BINS; do
   at=$(installed "$bin")
   if [ -f "$at" ] && [ "$SAME_VERSION" != "1" ]; then
+    rm -f "$at.prev"
     cp -p "$at" "$at.prev"
   fi
+  # Never write through whatever is at the staging name.
+  rm -f "$at.staging"
   cp -p "$STAGE/$bin" "$at.staging"
   mv -f "$at.staging" "$at"   # atomic rename, old inode lives on
 done
 # The folder says which release it holds.
 if [ "$UNPACKED" = "1" ]; then
-  [ "$SAME_VERSION" = "1" ] || cp -p "$BIN_DIR/BUILD-INFO" "$BIN_DIR/BUILD-INFO.prev"
+  [ "$SAME_VERSION" = "1" ] || { rm -f "$BIN_DIR/BUILD-INFO.prev"; cp -p "$BIN_DIR/BUILD-INFO" "$BIN_DIR/BUILD-INFO.prev"; }
+  rm -f "$BIN_DIR/BUILD-INFO.staging"
   cp -p "$INFO" "$BIN_DIR/BUILD-INFO.staging"
   mv -f "$BIN_DIR/BUILD-INFO.staging" "$BIN_DIR/BUILD-INFO"
 fi

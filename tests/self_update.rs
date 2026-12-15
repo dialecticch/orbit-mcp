@@ -987,6 +987,12 @@ fn unpack(release: &Path, artifact: &str, into: &Path) {
         .status()
         .unwrap();
     assert!(ok.success());
+    // A folder of one's own, whatever the test runner's umask.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(into, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 }
 
 /// The updater as Orbit runs it: told which folder, file and variant it is itself.
@@ -1142,7 +1148,18 @@ fn an_install_that_cant_be_updated_safely_is_left_as_it_is() {
     make_release(&old, OLD);
     make_release(&new, NEW);
     type Prepare = fn(&Path);
-    let cases: [(&str, &str, &str, Prepare, i32, &str); 5] = [
+    let cases: [(&str, &str, &str, Prepare, i32, &str); 6] = [
+        (
+            "shared-folder",
+            "orbit-mcp",
+            "read-write",
+            |f| {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o777)).unwrap();
+            },
+            6,
+            "others can change it",
+        ),
         (
             "orbit",
             "orbit-mcp",
@@ -1194,4 +1211,75 @@ fn an_install_that_cant_be_updated_safely_is_left_as_it_is() {
         assert!(text.contains(why), "{at}: {text}");
         assert_eq!(contents(&folder), before, "{at}");
     }
+}
+
+/// Whatever is at the staging name (another account's link, in the worst case) is never written
+/// through, and never ends up as Orbit's file.
+#[cfg(unix)]
+#[test]
+fn a_link_at_the_staging_name_is_never_followed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (old, new) = (tmp.path().join("old"), tmp.path().join("new"));
+    make_release(&old, OLD);
+    make_release(&new, NEW);
+    let folder = tmp.path().join("orbit");
+    unpack(&old, WRITE, &folder);
+    let theirs = tmp.path().join("theirs");
+    std::fs::write(&theirs, "not Orbit's").unwrap();
+    for name in [
+        "orbit-mcp.staging",
+        "orbit-watchdog.staging",
+        "orbit-mcp.prev",
+        "BUILD-INFO.staging",
+    ] {
+        std::os::unix::fs::symlink(&theirs, folder.join(name)).unwrap();
+    }
+    let (code, text) = update_running(
+        &new,
+        &folder,
+        "orbit-mcp",
+        "read-write",
+        &["--tag", "v0.6.1"],
+    );
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "not Orbit's");
+    for name in [
+        "orbit-mcp",
+        "orbit-watchdog",
+        "orbit-mcp.prev",
+        "BUILD-INFO",
+    ] {
+        let meta = std::fs::symlink_metadata(folder.join(name)).unwrap();
+        assert!(
+            meta.file_type().is_file(),
+            "{name} is a file of Orbit's own"
+        );
+    }
+    assert!(says(&folder.join("orbit-mcp")).contains("0.6.1"));
+}
+
+/// Going back never turns a read-only Orbit into a read-write one, whatever was put in the kept copy.
+#[test]
+fn going_back_refuses_a_kept_copy_of_the_other_variant() {
+    let tmp = tempfile::tempdir().unwrap();
+    let release = tmp.path().join("release");
+    make_readonly_release(
+        &release,
+        "orbit-mcp-readonly",
+        &OLD.replace("write]", "only]"),
+    );
+    let folder = tmp.path().join("orbit");
+    unpack(&release, READONLY, &folder);
+    write_fake_bin(&folder, "orbit-mcp-readonly.prev", OLD);
+    let before = contents(&folder);
+    let (code, text) = update_running(
+        &release,
+        &folder,
+        "orbit-mcp-readonly",
+        "read-only",
+        &["--rollback"],
+    );
+    assert_eq!(code, Some(6), "{text}");
+    assert!(text.contains("won't go back"), "{text}");
+    assert_eq!(contents(&folder), before);
 }
