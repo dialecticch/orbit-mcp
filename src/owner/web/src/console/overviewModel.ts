@@ -26,6 +26,8 @@ export interface HoldingRow {
  value:bigint|null;
  /** Some of it uses a last-known price. */
  estimate:boolean;
+ /** The protocol of its first row, as Orbit names it. */
+ protocol?:string|null;
  lines:HoldingLine[];
 }
 export interface ChartPart {key:string;label:string;color:string;value:bigint}
@@ -84,7 +86,8 @@ export function scopeDoc(doc:GlobalPortfolioSnapshot,scope?:SafeScope|null):Glob
  const mine=(s:GlobalPortfolioSnapshot['safes'][number])=>'error' in s?s.safe===scope.safe
   :(s.safe??s.machine)===scope.safe||(!!s.safe_address&&s.safe_address.toLowerCase()===address&&s.chain_id===scope.chainId);
  const {chain_allocation:_drop,...global}=doc.global;
- return {...doc,safes:doc.safes.filter(mine),core_accounts:(doc.core_accounts??[]).filter(c=>c.safe===scope.safe||c.safe_address?.toLowerCase()===address),global};
+ return {...doc,safes:doc.safes.filter(mine),core_accounts:(doc.core_accounts??[]).filter(c=>c.safe===scope.safe||c.safe_address?.toLowerCase()===address),global,
+  ...(doc.gas_wallets?{gas_wallets:doc.gas_wallets.filter(g=>g.chain===scope.chain)}:{})};
 }
 
 function kindOf(g:HoldingGroup):HoldingKind|null {
@@ -124,19 +127,20 @@ function plainName(name:string,network:string):string {
 function holdingRow(g:HoldingGroup,kind:HoldingKind,sources:Map<string,string>):HoldingRow {
  const first=g.rows[0],network=first?networkOf(first,sources):'';
  const estimate=g.rows.some(r=>r.indicative);
+ const protocol=g.rows.find(r=>r.protocol)?.protocol??null;
  if(kind==='trading'&&g.core){
   const open=g.rows.filter(r=>r.kind==='exposure');
-  return {id:g.id,kind,name:'Hyperliquid account',network:'Hyperliquid',amount:null,value:g.value,estimate,
+  return {id:g.id,kind,name:'Hyperliquid account',network:'Hyperliquid',amount:null,value:g.value,estimate,protocol,
    lines:open.map(r=>({id:r.id,label:r.name,amount:r.quantity,value:r.value,pnl:true}))};
  }
  if(g.linked){
-  return {id:g.id,kind,name:plainName(g.name,network),network,amount:null,value:g.value,estimate,
+  return {id:g.id,kind,name:plainName(g.name,network),network,amount:null,value:g.value,estimate,protocol,
    lines:g.rows.map(r=>({id:r.id,label:`${r.debt?'Borrowed':'Collateral'} · ${symbolOf(r)}`,amount:r.quantity,value:r.value}))};
  }
  if(g.rows.length===1&&first){
-  return {id:g.id,kind,name:kind==='tokens'?symbolOf(first):plainName(first.holdingLabel??first.name,network),network,amount:first.quantity,value:g.value,estimate,lines:[]};
+  return {id:g.id,kind,name:kind==='tokens'?symbolOf(first):plainName(first.holdingLabel??first.name,network),network,amount:first.quantity,value:g.value,estimate,protocol,lines:[]};
  }
- return {id:g.id,kind,name:plainName(g.name,network),network,amount:null,value:g.value,estimate,
+ return {id:g.id,kind,name:plainName(g.name,network),network,amount:null,value:g.value,estimate,protocol,
   lines:g.rows.map(r=>({id:r.id,label:plainName(r.name,network),amount:r.quantity,value:r.value}))};
 }
 

@@ -7,18 +7,18 @@ import type {SafeScope} from './ownerNavigation';
 import {orbitFinishingChange} from './setupDone';
 import type {HistoryRead} from './overviewModel';
 
-export interface Read<T> {value:T|null;failed:boolean;retry:()=>void}
+export interface Read<T> {value:T|null;failed:boolean;retry:()=>void;/** When the value shown was read (ms). */at?:number|null}
 function useRead<T>(load:(()=>Promise<T>)|null,key:string):Read<T> {
- const [value,setValue]=useState<T|null>(null),[failed,setFailed]=useState(false),[tick,setTick]=useState(0);
+ const [value,setValue]=useState<T|null>(null),[failed,setFailed]=useState(false),[tick,setTick]=useState(0),[at,setAt]=useState<number|null>(null);
  useEffect(()=>{
   if(!load)return;
   let alive=true;setFailed(false);
-  Promise.resolve().then(load).then(v=>{if(alive)setValue(v);}).catch(()=>{if(alive)setFailed(true);});
+  Promise.resolve().then(load).then(v=>{if(alive){setValue(v);setAt(Date.now());}}).catch(()=>{if(alive)setFailed(true);});
   return()=>{alive=false;};
   // eslint-disable-next-line react-hooks/exhaustive-deps
  },[key,tick]);
  const retry=useCallback(()=>setTick(t=>t+1),[]);
- return {value,failed,retry};
+ return {value,failed,retry,at};
 }
 
 /** Home's one summary read: the background portfolio snapshot (no fresh

@@ -44,7 +44,8 @@ export function sortHoldings(rows:Holding[],by:SortBy,down:boolean):Holding[] {
 /** The holdings table with a colour key for the asset types, sortable Asset, Network and Value columns, rows that
  * open to show each place, and a narrow layout (under 760 px) that folds Protocol, Position and Network into a
  * line under the asset name. */
-export function HoldingsTable({rows,types,caption='Holdings'}:{rows:Holding[];types:HoldingType[];caption?:string}) {
+/** `showKey`: the colour key above the table; leave it out when each row has its own colour. */
+export function HoldingsTable({rows,types,caption='Holdings',showKey=true}:{rows:Holding[];types:HoldingType[];caption?:string;showKey?:boolean}) {
  const [by,setBy]=useState<SortBy>('value'),[down,setDown]=useState(true),[open,setOpen]=useState<Set<string>>(new Set());
  const total=rows.reduce((a,r)=>a+(r.value??0),0);
  const color=(t:string)=>types.find(x=>x.key===t)?.color??'var(--g2)';
@@ -59,9 +60,9 @@ export function HoldingsTable({rows,types,caption='Holdings'}:{rows:Holding[];ty
  const money=(v:number|null,approx?:boolean)=><span className={v===null||approx?'b-money old':'b-money'}>{v===null?'No price':(approx?'≈ ':'')+usd(v)}</span>;
  const bar=(v:number|null,c:string)=>v===null?dash:<>{share(v,total)}<span className="b-wbar" aria-hidden="true"><i style={{width:`${Math.max(1.5,v/total*100).toFixed(1)}%`,background:c}}/></span></>;
  return <div className="b-hold">
-  <ul className="b-key" aria-label="Asset types">
+  {showKey&&<ul className="b-key" aria-label="Asset types">
    {used.map(t=><li key={t.key}><i style={{background:t.color}} aria-hidden="true"/>{t.label}<span>{share(t.v,total)}</span></li>)}
-  </ul>
+  </ul>}
   <table className="b-holdings">
    <caption className="b-sr">{caption}</caption>
    <thead><tr>{head('asset')}<th scope="col" className="b-wide">Protocol</th><th scope="col" className="b-wide">Position</th>{head('network','b-wide')}{head('value','r')}<th scope="col" className="r">Share</th></tr></thead>
