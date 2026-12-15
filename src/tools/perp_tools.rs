@@ -571,7 +571,9 @@ impl Service {
     }
 
     /// The owner page's Cancel changes: the owner's own skip, which may also cancel a "without
-    /// Orbit's signer" choice the Safe never approved.
+    /// Orbit's signer" choice the Safe never approved. The owner page exists only in the
+    /// read-write build.
+    #[cfg(feature = "write")]
     pub(crate) async fn skip_perp_markets_from_owner_page(
         &self,
         args: PerpPermissionsArgs,

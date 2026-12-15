@@ -1765,7 +1765,7 @@ mod tests {
             None,
             "changed since review"
         );
-        skip(dir.path(), safe, "hash".into()).unwrap();
+        skip(dir.path(), safe, "hash".into(), false).unwrap();
         assert_eq!(confirmed_revision(dir.path(), safe), None, "skipped");
     }
     #[test]
@@ -1805,12 +1805,12 @@ mod tests {
         let empty = save(dir.path(), safe, "hash".into(), &[], &s).unwrap();
         assert_ne!(empty.revision, d.revision);
         assert!(confirm(dir.path(), safe, &d.revision, "hash", &s).is_err());
-        skip(dir.path(), safe, "hash".into()).unwrap();
+        skip(dir.path(), safe, "hash".into(), false).unwrap();
         assert!(require_confirmed(&load(dir.path(), safe).unwrap().unwrap()).is_err());
         assert!(confirm(dir.path(), safe, &empty.revision, "hash", &s).is_err());
         assert!(validate_baseline(&confirmed, B256::repeat_byte(2)).is_err());
         assert!(load(dir.path(), Address::repeat_byte(2)).unwrap().is_none());
-        skip(dir.path(), Address::repeat_byte(2), "hash".into()).unwrap();
+        skip(dir.path(), Address::repeat_byte(2), "hash".into(), false).unwrap();
         assert!(
             load(dir.path(), Address::repeat_byte(2))
                 .unwrap()

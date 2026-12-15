@@ -95,7 +95,7 @@ fn a_saved_list_is_reviewable_without_a_chat_confirmation() {
     );
     m["universe"][5]["szDecimals"] = json!(3);
     assert!(validate_current(&d, "hash", &parse_snapshot("", &dx, &m, &sp).unwrap()).is_err());
-    skip(dir.path(), safe(), "hash".into()).unwrap();
+    skip(dir.path(), safe(), "hash".into(), false).unwrap();
     assert_eq!(reviewable_revision(dir.path(), safe()), None);
     let skipped = load(dir.path(), safe()).unwrap().unwrap();
     assert!(require_reviewable(&skipped, Some(&skipped.revision)).is_err());
@@ -278,7 +278,7 @@ fn the_signer_choice_is_bound_into_the_batch_and_keeps_old_revisions() {
         [PACKAGE.to_string(), ORBIT_PRO_PERPS.to_string()].into()
     );
     // A skipped draft declines nothing (it composes nothing).
-    skip(dir.path(), safe(), "hash".into()).unwrap();
+    skip(dir.path(), safe(), "hash".into(), false).unwrap();
     assert!(declined_step_packages(load(dir.path(), safe()).unwrap().as_ref()).is_empty());
     // The choice is shown.
     let section = rows(
