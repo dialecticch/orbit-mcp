@@ -109,15 +109,30 @@ impl Service {
         wallets: Vec<GasWallet>,
         bound: std::time::Duration,
     ) -> Vec<Value> {
+        use futures::FutureExt;
         let providers = self.providers();
+        // One price read per network, shared by its wallets and started only
+        // when a wallet there holds something.
+        let mut prices = std::collections::HashMap::new();
+        for wallet in &wallets {
+            prices.entry(wallet.chain.clone()).or_insert_with(|| {
+                let chain = wallet.chain.clone();
+                async move { self.native_price(&chain).await }
+                    .boxed()
+                    .shared()
+            });
+        }
         let reads = wallets.into_iter().map(|wallet| {
             let provider = providers.get(&wallet.chain).ok();
+            let price = prices[&wallet.chain].clone();
             async move {
                 let wei = provider?.get_balance(wallet.address).await.ok()?;
                 let value = if wei.is_zero() {
                     Some("0.00".to_string())
                 } else {
-                    self.send_amount_usd(&wallet.chain, wei).await
+                    price
+                        .await
+                        .and_then(|p| super::operator_funding::usd_figure(wei, p))
                 };
                 Some(gas_wallet_row(&wallet, wei, value))
             }
