@@ -444,7 +444,10 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  // Approving with the owner's own wallet is the one main action; the Safe app routes sit behind "Other ways to approve".
  // The network left checks unanswered: nothing here can be approved, and preparing again reads them afresh.
  const unreadAgain=!dead&&!signing&&!!artifact&&!!transport?.discardBatch&&onlyUnreadDropped(artifact);
- const walletApprove=!dead&&!signing&&!!scope&&routeKnown&&!!artifact&&!missingRequirements&&!pending&&attemptReady;
+ // The batch's own status read must have answered first: until then the page can't tell whether it already ran or
+ // was rejected, and the route read can answer earlier (after a reload), which briefly offered the wallet approval.
+ const statusRead=!!currentId&&!!status&&reviewStatusMatches(status,currentId);
+ const walletApprove=!dead&&!signing&&!!scope&&routeKnown&&statusRead&&!!artifact&&!missingRequirements&&!pending&&attemptReady;
  const historicalVerified=!!simulation&&!!currentId&&simulationMatches(simulation,currentId)&&simulation.status==='verified'&&simulation.historical===true&&typeof simulation.block_number==='number';
  const simNote=historicalVerified||!artifact?null:simulationNote(artifact.body as {sim?:unknown;simulation_unverified?:SimulationUnverified|null},simulation as never);
  // Approved and executed: activating runs by itself (autoFinalized above), shown as the first row of the finishing list.

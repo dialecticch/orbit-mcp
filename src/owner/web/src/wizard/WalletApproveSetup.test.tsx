@@ -25,7 +25,7 @@ describe('Approve once in your wallet (#233 gap 4)',()=>{
   expect(review).toContain('<WalletApproveSetup');
   // The same gates as every other approve action, plus: never while limits are owed but not yet shown (limitsBlock).
   // Never for a batch that can no longer run (dead).
-  expect(review).toContain('const walletApprove=!dead&&!signing&&!!scope&&routeKnown&&!!artifact&&!missingRequirements&&!pending&&attemptReady;');
+  expect(review).toContain('const walletApprove=!dead&&!signing&&!!scope&&routeKnown&&statusRead&&!!artifact&&!missingRequirements&&!pending&&attemptReady;');
   expect(review).toContain('{walletApprove&&!limitsBlock&&<WalletApproveSetup');
   expect(src).not.toMatch(/approval key/i);
  });
