@@ -1,7 +1,11 @@
 //! A catalog version whose only change is its wording is not offered as an update.
 
 use super::update_available;
-use crate::packages::{PackageManifest, registry::InstalledPackage, test_support::demo_manifest};
+use crate::packages::{
+    PackageManifest,
+    registry::InstalledPackage,
+    test_support::{VECTORS_KEY, demo_manifest, sign_manifest},
+};
 
 fn manifest(edit: impl FnOnce(&mut serde_json::Value)) -> PackageManifest {
     let mut v = demo_manifest("test/texts", None);
@@ -64,4 +68,24 @@ fn the_same_or_an_older_version_is_never_an_update() {
     let older = manifest(|v| v["metadata"]["risk_profile"] = "aggressive".into());
     assert!(!update_available(&older, &have));
     assert!(!update_available(&have.manifest.clone(), &have));
+}
+
+#[test]
+fn separately_signed_versions_that_only_reword_are_not_an_update() {
+    let signed = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut v = demo_manifest("test/texts", None);
+        edit(&mut v);
+        sign_manifest(&mut v, VECTORS_KEY);
+        serde_json::from_value::<PackageManifest>(v).unwrap()
+    };
+    let have = installed(signed(&|_| {}));
+    let next = signed(&|v| {
+        v["version"] = "1.0.1".into();
+        v["metadata"]["description"] = "New words.".into();
+    });
+    assert_ne!(
+        serde_json::to_value(&have.manifest).unwrap()["verification"],
+        serde_json::to_value(&next).unwrap()["verification"]
+    );
+    assert!(!update_available(&next, &have));
 }

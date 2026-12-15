@@ -467,6 +467,10 @@ fn same_apart_from_texts(
         let mut v = serde_json::to_value(m).ok()?;
         let o = v.as_object_mut()?;
         o.remove("version");
+        // Each version is signed anew, so the signature always differs.
+        if let Some(ver) = o.get_mut("verification").and_then(|v| v.as_object_mut()) {
+            ver.remove("manifest_sig");
+        }
         let meta = o.get_mut("metadata")?.as_object_mut()?;
         for k in ["name", "description", "owner_summary"] {
             meta.remove(k);
