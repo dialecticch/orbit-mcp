@@ -244,9 +244,11 @@ describe('shell behaviour',()=>{
 });
 
 describe('Overview',()=>{
- it('leads with one plain sentence, then Needs you, the portfolio, recent activity and top holdings',()=>{
+ it('leads with what needs you, then Needs you, the total and recent activity',()=>{
   const html=renderToStaticMarkup(<HomeView {...home()}/>);
-  for(const t of ['Your agent is running.','2 things need you.','Needs you','Swap 300 USDC for NVDAc','Above your review line of $250 per action','Approve','Reject','Review and sign','Portfolio value','$77.24','By type','By network','Recent activity','Repay USDC','View all','Top holdings','View portfolio','Protection on'])expect(html).toContain(t);
+  for(const t of ['2 things need you.','Needs you','Swap 300 USDC for NVDAc','Above your review line of $250 per action','Approve','Reject','Review and sign','Total value','$77.24','Recent activity','Repay USDC','View all','View portfolio','Protection on'])expect(html).toContain(t);
+  // The breakdown lives on Portfolio now.
+  for(const t of ['By type','By network','Top holdings'])expect(html).not.toContain(t);
   // No more summary cards, big Pause or actions headline: the top bar has Pause.
   for(const t of ['Pause agent','Actions today','op-cards'])expect(html).not.toContain(t);
   // The record stays behind Details until asked for.
@@ -282,22 +284,27 @@ describe('Overview',()=>{
  });
  it('has a calm empty state, and no Needs-you card when nothing needs you',()=>{
   const html=renderToStaticMarkup(<HomeView {...home({needs:{server:[],page:[],failed:false},portfolio:{value:portfolioSummary({safes:[],global:{warnings:[]}} as unknown as GlobalPortfolioSnapshot),failed:false,retry:vi.fn()},activity:{entries:[],failed:false,retry:vi.fn()}})}/>);
-  expect(html).toContain('Nothing needs you.');expect(html).not.toContain('v-needs');expect(html).toContain('Nothing held yet.');expect(html).toContain('Nothing has happened yet.');
+  expect(html).toContain('Add money to get started.');expect(html).not.toContain('v-needs');expect(html).toContain('Nothing here yet. When you add money to your wallet, it shows here.');expect(html).toContain('Nothing has happened yet.');
  });
  it('a failed read says so per section, with Try again, and the page’s own steps still show',()=>{
   const html=renderToStaticMarkup(<HomeView {...home({portfolio:{value:null,failed:true,retry:vi.fn()},activity:{entries:null,failed:true,retry:vi.fn()},needs:{server:null,page:[{id:'setup',title:'Finish setting up your agent'}],failed:true}})}/>);
-  expect(html).toContain('Couldn’t load your balances just now.');expect(html).toContain('Couldn’t load your holdings just now.');expect(html).toContain('Couldn’t load your activity just now.');
-  // Everything failed: the lead sentence says so with Try again; the page's own steps still show, with no failure line in the card.
-  expect(html).toContain('Orbit couldn’t read your wallets just now.');expect(html).toContain('>Try again</button></div>');
+  // Everything failed: the heading says so with Try again; the page's own steps still show, with no failure line in the card.
+  expect(html).toContain('Orbit isn’t answering just now.');expect(html).toContain('Nothing was changed. This page keeps trying.');expect(html).toContain('>Try again</button></p>');
   expect(html).not.toContain('We couldn’t check what needs you just now.');expect(html).toContain('Finish setting up your agent');
+  // One part failed: that part says so, with Try again.
+  const parts=renderToStaticMarkup(<HomeView {...home({portfolio:{value:null,failed:true,retry:vi.fn()},activity:{entries:null,failed:true,retry:vi.fn()}})}/>);
+  expect(parts).toContain('Couldn’t load your balances just now.');expect(parts).toContain('Couldn’t load your activity just now.');
   // Only the Needs-you read failed: the card says so.
   const needsOnly=renderToStaticMarkup(<HomeView {...home({needs:{server:null,page:[],failed:true}})}/>);
   expect(needsOnly).toContain('We couldn’t check what needs you just now.');
+  // A later read failed: the last known values stay, with their time.
+  const stale=renderToStaticMarkup(<HomeView {...home({staleAt:'09:12 today',portfolio:{value:home().portfolio.value,failed:true,retry:vi.fn(),old:'09:12 today'}})}/>);
+  expect(stale).toContain('What you see is from 09:12 today, and something may be waiting for you. Orbit keeps trying.');expect(stale).toContain('$77.24');
  });
  it('says when the agent is paused, and claims nothing when its state is unknown',()=>{
   expect(renderToStaticMarkup(<HomeView {...home({agent:agent({state:'paused'})})}/>)).toContain('Your agent is paused.');
   const unknown=renderToStaticMarkup(<HomeView {...home({agent:agent({state:'unknown'})})}/>);
-  expect(unknown).not.toContain('Pause agent');expect(unknown).not.toContain('is running');expect(unknown).toContain('Orbit couldn’t check your agent just now.');
+  expect(unknown).not.toContain('Pause agent');expect(unknown).not.toContain('running');
  });
 });
 

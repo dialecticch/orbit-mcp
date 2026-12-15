@@ -275,7 +275,7 @@ function ControlledConsole({route,navigate,safes,scopes,safesError=null,onboardi
   {section==='billing'&&(route.section==='plans'?<ChangePlanPage safe={payer?.safe??null} pick={route.planPick??null} nav={billingNav}/>:<BillingPage safe={payer?.safe??null} scopes={scopes} nav={billingNav}/>)}
   {section==='packages'&&packagesPage()}
   {section==='changes'&&<ChangesPage scopes={scopes} safes={safes} proposals={pending?pending.proposals:null} navigate={navigate} stage={adapters.stageChange}/>}
-  {section==='portfolio'&&<PortfolioPage scope={scope} scopeLabel={scopeLabel} safeCount={scopes.length} safes={safes}/>}
+  {section==='portfolio'&&<PortfolioPage scope={scope} scopeLabel={scopeLabel} safeCount={scopes.length} safes={safes} scopes={scopes} saved={overview.summary.value?.portfolio}/>}
   {section==='activity'&&<ActivityPage safes={safes} scope={scope} onReview={()=>navigate({page:'home',...(scope?{scope}:{})})}/>}
   {section==='settings'&&area==='settings'&&<SettingsPage item={item} scope={scope} safes={safes} scopes={scopes} panelFor={settingsPanelFor}
    actions={setupActions} note={scope&&setupRetired?<p className="v-muted v-small">Setup is not available for this network in this release.</p>:null}
