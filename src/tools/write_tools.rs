@@ -4874,16 +4874,16 @@ impl Service {
             self.machine_cfg(&machine).ok().map(|c| c.safe),
             revisions,
         );
-        // The perps package is installed and no market list is saved or skipped: stop here
-        // with the typed code, before composition, so the owner page asks for the list.
+        // The plan's perps package is installed and no market list is saved or skipped: stop
+        // here with the typed code, before composition, so the owner page asks for the list. The
+        // run composes only the plan's packages, so one the person unticked asks nothing.
         let list_missing = packages_ready
+            && setup_plan
+                .package_ids
+                .iter()
+                .any(|id| crate::perp_markets::is_template_package(id))
             && self.machine_cfg(&machine).ok().is_some_and(|cfg| {
                 !self.first_setup_complete(&machine, &cfg)
-                    && self.inner.packages.list(&machine).is_ok_and(|installed| {
-                        installed
-                            .iter()
-                            .any(|p| crate::perp_markets::is_template_package(&p.package_id))
-                    })
                     && crate::perp_markets::load(&settings.state_dir(), cfg.safe)
                         .is_ok_and(|d| d.as_ref().is_none_or(|d| d.skipped))
             });
