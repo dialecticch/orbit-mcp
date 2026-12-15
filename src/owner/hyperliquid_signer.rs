@@ -390,6 +390,36 @@ pub fn verify_route(calls: &[ValueCall]) -> Result<Vec<Signer>, String> {
     Ok(signers)
 }
 
+/// The wallets a batch's own calls register on Hyperliquid, read from the calls themselves and
+/// never from labels saved beside them. `None` unless every call is a value-free CoreWriter
+/// action 9 in canonical form; a removal shows as [`REMOVED_AGENT`].
+pub fn registered_wallets(
+    preimage: &crate::onboard::batch_show::BatchPreimage,
+) -> Option<Vec<Address>> {
+    if preimage.calls.is_empty() || preimage.calls.len() > 16 || preimage.value_route {
+        return None;
+    }
+    let mut out = Vec::with_capacity(preimage.calls.len());
+    for call in &preimage.calls {
+        if call.to != CORE_WRITER || !call.value.is_zero() {
+            return None;
+        }
+        let data = alloy::hex::decode(call.data.trim_start_matches("0x")).ok()?;
+        let decoded = sendRawActionCall::abi_decode(&data).ok()?;
+        let raw = decoded.data.as_ref();
+        if raw.len() < 4 || raw[..4] != ACTION_PREFIX {
+            return None;
+        }
+        let (address, name) = <(Address, String)>::abi_decode_params(&raw[4..]).ok()?;
+        let signer = Signer { address, name };
+        if !valid_name(&signer.name) || action_bytes(&signer) != raw {
+            return None;
+        }
+        out.push(address);
+    }
+    Some(out)
+}
+
 /// One prepared registration, immutable once written.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Artifact {

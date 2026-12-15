@@ -424,9 +424,13 @@ pub(crate) fn registration_lifts_decline(
     safe: Address,
     orbit: &[Address],
 ) -> bool {
+    // The saved labels (after_decline, signers) only narrow the search: what the Safe executed
+    // is read from the batch's own calls, which the outcome check hashes.
     artifact.after_decline
         && artifact.safe == safe
-        && artifact.signers.iter().any(|s| orbit.contains(&s.address))
+        && artifact.preimage.safe == safe
+        && route::registered_wallets(&artifact.preimage)
+            .is_some_and(|w| w.iter().any(|a| orbit.contains(a)))
 }
 
 pub(crate) fn declined_still_listed(
@@ -1562,6 +1566,22 @@ impl Service {
         }
     }
 
+    /// The Safe's next transaction number, `None` when unreadable.
+    pub(crate) async fn safe_nonce(&self, cfg: &crate::settings::MachineConfig) -> Option<u64> {
+        alloy::sol! {
+            #[sol(rpc)]
+            interface DeclineSafe { function nonce() external view returns (uint256); }
+        }
+        let providers = self.providers();
+        let provider = providers.get(&cfg.chain).ok()?;
+        let n = DeclineSafe::new(cfg.safe, provider)
+            .nonce()
+            .call()
+            .await
+            .ok()?;
+        u64::try_from(n).ok()
+    }
+
     /// Whether Orbit can tell that a replacement of its key came before and Hyperliquid lists the
     /// new key: the Safe executed a replacement batch, and the key it named is listed now. Not
     /// after a decline. Anything unreadable answers no.
@@ -1615,6 +1635,7 @@ impl Service {
                     &state,
                     cfg.safe,
                     artifact.safe_tx_hash,
+                    artifact.preimage.nonce,
                     artifact.created_at_ms,
                 )
             {

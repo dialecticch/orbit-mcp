@@ -709,8 +709,14 @@ pub struct Draft {
     /// take-profit orders are unavailable. Default (absent): with the signer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub without_signer: bool,
-    /// When "without Orbit's signer" was chosen. Not part of the revision: only a registration
-    /// of Orbit's key prepared after this time can clear the choice (`lift_decline`).
+    /// The Safe's next transaction number when "without Orbit's signer" was last saved. Not part
+    /// of the revision: only a registration of Orbit's key the Safe executed at this number or
+    /// later can clear the choice (`lift_decline`). Absent (unread, or an older draft): nothing
+    /// clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declined_at_nonce: Option<u64>,
+    /// When that choice was last saved. A registration batch prepared before it (perhaps
+    /// already signed) never clears the choice, even when executed later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declined_at_ms: Option<u64>,
 }
@@ -807,15 +813,6 @@ pub fn save_at_root(
         markets.push(snapshot.resolve(r)?);
     }
     markets.sort_by_key(|m| m.market.asset_id);
-    // A decline already saved keeps its time; a new one starts now.
-    let declined_at_ms = without_signer.then(|| {
-        load(state, safe)
-            .ok()
-            .flatten()
-            .filter(|d| d.without_signer)
-            .and_then(|d| d.declined_at_ms)
-            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis().max(0) as u64)
-    });
     let mut d = Draft {
         chain_id: 999,
         safe,
@@ -827,7 +824,10 @@ pub fn save_at_root(
         confirmed_revision: None,
         skipped: false,
         without_signer,
-        declined_at_ms,
+        // Every save starts the decline afresh; the caller stamps the Safe's nonce
+        // (`stamp_decline`).
+        declined_at_nonce: None,
+        declined_at_ms: without_signer.then(|| chrono::Utc::now().timestamp_millis().max(0) as u64),
     };
     d.revision = revision(&d)?;
     persist(state, &d)?;
@@ -837,20 +837,38 @@ pub fn save_at_root(
 /// Orbit's own key (`safe_tx_hash`) prepared at `prepared_at_ms`, after the choice was made. A
 /// confirmed list stays confirmed: the Safe's approval of the key is the owner's word on it.
 /// Returns whether the choice was cleared.
+/// Record the Safe's next transaction number on a saved "without Orbit's signer" choice, so
+/// only a registration executed from then on can clear it.
+pub fn stamp_decline(state: &Path, safe: Address, revision: &str, nonce: u64) -> Result<()> {
+    if let Some(mut d) = load(state, safe)?
+        && d.without_signer
+        && d.revision == revision
+    {
+        d.declined_at_nonce = Some(nonce);
+        persist(state, &d)?;
+    }
+    Ok(())
+}
 pub fn lift_decline(
     state: &Path,
     safe: Address,
     safe_tx_hash: B256,
+    executed_nonce: u64,
     prepared_at_ms: u64,
 ) -> Result<bool> {
     let Some(mut d) = load(state, safe)? else {
         return Ok(false);
     };
-    if !d.without_signer || d.skipped || d.declined_at_ms.unwrap_or(0) > prepared_at_ms {
+    if !d.without_signer
+        || d.skipped
+        || d.declined_at_nonce.is_none_or(|n| executed_nonce < n)
+        || d.declined_at_ms.is_none_or(|t| prepared_at_ms < t)
+    {
         return Ok(false);
     }
     let was_confirmed = d.confirmed_revision.as_deref() == Some(d.revision.as_str());
     d.without_signer = false;
+    d.declined_at_nonce = None;
     d.declined_at_ms = None;
     d.revision = revision(&d)?;
     if was_confirmed {
@@ -865,7 +883,7 @@ pub fn lift_decline(
             CHAIN,
             &crate::settings_consent::LedgerRow {
                 revision: d.revision.clone(),
-                how: crate::settings_consent::How::SignedBatch,
+                how: crate::settings_consent::How::SignerRegistered,
                 safe_tx_hash: Some(safe_tx_hash),
                 root: None,
                 at: chrono::Utc::now().timestamp(),
@@ -1050,6 +1068,7 @@ pub fn skip(state: &Path, safe: Address, package_hash: String) -> Result<()> {
         confirmed_revision: None,
         skipped: true,
         without_signer: false,
+        declined_at_nonce: None,
         declined_at_ms: None,
     });
     d.skipped = true;
@@ -1558,7 +1577,8 @@ mod tests {
             confirmed_revision: None,
             skipped: false,
             without_signer: true,
-            declined_at_ms: Some(at_ms),
+            declined_at_nonce: Some(at_ms),
+            declined_at_ms: Some(1_000),
         };
         d.revision = revision(&d).unwrap();
         if confirmed {
@@ -1568,39 +1588,64 @@ mod tests {
         d
     }
 
-    /// A registration of Orbit's key the Safe executed clears a decline made before it was
-    /// prepared, never one made after; a confirmed list stays confirmed.
+    /// A registration of Orbit's key the Safe executed at or after the decline's transaction
+    /// number clears it, never one before; a confirmed list stays confirmed, recorded as cleared by
+    /// the registration.
     #[test]
-    fn only_a_registration_prepared_after_the_decline_clears_it() {
+    fn only_a_registration_executed_after_the_decline_clears_it() {
         let dir = tempfile::tempdir().unwrap();
         let safe = Address::repeat_byte(7);
         let hash = B256::repeat_byte(9);
         declined_draft(dir.path(), safe, 2_000, true);
         assert!(
-            !lift_decline(dir.path(), safe, hash, 1_999).unwrap(),
+            !lift_decline(dir.path(), safe, hash, 1_999, 1_000).unwrap(),
             "prepared before"
         );
         assert!(load(dir.path(), safe).unwrap().unwrap().without_signer);
 
-        assert!(lift_decline(dir.path(), safe, hash, 2_000).unwrap());
+        assert!(lift_decline(dir.path(), safe, hash, 2_000, 1_000).unwrap());
         let d = load(dir.path(), safe).unwrap().unwrap();
-        assert!(!d.without_signer && d.declined_at_ms.is_none());
+        assert!(!d.without_signer && d.declined_at_nonce.is_none());
         require_confirmed(&d).unwrap();
         assert_eq!(
             confirmed_revision(dir.path(), safe),
             Some(d.revision.clone())
         );
         assert!(declined_step_packages(Some(&d)).is_empty());
+        assert_eq!(
+            crate::settings_consent::read_ledger(
+                dir.path(),
+                safe,
+                crate::settings_consent::Kind::PerpMarkets,
+                CHAIN
+            )
+            .unwrap()
+            .unwrap()
+            .how,
+            crate::settings_consent::How::SignerRegistered
+        );
         assert!(
-            !lift_decline(dir.path(), safe, hash, 3_000).unwrap(),
+            !lift_decline(dir.path(), safe, hash, 3_000, 1_000).unwrap(),
             "nothing left to clear"
         );
 
         // An unconfirmed decline is cleared and stays unconfirmed.
         let other = Address::repeat_byte(8);
         declined_draft(dir.path(), other, 10, false);
-        assert!(lift_decline(dir.path(), other, hash, 20).unwrap());
+        assert!(lift_decline(dir.path(), other, hash, 20, 1_000).unwrap());
         assert!(require_confirmed(&load(dir.path(), other).unwrap().unwrap()).is_err());
+
+        // A decline without a number (unread, or saved again since) is never cleared.
+        let third = Address::repeat_byte(6);
+        let mut d = declined_draft(dir.path(), third, 5, false);
+        d.declined_at_nonce = None;
+        persist(dir.path(), &d).unwrap();
+        assert!(!lift_decline(dir.path(), third, hash, u64::MAX, u64::MAX).unwrap());
+        stamp_decline(dir.path(), third, &d.revision, 9).unwrap();
+        assert!(!lift_decline(dir.path(), third, hash, 8, 1_000).unwrap());
+        // Prepared before the decline was saved: refused even when executed afterwards.
+        assert!(!lift_decline(dir.path(), third, hash, 9, 999).unwrap());
+        assert!(lift_decline(dir.path(), third, hash, 9, 1_000).unwrap());
     }
 
     /// Setup resumes on the confirmed list by itself, and only while

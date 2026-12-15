@@ -535,6 +535,18 @@ impl Service {
             without_signer,
         )
         .map_err(error)?;
+        // A decline remembers the Safe's next transaction number, so only a registration of
+        // Orbit's key executed from then on clears it. Unreadable: nothing clears it.
+        // Read after the save, so the number is never older than the choice.
+        drop(_guard);
+        if without_signer
+            && let Ok(cfg) = self.machine_cfg(&args.safe)
+            && let Some(nonce) = self.safe_nonce(&cfg).await
+        {
+            let _guard = DRAFT_LOCK.lock().map_err(error)?;
+            crate::perp_markets::stamp_decline(&state, safe, &draft.revision, nonce)
+                .map_err(error)?;
+        }
         Ok(CallToolResult::success(vec![Content::text(json_pretty(
             // The revision compose_root's perp_market_revision takes. A compose that names
             // no package never binds a changed list, so the hint names the installed perps package.

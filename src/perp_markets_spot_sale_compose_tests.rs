@@ -100,6 +100,7 @@ fn markets_stay_unless_the_saved_list_is_empty() {
         confirmed_revision: None,
         skipped: false,
         without_signer: false,
+        declined_at_nonce: None,
         declined_at_ms: None,
     };
     assert!(markets_stay(None, &[perp()]));
@@ -128,6 +129,7 @@ fn an_approved_empty_list_is_unchanged_and_blocks_no_later_update() {
         confirmed_revision: None,
         skipped: false,
         without_signer: false,
+        declined_at_nonce: None,
         declined_at_ms: None,
     };
     d.revision = revision(&d).unwrap();

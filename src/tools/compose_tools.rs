@@ -520,6 +520,7 @@ pub(super) fn approved_unchanged(
                 && matches!(
                     row.how,
                     crate::settings_consent::How::SignedBatch
+                        | crate::settings_consent::How::SignerRegistered
                         | crate::settings_consent::How::AlreadyActive
                 )
         })
