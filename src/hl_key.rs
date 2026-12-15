@@ -289,6 +289,27 @@ pub fn switch_partial(left: &[String]) -> String {
     )
 }
 
+/// For the owner: replacing Orbit's separate key leaves the old one registered under some names.
+pub fn replace_partial(left: &[String]) -> String {
+    format!(
+        "This approval registers a new key for Orbit, but Orbit's old key stays registered on your Hyperliquid account under {}.",
+        quoted_names(left)
+    )
+}
+
+fn quoted_names(left: &[String]) -> String {
+    left.iter()
+        .map(|n| {
+            if n.is_empty() {
+                "no name".to_string()
+            } else {
+                format!("\"{n}\"")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// For agents (`health_check`, the signer status): the operator is still the Safe's Hyperliquid
 /// signer, and what switches it.
 pub const LEGACY_OPERATOR_NOTE: &str = "Orbit's main key is also this Safe's Hyperliquid signer. That key can trade the Safe's Hyperliquid account outside the Safe's limits, so a separate key is safer. When the owner wants it, prepare_hyperliquid_signer with Orbit's wallet prepares one Safe approval that registers a separate Hyperliquid key and removes the main key there. Nothing is blocked meanwhile.";

@@ -2606,6 +2606,7 @@ mod acceptance_stale_owner_set {
             operator: Some(operator()),
             stopped: stop,
             everyone: false,
+            step_approved: false,
         };
         let listed: Vec<crate::owner::hyperliquid_signer::Signer> = parsed
             .iter()

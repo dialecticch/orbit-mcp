@@ -407,6 +407,10 @@ pub struct Artifact {
     /// Set when this batch replaces Orbit's key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<Replaces>,
+    /// Prepared while the saved choice was "without Orbit's signer". Once the Safe executes it,
+    /// that choice is cleared.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub after_decline: bool,
 }
 
 /// What a batch that replaces Orbit's Hyperliquid key does about the old one.
@@ -419,6 +423,9 @@ pub struct Replaces {
     /// Names the batch can't remove the old one under.
     #[serde(default)]
     pub left: Vec<String>,
+    /// One of those names belongs to Orbit's main key, not only to its older separate key.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub left_main: bool,
 }
 
 pub fn artifact_dir(state: &Path, machine: &str) -> PathBuf {

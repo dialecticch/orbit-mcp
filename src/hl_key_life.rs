@@ -172,8 +172,10 @@ pub fn replacement(
 
 /// What the prepared approval does. It never claims more than the batch does.
 pub fn prepared(replaces: &crate::owner::hyperliquid_signer::Replaces) -> String {
-    if !replaces.left.is_empty() {
+    if !replaces.left.is_empty() && replaces.left_main {
         crate::hl_key::switch_partial(&replaces.left)
+    } else if !replaces.left.is_empty() {
+        crate::hl_key::replace_partial(&replaces.left)
     } else if replaces.old_listed {
         REPLACE_PREPARED.to_owned()
     } else {
@@ -547,6 +549,25 @@ mod tests {
         );
     }
 
+    /// A replacement that leaves Orbit's older separate key under a name says the old key stays;
+    /// one that leaves the main key keeps the main key's sentence.
+    #[test]
+    fn a_partial_replacement_names_the_key_that_stays() {
+        use crate::owner::hyperliquid_signer::Replaces;
+        let mut r = Replaces {
+            key: Address::repeat_byte(3),
+            old_listed: true,
+            left: vec!["bot".into()],
+            left_main: false,
+        };
+        assert_eq!(
+            prepared(&r),
+            "This approval registers a new key for Orbit, but Orbit's old key stays registered on your Hyperliquid account under \"bot\"."
+        );
+        r.left_main = true;
+        assert_eq!(prepared(&r), crate::hl_key::switch_partial(&r.left));
+    }
+
     /// A replacement says prepared, waiting, done, and nothing once it can't run, has waited too
     /// long or finished a day ago. It never claims the old key goes where the batch can't do it.
     #[test]
@@ -557,6 +578,7 @@ mod tests {
             key: new,
             old_listed: true,
             left: vec![],
+            left_main: false,
         };
         let say = |r: &Replaces, status: &str, ran, listed: &[ExtraAgent], first, now| {
             replacement(r, status, ran, listed, first, now, 100)

@@ -46,7 +46,7 @@ pub struct SearchPerpMarketsArgs {
     /// still runs and `addable` says whether each market can be added later.
     #[serde(default)]
     pub safe: Option<String>,
-    /// Exact DEX name; empty is native DEX 0. Builder DEXs are reported unsupported.
+    /// Exact DEX name; empty is native DEX 0.
     #[serde(default)]
     pub dex: String,
     /// Symbol text or exact numeric asset ID in the selected namespace.
@@ -421,7 +421,7 @@ impl Service {
         ))]))
     }
     #[tool(
-        description = "READ. Search authoritative Hyperliquid mainnet perp metadata by symbol or asset ID in an explicit DEX namespace. Works with no safe, or a safe on another network: each row's addable (yes|no|unknown) says whether the market can be added later, from the installed package or else the published catalog. Returns verified identity, precision, collateral/action compatibility and rejection reasons. Discovery grants nothing. Builder DEXs, isolated-only and delisted markets are unsupported."
+        description = "READ. Search authoritative Hyperliquid mainnet perp metadata by symbol or asset ID in an explicit DEX namespace. Works with no safe, or a safe on another network: each row's addable (yes|no|unknown) says whether the market can be added later, from the installed package or else the published catalog. Returns verified identity, precision, collateral/action compatibility and rejection reasons. Discovery grants nothing. Builder DEXs are supported only where the installed package declares them; isolated-only and delisted markets are unsupported."
     )]
     pub(crate) async fn search_perp_markets(
         &self,

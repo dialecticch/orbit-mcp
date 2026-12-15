@@ -205,6 +205,9 @@ pub(crate) struct Standing {
     pub stopped: bool,
     /// Test shim: treat every listed wallet as usable.
     pub everyone: bool,
+    /// The live permissions carry Orbit's signer step and Orbit's use of it isn't stopped or
+    /// declined: Orbit registers its key the next time it needs it.
+    pub step_approved: bool,
 }
 
 pub(crate) fn decide_with(
@@ -323,6 +326,11 @@ pub(crate) fn decide_with(
             "expired",
             crate::hl_agent::SIGNER_EXPIRED_SUMMARY.to_owned(),
         ),
+        Some(_) if standing.step_approved => (
+            "not_registered",
+            "Approved. Orbit registers its own key on Hyperliquid the next time it needs it."
+                .to_owned(),
+        ),
         Some(_) => (
             "not_registered",
             "No signer yet. Register one of your approval keys so it can adjust leverage and margin for this wallet."
@@ -394,6 +402,33 @@ pub(crate) fn decline_plan(
 
 /// Declined, no step in the permissions, and Hyperliquid still lists the operator: Orbit stops
 /// using it and offers the removal.
+/// Why Orbit's Hyperliquid key couldn't be made or checked: Hyperliquid didn't answer.
+pub(crate) const HL_BUSY: &str = "Hyperliquid is busy right now";
+
+/// For the owner: Orbit's Hyperliquid key couldn't be made, so nothing was prepared.
+pub(crate) fn key_not_made(why: &str) -> String {
+    if why == HL_BUSY {
+        "Hyperliquid is busy right now, so nothing was prepared. Try again.".to_owned()
+    } else {
+        format!(
+            "Orbit couldn't create its Hyperliquid key on this computer, so nothing was prepared. Try again. ({})",
+            crate::redact::scrub(why)
+        )
+    }
+}
+
+/// A registration that can clear a decline: prepared while the decline was saved, for this Safe,
+/// and registering one of Orbit's own wallets.
+pub(crate) fn registration_lifts_decline(
+    artifact: &route::Artifact,
+    safe: Address,
+    orbit: &[Address],
+) -> bool {
+    artifact.after_decline
+        && artifact.safe == safe
+        && artifact.signers.iter().any(|s| orbit.contains(&s.address))
+}
+
 pub(crate) fn declined_still_listed(
     declined: bool,
     operator_listed: bool,
@@ -673,7 +708,7 @@ impl Service {
             && let Some(key) = crate::hl_key::current(&state, safe)
             && self.key_once_listed(machine, safe, &[key])
         {
-            return Err("Hyperliquid is busy right now".into());
+            return Err(HL_BUSY.into());
         }
         let spent = crate::hl_key_life::spent_for_step(&used, listed, &seen, now_ms);
         self.fresh_hl_key(safe, &spent)
@@ -913,6 +948,7 @@ impl Service {
             created_at_ms: now_ms,
             simulation,
             replaces: None,
+            after_decline: self.signer_declined(cfg),
         };
         Ok(artifact)
     }
@@ -1134,6 +1170,7 @@ impl Service {
             operator,
             stopped,
             everyone: false,
+            step_approved: !stopped && !declined && self.live_signer_step(safe),
         };
         let decided = decide_with(
             listed.as_deref(),
@@ -1480,6 +1517,11 @@ impl Service {
         }
         // Orbit's wallets: its separate Hyperliquid key and the operator (DIA-3417).
         let orbit = self.orbit_hl_wallets(cfg);
+        // The Safe approved adding Orbit's key after declining it: the decline no longer stands.
+        if self.signer_declined(cfg) {
+            self.lift_decline_after_registration(machine, cfg, &orbit, now_ms)
+                .await;
+        }
         // Safety net: the owner declined Orbit's signer, the permissions no longer carry the
         // step, and Hyperliquid lists one of Orbit's wallets anyway. Orbit stops using it; the
         // status offers the removal.
@@ -1517,6 +1559,41 @@ impl Service {
             .contains_key(&named)
         {
             let _ = crate::activation::store::mark_effect_confirmed(&state_dir, &record, now_ms);
+        }
+    }
+
+    /// Clears the saved "without Orbit's signer" choice once the Safe has executed a registration
+    /// of Orbit's own key that was prepared while that choice was saved. Nothing else lifts it.
+    async fn lift_decline_after_registration(
+        &self,
+        machine: &str,
+        cfg: &crate::settings::MachineConfig,
+        orbit: &[Address],
+        now_ms: u64,
+    ) {
+        let state = self.settings().state_dir();
+        for artifact in route::load_all(&state, machine) {
+            if !registration_lifts_decline(&artifact, cfg.safe, orbit) {
+                continue;
+            }
+            let Ok((state_name, _, _)) = self.signer_observe(cfg, &artifact).await else {
+                continue;
+            };
+            if state_name == "executed"
+                && let Ok(true) = crate::perp_markets::lift_decline(
+                    &state,
+                    cfg.safe,
+                    artifact.safe_tx_hash,
+                    artifact.created_at_ms,
+                )
+            {
+                tracing::info!(
+                    safe = %cfg.safe,
+                    at_ms = now_ms,
+                    "the Safe approved Orbit's Hyperliquid key after declining it; decline cleared"
+                );
+                return;
+            }
         }
     }
 
@@ -1973,9 +2050,10 @@ impl Service {
         let seen = route::load_seen(&state, &args.safe);
         let on = |w: &Address| listed.iter().any(|a| a.address == *w);
         // Orbit's key is replaced when the owner asks, and when the one it had can't act any more:
-        // registering that one again would do nothing.
+        // registering that one again would do nothing. Only a key Hyperliquid has listed can be
+        // replaced: before that, asking to replace registers it as usual and claims nothing new.
         let replace = names_orbit
-            && (args.replace
+            && ((args.replace && crate::hl_key_life::told_about(&orbit, &listed, &seen).is_some())
                 || crate::hl_key_life::told_about(&orbit, &listed, &seen).is_some_and(|a| {
                     matches!(
                         crate::hl_key_life::key_life(
@@ -2020,11 +2098,7 @@ impl Service {
                 Some(key) => Ok(key),
                 None => self.fresh_hl_key(cfg.safe, &spent),
             }
-            .map_err(|why| {
-                err(format!(
-                    "Orbit couldn't create its Hyperliquid key on this computer, so nothing was prepared. Try again. ({why})"
-                ))
-            })?;
+            .map_err(|why| err(key_not_made(&why)))?;
             (registered_wallets(&args.wallets, &orbit, key), Some(key))
         } else {
             (args.wallets.clone(), None)
@@ -2124,10 +2198,17 @@ impl Service {
                 "Register Hyperliquid signer wallets for the Safe",
             )
             .await?;
+        // Whether a name left behind is the main key's (its own sentence) or only the older
+        // separate key's.
+        let main = cfg.read_operator(self.signer_operator());
+        let left_main = listed.iter().any(|a| {
+            Some(a.address) == main && switch.left.iter().any(|n| n.eq_ignore_ascii_case(&a.name))
+        });
         artifact.replaces = operator.filter(|_| replace).map(|key| route::Replaces {
             key,
             old_listed: switch.old_listed,
             left: switch.left.clone(),
+            left_main,
         });
         route::save(&state, &artifact).map_err(err)?;
         if discard.is_some() {
@@ -2409,6 +2490,7 @@ mod tests {
             created_at_ms: 1,
             simulation: "test".into(),
             replaces: None,
+            after_decline: false,
         }
     }
 
@@ -2609,6 +2691,7 @@ mod acceptance_gap_a {
             from_block: 1,
             created_at_ms: 1,
             simulation: "test".into(),
+            after_decline: false,
             replaces: None,
         }
     }
@@ -2825,6 +2908,7 @@ mod acceptance_gap_a {
             operator: None,
             stopped: false,
             everyone: false,
+            step_approved: false,
         };
         let (state, rows, summary) =
             decide_with(Some(&listed), &[owner], None, 0, false, &standing);

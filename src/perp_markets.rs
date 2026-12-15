@@ -709,6 +709,10 @@ pub struct Draft {
     /// take-profit orders are unavailable. Default (absent): with the signer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub without_signer: bool,
+    /// When "without Orbit's signer" was chosen. Not part of the revision: only a registration
+    /// of Orbit's key prepared after this time can clear the choice (`lift_decline`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declined_at_ms: Option<u64>,
 }
 fn revision(d: &Draft) -> Result<String> {
     // The choice joins the revision only when made, so drafts without it keep their revision.
@@ -803,6 +807,15 @@ pub fn save_at_root(
         markets.push(snapshot.resolve(r)?);
     }
     markets.sort_by_key(|m| m.market.asset_id);
+    // A decline already saved keeps its time; a new one starts now.
+    let declined_at_ms = without_signer.then(|| {
+        load(state, safe)
+            .ok()
+            .flatten()
+            .filter(|d| d.without_signer)
+            .and_then(|d| d.declined_at_ms)
+            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis().max(0) as u64)
+    });
     let mut d = Draft {
         chain_id: 999,
         safe,
@@ -814,10 +827,53 @@ pub fn save_at_root(
         confirmed_revision: None,
         skipped: false,
         without_signer,
+        declined_at_ms,
     };
     d.revision = revision(&d)?;
     persist(state, &d)?;
     Ok(d)
+}
+/// Clears a saved "without Orbit's signer" choice after the Safe executed a registration of
+/// Orbit's own key (`safe_tx_hash`) prepared at `prepared_at_ms`, after the choice was made. A
+/// confirmed list stays confirmed: the Safe's approval of the key is the owner's word on it.
+/// Returns whether the choice was cleared.
+pub fn lift_decline(
+    state: &Path,
+    safe: Address,
+    safe_tx_hash: B256,
+    prepared_at_ms: u64,
+) -> Result<bool> {
+    let Some(mut d) = load(state, safe)? else {
+        return Ok(false);
+    };
+    if !d.without_signer || d.skipped || d.declined_at_ms.unwrap_or(0) > prepared_at_ms {
+        return Ok(false);
+    }
+    let was_confirmed = d.confirmed_revision.as_deref() == Some(d.revision.as_str());
+    d.without_signer = false;
+    d.declined_at_ms = None;
+    d.revision = revision(&d)?;
+    if was_confirmed {
+        d.confirmed_revision = Some(d.revision.clone());
+    }
+    persist(state, &d)?;
+    if was_confirmed {
+        crate::settings_consent::write_ledger(
+            state,
+            safe,
+            crate::settings_consent::Kind::PerpMarkets,
+            CHAIN,
+            &crate::settings_consent::LedgerRow {
+                revision: d.revision.clone(),
+                how: crate::settings_consent::How::SignedBatch,
+                safe_tx_hash: Some(safe_tx_hash),
+                root: None,
+                at: chrono::Utc::now().timestamp(),
+                draft_moved_on: false,
+            },
+        )?;
+    }
+    Ok(true)
 }
 pub fn require_observed_baseline(expected: B256, observed: B256) -> Result<()> {
     if expected != observed {
@@ -994,6 +1050,7 @@ pub fn skip(state: &Path, safe: Address, package_hash: String) -> Result<()> {
         confirmed_revision: None,
         skipped: true,
         without_signer: false,
+        declined_at_ms: None,
     });
     d.skipped = true;
     d.confirmed_revision = None;
@@ -1489,6 +1546,63 @@ mod tests {
             parse_snapshot("xyz", &json!([null,{"name":"xyz"},{"name":"xyz"}]), &m, &s).is_err()
         );
     }
+    fn declined_draft(state: &Path, safe: Address, at_ms: u64, confirmed: bool) -> Draft {
+        let mut d = Draft {
+            chain_id: 999,
+            safe,
+            package_hash: "h".into(),
+            baseline_root: B256::ZERO,
+            markets: vec![],
+            metadata_snapshot_digest: String::new(),
+            revision: String::new(),
+            confirmed_revision: None,
+            skipped: false,
+            without_signer: true,
+            declined_at_ms: Some(at_ms),
+        };
+        d.revision = revision(&d).unwrap();
+        if confirmed {
+            d.confirmed_revision = Some(d.revision.clone());
+        }
+        persist(state, &d).unwrap();
+        d
+    }
+
+    /// A registration of Orbit's key the Safe executed clears a decline made before it was
+    /// prepared, never one made after; a confirmed list stays confirmed.
+    #[test]
+    fn only_a_registration_prepared_after_the_decline_clears_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let safe = Address::repeat_byte(7);
+        let hash = B256::repeat_byte(9);
+        declined_draft(dir.path(), safe, 2_000, true);
+        assert!(
+            !lift_decline(dir.path(), safe, hash, 1_999).unwrap(),
+            "prepared before"
+        );
+        assert!(load(dir.path(), safe).unwrap().unwrap().without_signer);
+
+        assert!(lift_decline(dir.path(), safe, hash, 2_000).unwrap());
+        let d = load(dir.path(), safe).unwrap().unwrap();
+        assert!(!d.without_signer && d.declined_at_ms.is_none());
+        require_confirmed(&d).unwrap();
+        assert_eq!(
+            confirmed_revision(dir.path(), safe),
+            Some(d.revision.clone())
+        );
+        assert!(declined_step_packages(Some(&d)).is_empty());
+        assert!(
+            !lift_decline(dir.path(), safe, hash, 3_000).unwrap(),
+            "nothing left to clear"
+        );
+
+        // An unconfirmed decline is cleared and stays unconfirmed.
+        let other = Address::repeat_byte(8);
+        declined_draft(dir.path(), other, 10, false);
+        assert!(lift_decline(dir.path(), other, hash, 20).unwrap());
+        assert!(require_confirmed(&load(dir.path(), other).unwrap().unwrap()).is_err());
+    }
+
     /// Setup resumes on the confirmed list by itself, and only while
     /// the saved draft is still exactly what was confirmed.
     #[test]

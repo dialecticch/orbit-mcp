@@ -21,6 +21,7 @@ fn standing() -> Standing {
         operator: Some(OP),
         stopped: false,
         everyone: false,
+        step_approved: false,
     }
 }
 
@@ -596,6 +597,7 @@ fn the_status_after_a_removal_is_no_longer_listed_and_stopped() {
         created_at_ms: 0,
         simulation: String::new(),
         replaces: None,
+        after_decline: false,
     };
     let none = listed(&[]);
     let stopped = Standing {
@@ -692,6 +694,7 @@ fn plain_removal(
             from_block: 1,
             created_at_ms: 1,
             simulation: String::new(),
+            after_decline: false,
             replaces: None,
         }),
         created_at_ms: 1,
@@ -817,5 +820,62 @@ fn an_executed_rc1_removal_still_listed_points_to_a_fresh_one() {
     assert_eq!(
         removal_redo("awaiting_owner_execution", true, true, true),
         None
+    );
+}
+
+/// Only a registration prepared while the decline was saved, for this Safe, naming one of
+/// Orbit's wallets, can clear the decline.
+#[test]
+fn only_orbits_own_registration_after_a_decline_can_clear_it() {
+    let orbit = Address::repeat_byte(0x0b);
+    let theirs = Address::repeat_byte(0x0c);
+    let safe = Address::repeat_byte(0x0d);
+    let mut a = route::Artifact {
+        machine: "hyper".into(),
+        chain: "hyperevm".into(),
+        chain_id: 999,
+        safe,
+        signers: vec![],
+        preimage: crate::onboard::batch_show::BatchPreimage {
+            safe,
+            chain_id: 999,
+            nonce: 4,
+            calls: vec![],
+            value_route: false,
+        },
+        safe_tx_hash: Default::default(),
+        tx_builder_json: "{}".into(),
+        from_block: 0,
+        created_at_ms: 0,
+        simulation: String::new(),
+        replaces: None,
+        after_decline: false,
+    };
+    a.signers = vec![route::Signer {
+        address: orbit,
+        name: "orbit".into(),
+    }];
+    a.after_decline = true;
+    assert!(registration_lifts_decline(&a, safe, &[orbit]));
+    assert!(
+        !registration_lifts_decline(&a, Address::repeat_byte(0x0e), &[orbit]),
+        "another Safe"
+    );
+    a.signers = vec![route::Signer {
+        address: theirs,
+        name: "bot".into(),
+    }];
+    assert!(
+        !registration_lifts_decline(&a, safe, &[orbit]),
+        "not Orbit's key"
+    );
+    a.signers = vec![route::Signer {
+        address: orbit,
+        name: "orbit".into(),
+    }];
+    a.after_decline = false;
+    assert!(
+        !registration_lifts_decline(&a, safe, &[orbit]),
+        "prepared without a decline"
     );
 }

@@ -2279,10 +2279,7 @@ impl Service {
                         .await
                         .map_err(|why| {
                             McpError::invalid_params(
-                                format!(
-                                    "Orbit couldn't create its Hyperliquid key on this computer, so nothing was prepared. Try again. ({})",
-                                    crate::redact::scrub(&why)
-                                ),
+                                super::hyperliquid_signer_tools::key_not_made(&why),
                                 None,
                             )
                         })?
