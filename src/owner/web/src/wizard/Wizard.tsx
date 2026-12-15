@@ -9,6 +9,7 @@ import { PreparePackages } from "./PreparePackages";
 import { Trouble } from "./Trouble";
 import { PackageSelection, copiedForChain, withoutUnavailable, STARTER_PACKAGES_LEDE, showPackageSelection, selectedPackages, readPackageSelection, persistPackageSelection, hasPackageSelection } from "./PackageSelection";
 import { Erc20Allowlist, allowlistChoiceComplete, type AllowlistStatus } from "./Erc20Allowlist";
+import { SetupMarkets } from "./SetupMarkets";
 import { GasTopUp, gasChoiceComplete, type GasStatus } from "./GasTopUp";
 import { needsLocalRootActivation, setupLocallyActive } from "./readiness";
 // Quiet task shell; machine stage dispatch and transaction gates remain authoritative.
@@ -717,6 +718,10 @@ export function LiveWizard({
   useEffect(() => {
     if (setupLocallyActive(batchPrerequisites)) onSetupConfirmed?.();
   }, [batchPrerequisites?.execution_confirmed, batchPrerequisites?.local_root_active, batchPrerequisites?.configuration_only, onSetupConfirmed]);
+  // A saved list holds until Orbit's status has caught up with it.
+  const marketsWanted = batchPrerequisites?.perp_market_list === 'needed';
+  const [marketsSaved, setMarketsSaved] = useState<string | null>(null);
+  useEffect(() => { if (!marketsWanted) setMarketsSaved(null); }, [marketsWanted]);
   const needsPackagePreparation = packagesStillToPrepare(active, batchPrerequisites, rail);
   const registrationStatus = rail?.stages.find(s => s.id === "proposer_set")?.status;
   const registrationUnknown = registrationStatus?.kind === "could_not_observe";
@@ -1238,6 +1243,12 @@ export function LiveWizard({
         try{sessionStorage.setItem(selectionKey,accepted);}catch{/* server plan remains authoritative */}
         recheck();
       }
+    }}/><p className="wz-small"><button className="wz-text-link" onClick={backToPackages}>Change packages</button></p></SetupSitting>;
+  }
+  // Hyperliquid's markets are chosen here once Orbit can save them: Orbit prepares nothing without the list.
+  if (marketsWanted && marketsSaved !== batchPrerequisites?.machine && batchPrerequisites?.machine && rail && !rail.complete && !batchPrerequisites.execution_confirmed) {
+    return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites.credential_payment?.notice} rail={rail} phase="Packages"><SetupMarkets key={batchPrerequisites.machine} safe={batchPrerequisites.machine} onSaved={()=>{
+      setMarketsSaved(batchPrerequisites.machine);setPreparationError(null);setPreparationCause(null);setRunFault(null);recheck();
     }}/><p className="wz-small"><button className="wz-text-link" onClick={backToPackages}>Change packages</button></p></SetupSitting>;
   }
   // Screens that own their stage still say why setup stopped.

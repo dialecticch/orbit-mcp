@@ -16,6 +16,9 @@ export interface PerpStatus {
   active: { markets?: { asset: number | null; label: string }[]; status: string; root?: string; market_position_ids: string[]; actions: { name: string; action: string; label: string; group: string; position_id: string }[] };
   /** The package's signer choice, in plain words, when it declares the step. */
   signer_step?: SignerStep;
+  /** Where leverage is limited, in Orbit's words. */
+  leverage?: string;
+  draft?: { skipped?: boolean } | null;
 }
 export interface SignerStep { declared: boolean; without_signer: boolean; with: string; without: string }
 export function marketComposition(status: PerpStatus, selected: string[]) {
