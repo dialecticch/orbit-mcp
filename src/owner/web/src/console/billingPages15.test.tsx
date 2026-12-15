@@ -79,7 +79,7 @@ describe('Billing',()=>{
   const onRenewal=vi.fn();
   const p={billing,plans:plans('current'),payments:{lines:[],failed:false,onRetry:()=>{}},onChangePlan:()=>{},onRenew:()=>{},onRenewal};
   const t=text(renderToStaticMarkup(<BillingView {...p}/>));
-  for(const w of ['Current plan','200 USDC every 30 days','Next payment due','26 November 2026','Your Base wallet, in USDC','Renew automatically','it needs your signature'])expect(t).toContain(w);
+  for(const w of ['Change plan','200 USDC every 30 days','Next payment due','26 November 2026','Your Base wallet, in USDC','Renew automatically','it needs your signature'])expect(t).toContain(w);
   // One date: the end of the period paid for. No later date and no second row.
   expect(t).not.toContain('Plan stays on until');expect(t).not.toContain('28 November 2026');
   let view!:ReactTestRenderer;
@@ -98,7 +98,7 @@ describe('Billing',()=>{
   await act(async()=>view.root.findAllByType('button').find(b=>b.children.join('')==='Renew Pro')!.props.onClick());
   expect(onRenew).toHaveBeenCalledWith('pro');
  });
- it('payments are Activity’s payment rows; a missing amount shows as a dash',()=>{
+ it('payments are Activity’s payment rows; a missing amount is left out, never a dash',()=>{
   const T=1_793_000_000;
   const entries:TimelineEntry[]=[
    {id:'p1',time:T,category:'payment',title:'Paid for Pro',line:'Payment',network:'base',technical:{tier:'pro',state:'active',amount:'200.00',token_symbol:'USDC',payer_safe:'base-safe'}},
@@ -108,7 +108,7 @@ describe('Billing',()=>{
   const lines=paymentLines(entries,[{safe:'base-safe',chain:'base',chainId:8453,address:'0x'+'1'.repeat(40)}]);
   expect(lines.map(l=>[l.what,l.from,l.amount,l.status?.words])).toEqual([['Paid for Pro','Your Base wallet','200 USDC','Paid'],['Paid for Basic','Your Base wallet',null,'Confirming']]);
   const t=text(renderToStaticMarkup(<BillingView billing={billing} payments={{lines,failed:false,onRetry:()=>{}}} onChangePlan={()=>{}} onRenew={()=>{}} onRenewal={()=>{}}/>));
-  expect(t).toContain('200 USDC');expect(t).toContain('—');
+  expect(t).toContain('200 USDC');expect(t).toContain('Paid for Basic');expect(t).not.toContain('—');
  });
 });
 

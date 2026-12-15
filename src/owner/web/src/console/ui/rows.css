@@ -73,3 +73,17 @@
 @media (max-width: 389px) { .v15 .v-rb p.v-address { margin-left: -8px; margin-right: -8px; } }
 @media (prefers-reduced-motion: reduce) { .v15 .v-rb, .v15 .v-sk { animation: none; } .v15 .v-rh svg { transition: none; } }
 @media (forced-colors: active) { .v15 .v-rowcard, .v15 .v-inp { border: 1px solid ButtonText; } .v15 .v-mark { forced-color-adjust: none; } }
+
+/* Billing: the plan at the top of its card, what's included, and a payment's facts. */
+.v15 .v-bl-top .v-rh { min-height: 84px; }
+.v15 .v-bl-name { display: block; font-size: 20px; line-height: 1.3; font-weight: 500; letter-spacing: -0.01em; }
+.v15 .v-bl-top .v-btn { justify-self: end; }
+.v15 .v-rv small.v-bl-state { display: block; font-size: 13px; color: var(--v-text-2); }
+.v15 .v-ticks { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; font-size: 14px; }
+.v15 .v-ticks li { display: flex; gap: 10px; align-items: flex-start; }
+.v15 .v-ticks svg { flex: none; width: 16px; height: 16px; margin-top: 2px; color: var(--v-ok-dot); }
+.v15 .v-facts { display: grid; gap: 6px; margin: 0 0 4px; font-size: 13px; }
+.v15 .v-facts div { display: flex; gap: 12px; }
+.v15 .v-facts dt { min-width: 96px; color: var(--v-text-2); }
+.v15 .v-facts dd { margin: 0; }
+.v15 .v-bl .v-topic + .v-topic { padding-top: 12px; }

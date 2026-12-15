@@ -1,16 +1,13 @@
 import {readFileSync} from 'node:fs';
 import {expect,it} from 'vitest';
-// At 400 px each payment is one wrapped row and its links get a line of their own, so Receipt and Request an
-// invoice are not cut off.
-it('the payments table wraps each row at phone width, with the links on their own line',()=>{
+// At 400 px a payment is one row that opens in place; Receipt and Request an invoice sit in a wrapping button line
+// inside it, so neither is cut off. There is no table to scroll sideways.
+it('payments are rows at every width, with the document buttons on a wrapping line of their own',()=>{
  const page=readFileSync(new URL('./BillingPage.tsx',import.meta.url),'utf8');
- expect(page).toContain('<table className="v-pk-table v-bl-payments">');
- expect(page).toContain('<td className="r" data-docs>');
- const css=readFileSync(new URL('./ui/pages-packages.css',import.meta.url),'utf8');
- const phone=css.slice(css.indexOf('@media (max-width: 560px)'));
- expect(phone).toContain('.v15 .v-bl-payments tr { display: flex; flex-wrap: wrap;');
- expect(phone).toContain('.v15 .v-bl-payments td[data-docs] { flex-basis: 100%; }');
- expect(phone).toContain('.v15 .v-bl-payments .v-pk-docs { display: flex; flex-wrap: wrap;');
+ expect(page).not.toContain('<table');
+ expect(page).toContain('<span className="v-do"><button type="button" className="v-btn" disabled={busy} onClick={()=>void receipt()}>Receipt</button>');
+ const css=readFileSync(new URL('./ui/rows.css',import.meta.url),'utf8');
+ expect(css).toContain('.v15 .v-do { display: flex; flex-wrap: wrap;');
 });
 
 // At 400 px the top bar gained "1 Change to approve" between "Subscribe and pay" and the payment and grew wider

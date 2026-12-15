@@ -64,12 +64,4 @@
 
 /* At phone width each payment becomes one wrapped row; its links get a line of their own. */
 @media (max-width: 560px) {
-  .v15 .v-bl-payments, .v15 .v-bl-payments tbody { display: block; }
-  .v15 .v-bl-payments thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-  .v15 .v-bl-payments tr { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding: 12px; border-bottom: 1px solid var(--v-line); }
-  .v15 .v-bl-payments tr:last-child { border-bottom: 0; }
-  .v15 .v-bl-payments td { padding: 0; border-bottom: 0; text-align: left; }
-  .v15 .v-bl-payments td.r { text-align: left; }
-  .v15 .v-bl-payments td[data-docs] { flex-basis: 100%; }
-  .v15 .v-bl-payments .v-pk-docs { display: flex; flex-wrap: wrap; gap: 4px 16px; }
 }

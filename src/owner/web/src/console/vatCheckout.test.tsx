@@ -11,6 +11,8 @@ const WORDS='Basic plan: 20 USDC every 30 days, VAT included.\nTerms (version 1)
 const started=(over:Partial<CheckoutStart>={}):CheckoutStart=>({needed:true,state:'started',checkout_id:'c-1',tier:'basic',owner_words:WORDS,text_hash:'aa',terms_url:'https://orbit.example.invalid/terms/1',withdrawal_line:LINE,ip_country:'DE',prefill_country:'DE',closed:false,...over});
 const text=(v:ReactTestRenderer)=>JSON.stringify(v.toJSON());
 const button=(v:ReactTestRenderer,label:RegExp)=>v.root.findAllByType('button').find(b=>label.test(b.children.join('')))!;
+/** The country row's own line: pressing it opens the change, as Change did. */
+const countryRow=(v:ReactTestRenderer)=>v.root.findAll(n=>n.type==='button'&&n.props.className==='v-rh'&&n.parent?.props['data-row']==='country')[0];
 const type=async(v:ReactTestRenderer,i:number,value:string)=>act(async()=>v.root.findAllByType('input')[i].props.onChange({target:{value}}));
 
 async function card(start:CheckoutStart,press:(o:Parameters<typeof payPress>[0])=>Promise<CheckoutAnswer>,onReady=vi.fn()) {
@@ -248,24 +250,24 @@ describe('gate S4: a closed country is said before the email',()=>{
 });
 
 describe('gate S6: country of residence',()=>{
-  it('Billing shows the country by name with Change, for a paid plan',async()=>{
+  it('Billing shows the country by name on its row, for a paid plan',async()=>{
     let v!:ReactTestRenderer;
     const billing={plan:'Basic',state:'current',state_words:'Active',next_payment_due:null,auto_renew:{on:false,words:'Off'},status_line:null,notices:[],country:'DE'};
     await act(async()=>{v=create(<BillingView billing={billing} payments={{lines:[],failed:false,onRetry:()=>{}}} onChangePlan={()=>{}} onRenew={()=>{}} onRenewal={()=>{}} safe="alice"/>);});
-    expect(v.root.findAllByProps({'data-cell':'country'})).toHaveLength(1);
+    expect(v.root.findAllByProps({'data-row':'country'})).toHaveLength(1);
     expect(text(v)).toContain('Country of residence');
     expect(text(v)).toContain('Germany');
-    expect(button(v,/^Change$/)).toBeTruthy();
+    expect(countryRow(v)).toBeTruthy();
     // Free plan or no country on file: no row.
     await act(async()=>{v.update(<BillingView billing={{...billing,country:null}} payments={{lines:[],failed:false,onRetry:()=>{}}} onChangePlan={()=>{}} onRenew={()=>{}} onRenewal={()=>{}} safe="alice"/>);});
-    expect(v.root.findAllByProps({'data-cell':'country'})).toHaveLength(0);
+    expect(v.root.findAllByProps({'data-row':'country'})).toHaveLength(0);
   });
   it('Change asks the country first, then runs the same card with "Confirm"; nothing is paid',async()=>{
     const start=vi.fn(async(_s:string,_t:'basic'|'pro',_c?:string)=>started({purpose:'country_change',prefill_country:'AT'}));
     const onSaved=vi.fn();
     let v!:ReactTestRenderer;
     await act(async()=>{v=create(<CountryRow safe="alice" tier="basic" country="DE" onSaved={onSaved} start={start}/>);});
-    await act(async()=>button(v,/^Change$/).props.onClick());
+    await act(async()=>countryRow(v).props.onClick());
     expect(start).not.toHaveBeenCalled();
     expect(v.root.findAllByType('input').map(i=>i.props.autoComplete)).toEqual(['country-name']);
     await type(v,0,'at');
@@ -288,16 +290,16 @@ describe('gate S6: country of residence',()=>{
     let v!:ReactTestRenderer;
     await act(async()=>{v=create(<CountryRow safe="alice" tier="pro" country="DE" onSaved={vi.fn()} start={start}/>);});
     for(const words of said){
-      await act(async()=>button(v,/^Change$/).props.onClick());
+      await act(async()=>countryRow(v).props.onClick());
       expect(text(v)).not.toContain(words);
       await type(v,0,'AT');
       expect(text(v)).toContain(words);
-      expect(button(v,/^Change$/)).toBeTruthy();
+      expect(countryRow(v)).toBeTruthy();
       expect(v.root.findAllByProps({'data-country-change':true})).toHaveLength(0);
       for(const w of ['refused','payment_not_recorded','Try again'])expect(text(v)).not.toContain(w);
     }
     // Recorded now: the same press goes on to the question, with no reload in between.
-    await act(async()=>button(v,/^Change$/).props.onClick());
+    await act(async()=>countryRow(v).props.onClick());
     await type(v,0,'AT');
     expect(start).toHaveBeenCalledTimes(4);
     expect(button(v,/^Confirm$/)).toBeTruthy();
