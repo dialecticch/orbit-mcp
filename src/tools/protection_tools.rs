@@ -775,6 +775,20 @@ fn ack_path(state: &Path, machine: &str, digest: B256) -> PathBuf {
 fn used_path(state: &Path, machine: &str, digest: B256) -> PathBuf {
     disclosure_dir(state, machine).join(format!("{digest:x}.used.json"))
 }
+/// Written when every attempt to turn protection on under the setup approval ended without an
+/// answer and nothing was sent. From then on that approval turns nothing on by itself: the plan no
+/// longer names it, so the owner page shows its usual "Turn on protection." step at once.
+fn gave_up_path(state: &Path, machine: &str, digest: B256) -> PathBuf {
+    disclosure_dir(state, machine).join(format!("{digest:x}.gave-up.json"))
+}
+/// Whether the automatic attempts under that approval gave up. Anything but a clean "absent"
+/// counts as given up (the owner is asked).
+fn setup_attempts_gave_up(state: &Path, machine: &str, digest: B256) -> bool {
+    !matches!(
+        std::fs::symlink_metadata(gave_up_path(state, machine, digest)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    )
+}
 /// Whether that one-time consent was already used. Anything but a clean "absent" counts as used
 /// (fail closed).
 fn setup_consent_used(state: &Path, machine: &str, digest: B256) -> bool {
@@ -797,8 +811,10 @@ impl Service {
     fn setup_limits(&self, machine: &str) -> Option<SetupLimits> {
         let digest = self.executed_first_setup_digest(machine)?;
         let state = self.settings().state_dir();
-        // One enable only, never a standing approval.
-        if setup_consent_used(&state, machine, digest) {
+        // One enable only, never a standing approval; none once its automatic attempts gave up.
+        if setup_consent_used(&state, machine, digest)
+            || setup_attempts_gave_up(&state, machine, digest)
+        {
             return None;
         }
         owner_consent(&state, machine, digest).map(|d| d.limits)
@@ -964,12 +980,42 @@ impl Service {
     /// re-checks that consent, whether protection is already on or under way, and the approved
     /// limits, so nothing is sent twice or past what was approved.
     pub(crate) async fn enable_protection_after_setup(&self, machine: &str) -> Option<Value> {
-        retry_while_open(
+        let answer = retry_while_open(
             &AFTER_SETUP_RETRY_PAUSES,
             || self.enable_protection_under_setup_consent(machine),
             || self.setup_consent_open(machine),
         )
-        .await
+        .await;
+        if answer.is_none()
+            && let Some(digest) = self.executed_first_setup_digest(machine)
+        {
+            self.record_setup_attempts_gave_up(machine, digest);
+        }
+        answer
+    }
+
+    /// Records that the automatic attempts under the setup approval for batch `digest` gave up, only
+    /// while that approval is acknowledged and unused, so nothing was sent under it. `true` when
+    /// recorded.
+    fn record_setup_attempts_gave_up(&self, machine: &str, digest: B256) -> bool {
+        let state = self.settings().state_dir();
+        if setup_consent_used(&state, machine, digest)
+            || owner_consent(&state, machine, digest).is_none()
+        {
+            return false;
+        }
+        let written = crate::perms::write_private(
+            &gave_up_path(&state, machine, digest),
+            &serde_json::to_vec(&json!({"at": chrono::Utc::now().timestamp()})).unwrap_or_default(),
+        )
+        .is_ok();
+        if written {
+            tracing::warn!(
+                machine,
+                "protection after setup: gave up; the owner page shows the step"
+            );
+        }
+        written
     }
 
     /// The executed first setup's one-time consent is acknowledged and not used yet. Local
@@ -980,14 +1026,17 @@ impl Service {
         };
         let state = self.settings().state_dir();
         !setup_consent_used(&state, machine, digest)
+            && !setup_attempts_gave_up(&state, machine, digest)
             && owner_consent(&state, machine, digest).is_some()
     }
 
     /// [`Self::enable_protection_under_setup_consent`] for the setup batch `digest`, which the caller confirmed executed.
     async fn enable_under_disclosure(&self, machine: &str, digest: B256) -> Option<Value> {
         let state = self.settings().state_dir();
-        // The setup approval turns protection on once.
-        if setup_consent_used(&state, machine, digest) {
+        // The setup approval turns protection on once, and not after its attempts gave up.
+        if setup_consent_used(&state, machine, digest)
+            || setup_attempts_gave_up(&state, machine, digest)
+        {
             return None;
         }
         // Only what the owner acknowledged on the owner page is consent.
@@ -2679,6 +2728,59 @@ mod protection_recovery_tests {
             );
             assert!(f.rpc.lock().unwrap().sends.is_empty());
         }
+    }
+
+    /// Every automatic attempt ended without an answer and nothing was sent: Orbit records it, and
+    /// the setup approval no longer turns anything on by itself, so the owner page shows its usual
+    /// step. The record is a file, so a reload reads the same. Once a send happened under the
+    /// approval (even one whose answer was lost), nothing is recorded and the page keeps showing the
+    /// send.
+    #[tokio::test]
+    async fn attempts_that_gave_up_hand_protection_to_the_owner_only_when_nothing_was_sent() {
+        async fn acknowledged(f: &Fixture, digest: B256) {
+            f.rpc.lock().unwrap().module_enabled = false;
+            let shown = f
+                .service
+                .disclose_protection_for_setup("demo", digest, true)
+                .await
+                .unwrap();
+            let revision: B256 =
+                serde_json::from_value(shown["protection_revision"].clone()).unwrap();
+            f.service
+                .record_owner_protection_ack("demo", digest, revision)
+                .unwrap();
+            f.rpc.lock().unwrap().module_enabled = true;
+        }
+        let f = fixture().await;
+        let digest = B256::repeat_byte(0x71);
+        acknowledged(&f, digest).await;
+        assert!(!setup_attempts_gave_up(f.dir.path(), "demo", digest));
+        assert!(f.service.record_setup_attempts_gave_up("demo", digest));
+        // A reload reads the record again from its file.
+        assert!(setup_attempts_gave_up(f.dir.path(), "demo", digest));
+        // The approval turns nothing on by itself any more, and nothing was sent.
+        assert!(
+            f.service
+                .enable_under_disclosure("demo", digest)
+                .await
+                .is_none()
+        );
+        assert!(f.rpc.lock().unwrap().sends.is_empty());
+        assert!(!setup_consent_used(f.dir.path(), "demo", digest));
+
+        // A send happened under the approval (its answer may be lost): nothing is recorded.
+        let f = fixture().await;
+        let digest = B256::repeat_byte(0x72);
+        acknowledged(&f, digest).await;
+        f.service.use_setup_consent("demo", digest).unwrap();
+        assert!(!f.service.record_setup_attempts_gave_up("demo", digest));
+        assert!(!setup_attempts_gave_up(f.dir.path(), "demo", digest));
+        // Without the owner's acknowledgement there is nothing to give up either.
+        let f = fixture().await;
+        assert!(
+            !f.service
+                .record_setup_attempts_gave_up("demo", B256::repeat_byte(0x73))
+        );
     }
 
     /// A cached plan that sends gas is built again once the guardian has its gas, instead of being
