@@ -23,3 +23,25 @@
 /* Inside a Settings row the row already names the tool: its own title is one step quieter. */
 .v15 .v-settings-page .v-legacy h2 { font-size: 15px; }
 .v15 .v-settings-page .v-legacy h3 { font-size: 14px; }
+
+/* Small titles inside a tool. */
+.v15 .v-legacy h4 { margin: 12px 0 6px; font-size: 14px; font-weight: 500; text-transform: none; letter-spacing: 0; color: var(--v-text); }
+
+/* Form fields: the new field look. Checkboxes and radios keep their size. */
+.v15 .v-legacy input:not([type="checkbox"]):not([type="radio"]), .v15 .v-legacy select, .v15 .v-legacy textarea { box-sizing: border-box; max-width: 100%; min-height: 40px; padding: 8px 12px; border-radius: var(--v-radius-s); border: 1px solid var(--v-line-strong); background: var(--v-surface); color: var(--v-text); font: inherit; font-size: 14px; }
+.v15 .v-legacy textarea { min-height: 80px; }
+.v15 .v-legacy input:focus-visible, .v15 .v-legacy select:focus-visible, .v15 .v-legacy textarea:focus-visible { outline: 2px solid var(--v-focus); outline-offset: 1px; }
+.v15 .v-legacy input[disabled], .v15 .v-legacy select[disabled], .v15 .v-legacy textarea[disabled] { opacity: 0.5; }
+.v15 .v-legacy input[type="checkbox"], .v15 .v-legacy input[type="radio"] { accent-color: var(--v-ink); }
+
+/* Key/value tables and detail lists: the new row lines and quiet labels. */
+.v15 .v-legacy table.rows td { border-bottom-color: var(--v-line); color: var(--v-text); padding: 10px 8px 10px 0; font-size: 14px; }
+.v15 .v-legacy table.rows td.k { color: var(--v-text-2); }
+.v15 .v-legacy table.rows tr:last-child td { border-bottom: 0; }
+.v15 .v-legacy dl.readable-details { margin: 8px 0 12px; font-size: 14px; }
+.v15 .v-legacy dl.readable-details > div { display: grid; grid-template-columns: minmax(100px, 1fr) minmax(0, 2fr); gap: 16px; padding: 10px 0; border-bottom: 1px solid var(--v-line); }
+.v15 .v-legacy dl.readable-details > div:last-child { border-bottom: 0; }
+.v15 .v-legacy dl.readable-details dt { color: var(--v-text-2); }
+.v15 .v-legacy dl.readable-details dd { margin: 0; min-width: 0; overflow-wrap: anywhere; color: var(--v-text); }
+.v15 .v-legacy ul { margin: 6px 0 12px; padding-left: 20px; color: var(--v-text); }
+.v15 .v-legacy li + li { margin-top: 4px; }
