@@ -4197,11 +4197,12 @@ impl Service {
                 // it. Served only during the first setup, so the page can ask it before generation; a finished Safe
                 // is never handed a new question.
                 // The perps package's market list, asked before generation like the wait.
-                "perp_market_list": (!first_done).then(|| setup_plan.as_ref().and_then(|p| {
+                "perp_market_list": (!first_done).then(|| {
                     let installed: Vec<String> = self.inner.packages.list(machine).unwrap_or_default().into_iter().map(|p| p.package_id).collect();
-                    let saved = crate::perp_markets::load(&settings.state_dir(), cfg.safe).ok().flatten().is_some();
-                    crate::perp_markets::list_step(&p.package_ids, &installed, saved)
-                })).flatten(),
+                    let draft = crate::perp_markets::load(&settings.state_dir(), cfg.safe).ok().flatten();
+                    let plan: &[String] = setup_plan.as_ref().map(|p| p.package_ids.as_slice()).unwrap_or(&[]);
+                    crate::perp_markets::list_step(plan, &installed, draft.as_ref())
+                }).flatten(),
                 "module_wait": (!first_done).then(|| serde_json::json!({
                     "chosen_seconds": crate::setup::cooldowns::chosen_seconds(&settings.state_dir(), &cfg.chain),
                     "question": crate::setup::cooldowns::QUESTION,

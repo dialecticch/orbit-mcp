@@ -959,7 +959,7 @@ pub fn rows(
         let who = if to.is_some() && *to == ctx.operator {
             "your agent wallet"
         } else if to.is_some() && *to == ctx.guardian {
-            "your guardian wallet"
+            "your protection wallet"
         } else {
             "the wallet"
         };

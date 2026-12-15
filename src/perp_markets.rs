@@ -26,18 +26,25 @@ pub fn is_template_package(id: &str) -> bool {
 /// The typed code a setup run or checkout stops with while the perps package has no market list.
 pub const LIST_NEEDED: &str = "perp_market_list_needed";
 
-/// Where a first setup stands on the market list: `None` when the plan has no perps package,
-/// "not_yet" until it is installed, "answered" once a list is saved or skipped, else "needed".
+/// Where a first setup stands on the market list: `None` when neither the plan nor the installed
+/// packages have a perps package, "not_yet" until it is installed, "answered" once a list is
+/// saved, "skipped" once skipped (the page asks again), else "needed". Installed counts too, so this agrees with composition's
+/// refusal.
 pub fn list_step(
     plan_ids: &[String],
     installed: &[String],
-    draft_saved: bool,
+    draft: Option<&Draft>,
 ) -> Option<&'static str> {
+    if installed.iter().any(|i| is_template_package(i)) {
+        return Some(match draft {
+            None => "needed",
+            Some(d) if d.skipped => "skipped",
+            Some(_) => "answered",
+        });
+    }
     let in_plan = plan_ids.iter().find(|id| is_template_package(id))?;
     Some(if !installed.iter().any(|i| i == in_plan) {
         "not_yet"
-    } else if draft_saved {
-        "answered"
     } else {
         "needed"
     })
@@ -739,6 +746,15 @@ pub struct Draft {
     /// already signed) never clears the choice, even when executed later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declined_at_ms: Option<u64>,
+    /// The agent skipped the list after the owner chose "without Orbit's signer": the choice
+    /// stays. Only the owner's own skip (the page's Cancel changes) behaves as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub decline_kept: bool,
+}
+
+/// Whether the owner's "without Orbit's signer" choice holds for this draft.
+pub fn declined(d: &Draft) -> bool {
+    d.without_signer && (!d.skipped || d.decline_kept)
 }
 fn revision(d: &Draft) -> Result<String> {
     // The choice joins the revision only when made, so drafts without it keep their revision.
@@ -772,7 +788,7 @@ fn revision(d: &Draft) -> Result<String> {
 /// The packages whose activation steps this draft declines. Generic
 /// composition leaves those steps out (`activation::compose_changes`).
 pub fn declined_step_packages(d: Option<&Draft>) -> BTreeSet<String> {
-    d.filter(|d| d.without_signer && !d.skipped)
+    d.filter(|d| declined(d))
         .map(|_| {
             PERP_TEMPLATE_PACKAGES
                 .iter()
@@ -848,6 +864,7 @@ pub fn save_at_root(
         // (`stamp_decline`).
         declined_at_nonce: None,
         declined_at_ms: without_signer.then(|| chrono::Utc::now().timestamp_millis().max(0) as u64),
+        decline_kept: false,
     };
     d.revision = revision(&d)?;
     persist(state, &d)?;
@@ -879,8 +896,7 @@ pub fn lift_decline(
     let Some(mut d) = load(state, safe)? else {
         return Ok(false);
     };
-    if !d.without_signer
-        || d.skipped
+    if !declined(&d)
         || d.declined_at_nonce.is_none_or(|n| executed_nonce < n)
         || d.declined_at_ms.is_none_or(|t| prepared_at_ms < t)
     {
@@ -890,6 +906,7 @@ pub fn lift_decline(
     d.without_signer = false;
     d.declined_at_nonce = None;
     d.declined_at_ms = None;
+    d.decline_kept = false;
     d.revision = revision(&d)?;
     if was_confirmed {
         d.confirmed_revision = Some(d.revision.clone());
@@ -1076,7 +1093,9 @@ pub fn confirm_at_root(
     )?;
     Ok(d)
 }
-pub fn skip(state: &Path, safe: Address, package_hash: String) -> Result<()> {
+/// `by_owner`: the owner page's Cancel changes. An agent's skip keeps a "without Orbit's signer"
+/// choice the owner made.
+pub fn skip(state: &Path, safe: Address, package_hash: String, by_owner: bool) -> Result<()> {
     let mut d = load(state, safe)?.unwrap_or(Draft {
         chain_id: 999,
         safe,
@@ -1090,8 +1109,10 @@ pub fn skip(state: &Path, safe: Address, package_hash: String) -> Result<()> {
         without_signer: false,
         declined_at_nonce: None,
         declined_at_ms: None,
+        decline_kept: false,
     });
     d.skipped = true;
+    d.decline_kept = !by_owner && d.without_signer;
     d.confirmed_revision = None;
     d.revision = revision(&d)?;
     persist(state, &d)
@@ -1599,6 +1620,7 @@ mod tests {
             without_signer: true,
             declined_at_nonce: Some(at_ms),
             declined_at_ms: Some(1_000),
+            decline_kept: false,
         };
         d.revision = revision(&d).unwrap();
         if confirmed {
@@ -1673,10 +1695,35 @@ mod tests {
     #[test]
     fn the_setup_asks_for_a_market_list_only_once_the_package_is_installed() {
         let plan = vec!["dialectic/usdc-yield".to_string(), PACKAGE.to_string()];
-        assert_eq!(list_step(&plan[..1], &plan, false), None);
-        assert_eq!(list_step(&plan, &plan[..1], false), Some("not_yet"));
-        assert_eq!(list_step(&plan, &plan, false), Some("needed"));
-        assert_eq!(list_step(&plan, &plan, true), Some("answered"));
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = declined_draft(dir.path(), Address::repeat_byte(4), 1, false);
+        d.without_signer = false;
+        assert_eq!(list_step(&plan[..1], &plan, None), None);
+        assert_eq!(list_step(&plan, &plan[..1], None), Some("not_yet"));
+        assert_eq!(list_step(&plan, &plan, None), Some("needed"));
+        assert_eq!(list_step(&plan, &plan, Some(&d)), Some("answered"));
+        // A skip is its own state: the page asks again.
+        d.skipped = true;
+        assert_eq!(list_step(&plan, &plan, Some(&d)), Some("skipped"));
+        // Installed outside the plan (or with no plan): composition refuses, so the step shows.
+        assert_eq!(list_step(&[], &plan, None), Some("needed"));
+    }
+
+    /// An agent's skip keeps the owner's "without Orbit's signer" choice; the owner's own skip
+    /// (Cancel changes) behaves as before.
+    #[test]
+    fn only_the_owner_can_cancel_a_declined_signer_by_skipping() {
+        let dir = tempfile::tempdir().unwrap();
+        let safe = Address::repeat_byte(5);
+        declined_draft(dir.path(), safe, 1, false);
+        skip(dir.path(), safe, "h".into(), false).unwrap();
+        let d = load(dir.path(), safe).unwrap().unwrap();
+        assert!(d.skipped && declined(&d));
+        assert!(!declined_step_packages(Some(&d)).is_empty());
+        declined_draft(dir.path(), safe, 1, false);
+        skip(dir.path(), safe, "h".into(), true).unwrap();
+        let d = load(dir.path(), safe).unwrap().unwrap();
+        assert!(d.skipped && !declined(&d));
     }
 
     /// Setup resumes on the confirmed list by itself, and only while

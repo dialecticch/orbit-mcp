@@ -4885,7 +4885,7 @@ impl Service {
                             .any(|p| crate::perp_markets::is_template_package(&p.package_id))
                     })
                     && crate::perp_markets::load(&settings.state_dir(), cfg.safe)
-                        .is_ok_and(|d| d.is_none())
+                        .is_ok_and(|d| d.as_ref().is_none_or(|d| d.skipped))
             });
         let composed = if list_missing {
             serde_json::json!({

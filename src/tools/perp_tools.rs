@@ -539,8 +539,10 @@ impl Service {
         .map_err(error)?;
         // A decline remembers the Safe's next transaction number, so only a registration of
         // Orbit's key executed from then on clears it. Unreadable: nothing clears it.
-        // Read after the save, so the number is never older than the choice.
+        // Read after the save, so the number is never older than the choice. A read-only build
+        // registers no key, so its declines are never cleared.
         drop(_guard);
+        #[cfg(feature = "write")]
         if without_signer
             && let Ok(cfg) = self.machine_cfg(&args.safe)
             && let Some(nonce) = self.safe_nonce(&cfg).await
@@ -565,9 +567,27 @@ impl Service {
         &self,
         Parameters(args): Parameters<PerpPermissionsArgs>,
     ) -> Result<CallToolResult, McpError> {
+        self.skip_perp_markets_by(args, false)
+    }
+
+    /// The owner page's Cancel changes: the owner's own skip, which may also cancel a "without
+    /// Orbit's signer" choice the Safe never approved.
+    pub(crate) async fn skip_perp_markets_from_owner_page(
+        &self,
+        args: PerpPermissionsArgs,
+    ) -> Result<CallToolResult, McpError> {
+        self.skip_perp_markets_by(args, true)
+    }
+
+    fn skip_perp_markets_by(
+        &self,
+        args: PerpPermissionsArgs,
+        by_owner: bool,
+    ) -> Result<CallToolResult, McpError> {
         let (safe, hash, _) = self.perp_binding_context(&args.safe)?;
         let _guard = DRAFT_LOCK.lock().map_err(error)?;
-        crate::perp_markets::skip(&self.settings().state_dir(), safe, hash).map_err(error)?;
+        crate::perp_markets::skip(&self.settings().state_dir(), safe, hash, by_owner)
+            .map_err(error)?;
         Ok(CallToolResult::success(vec![Content::text(json_pretty(
             &json!({"skipped":true,"active_unchanged":true}),
         ))]))

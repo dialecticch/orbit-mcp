@@ -1296,7 +1296,7 @@ impl Service {
         if crate::perp_markets::load(&state, cfg.safe)
             .ok()
             .flatten()
-            .is_some_and(|d| d.without_signer && !d.skipped)
+            .is_some_and(crate::perp_markets::declined)
         {
             // Worded from what the Safe signed.
             let sentence = if self.live_signer_step(machine) {
@@ -1755,7 +1755,7 @@ impl Service {
         crate::perp_markets::load(&self.settings().state_dir(), cfg.safe)
             .ok()
             .flatten()
-            .is_some_and(|d| d.without_signer && !d.skipped)
+            .is_some_and(crate::perp_markets::declined)
     }
 
     /// The signer step stays out of new permissions and is not sent: the owner stopped, declined or
@@ -1770,7 +1770,8 @@ impl Service {
                 .ok()
                 .flatten()
                 .is_some_and(|d| {
-                    d.without_signer && (!d.skipped || !self.live_signer_step(machine))
+                    crate::perp_markets::declined(d)
+                        || (d.without_signer && !self.live_signer_step(machine))
                 }),
             route::load_removal(&state, machine).is_some_and(|r| r.safe == safe),
         )

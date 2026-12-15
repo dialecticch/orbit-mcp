@@ -571,7 +571,7 @@ fn dispatch(
             tool(input, move |a| service.save_perp_markets(Parameters(a)))
         }
         ConsoleAction::SkipPerpMarkets => {
-            tool(input, move |a| service.skip_perp_markets(Parameters(a)))
+            tool(input, move |a| service.skip_perp_markets_from_owner_page(a))
         }
         ConsoleAction::GetPerpPermissions => {
             tool(input, move |a| service.get_perp_permissions(Parameters(a)))

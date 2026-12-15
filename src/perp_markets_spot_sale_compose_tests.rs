@@ -102,6 +102,7 @@ fn markets_stay_unless_the_saved_list_is_empty() {
         without_signer: false,
         declined_at_nonce: None,
         declined_at_ms: None,
+        decline_kept: false,
     };
     assert!(markets_stay(None, &[perp()]));
     assert!(!markets_stay(None, &[cash()]));
@@ -131,6 +132,7 @@ fn an_approved_empty_list_is_unchanged_and_blocks_no_later_update() {
         without_signer: false,
         declined_at_nonce: None,
         declined_at_ms: None,
+        decline_kept: false,
     };
     d.revision = revision(&d).unwrap();
     assert!(markets_unchanged(&d, &[perp()], &[cash(), spot()]));

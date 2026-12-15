@@ -2845,7 +2845,7 @@ mod acceptance_stale_owner_set {
             assert!(!crate::perp_markets::markets_stay(Some(&removes_all), &[]));
             save(true);
             assert!(svc.signer_step_refused("other", other));
-            crate::perp_markets::skip(&state, other, "hash".into()).unwrap();
+            crate::perp_markets::skip(&state, other, "hash".into(), false).unwrap();
             assert!(svc.signer_step_refused("other", other));
             save(false);
             assert!(!svc.signer_step_refused("other", other));

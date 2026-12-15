@@ -113,7 +113,7 @@ async fn the_owner_text_and_entries_come_from_the_composed_positions() {
     assert!(
         gas_rows[1]
             .text
-            .starts_with("0.00025 ETH each time to your guardian wallet")
+            .starts_with("0.00025 ETH each time to your protection wallet")
     );
     assert_eq!(gas_rows[2].status, RowStatus::Removed);
     // The title is not repeated in the note.
