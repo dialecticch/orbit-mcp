@@ -631,7 +631,70 @@ async fn module_overview(
             }
         }
     }
-    ([("cache-control", "no-store")], Json(serde_json::json!({"token_metadata":token_metadata,"machine":machine,"snapshot":snapshot,"snapshot_error":error,"read":read,"reviews":reviews,"local_swappers":cfg.swappers,"safe_url":crate::kit_chain::safe_queue_url(&cfg.chain,cfg.safe)}))).into_response()
+    let feed_symbols = match &snapshot {
+        Some(snapshot) => feed_symbols(&state, &ctx, snapshot).await,
+        None => serde_json::Map::new(),
+    };
+    ([("cache-control", "no-store")], Json(serde_json::json!({"token_metadata":token_metadata,"feed_symbols":feed_symbols,"machine":machine,"snapshot":snapshot,"snapshot_error":error,"read":read,"reviews":reviews,"local_swappers":cfg.swappers,"safe_url":crate::kit_chain::safe_queue_url(&cfg.chain,cfg.safe)}))).into_response()
+}
+
+/// The registered feeds' tokens with the names already stored for them, under the
+/// configured network name or its reference key; `None` where nothing is stored.
+fn stored_feed_tokens(
+    store: &crate::indexer::store::IndexerStore,
+    chain: &str,
+    chain_id: u64,
+    feeds: &std::collections::BTreeMap<alloy::primitives::Address, module_settings::FeedRoute>,
+) -> Vec<crate::packages::manifest_tokens::PackageToken> {
+    let reference = crate::kit_chain::by_id(chain_id).map(|c| c.key.to_string());
+    feeds
+        .iter()
+        .filter(|(_, route)| route.registered)
+        .map(|(token, _)| {
+            let address = format!("0x{token:x}");
+            let symbol = std::iter::once(chain)
+                .chain(reference.as_deref())
+                .find_map(|chain| store.get_token_meta(chain, &address).ok().flatten()?.0);
+            crate::packages::manifest_tokens::PackageToken {
+                chain_id,
+                address,
+                symbol,
+                used_by_positions: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// Each registered feed's token (lower-case address) with the symbol the token
+/// itself reports, or `null` when it can't be read: the stored name first,
+/// then one bounded, cached read of the token (`fill_token_symbols`). Never a
+/// guess.
+async fn feed_symbols(
+    state: &AppState,
+    ctx: &PipelineCtx,
+    snapshot: &module_settings::Snapshot,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut tokens = {
+        let guard = ctx.indexer.lock().unwrap();
+        stored_feed_tokens(
+            &guard,
+            &snapshot.chain,
+            snapshot.chain_id,
+            &snapshot.state.feeds,
+        )
+    };
+    if let Some(service) = state.service.as_ref() {
+        service.fill_token_symbols(&ctx.settings, &mut tokens).await;
+    }
+    tokens
+        .into_iter()
+        .map(|t| {
+            (
+                t.address,
+                t.symbol.map_or(serde_json::Value::Null, Into::into),
+            )
+        })
+        .collect()
 }
 
 async fn module_change(
@@ -8682,6 +8745,62 @@ mod signed_text_scrub_tests {
                 .unwrap()
                 .contains("https://skeep.invalid"),
             "{v}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod feed_symbols_tests {
+    use super::*;
+    use alloy::primitives::Address;
+
+    fn route(registered: bool) -> module_settings::FeedRoute {
+        module_settings::FeedRoute {
+            registered,
+            first: Address::ZERO,
+            second: Address::ZERO,
+        }
+    }
+
+    #[test]
+    fn stored_names_are_used_and_unknown_tokens_stay_empty() {
+        let store =
+            crate::indexer::store::IndexerStore::open(std::path::Path::new(":memory:")).unwrap();
+        let reference = crate::kit_chain::by_id(8453)
+            .expect("a supported network")
+            .key;
+        let named = Address::repeat_byte(0xab);
+        let by_reference = Address::repeat_byte(0xcd);
+        let unknown = Address::repeat_byte(0xef);
+        let unregistered = Address::repeat_byte(0x12);
+        store
+            .put_token_meta("my-base", &format!("0x{named:x}"), Some("WETH"), Some(18))
+            .unwrap();
+        store
+            .put_token_meta(
+                reference,
+                &format!("0x{by_reference:X}"),
+                Some("cbBTC"),
+                Some(8),
+            )
+            .unwrap();
+        let feeds = std::collections::BTreeMap::from([
+            (named, route(true)),
+            (by_reference, route(true)),
+            (unknown, route(true)),
+            (unregistered, route(false)),
+        ]);
+
+        let tokens = stored_feed_tokens(&store, "my-base", 8453, &feeds);
+        let found: Vec<(String, Option<String>)> =
+            tokens.into_iter().map(|t| (t.address, t.symbol)).collect();
+        assert_eq!(
+            found,
+            vec![
+                (format!("0x{named:x}"), Some("WETH".to_string())),
+                (format!("0x{by_reference:x}"), Some("cbBTC".to_string())),
+                (format!("0x{unknown:x}"), None),
+            ]
         );
     }
 }
