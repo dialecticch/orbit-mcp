@@ -93,3 +93,11 @@
 .v15 .v-adetails p { margin: 0; }
 .v15 .v-activity { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
 .v15 .v-activity .v-topic + .v-topic { padding-top: 12px; }
+
+/* Packages: a package row with Add or the plan it needs beside it. */
+.v15 .v-pkr { display: flex; align-items: center; }
+.v15 .v-pkr > .v-rh { flex: 1; min-width: 0; }
+.v15 .v-pkr > .v-btn { flex: none; margin-right: 20px; }
+.v15 .v-pkr .v-pk-tag { margin-left: 6px; vertical-align: 1px; }
+.v15 .v-rl small.v-pk-brief { margin-top: 4px; }
+.v15 .v-pk .v-topic + .v-topic { padding-top: 12px; }

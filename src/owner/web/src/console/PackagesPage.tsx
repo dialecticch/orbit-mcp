@@ -3,7 +3,7 @@
 // check, `install_package`, then the permissions change staged into Pending changes), one Safe transaction per
 // network, approved with the owner's wallets. Where removal cannot be staged, the page says what it will mean and
 // how to do it, and never pretends it ran.
-import {useEffect,useMemo,useRef,useState,type ReactNode} from 'react';
+import {useEffect,useMemo,useRef,useState} from 'react';
 import {consoleCall,getBillingRead,refusalData,type BillingRead} from '../api';
 import {getPlans} from '../contracts/v015Client';
 import type {Plans} from '../contracts/v015';
@@ -17,15 +17,13 @@ import {settingsRoute} from './bindingNavigation';
 import {holdRemoval} from './changesHold';
 import {planScope} from './homeReads';
 import {TIER_NAME,browseAction,currentPlanRank,installedVersions,needsPlan,packageExtras,packagePositions,packageView,positionCount,positionValue,positionsWithValue,publisherName,tokenLines,tokensOn,usd,type PackageView,type TokenLine} from './packagesModel';
-import {Card,CardHead,Icon,LetterMark,NetworkLabel,Notice,PageHead,Seg,StatusPill,TokenChip} from './ui';
+import {Card,CardHead,Icon,LetterMark,NetworkLabel,Notice,PageHead,TokenChip,Topic} from './ui';
 import type {TierId} from '../contracts/v015';
 import './ui/pages-packages.css';
 
 export type PackagesTab='installed'|'tokens'|'browse';
-const TABS=[{id:'installed',label:'Installed'},{id:'tokens',label:'Tokens'},{id:'browse',label:'Browse'}] as const;
 type Detail=unknown|'failed';
 const netNames=(ids:readonly number[])=>ids.map(chainName).join(', ');
-const countWords=(n:number|null)=>n===null?'—':n===0?'None':String(n);
 
 /** What an Add or Update came to, per package, in plain words. */
 export type ChangeNote={kind:'staged';scopes:SafeScope[]}|{kind:'installed'}|{kind:'failed';trouble:InstallTrouble};
@@ -62,41 +60,59 @@ export function PackagesView(p:PackagesViewProps) {
  const head=<PageHead title="Packages" sub="What your agent can work with: the positions and tokens each package includes."/>;
  if(p.noSafes)return <div className="v-pk" data-page="packages">{head}<p className="v-muted" role="status">Your packages appear once your wallet is set up.</p></div>;
  const installed=(p.views??[]).filter(v=>v.installedOn.length>0);
- let body:ReactNode;
- if(!p.views)body=p.failed?<Notice tone="error" action={<button type="button" className="v-btn" onClick={p.onRetry}>Try again</button>}>We couldn’t read the list just now. Nothing has changed.</Notice>:<p className="v-muted" role="status">Reading the list…</p>;
- else if(p.tab==='installed')body=<InstalledTab {...p} installed={installed}/>;
- else if(p.tab==='tokens')body=<TokensTab installed={installed} details={p.details}/>;
- else body=<BrowseTab {...p} views={p.views}/>;
+ if(p.tab==='tokens'&&p.views)return <div className="v-pk" data-page="packages">
+  <div><button type="button" className="v-btn ghost v-pk-back" onClick={()=>p.onTab('installed')}><Icon name="back"/>Packages</button></div>
+  <PageHead title="Tokens"/>
+  <TokensTab installed={installed} details={p.details}/>
+ </div>;
+ if(!p.views)return <div className="v-pk" data-page="packages">{head}
+  {p.failed?<Notice tone="error" action={<button type="button" className="v-btn" onClick={p.onRetry}>Try again</button>}>We couldn’t read the list just now. Nothing has changed.</Notice>:<p className="v-muted" role="status">Reading the list…</p>}
+ </div>;
+ const available=p.views.filter(v=>!v.installedOn.length);
+ const tokenCount=tokenTotal(installed,p.details);
  return <div className="v-pk" data-page="packages">
   {head}
-  <Seg label="Show" options={TABS} value={p.tab} onChange={p.onTab}/>
-  {body}
+  {p.views.map(v=>p.notes[v.row.package_id]&&<ChangeNoteLine key={`n:${v.row.package_id}`} note={p.notes[v.row.package_id]} onReview={p.onReview}/>)}
+  {installed.filter(v=>v.update).map(v=><Notice key={`u:${v.row.package_id}`} action={<button type="button" className="v-btn" onClick={()=>p.onOpen(v.row.package_id)}>Review update</button>}>
+   <strong className="v-pk-strong">{`${v.name} ${v.row.version}`}</strong> is ready.
+  </Notice>)}
+  <Topic id="pk-added" title="Added" note="What your agent can use now">
+   {installed.length?installed.map(v=><PackageLine key={v.row.package_id} {...p} view={v}/>)
+    :<div className="v-r"><div className="v-rh plain"><span className="v-rl v-muted">Nothing is added yet. Choose below what your agent can work with.</span></div></div>}
+  </Topic>
+  {available.length>0&&<Topic id="pk-available" title="Available" note="Every package is curated and signed by Dialectic. You approve each one with your approval keys in the Safe app.">
+   {available.map(v=><PackageLine key={v.row.package_id} {...p} view={v}/>)}
+  </Topic>}
+  {installed.length>0&&<Topic id="pk-tokens" title="Tokens" note="Packages add them; you can’t add one on its own.">
+   <div className="v-r" data-row="tokens"><button type="button" className="v-rh" onClick={()=>p.onTab('tokens')}><span className="v-rl">All tokens your agent can use</span><span className="v-rv">{tokenCount??''}</span><Icon name="chev" className="v-icon v-rgo"/></button></div>
+  </Topic>}
  </div>;
 }
 
-function InstalledTab({installed,details,onOpen,notes,onReview}:PackagesViewProps&{installed:PackageView[]}) {
- const updates=installed.filter(v=>v.update);
- if(!installed.length)return <p className="v-muted">Nothing is added yet. Open Browse to choose what your agent can work with.</p>;
- return <>
-  {updates.map(v=><Notice key={v.row.package_id} action={<button type="button" className="v-btn" onClick={()=>onOpen(v.row.package_id)}>Review update</button>}>
-   <strong className="v-pk-strong">{`${v.name} ${v.row.version}`}</strong> is ready.
-  </Notice>)}
-  {installed.map(v=>notes[v.row.package_id]&&<ChangeNoteLine key={`n:${v.row.package_id}`} note={notes[v.row.package_id]} onReview={onReview}/>)}
-  <Card as="section" aria-label="Installed">
-   <div className="v-pk-scroll"><table className="v-pk-table">
-    <thead><tr><th scope="col">Package</th><th scope="col">Networks</th><th scope="col" className="r">Positions</th><th scope="col" className="r">Plan</th></tr></thead>
-    <tbody>{installed.map(v=>{
-     const d=details[v.row.package_id],count=d&&d!=='failed'?positionCount(d,v.installedOn.map(s=>s.chainId)):null;
-     return <tr key={v.row.package_id} className="v-pk-click" data-package-row={v.row.package_id} onClick={()=>onOpen(v.row.package_id)}>
-      <td><button type="button" className="v-pk-name" onClick={e=>{e.stopPropagation();onOpen(v.row.package_id);}}>{v.name}</button>{v.description&&<span className="v-pk-sub">{v.description}</span>}</td>
-      <td className="v-small">{netNames([...new Set(v.installedOn.map(s=>s.chainId))])}{v.canAdd.length>0&&<span className="v-pk-sub">{`Can add ${netNames(v.canAdd.map(s=>s.chainId))}`}</span>}</td>
-      <td className="r v-num">{countWords(count)}</td>
-      <td className="r"><span className="v-pk-tags">{v.update&&<StatusPill status="waiting">Update</StatusPill>}<PlanTag tier={v.tier}/></span></td>
-     </tr>;
-    })}</tbody>
-   </table></div>
-  </Card>
- </>;
+/** How many tokens the added packages bring, once every list is read; null until then. */
+function tokenTotal(installed:PackageView[],details:Record<string,Detail>):number|null {
+ if(installed.some(v=>details[v.row.package_id]===undefined))return null;
+ const lines=tokenLines(installed.flatMap(v=>{const d=details[v.row.package_id];return d&&d!=='failed'?[{name:v.name,detail:d,chains:v.installedOn.map(s=>s.chainId)}]:[];}));
+ return lines.available?new Set(lines.rows.map(r=>r.symbol??r.address)).size:null;
+}
+
+/** One package: its name, what it is, where it runs; Add or the plan it needs beside it when it isn't added. */
+function PackageLine({view:v,details,rank,busy,notes,onOpen,onAdd,onNeedsPlan}:PackagesViewProps&{view:PackageView}) {
+ const id=v.row.package_id,d=details[id],added=v.installedOn.length>0;
+ const count=d&&d!=='failed'?positionCount(d,added?v.installedOn.map(s=>s.chainId):undefined):null;
+ const act=browseAction(v,rank,chainName,notes[id]?.kind==='staged'?(notes[id] as {scopes:SafeScope[]}).scopes:[]);
+ const where=added?`Added on ${netNames([...new Set(v.installedOn.map(s=>s.chainId))])}`:netNames(v.chains)?`Runs on ${netNames(v.chains)}`:null;
+ const brief=[where,count===null||count===0?null:`${count} ${count===1?'position':'positions'}`].filter(Boolean).join(' · ');
+ const value=act.kind==='waiting'?'Waiting for you':v.update?'Update':null;
+ return <div className="v-r v-pkr" data-row={id} data-package-row={id}>
+  <button type="button" className="v-rh" onClick={()=>onOpen(id)} aria-label={`Details for ${v.name}`}>
+   <span className="v-rl"><span>{v.name}{v.tier&&v.tier!=='free'&&<> <PlanTag tier={v.tier}/></>}{v.description&&<small>{v.description}</small>}{brief&&<small className="v-pk-brief">{brief}</small>}</span></span>
+   <span className={value?'v-rv todo':'v-rv'}>{value&&<i className="v-mark"/>}{value}</span>
+   <Icon name="chev" className="v-icon v-rgo"/>
+  </button>
+  {!added&&act.kind==='needs'&&<button type="button" className="v-btn" onClick={()=>onNeedsPlan(act.tier)}>{`Needs ${TIER_NAME[act.tier]}`}</button>}
+  {!added&&act.kind==='add'&&<button type="button" className="v-btn" disabled={!!busy[id]} onClick={()=>onAdd(v,act.targets)}>{busy[id]?'Adding…':act.label}</button>}
+ </div>;
 }
 
 function TokenAddress({row}:{row:TokenLine}) {
@@ -120,28 +136,6 @@ function TokensTab({installed,details}:{installed:PackageView[];details:Record<s
     <td className="v-small">{r.packages.join(', ')}</td>
    </tr>)}</tbody>
   </table></div></Card>
- </>;
-}
-
-function BrowseTab({views,details,rank,busy,notes,onOpen,onAdd,onNeedsPlan,onReview}:PackagesViewProps&{views:PackageView[]}) {
- return <>
-  <p className="v-muted">Every package is curated and signed by Dialectic. Adding one is a transaction on each network, approved with your approval keys in the Safe app. A paid package needs its plan first.</p>
-  <div className="v-pk-grid">{views.map(v=>{
-   const d=details[v.row.package_id],count=d&&d!=='failed'?positionCount(d):null,act=browseAction(v,rank,chainName,notes[v.row.package_id]?.kind==='staged'?(notes[v.row.package_id] as {scopes:SafeScope[]}).scopes:[]);
-   return <Card as="article" key={v.row.package_id} className="v-pk-card" data-package-card={v.row.package_id} aria-labelledby={`pk-${v.row.package_id}`}>
-    <div className="v-pk-top"><h3 id={`pk-${v.row.package_id}`}>{v.name}</h3><PlanTag tier={v.tier}/></div>
-    {v.description&&<p className="v-muted v-small v-pk-what">{v.description}</p>}
-    <p className="v-muted v-small">{[netNames(v.chains)||null,count===null?null:count===0?'No positions':`${count} ${count===1?'position':'positions'}`].filter(Boolean).join(' · ')}</p>
-    {notes[v.row.package_id]&&<ChangeNoteLine note={notes[v.row.package_id]} onReview={onReview}/>}
-    <div className="v-pk-foot">
-     {act.kind==='needs'&&<button type="button" className="v-btn" onClick={()=>onNeedsPlan(act.tier)}>{`Needs ${TIER_NAME[act.tier]}`}</button>}
-     {act.kind==='add'&&<button type="button" className={act.label==='Add'?'v-btn primary':'v-btn'} disabled={!!busy[v.row.package_id]} onClick={()=>onAdd(v,act.targets)}>{busy[v.row.package_id]?'Adding…':act.label}</button>}
-     {act.kind==='installed'&&<StatusPill status="done">Installed</StatusPill>}
-     {act.kind==='waiting'&&<StatusPill status="waiting">Waiting for your approval</StatusPill>}
-     <button type="button" className="v-link v-small" onClick={()=>onOpen(v.row.package_id)} aria-label={`Details for ${v.name}`}>Details</button>
-    </div>
-   </Card>;
-  })}</div>
  </>;
 }
 
