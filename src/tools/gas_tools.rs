@@ -234,7 +234,7 @@ impl Service {
             guardian.and_then(|a| a.parse().ok()),
         ))
     }
-    async fn gas_status(
+    pub(super) async fn gas_status(
         &self,
         chain: &str,
         requested: Option<&str>,

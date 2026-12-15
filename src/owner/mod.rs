@@ -5802,6 +5802,7 @@ pub const ROUTES: &[(&str, &str, Exposure)] = &[
     // The Rules and Billing pages' reads.
     #[cfg(feature = "write")]
     ("GET", portal_routes::RULES_ROUTE, Exposure::TokenGated),
+    ("GET", portal_routes::RECIPIENTS_ROUTE, Exposure::TokenGated),
     #[cfg(feature = "write")]
     ("GET", portal_routes::BILLING_ROUTE, Exposure::TokenGated),
     #[cfg(feature = "write")]
@@ -6046,6 +6047,11 @@ fn mount(r: Router<AppState>, method: &str, path: &str) -> Router<AppState> {
         ("GET", portal_routes::RULES_ROUTE) => r.route(
             path,
             get(portal_routes::rules_get).layer(axum::middleware::from_fn(console_no_store)),
+        ),
+        #[cfg(feature = "write")]
+        ("GET", portal_routes::RECIPIENTS_ROUTE) => r.route(
+            path,
+            get(portal_routes::recipients_get).layer(axum::middleware::from_fn(console_no_store)),
         ),
         #[cfg(feature = "write")]
         ("GET", portal_routes::BILLING_ROUTE) => r.route(

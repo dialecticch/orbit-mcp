@@ -28,6 +28,7 @@ pub const ACTIVITY_ROUTE: &str = "/api/owner/activity";
 pub const DISMISS_ROUTE: &str = "/api/owner/activity/dismiss";
 /// The Rules and Billing pages' reads, in the owner's words.
 pub const RULES_ROUTE: &str = "/api/owner/rules";
+pub const RECIPIENTS_ROUTE: &str = "/api/owner/recipients";
 pub const BILLING_ROUTE: &str = "/api/owner/billing";
 /// The Rules page's plan layout (the next plan's layers, the new
 /// layout's move, and that a smaller plan isn't available yet).
@@ -806,6 +807,28 @@ pub(super) async fn rules_get(
         return unavailable();
     };
     match service.owner_rules(&q.safe) {
+        Ok(v) => Json(v).into_response(),
+        Err(_) => not_found(),
+    }
+}
+
+/// Who one Safe can send to and how much each send may move; the rules
+/// are on `Service::owner_recipients`.
+pub(super) async fn recipients_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    q: Result<Query<SafeQuery>, axum::extract::rejection::QueryRejection>,
+) -> axum::response::Response {
+    if !authed(&state, &headers) {
+        return unauthorized();
+    }
+    let Ok(Query(q)) = q else {
+        return not_found();
+    };
+    let Some(service) = state.service.as_ref() else {
+        return unavailable();
+    };
+    match service.owner_recipients(&q.safe).await {
         Ok(v) => Json(v).into_response(),
         Err(_) => not_found(),
     }

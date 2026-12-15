@@ -102,6 +102,8 @@ mod owner_change;
 #[cfg(feature = "write")]
 mod owner_console_reads;
 #[cfg(feature = "write")]
+mod owner_recipients;
+#[cfg(feature = "write")]
 mod owner_rules;
 mod owner_tools;
 #[cfg(feature = "write")]
