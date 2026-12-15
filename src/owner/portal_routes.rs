@@ -552,7 +552,29 @@ pub(super) async fn activity_get(
 /// One protection status per Safe, the same answer for Home, Settings and Needs you.
 /// Each Safe's verdict is `get_onboarding_status`'s `protection`, read within the owner-read bound;
 /// a Safe whose setup hasn't finished has no protection entry (its readiness says so).
+/// Each read runs the full status per Safe (paid network calls), so Home and the protection route
+/// share an answer this young while every entry in it was read fresh; anything not read fresh is
+/// read again, so "check again" always checks.
+const PROTECTION_REUSE: std::time::Duration = std::time::Duration::from_secs(60);
+static LAST_PROTECTION: std::sync::Mutex<Option<(std::time::Instant, Vec<Value>)>> =
+    std::sync::Mutex::new(None);
+
 pub(super) async fn protection_networks(service: &crate::tools::Service) -> Vec<Value> {
+    if let Ok(last) = LAST_PROTECTION.lock()
+        && let Some((at, networks)) = last.as_ref()
+        && at.elapsed() < PROTECTION_REUSE
+        && networks.iter().all(|n| n["read"]["status"] == "fresh")
+    {
+        return networks.clone();
+    }
+    let networks = read_protection_networks(service).await;
+    if let Ok(mut last) = LAST_PROTECTION.lock() {
+        *last = Some((std::time::Instant::now(), networks.clone()));
+    }
+    networks
+}
+
+async fn read_protection_networks(service: &crate::tools::Service) -> Vec<Value> {
     let settings = service.settings();
     let state_dir = settings.state_dir();
     let restart_pending = crate::watchdog_restart::pending_restart(&state_dir).is_some();
@@ -594,6 +616,7 @@ pub(super) async fn protection_networks(service: &crate::tools::Service) -> Vec<
         out.push(protection_status::with_last_good(
             fresh,
             saved.get(&machine),
+            now,
         ));
     }
     // Saving is a convenience for the next failed read; a failed save changes nothing now.

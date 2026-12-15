@@ -113,7 +113,7 @@ fn an_unknown_state_is_never_fresh_and_shows_no_amount() {
 fn a_failed_read_keeps_the_last_good_answer_marked_stale() {
     let saved = one("healthy", "");
     let failed = one("unknown", "Orbit couldn't check protection just now.");
-    let out = with_last_good(failed, Some(&saved));
+    let out = with_last_good(failed, Some(&saved), NOW);
     assert_eq!(out["state"], "on");
     assert_eq!(out["read"]["status"], "stale");
     assert_eq!(out["read"]["observed_at"], NOW);
@@ -127,16 +127,53 @@ fn a_failed_read_keeps_the_last_good_answer_marked_stale() {
 #[test]
 fn without_a_last_good_answer_a_failed_read_stays_unknown() {
     let failed = one("unknown", "x");
-    assert_eq!(with_last_good(failed.clone(), None), failed);
+    assert_eq!(with_last_good(failed.clone(), None, NOW), failed);
     let saved_unknown = one("unknown", "y");
-    assert_eq!(with_last_good(failed.clone(), Some(&saved_unknown)), failed);
+    assert_eq!(
+        with_last_good(failed.clone(), Some(&saved_unknown), NOW),
+        failed
+    );
+}
+
+#[test]
+fn a_saved_answer_from_the_future_or_over_a_day_old_is_not_used() {
+    let saved = one("healthy", "");
+    let failed = one("unknown", "x");
+    // Read after the saved reading's day is over.
+    let late = NOW + LAST_GOOD_MAX_AGE_SECS + 1;
+    assert_eq!(with_last_good(failed.clone(), Some(&saved), late), failed);
+    // Read "before" the saved reading (clock moved back).
+    assert_eq!(
+        with_last_good(failed.clone(), Some(&saved), NOW - 1),
+        failed
+    );
+    // Within the day it still stands in.
+    let within = NOW + LAST_GOOD_MAX_AGE_SECS;
+    assert_eq!(with_last_good(failed, Some(&saved), within)["state"], "on");
+}
+
+#[test]
+fn a_saved_answer_of_another_safe_or_network_under_the_same_name_is_not_used() {
+    let failed = one("unknown", "x");
+    let mut elsewhere = one("healthy", "");
+    elsewhere["address"] = json!("0x00000000000000000000000000000000000000bb");
+    assert_eq!(
+        with_last_good(failed.clone(), Some(&elsewhere), NOW),
+        failed
+    );
+    let mut other_chain = one("healthy", "");
+    other_chain["chain"] = json!("base");
+    assert_eq!(
+        with_last_good(failed.clone(), Some(&other_chain), NOW),
+        failed
+    );
 }
 
 #[test]
 fn a_fresh_answer_replaces_the_saved_one() {
     let saved = one("healthy", "");
     let fresh = one("needs_funding", "x");
-    assert_eq!(with_last_good(fresh.clone(), Some(&saved)), fresh);
+    assert_eq!(with_last_good(fresh.clone(), Some(&saved), NOW), fresh);
 }
 
 #[test]

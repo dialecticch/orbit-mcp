@@ -85,13 +85,25 @@ pub fn entry(machine: &str, p: &Value, restart_pending: bool, now: i64) -> Value
     })
 }
 
+/// How old a saved reading may be and still stand in for a failed read.
+pub const LAST_GOOD_MAX_AGE_SECS: i64 = 24 * 60 * 60;
+
 /// A fresh entry replaces the saved one; an `unknown` entry falls back to the saved one, marked
 /// `stale` with this read's reason, so a failed read never reads as a change of state.
-pub fn with_last_good(fresh: Value, saved: Option<&Value>) -> Value {
+pub fn with_last_good(fresh: Value, saved: Option<&Value>, now: i64) -> Value {
     if fresh["state"] != "unknown" {
         return fresh;
     }
-    let Some(saved) = saved.filter(|s| s["state"] != "unknown") else {
+    // A saved reading from the future (clock change) or older than a day is no saved reading.
+    let usable = |s: &&Value| {
+        s["state"] != "unknown"
+            && s["read"]["observed_at"]
+                .as_i64()
+                .is_some_and(|t| t <= now && now - t <= LAST_GOOD_MAX_AGE_SECS)
+    };
+    // Only a reading of this same Safe on this same network: the name may now point elsewhere.
+    let same_safe = |s: &&Value| s["address"] == fresh["address"] && s["chain"] == fresh["chain"];
+    let Some(saved) = saved.filter(usable).filter(same_safe) else {
         return fresh;
     };
     let mut out = saved.clone();
@@ -136,6 +148,7 @@ pub fn save(state_dir: &Path, entries: &[Value]) -> std::io::Result<()> {
     std::io::Write::write_all(&mut tmp, &serde_json::to_vec(&saved)?)?;
     tmp.as_file().sync_all()?;
     tmp.persist(&path).map_err(|e| e.error)?;
+    std::fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
 
