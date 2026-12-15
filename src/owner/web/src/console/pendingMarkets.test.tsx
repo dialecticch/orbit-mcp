@@ -30,6 +30,8 @@ const count=(s:string)=>JSON.stringify(view!.toJSON()).split(s).length-1;
 it('a Prepare that waits on the markets asks for them here, once, then prepares',async()=>{
  await mount({prepareRefusal:{code:'perp_market_list_needed',detail:'0xdead'}});
  expect(count('"Choose markets"]')).toBe(1);expect(count('couldn’t be prepared')).toBe(0);
+ // The question sits under its headline, before the changes.
+ const page=JSON.stringify(view!.toJSON());expect(page.indexOf('Find a market')).toBeLessThan(page.indexOf('Package permissions'));
  await act(async()=>{view!.root.findByProps({placeholder:'Search symbol'}).props.onChange({target:{value:'btc'}});});await press('Add BTC');await press('Continue');
  expect(saved).toEqual([{safe:'hyper-safe',markets:[market(0,'BTC')],baseline_root:root,with_signer:true}]);
  expect(chooseMarkets).toHaveBeenCalledWith(scope,'market-rev',true);
@@ -38,6 +40,10 @@ it('Edit opens the markets in place, starting from the saved list, without prepa
  held={skipped:false,markets:[{market:market(1,'ETH')}]};await mount({draft:draft({perp_market_revision:'old'})});
  await press('Edit');expect(edit).not.toHaveBeenCalled();expect(button('Remove ETH')).toBeTruthy();expect(button('Prepare for approval')).toBeUndefined();
  await press('Continue');expect(chooseMarkets).toHaveBeenCalledWith(scope,'market-rev',false);expect(button('Prepare for approval')).toBeTruthy();
+});
+it('Edit again closes the markets without saving',async()=>{
+ await mount();await press('Edit');expect(count('Find a market')).toBe(1);await press('Edit');
+ expect(count('Find a market')).toBe(0);expect(button('Prepare for approval')).toBeTruthy();expect(saved).toEqual([]);
 });
 it('Edit on an update, which keeps the wallet’s markets, goes to the Perp markets page instead',async()=>{
  await mount({draft:draft({update:true})});await press('Edit');expect(edit).toHaveBeenCalledOnce();expect(count('Find a market')).toBe(0);
