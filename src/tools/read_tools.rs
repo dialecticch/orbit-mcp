@@ -2929,37 +2929,42 @@ impl Service {
                 })
             });
         drop(guard);
+        // While it waits: when Orbit acts, not to send it again, and the one check after.
+        let wait = super::wait_next::wait_for(&pending);
+        let mut answer = serde_json::json!({
+            "pending_id": pending.id,
+            "safe": pending.machine,
+            // Informed consent: an owner working a queue must be able to
+            // tell a LIVE action from a rehearsal. This field decides which
+            // chain run_confirmed re-simulates and executes against.
+            "target": pending.target,
+            "target_note": if pending.target == "mainnet" {
+                "MAINNET: approving this signs and broadcasts on the live chain with real funds"
+            } else {
+                "dev: approving this executes against a local fork — no live funds move"
+            },
+            "status": pending.status,
+            "mode": pending.mode,
+            "reason": pending.reason,
+            "initiator": pending.initiator,
+            "created_unix": pending.created_unix,
+            "resolve_after": pending.resolve_after,
+            "expires_unix": pending.expires_unix,
+            "summary": serde_json::from_str::<serde_json::Value>(&pending.summary_json)
+                .unwrap_or(serde_json::Value::Null),
+            "lifecycle": lifecycle,
+            "outcome": outcome,
+            "result": pending
+                .result_json
+                .as_deref()
+                .map(|r| serde_json::from_str::<serde_json::Value>(r)
+                    .unwrap_or_else(|_| serde_json::Value::String(r.to_string()))),
+        });
+        if let Some(wait) = wait {
+            answer["wait"] = wait;
+        }
         Ok(CallToolResult::success(vec![Content::text(
-            serde_json::to_string(&serde_json::json!({
-                "pending_id": pending.id,
-                "safe": pending.machine,
-                // Informed consent: an owner working a queue must be able to
-                // tell a LIVE action from a rehearsal. This field decides which
-                // chain run_confirmed re-simulates and executes against.
-                "target": pending.target,
-                "target_note": if pending.target == "mainnet" {
-                    "MAINNET: approving this signs and broadcasts on the live chain with real funds"
-                } else {
-                    "dev: approving this executes against a local fork — no live funds move"
-                },
-                "status": pending.status,
-                "mode": pending.mode,
-                "reason": pending.reason,
-                "initiator": pending.initiator,
-                "created_unix": pending.created_unix,
-                "resolve_after": pending.resolve_after,
-                "expires_unix": pending.expires_unix,
-                "summary": serde_json::from_str::<serde_json::Value>(&pending.summary_json)
-                    .unwrap_or(serde_json::Value::Null),
-                "lifecycle": lifecycle,
-                "outcome": outcome,
-                "result": pending
-                    .result_json
-                    .as_deref()
-                    .map(|r| serde_json::from_str::<serde_json::Value>(r)
-                        .unwrap_or_else(|_| serde_json::Value::String(r.to_string()))),
-            }))
-            .unwrap_or_default(),
+            serde_json::to_string(&answer).unwrap_or_default(),
         )]))
     }
 

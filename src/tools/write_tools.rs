@@ -2421,6 +2421,8 @@ impl Service {
         crate::writes::run_on::annotate(&mut value, ran_on);
         crate::writes::execute::add_uncertain_next(&mut value);
         crate::writes::execute::flag_requote(&mut value);
+        // A queued review says when Orbit acts, not to send it again, and the one check after.
+        super::wait_next::add_wait(&mut value, &self.inner.indexer);
         Ok(CallToolResult::success(vec![Content::text(Self::stamped(
             &value,
             &machine,

@@ -135,6 +135,7 @@ pub(crate) mod setup_approval_tools;
 mod short_answer;
 mod value_history;
 mod vat_checkout_tools;
+pub(crate) mod wait_next;
 #[cfg(feature = "write")]
 pub(crate) use read_tools::WITHDRAW_AMOUNT_UNIT;
 #[cfg(all(test, feature = "write"))]
