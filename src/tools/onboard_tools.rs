@@ -1446,9 +1446,10 @@ impl Service {
             );
             reqs.extend(recipients);
         }
-        let checks =
-            crate::setup::probe::run_checks(&providers, &settings, &machine, &cfg, lib, &reqs)
-                .await;
+        let checks = crate::setup::probe::run_checks_rereading_unread(
+            &providers, &settings, &machine, &cfg, lib, &reqs,
+        )
+        .await;
         let suspect_labels: std::collections::BTreeSet<String> = checks
             .iter()
             .filter(|c| {

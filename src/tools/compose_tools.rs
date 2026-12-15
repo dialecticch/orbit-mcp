@@ -806,7 +806,7 @@ impl Service {
         );
         reqs.extend(recipients);
         scope_safe_health_to_async_exits(&mut reqs, effect_packages, chain_id);
-        let checks = crate::setup::probe::run_checks(
+        let checks = crate::setup::probe::run_checks_rereading_unread(
             &self.providers(),
             settings,
             machine,
@@ -909,9 +909,15 @@ impl Service {
         // the Safe-health check; scoped anyway so the rule holds for both
         // compose paths by construction.
         scope_safe_health_to_async_exits(&mut reqs, effect_packages, chain_id);
-        let checks =
-            crate::setup::probe::run_checks(&providers, settings, machine, cfg, current_lib, &reqs)
-                .await;
+        let checks = crate::setup::probe::run_checks_rereading_unread(
+            &providers,
+            settings,
+            machine,
+            cfg,
+            current_lib,
+            &reqs,
+        )
+        .await;
         let suspect_labels: std::collections::BTreeSet<String> = checks
             .iter()
             .filter(|c| {
