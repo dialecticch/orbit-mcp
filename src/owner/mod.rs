@@ -52,6 +52,7 @@ pub mod rpc_settings;
 pub mod rules_read;
 pub mod safe_settings;
 pub mod subscription_checkout;
+mod version_check;
 
 use std::sync::Arc;
 
@@ -5656,6 +5657,7 @@ pub const ROUTES: &[(&str, &str, Exposure)] = &[
         "/api/hyperliquid/{machine}/notice-seen",
         Exposure::TokenGated,
     ),
+    ("GET", version_check::VERSION_ROUTE, Exposure::TokenGated),
     ("GET", "/api/settings/watchdog", Exposure::TokenGated),
     // DIA-3418: only a loosening needs the owner's signature; tightening stays one click.
     (
@@ -5869,6 +5871,10 @@ fn mount(r: Router<AppState>, method: &str, path: &str) -> Router<AppState> {
             post(guardian_save)
                 .layer(axum::extract::DefaultBodyLimit::max(8192))
                 .layer(axum::middleware::from_fn(console_no_store)),
+        ),
+        ("GET", version_check::VERSION_ROUTE) => r.route(
+            path,
+            get(version_check::version_get).layer(axum::middleware::from_fn(console_no_store)),
         ),
         ("GET", "/api/settings/watchdog") => r.route(
             path,
