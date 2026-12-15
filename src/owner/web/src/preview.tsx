@@ -24,6 +24,7 @@ import { Erc20Allowlist, type AllowlistStatus } from "./wizard/Erc20Allowlist";
 import type { Stage, WizardState } from "./wizard/types";
 import "./styles.css";
 import "./quiet.css";
+import "./flow-v2.css";
 
 const address = "0x1111111111111111111111111111111111111111";
 const safe = "0x2222222222222222222222222222222222222222";
@@ -115,7 +116,7 @@ function Preview() {
   </nav>;
   return <>
     {controls}
-    <div className="wrap quiet-setup" id="preview-top">
+    <div className="wrap quiet-setup setup-v2" id="preview-top">
       <header className="quiet-top"><strong className="orbit-wordmark">ORBIT</strong><span>{view.startsWith("Add chain") ? `Add a chain · ${addNetwork==="hyperevm"?"HyperEVM":"Ethereum"}` : view === "Network" ? "Setup" : network === "mainnet" ? "Ethereum mainnet" : network === "hyperevm" ? "HyperEVM" : network}</span></header>
       {view === "Add chain · Network" ? <InitialNetworkChoice networks={networks.filter(n=>n.chain!=="base")} adding selected={addNetwork} busy={false} onSelect={setAddNetwork} onContinue={()=>setView("Add chain · Settings")}/>
         : view === "Add chain · Settings" ? <GatherForm key={addNetwork} chain={addNetwork} paymentModes={["operator_pays"]} presets={{unavailable:"Sample only"}} inherited={{owners:["0x4444444444444444444444444444444444444444"],threshold:1,provenance:"Using the approval keys from your Base wallet."}} onSubmit={async()=>setView("Add chain · Protection")}/>
