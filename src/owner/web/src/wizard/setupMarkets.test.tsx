@@ -4,7 +4,7 @@ import {LiveWizard} from './Wizard';
 import {consoleCall,type OnboardingStatus} from '../api';
 import {preparationFailure} from './envelope';
 import type {PerpStatus} from '../console/PerpPermissionsPanel';
-import type {WizardIntegration} from './setupIntegration';
+import type {LiveSetupContext,WizardIntegration} from './setupIntegration';
 import type {WizardState} from './types';
 vi.mock('../api',async original=>({...await original<typeof import('../api')>(),consoleCall:vi.fn()}));
 const fixture=vi.hoisted(()=>({status:null as OnboardingStatus|null,rail:null as WizardState|null}));
@@ -23,7 +23,7 @@ const rail={safe,operator,complete:false,payment_modes:['operator_pays'],tier:'f
  {id:'module_deployed',label:'Add the Orbit module',status:{kind:'done'},authority:'auto'},
  {id:'proposer_set',label:'Proposer',status:{kind:'done'},authority:'auto'},
  {id:'batch_proposed',label:'Approve',status:{kind:'pending'},authority:'auto'}]} as unknown as WizardState;
-const prerequisites=(list:'needed'|'answered'|'not_yet'|undefined,executed=false)=>({recovery_backup:{required:true,saved_by_user:true},batch_prerequisites:{machine:'hyper-safe',chain:'hyperevm',safe_address:safe,
+const prerequisites=(list:'needed'|'answered'|'not_yet'|'skipped'|undefined,executed=false)=>({recovery_backup:{required:true,saved_by_user:true},batch_prerequisites:{machine:'hyper-safe',chain:'hyperevm',safe_address:safe,
  credential_saved:true,catalog_access_available:true,credential:{state:'available',checked_safe:safe,curator:'dialectic'},required_package_ids:[],package_selection_confirmed:true,
  ...(list?{perp_market_list:list}:{}),
  setup_plan:{package_ids:list?[PERPS]:[],proposal_transport:'owner_export'},missing_packages:[],packages_ready:true,execution_confirmed:executed}} as unknown as OnboardingStatus);
@@ -43,8 +43,8 @@ beforeEach(()=>{
 afterEach(async()=>{await act(async()=>view?.unmount());view=undefined;vi.unstubAllGlobals();vi.resetAllMocks();});
 const settle=async()=>{for(let i=0;i<30;i++)await act(async()=>{await Promise.resolve();});};
 const review=vi.fn(()=><p>the approval screen</p>);
-async function mount(run:WizardIntegration['run']=async()=>({} as never)){
- review.mockImplementation(()=><p>the approval screen</p>);
+async function mount(run:WizardIntegration['run']=async()=>({} as never),seen:(live:LiveSetupContext)=>void=()=>{}){
+ review.mockImplementation(((live:LiveSetupContext)=>{seen(live);return <p>the approval screen</p>;}) as never);
  const integration={key:'k',readLastRun:async()=>({chain:'hyperevm',exists:false}),run,review,afterExecution:()=>null,addedNetwork:'hyperevm'} as unknown as WizardIntegration;
  await act(async()=>{view=create(<LiveWizard chain="hyperevm" token="t" presets={{unavailable:'test'}} network={{chain:'hyperevm',chain_id:999,quick_setup:true} as never} integration={integration}/>);});
  await settle();
@@ -96,6 +96,24 @@ describe('the market step in setup',()=>{
   for(const s of [prerequisites(undefined),prerequisites('not_yet'),prerequisites('answered'),prerequisites('needed',true)]){
    fixture.status=s;await mount();expect(text()).not.toContain('Choose markets');await act(async()=>view!.unmount());
   }
+ });
+ it('asks when a run stops for the missing list, even if the status doesn’t say it is needed',async()=>{
+  fixture.status=prerequisites(undefined);let live:LiveSetupContext|undefined;const prepare=()=>live!.runAuto!();
+  await mount(async()=>({corridor:{composed:{ok:false,code:'perp_market_list_needed',error:'0xdeadbeef'}}} as never),l=>{live=l;});
+  expect(text()).toContain('the approval screen');await act(async()=>{await prepare();});await settle();
+  expect(text()).toContain('Choose markets');expect(text()).not.toContain('0xdeadbeef');
+  await find('btc');await press('Add BTC');await press('Continue');
+  expect(saved).toHaveLength(1);expect(text()).toContain('the approval screen');
+  // Orbit asks again: the step comes back instead of an empty page.
+  await act(async()=>{await prepare();});await settle();expect(text()).toContain('Choose markets');
+ });
+ it('asks when preparing the approval itself is refused for the missing list',async()=>{
+  fixture.status=prerequisites('answered');let live:LiveSetupContext|undefined;await mount(undefined,l=>{live=l;});
+  expect(text()).toContain('the approval screen');await act(async()=>{live!.askMarkets!();});await settle();expect(text()).toContain('Choose markets');
+ });
+ it('asks again when the list was skipped elsewhere, and packages can still be changed',async()=>{
+  fixture.status=prerequisites('skipped');status=perp({draft:{skipped:true}});await mount();
+  expect(text()).toContain('Choose markets');expect(button('Continue')!.props.disabled).toBe(true);expect(button('Change packages')).toBeTruthy();
  });
  it('a run that stops for the missing list is the step’s turn, not a failure',()=>{
   expect(preparationFailure({corridor:{composed:{ok:false,code:'perp_market_list_needed',error:'x'}}} as never)).toBeNull();

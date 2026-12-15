@@ -322,7 +322,7 @@ export interface BatchPrerequisites {
   package_selection_confirmed?: boolean;
   setup_plan?: {package_ids:string[];proposal_transport:"safe_service"|"owner_export"};
   /** With Hyperliquid Perpetuals in the plan: whether this wallet's market list must still be chosen. */
-  perp_market_list?: 'not_yet'|'needed'|'answered';
+  perp_market_list?: 'not_yet'|'needed'|'answered'|'skipped';
   proposal_transport?: "safe_service" | "owner_export";
   safe_address: string;
   credential_saved: boolean;

@@ -29,6 +29,7 @@ import {Address} from './Address';
 import {SetupEffects,hasDroppedRequirements} from './SetupEffects';
 import {WaitChoice,asksForWait} from '../components/WaitChoice';
 import {SettingsApproval,settingsBlocked} from '../components/SettingsApproval';
+import {MARKET_LIST_NEEDED} from '../components/MarketsChoice';
 import {exactExecution,reviewedMatchesScope,type LiveSetupContext,type SetupArtifact,type SetupEffectReview,type SetupContext,type ScopedSetupTransport} from './setupIntegration';
 import {generateSetupArtifact,validateSetupArtifact} from './setupReads';
 import {SetupApprovalOne} from './SetupApprovalOne';
@@ -223,6 +224,8 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
    if(asksForWait(error)){if(valid())setWaitNeeded(true);return;}
    // Limits that must come first (a new wallet to cover, or the setup refused until they're signed) are signed here.
    if(['limits_cover_new_safe_first','mandate_required'].includes(refusalData(error)?.code??'')){const id=(refusalData(error) as {limits_proposal_id?:string|null}|null)?.limits_proposal_id;if(id){namedLimits.current=id;setLimitsTry(v=>v+1);}if(valid())setLimitsFirst(true);return;}
+   // The Hyperliquid markets are still to choose: the setup's own step, never an error.
+   if(refusalData(error)?.code===MARKET_LIST_NEEDED&&live.askMarkets){if(valid())live.askMarkets();return;}
    // The packages aren't installed yet (Orbit installs them on its next run). A wait, never an error: start
    // that run once, show the preparing list, and ask again shortly.
    // An update already sent, downloaded or signed is never replaced; Orbit's words say what to do.

@@ -111,6 +111,8 @@ export interface LiveSetupContext {
  runAuto?:()=>Promise<void>;
  /** A paid package waiting for an access code's grant, in plain words; a wait, not an error. */
  paidAccessWait?:string|null;
+ /** Orbit prepares nothing until the Hyperliquid markets are chosen: the market step opens. */
+ askMarkets?:()=>void;
  /** Drafted limits are signed first, here on Approve, because the setup can't be prepared before them. */
  limitsFirst?:boolean;
  recheck:()=>void;checkRequestStatus:()=>Promise<void>;backToPackages:()=>void;
