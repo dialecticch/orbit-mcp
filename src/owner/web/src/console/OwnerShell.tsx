@@ -14,6 +14,7 @@ import {NetworkIcon} from '../blocks/tokenIcons';
 import '../blocks/blocks.css';
 import './shell.css';
 import './ui/v15.css';
+import './ui/legacy.css';
 
 /** One configured Safe as the switcher shows it. */
 export interface ShellSafe {scope:SafeScope;label:string}

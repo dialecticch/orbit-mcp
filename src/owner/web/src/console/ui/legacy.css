@@ -1,0 +1,25 @@
+/* Older tools hosted inside the new look (a "v-legacy" wrapper on Approvals, in Settings rows and elsewhere). They keep their own
+   markup and words; this gives them the new type, colours and quiet buttons. Buttons that already use the new kit (v-*) keep theirs. */
+.v15 .v-legacy { min-width: 0; overflow-wrap: anywhere; }
+
+/* Section titles: sentence case, the card's own size. */
+.v15 .v-legacy h2 { margin: 0 0 8px; font-size: 17px; font-weight: 500; letter-spacing: 0; text-transform: none; color: var(--v-text); }
+.v15 .v-legacy h3 { margin: 12px 0 6px; font-size: 15px; font-weight: 500; text-transform: none; letter-spacing: 0; color: var(--v-text); }
+.v15 .v-legacy p { color: var(--v-text); }
+.v15 .v-legacy .muted, .v15 .v-legacy .small.muted { color: var(--v-text-2); }
+
+/* Collapsible tools read as a title row. */
+.v15 .v-legacy details.advanced { margin: 0; border: 0; padding: 0; background: none; }
+.v15 .v-legacy details.advanced > summary { cursor: pointer; font-size: 15px; font-weight: 500; color: var(--v-text); padding: 4px 0; text-transform: none; letter-spacing: 0; list-style-position: inside; }
+.v15 .v-legacy details.advanced[open] > summary { margin-bottom: 12px; }
+
+/* Buttons: the new quiet button. Several tools on one screen may each mark a primary, so none is red (one red primary per screen);
+   a primary is the strong outlined button instead. */
+.v15 .v-legacy button:not([class*="v-"]) { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 36px; padding: 0 14px; border-radius: var(--v-radius-s); border: 1px solid var(--v-line-strong); background: var(--v-surface); color: var(--v-text); font: inherit; font-size: 14px; font-weight: 500; cursor: pointer; }
+.v15 .v-legacy button:not([class*="v-"]):hover { background: var(--v-hover); }
+.v15 .v-legacy button.primary:not([class*="v-"]) { border-color: var(--v-text); box-shadow: inset 0 0 0 1px var(--v-text); }
+.v15 .v-legacy button:not([class*="v-"])[disabled] { opacity: 0.5; cursor: default; }
+
+/* Inside a Settings row the row already names the tool: its own title is one step quieter. */
+.v15 .v-settings-page .v-legacy h2 { font-size: 15px; }
+.v15 .v-settings-page .v-legacy h3 { font-size: 14px; }
