@@ -18,7 +18,8 @@ export interface PerpStatus {
   signer_step?: SignerStep;
   /** Where leverage is limited, in Orbit's words. */
   leverage?: string;
-  draft?: { skipped?: boolean } | null;
+  /** The saved market list, which may wait for approval. */
+  draft?: { skipped?: boolean; markets?: { market: { asset_id: number } }[] } | null;
 }
 export interface SignerStep { declared: boolean; without_signer: boolean; with: string; without: string }
 export function marketComposition(status: PerpStatus, selected: string[]) {
