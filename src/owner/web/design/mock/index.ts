@@ -116,7 +116,28 @@ function withPackageIds<T extends { positions?: any[] }>(snap: T): T {
 function portfolio(w: World) {
   if (!w.books.length) return { core_accounts: [], safes: [], global: { nav: { amount: "0.00" }, summary: [], warnings: [] } };
   const g = globalPortfolio(w.books, { failSafe: w.failSafe });
-  return { ...g, safes: g.safes.map((s: any) => withPackageIds(s)) };
+  // Sample of ORBIT-SHAPES 1.1: a stale Safe keeps its last good value, with when it was read.
+  const read = (s: any) => s.safe === w.staleSafe ? { ...s, as_of: new Date((now() - 2 * 3600) * 1000).toISOString(), read: { status: "stale", observed_at: now() - 2 * 3600, reason: "rpc_timeout" } } : s;
+  // Sample of ORBIT-SHAPES 2.5 plus a `role` it doesn't have yet: the small wallets that pay network fees.
+  const gas_wallets = [...new Set(w.books.map((b) => b.safe.chain))].flatMap((chain) => {
+    const sym = chain === "hyperevm" ? "HYPE" : "ETH";
+    return [{ chain, native: { symbol: sym, amount: sym === "HYPE" ? "0.42" : "0.0041" }, role: "agent" }, { chain, native: { symbol: sym, amount: sym === "HYPE" ? "0.18" : "0.0018" }, role: "protection" }];
+  });
+  return { ...g, safes: g.safes.map((s: any) => withPackageIds(read(s))), gas_wallets };
+}
+/** Sample of ORBIT-SHAPES 1.4: the total over time for every wallet, `points` from `from` at the asked resolution. */
+function allHistory(w: World, body: any) {
+  const books = body?.safe ? w.books.filter((b) => b.safe.name === body.safe) : w.books;
+  const all = w.books.reduce((a, x) => a + safeSnapshot(x, new Date().toISOString())._cents, 0) / 100;
+  const total = books.reduce((a, x) => a + safeSnapshot(x, new Date().toISOString())._cents, 0) / 100;
+  const share = all ? total / all : 0;
+  const step = body?.resolution === "daily" ? 86400 : 3600, t = now();
+  const from = Math.max(Number(body?.from) || 0, t - 90 * 86400);
+  const n = Math.floor((t - from) / step);
+  // A gentle climb with small dips, ending at today's total; up $612.40 since yesterday.
+  const at = (ago: number) => total - share * (612.4 * Math.min(ago, 86400) / 86400 + (ago > 86400 ? (ago - 86400) / 86400 * 180 : 0) - Math.sin(ago / 20000) * 140);
+  const points = Array.from({ length: n + 1 }, (_, i) => { const ago = (n - i) * step; return { at: t - ago, total: Math.max(0, at(ago)).toFixed(2), evm: null, core: null, in_flight: "0.00", partial: false }; });
+  return { scope: "all", resolution: body?.resolution ?? "hourly", points, since_yesterday: { change: (612.4 * share).toFixed(2), from_at: t - 86400, partial: false } };
 }
 function billingStatus(w: World, safe: FakeSafe) {
   if (w.plan === "lapsed") return fromReplay(rp('POST /api/console/get_billing_status {"safe":"base-safe"}'), safe);
@@ -302,7 +323,10 @@ function timeline(w: World, q: URLSearchParams) {
   return { entries, from, to, complete: !w.activity.some((e) => e.time < from) };
 }
 function home(w: World) {
-  return { agent: agentState(w), needs_you: needs(w), portfolio: portfolio(w), activity: timeline(w, new URLSearchParams()).entries.slice(0, 6) };
+  // Sample of ORBIT-SHAPES 1.2: protection per network. A Safe with a protection card reads off.
+  const off = new Set(needs(w).filter((n: any) => typeof n.id === "string" && n.id.startsWith("protection:")).map((n: any) => n.id.slice(11)));
+  const protection = { networks: w.safes.map((s) => ({ safe: s.name, chain: s.chain, state: off.has(s.name) ? "off" : "on" })) };
+  return { agent: agentState(w), needs_you: needs(w), portfolio: portfolio(w), activity: timeline(w, new URLSearchParams()).entries.slice(0, 6), protection };
 }
 function owners() {
   return { machine: "base-safe", safe: SAFES[0].safe, owners: ["0xfa4e0a11ce000000000000000000000000000001", "0xfa4e0b0b00000000000000000000000000000002"], threshold: 1,
@@ -431,8 +455,9 @@ async function route(req: Req, w: World): Promise<Res> {
       // The whole portfolio is up about $612 since yesterday, split across Safes by size. Events view stays unmodeled.
       case "get_history": {
         if (body?.view === "events" || w.failReads) break;
+        if (body?.scope === "all") { if (w.noHistory || !w.books.length) return { status: 404, body: { error: "unknown scope" } }; return ok(allHistory(w, body)); }
         const b = w.books.find((x) => x.safe.name === body?.safe);
-        if (!b) break;
+        if (!b || w.noHistory) break;
         const all = w.books.reduce((a, x) => a + safeSnapshot(x, new Date().toISOString())._cents, 0);
         const navNow = safeSnapshot(b, new Date().toISOString())._cents;
         const delta = all ? Math.round(61240 * navNow / all) : 0;
