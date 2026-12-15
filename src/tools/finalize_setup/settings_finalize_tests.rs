@@ -194,6 +194,7 @@ pub(in crate::tools::finalize_setup) fn settings(w: &World, with_transfers: bool
         library: &w.next,
         bound,
         skipped: vec![],
+        agent_skipped_markets: false,
         ctx: RowsContext {
             chain: "mainnet".into(),
             chain_id: 1,

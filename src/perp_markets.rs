@@ -753,7 +753,16 @@ pub struct Draft {
     /// stays. Only the owner's own skip (the page's Cancel changes) behaves as before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub decline_kept: bool,
+    /// The skip was the agent's, not the owner's Cancel changes. Not part of the revision. Absent
+    /// (an older draft): nothing says the agent skipped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skipped_by_agent: bool,
 }
+
+/// The owner's approved words for the review when the agent skipped the market list and no
+/// market trades.
+pub const SKIPPED_BY_AGENT: &str =
+    "Your agent skipped choosing Hyperliquid markets. It can't trade there until you add some.";
 
 /// Whether the owner's "without Orbit's signer" choice holds for this draft.
 pub fn declined(d: &Draft) -> bool {
@@ -868,6 +877,7 @@ pub fn save_at_root(
         declined_at_nonce: None,
         declined_at_ms: without_signer.then(|| chrono::Utc::now().timestamp_millis().max(0) as u64),
         decline_kept: false,
+        skipped_by_agent: false,
     };
     d.revision = revision(&d)?;
     persist(state, &d)?;
@@ -1113,9 +1123,11 @@ pub fn skip(state: &Path, safe: Address, package_hash: String, by_owner: bool) -
         declined_at_nonce: None,
         declined_at_ms: None,
         decline_kept: false,
+        skipped_by_agent: false,
     });
     d.skipped = true;
     d.decline_kept = !by_owner && d.without_signer;
+    d.skipped_by_agent = !by_owner;
     d.confirmed_revision = None;
     d.revision = revision(&d)?;
     persist(state, &d)
@@ -1624,6 +1636,7 @@ mod tests {
             declined_at_nonce: Some(at_ms),
             declined_at_ms: Some(1_000),
             decline_kept: false,
+            skipped_by_agent: false,
         };
         d.revision = revision(&d).unwrap();
         if confirmed {

@@ -77,6 +77,7 @@ async fn the_owner_text_and_entries_come_from_the_composed_positions() {
         library: &lib,
         bound: vec![Bound::gas(&values, approval)],
         skipped: vec![Kind::TokenTransfers],
+        agent_skipped_markets: false,
         ctx: ctx(),
         also: Vec::new(),
     })
@@ -136,6 +137,7 @@ async fn the_owner_text_and_entries_come_from_the_composed_positions() {
             library: &lib,
             bound: vec![],
             skipped: vec![],
+            agent_skipped_markets: false,
             ctx: ctx(),
             also: Vec::new(),
         })
@@ -196,6 +198,7 @@ async fn an_unchanged_root_adopts_already_active_only_on_a_leaf_match() {
         library: &lib,
         bound: vec![Bound::gas(&values, approval)],
         skipped: vec![],
+        agent_skipped_markets: false,
         ctx: ctx(),
         also: Vec::new(),
     })
@@ -462,6 +465,7 @@ async fn a_skipped_kind_shows_the_removals_its_batch_makes() {
             library: &lib,
             bound: vec![],
             skipped: vec![Kind::TokenTransfers, Kind::GasTopUp],
+            agent_skipped_markets: false,
             ctx: ctx(),
             also: Vec::new(),
         })
@@ -593,6 +597,7 @@ async fn an_unchanged_root_keeps_the_signed_record_and_names_a_failed_adoption()
         library: &lib,
         bound: vec![Bound::gas(&values, approval)],
         skipped: vec![],
+        agent_skipped_markets: false,
         ctx: ctx(),
         also: Vec::new(),
     })
