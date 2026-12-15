@@ -49,6 +49,12 @@ function callRows(call:Call,kept?:'this_computer'|'another_device'|null):{label:
  }
 }
 export function hasDroppedRequirements(artifact:SetupArtifact):boolean{return hasNotes(artifact.body.requirements_dropped);}
+/** Everything left out is a check the network didn't answer: preparing again can include it. Any other entry, or one
+ *  without a code, is not a retry. */
+export function onlyUnreadDropped(artifact:SetupArtifact):boolean{
+ const drops=artifact.body.requirements_dropped as unknown;
+ return Array.isArray(drops)&&drops.length>0&&drops.every(d=>(d as {code?:unknown}|null)?.code==='chain_did_not_answer');
+}
 /** What a batch leaves out, in owner words, from
  * each dropped requirement's typed `code`. The planner's prose (notes,
  * details, remedies) stays with the agent. */
