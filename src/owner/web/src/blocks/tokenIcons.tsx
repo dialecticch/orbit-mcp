@@ -65,3 +65,21 @@ export function TokenIcon({token,size='md'}:{token:TokenRef;size?:'sm'|'md'}) {
   ?<span className={cls} aria-hidden="true"><img src={icon(k)} alt="" width={size==='sm'?20:28} height={size==='sm'?20:28}/></span>
   :<span className={`${cls} letters`} aria-hidden="true">{letters(token.symbol)}</span>;
 }
+
+/** Network marks. Hyperliquid has no mark of its own in web3icons; it is part of HyperEVM's chain, so it shows that mark. */
+const NETWORK_MARK:Record<string,string>={'1':'NET_ETHEREUM','8453':'NET_BASE','10':'NET_OPTIMISM','999':'HYPEREVM',hyperliquid:'HYPEREVM'};
+export function networkKey(chain:string|number):string|null {
+ const c=CHAIN[String(chain).toLowerCase()];
+ return c===undefined?null:NETWORK_MARK[String(c)]??null;
+}
+/** A network's round mark, decorative (the network's name is always written next to it). Letters when unknown. */
+export function NetworkIcon({chain,name,size='sm'}:{chain:string|number;name?:string;size?:'sm'|'md'}) {
+ const k=networkKey(chain);
+ return k&&ICON_SVG[k]
+  ?<span className={`b-tok ${size} b-net`} aria-hidden="true"><img src={icon(k)} alt="" width={size==='sm'?20:28} height={size==='sm'?20:28}/></span>
+  :<span className={`b-tok ${size} b-net letters`} aria-hidden="true">{letters(name??String(chain))}</span>;
+}
+/** Several network marks overlapping, for a holding spread over networks. Names go to screen readers once. */
+export function NetworkPile({chains,names}:{chains:(string|number)[];names:string[]}) {
+ return <span className="b-pile">{chains.map(c=><NetworkIcon key={String(c)} chain={c}/>)}<span className="b-sr">{names.join(', ')}</span></span>;
+}

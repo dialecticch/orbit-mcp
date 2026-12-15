@@ -16,7 +16,8 @@ export function scale(values:number[]):{lo:number;hi:number;ticks:number[];step:
 /** Value over time as a line. Keyboard: the chart is one slider stop; Left and Right step through the readings,
  * Home and End jump to the first and the last. Screen readers hear the reading as the slider's value, and a
  * short sentence with the start, the end, the low and the high. */
-export function LineChart({points,label='Value over time',note}:{points:LinePoint[];label?:string;note?:string}) {
+/** `endLabel`: "Now", or the time of the last known value when the balance couldn't be read. */
+export function LineChart({points,label='Value over time',note,endLabel='Now'}:{points:LinePoint[];label?:string;note?:string;endLabel?:string}) {
  const [k,setK]=useState<number|null>(null);
  if(points.length<2)return <p className="b-line-empty">{note??'Not enough history yet.'}</p>;
  const vals=points.map(p=>p.value),{lo,hi,ticks,step}=scale(vals),last=points.length-1;
@@ -24,9 +25,10 @@ export function LineChart({points,label='Value over time',note}:{points:LinePoin
  const pts=points.map((p,i)=>`${x(i).toFixed(2)},${y(p.value).toFixed(2)}`).join(' L');
  const cents=step<1;
  const at=k??last,now=at===last;
- const text=(i:number)=>`${usd(points[i].value,true)}, ${i===last?'now':points[i].label}`;
+ const end=endLabel==='Now'?'now':endLabel;
+ const text=(i:number)=>`${usd(points[i].value,true)}, ${i===last?end:points[i].label}`;
  const low=Math.min(...vals),high=Math.max(...vals);
- const say=`${label}: ${usd(points[0].value,true)} on ${points[0].label}, ${usd(points[last].value,true)} now. Lowest ${usd(low,true)}, highest ${usd(high,true)}.`;
+ const say=`${label}: ${usd(points[0].value,true)} on ${points[0].label}, ${usd(points[last].value,true)} ${endLabel==='Now'?'now':`at ${endLabel}`}. Lowest ${usd(low,true)}, highest ${usd(high,true)}.`;
  const go=(i:number)=>setK(Math.max(0,Math.min(last,i)));
  const key=(e:KeyboardEvent<HTMLDivElement>)=>{
   const n={ArrowLeft:at-1,ArrowDown:at-1,ArrowRight:at+1,ArrowUp:at+1,PageDown:at-10,PageUp:at+10,Home:0,End:last}[e.key];
@@ -46,10 +48,10 @@ export function LineChart({points,label='Value over time',note}:{points:LinePoin
    {k!==null&&<div aria-hidden="true">
     <i className="b-hair" style={{left:`${f*100}%`}}/>
     <i className="b-knob" style={{left:`${f*100}%`,top:`${y(points[at].value)}%`}}/>
-    <div className={`b-tip ${edge}`} style={{left:`${f*100}%`}}><b>{usd(points[at].value,true)}</b>{now?'Now':points[at].label}</div>
+    <div className={`b-tip ${edge}`} style={{left:`${f*100}%`}}><b>{usd(points[at].value,true)}</b>{now?endLabel:points[at].label}</div>
    </div>}
   </div>
-  <div className="b-axis x" aria-hidden="true"><span>{points[0].label}</span><span>Now</span></div>
+  <div className="b-axis x" aria-hidden="true"><span>{points[0].label}</span><span>{endLabel}</span></div>
   <figcaption className="b-sr">{say}</figcaption>
   {note?<p className="b-fine">{note}</p>:null}
  </figure>;

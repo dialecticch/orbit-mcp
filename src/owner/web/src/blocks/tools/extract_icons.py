@@ -16,6 +16,8 @@ PICK = {
     "GHO": "tokens/background/GHO.svg", "PYUSD": "tokens/background/PYUSD.svg", "WBTC": "tokens/background/WBTC.svg",
     "CBBTC": "tokens/background/CBBTC.svg", "CBETH": "tokens/background/CBETH.svg", "PAXG": "tokens/background/PAXG.svg",
     "XAUT": "tokens/background/XAUT.svg", "HYPEREVM": "networks/background/hyper-evm.svg",
+    "NET_BASE": "networks/background/base.svg", "NET_ETHEREUM": "networks/background/ethereum.svg",
+    "NET_OPTIMISM": "networks/background/optimism.svg",
 }
 SVG = "http://www.w3.org/2000/svg"
 ELEMS = {"svg", "g", "path", "circle", "ellipse", "rect", "polygon", "polyline", "line", "defs",

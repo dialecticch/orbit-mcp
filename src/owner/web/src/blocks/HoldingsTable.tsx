@@ -1,12 +1,18 @@
 import {Fragment,useState,type ReactNode} from 'react';
-import {TokenIcon,type TokenRef} from './tokenIcons';
+import {NetworkIcon,NetworkPile,TokenIcon,type TokenRef} from './tokenIcons';
 import {share,usd} from './format';
 
 /** One place a holding sits, shown when its row is opened. */
-export interface HoldingPlace {key:string;protocol?:string;position:string;network:string;quantity?:string;value:number}
+export interface HoldingPlace {key:string;protocol?:string;position:string;network:string;chain?:string|number;quantity?:string;value:number}
 /** One line per asset. A perp is its own line: a long BTC position isn't the same as holding BTC. */
 export interface Holding {
- id:string;symbol:string;token:TokenRef;
+ id:string;symbol:string;
+ /** Leave out for a row that isn't one token, like small balances: it shows a dot. */
+ token?:TokenRef;
+ /** Chains behind `network`, for their marks; one or several. */
+ chains?:(string|number)[];
+ /** Always at the end, whatever the sort (small balances). */
+ last?:boolean;
  /** Key of one of the table's `types` (Dollars, Crypto, …); it colours the share bar. */
  type:string;
  side?:'Long'|'Short';quantity?:string;protocol?:string;position:string;network:string;
@@ -28,6 +34,7 @@ const LABEL:Record<SortBy,string>={asset:'Asset',network:'Network',value:'Value'
 export function sortHoldings(rows:Holding[],by:SortBy,down:boolean):Holding[] {
  const dir=down?-1:1;
  return [...rows].sort((a,b)=>{
+  if(!!a.last!==!!b.last)return a.last?1:-1;
   if((a.value===null)!==(b.value===null))return a.value===null?1:-1;
   const c=by==='value'?(a.value??0)-(b.value??0):(by==='asset'?a.symbol:a.network).localeCompare(by==='asset'?b.symbol:b.network);
   return c*dir||(b.value??0)-(a.value??0);
@@ -62,8 +69,8 @@ export function HoldingsTable({rows,types,caption='Holdings'}:{rows:Holding[];ty
     const many=(r.places?.length??0)>1,on=many&&open.has(r.id),c=color(r.type);
     const narrow=[r.protocol,r.position,r.network===r.protocol?null:r.network].filter(Boolean).join(' · ');
     return <Fragment key={r.id}>
-     <tr className={['b-row',many?'can':'',on?'opened':'',r.note?'more':''].filter(Boolean).join(' ')}>
-      <td><div className="b-asset"><TokenIcon token={r.token}/><div>
+     <tr className={['b-row',many?'can':'',on?'opened':'',r.note?'more':''].filter(Boolean).join(' ')} onClick={many?e=>{if(!(e.target as Element).closest?.('button,a'))toggle(r.id);}:undefined}>
+      <td><div className="b-asset">{r.token?<TokenIcon token={r.token}/>:<span className="b-tok md letters" aria-hidden="true">·</span>}<div>
        <span className="b-name"><b>{r.symbol}</b>{r.side?<span className="b-side">{r.side}</span>:null}
         {many?<button type="button" className="b-fold" aria-expanded={on} aria-label={`${r.symbol}: show each place`} onClick={()=>toggle(r.id)}><svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true"><path d="m5 8 5 5 5-5"/></svg></button>:null}</span>
        {r.quantity?<small>{r.quantity}</small>:null}
@@ -71,13 +78,13 @@ export function HoldingsTable({rows,types,caption='Holdings'}:{rows:Holding[];ty
       </div></div></td>
       <td className="b-wide dim">{r.protocol||dash}</td>
       <td className="b-wide">{r.position}{r.extra?<small>{r.extra}</small>:null}</td>
-      <td className="b-wide">{r.network}</td>
+      <td className="b-wide">{r.chains&&r.chains.length>1?<span className="b-onnet"><NetworkPile chains={r.chains} names={r.network.split(/,\s*/)}/><span aria-hidden="true">{r.network}</span></span>:<span className="b-onnet">{r.chains?.[0]!==undefined?<NetworkIcon chain={r.chains[0]} name={r.network}/>:null}{r.network}</span>}</td>
       <td className="r">{money(r.value,r.approx)}</td>
       <td className="r share">{bar(r.value,c)}</td>
      </tr>
      {on?r.places!.map(p=><tr key={p.key} className="b-place">
       <td><span className="b-narrow">{[p.protocol,p.position,p.network===p.protocol?null:p.network].filter(Boolean).join(' · ')}</span>{p.quantity?<small>{p.quantity}</small>:null}</td>
-      <td className="b-wide dim">{p.protocol||dash}</td><td className="b-wide">{p.position}</td><td className="b-wide">{p.network}</td>
+      <td className="b-wide dim">{p.protocol||dash}</td><td className="b-wide">{p.position}</td><td className="b-wide"><span className="b-onnet">{p.chain!==undefined?<NetworkIcon chain={p.chain} name={p.network}/>:null}{p.network}</span></td>
       <td className="r">{money(p.value)}</td><td className="r share">{bar(p.value,c)}</td>
      </tr>):null}
      {r.note?<tr className="b-note"><td colSpan={6}><i className="b-dot" aria-hidden="true"/>{r.note}</td></tr>:null}

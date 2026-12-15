@@ -1,7 +1,7 @@
 import {StrictMode,useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import '../../console/ui/v15.css';
-import {HoldingsTable,LineChart,Sunburst,markColor,type Holding,type LinePoint,type SunGroup,type TokenRef} from '../index';
+import {HoldingsTable,LineChart,NetworkIcon,Ring,Sparkline,Sunburst,markColor,type Holding,type LinePoint,type SunGroup,type TokenRef} from '../index';
 
 /* Made-up data, round prices: HYPE $30, ETH $3,000, BTC $90,000. */
 const T:Record<string,TokenRef>={
@@ -23,16 +23,17 @@ const GROUPS:SunGroup[]=[
  {...TYPES[3],items:[it('pb','BTC long','Size $1,800',600,T.BTC),it('pe','ETH short','Size $900',300,T.ETH)]},
 ];
 const ROWS:Holding[]=[
- {id:'USDC',symbol:'USDC',token:T.USDC_B,type:'dollars',quantity:'3,930',protocol:'Morpho, Aave, Hyperliquid',position:'In 5 places',network:'HyperEVM, Base, Ethereum',value:3930,places:[
+ {id:'USDC',symbol:'USDC',token:T.USDC_B,type:'dollars',quantity:'3,930',protocol:'Morpho, Aave, Hyperliquid',position:'In 5 places',network:'HyperEVM, Base, Ethereum',chains:['hyperevm','base','ethereum'],value:3930,places:[
   {key:'1',protocol:'Morpho',position:'Lent out',network:'HyperEVM',quantity:'1,240',value:1240},{key:'2',protocol:'Hyperliquid',position:'Free',network:'Hyperliquid',quantity:'900',value:900},
   {key:'3',protocol:'Morpho',position:'Lent out',network:'Base',quantity:'730',value:730},{key:'4',position:'In your wallet',network:'HyperEVM',quantity:'620',value:620},{key:'5',protocol:'Aave',position:'Lent out',network:'Ethereum',quantity:'440',value:440}]},
- {id:'WETH',symbol:'WETH',token:T.WETH,type:'crypto',quantity:'0.3',position:'In your wallet',network:'Base',value:900},
- {id:'BTC-Long',symbol:'BTC',side:'Long',token:T.BTC,type:'perps',quantity:'0.02',protocol:'Hyperliquid',position:'Perp at 3×',network:'Hyperliquid',value:600,extra:'Size $1,800 · Margin $600 · Profit +$45'},
- {id:'WBTC',symbol:'WBTC',token:T.WBTC,type:'crypto',quantity:'0.006',position:'In your wallet',network:'Ethereum',value:540},
+ {id:'WETH',symbol:'WETH',token:T.WETH,type:'crypto',quantity:'0.3',position:'In your wallet',network:'Base',chains:['base'],value:900},
+ {id:'BTC-Long',symbol:'BTC',side:'Long',token:T.BTC,type:'perps',quantity:'0.02',protocol:'Hyperliquid',position:'Perp at 3×',network:'Hyperliquid',chains:['hyperliquid'],value:600,extra:'Size $1,800 · Margin $600 · Profit +$45'},
+ {id:'WBTC',symbol:'WBTC',token:T.WBTC,type:'crypto',quantity:'0.006',position:'In your wallet',network:'Ethereum',chains:['ethereum'],value:540},
  {id:'NVDAc',symbol:'NVDAc',token:T.NVDA,type:'stocks',quantity:'3',position:'In your wallet',network:'Base',value:450,approx:true,note:'Couldn’t read this just now. This is the last known value, from 09:41 today.'},
- {id:'HYPE',symbol:'HYPE',token:T.HYPE,type:'crypto',quantity:'10',position:'In your wallet',network:'HyperEVM',value:300},
- {id:'ETH-Short',symbol:'ETH',side:'Short',token:T.ETH,type:'perps',quantity:'0.3',protocol:'Hyperliquid',position:'Perp at 3×',network:'Hyperliquid',value:300,extra:'Size $900 · Margin $300 · Loss −$18'},
+ {id:'HYPE',symbol:'HYPE',token:T.HYPE,type:'crypto',quantity:'10',position:'In your wallet',network:'HyperEVM',chains:['hyperevm'],value:300},
+ {id:'ETH-Short',symbol:'ETH',side:'Short',token:T.ETH,type:'perps',quantity:'0.3',protocol:'Hyperliquid',position:'Perp at 3×',network:'Hyperliquid',chains:['hyperliquid'],value:300,extra:'Size $900 · Margin $300 · Loss −$18'},
  {id:'wstETH',symbol:'wstETH',token:T.WST,type:'crypto',quantity:'0.06',position:'In your wallet',network:'Base',value:210},
+ {id:'small',symbol:'Small balances',type:'crypto',position:'3 tokens, under $0.50 each',network:'HyperEVM',chains:['hyperevm'],value:.8,last:true},
  {id:'AERO',symbol:'AERO',token:{symbol:'AERO',chain:'base',address:'0x940181a94a35a4569e4529a3cdfb74e38fd98631'},type:'crypto',quantity:'120',position:'In your wallet',network:'Base',value:null,note:'There’s no price for this just now, so it isn’t in the total.'},
 ];
 const POINTS:LinePoint[]=Array.from({length:85},(_,k)=>{
@@ -47,6 +48,11 @@ function Demo() {
   <p><button type="button" onClick={()=>setDark(d=>!d)}>{dark?'Light':'Dark'}</button> Made-up data.</p>
   <section className="v-card" style={{padding:24}}><h2>Total value</h2><LineChart points={POINTS} note="Deposits and withdrawals count too, so this isn’t profit."/></section>
   <section className="v-card" style={{padding:24,marginTop:16}}><h2>What you hold</h2><Sunburst groups={GROUPS} approx/></section>
+  <section className="v-card" style={{padding:24,marginTop:16,display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(min(300px,100%),1fr))',gap:24}}>
+   <Ring title="By type" parts={[{key:'wallet',label:'In your wallet',value:3580,color:'#6f8fd8'},{key:'earning',label:'Earning',value:2649,color:'#3fb08f'},{key:'trading',label:'Trading',value:1800,color:'#d39a3a'},{key:'way',label:'On its way',value:250,color:'#8a8a91'}]}/>
+   <Ring title="By network" parts={[{key:'h',label:'HyperEVM',value:2400,color:'var(--g1)',mark:<NetworkIcon chain="hyperevm"/>},{key:'l',label:'Hyperliquid',value:1800,color:'#d39a3a',mark:<NetworkIcon chain="hyperliquid"/>},{key:'b',label:'Base',value:2750,color:'var(--g2)',mark:<NetworkIcon chain="base"/>},{key:'e',label:'Ethereum',value:980,color:'var(--g3)',mark:<NetworkIcon chain="ethereum"/>}]}/>
+  </section>
+  <section className="v-card" style={{padding:24,marginTop:16,maxWidth:420}}><h2>Overview: past week</h2><Sparkline points={POINTS} label="Past week" startCaption="$7,700 a week ago" endLabel="09:12"/></section>
   <section className="v-card" style={{padding:24,marginTop:16}}><HoldingsTable rows={ROWS} types={TYPES}/></section>
  </div></main>;
 }
