@@ -157,6 +157,10 @@ pub fn stuck_from_store(ctx: &PipelineCtx) -> Vec<NeedItem> {
         .collect()
 }
 
+/// The line under "Approve the connections Orbit uses on {network}".
+pub const CONNECTIONS_WAITING: &str =
+    "Your wallet hasn’t approved them yet. Open them, save, and approve with your wallet.";
+
 /// F3: a network whose connections wait for the owner's wallet: its Safe arrived without a
 /// signature that showed them, or with a list other than the one the owner's signature showed.
 pub fn connections(machine: &str, chain: &str, since: i64) -> NeedItem {
@@ -164,7 +168,7 @@ pub fn connections(machine: &str, chain: &str, since: i64) -> NeedItem {
     item(
         format!("connections:{}", crate::connections_approved::key(chain)),
         format!("Approve the connections Orbit uses on {network}"),
-        "Your wallet hasn’t approved them yet. Open them, save, and approve with your wallet.",
+        CONNECTIONS_WAITING,
         Some(crate::kit_chain::canonicalize(chain)),
         "connections",
         Some(machine.to_string()),
@@ -180,17 +184,40 @@ pub fn connections_from_settings(ctx: &PipelineCtx, now: i64) -> Vec<NeedItem> {
     settings
         .machines
         .iter()
-        .filter(|(_, c)| !c.safe.is_zero())
-        .filter_map(|(m, c)| {
-            let id = crate::connections_approved::key(&c.chain);
-            let saved = crate::owner::rpc_settings::saved_list(settings, &c.chain);
-            let differs = saved.as_deref().is_some_and(|saved| {
-                crate::connections_approved::differs_from_approved(settings, &c.chain, saved)
-            });
-            ((waiting.contains(&id) || differs) && seen.insert(id))
-                .then(|| connections(m, &c.chain, now))
+        .filter(|(_, c)| {
+            connections_wait_in(settings, c, &waiting)
+                && seen.insert(crate::connections_approved::key(&c.chain))
         })
+        .map(|(m, c)| connections(m, &c.chain, now))
         .collect()
+}
+
+/// One wallet's network connections wait for the owner's wallet (see [`connections`]).
+pub fn connections_wait(
+    settings: &crate::settings::Settings,
+    cfg: &crate::settings::MachineConfig,
+) -> bool {
+    connections_wait_in(
+        settings,
+        cfg,
+        &crate::connections_approved::awaiting_owner_ids(settings),
+    )
+}
+
+fn connections_wait_in(
+    settings: &crate::settings::Settings,
+    c: &crate::settings::MachineConfig,
+    waiting: &[String],
+) -> bool {
+    if c.safe.is_zero() {
+        return false;
+    }
+    let id = crate::connections_approved::key(&c.chain);
+    let saved = crate::owner::rpc_settings::saved_list(settings, &c.chain);
+    let differs = saved.as_deref().is_some_and(|saved| {
+        crate::connections_approved::differs_from_approved(settings, &c.chain, saved)
+    });
+    waiting.contains(&id) || differs
 }
 
 /// The wallets that control this Safe are not the confirmed record:

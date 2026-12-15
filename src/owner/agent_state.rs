@@ -126,8 +126,20 @@ pub(super) async fn agent_get(
         "state": read_state(&ctx.indexer, ctx.settings.mcp.execution_paused),
         "actions_today": actions_today(&ctx, now),
         "limits": limits(&ctx),
+        "readiness": readiness_now(&ctx, now),
     }))
     .into_response()
+}
+
+/// Whether the wallets are ready, from their last saved readiness (no network read here; Home and
+/// Needs you refresh it).
+pub fn readiness_now(ctx: &crate::pipeline::PipelineCtx, now: i64) -> serde_json::Value {
+    let machines: Vec<String> = ctx.settings.machines.keys().cloned().collect();
+    super::readiness::overall(
+        &super::readiness::load_saved(&ctx.settings.state_dir()),
+        &machines,
+        now,
+    )
 }
 
 pub(super) async fn agent_post(

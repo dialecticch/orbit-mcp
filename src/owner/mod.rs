@@ -42,6 +42,8 @@ pub(crate) mod proposal_records;
 #[cfg(feature = "write")]
 pub mod protection_status;
 #[cfg(feature = "write")]
+pub mod readiness;
+#[cfg(feature = "write")]
 pub mod renewal_route;
 pub mod rows;
 pub mod rpc_settings;

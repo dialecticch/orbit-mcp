@@ -4547,6 +4547,11 @@ impl Service {
             crate::access_code::stored_code(&settings.state_dir())
                 .and(crate::access_code::load(&settings.state_dir()).perk_tier)
         );
+        // What still stands between this wallet and working, in the words already behind each verdict.
+        #[cfg(feature = "write")]
+        if let Some(readiness) = self.readiness_of(&body) {
+            body["readiness"] = readiness;
+        }
         Ok(CallToolResult::success(vec![Content::text(json_pretty(
             &body,
         ))]))
@@ -6968,6 +6973,40 @@ fn new_setup_handoff_pending(
 }
 
 impl Service {
+    /// The status's `readiness` for the wallet it is about (`batch_prerequisites.machine`, else
+    /// `safe`), or `None` when it names no configured wallet. Protection is the protection status's
+    /// entry for this verdict, with its last good answer, so it says what the owner page says.
+    #[cfg(feature = "write")]
+    pub(crate) fn readiness_of(&self, body: &serde_json::Value) -> Option<serde_json::Value> {
+        use crate::owner::{needs_sources, protection_status, readiness};
+        let settings = self.settings();
+        let machine = body["batch_prerequisites"]["machine"]
+            .as_str()
+            .or(body["safe"].as_str())?;
+        let cfg = settings.machines.get(machine)?;
+        let state_dir = settings.state_dir();
+        let now = chrono::Utc::now().timestamp();
+        let protection = body["protection"].is_object().then(|| {
+            let restart_pending = crate::watchdog_restart::pending_restart(&state_dir).is_some();
+            protection_status::with_last_good(
+                protection_status::entry(machine, &body["protection"], restart_pending, now),
+                protection_status::load_saved(&state_dir).get(machine),
+                now,
+            )
+        });
+        let facts = readiness::Facts {
+            protection,
+            unrooted: self.unrooted_reason(machine).is_some(),
+            plan_notice: readiness::plan_notice(
+                &state_dir,
+                machine,
+                readiness::renewal_on(&self.pipeline().mandates, machine),
+            ),
+            connections_waiting: needs_sources::connections_wait(&settings, cfg),
+        };
+        Some(readiness::build(body, &facts, now))
+    }
+
     /// Whether the first setup of `machine` is complete, the one predicate get_onboarding_status and
     /// generate_onboarding_batch share (see `root_update::first_setup_complete`).
     pub(crate) fn first_setup_complete(
