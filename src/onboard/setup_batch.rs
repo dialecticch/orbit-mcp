@@ -822,6 +822,11 @@ fn compose_attempt_in(dir: &std::path::Path, machine: &str) -> ComposeAttempt {
 
 /// Feed-route reads fail while the module is not enabled. If this batch is about to `enableModule`,
 /// the declared set-calls are emitted anyway, so one owner sitting covers them.
+/// A declared requirement whose part belongs to someone other than the Safe's owners.
+fn owned_by_another(req: &Requirement) -> bool {
+    matches!(req, Requirement::Declared { req: declared, .. } if declared.who != "safe_owner")
+}
+
 pub fn emit_unverified_declared_while_enabling(module_enabled_on_safe: Option<bool>) -> bool {
     module_enabled_on_safe == Some(false)
 }
@@ -922,7 +927,9 @@ pub fn plan_calls(
         fresh_pairs = pairs
             .iter()
             .map(|(r, s)| {
-                let s = if *s == CheckStatus::Unverified {
+                // A fresh module holds nothing, but another party's part is not the module's to hold:
+                // an unanswered read of it stays unanswered.
+                let s = if *s == CheckStatus::Unverified && !owned_by_another(r) {
                     CheckStatus::Missing
                 } else {
                     *s
@@ -2810,6 +2817,49 @@ mod tests {
         assert_eq!(missing.dropped[0].owned_by.as_deref(), Some("makina"));
         // Prepared again once the chain answers and the route is set: nothing is dropped.
         assert!(plan_for(CheckStatus::Ok).dropped.is_empty());
+    }
+
+    /// The same unanswered read while the module does not exist yet: a fresh module holds nothing,
+    /// but someone else's part is not the module's, so it stays unanswered.
+    #[test]
+    fn a_fresh_module_does_not_make_an_unread_requirement_of_someone_else_theirs() {
+        let mut theirs = declared_route_req();
+        if let Requirement::Declared { req, .. } = &mut theirs {
+            req.req_type = "encoder_route".into();
+            req.who = "makina".into();
+        }
+        let plan = plan_calls(
+            "demo",
+            &cfg(),
+            Some(false),
+            None,
+            None,
+            &[
+                (Requirement::ModuleExists, CheckStatus::Missing),
+                (theirs, CheckStatus::Unverified),
+            ],
+            &Default::default(),
+            false,
+            &[],
+            &Default::default(),
+            &Default::default(),
+            &crate::chain::module_factory::CreationRoute::Restricted,
+            &ModulePrediction::FreshForProof,
+        );
+        assert!(
+            plan.dropped
+                .iter()
+                .all(|d| d.reason != DropReason::NotTheSafeOwners),
+            "{:?}",
+            plan.dropped
+        );
+        assert!(
+            plan.dropped
+                .iter()
+                .any(|d| d.reason == DropReason::ChainDidNotAnswer),
+            "{:?}",
+            plan.dropped
+        );
     }
 
     /// Module not yet enabled: `isFeedRouteRegistered` is Unverified (`chain_did_not_answer`). This
