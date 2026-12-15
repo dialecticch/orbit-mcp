@@ -2478,18 +2478,17 @@ impl Store {
         staged.write_all(body.as_bytes())?;
         staged.as_file().sync_all()?;
         staged.persist(&path).map_err(|e| e.error)?;
+        // The rename itself lives in the folder: sync it too, so a receipt written right after a send
+        // survives a power loss rather than reading as absent.
+        #[cfg(unix)]
+        std::fs::File::open(parent)?.sync_all()?;
         Ok(())
     }
 
+    /// Every receipt is written as [`Self::put_atomic`] does: a reader that catches a write in
+    /// progress sees the old receipt or the new one, never an empty file.
     pub fn put(&self, receipt: &Receipt) -> crate::Result<()> {
-        let path = self.path(&receipt.chain, receipt.state);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let body = serde_json::to_string_pretty(receipt)
-            .map_err(|e| crate::Error::Config(format!("serialize quick-setup receipt: {e}")))?;
-        std::fs::write(&path, body)?;
-        Ok(())
+        self.put_atomic(receipt)
     }
 }
 
@@ -3444,6 +3443,47 @@ mod tests {
             msg.contains("loaded as safe_deployed on `ethereum`"),
             "{msg}"
         );
+    }
+
+    /// A reader never catches a receipt half-written: while one thread keeps rewriting it, another
+    /// keeps reading it, and every read is either absent (before the first write) or the receipt.
+    #[test]
+    fn a_receipt_read_during_a_write_is_never_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(Store::new(dir.path()));
+        let receipt = Receipt {
+            state: QuickSetupState::BatchProposed,
+            chain: "hyperevm".into(),
+            predicted: Some(B),
+            actual: Some(B),
+            detail: Default::default(),
+            expected_owners: None,
+            inputs: None,
+        };
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let (store, done) = (store.clone(), done.clone());
+            std::thread::spawn(move || {
+                for _ in 0..2000 {
+                    store.put(&receipt).unwrap();
+                }
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let mut reads = 0u32;
+        while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Err(e) = store.get("hyperevm", QuickSetupState::BatchProposed) {
+                panic!("read {reads} caught a receipt mid-write: {e}");
+            }
+            reads += 1;
+        }
+        writer.join().unwrap();
+        // Nothing but the receipt is left behind.
+        let left: Vec<_> = std::fs::read_dir(dir.path().join("hyperevm"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left.len(), 1, "{left:?}");
     }
 
     /// `put` cannot file a receipt under a key that disagrees with it, which is
