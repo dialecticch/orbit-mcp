@@ -575,6 +575,27 @@ describe('what the setup also approves',()=>{
  const destination={safe:artifact.identity.safe,chain:'base',chainId:8453,address:artifact.identity.expected_safe};
  const pendingStatus={...confirmed,safe:destination.safe,safe_address:destination.address,chain:'base',chain_id:8453,safe_tx_hash:artifact.identity.safe_tx_hash,execution_status:'pending',execution:null,nonce_matches:true} as ReviewedBatchStatus;
  const inside=(node:{type:unknown;parent:unknown}):boolean=>{let n=node as {type:unknown;parent:unknown}|null;while(n){if(n.type==='details')return true;n=n.parent as typeof n;}return false;};
+ const shown=async(sections:object[],check:(view:ReactTestRenderer,placed:(words:string)=>string[])=>void)=>{
+  const a={...artifact,body:{...artifact.body,settings_review:{...settings_review,owner_text:{...settings_review.owner_text,sections}}}} as unknown as SetupArtifact;
+  vi.stubGlobal('sessionStorage',{getItem:()=>null,setItem:vi.fn(),removeItem:vi.fn()});vi.mocked(getReviewedBatchStatus).mockResolvedValue(pendingStatus);rememberArtifact(a);
+  let view!:ReactTestRenderer;
+  try{
+   await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={a.identity} live={{readiness:{proposal_transport:'safe_service'},recheck:vi.fn()} as unknown as LiveSetupContext} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+   check(view,words=>view.root.findAll(n=>n.children.some(c=>typeof c==='string'&&c.includes(words))).map(n=>inside(n as never)?'folded':'plain'));
+  }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
+ };
+ it('folds only the fee top-ups and the wait, complete, and keeps markets, signer and anything unknown in plain view',async()=>{
+  const row=(text:string,detail?:string)=>({text,status:'added',detail});
+  await shown([{kind:'gas_top_up',title:'Gas top-ups on Base',rows:[row('0.0005 ETH each time')],note:'It is not a total.'},{kind:'perp_markets',title:'Trading markets on Base',rows:[row('BTC perpetual, USDC margin')],note:'About leverage.'},steps,
+   {kind:'module_cooldowns',title:'Wait between actions',rows:[row('At most one swap every 2 minutes')],note:'You chose this wait.'},{kind:'something_new',title:'A new setting',rows:[row('A new row')]}],(_view,placed)=>{
+   for(const words of ['Gas top-ups on Base','0.0005 ETH each time','It is not a total.','Wait between actions','At most one swap every 2 minutes','You chose this wait.'])expect(placed(words),words).toEqual(['folded']);
+   for(const words of ['Trading markets on Base','BTC perpetual, USDC margin','About leverage.','Orbit’s signer on your Hyperliquid account','A new setting','A new row'])expect(placed(words),words).toEqual(['plain']);
+   expect(placed('You also approve the settings below.')).toEqual(['plain','folded']);
+  });
+ });
+ it('shows settings that can’t be read as one warning in plain view',async()=>{
+  await shown([{kind:'activation_steps',title:'t',rows:[{text:'',status:'added'}]}],(_view,placed)=>expect(placed('couldn\'t be shown')).toEqual(['plain']));
+ });
  it('shows it once, in plain view, with the summary',async()=>{
   vi.stubGlobal('sessionStorage',{getItem:()=>null,setItem:vi.fn(),removeItem:vi.fn()});
   vi.mocked(getReviewedBatchStatus).mockResolvedValue(pendingStatus);

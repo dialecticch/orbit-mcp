@@ -45,15 +45,21 @@ const SAVED = new Set(["saved", "in_waiting_batch", "approved_with_batch", "alre
 /** Saved values are the owner's choice: they ride the next batch, approved by its signature. */
 export const settingsSaved = (approval: SettingsApprovalState | null | undefined) => !!approval?.state && SAVED.has(approval.state);
 
-/** The settings this approval also approves, every row, with change tags. */
-export function SettingsApproval({ value, chain }: { value: unknown; chain: string | number | null }) {
+/** The kinds the setup approval folds into its Technical details. Every other kind, known or not, stays in plain view. */
+const FOLDED = new Set(["gas_top_up", "module_cooldowns"]);
+
+/** The settings this approval also approves, every row, with change tags. `part` splits them over two places, which
+ *  together show every section once. */
+export function SettingsApproval({ value, chain, part }: { value: unknown; chain: string | number | null; part?: "plain" | "folded" }) {
   const { text, blocked } = readSettingsReview(value);
+  if (blocked && part === "folded") return null;
   if (blocked) return <section className="settings-approval" aria-label="Settings in this approval"><p role="alert">{SETTINGS_UNREADABLE}</p></section>;
-  if (!text || text.sections.length === 0) return null;
+  const sections = (text?.sections ?? []).filter(s => !part || FOLDED.has(s.kind) === (part === "folded"));
+  if (!text || sections.length === 0) return null;
   return <section className="settings-approval" aria-label="Settings in this approval">
     <h3>{text.heading}</h3>
     <p className="small">{text.lead}</p>
-    {text.sections.map((section, i) => <div key={`${section.kind}-${i}`} data-settings-kind={section.kind}>
+    {sections.map((section, i) => <div key={`${section.kind}-${i}`} data-settings-kind={section.kind}>
       <h4>{section.title}</h4>
       {section.rows.length > 0 && <ul className="setup-effect-list">{section.rows.map((row, j) => {
         const tag = TAGS[row.status];
