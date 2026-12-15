@@ -1,0 +1,75 @@
+/* Topics and rows (Settings, Rules). */
+.v15 .v-topic { display: grid; grid-template-columns: 248px minmax(0, 1fr); gap: 32px; padding-top: 8px; }
+.v15 .v-topic + .v-topic { padding-top: 32px; }
+.v15 .v-topic-head { padding-top: 15px; }
+.v15 .v-topic-head h2 { margin: 0; font-size: 15px; line-height: 1.35; font-weight: 500; letter-spacing: 0; }
+.v15 .v-topic-head p { margin: 4px 0 0; font-size: 13px; line-height: 1.45; color: var(--v-text-2); }
+.v15 .v-rowcard { align-self: start; min-width: 0; background: var(--v-surface); border: 1px solid var(--v-line); border-radius: var(--v-radius); box-shadow: var(--v-lift); }
+.v15 .v-r + .v-r { border-top: 1px solid var(--v-line); }
+.v15 .v-rh { display: grid; grid-template-columns: minmax(0, 1fr) auto 16px; align-items: center; gap: 4px 14px; width: 100%; min-height: 56px; padding: 12px 18px 12px 20px; border: 0; border-radius: 0; background: none; color: var(--v-text); font: inherit; font-size: 15px; text-align: left; cursor: pointer; transition: background .18s; }
+.v15 .v-rh.plain { grid-template-columns: minmax(0, 1fr) auto; cursor: default; }
+.v15 .v-r:first-child > .v-rh { border-top-left-radius: 15px; border-top-right-radius: 15px; }
+.v15 .v-r:last-child:not(.open) > .v-rh { border-bottom-left-radius: 15px; border-bottom-right-radius: 15px; }
+.v15 .v-r:not(.open) > button.v-rh:hover { background: var(--v-fill-3); }
+.v15 button.v-rh:focus-visible { outline: 2px solid var(--v-focus); outline-offset: -3px; border-radius: 14px; }
+.v15 .v-rl { min-width: 0; }
+.v15 .v-rl.with-icon { display: flex; align-items: center; gap: 10px; }
+.v15 .v-rl small { display: block; margin-top: 1px; font-size: 13px; line-height: 1.45; color: var(--v-text-2); }
+.v15 .v-rv { justify-self: end; max-width: 340px; text-align: right; overflow-wrap: anywhere; color: var(--v-text-2); }
+.v15 .v-rv.todo { color: var(--v-text); font-weight: 500; }
+.v15 .v-mark { display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: var(--v-warn-dot); transform: translateY(-1px); }
+.v15 .v-mark.ok { background: var(--v-ok-dot); }
+.v15 .v-rh svg.v-rchev, .v15 .v-rh svg.v-rgo { width: 16px; height: 16px; color: var(--v-text-3); transition: transform .28s var(--v-ease); }
+.v15 .v-rh svg.v-rgo { transform: rotate(-90deg); }
+.v15 .v-r.open > .v-rh svg.v-rchev { transform: rotate(180deg); }
+.v15 .v-rb { padding: 2px 20px 18px; animation: v-drop .26s var(--v-ease); }
+.v15 .v-rkids { margin-left: 20px; border-top: 1px solid var(--v-line); }
+.v15 .v-rkids .v-rh { padding-left: 0; }
+.v15 .v-rkids .v-rb { padding-left: 0; }
+.v15 .v-rkids .v-r:first-child > .v-rh { border-radius: 0; }
+.v15 .v-rb p { margin: 0; max-width: 56ch; font-size: 13px; line-height: 1.5; color: var(--v-text-2); }
+.v15 .v-rb p + p { margin-top: 8px; }
+.v15 .v-rb p.v-warnp { color: var(--v-warn); }
+.v15 .v-rb p.v-errp { color: var(--v-red-text); font-weight: 500; }
+.v15 .v-rb h3 { margin: 20px 0 4px; font-size: 15px; font-weight: 500; }
+.v15 .v-rb p.v-address { max-width: none; font: 400 12px/1.5 Menlo, Consolas, "DejaVu Sans Mono", "Roboto Mono", monospace; white-space: nowrap; color: var(--v-text); }
+.v15 .v-do { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+.v15 .v-address + .v-do { margin-top: 14px; }
+.v15 .v-do .v-btn svg { width: 16px; height: 16px; }
+.v15 .v-fix { padding-bottom: 18px; margin-bottom: 16px; border-bottom: 1px solid var(--v-line); }
+.v15 .v-pairs { display: grid; gap: 8px; margin: 14px 0 0; font-size: 13px; }
+.v15 .v-pairs div { display: grid; grid-template-columns: 170px minmax(0, 1fr); gap: 12px; }
+.v15 .v-pairs dt { color: var(--v-text-2); }
+.v15 .v-pairs dd { margin: 0; }
+.v15 .v-fl { margin-top: 16px; }
+.v15 .v-cap { display: block; margin-bottom: 8px; font-size: 15px; font-weight: 500; color: var(--v-text); }
+.v15 .v-inp { display: inline-flex; align-items: center; max-width: 100%; height: 40px; padding: 0 14px; border: 1px solid var(--v-ctl); border-radius: 12px; background: var(--v-surface); color: var(--v-text-2); font-weight: 500; }
+.v15 .v-inp:focus-within { border-color: var(--v-text); box-shadow: 0 0 0 1px var(--v-text); }
+.v15 .v-inp input { width: 92px; min-width: 0; min-height: 0; height: 100%; margin: 0; padding: 0 4px; border: 0; outline: 0; background: none; box-shadow: none; color: var(--v-text); font: inherit; font-size: 16px; }
+.v15 .v-inp.wide { display: flex; width: 100%; max-width: 480px; }
+.v15 .v-inp.wide input { width: 100%; font-weight: 400; }
+.v15 .v-line { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 14px; }
+.v15 .v-amounts { display: grid; margin: 4px 0; padding: 0; list-style: none; }
+.v15 .v-amounts li { display: flex; align-items: center; gap: 10px; min-height: 44px; border-top: 1px solid var(--v-line); font-size: 15px; }
+.v15 .v-amounts li:first-child { border-top: 0; }
+.v15 .v-amounts .amt { margin-left: auto; font-weight: 500; }
+.v15 .v-amounts .low { color: var(--v-warn); }
+.v15 .v-fold { margin-top: 16px; }
+.v15 .v-fold > summary { min-height: 28px; font-size: 13px; font-weight: 500; cursor: pointer; }
+.v15 .v-cmd { display: flex; align-items: center; gap: 8px; }
+.v15 .v-sk { display: block; width: 120px; height: 14px; border-radius: 8px; background: var(--v-fill-2); animation: v-sk 1.6s ease-in-out infinite; }
+@keyframes v-sk { 50% { opacity: .5; } }
+@media (max-width: 760px) {
+  .v15 .v-topic { grid-template-columns: 1fr; gap: 12px; }
+  .v15 .v-topic + .v-topic { padding-top: 28px; }
+  .v15 .v-topic-head { padding: 0 4px; }
+  .v15 .v-rh { padding: 13px 14px 13px 16px; }
+  .v15 .v-rb { padding: 2px 16px 18px; }
+  .v15 .v-rkids { margin-left: 16px; }
+  .v15 .v-do .v-btn { flex: 1 1 auto; }
+  .v15 .v-pairs div { grid-template-columns: 130px minmax(0, 1fr); }
+  .v15 .v-fold > summary { min-height: 44px; padding-top: 10px; }
+}
+@media (max-width: 389px) { .v15 .v-rb p.v-address { margin-left: -8px; margin-right: -8px; } }
+@media (prefers-reduced-motion: reduce) { .v15 .v-rb, .v15 .v-sk { animation: none; } .v15 .v-rh svg { transition: none; } }
+@media (forced-colors: active) { .v15 .v-rowcard, .v15 .v-inp { border: 1px solid ButtonText; } .v15 .v-mark { forced-color-adjust: none; } }

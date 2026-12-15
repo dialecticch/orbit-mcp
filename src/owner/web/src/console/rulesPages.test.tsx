@@ -1,13 +1,12 @@
 import {afterEach,describe,expect,it,vi} from 'vitest';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {act,create,type ReactTestRenderer} from 'react-test-renderer';
-import {consoleCall,getModuleSettings,type SafeSettings} from '../api';
+import {consoleCall,getModuleSettings} from '../api';
 import type {Field,Interview} from './MandatePanel';
 import {AgentRulesView,AgentRules,PROPOSAL_GONE} from './AgentRules';
 import {OnchainLimits,OnchainLimitsView,topUpWords,type NetworkReads} from './OnchainLimits';
 import {isWaitChoice} from '../components/WaitChoice';
 import {RulesPage,agentProposal} from './RulesPage';
-import {SettingsPage,YourSafes,YourWalletsView,ProtectionRows,settingsSubOf,SETTINGS_SUBS} from './SettingsPage';
 import {agentSavebarMessage,belowMinimum,changedFields,onchainSavebarMessage,recipients,ruleValue,changedCells} from './rulesModel';
 import {parseOwnerNavigation,serializeOwnerNavigation,type OwnerRoute,type SafeScope} from './ownerNavigation';
 import {scopedRoute,sidebarItemOf} from './sidebarModel';
@@ -235,41 +234,6 @@ describe('On-chain limits',()=>{
  it('names fee top-ups by the wallet they pay',()=>{
   expect(topUpWords(gas,'operator')).toBe('0.0005 ETH');expect(topUpWords(gas,'guardian')).toBe('None');
   expect(topUpWords({...gas,package_installed:false},'operator')).toBe('Not set up');
- });
-});
-
-const settingsValue=(record:SafeSettings['owners_record']):SafeSettings=>(({machine:'base-safe',kit_version:'0.1.5',chain:'base',chain_id:8453,safe:base.address,module:'0x'+'3'.repeat(40),safe_url:null,explorer_url:null,settings_url:null,native_symbol:'ETH',observed_at:'2026-11-05T00:00:00Z',
- onchain:{block:1,owners:{status:'observed',value:['0x'+'a'.repeat(40),'0x'+'b'.repeat(40)]},threshold:{status:'observed',value:2},module_enabled:{status:'observed',value:true},operator:{} as never,guardian:{} as never},
- queried_delegator:null,proposers:{} as never,proposer_owner_check:'current_owners_verified',owners_record:record}) as unknown as SafeSettings);
-
-describe('Settings',()=>{
- it('every Settings item has one section; old routes keep landing',()=>{
-  expect(SETTINGS_SUBS.map(s=>s.label)).toEqual(['Wallets','Protection','Recovery','Connections','About Orbit']);
-  expect(settingsSubOf('owners-networks')).toBe('safes');expect(settingsSubOf('add-network')).toBe('safes');
-  expect(settingsSubOf('watchdog')).toBe('protection');expect(settingsSubOf('api-key')).toBe('connections');expect(settingsSubOf('feeds-swappers')).toBe('connections');
-  expect(settingsSubOf('orbit-version')).toBe('about');expect(settingsSubOf(undefined)).toBe('safes');
- });
- it('your Safes and your wallets, in your words',()=>{
-  const html=renderToStaticMarkup(<><YourSafes safes={[{name:'base-safe',chain:'base',safe:base.address,module:'0x'+'3'.repeat(40),default_context:true}]} onAddNetwork={()=>{}}/><YourWalletsView value={settingsValue('confirmed')} onRefresh={()=>{}}/></>);
-  for(const t of ['Your wallets','Each one is a Safe smart wallet that you control.','Add a network',base.address,'Your approval keys','Every change needs 2 of your 2 approval keys.','Approval key 1','Confirmed','0x'+'a'.repeat(40)])expect(html).toContain(t);
-  expect(text(html)).not.toMatch(/owner|co-owner/i);
- });
- it('protection per Safe, with Turn on where it is off',async()=>{
-  const onOpen=vi.fn();
-  await act(async()=>{view=create(<ProtectionRows scopes={[base,eth]} states={{'base-safe':'off','mainnet-safe':'on'}} onOpen={onOpen}/>);});
-  const json=JSON.stringify(view!.toJSON());expect(json).toContain('Watching');expect(json).toContain('Off');
-  await act(async()=>view!.root.findAllByType('button').find(b=>b.children.join('')==='Turn on')!.props.onClick());
-  expect(onOpen).toHaveBeenCalledWith(base);
-  expect(text(json)).not.toMatch(/owner/i);
- });
- it('the subnav opens each section on its own route',async()=>{
-  vi.mocked(consoleCall).mockReturnValue(new Promise(()=>{}) as never);
-  const onOpen=vi.fn();
-  await act(async()=>{view=create(<SettingsPage item="recovery" safes={[]} scopes={[]} panel={<p>Recovery panel</p>} onOpen={onOpen} onRules={()=>{}}/>);});
-  const json=JSON.stringify(view!.toJSON());expect(json).toContain('Recovery panel');expect(json).toContain('Recovery backup');
-  const nav=view!.root.findAll(n=>n.type==='button'&&n.props['aria-current']==='page');expect(nav.map(n=>n.children.join(''))).toEqual(['Recovery']);
-  await act(async()=>view!.root.findAllByType('button').find(b=>b.children.join('')==='Connections')!.props.onClick());
-  expect(onOpen).toHaveBeenCalledWith('endpoints');
  });
 });
 

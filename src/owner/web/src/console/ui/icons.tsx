@@ -1,6 +1,7 @@
 // Line icons: 20px grid, stroke only, in the current text colour.
 const paths={
  layers:'<path d="m10 3 7 3.5-7 3.5-7-3.5zM3 10l7 3.5 7-3.5M3 13.5 10 17l7-3.5"/>',
+ out:'<path d="M8 4H5.5A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16h9a1.5 1.5 0 0 0 1.5-1.5V12M11.5 4H16v4.5M16 4l-7 7"/>',
  plus:'<path d="M10 4v12M4 10h12"/>',
  overview:'<path d="M3 3h6v8H3zM11 3h6v5h-6zM11 10h6v7h-6zM3 13h6v4H3z"/>',
  activity:'<path d="M3 5h14M3 10h14M3 15h9"/>',
