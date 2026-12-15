@@ -671,6 +671,8 @@ pub struct Composition<'a> {
     pub bound: Vec<Bound>,
     /// Kinds the selection carries but whose draft is skipped.
     pub skipped: Vec<Kind>,
+    /// The market list is skipped by the agent (not by the owner's Cancel changes).
+    pub agent_skipped_markets: bool,
     pub ctx: RowsContext,
     /// The "Also approved with this transaction" rows (package steps the root carries or drops).
     /// Empty: no such section.
@@ -733,7 +735,7 @@ pub fn build_snapshot(c: Composition<'_>) -> Result<Option<Snapshot>> {
             };
             let (before, after) = (owned(c.existing), owned(c.composed));
             let same = serde_json::to_value(&before).ok() == serde_json::to_value(&after).ok();
-            sections.push(if same {
+            let mut section = if same {
                 Section {
                     kind,
                     title: kind.title(&c.ctx.network()),
@@ -742,7 +744,12 @@ pub fn build_snapshot(c: Composition<'_>) -> Result<Option<Snapshot>> {
                 }
             } else {
                 s.rows(&before, &after, &c.ctx)
-            });
+            };
+            // The agent skipped the market list and no market trades after this batch.
+            if kind == Kind::PerpMarkets && c.agent_skipped_markets && after.is_empty() {
+                section.note = Some(crate::perp_markets::SKIPPED_BY_AGENT.into());
+            }
+            sections.push(section);
         }
     }
     if !c.also.is_empty() {
