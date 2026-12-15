@@ -650,3 +650,17 @@ fn an_install_that_is_left_alone_says_what_to_do() {
         );
     }
 }
+
+/// Orbit's own refusal, before the updater ran, reaches the agent with its sentence and a code.
+#[test]
+fn a_refusal_before_the_updater_ran_keeps_its_words() {
+    let why = "Orbit can't tell where it is installed. Nothing was changed.";
+    let run = || Err(std::io::Error::new(std::io::ErrorKind::Unsupported, why));
+    let err = self_update_answer(run()).unwrap_err();
+    assert_eq!(code(&err).as_deref(), Some("cant_update_in_place"));
+    assert_eq!(err.message, why);
+    assert_eq!(
+        crate::update_policy::AttemptOutcome::of_run(&run()),
+        crate::update_policy::AttemptOutcome::Refused("cant_update_in_place")
+    );
+}

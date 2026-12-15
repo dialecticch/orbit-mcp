@@ -445,5 +445,14 @@ fn the_running_orbit_is_the_one_that_is_updated() {
     std::fs::create_dir_all(&target).unwrap();
     std::fs::write(root.join("target/CACHEDIR.TAG"), "").unwrap();
     std::fs::write(target.join("orbit-mcp"), "x").unwrap();
+    // A cache tag alone (any cache folder above the install) is not a build.
+    assert!(installed_orbit(&target.join("orbit-mcp")).is_ok());
+    std::fs::write(root.join("target/.rustc_info.json"), "{}").unwrap();
     assert!(installed_orbit(&target.join("orbit-mcp")).is_err());
+    // Gone back in this same process: the running file was renamed aside.
+    let found = installed_orbit(&unpacked.join("orbit-mcp.rolledback")).unwrap();
+    assert_eq!(
+        (found.dir, found.name.as_str()),
+        (unpacked.clone(), "orbit-mcp")
+    );
 }

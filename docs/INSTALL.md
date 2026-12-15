@@ -60,7 +60,9 @@ Unpack the archive into a folder of its own and keep everything in it together.
 Orbit updates itself in that folder, so your agent keeps pointing at the same
 file; restart your agent afterwards. Orbit 0.1.15 and earlier update
 `~/.orbit/bin` instead, whichever folder your agent uses: coming from one of
-those, unpack the new release over your folder once by hand.
+those, unpack the new release over your folder once by hand. A binary copied
+on its own into a `bin` folder (such as `~/.local/bin`) keeps its docs and
+skills in `../share/orbit-mcp` beside that folder.
 
 ## Other releases and release candidates
 

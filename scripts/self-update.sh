@@ -169,7 +169,7 @@ fi
 # A Homebrew file always lives under a Cellar folder, so that is refused even when `brew` itself is
 # not on the PATH Orbit was started with.
 case "$BIN_DIR/" in
-  */Cellar/*)
+  */Cellar/orbit-mcp/*|*/Cellar/orbit-mcp-readonly/*)
     FORMULA="${BIN_DIR##*/Cellar/}"
     FORMULA="${FORMULA%%/*}"
     echo "ERROR: this install is managed by Homebrew ($MAIN) — run: brew upgrade $FORMULA" >&2
@@ -182,9 +182,12 @@ if command -v brew >/dev/null 2>&1; then
   else
     RUNNING_BIN=$(command -v orbit-mcp 2>/dev/null || true)
   fi
-  if [ -n "$RUNNING_BIN" ] && [ -n "$BREW_PREFIX" ] && case "$RUNNING_BIN" in "$BREW_PREFIX"/*) true ;; *) false ;; esac; then
-    FORMULA="orbit-mcp"
-    brew list --formula orbit-mcp-readonly >/dev/null 2>&1 && FORMULA="orbit-mcp-readonly"
+  # Only when an Orbit formula is installed: a binary copied by hand under the prefix
+  # (/usr/local/bin on an Intel Mac) is not Homebrew's.
+  FORMULA=""
+  brew list --formula orbit-mcp >/dev/null 2>&1 && FORMULA="orbit-mcp"
+  brew list --formula orbit-mcp-readonly >/dev/null 2>&1 && FORMULA="orbit-mcp-readonly"
+  if [ -n "$FORMULA" ] && [ -n "$RUNNING_BIN" ] && [ -n "$BREW_PREFIX" ] && case "$RUNNING_BIN" in "$BREW_PREFIX"/*) true ;; *) false ;; esac; then
     echo "ERROR: this install is managed by Homebrew ($RUNNING_BIN) — run: brew upgrade $FORMULA" >&2
     echo "  (self-update installs to $BIN_DIR, which your PATH would never see)" >&2
     exit 5
@@ -665,7 +668,9 @@ if [ "$VARIANT" = "read-write" ] && { [ -e "$BASE_RUNTIME" ] || [ -e "$STAGE/sha
     echo "ERROR: bundled Base backend checksum mismatch — nothing swapped" >&2; exit 1;
   }
   chmod +x "$BASE_RUNTIME"
-  "$BASE_RUNTIME" --version > "$WORK/base-version"
+  "$BASE_RUNTIME" --version > "$WORK/base-version" || {
+    echo "ERROR: bundled Base backend doesn't run — nothing swapped" >&2; exit 1;
+  }
   grep -Fq -- "$BASE_COMMIT" "$WORK/base-version" || {
     echo "ERROR: bundled Base backend source mismatch — nothing swapped" >&2; exit 1;
   }
@@ -691,7 +696,9 @@ if [ "$VARIANT" = "read-write" ] && { [ -e "$STOCK_RUNTIME" ] || [ -e "$STAGE/sh
     echo "ERROR: bundled stock anvil checksum mismatch — nothing swapped" >&2; exit 1;
   }
   chmod +x "$STOCK_RUNTIME"
-  "$STOCK_RUNTIME" --version > "$WORK/stock-version"
+  "$STOCK_RUNTIME" --version > "$WORK/stock-version" || {
+    echo "ERROR: bundled stock anvil doesn't run — nothing swapped" >&2; exit 1;
+  }
   grep -Fq -- "$STOCK_COMMIT" "$WORK/stock-version" || {
     echo "ERROR: bundled stock anvil source mismatch — nothing swapped" >&2; exit 1;
   }

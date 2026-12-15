@@ -1024,18 +1024,31 @@ fn says(bin: &Path) -> String {
     String::from_utf8(Command::new(bin).output().unwrap().stdout).unwrap()
 }
 
-/// Every file below `dir` with its bytes.
+/// Every path below `dir`, folders and links included, with a file's bytes or a link's target.
 fn contents(dir: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
     let mut all = std::collections::BTreeMap::new();
     let mut todo = vec![dir.to_path_buf()];
     while let Some(d) = todo.pop() {
         for e in std::fs::read_dir(d).unwrap().flatten() {
-            if e.path().is_dir() {
+            let kind = e.file_type().unwrap();
+            let value = if kind.is_symlink() {
+                std::fs::read_link(e.path())
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+                    .into_bytes()
+            } else if kind.is_dir() {
                 todo.push(e.path());
+                b"folder".to_vec()
             } else {
-                all.insert(e.path(), std::fs::read(e.path()).unwrap());
-            }
+                std::fs::read(e.path()).unwrap()
+            };
+            all.insert(e.path(), value);
         }
+    }
+    // Nothing appears beside the folder either.
+    for e in std::fs::read_dir(dir.parent().unwrap()).unwrap().flatten() {
+        all.insert(e.path(), b"beside".to_vec());
     }
     all
 }

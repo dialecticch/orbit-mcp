@@ -44,11 +44,16 @@ pub struct InstalledOrbit {
 /// The installed Orbit behind a running executable's path, or why it can't be updated in place.
 pub fn installed_orbit(exe: &Path) -> Result<InstalledOrbit, String> {
     // Linux reports a file that was replaced while it runs as "<path> (deleted)": an earlier update
-    // in this same process put the new file at that path.
+    // in this same process put the new file at that path. Going back in this process renames the
+    // running file to "<path>.rolledback" and puts the previous one at the path.
     let shown = exe.to_string_lossy();
     let exe = match shown.strip_suffix(" (deleted)") {
         Some(path) if !exe.exists() => PathBuf::from(path),
         _ => exe.to_path_buf(),
+    };
+    let exe = match exe.to_str().and_then(|p| p.strip_suffix(".rolledback")) {
+        Some(path) => PathBuf::from(path),
+        None => exe,
     };
     let exe = exe.canonicalize().unwrap_or(exe);
     let name = exe
@@ -62,8 +67,12 @@ pub fn installed_orbit(exe: &Path) -> Result<InstalledOrbit, String> {
     if !["orbit-mcp", "orbit-mcp-readonly"].contains(&name.as_str()) {
         return Err(UNKNOWN_INSTALL.into());
     }
-    if dir.ancestors().any(|d| d.join("CACHEDIR.TAG").is_file()) {
-        return Err("This Orbit was built from source on this computer, so it has no release to update. Nothing was changed.".into());
+    // A cargo build folder: cargo's cache tag and its own .rustc_info.json side by side.
+    if dir
+        .ancestors()
+        .any(|d| d.join("CACHEDIR.TAG").is_file() && d.join(".rustc_info.json").is_file())
+    {
+        return Err(BUILT_FROM_SOURCE.into());
     }
     Ok(InstalledOrbit {
         dir: dir.to_path_buf(),
@@ -71,6 +80,7 @@ pub fn installed_orbit(exe: &Path) -> Result<InstalledOrbit, String> {
     })
 }
 
+const BUILT_FROM_SOURCE: &str = "This Orbit was built from source on this computer, so it has no release to update. Nothing was changed.";
 const UNKNOWN_INSTALL: &str = "Orbit can't tell where it is installed, because its file has another name than in the release. Nothing was changed. Unpack the new release over the folder Orbit runs from.";
 
 /// The variant of this build, as `--version` and BUILD-INFO name it.
@@ -105,7 +115,8 @@ pub fn run_self_update(args: &[String]) -> std::io::Result<std::process::ExitSta
     let installed = std::env::current_exe()
         .map_err(|_| UNKNOWN_INSTALL.to_string())
         .and_then(|exe| installed_orbit(&exe))
-        .map_err(std::io::Error::other)?;
+        // Unsupported = refused before anything ran (`update_policy::AttemptOutcome::of_run`).
+        .map_err(|why| std::io::Error::new(std::io::ErrorKind::Unsupported, why))?;
     let dir = tempfile::Builder::new()
         .prefix("orbit-self-update-")
         .tempdir()?; // exclusive-create, mode 0700, random suffix

@@ -499,6 +499,9 @@ impl AttemptOutcome {
                 Self::Refused("cant_update_in_place")
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Self::Refused("update_running"),
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                Self::Refused("cant_update_in_place")
+            }
             Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
                 Self::Refused("invalid_release_name")
             }
