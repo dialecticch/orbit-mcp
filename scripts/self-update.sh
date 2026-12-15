@@ -293,6 +293,9 @@ WORK=""
 ours() { [ -f "$1" ] && [ "$(cat "$1" 2>/dev/null || true)" = "$$" ]; }
 cleanup() {
   [ -z "$WORK" ] || rm -rf "$WORK" 2>/dev/null || true
+  # Copies prepared for a swap that never happened (a full disk, say): nothing installed changed.
+  local f
+  for f in ${PREPARED[@]+"${PREPARED[@]}"}; do rm -rf "$f" 2>/dev/null || true; done
   # Only a lock holding this run's PID is removed, never one another run has
   # since taken over; a failed removal must not change the exit code under `set -e`.
   if [ "${LOCK_HELD:-0}" = "1" ] && ours "$LOCK"; then
@@ -728,12 +731,32 @@ if [ "$VARIANT" = "read-write" ] && { [ -e "$STOCK_RUNTIME" ] || [ -e "$STAGE/sh
     echo "ERROR: bundled stock anvil source mismatch — nothing swapped" >&2; exit 1;
   }
 fi
+# Every copy is made before anything installed changes, so a copy that fails (a full disk) leaves
+# the install as it was; then only renames remain, which don't fail for space.
+PREPARED=()
+prepare_copy() { # <from> <to>
+  rm -f "$2"
+  PREPARED+=("$2")
+  cp -p "$1" "$2"
+}
+if [ "$BINARY_CURRENT" != "1" ]; then
+  for bin in $BINS; do
+    at=$(installed "$bin")
+    prepare_copy "$STAGE/$bin" "$at.staging"
+    if [ -f "$at" ] && [ "$SAME_VERSION" != "1" ]; then prepare_copy "$at" "$at.prev.staging"; fi
+  done
+  if [ "$UNPACKED" = "1" ]; then
+    prepare_copy "$INFO" "$BIN_DIR/BUILD-INFO.staging"
+    [ "$SAME_VERSION" = "1" ] || prepare_copy "$BIN_DIR/BUILD-INFO" "$BIN_DIR/BUILD-INFO.prev.staging"
+  fi
+fi
 # Skills and referenced docs are part of the verified payload. Refresh even
 # when the binary is current: older updaters installed no share tree at all.
 # Stage on the destination filesystem before touching the installed bundle.
 if [ -d "$STAGE/share" ]; then
   mkdir -p "$(dirname "$SHARE_DIR")"
   SHARE_STAGE=$(mktemp -d "${SHARE_DIR}.staging.XXXXXX")
+  PREPARED+=("$SHARE_STAGE")
   cp -R "$STAGE/share/." "$SHARE_STAGE/"
   if [ "$BINARY_CURRENT" = "1" ] || [ "$SAME_VERSION" = "1" ]; then
     # Preserve the previous-version bundle for a later binary rollback.
@@ -761,22 +784,15 @@ if [ "$BINARY_CURRENT" = "1" ]; then
   echo "up to date ($TAG): binary unchanged; bundled guidance refreshed when available"
   exit 0
 fi
+# Only renames from here (each atomic; the old inode lives on for a running process).
 for bin in $BINS; do
   at=$(installed "$bin")
-  if [ -f "$at" ] && [ "$SAME_VERSION" != "1" ]; then
-    rm -f "$at.prev"
-    cp -p "$at" "$at.prev"
-  fi
-  # Never write through whatever is at the staging name.
-  rm -f "$at.staging"
-  cp -p "$STAGE/$bin" "$at.staging"
-  mv -f "$at.staging" "$at"   # atomic rename, old inode lives on
+  [ ! -f "$at.prev.staging" ] || mv -f "$at.prev.staging" "$at.prev"
+  mv -f "$at.staging" "$at"
 done
 # The folder says which release it holds.
 if [ "$UNPACKED" = "1" ]; then
-  [ "$SAME_VERSION" = "1" ] || { rm -f "$BIN_DIR/BUILD-INFO.prev"; cp -p "$BIN_DIR/BUILD-INFO" "$BIN_DIR/BUILD-INFO.prev"; }
-  rm -f "$BIN_DIR/BUILD-INFO.staging"
-  cp -p "$INFO" "$BIN_DIR/BUILD-INFO.staging"
+  [ ! -f "$BIN_DIR/BUILD-INFO.prev.staging" ] || mv -f "$BIN_DIR/BUILD-INFO.prev.staging" "$BIN_DIR/BUILD-INFO.prev"
   mv -f "$BIN_DIR/BUILD-INFO.staging" "$BIN_DIR/BUILD-INFO"
 fi
 

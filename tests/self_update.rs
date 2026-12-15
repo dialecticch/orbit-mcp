@@ -1295,3 +1295,27 @@ fn going_back_refuses_a_kept_copy_of_the_other_variant() {
     assert!(text.contains("won't go back"), "{text}");
     assert_eq!(contents(&folder), before);
 }
+
+/// A copy that fails part way (a full disk, say) leaves the install as it was: the binaries, their
+/// docs and skills, and no leftovers. Here the second binary's copy can't be made.
+#[test]
+fn a_copy_that_fails_leaves_the_install_as_it_was() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (old, new) = (tmp.path().join("old"), tmp.path().join("new"));
+    make_release(&old, OLD);
+    make_release(&new, NEW);
+    let folder = tmp.path().join("orbit");
+    unpack(&old, WRITE, &folder);
+    std::fs::create_dir_all(folder.join("orbit-watchdog.staging/in-the-way")).unwrap();
+    let before = contents(&folder);
+    let (code, text) = update_running(
+        &new,
+        &folder,
+        "orbit-mcp",
+        "read-write",
+        &["--tag", "v0.6.1"],
+    );
+    assert_ne!(code, Some(0), "{text}");
+    assert_eq!(contents(&folder), before, "{text}");
+    assert!(says(&folder.join("orbit-mcp")).contains("0.6.0"));
+}
