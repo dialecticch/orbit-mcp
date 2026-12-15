@@ -23,6 +23,26 @@ pub fn is_template_package(id: &str) -> bool {
     PERP_TEMPLATE_PACKAGES.contains(&id)
 }
 
+/// The typed code a setup run or checkout stops with while the perps package has no market list.
+pub const LIST_NEEDED: &str = "perp_market_list_needed";
+
+/// Where a first setup stands on the market list: `None` when the plan has no perps package,
+/// "not_yet" until it is installed, "answered" once a list is saved or skipped, else "needed".
+pub fn list_step(
+    plan_ids: &[String],
+    installed: &[String],
+    draft_saved: bool,
+) -> Option<&'static str> {
+    let in_plan = plan_ids.iter().find(|id| is_template_package(id))?;
+    Some(if !installed.iter().any(|i| i == in_plan) {
+        "not_yet"
+    } else if draft_saved {
+        "answered"
+    } else {
+        "needed"
+    })
+}
+
 /// Whether a composed position came from a perps template package.
 pub fn is_template_source(source: &str) -> bool {
     source
@@ -1646,6 +1666,17 @@ mod tests {
         // Prepared before the decline was saved: refused even when executed afterwards.
         assert!(!lift_decline(dir.path(), third, hash, 9, 999).unwrap());
         assert!(lift_decline(dir.path(), third, hash, 9, 1_000).unwrap());
+    }
+
+    /// The setup's market-list step: absent without the perps package, waiting for its install,
+    /// then needed until a list is saved or skipped.
+    #[test]
+    fn the_setup_asks_for_a_market_list_only_once_the_package_is_installed() {
+        let plan = vec!["dialectic/usdc-yield".to_string(), PACKAGE.to_string()];
+        assert_eq!(list_step(&plan[..1], &plan, false), None);
+        assert_eq!(list_step(&plan, &plan[..1], false), Some("not_yet"));
+        assert_eq!(list_step(&plan, &plan, false), Some("needed"));
+        assert_eq!(list_step(&plan, &plan, true), Some("answered"));
     }
 
     /// Setup resumes on the confirmed list by itself, and only while

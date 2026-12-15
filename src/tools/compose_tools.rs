@@ -2009,7 +2009,7 @@ impl Service {
             } else {
                 return Err(McpError::invalid_params(
                     "Save a complete market list, or skip_perp_markets before composition",
-                    None,
+                    Some(serde_json::json!({"code": crate::perp_markets::LIST_NEEDED})),
                 ));
             }
             (draft, carried)

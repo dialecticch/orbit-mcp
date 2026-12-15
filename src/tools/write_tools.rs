@@ -4874,14 +4874,34 @@ impl Service {
             self.machine_cfg(&machine).ok().map(|c| c.safe),
             revisions,
         );
-        let composed = if packages_ready
+        // The perps package is installed and no market list is saved or skipped: stop here
+        // with the typed code, before composition, so the owner page asks for the list.
+        let list_missing = packages_ready
+            && self.machine_cfg(&machine).ok().is_some_and(|cfg| {
+                !self.first_setup_complete(&machine, &cfg)
+                    && self.inner.packages.list(&machine).is_ok_and(|installed| {
+                        installed
+                            .iter()
+                            .any(|p| crate::perp_markets::is_template_package(&p.package_id))
+                    })
+                    && crate::perp_markets::load(&settings.state_dir(), cfg.safe)
+                        .is_ok_and(|d| d.is_none())
+            });
+        let composed = if list_missing {
+            serde_json::json!({
+                "ok": false,
+                "error": "Save a complete market list, or skip_perp_markets before composition",
+                "code": crate::perp_markets::LIST_NEEDED,
+            })
+        } else if packages_ready
             && corridor::should_compose(
                 inputs.tier.as_deref(),
                 reached,
                 stopped,
                 report.complete,
                 has_mandate,
-            ) {
+            )
+        {
             // Onboarding compose: `probe=false` is the fast path. The owner still signs
             // setAllowedInstrRoot; the fork probe is a later sitting.
             let add_packages: Vec<super::ComposeAddPackage> = packages

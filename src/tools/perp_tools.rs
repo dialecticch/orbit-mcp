@@ -404,7 +404,9 @@ impl Service {
         Ok(CallToolResult::success(vec![Content::text(json_pretty(
             &json!({
                 "safe":name,"chain":cfg.chain,"package_installed":package.is_some(),"package_version":package.map(|p| &p.version),
-                "market_binding_supported":market_binding_supported,"draft":draft,"markets":markets,"unsupported_market_positions":unsupported,"source_issue":source_issue,
+                "market_binding_supported":market_binding_supported,"draft":draft,
+                // The same sentence save_perp_markets returns, so the list can be shown with it.
+                "leverage":package.is_some().then(|| self.perp_leverage_sentence(Some(&name))),"markets":markets,"unsupported_market_positions":unsupported,"source_issue":source_issue,
                 "can_review":section.is_some() && source_issue.is_none() && unsupported.is_empty() && active["status"] == "verified",
                 "active":active,"compiler_check":"Market changes must pass normal root compilation and preservation checks before owner review.",
                 // The package's signer choice, when it declares the step.
