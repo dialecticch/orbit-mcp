@@ -350,6 +350,9 @@ pub struct PackageMetadata {
     /// change is detected.
     #[serde(default)]
     pub note: Option<String>,
+    /// One plain sentence for the owner page; absent on older packages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_summary: Option<String>,
     /// The source tree this package was AUTHORED against:
     /// `"<owner>/<repo>@<sha>"`. See [`IntegrationsRef`].
     ///

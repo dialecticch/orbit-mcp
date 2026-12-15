@@ -443,6 +443,42 @@ fn version_newer(a: &str, b: &str) -> bool {
     pa > pb
 }
 
+/// Whether the catalog's manifest is an update for an installed package: a newer
+/// version that changes more than the wording fields. A version whose only change
+/// is its name, description or owner summary is not offered. When the two can't be
+/// compared, the update is reported.
+fn update_available(
+    catalog: &crate::packages::PackageManifest,
+    installed: &crate::packages::registry::InstalledPackage,
+) -> bool {
+    version_newer(&catalog.version, &installed.version)
+        && !same_apart_from_texts(catalog, &installed.manifest)
+}
+
+#[cfg(test)]
+#[path = "package_texts_tests.rs"]
+mod package_texts_tests;
+
+fn same_apart_from_texts(
+    a: &crate::packages::PackageManifest,
+    b: &crate::packages::PackageManifest,
+) -> bool {
+    let strip = |m: &crate::packages::PackageManifest| {
+        let mut v = serde_json::to_value(m).ok()?;
+        let o = v.as_object_mut()?;
+        o.remove("version");
+        let meta = o.get_mut("metadata")?.as_object_mut()?;
+        for k in ["name", "description", "owner_summary"] {
+            meta.remove(k);
+        }
+        Some(v)
+    };
+    match (strip(a), strip(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
 /// Functional requirements for a module migration: what the machine needs on the new module,
 /// from rootfile + packages + config, independent of the export snapshot.
 fn migration_requirements(

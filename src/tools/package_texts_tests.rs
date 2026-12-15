@@ -1,0 +1,67 @@
+//! A catalog version whose only change is its wording is not offered as an update.
+
+use super::update_available;
+use crate::packages::{PackageManifest, registry::InstalledPackage, test_support::demo_manifest};
+
+fn manifest(edit: impl FnOnce(&mut serde_json::Value)) -> PackageManifest {
+    let mut v = demo_manifest("test/texts", None);
+    v["verification"]["manifest_sig"] = serde_json::json!("");
+    edit(&mut v);
+    serde_json::from_value(v).unwrap()
+}
+
+fn installed(m: PackageManifest) -> InstalledPackage {
+    InstalledPackage {
+        package_id: m.package_id.clone(),
+        version: m.version.clone(),
+        installed_at_unix: 1_753_000_000,
+        api_key: None,
+        manifest: m,
+        content_hash: None,
+        signed_manifest: None,
+    }
+}
+
+#[test]
+fn a_newer_version_that_only_rewords_is_not_an_update() {
+    let have = installed(manifest(|_| {}));
+    let next = manifest(|v| {
+        v["version"] = "1.0.1".into();
+        v["metadata"]["name"] = "Renamed".into();
+        v["metadata"]["description"] = "New words.".into();
+        v["metadata"]["owner_summary"] = "One plain sentence.".into();
+    });
+    assert!(!update_available(&next, &have));
+    assert_eq!(
+        next.metadata.owner_summary.as_deref(),
+        Some("One plain sentence.")
+    );
+}
+
+#[test]
+fn a_newer_version_that_changes_directions_is_an_update() {
+    let have = installed(manifest(|_| {}));
+    let next = manifest(|v| {
+        v["version"] = "1.0.1".into();
+        v["directions"] = serde_json::json!({ "deposit": "Deposit first." });
+    });
+    assert!(update_available(&next, &have));
+}
+
+#[test]
+fn a_newer_version_that_changes_other_metadata_is_an_update() {
+    let have = installed(manifest(|_| {}));
+    let next = manifest(|v| {
+        v["version"] = "1.0.1".into();
+        v["metadata"]["risk_profile"] = "aggressive".into();
+    });
+    assert!(update_available(&next, &have));
+}
+
+#[test]
+fn the_same_or_an_older_version_is_never_an_update() {
+    let have = installed(manifest(|v| v["version"] = "1.0.1".into()));
+    let older = manifest(|v| v["metadata"]["risk_profile"] = "aggressive".into());
+    assert!(!update_available(&older, &have));
+    assert!(!update_available(&have.manifest.clone(), &have));
+}
