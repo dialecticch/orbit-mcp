@@ -1,0 +1,176 @@
+/* Overview and Portfolio as approved (overview draft 1, portfolio draft 3). Type: 40 the total, 28 the page, 22 a key
+   figure, 17 a card, 15 reading, 13 supporting, 12 chart marks only. Gaps between cards: 16. Amber for "couldn't read",
+   red only for danger, green only a small dot. The change in value stays neutral: deposits and withdrawals are in it. */
+.v15 { --v-n-hyper: #37b596; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .v15 { --v-n-hyper: #5fd4b5; } }
+:root[data-theme="dark"] .v15 { --v-n-hyper: #5fd4b5; }
+
+/* ---------- Overview ---------- */
+.v15 .v-ov { display: flex; flex-direction: column; }
+.v15 .v-ov-h1 { margin: 0; font-size: 28px; line-height: 1.2; font-weight: 500; letter-spacing: -.6px; }
+.v15 .v-ov-lede { margin: 6px 0 0; color: var(--v-text-2); max-width: 62ch; }
+.v15 .v-ov-guard { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 12px; margin: 8px 0 0; font-size: 15px; color: var(--v-text-2); }
+.v15 .v-ov-guard.warn { color: var(--v-warn); font-size: 15px; }
+.v15 .v-ov-guard-btn { display: inline-flex; align-items: center; min-height: 28px; padding: 0; border: 0; background: none; color: var(--v-text-2); font: inherit; cursor: pointer; }
+.v15 .v-ov-guard-btn:hover { color: var(--v-text); }
+.v15 .v-ov-guard .v-mark { transform: none; }
+.v15 svg.v-ov-go { width: 14px; height: 14px; margin-left: 4px; color: var(--v-text-3); transform: rotate(-90deg); }
+.v15 .v-ov-phone { display: none; }
+.v15 .v-ov-do { margin: 18px 0 0; }
+.v15 .v-ov > .v-muted { margin: 10px 0 0; }
+.v15 .v-ov > .v-need-error { margin: 10px 0 0; }
+.v15 .v-ov-stack { display: grid; gap: 16px; margin-top: 24px; }
+.v15 .v-ov-stack > * { min-width: 0; margin: 0; }
+.v15 .v-ov-warn { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; margin: 6px 0 0; font-size: 13px; color: var(--v-warn); }
+.v15 .v-ov-warn .v-link { color: var(--v-text); font-size: 13px; font-weight: 500; }
+.v15 .v-ov-warn.pad { margin: 0; padding: 0 20px 20px; }
+.v15 .v-ov-warn .v-mark { width: 7px; height: 7px; }
+
+/* Needs you */
+.v15 .v-needs { overflow: hidden; }
+.v15 .v-need-list { list-style: none; margin: 0; padding: 0; }
+.v15 .v-need { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 14px 24px; align-items: center; padding: 18px 20px; }
+.v15 .v-need + .v-need { border-top: 1px solid var(--v-line); }
+.v15 .v-need h3 { margin: 0; font-size: 15px; line-height: 1.45; font-weight: 500; }
+.v15 .v-need-what p { margin: 0; font-size: 13px; color: var(--v-text-2); max-width: 64ch; }
+.v15 .v-need-what p.v-need-net { display: flex; align-items: center; gap: 7px; margin: 3px 0 5px; }
+.v15 .v-need-net .b-tok.sm { width: 16px; height: 16px; }
+.v15 .v-need-more { display: inline-block; margin-top: 8px; font-size: 13px; font-weight: 500; }
+.v15 .v-need-details { margin-top: 10px; font-size: 13px; color: var(--v-text-2); overflow-x: auto; }
+.v15 .v-need-do { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.v15 .v-need-do .v-need-actions { display: flex; gap: 8px; }
+.v15 .v-need-do .v-need-error { flex-basis: 100%; text-align: right; }
+.v15 .v-needs > .v-ov-warn { margin: 0; padding: 16px 20px; border-bottom: 1px solid var(--v-line); }
+.v15 .v-foot-btn { display: block; width: 100%; min-height: 48px; border: 0; border-top: 1px solid var(--v-line); border-radius: 0; background: none; color: var(--v-text-2); font: inherit; font-size: 15px; font-weight: 500; text-align: center; cursor: pointer; }
+.v15 .v-foot-btn:hover { background: var(--v-fill-3); color: var(--v-text); }
+
+/* Total value */
+.v15 .v-ov-money { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); gap: 20px 40px; padding: 22px 24px; }
+.v15 .v-ov-money.one { grid-template-columns: 1fr; }
+.v15 .v-ov-money.alone { grid-template-columns: 1fr auto; align-items: end; }
+.v15 .v-ov-money.alone .v-ov-go-line { margin: 0 0 6px; }
+.v15 h2.v-ov-label { margin: 0; font-size: 13px; font-weight: 400; color: var(--v-text-2); letter-spacing: 0; }
+.v15 .v-ov-big { margin-top: 2px; font-size: 40px; line-height: 1.15; font-weight: 500; letter-spacing: -1.2px; }
+.v15 .v-ov-big.old { color: var(--v-text-2); }
+.v15 .v-ov-since { margin: 4px 0 0; font-size: 15px; color: var(--v-text-2); }
+.v15 .v-ov-since b { font-weight: 500; color: var(--v-text); }
+.v15 .v-ov-go-line { margin: 18px 0 0; }
+.v15 .v-ov-go-line .v-link { font-size: 15px; font-weight: 500; }
+.v15 .v-ov-spark { align-self: center; }
+.v15 .v-ov-spark .b-spark svg { height: 84px; overflow: visible; }
+.v15 .v-ov-spark .b-spark figcaption { margin-top: 8px; font-size: 13px; color: var(--v-text-2); }
+.v15 .v-ov-wallets { border-top: 1px solid var(--v-line); }
+.v15 .v-ov-wallets .v-r:last-child:not(.open) > .v-rh { border-radius: 0 0 15px 15px; }
+.v15 .v-ov-wallets .v-r:first-child > .v-rh { border-radius: 0; }
+
+/* Recent activity */
+.v15 .v-ov-did-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 16px 20px 12px; }
+.v15 .v-ov-did-head h2 { margin: 0; font-size: 17px; line-height: 1.35; font-weight: 500; letter-spacing: -.2px; }
+.v15 .v-ov-did-head .v-link { font-size: 13px; font-weight: 500; }
+.v15 .v-ov-rows { border-top: 1px solid var(--v-line); }
+.v15 .v-ov-rows .v-r:first-child > .v-rh { border-radius: 0; }
+.v15 .v-ov-rows .v-rv { font-size: 13px; }
+.v15 .v-ov-rows .v-rb { padding-left: 60px; }
+.v15 .v-ov-quiet { margin: 0; padding: 0 20px 20px; color: var(--v-text-2); }
+
+/* Loading */
+.v15 .v-ov-sk { display: block; background: var(--v-fill-2); border-radius: 8px; animation: v-sk 1.6s ease-in-out infinite; }
+.v15 .v-ov-sk.big { width: 200px; height: 40px; margin-top: 8px; }
+.v15 .v-ov-sk.line { height: 104px; }
+.v15 .v-ov-sk.dot { width: 28px; height: 28px; border-radius: 50%; }
+.v15 .v-ov-sk.text { width: min(280px, 60%); height: 14px; }
+.v15 .v-ov-sk-row { display: flex; align-items: center; gap: 12px; padding: 16px 20px; border-top: 1px solid var(--v-line); }
+
+/* ---------- Portfolio ---------- */
+.v15 .v-pf { display: flex; flex-direction: column; }
+.v15 .v-pf-stack { display: grid; gap: 16px; margin-top: 24px; }
+.v15 .v-pf-stack > * { min-width: 0; }
+.v15 .v-pf-worth { padding: 22px 24px 14px; }
+.v15 .v-pf-worth-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.v15 .v-pf-seg { display: inline-grid; grid-auto-flow: column; grid-auto-columns: 1fr; padding: 2px; border-radius: 11px; background: var(--v-fill-2); max-width: 100%; }
+.v15 .v-pf-seg button { height: 34px; padding: 0 16px; border: 0; border-radius: 9px; background: none; color: var(--v-text-2); font: inherit; font-size: 15px; font-weight: 500; white-space: nowrap; cursor: pointer; }
+.v15 .v-pf-seg button[aria-checked="true"] { background: var(--v-thumb); color: var(--v-text); box-shadow: 0 1px 4px rgba(0,0,0,.13); }
+.v15 .v-pf-worth .b-line { margin-top: 6px; }
+.v15 .v-pf-split { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 18px 24px; }
+.v15 .v-pf-split h2, .v15 .v-pf-fees h2 { margin: 0; font-size: 17px; line-height: 1.35; font-weight: 500; letter-spacing: -.2px; }
+.v15 .v-pf-fresh { display: flex; align-items: baseline; gap: 12px; margin: 0; font-size: 13px; color: var(--v-text-2); }
+.v15 .v-pf-fresh .v-link { font-size: 13px; font-weight: 500; }
+.v15 .v-pf-facts { display: grid; grid-template-columns: repeat(var(--n, 4), minmax(0, 1fr)); margin: 0; border-top: 1px solid var(--v-line); }
+.v15 .v-pf-facts > div { padding: 16px 24px; min-width: 0; }
+.v15 .v-pf-facts > div + div { border-left: 1px solid var(--v-line); }
+.v15 .v-pf-facts dt { font-size: 13px; color: var(--v-text-2); }
+.v15 .v-pf-facts dd { margin: 2px 0 0; font-size: 22px; line-height: 1.3; font-weight: 500; letter-spacing: -.4px; overflow-wrap: anywhere; }
+.v15 .v-pf-facts small { display: block; margin-top: 2px; font-size: 13px; line-height: 1.4; font-weight: 400; letter-spacing: 0; color: var(--v-text-2); }
+.v15 .v-pf-charts { display: grid; grid-template-columns: 1fr 1fr; border-top: 1px solid var(--v-line); }
+.v15 .v-pf-charts > * { padding: 22px 24px; min-width: 0; }
+.v15 .v-pf-charts > * + * { border-left: 1px solid var(--v-line); }
+.v15 .v-pf-charts .b-ring { display: flex; align-items: center; }
+.v15 .v-pf-hold .b-hold { border-top: 1px solid var(--v-line); }
+.v15 .v-pf-hold .b-holdings th:first-child, .v15 .v-pf-hold .b-holdings td:first-child { padding-left: 24px; }
+.v15 .v-pf-hold .b-holdings th:last-child, .v15 .v-pf-hold .b-holdings td:last-child { padding-right: 24px; }
+.v15 .v-pf-hold .b-holdings thead th { border-top: 0; }
+.v15 .v-pf-fees .v-pf-fees-head { padding: 18px 24px 4px; }
+.v15 .v-pf-fees .v-pf-fees-head p { margin: 2px 0 0; font-size: 13px; color: var(--v-text-2); }
+.v15 .v-pf-fees table { width: 100%; border-collapse: collapse; }
+.v15 .v-pf-fees th { padding: 8px 10px; font-size: 13px; font-weight: 400; color: var(--v-text-2); text-align: left; }
+.v15 .v-pf-fees td { padding: 12px 10px; border-top: 1px solid var(--v-line); }
+.v15 .v-pf-fees th:first-child, .v15 .v-pf-fees td:first-child { padding-left: 24px; }
+.v15 .v-pf-fees th:last-child, .v15 .v-pf-fees td:last-child { padding-right: 24px; }
+.v15 .v-pf-fees .r { text-align: right; white-space: nowrap; color: var(--v-text-2); }
+.v15 .v-pf-onnet { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
+.v15 .v-pf-onnet .b-tok.sm { width: 18px; height: 18px; }
+.v15 .v-pf-empty { padding: 22px 24px; }
+.v15 .v-pf-empty-head { padding: 18px 24px 12px; }
+.v15 .v-pf-empty-head h2 { margin: 0; font-size: 17px; font-weight: 500; }
+.v15 .v-pf .v-ov-warn { font-size: 15px; margin-top: 4px; }
+.v15 .v-pf .v-ov-warn .v-link { font-size: 15px; }
+.v15 .v-pf-notyet { padding: 22px 24px; margin: 0; color: var(--v-text-2); }
+.v15 .v-pf-more { padding: 0 24px 18px; }
+
+@media (max-width: 1020px) {
+  .v15 .v-pf-charts { grid-template-columns: 1fr; }
+  .v15 .v-pf-charts > * + * { border-left: 0; border-top: 1px solid var(--v-line); }
+}
+@media (max-width: 760px) {
+  .v15 .v-ov-phone { display: inline-flex; align-items: center; }
+  .v15 .v-ov-guard { gap: 2px 18px; margin-top: 2px; }
+  .v15 .v-ov-guard-btn { min-height: 44px; }
+  .v15 .v-need { grid-template-columns: 1fr; padding: 16px; }
+  .v15 .v-need-do { justify-content: stretch; }
+  .v15 .v-need-do .v-btn, .v15 .v-need-do .v-need-actions { flex: 1; }
+  .v15 .v-need-do .v-need-actions .v-btn { flex: 1; }
+  .v15 .v-ov-money { grid-template-columns: 1fr; gap: 14px; padding: 18px 16px; }
+  .v15 .v-ov-money.alone { grid-template-columns: 1fr; }
+  .v15 .v-ov-big { font-size: 34px; }
+  .v15 .v-ov-spark .b-spark svg { height: 64px; }
+  .v15 .v-ov-go-line { margin-top: 10px; }
+  .v15 .v-ov-did-head { padding: 16px 16px 10px; }
+  .v15 .v-ov-rows .v-rb { padding-left: 56px; }
+  .v15 .v-ov-rows .v-rv { max-width: 104px; }
+  .v15 .v-ov-quiet { padding: 0 16px 18px; }
+  .v15 .v-ov-sk-row { padding: 16px; }
+  .v15 .v-ov-warn.pad { padding: 0 16px 18px; }
+  .v15 .v-pf-worth { padding: 18px 16px 12px; }
+  .v15 .v-pf-seg { width: 100%; }
+  .v15 .v-pf-seg button { height: 42px; padding: 0 4px; }
+  .v15 .v-pf-split { padding: 16px; }
+  .v15 .v-pf-facts { grid-template-columns: 1fr 1fr; }
+  .v15 .v-pf-facts > div { padding: 14px 16px; }
+  .v15 .v-pf-facts > div:nth-child(3) { border-left: 0; }
+  .v15 .v-pf-facts > div:nth-child(n+3) { border-top: 1px solid var(--v-line); }
+  .v15 .v-pf-charts > * { padding: 16px; }
+  .v15 .v-pf-hold .b-holdings th:first-child, .v15 .v-pf-hold .b-holdings td:first-child { padding-left: 16px; }
+  .v15 .v-pf-hold .b-holdings th:last-child, .v15 .v-pf-hold .b-holdings td:last-child { padding-right: 16px; }
+  .v15 .v-pf-fees .v-pf-fees-head { padding: 16px 16px 4px; }
+  .v15 .v-pf-fees th:first-child, .v15 .v-pf-fees td:first-child { padding-left: 16px; }
+  .v15 .v-pf-fees th:last-child, .v15 .v-pf-fees td:last-child { padding-right: 16px; }
+  .v15 .v-pf-empty, .v15 .v-pf-notyet { padding: 18px 16px; }
+  .v15 .v-pf-empty-head { padding: 16px 16px 10px; }
+}
+@media (prefers-reduced-motion: reduce) { .v15 .v-ov-sk { animation: none; } }
+@media (forced-colors: active) { .v15 .v-ov-sk { border: 1px solid GrayText; } .v15 .v-pf-seg button[aria-checked="true"] { forced-color-adjust: none; background: Highlight; color: HighlightText; } }
+
+/* The holdings table's notes are "couldn't price" notes: amber. */
+.v15 .v-pf-hold .b-note td { color: var(--v-warn); }
+.v15 .v-pf-hold .b-dot { background: var(--v-warn-dot); }
+.v15 .v-neg { color: var(--v-red-text); }

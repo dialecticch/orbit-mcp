@@ -27,7 +27,7 @@ export function ActivityPill({entry}:{entry:TimelineEntry}) {
 }
 
 /** The reason line, unless it only repeats the status. */
-function why(entry:TimelineEntry):string|null {
+export function why(entry:TimelineEntry):string|null {
  const line=entry.line?.trim();
  if(!line||/^(Done|Info|Payment|Waiting for you|In progress|Didn’t go through)$/i.test(line))return null;
  return line;
