@@ -10,7 +10,7 @@ RC30 and then resumed at RC36; rc.31 through rc.35 are described in the release
 notes on their own tags, not here. Read an absence as "look at the tag", never
 as "nothing changed".
 
-## 0.1.16-rc.3 (unreleased)
+## 0.1.16-rc.3 (2026-12-15)
 
 - Each Safe has its own Hyperliquid key. Hyperliquid keeps a named key on one account only, so two Safes can no longer share one. A key made by an earlier 0.1.16 release candidate keeps working where Hyperliquid lists it.
 - Orbit says when its Hyperliquid key for a wallet is about to expire, has expired or is no longer listed, and the owner page offers "Replace key": one approval registers a new key and removes the old one. Nothing is replaced on its own.
