@@ -593,6 +593,21 @@ describe('what the setup also approves',()=>{
    expect(placed('You also approve the settings below.')).toEqual(['plain','folded']);
   });
  });
+ it('folds nothing without the summary that names the top-ups, also once the approval has started',async()=>{
+  const sections=[{kind:'gas_top_up',title:'Gas top-ups on Base',rows:[{text:'0.0005 ETH each time to a wallet',status:'added'}]},steps];
+  const a={...artifact,body:{...artifact.body,effect_review:{...emitted,packages:[]},settings_review:{...settings_review,owner_text:{...settings_review.owner_text,sections}}}} as unknown as SetupArtifact;
+  vi.stubGlobal('sessionStorage',{getItem:()=>null,setItem:vi.fn(),removeItem:vi.fn()});vi.stubGlobal('document',{createElement:()=>({click:vi.fn(),href:'',download:''})});
+  const url=vi.spyOn(URL,'createObjectURL').mockReturnValue('blob:test');
+  vi.mocked(getReviewedBatchStatus).mockResolvedValue(pendingStatus);vi.mocked(consoleCall).mockReset().mockResolvedValue({recorded:true});rememberArtifact(a);
+  let view!:ReactTestRenderer;const press=(name:string)=>view.root.findAllByType('button').find(b=>b.children.join('')===name);
+  const where=()=>view.root.findAll(n=>n.children.some(c=>typeof c==='string'&&c.includes('0.0005 ETH each time to a wallet'))).map(n=>inside(n as never)?'folded':'plain');
+  try{
+   await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={a.identity} live={{readiness:{proposal_transport:'owner_export'},recheck:vi.fn()} as unknown as LiveSetupContext} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+   expect(where()).toEqual(['plain']);
+   await act(async()=>{press('Download for your Safe app')!.props.onClick();});for(let i=0;i<6;i++)await act(async()=>{await Promise.resolve();});
+   expect(press('Download again')).toBeTruthy();expect(where()).toEqual(['plain']);
+  }finally{await act(async()=>view?.unmount());url.mockRestore();vi.unstubAllGlobals();}
+ });
  it('shows settings that can’t be read as one warning in plain view',async()=>{
   await shown([{kind:'activation_steps',title:'t',rows:[{text:'',status:'added'}]}],(_view,placed)=>expect(placed('couldn\'t be shown')).toEqual(['plain']));
  });

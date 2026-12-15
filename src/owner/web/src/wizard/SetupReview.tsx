@@ -364,8 +364,8 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  const simulation=status?.simulation;
  // The plain summary only stands in for the technical list when it has something to say.
  const plainSummary=!!artifact?.body.effect_review?.packages.length;
- // Only beside the closed Technical details, which then holds them.
- const foldsSettings=plainSummary||signing;
+ // Only with the plain summary, which names every top-up's amount and wallet; without it they stay in plain view.
+ const foldsSettings=plainSummary;
  // The network's own native unit for gas (HYPE on HyperEVM), as Orbit names it; never assumed.
  const gasUnit=live.reviewedGas?.draft.values.unit??live.status?.operator_funding?.asset??null;
  // The agent's limits are signed here, first, in the same sitting as the setup; never on a console page.
