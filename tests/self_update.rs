@@ -974,3 +974,211 @@ fn key_order_inside_a_release_does_not_matter() {
         assert!(!err.contains("No stable release yet"), "{form}: {err}");
     }
 }
+
+/// The documented Linux install: a release archive unpacked into one folder, with the agent pointed
+/// at the binary in it.
+fn unpack(release: &Path, artifact: &str, into: &Path) {
+    std::fs::create_dir_all(into).unwrap();
+    let ok = Command::new("tar")
+        .arg("-xJf")
+        .arg(release.join(artifact))
+        .arg("-C")
+        .arg(into)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+}
+
+/// The updater as Orbit runs it: told which folder, file and variant it is itself.
+fn update_running(
+    source: &Path,
+    folder: &Path,
+    name: &str,
+    variant: &str,
+    extra: &[&str],
+) -> (Option<i32>, String) {
+    let out = Command::new("bash")
+        .arg(format!(
+            "{}/scripts/self-update.sh",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .args(["--triple", "aarch64-apple-darwin"])
+        .args(extra)
+        .env("PATH", "/usr/bin:/bin")
+        .env("ORBIT_UPDATE_SOURCE", source)
+        .env("ORBIT_BIN_DIR", folder)
+        .env("ORBIT_BIN_NAME", name)
+        .env("ORBIT_VARIANT", variant)
+        .env("ORBIT_SKIP_SERVICES", "1")
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.code(), text)
+}
+
+fn says(bin: &Path) -> String {
+    String::from_utf8(Command::new(bin).output().unwrap().stdout).unwrap()
+}
+
+/// Every file below `dir` with its bytes.
+fn contents(dir: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut all = std::collections::BTreeMap::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            if e.path().is_dir() {
+                todo.push(e.path());
+            } else {
+                all.insert(e.path(), std::fs::read(e.path()).unwrap());
+            }
+        }
+    }
+    all
+}
+
+const WRITE: &str = "orbit-mcp-aarch64-apple-darwin.tar.xz";
+const READONLY: &str = "orbit-mcp-readonly-aarch64-apple-darwin.tar.xz";
+const OLD: &str = "orbit-mcp (Dialectic Orbit) 0.6.0 (abc123def456) [read-write]";
+const NEW: &str = "orbit-mcp (Dialectic Orbit) 0.6.1 (def123abc456) [read-write]";
+
+#[test]
+fn an_unpacked_release_is_updated_in_its_own_folder_and_can_go_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (old, new) = (tmp.path().join("old"), tmp.path().join("new"));
+    make_release(&old, OLD);
+    make_release(&new, NEW);
+    let folder = tmp.path().join("apps/orbit 0.6");
+    unpack(&old, WRITE, &folder);
+    let skill = folder.join("share/skills/orbit-onboarding/SKILL.md");
+
+    let (code, text) = update_running(
+        &new,
+        &folder,
+        "orbit-mcp",
+        "read-write",
+        &["--tag", "v0.6.1"],
+    );
+    assert_eq!(code, Some(0), "{text}");
+    assert!(says(&folder.join("orbit-mcp")).contains("0.6.1"));
+    assert!(says(&folder.join("orbit-watchdog")).contains("0.6.1"));
+    assert_eq!(std::fs::read_to_string(&skill).unwrap(), NEW);
+    assert_eq!(
+        std::fs::read_to_string(folder.join("BUILD-INFO")).unwrap(),
+        build_info(NEW)
+    );
+    let beside: Vec<_> = std::fs::read_dir(tmp.path().join("apps"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(
+        beside,
+        ["orbit 0.6"],
+        "nothing is written outside the folder"
+    );
+
+    let (code, text) = update_running(&new, &folder, "orbit-mcp", "read-write", &["--rollback"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(says(&folder.join("orbit-mcp")).contains("0.6.0"));
+    assert_eq!(std::fs::read_to_string(&skill).unwrap(), OLD);
+    assert_eq!(
+        std::fs::read_to_string(folder.join("BUILD-INFO")).unwrap(),
+        build_info(OLD)
+    );
+}
+
+#[test]
+fn an_unpacked_read_only_release_stays_read_only_under_its_own_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (old, new) = (tmp.path().join("old"), tmp.path().join("new"));
+    let (was, is) = (
+        OLD.replace("write]", "only]"),
+        NEW.replace("write]", "only]"),
+    );
+    make_readonly_release(&old, "orbit-mcp-readonly", &was);
+    make_readonly_release(&new, "orbit-mcp-readonly", &is);
+    let folder = tmp.path().join("orbit");
+    unpack(&old, READONLY, &folder);
+    let (code, text) = update_running(
+        &new,
+        &folder,
+        "orbit-mcp-readonly",
+        "read-only",
+        &["--tag", "v0.6.1"],
+    );
+    assert_eq!(code, Some(0), "{text}");
+    let now = says(&folder.join("orbit-mcp-readonly"));
+    assert!(
+        now.contains("0.6.1") && now.contains("[read-only]"),
+        "{now}"
+    );
+    assert!(
+        !folder.join("orbit-mcp").exists() && !folder.join("orbit-watchdog").exists(),
+        "no second Orbit appears"
+    );
+}
+
+#[test]
+fn an_install_that_cant_be_updated_safely_is_left_as_it_is() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (old, new) = (tmp.path().join("old"), tmp.path().join("new"));
+    make_release(&old, OLD);
+    make_release(&new, NEW);
+    type Prepare = fn(&Path);
+    let cases: [(&str, &str, &str, Prepare, i32, &str); 5] = [
+        (
+            "orbit",
+            "orbit-mcp",
+            "read-only",
+            |_| {},
+            6,
+            "Restart Orbit",
+        ),
+        (
+            "shared",
+            "orbit-mcp",
+            "read-write",
+            |f| std::fs::write(f.join("share/fonts.conf"), "someone else's").unwrap(),
+            6,
+            "not Orbit's",
+        ),
+        (
+            "Cellar/orbit-mcp/0.6.0/bin",
+            "orbit-mcp",
+            "read-write",
+            |_| {},
+            5,
+            "brew upgrade orbit-mcp",
+        ),
+        (
+            "renamed",
+            "my-orbit",
+            "read-write",
+            |_| {},
+            2,
+            "unknown Orbit file name",
+        ),
+        (
+            "unknown",
+            "orbit-mcp",
+            "",
+            |f| write_fake_bin(f, "orbit-mcp", "orbit-mcp 0.6.0"),
+            6,
+            "read-only or the read-write",
+        ),
+    ];
+    for (at, name, variant, prepare, code, why) in cases {
+        let folder = tmp.path().join(at);
+        unpack(&old, WRITE, &folder);
+        prepare(&folder);
+        let before = contents(&folder);
+        let (got, text) = update_running(&new, &folder, name, variant, &["--tag", "v0.6.1"]);
+        assert_eq!(got, Some(code), "{at}: {text}");
+        assert!(text.contains(why), "{at}: {text}");
+        assert_eq!(contents(&folder), before, "{at}");
+    }
+}

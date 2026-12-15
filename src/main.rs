@@ -710,7 +710,12 @@ async fn run() -> eyre::Result<()> {
         } else {
             roots
         };
-        let bin = dirs::home_dir().unwrap_or_default().join(".orbit/bin");
+        // Where the updater keeps the previous binary.
+        let bin = std::env::current_exe()
+            .ok()
+            .and_then(|exe| orbit_mcp::host_ops::installed_orbit(&exe).ok())
+            .map(|o| o.dir)
+            .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".orbit/bin"));
         // Credential permissions: finds the package registry (which carries the
         // curator API key) and anything else under the state dir that is
         // loose, including files from an older build or a backup.

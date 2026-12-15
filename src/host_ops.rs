@@ -32,6 +32,54 @@ pub const UPDATER_ENV: [&str; 11] = [
     "NO_PROXY",
 ];
 
+/// The Orbit an update replaces: the one that is running. Updating any other folder would leave the
+/// agent on the old version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledOrbit {
+    pub dir: PathBuf,
+    /// `orbit-mcp`, or `orbit-mcp-readonly` as the read-only archive names it.
+    pub name: String,
+}
+
+/// The installed Orbit behind a running executable's path, or why it can't be updated in place.
+pub fn installed_orbit(exe: &Path) -> Result<InstalledOrbit, String> {
+    // Linux reports a file that was replaced while it runs as "<path> (deleted)": an earlier update
+    // in this same process put the new file at that path.
+    let shown = exe.to_string_lossy();
+    let exe = match shown.strip_suffix(" (deleted)") {
+        Some(path) if !exe.exists() => PathBuf::from(path),
+        _ => exe.to_path_buf(),
+    };
+    let exe = exe.canonicalize().unwrap_or(exe);
+    let name = exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    let Some(dir) = exe.parent().filter(|d| d.is_absolute()) else {
+        return Err(UNKNOWN_INSTALL.into());
+    };
+    if !["orbit-mcp", "orbit-mcp-readonly"].contains(&name.as_str()) {
+        return Err(UNKNOWN_INSTALL.into());
+    }
+    if dir.ancestors().any(|d| d.join("CACHEDIR.TAG").is_file()) {
+        return Err("This Orbit was built from source on this computer, so it has no release to update. Nothing was changed.".into());
+    }
+    Ok(InstalledOrbit {
+        dir: dir.to_path_buf(),
+        name,
+    })
+}
+
+const UNKNOWN_INSTALL: &str = "Orbit can't tell where it is installed, because its file has another name than in the release. Nothing was changed. Unpack the new release over the folder Orbit runs from.";
+
+/// The variant of this build, as `--version` and BUILD-INFO name it.
+pub const VARIANT: &str = if cfg!(feature = "write") {
+    "read-write"
+} else {
+    "read-only"
+};
+
 /// Materialize the embedded updater and run it with `args`. Staging is an
 /// exclusively-created unpredictable 0700 tempdir (never a predictable path).
 ///
@@ -54,6 +102,10 @@ pub fn run_self_update(args: &[String]) -> std::io::Result<std::process::ExitSta
             ));
         }
     };
+    let installed = std::env::current_exe()
+        .map_err(|_| UNKNOWN_INSTALL.to_string())
+        .and_then(|exe| installed_orbit(&exe))
+        .map_err(std::io::Error::other)?;
     let dir = tempfile::Builder::new()
         .prefix("orbit-self-update-")
         .tempdir()?; // exclusive-create, mode 0700, random suffix
@@ -61,16 +113,21 @@ pub fn run_self_update(args: &[String]) -> std::io::Result<std::process::ExitSta
     std::fs::write(&script, SELF_UPDATE_SH)?;
     // The updater downloads and swaps a binary: it gets no passphrase, no
     // test seam and no inherited shell setup.
-    let mut cmd = updater_command(&script, &args);
+    let mut cmd = updater_command(&script, &args, &installed);
     cmd.status()
     // `dir` drops here → the staging tree is removed even on error paths.
 }
 
 /// The updater's command: `bash <script> <args>` with a cleared environment
-/// plus [`UPDATER_ENV`]. The script's test seams (ORBIT_UPDATE_SOURCE,
-/// ORBIT_VARIANT, ORBIT_BIN_DIR, ORBIT_PRINT_URL …), BASH_ENV and exported
-/// BASH_FUNC_* never reach a production run; tests call the script directly.
-pub fn updater_command(script: &Path, args: &[String]) -> std::process::Command {
+/// plus [`UPDATER_ENV`], and what only this process knows: which install to update and its variant.
+/// Nothing the caller's environment says about those, or about the script's test seams
+/// (ORBIT_UPDATE_SOURCE, ORBIT_PRINT_URL …), BASH_ENV or exported BASH_FUNC_*, reaches a
+/// production run; tests call the script directly.
+pub fn updater_command(
+    script: &Path,
+    args: &[String],
+    installed: &InstalledOrbit,
+) -> std::process::Command {
     let mut cmd = std::process::Command::new("bash");
     cmd.arg(script).args(args);
     cmd.env_clear();
@@ -79,6 +136,9 @@ pub fn updater_command(script: &Path, args: &[String]) -> std::process::Command 
             cmd.env(key, value);
         }
     }
+    cmd.env("ORBIT_BIN_DIR", &installed.dir)
+        .env("ORBIT_BIN_NAME", &installed.name)
+        .env("ORBIT_VARIANT", VARIANT);
     cmd
 }
 
@@ -476,9 +536,12 @@ checksum-verified, installed atomically, and the previous binary is kept.
 Going back (--rollback, or a --tag not newer than the running version) runs
 only with a person at this terminal; from a script it is refused.
 
-Installs to ~/.orbit/bin/ (and its docs and skills to ~/.orbit/share/).
-An upgrade writes only those two directories: it never touches your keys,
-mandates or anything else under ~/.orbit.";
+Updates the Orbit you run, in its own folder: the binary, and the docs and
+skills that came with it. A read-only Orbit stays read-only. An Orbit installed
+with Homebrew is updated with Homebrew instead (brew upgrade). An upgrade never
+touches your keys, mandates or anything else under ~/.orbit.
+
+Restart your agent afterwards so it starts the new version.";
 
 pub const SUPPORT_BUNDLE_HELP: &str = "\
 USAGE  orbit-mcp support-bundle [--out DIR]
@@ -858,7 +921,7 @@ USAGE
 CONFIG   ~/.config/orbit/config.toml   (override with XDG_CONFIG_HOME)
 STATE    ~/.orbit/                      keys, mandates, packages, migrations, index
                                          (override with ORBIT_STATE_DIR)
-BINARIES ~/.orbit/bin/                  self-update install dir (inside STATE; upgrades touch only bin/ and share/)";
+BINARIES the folder Orbit runs from     self-update replaces the binary, docs and skills there";
 
 /// Where the reference files the product points at actually live, on THIS
 /// machine.

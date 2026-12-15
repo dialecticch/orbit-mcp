@@ -26,7 +26,10 @@
 #             binary, by version, or when its version can't be read (an
 #             unattended shell run adds it)
 # Env seams (tests/ops):
-#   ORBIT_BIN_DIR        install dir (default ~/.orbit/bin)
+#   ORBIT_BIN_DIR        install dir (default ~/.orbit/bin). `orbit-mcp self-update` always
+#                          passes the folder of the Orbit that is running
+#   ORBIT_BIN_NAME       the Orbit file to replace there: "orbit-mcp" (default) or
+#                          "orbit-mcp-readonly", its name in the read-only archive
 #   ORBIT_VARIANT        "read-only" | "read-write" (default: detected from
 #                          the installed binary; read-write when none exists)
 #   ORBIT_UPDATE_SOURCE  "https" (default) or a LOCAL DIR holding
@@ -42,7 +45,26 @@
 set -euo pipefail
 
 BIN_DIR="${ORBIT_BIN_DIR:-$HOME/.orbit/bin}"
-SHARE_DIR="${ORBIT_SHARE_DIR:-$BIN_DIR/../share/orbit-mcp}"
+BIN_NAME="${ORBIT_BIN_NAME:-orbit-mcp}"
+case "$BIN_NAME" in
+  orbit-mcp|orbit-mcp-readonly) ;;
+  *) echo "ERROR: unknown Orbit file name (orbit-mcp or orbit-mcp-readonly). Nothing was changed." >&2; exit 2 ;;
+esac
+MAIN="$BIN_DIR/$BIN_NAME"
+# The installed file for a binary of the release.
+installed() { if [ "$1" = "orbit-mcp" ]; then echo "$MAIN"; else echo "$BIN_DIR/$1"; fi; }
+# An unpacked release archive keeps share/ and BUILD-INFO beside the binary; every other install has
+# its share tree in ../share/orbit-mcp.
+UNPACKED=0
+if [ -f "$BIN_DIR/BUILD-INFO" ] && [ -d "$BIN_DIR/share/skills" ]; then UNPACKED=1; fi
+if [ -n "${ORBIT_SHARE_DIR:-}" ]; then
+  SHARE_DIR="$ORBIT_SHARE_DIR"
+  UNPACKED=0
+elif [ "$UNPACKED" = "1" ]; then
+  SHARE_DIR="$BIN_DIR/share"
+else
+  SHARE_DIR="$BIN_DIR/../share/orbit-mcp"
+fi
 # Fixed, never taken from the environment or the arguments.
 DIST_REPO="dialecticch/homebrew-orbit"
 RELEASES_URL="https://github.com/$DIST_REPO/releases"
@@ -131,6 +153,9 @@ if [ -z "$TRIPLE" ]; then
   exit 2
 fi
 
+# Exit 5 = Homebrew manages this install; exit 6 = this install can't be updated where it is. Both
+# change nothing.
+#
 # A Homebrew-managed install must be upgraded by Homebrew: this script installs
 # into $BIN_DIR, which is not on a brew user's PATH, so a shadow copy would never
 # be the binary the user runs. Refuse with the real remedy.
@@ -140,10 +165,20 @@ fi
 #     actually runs is brew-managed;
 #   * BIN_DIR WAS chosen and points into the brew prefix: refuse regardless,
 #     because writing there overwrites a formula's files behind brew.
+#
+# A Homebrew file always lives under a Cellar folder, so that is refused even when `brew` itself is
+# not on the PATH Orbit was started with.
+case "$BIN_DIR/" in
+  */Cellar/*)
+    FORMULA="${BIN_DIR##*/Cellar/}"
+    FORMULA="${FORMULA%%/*}"
+    echo "ERROR: this install is managed by Homebrew ($MAIN) — run: brew upgrade $FORMULA" >&2
+    exit 5 ;;
+esac
 if command -v brew >/dev/null 2>&1; then
   BREW_PREFIX=$(brew --prefix 2>/dev/null || true)
   if [ -n "${ORBIT_BIN_DIR:-}" ]; then
-    RUNNING_BIN="$BIN_DIR/orbit-mcp"
+    RUNNING_BIN="$MAIN"
   else
     RUNNING_BIN=$(command -v orbit-mcp 2>/dev/null || true)
   fi
@@ -152,34 +187,65 @@ if command -v brew >/dev/null 2>&1; then
     brew list --formula orbit-mcp-readonly >/dev/null 2>&1 && FORMULA="orbit-mcp-readonly"
     echo "ERROR: this install is managed by Homebrew ($RUNNING_BIN) — run: brew upgrade $FORMULA" >&2
     echo "  (self-update installs to $BIN_DIR, which your PATH would never see)" >&2
-    exit 2
+    exit 5
   fi
 fi
 
 # The VARIANT comes from the installed binary's own --version bracket. The
 # read-only build's security claim is "signing is compiled OUT" — an updater
 # that always fetched the read-write tarball un-compiled it.
+#
+# `orbit-mcp self-update` passes the variant of the Orbit that is running. An installed binary that
+# names the other variant is refused, and so is one that names neither: guessing could turn a
+# read-only install into one that signs.
 VARIANT="${ORBIT_VARIANT:-}"
-if [ -z "$VARIANT" ]; then
-  VARIANT="read-write"
-  if [ -x "$BIN_DIR/orbit-mcp" ]; then
-    case "$("$BIN_DIR/orbit-mcp" --version 2>/dev/null || true)" in
-      *"[read-only]"*) VARIANT="read-only" ;;
-    esac
+ON_DISK=""
+if [ -x "$MAIN" ]; then
+  ON_DISK_LINE=$("$MAIN" --version 2>/dev/null || true)
+  case "$ON_DISK_LINE" in
+    *"[read-only]"*) ON_DISK="read-only" ;;
+    *"[read-write]"*) ON_DISK="read-write" ;;
+  esac
+  if [ -z "$VARIANT" ] && [ -z "$ON_DISK" ]; then
+    echo "ERROR: $MAIN doesn't say whether it is the read-only or the read-write Orbit, so it can't be updated. Nothing was changed. Install the release again by hand." >&2
+    exit 6
   fi
 fi
+if [ -n "$VARIANT" ] && [ -n "$ON_DISK" ] && [ "$VARIANT" != "$ON_DISK" ]; then
+  echo "ERROR: the Orbit installed in $BIN_DIR is [$ON_DISK] but the one running is [$VARIANT]. Restart Orbit, then update again. Nothing was changed." >&2
+  exit 6
+fi
+VARIANT="${VARIANT:-${ON_DISK:-read-write}}"
 case "$VARIANT" in
   read-only|read-write) ;;
   *) echo "ERROR: unknown variant '$VARIANT' (read-only or read-write)" >&2; exit 2 ;;
 esac
 # A floored run never installs anything older than what is installed now
 # either: the INSTALLED binary (ours, already trusted) raises the floor.
-if [ -n "$FLOOR" ] && [ -x "$BIN_DIR/orbit-mcp" ]; then
-  INSTALLED_VER=$("$BIN_DIR/orbit-mcp" --version 2>/dev/null \
+if [ -n "$FLOOR" ] && [ -x "$MAIN" ]; then
+  INSTALLED_VER=$("$MAIN" --version 2>/dev/null \
     | sed -n 's/.* \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\(-rc\.[0-9][0-9]*\)\{0,1\}\) .*/\1/p' | head -1 || true)
   if [ -n "$INSTALLED_VER" ] && version_key "$INSTALLED_VER" >/dev/null && version_older "$FLOOR" "$INSTALLED_VER"; then
     FLOOR="$INSTALLED_VER"
   fi
+fi
+
+# A folder Orbit may not write to, or a share/ that holds more than a release puts there (an archive
+# unpacked into a folder used for other things), is left alone.
+if [ -d "$BIN_DIR" ] && [ ! -w "$BIN_DIR" ]; then
+  echo "ERROR: Orbit can't write to its own folder, $BIN_DIR, so it can't update itself. Nothing was changed. Unpack the new release there with an account that can." >&2
+  exit 6
+fi
+if [ "$UNPACKED" = "1" ]; then
+  for entry in "$SHARE_DIR"/* "$SHARE_DIR"/.[!.]*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    case "${entry##*/}" in
+      example.config.toml|README.md|LICENSE|watchdog.example.toml|BEHAVIOR-CHANGELOG.md|package-manifest-schema.md|docs|skills|base-anvil|anvil|.DS_Store) ;;
+      *)
+        echo "ERROR: $SHARE_DIR holds files that are not Orbit's, so Orbit won't replace it. Nothing was changed. Unpack the new release by hand." >&2
+        exit 6 ;;
+    esac
+  done
 fi
 
 # ── one update at a time, across processes ──────────────────────────────────
@@ -319,9 +385,10 @@ restart_services() {
 if [ "$ROLLBACK" = "1" ]; then
   restored=0
   for bin in orbit-watchdog orbit-mcp; do
-    if [ -f "$BIN_DIR/$bin.prev" ]; then
-      mv -f "$BIN_DIR/$bin" "$BIN_DIR/$bin.rolledback" 2>/dev/null || true
-      mv -f "$BIN_DIR/$bin.prev" "$BIN_DIR/$bin"
+    at=$(installed "$bin")
+    if [ -f "$at.prev" ]; then
+      mv -f "$at" "$at.rolledback" 2>/dev/null || true
+      mv -f "$at.prev" "$at"
       restored=1
       echo "rolled back: $bin"
     fi
@@ -334,8 +401,11 @@ if [ "$ROLLBACK" = "1" ]; then
   else
     echo "note: no previous bundled guidance; reload skills matching the restored binary" >&2
   fi
+  if [ "$UNPACKED" = "1" ] && [ -f "$BIN_DIR/BUILD-INFO.prev" ]; then
+    mv -f "$BIN_DIR/BUILD-INFO.prev" "$BIN_DIR/BUILD-INFO"
+  fi
   restart_services
-  echo "running: $("$BIN_DIR/orbit-mcp" --version)"
+  echo "running: $("$MAIN" --version)"
   exit 0
 fi
 
@@ -558,8 +628,8 @@ done
 # (a damaged install): the binary is repaired, *.prev left as it is.
 BINARY_CURRENT=0
 SAME_VERSION=0
-if [ -x "$BIN_DIR/orbit-mcp" ]; then
-  CURRENT=$("$BIN_DIR/orbit-mcp" --version 2>/dev/null || true)
+if [ -x "$MAIN" ]; then
+  CURRENT=$("$MAIN" --version 2>/dev/null || true)
   if echo "$CURRENT" | grep -qF -- " $VER_TAG " && echo "$CURRENT" | grep -qF -- "[$VARIANT]"; then
     SAME_VERSION=1
   fi
@@ -570,7 +640,7 @@ if [ -x "$BIN_DIR/orbit-mcp" ]; then
   fi
   BINARY_CURRENT=1
   for bin in $BINS; do
-    cmp -s "$BIN_DIR/$bin" "$STAGE/$bin" || BINARY_CURRENT=0
+    cmp -s "$(installed "$bin")" "$STAGE/$bin" || BINARY_CURRENT=0
   done
 fi
 # New write releases carry the Base backend and its exact build receipt.
@@ -660,13 +730,20 @@ if [ "$BINARY_CURRENT" = "1" ]; then
   exit 0
 fi
 for bin in $BINS; do
-  if [ -f "$BIN_DIR/$bin" ] && [ "$SAME_VERSION" != "1" ]; then
-    cp -p "$BIN_DIR/$bin" "$BIN_DIR/$bin.prev"
+  at=$(installed "$bin")
+  if [ -f "$at" ] && [ "$SAME_VERSION" != "1" ]; then
+    cp -p "$at" "$at.prev"
   fi
-  cp -p "$STAGE/$bin" "$BIN_DIR/$bin.staging"
-  mv -f "$BIN_DIR/$bin.staging" "$BIN_DIR/$bin"   # atomic rename, old inode lives on
+  cp -p "$STAGE/$bin" "$at.staging"
+  mv -f "$at.staging" "$at"   # atomic rename, old inode lives on
 done
+# The folder says which release it holds.
+if [ "$UNPACKED" = "1" ]; then
+  [ "$SAME_VERSION" = "1" ] || cp -p "$BIN_DIR/BUILD-INFO" "$BIN_DIR/BUILD-INFO.prev"
+  cp -p "$INFO" "$BIN_DIR/BUILD-INFO.staging"
+  mv -f "$BIN_DIR/BUILD-INFO.staging" "$BIN_DIR/BUILD-INFO"
+fi
 
 restart_services
-echo "running: $("$BIN_DIR/orbit-mcp" --version)"
+echo "running: $("$MAIN" --version)"
 echo "rollback available: orbit-mcp self-update --rollback (restores *.prev)"

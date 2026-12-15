@@ -56,6 +56,12 @@ or newer; follow the Platforms section of the
 write tarball bundles Base Anvil and a pinned stock anvil, so Foundry is not
 needed there.
 
+Unpack the archive into a folder of its own and keep everything in it together.
+Orbit updates itself in that folder, so your agent keeps pointing at the same
+file; restart your agent afterwards. Orbit 0.1.15 and earlier update
+`~/.orbit/bin` instead, whichever folder your agent uses: coming from one of
+those, unpack the new release over your folder once by hand.
+
 ## Other releases and release candidates
 
 The Homebrew tap follows stable releases only, so `brew upgrade` stays on the
@@ -67,7 +73,7 @@ version directory. Use the extracted binary's absolute path, verify its
 `--version`, and run its `init` command. A local test tap is not a supported
 public installation path. Non-Homebrew installations can opt into a tagged
 release with `orbit-mcp self-update --tag vX.Y.Z`; the updater preserves
-the installed variant. Read-only archives name the binary `orbit-mcp-readonly`.
+the installed variant and works in the folder Orbit runs from. Read-only archives name the binary `orbit-mcp-readonly`.
 
 ## Registering the binary and choosing a surface
 
@@ -110,8 +116,9 @@ the current setup blocker before installing Foundry or declaring setup ready.
 
 Release archives include `share/skills` and referenced docs. Homebrew places
 these under its formula's shared data directory. The non-Homebrew updater
-refreshes `../share/orbit-mcp` relative to its binary directory, including on
-repeat installs. Orbit serves its current guides itself (`get_guide`);
+refreshes `share` in an unpacked archive's folder, or `../share/orbit-mcp`
+relative to the binary directory of other installs, including on repeat
+installs. Orbit serves its current guides itself (`get_guide`);
 separately copied host skills should be replaced with the short versions it returns. Neither installer
 silently edits a host's MCP configuration or copied skills.
 

@@ -24,6 +24,8 @@ as "nothing changed".
 - Updating the Hyperliquid perps package from the owner page works for a wallet with a market you added yourself, and keeps that market. Before, Orbit counted it as removed and refused the update.
 - The Hyperliquid perps package can be updated from the owner page again after you removed all your markets. Before, the update was refused.
 - When an update asks you to confirm changed permissions, confirming works at once. Before, it could fail until Orbit was restarted.
+- An Orbit installed without Homebrew now updates itself in the folder it runs from, and a read-only Orbit stays read-only. Before, the update went to `~/.orbit/bin`, so an agent pointed at another folder stayed on the old version. Coming from an earlier version, unpack this release over your folder once by hand.
+- For agents: outside macOS, `self_update` says this session must be restarted to run the new version. It answers `managed_by_homebrew` when Homebrew has to do the update, and `cant_update_in_place` when Orbit can't replace its own files; nothing is changed in either case.
 
 ## 0.1.16-rc.2 (2026-12-14)
 

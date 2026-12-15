@@ -351,7 +351,11 @@ fn the_updater_runs_with_a_cleared_environment() {
     let dir = tempfile::tempdir().unwrap();
     let probe = dir.path().join("probe.sh");
     std::fs::write(&probe, "env\n").unwrap();
-    let out = crate::host_ops::updater_command(&probe, &[])
+    let installed = crate::host_ops::InstalledOrbit {
+        dir: dir.path().to_path_buf(),
+        name: "orbit-mcp-readonly".into(),
+    };
+    let out = crate::host_ops::updater_command(&probe, &[], &installed)
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -360,6 +364,19 @@ fn the_updater_runs_with_a_cleared_environment() {
         .filter_map(|l| l.split_once('=').map(|(k, _)| k.to_string()))
         .collect();
     assert!(names.iter().any(|n| n == "PATH"), "PATH is kept: {names:?}");
+    // The install to update and its variant come from this process.
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    for line in [
+        format!("ORBIT_BIN_DIR={}", dir.path().display()),
+        "ORBIT_BIN_NAME=orbit-mcp-readonly".into(),
+        format!("ORBIT_VARIANT={}", crate::host_ops::VARIANT),
+    ] {
+        assert!(said.lines().any(|l| l == line), "{line}");
+    }
+    assert_eq!(
+        crate::host_ops::VARIANT == "read-write",
+        cfg!(feature = "write")
+    );
     // Proxies pass; nothing that replaces the trust store.
     for proxy in [
         "HTTPS_PROXY",
@@ -385,8 +402,48 @@ fn the_updater_runs_with_a_cleared_environment() {
         // bash sets a few of its own (PWD, SHLVL, _).
         assert!(
             crate::host_ops::UPDATER_ENV.contains(&name.as_str())
-                || ["PWD", "SHLVL", "_", "OLDPWD"].contains(&name.as_str()),
+                || ["PWD", "SHLVL", "_", "OLDPWD"].contains(&name.as_str())
+                || ["ORBIT_BIN_DIR", "ORBIT_BIN_NAME", "ORBIT_VARIANT"].contains(&name.as_str()),
             "{name} reached the updater"
         );
     }
+}
+
+/// The update goes to the folder the running Orbit is in, under the name it has there.
+#[cfg(unix)]
+#[test]
+fn the_running_orbit_is_the_one_that_is_updated() {
+    use crate::host_ops::installed_orbit;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let unpacked = root.join("orbit 0.1.16");
+    std::fs::create_dir_all(&unpacked).unwrap();
+    for name in ["orbit-mcp", "orbit-mcp-readonly", "my-orbit"] {
+        std::fs::write(unpacked.join(name), "x").unwrap();
+    }
+    for name in ["orbit-mcp", "orbit-mcp-readonly"] {
+        let found = installed_orbit(&unpacked.join(name)).unwrap();
+        assert_eq!(
+            (found.dir.as_path(), found.name.as_str()),
+            (unpacked.as_path(), name)
+        );
+    }
+    // Started through a link: the real folder.
+    let link = root.join("orbit-mcp");
+    std::os::unix::fs::symlink(unpacked.join("orbit-mcp"), &link).unwrap();
+    assert_eq!(installed_orbit(&link).unwrap().dir, unpacked);
+    // Replaced by an earlier update while it runs.
+    let replaced = unpacked.join("orbit-mcp (deleted)");
+    let found = installed_orbit(&replaced).unwrap();
+    assert_eq!(
+        (found.dir, found.name.as_str()),
+        (unpacked.clone(), "orbit-mcp")
+    );
+    // A file Orbit doesn't name, and a build from source, are left alone.
+    assert!(installed_orbit(&unpacked.join("my-orbit")).is_err());
+    let target = root.join("target/debug");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(root.join("target/CACHEDIR.TAG"), "").unwrap();
+    std::fs::write(target.join("orbit-mcp"), "x").unwrap();
+    assert!(installed_orbit(&target.join("orbit-mcp")).is_err());
 }
