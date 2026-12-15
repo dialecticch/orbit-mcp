@@ -3,6 +3,7 @@
 // rides in the batch the owner already signs. The server records it through
 // an owner-only route and never picks one itself.
 
+import {callOrbit} from '../transport';
 import { useState } from "react";
 
 export const WAIT_ROUTE = "/api/setup/module-cooldown";
@@ -42,7 +43,7 @@ export const asksForWait = (error: unknown) =>
 /** The owner route: owner token, same origin (the browser sends it). */
 export async function saveWaitChoice(chainId: number, seconds: number, signal?: AbortSignal): Promise<void> {
   const { TOKEN } = await import("../api");
-  const res = await fetch(WAIT_ROUTE, {
+  const res = await callOrbit(WAIT_ROUTE, {
     method: "POST",
     headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" },
     cache: "no-store",

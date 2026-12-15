@@ -1,3 +1,4 @@
+import {callOrbit} from '../transport';
 import {useCallback,useMemo,useRef,useState} from 'react';
 import {QuietChecking} from './QuietChecking';
 import {consoleCall,type OnboardingStatus,type ReviewedBatchIdentity} from '../api';
@@ -132,7 +133,7 @@ export function ProductionSetupAdapter(props:ProductionSetupProps) {
    if(!destination&&(source||configuredOnNetwork))return {chain:'',exists:false};
    if(transport){const current=source?await refreshSource(signal??new AbortController().signal):setupContext;return transport.readLastRun(current,signal);}
    if(source||destination)throw new Error('Scoped request recovery is unavailable.');
-   const response=await fetch(`/api/onboarding/last-run?chain=${encodeURIComponent(network.chain)}`,{signal,headers:{Authorization:`Bearer ${token}`}});
+   const response=await callOrbit(`/api/onboarding/last-run?chain=${encodeURIComponent(network.chain)}`,{signal,headers:{Authorization:`Bearer ${token}`}});
    if(!response.ok)throw new Error('The last setup request could not be checked.');return response.json() as Promise<LastSetupRequest>;
   },
   run:async revisions=>{

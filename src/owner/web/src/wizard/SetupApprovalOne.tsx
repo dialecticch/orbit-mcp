@@ -2,6 +2,7 @@
 // Security requirement: every limits row is shown in plain words above the sign button, every time; the page signs
 // Orbit's message byte for byte (personal_sign) and nothing else. What the check code covers and a new wallet's
 // owners are shown. When Orbit says the two can't be signed together, the existing two steps (`fallback`) show.
+import {callOrbit} from '../transport';
 import {useEffect,useRef,useState,type ReactNode} from 'react';
 import {useAccount,useSignMessage} from 'wagmi';
 import {useConnectModal} from '@rainbow-me/rainbowkit';
@@ -17,7 +18,7 @@ const TWO_SIGNATURE_CODES=['no_common_owner','predicted_safe_owners_differ','pre
 const RETRY_QUESTION=['confirmation_unknown','confirmation_expired','confirmation_changed','predicted_safe_changed'];
 
 async function post<T>(path:string,body:unknown):Promise<{ok:true;body:T}|{ok:false;body:SetupApprovalRefusal|null}> {
- const r=await fetch(path,{method:'POST',cache:'no-store',headers:{Authorization:`Bearer ${TOKEN}`,'Content-Type':'application/json'},body:JSON.stringify(body)});
+ const r=await callOrbit(path,{method:'POST',cache:'no-store',headers:{Authorization:`Bearer ${TOKEN}`,'Content-Type':'application/json'},body:JSON.stringify(body)});
  const b=await r.json().catch(()=>null);
  return r.ok?{ok:true,body:b as T}:{ok:false,body:b&&typeof b.error==='string'?b as SetupApprovalRefusal:null};
 }

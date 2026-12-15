@@ -1,4 +1,5 @@
 // Only explicit API calls carry the bearer; it is never a host-wide cookie.
+import {askOrbit, callOrbit, readLimitMs} from './transport';
 import {captureOwnerToken} from './ownerSession';
 import {READ_TOOLS,forgetReads,keepForPath,sharedRead} from './sharedReads';
 export const TOKEN = captureOwnerToken();
@@ -12,7 +13,7 @@ function api<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 async function send<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
+  const { res, text } = await askOrbit(path, {
     ...init,
     headers: {
       ...(init?.headers ?? {}),
@@ -23,8 +24,7 @@ async function send<T>(path: string, init?: RequestInit): Promise<T> {
         ? { "Content-Type": "application/json" }
         : {}),
     },
-  });
-  const text = await res.text();
+  }, readLimitMs(path, init?.method ?? 'GET'));
   const body = text ? JSON.parse(text) : {};
   if (!res.ok) {
     // The endpoint's error bodies are structured; surface them verbatim.
@@ -199,7 +199,7 @@ export const consoleCall = <T>(tool: string, input: unknown = {}, opts?: { fresh
  * would make the downloaded file a second producer of the batch.
  */
 export async function consoleCallRaw(tool: string, input: unknown = {}): Promise<{ text: string; body: any }> {
-  const res = await fetch(`/api/console/${tool}`, {
+  const res = await callOrbit(`/api/console/${tool}`, {
     method: "POST",
     headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" },
     body: JSON.stringify(input ?? {}),
@@ -625,7 +625,7 @@ export const getGlobalMandate = () => api<GlobalMandateInfo>("/api/global-mandat
 export function deactivateGlobal(signature: string, signerAddress?: string) {
   const body: Record<string, string> = { signature };
   if (signerAddress) body.signer_address = signerAddress;
-  return fetch("/api/global-mandate/deactivate", {
+  return callOrbit("/api/global-mandate/deactivate", {
     method: "POST",
     headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -637,7 +637,7 @@ export function approve(id: string, signature: string, signerAddress?: string) {
   if (signerAddress) body.signer_address = signerAddress;
   // 4xx bodies are meaningful outcomes, not just failures — return the body
   // for BOTH ok and !ok so the UI can render "already_approved" etc.
-  return fetch(`/api/proposals/${id}/approve`, {
+  return callOrbit(`/api/proposals/${id}/approve`, {
     method: "POST",
     headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" },
     body: JSON.stringify(body),

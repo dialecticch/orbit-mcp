@@ -1,4 +1,5 @@
 // Before setup is done, Home leads with the three setup steps: one at a time, the next one highlighted.
+import {callOrbit} from '../transport';
 import {useEffect,useState,type ReactNode} from 'react';
 import {TOKEN} from '../api';
 import {fetchRail,parseScopedEnvelope,scopedRail,type Envelope} from '../wizard/envelope';
@@ -76,7 +77,7 @@ export function HomeSetupView({steps,onContinue,fund=null,onCheck=()=>{},screen=
 export async function readHomeRail(chain:string,scope:SafeScope|null,token:string,signal?:AbortSignal):Promise<Envelope> {
  if(!scope)return fetchRail(chain,token,signal);
  const values=new URLSearchParams({chain,setup_scope:JSON.stringify({expected_destination_chain_id:scope.chainId,destination_safe:scope.safe,expected_destination_safe:scope.address})});
- const res=await fetch(`/api/onboarding/rail?${values}`,{headers:{Authorization:`Bearer ${token}`},cache:'no-store',signal});
+ const res=await callOrbit(`/api/onboarding/rail?${values}`,{headers:{Authorization:`Bearer ${token}`},cache:'no-store',signal});
  if(!res.ok)throw new Error('rail unavailable');
  return scopedRail(parseScopedEnvelope(await res.json()));
 }

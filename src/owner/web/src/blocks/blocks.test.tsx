@@ -14,7 +14,7 @@ describe('token icons',()=>{
   expect(iconKey({symbol:'USDC',chain:8453,address:'0x1111111111111111111111111111111111111111'})).toBeNull();
   expect(iconKey({symbol:'USDC',chain:'hyperevm',address:'0xb88339CB7199b77E23DB6E890353E22632Ba630f'})).toBe('USDC');
   expect(iconKey({symbol:'WETH',chain:'base',address:'0x4200000000000000000000000000000000000006'})).toBe('ETH');
-  expect(iconKey({symbol:'PRIME',chain:'base',address:'0xfa980ced6895ac314e7de34ef1bfae90a5add21b'})).toBeNull();
+  expect(iconKey({symbol:'PRIME',chain:'base',address:'0x6666666666666666666666666666666666666666'})).toBeNull();
   expect(iconKey({symbol:'USDC'})).toBeNull();
  });
  it('use the network coin without an address, and the HyperEVM mark for HYPE and Hyperliquid',()=>{
@@ -26,7 +26,7 @@ describe('token icons',()=>{
  });
  it('fall back to letters, hidden from screen readers',()=>{
   expect(letters('wstETH')).toBe('ET');expect(letters('sUSDe')).toBe('US');expect(letters('NVDAc')).toBe('NV');expect(letters('kBTC')).toBe('BT');expect(letters('')).toBe('·');
-  const html=renderToStaticMarkup(<TokenIcon token={{symbol:'RLUSD',chain:'ethereum',address:'0x8292bb45bf1ee4d140127049757c2e0ff06317ed'}}/>);
+  const html=renderToStaticMarkup(<TokenIcon token={{symbol:'RLUSD',chain:'ethereum',address:'0x4444444444444444444444444444444444444444'}}/>);
   expect(html).toBe('<span class="b-tok md letters" aria-hidden="true">RL</span>');
   const img=renderToStaticMarkup(<TokenIcon token={{symbol:'HYPE',chain:'hyperevm'}} size="sm"/>);
   expect(img).toContain('class="b-tok sm" aria-hidden="true"');expect(img).toContain('alt=""');expect(img).toContain('src="data:image/svg+xml,');
@@ -120,7 +120,7 @@ const ROWS:Holding[]=[
  {id:'USDC',symbol:'USDC',token:{symbol:'USDC',chain:'base',address:'0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'},type:'dollars',quantity:'3,100',position:'In 3 places',network:'Base, HyperEVM',value:3100,
   places:[{key:'1',protocol:'Morpho',position:'Lent out',network:'HyperEVM',quantity:'1,240',value:1240},{key:'2',position:'In your wallet',network:'Base',quantity:'1,860',value:1860}]},
  {id:'BTC-Long',symbol:'BTC',token:{symbol:'BTC',chain:'hyperliquid'},type:'perps',side:'Long',protocol:'Hyperliquid',position:'Perp at 3×',network:'Hyperliquid',value:600,extra:'Size $1,800 · Margin $600'},
- {id:'AERO',symbol:'AERO',token:{symbol:'AERO',chain:'base',address:'0x940181a94a35a4569e4529a3cdfb74e38fd98631'},type:'crypto',position:'In your wallet',network:'Base',value:null,note:'There’s no price for this just now, so it isn’t in the total.'},
+ {id:'AERO',symbol:'AERO',token:{symbol:'AERO',chain:'base',address:'0x5555555555555555555555555555555555555555'},type:'crypto',position:'In your wallet',network:'Base',value:null,note:'There’s no price for this just now, so it isn’t in the total.'},
  {id:'WETH',symbol:'WETH',token:{symbol:'WETH',chain:'base',address:'0x4200000000000000000000000000000000000006'},type:'crypto',position:'In your wallet',network:'Base',value:900,approx:true},
 ];
 

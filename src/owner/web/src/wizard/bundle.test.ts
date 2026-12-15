@@ -121,8 +121,33 @@ describe("no real address is anywhere in the wizard's sources or bundle", () => 
   // recipient or wallet default. Limit the exception to its implementation
   // and the exact regression files; all other source addresses stay gated.
   const PROTOCOL_ADDRESSES = new Map([
-    ['0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', new Set(['console/subscriptionPayment.ts','console/subscriptionPayment.test.ts'])],
+    ['0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', new Set(['console/subscriptionPayment.ts','console/subscriptionPayment.test.ts',
+      // The spelling check needs one real mixed-case address.
+      'blocks/rules/rules.test.ts'])],
   ]);
+  // Public token contracts, only for picking a token's picture (by contract, never by name). Each is listed here one by
+  // one and allowed only in the picture table and its tests; none is ever a recipient or a default.
+  const PICTURE_FILES = ['blocks/tokenIcons.tsx', 'blocks/blocks.test.tsx', 'blocks/blocks2.test.tsx'];
+  for (const token of [
+    '0x0b2c639c533813f4aa9d7837caf62653d097ff85',
+    '0x2260fac5e5542a773aa44fbcfedf7c193bc2c599',
+    '0x2ae3f1ec7f1f5012cfeab0185bfc7aa3cf0dec22',
+    '0x40d16fc0246ad3160ccc09b8d0d3a2cd28ae6c2f',
+    '0x4200000000000000000000000000000000000006',
+    '0x45804880de22913dafe09f4980848ece6ecbaf78',
+    '0x4c9edd5852cd905f086c759e8383e09bff1e68b3',
+    '0x50c5725949a6f0c72e6c4a641f24049a917db0cb',
+    '0x68749665ff8d2d112fa859aa293f07a622782f38',
+    '0x6b175474e89094c44da98b954eedeac495271d0f',
+    '0x6c3ea9036406852006290770bedfcaba0e23a0e8',
+    '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',
+    '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48',
+    '0xb88339cb7199b77e23db6e890353e22632ba630f',
+    '0xbe9895146f7af43049ca1c1ae358b0541ea49704',
+    '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2',
+    '0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf',
+    '0xdac17f958d2ee523a2206206994597c13d831ec7',
+  ]) PROTOCOL_ADDRESSES.set(token, new Set([...(PROTOCOL_ADDRESSES.get(token) ?? []), ...PICTURE_FILES]));
   it("every source address is a canonical dummy or explicitly scoped protocol constant", () => {
     const foreign = [...found.entries()]
       .filter(([a, where]) => !CANONICAL.has(a.toLowerCase()) && !CANONICAL.has(a) && !where.every(file => PROTOCOL_ADDRESSES.get(a.toLowerCase())?.has(file)))

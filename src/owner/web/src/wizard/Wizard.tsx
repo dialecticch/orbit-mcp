@@ -1,3 +1,4 @@
+import {callOrbit} from '../transport';
 import { formatEther } from "viem";
 import { PhaseSteps } from "./Stepper";
 import {Address} from './Address';
@@ -673,7 +674,7 @@ export function LiveWizard({
         if(integration?.readLastRun){const result=await integration.readLastRun();
           // An answer for another network says nothing about this one: no last run here.
           if(alive){setLastRun(result.chain===chain&&result.exists?result:null);setLastRunReadFor(lastRunScope);}return;}
-        const response = await fetch(`/api/onboarding/last-run?chain=${encodeURIComponent(chain)}`, { headers: { Authorization: `Bearer ${token}` } });
+        const response = await callOrbit(`/api/onboarding/last-run?chain=${encodeURIComponent(chain)}`, { headers: { Authorization: `Bearer ${token}` } });
         if (!response.ok) { if (alive) setLastRunFailedFor(lastRunScope); return; }
         const result = await response.json();
         if (alive && result.chain === chain) { setLastRun(result.exists ? result : null); setLastRunReadFor(lastRunScope); }
@@ -755,7 +756,7 @@ export function LiveWizard({
       const [fresh, log] = await Promise.all([
         integration?.readRail ? integration.readRail(controller.signal) : fetchRail(chain, token, controller.signal),
         integration?.readLastRun ? integration.readLastRun(controller.signal)
-          : fetch(`/api/onboarding/last-run?chain=${encodeURIComponent(chain)}`, { signal: controller.signal, headers: { Authorization: `Bearer ${token}` } })
+          : callOrbit(`/api/onboarding/last-run?chain=${encodeURIComponent(chain)}`, { signal: controller.signal, headers: { Authorization: `Bearer ${token}` } })
             .then(r => { if (!r.ok) throw new Error("unverified"); return r.json(); }),
       ]);
       if (!scopeIsCurrent()) return;
@@ -842,7 +843,7 @@ export function LiveWizard({
       const [fresh, status, response] = await Promise.all([
         integration?.readRail ? integration.readRail(controller.signal) : fetchRail(chain, token, controller.signal),
         readSetupStatus(chain, token, controller.signal,integration?.scope,integration?.sourceSafe),
-        integration?.readLastRun ? integration.readLastRun(controller.signal).then(body=>({ok:true,json:async()=>body})) : fetch(`/api/onboarding/last-run?chain=${encodeURIComponent(chain)}`, {
+        integration?.readLastRun ? integration.readLastRun(controller.signal).then(body=>({ok:true,json:async()=>body})) : callOrbit(`/api/onboarding/last-run?chain=${encodeURIComponent(chain)}`, {
           signal: controller.signal, headers: { Authorization: `Bearer ${token}` },
         }),
       ]);

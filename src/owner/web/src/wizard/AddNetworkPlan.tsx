@@ -2,6 +2,7 @@
 // click approves the plan shown (a page click is the owner's approval of a plan) and is the go-ahead to start: the new wallet is
 // then created without a second click (see LiveWizard). A short agent wallet falls back to the funding screen for the new
 // network, which asks for the gas. Nothing here ever dead-ends.
+import {callOrbit} from '../transport';
 import {useEffect,useRef,useState} from 'react';
 import {formatEther} from 'viem';
 import {BASE_GAS_TOP_UP_CONFIRM,TOKEN,consoleCall,refusalData,type AddNetworkGasCheck,type BaseGasTopUpStatus,type SetupApprovalQuestion} from '../api';
@@ -148,7 +149,7 @@ function GasFromOrbitWallet({chain,name,onGo,onGoAhead}:{chain:string;name:strin
  const send=async(c:AddNetworkGasCheck)=>{
   setBusy(true);setLine(null);
   try{
-   const r=await fetch(BASE_GAS_TOP_UP_CONFIRM,{method:'POST',cache:'no-store',headers:{Authorization:`Bearer ${TOKEN}`,'Content-Type':'application/json'},body:JSON.stringify({revision:c.revision,amount_wei:c.gas_top_up!.total_wei})});
+   const r=await callOrbit(BASE_GAS_TOP_UP_CONFIRM,{method:'POST',cache:'no-store',headers:{Authorization:`Bearer ${TOKEN}`,'Content-Type':'application/json'},body:JSON.stringify({revision:c.revision,amount_wei:c.gas_top_up!.total_wei})});
    const body=await r.json().catch(()=>({})) as {error?:string;data?:{code?:string}};
    if(!r.ok){
     const code=body.data?.code;

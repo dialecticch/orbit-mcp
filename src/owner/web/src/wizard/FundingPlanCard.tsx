@@ -5,6 +5,7 @@
 // digest) and goes to the owner route, never to the agent. After it, Orbit
 // carries the plan out step by step; anything above what was approved stops
 // it and a new plan is shown.
+import {callOrbit} from '../transport';
 import {useEffect,useState} from 'react';
 import {consoleCall,refusalData,type SetupApprovalQuestion} from '../api';
 import {SetupApprovalOne,askSetupApprovalQuestion,usableQuestion} from './SetupApprovalOne';
@@ -38,7 +39,7 @@ export function lineStateWords(s:FundingPlanLine['state']):string|null {
 
 export async function postApproval(digest:string):Promise<FundingPlan> {
  const {TOKEN}=await import('../api');
- const res=await fetch(FUNDING_PLAN_APPROVE,{method:'POST',cache:'no-store',
+ const res=await callOrbit(FUNDING_PLAN_APPROVE,{method:'POST',cache:'no-store',
   headers:{Authorization:`Bearer ${TOKEN}`,'Content-Type':'application/json'},body:JSON.stringify({digest})});
  const body=await res.json().catch(()=>({}));
  if(!res.ok)throw new Error(typeof body?.error==='string'?body.error:'');

@@ -1,3 +1,4 @@
+import {callOrbit} from '../transport';
 import type {SafeScope} from '../console/ownerNavigation';
 import {statusMatchesScope} from './setupIntegration';
 import { useEffect, useRef, useState } from "react";
@@ -7,7 +8,7 @@ import type { OnboardingStatus } from "../api";
 import { holdUnreadFacts, nextPollMs } from "./holdUnread";
 
 export async function readSetupStatus(chain: string, token: string, signal: AbortSignal, exactScope?:SafeScope, sourceSafe?: string): Promise<OnboardingStatus> {
-  const response = await fetch("/api/console/get_onboarding_status", {
+  const response = await callOrbit("/api/console/get_onboarding_status", {
     method: "POST", signal,
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
     body: JSON.stringify(statusArgs(chain, exactScope, sourceSafe)),
