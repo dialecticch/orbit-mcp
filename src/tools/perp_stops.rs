@@ -1,0 +1,1042 @@
+//! A stop-loss given with a perp order, placed by Orbit after the order fills.
+//!
+//! The stop is part of `prepare_perp_order`'s preview. That preview is recorded, and its hash is
+//! what the confirm (the `execute_action` of the same call) binds to. Before the entry is sent,
+//! Orbit writes an intent that holds references only (intent id, the preview's hash and id, the
+//! entry's client order id, the Safe, when). Every pass re-derives everything else from the
+//! recorded preview and checks its hash; on any mismatch it places nothing and says so.
+//!
+//! Placing goes through the protective path's three layers: a [`ProtectiveOrder`] whose side and
+//! size come from the position read in the same pass, the scope check before signing, and the
+//! exchange's reduce-only. Here it only ever ADDS a stop: it never cancels, replaces or loosens
+//! one. A stop on the profit side (a long's at or above its average entry, a short's at or below)
+//! is refused, at the preview and again at placing. A trigger the price already passed is still
+//! placed: that is what a stop is for.
+//!
+//! The entry path itself can't carry the stop: the Safe sends its order through CoreWriter's
+//! limit-order action, which has no grouping and no trigger fields (`CoreLimitOrder`), so an entry
+//! with an attached stop child can't be expressed there. A filled entry gets its stop from the
+//! confirming call (a market entry, after a bounded wait) or from the next pass of an acting Orbit.
+//!
+//! No duplicates after a crash: the stop's client order id comes from the intent id, and every
+//! pass reads the open orders before placing. Success is the order read back, never an HTTP 200.
+use super::protective_orders::{
+    Authority, OpenRow, Refusal, Venue, dex_of_coin, registration, stop_slippage,
+};
+use crate::hl_exchange::{
+    PositionToGuard, ProtectiveAction, ProtectiveGrouping, ProtectiveOrder, WireDecimal,
+    cloid_text, decimal_text, to_price_grid,
+};
+use crate::packages::ProtectiveKind;
+use alloy::primitives::{Address, B256, keccak256};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+/// The stop as the person or agent gave it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StopAsk {
+    /// A trigger price, on the market's price grid.
+    Price(WireDecimal),
+    /// A distance from the fill price (the position's average entry), in basis points.
+    Percent(u32),
+}
+
+/// A percentage as typed ("5", "2.5", "0.25") in basis points; `None` unless it is above 0 and
+/// below 100 with at most two decimals.
+pub(crate) fn percent_bps(text: &str) -> Option<u32> {
+    let t = text.trim().trim_end_matches('%').trim();
+    let (whole, frac) = t.split_once('.').unwrap_or((t, ""));
+    if whole.is_empty()
+        || frac.len() > 2
+        || !whole
+            .bytes()
+            .chain(frac.bytes())
+            .all(|b| b.is_ascii_digit())
+        || whole.len() > 2
+    {
+        return None;
+    }
+    let bps = whole.parse::<u32>().ok()? * 100 + format!("{frac:0<2}").parse::<u32>().ok()?;
+    (bps > 0 && bps < 10_000).then_some(bps)
+}
+
+/// What the confirm binds to. Recorded at the preview; the pass reads only this, checked by hash.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StopPreview {
+    pub safe: Address,
+    pub chain_id: u64,
+    pub coin: String,
+    pub asset: u32,
+    pub sz_decimals: u32,
+    pub entry_is_buy: bool,
+    /// The entry's client order id, `0x` and 32 hex digits.
+    pub entry_cloid: String,
+    /// The entry's time in force: `gtc`, `ioc` or `alo`.
+    pub entry_tif: String,
+    /// keccak256 of the entry's exact `call` JSON.
+    pub entry_call_hash: B256,
+    pub stop_price: Option<String>,
+    pub stop_percent_bps: Option<u32>,
+    /// A position on this coin already existed at the preview: the stop covers all of it.
+    pub whole_position: bool,
+    pub created_at_ms: u64,
+}
+
+impl StopPreview {
+    pub fn ask(&self) -> Option<StopAsk> {
+        match (&self.stop_price, self.stop_percent_bps) {
+            (Some(p), None) => WireDecimal::parse(p).ok().map(StopAsk::Price),
+            (None, Some(bps)) if bps > 0 && bps < 10_000 => Some(StopAsk::Percent(bps)),
+            _ => None,
+        }
+    }
+    /// The hash the confirm binds to: every field, in a fixed order.
+    pub fn confirm_hash(&self) -> B256 {
+        keccak256(serde_json::to_vec(self).unwrap_or_default())
+    }
+    /// The preview's id: its moment and the start of its hash.
+    pub fn preview_id(&self) -> String {
+        let h = self.confirm_hash();
+        format!(
+            "{}-{}",
+            self.created_at_ms,
+            alloy::hex::encode(&h.as_slice()[..8])
+        )
+    }
+}
+
+/// The hash of an entry `call`, the key a pending stop preview is found by at the confirm.
+pub(crate) fn call_hash(call: &Value) -> B256 {
+    keccak256(serde_json::to_vec(call).unwrap_or_default())
+}
+
+/// The intent: references only. Nothing in it is a value the stop is built from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Intent {
+    pub intent_id: String,
+    pub confirm_hash: B256,
+    pub preview_id: String,
+    pub entry_cloid: String,
+    pub safe: Address,
+    pub created_at_ms: u64,
+    /// Where it stands: `waiting` | `refused` | `stale`. Placed and dropped intents are removed.
+    #[serde(default = "waiting")]
+    pub state: String,
+    /// The last reason code, for the status and Needs you.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+fn waiting() -> String {
+    "waiting".into()
+}
+
+/// The stop's client order id: from the intent id, so a pass after a crash finds the stop it sent.
+pub(crate) fn stop_cloid(intent_id: &str) -> u128 {
+    let h = keccak256(format!("orbit-perp-stop:{intent_id}").as_bytes());
+    u128::from_be_bytes(h.as_slice()[..16].try_into().expect("16 bytes"))
+}
+
+// ── records ─────────────────────────────────────────────────────────────────
+
+fn dir(state: &Path, safe: Address) -> PathBuf {
+    state.join("perp-stops").join(format!("{safe:x}"))
+}
+fn pending_path(state: &Path, safe: Address, call: B256) -> PathBuf {
+    dir(state, safe)
+        .join("pending")
+        .join(format!("{}.json", alloy::hex::encode(call)))
+}
+fn confirmed_path(state: &Path, safe: Address, preview_id: &str) -> PathBuf {
+    dir(state, safe)
+        .join("confirmed")
+        .join(format!("{preview_id}.json"))
+}
+fn intent_path(state: &Path, safe: Address, intent_id: &str) -> PathBuf {
+    dir(state, safe)
+        .join("intents")
+        .join(format!("{intent_id}.json"))
+}
+
+/// Write through a temporary file in the same folder, a rename and a folder sync: a reader sees
+/// the old file or the new one, never half of one, and it survives a power loss.
+pub(crate) fn put_atomic(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("no folder"))?;
+    std::fs::create_dir_all(parent)?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    staged.write_all(body)?;
+    staged.as_file().sync_all()?;
+    staged.persist(path).map_err(|e| e.error)?;
+    #[cfg(unix)]
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+/// Record a stop preview for this entry call (the latest preview of a call wins).
+pub(crate) fn save_pending(
+    state: &Path,
+    call: &Value,
+    preview: &StopPreview,
+) -> std::io::Result<()> {
+    put_atomic(
+        &pending_path(state, preview.safe, call_hash(call)),
+        &serde_json::to_vec_pretty(preview).map_err(std::io::Error::other)?,
+    )
+}
+
+/// A preview of the same call without a stop takes the earlier stop away.
+pub(crate) fn forget_pending(state: &Path, safe: Address, call: &Value) {
+    let _ = std::fs::remove_file(pending_path(state, safe, call_hash(call)));
+}
+
+/// At the confirm, before the entry is sent: if this call was previewed with a stop, move that
+/// preview to the confirmed records and write the intent. `Ok(None)` when there is no stop.
+/// An error means no intent could be written, and then the entry must not be sent.
+pub(crate) fn confirm(
+    state: &Path,
+    safe: Address,
+    call: &Value,
+    now_ms: u64,
+) -> std::io::Result<Option<Intent>> {
+    let pending = pending_path(state, safe, call_hash(call));
+    let Ok(bytes) = std::fs::read(&pending) else {
+        return Ok(None);
+    };
+    let preview: StopPreview = serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+    if preview.safe != safe || preview.entry_call_hash != call_hash(call) {
+        return Err(std::io::Error::other(
+            "stop preview does not match this call",
+        ));
+    }
+    let preview_id = preview.preview_id();
+    put_atomic(&confirmed_path(state, safe, &preview_id), &bytes)?;
+    let intent = Intent {
+        intent_id: format!("{now_ms}-{}", &preview_id[preview_id.len() - 16..]),
+        confirm_hash: preview.confirm_hash(),
+        preview_id,
+        entry_cloid: preview.entry_cloid.clone(),
+        safe,
+        created_at_ms: now_ms,
+        state: waiting(),
+        reason: None,
+    };
+    save_intent(state, &intent)?;
+    let _ = std::fs::remove_file(pending);
+    Ok(Some(intent))
+}
+
+pub(crate) fn save_intent(state: &Path, intent: &Intent) -> std::io::Result<()> {
+    put_atomic(
+        &intent_path(state, intent.safe, &intent.intent_id),
+        &serde_json::to_vec_pretty(intent).map_err(std::io::Error::other)?,
+    )
+}
+
+/// Remove an intent and its confirmed preview: its stop is placed, or its entry never filled.
+pub(crate) fn close_intent(state: &Path, intent: &Intent) {
+    let _ = std::fs::remove_file(intent_path(state, intent.safe, &intent.intent_id));
+    let _ = std::fs::remove_file(confirmed_path(state, intent.safe, &intent.preview_id));
+}
+
+/// Every intent recorded for this Safe. A file that can't be read is listed as refused with
+/// its file name as the id, never skipped.
+pub(crate) fn intents(state: &Path, safe: Address) -> Vec<Intent> {
+    let Ok(entries) = std::fs::read_dir(dir(state, safe).join("intents")) else {
+        return vec![];
+    };
+    let mut out: Vec<Intent> = entries
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .map(|e| {
+            let path = e.path();
+            std::fs::read(&path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Intent>(&b).ok())
+                .filter(|i| i.safe == safe)
+                .unwrap_or_else(|| Intent {
+                    intent_id: path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    confirm_hash: B256::ZERO,
+                    preview_id: String::new(),
+                    entry_cloid: String::new(),
+                    safe,
+                    created_at_ms: 0,
+                    state: "refused".into(),
+                    reason: Some("intent_unreadable".into()),
+                })
+        })
+        .collect();
+    out.sort_by(|a, b| a.intent_id.cmp(&b.intent_id));
+    out
+}
+
+/// The confirmed preview an intent names, only when its hash is the intent's.
+pub(crate) fn checked_preview(state: &Path, intent: &Intent) -> Option<StopPreview> {
+    let bytes = std::fs::read(confirmed_path(state, intent.safe, &intent.preview_id)).ok()?;
+    let preview: StopPreview = serde_json::from_slice(&bytes).ok()?;
+    (preview.confirm_hash() == intent.confirm_hash
+        && preview.preview_id() == intent.preview_id
+        && preview.safe == intent.safe
+        && preview.entry_cloid == intent.entry_cloid)
+        .then_some(preview)
+}
+
+// ── the stop's price ────────────────────────────────────────────────────────
+
+/// The trigger for a percentage from the average entry, rounded onto the price grid toward the
+/// entry (never further away than asked).
+pub(crate) fn trigger_from_percent(
+    entry_px: &WireDecimal,
+    bps: u32,
+    long: bool,
+    sz_decimals: u32,
+) -> Option<WireDecimal> {
+    let (m, scale) = entry_px.parts();
+    let factor = if long {
+        10_000u128.checked_sub(u128::from(bps))?
+    } else {
+        10_000 + u128::from(bps)
+    };
+    let (num, sc) = to_price_grid(m.checked_mul(factor)?, scale + 4, sz_decimals, long);
+    if num == 0 {
+        return None;
+    }
+    WireDecimal::parse(&decimal_text(num, sc)).ok()
+}
+
+/// A stop is on the loss side: a long's below the reference price, a short's above.
+pub(crate) fn loss_side(trigger: &WireDecimal, reference: &WireDecimal, long: bool) -> bool {
+    let order = trigger.value_cmp(reference);
+    if long { order.is_lt() } else { order.is_gt() }
+}
+
+// ── at the preview ──────────────────────────────────────────────────────────
+
+/// The stop asked with an order, read and checked at the preview. `Ok(None)`: none asked.
+pub(crate) fn read_ask(
+    price: Option<&str>,
+    percent: Option<&str>,
+) -> Result<Option<StopAsk>, Refusal> {
+    match (price.map(str::trim), percent.map(str::trim)) {
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => Err(preview_refusal(
+            "stop_twice",
+            "Give the stop-loss as a price or as a percentage, not both. Nothing was prepared."
+                .into(),
+        )),
+        (Some(p), None) => WireDecimal::parse(p)
+            .map(|p| Some(StopAsk::Price(p)))
+            .map_err(|why| preview_refusal("bad_stop_price", why)),
+        (None, Some(t)) => percent_bps(t)
+            .map(|b| Some(StopAsk::Percent(b)))
+            .ok_or_else(|| {
+                preview_refusal(
+                    "bad_stop_percent",
+                    "The stop-loss percentage must be above 0 and below 100, with at most two decimals, like 5 or 2.5. Nothing was prepared.".into(),
+                )
+            }),
+    }
+}
+
+/// The checks at the preview: the order opens or adds, a price is on the grid and on the loss side
+/// of `reference` (the order's limit price, or the mark for a market order), and a position held
+/// the other way refuses. `Ok(true)`: a position on this side already exists, so the stop covers
+/// all of it.
+pub(crate) fn check_at_preview(
+    ask: &StopAsk,
+    is_buy: bool,
+    reduce_only: bool,
+    reference: &WireDecimal,
+    sz_decimals: u32,
+    existing: Option<&str>,
+    coin: &str,
+) -> Result<bool, Refusal> {
+    if reduce_only {
+        return Err(preview_refusal(
+            "stop_with_reduce",
+            "A stop-loss given with an order is for an order that opens or adds to a position; this one only reduces it. Nothing was prepared.".into(),
+        ));
+    }
+    if let StopAsk::Price(p) = ask {
+        let (m, sc) = p.parts();
+        if to_price_grid(m, sc, sz_decimals, false) != (m, sc) {
+            return Err(preview_refusal(
+                "bad_stop_price",
+                format!(
+                    "Hyperliquid accepts at most five significant figures and {} decimals for {coin} prices, so {} can't be used for the stop-loss. Choose a nearby price. Nothing was prepared.",
+                    6u32.saturating_sub(sz_decimals),
+                    p.as_str()
+                ),
+            ));
+        }
+        if !loss_side(p, reference, is_buy) {
+            return Err(preview_refusal(
+                "stop_on_profit_side",
+                format!(
+                    "A stop-loss for a {} must be {} the order's price ({}); {} isn't. Nothing was prepared.",
+                    if is_buy { "buy" } else { "sell" },
+                    if is_buy { "below" } else { "above" },
+                    reference.dollars(),
+                    p.dollars()
+                ),
+            ));
+        }
+    }
+    match existing {
+        None => Ok(false),
+        Some(signed) if signed.starts_with('-') != is_buy => Ok(true),
+        Some(_) => Err(preview_refusal(
+            "stop_other_side",
+            format!(
+                "You hold a {coin} position the other way, so Orbit can't place a stop-loss with this order. Nothing was prepared."
+            ),
+        )),
+    }
+}
+
+/// The preview's lines about the stop.
+pub(crate) fn preview_words(
+    ask: &StopAsk,
+    is_buy: bool,
+    whole: bool,
+    coin: &str,
+    resting: bool,
+) -> String {
+    let mut parts = vec![match ask {
+        StopAsk::Price(p) => format!(
+            "Stop-loss: once this order fills, Orbit places a stop-loss at {}.",
+            p.dollars()
+        ),
+        StopAsk::Percent(bps) => format!(
+            "Stop-loss: once this order fills, Orbit places a stop-loss {} {} your average entry price.",
+            super::protective_orders::percent(*bps),
+            if is_buy { "below" } else { "above" }
+        ),
+    }];
+    if whole {
+        parts.push(format!(
+            "It is a stop for your whole {coin} position, including what you already hold."
+        ));
+    }
+    parts.push("It can only close the position. Orbit adds it and never changes or removes a stop you already have.".into());
+    if resting {
+        parts.push("Orbit places the stop after your order fills. If Orbit isn't running then, the stop waits until it runs.".into());
+    }
+    parts.join(" ")
+}
+
+// ── the reads a pass needs beyond the protective ones ───────────────────────
+
+/// One entry order as `orderStatus` reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EntryStatus {
+    pub coin: String,
+    pub is_buy: bool,
+    /// `open`, `filled`, `canceled`, `triggered`, `rejected`, ... as the exchange says.
+    pub status: String,
+    /// Some of it filled (`origSz` above `sz`, or `filled`).
+    pub filled_some: bool,
+    /// When the exchange received it (ms).
+    pub timestamp_ms: u64,
+}
+
+/// `orderStatus` for a client order id. `Ok(None)`: Hyperliquid doesn't know it.
+pub(crate) fn parse_entry_status(body: &Value) -> Result<Option<EntryStatus>, &'static str> {
+    match body["status"].as_str() {
+        Some("unknownOid") => return Ok(None),
+        Some("order") => {}
+        _ => return Err("entry_unreadable"),
+    }
+    let order = &body["order"]["order"];
+    let status = body["order"]["status"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 64)
+        .ok_or("entry_unreadable")?;
+    let coin = order["coin"].as_str().ok_or("entry_unreadable")?;
+    let is_buy = match order["side"].as_str() {
+        Some("B") => true,
+        Some("A") => false,
+        _ => return Err("entry_unreadable"),
+    };
+    let (Some(sz), Some(orig)) = (
+        order["sz"].as_str().and_then(amount),
+        order["origSz"].as_str().and_then(amount),
+    ) else {
+        return Err("entry_unreadable");
+    };
+    let timestamp_ms = order["timestamp"].as_u64().ok_or("entry_unreadable")?;
+    Ok(Some(EntryStatus {
+        coin: coin.to_owned(),
+        is_buy,
+        status: status.to_owned(),
+        filled_some: status == "filled" || orig > sz,
+        timestamp_ms,
+    }))
+}
+
+/// A non-negative decimal size at a fixed 18-place scale, for comparing exactly.
+fn amount(text: &str) -> Option<u128> {
+    let (whole, frac) = text.split_once('.').unwrap_or((text, ""));
+    if whole.is_empty()
+        || frac.len() > 18
+        || whole.len() > 18
+        || !whole
+            .bytes()
+            .chain(frac.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let whole: u128 = whole.parse().ok()?;
+    let frac: u128 = format!("{frac:0<18}").parse().ok()?;
+    whole.checked_mul(10u128.pow(18))?.checked_add(frac)
+}
+
+pub(crate) trait FillReads {
+    /// `orderStatus` by client order id.
+    async fn entry(&self, cloid: &str) -> Result<Option<EntryStatus>, &'static str>;
+    /// The signed size and average entry price on `coin`, from one read; `None` when flat.
+    async fn position_with_entry(
+        &self,
+        coin: &str,
+    ) -> Result<Option<(String, WireDecimal)>, &'static str>;
+}
+
+impl FillReads for super::protective_orders::HttpVenue {
+    async fn entry(&self, cloid: &str) -> Result<Option<EntryStatus>, &'static str> {
+        let body = super::protective_orders::info_post(
+            serde_json::json!({"type": "orderStatus", "user": format!("{:#x}", self.safe), "oid": cloid}),
+        )
+        .await?;
+        parse_entry_status(&body)
+    }
+    async fn position_with_entry(
+        &self,
+        coin: &str,
+    ) -> Result<Option<(String, WireDecimal)>, &'static str> {
+        let body = super::protective_orders::info_post(serde_json::json!({
+            "type": "clearinghouseState",
+            "user": format!("{:#x}", self.safe),
+            "dex": dex_of_coin(coin),
+        }))
+        .await?;
+        parse_position_with_entry(&body, coin)
+    }
+}
+
+/// The strict position read (`protective_orders::parse_position`), plus that row's `entryPx`.
+pub(crate) fn parse_position_with_entry(
+    body: &Value,
+    coin: &str,
+) -> Result<Option<(String, WireDecimal)>, &'static str> {
+    let Some(signed) = super::protective_orders::parse_position(body, coin)? else {
+        return Ok(None);
+    };
+    let row = body["assetPositions"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["position"]["coin"] == coin))
+        .ok_or("position_unreadable")?;
+    let entry = row["position"]["entryPx"]
+        .as_str()
+        .and_then(|t| WireDecimal::parse(t).ok())
+        .ok_or("position_unreadable")?;
+    Ok(Some((signed, entry)))
+}
+
+// ── one pass over one intent ────────────────────────────────────────────────
+
+/// What one pass did for one intent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// The stop is on the book (placed now, or found from an earlier pass). `crossed`: the price
+    /// was already past the trigger, so it fires at once.
+    Placed { oid: u64, crossed: bool },
+    /// Nothing to do yet; the intent stays. The reason code says why.
+    Waiting(&'static str),
+    /// The entry never filled (cancelled, rejected, or never arrived): nothing to place.
+    Dropped,
+    /// The position is gone or turned the other way: nothing placed.
+    Stale(&'static str),
+    /// The records don't agree with each other, or the stop would be on the profit side: nothing
+    /// placed, and Needs you says so.
+    Refused(&'static str),
+    /// Sent, but not read back: the next pass looks for it by its client order id.
+    Unconfirmed,
+}
+
+/// The order's lifetime starts when its intent is written; an id Hyperliquid doesn't know after
+/// the CoreWriter processing delay never arrived.
+fn never_arrived(intent: &Intent, now_ms: u64) -> bool {
+    now_ms.saturating_sub(intent.created_at_ms)
+        > (super::perp_order::CORE_PROCESSING_DELAY_S as u64) * 1000
+}
+
+/// One pass for one intent: read the entry, read the position, and add the stop. Never cancels.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn pass_one<V: Venue + FillReads>(
+    venue: &V,
+    auth: &Authority<'_>,
+    intent: &Intent,
+    preview: Option<&StopPreview>,
+    signer: &(dyn alloy::signers::Signer + Send + Sync),
+    nonces: &crate::hl_agent::Nonces,
+) -> Step {
+    // The records first: the preview must be the confirmed one, by hash.
+    let Some(preview) = preview else {
+        return Step::Refused("preview_mismatch");
+    };
+    if preview.safe != auth.account || preview.chain_id != auth.chain_id {
+        return Step::Refused("preview_mismatch");
+    }
+    let Some(ask) = preview.ask() else {
+        return Step::Refused("preview_mismatch");
+    };
+    let now = (auth.now)();
+    // The entry, by its client order id. An order with that id from before this intent is an
+    // earlier use of the same slot, not this entry.
+    let entry = match venue.entry(&intent.entry_cloid).await {
+        Ok(e) => e.filter(|e| e.timestamp_ms >= intent.created_at_ms),
+        Err(_) => return Step::Waiting("busy"),
+    };
+    let Some(entry) = entry else {
+        return if never_arrived(intent, now) {
+            Step::Dropped
+        } else {
+            Step::Waiting("entry_not_seen_yet")
+        };
+    };
+    if entry.coin != preview.coin || entry.is_buy != preview.entry_is_buy {
+        return Step::Refused("entry_mismatch");
+    }
+    if !entry.filled_some {
+        return if entry.status == "open" {
+            Step::Waiting("entry_open")
+        } else {
+            Step::Dropped
+        };
+    }
+    // The stop already on the book from an earlier pass: found by its client order id.
+    let cloid = stop_cloid(&intent.intent_id);
+    let book = match venue.open_orders(dex_of_coin(&preview.coin)).await {
+        Ok(b) => b,
+        Err(_) => return Step::Waiting("busy"),
+    };
+    if let Some(row) = ours(&book, cloid) {
+        return Step::Placed {
+            oid: row.oid,
+            crossed: false,
+        };
+    }
+    // Local gates: the owner's stop switch and the check for orders Orbit didn't send hold it;
+    // the pause doesn't (it is a close).
+    if let Err(r) = (auth.gates)() {
+        return Step::Waiting(r.state);
+    }
+    let declared = match &auth.declared {
+        Ok(Some(d)) if d.allows(ProtectiveKind::StopLoss) => d,
+        Ok(_) => return Step::Waiting("needs_package"),
+        Err(_) => return Step::Waiting("packages_unreadable"),
+    };
+    let Some(grouping) = ProtectiveGrouping::from_declared(&declared.grouping) else {
+        return Step::Waiting("package_conflict");
+    };
+    if !auth.covered_assets.contains(&preview.asset) {
+        return Step::Waiting("market_not_covered");
+    }
+    if registration(venue, auth).await.is_err() {
+        return Step::Waiting("signer_not_registered");
+    }
+    // THE ONLY SOURCE OF SIDE AND SIZE, read now.
+    let (signed, entry_px) = match venue.position_with_entry(&preview.coin).await {
+        Ok(Some(p)) => p,
+        Ok(None) => return Step::Stale("no_position"),
+        Err(_) => return Step::Waiting("busy"),
+    };
+    let Ok(position) =
+        PositionToGuard::from_signed_size(preview.asset, &signed, preview.sz_decimals)
+    else {
+        return Step::Waiting("position_unreadable");
+    };
+    let long = position.is_long();
+    if long != preview.entry_is_buy {
+        return Step::Stale("position_turned");
+    }
+    let trigger = match ask {
+        StopAsk::Price(p) => p,
+        StopAsk::Percent(bps) => {
+            match trigger_from_percent(&entry_px, bps, long, preview.sz_decimals) {
+                Some(t) => t,
+                None => return Step::Refused("no_usable_price"),
+            }
+        }
+    };
+    if !loss_side(&trigger, &entry_px, long) {
+        return Step::Refused("profit_side");
+    }
+    let slippage = stop_slippage(
+        None,
+        auth.owner_stop_slippage_bps
+            .filter(|b| super::protective_orders::readable_slippage(*b).is_ok()),
+        declared
+            .market_slippage_bps
+            .filter(|_| auth.listed_assets.contains(&preview.asset)),
+        declared
+            .unlisted_market_slippage_bps
+            .filter(|_| !auth.listed_assets.contains(&preview.asset)),
+    );
+    let order = match ProtectiveOrder::guarding(
+        &position,
+        ProtectiveKind::StopLoss,
+        trigger.clone(),
+        slippage.map(|s| s.bps),
+    ) {
+        Ok(o) => o.with_cloid(cloid),
+        Err(_) => return Step::Refused("no_usable_price"),
+    };
+    let action = ProtectiveAction::Place {
+        orders: vec![order],
+        grouping,
+    };
+    let Ok(signed_action) = crate::hl_agent::sign_protective_action(
+        &action,
+        &crate::hl_agent::JustRead::default(),
+        signer,
+        nonces,
+        (auth.now)(),
+    )
+    .await
+    else {
+        return Step::Waiting("not_signed");
+    };
+    // Immediately before the send: the local gates again, and the mark (a crossed trigger is
+    // still placed; the status says it fired at once).
+    if let Err(r) = (auth.gates)() {
+        return Step::Waiting(r.state);
+    }
+    let crossed = match venue.market(&preview.coin).await {
+        Ok(Some(m)) if m.asset == preview.asset => !loss_side(&trigger, &m.mark, long),
+        _ => false,
+    };
+    match venue.submit(&signed_action.body).await {
+        Ok(o) if o.status == "ok" => {}
+        Ok(o) if o.status == "busy" => return Step::Waiting("busy"),
+        Ok(o) if o.status == "rejected" => return Step::Waiting("rejected"),
+        _ => return Step::Unconfirmed,
+    }
+    for attempt in 0..2 {
+        if attempt > 0 {
+            venue.settle().await;
+        }
+        if let Ok(book) = venue.open_orders(dex_of_coin(&preview.coin)).await
+            && let Some(row) = ours(&book, cloid)
+        {
+            return Step::Placed {
+                oid: row.oid,
+                crossed,
+            };
+        }
+    }
+    // A stop that triggered at once may already be gone from the book; the next pass reads the
+    // position and the book again before doing anything.
+    Step::Unconfirmed
+}
+
+fn ours(book: &[OpenRow], cloid: u128) -> Option<&OpenRow> {
+    let id = cloid_text(cloid);
+    book.iter()
+        .find(|r| r.cloid.as_deref() == Some(id.as_str()) && r.reduce_only && r.is_trigger)
+}
+
+/// What a pass result does to the intent's record, and the refusal shape for a preview.
+pub(crate) fn settle(state: &Path, intent: &Intent, step: &Step) {
+    match step {
+        Step::Placed { .. } | Step::Dropped => close_intent(state, intent),
+        Step::Waiting(why) => {
+            let mut next = intent.clone();
+            next.state = waiting();
+            next.reason = Some((*why).into());
+            if next != *intent {
+                let _ = save_intent(state, &next);
+            }
+        }
+        Step::Unconfirmed => {
+            let mut next = intent.clone();
+            next.reason = Some("unconfirmed".into());
+            let _ = save_intent(state, &next);
+        }
+        Step::Stale(why) | Step::Refused(why) => {
+            let mut next = intent.clone();
+            next.state = if matches!(step, Step::Stale(_)) {
+                "stale".into()
+            } else {
+                "refused".into()
+            };
+            next.reason = Some((*why).into());
+            let _ = save_intent(state, &next);
+        }
+    }
+}
+
+/// A refusal at the preview, in the protective path's shape.
+pub(crate) fn preview_refusal(state: &'static str, sentence: String) -> Refusal {
+    Refusal {
+        state,
+        sentence,
+        next: None,
+    }
+}
+
+// ── wiring ──────────────────────────────────────────────────────────────────
+
+/// How long the confirming call of a market entry waits for its fill before it returns; the
+/// acting Orbit's pass is the backup. A wait bound, not a policy number.
+pub(crate) const CONFIRM_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The waiting intents of every HyperEVM Safe this Orbit knows.
+pub(crate) fn waiting_intents(
+    state: &Path,
+    settings: &crate::settings::Settings,
+) -> Vec<(String, Intent)> {
+    settings
+        .machines
+        .iter()
+        .filter(|(_, c)| crate::chain::chain_id_for(&c.chain) == Some(999))
+        .flat_map(|(m, c)| {
+            intents(state, c.safe)
+                .into_iter()
+                .filter(|i| i.state == "waiting")
+                .map(move |i| (m.clone(), i))
+        })
+        .collect()
+}
+
+impl super::Service {
+    /// One pass over one Safe's waiting intents (or only `only`), repeated until each is settled or
+    /// `budget` runs out. Only the acting process, or a bounded pass that took the acting role,
+    /// calls this.
+    pub(crate) async fn perp_stop_pass_for(
+        &self,
+        machine: &str,
+        only: Option<&str>,
+        budget: std::time::Duration,
+    ) -> Vec<(Intent, Step)> {
+        let started = std::time::Instant::now();
+        let state = self.settings().state_dir();
+        let Ok(cfg) = self.machine_cfg(machine) else {
+            return vec![];
+        };
+        let mut done = vec![];
+        let local = match self.protective_local(machine, cfg.safe, 999).await {
+            Ok(Ok(l)) => l,
+            _ => return done,
+        };
+        let (declared, coverage) = self.protective_declared(&local.machine);
+        let owner_stop_slippage_bps =
+            super::protective_orders::owner_stop_slippage(&state, local.cfg.safe)
+                .ok()
+                .flatten();
+        let gate_fn = || self.protective_gate(&local.machine, local.cfg.safe, true);
+        let now_fn = crate::reads::hypercore::now;
+        let auth = Authority {
+            account: local.cfg.safe,
+            chain_id: 999,
+            declared,
+            covered_assets: coverage.assets,
+            listed_assets: coverage.listed,
+            operator: local.operator,
+            gates: &gate_fn,
+            now: &now_fn,
+            owner_stop_slippage_bps,
+        };
+        let venue = super::protective_orders::HttpVenue {
+            safe: local.cfg.safe,
+        };
+        let nonces = crate::hl_agent::Nonces::for_agent(&state, local.operator);
+        loop {
+            let open: Vec<Intent> = intents(&state, local.cfg.safe)
+                .into_iter()
+                .filter(|i| i.state == "waiting")
+                .filter(|i| only.is_none_or(|o| o == i.intent_id))
+                .collect();
+            if open.is_empty() {
+                break;
+            }
+            let mut settled_all = true;
+            for intent in open {
+                let preview = checked_preview(&state, &intent);
+                // From the send until the order id is recorded, the monitor doesn't judge.
+                let _placing = crate::hl_monitor::placing();
+                let step = pass_one(
+                    &venue,
+                    &auth,
+                    &intent,
+                    preview.as_ref(),
+                    local.signer.as_ref(),
+                    &nonces,
+                )
+                .await;
+                if let (Step::Placed { oid, .. }, Some(p)) = (&step, &preview) {
+                    // Recorded for the monitor, so it is never taken for an order Orbit didn't send.
+                    let _ = super::protective_orders::registry_add(
+                        &self.placed_registry(local.cfg.safe),
+                        p.asset,
+                        &[*oid],
+                        crate::reads::hypercore::now(),
+                    );
+                    self.record_protective(
+                        &local.machine,
+                        &local.cfg.chain,
+                        format!("hl-perp-stop-{}", intent.intent_id),
+                        "placed",
+                        &format!("Stop-loss on {} placed after the fill", p.coin),
+                        serde_json::json!({"market": format!("{}-PERP", p.coin), "kind": "sl", "oid": oid, "intent_id": intent.intent_id}),
+                    );
+                }
+                settle(&state, &intent, &step);
+                if matches!(step, Step::Waiting(_) | Step::Unconfirmed) {
+                    settled_all = false;
+                }
+                done.push((intent, step));
+            }
+            if settled_all || started.elapsed() + std::time::Duration::from_secs(1) >= budget {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        done
+    }
+
+    /// After the entry of an order previewed with a stop-loss was executed: a market entry waits
+    /// for its fill (bounded) and gets its stop in this call; a resting one is left to the pass.
+    /// The answer's `stop_loss` part.
+    pub(crate) async fn stop_after_entry(
+        &self,
+        machine: &str,
+        state: &Path,
+        intent: &Intent,
+        executed: &Value,
+    ) -> Value {
+        // Mined and failed, or never mined: nothing reached Hyperliquid.
+        if matches!(executed["status"].as_str(), Some("reverted" | "dropped")) {
+            close_intent(state, intent);
+            return serde_json::json!({"state": "not_sent"});
+        }
+        let resting = checked_preview(state, intent).is_some_and(|p| p.entry_tif != "ioc");
+        if resting {
+            return serde_json::json!({"state": "after_fill", "intent_id": intent.intent_id});
+        }
+        let steps = self
+            .perp_stop_pass_for(machine, Some(&intent.intent_id), CONFIRM_WAIT)
+            .await;
+        step_json(steps.last().map(|(_, s)| s), &intent.intent_id)
+    }
+
+    /// Every Safe's waiting intents, once each, within `budget`.
+    pub(crate) async fn perp_stop_pass_all(&self, budget: std::time::Duration) {
+        let started = std::time::Instant::now();
+        let state = self.settings().state_dir();
+        let mut machines: Vec<String> = waiting_intents(&state, &self.settings())
+            .into_iter()
+            .map(|(m, _)| m)
+            .collect();
+        machines.dedup();
+        for m in machines {
+            let left = budget.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            // One look per Safe here; the next pass comes back to what still waits.
+            let _ = self
+                .perp_stop_pass_for(&m, None, left.min(std::time::Duration::from_millis(1)))
+                .await;
+        }
+    }
+
+    /// The bounded pass a one-shot call or the owner page runs: only when nobody else acts for
+    /// this state directory, exactly the claim pass's rule, and never when nothing waits.
+    pub async fn perp_stops_once(&self, kind: crate::single_instance::HolderKind) -> &'static str {
+        let state = self.settings().state_dir();
+        if waiting_intents(&state, &self.settings()).is_empty() {
+            return "nothing_waiting";
+        }
+        let already_acting = self
+            .inner
+            .lock_role
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(crate::single_instance::Role::is_acting);
+        let budget = std::time::Duration::from_secs(crate::bridges::claim_pass::PASS_BUDGET_S);
+        if already_acting {
+            self.perp_stop_pass_all(budget).await;
+            return "ran";
+        }
+        let role = crate::single_instance::acquire_as(&state, Some(kind));
+        if matches!(role, crate::single_instance::Role::Observing { .. }) {
+            return "other_process_acts";
+        }
+        // Given back on every way out, unwinding included.
+        struct Held(crate::single_instance::Role);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                crate::single_instance::release(&self.0);
+            }
+        }
+        let _held = Held(role);
+        let _ = tokio::time::timeout(budget, self.perp_stop_pass_all(budget)).await;
+        "ran"
+    }
+
+    /// The pass for the life of a long-lived process, at the background pace.
+    pub fn spawn_perp_stop_watch(&self, kind: crate::single_instance::HolderKind) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let svc = self.clone();
+        handle.spawn(async move {
+            loop {
+                let outcome = svc.perp_stops_once(kind).await;
+                tracing::debug!(outcome, "perp stop pass");
+                let settings = svc.settings();
+                let mode = crate::rpc_usage::effective_mode(
+                    &svc.inner
+                        .indexer
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                    settings.mcp.rpc_usage_mode,
+                );
+                let wait = crate::rpc_usage::background_interval_s(
+                    settings.mcp.poll_interval_set,
+                    settings.mcp.poll_interval_s,
+                    mode,
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(wait.max(1))).await;
+            }
+        });
+    }
+}
+
+/// A pass result for an answer: a state code, the order id when placed, the reason otherwise.
+pub(crate) fn step_json(step: Option<&Step>, intent_id: &str) -> Value {
+    use serde_json::json;
+    match step {
+        Some(Step::Placed { oid, crossed }) => {
+            json!({"state": "placed", "oid": oid, "triggered_at_once": crossed})
+        }
+        Some(Step::Dropped) => json!({"state": "entry_not_filled"}),
+        Some(Step::Stale(why)) => json!({"state": "not_placed", "reason": why}),
+        Some(Step::Refused(why)) => json!({"state": "refused", "reason": why}),
+        Some(Step::Waiting(why)) => {
+            json!({"state": "after_fill", "reason": why, "intent_id": intent_id})
+        }
+        Some(Step::Unconfirmed) => json!({"state": "unconfirmed", "intent_id": intent_id}),
+        None => json!({"state": "after_fill", "intent_id": intent_id}),
+    }
+}

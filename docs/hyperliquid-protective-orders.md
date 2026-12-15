@@ -70,16 +70,16 @@ Without the field, the tool answers: "Stop-loss and take-profit need Hyperliquid
 The preview and the confirm are separate calls, and each one runs every check from fresh reads:
 
 - the Safe is a HyperEVM Safe and the configured operator is the signing key;
-- the stop switch is off, execution is not paused, and an active mandate governs the Safe;
+- the stop switch is off and an active mandate governs the Safe (a pause doesn't hold back placing: these orders only close; it does hold back cancelling);
 - the installed package declares protective orders for this market and kind;
 - Orbit's signer registration is listed and not expired (or unreadable);
 - the position is open, as read now; side and size come from that read. The position read is strict: a malformed size, a coin listed twice, a row that is not `oneWay`, or a missing list makes the answer unknown, never "flat";
 - the trigger is not already crossed against the mark, by exact comparison: "use close instead";
 - the trigger price is on Hyperliquid's price grid; it is refused, never rounded.
 
-The stop switch, pause, mandate and the mark are read again immediately before the order is sent.
+The stop switch, mandate (pause, for a cancel) and the mark are read again immediately before the order is sent.
 
-Protective orders reduce exposure, so mandate caps, concentration and leverage limits never block them, the same as a close. A "no perps" mandate still allows them. Pausing blocks new placements and never cancels resting orders.
+Protective orders reduce exposure, so mandate caps, concentration and leverage limits never block them, the same as a close. A "no perps" mandate still allows them. Pausing doesn't block placing them (they only close a position, like a close) and never cancels resting orders; it blocks Orbit's own cancels.
 
 ## What counts as done
 

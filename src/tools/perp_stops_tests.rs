@@ -1,0 +1,470 @@
+//! The stop given with a perp order, placed after the fill, against the fake exchange.
+use super::*;
+use crate::tools::perp_stops::{
+    EntryStatus, Intent, Step, StopAsk, StopPreview, check_at_preview, checked_preview, confirm,
+    forget_pending, intents, pass_one, percent_bps, save_pending, stop_cloid, trigger_from_percent,
+};
+use alloy::primitives::B256;
+
+const ENTRY_CLOID: &str = "0x00000000000000434c4f494400000090";
+
+fn preview_of(stop: StopAsk, created: u64) -> StopPreview {
+    let (stop_price, stop_percent_bps) = match stop {
+        StopAsk::Price(p) => (Some(p.as_str().to_owned()), None),
+        StopAsk::Percent(b) => (None, Some(b)),
+    };
+    StopPreview {
+        safe: safe(),
+        chain_id: 999,
+        coin: "HYPE".into(),
+        asset: 159,
+        sz_decimals: 2,
+        entry_is_buy: true,
+        entry_cloid: ENTRY_CLOID.into(),
+        entry_tif: "ioc".into(),
+        entry_call_hash: B256::repeat_byte(1),
+        stop_price,
+        stop_percent_bps,
+        whole_position: false,
+        created_at_ms: created,
+    }
+}
+
+fn price(p: &str) -> StopAsk {
+    StopAsk::Price(WireDecimal::parse(p).unwrap())
+}
+
+fn intent_for(p: &StopPreview) -> Intent {
+    Intent {
+        intent_id: format!("{}-abc", p.created_at_ms),
+        confirm_hash: p.confirm_hash(),
+        preview_id: p.preview_id(),
+        entry_cloid: p.entry_cloid.clone(),
+        safe: p.safe,
+        created_at_ms: p.created_at_ms,
+        state: "waiting".into(),
+        reason: None,
+    }
+}
+
+fn entry(status: &str, sz: &str, orig: &str, at: u64) -> EntryStatus {
+    crate::tools::perp_stops::parse_entry_status(&json!({
+        "status": "order",
+        "order": {"order": {"coin": "HYPE", "side": "B", "sz": sz, "origSz": orig,
+                            "timestamp": at, "cloid": ENTRY_CLOID},
+                  "status": status, "statusTimestamp": at}
+    }))
+    .unwrap()
+    .unwrap()
+}
+
+/// A long HYPE position of `size` at an average entry of 40, mark `mark`, entry `status`.
+fn venue_with(size: &str, mark: &str, status: EntryStatus) -> Fake {
+    let v = Fake::long(size, mark);
+    *v.entry.lock().unwrap() = vec![Ok(Some(status))];
+    v
+}
+
+async fn run(
+    venue: &Fake,
+    gates: &(dyn Fn() -> Result<(), Refusal> + Send + Sync),
+    p: &StopPreview,
+) -> Step {
+    let auth = authority(declared(Some(500)), gates);
+    let (_d, nonces) = nonces();
+    pass_one(venue, &auth, &intent_for(p), Some(p), &key(), &nonces).await
+}
+
+fn only_orders(venue: &Fake) -> Vec<Value> {
+    venue
+        .submitted()
+        .iter()
+        .map(|b| {
+            assert_eq!(b["action"]["type"], "order", "never a cancel: {b}");
+            b["action"].clone()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_filled_market_entry_gets_one_reduce_only_stop_with_its_own_client_id() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    let step = run(&venue, &open_gates, &p).await;
+    assert!(
+        matches!(step, Step::Placed { crossed: false, .. }),
+        "{step:?}"
+    );
+    let sent = only_orders(&venue);
+    assert_eq!(sent.len(), 1);
+    let order = &sent[0]["orders"][0];
+    assert_eq!(order["r"], true);
+    assert_eq!(order["b"], false, "a long's stop sells");
+    assert_eq!(order["s"], "2.5", "the size is the position read now");
+    assert_eq!(order["t"]["trigger"]["tpsl"], "sl");
+    assert_eq!(order["t"]["trigger"]["triggerPx"], "38");
+    assert_eq!(
+        order["c"],
+        crate::hl_exchange::cloid_text(stop_cloid(&intent_for(&p).intent_id))
+    );
+    assert_eq!(sent[0]["grouping"], "positionTpsl");
+}
+
+#[tokio::test]
+async fn a_partial_fill_gets_its_stop_whether_the_rest_was_cancelled_or_still_rests() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    for status in [
+        entry("canceled", "1.5", "2.5", NOW - 500),
+        entry("open", "1.5", "2.5", NOW - 500),
+    ] {
+        let venue = venue_with("1", "45", status);
+        let step = run(&venue, &open_gates, &p).await;
+        assert!(matches!(step, Step::Placed { .. }), "{step:?}");
+        assert_eq!(only_orders(&venue)[0]["orders"][0]["s"], "1");
+    }
+    // Nothing filled: an open entry waits, a cancelled one is dropped.
+    let venue = venue_with("1", "45", entry("open", "2.5", "2.5", NOW - 500));
+    assert_eq!(
+        run(&venue, &open_gates, &p).await,
+        Step::Waiting("entry_open")
+    );
+    let venue = venue_with("1", "45", entry("canceled", "2.5", "2.5", NOW - 500));
+    assert_eq!(run(&venue, &open_gates, &p).await, Step::Dropped);
+    assert!(venue.submitted().is_empty());
+}
+
+#[tokio::test]
+async fn a_position_that_already_existed_is_covered_whole() {
+    let mut p = preview_of(price("38"), NOW - 1_000);
+    p.whole_position = true;
+    // 2.5 held before, 1 bought now.
+    let venue = venue_with("3.5", "45", entry("filled", "0.0", "1", NOW - 500));
+    assert!(matches!(
+        run(&venue, &open_gates, &p).await,
+        Step::Placed { .. }
+    ));
+    assert_eq!(only_orders(&venue)[0]["orders"][0]["s"], "3.5");
+}
+
+#[tokio::test]
+async fn a_trigger_the_price_already_passed_is_still_placed() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "37", entry("filled", "0.0", "2.5", NOW - 500));
+    let step = run(&venue, &open_gates, &p).await;
+    assert!(
+        matches!(step, Step::Placed { crossed: true, .. }),
+        "{step:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_existing_looser_stop_stays_and_the_new_one_is_added() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    venue.book.lock().unwrap().push(resting_stop(7)); // at 35
+    assert!(matches!(
+        run(&venue, &open_gates, &p).await,
+        Step::Placed { .. }
+    ));
+    let book = venue.book.lock().unwrap().clone();
+    assert!(
+        book.iter().any(|r| r.oid == 7),
+        "the older stop is untouched"
+    );
+    assert_eq!(book.len(), 2);
+    assert_eq!(only_orders(&venue).len(), 1);
+}
+
+#[tokio::test]
+async fn a_stop_on_the_profit_side_at_placing_is_refused() {
+    // The average entry moved below the stop (an earlier position at a lower price).
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    *venue.entry_px.lock().unwrap() = "37".into();
+    assert_eq!(
+        run(&venue, &open_gates, &p).await,
+        Step::Refused("profit_side")
+    );
+    assert!(venue.submitted().is_empty());
+}
+
+#[tokio::test]
+async fn a_percentage_is_taken_from_the_average_entry() {
+    let p = preview_of(StopAsk::Percent(500), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    assert!(matches!(
+        run(&venue, &open_gates, &p).await,
+        Step::Placed { .. }
+    ));
+    assert_eq!(
+        only_orders(&venue)[0]["orders"][0]["t"]["trigger"]["triggerPx"],
+        "38"
+    );
+}
+
+#[tokio::test]
+async fn the_stop_switch_holds_it_and_nothing_is_sent() {
+    let stopped = || {
+        Err(Refusal {
+            state: "stopped",
+            sentence: "stopped".into(),
+            next: None,
+        })
+    };
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    assert_eq!(run(&venue, &stopped, &p).await, Step::Waiting("stopped"));
+    assert!(venue.submitted().is_empty());
+}
+
+#[tokio::test]
+async fn a_gtc_entry_that_fills_after_a_day_still_gets_its_stop() {
+    let day = 24 * 3_600_000;
+    let p = preview_of(price("38"), NOW - 2 * day);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - day / 2));
+    assert!(matches!(
+        run(&venue, &open_gates, &p).await,
+        Step::Placed { .. }
+    ));
+    // Still open after two days: it keeps waiting, never expires on its own.
+    let venue = venue_with("2.5", "45", entry("open", "2.5", "2.5", NOW - 2 * day + 10));
+    assert_eq!(
+        run(&venue, &open_gates, &p).await,
+        Step::Waiting("entry_open")
+    );
+}
+
+#[tokio::test]
+async fn an_entry_that_never_arrived_or_an_older_order_in_the_slot_is_not_this_entry() {
+    // Unknown shortly after the intent: wait. Unknown well after it: it never arrived.
+    let fresh = preview_of(price("38"), NOW - 1_000);
+    let venue = Fake::long("2.5", "45");
+    assert_eq!(
+        run(&venue, &open_gates, &fresh).await,
+        Step::Waiting("entry_not_seen_yet")
+    );
+    let old = preview_of(price("38"), NOW - 10 * 60_000);
+    assert_eq!(run(&venue, &open_gates, &old).await, Step::Dropped);
+    // An order with the same slot id from before the intent: not this entry.
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 5_000));
+    assert_eq!(
+        run(&venue, &open_gates, &fresh).await,
+        Step::Waiting("entry_not_seen_yet")
+    );
+    assert!(venue.submitted().is_empty());
+}
+
+#[tokio::test]
+async fn a_closed_or_turned_position_gets_nothing() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    *venue.positions.lock().unwrap() = vec![Ok(None)];
+    assert_eq!(
+        run(&venue, &open_gates, &p).await,
+        Step::Stale("no_position")
+    );
+    *venue.positions.lock().unwrap() = vec![Ok(Some("-1".into()))];
+    assert_eq!(
+        run(&venue, &open_gates, &p).await,
+        Step::Stale("position_turned")
+    );
+    assert!(venue.submitted().is_empty());
+}
+
+#[tokio::test]
+async fn an_entry_on_another_market_or_side_is_refused() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let mut other = entry("filled", "0.0", "2.5", NOW - 500);
+    other.is_buy = false;
+    let venue = venue_with("2.5", "45", other);
+    assert_eq!(
+        run(&venue, &open_gates, &p).await,
+        Step::Refused("entry_mismatch")
+    );
+}
+
+/// Sent, then the process died before the book was read back: the next pass finds the stop by its
+/// client id and sends nothing again. A second pass after that sends nothing either.
+#[tokio::test]
+async fn a_crash_after_the_send_and_a_double_pass_never_place_twice() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    venue
+        .book_unreadable_after_submit
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(run(&venue, &open_gates, &p).await, Step::Unconfirmed);
+    venue
+        .book_unreadable_after_submit
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..2 {
+        assert!(matches!(
+            run(&venue, &open_gates, &p).await,
+            Step::Placed { .. }
+        ));
+    }
+    assert_eq!(only_orders(&venue).len(), 1);
+}
+
+#[tokio::test]
+async fn a_preview_that_doesnt_match_places_nothing() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    let auth = authority(declared(None), &open_gates);
+    let (_d, n) = nonces();
+    assert_eq!(
+        pass_one(&venue, &auth, &intent_for(&p), None, &key(), &n).await,
+        Step::Refused("preview_mismatch")
+    );
+    assert!(venue.submitted().is_empty());
+}
+
+/// The records: the intent holds references only, and a changed preview or intent is caught by
+/// the hash before anything is read from it.
+#[test]
+fn a_tampered_record_is_never_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let call = json!({"kind": "manage_position", "mgmt_action": "x", "mgmt_params": {"slot": "0"}});
+    let mut p = preview_of(price("38"), NOW - 1_000);
+    p.entry_call_hash = crate::tools::perp_stops::call_hash(&call);
+    save_pending(state, &call, &p).unwrap();
+    // Another call finds nothing; this one writes the intent and moves the preview.
+    let other = json!({"kind": "manage_position", "mgmt_action": "y"});
+    assert!(confirm(state, safe(), &other, NOW).unwrap().is_none());
+    let intent = confirm(state, safe(), &call, NOW).unwrap().unwrap();
+    assert!(
+        confirm(state, safe(), &call, NOW).unwrap().is_none(),
+        "used once"
+    );
+    let on_disk: Value = serde_json::from_slice(
+        &std::fs::read(
+            state
+                .join("perp-stops")
+                .join(format!("{:x}", safe()))
+                .join("intents")
+                .join(format!("{}.json", intent.intent_id)),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut keys: Vec<&str> = on_disk
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(|k| k.as_str())
+        .collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "confirm_hash",
+            "created_at_ms",
+            "entry_cloid",
+            "intent_id",
+            "preview_id",
+            "reason",
+            "safe",
+            "state"
+        ]
+    );
+    assert_eq!(checked_preview(state, &intent), Some(p.clone()));
+    // The stop price changed in the confirmed preview: refused.
+    let confirmed = state
+        .join("perp-stops")
+        .join(format!("{:x}", safe()))
+        .join("confirmed")
+        .join(format!("{}.json", intent.preview_id));
+    let text = std::fs::read_to_string(&confirmed).unwrap();
+    std::fs::write(&confirmed, text.replace("\"38\"", "\"30\"")).unwrap();
+    assert_eq!(checked_preview(state, &intent), None);
+    std::fs::write(&confirmed, &text).unwrap();
+    // The intent's hash changed: refused.
+    let mut forged = intent.clone();
+    forged.confirm_hash = B256::repeat_byte(9);
+    assert_eq!(checked_preview(state, &forged), None);
+    // An unreadable intent file is listed as refused, never skipped.
+    let bad = confirmed
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("intents")
+        .join("junk.json");
+    std::fs::write(&bad, "{").unwrap();
+    let listed = intents(state, safe());
+    assert!(
+        listed
+            .iter()
+            .any(|i| i.intent_id == "junk" && i.state == "refused")
+    );
+    // A preview of the same call without a stop takes the pending one away.
+    save_pending(state, &call, &p).unwrap();
+    forget_pending(state, safe(), &call);
+    assert!(confirm(state, safe(), &call, NOW).unwrap().is_none());
+}
+
+#[test]
+fn the_preview_checks_the_stop_before_anything_is_recorded() {
+    let px = |p: &str| WireDecimal::parse(p).unwrap();
+    // A buy's stop below the order's price; on the profit side it is refused.
+    assert_eq!(
+        check_at_preview(&price("38"), true, false, &px("40"), 2, None, "HYPE"),
+        Ok(false)
+    );
+    assert_eq!(
+        check_at_preview(&price("41"), true, false, &px("40"), 2, None, "HYPE")
+            .unwrap_err()
+            .state,
+        "stop_on_profit_side"
+    );
+    assert_eq!(
+        check_at_preview(&price("39"), false, false, &px("40"), 2, None, "HYPE")
+            .unwrap_err()
+            .state,
+        "stop_on_profit_side"
+    );
+    // Off the price grid: refused, never rounded.
+    assert_eq!(
+        check_at_preview(&price("38.1234"), true, false, &px("40"), 2, None, "HYPE")
+            .unwrap_err()
+            .state,
+        "bad_stop_price"
+    );
+    // A reduce-only order takes no stop.
+    assert_eq!(
+        check_at_preview(&price("38"), true, true, &px("40"), 2, None, "HYPE")
+            .unwrap_err()
+            .state,
+        "stop_with_reduce"
+    );
+    // A position on the same side: the stop covers all of it. The other way: refused.
+    assert_eq!(
+        check_at_preview(&price("38"), true, false, &px("40"), 2, Some("1"), "HYPE"),
+        Ok(true)
+    );
+    assert_eq!(
+        check_at_preview(&price("38"), true, false, &px("40"), 2, Some("-1"), "HYPE")
+            .unwrap_err()
+            .state,
+        "stop_other_side"
+    );
+    assert_eq!(percent_bps("5"), Some(500));
+    assert_eq!(percent_bps("2.5"), Some(250));
+    assert_eq!(percent_bps("0.25%"), Some(25));
+    for bad in ["0", "100", "-1", "1.234", "", "abc"] {
+        assert_eq!(percent_bps(bad), None, "{bad}");
+    }
+    // A percentage rounds onto the grid toward the entry.
+    assert_eq!(
+        trigger_from_percent(&px("43.21"), 333, true, 2)
+            .unwrap()
+            .as_str(),
+        "41.772"
+    );
+    assert_eq!(
+        trigger_from_percent(&px("43.21"), 333, false, 2)
+            .unwrap()
+            .as_str(),
+        "44.648"
+    );
+}

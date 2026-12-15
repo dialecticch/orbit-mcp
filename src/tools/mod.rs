@@ -118,6 +118,8 @@ mod past_activity_stuck_tests;
 mod perp_market_data;
 #[cfg(feature = "write")]
 pub(crate) mod perp_order;
+#[cfg(feature = "write")]
+pub(crate) mod perp_stops;
 pub(crate) mod perp_tools;
 #[cfg(feature = "write")]
 mod plan_move_tools;
@@ -3212,6 +3214,9 @@ impl Service {
         self.spawn_checkout_settle_watch();
         // One Hyperliquid Core reading an hour per HyperEVM wallet, for `get_history`.
         self.spawn_core_history_watch();
+        // A stop-loss given with a perp order, placed after the order fills.
+        #[cfg(feature = "write")]
+        self.spawn_perp_stop_watch(crate::single_instance::HolderKind::McpHost);
         crate::portfolio::poller::spawn(
             self.inner.settings.clone(),
             self.inner.providers.clone(),

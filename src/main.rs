@@ -451,6 +451,8 @@ async fn owner_serve() -> i32 {
     // role is held for each short pass only, so an MCP host that starts
     // meanwhile still takes it over).
     service.spawn_bridge_claim_watch(orbit_mcp::single_instance::HolderKind::OwnerServe);
+    // The same for a stop-loss given with a perp order, once that order fills.
+    service.spawn_perp_stop_watch(orbit_mcp::single_instance::HolderKind::OwnerServe);
     // Probe through the same path `owner-url` uses, since a printed URL asserts
     // that something answers.
     //

@@ -52,6 +52,10 @@ struct Fake {
     yield_in_submit: bool,
     /// Every dex a book read named, in order.
     dexes_read: Mutex<Vec<String>>,
+    /// `orderStatus` answers for an entry, in order (the last repeats).
+    entry: Script<Option<crate::tools::perp_stops::EntryStatus>>,
+    /// The position's average entry price.
+    entry_px: Mutex<String>,
 }
 
 fn registered() -> Vec<ExtraAgent> {
@@ -96,6 +100,7 @@ fn row(oid: u64, kind: Option<ProtectiveKind>, trigger: &str) -> OpenRow {
             None => "Limit".into(),
         },
         placed_ms: Some(NOW - 60_000),
+        cloid: None,
     }
 }
 fn resting_stop(oid: u64) -> OpenRow {
@@ -133,6 +138,7 @@ fn honest() -> Box<dyn Fn(&Value, &mut Vec<OpenRow>) + Send + Sync> {
                     r.is_buy = o["b"].as_bool().unwrap();
                     r.size = o["s"].as_str().unwrap().into();
                     r.placed_ms = Some(NOW);
+                    r.cloid = o["c"].as_str().map(str::to_owned);
                     book.push(r);
                 }
             }
@@ -163,6 +169,8 @@ impl Fake {
             book_unreadable_after_submit: std::sync::atomic::AtomicBool::new(false),
             yield_in_submit: false,
             dexes_read: Mutex::new(vec![]),
+            entry: Mutex::new(vec![Ok(None)]),
+            entry_px: Mutex::new("40".into()),
         }
     }
     fn submitted(&self) -> Vec<Value> {
@@ -223,6 +231,22 @@ impl Venue for Fake {
         reply
     }
     async fn settle(&self) {}
+}
+
+impl crate::tools::perp_stops::FillReads for Fake {
+    async fn entry(
+        &self,
+        _cloid: &str,
+    ) -> Result<Option<crate::tools::perp_stops::EntryStatus>, &'static str> {
+        next(&self.entry)
+    }
+    async fn position_with_entry(
+        &self,
+        _coin: &str,
+    ) -> Result<Option<(String, WireDecimal)>, &'static str> {
+        let px = WireDecimal::parse(&self.entry_px.lock().unwrap()).unwrap();
+        next(&self.positions).map(|p| p.map(|s| (s, px)))
+    }
 }
 
 fn declared(slippage: Option<u32>) -> Result<Option<ProtectiveOrders>, &'static str> {
@@ -3388,3 +3412,50 @@ fn left_registered(svc: &crate::tools::Service, safe: Address) -> bool {
         .get(&0)
         .is_some_and(|p| p.contains_key(&7))
 }
+
+/// A pause doesn't hold back placing a stop-loss or take-profit (both reduce-only closes), but it
+/// still holds back Orbit's own cancels, and the owner's stop switch holds back both.
+#[tokio::test]
+async fn the_pause_lets_closing_orders_through_but_the_stop_switch_never() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = crate::tools::tests::offline_service_with(dir.path(), |s| {
+        s.machines.get_mut("demo").unwrap().chain = "hyperevm".into();
+        s.mcp.execution_paused = true;
+    })
+    .await;
+    let safe = svc.settings().machines["demo"].safe;
+    // Placing while paused: the pause is not the refusal (the mandate check after it may be).
+    let placing = svc.protective_gate("demo", safe, true);
+    assert!(
+        placing.as_ref().err().is_none_or(|r| r.state != "paused"),
+        "a reduce-only placement is not held back by the pause: {placing:?}"
+    );
+    // Cancelling while paused still refuses.
+    assert_eq!(
+        svc.protective_gate("demo", safe, false).unwrap_err().state,
+        "paused"
+    );
+    // The owner's stop switch refuses placing whether or not execution is paused.
+    crate::hl_agent::LocalStop::for_safe(&svc.settings().state_dir(), safe)
+        .engage()
+        .unwrap();
+    for placing in [true, false] {
+        assert_eq!(
+            svc.protective_gate("demo", safe, placing)
+                .unwrap_err()
+                .state,
+            "stopped"
+        );
+    }
+}
+
+/// The third case at the pause: anything that isn't a reduce-only close still waits while
+/// paused. The protective path can't pack one (layer 1); the entry path's pause holds it.
+#[test]
+fn an_order_that_is_not_a_close_still_waits_while_paused() {
+    assert!(crate::writes::execute::pause_binds(true, false));
+    assert!(!crate::writes::execute::pause_binds(true, true));
+}
+
+#[path = "perp_stops_tests.rs"]
+mod perp_stops_tests;
