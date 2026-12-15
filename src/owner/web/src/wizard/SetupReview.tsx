@@ -28,7 +28,7 @@ import {ProposerApprove,registrationFellBack} from './ProposerApprove';
 import {Address} from './Address';
 import {SetupEffects,hasDroppedRequirements} from './SetupEffects';
 import {WaitChoice,asksForWait} from '../components/WaitChoice';
-import {settingsBlocked} from '../components/SettingsApproval';
+import {SettingsApproval,settingsBlocked} from '../components/SettingsApproval';
 import {exactExecution,reviewedMatchesScope,type LiveSetupContext,type SetupArtifact,type SetupEffectReview,type SetupContext,type ScopedSetupTransport} from './setupIntegration';
 import {generateSetupArtifact,validateSetupArtifact} from './setupReads';
 import {SetupApprovalOne} from './SetupApprovalOne';
@@ -493,13 +493,16 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
   {/* The plain summary is read from the saved transaction itself (its effect review), never from drafts, so it always
       describes what is signed. Without that review there is no summary and the full technical list stays open. */}
   {artifact&&!executed&&!signing&&plainSummary&&<SetupAllows review={artifact.body.effect_review!} tokens={live.reviewedAllowlist} chain={context.chain} unit={gasUnit} onChange={addedName?undefined:live.backToPackages}/>}
+  {/* What this approval also approves (settings, and package steps such as Orbit's Hyperliquid signer), in plain
+      view and word for word, as the update review shows it: never only inside a closed fold. */}
+  {artifact&&!executed&&<SettingsApproval value={artifact.body.settings_review} chain={artifact.identity.expected_chain_id}/>}
   {/* Adding a network: said once before the approval, here unless the spending-plan summary already said it. */}
   {artifact&&!executed&&!signing&&addedName&&!swapFeeSaid(context.chain)&&<p className="wz-small" data-swap-fee="">{SWAP_FEE_LINE}</p>}
   {artifact&&!executed&&!signing&&<ProtectionDisclosureLine disclosure={disclosure}/>}
   {limitsOwed&&!executed&&<YourLimits proposal={limits!} onRetry={retryLimits} adding={carried?addedName:null} addingNetwork={!!addedName}/>}
   {limitsPendingFlag&&!limitsDone&&!limits&&!executed&&<p className="wz-small" role="status">{limitsAmbiguous?'More than one set of limits is waiting, so Orbit can’t tell which to sign. Ask your agent to clear the extra one, then check again.':limitsFailed?'Orbit couldn’t read your limits just now. Checking again…':'Reading your limits…'}{(limitsAmbiguous||limitsFailed)&&<> <button type="button" className="wz-text-link" onClick={retryLimits}>Try again</button></>}</p>}
   {limitsLine&&<p className="wz-small" role="alert">{limitsLine}</p>}
-  {artifact&&!executed&&!plainSummary&&!signing&&<section className="setup-readable-review" aria-label="Setup summary"><SetupEffects artifact={artifact} exportMode={exportMode}/></section>}
+  {artifact&&!executed&&!plainSummary&&!signing&&<section className="setup-readable-review" aria-label="Setup summary"><SetupEffects artifact={artifact} exportMode={exportMode} settings={false}/></section>}
   {currentId&&<div className="setup-owner-actions">{performed?<>{status?.local_root_active?<p role="status">Your setup is active.</p>:error?<button className="wz-primary" disabled={busy||!transport} onClick={()=>void finalize()}>{busy?'Finishing…':'Finish'}</button>:<p role="status">{busy?'Finishing…':'Activating your setup.'}</p>}</>:executed?<><p>Check the current setup in the console. Do not sign or execute this historical batch again.</p><button className="wz-ghost" disabled={busy} onClick={()=>void check()}>{busy?'Checking current state…':'Check current state'}</button></>:<>
     {/* The same gates as every other approve action — a ready
         artifact, complete requirements, a known route, nothing in flight. */}
@@ -528,7 +531,7 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
   {!currentId&&!askWait&&!live.stopped&&live.readiness?.can_generate&&(error?<button className="wz-primary" disabled={busy||pending||!scope||!attemptReady||!recoveryReady} onClick={()=>void prepare()}>{busy?'Preparing…':'Try again'}</button>:<p className="wz-small" role="status">{busy?'Preparing your setup…':!recoveryReady?'Checking for an existing transaction…':'Preparing your setup…'}</p>)}
   {/* The one collapsed fold. It holds the exact calls whenever the plain summary shows or the owner is
       signing, and Orbit's raw reason when the limits couldn't be shown. */}
-  {artifact&&!executed&&(plainSummary||signing)&&<details className="setup-readable-review"><summary>Technical details</summary>{limits?.rows_error&&<p className="wz-small">Limits: {limits.rows_error}</p>}<SetupEffects artifact={artifact} exportMode={exportMode}/></details>}
+  {artifact&&!executed&&(plainSummary||signing)&&<details className="setup-readable-review"><summary>Technical details</summary>{limits?.rows_error&&<p className="wz-small">Limits: {limits.rows_error}</p>}<SetupEffects artifact={artifact} exportMode={exportMode} settings={false}/></details>}
   {currentId&&!artifact&&<Trouble sentence="The reviewed transaction is on record, but its export file is unavailable. Check execution or recover the saved file; nothing is generated again."/>}
   <div className="wz-actions setup-recovery-actions">{error&&<button className="wz-ghost" disabled={busy} onClick={()=>setRetry(v=>v+1)}>Recover reviewed transaction</button>}</div>
  </section>;
