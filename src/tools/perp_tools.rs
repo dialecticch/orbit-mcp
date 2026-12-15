@@ -404,7 +404,9 @@ impl Service {
         Ok(CallToolResult::success(vec![Content::text(json_pretty(
             &json!({
                 "safe":name,"chain":cfg.chain,"package_installed":package.is_some(),"package_version":package.map(|p| &p.version),
-                "market_binding_supported":market_binding_supported,"draft":draft,"markets":markets,"unsupported_market_positions":unsupported,"source_issue":source_issue,
+                "market_binding_supported":market_binding_supported,"draft":draft,
+                // The same sentence save_perp_markets returns, so the list can be shown with it.
+                "leverage":package.is_some().then(|| self.perp_leverage_sentence(Some(&name))),"markets":markets,"unsupported_market_positions":unsupported,"source_issue":source_issue,
                 "can_review":section.is_some() && source_issue.is_none() && unsupported.is_empty() && active["status"] == "verified",
                 "active":active,"compiler_check":"Market changes must pass normal root compilation and preservation checks before owner review.",
                 // The package's signer choice, when it declares the step.
@@ -565,9 +567,29 @@ impl Service {
         &self,
         Parameters(args): Parameters<PerpPermissionsArgs>,
     ) -> Result<CallToolResult, McpError> {
+        self.skip_perp_markets_by(args, false)
+    }
+
+    /// The owner page's Cancel changes: the owner's own skip, which may also cancel a "without
+    /// Orbit's signer" choice the Safe never approved. The owner page exists only in the
+    /// read-write build.
+    #[cfg(feature = "write")]
+    pub(crate) async fn skip_perp_markets_from_owner_page(
+        &self,
+        args: PerpPermissionsArgs,
+    ) -> Result<CallToolResult, McpError> {
+        self.skip_perp_markets_by(args, true)
+    }
+
+    fn skip_perp_markets_by(
+        &self,
+        args: PerpPermissionsArgs,
+        by_owner: bool,
+    ) -> Result<CallToolResult, McpError> {
         let (safe, hash, _) = self.perp_binding_context(&args.safe)?;
         let _guard = DRAFT_LOCK.lock().map_err(error)?;
-        crate::perp_markets::skip(&self.settings().state_dir(), safe, hash).map_err(error)?;
+        crate::perp_markets::skip(&self.settings().state_dir(), safe, hash, by_owner)
+            .map_err(error)?;
         Ok(CallToolResult::success(vec![Content::text(json_pretty(
             &json!({"skipped":true,"active_unchanged":true}),
         ))]))

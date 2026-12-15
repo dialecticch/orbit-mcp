@@ -4,6 +4,7 @@ import {useEffect,useRef,useState} from 'react';
 import {samePayment} from './subscriptionPayment';
 import {consoleCall,refusalData} from '../api';
 import {settingsRoute} from './bindingNavigation';
+import {PERPS_PACKAGE} from '../components/MarketsChoice';
 import {PendingChangesPanel,checkoutArgs,checkoutComplete,checkoutDraftMatches,checkoutReviewMatches,checkoutStateMatches,sameCheckoutScope,type CheckoutScope,type CheckoutDraft,type CheckoutReview,type CheckoutReviewState,type CheckoutIntent} from './PendingChangesPanel';
 import type {SafeScope,OwnerRoute} from './ownerNavigation';
 import type {Navigate} from './ownerNavigationHost';
@@ -75,6 +76,8 @@ export function foldPermissions(old:PermissionIntent,next:PermissionIntent,extra
   gas_top_up_revision:next.gas_top_up_revision??old.gas_top_up_revision,
   erc20_allowlist_revision:next.erc20_allowlist_revision??old.erc20_allowlist_revision,
   package_ids:ids,
+  // A chosen market list stays with its package until the package leaves the change.
+  ...((next.perp_market_revision??old.perp_market_revision)&&ids.includes(PERPS_PACKAGE)?{perp_market_revision:next.perp_market_revision??old.perp_market_revision}:{}),
   ...(removing.size?{remove_package_ids:[...removing].sort()}:{}),
   ...(update?{update:true}:{}),
  } as CheckoutIntent;
@@ -165,6 +168,32 @@ export function CheckoutHost({scope,ownerScope,reference,navigate,returnTo,onPro
   const next=await consoleCall<ProposalStatus>('propose_checkout',{...checkoutArgs(scope),id:value.id});requireLive();if(!sameCheckoutScope(next.scope,scope)||next.checkout_id!==value.id||next.safe_tx_hash!==value.safe_tx_hash)throw new Error('Proposal result could not be verified.');setProposal(next);localStorage.setItem(`${key}:proposal:${value.id}`,next.proposal_status);
  });
  const proposalProjection=review?{reviewId:review.id,safeTxHash:review.safe_tx_hash,availability:(!proposal?'checking':proposal.can_propose||proposal.can_retry?'available':'unavailable') as 'checking'|'available'|'unavailable',state:(!proposal?'unknown':proposal.proposal_status==='submitted'||proposal.proposal_status==='proposed'?'submitted':proposal.proposal_status==='unknown'?'unknown':proposal.proposal_status==='refused'&&!proposal.can_retry?'unknown':'idle') as 'idle'|'submitted'|'unknown',reason:ownerProposalReason(proposal),onSubmit:submit}:undefined;
+ const prepareDraft=async(revision:number,digest:string,draft:CheckoutDraft|null)=>{
+  setPrepareRefusal(null);setAppliedWaitingOn(null);
+  localStorage.setItem(key,'preparing');setRecovery('unavailable');
+  let result:{checkout_review:CheckoutReview|null;subscription_only?:{payment:import('./PendingChangesPanel').CheckoutPaymentReference;tier:string};
+   /** Nothing to sign; Orbit applied the change and these items left Pending changes. */applied?:boolean;draft?:CheckoutDraft;
+   /** Settings this change needs that another party sets. */waiting_on_others?:{package_id?:string|null;owned_by?:string}[]};
+  try{result=await consoleCall('prepare_checkout',{...checkoutArgs(scope),revision,digest});}
+  catch(e){
+   // Orbit answered and refused. A refused Prepare saved no review, so this is not a saved review to reopen: say why, in
+   // plain words, with one way forward. Anything without an answer (the request never came back) still recovers
+   // whatever may have been saved.
+   if(typeof (e as {status?:unknown}).status!=='number'||!alive.current)throw e;
+   localStorage.removeItem(key);setRecovery('empty');
+   setPrepareRefusal({code:refusalData(e)?.code??null,detail:e instanceof Error?e.message:'Preparation was refused.'});setRefusalData(refusalData(e));
+   return;
+  }
+  requireLive();
+  // Nothing needed the owner's approval, so the change is already applied. No review, no
+  // error, no "Reopen review": back to where the change was started, with Pending changes as they now are.
+  if(result.applied===true&&!result.checkout_review){if(!result.draft||!checkoutDraftMatches(result.draft,scope))throw new Error('Saved changes could not be verified.');localStorage.removeItem(key);setRecovery('empty');setDraft(result.draft);setReview(null);original.current=null;setState(null);setId(null);setProposal(null);
+   // Part of the change waits on someone else, so the page stays and says so.
+   const waiting=waitingParties(result.waiting_on_others);if(waiting.length){setAppliedWaitingOn(waiting);return;}
+   navigate(returnTo??settingsRoute('catalog',ownerScope),true);return;}
+  if(result.subscription_only&&!result.checkout_review){const direct=result.subscription_only;if(!draft?.items.some(item=>item.intent.kind==='subscription'&&item.intent.tier===direct.tier&&samePayment(item.intent.payment,direct.payment)))throw new Error('The subscription result does not match Pending changes.');localStorage.setItem(`${key}:subscription`,JSON.stringify(direct));localStorage.removeItem(key);setRecovery('empty');setSubscriptionOnly(direct);return;}if(!result.checkout_review)throw new Error('No reviewed batch was returned.');accept(result.checkout_review);await check(result.checkout_review.id);
+  navigate(settingsRoute('pending-changes',ownerScope,{review:{kind:'checkout',id:result.checkout_review.id},returnTo:returnTo??settingsRoute('on-chain-limits',ownerScope)}));
+ };
  return <>{subscriptionOnly?subscriptionSlot:<PendingChangesPanel embedded={embedded} scope={scope} draft={draft} prepareRefusal={prepareRefusal} appliedWaitingOn={appliedWaitingOn} mandateRequired={draft?.mandate_required===true||prepareRefusal?.code==='mandate_required'} reviewReference={id} review={review} reviewState={state} recovery={recovery} busy={busy} loading={recovery==='loading'} error={error} chainLabel={chainName(ownerScope.chain)} safeUrl={proposal?.safe_url} proposal={proposalProjection} subscriptionApproval={subscriptionSlot} actions={{
   refreshDraft:()=>void run(readDraft),
   // The one way forward when a paid package needs a mandate.
@@ -185,31 +214,13 @@ export function CheckoutHost({scope,ownerScope,reference,navigate,returnTo,onPro
   recover:(_scope,value)=>void run(()=>recover(value)),
   check:(_scope,value)=>void run(()=>check(value)),
   remove:request=>void run(async()=>{if(!sameCheckoutScope(scope,request.scope))throw new Error('Checkout changed.');const next=await consoleCall<CheckoutDraft>('update_checkout_draft',{...checkoutArgs(request.scope),expected_revision:request.expected_revision,change:request.change});requireLive();if(!checkoutDraftMatches(next,scope))throw new Error('Saved changes could not be verified.');setDraft(next);}),
-  prepare:(_scope,revision,digest)=>void run(async()=>{
-   setPrepareRefusal(null);setAppliedWaitingOn(null);
-   localStorage.setItem(key,'preparing');setRecovery('unavailable');
-   let result:{checkout_review:CheckoutReview|null;subscription_only?:{payment:import('./PendingChangesPanel').CheckoutPaymentReference;tier:string};
-    /** Nothing to sign; Orbit applied the change and these items left Pending changes. */applied?:boolean;draft?:CheckoutDraft;
-    /** Settings this change needs that another party sets. */waiting_on_others?:{package_id?:string|null;owned_by?:string}[]};
-   try{result=await consoleCall('prepare_checkout',{...checkoutArgs(scope),revision,digest});}
-   catch(e){
-    // Orbit answered and refused. A refused Prepare saved no review, so this is not a saved review to reopen: say why, in
-    // plain words, with one way forward. Anything without an answer (the request never came back) still recovers
-    // whatever may have been saved.
-    if(typeof (e as {status?:unknown}).status!=='number'||!alive.current)throw e;
-    localStorage.removeItem(key);setRecovery('empty');
-    setPrepareRefusal({code:refusalData(e)?.code??null,detail:e instanceof Error?e.message:'Preparation was refused.'});setRefusalData(refusalData(e));
-    return;
-   }
-   requireLive();
-   // Nothing needed the owner's approval, so the change is already applied. No review, no
-   // error, no "Reopen review": back to where the change was started, with Pending changes as they now are.
-   if(result.applied===true&&!result.checkout_review){if(!result.draft||!checkoutDraftMatches(result.draft,scope))throw new Error('Saved changes could not be verified.');localStorage.removeItem(key);setRecovery('empty');setDraft(result.draft);setReview(null);original.current=null;setState(null);setId(null);setProposal(null);
-    // Part of the change waits on someone else, so the page stays and says so.
-    const waiting=waitingParties(result.waiting_on_others);if(waiting.length){setAppliedWaitingOn(waiting);return;}
-    navigate(returnTo??settingsRoute('catalog',ownerScope),true);return;}
-   if(result.subscription_only&&!result.checkout_review){const direct=result.subscription_only;if(!draft?.items.some(item=>item.intent.kind==='subscription'&&item.intent.tier===direct.tier&&samePayment(item.intent.payment,direct.payment)))throw new Error('The subscription result does not match Pending changes.');localStorage.setItem(`${key}:subscription`,JSON.stringify(direct));localStorage.removeItem(key);setRecovery('empty');setSubscriptionOnly(direct);return;}if(!result.checkout_review)throw new Error('No reviewed batch was returned.');accept(result.checkout_review);await check(result.checkout_review.id);
-   navigate(settingsRoute('pending-changes',ownerScope,{review:{kind:'checkout',id:result.checkout_review.id},returnTo:returnTo??settingsRoute('on-chain-limits',ownerScope)}));
+  prepare:(_scope,revision,digest)=>void run(()=>prepareDraft(revision,digest,draft)),
+  // The chosen markets join the package's change, so it stays one change and one approval.
+  chooseMarkets:(requested,marketRevision,prepare)=>void run(async()=>{
+   if(!sameCheckoutScope(scope,requested))throw new Error('Checkout changed.');
+   const next=await stageCheckoutIntent(scope,{kind:'permission_root',gas_top_up_revision:null,erc20_allowlist_revision:null,package_ids:[PERPS_PACKAGE],perp_market_revision:marketRevision},()=>alive.current);
+   requireLive();setDraft(next);setPrepareRefusal(null);setRefusalData(null);
+   if(prepare)await prepareDraft(next.revision,next.digest,next);
   }),
   download:original=>void run(async()=>{
    const result=await consoleCall<{review:CheckoutReview}>('get_checkout_export',{...checkoutArgs(scope),id:original.id});requireLive();
@@ -242,7 +253,7 @@ export function CheckoutHost({scope,ownerScope,reference,navigate,returnTo,onPro
   edit:(requested,item)=>{
    requireLive();if(!sameCheckoutScope(scope,requested))throw new Error('The selected wallet changed.');
    const intent=item.intent;
-   if(intent.kind==='permission_root')navigate(settingsRoute((intent.gas_top_up_revision||intent.package_ids.includes('dialectic/gas-top-up'))?'gas-top-ups':(intent.erc20_allowlist_revision||intent.package_ids.includes('dialectic/erc20-transfers'))?'token-transfers':'catalog',ownerScope));
+   if(intent.kind==='permission_root')navigate(settingsRoute((intent.gas_top_up_revision||intent.package_ids.includes('dialectic/gas-top-up'))?'gas-top-ups':(intent.erc20_allowlist_revision||intent.package_ids.includes('dialectic/erc20-transfers'))?'token-transfers':intent.package_ids.includes(PERPS_PACKAGE)?'perp-markets':'catalog',ownerScope));
    else navigate(intent.kind==='subscription'?settingsRoute('subscription',ownerScope):settingsRoute('on-chain-limits',ownerScope));
   },
   backToEditing:()=>navigate(returnTo??settingsRoute('on-chain-limits',ownerScope)),

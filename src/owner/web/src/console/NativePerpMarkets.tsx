@@ -4,26 +4,43 @@ import { OwnerPermissionUpdate } from "./OwnerPermissionUpdate";
 import type { SignerStep } from "./PerpPermissionsPanel";
 
 export interface MarketRef { environment: string; dex: string; asset_id: number; name: string }
-interface Candidate { market: MarketRef; compatible: boolean; reason?: string; sz_decimals?: number }
+export interface Candidate { market: MarketRef; compatible: boolean; reason?: string; sz_decimals?: number }
 interface Draft { revision: string; confirmed_revision?: string; without_signer?: boolean; markets: { market: MarketRef; sz_decimals: number; size_scale_factor: number }[] }
 /** The signer choice is offered only where it changes the approval: the package declares the step and this is its first use. */
 const choiceWords = (step: SignerStep, keep: boolean) => keep ? step.with : step.without;
 const UNAVAILABLE = "Active market identity is unavailable. Refresh permissions before editing.";
 type Search = { markets: Candidate[]; declared_dexes?: string[] | null };
 /** The main venue's markets, then those of each other venue the package declares (named by the main venue's answer). */
-async function loadVenues(safe: string): Promise<Candidate[]> {
+export async function loadVenues(safe: string): Promise<Candidate[]> {
   const main = await consoleCall<Search>("search_perp_markets", { safe, dex: "", query: "" });
   if (!Array.isArray(main.declared_dexes)) throw new Error(UNAVAILABLE);
   const others = await Promise.all(main.declared_dexes.map(dex => consoleCall<Search>("search_perp_markets", { safe, dex, query: "" })));
   return [main, ...others].flatMap(r => r.markets);
 }
 export const offersSignerChoice = (step: SignerStep | undefined, initializeCash: boolean) => !!step?.declared && initializeCash;
+/** Search, add and remove markets: the same list on the Rules page and in setup. */
+export function MarketPicker({ candidates, selected, onSelected, loaded, disabled }: { candidates: Candidate[]; selected: MarketRef[]; onSelected: (rows: MarketRef[]) => void; loaded: boolean; disabled: boolean }) {
+  const [query, setQuery] = useState("");
+  const q = query.trim().toLowerCase();
+  const results = candidates.filter(c => q && (c.market.name.toLowerCase().includes(q) || String(c.market.asset_id) === q)).slice(0, 30);
+  return <>
+    <label className="field"><span>Find a market</span><input className="wz-input" placeholder="Search symbol" value={query} disabled={!loaded || disabled} onChange={e => setQuery(e.target.value)} /></label>
+    {q && !results.length && loaded && <p>No matching market.</p>}
+    {results.map(c => <div className="permission-row" key={c.market.asset_id}><strong>{c.market.name}</strong>{c.reason && <span className="permission-caption">{c.reason}</span>}
+      <button className="wz-ghost" disabled={disabled || !c.compatible || selected.some(m => m.asset_id === c.market.asset_id)} onClick={() => { onSelected([...selected, c.market]); setQuery(""); }}>Add {c.market.name}</button></div>)}
+    <div className="permission-list" aria-label="Selected markets">{selected.map(m => <div className="permission-row" key={m.asset_id}><strong>{m.name}</strong><button className="wz-ghost" disabled={disabled} onClick={() => onSelected(selected.filter(r => r.asset_id !== m.asset_id))}>Remove {m.name}</button></div>)}</div>
+    {!selected.length && loaded && <p className="permission-caption">No markets selected.</p>}
+  </>;
+}
+/** Orbit's signer on the markets' first approval: on unless the owner leaves it out. */
+export function SignerChoice({ step, keep, onKeep, disabled }: { step: SignerStep; keep: boolean; onKeep: (keep: boolean) => void; disabled: boolean }) {
+  return <label className="wz-choice"><input type="checkbox" checked={keep} disabled={disabled} onChange={e => onKeep(e.target.checked)} /><span>{step.with}{!keep && <small>{step.without}</small>}</span></label>;
+}
 export function NativePerpMarkets({ safe, active, baselineRoot, initializeCash, stepChoice, enabled, onActivated }: {
   safe: string; baselineRoot: string; initializeCash: boolean; stepChoice?: SignerStep; active: { asset: number | null; label: string }[]; enabled: boolean; onActivated: () => Promise<void>;
 }) {
   const [candidates, setCandidates] = useState<Candidate[]>([]);
   const [selected, setSelected] = useState<MarketRef[]>([]);
-  const [query, setQuery] = useState("");
   const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -60,21 +77,14 @@ export function NativePerpMarkets({ safe, active, baselineRoot, initializeCash, 
     } catch (e) { setError(String(e)); }
     finally { setBusy(false); }
   }
-  const q = query.trim().toLowerCase();
-  const results = candidates.filter(c => q && (c.market.name.toLowerCase().includes(q) || String(c.market.asset_id) === q)).slice(0, 30);
   const added = draft?.markets.filter(m => !active.some(a => a.asset === m.market.asset_id)) ?? [];
   const removed = draft ? active.filter(a => !draft.markets.some(m => m.market.asset_id === a.asset)) : [];
   return <section aria-label="Verified market selection" className="permission-task">
     <h2>{draft ? "Review markets" : "Choose markets"}</h2>
     <p className="permission-caption">Hyperliquid · USDC margin</p>
     {!draft && <>
-      <label className="field"><span>Find a market</span><input className="wz-input" placeholder="Search symbol" value={query} disabled={!loaded || busy || !enabled} onChange={e => setQuery(e.target.value)} /></label>
-      {q && !results.length && loaded && <p>No matching market.</p>}
-      {results.map(c => <div className="permission-row" key={c.market.asset_id}><strong>{c.market.name}</strong>{c.reason && <span className="permission-caption">{c.reason}</span>}
-        <button className="wz-ghost" disabled={!enabled || busy || !c.compatible || selected.some(m => m.asset_id === c.market.asset_id)} onClick={() => { setSelected(rows => [...rows, c.market]); setQuery(""); }}>Add {c.market.name}</button></div>)}
-      <div className="permission-list" aria-label="Selected markets">{selected.map(m => <div className="permission-row" key={m.asset_id}><strong>{m.name}</strong><button className="wz-ghost" disabled={!enabled || busy} onClick={() => setSelected(rows => rows.filter(r => r.asset_id !== m.asset_id))}>Remove {m.name}</button></div>)}</div>
-      {!selected.length && loaded && <p className="permission-caption">No markets selected.</p>}
-      {choice && stepChoice && <label className="wz-choice"><input type="checkbox" checked={keepStep} disabled={!enabled || busy} onChange={e => setKeepStep(e.target.checked)} /><span>{stepChoice.with}{!keepStep && <small>{stepChoice.without}</small>}</span></label>}
+      <MarketPicker candidates={candidates} selected={selected} onSelected={setSelected} loaded={loaded} disabled={busy || !enabled} />
+      {choice && stepChoice && <SignerChoice step={stepChoice} keep={keepStep} onKeep={setKeepStep} disabled={!enabled || busy} />}
       <button className="wz-primary" disabled={!enabled || !loaded || busy} onClick={() => void run("save")}>Review selected markets</button>
     </>}
     {draft && <>

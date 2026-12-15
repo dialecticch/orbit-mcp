@@ -9,6 +9,8 @@ import { PreparePackages } from "./PreparePackages";
 import { Trouble } from "./Trouble";
 import { PackageSelection, copiedForChain, withoutUnavailable, STARTER_PACKAGES_LEDE, showPackageSelection, selectedPackages, readPackageSelection, persistPackageSelection, hasPackageSelection } from "./PackageSelection";
 import { Erc20Allowlist, allowlistChoiceComplete, type AllowlistStatus } from "./Erc20Allowlist";
+import { SetupMarkets } from "./SetupMarkets";
+import { MARKET_LIST_NEEDED } from "../components/MarketsChoice";
 import { GasTopUp, gasChoiceComplete, type GasStatus } from "./GasTopUp";
 import { needsLocalRootActivation, setupLocallyActive } from "./readiness";
 // Quiet task shell; machine stage dispatch and transaction gates remain authoritative.
@@ -717,6 +719,14 @@ export function LiveWizard({
   useEffect(() => {
     if (setupLocallyActive(batchPrerequisites)) onSetupConfirmed?.();
   }, [batchPrerequisites?.execution_confirmed, batchPrerequisites?.local_root_active, batchPrerequisites?.configuration_only, onSetupConfirmed]);
+  // A saved list holds until Orbit's status has caught up with it.
+  // Asked when the status says so (a list skipped elsewhere is asked again), or when Orbit's own answer does.
+  const [marketsAsked, setMarketsAsked] = useState(false);
+  const marketsWanted = marketsAsked || batchPrerequisites?.perp_market_list === 'needed' || batchPrerequisites?.perp_market_list === 'skipped';
+  const [marketsSaved, setMarketsSaved] = useState<string | null>(null);
+  useEffect(() => { if (!marketsWanted) setMarketsSaved(null); }, [marketsWanted]);
+  const askMarkets = () => { setMarketsSaved(null); setMarketsAsked(true); };
+  useEffect(() => { setMarketsAsked(false); }, [batchPrerequisites?.machine]);
   const needsPackagePreparation = packagesStillToPrepare(active, batchPrerequisites, rail);
   const registrationStatus = rail?.stages.find(s => s.id === "proposer_set")?.status;
   const registrationUnknown = registrationStatus?.kind === "could_not_observe";
@@ -799,6 +809,7 @@ export function LiveWizard({
       const report = integration?.run ? await integration.run(revisions) : await runSetup(chain, token, revisions);
       if(!scopeIsCurrent())return;
       const failed = preparationFailure(report);
+      if (!failed && report.corridor?.composed?.ok === false && report.corridor.composed.code === MARKET_LIST_NEEDED) askMarkets();
       setPreparationError(failed);
       setPaidWait(paidAccessWait(report));
       setPreparationCause(failed ? typedPreparationCause(report) : null);
@@ -1076,7 +1087,7 @@ export function LiveWizard({
     safeKey:approvalRoute==='safe_service'&&!rail?.complete&&!batchPrerequisites?.execution_confirmed&&(runFault==='rate_limited'||runFault==='monthly_quota'),
   };
   useEffect(()=>{integration?.onUtilities?.(utilities);},[utilities.rpc,utilities.safeKey,integration?.onUtilities]); // eslint-disable-line react-hooks/exhaustive-deps
-  const live:LiveSetupContext={limitsFirst:limitsSignedAlone(active,batchPrerequisites),paidAccessWait:paidWait,status:setupStatus.data,rail,readiness:batchPrerequisites,running,canRun,registrationUnknown:!!registrationUnknown,awaitingConfirmation,runError,stopped:!!shownStop&&!awaitingConfirmation,preparationError,preparationCause,preparationRetry,runFault,reviewedGas,reviewedAllowlist,run:runFromUser,runAuto:run,recheck,checkRequestStatus,backToPackages,retryCarryOver:()=>{carryOverTries.current=0;carryOverAsked.current=null;setCarryOverTick(n=>n+1);}};
+  const live:LiveSetupContext={limitsFirst:limitsSignedAlone(active,batchPrerequisites),paidAccessWait:paidWait,status:setupStatus.data,rail,readiness:batchPrerequisites,running,canRun,registrationUnknown:!!registrationUnknown,awaitingConfirmation,runError,stopped:!!shownStop&&!awaitingConfirmation,preparationError,preparationCause,preparationRetry,runFault,reviewedGas,reviewedAllowlist,run:runFromUser,runAuto:run,askMarkets,recheck,checkRequestStatus,backToPackages,retryCarryOver:()=>{carryOverTries.current=0;carryOverAsked.current=null;setCarryOverTick(n=>n+1);}};
   // With a last good answer the screen stays (its own reads say quietly that they're checking again).
   if (rail && ((setupStatus.error && !setupStatus.data) || recovery?.error)) return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail}>
     <Trouble stop="setup-status-error" headline="Setup status could not be read."
@@ -1238,6 +1249,12 @@ export function LiveWizard({
         try{sessionStorage.setItem(selectionKey,accepted);}catch{/* server plan remains authoritative */}
         recheck();
       }
+    }}/><p className="wz-small"><button className="wz-text-link" onClick={backToPackages}>Change packages</button></p></SetupSitting>;
+  }
+  // Hyperliquid's markets are chosen here once Orbit can save them: Orbit prepares nothing without the list.
+  if (marketsWanted && marketsSaved !== batchPrerequisites?.machine && batchPrerequisites?.machine && rail && !rail.complete && !batchPrerequisites.execution_confirmed) {
+    return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites.credential_payment?.notice} rail={rail} phase="Packages"><SetupMarkets key={batchPrerequisites.machine} safe={batchPrerequisites.machine} onSaved={()=>{
+      setMarketsSaved(batchPrerequisites.machine);setMarketsAsked(false);setPreparationError(null);setPreparationCause(null);setRunFault(null);recheck();
     }}/><p className="wz-small"><button className="wz-text-link" onClick={backToPackages}>Change packages</button></p></SetupSitting>;
   }
   // Screens that own their stage still say why setup stopped.

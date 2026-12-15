@@ -313,7 +313,7 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
  },[waitingForFunds,key,fundsCheck,fundsRecheckMs(read?.status)]); // eslint-disable-line react-hooks/exhaustive-deps
  useEffect(()=>{if(!autoRunning||ready)return;const t=setTimeout(()=>setFinishingLong(true),FINISHING_LONG_MS);return()=>clearTimeout(t);},[autoRunning,ready,key]);
  // While protection turns on, check again by itself every few seconds until the watchdog reports healthy.
- useEffect(()=>{if(ready||!autoRunning||(!sentByUs&&!bySetup&&!awaitingReport)||!!error)return;const t=setInterval(()=>recheck(),PROTECTION_RECHECK_MS);return()=>clearInterval(t);},[ready,autoRunning,sentByUs,error,awaitingReport]); // eslint-disable-line react-hooks/exhaustive-deps
+ useEffect(()=>{if(ready||!autoRunning||(!sentByUs&&!bySetup&&!awaitingReport)||!!error)return;const t=setInterval(()=>recheck(),PROTECTION_RECHECK_MS);return()=>clearInterval(t);},[ready,autoRunning,sentByUs,bySetup,error,awaitingReport]); // eslint-disable-line react-hooks/exhaustive-deps
  if(!scope||!identity)return <SetupReview context={context} live={live} identity={identity} onIdentity={onIdentity} transport={transport} onVerified={recheck} finishingNext quietUntilKnown/>;
  if(read&&!exactExecution(read.review,identity,scope)||read&&!read.review.local_root_active)return <SetupReview context={context} live={live} identity={identity} onIdentity={onIdentity} transport={transport} onVerified={recheck} finishingNext/>;
  if(read?.status.recovery_backup&&backupHoldsSetup(read.status.recovery_backup))return <RecoveryBackup onSaved={recheck}/>;

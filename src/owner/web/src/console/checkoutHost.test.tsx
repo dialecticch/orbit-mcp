@@ -546,3 +546,44 @@ describe('limits drafted but not yet signed',()=>{
   expect(plain).not.toContain('sign the new limits');
  });
 });
+
+describe('a first Hyperliquid package without its markets',()=>{
+ const PERPS='dialectic/hyperliquid-perps';
+ const item=(intent:object,id='perps-item')=>({id,intent:{kind:'permission_root',gas_top_up_revision:null,erc20_allowlist_revision:null,...intent}});
+ const holding=(items:unknown[],revision=1):CheckoutDraft=>({...draft(sa,revision),items:items as CheckoutDraft['items']});
+ function server(start:CheckoutDraft,prepare:()=>unknown){
+  let current=start;const writes:any[]=[];
+  vi.mocked(consoleCall).mockImplementation(async(name,args:any)=>{
+   if(name==='get_checkout_draft')return current;
+   if(name==='get_checkout_review')return {review:null,recovery:'empty'};
+   if(name==='update_checkout_draft'){writes.push(args.change);current=holding([{id:`item-${current.revision+1}`,intent:args.change.intent}],current.revision+1);return current;}
+   if(name==='prepare_checkout')return prepare();
+   throw new Error('Unexpected '+name);
+  });
+  return writes;
+ }
+ it('the chosen markets join the package’s own change, and Prepare goes straight on with it',async()=>{
+  const prepared=vi.fn(()=>{throw Object.assign(new Error('x'),{status:400,data:{code:'perp_market_list_needed'}});});
+  const writes=server(holding([item({package_ids:[PERPS]})]),prepared);
+  await mount(<Host owner={a}/>);const p=panel();
+  await flush(()=>p.actions.prepare(sa,1,hash('a')));
+  expect(panel().prepareRefusal?.code).toBe('perp_market_list_needed');
+  expect(checkoutPresentation(panel())).toEqual({headline:'Choose markets',sentence:'Hyperliquid · USDC margin'});
+  await flush(()=>panel().actions.chooseMarkets!(sa,'market-rev',true));await flush();
+  expect(writes).toEqual([{kind:'replace',item_id:'perps-item',intent:{kind:'permission_root',gas_top_up_revision:null,erc20_allowlist_revision:null,package_ids:[PERPS],perp_market_revision:'market-rev'}}]);
+  expect(prepared).toHaveBeenCalledTimes(2);
+  expect(vi.mocked(consoleCall).mock.calls.filter(([n])=>n==='prepare_checkout')[1][1]).toMatchObject({revision:2});
+ });
+ it('markets chosen from Edit are saved with the change, and nothing is prepared by itself',async()=>{
+  const prepared=vi.fn();const writes=server(holding([item({package_ids:[PERPS],perp_market_revision:'old'})]),prepared);
+  await mount(<Host owner={a}/>);await flush(()=>panel().actions.chooseMarkets!(sa,'new',false));
+  expect(writes[0].intent.perp_market_revision).toBe('new');expect(prepared).not.toHaveBeenCalled();
+ });
+ it('a later change to the same item keeps the chosen markets, and removing the package drops them',async()=>{
+  const writes=server(holding([item({package_ids:[PERPS,'dialectic/gas-top-up'],perp_market_revision:'kept'})]),()=>null);
+  await stageCheckoutIntent(sa,{kind:'permission_root',gas_top_up_revision:'g',erc20_allowlist_revision:null,package_ids:['dialectic/gas-top-up']});
+  expect(writes[0].intent).toMatchObject({gas_top_up_revision:'g',perp_market_revision:'kept'});
+  await stageCheckoutIntent(sa,{kind:'permission_root',gas_top_up_revision:null,erc20_allowlist_revision:null,package_ids:[],remove_package_ids:[PERPS]} as never);
+  expect(writes[1].intent.perp_market_revision).toBeUndefined();
+ });
+});

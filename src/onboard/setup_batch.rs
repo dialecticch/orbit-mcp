@@ -1008,7 +1008,6 @@ pub fn plan_calls(
         matches!(r, Requirement::Declared { .. })
             && (missing(s) || (enabling_module && *s == CheckStatus::Unverified))
     }) {
-        let _ = status;
         let Requirement::Declared {
             package_id,
             req: declared,
@@ -1018,6 +1017,22 @@ pub fn plan_calls(
         else {
             unreachable!()
         };
+        if declared.who != "safe_owner" && *status == CheckStatus::Unverified {
+            // Somebody else's requirement the chain did not answer: whether it is set is unknown, so
+            // it is never reported as theirs to fix. Preparing again reads it again.
+            let detail = format!(
+                "unverified (chain did not answer): {} — cannot decide, nothing emitted; re-run verify_setup",
+                label(req)
+            );
+            drop_requirement(
+                &mut notes,
+                &mut dropped,
+                req,
+                DropReason::ChainDidNotAnswer,
+                detail,
+            );
+            continue;
+        }
         if declared.who != "safe_owner" {
             let detail = format!(
                 "{}: declared by {package_id} but owned by `{}` — coordinate with them, not a Safe-owner call",
@@ -2751,6 +2766,50 @@ mod tests {
         );
         // covered tracks the three requirement-backed calls (enable is tracked separately by the tool).
         assert_eq!(plan.covered.len(), 3);
+    }
+
+    /// A first setup where a requirement owned by someone else (the curator's bridge route) could not
+    /// be read: the chain did not answer, so it is never reported as "not the Safe owner's", which
+    /// the owner page can't get past. Read and missing, it still is.
+    #[test]
+    fn an_unread_requirement_of_someone_else_is_unanswered_not_theirs() {
+        let mut theirs = declared_route_req();
+        if let Requirement::Declared { req, .. } = &mut theirs {
+            req.req_type = "encoder_route".into();
+            req.who = "makina".into();
+        }
+        let plan_for = |status| {
+            plan_calls(
+                "demo",
+                &cfg(),
+                Some(false),
+                None,
+                None,
+                &[(theirs.clone(), status)],
+                &Default::default(),
+                false,
+                &[],
+                &Default::default(),
+                &Default::default(),
+                &crate::chain::module_factory::CreationRoute::Restricted,
+                &ModulePrediction::NotRead,
+            )
+        };
+        let unread = plan_for(CheckStatus::Unverified);
+        assert_eq!(unread.dropped.len(), 1, "{:?}", unread.dropped);
+        assert_eq!(unread.dropped[0].reason, DropReason::ChainDidNotAnswer);
+        assert!(
+            unread
+                .calls
+                .iter()
+                .all(|c| !c.sig.starts_with("setFeedRoute"))
+        );
+        let missing = plan_for(CheckStatus::Missing);
+        assert_eq!(missing.dropped.len(), 1, "{:?}", missing.dropped);
+        assert_eq!(missing.dropped[0].reason, DropReason::NotTheSafeOwners);
+        assert_eq!(missing.dropped[0].owned_by.as_deref(), Some("makina"));
+        // Prepared again once the chain answers and the route is set: nothing is dropped.
+        assert!(plan_for(CheckStatus::Ok).dropped.is_empty());
     }
 
     /// Module not yet enabled: `isFeedRouteRegistered` is Unverified (`chain_did_not_answer`). This

@@ -349,6 +349,7 @@ impl Service {
             library,
             bound,
             skipped,
+            agent_skipped_markets: perp_draft.is_some_and(|d| d.skipped && d.skipped_by_agent),
             ctx: consent::RowsContext {
                 chain: cfg.chain.clone(),
                 chain_id,
