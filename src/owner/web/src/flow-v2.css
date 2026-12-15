@@ -21,3 +21,11 @@
   .setup-v2 .wz-phases li[data-phase="done"]::after {content:"";position:absolute;left:20px;top:14px;width:4px;height:8px;border:solid var(--quiet-inverse);border-width:0 1.8px 1.8px 0;transform:rotate(45deg);}
 }
 @media (forced-colors:active){.setup-v2 .wz-phases li::before{border:1px solid ButtonText}}
+/* Add network: the cost summary sits in the same card as the other setup panels; ticks are drawn, not a font glyph. */
+.setup-v2 .setup-add-summary {list-style:none;margin:22px 0 18px;padding:6px 18px;background:var(--card);border:1px solid var(--line);border-radius:16px;font-size:14px;line-height:1.5;}
+.setup-v2 .setup-add-summary li {margin:0;padding:10px 0;}
+.setup-v2 .setup-add-summary li + li {border-top:1px solid var(--line);}
+.setup-v2 .setup-add-plan > .wz-small {margin:0 0 12px;}
+.setup-v2 .setup-ready-ticks li {position:relative;}
+.setup-v2 .setup-ready-ticks li::before {content:"";flex:none;}
+.setup-v2 .setup-ready-ticks li::after {content:"";position:absolute;left:8.5px;top:50%;width:4px;height:8px;border:solid var(--bg);border-width:0 1.8px 1.8px 0;transform:translateY(-62%) rotate(45deg);}
