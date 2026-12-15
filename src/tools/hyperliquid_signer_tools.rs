@@ -1562,6 +1562,37 @@ impl Service {
         }
     }
 
+    /// Whether Orbit can tell that a replacement of its key came before and Hyperliquid lists the
+    /// new key: the Safe executed a replacement batch, and the key it named is listed now. Not
+    /// after a decline. Anything unreadable answers no.
+    pub(crate) async fn replaced_key_registered(
+        &self,
+        machine: &str,
+        cfg: &crate::settings::MachineConfig,
+    ) -> bool {
+        if self.signer_declined(cfg) {
+            return false;
+        }
+        let state = self.settings().state_dir();
+        let Ok((listed, _)) = crate::reads::hypercore::extra_agents(cfg.safe).await else {
+            return false;
+        };
+        for artifact in route::load_all(&state, machine) {
+            let Some(replaces) = artifact.replaces.as_ref() else {
+                continue;
+            };
+            if artifact.safe != cfg.safe || !listed.iter().any(|a| a.address == replaces.key) {
+                continue;
+            }
+            if let Ok((state_name, _, _)) = self.signer_observe(cfg, &artifact).await
+                && state_name == "executed"
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Clears the saved "without Orbit's signer" choice once the Safe has executed a registration
     /// of Orbit's own key that was prepared while that choice was saved. Nothing else lifts it.
     async fn lift_decline_after_registration(

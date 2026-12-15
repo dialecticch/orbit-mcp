@@ -196,6 +196,9 @@ pub struct OwnerNotice {
 /// The "Replace key" button.
 pub const REPLACE_BUTTON: &str = "Replace key";
 /// The approval is ready, and the old key is removed by it.
+/// For the owner, under the removed signer step in the next update after a replacement: only
+/// where Orbit can tell a replacement came before and Hyperliquid lists the new key.
+pub const REPLACED_STEP_REMOVED: &str = "Removed the finished step that registered Orbit's previous key. Orbit's new key stays on your Hyperliquid account.";
 pub const REPLACE_PREPARED: &str = "Once this is approved, Orbit uses a new key for this wallet on Hyperliquid, and the old one is removed there.";
 /// The approval is ready, and Hyperliquid lists no old key to remove.
 pub const REPLACE_PREPARED_NO_OLD: &str =

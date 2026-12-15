@@ -2424,11 +2424,33 @@ impl Service {
             erc20_draft.as_ref(),
             perp_draft.as_ref(),
             &subscriber_identity,
-            crate::packages::activation_steps::settings_rows(
-                &step_declared,
-                &existing_doc.positions,
-                &doc.positions,
-            ),
+            {
+                #[allow(unused_mut)]
+                let mut rows = crate::packages::activation_steps::settings_rows(
+                    &step_declared,
+                    &existing_doc.positions,
+                    &doc.positions,
+                );
+                // The signer step a replacement left behind, removed now that the new key works.
+                #[cfg(feature = "write")]
+                if let Some(title) = step_declared
+                    .iter()
+                    .find(|d| d.instruction_key == crate::perp_markets::SIGNER_KEY)
+                    .and_then(|d| d.text())
+                    .map(|t| t.title.clone())
+                    && rows.iter().any(|r| {
+                        r.status == crate::settings_consent::RowStatus::Removed && r.text == title
+                    })
+                    && self.replaced_key_registered(&machine, &cfg).await
+                {
+                    for r in rows.iter_mut().filter(|r| {
+                        r.status == crate::settings_consent::RowStatus::Removed && r.text == title
+                    }) {
+                        r.detail = Some(crate::hl_key_life::REPLACED_STEP_REMOVED.to_owned());
+                    }
+                }
+                rows
+            },
         )?;
 
         let new_root = format!("{:?}", fresh_lib.root());
