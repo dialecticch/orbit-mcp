@@ -1,5 +1,5 @@
 // Value over time for Overview's small line and Portfolio's chart, and "since yesterday". Pure, except the hook at the end.
-// Orbit's total history (`get_history` with `scope: "all"`, ORBIT-SHAPES 1.4) sums every wallet and the Hyperliquid
+// Orbit's total history (`get_history` for `safe: "*"`, answering `scope: "all"`, ORBIT-SHAPES 1.4) sums every wallet and the Hyperliquid
 // account. Until an Orbit has it, the page sums each wallet's own history, but only when no Hyperliquid money is in the
 // total: that history leaves Hyperliquid out, so the line would be wrong. Without either, the chart stays hidden.
 import {useEffect,useState} from 'react';
@@ -74,8 +74,9 @@ export function useValueHistory(scopes:readonly SafeScope[],range:RangeId,opts:{
   if(!opts.active)return;
   let alive=true;
   const r=RANGES.find(x=>x.id===range)!,now=Date.now()/1000,from=fromArg(r,now);
-  const scoped=scopes.length===1?{safe:scopes[0].safe}:{};
-  Promise.resolve().then(()=>consoleCall<AllHistory>('get_history',{scope:'all',...scoped,from,resolution:r.resolution})).then(fromAll,()=>null)
+  // Every wallet is `safe: '*'`, as get_portfolio asks (`scope` is an identity key Orbit no longer takes).
+  const safe=scopes.length===1?scopes[0].safe:'*';
+  Promise.resolve().then(()=>consoleCall<AllHistory>('get_history',{safe,from,resolution:r.resolution})).then(fromAll,()=>null)
    .then(async all=>{
     if(all)return all;
     if(opts.hyperliquid||!scopes.length)return null;

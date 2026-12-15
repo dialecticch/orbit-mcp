@@ -127,7 +127,7 @@ function portfolio(w: World) {
 }
 /** Sample of ORBIT-SHAPES 1.4: the total over time for every wallet, `points` from `from` at the asked resolution. */
 function allHistory(w: World, body: any) {
-  const books = body?.safe ? w.books.filter((b) => b.safe.name === body.safe) : w.books;
+  const books = body?.safe && body.safe !== "*" ? w.books.filter((b) => b.safe.name === body.safe) : w.books;
   const all = w.books.reduce((a, x) => a + safeSnapshot(x, new Date().toISOString())._cents, 0) / 100;
   const total = books.reduce((a, x) => a + safeSnapshot(x, new Date().toISOString())._cents, 0) / 100;
   const share = all ? total / all : 0;
@@ -455,7 +455,8 @@ async function route(req: Req, w: World): Promise<Res> {
       // The whole portfolio is up about $612 since yesterday, split across Safes by size. Events view stays unmodeled.
       case "get_history": {
         if (body?.view === "events" || w.failReads) break;
-        if (body?.scope === "all") { if (w.noHistory || !w.books.length) return { status: 404, body: { error: "unknown scope" } }; return ok(allHistory(w, body)); }
+        // The page asks with `from` (its chart ranges): answer in the 1.4 shape, for every wallet (`safe: "*"`) or one.
+        if (body?.safe === "*" || body?.from !== undefined) { if (w.noHistory || !w.books.length) return { status: 404, body: { error: "no history yet" } }; return ok(allHistory(w, body)); }
         const b = w.books.find((x) => x.safe.name === body?.safe);
         if (!b || w.noHistory) break;
         const all = w.books.reduce((a, x) => a + safeSnapshot(x, new Date().toISOString())._cents, 0);

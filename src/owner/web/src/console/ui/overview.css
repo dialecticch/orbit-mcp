@@ -200,3 +200,4 @@
 .v15 .v-pf .b-holdings th, .v15 .v-pf .b-holdings th:nth-child(n) { width: auto; }
 .v15 .v-pf .b-holdings td.r { white-space: nowrap; }
 @media (max-width: 760px) { .v15 .v-pf .b-holdings th:first-child { width: 100%; } }
+.v15 .v-pf .b-holdings td.b-wide.dim { white-space: nowrap; }
