@@ -69,6 +69,8 @@ mod funded_reading_tests;
 #[cfg(feature = "write")]
 pub(crate) mod funding_plan_tools;
 mod gas_health;
+/// The protection status read names a stopped watchdog by this sentence.
+pub(crate) use gas_health::{PROTECTION_NOT_CHECKED, WATCHDOG_STOPPED};
 #[cfg(feature = "write")]
 pub(crate) mod gas_route_tools;
 mod gas_tools;

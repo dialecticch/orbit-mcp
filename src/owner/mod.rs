@@ -40,6 +40,8 @@ pub mod plain_words;
 mod portal_routes;
 pub(crate) mod proposal_records;
 #[cfg(feature = "write")]
+pub mod protection_status;
+#[cfg(feature = "write")]
 pub mod renewal_route;
 pub mod rows;
 pub mod rpc_settings;
@@ -5699,6 +5701,8 @@ pub const ROUTES: &[(&str, &str, Exposure)] = &[
     #[cfg(feature = "write")]
     ("GET", portal_routes::HOME_ROUTE, Exposure::TokenGated),
     #[cfg(feature = "write")]
+    ("GET", protection_status::ROUTE, Exposure::TokenGated),
+    #[cfg(feature = "write")]
     ("GET", portal_routes::NEEDS_YOU_ROUTE, Exposure::TokenGated),
     #[cfg(feature = "write")]
     ("GET", portal_routes::ACTIVITY_ROUTE, Exposure::TokenGated),
@@ -5941,6 +5945,11 @@ fn mount(r: Router<AppState>, method: &str, path: &str) -> Router<AppState> {
         ("GET", portal_routes::HOME_ROUTE) => r.route(
             path,
             get(portal_routes::home_get).layer(axum::middleware::from_fn(console_no_store)),
+        ),
+        #[cfg(feature = "write")]
+        ("GET", protection_status::ROUTE) => r.route(
+            path,
+            get(portal_routes::protection_get).layer(axum::middleware::from_fn(console_no_store)),
         ),
         #[cfg(feature = "write")]
         ("GET", portal_routes::RULES_ROUTE) => r.route(

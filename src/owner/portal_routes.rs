@@ -14,8 +14,12 @@ use axum::{
 };
 use serde_json::{Value, json};
 
+use rmcp::handler::server::wrapper::Parameters;
+
 use super::console::{ConsoleAction, ConsoleOutcome, console_dispatch};
-use super::{AppState, activity_feed, agent_state, authed, needs_sources, needs_you};
+use super::{
+    AppState, activity_feed, agent_state, authed, needs_sources, needs_you, protection_status,
+};
 
 pub const NEEDS_YOU_ROUTE: &str = "/api/owner/needs-you";
 pub const HOME_ROUTE: &str = "/api/owner/home";
@@ -545,6 +549,71 @@ pub(super) async fn activity_get(
         .into_response()
 }
 
+/// One protection status per Safe (DIA-4473), the same answer for Home, Settings and Needs you.
+/// Each Safe's verdict is `get_onboarding_status`'s `protection`, read within the owner-read bound;
+/// a Safe whose setup hasn't finished has no protection entry (its readiness says so).
+pub(super) async fn protection_networks(service: &crate::tools::Service) -> Vec<Value> {
+    let settings = service.settings();
+    let state_dir = settings.state_dir();
+    let restart_pending = crate::watchdog_restart::pending_restart(&state_dir).is_some();
+    let saved = protection_status::load_saved(&state_dir);
+    let reads = settings.machines.iter().map(|(machine, cfg)| {
+        let svc = service.clone();
+        let machine = machine.clone();
+        let unread = json!({
+            "status": "unknown",
+            "reason": crate::tools::PROTECTION_NOT_CHECKED,
+            "chain": cfg.chain,
+            "safe_address": cfg.safe,
+        });
+        async move {
+            let args = crate::tools::OnboardingStatusArgs {
+                machine: Some(machine.clone()),
+                chain: None,
+                detail: None,
+            };
+            let read = tokio::time::timeout(
+                needs_sources::OWNER_READ_TIMEOUT,
+                svc.get_onboarding_status(Parameters(args)),
+            )
+            .await;
+            let verdict = match read.map(super::console::unwrap_result) {
+                Ok(ConsoleOutcome::Ok(v)) => Some(v["protection"].clone()),
+                _ => None,
+            };
+            (machine, verdict.unwrap_or(unread))
+        }
+    });
+    let now = chrono::Utc::now().timestamp();
+    let mut out = Vec::new();
+    for (machine, verdict) in futures::future::join_all(reads).await {
+        if verdict.is_null() {
+            continue;
+        }
+        let fresh = protection_status::entry(&machine, &verdict, restart_pending, now);
+        out.push(protection_status::with_last_good(
+            fresh,
+            saved.get(&machine),
+        ));
+    }
+    // Saving is a convenience for the next failed read; a failed save changes nothing now.
+    let _ = protection_status::save(&state_dir, &out);
+    out
+}
+
+pub(super) async fn protection_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    if !authed(&state, &headers) {
+        return unauthorized();
+    }
+    let Some(service) = state.service.as_ref() else {
+        return unavailable();
+    };
+    Json(json!({ "networks": protection_networks(service).await })).into_response()
+}
+
 pub(super) async fn home_get(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -560,7 +629,7 @@ pub(super) async fn home_get(
     // What needs the owner (and the timeline after it)
     // runs beside the portfolio, which is the saved readings only: Home opens
     // fast and the Portfolio page is where a fresh read happens.
-    let ((items, (mut activity, _)), portfolio) = futures::join!(
+    let ((items, (mut activity, _)), portfolio, protection) = futures::join!(
         async {
             let items = needs(&ctx, now).await;
             let reviews = items.as_ref().map(Vec::as_slice).unwrap_or_default();
@@ -568,6 +637,7 @@ pub(super) async fn home_get(
             (items, activity)
         },
         super::console::home_portfolio(service),
+        protection_networks(service),
     );
     activity.truncate(HOME_ACTIVITY);
     // The quiet Terms banner for an install that
@@ -580,6 +650,7 @@ pub(super) async fn home_get(
             "limits": agent_state::limits(&ctx) },
         "needs_you": items.as_ref().ok(),
         "portfolio": portfolio,
+        "protection": { "networks": protection },
         "activity": activity,
     }))
     .into_response()
