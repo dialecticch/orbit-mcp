@@ -29,5 +29,5 @@ describe('a connection error clears itself once Orbit reads the network again',(
 describe('App routing',()=>{
  const app=src('../App.tsx');
  it('adopts the single deployed Safe',()=>{expect(app).toContain("['setup_target','single_deployed'].includes(status?.batch_prerequisites?.machine_source??'')");});
- it('offers Back to Overview when a wallet exists',()=>{expect(app).toContain('>Back to Overview</button>');expect(app).toMatch(/!adding&&scopes\.length>0&&/);});
+ it('offers Back to Overview when a wallet exists',()=>{expect(app).toContain('>Back to Overview</button>');expect(app).toMatch(/!adding&&\(scopes\.length>0\|\|\(!!readError&&setupDone\)\)&&/);});
 });
