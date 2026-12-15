@@ -73,7 +73,8 @@ pub(crate) fn destination_limits(caps: Option<&Caps>, recipient: &str) -> Value 
         },
     };
     // An entry the engine cannot read refuses every send; never show it as a limit.
-    let unreadable = |a: &Option<String>| a.as_deref().is_some_and(|a| parse_amount(a, 18).is_err());
+    let unreadable =
+        |a: &Option<String>| a.as_deref().is_some_and(|a| parse_amount(a, 18).is_err());
     let cap = lookup(&caps.per_target, recipient);
     if unreadable(&cap) || unreadable(&lookup(&caps.per_target_daily, recipient)) {
         return json!({
