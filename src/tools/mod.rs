@@ -5139,7 +5139,7 @@ pub(crate) fn self_update_answer_for(
         ),
         // Orbit's own refusal, before the updater ran: its sentence says what to do.
         std::io::ErrorKind::Unsupported => McpError::invalid_request(
-            e.to_string(),
+            crate::redact::scrub(&e.to_string()),
             Some(serde_json::json!({ "code": "cant_update_in_place" })),
         ),
         _ => McpError::internal_error(crate::redact::scrub(&format!("self-update: {e}")), None),
