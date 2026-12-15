@@ -75,10 +75,10 @@ it('a link to a Settings item opens its row',async()=>{
  await show({item:'recovery'});expect(text()).toContain('panel recovery');
  await show({item:'orbit-version'});expect(text()).toContain('panel orbit-version');
 });
-it('connections: a network that isn’t reachable opens the group; prices and swaps open in place',async()=>{
- await show();
+it('connections: a network that isn’t reachable opens the group; prices and swaps lead to Rules',async()=>{
+ const onRules=vi.fn();await show({onRules});
  expect(text()).toContain('HyperEVM is not reachable right now');expect(text()).toContain('Not reachable right now');
- expect(text()).toContain('Added');await press('prices');expect(text()).toContain('panel feeds-swappers');
+ expect(text()).toContain('Added');await press('prices');expect(onRules).toHaveBeenCalled();expect(text()).not.toContain('panel feeds-swappers');
 });
 it('About Orbit: version on the row, Get help inside',async()=>{
  await show();expect(text()).toContain('0.1.17');expect(text()).not.toContain('Tell your agent:');

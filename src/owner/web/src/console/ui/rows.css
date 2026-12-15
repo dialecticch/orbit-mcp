@@ -2,7 +2,7 @@
 .v15 .v-topic { display: grid; grid-template-columns: 248px minmax(0, 1fr); gap: 32px; padding-top: 8px; }
 .v15 .v-topic + .v-topic { padding-top: 32px; }
 .v15 .v-topic-head { padding-top: 15px; }
-.v15 .v-topic-head h2 { margin: 0; font-size: 15px; line-height: 1.35; font-weight: 500; letter-spacing: 0; }
+.v15 .v-topic-head :is(h2,h3) { margin: 0; font-size: 15px; line-height: 1.35; font-weight: 500; letter-spacing: 0; }
 .v15 .v-topic-head p { margin: 4px 0 0; font-size: 13px; line-height: 1.45; color: var(--v-text-2); }
 .v15 .v-rowcard { align-self: start; min-width: 0; background: var(--v-surface); border: 1px solid var(--v-line); border-radius: var(--v-radius); box-shadow: var(--v-lift); }
 .v15 .v-r + .v-r { border-top: 1px solid var(--v-line); }

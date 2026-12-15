@@ -183,8 +183,8 @@ function ControlledConsole({route,navigate,safes,scopes,safesError=null,onboardi
  const onSubscribe=(intent:PendingInstall)=>{if(!scope||intent.safe!==scope.safe||intent.chainId!==scope.chainId)return;choosePlan(intent.tier);};
  // A saved link or an older Orbit's route to the old subscription screen lands on Billing (Change plan with a plan in it).
  const oldSubscription=section==='settings'&&item==='subscription';
- // On-chain limits live under Rules now; an old Settings link to them opens that tab.
- useEffect(()=>{if(section==='settings'&&item==='on-chain-limits')navigate({page:'rules',section:'onchain',...(scope?{scope}:{})},true);},[section,item]); // eslint-disable-line react-hooks/exhaustive-deps
+ // On-chain limits, prices and swaps live under Rules now; an old Settings link to them opens the wallet's part there.
+ useEffect(()=>{if(section==='settings'&&(item==='on-chain-limits'||item==='feeds-swappers'))navigate({page:'rules',section:'onchain',...(scope?{scope}:{})},true);},[section,item]); // eslint-disable-line react-hooks/exhaustive-deps
  useEffect(()=>{if(oldSubscription)navigate({page:'billing',...(route.planPick?{section:'plans' as const,planPick:route.planPick}:{}),...(scope?{scope}:{})},true);},[oldSubscription]); // eslint-disable-line react-hooks/exhaustive-deps
  /** A single-Safe Settings panel stages one change, then opens the tray. Staging itself never navigates, so several Safes can be staged in a row. */
  const stageAndOpen=adapters.stageChange?async(at:SafeScope,intent:Parameters<NonNullable<typeof adapters.stageChange>>[1])=>{await adapters.stageChange!(at,intent);navigate(CHANGES_ROUTE);}:undefined;
@@ -254,9 +254,9 @@ function ControlledConsole({route,navigate,safes,scopes,safesError=null,onboardi
   <TermsBanner terms={overview.summary.value?.terms} onAccepted={overview.summary.retry}/>
   {route.review&&scope?(adapters.review?.({scope,reference:route.review,route,navigate})??<section role="status"><h2>Saved review</h2><p>This review cannot be reopened in this build. Its reference is preserved; no new transaction was submitted.</p></section>):<>
   {section==='home'&&<HomePage planNeeds={planNeeds} scopes={scopes} scope={scope} reads={overview} names={{rows:safes}} onboardingChain={onboardingChain} setupScreen={setupScreen} noSafes={noSafes} onNeed={onNeed} onOpen={openItem}/>}
-  {section==='rules'&&<RulesPage tab={route.section==='onchain'?'onchain':'agent'} onTab={t=>navigate({page:'rules',...(t==='onchain'?{section:'onchain' as const}:{}),...(scope?{scope}:{})})}
+  {section==='rules'&&<RulesPage focus={route.section==='onchain'?'onchain':undefined} panelFor={settingsPanelFor}
    scope={scope} scopes={scopes} safes={safes} home={scope??planScope(scopes)} pendingProposal={agentProposal(pending?.proposals)}
-   onOpenProposal={reviewProposal} onProposed={reviewProposal} onOpen={(next,at)=>navigate(settingsRoute(next,at))}
+   onOpenProposal={reviewProposal} onProposed={reviewProposal}
    onStaged={staged=>{if(staged.length)navigate(CHANGES_ROUTE);}}
    stage={adapters.stageChange?async(at,module,review)=>{await stageCheckoutIntent(checkoutScope(at,module),{kind:'module_control',review_id:review.id});}:undefined}
    onMove={adapters.stageChange?async adds=>{

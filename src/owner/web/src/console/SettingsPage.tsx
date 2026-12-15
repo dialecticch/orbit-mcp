@@ -63,7 +63,6 @@ function rowOf(item:SettingsItem|undefined,scope:SafeScope|undefined,first:SafeS
  switch(item){
   case 'owners-networks':return at?`w:${at}`:null;
   case 'watchdog':return at?`p:${at}`:null;
-  case 'feeds-swappers':return 'prices';
   case 'recovery':return 'recovery';
   case 'api-key':return 'safekey';
   case 'orbit-version':return 'ver';
@@ -81,7 +80,7 @@ export interface SettingsPageProps {
  onOpen:(item:SettingsItem,scope?:SafeScope)=>void;onAddNetwork?:()=>void;onRules:()=>void;
  /** Reopen setup for a wallet whose setup isn't finished. */ onContinueSetup?:(scope:SafeScope)=>void;
 }
-export function SettingsPage({item,scope,safes,scopes,panelFor,actions,note,onAddNetwork,onContinueSetup}:SettingsPageProps) {
+export function SettingsPage({item,scope,safes,scopes,panelFor,actions,note,onAddNetwork,onRules,onContinueSetup}:SettingsPageProps) {
  const shown=useMemo(()=>scope?scopes.filter(s=>s.safe===scope.safe):[...scopes],[scope,scopes]);
  const [open,setOpen]=useState<string|null>(()=>rowOf(item,scope,shown[0]));
  useEffect(()=>{const r=rowOf(item,scope,shown[0]);if(r)setOpen(r);},[item,scope?.safe]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -186,8 +185,8 @@ export function SettingsPage({item,scope,safes,scopes,panelFor,actions,note,onAd
    {rpc.failed&&!rpc.value?<Row {...rowProps('c-unread')} label="Networks" value="Couldn’t check" mark="todo"><Do><button type="button" className="v-btn" onClick={()=>setTick(t=>t+1)}>Try again</button></Do></Row>
     :netRows&&(netRows.length>1?<RowGroup id="g-conn" startOpen={item==='endpoints'} label="Networks" value={down.length?down.map(r=>`${net(r.chain)} is not reachable right now`).join('. '):'All connected'} needsYou={down.length>0}>{netRows}</RowGroup>:netRows)}
    <Row {...rowProps('safekey')} label="Safe app key" value={key.value?(key.value.source==='environment'?serviceKeyStatus(key.value):key.value.configured?'Added':'None'):undefined}>{legacy(panelFor('api-key'))}</Row>
-   {/* Until Rules holds them (approved Rules draft), prices and swaps open here. */}
-   <Row {...rowProps('prices')} label="Prices and swaps" sub="Where your wallet reads prices and makes swaps.">{legacy(panelFor('feeds-swappers',scope))}</Row>
+   {/* Prices and swaps are rules each wallet keeps; they live on the Rules page. */}
+   <LinkRow id="prices" label="Prices and swaps" sub="Where your wallet reads prices and makes swaps." onClick={onRules}/>
   </Topic>
   <Topic id="t-about" title="About Orbit">
    <Row {...rowProps('ver')} label="Version" value={version.value?.version}>{legacy(panelFor('orbit-version'))}</Row>

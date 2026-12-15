@@ -1,24 +1,28 @@
-// Rules: two tabs. Agent rules is the signed mandate, checked by Orbit before every action on all your Safes and
-// changed with one signature. On-chain limits are what each Safe's module enforces by itself, one column per
-// network, changed with one Safe transaction per network. Editing is in place; the save bar says what signing will
-// take. Signing itself stays in the existing review screens.
-import {useEffect,useState} from 'react';
+// Rules: one page of topics. First the agent rules, which Orbit checks before every action on all your wallets and
+// which you change with one signature. Then the limits one network's wallet keeps itself (one transaction per
+// wallet). Then your plan. Rows open in place to edit; one bar collects every change and says how many signatures
+// apply them. Limits that aren't a number (fee top-ups, token transfers, perp markets, prices and swaps) open their
+// existing editor inside the row. Signing itself stays in the existing review screens.
+import {useEffect,useState,type ReactNode} from 'react';
 import type {LayerAdd,PlanLayout,Proposal} from '../api';
-import type {RulesTab,SafeScope,SettingsItem} from './ownerNavigation';
+import type {SafeScope,SettingsItem} from './ownerNavigation';
 import type {ManagedSafe} from './Console';
 import {HomeSection} from './HomeParts';
 import {usePlanLayout} from './homeReads';
-import {AgentRules} from './AgentRules';
-import {OnchainLimits,type StageControl} from './OnchainLimits';
-import {Notice,PageHead,Seg} from './ui';
+import {PROPOSAL_GONE,RuleEditor,useAgentRules,useTargetNames,type AgentRulesState} from './AgentRules';
+import {topUpWords,useOnchainRules,type NetworkReads,type OnchainRulesState,type StageControl} from './OnchainLimits';
+import {mandateFieldHelp,visibleFields,type Field} from './MandatePanel';
+import {ONCHAIN_GROUPS,RULE_GROUPS,TRANSFER_KEYS,cellKey,inheritsGlobal,onchainValue,otherRuleLabel,parseRecipientCaps,ruleKey,ruleValueParts,rulesSavebarMessage,unplacedFields,type RuleDef} from './rulesModel';
+import {chainName} from './ChainIcon';
+import {networksHavePerps} from './sidebarModel';
+import {addressUrl} from '../wizard/Address';
+import {tokenLabel} from '../wizard/Erc20Allowlist';
+import {UnitInput} from './UnitInput';
+import {WaitSelect} from '../components/WaitChoice';
+import type {ControlKey} from './OnchainControlsPanel';
+import {Do,FullAddress,Notice,PageHead,Row,Savebar,Seg,Topic} from './ui';
 import './ui/pages-rules.css';
 
-export type RulesTabId='agent'|RulesTab;
-const TABS=[{id:'agent',label:'Agent rules'},{id:'onchain',label:'On-chain limits'}] as const;
-export const RULES_INTRO:Record<RulesTabId,string>={
- agent:'Orbit checks these before every action, on all your wallets. You change them with one signature.',
- onchain:'Your wallet enforces these on each network, even if Orbit is offline. Changing them takes one transaction in your Safe app per network.',
-};
 /** The agent's own mandate proposal still waiting for you, if any. */
 export function agentProposal(proposals:readonly Proposal[]|undefined):Proposal|null {
  return proposals?.find(p=>p.origin==='agent_mcp'&&(p.status??'pending')==='pending')??null;
@@ -45,40 +49,186 @@ export function PlanSection({layout,busy,line,onMove}:{layout:PlanLayout|null;bu
  </HomeSection>;
 }
 
+/** The agent-rule topics in page order. */
+const AGENT_TOPICS=['spending','asking','losses','risk','pace','old-prices'] as const;
+const changedValue=(f:Field,value:string|undefined)=>(value??'').trim()!==(f.baseline??'').trim();
+
+type Toggle=(id:string)=>void;
+function AgentRow({f,def,label,st,open,onToggle}:{f:Field;def?:RuleDef;label:string;st:AgentRulesState;open:boolean;onToggle:Toggle}) {
+ const id=`a:${ruleKey(f.field)}`,value=st.values[f.field]??'',changed=changedValue(f,value),err=st.errors[f.field];
+ const shown=ruleValueParts(f.field,changed?value:f.baseline);
+ return <Row id={id} label={label} sub={err&&!open?err:shown.sub??undefined} value={shown.value} mark={changed||err?'todo':undefined} open={open} onToggle={onToggle}>
+  <p>{def?.help??mandateFieldHelp(f)}</p>
+  <div className="v-redit"><RuleEditor field={f} def={def} label={label} value={value} disabled={st.busy} onChange={v=>st.setValue(f.field,v)} onInvalid={e=>st.setInvalid(f.field,e)}/>
+   {err&&<span className="v-cell-error" role="alert">{err}</span>}</div>
+  {(changed||err)&&<Do><button type="button" className="v-btn ghost" disabled={st.busy} onClick={()=>{st.setInvalid(f.field,null);st.setValue(f.field,f.baseline??'');}}>Undo</button></Do>}
+ </Row>;
+}
+
+/** One number the wallet keeps: price protection in percent, waits as one of Orbit's choices. */
+function LimitRow({k,label,fmt,help,scope,oc,open,onToggle}:{k:ControlKey;label:string;fmt:'bps'|'dur';help:string;scope:SafeScope;oc:OnchainRulesState;open:boolean;onToggle:Toggle}) {
+ const cell=cellKey(k,scope.safe),now=oc.current(k,scope.safe),draft=oc.draft[cell],changed=draft!==undefined&&draft.trim()!==(now??''),err=oc.errors[cell];
+ const full=`${label} on ${chainName(scope.chain)}`;
+ return <Row id={`n:${k}`} label={label} sub={err&&!open?err:undefined} value={onchainValue(fmt,changed?draft:now)} mark={changed||err?'todo':undefined} open={open} onToggle={onToggle}>
+  <p>{help}</p>
+  {now!==null&&<div className="v-redit">{fmt==='dur'?<WaitSelect wire={draft??now} current={now} label={full} disabled={oc.busy} onChange={next=>oc.onDraft(cell,next)}/>
+   :<UnitInput fmt="bps" wire={draft??now} label={full} invalid={!!err} disabled={oc.busy} onChange={next=>oc.onDraft(cell,next)}/>}
+   {err&&<span className="v-cell-error" role="alert">{err}</span>}</div>}
+  {(changed||err)&&<Do><button type="button" className="v-btn ghost" disabled={oc.busy} onClick={()=>oc.undo(cell)}>Undo</button></Do>}
+ </Row>;
+}
+
+const LIMIT_HELP:Record<string,string>={
+ swap_loss_bps:'A swap that would lose more than this is refused.',
+ position_increase_loss_bps:'Adding is refused if it would lose more than this.',
+ position_decrease_loss_bps:'Taking out is refused if it would lose more than this.',
+ swap_cooldown_seconds:'After any swap, your agent waits this long before the next one, whatever the tokens.',
+ instruction_cooldown_seconds:'The same action can’t run again within this time. Adding and reducing count separately.',
+ bridge_cooldown_seconds:'After a move, your agent waits this long before the next one by the same bridge.',
+};
+/** Shown from the start in a network's part; the others wait behind "Show more rules" until changed. */
+const MAIN_LIMITS=new Set(['swap_loss_bps']);
+
+/** A wallet read that hasn't answered: one line in the topic, with its own retry. */
+function Unread({read,scope,onRetry}:{read:NetworkReads[keyof NetworkReads];scope:SafeScope;onRetry:()=>void}) {
+ if(read.state==='ok')return null;
+ return <div className="v-r"><div className="v-rh plain">{read.state==='loading'?<span className="v-rl v-muted" role="status">Reading {chainName(scope.chain)}…</span>
+  :<span className="v-rl" role="alert">Couldn’t read {chainName(scope.chain)} just now</span>}
+  {read.state==='error'&&<button type="button" className="v-btn ghost" onClick={onRetry}>Try again</button>}</div></div>;
+}
+
 export interface RulesPageProps {
- tab:RulesTabId;onTab:(tab:RulesTabId)=>void;
- /** The Safe chosen in the top bar; none means all of them. */
+ /** 'onchain': a link led to a wallet's own limits; the page starts there. */
+ focus?:'onchain';
+ /** The wallet chosen in the top bar; none means all of them. */
  scope?:SafeScope;scopes:readonly SafeScope[];safes:readonly ManagedSafe[];
- /** The Safe whose plan and recipient names the page reads (the chosen one, else Base). */
+ /** The wallet whose plan and recipient names the page reads (the chosen one, else Base). */
  home?:SafeScope;
  pendingProposal?:Proposal|null;onOpenProposal:(id:string)=>void;
  /** A new proposal of yours: opens the existing mandate review. */
  onProposed:(id:string)=>void;
- onOpen:(item:SettingsItem,scope:SafeScope)=>void;
  onStaged:(staged:SafeScope[])=>void;stage?:StageControl;
+ /** The existing editor for a limit that isn't a number, shown inside its row. */
+ panelFor?:(item:SettingsItem,scope:SafeScope)=>ReactNode;
  onMove?:(adds:LayerAdd[])=>Promise<string|null>;
 }
-export function RulesPage({tab,onTab,scope,scopes,safes,home,pendingProposal,onOpenProposal,onProposed,onOpen,onStaged,stage,onMove}:RulesPageProps) {
- const [editing,setEditing]=useState<RulesTabId|null>(null);
- useEffect(()=>{setEditing(null);},[tab]);
- const layout=usePlanLayout(onMove&&tab==='agent'?home?.safe??null:null);
- const [busy,setBusy]=useState(false),[line,setLine]=useState<string|null>(null);
- const move=(adds:LayerAdd[])=>{if(!onMove)return;setBusy(true);setLine(null);onMove(adds).then(setLine,(e:Error)=>setLine(e.message)).finally(()=>setBusy(false));};
- const networks=scope?[scope]:scopes;
+export function RulesPage({focus,scope,scopes,safes,home,pendingProposal,onOpenProposal,onProposed,onStaged,stage,panelFor,onMove}:RulesPageProps) {
+ const [open,setOpen]=useState<string|null>(null),[editing,setEditing]=useState(false),[more,setMore]=useState({all:false,net:false});
+ const [picked,setPicked]=useState<string|null>(null);
+ const agent=useAgentRules({editing,basedOn:pendingProposal?.id??null});
  const modules=Object.fromEntries(safes.map(s=>[s.name,s.module]));
- const isEditing=editing===tab;
- return <div className="v-rules-page" data-page="rules" data-rules-tab={tab}>
-  <PageHead title="Rules" sub="What your agent may do, and the limits your wallets enforce on their own."/>
-  {pendingProposal&&<Notice action={<button type="button" className="v-btn primary" onClick={()=>onOpenProposal(pendingProposal.id)}>Review and sign</button>}>Your agent proposed new rules. Nothing changes until you sign.</Notice>}
-  <div className="v-tabbar">
-   <Seg label="Rules" options={TABS} value={tab} onChange={onTab}/>
-   {!isEditing&&networks.length>0&&<button type="button" className="v-btn primary" onClick={()=>setEditing(tab)}>{tab==='agent'?'Edit rules':'Edit limits'}</button>}
-  </div>
-  <p className="v-muted v-intro">{RULES_INTRO[tab]}</p>
-  {!networks.length?<p className="v-muted" role="status">Your rules appear once your wallet is set up.</p>
-  :tab==='agent'?<AgentRules key="agent" editing={isEditing} onEditDone={()=>setEditing(null)} onProposed={id=>{setEditing(null);onProposed(id);}} basedOn={pendingProposal?.id??null} safe={home?.safe??null} chain={home?.chain??null} onOpenOnchain={()=>onTab('onchain')}>
-    {onMove&&!isEditing&&<PlanSection layout={layout.value} busy={busy} line={line} onMove={move}/>}
-   </AgentRules>
-  :<OnchainLimits key={networks.map(s=>s.safe).join('|')} scopes={networks} modules={modules} editing={isEditing} onEditDone={()=>setEditing(null)} stage={stage} onChange={onOpen} onStaged={staged=>{setEditing(null);onStaged(staged);}}/>}
+ const oc=useOnchainRules({scopes,modules,stage});
+ const names=useTargetNames(home?.safe??null);
+ const layout=usePlanLayout(onMove?home?.safe??null:null);
+ const [planBusy,setPlanBusy]=useState(false),[planLine,setPlanLine]=useState<string|null>(null);
+ const move=(adds:LayerAdd[])=>{if(!onMove)return;setPlanBusy(true);setPlanLine(null);onMove(adds).then(setPlanLine,(e:Error)=>setPlanLine(e.message)).finally(()=>setPlanBusy(false));};
+ const net=scope??scopes.find(s=>s.safe===picked)??(home&&scopes.find(s=>s.safe===home.safe))??scopes[0];
+ useEffect(()=>{if(focus==='onchain')document.getElementById('rules-net')?.scrollIntoView?.({block:'start'});},[focus]);
+ // Opening an agent rule starts editing: with a proposal from your agent waiting, the rules are then read from it.
+ const toggle:Toggle=id=>{setOpen(o=>o===id?null:id);if(id.startsWith('a:'))setEditing(true);};
+
+ const iv=agent.interview,fields=iv?visibleFields(iv.fields,agent.values):[];
+ const byKey=new Map(fields.map(f=>[ruleKey(f.field),f]));
+ const isChanged=(f:Field)=>changedValue(f,agent.values[f.field])||!!agent.errors[f.field];
+ let hiddenAll=0;
+ const agentTopic=(gid:typeof AGENT_TOPICS[number])=>{const g=RULE_GROUPS.find(x=>x.id===gid)!;
+  const rows=g.rows.flatMap(def=>{const f=byKey.get(def.key);return f?[{f,def}]:[];});
+  const shown=rows.filter(r=>more.all||r.def.main||isChanged(r.f));hiddenAll+=rows.length-shown.length;
+  return shown.length?<Topic key={gid} id={`rules-${gid}`} level={3} title={g.title} note={g.note}>{shown.map(({f,def})=><AgentRow key={f.field} f={f} def={def} label={def.label} st={agent} open={open===`a:${def.key}`} onToggle={toggle}/>)}</Topic>:null;};
+ const otherAll=unplacedFields(fields).filter(f=>editing||!inheritsGlobal(f,agent.values[f.field]));
+ const other=otherAll.filter(f=>more.all||isChanged(f));hiddenAll+=otherAll.length-other.length;
+
+ // Sending tokens: every wallet this network may send to, with its tokens and the agent's amounts for it.
+ const erc20=net?oc.reads[net.safe]?.erc20:undefined,perms=erc20?.state==='ok'?erc20.value.active.permissions??[]:[];
+ const capField=(k:typeof TRANSFER_KEYS[number])=>byKey.get(k);
+ const caps=(k:typeof TRANSFER_KEYS[number])=>{const f=capField(k);return new Map(parseRecipientCaps(f?agent.values[f.field]??f.baseline:null).map(c=>[c.address.toLowerCase(),c.amount]));};
+ const perTransfer=caps(TRANSFER_KEYS[0]),perDay=caps(TRANSFER_KEYS[1]);
+ const wallets=[...new Map([...perms.map(p=>p.recipient),...perTransfer.keys()].map(a=>[a.toLowerCase(),a])).values()];
+ const tokensFor=(a:string)=>perms.filter(p=>p.recipient.toLowerCase()===a.toLowerCase()).map(p=>erc20?.state==='ok'?tokenLabel(erc20.value,p.token_address)??'Token':'Token');
+ const money=(v:string|undefined)=>{const n=Number(v);return v&&Number.isFinite(n)?`$${n.toLocaleString('en-US',{maximumFractionDigits:2})}`:null;};
+
+ let hiddenNet=0;
+ const limitTopic=(gid:'price'|'waits')=>{if(!net)return null;const g=ONCHAIN_GROUPS.find(x=>x.id===gid)!,read=oc.reads[net.safe]?.module;
+  const shown=g.rows.filter(r=>more.net||MAIN_LIMITS.has(r.key)||oc.draft[cellKey(r.key,net.safe)]!==undefined||!!oc.errors[cellKey(r.key,net.safe)]);hiddenNet+=g.rows.length-shown.length;
+  if(!shown.length)return null;
+  return <Topic id={`rules-${gid}`} level={3} title={g.title} note={g.note}>{read&&read.state!=='ok'?<Unread read={read} scope={net} onRetry={()=>oc.retry(net.safe)}/>
+   :shown.map(r=><LimitRow key={r.key} k={r.key} label={r.label} fmt={r.fmt} help={LIMIT_HELP[r.key]??''} scope={net} oc={oc} open={open===`n:${r.key}`} onToggle={toggle}/>)}</Topic>;};
+ const panelRow=(id:string,label:string,value:ReactNode,help:string,item:SettingsItem)=>net&&<Row key={id} id={id} label={label} value={value} open={open===id} onToggle={toggle}><p>{help}</p>{panelFor&&<div className="v-rpanel">{panelFor(item,net)}</div>}</Row>;
+ const netTopics=()=>{if(!net)return null;const r=oc.reads[net.safe];
+  const perps=networksHavePerps([net]),markets=r?.perps.state==='ok'?r.perps.value.active?.markets??[]:[];
+  const snap=r?.module.state==='ok'?r.module.value:null;
+  const routes=(snap?.state.controls?.bridge_recipients??[]).filter(b=>b.allowed===true).map(b=>{const own=scopes.find(s=>String(s.chainId)===b.destination_chain_id&&s.address.toLowerCase()===b.recipient.toLowerCase());return own?`Your ${chainName(own.chain)} wallet`:b.recipient;});
+  const feeds=snap?Object.keys(snap.state.feeds??{}).length:null,swappers=snap?Object.keys(snap.state.swappers??{}).length:null;
+  const extra=more.net;if(!extra)hiddenNet+=5;
+  return <>
+   {perps&&<Topic id="rules-perps" level={3} title="Perp markets" note="Markets your agent can trade on Hyperliquid.">
+    {r&&r.perps.state!=='ok'?<Unread read={r.perps} scope={net} onRetry={()=>oc.retry(net.safe)}/>:panelRow('n:markets','Markets',markets.length?markets.map(m=>m.label).join(', '):'No markets selected.','Your agent can open positions only in the markets you choose.','perp-markets')}
+   </Topic>}
+   <Topic id="rules-sending" level={3} title="Sending tokens" note={`On ${chainName(net.chain)}, your agent can only send to these wallets. Your ${chainName(net.chain)} wallet keeps this list and the tokens; Orbit checks the amounts.`}>
+    {erc20&&erc20.state!=='ok'?<Unread read={erc20} scope={net} onRetry={()=>oc.retry(net.safe)}/>:<>
+     {wallets.length===0&&<div className="v-r"><div className="v-rh plain"><span className="v-rl v-muted">Your agent can’t send tokens to any wallet.</span></div></div>}
+     {wallets.map(a=>{const id=`w:${a.toLowerCase()}`,name=names[a.toLowerCase()]??a,toks=tokensFor(a),x=money(perTransfer.get(a.toLowerCase())),d=money(perDay.get(a.toLowerCase()));
+      return <Row key={id} id={id} label={name} sub={[toks.length?toks.join(', '):'No tokens',x&&`${x} per transfer${d?`, ${d} per day`:''}`].filter(Boolean).join(' · ')} open={open===id} onToggle={toggle}>
+       <FullAddress value={a} name={name} href={addressUrl(net.chain,a)}/>
+       <p>Your agent can send only these to this wallet.</p>
+      </Row>;})}
+     {(extra||TRANSFER_KEYS.some(k=>{const f=capField(k);return !!f&&isChanged(f);}))&&TRANSFER_KEYS.map(k=>{const f=capField(k);return f?<AgentRow key={f.field} f={f} label={k==='caps.per_target'?'Most per transfer, by wallet':'Most per day, by wallet'} st={agent} open={open===`a:${k}`} onToggle={toggle}/>:null;})}
+     {panelRow('n:add-wallet','Add a wallet','','Which tokens may be sent to each of your wallets.','token-transfers')}
+    </>}
+   </Topic>
+   {limitTopic('price')}
+   {limitTopic('waits')}
+   {extra&&<Topic id="rules-fees" level={3} title="Fee top-ups" note="Fixed amounts the agent may send to Orbit’s wallets to pay network fees.">
+    {r&&r.gas.state!=='ok'?<Unread read={r.gas} scope={net} onRetry={()=>oc.retry(net.safe)}/>:(['operator','guardian'] as const).map(role=>panelRow(`n:fee-${role}`,role==='operator'?'To the agent’s wallet':'To your protection wallet',r?.gas.state==='ok'?topUpWords(r.gas.value,role):'','Sent each time this wallet is topped up.','gas-top-ups'))}
+   </Topic>}
+   {extra&&<Topic id="rules-routes" level={3} title="Moving between networks" note="The only places your agent can move funds to on another network.">
+    {r&&r.module.state!=='ok'?<Unread read={r.module} scope={net} onRetry={()=>oc.retry(net.safe)}/>:<Row id="n:routes" label="Can move funds to" value={routes.length?routes.join(', '):'None'} open={open==='n:routes'} onToggle={toggle}><p>This can’t be changed in the portal today.</p></Row>}
+   </Topic>}
+   {extra&&<Topic id="rules-prices" level={3} title="Prices and swaps" note="Where your wallet reads prices and makes swaps.">
+    {panelRow('n:feeds','Prices',feeds===null?'':`${feeds} token${feeds===1?'':'s'}`,'Where the price of each token comes from, and how old it may be.','feeds-swappers')}
+    {panelRow('n:swappers','Swaps',swappers===null?'':`${swappers} service${swappers===1?'':'s'}`,'The service your wallet may use to swap.','feeds-swappers')}
+   </Topic>}
+  </>;};
+
+ // One bar for every change: one signature for the agent rules, one transaction per wallet.
+ const agentN=agent.changed.length,netN=oc.changes.length,n=agentN+netN;
+ const signatures=(agentN?1:0)+new Set(oc.changes.map(c=>c.safe)).size;
+ const bad=Object.keys(agent.errors).length+Object.keys(oc.errors).length>0;
+ const blocked=bad?'Fix the values marked in red first.':agent.blocked??(netN&&!stage?'Changing on-chain limits isn’t available in this build.':null);
+ const busy=agent.busy||oc.busy;
+ const discard=()=>{setEditing(false);oc.discard();setOpen(null);};
+ const review=async()=>{
+  if(busy||blocked)return;
+  let staged:SafeScope[]=[];
+  if(netN){const done=await oc.submit();if(!done)return;staged=done;}
+  if(agentN){const id=await agent.submit();if(!id)return;setEditing(false);setOpen(null);onProposed(id);return;}
+  setOpen(null);if(staged.length)onStaged(staged);
+ };
+
+ const agentPart=!iv?(agent.failed?<Notice tone="error" action={<button type="button" className="v-btn" onClick={agent.retry}>Try again</button>}>{editing&&pendingProposal&&pendingProposal.id!==agent.gone?'We couldn’t read your agent’s proposal just now. Nothing changed.':'We couldn’t read your rules just now.'}</Notice>:<p className="v-muted" role="status">Reading your rules…</p>)
+  :<>{AGENT_TOPICS.map(agentTopic)}
+   {other.length>0&&<Topic id="rules-other" level={3} title="Other rules">{other.map(f=><AgentRow key={f.field} f={f} label={otherRuleLabel(f.field)} st={agent} open={open===`a:${ruleKey(f.field)}`} onToggle={toggle}/>)}</Topic>}</>;
+ const netPart=netTopics();
+ const showMore=(key:'all'|'net',rest:number)=>(rest>0||more[key])&&<div className="v-rules-more"><button type="button" className="v-btn" aria-expanded={more[key]} onClick={()=>setMore(m=>({...m,[key]:!m[key]}))}>{more[key]?'Show fewer rules':`Show ${rest} more rules`}</button></div>;
+
+ return <div className="v-rules-page" data-page="rules">
+  <PageHead title="Rules" sub="What your agent may do. Some limits are kept on the wallet itself, others are checked by Orbit."/>
+  {pendingProposal&&!editing&&<Notice action={<button type="button" className="v-btn primary" onClick={()=>onOpenProposal(pendingProposal.id)}>Review and sign</button>}>Your agent proposed new rules. Nothing changes until you sign.</Notice>}
+  {editing&&agent.gone&&!agent.readFor&&<Notice>{PROPOSAL_GONE}</Notice>}
+  {editing&&agent.readFor&&<p className="v-muted v-small" data-based-on={agent.readFor}>Your agent’s proposed rules are filled in and marked as changes. Your changes go on top, and one signature covers both.</p>}
+  {!scopes.length?<p className="v-muted" role="status">Your rules appear once your wallet is set up.</p>:<>
+   <section className="v-rules-part" aria-labelledby="rules-all"><div className="v-rules-parthead"><h2 id="rules-all">All your wallets</h2><p>Orbit checks these before every action.</p></div>
+    {agentPart}{iv&&showMore('all',hiddenAll)}</section>
+   {net&&<section className="v-rules-part" id="rules-net" aria-labelledby="rules-net-h"><div className="v-rules-parthead"><h2 id="rules-net-h">{chainName(net.chain)} only</h2><p>Your {chainName(net.chain)} wallet keeps these itself, even if Orbit is offline.</p>
+     {!scope&&scopes.length>1&&<Seg label="Network" options={scopes.map(s=>({id:s.safe,label:chainName(s.chain)}))} value={net.safe} onChange={id=>{setPicked(id);setOpen(null);}}/>}</div>
+    {netPart}{showMore('net',hiddenNet)}</section>}
+   {onMove&&layout.value&&<section className="v-rules-part v-rules-plan"><Topic id="rules-plan" title="Your plan"><div className="v-rplan"><PlanSection layout={layout.value} busy={planBusy} line={planLine} onMove={move}/></div></Topic></section>}
+  </>}
+  {agent.error&&<Notice tone="error">{agent.error}</Notice>}
+  {oc.failure&&<Notice tone="error">{oc.failure}</Notice>}
+  {(n>0||bad)&&<Savebar message={agent.busy?'Preparing your rules…':oc.busy?'Adding your changes…':blocked??rulesSavebarMessage(n,signatures)}>
+   <button type="button" className="v-btn" disabled={busy} onClick={discard}>Discard</button>
+   <button type="button" className="v-btn primary" disabled={busy||!!blocked} onClick={()=>void review()}>Review and sign</button>
+  </Savebar>}
  </div>;
 }

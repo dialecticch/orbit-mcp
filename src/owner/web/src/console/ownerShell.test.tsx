@@ -147,7 +147,7 @@ describe('X2: Settings page, header badge and the seventeen items',()=>{
   ['permissions','mandate','Agent mandate'],['permissions','gas-top-ups','Fee top-ups'],['permissions','token-transfers','Token transfers'],['permissions','perp-markets','Hyperliquid Perps'],
   ['protection','watchdog','Watchdog controls are unavailable in this build'],
   ['approvals','pending-changes','Pending changes are unavailable in this build'],['approvals','mandate-proposals','Real pending proposal component slot'],
-  ['safe','owners-networks','Your wallets'],['safe','add-network','Orbit sets up a wallet for you on another network.'],['safe','endpoints','How Orbit reaches the networks and your Safe app.'],['safe','recovery','Save your backup.'],['safe','feeds-swappers','Price feeds'],['safe','api-key','<h3>Safe API key</h3>'],
+  ['safe','owners-networks','Your wallets'],['safe','add-network','Orbit sets up a wallet for you on another network.'],['safe','endpoints','How Orbit reaches the networks and your Safe app.'],['safe','recovery','Save your backup.'],['safe','feeds-swappers','Where your wallet reads prices and makes swaps.'],['safe','api-key','<h3>Safe API key</h3>'],
  ];
  it.each(expectations)('settings / %s / %s mounts its panel',(group,item,marker)=>{
   const html=renderToStaticMarkup(<Console {...props({page:'settings',group:group as never,item:item as never,scope:source})}/>);

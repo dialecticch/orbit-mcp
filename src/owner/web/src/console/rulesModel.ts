@@ -8,50 +8,52 @@ import type {ControlKey} from './OnchainControlsPanel';
 
 export type RuleFormat='usd'|'pct'|'bps'|'dur'|'x'|'n'|'text'|'choice'|'list';
 export interface RuleDef {key:string;label:string;fmt:RuleFormat;options?:readonly {value:string;label:string}[];
+ /** Shown from the start; the others wait behind "Show more rules" until changed. */ main?:boolean;
+ /** The approved draft's sentence for the open row; Orbit's own help otherwise. */ help?:string;
  /** The plain reading of the shown value, matching the limits review (display only; editing keeps fmt). */ show?:(shown:string,raw:string)=>string}
 const YES_NO=[{value:'yes',label:'Yes'},{value:'no',label:'No'}] as const;
 const ON_OFF=[{value:'yes',label:'On'},{value:'no',label:'Off'}] as const;
 /** The agent-rule cards in page order, with the prototype's plain labels. Keys are the interview's field ids without `global.`. */
 export const RULE_GROUPS:readonly {id:string;title:string;note?:string;rows:readonly RuleDef[]}[]=[
  {id:'spending',title:'Spending',note:'Exits and closing positions never count against these.',rows:[
-  {key:'caps.per_tx',label:'Most it can put in one action',fmt:'usd'},
-  {key:'caps.daily_deployment',label:'Most it can put in per day',fmt:'usd'},
-  {key:'caps.per_token',label:'Limits for specific tokens',fmt:'list'},
+  {key:'caps.per_tx',label:'Most it can put in one action',fmt:'usd',main:true,help:'Anything bigger is refused. Exits don’t count. Money above what you planned to start with counts after a day.'},
+  {key:'caps.daily_deployment',label:'Most it can put in per day',fmt:'usd',main:true,help:'One amount for all your wallets together, over any 24 hours. Moves between your own wallets don’t count. Money above what you planned to start with counts after a day.'},
+  {key:'caps.per_token',label:'Limits for specific tokens',fmt:'list',help:'A separate limit per action for tokens you pick.'},
  ]},
  {id:'losses',title:'Losses',rows:[
-  {key:'circuit_breaker.enabled',label:'Stop new positions after losses',fmt:'choice',options:ON_OFF},
-  {key:'circuit_breaker.max_window_loss_bps_of_nav',label:'Pause when losses in one window reach',fmt:'bps',show:v=>`${v} of everything in your Orbit wallets`},
-  {key:'circuit_breaker.max_bleeding_actions',label:'Pause after this many losing actions',fmt:'n',show:v=>`${v} in one loss window`},
-  {key:'circuit_breaker.bleed_threshold',label:'An action counts as losing when it loses',fmt:'n',show:(v,raw)=>{const n=Number(raw);return Number.isFinite(n)?`${+(n*100).toFixed(2)}% or more of the most one action may lose`:v;}},
-  {key:'circuit_breaker.window_cooldown_multiple',label:'Loss window',fmt:'n',show:v=>`${v} times the wait between actions`},
-  {key:'circuit_breaker.retrip_escalation_window_s',label:'Waits for you if it stops again within',fmt:'dur'},
+  {key:'circuit_breaker.enabled',label:'Stop new positions after losses',fmt:'choice',options:ON_OFF,main:true,help:'Your agent stops adding and swapping when a limit below is reached. Each wallet is checked on its own.'},
+  {key:'circuit_breaker.max_window_loss_bps_of_nav',main:true,help:'Once losses reach this, your agent stops adding.',label:'Pause when losses in one window reach',fmt:'bps',show:v=>`${v} of everything in your Orbit wallets`},
+  {key:'circuit_breaker.max_bleeding_actions',help:'This many losing actions also stop it, even if the losses are small.',label:'Pause after this many losing actions',fmt:'n',show:v=>`${v} in one loss window`},
+  {key:'circuit_breaker.bleed_threshold',help:'Smaller losses still add up and can stop it too.',label:'An action counts as losing when it loses',fmt:'n',show:(v,raw)=>{const n=Number(raw);return Number.isFinite(n)?`${+(n*100).toFixed(2)}% or more of the most one action may lose`:v;}},
+  {key:'circuit_breaker.window_cooldown_multiple',help:'How far back losses are added up. A network with a longer wait looks further back.',label:'Loss window',fmt:'n',show:v=>`${v} times the wait between actions`},
+  {key:'circuit_breaker.retrip_escalation_window_s',label:'Waits for you if it stops again within',fmt:'dur',help:'After a stop, it goes on by itself once those losses are older than the loss window. If it stops again within this time, it waits until you let it go on.'},
  ]},
  {id:'asking',title:'Asking you first',rows:[
-  {key:'review.mode',label:'How it asks',fmt:'choice',options:[{value:'explicit_approval',label:'Waits for your approval'},{value:'veto_window',label:'Goes ahead unless you object'},{value:'no_review',label:'Never asks'}]},
-  {key:'review.above_per_tx',label:'Asks first above, per action',fmt:'usd'},
-  {key:'review.above_daily',label:'Asks first above, per day',fmt:'usd'},
+  {key:'review.mode',main:true,label:'How it asks',fmt:'choice',options:[{value:'explicit_approval',label:'Waits for your approval'},{value:'veto_window',label:'Goes ahead unless you object'},{value:'no_review',label:'Never asks'}]},
+  {key:'review.above_per_tx',label:'Asks first above, per action',fmt:'usd',main:true,help:'Smaller actions go ahead without asking.'},
+  {key:'review.above_daily',label:'Asks first above, per day',fmt:'usd',help:'Once this much has gone in over 24 hours, your agent asks first.'},
   {key:'review.window_s',label:'How long a request waits',fmt:'dur'},
-  {key:'review.quiet_hours',label:'Quiet hours',fmt:'text'},
-  {key:'review.expiry_multiplier',label:'Unanswered requests expire after',fmt:'x'},
+  {key:'review.quiet_hours',label:'Quiet hours',fmt:'text',help:'Only when it goes ahead unless you object: your time to say no doesn’t run during these hours. Smaller actions that don’t ask still go ahead.'},
+  {key:'review.expiry_multiplier',label:'Unanswered requests expire after',fmt:'x',help:'When it waits for your approval, an unanswered request expires after this many times the wait.'},
  ]},
  {id:'pace',title:'Pace',rows:[
-  {key:'cadence.max_actions_per_hour',label:'Actions per hour',fmt:'n'},
-  {key:'cadence.max_actions_per_day',label:'Actions per day',fmt:'n'},
+  {key:'cadence.max_actions_per_hour',label:'Actions per hour',fmt:'n',help:'All your wallets together. Exits are never held back by this.'},
+  {key:'cadence.max_actions_per_day',label:'Actions per day',fmt:'n',help:'Over any 24 hours, all your wallets together. Exits are never held back by this.'},
  ]},
  {id:'old-prices',title:'Old prices',rows:[
-  {key:'staleness.l1_after_s',label:'Stop adding when prices are older than',fmt:'dur'},
-  {key:'staleness.l2_after_s',label:'Only exits when prices are older than',fmt:'dur'},
+  {key:'staleness.l1_after_s',label:'Stop adding when prices are older than',fmt:'dur',help:'After this, your agent can’t put more in.'},
+  {key:'staleness.l2_after_s',label:'Only exits when prices are older than',fmt:'dur',help:'After this, your agent can only exit, pay back or close.'},
   {key:'staleness.l2_policy',label:'Name for that state',fmt:'choice',options:[{value:'exit_only',label:'Exits only'},{value:'hold',label:'Hold'}]},
   {key:'staleness.require_market_data',label:'Needs a price before acting',fmt:'choice',options:YES_NO},
  ]},
  {id:'risk',title:'Risk',rows:[
-  {key:'caps.max_position_concentration_pct',label:'Most in a single position',fmt:'pct',show:v=>`${v} of everything in your Orbit wallets`},
-  {key:'caps.max_protocol_concentration_pct',label:'Most in a single protocol',fmt:'pct',show:v=>`${v} of everything in your Orbit wallets`},
-  {key:'scope.allow_debt_positions',label:'Can borrow',fmt:'choice',options:YES_NO},
-  {key:'caps.max_group_leverage',label:'Most borrowing in one protocol',fmt:'x'},
-  {key:'caps.max_perp_leverage',label:'Most leverage when trading',fmt:'x'},
-  {key:'caps.exit_capacity_pct',label:'Largest position vs. how fast it can exit',fmt:'pct'},
-  {key:'scope.denied_position_ids',label:'Positions it may never touch',fmt:'list'},
+  {key:'caps.max_position_concentration_pct',help:'What you owe on a position is taken off first.',label:'Most in a single position',fmt:'pct',show:v=>`${v} of everything in your Orbit wallets`},
+  {key:'caps.max_protocol_concentration_pct',help:'All networks count together.',label:'Most in a single protocol',fmt:'pct',show:v=>`${v} of everything in your Orbit wallets`},
+  {key:'scope.allow_debt_positions',label:'Can borrow',fmt:'choice',options:YES_NO,main:true,help:'Paying back is always allowed.'},
+  {key:'caps.max_group_leverage',label:'Most borrowing in one protocol',fmt:'x',help:'1× means no borrowing. 2× means $2 put in for every $1 of your own.'},
+  {key:'caps.max_perp_leverage',label:'Most leverage when trading',fmt:'x',main:true,help:'3× means positions of up to three times the money behind them.'},
+  {key:'caps.exit_capacity_pct',label:'Largest position vs. how fast it can exit',fmt:'pct',help:'Compared with what could be taken out in 24 hours, where the package gives that figure. Lower is safer.'},
+  {key:'scope.denied_position_ids',label:'Positions it may never touch',fmt:'list',help:'Your agent can’t touch these, not even to exit.'},
  ]},
 ];
 /** The two rows the Sending tokens card shows per recipient. */
@@ -106,6 +108,11 @@ export function ruleValue(field:string,raw:string|null|undefined):string {
  const shown=formattedValue(key,def,v);
  return def?.show&&!isNone(v)&&shown!==noneWords(key)?def.show(shown,v):shown;
 }
+/** The value for a row's right side, and the words after it for the line under the label ("3%" / "of everything in your Orbit wallets"). */
+export function ruleValueParts(field:string,raw:string|null|undefined):{value:string;sub:string|null} {
+ const full=ruleValue(field,raw),key=ruleKey(field),short=formattedValue(key,DEFS.get(key),(raw??'').trim());
+ return full!==short&&full.startsWith(short)?{value:short,sub:full.slice(short.length).trim()}:{value:full,sub:null};
+}
 function formattedValue(key:string,def:RuleDef|undefined,v:string):string {
  if(key==='caps.max_perp_leverage'){if(/^no perps$/i.test(v))return 'No trading';if(/^no cap$/i.test(v))return 'No limit';}
  if(isNone(v))return noneWords(key);
@@ -129,6 +136,10 @@ export function editorUnit(fmt:RuleFormat):{pre:string;suf:string} {
 export function changedFields(fields:readonly Field[],values:Readonly<Record<string,string>>):string[] {
  const norm=(v:string|null|undefined)=>isNone(v)?'none':String(v).trim();
  return fields.filter(f=>f.field in values&&norm(values[f.field])!==norm(f.baseline)).map(f=>f.field);
+}
+/** The save bar: every change, and how many signatures apply them (one for the agent rules, one per wallet). */
+export function rulesSavebarMessage(changes:number,signatures:number):string {
+ return `${changes} change${changes===1?'':'s'}. You’ll sign ${signatures<2?'once':`${signatures} times`} to apply ${changes===1?'it':'them'}.`;
 }
 export function agentSavebarMessage(n:number):string {
  return n===0?'No changes yet.':`${n} change${n===1?'':'s'}. You'll sign once to apply them.`;

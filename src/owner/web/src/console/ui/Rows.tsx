@@ -7,9 +7,10 @@ import './rows.css';
 /** 'todo': something for the person to do or look at. 'ok': checked and fine. */
 export type RowMark='todo'|'ok';
 
-export function Topic({id,title,note,children}:{id:string;title:string;note?:ReactNode;children:ReactNode}) {
+export function Topic({id,title,note,level=2,children}:{id:string;title:string;note?:ReactNode;/** 3 inside a part with its own heading. */level?:2|3;children:ReactNode}) {
+ const H=level===3?'h3':'h2';
  return <section className="v-topic" aria-labelledby={id}>
-  <div className="v-topic-head"><h2 id={id}>{title}</h2>{note&&<p>{note}</p>}</div>
+  <div className="v-topic-head"><H id={id}>{title}</H>{note&&<p>{note}</p>}</div>
   <div className="v-rowcard">{children}</div>
  </section>;
 }
