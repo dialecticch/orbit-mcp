@@ -523,6 +523,7 @@ pub fn waiting_entry(c: &PendingCheckout) -> Option<Entry> {
         id: format!("checkout:{review_id}"),
         time: c.prepared_at.unwrap_or_default(),
         category: "waiting",
+        kind: "wallet_change",
         title: format!("Approve your changes on {}", network_name(&c.network)),
         line: line.into(),
         network: Some(c.network.clone()),

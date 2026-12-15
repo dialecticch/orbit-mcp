@@ -413,3 +413,93 @@ fn an_earlier_tiers_payment_keeps_its_amount_after_an_upgrade() {
     assert_eq!(quote_receiver(Some(&pro), &other), None);
     assert_eq!(quote_receiver(Some(&review("pro", None)), &basic), None);
 }
+
+#[test]
+fn kind_maps_what_orbit_records_and_never_guesses() {
+    let hl = Some("hyperliquid");
+    assert_eq!(kind_of(Some("swap"), None), "swap");
+    assert_eq!(kind_of(Some("bridge"), None), "bridge");
+    assert_eq!(kind_of(Some("manage_position"), hl), "perp");
+    assert_eq!(kind_of(Some("hyperliquid_protective_order"), None), "perp");
+    assert_eq!(kind_of(Some("manage_position"), Some("aavev3")), "position");
+    assert_eq!(kind_of(Some("manage_position"), None), "position");
+    assert_eq!(kind_of(Some("harvest"), hl), "position");
+    for k in ["owner_change", "permission_root", "upgrade", "set_control"] {
+        assert_eq!(kind_of(Some(k), None), "wallet_change", "{k}");
+    }
+    for k in [
+        "gas_top_up",
+        "gas_route",
+        "gas_return",
+        "guardian_funding",
+        "erc20_transfer",
+        "raw",
+        "guardian_pause",
+        "something_new",
+    ] {
+        assert_eq!(kind_of(Some(k), hl), "other", "{k}");
+    }
+    assert_eq!(kind_of(None, None), "other");
+}
+
+#[test]
+fn kind_is_set_whatever_the_outcome() {
+    let mut perp = exec("p", "failed", 10, "manage_position", "Open");
+    perp["activity"]["protocol"] = json!("hyperliquid");
+    for (x, want) in [
+        (exec("a", "success", 30, "swap", "Swap"), "swap"),
+        (exec("b", "failed", 20, "bridge", "Bridge"), "bridge"),
+        (perp, "perp"),
+        (exec("g", "success", 5, "gas_top_up", "Gas top-up"), "other"),
+    ] {
+        assert_eq!(from_execution(&x).kind, want);
+    }
+    let stopped = op("o", st::POLICY_DENIED, 40, Some("policy_denied"));
+    let stopped = from_operation(&stopped).unwrap();
+    assert_eq!((stopped.category, stopped.kind), ("stopped", "swap"));
+}
+
+#[test]
+fn payments_and_permission_changes_from_events_carry_their_kind() {
+    let paid = json!({"kind":"SubscriptionCollectionObserved","tx_hash":"0x01","block":1,"ts":5,
+        "payload":{"tier":"pro","state":"not_collected"},"activity":{"chain":"base"}});
+    let root =
+        json!({"kind":"AllowedInstrRootChanged","tx_hash":"0x02","block":2,"ts":6,"payload":{}});
+    let paused = json!({"kind":"Paused","tx_hash":"0x03","block":3,"ts":7,"payload":{}});
+    assert_eq!(from_event(&paid).unwrap().kind, "payment");
+    assert_eq!(from_event(&root).unwrap().kind, "wallet_change");
+    assert_eq!(from_event(&paused).unwrap().kind, "other");
+    let stray = json!({"kind":"PositionManaged","tx_hash":"0x04","block":4,"ts":8,
+        "activity":{"category":"actions","kind":"manage_position","protocol":"hyperliquid","chain":"hyperevm"}});
+    assert_eq!(unmatched_action(&stray).kind, "perp");
+}
+
+#[test]
+fn a_review_is_kinded_by_its_action_and_protocol() {
+    let need = |technical: Value| super::super::needs_you::NeedItem {
+        id: "review:pc_2".into(),
+        kind: "review",
+        title: "t".into(),
+        detail: None,
+        network: Some("hyperevm".into()),
+        since: 1,
+        review: Some(super::super::needs_you::ReviewTiming {
+            id: "pc_2".into(),
+            mode: "explicit_approval".into(),
+            resolve_after: None,
+            expires_unix: 2,
+        }),
+        proposal_id: None,
+        reset_safe: None,
+        batch: None,
+        open: None,
+        open_safe: None,
+        technical,
+    };
+    let perp = need(json!({"action":{"kind":"manage_position"},"protocol":"hyperliquid"}));
+    let lend = need(json!({"action":{"kind":"manage_position"},"protocol":"aavev3"}));
+    let unknown = need(json!({}));
+    assert_eq!(from_review(&perp).unwrap().kind, "perp");
+    assert_eq!(from_review(&lend).unwrap().kind, "position");
+    assert_eq!(from_review(&unknown).unwrap().kind, "other");
+}

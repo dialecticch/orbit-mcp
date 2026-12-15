@@ -323,6 +323,11 @@ pub fn review_item(c: &PendingConfirmation, chain: &str, look: &dyn Lookup) -> N
         }
         other => plain_words::action_title(other, None, None),
     };
+    // The library action's protocol, so the Activity entry can tell a perp from a position.
+    let protocol = summary["mgmt_action"]
+        .as_str()
+        .or_else(|| summary["action"].as_str())
+        .and_then(|n| look.protocol(&c.machine, n));
     NeedItem {
         id: format!("review:{}", c.id),
         kind: "review",
@@ -346,6 +351,7 @@ pub fn review_item(c: &PendingConfirmation, chain: &str, look: &dyn Lookup) -> N
             "safe": c.machine,
             "reason": c.reason,
             "action": summary,
+            "protocol": protocol,
             "requested_by": c.initiator,
         }),
     }

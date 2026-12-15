@@ -800,12 +800,15 @@ export interface NeedItem {
   /** Orbit's own record, shown only behind "details". */
   technical?: unknown;
 }
+export type ActivityKind = "swap" | "bridge" | "perp" | "position" | "payment" | "wallet_change" | "other";
 export type ActivityCategory2 = "done" | "waiting" | "stopped" | "failed" | "progress" | "payment" | "info";
 /** One Activity line in plain words (`src/owner/activity_feed.rs`). */
 export interface TimelineEntry {
   id: string;
   time: number;
   category: ActivityCategory2;
+  /** What sort of thing it was, for filters, whatever the outcome. */
+  kind?: ActivityKind;
   title: string;
   line: string;
   network?: string | null;
