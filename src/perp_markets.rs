@@ -40,11 +40,13 @@ pub const REVIEWED_SOURCES: [&str; 3] = [
     // 8-decimal USDC units. 46beab2 stays so installed packages keep working.
     "Meph1587/hypercore-integrations@d5da29b5ae72ed621e64cf6ec7f2cf6c4a39df68",
 ];
-/// Reviewed sources whose tree adds the operator-signer prototype
+/// Reviewed sources whose tree adds the signer prototype
 /// (`blueprints-x/hyperliquid/agent.yaml`, `instructions-x/hyperliquid-signer.yaml`,
-/// no input slots). Empty until that template commit is reviewed and pinned;
-/// until then no package can declare the step.
-pub const SIGNER_STEP_SOURCES: [&str; 0] = [];
+/// no input slots). Its wallet is `${config.hyperliquid_signer_address}`, Orbit's
+/// separate Hyperliquid key, never the operator. `57fa418..4018d7c` adds these two
+/// files and changes nothing else.
+pub const SIGNER_STEP_SOURCES: [&str; 1] =
+    ["dialecticch/hypercore-integrations@4018d7cf092c7604b162fc218585586c13e40d40"];
 /// A stand-in source the unit tests use for a manifest that declares the step.
 #[cfg(test)]
 pub const TEST_SIGNER_STEP_SOURCE: &str =
@@ -185,8 +187,11 @@ pub fn is_spot_buy_source(source: &str) -> bool {
 /// a spot-sale, spot-buy and reviewed template source. The earlier refs stay
 /// reviewed: an owner who does not take HIP-3 keeps the helper-built cash
 /// actions (the transition, §4).
-pub const DEX_MARGIN_SOURCES: [&str; 1] =
-    ["Meph1587/hypercore-integrations@57fa41842bf21c450c84546522b8f6f1c3fb31df"];
+/// `4018d7c` carries the same instruction and adds only the signer step.
+pub const DEX_MARGIN_SOURCES: [&str; 2] = [
+    "Meph1587/hypercore-integrations@57fa41842bf21c450c84546522b8f6f1c3fb31df",
+    "dialecticch/hypercore-integrations@4018d7cf092c7604b162fc218585586c13e40d40",
+];
 
 /// Does this source carry the reviewed dex-margin instruction? Exact match.
 pub fn is_dex_margin_source(source: &str) -> bool {
@@ -270,6 +275,12 @@ pub fn core_hype_step(top_up: Option<&str>) -> String {
     }
 }
 
+/// The reviewed Hyperliquid repository's earlier name and its current one.
+pub const MOVED_SOURCE: (&str, &str) = (
+    "Meph1587/hypercore-integrations",
+    "dialecticch/hypercore-integrations",
+);
+
 /// Is this a reviewed Hyperliquid template source (with or without the
 /// signer prototype, the spot sale or the spot buy)?
 pub fn is_reviewed_source(source: &str) -> bool {
@@ -283,7 +294,6 @@ pub fn is_reviewed_source(source: &str) -> bool {
 /// does not list it. Agent-facing (a search row's reason).
 pub const UNLISTED_DEX_MARKET: &str =
     "This market is not in the signed package's market list for its venue";
-const INFO: &str = "https://api.hyperliquid.xyz/info";
 const DEPOSIT_WALLET: &str = "0x6b9e773128f453f5c2c60935ee2de2cbc5390a24";
 fn bad(s: impl Into<String>) -> Error {
     Error::InvalidParams(s.into())
@@ -514,9 +524,16 @@ pub fn parse_snapshot_declared(
         candidates,
     })
 }
+/// Hyperliquid's Info endpoint. Only test builds may read a loopback stand-in.
+fn info_endpoint() -> String {
+    #[cfg(any(test, feature = "acceptance-fixtures"))]
+    return crate::reads::hypercore::info_url();
+    #[cfg(not(any(test, feature = "acceptance-fixtures")))]
+    "https://api.hyperliquid.xyz/info".to_owned()
+}
 async fn info(client: &reqwest::Client, body: Value) -> Result<Value> {
     let mut response = client
-        .post(INFO)
+        .post(info_endpoint())
         .json(&body)
         .send()
         .await
@@ -624,7 +641,8 @@ fn client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
-        .https_only(true)
+        // The loopback stand-in of `info_endpoint` speaks plain HTTP; a release build never reaches it.
+        .https_only(!cfg!(any(test, feature = "acceptance-fixtures")))
         .build()
         .map_err(|e| bad(e.to_string()))
 }
@@ -691,6 +709,16 @@ pub struct Draft {
     /// take-profit orders are unavailable. Default (absent): with the signer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub without_signer: bool,
+    /// The Safe's next transaction number when "without Orbit's signer" was last saved. Not part
+    /// of the revision: only a registration of Orbit's key the Safe executed at this number or
+    /// later can clear the choice (`lift_decline`). Absent (unread, or an older draft): nothing
+    /// clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declined_at_nonce: Option<u64>,
+    /// When that choice was last saved. A registration batch prepared before it (perhaps
+    /// already signed) never clears the choice, even when executed later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declined_at_ms: Option<u64>,
 }
 fn revision(d: &Draft) -> Result<String> {
     // The choice joins the revision only when made, so drafts without it keep their revision.
@@ -796,10 +824,74 @@ pub fn save_at_root(
         confirmed_revision: None,
         skipped: false,
         without_signer,
+        // Every save starts the decline afresh; the caller stamps the Safe's nonce
+        // (`stamp_decline`).
+        declined_at_nonce: None,
+        declined_at_ms: without_signer.then(|| chrono::Utc::now().timestamp_millis().max(0) as u64),
     };
     d.revision = revision(&d)?;
     persist(state, &d)?;
     Ok(d)
+}
+/// Clears a saved "without Orbit's signer" choice after the Safe executed a registration of
+/// Orbit's own key (`safe_tx_hash`) prepared at `prepared_at_ms`, after the choice was made. A
+/// confirmed list stays confirmed: the Safe's approval of the key is the owner's word on it.
+/// Returns whether the choice was cleared.
+/// Record the Safe's next transaction number on a saved "without Orbit's signer" choice, so
+/// only a registration executed from then on can clear it.
+pub fn stamp_decline(state: &Path, safe: Address, revision: &str, nonce: u64) -> Result<()> {
+    if let Some(mut d) = load(state, safe)?
+        && d.without_signer
+        && d.revision == revision
+    {
+        d.declined_at_nonce = Some(nonce);
+        persist(state, &d)?;
+    }
+    Ok(())
+}
+pub fn lift_decline(
+    state: &Path,
+    safe: Address,
+    safe_tx_hash: B256,
+    executed_nonce: u64,
+    prepared_at_ms: u64,
+) -> Result<bool> {
+    let Some(mut d) = load(state, safe)? else {
+        return Ok(false);
+    };
+    if !d.without_signer
+        || d.skipped
+        || d.declined_at_nonce.is_none_or(|n| executed_nonce < n)
+        || d.declined_at_ms.is_none_or(|t| prepared_at_ms < t)
+    {
+        return Ok(false);
+    }
+    let was_confirmed = d.confirmed_revision.as_deref() == Some(d.revision.as_str());
+    d.without_signer = false;
+    d.declined_at_nonce = None;
+    d.declined_at_ms = None;
+    d.revision = revision(&d)?;
+    if was_confirmed {
+        d.confirmed_revision = Some(d.revision.clone());
+    }
+    persist(state, &d)?;
+    if was_confirmed {
+        crate::settings_consent::write_ledger(
+            state,
+            safe,
+            crate::settings_consent::Kind::PerpMarkets,
+            CHAIN,
+            &crate::settings_consent::LedgerRow {
+                revision: d.revision.clone(),
+                how: crate::settings_consent::How::SignerRegistered,
+                safe_tx_hash: Some(safe_tx_hash),
+                root: None,
+                at: chrono::Utc::now().timestamp(),
+                draft_moved_on: false,
+            },
+        )?;
+    }
+    Ok(true)
 }
 pub fn require_observed_baseline(expected: B256, observed: B256) -> Result<()> {
     if expected != observed {
@@ -854,6 +946,9 @@ pub fn keep_template_prototype(
         // Added with the markets of its dex (`keep_dex_margin_prototype`).
         crate::packages::DEX_MARGIN_KEY => false,
         SPOT_SALE_KEY | SPOT_BUY_KEY => markets_in_play && names_package,
+        // Also for a Safe whose markets are older than the step. The compose leaves it out again
+        // where nothing needs it (`signer_step_not_needed`).
+        SIGNER_KEY => initialize_cash || (markets_in_play && names_package),
         _ => initialize_cash,
     }
 }
@@ -973,6 +1068,8 @@ pub fn skip(state: &Path, safe: Address, package_hash: String) -> Result<()> {
         confirmed_revision: None,
         skipped: true,
         without_signer: false,
+        declined_at_nonce: None,
+        declined_at_ms: None,
     });
     d.skipped = true;
     d.confirmed_revision = None;
@@ -1288,6 +1385,14 @@ pub fn carried_draft_changes_root(d: &Draft, removes_live_step: bool) -> bool {
     !declined_step_packages(Some(d)).is_empty() && removes_live_step
 }
 
+/// Whether the permissions hold perp markets once this compose is approved: the saved list when the
+/// owner chose one (an empty list removes them all), otherwise the active ones.
+pub fn markets_stay(d: Option<&Draft>, existing: &[CaliberPosition]) -> bool {
+    match d.filter(|d| !d.skipped) {
+        Some(d) => !d.markets.is_empty(),
+        None => has_active_markets(existing),
+    }
+}
 /// Whether this Safe's root has active perp markets.
 pub fn has_active_markets(existing: &[CaliberPosition]) -> bool {
     existing
@@ -1460,6 +1565,89 @@ mod tests {
             parse_snapshot("xyz", &json!([null,{"name":"xyz"},{"name":"xyz"}]), &m, &s).is_err()
         );
     }
+    fn declined_draft(state: &Path, safe: Address, at_ms: u64, confirmed: bool) -> Draft {
+        let mut d = Draft {
+            chain_id: 999,
+            safe,
+            package_hash: "h".into(),
+            baseline_root: B256::ZERO,
+            markets: vec![],
+            metadata_snapshot_digest: String::new(),
+            revision: String::new(),
+            confirmed_revision: None,
+            skipped: false,
+            without_signer: true,
+            declined_at_nonce: Some(at_ms),
+            declined_at_ms: Some(1_000),
+        };
+        d.revision = revision(&d).unwrap();
+        if confirmed {
+            d.confirmed_revision = Some(d.revision.clone());
+        }
+        persist(state, &d).unwrap();
+        d
+    }
+
+    /// A registration of Orbit's key the Safe executed at or after the decline's transaction
+    /// number clears it, never one before; a confirmed list stays confirmed, recorded as cleared by
+    /// the registration.
+    #[test]
+    fn only_a_registration_executed_after_the_decline_clears_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let safe = Address::repeat_byte(7);
+        let hash = B256::repeat_byte(9);
+        declined_draft(dir.path(), safe, 2_000, true);
+        assert!(
+            !lift_decline(dir.path(), safe, hash, 1_999, 1_000).unwrap(),
+            "prepared before"
+        );
+        assert!(load(dir.path(), safe).unwrap().unwrap().without_signer);
+
+        assert!(lift_decline(dir.path(), safe, hash, 2_000, 1_000).unwrap());
+        let d = load(dir.path(), safe).unwrap().unwrap();
+        assert!(!d.without_signer && d.declined_at_nonce.is_none());
+        require_confirmed(&d).unwrap();
+        assert_eq!(
+            confirmed_revision(dir.path(), safe),
+            Some(d.revision.clone())
+        );
+        assert!(declined_step_packages(Some(&d)).is_empty());
+        assert_eq!(
+            crate::settings_consent::read_ledger(
+                dir.path(),
+                safe,
+                crate::settings_consent::Kind::PerpMarkets,
+                CHAIN
+            )
+            .unwrap()
+            .unwrap()
+            .how,
+            crate::settings_consent::How::SignerRegistered
+        );
+        assert!(
+            !lift_decline(dir.path(), safe, hash, 3_000, 1_000).unwrap(),
+            "nothing left to clear"
+        );
+
+        // An unconfirmed decline is cleared and stays unconfirmed.
+        let other = Address::repeat_byte(8);
+        declined_draft(dir.path(), other, 10, false);
+        assert!(lift_decline(dir.path(), other, hash, 20, 1_000).unwrap());
+        assert!(require_confirmed(&load(dir.path(), other).unwrap().unwrap()).is_err());
+
+        // A decline without a number (unread, or saved again since) is never cleared.
+        let third = Address::repeat_byte(6);
+        let mut d = declined_draft(dir.path(), third, 5, false);
+        d.declined_at_nonce = None;
+        persist(dir.path(), &d).unwrap();
+        assert!(!lift_decline(dir.path(), third, hash, u64::MAX, u64::MAX).unwrap());
+        stamp_decline(dir.path(), third, &d.revision, 9).unwrap();
+        assert!(!lift_decline(dir.path(), third, hash, 8, 1_000).unwrap());
+        // Prepared before the decline was saved: refused even when executed afterwards.
+        assert!(!lift_decline(dir.path(), third, hash, 9, 999).unwrap());
+        assert!(lift_decline(dir.path(), third, hash, 9, 1_000).unwrap());
+    }
+
     /// Setup resumes on the confirmed list by itself, and only while
     /// the saved draft is still exactly what was confirmed.
     #[test]

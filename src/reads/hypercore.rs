@@ -17,7 +17,11 @@ const INFO: &str = "https://api.hyperliquid.xyz/info";
 pub fn info_url() -> String {
     std::env::var("ORBIT_HYPERLIQUID_INFO_URL")
         .ok()
-        .filter(|u| u.starts_with("http://127.0.0.1") || u.starts_with("http://localhost"))
+        .filter(|u| {
+            reqwest::Url::parse(u).is_ok_and(|u| {
+                u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "localhost"))
+            })
+        })
         .unwrap_or_else(|| INFO.to_owned())
 }
 /// Serialises every test that points `ORBIT_HYPERLIQUID_INFO_URL` at a loopback mock.
@@ -3073,6 +3077,14 @@ mod acceptance_extra_agents {
             std::env::set_var("ORBIT_HYPERLIQUID_INFO_URL", "https://evil.example/info");
         }
         assert_eq!(info_url(), "https://api.hyperliquid.xyz/info");
+        // Nor one whose name or user part only starts like a loopback address.
+        for url in [
+            "http://localhost.example.com/info",
+            "http://127.0.0.1@evil.example/info",
+        ] {
+            unsafe { std::env::set_var("ORBIT_HYPERLIQUID_INFO_URL", url) };
+            assert_eq!(info_url(), "https://api.hyperliquid.xyz/info", "{url}");
+        }
 
         // Honour the loopback mock.
         unsafe {

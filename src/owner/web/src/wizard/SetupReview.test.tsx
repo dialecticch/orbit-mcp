@@ -565,3 +565,32 @@ describe('an unchecked setup is tried again',()=>{
   }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
  });
 });
+
+// The signer step (and any setting) this approval also approves is shown before the approve button, never only
+// inside the closed "Technical details".
+describe('what the setup also approves',()=>{
+ const steps={kind:'activation_steps',title:'Also approved with this transaction',rows:[{text:'Orbit’s signer on your Hyperliquid account',status:'added' as const,detail:'Lets Orbit set stop-loss and take-profit orders for you.'}]};
+ const settings_review={digest:hash,root:hash,entries:[{kind:'activation_steps',chain:'base',revision:'0xr',approval:'with_this_batch',position_ids:['1'],removed_position_ids:[],leaf_digest:hash}],owner_text:{heading:'Settings you approve with this transaction',lead:'You also approve the settings below.',sections:[steps]}};
+ const artifact={identity:actual.body.reviewed_batch,json:JSON.stringify(actual.body.tx_builder_json),body:{...actual.body,effect_review:emitted,settings_review}} as unknown as SetupArtifact;
+ const destination={safe:artifact.identity.safe,chain:'base',chainId:8453,address:artifact.identity.expected_safe};
+ const pendingStatus={...confirmed,safe:destination.safe,safe_address:destination.address,chain:'base',chain_id:8453,safe_tx_hash:artifact.identity.safe_tx_hash,execution_status:'pending',execution:null,nonce_matches:true} as ReviewedBatchStatus;
+ const inside=(node:{type:unknown;parent:unknown}):boolean=>{let n=node as {type:unknown;parent:unknown}|null;while(n){if(n.type==='details')return true;n=n.parent as typeof n;}return false;};
+ it('shows it once, in plain view, with the summary',async()=>{
+  vi.stubGlobal('sessionStorage',{getItem:()=>null,setItem:vi.fn(),removeItem:vi.fn()});
+  vi.mocked(getReviewedBatchStatus).mockResolvedValue(pendingStatus);
+  rememberArtifact(artifact);
+  let view!:ReactTestRenderer;
+  try{
+   await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={artifact.identity} live={{readiness:{proposal_transport:'safe_service'},recheck:vi.fn()} as unknown as LiveSetupContext} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+   const text=JSON.stringify(view.toJSON());
+   // The plain summary shows, so the technical list is folded away.
+   expect(view.root.findAll(n=>n.type==='summary').map(n=>n.children.join(''))).toContain('Technical details');
+   for(const words of ['Also approved with this transaction','Orbit’s signer on your Hyperliquid account','Lets Orbit set stop-loss and take-profit orders for you.']){
+    expect(text.split(words).length-1,words).toBe(1);
+    const at=view.root.findAll(n=>n.children.some(c=>typeof c==='string'&&c.includes(words)));
+    expect(at.length,words).toBeGreaterThan(0);
+    for(const node of at)expect(inside(node as never),words).toBe(false);
+   }
+  }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
+ });
+});

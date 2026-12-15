@@ -21,6 +21,7 @@ fn standing() -> Standing {
         operator: Some(OP),
         stopped: false,
         everyone: false,
+        step_approved: false,
     }
 }
 
@@ -596,6 +597,7 @@ fn the_status_after_a_removal_is_no_longer_listed_and_stopped() {
         created_at_ms: 0,
         simulation: String::new(),
         replaces: None,
+        after_decline: false,
     };
     let none = listed(&[]);
     let stopped = Standing {
@@ -692,6 +694,7 @@ fn plain_removal(
             from_block: 1,
             created_at_ms: 1,
             simulation: String::new(),
+            after_decline: false,
             replaces: None,
         }),
         created_at_ms: 1,
@@ -817,5 +820,79 @@ fn an_executed_rc1_removal_still_listed_points_to_a_fresh_one() {
     assert_eq!(
         removal_redo("awaiting_owner_execution", true, true, true),
         None
+    );
+}
+
+/// Only a registration prepared while the decline was saved, for this Safe, naming one of
+/// Orbit's wallets, can clear the decline.
+/// What the Safe executed decides, read from the batch's own calls: labels saved beside them
+/// can't make an unrelated transaction clear a decline.
+#[test]
+fn only_orbits_own_registration_after_a_decline_can_clear_it() {
+    let orbit = Address::repeat_byte(0x0b);
+    let theirs = Address::repeat_byte(0x0c);
+    let safe = Address::repeat_byte(0x0d);
+    let shown = |signers: &[route::Signer]| -> Vec<crate::onboard::batch_show::ShownCall> {
+        route::route_calls(signers)
+            .unwrap()
+            .into_iter()
+            .map(|c| crate::onboard::batch_show::ShownCall {
+                to: c.to,
+                data: format!("0x{}", alloy::hex::encode(&c.data)),
+                value: c.value,
+            })
+            .collect()
+    };
+    let named = |address| route::Signer {
+        address,
+        name: "orbit".into(),
+    };
+    let mut a = route::Artifact {
+        machine: "hyper".into(),
+        chain: "hyperevm".into(),
+        chain_id: 999,
+        safe,
+        signers: vec![named(orbit)],
+        preimage: crate::onboard::batch_show::BatchPreimage {
+            safe,
+            chain_id: 999,
+            nonce: 4,
+            calls: shown(&[named(orbit)]),
+            value_route: false,
+        },
+        safe_tx_hash: Default::default(),
+        tx_builder_json: "{}".into(),
+        from_block: 0,
+        created_at_ms: 0,
+        simulation: String::new(),
+        replaces: None,
+        after_decline: true,
+    };
+    assert!(registration_lifts_decline(&a, safe, &[orbit]));
+    assert!(
+        !registration_lifts_decline(&a, Address::repeat_byte(0x0e), &[orbit]),
+        "another Safe"
+    );
+    // The calls register someone else's wallet, whatever the labels say.
+    a.preimage.calls = shown(&[named(theirs)]);
+    assert!(
+        !registration_lifts_decline(&a, safe, &[orbit]),
+        "the calls don't register Orbit's key"
+    );
+    // Any other executed transaction (a setup, a top-up) never counts.
+    a.preimage.calls = vec![crate::onboard::batch_show::ShownCall {
+        to: Address::repeat_byte(0x22),
+        data: "0x".into(),
+        value: Default::default(),
+    }];
+    assert!(
+        !registration_lifts_decline(&a, safe, &[orbit]),
+        "not a registration"
+    );
+    a.preimage.calls = shown(&[named(orbit)]);
+    a.after_decline = false;
+    assert!(
+        !registration_lifts_decline(&a, safe, &[orbit]),
+        "prepared without a decline"
     );
 }

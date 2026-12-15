@@ -355,6 +355,9 @@ impl RowsContext {
 #[serde(rename_all = "snake_case")]
 pub enum How {
     SignedBatch,
+    /// A "without Orbit's signer" choice cleared because the Safe executed a registration of
+    /// Orbit's key: `safe_tx_hash` is that registration, not a batch carrying the list.
+    SignerRegistered,
     ConfirmedInChat,
     AlreadyActive,
 }
@@ -425,7 +428,10 @@ pub fn record_adoption(
         && existing.revision == row.revision
         && !existing.draft_moved_on
         && !row.draft_moved_on
-        && matches!(existing.how, How::SignedBatch | How::AlreadyActive)
+        && matches!(
+            existing.how,
+            How::SignedBatch | How::SignerRegistered | How::AlreadyActive
+        )
     {
         return Ok(());
     }
@@ -911,7 +917,10 @@ pub fn adoption_pending(state: &Path, snapshot: &Snapshot) -> bool {
             read_ledger(state, e.safe, e.kind, &e.chain),
             Ok(Some(ref r)) if r.revision == e.revision
                 && !r.draft_moved_on
-                && matches!(r.how, How::SignedBatch | How::AlreadyActive)
+                && matches!(
+                    r.how,
+                    How::SignedBatch | How::SignerRegistered | How::AlreadyActive
+                )
         );
         same && !recorded
     })
@@ -955,7 +964,7 @@ pub fn approval_state(
         .as_ref()
         .filter(|r| r.revision == revision && r.how != How::ConfirmedInChat)
     {
-        let name = if row.how == How::SignedBatch {
+        let name = if matches!(row.how, How::SignedBatch | How::SignerRegistered) {
             "approved_with_batch"
         } else {
             "already_active"

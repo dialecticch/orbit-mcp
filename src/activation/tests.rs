@@ -122,7 +122,9 @@ impl Chain for Script {
             alloy::primitives::address!("0000000000000000000000000000000000000810")
         );
         // coreUserExists(<the Safe>): the closed vocabulary resolved.
-        assert_eq!(&data[16..36], SAFE.as_slice());
+        // A read precompile takes the bare argument, with no selector in front.
+        assert_eq!(data.len(), 32);
+        assert_eq!(&data[12..], SAFE.as_slice());
         if self.unreadable {
             return None;
         }
@@ -661,4 +663,37 @@ async fn a_stale_run_never_overwrites_a_newer_send() {
         .unwrap()
         .unwrap();
     assert_eq!((rec.status, rec.sends), (Status::Sent, 1));
+}
+
+#[test]
+fn only_hyperevms_read_precompiles_are_asked_without_a_selector() {
+    let exists = alloy::primitives::address!("0000000000000000000000000000000000000810");
+    assert!(is_l1_read(999, exists));
+    assert!(!is_l1_read(8453, exists), "another chain");
+    assert!(!is_l1_read(999, SAFE), "a contract");
+    let writer = alloy::primitives::address!("3333333333333333333333333333333333333333");
+    assert!(!is_l1_read(999, writer));
+}
+
+#[tokio::test]
+async fn a_step_whose_key_is_already_registered_is_never_sent_and_leaves_the_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = library(&rootfile(OP, false)).await;
+    let pkgs = installed();
+    let record = |now| {
+        let steps = candidates(&pkgs, 999, &lib);
+        already_in_effect(dir.path(), SAFE, 999, &steps[0], now).unwrap()
+    };
+    assert!(record(5));
+    assert!(!record(6), "recorded once");
+    let chain = Script::new(100, 50);
+    for mode in [Mode::AfterSetup, Mode::Background, Mode::Explicit] {
+        assert_eq!(
+            run(dir.path(), &chain, &lib, mode).await[0].state,
+            "already_sent"
+        );
+    }
+    assert!(chain.sends().is_empty());
+    let rec = &store::load_all(dir.path(), SAFE, 999)[0];
+    assert_eq!((rec.sends, rec.effect_confirmed_at_ms), (0, Some(5)));
 }
