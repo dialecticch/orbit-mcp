@@ -1670,6 +1670,8 @@ impl Service {
                         "rationale": f.rationale,
                         // The smallest value accepted, where one is decided (null otherwise).
                         "minimum": f.minimum,
+                        // The field this one must stay strictly below (null otherwise).
+                        "must_be_below": f.must_be_below,
                         "decided": f.is_decided(),
                     })).collect::<Vec<_>>(),
                     "undecided": draft.undecided(),
