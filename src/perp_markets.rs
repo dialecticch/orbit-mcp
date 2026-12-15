@@ -1698,7 +1698,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut d = declined_draft(dir.path(), Address::repeat_byte(4), 1, false);
         d.without_signer = false;
-        assert_eq!(list_step(&plan[..1], &plan, None), None);
+        assert_eq!(list_step(&plan[..1], &plan[..1], None), None);
         assert_eq!(list_step(&plan, &plan[..1], None), Some("not_yet"));
         assert_eq!(list_step(&plan, &plan, None), Some("needed"));
         assert_eq!(list_step(&plan, &plan, Some(&d)), Some("answered"));

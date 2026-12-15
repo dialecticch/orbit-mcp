@@ -277,8 +277,11 @@ fn the_signer_choice_is_bound_into_the_batch_and_keeps_old_revisions() {
         // Whichever perps template id is installed.
         [PACKAGE.to_string(), ORBIT_PRO_PERPS.to_string()].into()
     );
-    // A skipped draft declines nothing (it composes nothing).
+    // An agent's skip keeps the owner's decline; the owner's own skip (Cancel changes) declines
+    // nothing (it composes nothing).
     skip(dir.path(), safe(), "hash".into(), false).unwrap();
+    assert!(!declined_step_packages(load(dir.path(), safe()).unwrap().as_ref()).is_empty());
+    skip(dir.path(), safe(), "hash".into(), true).unwrap();
     assert!(declined_step_packages(load(dir.path(), safe()).unwrap().as_ref()).is_empty());
     // The choice is shown.
     let section = rows(
