@@ -57,6 +57,42 @@ describe('actual saved setup review',()=>{
    expect(vi.mocked(consoleCall)).not.toHaveBeenCalled();
   }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
  });
+ // A check the network didn't answer is a retry, not a refusal: the owner gets the reason and "Prepare again" in plain
+ // view, and still no way to approve a setup with something missing.
+ const unread={label:'x',reason:'chain_did_not_answer',code:'chain_did_not_answer',detail:'raw planner words'};
+ const theirs={label:'y',reason:'not_the_safe_owners',code:'not_the_safe_owners',owned_by:'makina',detail:'raw planner words'};
+ const withDrops=async(drops:unknown[],seen:(view:ReactTestRenderer,discardBatch:ReturnType<typeof vi.fn>,runAuto:ReturnType<typeof vi.fn>)=>Promise<void>)=>{
+  vi.stubGlobal('sessionStorage',{getItem:()=>null,setItem:vi.fn(),removeItem:vi.fn()});
+  const id={...artifact.identity,safe_tx_hash:'0x'+'e'.repeat(64)};
+  const dropped={...artifact,identity:id,body:{...artifact.body,reviewed_batch:id,requirements_dropped:drops}} as unknown as SetupArtifact;
+  rememberArtifact(dropped);
+  vi.mocked(getReviewedBatchStatus).mockResolvedValue({...pendingStatus,safe_tx_hash:id.safe_tx_hash});
+  const discardBatch=vi.fn(async()=>{}),runAuto=vi.fn();
+  let view!:ReactTestRenderer;
+  try{
+   await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={id} transport={{discardBatch} as never} live={{readiness:{proposal_transport:'owner_export'},runAuto,recheck:vi.fn()} as unknown as LiveSetupContext} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+   await seen(view,discardBatch,runAuto);
+  }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
+ };
+ const inPlainView=(view:ReactTestRenderer,words:string)=>view.root.findAll(n=>n.type==='p'&&n.children.join('').includes(words)).filter(n=>{for(let at=n.parent;at;at=at.parent)if(at.type==='details')return false;return true;}).length;
+ it('offers Prepare again, and nothing to approve, when the network left checks unanswered',async()=>{
+  await withDrops([unread,unread],async(view,discardBatch,runAuto)=>{
+   expect(inPlainView(view,'The network didn’t answer some checks')).toBe(1);
+   const names=buttons(view).map(label);
+   expect(names).toContain('Prepare again');
+   expect(names.filter(n=>/Download|Approve|Send to/.test(n))).toEqual([]);
+   expect(JSON.stringify(view.toJSON())).not.toContain('raw planner words');
+   await act(async()=>{buttons(view).find(n=>label(n)==='Prepare again')!.props.onClick();});
+   expect(discardBatch).toHaveBeenCalledTimes(1);
+   expect(runAuto).toHaveBeenCalledTimes(1);
+  });
+ });
+ it.each([['someone else’s setup',[theirs]],['a mix of both',[unread,theirs]],['an untyped entry',[unread,'Selected recipient is missing']]])('keeps approval blocked without Prepare again for %s',async(_name,drops)=>{
+  await withDrops(drops,async view=>{
+   expect(buttons(view).map(label)).not.toContain('Prepare again');
+   expect(buttons(view).find(n=>label(n)==='Download for your Safe app')!.props.disabled).toBe(true);
+  });
+ });
  // Before the readiness read lands, the plan's route is unknown. The review must not offer the Safe-service send in that
  // window (an owner-export plan has no proposer), and it swaps straight to the right action once known.
  it('offers no Safe-service send until the plan route is known',async()=>{

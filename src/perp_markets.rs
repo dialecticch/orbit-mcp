@@ -23,6 +23,36 @@ pub fn is_template_package(id: &str) -> bool {
     PERP_TEMPLATE_PACKAGES.contains(&id)
 }
 
+/// The typed code a setup run or checkout stops with while the perps package has no market list.
+pub const LIST_NEEDED: &str = "perp_market_list_needed";
+
+/// Where a first setup stands on the market list: `None` when the perps package is not in play,
+/// "not_yet" until it is installed, "answered" once a list is saved, "skipped" once skipped (the
+/// page asks again), else "needed". A recorded plan decides (a first setup composes only the
+/// plan's packages, so an installed perps package the person unticked asks nothing). With no plan
+/// recorded, an installed perps package counts, as composition would take it.
+pub fn list_step(
+    plan_ids: Option<&[String]>,
+    installed: &[String],
+    draft: Option<&Draft>,
+) -> Option<&'static str> {
+    let in_play = match plan_ids {
+        Some(plan) => plan.iter().any(|id| is_template_package(id)),
+        None => installed.iter().any(|i| is_template_package(i)),
+    };
+    if !in_play {
+        return None;
+    }
+    if installed.iter().any(|i| is_template_package(i)) {
+        return Some(match draft {
+            None => "needed",
+            Some(d) if d.skipped => "skipped",
+            Some(_) => "answered",
+        });
+    }
+    Some("not_yet")
+}
+
 /// Whether a composed position came from a perps template package.
 pub fn is_template_source(source: &str) -> bool {
     source
@@ -709,6 +739,34 @@ pub struct Draft {
     /// take-profit orders are unavailable. Default (absent): with the signer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub without_signer: bool,
+    /// The Safe's next transaction number when "without Orbit's signer" was last saved. Not part
+    /// of the revision: only a registration of Orbit's key the Safe executed at this number or
+    /// later can clear the choice (`lift_decline`). Absent (unread, or an older draft): nothing
+    /// clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declined_at_nonce: Option<u64>,
+    /// When that choice was last saved. A registration batch prepared before it (perhaps
+    /// already signed) never clears the choice, even when executed later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declined_at_ms: Option<u64>,
+    /// The agent skipped the list after the owner chose "without Orbit's signer": the choice
+    /// stays. Only the owner's own skip (the page's Cancel changes) behaves as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub decline_kept: bool,
+    /// The skip was the agent's, not the owner's Cancel changes. Not part of the revision. Absent
+    /// (an older draft): nothing says the agent skipped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skipped_by_agent: bool,
+}
+
+/// The owner's approved words for the review when the agent skipped the market list and no
+/// market trades.
+pub const SKIPPED_BY_AGENT: &str =
+    "Your agent skipped choosing Hyperliquid markets. It can't trade there until you add some.";
+
+/// Whether the owner's "without Orbit's signer" choice holds for this draft.
+pub fn declined(d: &Draft) -> bool {
+    d.without_signer && (!d.skipped || d.decline_kept)
 }
 fn revision(d: &Draft) -> Result<String> {
     // The choice joins the revision only when made, so drafts without it keep their revision.
@@ -742,7 +800,7 @@ fn revision(d: &Draft) -> Result<String> {
 /// The packages whose activation steps this draft declines. Generic
 /// composition leaves those steps out (`activation::compose_changes`).
 pub fn declined_step_packages(d: Option<&Draft>) -> BTreeSet<String> {
-    d.filter(|d| d.without_signer && !d.skipped)
+    d.filter(|d| declined(d))
         .map(|_| {
             PERP_TEMPLATE_PACKAGES
                 .iter()
@@ -814,10 +872,76 @@ pub fn save_at_root(
         confirmed_revision: None,
         skipped: false,
         without_signer,
+        // Every save starts the decline afresh; the caller stamps the Safe's nonce
+        // (`stamp_decline`).
+        declined_at_nonce: None,
+        declined_at_ms: without_signer.then(|| chrono::Utc::now().timestamp_millis().max(0) as u64),
+        decline_kept: false,
+        skipped_by_agent: false,
     };
     d.revision = revision(&d)?;
     persist(state, &d)?;
     Ok(d)
+}
+/// Clears a saved "without Orbit's signer" choice after the Safe executed a registration of
+/// Orbit's own key (`safe_tx_hash`) prepared at `prepared_at_ms`, after the choice was made. A
+/// confirmed list stays confirmed: the Safe's approval of the key is the owner's word on it.
+/// Returns whether the choice was cleared.
+/// Record the Safe's next transaction number on a saved "without Orbit's signer" choice, so
+/// only a registration executed from then on can clear it.
+pub fn stamp_decline(state: &Path, safe: Address, revision: &str, nonce: u64) -> Result<()> {
+    if let Some(mut d) = load(state, safe)?
+        && d.without_signer
+        && d.revision == revision
+    {
+        d.declined_at_nonce = Some(nonce);
+        persist(state, &d)?;
+    }
+    Ok(())
+}
+pub fn lift_decline(
+    state: &Path,
+    safe: Address,
+    safe_tx_hash: B256,
+    executed_nonce: u64,
+    prepared_at_ms: u64,
+) -> Result<bool> {
+    let Some(mut d) = load(state, safe)? else {
+        return Ok(false);
+    };
+    if !declined(&d)
+        || d.declined_at_nonce.is_none_or(|n| executed_nonce < n)
+        || d.declined_at_ms.is_none_or(|t| prepared_at_ms < t)
+    {
+        return Ok(false);
+    }
+    let was_confirmed = d.confirmed_revision.as_deref() == Some(d.revision.as_str());
+    d.without_signer = false;
+    d.declined_at_nonce = None;
+    d.declined_at_ms = None;
+    d.decline_kept = false;
+    d.revision = revision(&d)?;
+    if was_confirmed {
+        d.confirmed_revision = Some(d.revision.clone());
+    }
+    persist(state, &d)?;
+    if was_confirmed {
+        crate::settings_consent::write_ledger(
+            state,
+            safe,
+            crate::settings_consent::Kind::PerpMarkets,
+            CHAIN,
+            &crate::settings_consent::LedgerRow {
+                revision: d.revision.clone(),
+                how: crate::settings_consent::How::SignerRegistered,
+                safe_tx_hash: Some(safe_tx_hash),
+                root: None,
+                at: chrono::Utc::now().timestamp(),
+                draft_moved_on: false,
+            },
+        )?;
+    }
+    Ok(true)
 }
 pub fn require_observed_baseline(expected: B256, observed: B256) -> Result<()> {
     if expected != observed {
@@ -982,7 +1106,9 @@ pub fn confirm_at_root(
     )?;
     Ok(d)
 }
-pub fn skip(state: &Path, safe: Address, package_hash: String) -> Result<()> {
+/// `by_owner`: the owner page's Cancel changes. An agent's skip keeps a "without Orbit's signer"
+/// choice the owner made.
+pub fn skip(state: &Path, safe: Address, package_hash: String, by_owner: bool) -> Result<()> {
     let mut d = load(state, safe)?.unwrap_or(Draft {
         chain_id: 999,
         safe,
@@ -994,8 +1120,14 @@ pub fn skip(state: &Path, safe: Address, package_hash: String) -> Result<()> {
         confirmed_revision: None,
         skipped: true,
         without_signer: false,
+        declined_at_nonce: None,
+        declined_at_ms: None,
+        decline_kept: false,
+        skipped_by_agent: false,
     });
     d.skipped = true;
+    d.decline_kept = !by_owner && d.without_signer;
+    d.skipped_by_agent = !by_owner;
     d.confirmed_revision = None;
     d.revision = revision(&d)?;
     persist(state, &d)
@@ -1489,6 +1621,131 @@ mod tests {
             parse_snapshot("xyz", &json!([null,{"name":"xyz"},{"name":"xyz"}]), &m, &s).is_err()
         );
     }
+    fn declined_draft(state: &Path, safe: Address, at_ms: u64, confirmed: bool) -> Draft {
+        let mut d = Draft {
+            chain_id: 999,
+            safe,
+            package_hash: "h".into(),
+            baseline_root: B256::ZERO,
+            markets: vec![],
+            metadata_snapshot_digest: String::new(),
+            revision: String::new(),
+            confirmed_revision: None,
+            skipped: false,
+            without_signer: true,
+            declined_at_nonce: Some(at_ms),
+            declined_at_ms: Some(1_000),
+            decline_kept: false,
+            skipped_by_agent: false,
+        };
+        d.revision = revision(&d).unwrap();
+        if confirmed {
+            d.confirmed_revision = Some(d.revision.clone());
+        }
+        persist(state, &d).unwrap();
+        d
+    }
+
+    /// A registration of Orbit's key the Safe executed at or after the decline's transaction
+    /// number clears it, never one before; a confirmed list stays confirmed, recorded as cleared by
+    /// the registration.
+    #[test]
+    fn only_a_registration_executed_after_the_decline_clears_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let safe = Address::repeat_byte(7);
+        let hash = B256::repeat_byte(9);
+        declined_draft(dir.path(), safe, 2_000, true);
+        assert!(
+            !lift_decline(dir.path(), safe, hash, 1_999, 1_000).unwrap(),
+            "prepared before"
+        );
+        assert!(load(dir.path(), safe).unwrap().unwrap().without_signer);
+
+        assert!(lift_decline(dir.path(), safe, hash, 2_000, 1_000).unwrap());
+        let d = load(dir.path(), safe).unwrap().unwrap();
+        assert!(!d.without_signer && d.declined_at_nonce.is_none());
+        require_confirmed(&d).unwrap();
+        assert_eq!(
+            confirmed_revision(dir.path(), safe),
+            Some(d.revision.clone())
+        );
+        assert!(declined_step_packages(Some(&d)).is_empty());
+        assert_eq!(
+            crate::settings_consent::read_ledger(
+                dir.path(),
+                safe,
+                crate::settings_consent::Kind::PerpMarkets,
+                CHAIN
+            )
+            .unwrap()
+            .unwrap()
+            .how,
+            crate::settings_consent::How::SignerRegistered
+        );
+        assert!(
+            !lift_decline(dir.path(), safe, hash, 3_000, 1_000).unwrap(),
+            "nothing left to clear"
+        );
+
+        // An unconfirmed decline is cleared and stays unconfirmed.
+        let other = Address::repeat_byte(8);
+        declined_draft(dir.path(), other, 10, false);
+        assert!(lift_decline(dir.path(), other, hash, 20, 1_000).unwrap());
+        assert!(require_confirmed(&load(dir.path(), other).unwrap().unwrap()).is_err());
+
+        // A decline without a number (unread, or saved again since) is never cleared.
+        let third = Address::repeat_byte(6);
+        let mut d = declined_draft(dir.path(), third, 5, false);
+        d.declined_at_nonce = None;
+        persist(dir.path(), &d).unwrap();
+        assert!(!lift_decline(dir.path(), third, hash, u64::MAX, u64::MAX).unwrap());
+        stamp_decline(dir.path(), third, &d.revision, 9).unwrap();
+        assert!(!lift_decline(dir.path(), third, hash, 8, 1_000).unwrap());
+        // Prepared before the decline was saved: refused even when executed afterwards.
+        assert!(!lift_decline(dir.path(), third, hash, 9, 999).unwrap());
+        assert!(lift_decline(dir.path(), third, hash, 9, 1_000).unwrap());
+    }
+
+    /// The setup's market-list step: absent without the perps package, waiting for its install,
+    /// then needed until a list is saved or skipped.
+    #[test]
+    fn the_setup_asks_for_a_market_list_only_once_the_package_is_installed() {
+        let plan = vec!["dialectic/usdc-yield".to_string(), PACKAGE.to_string()];
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = declined_draft(dir.path(), Address::repeat_byte(4), 1, false);
+        d.without_signer = false;
+        assert_eq!(list_step(Some(&plan[..1]), &plan[..1], None), None);
+        assert_eq!(list_step(Some(&plan), &plan[..1], None), Some("not_yet"));
+        assert_eq!(list_step(Some(&plan), &plan, None), Some("needed"));
+        assert_eq!(list_step(Some(&plan), &plan, Some(&d)), Some("answered"));
+        // A skip is its own state: the page asks again.
+        d.skipped = true;
+        assert_eq!(list_step(Some(&plan), &plan, Some(&d)), Some("skipped"));
+        // Installed, then unticked in Change packages: the recorded plan decides, nothing is asked.
+        assert_eq!(list_step(Some(&plan[..1]), &plan, None), None);
+        assert_eq!(list_step(Some(&[]), &plan, Some(&d)), None);
+        // No plan recorded: an installed perps package still asks, as composition would take it.
+        assert_eq!(list_step(None, &plan, None), Some("needed"));
+        assert_eq!(list_step(None, &plan[..1], None), None);
+    }
+
+    /// An agent's skip keeps the owner's "without Orbit's signer" choice; the owner's own skip
+    /// (Cancel changes) behaves as before.
+    #[test]
+    fn only_the_owner_can_cancel_a_declined_signer_by_skipping() {
+        let dir = tempfile::tempdir().unwrap();
+        let safe = Address::repeat_byte(5);
+        declined_draft(dir.path(), safe, 1, false);
+        skip(dir.path(), safe, "h".into(), false).unwrap();
+        let d = load(dir.path(), safe).unwrap().unwrap();
+        assert!(d.skipped && declined(&d));
+        assert!(!declined_step_packages(Some(&d)).is_empty());
+        declined_draft(dir.path(), safe, 1, false);
+        skip(dir.path(), safe, "h".into(), true).unwrap();
+        let d = load(dir.path(), safe).unwrap().unwrap();
+        assert!(d.skipped && !declined(&d));
+    }
+
     /// Setup resumes on the confirmed list by itself, and only while
     /// the saved draft is still exactly what was confirmed.
     #[test]
@@ -1528,7 +1785,7 @@ mod tests {
             None,
             "changed since review"
         );
-        skip(dir.path(), safe, "hash".into()).unwrap();
+        skip(dir.path(), safe, "hash".into(), false).unwrap();
         assert_eq!(confirmed_revision(dir.path(), safe), None, "skipped");
     }
     #[test]
@@ -1568,12 +1825,12 @@ mod tests {
         let empty = save(dir.path(), safe, "hash".into(), &[], &s).unwrap();
         assert_ne!(empty.revision, d.revision);
         assert!(confirm(dir.path(), safe, &d.revision, "hash", &s).is_err());
-        skip(dir.path(), safe, "hash".into()).unwrap();
+        skip(dir.path(), safe, "hash".into(), false).unwrap();
         assert!(require_confirmed(&load(dir.path(), safe).unwrap().unwrap()).is_err());
         assert!(confirm(dir.path(), safe, &empty.revision, "hash", &s).is_err());
         assert!(validate_baseline(&confirmed, B256::repeat_byte(2)).is_err());
         assert!(load(dir.path(), Address::repeat_byte(2)).unwrap().is_none());
-        skip(dir.path(), Address::repeat_byte(2), "hash".into()).unwrap();
+        skip(dir.path(), Address::repeat_byte(2), "hash".into(), false).unwrap();
         assert!(
             load(dir.path(), Address::repeat_byte(2))
                 .unwrap()

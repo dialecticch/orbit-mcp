@@ -520,6 +520,7 @@ pub(super) fn approved_unchanged(
                 && matches!(
                     row.how,
                     crate::settings_consent::How::SignedBatch
+                        | crate::settings_consent::How::SignerRegistered
                         | crate::settings_consent::How::AlreadyActive
                 )
         })
@@ -805,7 +806,7 @@ impl Service {
         );
         reqs.extend(recipients);
         scope_safe_health_to_async_exits(&mut reqs, effect_packages, chain_id);
-        let checks = crate::setup::probe::run_checks(
+        let checks = crate::setup::probe::run_checks_rereading_unread(
             &self.providers(),
             settings,
             machine,
@@ -908,9 +909,15 @@ impl Service {
         // the Safe-health check; scoped anyway so the rule holds for both
         // compose paths by construction.
         scope_safe_health_to_async_exits(&mut reqs, effect_packages, chain_id);
-        let checks =
-            crate::setup::probe::run_checks(&providers, settings, machine, cfg, current_lib, &reqs)
-                .await;
+        let checks = crate::setup::probe::run_checks_rereading_unread(
+            &providers,
+            settings,
+            machine,
+            cfg,
+            current_lib,
+            &reqs,
+        )
+        .await;
         let suspect_labels: std::collections::BTreeSet<String> = checks
             .iter()
             .filter(|c| {
@@ -2008,7 +2015,7 @@ impl Service {
             } else {
                 return Err(McpError::invalid_params(
                     "Save a complete market list, or skip_perp_markets before composition",
-                    None,
+                    Some(serde_json::json!({"code": crate::perp_markets::LIST_NEEDED})),
                 ));
             }
             (draft, carried)
@@ -2279,10 +2286,7 @@ impl Service {
                         .await
                         .map_err(|why| {
                             McpError::invalid_params(
-                                format!(
-                                    "Orbit couldn't create its Hyperliquid key on this computer, so nothing was prepared. Try again. ({})",
-                                    crate::redact::scrub(&why)
-                                ),
+                                super::hyperliquid_signer_tools::key_not_made(&why),
                                 None,
                             )
                         })?
@@ -2427,11 +2431,33 @@ impl Service {
             erc20_draft.as_ref(),
             perp_draft.as_ref(),
             &subscriber_identity,
-            crate::packages::activation_steps::settings_rows(
-                &step_declared,
-                &existing_doc.positions,
-                &doc.positions,
-            ),
+            {
+                #[allow(unused_mut)]
+                let mut rows = crate::packages::activation_steps::settings_rows(
+                    &step_declared,
+                    &existing_doc.positions,
+                    &doc.positions,
+                );
+                // The signer step a replacement left behind, removed now that the new key works.
+                #[cfg(feature = "write")]
+                if let Some(title) = step_declared
+                    .iter()
+                    .find(|d| d.instruction_key == crate::perp_markets::SIGNER_KEY)
+                    .and_then(|d| d.text())
+                    .map(|t| t.title.clone())
+                    && rows.iter().any(|r| {
+                        r.status == crate::settings_consent::RowStatus::Removed && r.text == title
+                    })
+                    && self.replaced_key_registered(&machine, &cfg).await
+                {
+                    for r in rows.iter_mut().filter(|r| {
+                        r.status == crate::settings_consent::RowStatus::Removed && r.text == title
+                    }) {
+                        r.detail = Some(crate::hl_key_life::REPLACED_STEP_REMOVED.to_owned());
+                    }
+                }
+                rows
+            },
         )?;
 
         let new_root = format!("{:?}", fresh_lib.root());

@@ -46,7 +46,7 @@ pub struct SearchPerpMarketsArgs {
     /// still runs and `addable` says whether each market can be added later.
     #[serde(default)]
     pub safe: Option<String>,
-    /// Exact DEX name; empty is native DEX 0. Builder DEXs are reported unsupported.
+    /// Exact DEX name; empty is native DEX 0.
     #[serde(default)]
     pub dex: String,
     /// Symbol text or exact numeric asset ID in the selected namespace.
@@ -404,7 +404,9 @@ impl Service {
         Ok(CallToolResult::success(vec![Content::text(json_pretty(
             &json!({
                 "safe":name,"chain":cfg.chain,"package_installed":package.is_some(),"package_version":package.map(|p| &p.version),
-                "market_binding_supported":market_binding_supported,"draft":draft,"markets":markets,"unsupported_market_positions":unsupported,"source_issue":source_issue,
+                "market_binding_supported":market_binding_supported,"draft":draft,
+                // The same sentence save_perp_markets returns, so the list can be shown with it.
+                "leverage":package.is_some().then(|| self.perp_leverage_sentence(Some(&name))),"markets":markets,"unsupported_market_positions":unsupported,"source_issue":source_issue,
                 "can_review":section.is_some() && source_issue.is_none() && unsupported.is_empty() && active["status"] == "verified",
                 "active":active,"compiler_check":"Market changes must pass normal root compilation and preservation checks before owner review.",
                 // The package's signer choice, when it declares the step.
@@ -421,7 +423,7 @@ impl Service {
         ))]))
     }
     #[tool(
-        description = "READ. Search authoritative Hyperliquid mainnet perp metadata by symbol or asset ID in an explicit DEX namespace. Works with no safe, or a safe on another network: each row's addable (yes|no|unknown) says whether the market can be added later, from the installed package or else the published catalog. Returns verified identity, precision, collateral/action compatibility and rejection reasons. Discovery grants nothing. Builder DEXs, isolated-only and delisted markets are unsupported."
+        description = "READ. Search authoritative Hyperliquid mainnet perp metadata by symbol or asset ID in an explicit DEX namespace. Works with no safe, or a safe on another network: each row's addable (yes|no|unknown) says whether the market can be added later, from the installed package or else the published catalog. Returns verified identity, precision, collateral/action compatibility and rejection reasons. Discovery grants nothing. Builder DEXs are supported only where the installed package declares them; isolated-only and delisted markets are unsupported."
     )]
     pub(crate) async fn search_perp_markets(
         &self,
@@ -535,6 +537,20 @@ impl Service {
             without_signer,
         )
         .map_err(error)?;
+        // A decline remembers the Safe's next transaction number, so only a registration of
+        // Orbit's key executed from then on clears it. Unreadable: nothing clears it.
+        // Read after the save, so the number is never older than the choice. A read-only build
+        // registers no key, so its declines are never cleared.
+        drop(_guard);
+        #[cfg(feature = "write")]
+        if without_signer
+            && let Ok(cfg) = self.machine_cfg(&args.safe)
+            && let Some(nonce) = self.safe_nonce(&cfg).await
+        {
+            let _guard = DRAFT_LOCK.lock().map_err(error)?;
+            crate::perp_markets::stamp_decline(&state, safe, &draft.revision, nonce)
+                .map_err(error)?;
+        }
         Ok(CallToolResult::success(vec![Content::text(json_pretty(
             // The revision compose_root's perp_market_revision takes. A compose that names
             // no package never binds a changed list, so the hint names the installed perps package.
@@ -551,9 +567,29 @@ impl Service {
         &self,
         Parameters(args): Parameters<PerpPermissionsArgs>,
     ) -> Result<CallToolResult, McpError> {
+        self.skip_perp_markets_by(args, false)
+    }
+
+    /// The owner page's Cancel changes: the owner's own skip, which may also cancel a "without
+    /// Orbit's signer" choice the Safe never approved. The owner page exists only in the
+    /// read-write build.
+    #[cfg(feature = "write")]
+    pub(crate) async fn skip_perp_markets_from_owner_page(
+        &self,
+        args: PerpPermissionsArgs,
+    ) -> Result<CallToolResult, McpError> {
+        self.skip_perp_markets_by(args, true)
+    }
+
+    fn skip_perp_markets_by(
+        &self,
+        args: PerpPermissionsArgs,
+        by_owner: bool,
+    ) -> Result<CallToolResult, McpError> {
         let (safe, hash, _) = self.perp_binding_context(&args.safe)?;
         let _guard = DRAFT_LOCK.lock().map_err(error)?;
-        crate::perp_markets::skip(&self.settings().state_dir(), safe, hash).map_err(error)?;
+        crate::perp_markets::skip(&self.settings().state_dir(), safe, hash, by_owner)
+            .map_err(error)?;
         Ok(CallToolResult::success(vec![Content::text(json_pretty(
             &json!({"skipped":true,"active_unchanged":true}),
         ))]))
