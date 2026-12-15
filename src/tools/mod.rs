@@ -8,6 +8,9 @@ mod approve_review_fork_tests;
 mod bridge_refresh;
 /// The one-tool server that comes up when config cannot be loaded. Present in both build variants.
 pub mod diagnostic;
+pub(crate) mod gas_wallets;
+#[cfg(test)]
+mod gas_wallets_tests;
 #[cfg(feature = "write")]
 pub(crate) mod guardian_location;
 #[cfg(all(test, feature = "write"))]

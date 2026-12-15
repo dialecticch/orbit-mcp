@@ -645,7 +645,12 @@ impl Service {
             }));
             // The Core reads and the Safes' reads run
             // together, so the answer waits for the slower, not their sum.
-            let (core_accounts, reads) = futures::join!(core_accounts, reads);
+            // The gas wallets are read beside them, under the same bound.
+            let gas = self.gas_wallet_rows(
+                self.gas_wallets_for(unique.values().map(|aliases| &configured[&aliases[0]])),
+                budget,
+            );
+            let (core_accounts, reads, gas_wallets) = futures::join!(core_accounts, reads, gas);
             for c in &core_accounts {
                 if c.issues.contains(&crate::reads::hypercore::READ_TIMED_OUT) {
                     stalled.push(c.safe.clone());
@@ -898,6 +903,7 @@ impl Service {
                     "safes": docs,
                     "global": global,
                     "core_accounts": core_accounts,
+                    "gas_wallets": gas_wallets,
                 }))
                 .unwrap_or_default(),
             )]));
@@ -913,9 +919,10 @@ impl Service {
         // inside the call's deadline. A re-read cut off by it serves the
         // saved reading with its warning (or fails in plain words when none
         // is saved); a Core read cut off is left out and the total says so.
-        let (doc, core_accounts) = futures::join!(
+        let (doc, core_accounts, gas_wallets) = futures::join!(
             self.portfolio_read_capped(&machine, freshness, &extra, Some(left())),
             self.core_accounts_for(&machine, &cfg, left()),
+            self.gas_wallet_rows(self.gas_wallets_for([&cfg]), left()),
         );
         let doc = doc?;
         let mut encoded = serde_json::to_value(&doc).unwrap_or_default();
@@ -950,6 +957,7 @@ impl Service {
         if !core_accounts.is_empty() {
             encoded["core_accounts"] = serde_json::json!(core_accounts);
         }
+        encoded["gas_wallets"] = serde_json::json!(gas_wallets);
         if let Some(note) = self.protection_stopped_note() {
             encoded["protection_note"] = serde_json::json!(note);
         }

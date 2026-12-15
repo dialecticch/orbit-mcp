@@ -1,7 +1,6 @@
 //! Shared status estimate; reads only, never prepares a quote or changes a plan.
 use super::Service;
 use crate::onboard::funding::{Component, reserves, summarize};
-#[cfg(feature = "write")]
 use alloy::primitives::U256;
 use alloy::{primitives::Address, providers::Provider};
 use serde_json::{Value, json};
@@ -902,7 +901,14 @@ impl Service {
     }
 }
 
+/// The bound on [`Service::send_amount_usd`]'s read: the owner page's read
+/// bound where that page is built, the same figure otherwise.
 #[cfg(feature = "write")]
+const NATIVE_PRICE_READ_TIMEOUT: std::time::Duration =
+    crate::owner::needs_sources::OWNER_READ_TIMEOUT;
+#[cfg(not(feature = "write"))]
+const NATIVE_PRICE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
 impl Service {
     /// The US-dollar value of `wei` of this network's native coin, from the
     /// module oracle's reference price for its wrapped native coin, read on
@@ -910,7 +916,7 @@ impl Service {
     /// there is no such Safe, no wrapped-native price route, or the price
     /// can't be read or is stale (the oracle refuses a stale feed): never a
     /// guess.
-    async fn send_amount_usd(&self, chain: &str, wei: U256) -> Option<String> {
+    pub(crate) async fn send_amount_usd(&self, chain: &str, wei: U256) -> Option<String> {
         let chain_id = crate::chain::chain_id_for(chain)?;
         let wrapped = crate::weth::weth_for(chain_id)?;
         let settings = self.settings();
@@ -924,7 +930,7 @@ impl Service {
         let providers = self.providers();
         let provider = providers.get(chain).ok()?;
         tokio::time::timeout(
-            crate::owner::needs_sources::OWNER_READ_TIMEOUT,
+            NATIVE_PRICE_READ_TIMEOUT,
             native_usd(&provider, module, wrapped, wei),
         )
         .await
@@ -935,7 +941,6 @@ impl Service {
 
 /// [`Service::send_amount_usd`]'s read: a registered route and a price the
 /// oracle answers (it reverts on a stale feed), else `None`.
-#[cfg(feature = "write")]
 async fn native_usd<P: Provider<alloy::network::Ethereum>>(
     provider: &P,
     module: Address,
@@ -955,7 +960,6 @@ async fn native_usd<P: Provider<alloy::network::Ethereum>>(
 /// Dollars for `wei` at an 18-decimal reference `price` (USD per whole coin),
 /// to 2 decimals, rounded UP so the figure is never understated. `None` for
 /// a zero price or an overflow.
-#[cfg(feature = "write")]
 fn usd_figure(wei: U256, price: U256) -> Option<String> {
     if price.is_zero() {
         return None;
