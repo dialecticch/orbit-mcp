@@ -5137,12 +5137,29 @@ pub(crate) fn self_update_answer_for(
             crate::update_policy::ALREADY_RUNNING,
             Some(serde_json::json!({ "code": "update_running" })),
         ),
+        // Orbit's own refusal, before the updater ran: its sentence says what to do.
+        std::io::ErrorKind::Unsupported => McpError::invalid_request(
+            crate::redact::scrub(&e.to_string()),
+            Some(serde_json::json!({ "code": "cant_update_in_place" })),
+        ),
         _ => McpError::internal_error(crate::redact::scrub(&format!("self-update: {e}")), None),
     })?;
     if status.code() == Some(crate::update_policy::LOCKED_EXIT) {
         return Err(McpError::invalid_request(
             crate::update_policy::ALREADY_RUNNING,
             Some(serde_json::json!({ "code": "update_running" })),
+        ));
+    }
+    if status.code() == Some(crate::update_policy::HOMEBREW_EXIT) {
+        return Err(McpError::invalid_request(
+            crate::update_policy::USE_HOMEBREW,
+            Some(serde_json::json!({ "code": "managed_by_homebrew" })),
+        ));
+    }
+    if status.code() == Some(crate::update_policy::NOT_IN_PLACE_EXIT) {
+        return Err(McpError::invalid_request(
+            crate::update_policy::NOT_IN_PLACE,
+            Some(serde_json::json!({ "code": "cant_update_in_place" })),
         ));
     }
     if status.code() == Some(crate::update_policy::DOWNGRADE_EXIT) {
@@ -5158,12 +5175,15 @@ pub(crate) fn self_update_answer_for(
         ));
     }
     if status.success() {
-        Ok(CallToolResult::success(vec![Content::text(serde_json::json!({
-            "status": "ok",
-            "note": "binaries swapped atomically; services restarted (MCP last — if this connection dropped, reconnect and run health_check). Going back to the previous version needs the owner's yes: call self_update with rollback to get the question for them.",
-            "expected_after_update": crate::update_policy::EXPECTED_AFTER_UPDATE,
-            "expected_after_update_rule": crate::update_policy::EXPECTED_AFTER_UPDATE_RULE,
-        }).to_string())]))
+        Ok(CallToolResult::success(vec![Content::text(
+            serde_json::json!({
+                "status": "ok",
+                "note": crate::update_policy::UPDATED_NOTE,
+                "expected_after_update": crate::update_policy::EXPECTED_AFTER_UPDATE,
+                "expected_after_update_rule": crate::update_policy::EXPECTED_AFTER_UPDATE_RULE,
+            })
+            .to_string(),
+        )]))
     } else {
         Err(McpError::internal_error(
             format!(

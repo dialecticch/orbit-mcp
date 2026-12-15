@@ -4840,12 +4840,22 @@ async fn self_update_owner(
     match attempt {
         AttemptOutcome::Installed => Json(serde_json::json!({
             "installed": true,
-            "note": "Orbit restarts with this version. Refresh this page in a minute.",
+            "note": crate::update_policy::UPDATED_PAGE_NOTE,
         }))
         .into_response(),
         AttemptOutcome::Refused("update_running") => (
             StatusCode::CONFLICT,
             Json(serde_json::json!({"error": crate::update_policy::ALREADY_RUNNING, "code": "update_running"})),
+        )
+            .into_response(),
+        AttemptOutcome::Refused("managed_by_homebrew") => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": crate::update_policy::USE_HOMEBREW, "code": "managed_by_homebrew"})),
+        )
+            .into_response(),
+        AttemptOutcome::Refused("cant_update_in_place") => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": crate::update_policy::NOT_IN_PLACE, "code": "cant_update_in_place"})),
         )
             .into_response(),
         AttemptOutcome::Refused("owner_step_required") => (

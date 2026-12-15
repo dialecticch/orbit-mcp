@@ -257,6 +257,8 @@ fn an_unattended_tag_run_must_be_newer_than_the_installed_binary() {
                 "--newer-than-installed",
             ])
             .env("ORBIT_PRINT_URL", "1")
+            // As Orbit runs it: its own variant, whatever the file says.
+            .env("ORBIT_VARIANT", "read-write")
             .env("ORBIT_BIN_DIR", &bin)
             .env("ORBIT_SKIP_SERVICES", "1")
             .env("PATH", "/usr/bin:/bin")
@@ -783,7 +785,11 @@ fn a_binary_that_wont_run_is_repaired_and_keeps_the_rollback_copy() {
     let out = run(
         &["--tag", "v9.9.9", "--floor", "9.9.9"],
         &bin,
-        &[("ORBIT_UPDATE_SOURCE", &rel)],
+        &[
+            ("ORBIT_UPDATE_SOURCE", &rel),
+            // Orbit passes its own variant: the file can't say it.
+            ("ORBIT_VARIANT", Path::new("read-write")),
+        ],
     );
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(

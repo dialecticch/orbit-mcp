@@ -623,3 +623,44 @@ async fn going_back_after_the_safe_list_changed_is_refused() {
         .unwrap_err();
     assert_eq!(code(&e).as_deref(), Some("confirmation_changed"));
 }
+
+/// An install the updater leaves alone gets its own answer, with what to do instead.
+#[cfg(unix)]
+#[test]
+fn an_install_that_is_left_alone_says_what_to_do() {
+    use crate::update_policy::{
+        AttemptOutcome, HOMEBREW_EXIT, NOT_IN_PLACE, NOT_IN_PLACE_EXIT, USE_HOMEBREW,
+    };
+    use std::os::unix::process::ExitStatusExt;
+    for (exit, want, words) in [
+        (HOMEBREW_EXIT, "managed_by_homebrew", USE_HOMEBREW),
+        (NOT_IN_PLACE_EXIT, "cant_update_in_place", NOT_IN_PLACE),
+    ] {
+        let status = || Ok(std::process::ExitStatus::from_raw(exit << 8));
+        let err = self_update_answer(status()).unwrap_err();
+        assert_eq!(code(&err).as_deref(), Some(want));
+        assert_eq!(err.message, words);
+        assert!(
+            words.to_lowercase().contains("nothing was changed"),
+            "{words}"
+        );
+        assert_eq!(
+            AttemptOutcome::of_run(&status()),
+            AttemptOutcome::Refused(want)
+        );
+    }
+}
+
+/// Orbit's own refusal, before the updater ran, reaches the agent with its sentence and a code.
+#[test]
+fn a_refusal_before_the_updater_ran_keeps_its_words() {
+    let why = "Orbit can't tell where it is installed. Nothing was changed.";
+    let run = || Err(std::io::Error::new(std::io::ErrorKind::Unsupported, why));
+    let err = self_update_answer(run()).unwrap_err();
+    assert_eq!(code(&err).as_deref(), Some("cant_update_in_place"));
+    assert_eq!(err.message, why);
+    assert_eq!(
+        crate::update_policy::AttemptOutcome::of_run(&run()),
+        crate::update_policy::AttemptOutcome::Refused("cant_update_in_place")
+    );
+}
