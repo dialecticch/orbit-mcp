@@ -537,8 +537,10 @@ impl Service {
         .map_err(error)?;
         // A decline remembers the Safe's next transaction number, so only a registration of
         // Orbit's key executed from then on clears it. Unreadable: nothing clears it.
-        // Read after the save, so the number is never older than the choice.
+        // Read after the save, so the number is never older than the choice. A read-only build
+        // registers no key, so its declines are never cleared.
         drop(_guard);
+        #[cfg(feature = "write")]
         if without_signer
             && let Ok(cfg) = self.machine_cfg(&args.safe)
             && let Some(nonce) = self.safe_nonce(&cfg).await
