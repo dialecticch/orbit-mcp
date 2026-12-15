@@ -6,7 +6,7 @@
 :root[data-theme="dark"] .v15 { --v-n-hyper: #5fd4b5; }
 
 /* ---------- Overview ---------- */
-.v15 .v-ov { display: flex; flex-direction: column; }
+.v15 .v-ov, .v15 .v-pf { display: flex; flex-direction: column; gap: 0; }
 .v15 .v-ov-h1 { margin: 0; font-size: 28px; line-height: 1.2; font-weight: 500; letter-spacing: -.6px; }
 .v15 .v-ov-lede { margin: 6px 0 0; color: var(--v-text-2); max-width: 62ch; }
 .v15 .v-ov-guard { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 12px; margin: 8px 0 0; font-size: 15px; color: var(--v-text-2); }
@@ -66,7 +66,7 @@
 /* Recent activity */
 .v15 .v-ov-did-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 16px 20px 12px; }
 .v15 .v-ov-did-head h2 { margin: 0; font-size: 17px; line-height: 1.35; font-weight: 500; letter-spacing: -.2px; }
-.v15 .v-ov-did-head .v-link { font-size: 13px; font-weight: 500; }
+.v15 .v-ov-did-head .v-link { font-size: 13px; font-weight: 500; min-height: 0; }
 .v15 .v-ov-rows { border-top: 1px solid var(--v-line); }
 .v15 .v-ov-rows .v-r:first-child > .v-rh { border-radius: 0; }
 .v15 .v-ov-rows .v-rv { font-size: 13px; }
@@ -174,3 +174,29 @@
 .v15 .v-pf-hold .b-note td { color: var(--v-warn); }
 .v15 .v-pf-hold .b-dot { background: var(--v-warn-dot); }
 .v15 .v-neg { color: var(--v-red-text); }
+
+/* The shell still carries the old Portfolio's table rules (portfolio.css on .owner-portfolio); the new tables set their own. */
+.v15 .v-pf table { table-layout: auto; }
+.v15 .v-pf th, .v15 .v-pf td { width: auto; border-bottom: 0; }
+.v15 .v-pf .b-holdings td { padding: 12px; font-size: 15px; }
+.v15 .v-pf .b-holdings th { padding: 10px 12px; font-size: 13px; color: var(--v-text-2); }
+.v15 .v-pf .b-holdings td small { font-size: 13px; }
+.v15 .v-pf .v-pf-fees td { font-size: 15px; }
+.v15 .v-pf .v-pf-fees th { font-size: 13px; border-bottom: 0; padding-top: 8px; padding-bottom: 8px; }
+.v15 .v-pf .v-page-head p { font-size: 15px; }
+.v15 .v-pf .b-fold, .v15 .v-pf .b-sort { min-height: 0; }
+.v15 .v-pf-fresh .v-link, .v15 .v-ov-go-line .v-link, .v15 .v-ov-warn .v-link, .v15 .v-need-more { min-height: 0; }
+.v15 .v-ov .v-needs { border-color: var(--v-line); }
+/* The legacy shell rules set h1 to a muted 15px and text to 13px; these pages use the draft's sizes. */
+.v15 .v-ov, .v15 .v-pf { font-size: 15px; }
+.v15 .v-ov-h1, .v15 .v-pf .v-page-head h1 { color: var(--v-text); }
+.v15 .v-ov-lede { font-size: 15px; }
+@media (max-width: 760px) {
+  .v15 .v-pf .v-pf-fees th, .v15 .v-pf .v-pf-fees td { padding-left: 6px; padding-right: 6px; font-size: 13px; }
+  .v15 .v-pf .v-pf-fees th:first-child, .v15 .v-pf .v-pf-fees td:first-child { padding-left: 16px; }
+  .v15 .v-pf .v-pf-fees th:last-child, .v15 .v-pf .v-pf-fees td:last-child { padding-right: 16px; }
+  .v15 .v-pf .v-pf-fees th.r { white-space: normal; }
+}
+.v15 .v-pf .b-holdings th, .v15 .v-pf .b-holdings th:nth-child(n) { width: auto; }
+.v15 .v-pf .b-holdings td.r { white-space: nowrap; }
+@media (max-width: 760px) { .v15 .v-pf .b-holdings th:first-child { width: 100%; } }
