@@ -26,15 +26,23 @@ pub fn is_template_package(id: &str) -> bool {
 /// The typed code a setup run or checkout stops with while the perps package has no market list.
 pub const LIST_NEEDED: &str = "perp_market_list_needed";
 
-/// Where a first setup stands on the market list: `None` when neither the plan nor the installed
-/// packages have a perps package, "not_yet" until it is installed, "answered" once a list is
-/// saved, "skipped" once skipped (the page asks again), else "needed". Installed counts too, so this agrees with composition's
-/// refusal.
+/// Where a first setup stands on the market list: `None` when the perps package is not in play,
+/// "not_yet" until it is installed, "answered" once a list is saved, "skipped" once skipped (the
+/// page asks again), else "needed". A recorded plan decides (a first setup composes only the
+/// plan's packages, so an installed perps package the person unticked asks nothing). With no plan
+/// recorded, an installed perps package counts, as composition would take it.
 pub fn list_step(
-    plan_ids: &[String],
+    plan_ids: Option<&[String]>,
     installed: &[String],
     draft: Option<&Draft>,
 ) -> Option<&'static str> {
+    let in_play = match plan_ids {
+        Some(plan) => plan.iter().any(|id| is_template_package(id)),
+        None => installed.iter().any(|i| is_template_package(i)),
+    };
+    if !in_play {
+        return None;
+    }
     if installed.iter().any(|i| is_template_package(i)) {
         return Some(match draft {
             None => "needed",
@@ -42,12 +50,7 @@ pub fn list_step(
             Some(_) => "answered",
         });
     }
-    let in_plan = plan_ids.iter().find(|id| is_template_package(id))?;
-    Some(if !installed.iter().any(|i| i == in_plan) {
-        "not_yet"
-    } else {
-        "needed"
-    })
+    Some("not_yet")
 }
 
 /// Whether a composed position came from a perps template package.
@@ -1698,15 +1701,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut d = declined_draft(dir.path(), Address::repeat_byte(4), 1, false);
         d.without_signer = false;
-        assert_eq!(list_step(&plan[..1], &plan[..1], None), None);
-        assert_eq!(list_step(&plan, &plan[..1], None), Some("not_yet"));
-        assert_eq!(list_step(&plan, &plan, None), Some("needed"));
-        assert_eq!(list_step(&plan, &plan, Some(&d)), Some("answered"));
+        assert_eq!(list_step(Some(&plan[..1]), &plan[..1], None), None);
+        assert_eq!(list_step(Some(&plan), &plan[..1], None), Some("not_yet"));
+        assert_eq!(list_step(Some(&plan), &plan, None), Some("needed"));
+        assert_eq!(list_step(Some(&plan), &plan, Some(&d)), Some("answered"));
         // A skip is its own state: the page asks again.
         d.skipped = true;
-        assert_eq!(list_step(&plan, &plan, Some(&d)), Some("skipped"));
-        // Installed outside the plan (or with no plan): composition refuses, so the step shows.
-        assert_eq!(list_step(&[], &plan, None), Some("needed"));
+        assert_eq!(list_step(Some(&plan), &plan, Some(&d)), Some("skipped"));
+        // Installed, then unticked in Change packages: the recorded plan decides, nothing is asked.
+        assert_eq!(list_step(Some(&plan[..1]), &plan, None), None);
+        assert_eq!(list_step(Some(&[]), &plan, Some(&d)), None);
+        // No plan recorded: an installed perps package still asks, as composition would take it.
+        assert_eq!(list_step(None, &plan, None), Some("needed"));
+        assert_eq!(list_step(None, &plan[..1], None), None);
     }
 
     /// An agent's skip keeps the owner's "without Orbit's signer" choice; the owner's own skip
