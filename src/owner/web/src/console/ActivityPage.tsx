@@ -1,6 +1,6 @@
 // Console Activity: everything the agent did or tried and every change to the Safes, grouped by day,
 // filtered, and opened in a drawer. A change on chain that no Orbit action made shows under All and "Needs a look".
-import {Fragment,useEffect,useState} from 'react';
+import {useEffect,useState} from 'react';
 import {clearOperations,getTimeline,type TimelineEntry} from '../api';
 import {useTimeline} from './homeReads';
 import {timelineDays,clock,type TimelineLine} from './timelineModel';
@@ -8,9 +8,9 @@ import {LedgerPanel} from './LedgerPanel';
 import type {ManagedSafe} from './Console';
 import type {SafeScope} from './ownerNavigation';
 import {chainName} from './ChainIcon';
-import {Card,PageHead,Seg} from './ui';
-import {ActivityDrawer,ActivityPill,type SafeNames} from './ActivityParts';
-import {activityFilters,activityMatches,entriesFor,type ActivityFilter} from './overviewModel';
+import {Notice,PageHead,Row,Seg,Topic} from './ui';
+import {ActivityDetails,type SafeNames} from './ActivityParts';
+import {activityFilters,activityMatches,activityStatus,entriesFor,type ActivityFilter} from './overviewModel';
 import './ui/pages-overview.css';
 
 const PAGE_DAYS=7;
@@ -24,32 +24,34 @@ export function ActivityView({entries,complete,failed,filter,onFilter,onRetry,on
  technical?:React.ReactNode;
  names?:SafeNames;
 }) {
- const [open,setOpen]=useState<TimelineLine|null>(null);
- const days=entries?timelineDays(entries.filter(e=>activityMatches(e,filter)),'all'):null;
+ const [open,setOpen]=useState<string|null>(null);
+ const toggle=(id:string)=>setOpen(o=>o===id?null:id);
+ const shown=entries?.filter(e=>activityMatches(e,filter))??null;
+ // What waits for the person, and money still on its way, stay on top; the rest is by day.
+ const waiting=shown?.filter(e=>e.category==='waiting')??[],moving=shown?.filter(e=>e.category==='progress')??[];
+ const days=shown?timelineDays(shown.filter(e=>e.category!=='waiting'&&e.category!=='progress'),'all'):null;
+ const line=(l:TimelineEntry&Partial<TimelineLine>)=>{
+  const s=activityStatus(l),net=l.network?chainName(l.network):'All chains',plain=s.status==='done'||s.status==='neutral';
+  return <Row key={l.id} id={l.id} open={open===l.id} onToggle={toggle}
+   label={<>{l.title}{(l.count??1)>1&&<span className="v-muted"> · {l.count} times</span>}</>} sub={`${clock(l.time)} · ${net}`}
+   value={plain?undefined:s.label} mark={s.status==='waiting'||s.status==='check'?'todo':undefined}>
+   <ActivityDetails entry={l} names={names} onReview={()=>{setOpen(null);onReview();}} onClear={onClear}/>
+  </Row>;
+ };
  return <div className="v-activity" data-page="activity">
   <PageHead title="Activity" sub="Everything your agent did or tried, and every change to your wallets."/>
-  <Seg label="Show" options={activityFilters(entries??[])} value={filter} onChange={onFilter}/>
-  <Card as="section" aria-label="Activity">
-   {failed&&!entries?<div className="v-fail" role="status"><span>Couldn’t load your activity just now.</span><button type="button" className="v-link" onClick={onRetry}>Try again</button></div>
-    :!days?<p className="v-empty" role="status">Reading your activity…</p>
-    :!days.length?<p className="v-empty">{filter==='all'?'Nothing has happened yet.':'Nothing here in this period.'}</p>
-    :<table className="v-table">
-     <thead><tr><th scope="col" className="v-col-time">Time</th><th scope="col">What happened</th><th scope="col" className="v-col-net">Network</th><th scope="col" className="r">Status</th></tr></thead>
-     <tbody>{days.map(day=><Fragment key={day.key}>
-      <tr className="v-group"><th scope="rowgroup" colSpan={4}>{day.label}</th></tr>
-      {day.lines.map(l=>{const net=l.network?chainName(l.network):'All chains';return <tr key={l.id} className="v-click" data-line={l.id} data-category={l.category}>
-       <td className="v-col-time v-muted v-num v-small">{clock(l.time)}</td>
-       <td><button type="button" className="v-row-btn" onClick={()=>setOpen(l)}>{l.title}{l.count>1&&<span className="v-muted"> · {l.count} times</span>}</button><span className="v-row-sub">{clock(l.time)} · {net}</span></td>
-       <td className="v-col-net v-muted v-small">{net}</td>
-       <td className="r"><ActivityPill entry={l}/></td>
-      </tr>;})}
-     </Fragment>)}</tbody>
-    </table>}
-  </Card>
+  <Seg label="Show" options={activityFilters(entries??[])} value={filter} onChange={f=>{setOpen(null);onFilter(f);}}/>
+  {failed&&!entries?<Notice tone="error" action={<button type="button" className="v-btn" onClick={onRetry}>Try again</button>}>Couldn’t load your activity just now.</Notice>
+   :!days?<p className="v-muted" role="status">Reading your activity…</p>
+   :!days.length&&!waiting.length&&!moving.length?<div className="v-rowcard"><div className="v-r"><div className="v-rh plain"><span className="v-rl v-muted">{filter==='all'?'Nothing has happened yet.':'Nothing here in this period.'}</span></div></div></div>
+   :<>
+    {waiting.length>0&&<Topic id="a-wait" title="Waiting for you">{waiting.map(e=>line(e))}</Topic>}
+    {moving.length>0&&<Topic id="a-move" title="On its way" note="Money moving between networks">{moving.map(e=>line(e))}</Topic>}
+    {days.map(day=><Topic key={day.key} id={`a-${day.key}`} title={day.label}>{day.lines.map(l=>line(l))}</Topic>)}
+   </>}
   {entries&&!complete&&<p className="v-muted v-small">Some of this period couldn’t be read, so this list may be incomplete.</p>}
   {onEarlier&&<div className="v-earlier"><button type="button" className="v-btn" disabled={earlierBusy} onClick={onEarlier}>{earlierBusy?'Reading…':'Show earlier'}</button>{earlierFailed&&<span className="v-need-error" role="alert">We couldn’t read earlier activity. Try again.</span>}</div>}
   {technical}
-  {open&&<ActivityDrawer entry={open} names={names} onClose={()=>setOpen(null)} onReview={()=>{setOpen(null);onReview();}} onClear={onClear}/>}
  </div>;
 }
 

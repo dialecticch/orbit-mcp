@@ -202,20 +202,22 @@ describe('Activity',()=>{
   // For one Safe, an unmatched change on that Safe's network stays.
   expect(entriesFor([unmatched],{safe:'mainnet-safe',chain:'mainnet',chainId:1,address:'0x'}).map(e=>e.id)).toEqual([unmatched.id]);
  });
- it('groups by day, and a row opens the details drawer with the explorer link',async()=>{
+ it('groups by day, and a row opens its details in place with the explorer link; a waiting one is on top with Review',async()=>{
   const onReview=vi.fn();
   const rows=[entry('execution:a','done',{title:'Swapped 1,500 USDC',technical:{transaction:'https://basescan.org/tx/0x1',requested_by:'agent',safe:'base-safe'}}),entry('execution:w','waiting',{title:'Swap 300 USDC',review_id:'r',line:'Waiting for you · above your review line'})];
   await act(async()=>{view=create(<ActivityView entries={rows} complete failed={false} filter="all" onFilter={vi.fn()} onRetry={vi.fn()} onReview={onReview} onClear={async()=>{}} names={{rows:[{name:'base-safe',display_name:null,chain:'base'}]}}/>);});
-  expect(JSON.stringify(view!.toJSON())).toContain('Today');
-  await act(async()=>view!.root.findAllByType('button').find(b=>text(b)==='Swapped 1,500 USDC')!.props.onClick());
-  const dialog=view!.root.findByProps({role:'dialog'});
-  const body=text(dialog);
-  for(const t of ['Swapped 1,500 USDC','When','Base wallet','Done by','Your agent','View on block explorer'])expect(body).toContain(t);
-  expect(dialog.findAllByType('a').map(a=>a.props.href)).toContain('https://basescan.org/tx/0x1');
-  await act(async()=>dialog.findAllByType('button').find(b=>text(b)==='Close')!.props.onClick());
-  expect(view!.root.findAllByProps({role:'dialog'})).toHaveLength(0);
-  await act(async()=>view!.root.findAllByType('button').find(b=>text(b)==='Swap 300 USDC')!.props.onClick());
-  await act(async()=>view!.root.findByProps({role:'dialog'}).findAllByType('button').find(b=>text(b)==='Review')!.props.onClick());
+  const page=JSON.stringify(view!.toJSON());
+  expect(page).toContain('Today');expect(page.indexOf('Waiting for you')).toBeLessThan(page.indexOf('Swapped 1,500 USDC'));
+  const open=(id:string)=>act(async()=>view!.root.findAll(n=>n.type==='button'&&n.props.className==='v-rh'&&n.parent?.props['data-row']===id)[0].props.onClick());
+  await open('execution:a');
+  const details=view!.root.findByProps({'data-activity-details':true});
+  const body=text(details);
+  for(const t of ['Wallet','Base wallet','Done by','Your agent','View on block explorer'])expect(body).toContain(t);
+  expect(details.findAllByType('a').map(a=>a.props.href)).toContain('https://basescan.org/tx/0x1');
+  await open('execution:a');
+  expect(view!.root.findAllByProps({'data-activity-details':true})).toHaveLength(0);
+  await open('execution:w');
+  await act(async()=>view!.root.findByProps({'data-activity-details':true}).findAllByType('button').find(b=>text(b)==='Review')!.props.onClick());
   expect(onReview).toHaveBeenCalledTimes(1);
  });
  it('offers Show earlier and says a failed read plainly',()=>{

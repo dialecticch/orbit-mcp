@@ -42,6 +42,30 @@ export function reviewable(entry:TimelineEntry):boolean {
  return !!entry.review_id&&!entry.id.startsWith('checkout:');
 }
 
+/** A line's details, opened in place on Activity: the reason, the facts, and what can be done with it. */
+export function ActivityDetails({entry,names,onReview,onClear}:{entry:TimelineEntry&Partial<Pick<TimelineLine,'count'|'clearIds'>>;names?:SafeNames;
+ onReview?:()=>void;onClear?:(ids:string[])=>Promise<void>}) {
+ const link=transactionLink(entry.technical),by=doneBy(entry),reason=why(entry);
+ const [busy,setBusy]=useState(false),[failed,setFailed]=useState(false),[cleared,setCleared]=useState(false);
+ const clearIds=entry.clearIds??(entry.dismiss_id?[entry.dismiss_id]:[]);
+ const canClear=!!onClear&&clearIds.length>0&&!cleared;
+ return <div className="v-adetails" data-activity-details>
+  {reason&&<p>{reason}</p>}
+  <dl className="v-facts">
+   {(entry.count??1)>1&&<div><dt>How often</dt><dd>{entry.count} times that day</dd></div>}
+   <div><dt>Wallet</dt><dd>{safeLabel(entry,names)}</dd></div>
+   {by&&<div><dt>Done by</dt><dd>{by}</dd></div>}
+  </dl>
+  {canClear&&<p className="v-muted">This didn’t go through and can’t run again. Clear it so it no longer counts as unfinished; it stays in your history.</p>}
+  {(reviewable(entry)&&onReview||link||canClear)&&<div className="v-do">
+   {reviewable(entry)&&onReview&&<button type="button" className="v-btn primary" onClick={onReview}>Review</button>}
+   {canClear&&<button type="button" className="v-btn" disabled={busy} onClick={()=>{setBusy(true);setFailed(false);onClear!(clearIds).then(()=>setCleared(true),()=>setFailed(true)).finally(()=>setBusy(false));}}>{busy?'Clearing…':clearIds.length>1?`Clear these ${clearIds.length}`:'Clear'}</button>}
+   {link&&<a className="v-btn" href={link} target="_blank" rel="noreferrer noopener">View on block explorer<span className="v-sr"> (opens in a new tab)</span></a>}
+  </div>}
+  {failed&&<p role="alert" className="v-need-error">Nothing changed. Try again.</p>}
+ </div>;
+}
+
 export function ActivityDrawer({entry,names,onClose,onReview,onClear}:{entry:TimelineEntry&Partial<Pick<TimelineLine,'count'|'clearIds'>>;names?:SafeNames;onClose:()=>void;
  /** A review waiting for the owner opens where it is decided. */
  onReview?:()=>void;

@@ -87,3 +87,9 @@
 .v15 .v-facts dt { min-width: 96px; color: var(--v-text-2); }
 .v15 .v-facts dd { margin: 0; }
 .v15 .v-bl .v-topic + .v-topic { padding-top: 12px; }
+
+/* Activity: a line's details opened in place. */
+.v15 .v-adetails { display: grid; gap: 12px; font-size: 14px; }
+.v15 .v-adetails p { margin: 0; }
+.v15 .v-activity { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
+.v15 .v-activity .v-topic + .v-topic { padding-top: 12px; }
