@@ -155,7 +155,7 @@ function ControlsSession({scope,checkout}:{scope:SafeScope;checkout?:ControlChec
  const operations=useRef(new ScopedOperation()).current;operations.select(`${scope.safe}:${scope.chainId}:${scope.address}`);useEffect(()=>()=>operations.invalidate(),[operations]);
  useEffect(()=>{let alive=true;setLoading(true);setSnapshot(null);setError(null);setReviews([]);setSafeUrl(null);
   getModuleSettings(scope.safe).then(raw=>{if(!alive)return;const data=raw as unknown as ControlOverview;if(data.machine!==scope.safe)throw new Error('These on-chain limits belong to another wallet.');
-   if(!data.snapshot)throw new Error(data.snapshot_error??'The current on-chain limits are unavailable.');const fresh=requireSnapshot(data.snapshot,scope);setSnapshot(fresh);setSafeUrl(data.safe_url??null);
+   if(!data.snapshot||data.snapshot_error)throw new Error(data.snapshot_error??'The current on-chain limits are unavailable.');const fresh=requireSnapshot(data.snapshot,scope);setSnapshot(fresh);setSafeUrl(data.safe_url??null);
    setReviews(data.reviews.filter(isControl).filter(r=>{try{validateControlReview(r,scope);return r.before.module.toLowerCase()===fresh.module.toLowerCase();}catch{return false;}}));
   }).catch(e=>{if(alive)setError((e as Error).message);}).finally(()=>{if(alive)setLoading(false);});return()=>{alive=false;};
  },[scope.safe,scope.chain,scope.chainId,scope.address,refresh]);

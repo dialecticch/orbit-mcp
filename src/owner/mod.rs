@@ -21,6 +21,7 @@ pub mod console;
 pub mod core_hype_top_up;
 pub(crate) mod first_reading;
 pub mod hyperliquid_signer;
+pub mod module_last_good;
 pub mod module_settings;
 #[cfg(feature = "write")]
 pub mod needs_sources;
@@ -595,11 +596,30 @@ async fn module_overview(
                 .into_response();
         }
     };
-    let (snapshot, error) = match module_settings::inspect(&ctx, &machine, Default::default()).await
-    {
-        Ok(snapshot) => (Some(snapshot), None),
-        Err(error) => (None, Some(error)),
-    };
+    let now = chrono::Utc::now().timestamp();
+    let state_dir = ctx.settings.state_dir();
+    // A failed read shows the last good one, marked stale; changes always read again.
+    let (snapshot, error, read) =
+        match module_settings::inspect(&ctx, &machine, Default::default()).await {
+            Ok(snapshot) => {
+                let _ = module_last_good::save(&state_dir, &snapshot, now);
+                (
+                    Some(snapshot),
+                    None,
+                    module_last_good::read(true, Some(now)),
+                )
+            }
+            Err(error) => {
+                match module_last_good::load_for(&state_dir, &machine, &cfg.chain, cfg.safe, now) {
+                    Some((saved, at)) => (
+                        Some(saved),
+                        Some(error),
+                        module_last_good::read(false, Some(at)),
+                    ),
+                    None => (None, Some(error), module_last_good::read(false, None)),
+                }
+            }
+        };
     let mut token_metadata = serde_json::Map::new();
     if let Some(snapshot) = &snapshot {
         let guard = ctx.indexer.lock().unwrap();
@@ -611,7 +631,7 @@ async fn module_overview(
             }
         }
     }
-    ([("cache-control", "no-store")], Json(serde_json::json!({"token_metadata":token_metadata,"machine":machine,"snapshot":snapshot,"snapshot_error":error,"reviews":reviews,"local_swappers":cfg.swappers,"safe_url":crate::kit_chain::safe_queue_url(&cfg.chain,cfg.safe)}))).into_response()
+    ([("cache-control", "no-store")], Json(serde_json::json!({"token_metadata":token_metadata,"machine":machine,"snapshot":snapshot,"snapshot_error":error,"read":read,"reviews":reviews,"local_swappers":cfg.swappers,"safe_url":crate::kit_chain::safe_queue_url(&cfg.chain,cfg.safe)}))).into_response()
 }
 
 async fn module_change(

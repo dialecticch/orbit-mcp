@@ -690,7 +690,7 @@ export interface ModuleSnapshot { machine:string;chain:string;chain_id:number;sa
 export interface FeedLeg {feed:string;staleness_seconds:number}
 export type ModuleEdit = {kind:'set_feed';token:string;first:FeedLeg;second:FeedLeg|null}|{kind:'remove_feed';token:string}|{kind:'set_swapper';id:number;adapter:string;input_token:string;output_token:string;input_amount_raw:string}|{kind:'remove_swapper';id:number};
 export interface ModuleReview {id:string;created_at:number;edit:ModuleEdit;before:ModuleSnapshot;after:ModuleState;warnings:string[];affected_known_tokens:string[];feed_evidence?:{token_decimals:number;legs:{feed:string;description:string;decimals:number;answer_raw:string;updated_at:number}[]}|null}
-export interface ModuleOverview {machine:string;safe_url?:string|null;snapshot:ModuleSnapshot|null;snapshot_error:string|null;reviews:ModuleReview[];local_swappers:Record<string,number>}
+export interface ModuleOverview {machine:string;safe_url?:string|null;snapshot:ModuleSnapshot|null;snapshot_error:string|null;read?:{status:'fresh'|'stale'|'unread';observed_at:number|null;reason:string|null};reviews:ModuleReview[];local_swappers:Record<string,number>}
 export const getModuleSettings=(safe:string)=>api<ModuleOverview>(`/api/settings/module/${encodeURIComponent(safe)}`,{cache:'no-store'});
 export const moduleSettingsAction=<T>(safe:string,request:unknown)=>api<T>(`/api/settings/module/${encodeURIComponent(safe)}`,{method:'POST',body:JSON.stringify(request)});
 
