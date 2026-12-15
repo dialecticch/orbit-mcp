@@ -3,8 +3,23 @@
 //
 // `skipped` cannot look like `done` (a hollow ring, never a filled dot) and `failed` keeps its own colour.
 
+import { createContext, useContext, useLayoutEffect } from "react";
 import type { Stage, WizardState } from "./types";
 import { activeIndex } from "./types";
+
+/** A setup frame's done screen can sit inside the frame of the step it finished (the add-network end follows Protect).
+ * The frame provides this, and the done screen reports itself through `useSetupDone`, so the rail ticks every phase. */
+export const SetupDoneContext = createContext<((done: boolean) => void) | null>(null);
+
+/** Called by a done screen: while it is shown, the enclosing setup frame reads as complete. */
+export function useSetupDone(): void {
+  const report = useContext(SetupDoneContext);
+  useLayoutEffect(() => {
+    if (!report) return;
+    report(true);
+    return () => report(false);
+  }, [report]);
+}
 
 /// Exported for test: the mapping itself is the cheapest place to assert that a skip never looks done.
 export function stateOf(st: Stage, isCurrent: boolean): string {

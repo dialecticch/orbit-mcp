@@ -31,7 +31,7 @@ import { chainKey } from "./timeline";
 import { consoleCall } from "../api";
 import { rememberCarriedLimits, rememberSetupLimits } from "./MandateLimits";
 import { refusalData } from "../api";
-import { SetupProgress } from "./Stepper";
+import { SetupProgress, SetupDoneContext } from "./Stepper";
 import { Working, PreparationProgress, NOTHING_TO_CONTINUE, RUNNING_LEDE, goAheadLede, CHECKING_SETUP } from "./Working";
 import { StopFund } from "./StopFund";
 import { PLAN_RUN_EVERY_MS, PLAN_RUN_MAX, PLAN_TOP_UP_PATIENCE_MS, planBusy, planReadFailure, planUnworked, planRunOutcome, planTopUpOpen, planSourceShort, SourceShortFund, type SourceFunding } from "./SetupFunding";
@@ -440,13 +440,15 @@ export function canStartSetup(stage: Stage | undefined, context: {
 export function SetupSitting({ rail, children, phase, credentialPaymentNotice, checking }: { rail: WizardState | null; children: ReactNode; phase?: string; credentialPaymentNotice?: string|null;
   /** The status answer keeps a fact Orbit could not determine this time: the step stays and says it is checking. */
   checking?: boolean }) {
+  // A done screen inside this frame (see useSetupDone) marks every phase passed.
+  const [done, setDone] = useState(false);
   return <div className="wz-chrome" data-wizard>
 
     <div className="wz-layout">
       <div className="wz-body"><div className="wz-col">
-        {rail && <SetupProgress state={rail} phaseOverride={phase} />}
+        {rail && <SetupProgress state={rail} phaseOverride={done ? "Setup complete" : phase} />}
         {checking&&<p className="wz-small wz-muted wz-quiet-later" role="status" data-held="">Checking your setup…</p>}
-        {credentialPaymentNotice&&<p className="wz-small" role="status">{credentialPaymentNotice}</p>}{children}
+        {credentialPaymentNotice&&<p className="wz-small" role="status">{credentialPaymentNotice}</p>}<SetupDoneContext.Provider value={setDone}>{children}</SetupDoneContext.Provider>
       </div></div>
     </div>
   </div>;

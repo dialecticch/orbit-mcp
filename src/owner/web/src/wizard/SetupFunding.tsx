@@ -21,6 +21,7 @@ import {FinishingList} from './Working';
 import {txExplorerUrl} from './timeline';
 
 import {QuietChecking} from './QuietChecking';
+import {useSetupDone} from './Stepper';
 /** How long a guardian plan read may take before it counts as failed. */
 export const PLAN_READ_MS=30_000;
 /** How often the finishing list re-checks while the watchdog starts. */
@@ -71,6 +72,8 @@ export function fundsWaitLine(lastSeen:string|null):string{
 export function SetupCompletion({scope,source,prompt,navigate,backupOpen=false,onSaveBackup,backupSaved=false}:{scope:SafeScope;source?:SafeScope;prompt:string|null;navigate:Navigate;
  /** The backup is saved, so Ready ticks it. */ backupSaved?:boolean;
  /** The backup is still unsaved and Orbit asks for it after setup. */ backupOpen?:boolean;onSaveBackup?:()=>void;onAddChain:(scope:SafeScope,returnTo:'onboarding_completion')=>void}) {
+ // The setup frame around this screen still names the last step; this screen marks every step passed.
+ useSetupDone();
  // An added chain shows the one bridge prompt when there is one, otherwise the standard prompts for the new chain.
  const quotes=source?(prompt?[prompt]:initialPrompts):initialPrompts;
  // The checks it passed, in plain words; funding has its own screen before this one.
