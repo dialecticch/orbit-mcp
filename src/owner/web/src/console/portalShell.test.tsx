@@ -316,6 +316,6 @@ describe('Overview notices and the Pause dialog',()=>{
  it('asks plainly and offers a way out',()=>{
   const html=renderToStaticMarkup(<PauseDialog busy={false} error={null} onConfirm={vi.fn()} onCancel={vi.fn()}/>);
   expect(html).toContain('Pause your agent?');expect(html).toContain('Keep running');expect(html).toContain('role="alertdialog"');
-  expect(html).toContain('It can still close positions.');expect(html).toContain('An agent that can run commands on this computer could undo the pause.');
+  expect(html).toContain('It can still close positions.');expect(html).toContain('Your agent could undo this pause if it can run commands on its computer. To stop it for good, take away its access in the Safe app.');expect(html).not.toContain('For a hard stop');
  });
 });

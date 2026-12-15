@@ -137,7 +137,7 @@ export function PauseDialog({busy,error,onConfirm,onCancel,pausedNow=false}:{bus
   {pausedNow?<OnchainStep onDone={onCancel}/>:<>
   <h2 id="op-pause-title">Pause your agent?</h2>
   <p>Pause stops your agent from opening positions and from changing orders or leverage on Hyperliquid. It can still close positions.</p>
-  <p>An agent that can run commands on this computer could undo the pause. For a hard stop, also pause on-chain.</p>
+  <p>Your agent could undo this pause if it can run commands on its computer. To stop it for good, take away its access in the Safe app.</p>
   <label className="v-check"><input type="checkbox" checked={onchain} disabled={busy} onChange={e=>setOnchainToo(e.target.checked)}/><span>Also pause on-chain<small>Where Orbit can’t send the pause itself, you approve it in your Safe app.</small></span></label>
   <div role="status">{onchain&&<p className="v-dialog-note">{ONCHAIN_STOPS}</p>}</div>
   {error&&<p role="alert" className="op-error-line">{error}</p>}
