@@ -72,7 +72,17 @@ pub(crate) fn destination_limits(caps: Option<&Caps>, recipient: &str) -> Value 
             None => limit(None, "accounting", "none"),
         },
     };
-    match lookup(&caps.per_target, recipient) {
+    // An entry the engine cannot read refuses every send; never show it as a limit.
+    let unreadable = |a: &Option<String>| a.as_deref().is_some_and(|a| parse_amount(a, 18).is_err());
+    let cap = lookup(&caps.per_target, recipient);
+    if unreadable(&cap) || unreadable(&lookup(&caps.per_target_daily, recipient)) {
+        return json!({
+            "per_transfer": limit(Some("0.00".into()), "accounting", "enforced"),
+            "per_day": limit(Some("0.00".into()), "accounting", "enforced"),
+            "refused": "unreadable_cap",
+        });
+    }
+    match cap {
         Some(cap) => json!({
             "per_transfer": limit(Some(smaller(cap, text(&caps.per_tx))), "accounting", "enforced"),
             "per_day": per_day,
@@ -247,6 +257,15 @@ mod tests {
         );
         let v = destination_limits(Some(&caps(&[(R, "100")], &[])), R);
         assert_eq!(v["per_transfer"]["amount"], "100");
+    }
+
+    #[test]
+    fn an_unreadable_cap_is_shown_as_refused() {
+        for (t, d) in [("abc", "100"), ("100", "abc")] {
+            let v = destination_limits(Some(&caps(&[(R, t)], &[(R, d)])), R);
+            assert_eq!(v["refused"], "unreadable_cap");
+            assert_eq!(v["per_transfer"]["amount"], "0.00");
+        }
     }
 
     #[test]

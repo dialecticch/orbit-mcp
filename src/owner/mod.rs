@@ -5802,6 +5802,7 @@ pub const ROUTES: &[(&str, &str, Exposure)] = &[
     // The Rules and Billing pages' reads.
     #[cfg(feature = "write")]
     ("GET", portal_routes::RULES_ROUTE, Exposure::TokenGated),
+    #[cfg(feature = "write")]
     ("GET", portal_routes::RECIPIENTS_ROUTE, Exposure::TokenGated),
     #[cfg(feature = "write")]
     ("GET", portal_routes::BILLING_ROUTE, Exposure::TokenGated),
