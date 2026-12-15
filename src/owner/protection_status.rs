@@ -1,4 +1,4 @@
-//! One protection status per wallet and network, for every page (DIA-4473).
+//! One protection status per wallet and network, for every page.
 //!
 //! The Overview, Settings and the Needs you items used to work protection out three ways and could
 //! disagree. This read gives one answer per Safe, from the verdict `get_onboarding_status` already

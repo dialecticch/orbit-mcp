@@ -549,7 +549,7 @@ pub(super) async fn activity_get(
         .into_response()
 }
 
-/// One protection status per Safe (DIA-4473), the same answer for Home, Settings and Needs you.
+/// One protection status per Safe, the same answer for Home, Settings and Needs you.
 /// Each Safe's verdict is `get_onboarding_status`'s `protection`, read within the owner-read bound;
 /// a Safe whose setup hasn't finished has no protection entry (its readiness says so).
 pub(super) async fn protection_networks(service: &crate::tools::Service) -> Vec<Value> {
