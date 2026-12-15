@@ -242,6 +242,9 @@ export const FINISHING_LONG_MS=10*60*1000;
 export function SetupFunding({context,identity,live,transport,protection,token,onIdentity,navigate,onAddChain}:{context:SetupContext;identity:ReviewedBatchIdentity|null;live:LiveSetupContext;transport?:ScopedSetupTransport;protection?:SetupProtectionTransport;token:string;onIdentity:(identity:ReviewedBatchIdentity)=>void;navigate:Navigate;onAddChain:(scope:SafeScope,returnTo:'manage_networks'|'onboarding_completion')=>void}) {
  const scope=context.destination,key=scope?`${scope.safe}:${scope.chainId}:${scope.address}`:'';
  const lastReadKey=useRef<string|null>(null);
+ // A read that failed stays failed until one lands: the card and Check again hold steady through the retries, and
+ // "Finishing your setup." does not come back between them.
+ const readFailing=useRef(false);
  const lastFunding=useRef<{key:string;at:number;value:SafeFundingRead}|null>(null);
  const [fundDirectly,setFundDirectly]=useState(false);const [read,setRead]=useState<Read|null>(null),[plan,setPlan]=useState<GuardianFundingPlan|null>(null),[refresh,setRefresh]=useState(0),[loading,setLoading]=useState(false),[prompt,setPrompt]=useState<string|null>(null),[planFailed,setPlanFailed]=useState(false),[planRetry,setPlanRetry]=useState(0);const retries=useRef({round:'',done:0});
  const recheck=()=>{setRefresh(v=>v+1);live.recheck();};
@@ -253,14 +256,15 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
  useEffect(()=>{
   if(!scope||!identity)return;planRound(retries.current,`${key}:${identity.safe_tx_hash}:${refresh}`);let alive=true,retry:ReturnType<typeof setTimeout>|undefined;const controller=new AbortController();const deadline=setTimeout(()=>controller.abort(),30000);
   // A re-read of the same wallet keeps the last answer on screen until the next one lands. Another wallet or transaction starts clean.
-  const readKey=`${key}:${identity.safe_tx_hash}`;if(lastReadKey.current!==readKey){lastReadKey.current=readKey;setRead(null);setPlan(null);}setPlanFailed(false);setError(null);setLoading(true);
+  const readKey=`${key}:${identity.safe_tx_hash}`;if(lastReadKey.current!==readKey){lastReadKey.current=readKey;readFailing.current=false;setRead(null);setPlan(null);}if(!readFailing.current){setPlanFailed(false);setError(null);}setLoading(true);
   (async()=>{
    const kept=reusableFunding(lastFunding.current,key,Date.now(),fundsRecheckMs(read?.status));
    const [status,review,funding,guard]=await Promise.all([readSetupStatus(scope.chain,token,controller.signal,scope),getReviewedBatchStatus(identity),kept?Promise.resolve(kept):readSafeFunding(scope),readProtection(scope).catch(()=>null)]);
    if(!kept)lastFunding.current={key,at:Date.now(),value:funding};
    if(!alive)return;setRead({status,review,funding,protection:guard});
    if(protection){const current=await boundedPlan(protection.plan(context));if(!alive)return;if(!guardianPlanMatches(current,scope))throw new Error('The funding plan belongs to another scope or has incomplete amounts.');setPlan(current);enableGuard.reconcile(current);}
-  })().catch(e=>{if(alive){setError((e as Error).message);setPlanFailed(true);retry=retryPlan(retries.current,setPlanRetry);}}).finally(()=>{clearTimeout(deadline);if(alive)setLoading(false);});
+   if(readFailing.current){readFailing.current=false;setPlanFailed(false);setError(null);}
+  })().catch(e=>{if(alive){readFailing.current=true;setError((e as Error).message);setPlanFailed(true);retry=retryPlan(retries.current,setPlanRetry);}}).finally(()=>{clearTimeout(deadline);if(alive)setLoading(false);});
   return()=>{alive=false;controller.abort();clearTimeout(deadline);clearTimeout(retry);};
  },[key,identity?.safe_tx_hash,refresh,token,protection,planRetry]);
  const ready=!!scope&&!!identity&&!!read&&setupReady(scope,read.status,identity,read.review,read.funding,read.protection);

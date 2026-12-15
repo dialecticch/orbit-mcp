@@ -9,6 +9,11 @@ describe('the finishing list ends',()=>{
   expect(s).toContain('failedRevision.current=plan.revision');
   expect(s).toMatch(/const autoRunning=!error&&!enableFailedHere&&!finishingLong&&/);
  });
+ it('a failed read keeps the card until a read lands, so the list does not flip back between retries',()=>{
+  expect(s).toContain('if(!readFailing.current){setPlanFailed(false);setError(null);}');
+  expect(s).toContain('readFailing.current=true;setError(');
+  expect(s).toContain('if(readFailing.current){readFailing.current=false;setPlanFailed(false);setError(null);}');
+ });
  it('after FINISHING_LONG_MS the list gives way to the card with Check again',()=>{
   expect(FINISHING_LONG_MS).toBe(10*60*1000);
   expect(s).toMatch(/setTimeout\(\(\)=>setFinishingLong\(true\),FINISHING_LONG_MS\)/);
