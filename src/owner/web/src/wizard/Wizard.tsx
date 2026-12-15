@@ -1356,7 +1356,8 @@ export function LiveWizard({
   if(rail&&active&&longWait)return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={null} rail={rail} phase="Create"><Trouble sentence={PLAN_WAIT_LONG} primary={{label:"Check again",onClick:()=>{waitSince.current=Date.now();recheck();setPlanReadTick(n=>n+1);setPlanTick(n=>n+1);}}}/></SetupSitting>;
   if(rail&&active&&fundingWait&&(planFund==="reading"||planFund==="running"||planFund==="unread"))return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={null} rail={rail} phase="Create">
     <section className="wz-stop wz-working" data-stop="plan-funding">
-      <h2 className="wz-h">{`Setting up ${chainDisplayName(chain)}.`}</h2>
+      {/* A short source brings its own fee panel heading; one heading per screen. */}
+      {!sourceShort&&<h2 className="wz-h">{`Setting up ${chainDisplayName(chain)}.`}</h2>}
       {sourceShort?<SourceShortFund funding={sourceShort} to={chainDisplayName(chain)}/>
        :<p className="wz-lede" role="status">{RUNNING_LEDE}</p>}
       <PreparationProgress stage={active} stages={rail.stages} running packageAccess={packageAccessRow} />
