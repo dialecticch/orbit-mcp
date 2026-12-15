@@ -1148,7 +1148,19 @@ fn an_install_that_cant_be_updated_safely_is_left_as_it_is() {
     make_release(&old, OLD);
     make_release(&new, NEW);
     type Prepare = fn(&Path);
-    let cases: [(&str, &str, &str, Prepare, i32, &str); 6] = [
+    let cases: [(&str, &str, &str, Prepare, i32, &str); 7] = [
+        (
+            "shared-share",
+            "orbit-mcp",
+            "read-write",
+            |f| {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(f.join("share"), std::fs::Permissions::from_mode(0o777))
+                    .unwrap();
+            },
+            6,
+            "others can change it",
+        ),
         (
             "shared-folder",
             "orbit-mcp",

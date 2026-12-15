@@ -241,11 +241,17 @@ if [ -d "$BIN_DIR" ] && [ ! -w "$BIN_DIR" ]; then
 fi
 # Only a folder (and an Orbit file) of this user's own, which no one else can write to: in a shared
 # folder another account could put a link where the update writes, and the swap would follow it.
-# Group write is fine only for the user's own group (the usual umask 002 on Linux).
+# Group write is fine only for the user's own group (the usual umask 002 on Linux); never on macOS,
+# where every account shares the primary group "staff".
 own_and_closed() {
-  [ -n "$(find "$1" -maxdepth 0 -user "$(id -u)" ! -perm -o+w \( ! -perm -g+w -o -group "$(id -g)" \) 2>/dev/null)" ]
+  if [ "$(uname -s)" = "Darwin" ]; then
+    [ -n "$(find "$1" -maxdepth 0 -user "$(id -u)" ! -perm -o+w ! -perm -g+w 2>/dev/null)" ]
+  else
+    [ -n "$(find "$1" -maxdepth 0 -user "$(id -u)" ! -perm -o+w \( ! -perm -g+w -o -group "$(id -g)" \) 2>/dev/null)" ]
+  fi
 }
-for path in "$BIN_DIR" "$MAIN"; do
+# The docs and skills folder, and the folder it is swapped in, too: the agent reads what is there.
+for path in "$BIN_DIR" "$MAIN" "$SHARE_DIR" "$(dirname "$SHARE_DIR")"; do
   if [ -e "$path" ] && ! own_and_closed "$path"; then
     echo "ERROR: $path belongs to another account or others can change it, so Orbit won't update itself there. Nothing was changed. Keep Orbit in a folder of your own." >&2
     exit 6
