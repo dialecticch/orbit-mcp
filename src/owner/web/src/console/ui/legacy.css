@@ -45,3 +45,23 @@
 .v15 .v-legacy dl.readable-details dd { margin: 0; min-width: 0; overflow-wrap: anywhere; color: var(--v-text); }
 .v15 .v-legacy ul { margin: 6px 0 12px; padding-left: 20px; color: var(--v-text); }
 .v15 .v-legacy li + li { margin-top: 4px; }
+
+/* Nested boxes: an older tool's own card sits flat inside the new card, so there is one box, not two. */
+.v15 .v-legacy .card { background: none; border: 0; box-shadow: none; border-radius: 0; padding: 0; margin: 0 0 12px; }
+.v15 .v-legacy .card + .card { padding-top: 12px; border-top: 1px solid var(--v-line); }
+
+/* Labelled fields: the label sits above its field, in the quiet label colour. */
+.v15 .v-legacy .field { display: block; margin: 12px 0; }
+.v15 .v-legacy .field > span { display: block; margin-bottom: 6px; font-size: 13px; color: var(--v-text-2); }
+.v15 .v-legacy .field input:not([type="checkbox"]):not([type="radio"]), .v15 .v-legacy .field select, .v15 .v-legacy .field textarea { width: 100%; }
+
+/* Button rows and small print. */
+.v15 .v-legacy .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 16px 0 4px; }
+.v15 .v-legacy .actions > * { margin: 0; }
+.v15 .v-legacy .small { font-size: 13px; line-height: 1.5; }
+
+/* Warnings: the new soft red note. */
+.v15 .v-legacy .warn { background: var(--v-red-soft); border: 0; color: var(--v-red-text); border-radius: var(--v-radius-s); padding: 12px 14px; margin: 8px 0; font-size: 14px; line-height: 1.5; }
+
+/* Addresses and codes. */
+.v15 .v-legacy code, .v15 .v-legacy .mono { font-size: 13px; background: var(--v-fill); border-radius: 6px; padding: 1px 6px; color: var(--v-text); overflow-wrap: anywhere; }
