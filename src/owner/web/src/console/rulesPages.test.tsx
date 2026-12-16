@@ -1,6 +1,6 @@
 import {afterEach,describe,expect,it,vi} from 'vitest';
 import {act,create,type ReactTestRenderer} from 'react-test-renderer';
-import {consoleCall,getModuleSettings} from '../api';
+import {consoleCall,getModuleSettings,getRecipients} from '../api';
 import type {Field,Interview} from './MandatePanel';
 import {PROPOSAL_GONE} from './AgentRules';
 import {topUpWords} from './OnchainLimits';
@@ -406,6 +406,18 @@ describe('each recipient’s limits, in the owner’s words (`/api/owner/recipie
  it('a wallet with its own limits names the token and both amounts',()=>{
   expect(recipientWords({source:'transfer_destination',per_transfer:usd('200'),per_day:usd('400')},general,'USDC')).toBe('USDC · $200 per transfer, $400 per day');
   expect(recipientWords({source:'transfer_destination',per_transfer:usd('200'),per_day:usd('2000','general')},general,'USDC')).toBe('USDC · $200 per transfer, $2,000 per day');
+ });
+ it('with no token wallets, the fee top-ups come first and the line says no other wallet',async()=>{
+  const iv:Interview={...interview,fields:interview.fields.map(f=>f.field==='global.caps.per_target'||f.field==='global.caps.per_target_daily'?{...f,baseline:'none'}:f)};
+  orbit({iv,tool:name=>name==='get_erc20_allowlist'?{chain:base.chain,safe:base.safe,safe_address:base.address,active:{status:'active',permissions:[]},token_symbols:{},known_tokens:[],draft:{entries:[],revision:'r',skipped:false,safe_address:base.address},confirmed:true,diff:{added:[],removed:[]}}:undefined});
+  const eth=(role:'operator'|'guardian',amount:string)=>({address:'0x'+(role==='operator'?'5':'6').repeat(40),label:null,role,source:'gas_top_up' as const,token:null,symbol:'ETH',per_transfer:{amount,unit:'native' as const,kind:'enforced' as const},per_day:null});
+  vi.mocked(getRecipients).mockResolvedValueOnce({safe:base.safe,network:'base',general:{per_transfer:null,per_day:null,unit:'accounting'},recipients:[eth('guardian','0.00025'),eth('operator','0.0005')],gas_top_up:'confirmed'});
+  await show();
+  const text=json();
+  expect(text).toContain('Your protection wallet');
+  expect(text).toContain('Your agent can’t send tokens to any other wallet.');
+  expect(text).not.toContain('to any wallet.');
+  expect(text.indexOf('Your agent’s wallet')).toBeLessThan(text.indexOf('any other wallet'));
  });
  it('no limit of its own, refused, and the fee top-up each get their own sentence',()=>{
   expect(recipientWords({source:'transfer_destination',per_transfer:usd('500','general'),per_day:usd('2000','general')},general,'USDC')).toBe('No limit of its own, so your general limits apply: $500 per transfer, $2,000 per day.');

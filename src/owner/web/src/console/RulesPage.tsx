@@ -172,7 +172,6 @@ export function RulesPage({focus,scope,scopes,safes,home,pendingProposal,onOpenP
    </Topic>}
    <Topic id="rules-sending" level={3} title="Sending tokens" note="Who your agent can send to, and how much.">
     {erc20&&erc20.state!=='ok'?<Unread read={erc20} scope={net} onRetry={()=>oc.retry(net.safe)}/>:<>
-     {wallets.length===0&&<div className="v-r"><div className="v-rh plain"><span className="v-rl v-muted">Your agent can’t send tokens to any wallet.</span></div></div>}
      {wallets.map(a=>{const id=`w:${a.toLowerCase()}`,name=names[a.toLowerCase()]??a,toks=tokensFor(a),x=money(perTransfer.get(a.toLowerCase())),d=money(perDay.get(a.toLowerCase()));
       const own=sentRow.get(a.toLowerCase()),tokenWords=toks.length?toks.join(', '):null;
       return <Row key={id} id={id} label={name} sub={own&&sent?recipientWords(own,sent.general,tokenWords):[tokenWords??'No tokens',x&&`${x} per transfer${d?`, ${d} per day`:''}`].filter(Boolean).join(' · ')} open={open===id} onToggle={toggle}>
@@ -181,6 +180,7 @@ export function RulesPage({focus,scope,scopes,safes,home,pendingProposal,onOpenP
       </Row>;})}
      {sent&&feeRows.map(f=>{const id=`w:fee:${f.address.toLowerCase()}`,name=f.role==='guardian'?'Your protection wallet':f.role==='operator'?'Your agent’s wallet':f.address;
       return <Row key={id} id={id} label={name} sub={recipientWords(f,sent.general,null)} open={open===id} onToggle={toggle}><FullAddress value={f.address} name={name} href={addressUrl(net.chain,f.address)}/><p>Orbit sends this fixed amount when this wallet runs low on network fees.</p></Row>;})}
+     {wallets.length===0&&<div className="v-r"><div className="v-rh plain"><span className="v-rl v-muted">{sent&&feeRows.length?'Your agent can’t send tokens to any other wallet.':'Your agent can’t send tokens to any wallet.'}</span></div></div>}
      {(extra||TRANSFER_KEYS.some(k=>{const f=capField(k);return !!f&&isChanged(f);}))&&TRANSFER_KEYS.map(k=>{const f=capField(k);return f?<AgentRow key={f.field} f={f} label={k==='caps.per_target'?'Most per transfer, by wallet':'Most per day, by wallet'} st={agent} open={open===`a:${k}`} onToggle={toggle}/>:null;})}
      {panelRow('n:add-wallet','Add a wallet','','Which tokens may be sent to each of your wallets.','token-transfers')}
     </>}
