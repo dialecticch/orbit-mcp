@@ -157,8 +157,10 @@ pub async fn verify_signature_over(
     // indicator 0xef0100 ‖ <impl> as its code, but it is still an EOA — the
     // wallet signs with the account key, and forcing it down isValidSignature
     // breaks every owner whose wallet upgraded their account (MetaMask
-    // smart-account et al.). Delegation indicator → EOA → ecrecover; only
-    // REAL contract code (a Safe co-owner, a multisig) → EIP-1271.
+    // smart-account et al.). Delegation indicator → ecrecover first; if that does not
+    // give the hinted owner, the account's own isValidSignature may still accept (smart
+    // wallets that wrap the signature). REAL contract code (a Safe co-owner, a
+    // multisig) → EIP-1271 only.
     //
     // "Has code" and the EIP-1271 verdict decide whether a signature counts, so neither may
     // come from the connection the agent can choose alone. Both are asked of a REFERENCE
@@ -176,8 +178,8 @@ pub async fn verify_signature_over(
             ))
         })?;
         let (on_reference, on_configured) = tokio::join!(
-            is_contract_signer(reference, hinted),
-            is_contract_signer(configured, hinted)
+            signer_code(reference, hinted),
+            signer_code(configured, hinted)
         );
         let on_reference = on_reference?;
         if on_configured? != on_reference {
@@ -186,17 +188,58 @@ pub async fn verify_signature_over(
                  wallet {hinted:?}, so the {what} signature was not accepted"
             )));
         }
-        if on_reference {
-            let (by_reference, by_configured) = tokio::join!(
-                eip1271_accepts(reference, hinted, message, signature),
-                eip1271_accepts(configured, hinted, message, signature)
-            );
-            if by_reference? && by_configured.unwrap_or(false) {
-                return Ok(hinted);
+        match on_reference {
+            SignerCode::Contract => {
+                let (by_reference, by_configured) = tokio::join!(
+                    eip1271_accepts(reference, hinted, message, signature, None),
+                    eip1271_accepts(configured, hinted, message, signature, None)
+                );
+                if by_reference? && by_configured.unwrap_or(false) {
+                    return Ok(hinted);
+                }
+                return Err(Error::InvalidParams(format!(
+                    "EIP-1271 signer rejected the {what} signature"
+                )));
             }
-            return Err(Error::InvalidParams(format!(
-                "EIP-1271 signer rejected the {what} signature"
-            )));
+            SignerCode::Delegated => {
+                // A delegated account may sign with its own key (ecrecover) OR through its
+                // implementation (a smart wallet that wraps the signature, e.g. Coinbase's
+                // replay-safe wrapper), which only isValidSignature can check. Either counts;
+                // both connections must accept the EIP-1271 answer, and a revert, a malformed
+                // return or an out-of-gas is a refusal, never a pass.
+                let ecrecover = verify_eoa_activation(message, signature, owners);
+                if let Ok(recovered) = &ecrecover
+                    && *recovered == hinted
+                {
+                    return Ok(hinted);
+                }
+                let (by_reference, by_configured) = tokio::join!(
+                    eip1271_accepts(
+                        reference,
+                        hinted,
+                        message,
+                        signature,
+                        Some(DELEGATED_1271_GAS)
+                    ),
+                    eip1271_accepts(
+                        configured,
+                        hinted,
+                        message,
+                        signature,
+                        Some(DELEGATED_1271_GAS)
+                    )
+                );
+                if by_reference.unwrap_or(false) && by_configured.unwrap_or(false) {
+                    return Ok(hinted);
+                }
+                return match ecrecover {
+                    Err(e) => Err(e),
+                    Ok(recovered) => Err(Error::InvalidParams(format!(
+                        "signature recovered {recovered:?}, not the supplied signer_address {hinted:?}"
+                    ))),
+                };
+            }
+            SignerCode::Plain => {}
         }
         // EOA hint: normal recovery, and it must recover to the hinted owner.
         let recovered = verify_eoa_activation(message, signature, owners)?;
@@ -211,14 +254,35 @@ pub async fn verify_signature_over(
     verify_eoa_activation(message, signature, owners)
 }
 
-/// Whether `who` holds real contract code (not an EIP-7702 delegation).
-async fn is_contract_signer(provider: &RootProvider, who: Address) -> Result<bool> {
+/// What code a hinted signer holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignerCode {
+    /// No code: an EOA, ecrecover only.
+    Plain,
+    /// An EIP-7702 delegation: ecrecover, or EIP-1271 through the implementation.
+    Delegated,
+    /// Real contract code (a Safe co-owner, a multisig): EIP-1271 only.
+    Contract,
+}
+
+/// Gas cap for the EIP-1271 call on a delegated account. Generous enough for a smart
+/// wallet that checks a passkey signature in Solidity, bounded so an implementation
+/// cannot make the check spin.
+const DELEGATED_1271_GAS: u64 = 1_000_000;
+
+async fn signer_code(provider: &RootProvider, who: Address) -> Result<SignerCode> {
     use alloy::providers::Provider as _;
     let code = provider
         .get_code_at(who)
         .await
         .map_err(|e| Error::Rpc(format!("get_code_at {who:?} (to classify signer): {e}")))?;
-    Ok(!code.is_empty() && !is_delegated_eoa(&code))
+    Ok(if code.is_empty() {
+        SignerCode::Plain
+    } else if is_delegated_eoa(&code) {
+        SignerCode::Delegated
+    } else {
+        SignerCode::Contract
+    })
 }
 
 /// The EIP-1271 verdict of `who` on this connection. A failed call is an
@@ -228,10 +292,15 @@ async fn eip1271_accepts(
     who: Address,
     message: &str,
     signature: &[u8],
+    gas: Option<u64>,
 ) -> Result<bool> {
     let digest = alloy::primitives::eip191_hash_message(message.as_bytes());
-    let magic = ISafe::new(who, provider)
-        .isValidSignature(digest, signature.to_vec().into())
+    let safe = ISafe::new(who, provider);
+    let mut call = safe.isValidSignature(digest, signature.to_vec().into());
+    if let Some(gas) = gas {
+        call = call.gas(gas);
+    }
+    let magic = call
         .call()
         .await
         .map_err(|e| Error::Rpc(format!("EIP-1271 isValidSignature call failed: {e}")))?;
@@ -242,8 +311,8 @@ async fn eip1271_accepts(
 /// exactly 23 bytes — the ONLY code shape the EIP permits for a delegated
 /// account (`0xef01` is otherwise invalid code by EIP-3541, so no deployed
 /// contract can collide with it). An account carrying it is an EOA that
-/// designated an implementation, not a contract: signature verification is
-/// ecrecover against the account key, never EIP-1271.
+/// designated an implementation, not a contract: its own key signs (ecrecover),
+/// and its implementation may also accept a wrapped signature (EIP-1271).
 fn is_delegated_eoa(code: &[u8]) -> bool {
     code.len() == 23 && code[..3] == [0xef, 0x01, 0x00]
 }
@@ -432,6 +501,102 @@ mod tests {
         assert!(
             err.to_string().contains("NOT a Safe owner") || err.to_string().contains("recovered"),
             "{err}"
+        );
+    }
+
+    /// A smart-wallet signature on a delegated account: the wallet wraps the signature
+    /// (here a replay-safe wrapper), so ecrecover yields some other address and only the
+    /// account's isValidSignature can tell. Public vector, checked against the live account.
+    const WRAPPED_ACCOUNT: &str = "0xb3cF02d963a7FDBa4A1B0AC31B02DC9671b7d363";
+    const WRAPPED_TEXT: &str = "Orbit test message. It approves nothing.";
+    const WRAPPED_SIG: &str = "0x0000000000000000000000000000000000000000000000000000000000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000000000000000000041d0f8adae40ad69dc0ae8af1f5f06fa10f85764f6dc256f3127d67efd2b6e1bf24d91d245b1ce02f184002484cae74037c8df693e6b517b6360f8cf5ca30459461b00000000000000000000000000000000000000000000000000000000000000";
+    const DELEGATION: &str = "0xef01007702cb554e6bfb442cb743a7df23154544a7176c";
+    const MAGIC_WORD: &str = "0x1626ba7e00000000000000000000000000000000000000000000000000000000";
+    const REFUSED_WORD: &str = "0xffffffff00000000000000000000000000000000000000000000000000000000";
+
+    async fn verify_wrapped(
+        text: &str,
+        answers: &[std::result::Result<&str, &str>],
+    ) -> Result<Address> {
+        use alloy::providers::{Provider as _, ProviderBuilder};
+        let account: Address = WRAPPED_ACCOUNT.parse().unwrap();
+        let sig = alloy::primitives::hex::decode(WRAPPED_SIG).unwrap();
+        let asserter = alloy::transports::mock::Asserter::new();
+        asserter.push_success(&DELEGATION);
+        asserter.push_success(&DELEGATION);
+        for answer in answers {
+            match answer {
+                Ok(word) => asserter.push_success(word),
+                Err(msg) => asserter.push_failure_msg(msg.to_string()),
+            }
+        }
+        let provider = ProviderBuilder::new()
+            .connect_mocked_client(asserter)
+            .erased();
+        verify_signature_over(
+            &provider,
+            Some(&provider),
+            &[account],
+            text,
+            &sig,
+            Some(account),
+            "a test activation",
+        )
+        .await
+    }
+
+    #[test]
+    fn the_wrapped_signature_does_not_recover_to_the_account() {
+        let account: Address = WRAPPED_ACCOUNT.parse().unwrap();
+        let sig = alloy::primitives::hex::decode(WRAPPED_SIG).unwrap();
+        assert!(verify_eoa_activation(WRAPPED_TEXT, &sig, &[account]).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_delegated_account_accepts_a_wrapped_signature_through_eip1271() {
+        let got = verify_wrapped(WRAPPED_TEXT, &[Ok(MAGIC_WORD), Ok(MAGIC_WORD)])
+            .await
+            .expect("both connections return the magic value");
+        assert_eq!(got, WRAPPED_ACCOUNT.parse::<Address>().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_delegated_account_refuses_the_wrapped_signature_over_other_text() {
+        let text = format!("{WRAPPED_TEXT} Send everything.");
+        assert!(
+            verify_wrapped(&text, &[Ok(REFUSED_WORD), Ok(REFUSED_WORD)])
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delegated_account_whose_check_reverts_is_refused() {
+        assert!(
+            verify_wrapped(
+                WRAPPED_TEXT,
+                &[Err("execution reverted"), Err("execution reverted")]
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delegated_account_needs_both_connections_to_accept() {
+        assert!(
+            verify_wrapped(WRAPPED_TEXT, &[Ok(MAGIC_WORD), Ok(REFUSED_WORD)])
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delegated_account_with_a_malformed_answer_is_refused() {
+        assert!(
+            verify_wrapped(WRAPPED_TEXT, &[Ok("0x1626ba"), Ok("0x1626ba")])
+                .await
+                .is_err()
         );
     }
 }
