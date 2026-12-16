@@ -195,13 +195,13 @@ export function dollars(value:bigint):number {return Number(value/10n**12n)/1e6;
 /** Whole-dollar money ("$9,659"), for the donut legends and the holdings list. */
 export function wholeMoney(value:bigint):string {
  const n=Math.round(dollars(value));
- return `${n<0?'−':''}$${Math.abs(n).toLocaleString('en-US')}`;
+ return `${n<0?'-':''}$${Math.abs(n).toLocaleString('en-US')}`;
 }
-/** "+$612.40" / "−$18.00". */
+/** "+$612.40" / "-$18.00". */
 export function signedMoney(value:bigint):string {
  const unit=10n**18n,abs=value<0n?-value:value,cents=(abs*100n+unit/2n)/unit;
  const whole=(cents/100n).toString().replace(/\B(?=(\d{3})+(?!\d))/g,',');
- return `${value>0n?'+':value<0n?'−':''}$${whole}.${(cents%100n).toString().padStart(2,'0')}`;
+ return `${value>0n?'+':value<0n?'-':''}$${whole}.${(cents%100n).toString().padStart(2,'0')}`;
 }
 /** A share of the total, one decimal ("12.3%"); "<0.1%" for a sliver. */
 export function shareOf(value:bigint|null,total:bigint|null,digits=1):string {

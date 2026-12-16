@@ -25,12 +25,12 @@ describe('R28-11 unified Core rows',()=>{
   expect(m.counted).toBe(decimal('6'));
   const equity=m.rows.find(r=>r.id.endsWith(':equity'))!,position=m.rows.find(r=>r.id.includes(':position:'))!,usdc=m.rows.find(r=>r.name==='USDC')!;
   expect(equity.value).toBe(decimal('1'));expect(equity.counted).toBe(true);expect(equity.quantity).toBeNull();expect(equity.detail).toContain('Withdrawable $1.00 · Margin used $0.50');
-  expect(position.kind).toBe('exposure');expect(position.counted).toBe(false);expect(position.quantity).toBe('−1.5 ETH');expect(position.value).toBe(decimal('-55'));expect(position.name).toBe('ETH-PERP · Short');expect(position.exposureUsd).toBe(decimal('4500'));
+  expect(position.kind).toBe('exposure');expect(position.counted).toBe(false);expect(position.quantity).toBe('-1.5 ETH');expect(position.value).toBe(decimal('-55'));expect(position.name).toBe('ETH-PERP · Short');expect(position.exposureUsd).toBe(decimal('4500'));
   expect(usdc.value).toBe(decimal('5'));expect(m.rows.find(r=>r.name==='HYPE')!.value).toBeNull();
   const group=holdingGroups(m.rows).find(g=>g.core)!;expect(group.value).toBe(decimal('1'));expect(group.rows).toHaveLength(2);expect(group.name).toBe('Hyperliquid · hyper');
   expect(position.detail).toContain('Included in perp equity');expect(m.holdings.find(h=>h.category==='spot')!.name).toBe('USDC · Hyperliquid');
   const html=renderToStaticMarkup(<PortfolioView snapshot={doc().safes[0] as typeof approvedPortfolio} aggregate={globalPortfolioModel(doc(),NOW)} chainAllocation={doc().global.chain_allocation}/>);
-  expect(html).toContain('PnL −$55.00');expect(html).not.toMatch(/Perp account<\/td><td class="op-quantity-col"><\/td><td class="op-right">\$1\.00/);
+  expect(html).toContain('PnL -$55.00');expect(html).not.toMatch(/Perp account<\/td><td class="op-quantity-col"><\/td><td class="op-right">\$1\.00/);
  });
  it('unified-mode overlap is counted once, on the backend flag',()=>{
   const acc=account({mode:'unified_account'});acc.spot.rows[0]={...acc.spot.rows[0],counts_toward_nav:false,overlap_reason:'Counted in perp equity'};

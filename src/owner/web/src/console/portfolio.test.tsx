@@ -62,9 +62,9 @@ it('renders whole annular sectors for one holding without a stroke-dash seam',()
 });
 it('renders the approved six-row snapshot and accessible unavailable charts',()=>{
   const html=renderToStaticMarkup(<PortfolioView snapshot={fresh()}/>);
-  expect(html).toContain('−$21.00');expect(html).toContain('19.13');expect(html).toContain('0.01068 cbETH');expect(html).toContain('op-amount-mobile');expect(html).not.toContain('stroke-dash');
+  expect(html).toContain('-$21.00');expect(html).toContain('19.13');expect(html).toContain('0.01068 cbETH');expect(html).toContain('op-amount-mobile');expect(html).not.toContain('stroke-dash');
   const d=fresh();delete d.positions[1].holding_id;
-  const blocked=renderToStaticMarkup(<PortfolioView snapshot={d}/>);expect(blocked).toContain('Some debts are not linked');expect(blocked).toContain('−$21.00');
+  const blocked=renderToStaticMarkup(<PortfolioView snapshot={d}/>);expect(blocked).toContain('Some debts are not linked');expect(blocked).toContain('-$21.00');
 });
 it('preserves explicit legacy navigation while defaulting the owner area to Home (0.1.4 portal)',()=>{
   expect(initialOwnerSection(null)).toBe('home');expect(initialOwnerSection('portfolio')).toBe('portfolio');expect(initialOwnerSection('console')).toBe('settings');expect(initialOwnerSection('manage')).toBe('settings');
@@ -130,7 +130,7 @@ it('never hides pending transfers, priced or not',()=>{
 });
 it('formats quantities without floating point or rounding tiny holdings to zero',()=>{
  expect(humanQuantity('123456789012345678.123456789123456789')).toBe('123,456,789,012,345,678.123457');
- expect(humanQuantity('-0.123456789')).toBe('−0.123457');
+ expect(humanQuantity('-0.123456789')).toBe('-0.123457');
  expect(humanQuantity('0.000000000000000001')).toBe('<0.000001');
  expect(humanQuantity('bad')).toBeNull();
 });

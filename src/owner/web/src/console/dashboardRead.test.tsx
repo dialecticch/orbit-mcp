@@ -43,7 +43,7 @@ it('R28-11: counts priced Core spot and perp equity into the net portfolio value
  const html=renderToStaticMarkup(<PortfolioView snapshot={d.safes[0] as typeof approvedPortfolio} aggregate={m} chainAllocation={d.global.chain_allocation}/>);
  expect(html).toContain('Net portfolio value');expect(html).toContain('Complete USD snapshots');expect(html).toContain('Hyperliquid Core included');
  // The perp account is a row in the one table, not a panel line.
- expect(html).toContain('Perp equity');expect(html).toContain('ETH-PERP · Short');expect(html).toContain('PnL −$55.00');expect(html).toContain('DeFi $19.13 · Spot $63.11 · Perps $1.00');
+ expect(html).toContain('Perp equity');expect(html).toContain('ETH-PERP · Short');expect(html).toContain('PnL -$55.00');expect(html).toContain('DeFi $19.13 · Spot $63.11 · Perps $1.00');
  expect(html).not.toContain('EVM subtotal');expect(html).not.toContain('Core shown separately');expect(html).not.toContain('4,500.00</td>');
 });
 

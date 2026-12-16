@@ -42,7 +42,7 @@ describe('token icons',()=>{
 
 describe('format',()=>{
  it('writes dollars and shares the page way',()=>{
-  expect(usd(1240)).toBe('$1,240');expect(usd(-3.5)).toBe('−$3.50');expect(usd(5,false)).toBe('$5');
+  expect(usd(1240)).toBe('$1,240');expect(usd(-3.5)).toBe('-$3.50');expect(usd(5,false)).toBe('$5');
   expect(share(0,10)).toBe('0%');expect(share(.05,10)).toBe('<1%');expect(share(5,10)).toBe('50%');expect(share(1,0)).toBe('0%');
  });
 });
