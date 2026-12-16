@@ -256,7 +256,7 @@ export function Outcome({ env, onRetry, checking = false }: { env: Envelope; onR
   switch (env.outcome) {
     case "not_started":
       // The start of a new network, said as what happens, with the step bar like first setup.
-      return <><PhaseSteps phase="Start"/>{card(`Add ${network.replace(/ mainnet$/, "")} to your Orbit.`, `Orbit sets up your Orbit wallet on ${network.replace(/ mainnet$/, "")} with the same owner address and limits you already use.`, retry("Start"))}</>;
+      return <><PhaseSteps phase="Start" addNetwork/>{card(`Add ${network.replace(/ mainnet$/, "")} to your Orbit.`, `Orbit sets up your Orbit wallet on ${network.replace(/ mainnet$/, "")} with the same owner address and limits you already use.`, retry("Start"))}</>;
     case "unreachable":
       return card("Orbit isn’t answering.", "Make sure Orbit is running on this computer, then reconnect.", retry("Reconnect") ?? reload);
     case "malformed":
