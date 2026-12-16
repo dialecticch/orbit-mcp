@@ -42,7 +42,16 @@ export function lastCollectionWords(c:BillingRead['last_collection'],plan='Pro')
  }
 }
 /** The date of the newest payment that was taken, or null when none is listed. */
-export const lastPaidDate=(lines:readonly PaymentLine[])=>lines.find(l=>l.status?.pill==='done')?.date||null;
+export const lastPaidDate=(lines:readonly PaymentLine[])=>lines.find(l=>l.status?.pill==='done'&&l.date)?.date||null;
+/**
+ * The last payment taken, in words: the newest Paid row's date and amount; when the rows Billing lists hold none (they
+ * cover recent months only), the date the curator reports (`at`). Null only when neither knows of a payment.
+ */
+export function lastPaymentWords(lines:readonly PaymentLine[],at:string|null|undefined):string|null {
+ const row=lines.find(l=>l.status?.pill==='done'&&l.date);
+ if(row)return row.amount?`${row.date} · ${row.amount}`:row.date;
+ return dayWords(at);
+}
 /** "12 November 2026", from the server's date. */
 export function dayWords(iso:string|null|undefined):string|null {
  if(!iso)return null;
@@ -159,7 +168,7 @@ export function BillingView({billing,failed=false,onRetry=()=>{},plans=null,paym
    </div></div>
    {perks&&perks.length>0&&<Row id="inc" label="What’s included" open={open==='inc'} onToggle={toggle}><ul className="v-ticks">{perks.map(x=><li key={x}><Icon name="check"/><span>{x}</span></li>)}</ul></Row>}
    {/* Last payment: the date of the newest payment taken. A renewal that wasn't taken says why under it. */}
-   {paid&&payments.lines!==null&&<div className="v-r" data-cell="last-collection"><div className="v-rh plain"><span className="v-rl">Last payment{missed&&<small>{missed}</small>}</span><span className="v-rv">{lastPaidDate(payments.lines)??'No payment yet'}</span></div></div>}
+   {paid&&payments.lines!==null&&<div className="v-r" data-cell="last-collection"><div className="v-rh plain"><span className="v-rl">Last payment{missed&&<small>{missed}</small>}</span><span className="v-rv">{lastPaymentWords(payments.lines,billing.last_payment_at)??'No payment yet'}</span></div></div>}
    {/* Next payment: the end of the period paid for, the plan's only end date. */}
    {next&&!ended&&<div className="v-r" data-cell="next"><div className="v-rh plain"><span className="v-rl">Next payment</span><span className="v-rv">{next}</span></div></div>}
    {paid&&(payer?<Row id="from" label="Paid from" sub="Your Base wallet, in USDC" open={open==='from'} onToggle={toggle}><p>Send USDC here on Base only.</p><FullAddress value={payer.address} name="Your Base wallet" href={addressUrl(payer.chain,payer.address)}/></Row>

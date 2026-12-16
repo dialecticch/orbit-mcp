@@ -215,3 +215,26 @@ fn billing_keeps_why_the_last_payment_was_not_taken() {
     assert!(billing(&none, &[])["last_collection"].is_null());
     assert!(billing(&serde_json::json!({}), &[])["last_collection"].is_null());
 }
+
+/// The last payment taken comes from the curator's layers, the newest first,
+/// so a payment older than the Activity window is still known.
+#[test]
+fn billing_says_when_the_last_payment_was_taken() {
+    let status = serde_json::json!({"curators": [{
+        "plan": {"status": "current", "tier": "pro"},
+        "billing": {"layers": [
+            {"tier": "basic", "last_payment_at": "2025-11-02T10:00:00Z"},
+            {"tier": "pro", "last_payment_at": "2026-01-20T09:30:00Z"},
+            {"tier": "pro", "last_payment_at": null}]}}]});
+    assert_eq!(
+        billing(&status, &[])["last_payment_at"],
+        "2026-01-20T09:30:00Z"
+    );
+    let never = serde_json::json!({"curators": [{
+        "plan": {"status": "due", "tier": "pro"},
+        "billing": {"layers": [{"tier": "pro", "last_payment_at": ""}]}}]});
+    assert!(billing(&never, &[])["last_payment_at"].is_null());
+    let none = serde_json::json!({"curators": [{"plan": {"status": "current", "tier": "pro"}}]});
+    assert!(billing(&none, &[])["last_payment_at"].is_null());
+    assert!(billing(&serde_json::json!({}), &[])["last_payment_at"].is_null());
+}

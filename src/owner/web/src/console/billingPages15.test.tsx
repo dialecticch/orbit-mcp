@@ -5,7 +5,7 @@ import {act,create,type ReactTestRenderer} from 'react-test-renderer';
 import {describe,expect,it,vi} from 'vitest';
 import type {BillingRead,TimelineEntry} from '../api';
 import type {Plans} from '../contracts/v015';
-import {BASE_USDC,BillingView,ChangePlanView,baseUsdc,lastCollectionWords,lastPaidDate,paymentLines,type PaymentLine,renewalOffWords,usdcShortfall,type ChangePlanViewProps} from './BillingPage';
+import {BASE_USDC,BillingView,ChangePlanView,baseUsdc,lastCollectionWords,lastPaidDate,lastPaymentWords,paymentLines,type PaymentLine,renewalOffWords,usdcShortfall,type ChangePlanViewProps} from './BillingPage';
 
 const text=(html:string)=>html.replace(/<[^>]+>/g,' ').replace(/&#x27;/g,"'").replace(/\s+/g,' ');
 const billing:BillingRead={plan:'Pro',state:'current',state_words:'Paid',next_payment_due:'2026-11-26T00:00:00Z',
@@ -279,6 +279,21 @@ describe('Last renewal payment (last_collection)',()=>{
   expect(t).toContain('Your Pro payment didn’t go through.');
   expect(t).toMatch(/Next payment\s*26 November 2026/);
   expect(lastPaidDate([line('b','1 December 2026','failed')])).toBeNull();
+ });
+ it('Last payment shows the amount taken with its date',()=>{
+  expect(withLines([line('a','27 October 2026','done')])).toMatch(/Last payment\s*27 October 2026 · 200 USDC/);
+  expect(lastPaymentWords([{...line('a','27 October 2026','done'),amount:null}],null)).toBe('27 October 2026');
+ });
+ it('a payment older than the listed rows still shows, from the curator’s date; never “No payment yet”',()=>{
+  const t=text(renderToStaticMarkup(<BillingView billing={{...billing,last_payment_at:'2026-06-02T10:00:00Z'}} plans={null} payments={{lines:[line('b','1 December 2026','failed')],failed:false,onRetry:()=>{}}} onChangePlan={()=>{}} onRenew={()=>{}} onRenewal={()=>{}}/>));
+  expect(t).toMatch(/Last payment\s*2 June 2026/);expect(t).not.toContain('No payment yet');
+ });
+ it('a Paid row without a date is skipped, not read as no payment',()=>{
+  const rows=[line('c','','done'),line('a','27 October 2026','done')];
+  expect(lastPaidDate(rows)).toBe('27 October 2026');
+  expect(lastPaymentWords(rows,null)).toBe('27 October 2026 · 200 USDC');
+  expect(lastPaymentWords([line('c','','done')],'2026-10-27T08:00:00Z')).toBe('27 October 2026');
+  expect(lastPaymentWords([line('c','','done')],null)).toBeNull();
  });
  it('no Last payment row while payments are still being read, or on a plan that isn’t paid',()=>{
   expect(withLines(null)).not.toContain('Last payment');

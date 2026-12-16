@@ -767,6 +767,8 @@ export interface BillingRead {
   receipts?: boolean;
   /** The last renewal payment the curator did not take, as data; the page owns the words and shows them as text. */
   last_collection?: { at?: unknown; outcome: string; amount?: string | null; balance?: string | null } | null;
+  /** When the curator last took a payment for this plan; null when it never has. */
+  last_payment_at?: string | null;
 }
 /** The plan layout for one Safe (upgrade only; a smaller plan isn't available yet). */
 export interface LayerAdd { package_id: string; name: string; curator: string; min_tier: string; installed?: boolean }

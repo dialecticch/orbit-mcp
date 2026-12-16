@@ -128,6 +128,8 @@ pub fn perp_words(draft: Option<&crate::perp_markets::Draft>) -> Value {
 /// plan, when its next payment is due (the end of the period paid for; no
 /// later date is ever shown), automatic renewal, and the one status line. The
 /// first curator that reports a plan is the one shown (the Base Safe pays).
+/// `last_payment_at` is when the curator last took a payment, so the page never
+/// depends on how far back its Activity rows go.
 pub fn billing(status: &Value, notices: &[Value]) -> Value {
     let entry = plan_entry(status);
     let renewal_on = entry
@@ -187,7 +189,19 @@ pub fn billing(status: &Value, notices: &[Value]) -> Value {
         out["ended_paid_tier"] = json!(t);
     }
     out["last_collection"] = entry.map(last_collection).unwrap_or(Value::Null);
+    out["last_payment_at"] = json!(entry.and_then(last_payment_at));
     out
+}
+
+/// When the curator last took a payment for this plan, as it reported it: the
+/// newest `last_payment_at` over the plan's layers. None when no layer has one.
+fn last_payment_at(entry: &Value) -> Option<&str> {
+    entry["billing"]["layers"]
+        .as_array()?
+        .iter()
+        .filter_map(|l| l["last_payment_at"].as_str())
+        .filter(|t| !t.is_empty())
+        .max()
 }
 
 /// The curator's last collection attempt when it took nothing: its outcome
