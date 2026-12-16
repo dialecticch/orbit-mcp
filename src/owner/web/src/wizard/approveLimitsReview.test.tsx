@@ -271,7 +271,7 @@ it('stays quiet until the recovery read lands when asked to',async()=>{
  await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={null} live={live} transport={transport} onIdentity={vi.fn()} onVerified={vi.fn()} quietUntilKnown/>);});
  await flush();
  expect(view!.root.findAll(n=>n.props.className==='wz-h')).toHaveLength(0);
- expect(words()).toContain('Checking your setup');
+ expect(words()).toContain('Checking your setup…');
 });
 
 // The one waiting draft Orbit names (limits_proposal_id) is the one signed, even from the agent; a
