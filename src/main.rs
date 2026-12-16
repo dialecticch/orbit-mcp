@@ -456,8 +456,8 @@ async fn owner_serve() -> i32 {
     // Probe through the same path `owner-url` uses, since a printed URL asserts
     // that something answers.
     //
-    // What is printed follows the route (see `landing_root`): the mandate page
-    // bare, the console index with the token on a localhost bind.
+    // What is printed: the console index (with the token on a localhost bind),
+    // plus the bare signing link when limits wait (see `owner_serve_text`).
     //
     // This human-controlled foreground command may print an authenticated
     // loopback link. Agent guidance must not launch and capture it or ask a
@@ -465,9 +465,9 @@ async fn owner_serve() -> i32 {
     match orbit_mcp::host_ops::owner_url() {
         Ok(_) => {
             let settings = Settings::load().ok();
-            // Land the user on what is waiting for them. A local read of pending
-            // proposals, not a chain call, so the link prints promptly; an error
-            // reads as "no mandate awaits" and lands on the situation tree.
+            // Whether limits wait for a signature. A local read of pending
+            // proposals, not a chain call, so the links print promptly; an error
+            // reads as "nothing waits" and only the owner page is printed.
             let a_mandate_awaits = service
                 .pipeline_snapshot()
                 .indexer
@@ -475,22 +475,19 @@ async fn owner_serve() -> i32 {
                 .ok()
                 .and_then(|g| g.list_proposals(chrono::Utc::now().timestamp()).ok())
                 .is_some_and(|p| !p.is_empty());
-            let page = settings.as_ref().and_then(|s| {
-                orbit_mcp::host_ops::owner_landing_url_from(s, a_mandate_awaits).ok()
-            });
-            // The sentence is chosen by inspecting the link: `/proposed_mandate`
-            // is inert without an EIP-191 signature, and the console index is not.
+            // #60: land on the full owner page always; the waiting limits are
+            // listed there, and the tokenless signing link is printed beside it.
+            let page = settings
+                .as_ref()
+                .and_then(|s| orbit_mcp::host_ops::owner_landing_url_from(s).ok());
+            let signing = settings
+                .as_ref()
+                .filter(|_| a_mandate_awaits)
+                .and_then(|s| orbit_mcp::host_ops::owner_page_url_from(s).ok());
             match page {
-                Some(url) if url.contains("token=") => println!(
-                    "{url}\n\nThat link carries this session's owner token, which is what the \
-                     console needs to load at all — open it as-is. It is a localhost link: it \
-                     opens through this machine or an explicit SSH forward. Keep it out of chat and \
-                     captured logs. `orbit-mcp owner-url --wait` prints it on request."
-                ),
                 Some(url) => println!(
-                    "{url}\n\nThat link carries NO token and is safe to paste anywhere — mandate \
-                     signing is gated by the Safe owner's EIP-191 signature, not by a token. The \
-                     rest of the console needs the token: run `orbit-mcp owner-url` for that link."
+                    "{}",
+                    orbit_mcp::host_ops::owner_serve_text(&url, signing.as_deref())
                 ),
                 None => println!(
                     "the owner page is up. Run `orbit-mcp owner-url` for the link with its token."
