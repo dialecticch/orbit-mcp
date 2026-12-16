@@ -324,3 +324,17 @@ fn orders_read_fails_closed() {
         OrdersRead::Resting(vec![6])
     );
 }
+
+// One all-or-nothing box on the page, so the line asks for that box.
+#[test]
+fn other_keys_line_names_the_one_box() {
+    let keys = [Key {
+        address: OP,
+        role: Role::Operator,
+        own: false,
+    }];
+    let line = other_keys("Base", &keys, &[]).unwrap();
+    assert!(line.ends_with("Tick the box to remove them too."));
+    assert!(!line.contains("Tick any"));
+    assert_eq!(other_keys("Base", &[], &[]), None);
+}

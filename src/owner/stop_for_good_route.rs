@@ -201,7 +201,7 @@ fn other_keys(network: &str, keys: &[Key], hyperliquid: &[Signer]) -> Option<Str
     (!keys.is_empty() || !hyperliquid.is_empty()).then(|| {
         format!(
             "These keys can also act in your wallet on {network}, and this step leaves them as \
-             they are: {}. Tick any you want removed too.",
+             they are: {}. Tick the box to remove them too.",
             key_list(keys, hyperliquid)
         )
     })
