@@ -231,7 +231,7 @@ pub enum Error {
 
     #[cfg(feature = "write")]
     #[error(
-        "mainnet execution requires an active mandate for `{0}`: the owner sets limits and signs them in chat or on the owner page, then this can go ahead"
+        "Nothing was sent. Your limits for `{0}` aren't signed yet, and this needs them on mainnet. The owner sets your limits and signs them in chat or on the owner page, then this can go ahead."
     )]
     MainnetMandateRequired(String),
 

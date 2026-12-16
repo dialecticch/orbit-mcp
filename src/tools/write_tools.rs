@@ -11621,6 +11621,8 @@ mod mandate_refusal_tests {
             for tool in ["propose_global_mandate", "present_mandate_for_signing"] {
                 assert!(!out.message.contains(tool), "{}", out.message);
             }
+            assert!(!out.message.contains("mandate"), "{}", out.message);
+            assert!(out.message.contains("limits"), "{}", out.message);
             let data = out.data.expect("typed data");
             assert_eq!(data["code"], code);
             assert_eq!(data["use_instead"]["tool"], "propose_global_mandate");
