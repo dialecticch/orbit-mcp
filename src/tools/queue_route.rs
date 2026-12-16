@@ -175,6 +175,24 @@ pub(crate) fn proposed_handoff(corridor: &Value) -> Option<(Value, String)> {
     ))
 }
 
+/// The next step after a proposal-key approval when nothing went to the Safe
+/// app queue. `retry_current` only when the current reviewed change exists and
+/// only the sending failed: an older or already active change is never offered.
+pub(crate) fn registered_next(on_export: bool, retry_current: bool) -> &'static str {
+    match (on_export, retry_current) {
+        (true, true) => {
+            "Call use_safe_service_for_setup for this chain, then propose_reviewed_batch with the reviewed safe_tx_hash."
+        }
+        (true, false) => {
+            "Call use_safe_service_for_setup for this chain, then run_quick_setup to continue setup."
+        }
+        (false, true) => {
+            "propose_reviewed_batch with the reviewed safe_tx_hash, or run_quick_setup to continue setup."
+        }
+        (false, false) => "run_quick_setup to continue setup.",
+    }
+}
+
 fn answer(r: &rmcp::model::CallToolResult) -> Value {
     r.content
         .iter()
@@ -285,15 +303,16 @@ impl Service {
                 "safe": safe.to_checksum(None),
                 "delegate": delegate.to_checksum(None),
                 "delegator": delegator,
-                "next": if crate::onboard::setup_plan::resolve(&settings.state_dir(), chain)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|p| p.proposal_transport == crate::onboard::setup_plan::ProposalTransport::OwnerExport)
-                {
-                    "Call use_safe_service_for_setup for this chain, then propose_reviewed_batch with the reviewed safe_tx_hash."
-                } else {
-                    "propose_reviewed_batch with the reviewed safe_tx_hash, or run_quick_setup to continue setup."
-                },
+                // Sending the reviewed change again is offered only when that
+                // change is still the current one and only the sending failed;
+                // otherwise setup continues from the change in progress.
+                "next": registered_next(
+                    crate::onboard::setup_plan::resolve(&settings.state_dir(), chain)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|p| p.proposal_transport == crate::onboard::setup_plan::ProposalTransport::OwnerExport),
+                    proposal["outcome"] == "not_sent" && self.open_reviewed_digest(machine).is_some(),
+                ),
                 "owner_summary": "Orbit can now send changes to your Safe app. You still approve each one.",
             })
         };
@@ -356,7 +375,7 @@ impl Service {
         if !queue_route {
             return Value::Null;
         }
-        let Ok(digest) = self.current_reviewed_digest(machine) else {
+        let Some(digest) = self.open_reviewed_digest(machine) else {
             return Value::Null;
         };
         match self.propose_reviewed_digest(machine, digest).await {
@@ -398,9 +417,8 @@ impl Service {
     /// this change was never queued: no attempt, or a refused one.
     pub(crate) fn registration_fallback(&self, machine: &str, refused: bool) -> Value {
         let target = self
-            .current_reviewed_digest(machine)
-            .and_then(|digest| self.reviewed_target(machine, digest))
-            .ok()
+            .open_reviewed_digest(machine)
+            .and_then(|digest| self.reviewed_target(machine, digest).ok())
             .filter(|t| t.tx_builder_json.is_some());
         let never_queued = |t: &super::finalize_setup::ReviewedTarget| {
             super::proposal_journal::read_reviewed_attempt(
