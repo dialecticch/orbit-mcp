@@ -106,6 +106,9 @@ pub struct CoreOrder {
     pub tif: u8,
     /// The market's leverage setting for this Safe, when it was read.
     pub leverage: Option<u32>,
+    /// The owner's own perp leverage limit, as the owner wrote it (e.g. "5"),
+    /// when one applies: Hyperliquid's setting is not the limit Orbit checks.
+    pub owner_limit: Option<String>,
     /// The market's quote token (its margin token), named from the chain.
     /// Order amounts are in this token, never in oracle-priced dollars.
     pub quote: Option<String>,
@@ -135,6 +138,20 @@ pub enum Core {
     /// More than one action, a foreign or dropped one, or an action Orbit
     /// cannot decode.
     Unrestatable,
+}
+
+impl Core {
+    /// An order carries the owner's own leverage limit, to name next to
+    /// Hyperliquid's setting.
+    fn with_owner_limit(self, limit: Option<&str>) -> Self {
+        match self {
+            Core::Order(o) => Core::Order(CoreOrder {
+                owner_limit: limit.map(str::to_owned),
+                ..o
+            }),
+            other => other,
+        }
+    }
 }
 
 /// The HyperCore action as captured, before its market is named.
@@ -304,6 +321,7 @@ pub fn decode_core(evidence: Option<&CoreWriterEvidence>, safe: Address) -> Core
                     reduce_only: o.reduceOnly,
                     tif: o.tif,
                     leverage: None,
+                    owner_limit: None,
                     quote: None,
                 },
             },
@@ -738,6 +756,8 @@ pub struct ActionTrust {
     /// The HIP-3 dexes the installed perps package's signed block declares: only their markets
     /// are named in the words.
     pub hip3_dexes: std::collections::BTreeSet<u32>,
+    /// The owner's perp leverage limit as written (e.g. "5"), when one applies.
+    pub perp_limit: Option<String>,
 }
 
 impl ActionTrust {
@@ -999,7 +1019,14 @@ fn core_order(o: &CoreOrder) -> String {
     };
     match (o.reduce_only, o.leverage) {
         (true, _) => s.push_str(". It only reduces your open position."),
-        (false, Some(l)) if l > 0 => s.push_str(&format!(", at {l}× leverage.")),
+        // Hyperliquid's setting is what its margin would allow, not the limit
+        // Orbit checks: the owner's own limit is named next to it.
+        (false, Some(l)) if l > 0 => match &o.owner_limit {
+            Some(cap) => s.push_str(&format!(
+                ". Hyperliquid would allow up to {l}× on this market; your own limit of {cap}× your trading account's value still applies."
+            )),
+            None => s.push_str(&format!(". Hyperliquid would allow up to {l}× on this market.")),
+        },
         (false, _) => s.push('.'),
     }
     match o.tif {
@@ -1332,7 +1359,8 @@ async fn gather_reads(
             decode_core(sim.core_writer.as_ref(), safe),
             &trust.hip3_dexes,
         )
-        .await;
+        .await
+        .with_owner_limit(trust.perp_limit.as_deref());
         let e = assemble(
             call,
             chain,
@@ -1433,7 +1461,8 @@ async fn gather_reads(
         decode_core(sim.core_writer.as_ref(), safe),
         &trust.hip3_dexes,
     )
-    .await;
+    .await
+    .with_owner_limit(trust.perp_limit.as_deref());
     let e = assemble(
         call,
         chain,
@@ -1721,6 +1750,7 @@ mod tests {
                 reduce_only: false,
                 tif: 3,
                 leverage: Some(3),
+                owner_limit: None,
                 quote: Some("USDC".into()),
             }),
             native: None,
@@ -1746,14 +1776,36 @@ mod tests {
         assert_eq!(five_hundred.verdict, "Ready to send.");
         assert_eq!(
             five_hundred.in_words,
-            "Ready to send.\nBuy 500 STRK (up to 205 USDC) at up to 0.41 USDC each, at 3× leverage. \
+            "Ready to send.\nBuy 500 STRK (up to 205 USDC) at up to 0.41 USDC each. \
+             Hyperliquid would allow up to 3× on this market. \
              It fills right away as far as it can, and the rest is cancelled."
         );
         assert_eq!(
             fifty.in_words,
-            "Ready to send.\nBuy 50 STRK (up to 20.50 USDC) at up to 0.41 USDC each, at 3× leverage. \
+            "Ready to send.\nBuy 50 STRK (up to 20.50 USDC) at up to 0.41 USDC each. \
+             Hyperliquid would allow up to 3× on this market. \
              It fills right away as far as it can, and the rest is cancelled."
         );
+    }
+
+    /// Hyperliquid's leverage setting is never read as the limit: the
+    /// owner's own limit, the one Orbit checks, is named next to it.
+    #[test]
+    fn hyperliquid_leverage_is_named_with_the_owners_own_limit() {
+        let mut e = strk_buy(50);
+        let Core::Order(o) = &mut e.core else {
+            unreachable!()
+        };
+        o.leverage = Some(20);
+        e.core = e.core.with_owner_limit(Some("5"));
+        assert_eq!(
+            render(&e).in_words,
+            "Ready to send.\nBuy 50 STRK (up to 20.50 USDC) at up to 0.41 USDC each. \
+             Hyperliquid would allow up to 20× on this market; your own limit of 5× your \
+             trading account's value still applies. \
+             It fills right away as far as it can, and the rest is cancelled."
+        );
+        assert!(!render(&e).in_words.contains("at 20× leverage"));
     }
 
     #[test]
@@ -1784,6 +1836,7 @@ mod tests {
                     reduce_only: false,
                     tif: 1,
                     leverage: None,
+                    owner_limit: None,
                     quote: Some("USDC".into()),
                 }),
                 ..strk_buy(1)
@@ -2340,6 +2393,7 @@ mod tests {
                     reduce_only: false,
                     tif: 2,
                     leverage: None,
+                    owner_limit: None,
                     quote: None,
                 }),
                 ..strk_buy(1)
@@ -2361,6 +2415,7 @@ mod tests {
                 reduce_only: false,
                 tif: 3,
                 leverage: None,
+                owner_limit: None,
                 quote: None,
             }),
             ..strk_buy(1)
@@ -2646,6 +2701,7 @@ mod tests {
                     reduce_only: false,
                     tif: 2,
                     leverage: None,
+                    owner_limit: None,
                     quote: Some(name.into()),
                 }),
                 native: None,

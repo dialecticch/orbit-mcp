@@ -1077,6 +1077,7 @@ impl Service {
             .map(|b| b.dex_indices())
             .unwrap_or_default();
         crate::writes::in_words::ActionTrust {
+            perp_limit: self.perp_limit_shown(machine),
             reviewed_funding: self.is_reviewed_perps_action(machine, call),
             signed,
             hip3_dexes,
