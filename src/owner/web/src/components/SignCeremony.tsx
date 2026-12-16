@@ -182,7 +182,7 @@ export function OwnerGuard({ schema, isOwner, address, owners }: { schema?: stri
   const notRunHere = global && owners?.owners?.length === 0 && !!reason;
   return (
     <div className="wz-small guard" data-owner-check={isOwner === true ? "owner" : isOwner === false ? "not-owner" : "unknown"}>
-      {isOwner === true && <><Address value={address ?? null} label="Connected account"/>Approval key ✓</>}
+      {isOwner === true && <><Address value={address ?? null} label="Connected account"/>Approval key<span className="drawn-mark" data-mark="done" aria-hidden="true"/></>}
       {isOwner === false && (notRunHere ? <>{reason}</> : global ? <>This account isn’t an approval key for every wallet this mandate covers; switch accounts.</> : <>This account isn’t an approval key; switch accounts.</>)}
       {isOwner === null && <><Address value={address ?? null} label="Connected account"/>Owner check unavailable; Orbit verifies at submit.</>}
       {whoSigns && <p className="wz-small">{whoSigns}</p>}

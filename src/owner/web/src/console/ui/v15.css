@@ -108,7 +108,8 @@
 .v15 .v-menu ul { list-style: none; margin: 0; padding: 0; }
 .v15 .v-menu button { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 48px; padding: 6px 12px; border: 0; background: none; color: var(--v-text); border-radius: 12px; text-align: left; cursor: pointer; font: inherit; font-size: 15px; }
 .v15 .v-menu button:hover { background: var(--v-fill-3); }
-.v15 .v-menu button[aria-current="true"]::after { content: "✓"; margin-left: auto; color: var(--v-text-2); }
+.v15 .v-menu button[aria-current="true"]::after { content: ""; flex: none; width: 14px; height: 14px; margin-left: auto; background: var(--v-text-2); -webkit-mask:var(--drawn-check) center / contain no-repeat; mask:var(--drawn-check) center / contain no-repeat; }
+@media (forced-colors: active) { .v15 .v-menu button[aria-current="true"]::after { background: CanvasText; } }
 .v15 .v-menu hr { border: 0; border-top: 1px solid var(--v-line); margin: 6px 0; }
 .v15 .v-menu-title { padding: 8px 12px; font-size: 13px; color: var(--v-text-2); margin: 0; }
 .v15 .v-menu .v-menu-sub { margin-left: auto; color: var(--v-text-2); font-size: 13px; }

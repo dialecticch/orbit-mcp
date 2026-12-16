@@ -226,6 +226,14 @@
 .wz-stage-mark[data-mark="done"]::before {width:14px;height:14px;-webkit-mask:url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22black%22%20stroke-width%3D%222.4%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20d%3D%22m5%2012%204%204L19%206%22%2F%3E%3C%2Fsvg%3E") center / contain no-repeat;mask:url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22black%22%20stroke-width%3D%222.4%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20d%3D%22m5%2012%204%204L19%206%22%2F%3E%3C%2Fsvg%3E") center / contain no-repeat;}
 .wz-stage-mark[data-mark="skipped"]::before {width:8px;height:1.5px;border-radius:1px;}
 @media (forced-colors:active){.wz-stage-mark[data-mark]::before {background:CanvasText;}}
+/* The same drawn marks everywhere else a done or skipped state used a typed U+2713 or U+2212. */
+:root {--drawn-check:url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22black%22%20stroke-width%3D%222.4%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20d%3D%22m5%2012%204%204L19%206%22%2F%3E%3C%2Fsvg%3E");}
+.wz-dot[data-mark]::before, .op-setup-n[data-mark]::before, .op-mark[data-mark]::before, .drawn-mark[data-mark]::before {content:"";display:block;flex:none;background:currentColor;}
+.wz-dot[data-mark="done"]::before, .op-setup-n[data-mark="done"]::before, .drawn-mark[data-mark="done"]::before {width:12px;height:12px;-webkit-mask:var(--drawn-check) center / contain no-repeat;mask:var(--drawn-check) center / contain no-repeat;}
+.op-mark[data-mark="done"]::before {width:10px;height:10px;-webkit-mask:var(--drawn-check) center / contain no-repeat;mask:var(--drawn-check) center / contain no-repeat;}
+.wz-dot[data-mark="skipped"]::before {width:8px;height:1.5px;border-radius:1px;}
+.drawn-mark {display:inline-block;vertical-align:-1px;margin-left:4px;}
+@media (forced-colors:active){.wz-dot[data-mark]::before, .op-setup-n[data-mark]::before, .op-mark[data-mark]::before, .drawn-mark[data-mark]::before, .quiet-setup [data-state="done"] > .wz-sign-tick::before, .setup-ready-ticks li::after {background:CanvasText;}}
 
 /* Onboarding presentation; domain state remains in production components. */
 .quiet-setup [data-question="owners"] .detail-rows > div {grid-template-columns:64px minmax(0,1fr);align-items:center;gap:12px;}
@@ -393,7 +401,7 @@
 .quiet-setup .wz-sign-tick {width:22px;height:22px;flex:none;border-radius:50%;display:grid;place-items:center;border:1.5px solid var(--line-strong);font-size:0;color:var(--muted);}
 .quiet-setup .wz-sign-tick::before {font-size:12px;line-height:1;}
 .quiet-setup [data-state="done"] > .wz-sign-tick {background:var(--fg);border-color:var(--fg);color:var(--bg);}
-.quiet-setup [data-state="done"] > .wz-sign-tick::before {content:"✓";}
+.quiet-setup [data-state="done"] > .wz-sign-tick::before {content:"";width:12px;height:12px;background:currentColor;-webkit-mask:var(--drawn-check) center / contain no-repeat;mask:var(--drawn-check) center / contain no-repeat;}
 .quiet-setup [data-state="done"] > .wz-sign-tick + span {color:var(--muted);}
 .quiet-setup [data-state="current"] > .wz-sign-tick {border-color:var(--accent);color:var(--accent);}
 .quiet-setup [data-state="current"] > .wz-sign-tick::before {content:"•";font-size:16px;}
@@ -529,8 +537,9 @@
 .setup-limits .setup-allows-line {margin:4px 0 12px;font-size:13px;color:var(--muted);}
 /* Done: what is ready, as two plain ticks. */
 .setup-ready-ticks {list-style:none;padding:0;margin:16px 0 24px;display:flex;flex-direction:column;gap:8px;}
-.setup-ready-ticks li {display:flex;align-items:center;gap:10px;font-size:15px;}
-.setup-ready-ticks li::before {content:"✓";display:grid;place-items:center;width:22px;height:22px;border-radius:50%;background:var(--fg);color:var(--bg);font-size:12px;}
+.setup-ready-ticks li {position:relative;display:flex;align-items:center;gap:10px;font-size:15px;}
+.setup-ready-ticks li::before {content:"";flex:none;width:22px;height:22px;border-radius:50%;background:var(--fg);}
+.setup-ready-ticks li::after {content:"";position:absolute;left:5px;top:50%;width:12px;height:12px;margin-top:-6px;background:var(--bg);-webkit-mask:var(--drawn-check) center / contain no-repeat;mask:var(--drawn-check) center / contain no-repeat;}
 /* Done: prompts copy on click. */
 .quiet-setup .setup-prompt-copy {display:flex;flex-direction:column;justify-content:space-between;gap:10px;width:100%;text-align:left;font:inherit;color:var(--fg);cursor:pointer;background:var(--surface);}
 .quiet-setup .setup-prompt-copy:hover {border-color:var(--line-strong);}

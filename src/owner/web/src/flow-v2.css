@@ -26,9 +26,6 @@
 .setup-v2 .setup-add-summary li {margin:0;padding:10px 0;}
 .setup-v2 .setup-add-summary li + li {border-top:1px solid var(--line);}
 .setup-v2 .setup-add-plan > .wz-small {margin:0 0 12px;}
-.setup-v2 .setup-ready-ticks li {position:relative;}
-.setup-v2 .setup-ready-ticks li::before {content:"";flex:none;}
-.setup-v2 .setup-ready-ticks li::after {content:"";position:absolute;left:8.5px;top:50%;width:4px;height:8px;border:solid var(--bg);border-width:0 1.8px 1.8px 0;transform:translateY(-62%) rotate(45deg);}
 /* Add network: the two quiet lines above the task share the task column's left edge. */
 .setup-v2 .setup-adding-line,.setup-v2 .setup-other-network {max-width:min(var(--v2-col),calc(100% - 48px));padding:0;}
 /* The side rail runs the full page height, also when the page scrolls past the first screen. */

@@ -61,7 +61,7 @@ export function HomeSetupView({steps,onContinue,fund=null,onCheck=()=>{},screen=
  return <section className="op-setup" aria-labelledby="op-setup-title" data-home-section="setup">
   <div className="op-home-section-head"><h2 id="op-setup-title">Set up your agent</h2></div>
   <ol className="op-setup-steps">{steps.map(s=><li key={s.n} data-step={s.n} data-state={s.state}>
-   <span className="op-setup-n" aria-hidden="true">{s.state==='done'?'✓':s.n}</span>
+   <span className="op-setup-n" aria-hidden="true" data-mark={s.state==='done'?'done':undefined}>{s.state==='done'?null:s.n}</span>
    <div><strong>{s.title}</strong><span className="op-setup-sub">{s.state==='attention'?'Something here needs a look.':s.state==='done'?'Done':s.sub}</span></div>
   </li>)}</ol>
   {inline==='fund'&&fund&&<HomeFund card={fund} onCheck={onCheck} dollars={dollars} waiting={dollarsWait} dollarsNote={dollarsNote}/>}

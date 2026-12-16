@@ -141,7 +141,7 @@ export function Stepper({ state }: { state: WizardState }) {
             aria-current={i === current ? "step" : undefined}
             title={st.id === "proposer_set" && st.status.kind === "done" ? "Confirmed by the Safe transaction service (off chain)" : summarise(st)}
           >
-            <span className="wz-dot" aria-hidden="true">{s === "done" ? "✓" : s === "skipped" ? "−" : i + 1}</span>
+            <span className="wz-dot" aria-hidden="true" data-mark={s === "done" || s === "skipped" ? s : undefined}>{s === "done" || s === "skipped" ? null : i + 1}</span>
             {/* The current step and every not-fine step name themselves, pairing the stage with its state; fine steps stay dots. */}
             {(
               <span className="wz-step-name">{stageTitle(st)}{s === "skipped" && " · not needed"}{i === current && <small className="wz-step-action">{stageAction(st)}</small>}</span>
