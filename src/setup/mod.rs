@@ -194,8 +194,9 @@ pub struct SetupReport {
     pub chain: String,
     pub ready: bool,
     pub checks: Vec<Check>,
-    /// Ordered, human-executable steps — missing checks only. Grouped by
-    /// fixer: safe_owner, then makina, then curator, then provider.
+    /// Ordered, human-executable steps — missing checks only. A waiting
+    /// `finalize_root_update` comes first; the rest are grouped by fixer:
+    /// safe_owner, then makina, then curator, then provider.
     pub instructions: Vec<String>,
     /// Present when any check could not be verified (RPC failures): ready is
     /// false but that is "could not verify", NOT "misconfigured".
@@ -1424,6 +1425,17 @@ pub fn postcondition_tally(checks: &[Check]) -> (usize, usize) {
     (passed, total)
 }
 
+/// The fix a `root_matches` check carries while an executed root update waits
+/// for `finalize_root_update`. Shared with `probe` so `assemble` can find it.
+pub const FINALIZE_PENDING_ACTION: &str = "call finalize_root_update for this Safe. Do not rotate the root: the owner already approved this update";
+
+/// Is this the waiting `finalize_root_update` step?
+fn awaits_finalize(c: &Check) -> bool {
+    c.fix
+        .as_ref()
+        .is_some_and(|f| f.owner == Fixer::HostAgent && f.action == FINALIZE_PENDING_ACTION)
+}
+
 /// Assemble the final report from probed checks.
 pub fn assemble(machine: &str, chain: &str, checks: Vec<Check>) -> SetupReport {
     // `ready` is a verdict on what this Safe is being configured FOR: a check
@@ -1451,8 +1463,11 @@ pub fn assemble(machine: &str, chain: &str, checks: Vec<Check>) -> SetupReport {
         .filter(|c| c.out_of_scope.is_none())
         .filter(|c| c.status == CheckStatus::Missing && c.fix.is_some())
         .collect();
-    // Stable grouping by fixer rank; original order within a group.
-    fixes.sort_by_key(|c| c.fix.as_ref().map(|f| f.owner));
+    // A waiting finalize goes first: the other checks still read the previous
+    // rootfile, so they are only meaningful after it. Then stable grouping by
+    // fixer rank; original order within a group.
+    fixes.sort_by_key(|c| (!awaits_finalize(c), c.fix.as_ref().map(|f| f.owner)));
+    let finalize_first = fixes.first().is_some_and(|c| awaits_finalize(c));
     // Dedupe the rendered list: three bridge lanes on one bridgeId each produce
     // their own `bridge_loss_cap` check but render one identical Safe-app
     // instruction. The checks stay per lane.
@@ -1463,6 +1478,13 @@ pub fn assemble(machine: &str, chain: &str, checks: Vec<Check>) -> SetupReport {
         .filter(|line| seen.insert(line.clone()))
         .collect();
     let mut notes: Vec<String> = Vec::new();
+    if finalize_first {
+        notes.push(
+            "an executed permission update is waiting: the next step is finalize_root_update. \
+             Do not rotate the root back. The other steps are checked again after it"
+                .to_string(),
+        );
+    }
     if !unverified.is_empty() {
         notes.push(format!(
             "could not verify {} check(s) ({}); ready=false means \"could not verify\", not \"misconfigured\" — retry when the RPC recovers",
@@ -2483,6 +2505,70 @@ mod tests {
         assert!(
             r.instructions.is_empty(),
             "unverified is NOT an instruction"
+        );
+    }
+
+    #[test]
+    fn a_waiting_finalize_is_the_first_step_and_nothing_rotates_back() {
+        let r = assemble(
+            "m",
+            "base",
+            vec![
+                check(
+                    "recipient",
+                    CheckStatus::Missing,
+                    Some(fix(
+                        Fixer::SafeOwner,
+                        "addRecipient(1, 0xe599…8E44)",
+                        "Makina Safe app",
+                    )),
+                ),
+                check(
+                    "root_matches",
+                    CheckStatus::Missing,
+                    Some(fix(Fixer::HostAgent, FINALIZE_PENDING_ACTION, "host agent")),
+                ),
+            ],
+        );
+        assert!(!r.ready);
+        assert_eq!(r.instructions.len(), 2);
+        assert!(
+            r.instructions[0].starts_with("Host agent: call finalize_root_update"),
+            "{}",
+            r.instructions[0]
+        );
+        assert!(
+            r.instructions
+                .iter()
+                .all(|i| !i.contains("setAllowedInstrRoot")),
+            "{:?}",
+            r.instructions
+        );
+        assert!(
+            r.note
+                .as_deref()
+                .unwrap()
+                .contains("next step is finalize_root_update")
+        );
+        // Without a waiting finalize the order and notes are unchanged.
+        let plain = assemble(
+            "m",
+            "base",
+            vec![check(
+                "recipient",
+                CheckStatus::Missing,
+                Some(fix(
+                    Fixer::SafeOwner,
+                    "addRecipient(1, 0xe599…8E44)",
+                    "Makina Safe app",
+                )),
+            )],
+        );
+        assert!(
+            plain
+                .note
+                .as_deref()
+                .is_none_or(|n| !n.contains("finalize_root_update"))
         );
     }
 
