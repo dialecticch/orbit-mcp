@@ -95,7 +95,8 @@ describe('the activating step notices the plan by itself',()=>{
   expect(billingCalls()[0]?.[1]).toEqual({safe:base.safe,refresh_index:true});
   expect(text()).toContain('You’re on Pro');
   expect(text()).toContain('200 USDC');
-  expect(text()).toContain('Next payment due');
+  expect(text()).toContain('Next payment');
+  expect(text()).not.toContain('payment due');
   expect(text()).not.toContain('Activating your plan');
   expect(removals()).toHaveLength(1);
   expect(removals()[0][1]).toMatchObject({expected_revision:5,change:{kind:'remove',item_id:'i-sub'}});

@@ -532,7 +532,7 @@ export function ChangesPage({scopes,safes,proposals,navigate,wcConfigured=false,
    <PageHead title={`You’re on ${TIER_NAME[planOk.tier]}`} sub="Your payment went through and your plan is active."/>
    {(paid||next)&&<Card><ul className="v-tray-list">
     {paid&&<li data-plan-ok="paid">Paid <span className="v-num">{paid}</span> from your {net(planOk.network)} wallet</li>}
-    {next&&<li data-plan-ok="next">Next payment due <span className="v-num">{next}</span></li>}
+    {next&&<li data-plan-ok="next">Next payment <span className="v-num">{next}</span></li>}
    </ul></Card>}
    <PlanIncluded perks={planPerks} onAddPackages={()=>{setPlanOk(null);resetFlow();navigate({page:'packages',section:'browse'});}}/>
    <div>{more
