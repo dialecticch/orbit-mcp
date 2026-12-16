@@ -23,6 +23,8 @@ struct Stub {
     sends: usize,
     /// "Too many requests" answers given.
     refused: usize,
+    /// Answer this many requests HTTP 503 (a passing outage) before serving.
+    down_for: usize,
 }
 
 type Shared = Arc<StdMutex<Stub>>;
@@ -62,6 +64,10 @@ async fn handle(
             .count()
             > limit
     });
+    if s.down_for > 0 {
+        s.down_for -= 1;
+        return (StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable").into_response();
+    }
     let busy = if s.busy_for > 0 {
         s.busy_for -= 1;
         true
@@ -374,6 +380,46 @@ fn only_read_only_requests_may_be_asked_again() {
     assert!(!retryable(&packet("eth_sendTransaction")));
     assert!(!retryable(&packet("anvil_setBalance")));
     assert!(!retryable(&packet("evm_mine")));
+    assert!(!retryable(&packet("eth_sign")));
+    assert!(!retryable(&packet("eth_signTypedData_v4")));
+    assert!(!retryable(&packet("eth_signTransaction")));
+    assert!(!retryable(&packet("personal_sign")));
+    assert!(!retryable(&packet("eth_submitWork")));
+}
+
+#[test]
+fn only_a_passing_failure_counts_as_transient() {
+    use alloy::transports::RpcError;
+    let http = |status: u16| -> TransportResult<ResponsePacket> {
+        Err(TransportErrorKind::http_error(status, String::new()))
+    };
+    let io = |kind: std::io::ErrorKind| -> TransportResult<ResponsePacket> {
+        Err(TransportErrorKind::custom(std::io::Error::from(kind)))
+    };
+    assert!(is_transient(&http(500)));
+    assert!(is_transient(&http(502)));
+    assert!(is_transient(&http(503)));
+    assert!(is_transient(&http(504)));
+    assert!(!is_transient(&http(400)));
+    assert!(!is_transient(&http(401)));
+    assert!(!is_transient(&http(404)));
+    // A 429 is handled by the rate-limit path, never by this one.
+    assert!(!is_transient(&http(429)));
+    assert!(is_transient(&io(std::io::ErrorKind::TimedOut)));
+    assert!(is_transient(&io(std::io::ErrorKind::ConnectionReset)));
+    assert!(is_transient(&io(std::io::ErrorKind::ConnectionRefused)));
+    assert!(!is_transient(&io(std::io::ErrorKind::PermissionDenied)));
+    assert!(!is_transient(&Err(TransportErrorKind::custom_str(
+        "endpoint refused the request"
+    ))));
+    // A JSON-RPC error (a revert, a bad parameter) is an answer, not an outage.
+    let reverted: TransportResult<ResponsePacket> =
+        Err(RpcError::ErrorResp(alloy::rpc::json_rpc::ErrorPayload {
+            code: 3,
+            message: "execution reverted".into(),
+            data: None,
+        }));
+    assert!(!is_transient(&reverted));
 }
 
 #[test]
@@ -592,6 +638,64 @@ async fn parallel_status_reads_against_a_hard_limited_endpoint_surface_no_429() 
     let s = stub.lock().unwrap();
     assert_eq!(s.refused, 0, "the pace, not the retries, kept it under");
     assert_eq!(s.arrivals.len(), 24);
+}
+
+// --- a passing outage on a read (#149) ---
+
+#[tokio::test]
+async fn a_read_that_fails_once_in_a_passing_way_succeeds_on_the_single_retry() {
+    let (url, stub) = serve(Stub {
+        down_for: 1,
+        ..Stub::default()
+    })
+    .await;
+    assert_eq!(provider(&url).get_block_number().await.unwrap(), 16);
+    assert_eq!(stub.lock().unwrap().arrivals.len(), 2);
+}
+
+#[tokio::test]
+async fn a_read_is_asked_again_only_once() {
+    let (url, stub) = serve(Stub {
+        down_for: usize::MAX,
+        ..Stub::default()
+    })
+    .await;
+    let err = provider(&url).get_balance(Address::ZERO).await.unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            alloy::transports::RpcError::Transport(TransportErrorKind::HttpError(h)) if h.status == 503
+        ),
+        "{err}"
+    );
+    assert_eq!(stub.lock().unwrap().arrivals.len(), 2);
+}
+
+#[tokio::test]
+async fn a_send_that_fails_in_a_passing_way_is_never_sent_again() {
+    let (url, stub) = serve(Stub {
+        down_for: 1,
+        ..Stub::default()
+    })
+    .await;
+    let p = provider(&url);
+    let raw = Bytes::from_static(&[0x02, 0xf8, 0x01]);
+    assert!(p.send_raw_transaction(&raw).await.is_err());
+    assert_eq!(stub.lock().unwrap().sends, 1);
+    assert_eq!(stub.lock().unwrap().arrivals.len(), 1);
+}
+
+#[tokio::test]
+async fn a_read_against_a_closed_port_is_asked_once_more_then_refused() {
+    // Nothing listens on port 1: the connection is refused both times.
+    let started = Instant::now();
+    assert!(
+        provider("http://127.0.0.1:1/")
+            .get_block_number()
+            .await
+            .is_err()
+    );
+    assert!(started.elapsed() >= TRANSIENT_RETRY_DELAY);
 }
 
 // --- failover lists behave as before ---
