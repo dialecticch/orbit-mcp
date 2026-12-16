@@ -145,12 +145,7 @@ fn machine_file(dir: &std::path::Path, machine: &str, suffix: &str) -> PathBuf {
 }
 
 fn write_atomic(path: &std::path::Path, contents: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, contents)?;
-    std::fs::rename(&tmp, path)?;
+    crate::atomic_file::write_atomic(path, contents.as_bytes())?;
     Ok(())
 }
 

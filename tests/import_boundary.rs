@@ -51,6 +51,7 @@ const SELF_CONTAINED: &[&str] = &[
     "src/onboard/wire.rs",
     "src/chain/module_factory.rs",
     "src/migrate",
+    "src/atomic_file.rs",
 ];
 
 /// The module paths of [`SELF_CONTAINED`]: a path into any of them stays
@@ -63,6 +64,7 @@ const SELF_CONTAINED_MODULES: &[&str] = &[
     "crate::onboard::wire",
     "crate::chain::module_factory",
     "crate::migrate",
+    "crate::atomic_file",
 ];
 
 /// Product paths that are neutral: the error type (which maps from and to

@@ -62,7 +62,7 @@ function rawValue(value: unknown, decimals: unknown): bigint | null {
 export function moneyParts(value: bigint, currency: string) {
   const abs = value < 0n ? -value : value;
   const cents = (abs * 100n + UNIT / 2n) / UNIT;
-  return {sign: value < 0n ? '−' : '', prefix: currency === 'USD' ? '$' : '', whole: (cents / 100n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ','), cents: '.' + (cents % 100n).toString().padStart(2, '0'), suffix: currency === 'USD' ? '' : ` ${currency}`};
+  return {sign: value < 0n ? '-' : '', prefix: currency === 'USD' ? '$' : '', whole: (cents / 100n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ','), cents: '.' + (cents % 100n).toString().padStart(2, '0'), suffix: currency === 'USD' ? '' : ` ${currency}`};
 }
 export function money(value: bigint | null, currency: string): string {
   if (value === null) return 'Unavailable';
@@ -76,7 +76,7 @@ export function percent(value: bigint, total: bigint): string {
 export function humanQuantity(value: unknown): string | null {
   const parsed=decimal(value);
   if(parsed===null)return null;
-  const abs=parsed<0n?-parsed:parsed,sign=parsed<0n?'−':'';
+  const abs=parsed<0n?-parsed:parsed,sign=parsed<0n?'-':'';
   const precision=10n**12n;
   if(abs>0n&&abs<precision)return `${sign}<0.000001`;
   const rounded=(abs+precision/2n)/precision;
