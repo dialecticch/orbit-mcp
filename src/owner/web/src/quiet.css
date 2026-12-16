@@ -574,3 +574,52 @@
 .owner-sign details summary {cursor:pointer;font-size:13px;margin:8px 0;}
 .owner-sign a {color:var(--fg);}
 .owner-sign [role="alert"] {color:light-dark(#bd2020,#ef5252);}
+
+/* Error fallback (DegradedSign): rendered by the ErrorBoundary outside the .v15 shell, so it brings its own copy of the
+   new-look tokens. Same words and markup; calm surface card for the notice, pill button, quiet footer. CSS only. */
+.wrap:has(> [data-degraded-sign]) {
+  color-scheme: light dark;
+  --d-canvas: light-dark(#f7f7f7, #111113); --d-surface: light-dark(#ffffff, #1c1c1e);
+  --d-line: light-dark(rgba(60,60,67,.13), rgba(84,84,88,.4));
+  --d-text: light-dark(#26252b, #f5f5f7); --d-text-2: light-dark(#5f5e66, rgba(235,235,245,.7)); --d-text-3: light-dark(#6e6d73, #98989d);
+  --d-primary-bg: light-dark(#26252b, #f5f5f7); --d-primary-fg: light-dark(#ffffff, #1c1c1e);
+  --d-red: #e92c2c; --d-red-text: light-dark(#c01f1f, #ff8078); --d-red-soft: light-dark(rgba(233,44,44,.07), rgba(248,113,113,.1));
+  max-width: 720px; min-height: 100dvh; margin: 0 auto; padding: 40px 24px 48px;
+  background: var(--d-canvas); color: var(--d-text); font: 400 15px/1.5 "Britti Sans", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased; box-shadow: 0 0 0 100vmax var(--d-canvas); clip-path: inset(0 -100vmax);
+}
+:root[data-theme="light"] .wrap:has(> [data-degraded-sign]) { color-scheme: light; }
+:root[data-theme="dark"] .wrap:has(> [data-degraded-sign]) { color-scheme: dark; }
+.wrap:has(> [data-degraded-sign]) .page-header { margin-bottom: 32px; }
+.wrap:has(> [data-degraded-sign]) .page-header .sub,
+.wrap:has(> [data-degraded-sign]) .page-header .owner-label { color: var(--d-text-2); }
+.wrap:has(> [data-degraded-sign]) > [data-degraded-sign] {
+  margin: 0; padding: 20px 24px; border: 1px solid var(--d-line); border-radius: 16px; background: var(--d-surface);
+  color: var(--d-text); font-size: 15px; line-height: 1.55; overflow-wrap: anywhere;
+}
+.wrap:has(> [data-degraded-sign]) > [data-degraded-sign] p { margin: 12px 0 0; color: var(--d-text-2); }
+.wrap:has(> [data-degraded-sign]) > [data-degraded-sign] strong { color: var(--d-text); font-weight: 500; }
+.wrap:has(> [data-degraded-sign]) > [data-degraded-sign] > div { margin-top: 16px !important; }
+.wrap:has(> [data-degraded-sign]) button.primary {
+  display: inline-flex; align-items: center; justify-content: center; height: 36px; padding: 0 18px; border: 0;
+  border-radius: 999px; background: var(--d-primary-bg); color: var(--d-primary-fg); font-family: inherit; font-size: 15px; font-weight: 500; line-height: 1;
+  cursor: pointer; transition: background-color .16s cubic-bezier(.22,.8,.24,1), transform .16s cubic-bezier(.22,.8,.24,1);
+}
+.wrap:has(> [data-degraded-sign]) button.primary:hover { background: color-mix(in srgb, var(--d-primary-bg) 86%, transparent); }
+.wrap:has(> [data-degraded-sign]) button.primary:active { transform: scale(.97); }
+.wrap:has(> [data-degraded-sign]) :focus-visible { outline: 2px solid var(--d-text); outline-offset: 2px; }
+.wrap:has(> [data-degraded-sign]) > section { margin-top: 32px; }
+.wrap:has(> [data-degraded-sign]) > section > h2 { margin: 0 0 8px; font-size: 13px; font-weight: 500; color: var(--d-text-2); }
+.wrap:has(> [data-degraded-sign]) > section > .muted { margin: 0; color: var(--d-text-2); font-size: 15px; }
+.wrap:has(> [data-degraded-sign]) .proposal.card { border: 1px solid var(--d-line); border-radius: 16px; background: var(--d-surface); box-shadow: none; }
+.wrap:has(> [data-degraded-sign]) .proposal .warn { border: 0; border-radius: 12px; background: var(--d-red-soft); color: var(--d-red-text); }
+.wrap:has(> [data-degraded-sign]) > footer {
+  max-width: none; margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--d-line); color: var(--d-text-3); font-size: 12px; line-height: 1.5;
+}
+@media (max-width: 720px) {
+  .wrap:has(> [data-degraded-sign]) { padding: 24px 16px 40px; }
+  .wrap:has(> [data-degraded-sign]) > [data-degraded-sign] { padding: 16px; }
+  .wrap:has(> [data-degraded-sign]) button.primary { width: 100%; height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) { .wrap:has(> [data-degraded-sign]) button.primary { transition: none; } }
+@media (forced-colors: active) { .wrap:has(> [data-degraded-sign]) button.primary { border: 1px solid ButtonText; } }
