@@ -643,7 +643,10 @@ async fn guardian_funded_now(ctx: &PipelineCtx, r: &Review) -> bool {
     let read = async {
         let balance = provider.get_balance(r.guardian).await.ok()?;
         let price = provider.get_gas_price().await.ok()?;
-        Some(crate::setup::guardian_reserve(balance, price) == crate::setup::GasReserve::Funded)
+        Some(
+            crate::setup::guardian_reserve(balance, crate::setup::top_up_price(price, r.gas_bid))
+                == crate::setup::GasReserve::Funded,
+        )
     };
     tokio::time::timeout(crate::owner::needs_sources::OWNER_READ_TIMEOUT, read)
         .await
@@ -1619,7 +1622,8 @@ impl Service {
             let fresh = writes::guardian_funding::inspect_within(
                 ctx,
                 identity,
-                writes::guardian_funding::Reviewed::of(plan.gas_price, plan.fee_budget_raw),
+                writes::guardian_funding::Reviewed::of(plan.gas_price, plan.fee_budget_raw)
+                    .judged_at(plan.gas_bid),
             )
             .await?;
             // A review the agent wallet can no longer pay, while the fresh one needs less, is refreshed
@@ -1669,7 +1673,7 @@ impl Service {
             .build_review(
                 ctx,
                 identity,
-                Reviewed::of(original.gas_price, original.fee),
+                Reviewed::of(original.gas_price, original.fee).judged_at(original.gas_bid),
             )
             .await?;
         let Some(gap) = consent_gap(original, &review) else {
