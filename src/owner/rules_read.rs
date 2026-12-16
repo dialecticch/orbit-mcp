@@ -128,6 +128,8 @@ pub fn perp_words(draft: Option<&crate::perp_markets::Draft>) -> Value {
 /// plan, when its next payment is due (the end of the period paid for; no
 /// later date is ever shown), automatic renewal, and the one status line. The
 /// first curator that reports a plan is the one shown (the Base Safe pays).
+/// `last_payment_at` is when the curator last took a payment, so the page never
+/// depends on how far back its Activity rows go.
 pub fn billing(status: &Value, notices: &[Value]) -> Value {
     let entry = plan_entry(status);
     let renewal_on = entry
@@ -186,7 +188,49 @@ pub fn billing(status: &Value, notices: &[Value]) -> Value {
     if let Some(t) = plan.and_then(|p| p["ended_paid_tier"].as_str()) {
         out["ended_paid_tier"] = json!(t);
     }
+    out["last_collection"] = entry.map(last_collection).unwrap_or(Value::Null);
+    out["last_payment_at"] = json!(entry.and_then(last_payment_at));
     out
+}
+
+/// When the curator last took a payment for this plan, as it reported it: the
+/// newest `last_payment_at` over the plan's layers. None when no layer has one.
+fn last_payment_at(entry: &Value) -> Option<&str> {
+    entry["billing"]["layers"]
+        .as_array()?
+        .iter()
+        .filter_map(|l| l["last_payment_at"].as_str())
+        .filter(|t| !t.is_empty())
+        .max()
+}
+
+/// The curator's last collection attempt when it took nothing: its outcome
+/// as the curator reported it (anything other than a short balance, a refusal
+/// or a payment not yet due reads as `failed`), the amount it tried in USDC,
+/// and the Safe's balance from the last funds check. Null when nothing was
+/// attempted or the payment was taken. Data only; the page owns the words.
+fn last_collection(entry: &Value) -> Value {
+    let collect = &entry["collect"];
+    let Some(outcome) = collect["outcome"].as_str() else {
+        return Value::Null;
+    };
+    if outcome == "pulled" {
+        return Value::Null;
+    }
+    let outcome = match outcome {
+        "balance_insufficient" | "refused" | "not_due" => outcome,
+        _ => "failed",
+    };
+    let amount = collect["amount"]
+        .as_str()
+        .and_then(|a| alloy::primitives::U256::from_str_radix(a, 10).ok())
+        .map(crate::onboard::paid_progress::usdc_text);
+    json!({
+        "at": collect["at"].as_str(),
+        "outcome": outcome,
+        "amount": amount,
+        "balance": entry["renewal_funds"]["balance"].as_str(),
+    })
 }
 
 /// The curator entry the billing read shows: the first that reports a plan.

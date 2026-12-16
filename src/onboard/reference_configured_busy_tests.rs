@@ -55,6 +55,7 @@ async fn configured(stub: Stub) -> RootProvider {
 
 #[tokio::test]
 async fn a_busy_configured_connection_never_pauses_the_network() {
+    rpc::warm().await;
     let dir = tempfile::tempdir().unwrap();
     set_test_references(vec![rpc::serve(endpoint()).await]);
     let busy = endpoint();
@@ -119,6 +120,7 @@ async fn a_busy_configured_connection_never_pauses_the_network() {
 
 #[tokio::test]
 async fn a_configured_connection_answering_differently_still_pauses() {
+    rpc::warm().await;
     let dir = tempfile::tempdir().unwrap();
     set_test_references(vec![rpc::serve(endpoint()).await]);
     let liar = endpoint();
@@ -185,6 +187,7 @@ fn network_failures_are_told_apart_from_answers() {
 /// whose position read reverts, the action is refused as unanswered.
 #[tokio::test]
 async fn a_non_revert_error_on_the_position_read_is_no_answer() {
+    rpc::warm().await;
     set_test_references(vec![rpc::serve(endpoint()).await]);
     let pruned = endpoint();
     pruned.lock().unwrap().unknown_call_error = Some("missing trie node abc".into());
@@ -235,6 +238,7 @@ fn only_a_revert_answer_is_a_revert() {
 /// pauses nothing.
 #[tokio::test]
 async fn the_background_check_counts_how_long_it_has_been_unverifiable() {
+    rpc::warm().await;
     let dir = tempfile::tempdir().unwrap();
     set_test_references(vec![rpc::serve(endpoint()).await]);
     let busy = endpoint();
@@ -275,6 +279,7 @@ async fn the_background_check_counts_how_long_it_has_been_unverifiable() {
 /// answered with the same value is agreed.
 #[tokio::test]
 async fn both_sides_reverting_lifts_no_action_time_pause() {
+    rpc::warm().await;
     let dir = tempfile::tempdir().unwrap();
     set_test_references(vec![rpc::serve(endpoint()).await]);
     let provider = configured(endpoint()).await;

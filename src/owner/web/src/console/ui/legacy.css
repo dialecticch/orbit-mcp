@@ -1,0 +1,67 @@
+/* Older tools hosted inside the new look (a "v-legacy" wrapper on Approvals, in Settings rows and elsewhere). They keep their own
+   markup and words; this gives them the new type, colours and quiet buttons. Buttons that already use the new kit (v-*) keep theirs. */
+.v15 .v-legacy { min-width: 0; overflow-wrap: anywhere; }
+
+/* Section titles: sentence case, the card's own size. */
+.v15 .v-legacy h2 { margin: 0 0 8px; font-size: 17px; font-weight: 500; letter-spacing: 0; text-transform: none; color: var(--v-text); }
+.v15 .v-legacy h3 { margin: 12px 0 6px; font-size: 15px; font-weight: 500; text-transform: none; letter-spacing: 0; color: var(--v-text); }
+.v15 .v-legacy p { color: var(--v-text); }
+.v15 .v-legacy .muted, .v15 .v-legacy .small.muted { color: var(--v-text-2); }
+
+/* Collapsible tools read as a title row. */
+.v15 .v-legacy details.advanced { margin: 0; border: 0; padding: 0; background: none; }
+.v15 .v-legacy details.advanced > summary { cursor: pointer; font-size: 15px; font-weight: 500; color: var(--v-text); padding: 4px 0; text-transform: none; letter-spacing: 0; list-style-position: inside; }
+.v15 .v-legacy details.advanced[open] > summary { margin-bottom: 12px; }
+
+/* Buttons: the new quiet button. Several tools on one screen may each mark a primary, so none is red (one red primary per screen);
+   a primary is the strong outlined button instead. */
+.v15 .v-legacy button:not([class*="v-"]) { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 36px; padding: 0 14px; border-radius: var(--v-radius-s); border: 1px solid var(--v-line-strong); background: var(--v-surface); color: var(--v-text); font: inherit; font-size: 14px; font-weight: 500; cursor: pointer; }
+.v15 .v-legacy button:not([class*="v-"]):hover { background: var(--v-hover); }
+.v15 .v-legacy button.primary:not([class*="v-"]) { border-color: var(--v-text); box-shadow: inset 0 0 0 1px var(--v-text); }
+.v15 .v-legacy button:not([class*="v-"])[disabled] { opacity: 0.5; cursor: default; }
+
+/* Inside a Settings row the row already names the tool: its own title is one step quieter. */
+.v15 .v-settings-page .v-legacy h2 { font-size: 15px; }
+.v15 .v-settings-page .v-legacy h3 { font-size: 14px; }
+
+/* Small titles inside a tool. */
+.v15 .v-legacy h4 { margin: 12px 0 6px; font-size: 14px; font-weight: 500; text-transform: none; letter-spacing: 0; color: var(--v-text); }
+
+/* Form fields: the new field look. Checkboxes and radios keep their size. */
+.v15 .v-legacy input:not([type="checkbox"]):not([type="radio"]), .v15 .v-legacy select, .v15 .v-legacy textarea { box-sizing: border-box; max-width: 100%; min-height: 40px; padding: 8px 12px; border-radius: var(--v-radius-s); border: 1px solid var(--v-line-strong); background: var(--v-surface); color: var(--v-text); font: inherit; font-size: 14px; }
+.v15 .v-legacy textarea { min-height: 80px; }
+.v15 .v-legacy input:focus-visible, .v15 .v-legacy select:focus-visible, .v15 .v-legacy textarea:focus-visible { outline: 2px solid var(--v-focus); outline-offset: 1px; }
+.v15 .v-legacy input[disabled], .v15 .v-legacy select[disabled], .v15 .v-legacy textarea[disabled] { opacity: 0.5; }
+.v15 .v-legacy input[type="checkbox"], .v15 .v-legacy input[type="radio"] { accent-color: var(--v-ink); }
+
+/* Key/value tables and detail lists: the new row lines and quiet labels. */
+.v15 .v-legacy table.rows td { border-bottom-color: var(--v-line); color: var(--v-text); padding: 10px 8px 10px 0; font-size: 14px; }
+.v15 .v-legacy table.rows td.k { color: var(--v-text-2); }
+.v15 .v-legacy table.rows tr:last-child td { border-bottom: 0; }
+.v15 .v-legacy dl.readable-details { margin: 8px 0 12px; font-size: 14px; }
+.v15 .v-legacy dl.readable-details > div { display: grid; grid-template-columns: minmax(100px, 1fr) minmax(0, 2fr); gap: 16px; padding: 10px 0; border-bottom: 1px solid var(--v-line); }
+.v15 .v-legacy dl.readable-details > div:last-child { border-bottom: 0; }
+.v15 .v-legacy dl.readable-details dt { color: var(--v-text-2); }
+.v15 .v-legacy dl.readable-details dd { margin: 0; min-width: 0; overflow-wrap: anywhere; color: var(--v-text); }
+.v15 .v-legacy ul { margin: 6px 0 12px; padding-left: 20px; color: var(--v-text); }
+.v15 .v-legacy li + li { margin-top: 4px; }
+
+/* Nested boxes: an older tool's own card sits flat inside the new card, so there is one box, not two. */
+.v15 .v-legacy .card { background: none; border: 0; box-shadow: none; border-radius: 0; padding: 0; margin: 0 0 12px; }
+.v15 .v-legacy .card + .card { padding-top: 12px; border-top: 1px solid var(--v-line); }
+
+/* Labelled fields: the label sits above its field, in the quiet label colour. */
+.v15 .v-legacy .field { display: block; margin: 12px 0; }
+.v15 .v-legacy .field > span { display: block; margin-bottom: 6px; font-size: 13px; color: var(--v-text-2); }
+.v15 .v-legacy .field input:not([type="checkbox"]):not([type="radio"]), .v15 .v-legacy .field select, .v15 .v-legacy .field textarea { width: 100%; }
+
+/* Button rows and small print. */
+.v15 .v-legacy .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 16px 0 4px; }
+.v15 .v-legacy .actions > * { margin: 0; }
+.v15 .v-legacy .small { font-size: 13px; line-height: 1.5; }
+
+/* Warnings: the new soft red note. */
+.v15 .v-legacy .warn { background: var(--v-red-soft); border: 0; color: var(--v-red-text); border-radius: var(--v-radius-s); padding: 12px 14px; margin: 8px 0; font-size: 14px; line-height: 1.5; }
+
+/* Addresses and codes. */
+.v15 .v-legacy code, .v15 .v-legacy .mono { font-size: 13px; background: var(--v-fill); border-radius: 6px; padding: 1px 6px; color: var(--v-text); overflow-wrap: anywhere; }

@@ -36,3 +36,14 @@ it("the agent-wallet and backup screens mark Start", async () => {
     expect(wizard.slice(sitting, at)).toContain('phase="Start"');
   }
 });
+// Adding a network calls the third phase "Add"; first setup keeps "Create". The phase keys do not change.
+it("adding a network says Add where first setup says Create", async () => {
+  const { AddNetworkPhases } = await import("./Stepper");
+  const words = (html: string) => [...html.matchAll(/<li[^>]*>([^<]+)<\/li>/g)].map(m => m[1]);
+  const first = renderToStaticMarkup(<PhaseSteps phase="Create"/>);
+  expect(words(first)).toEqual(["Start", "Fund", "Create", "Approve", "Protect"]);
+  const added = renderToStaticMarkup(<AddNetworkPhases.Provider value><PhaseSteps phase="Create"/></AddNetworkPhases.Provider>);
+  expect(words(added)).toEqual(["Start", "Fund", "Add", "Approve", "Protect"]);
+  expect(added).toContain('data-phase-at="Create"');
+  expect(words(renderToStaticMarkup(<PhaseSteps phase="Start" addNetwork/>))[2]).toBe("Add");
+});

@@ -70,7 +70,7 @@ describe('R28-11 adversarial: partial status, coverage, notional, quote rate',()
   const html=renderToStaticMarkup(<PortfolioView snapshot={globalPortfolioModel(doc(acc)).snapshots[0]} aggregate={globalPortfolioModel(doc(acc))}/>);
   // The table names the position and puts its size in the Amount column,
   // where the panel put both in one label.
-  expect(html).toContain('ETH-PERP · Short');expect(html).toContain('−1.5 ETH');
+  expect(html).toContain('ETH-PERP · Short');expect(html).toContain('-1.5 ETH');
   expect(html).not.toContain('$5.00');
  });
  it('the chain chart gains a Hyperliquid bucket only for counted Core value',()=>{

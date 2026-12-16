@@ -181,6 +181,8 @@ pub(crate) struct OpenRow {
     /// When the exchange says the order was placed (ms); `None` when it did not say, which is
     /// treated as "not provably before the close".
     pub placed_ms: Option<u64>,
+    /// The order's client id as the exchange reports it (`0x` and 32 hex digits), when it has one.
+    pub cloid: Option<String>,
 }
 
 impl OpenRow {
@@ -547,7 +549,7 @@ fn words(
 }
 
 /// Registration of Orbit's key on this account, in the existing words.
-async fn registration<V: Venue>(venue: &V, auth: &Authority<'_>) -> Result<(), Refusal> {
+pub(crate) async fn registration<V: Venue>(venue: &V, auth: &Authority<'_>) -> Result<(), Refusal> {
     let agents = venue.agents().await.map_err(|_| busy())?;
     crate::hl_agent::operator_is_registered(&agents, auth.operator, (auth.now)())
         .map(|_| ())
@@ -1036,7 +1038,7 @@ pub(crate) struct CancelOutcome {
 /// The scope's "just read" set is built here from a fresh book read, filtered to this market's
 /// resting reduce-only triggers, so the layer-2 check can refuse an oid a caller names wrongly
 /// (the owner's own resting limit order, another market's order).
-async fn cancel_rows<V: Venue>(
+pub(crate) async fn cancel_rows<V: Venue>(
     venue: &V,
     auth: &Authority<'_>,
     coin: &str,
@@ -1619,9 +1621,26 @@ pub(crate) fn parse_open_orders(body: &Value) -> Result<Vec<OpenRow>, &'static s
                 .unwrap_or_default(),
             order_type,
             placed_ms: row["timestamp"].as_u64(),
+            cloid: row["cloid"]
+                .as_str()
+                .filter(|c| c.len() == 34 && c.starts_with("0x"))
+                .map(str::to_ascii_lowercase),
         });
     }
     Ok(out)
+}
+
+/// The ids of the orders resting on Hyperliquid for this Safe, on every dex these assets are
+/// on. A failed read is an error, never "no orders".
+pub(crate) async fn resting_order_ids(
+    safe: alloy::primitives::Address,
+    assets: impl IntoIterator<Item = u32>,
+) -> Result<Vec<u64>, &'static str> {
+    Ok(open_orders_across(&HttpVenue { safe }, assets)
+        .await?
+        .into_iter()
+        .map(|r| r.oid)
+        .collect())
 }
 
 /// The resting orders on every dex these assets are on: the default dex always, and each HIP-3
@@ -1996,17 +2015,17 @@ fn refusal_json(r: &Refusal) -> Value {
 }
 
 /// Everything the tools resolve locally before talking to Hyperliquid.
-struct Local {
-    machine: String,
-    cfg: crate::settings::MachineConfig,
-    operator: Address,
-    signer: std::sync::Arc<dyn alloy::signers::Signer + Send + Sync>,
+pub(crate) struct Local {
+    pub machine: String,
+    pub cfg: crate::settings::MachineConfig,
+    pub operator: Address,
+    pub signer: std::sync::Arc<dyn alloy::signers::Signer + Send + Sync>,
 }
 
 impl Service {
     /// The Safe, its chain, the operator and the key that must be that
     /// operator. Mirrors `apply_hyperliquid_account_change`.
-    async fn protective_local(
+    pub(crate) async fn protective_local(
         &self,
         safe: &str,
         expected_safe: Address,
@@ -2070,13 +2089,16 @@ impl Service {
         }))
     }
 
-    /// Stop switch, then pause, then (for placing) the mandate. Read fresh
-    /// on every call of the closure.
-    fn protective_gate(
+    /// Stop switch, then (for cancelling) pause, then (for placing) the mandate. Read fresh on
+    /// every call of the closure. `placing` is true for a place: everything this path places is a
+    /// reduce-only stop-loss or take-profit (layers 1-3), a conditional close, so the pause doesn't
+    /// hold it back, the same as a close. The owner's stop switch and the check for orders Orbit
+    /// didn't send always do. A cancel takes protection away, so the pause still holds it.
+    pub(crate) fn protective_gate(
         &self,
         machine: &str,
         safe: Address,
-        need_mandate: bool,
+        placing: bool,
     ) -> Result<(), Refusal> {
         if crate::hl_monitor::key_stopped(&self.settings().state_dir(), safe) {
             return Err(Refusal {
@@ -2086,20 +2108,21 @@ impl Service {
             });
         }
         let ctx = self.pipeline();
-        let paused = ctx
-            .indexer
-            .lock()
-            .map_err(|_| busy())?
-            .execution_paused(ctx.settings.mcp.execution_paused)
-            .unwrap_or(true);
+        let paused = !placing
+            && ctx
+                .indexer
+                .lock()
+                .map_err(|_| busy())?
+                .execution_paused(ctx.settings.mcp.execution_paused)
+                .unwrap_or(true);
         if paused {
             return Err(Refusal {
                 state: "paused",
-                sentence: "Execution is paused, so Orbit isn't placing or cancelling orders. Orders already resting stay as they are.".into(),
+                sentence: "Execution is paused, so Orbit isn't cancelling orders. Orders already resting stay as they are.".into(),
                 next: Some("set_execution_paused { paused: false } resumes it.".into()),
             });
         }
-        if need_mandate {
+        if placing {
             let mode = crate::pipeline::operating_mode_for(&ctx, machine);
             if crate::pipeline::governing_mandate(&ctx, machine, &mode).is_none() {
                 return Err(refuse(
@@ -2133,7 +2156,7 @@ impl Service {
 
     /// Only a pinned curator's package whose perp markets are in this Safe's composed root counts;
     /// see [`trusted_declaration`].
-    fn protective_declared(
+    pub(crate) fn protective_declared(
         &self,
         machine: &str,
     ) -> (Result<Option<ProtectiveOrders>, &'static str>, Coverage) {
@@ -2171,7 +2194,7 @@ impl Service {
     }
 
     /// Where Orbit records the protective orders it placed for a Safe.
-    fn placed_registry(&self, safe: Address) -> std::path::PathBuf {
+    pub(crate) fn placed_registry(&self, safe: Address) -> std::path::PathBuf {
         crate::hl_monitor::protective_registry(&self.settings().state_dir(), safe)
     }
 
@@ -2186,7 +2209,7 @@ impl Service {
         crate::reliability::settle_unchecked_sweeps(&guard, machine);
     }
 
-    fn record_protective(
+    pub(crate) fn record_protective(
         &self,
         machine: &str,
         chain: &str,

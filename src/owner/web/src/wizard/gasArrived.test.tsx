@@ -20,12 +20,13 @@ it("creation follows the owner's Start click by itself, never without it", () =>
   expect(corridorStageFor(st("safe_deployed"))).toBe("safe_deployed");
   expect(corridorStageFor(st("operator_ready"))).toBeNull();
 });
-// While Orbit's last run is still being read, the screen is one quiet line, no heading.
+// While Orbit's last run is still being read, the screen is one state: its heading, which fades in only after a moment.
 it("shows one state while the last run is being read", async () => {
   const { CHECKING_SETUP } = await import("./Working");
   const html = renderToStaticMarkup(<Working stage={st("safe_deployed")} stages={[]} chain="base" lede={CHECKING_SETUP}/>);
   expect(html).toContain("Checking your setup…");
-  expect(html).not.toContain("wz-h");
+  expect(html).toContain('<h2 class="wz-h wz-quiet-later" role="status">Checking your setup…</h2>');
+  expect(html.match(/<h2/g)?.length).toBe(1);
 });
 // "Your agent's gas has arrived" never shows without a balance Orbit read.
 it("never says the gas arrived when Orbit hasn't read any", () => {

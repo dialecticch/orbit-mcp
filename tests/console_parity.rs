@@ -992,7 +992,12 @@ async fn cached_portfolio_and_balances_match_mcp_and_require_owner_token() {
             .unwrap();
         assert!(reply.status().is_success());
         let body: serde_json::Value = reply.json().await.unwrap();
-        let wire = orbit_mcp::cli::call_tool(settings.clone(), name, input)
+        // The owner console gets the full answer; MCP's matching form is `detail`.
+        let mut wire_input = input.clone();
+        if name == "get_portfolio" {
+            wire_input["detail"] = serde_json::json!(true);
+        }
+        let wire = orbit_mcp::cli::call_tool(settings.clone(), name, wire_input)
             .await
             .unwrap();
         assert_eq!(body, wire, "{name}: cached console and MCP differ");

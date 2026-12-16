@@ -21,6 +21,7 @@ import {FinishingList} from './Working';
 import {txExplorerUrl} from './timeline';
 
 import {QuietChecking} from './QuietChecking';
+import {useSetupDone} from './Stepper';
 /** How long a guardian plan read may take before it counts as failed. */
 export const PLAN_READ_MS=30_000;
 /** How often the finishing list re-checks while the watchdog starts. */
@@ -71,6 +72,8 @@ export function fundsWaitLine(lastSeen:string|null):string{
 export function SetupCompletion({scope,source,prompt,navigate,backupOpen=false,onSaveBackup,backupSaved=false}:{scope:SafeScope;source?:SafeScope;prompt:string|null;navigate:Navigate;
  /** The backup is saved, so Ready ticks it. */ backupSaved?:boolean;
  /** The backup is still unsaved and Orbit asks for it after setup. */ backupOpen?:boolean;onSaveBackup?:()=>void;onAddChain:(scope:SafeScope,returnTo:'onboarding_completion')=>void}) {
+ // The setup frame around this screen still names the last step; this screen marks every step passed.
+ useSetupDone();
  // An added chain shows the one bridge prompt when there is one, otherwise the standard prompts for the new chain.
  const quotes=source?(prompt?[prompt]:initialPrompts):initialPrompts;
  // The checks it passed, in plain words; funding has its own screen before this one.
@@ -147,7 +150,7 @@ export function GuardianPlanView({plan,busy,pending,onEnable,onCheck,onResend,pr
  if(plan.route==='operator_recovery'&&plan.operatorFunding)return <FundingDestination title="Add to your agent’s wallet" description={plan.reason} address={plan.operatorFunding.address} chain={plan.scope.chain} label="Your agent’s wallet" amount={`${planFigure(plan,'shortfall')}`} amountNote="Exact shortfall reported by the current funding plan" status="Check again after funding, then turn on protection."><UtilityButton icon="refresh" disabled={busy} onClick={onCheck}>Check balance</UtilityButton></FundingDestination>;
  const planSentence=plan.route==='already_funded'?'It already has enough.':plan.route==='operator_native'?`${planFigure(plan,'amount')} will be sent from your agent’s wallet.`:`${planFigure(plan,'amount')} will be sent from your wallet using the fee top-ups you approved.`;
  const sends=plan.route!=='already_funded';
- return <section className="wz-stop" data-stop="watchdog-plan" {...(refusedBefore?{'data-enable':'refused'}:{})}><h2 className="wz-h">Turn on protection.</h2>{said?.changed&&<p className="wz-small" role="status">{said.line}</p>}{refusedBefore&&attemptedHere&&<p className="wz-small" role="status">Protection wasn’t turned on last time. Nothing was sent.</p>}<p className="wz-lede">{refusedBefore&&!attemptedHere?'Your protection wallet needs a little for network fees to keep protecting your wallet.':'Your protection wallet watches your Orbit wallet and needs a little for network fees.'} {planSentence}</p>{plan.route==='already_funded'?null:<><p className="quiet-gas">{planFigure(plan,'amount')}</p><Address label={plan.route==='operator_native'?'From your agent’s wallet':'From your wallet'} value={plan.sourceAddress}/></>}<Address label="Protection wallet" value={plan.guardianAddress}/>{plan.conversion&&<p className="wz-small">First, {plan.conversion.amount} {plan.conversion.asset} is converted for network fees.</p>}<button className="wz-primary" disabled={busy||!plan.available} onClick={onEnable}>{busy?'Turning on protection…':sends?'Approve and turn on protection':'Turn on protection'}</button><UtilityButton icon="refresh" disabled={busy} onClick={onCheck}>Check again</UtilityButton><div className="wz-decision-summary"><dl className="readable-details"><div><dt>Network</dt><dd>{fundingChainName(plan.scope.chain)}</dd></div><div><dt>Agent reserve retained</dt><dd>{planFigure(plan,'operatorReserve')}</dd></div><div><dt>Estimated transaction fee</dt><dd>{planFigure(plan,'estimatedFee')}</dd></div></dl></div></section>;
+ return <section className="wz-stop" data-stop="watchdog-plan" {...(refusedBefore?{'data-enable':'refused'}:{})}><h2 className="wz-h">Turn on protection.</h2>{said?.changed&&<p className="wz-small" role="status">{said.line}</p>}{refusedBefore&&attemptedHere&&<p className="wz-small" role="status">Protection wasn’t turned on last time. Nothing was sent.</p>}<p className="wz-lede">{refusedBefore&&!attemptedHere?'Your protection wallet needs a little for network fees to keep protecting your wallet.':'Your protection wallet watches your Orbit wallet and needs a little for network fees.'} {planSentence}</p>{plan.route==='already_funded'?null:<><p className="quiet-gas">{planFigure(plan,'amount')}</p><Address label={plan.route==='operator_native'?'From your agent’s wallet':'From your wallet'} value={plan.sourceAddress} chain={plan.scope.chain}/></>}<Address label="Protection wallet" value={plan.guardianAddress} chain={plan.scope.chain}/>{plan.conversion&&<p className="wz-small">First, {plan.conversion.amount} {plan.conversion.asset} is converted for network fees.</p>}<button className="wz-primary" disabled={busy||!plan.available} onClick={onEnable}>{busy?'Turning on protection…':sends?'Approve and turn on protection':'Turn on protection'}</button><UtilityButton icon="refresh" disabled={busy} onClick={onCheck}>Check again</UtilityButton><dl className="wz-decision-summary"><div><dt>Network</dt><dd>{fundingChainName(plan.scope.chain)}</dd></div><div><dt>Kept in your agent’s wallet</dt><dd>{planFigure(plan,'operatorReserve')}</dd></div><div><dt>Estimated network fee</dt><dd>{planFigure(plan,'estimatedFee')}</dd></div></dl></section>;
 }
 /**
  * The one double-Enable guard for every protection step. A request's
@@ -242,6 +245,9 @@ export const FINISHING_LONG_MS=10*60*1000;
 export function SetupFunding({context,identity,live,transport,protection,token,onIdentity,navigate,onAddChain}:{context:SetupContext;identity:ReviewedBatchIdentity|null;live:LiveSetupContext;transport?:ScopedSetupTransport;protection?:SetupProtectionTransport;token:string;onIdentity:(identity:ReviewedBatchIdentity)=>void;navigate:Navigate;onAddChain:(scope:SafeScope,returnTo:'manage_networks'|'onboarding_completion')=>void}) {
  const scope=context.destination,key=scope?`${scope.safe}:${scope.chainId}:${scope.address}`:'';
  const lastReadKey=useRef<string|null>(null);
+ // A read that failed stays failed until one lands: the card and Check again hold steady through the retries, and
+ // "Finishing your setup." does not come back between them.
+ const readFailing=useRef(false);
  const lastFunding=useRef<{key:string;at:number;value:SafeFundingRead}|null>(null);
  const [fundDirectly,setFundDirectly]=useState(false);const [read,setRead]=useState<Read|null>(null),[plan,setPlan]=useState<GuardianFundingPlan|null>(null),[refresh,setRefresh]=useState(0),[loading,setLoading]=useState(false),[prompt,setPrompt]=useState<string|null>(null),[planFailed,setPlanFailed]=useState(false),[planRetry,setPlanRetry]=useState(0);const retries=useRef({round:'',done:0});
  const recheck=()=>{setRefresh(v=>v+1);live.recheck();};
@@ -253,14 +259,15 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
  useEffect(()=>{
   if(!scope||!identity)return;planRound(retries.current,`${key}:${identity.safe_tx_hash}:${refresh}`);let alive=true,retry:ReturnType<typeof setTimeout>|undefined;const controller=new AbortController();const deadline=setTimeout(()=>controller.abort(),30000);
   // A re-read of the same wallet keeps the last answer on screen until the next one lands. Another wallet or transaction starts clean.
-  const readKey=`${key}:${identity.safe_tx_hash}`;if(lastReadKey.current!==readKey){lastReadKey.current=readKey;setRead(null);setPlan(null);}setPlanFailed(false);setError(null);setLoading(true);
+  const readKey=`${key}:${identity.safe_tx_hash}`;if(lastReadKey.current!==readKey){lastReadKey.current=readKey;readFailing.current=false;setRead(null);setPlan(null);}if(!readFailing.current){setPlanFailed(false);setError(null);}setLoading(true);
   (async()=>{
    const kept=reusableFunding(lastFunding.current,key,Date.now(),fundsRecheckMs(read?.status));
    const [status,review,funding,guard]=await Promise.all([readSetupStatus(scope.chain,token,controller.signal,scope),getReviewedBatchStatus(identity),kept?Promise.resolve(kept):readSafeFunding(scope),readProtection(scope).catch(()=>null)]);
    if(!kept)lastFunding.current={key,at:Date.now(),value:funding};
    if(!alive)return;setRead({status,review,funding,protection:guard});
    if(protection){const current=await boundedPlan(protection.plan(context));if(!alive)return;if(!guardianPlanMatches(current,scope))throw new Error('The funding plan belongs to another scope or has incomplete amounts.');setPlan(current);enableGuard.reconcile(current);}
-  })().catch(e=>{if(alive){setError((e as Error).message);setPlanFailed(true);retry=retryPlan(retries.current,setPlanRetry);}}).finally(()=>{clearTimeout(deadline);if(alive)setLoading(false);});
+   if(readFailing.current){readFailing.current=false;setPlanFailed(false);setError(null);}
+  })().catch(e=>{if(alive){readFailing.current=true;setError((e as Error).message);setPlanFailed(true);retry=retryPlan(retries.current,setPlanRetry);}}).finally(()=>{clearTimeout(deadline);if(alive)setLoading(false);});
   return()=>{alive=false;controller.abort();clearTimeout(deadline);clearTimeout(retry);};
  },[key,identity?.safe_tx_hash,refresh,token,protection,planRetry]);
  const ready=!!scope&&!!identity&&!!read&&setupReady(scope,read.status,identity,read.review,read.funding,read.protection);

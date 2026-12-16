@@ -791,6 +791,9 @@ pub struct ProtectiveOrder {
     trigger_px: WireDecimal,
     /// `Some` only from the curator's `market_slippage_bps`.
     worst_px: Option<WireDecimal>,
+    /// A client order id, so a placement can be found again after a restart. An id only: it
+    /// changes nothing about what the order can do.
+    cloid: Option<u128>,
 }
 
 impl ProtectiveOrder {
@@ -831,7 +834,17 @@ impl ProtectiveOrder {
             kind,
             trigger_px: trigger,
             worst_px,
+            cloid: None,
         })
+    }
+
+    /// The same order with a client order id.
+    pub fn with_cloid(mut self, cloid: u128) -> Self {
+        self.cloid = Some(cloid);
+        self
+    }
+    pub fn cloid(&self) -> Option<u128> {
+        self.cloid
     }
 
     pub fn kind(&self) -> crate::packages::ProtectiveKind {
@@ -853,7 +866,7 @@ impl ProtectiveOrder {
     /// For `hl_agent`'s build-failing guard test. No `..`: adding a field to
     /// this struct stops this compiling.
     #[cfg(test)]
-    pub(crate) fn every_field_for_the_guard_test(&self) -> [&'static str; 6] {
+    pub(crate) fn every_field_for_the_guard_test(&self) -> [&'static str; 7] {
         let Self {
             asset: _,
             is_buy: _,
@@ -861,15 +874,24 @@ impl ProtectiveOrder {
             kind: _,
             trigger_px: _,
             worst_px: _,
+            cloid: _,
         } = self;
-        ["asset", "is_buy", "size", "kind", "trigger_px", "worst_px"]
+        [
+            "asset",
+            "is_buy",
+            "size",
+            "kind",
+            "trigger_px",
+            "worst_px",
+            "cloid",
+        ]
     }
 
     /// The SDK's `order_request_to_order_wire` field order. `r` is the
     /// literal `true`: there is nothing that could make it false.
     pub fn to_pack(&self) -> Pack {
         let limit = self.worst_px.as_ref().unwrap_or(&self.trigger_px);
-        Pack::Map(vec![
+        let mut fields = vec![
             ("a".into(), Pack::UInt(u64::from(self.asset))),
             ("b".into(), Pack::Bool(self.is_buy)),
             ("p".into(), Pack::Str(limit.as_str().into())),
@@ -889,8 +911,18 @@ impl ProtectiveOrder {
                     ]),
                 )]),
             ),
-        ])
+        ];
+        // The SDK appends `c` last, only when there is one.
+        if let Some(cloid) = self.cloid {
+            fields.push(("c".into(), Pack::Str(cloid_text(cloid))));
+        }
+        Pack::Map(fields)
     }
+}
+
+/// A client order id on the wire: `0x` and 32 lowercase hex digits, as the SDK writes it.
+pub fn cloid_text(cloid: u128) -> String {
+    format!("{cloid:#034x}")
 }
 
 /// The groupings Orbit places (see `packages::PROTECTIVE_GROUPINGS`).

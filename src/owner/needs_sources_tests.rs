@@ -193,3 +193,94 @@ fn renewal_on_drops_a_stale_no_consent_notice() {
     // The cause travels with the item, for Billing's own check.
     assert!(all.iter().any(|n| n.technical["cause"] == "no_consent"));
 }
+
+fn wallet(ready: serde_json::Value, items: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"safe": "main", "address": "a", "chain": "base",
+        "readiness": {"ready": ready, "items": items}})
+}
+
+fn ready_item(key: &str, words: Option<&str>, action: &str, blocks: bool) -> serde_json::Value {
+    serde_json::json!({"key": key, "chain": "base", "words": words, "action": action,
+        "blocks_trading": blocks})
+}
+
+#[test]
+fn readiness_line_only_for_a_wallet_read_as_not_ready() {
+    let items = serde_json::json!([ready_item(
+        "protection_off",
+        Some("Protection is off."),
+        "turn_on",
+        true
+    )]);
+    for ready in [serde_json::Value::Null, serde_json::json!(true)] {
+        assert!(readiness(&[wallet(ready, items.clone())], 5).is_none());
+    }
+    assert!(readiness(&[serde_json::json!({"safe": "main", "readiness": null})], 5).is_none());
+    let n = readiness(&[wallet(serde_json::json!(false), items)], 5).unwrap();
+    assert_eq!(n.id, "readiness");
+    assert_eq!(n.kind, "notice");
+    assert_eq!(n.title, "Protection is off.");
+    assert!(n.detail.is_none());
+    assert_eq!(n.network.as_deref(), Some("base"));
+    assert_eq!(n.open, Some("protection"));
+    assert_eq!(n.open_safe.as_deref(), Some("main"));
+    assert_eq!(n.since, 5);
+}
+
+#[test]
+fn readiness_line_skips_items_shown_elsewhere_or_without_words() {
+    let items = serde_json::json!([
+        ready_item(
+            "connections_unapproved",
+            Some("Approve them."),
+            "open_connections",
+            true
+        ),
+        ready_item("plan_unpaid", Some("Renew the plan."), "pay_plan", true),
+        ready_item("markets_not_chosen", None, "choose_markets", true),
+    ]);
+    assert!(readiness(&[wallet(serde_json::json!(false), items)], 0).is_none());
+}
+
+#[test]
+fn readiness_line_prefers_what_blocks_trading() {
+    let items = serde_json::json!([
+        ready_item(
+            "backup_unsaved",
+            Some("Save your backup."),
+            "open_setup",
+            false
+        ),
+        ready_item(
+            "protection_needs_restart",
+            Some("Restart protection."),
+            "restart",
+            true
+        ),
+    ]);
+    let n = readiness(&[wallet(serde_json::json!(false), items)], 0).unwrap();
+    assert_eq!(n.title, "Restart protection.");
+    let only_backup = serde_json::json!([ready_item(
+        "backup_unsaved",
+        Some("Save your backup."),
+        "open_setup",
+        false
+    )]);
+    let n = readiness(&[wallet(serde_json::json!(false), only_backup)], 0).unwrap();
+    assert_eq!(n.open, Some("wallets"));
+}
+
+#[test]
+fn readiness_actions_open_the_right_place() {
+    assert_eq!(readiness_open(Some("pay_plan")), Some("billing"));
+    assert_eq!(
+        readiness_open(Some("open_connections")),
+        Some("connections")
+    );
+    for a in ["turn_on", "restart", "check_again", "add_fees"] {
+        assert_eq!(readiness_open(Some(a)), Some("protection"));
+    }
+    assert_eq!(readiness_open(Some("open_setup")), Some("wallets"));
+    assert_eq!(readiness_open(Some("choose_markets")), None);
+    assert_eq!(readiness_open(None), None);
+}

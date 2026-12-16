@@ -39,6 +39,7 @@ import {ModuleSettingsPanel} from './ModuleSettingsPanel';
 import {PackagesPanel} from './PackagesPanel';
 import type {PendingInstall} from './packageAccess';
 import type {OwnerRoute,SafeScope} from './ownerNavigation';
+import {sameScope} from './ownerNavigation';
 import type {Navigate} from './ownerNavigationHost';
 import type {OwnerShellAdapters} from './ownerShellAdapters';
 import {mandateReviewRoute,settingsRoute} from './bindingNavigation';
@@ -182,12 +183,15 @@ function ControlledConsole({route,navigate,safes,scopes,safesError=null,onboardi
  const onSubscribe=(intent:PendingInstall)=>{if(!scope||intent.safe!==scope.safe||intent.chainId!==scope.chainId)return;choosePlan(intent.tier);};
  // A saved link or an older Orbit's route to the old subscription screen lands on Billing (Change plan with a plan in it).
  const oldSubscription=section==='settings'&&item==='subscription';
+ // On-chain limits, prices and swaps live under Rules now; an old Settings link to them opens the wallet's part there.
+ useEffect(()=>{if(section==='settings'&&(item==='on-chain-limits'||item==='feeds-swappers'))navigate({page:'rules',section:'onchain',...(scope?{scope}:{})},true);},[section,item]); // eslint-disable-line react-hooks/exhaustive-deps
  useEffect(()=>{if(oldSubscription)navigate({page:'billing',...(route.planPick?{section:'plans' as const,planPick:route.planPick}:{}),...(scope?{scope}:{})},true);},[oldSubscription]); // eslint-disable-line react-hooks/exhaustive-deps
  /** A single-Safe Settings panel stages one change, then opens the tray. Staging itself never navigates, so several Safes can be staged in a row. */
  const stageAndOpen=adapters.stageChange?async(at:SafeScope,intent:Parameters<NonNullable<typeof adapters.stageChange>>[1])=>{await adapters.stageChange!(at,intent);navigate(CHANGES_ROUTE);}:undefined;
  const stageModule=adapters.stageChange?(review:{id:string;before:{safe:string;chain_id:number;module:string}})=>{if(!scope)return Promise.reject(new Error('Select a wallet first.'));if(review.before.safe.toLowerCase()!==scope.address.toLowerCase()||review.before.chain_id!==scope.chainId||review.before.module.toLowerCase()!==current?.module.toLowerCase())return Promise.reject(new Error("The reviewed wallet changed."));return stageAndOpen!(scope,{kind:"module_control",review_id:review.id});}:undefined;
  const selectSafe=(value:string)=>{const selected=scopes.find(s=>s.safe===value);if(selected)navigate({page:'settings',...(group?{group,item}:{}),scope:selected});};
- const itemPanel=():ReactNode=>{
+ const routeItem=item;
+ const itemPanel=(item:SettingsItem|undefined=routeItem):ReactNode=>{
   // The version is the whole host's, so it needs no Safe chosen.
   if(item==='orbit-version')return <OrbitVersionPanel/>;
   if(!scope)return <p role="status">{scopes.length?'Choose a wallet above to see its settings.':'No wallet is configured yet. Finish setup to see its settings here.'}</p>;
@@ -217,6 +221,14 @@ function ControlledConsole({route,navigate,safes,scopes,safesError=null,onboardi
    default:return null;
   }
  };
+ /** Settings rows: today's panel for an item, for the wallet of that row (the one chosen above, or another one). */
+ const settingsPanelFor=(it:SettingsItem,sc?:SafeScope):ReactNode=>{
+  if(sc&&!(scope&&sameScope(sc,scope))){
+   if(it==='watchdog')return adapters.watchdog?.(sc,id=>navigate(mandateReviewRoute(sc,id,'watchdog')))??null;
+   if(it==='kit-configuration')return <KitConfigurationPanel safe={sc.safe}/>;
+  }
+  return <div key={`${scopeKey}:${it}`}>{itemPanel(it)}</div>;
+ };
  // Packages is a page of its own (Installed, Tokens, Browse, and a
  // page per package), for the chosen Safe or all of them. Add and Update
  // stage into Pending changes exactly as the catalog does.
@@ -242,9 +254,9 @@ function ControlledConsole({route,navigate,safes,scopes,safesError=null,onboardi
   <TermsBanner terms={overview.summary.value?.terms} onAccepted={overview.summary.retry}/>
   {route.review&&scope?(adapters.review?.({scope,reference:route.review,route,navigate})??<section role="status"><h2>Saved review</h2><p>This review cannot be reopened in this build. Its reference is preserved; no new transaction was submitted.</p></section>):<>
   {section==='home'&&<HomePage planNeeds={planNeeds} scopes={scopes} scope={scope} reads={overview} names={{rows:safes}} onboardingChain={onboardingChain} setupScreen={setupScreen} noSafes={noSafes} onNeed={onNeed} onOpen={openItem}/>}
-  {section==='rules'&&<RulesPage tab={route.section==='onchain'?'onchain':'agent'} onTab={t=>navigate({page:'rules',...(t==='onchain'?{section:'onchain' as const}:{}),...(scope?{scope}:{})})}
+  {section==='rules'&&<RulesPage focus={route.section==='onchain'?'onchain':undefined} panelFor={settingsPanelFor}
    scope={scope} scopes={scopes} safes={safes} home={scope??planScope(scopes)} pendingProposal={agentProposal(pending?.proposals)}
-   onOpenProposal={reviewProposal} onProposed={reviewProposal} onOpen={(next,at)=>navigate(settingsRoute(next,at))}
+   onOpenProposal={reviewProposal} onProposed={reviewProposal}
    onStaged={staged=>{if(staged.length)navigate(CHANGES_ROUTE);}}
    stage={adapters.stageChange?async(at,module,review)=>{await stageCheckoutIntent(checkoutScope(at,module),{kind:'module_control',review_id:review.id});}:undefined}
    onMove={adapters.stageChange?async adds=>{
@@ -263,9 +275,9 @@ function ControlledConsole({route,navigate,safes,scopes,safesError=null,onboardi
   {section==='billing'&&(route.section==='plans'?<ChangePlanPage safe={payer?.safe??null} pick={route.planPick??null} nav={billingNav}/>:<BillingPage safe={payer?.safe??null} scopes={scopes} nav={billingNav}/>)}
   {section==='packages'&&packagesPage()}
   {section==='changes'&&<ChangesPage scopes={scopes} safes={safes} proposals={pending?pending.proposals:null} navigate={navigate} stage={adapters.stageChange}/>}
-  {section==='portfolio'&&<PortfolioPage scope={scope} scopeLabel={scopeLabel} safeCount={scopes.length} safes={safes}/>}
+  {section==='portfolio'&&<PortfolioPage scope={scope} scopeLabel={scopeLabel} safeCount={scopes.length} safes={safes} scopes={scopes} saved={overview.summary.value?.portfolio}/>}
   {section==='activity'&&<ActivityPage safes={safes} scope={scope} onReview={()=>navigate({page:'home',...(scope?{scope}:{})})}/>}
-  {section==='settings'&&area==='settings'&&<SettingsPage item={item} scope={scope} safes={safes} scopes={scopes} panel={<div key={`${scopeKey}:${item}`}>{itemPanel()}</div>}
+  {section==='settings'&&area==='settings'&&<SettingsPage item={item} scope={scope} safes={safes} scopes={scopes} panelFor={settingsPanelFor}
    actions={setupActions} note={scope&&setupRetired?<p className="v-muted v-small">Setup is not available for this network in this release.</p>:null}
    onOpen={(next,at)=>navigate(settingsRoute(next,at??scope))} onAddNetwork={(scope??planScope(scopes))?()=>onAddChain((scope??planScope(scopes))!,'manage_networks'):undefined} onRules={()=>navigate({page:'rules',...(scope?{scope}:{})})} onContinueSetup={sc=>onSetup(sc)}/>}
   {section==='settings'&&area!=='settings'&&<div className="op-manage" data-settings-page>

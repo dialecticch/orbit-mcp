@@ -18,6 +18,10 @@ pub struct Entry {
     /// `done` | `waiting` (for the owner) | `stopped` (by the owner's limits)
     /// | `failed` (didn't go through) | `progress` | `payment` | `info`.
     pub category: &'static str,
+    /// What sort of thing it was, for the page's filters, whatever the outcome:
+    /// `swap` | `bridge` | `perp` | `position` | `payment` | `wallet_change` | `other`.
+    /// See [`kind_of`].
+    pub kind: &'static str,
     pub title: String,
     /// One line, without the time (the page adds it).
     pub line: String,
@@ -38,6 +42,21 @@ pub fn never_sent_final(status: &str) -> bool {
 
 fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str)
+}
+
+/// The filter kind for an activity kind as Orbit records it, with the protocol of its
+/// library action when known. A position action on Hyperliquid is a perp. Anything not
+/// listed is `other`: an unknown kind is never guessed into a filter.
+pub fn kind_of(kind: Option<&str>, protocol: Option<&str>) -> &'static str {
+    match kind {
+        Some("swap") => "swap",
+        Some("bridge") => "bridge",
+        Some("hyperliquid_protective_order") => "perp",
+        Some("manage_position") if protocol == Some("hyperliquid") => "perp",
+        Some("manage_position" | "harvest") => "position",
+        Some("owner_change" | "permission_root" | "upgrade" | "set_control") => "wallet_change",
+        _ => "other",
+    }
 }
 
 fn routine(kind: Option<&str>) -> bool {
@@ -66,6 +85,7 @@ pub fn from_execution(x: &Value) -> Entry {
         id: format!("execution:{}", s(x, "idempotency_key").unwrap_or_default()),
         time: x.get("ts_unix").and_then(Value::as_i64).unwrap_or_default(),
         category,
+        kind: kind_of(kind, s(&a, "protocol")),
         title: title_from_label(kind, s(&a, "label")),
         line,
         network: s(&a, "chain").map(str::to_string),
@@ -128,6 +148,7 @@ pub fn from_operation(o: &Value) -> Option<Entry> {
             .and_then(Value::as_i64)
             .unwrap_or_default(),
         category,
+        kind: kind_of(kind, s(&a, "protocol")),
         title: title_from_label(kind, s(&a, "label")),
         line,
         network: s(&a, "chain").map(str::to_string),
@@ -222,6 +243,11 @@ pub fn from_event(e: &Value) -> Option<Entry> {
         ),
         time: e.get("ts").and_then(Value::as_i64).unwrap_or_default(),
         category,
+        kind: match kind {
+            "SubscriptionCollectionObserved" => "payment",
+            "AllowedInstrRootChanged" => "wallet_change",
+            _ => "other",
+        },
         title,
         line,
         network: s(&a, "chain").map(str::to_string),
@@ -404,6 +430,7 @@ pub fn unmatched_action(e: &Value) -> Entry {
         ),
         time: e.get("ts").and_then(Value::as_i64).unwrap_or_default(),
         category: "info",
+        kind: kind_of(s(&a, "kind"), s(&a, "protocol")),
         title: "A position changed with no matching Orbit action".into(),
         line: "Check this · Orbit didn't make this change".into(),
         network: s(&a, "chain").map(str::to_string),
@@ -420,6 +447,10 @@ pub fn from_review(n: &NeedItem) -> Option<Entry> {
         id: n.id.clone(),
         time: n.since,
         category: "waiting",
+        kind: kind_of(
+            n.technical["action"]["kind"].as_str(),
+            n.technical["protocol"].as_str(),
+        ),
         title: n.title.clone(),
         line: match &n.detail {
             Some(why) => format!("Waiting for you · {}", lower_first(why)),

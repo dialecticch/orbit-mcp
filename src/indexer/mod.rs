@@ -15,7 +15,7 @@ pub mod sync_stuck;
 mod sync_stuck_tests;
 
 pub use store::{
-    BleedObsRow, BreakerTripRow, EventRow, ExecutionRow, IndexerStore, InterfaceRow,
+    BleedObsRow, BreakerTripRow, CorePoint, EventRow, ExecutionRow, IndexerStore, InterfaceRow,
     MandateProposal, PendingConfirmation, PositionRow, SnapshotRow, SpendRow, UnresolvedActivation,
 };
 

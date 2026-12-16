@@ -16,13 +16,14 @@ use crate::chain::module::IMakinaXModule;
 use crate::instructions::{builder, library::ActionKind};
 use crate::reads::oracle;
 
+use super::value_history;
 use super::{
     ActionListEntry, BillingStatusArgs, CheckNowArgs, EmptyArgs, GetBalancesArgs,
     GetConfirmationArgs, GetHistoryArgs, GetMarketContextArgs, GetOraclePriceArgs,
     GetPortfolioArgs, GetPositionValueArgs, IncompleteOpsArgs, ListActionsArgs, ListExecutionsArgs,
     ListOperationsArgs, MachineArg, MachineListEntry, PreviewActionArgs, ResetIndexArgs, Service,
-    SetContextArgs, SetHistoryRetentionArgs, SetRpcUsageModeArgs, bucket_last, history_point,
-    json_pretty, parse_kind, parse_token_address, parse_ts_arg,
+    SetContextArgs, SetHistoryRetentionArgs, SetRpcUsageModeArgs, history_point, json_pretty,
+    parse_kind, parse_token_address, parse_ts_arg,
 };
 
 fn parse_portfolio_tokens(
@@ -644,7 +645,12 @@ impl Service {
             }));
             // The Core reads and the Safes' reads run
             // together, so the answer waits for the slower, not their sum.
-            let (core_accounts, reads) = futures::join!(core_accounts, reads);
+            // The gas wallets are read beside them, under the same bound.
+            let gas = self.gas_wallet_rows(
+                self.gas_wallets_for(unique.values().map(|aliases| &configured[&aliases[0]])),
+                budget,
+            );
+            let (core_accounts, reads, gas_wallets) = futures::join!(core_accounts, reads, gas);
             for c in &core_accounts {
                 if c.issues.contains(&crate::reads::hypercore::READ_TIMED_OUT) {
                     stalled.push(c.safe.clone());
@@ -845,6 +851,10 @@ impl Service {
             // the single-Safe `get_portfolio` and `list_known_positions`.
             let mut summary = crate::portfolio::sleeves::summary(&sleeves, &core_accounts);
             summary.extend(crate::reads::hypercore::open_orders_line(&core_accounts));
+            let perp_stops = crate::reads::hypercore::perp_stops(&core_accounts);
+            if !perp_stops.is_empty() {
+                global["perp_stops"] = serde_json::json!(perp_stops);
+            }
             // Name what didn't answer in time; the totals leave it out.
             // `error` carries the code in front ("-32603: ..."), so the
             // sentence is matched at its end.
@@ -897,6 +907,7 @@ impl Service {
                     "safes": docs,
                     "global": global,
                     "core_accounts": core_accounts,
+                    "gas_wallets": gas_wallets,
                 }))
                 .unwrap_or_default(),
             )]));
@@ -912,9 +923,10 @@ impl Service {
         // inside the call's deadline. A re-read cut off by it serves the
         // saved reading with its warning (or fails in plain words when none
         // is saved); a Core read cut off is left out and the total says so.
-        let (doc, core_accounts) = futures::join!(
+        let (doc, core_accounts, gas_wallets) = futures::join!(
             self.portfolio_read_capped(&machine, freshness, &extra, Some(left())),
             self.core_accounts_for(&machine, &cfg, left()),
+            self.gas_wallet_rows(self.gas_wallets_for([&cfg]), left()),
         );
         let doc = doc?;
         let mut encoded = serde_json::to_value(&doc).unwrap_or_default();
@@ -931,6 +943,10 @@ impl Service {
         let mut summary = crate::portfolio::sleeves::summary(&sleeves, &core_accounts);
         if !core_accounts.is_empty() {
             summary.extend(crate::reads::hypercore::open_orders_line(&core_accounts));
+            let perp_stops = crate::reads::hypercore::perp_stops(&core_accounts);
+            if !perp_stops.is_empty() {
+                encoded["perp_stops"] = serde_json::json!(perp_stops);
+            }
             summary.extend(
                 tokio::time::timeout(left(), self.foreign_wallet_caption_for(&cfg))
                     .await
@@ -949,6 +965,7 @@ impl Service {
         if !core_accounts.is_empty() {
             encoded["core_accounts"] = serde_json::json!(core_accounts);
         }
+        encoded["gas_wallets"] = serde_json::json!(gas_wallets);
         if let Some(note) = self.protection_stopped_note() {
             encoded["protection_note"] = serde_json::json!(note);
         }
@@ -1072,7 +1089,7 @@ impl Service {
     /// The Core read for one HyperEVM Safe (empty for every other chain),
     /// through the last-good cache so a busy Hyperliquid never reads as flat.
     /// Held to `limit`; a read cut off is [`crate::reads::hypercore::timed_out`].
-    async fn core_accounts_for(
+    pub(super) async fn core_accounts_for(
         &self,
         machine: &str,
         cfg: &crate::settings::MachineConfig,
@@ -1125,13 +1142,14 @@ impl Service {
         &self,
         Parameters(args): Parameters<GetHistoryArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let fleet = args.machine.as_deref() == Some("*") && args.view.as_deref() == Some("events");
-        let (machine, machine_source) = if fleet {
+        let wildcard = args.machine.as_deref() == Some("*");
+        let fleet = wildcard && args.view.as_deref() == Some("events");
+        let (machine, machine_source) = if wildcard {
             ("*".to_string(), "wildcard")
         } else {
             self.resolve_machine(args.machine)?
         };
-        if !fleet {
+        if !wildcard {
             let _ = self.machine_cfg(&machine)?;
         }
         let now = chrono::Utc::now().timestamp();
@@ -1295,14 +1313,55 @@ impl Service {
             }
         };
 
-        let rows = self
-            .inner
-            .indexer
-            .lock()
-            .unwrap()
-            .snapshots_between(&machine, from, to)
-            .map_err(|e| McpError::internal_error(crate::redact::scrub(&e.to_string()), None))?;
-        let sampled = bucket_last(rows, bucket_s);
+        let internal =
+            |e: eyre::Report| McpError::internal_error(crate::redact::scrub(&e.to_string()), None);
+        // The hourly readings of the last 30 hours, for the change since yesterday.
+        let recent_range = (now - 30 * 3_600, now);
+        if wildcard {
+            let settings = self.settings();
+            let mut seen = std::collections::BTreeSet::new();
+            let (mut wallets, mut recent) = (Vec::new(), Vec::new());
+            for (name, cfg) in &settings.machines {
+                if cfg.safe.is_zero() || !seen.insert((cfg.chain.clone(), cfg.safe)) {
+                    continue;
+                }
+                let (_, parts) = self
+                    .wallet_value_parts(name, cfg, (from, to), bucket_s, true)
+                    .map_err(internal)?;
+                wallets.push(parts);
+                let (_, parts) = self
+                    .wallet_value_parts(name, cfg, recent_range, 3_600, true)
+                    .map_err(internal)?;
+                recent.push(parts);
+            }
+            let summed = value_history::sum_wallets(&wallets, bucket_s);
+            let series: Vec<serde_json::Value> =
+                summed.iter().map(value_history::parts_json).collect();
+            let recent = value_history::sum_wallets(&recent, 3_600);
+            return Ok(CallToolResult::success(vec![Content::text(
+                serde_json::to_string(&serde_json::json!({
+                    "safe": "*",
+                    "safe_source": machine_source,
+                    "scope": "all",
+                    "wallets": wallets.len(),
+                    "currency": "USD",
+                    "resolution": args.resolution.unwrap_or_else(|| "daily".into()),
+                    "from_unix": from,
+                    "to_unix": to,
+                    "points": series.len(),
+                    "series": series,
+                    "since_yesterday": value_history::since_yesterday(&recent, now),
+                }))
+                .unwrap_or_default(),
+            )]));
+        }
+        let cfg = self.machine_cfg(&machine)?;
+        let (sampled, parts) = self
+            .wallet_value_parts(&machine, &cfg, (from, to), bucket_s, false)
+            .map_err(internal)?;
+        let (_, recent) = self
+            .wallet_value_parts(&machine, &cfg, recent_range, 3_600, false)
+            .map_err(internal)?;
         // Say where kept history starts, and where readings are kept
         // one a day only.
         let (history_note, kept_from, one_a_day_before) = {
@@ -1326,7 +1385,19 @@ impl Service {
             )
         };
 
-        let series: Vec<serde_json::Value> = sampled.iter().map(history_point).collect();
+        let series: Vec<serde_json::Value> = sampled
+            .iter()
+            .zip(&parts)
+            .map(|(r, p)| {
+                let mut point = history_point(r);
+                if let (Some(fields), serde_json::Value::Object(extra)) =
+                    (point.as_object_mut(), value_history::parts_json(p))
+                {
+                    fields.extend(extra);
+                }
+                point
+            })
+            .collect();
 
         Ok(CallToolResult::success(vec![Content::text(
             serde_json::to_string(&serde_json::json!({
@@ -1339,6 +1410,7 @@ impl Service {
                 "synced_through_block": synced_through_block,
                 "points": series.len(),
                 "series": series,
+                "since_yesterday": value_history::since_yesterday(&recent, now),
                 "history_starts_unix": kept_from,
                 "history_starts_at": kept_from.and_then(|t| chrono::DateTime::from_timestamp(t, 0)).map(|d| d.to_rfc3339()),
                 "one_reading_a_day_before_unix": one_a_day_before,
@@ -2383,7 +2455,7 @@ impl Service {
     }
 
     #[tool(
-        description = "READ. Every ATTEMPTED operation that has not completed, each with its decoded reason, remediation hint, and a `disposition` saying how to treat it: `notify` (needs a human — money may have moved, or a wanted action did not happen for a fixable reason: reverted, never_broadcast, sim_failed, rpc_unavailable, precondition_missing, refunded), `inform` (the system behaved correctly and nobody need be interrupted: policy_denied — a mandate cap or cadence limit doing its job — review_expired, and still-pending rows), `silent` (completed). READ `disposition` RATHER THAN MATCHING ON STATUS: the taxonomy grows, and a guardrail that held is not an incident — treating every row as an alarm trains the user to ignore this surface. `notify_count` is the number of RETURNED rows that actually warrant raising; if `truncated` is true, page with `cursor` before treating it as the total. Filter with `safe`; bounded by `since` (default 14 days) and `limit` (default and maximum 500). Rows are reconciled against chain state at startup AND periodically while the server runs, so a status can change without a restart — re-read rather than assuming it is final."
+        description = "READ. Every ATTEMPTED operation that has not completed, each with its decoded reason, remediation hint, and a `disposition` saying how to treat it: `notify` (needs a human — money may have moved, or a wanted action did not happen for a fixable reason: reverted, never_broadcast, sim_failed, rpc_unavailable, precondition_missing, refunded), `inform` (the system behaved correctly and nobody need be interrupted: policy_denied — a mandate cap or cadence limit doing its job — review_expired, and still-pending rows), `silent` (completed). READ `disposition` RATHER THAN MATCHING ON STATUS: the taxonomy grows, and a guardrail that held is not an incident — treating every row as an alarm trains the user to ignore this surface. `notify_count` is the number of RETURNED rows that actually warrant raising; if `truncated` is true, page with `cursor` before treating it as the total. Filter with `safe`; bounded by `since` (default 14 days) and `limit` (default and maximum 500). Rows are reconciled against chain state at startup AND periodically while the server runs, so a status can change without a restart — re-read rather than assuming it is final. An attempt from an action call that never reached the chain (failed in simulation, refused, denied, expired or never sent) was answered in that call and is left out; `never_sent_left_out` counts them, and detail=true lists them too."
     )]
     pub(crate) async fn list_incomplete_operations(
         &self,
@@ -2406,11 +2478,18 @@ impl Service {
             args.limit.or(Some(INCOMPLETE_OPS_DEFAULT_LIMIT)),
         )?;
         let OperationsPage {
-            rows: ops,
+            rows: mut ops,
             since,
             limit,
             next_cursor,
         } = page;
+        // An action attempt that never reached the chain was answered in its own call and nothing
+        // can change it, so it leaves this list unless the caller asks for it.
+        let before = ops.len();
+        if args.detail != Some(true) {
+            ops.retain(|o| !crate::reliability::leaves_open_list(o));
+        }
+        let never_sent_left_out = before - ops.len();
         // Each row carries how a reader should treat it. The class spans facts
         // with different semantics (a guardrail that held is not an
         // incident), so a blanket "notify" would train the user to ignore this
@@ -2467,6 +2546,7 @@ impl Service {
                 "limit": limit,
                 "count": ops.len(),
                 "notify_count": notify,
+                "never_sent_left_out": never_sent_left_out,
                 "next_cursor": next_cursor,
                 "truncated": next_cursor.is_some(),
                 "disposition_legend": {
@@ -2492,6 +2572,9 @@ impl Service {
         // Which positions SHOULD be covered: everything the rootfile can act on.
         let libs = self.library_map(&machine)?;
         let expected: Vec<String> = libs[machine.as_str()].position_ids();
+        // Each position's name, so an answer about it needs no second call: its accounting
+        // instruction's description, as get_portfolio shows it.
+        let names = position_names(&libs[machine.as_str()]);
         let chain_id = crate::chain::chain_id_for(&cfg.chain);
         let installed = self.inner.packages.list(&machine).unwrap_or_default();
 
@@ -2653,6 +2736,7 @@ impl Service {
                         });
                         positions.push(serde_json::json!({
                             "position_id": pid,
+                            "name": names.get(pid),
                             "risk_status": sev.as_str(),
                             "risk_score": feed.risk_scores.get(pid).copied().or(p.risk_score),
                             "as_of": p.as_of,
@@ -2696,6 +2780,7 @@ impl Service {
                     None if src.by_design.contains(pid) => {
                         positions.push(serde_json::json!({
                             "position_id": pid,
+                            "name": names.get(pid),
                             // Only a status the curator does serve for it.
                             "risk_status": feed.severities.get(pid).map(|s| s.as_str()),
                             "no_curator_data_by_design": true,
@@ -2712,6 +2797,7 @@ impl Service {
                         ));
                         positions.push(serde_json::json!({
                             "position_id": pid,
+                            "name": names.get(pid),
                             "risk_status": sev.as_str(),
                             "missing_from_feed": true,
                             "absent_for_s": absent_for,
@@ -2851,37 +2937,42 @@ impl Service {
                 })
             });
         drop(guard);
+        // While it waits: when Orbit acts, not to send it again, and the one check after.
+        let wait = super::wait_next::wait_for(&pending);
+        let mut answer = serde_json::json!({
+            "pending_id": pending.id,
+            "safe": pending.machine,
+            // Informed consent: an owner working a queue must be able to
+            // tell a LIVE action from a rehearsal. This field decides which
+            // chain run_confirmed re-simulates and executes against.
+            "target": pending.target,
+            "target_note": if pending.target == "mainnet" {
+                "MAINNET: approving this signs and broadcasts on the live chain with real funds"
+            } else {
+                "dev: approving this executes against a local fork — no live funds move"
+            },
+            "status": pending.status,
+            "mode": pending.mode,
+            "reason": pending.reason,
+            "initiator": pending.initiator,
+            "created_unix": pending.created_unix,
+            "resolve_after": pending.resolve_after,
+            "expires_unix": pending.expires_unix,
+            "summary": serde_json::from_str::<serde_json::Value>(&pending.summary_json)
+                .unwrap_or(serde_json::Value::Null),
+            "lifecycle": lifecycle,
+            "outcome": outcome,
+            "result": pending
+                .result_json
+                .as_deref()
+                .map(|r| serde_json::from_str::<serde_json::Value>(r)
+                    .unwrap_or_else(|_| serde_json::Value::String(r.to_string()))),
+        });
+        if let Some(wait) = wait {
+            answer["wait"] = wait;
+        }
         Ok(CallToolResult::success(vec![Content::text(
-            serde_json::to_string(&serde_json::json!({
-                "pending_id": pending.id,
-                "safe": pending.machine,
-                // Informed consent: an owner working a queue must be able to
-                // tell a LIVE action from a rehearsal. This field decides which
-                // chain run_confirmed re-simulates and executes against.
-                "target": pending.target,
-                "target_note": if pending.target == "mainnet" {
-                    "MAINNET: approving this signs and broadcasts on the live chain with real funds"
-                } else {
-                    "dev: approving this executes against a local fork — no live funds move"
-                },
-                "status": pending.status,
-                "mode": pending.mode,
-                "reason": pending.reason,
-                "initiator": pending.initiator,
-                "created_unix": pending.created_unix,
-                "resolve_after": pending.resolve_after,
-                "expires_unix": pending.expires_unix,
-                "summary": serde_json::from_str::<serde_json::Value>(&pending.summary_json)
-                    .unwrap_or(serde_json::Value::Null),
-                "lifecycle": lifecycle,
-                "outcome": outcome,
-                "result": pending
-                    .result_json
-                    .as_deref()
-                    .map(|r| serde_json::from_str::<serde_json::Value>(r)
-                        .unwrap_or_else(|_| serde_json::Value::String(r.to_string()))),
-            }))
-            .unwrap_or_default(),
+            serde_json::to_string(&answer).unwrap_or_default(),
         )]))
     }
 
@@ -4256,6 +4347,7 @@ mod list_actions_kind_meaning_tests {
                 machine: None,
                 protocol: None,
                 kind: None,
+                detail: None,
             }))
             .await
             .unwrap();
@@ -4390,7 +4482,7 @@ mod rpc_usage_tests {
         );
         let health = body(
             &restarted
-                .health_check(Parameters(crate::tools::EmptyArgs::default()))
+                .health_check(Parameters(crate::tools::HealthCheckArgs::default()))
                 .await
                 .unwrap(),
         );
@@ -4472,6 +4564,26 @@ pub(crate) const WITHDRAW_AMOUNT_UNIT: &str = "The amount is in HyperCore's 8-de
 /// The perp/spot class transfer's amount is raw 6-decimal USDC.
 pub(crate) const CLASS_AMOUNT_UNIT: &str =
     "The amount is in 6-decimal USDC units: \"1000000\" is 1 USDC.";
+
+/// Each position id's name: the description of its accounting instruction (or, without one,
+/// "protocol token" of an action on it), as get_portfolio names its positions.
+fn position_names(lib: &crate::instructions::InstructionLibrary) -> BTreeMap<String, String> {
+    let mut names = BTreeMap::new();
+    for a in lib.iter() {
+        let pid = a.instruction.position_id.to_string();
+        let accounting = a.kind == ActionKind::Accounting;
+        if accounting || !names.contains_key(&pid) {
+            let name = a
+                .instruction
+                .description
+                .clone()
+                .filter(|d| accounting && !d.is_empty())
+                .unwrap_or_else(|| format!("{} {}", a.protocol, a.token));
+            names.insert(pid, name);
+        }
+    }
+    names
+}
 
 /// The unit line `list_actions` adds to a Hyperliquid transfer action.
 pub(crate) fn listed_amount_unit(action: &str) -> Option<&'static str> {

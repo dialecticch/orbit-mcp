@@ -24,6 +24,8 @@ describe('billing unset: no receipts on paid rows',()=>{
     expect(text(v)).not.toContain('Receipt');
     expect(text(v)).not.toContain('Request an invoice');
     await act(async()=>{v.update(view(true));});
+    // The documents sit inside the payment's row, opened in place.
+    await act(async()=>v.root.findAll(n=>n.type==='button'&&n.props.className==='v-rh'&&String(n.parent?.props['data-row']).startsWith('p:'))[0].props.onClick());
     expect(v.root.findAllByProps({'data-payment-docs':true})).toHaveLength(1);
   });
 });

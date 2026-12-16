@@ -1,4 +1,4 @@
-// DIA-3421: where the protection wallet is kept. On this computer by default (owner decision, 11 Dec);
+// Where the protection wallet is kept. On this computer by default;
 // keeping it on another device is an optional choice here in Settings. Once a wallet is set up, either
 // move is confirmed with the owner's wallet: the server refuses the token alone and ownerSign.ts asks.
 import {useState} from 'react';

@@ -97,6 +97,7 @@ fn args(machine: &str, fresh: bool) -> GetPortfolioArgs {
         fresh,
         tokens: None,
         saved_only: false,
+        detail: None,
     }
 }
 

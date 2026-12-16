@@ -2240,6 +2240,17 @@ impl Service {
         if !switch.removals.is_empty() {
             calls.extend(route::removal_calls(&switch.removals).map_err(err)?);
         }
+        // A "without Orbit's signer" choice saved before choices carried a transaction number is
+        // stamped now, before the batch, so the owner executing this registration clears it.
+        if operator.is_some()
+            && let Some(nonce) = self.safe_nonce(&cfg).await
+        {
+            let _guard = crate::settings_consent::DRAFT_LOCK
+                .lock()
+                .map_err(|e| err(e.to_string()))?;
+            crate::perp_markets::stamp_unstamped_decline(&state, cfg.safe, nonce, now_ms)
+                .map_err(err)?;
+        }
         let mut artifact = self
             .signer_route_artifact(
                 &args.safe,

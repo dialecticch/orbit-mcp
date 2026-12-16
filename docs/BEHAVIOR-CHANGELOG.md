@@ -10,11 +10,29 @@ RC30 and then resumed at RC36; rc.31 through rc.35 are described in the release
 notes on their own tags, not here. Read an absence as "look at the tag", never
 as "nothing changed".
 
-## 0.1.16 (2026-12-16)
+## 0.1.17-rc.1 (2026-12-16)
 
-- The stable release. Everything under the 0.1.16-rc.3, rc.2 and rc.1 headings below ships in 0.1.16; read them as one release. The release notes on the v0.1.16 tag describe it for people. Two changes after rc.3:
-- For agents: `install_package` refuses with `code: older_than_installed` (with `installed_version` and `offered_version`) when the catalog offers an older version than the one installed on the Safe, and changes nothing. Pass `allow_older_version: true` only to go back on purpose.
-- For agents: a `positions_changed` refusal on the draft path no longer suggests `accept_changed_existing`, which that path does not take. Its `confirm_with` names `confirm_changed_positions` and the position ids to pass.
+- Tool answers are short by default, with details on request. A queued action says when it runs and what to check afterwards.
+- A missing, stale or expired simulation receipt is recorded on the operation as information, not as something the owner has to handle. Attempts that never reached the chain leave the incomplete-operations list.
+- Once every Safe has finished its first setup, `tools/list` is shorter. `open_tools` lists a group again, and a hidden tool still works when called by name.
+- For agents: `what_changed` reports what changed since the last check.
+- Stops can now be placed while paused. A stop-loss or take-profit only closes a position, like a close, so a pause no longer holds it back. The owner's Hyperliquid stop switch and the check for orders Orbit didn't send still do, and a pause still holds back Orbit's own cancels.
+- For agents: `get_portfolio` lists each open perp in `perp_stops` with `stop`: `protected`, `partly_protected`, `no_stop` or `cant_tell` (`stop_words` says it in words). Only reduce-only stop-losses on the same market count; a take-profit is never a stop. When the orders couldn't be read, it is `cant_tell`. The open-orders sentence now counts stop-losses only.
+- For agents: `prepare_perp_order` takes `stop_loss_price` or `stop_loss_percent` for an order that opens or adds. Orbit places that stop-loss after the order fills, for the whole position on that market, and never changes or removes a stop already there. A market order's `execute_action` waits briefly for the fill and says in `stop_loss` whether the stop is in place; otherwise Orbit places it when the order fills.
+- The protective stop follows the live position: when a position grows or shrinks, Orbit places a new stop at the same trigger for the live size, then cancels the old one.
+- For agents: `get_portfolio` lists the gas wallets (`gas_wallets`: `chain`, `address`, `role` `agent` or `protection`, `native`, `value`). With all wallets it is one list, and a key shared by several Safes appears once. A wallet whose balance can't be read is left out.
+- For agents: `get_history` includes the Hyperliquid Core value. Each point splits into `evm`, `core`, `in_flight` and `partial`; `safe: "*"` sums all wallets, and `since_yesterday` is new. Points recorded before this release have no Core value and are marked `partial`.
+- For agents: `get_perp_permissions` has `max_markets`, the most markets a wallet may select; `save_perp_markets` refuses past it.
+- For agents: interview fields have `must_be_below`, naming the field this one must stay below (the per-transaction and per-day review thresholds under their caps, the first price age under the second). Check a pair before the owner signs.
+- Packages can carry a short summary for the owner. An update that only changes a package's text is not offered as an update.
+- A permission update after setup, such as removing a market, now ends like other owner steps: send the reviewed batch with `propose_reviewed_batch`, which queues it in the Safe app or returns the one-time /sign# link. Hand over the Transaction Builder file only when that answer offers it.
+- On a Safe still in its first setup, a permission change answers `initial_setup_unfinished` before `mandate_required`. A finished setup without a mandate still answers `mandate_required`.
+- A Hyperliquid choice to go "without Orbit's signer" that was saved without a transaction number can now be cleared: registering Orbit's key with `prepare_hyperliquid_signer` clears it.
+- When paused, `execute_action` refuses with the same words as simulate: "Won't go through yet: your agent is paused. Nothing was sent." The error (`execution_paused`) carries `retry: false` and a `next` line for you.
+- Order previews name Hyperliquid's leverage apart from the owner's limit: "Your Hyperliquid account is set to N× on this market; your own limit of M× your trading account's value still applies." Without a known owner limit, only the first part is shown. Orbit checks the owner's limit, not Hyperliquid's setting.
+- A read that went unanswered (a rate limit, a dropped connection, a node error) is asked once more before Orbit refuses, within the same time bound. A revert is never asked again, and nothing that sends is retried.
+- An owner wallet with an EIP-7702 delegation whose signature is wrapped (a smart wallet) is now accepted when the wallet itself confirms the signature on two connections.
+- The owner page shows the last payment and the next one on Billing, the last renewal payment that wasn't taken, whether a newer Orbit release exists, and the token behind each price feed. `owner-serve` always opens the full owner page; when limits wait, the link to sign them is printed after it.
 
 ## 0.1.16-rc.3 (2026-12-15)
 

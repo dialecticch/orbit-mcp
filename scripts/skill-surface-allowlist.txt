@@ -542,3 +542,5 @@ approve_review
 swaps_available
 switch_prepared
 hyperliquid_foreign_orders
+# ── 0.1.17: the field a short answer uses to say what it left out, in the portfolio guide (not a tool) ──
+left_out

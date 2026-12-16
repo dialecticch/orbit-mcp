@@ -92,7 +92,7 @@ fn start_host(dir: &std::path::Path) -> Host {
 }
 
 fn health(host: &mut Host, id: u64) -> serde_json::Value {
-    writeln!(host.stdin, r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"health_check","arguments":{{}}}}}}"#).unwrap();
+    writeln!(host.stdin, r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"health_check","arguments":{{"detail":true}}}}}}"#).unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let v = host

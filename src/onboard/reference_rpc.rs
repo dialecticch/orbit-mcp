@@ -117,17 +117,46 @@ fn connect(url: &str) -> Option<RootProvider> {
     crate::chain::provider_from_endpoints(&[url.to_string()], "reference").ok()
 }
 
-async fn bounded<T>(f: impl std::future::Future<Output = Option<T>>) -> Option<T> {
-    tokio::time::timeout(std::time::Duration::from_secs(REFERENCE_READ_TIMEOUT_S), f)
-        .await
-        .ok()
-        .flatten()
+/// The pause before the one retry of a read that went unanswered.
+pub(crate) const READ_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// A read, asked again once after [`READ_RETRY_PAUSE`] when `unanswered` says the first answer was
+/// none (a rate limit, a dropped connection). Both tries share the one
+/// [`REFERENCE_READ_TIMEOUT_S`] bound, so the slowest case is no slower. Only reads come here:
+/// nothing that sends is ever asked twice.
+async fn read_twice<T, Fut>(
+    mut read: impl FnMut() -> Fut,
+    unanswered: impl Fn(&T) -> bool,
+) -> Option<T>
+where
+    Fut: std::future::Future<Output = T>,
+{
+    tokio::time::timeout(
+        std::time::Duration::from_secs(REFERENCE_READ_TIMEOUT_S),
+        async {
+            let first = read().await;
+            if !unanswered(&first) {
+                return first;
+            }
+            tokio::time::sleep(READ_RETRY_PAUSE).await;
+            read().await
+        },
+    )
+    .await
+    .ok()
+}
+
+async fn bounded<T, Fut>(read: impl FnMut() -> Fut) -> Option<T>
+where
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    read_twice(read, Option::is_none).await.flatten()
 }
 
 /// The settled height to compare at: the endpoint's finalized block, or its
 /// head when it does not serve the finalized tag.
 async fn settled_height(p: &RootProvider) -> Option<u64> {
-    bounded(async {
+    bounded(|| async {
         match p
             .get_block_by_number(alloy::eips::BlockNumberOrTag::Finalized)
             .await
@@ -140,11 +169,11 @@ async fn settled_height(p: &RootProvider) -> Option<u64> {
 }
 
 async fn head(p: &RootProvider) -> Option<u64> {
-    bounded(async { p.get_block_number().await.ok() }).await
+    bounded(|| async { p.get_block_number().await.ok() }).await
 }
 
 async fn block_hash(p: &RootProvider, h: u64) -> Option<B256> {
-    bounded(async {
+    bounded(|| async {
         // Only the block asked for counts; a header for another number is no answer.
         p.get_block_by_number(h.into())
             .await
@@ -186,7 +215,7 @@ async fn raw_call_from(
     if let Some(from) = from {
         tx = tx.from(from);
     }
-    match side(bounded_r(p.call(tx).block(h.into())).await) {
+    match side(bounded_r(|| p.call(tx.clone()).block(h.into())).await) {
         Side::Got(b) => Ok(Some(b)),
         Side::Reverted => Ok(None),
         Side::Network | Side::Refused => Err(NoAnswer),
@@ -194,11 +223,11 @@ async fn raw_call_from(
 }
 
 async fn code_at(p: &RootProvider, who: Address, h: u64) -> Option<Bytes> {
-    bounded(async { p.get_code_at(who).block_id(h.into()).await.ok() }).await
+    bounded(|| async { p.get_code_at(who).block_id(h.into()).await.ok() }).await
 }
 
 async fn owners_at(p: &RootProvider, safe: Address, h: u64) -> Option<(Vec<Address>, u64)> {
-    bounded(async { super::owner_pin::read_at(p, safe, h).await.ok() }).await
+    bounded(|| async { super::owner_pin::read_at(p, safe, h).await.ok() }).await
 }
 
 /// A reference that answered, and the settled height it offered.
@@ -713,7 +742,7 @@ pub async fn spot_check(
     // Both heads at once.
     let (reference, configured_head) = tokio::join!(
         first_reference_url_head(chain),
-        bounded_r(configured.get_block_number())
+        bounded_r(|| configured.get_block_number())
     );
     let Some((reference_url, reference, h)) = reference else {
         return SpotOutcome::Unverifiable;
@@ -751,7 +780,7 @@ async fn spot_check_at(
     let Some(expected) = block_hash(&reference, h).await else {
         return SpotOutcome::Unverifiable;
     };
-    match side(bounded_r(configured.get_block_by_number(h.into())).await) {
+    match side(bounded_r(|| configured.get_block_by_number(h.into())).await) {
         Side::Got(Some(b)) if b.header.number == h && b.header.hash == expected => {}
         Side::Got(Some(_)) => {
             return SpotOutcome::Diverged(format!(
@@ -841,7 +870,7 @@ async fn spot_check_at(
         let codes = futures::future::join_all(owners.iter().map(|&o| async move {
             tokio::join!(
                 client.code_at(o, h),
-                bounded_r(configured.get_code_at(o).block_id(h.into()))
+                bounded_r(|| configured.get_code_at(o).block_id(h.into()))
             )
         }))
         .await;
@@ -889,7 +918,7 @@ async fn configured_side_batch(
     let tx = TransactionRequest::default()
         .to(MULTICALL3)
         .input(batch_calldata(calls).into());
-    match side(bounded_r(configured.call(tx).block(h.into())).await) {
+    match side(bounded_r(|| configured.call(tx.clone()).block(h.into())).await) {
         Side::Network => return None,
         Side::Got(ret) if !ret.is_empty() => {
             if let Some(answers) = batch_answers(&ret, calls.len()) {
@@ -909,7 +938,7 @@ async fn configured_side_batch(
         let tx = TransactionRequest::default()
             .to(*to)
             .input(data.clone().into());
-        async move { side(bounded_r(configured.call(tx).block(h.into())).await) }
+        async move { side(bounded_r(|| configured.call(tx.clone()).block(h.into())).await) }
     }))
     .await;
     if each.iter().any(|s| matches!(s, Side::Network)) {
@@ -936,15 +965,17 @@ enum Side<T> {
 
 type Bounded<T> = Option<alloy::transports::TransportResult<T>>;
 
-async fn bounded_r<T>(
-    f: impl std::future::IntoFuture<Output = alloy::transports::TransportResult<T>>,
-) -> Bounded<T> {
-    tokio::time::timeout(
-        std::time::Duration::from_secs(REFERENCE_READ_TIMEOUT_S),
-        f.into_future(),
+/// Like [`bounded`], keeping the error so [`side`] can classify it. A revert is the call's own
+/// answer and is not asked again; any other error is.
+async fn bounded_r<T, F>(mut read: impl FnMut() -> F) -> Bounded<T>
+where
+    F: std::future::IntoFuture<Output = alloy::transports::TransportResult<T>>,
+{
+    read_twice(
+        || read().into_future(),
+        |r: &alloy::transports::TransportResult<T>| matches!(r, Err(e) if !is_revert_error(e)),
     )
     .await
-    .ok()
 }
 
 fn side<T>(r: Bounded<T>) -> Side<T> {
@@ -1002,13 +1033,13 @@ pub async fn receipt(
     reference: &RootProvider,
     hash: B256,
 ) -> Option<Option<alloy::rpc::types::TransactionReceipt>> {
-    bounded(async { reference.get_transaction_receipt(hash).await.ok() }).await
+    bounded(|| async { reference.get_transaction_receipt(hash).await.ok() }).await
 }
 
 /// Whether `reference` has a receipt for `hash`, bounded like every reference read. `None`
 /// when the read went unanswered: never read as "no receipt".
 pub async fn has_receipt(reference: &RootProvider, hash: B256) -> Option<bool> {
-    bounded(async {
+    bounded(|| async {
         reference
             .get_transaction_receipt(hash)
             .await
@@ -1021,19 +1052,19 @@ pub async fn has_receipt(reference: &RootProvider, hash: B256) -> Option<bool> {
 /// The next nonce `reference` reports for `who` at its head, bounded like every reference
 /// read. `None` when the read went unanswered.
 pub async fn next_nonce(reference: &RootProvider, who: Address) -> Option<u64> {
-    bounded(async { reference.get_transaction_count(who).await.ok() }).await
+    bounded(|| async { reference.get_transaction_count(who).await.ok() }).await
 }
 
 /// The nonce `reference` reports for `who` counting its pending pool, bounded like every
 /// reference read. `None` when the read went unanswered.
 pub async fn pending_nonce(reference: &RootProvider, who: Address) -> Option<u64> {
-    bounded(async { reference.get_transaction_count(who).pending().await.ok() }).await
+    bounded(|| async { reference.get_transaction_count(who).pending().await.ok() }).await
 }
 
 /// Whether `reference` knows the transaction `hash` at all (pending or mined), bounded like
 /// every reference read. `None` when the read went unanswered: never read as "unknown to it".
 pub async fn knows_transaction(reference: &RootProvider, hash: B256) -> Option<bool> {
-    bounded(async {
+    bounded(|| async {
         reference
             .raw_request::<_, Option<serde_json::Value>>("eth_getTransactionByHash".into(), (hash,))
             .await
@@ -1599,7 +1630,7 @@ pub async fn pin_to_reference(
         // hash), unconfirmed.
         let mine =
             || format!("{CANNOT_CONFIRM_FACTS}: your network connection did not return the block");
-        let block = bounded(async {
+        let block = bounded(|| async {
             configured
                 .get_block_by_number(alloy::eips::BlockNumberOrTag::Latest)
                 .await
@@ -3979,7 +4010,7 @@ where
             }
             let (want, got) = tokio::join!(
                 client.call(from, to, &data, h),
-                bounded_r(configured.call(tx).block(h.into()))
+                bounded_r(|| configured.call(tx.clone()).block(h.into()))
             );
             // Only two successful, well-formed,
             // equal answers agree. "Not present" counts only when both sides

@@ -1401,6 +1401,7 @@ fn tool_surface_matches_build() {
         "set_history_retention",
         "set_rpc_usage_mode",
         "verify_setup",
+        "what_changed",
         // The makinaX server's reviewed allowlist (makinax_surface::ALLOW).
         "get_module_state",
         "get_module_events",
@@ -1517,6 +1518,7 @@ fn tool_surface_matches_build() {
         "present_batch_for_signing",
         "submit_batch_signature",
         "record_review_outcome",
+        "open_tools",
         "resolve_operation",
         "cancel_unresolved_send",
         "set_execution_paused",
@@ -2571,7 +2573,7 @@ rootfile = "local:{rootfile}"
         let started = std::time::Instant::now();
         let answer = tokio::time::timeout(
             std::time::Duration::from_secs(90),
-            svc.health_check(Parameters(EmptyArgs {})),
+            svc.health_check(Parameters(crate::tools::HealthCheckArgs::default())),
         )
         .await;
         let took = started.elapsed();
@@ -2643,7 +2645,7 @@ rootfile = "local:{rootfile}"
         let started = std::time::Instant::now();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            svc.health_check(Parameters(EmptyArgs {})),
+            svc.health_check(Parameters(crate::tools::HealthCheckArgs::default())),
         )
         .await
         .expect("health_check must return within its own deadline")
@@ -2693,7 +2695,10 @@ rootfile = "local:{rootfile}"
                 "rpc error sending request for url (https://example.invalid/v2/SECRETKEY123/): timed out",
             )),
         );
-        let res = svc.health_check(Parameters(EmptyArgs {})).await.unwrap();
+        let res = svc
+            .health_check(Parameters(crate::tools::HealthCheckArgs::default()))
+            .await
+            .unwrap();
         let v: serde_json::Value =
             serde_json::from_str(&res.content[0].as_text().unwrap().text).unwrap();
         let beats = v["reliability"]["heartbeats"].as_array().unwrap();
@@ -2753,7 +2758,10 @@ rootfile = "local:{rootfile}"
             }};
         }
 
-        walk!("health_check", svc.health_check(Parameters(EmptyArgs {})));
+        walk!(
+            "health_check",
+            svc.health_check(Parameters(crate::tools::HealthCheckArgs::default()))
+        );
         walk!("list_safes", svc.list_safes(Parameters(EmptyArgs {})));
         walk!("get_context", svc.get_context(Parameters(EmptyArgs {})));
         walk!("refresh_state", svc.refresh_state(Parameters(EmptyArgs {})));
@@ -5399,7 +5407,11 @@ rootfile = "local:{rootfile}"
     async fn health_check_reports_each_feed_without_an_endpoint() {
         let dir = tempfile::tempdir().unwrap();
         let svc = acting_with_usd_yield(dir.path()).await;
-        let v = text_of(&svc.health_check(Parameters(EmptyArgs {})).await.unwrap());
+        let v = text_of(
+            &svc.health_check(Parameters(crate::tools::HealthCheckArgs::default()))
+                .await
+                .unwrap(),
+        );
         let feeds = v["feeds"].as_array().expect("feeds block");
         let row = feeds
             .iter()
@@ -5856,6 +5868,7 @@ rootfile = "local:{rootfile}"
             &svc.get_market_context(Parameters(GetMarketContextArgs {
                 machine: Some("demo".into()),
                 refresh: Some(false),
+                detail: None,
             }))
             .await
             .unwrap(),
@@ -5890,6 +5903,7 @@ rootfile = "local:{rootfile}"
             &svc.get_market_context(Parameters(GetMarketContextArgs {
                 machine: Some("demo".into()),
                 refresh: Some(false),
+                detail: None,
             }))
             .await
             .unwrap(),
@@ -5948,6 +5962,7 @@ rootfile = "local:{rootfile}"
             &svc.get_market_context(Parameters(GetMarketContextArgs {
                 machine: Some("demo".into()),
                 refresh: Some(false),
+                detail: None,
             }))
             .await
             .unwrap(),
@@ -6044,6 +6059,7 @@ rootfile = "local:{rootfile}"
                     &svc.get_market_context(Parameters(GetMarketContextArgs {
                         machine: Some("demo".into()),
                         refresh,
+                        detail: None,
                     }))
                     .await
                     .unwrap(),
@@ -6115,6 +6131,7 @@ rootfile = "local:{rootfile}"
             &svc.get_market_context(Parameters(GetMarketContextArgs {
                 machine: Some("demo".into()),
                 refresh: Some(false),
+                detail: None,
             }))
             .await
             .unwrap(),
@@ -7016,6 +7033,7 @@ default_context = true
             .get_market_context(Parameters(GetMarketContextArgs {
                 machine: Some("demo".into()),
                 refresh: None,
+                detail: None,
             }))
             .await
             .unwrap();
@@ -7090,6 +7108,7 @@ default_context = true
             &svc.get_market_context(Parameters(GetMarketContextArgs {
                 machine: Some("demo".into()),
                 refresh: None,
+                detail: None,
             }))
             .await
             .unwrap(),
@@ -9090,7 +9109,9 @@ default_context = true
     }
 
     #[cfg(feature = "write")]
-    async fn corridor_compose_kit(dir: &std::path::Path) -> (Service, tokio::task::JoinHandle<()>) {
+    pub(crate) async fn corridor_compose_kit(
+        dir: &std::path::Path,
+    ) -> (Service, tokio::task::JoinHandle<()>) {
         const ZERO_ROOT: &str =
             "0x0000000000000000000000000000000000000000000000000000000000000000";
         let (rpc_url, rpc_task) = compose_ready_rpc(ZERO_ROOT).await;
@@ -17677,13 +17698,18 @@ async fn health_bridge_warnings_match_operation_disposition_without_claiming_set
             })
             .unwrap();
     }
-    let health = body(&svc.health_check(Parameters(EmptyArgs {})).await.unwrap());
+    let health = body(
+        &svc.health_check(Parameters(crate::tools::HealthCheckArgs::default()))
+            .await
+            .unwrap(),
+    );
     let operations = body(
         &svc.list_incomplete_operations(Parameters(IncompleteOpsArgs {
             cursor: None,
             machine: None,
             since: None,
             limit: None,
+            detail: None,
         }))
         .await
         .unwrap(),
@@ -17861,6 +17887,7 @@ async fn the_incomplete_ledger_filters_by_safe_and_pages_like_the_full_one() {
         machine: None,
         since: None,
         limit: None,
+        detail: None,
     })
     .await;
     let mut seen = ids(&all);
@@ -17874,6 +17901,7 @@ async fn the_incomplete_ledger_filters_by_safe_and_pages_like_the_full_one() {
         machine: Some("demo".into()),
         since: None,
         limit: None,
+        detail: None,
     })
     .await;
     let mut only_demo = ids(&one);
@@ -17887,6 +17915,7 @@ async fn the_incomplete_ledger_filters_by_safe_and_pages_like_the_full_one() {
         machine: Some("demo".into()),
         since: None,
         limit: Some(1),
+        detail: None,
     })
     .await;
     assert_eq!(ids(&first).len(), 1);
@@ -17897,6 +17926,7 @@ async fn the_incomplete_ledger_filters_by_safe_and_pages_like_the_full_one() {
         machine: Some("demo".into()),
         since: None,
         limit: Some(1),
+        detail: None,
     })
     .await;
     let mut paged = ids(&first);
@@ -17916,11 +17946,102 @@ async fn the_incomplete_ledger_filters_by_safe_and_pages_like_the_full_one() {
             machine: None,
             since: None,
             limit: Some(1),
+            detail: None,
         }))
         .await
         .is_err(),
         "a cursor must not survive a filter change"
     );
+}
+
+/// An action attempt that never reached the chain leaves the open list; one that may have, or that
+/// other work recorded, stays. `detail: true` lists them all.
+#[tokio::test]
+async fn attempts_that_never_reached_the_chain_leave_the_open_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = offline_service(dir.path()).await;
+    let now = chrono::Utc::now().timestamp();
+    for (id, kind, status, tx) in [
+        ("sim", "execute", "sim_failed", None),
+        ("pre", "swap", "precondition_missing", None),
+        ("deny", "execute", "policy_denied", None),
+        ("expired", "execute", "review_expired", None),
+        ("nonce", "bridge", "never_broadcast", None),
+        // May have gone out, or did: stays.
+        ("rpc", "execute", "rpc_unavailable", None),
+        ("rev", "execute", "reverted", Some("0x01")),
+        ("wait", "bridge", "pending", Some("0x02")),
+        // Not from the agent's own action call: stays.
+        (
+            "sweep",
+            "hyperliquid_protective_order",
+            "precondition_missing",
+            None,
+        ),
+    ] {
+        svc.inner
+            .indexer
+            .lock()
+            .unwrap()
+            .record_operation(&crate::indexer::store::OperationRow {
+                id: id.into(),
+                machine: "demo".into(),
+                kind: kind.into(),
+                status: status.into(),
+                reason_code: None,
+                reason: None,
+                remediation: None,
+                tx_hash: tx.map(str::to_owned),
+                detail_json: "{}".into(),
+                created_unix: now - 60,
+                updated_unix: now,
+            })
+            .unwrap();
+    }
+    let svc = &svc;
+    let call = |detail| async move {
+        let r = svc
+            .list_incomplete_operations(Parameters(IncompleteOpsArgs {
+                cursor: None,
+                machine: None,
+                since: None,
+                limit: None,
+                detail,
+            }))
+            .await
+            .unwrap();
+        let rmcp::model::RawContent::Text(t) = &r.content[0].raw else {
+            panic!("text")
+        };
+        serde_json::from_str::<serde_json::Value>(&t.text).unwrap()
+    };
+    let ids = |v: &serde_json::Value| -> Vec<String> {
+        let mut ids: Vec<String> = v["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["id"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        ids
+    };
+    let short = call(None).await;
+    assert_eq!(ids(&short), vec!["rev", "rpc", "sweep", "wait"]);
+    assert_eq!(short["never_sent_left_out"], 5);
+    assert_eq!(short["count"], 4);
+    let full = call(Some(true)).await;
+    assert_eq!(ids(&full).len(), 9);
+    assert_eq!(full["never_sent_left_out"], 0);
+    // The rows themselves are unchanged.
+    let row = svc
+        .inner
+        .indexer
+        .lock()
+        .unwrap()
+        .get_operation("sim")
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, "sim_failed");
 }
 
 /// A Service on Base whose governing package declares a request-then-collect exit on the fixture's position, with a recorded withdrawal and a cached snapshot holding that position. `rpc` is the provider the readiness probe (and any live read) talks to.
@@ -18580,7 +18701,10 @@ async fn health_check_flags_a_missing_fork_backend_per_chain() {
         s.fork.probe = "off".into();
     })
     .await;
-    let res = svc.health_check(Parameters(EmptyArgs {})).await.unwrap();
+    let res = svc
+        .health_check(Parameters(crate::tools::HealthCheckArgs::default()))
+        .await
+        .unwrap();
     let body: serde_json::Value = serde_json::from_str(&tool_text(&res)).unwrap();
     let rows = body["fork_backend"]
         .as_array()
@@ -19357,7 +19481,10 @@ async fn signed_rules_with_an_unworkable_value_load_and_health_check_advises() {
         svc.pipeline().mandates.active_global().is_some(),
         "and govern"
     );
-    let res = svc.health_check(Parameters(EmptyArgs {})).await.unwrap();
+    let res = svc
+        .health_check(Parameters(crate::tools::HealthCheckArgs::default()))
+        .await
+        .unwrap();
     let v: serde_json::Value =
         serde_json::from_str(&res.content[0].as_text().unwrap().text).unwrap();
     let advisories = v["rules_advisories"].as_array().expect("advisories");

@@ -5,10 +5,10 @@ import {act,create,type ReactTestRenderer} from 'react-test-renderer';
 import {describe,expect,it,vi} from 'vitest';
 import type {BillingRead,TimelineEntry} from '../api';
 import type {Plans} from '../contracts/v015';
-import {BASE_USDC,BillingView,ChangePlanView,baseUsdc,paymentLines,renewalOffWords,usdcShortfall,type ChangePlanViewProps} from './BillingPage';
+import {BASE_USDC,BillingView,ChangePlanView,baseUsdc,lastCollectionWords,lastPaidDate,lastPaymentWords,paymentLines,type PaymentLine,renewalOffWords,usdcShortfall,type ChangePlanViewProps} from './BillingPage';
 
 const text=(html:string)=>html.replace(/<[^>]+>/g,' ').replace(/&#x27;/g,"'").replace(/\s+/g,' ');
-const billing:BillingRead={plan:'Pro',state:'current',state_words:'Paid',next_payment_due:'2026-11-26T00:00:00Z',
+const billing:BillingRead={plan:'Pro',state:'current',state_words:'Paid and active',next_payment_due:'2026-11-26T00:00:00Z',
  auto_renew:{on:true,words:'On: your agent pays up to 200 USDC when it’s due.'},status_line:null,notices:[]};
 const lapsed:BillingRead={...billing,state:'ended',state_words:'Ended',next_payment_due:'2026-11-03T00:00:00Z',auto_renew:{on:false,words:'Off: you approve each renewal.'},status_line:'Your paid plan has ended. Renew to get paid access back.'};
 const tiers:Plans['tiers']=[
@@ -79,7 +79,7 @@ describe('Billing',()=>{
   const onRenewal=vi.fn();
   const p={billing,plans:plans('current'),payments:{lines:[],failed:false,onRetry:()=>{}},onChangePlan:()=>{},onRenew:()=>{},onRenewal};
   const t=text(renderToStaticMarkup(<BillingView {...p}/>));
-  for(const w of ['Current plan','200 USDC every 30 days','Next payment due','26 November 2026','Your Base wallet, in USDC','Renew automatically','it needs your signature'])expect(t).toContain(w);
+  for(const w of ['Change plan','200 USDC every 30 days','Next payment','26 November 2026','Your Base wallet, in USDC','Renew automatically','it needs your signature'])expect(t).toContain(w);
   // One date: the end of the period paid for. No later date and no second row.
   expect(t).not.toContain('Plan stays on until');expect(t).not.toContain('28 November 2026');
   let view!:ReactTestRenderer;
@@ -98,7 +98,7 @@ describe('Billing',()=>{
   await act(async()=>view.root.findAllByType('button').find(b=>b.children.join('')==='Renew Pro')!.props.onClick());
   expect(onRenew).toHaveBeenCalledWith('pro');
  });
- it('payments are Activity’s payment rows; a missing amount shows as a dash',()=>{
+ it('payments are Activity’s payment rows; a missing amount is left out, never a dash',()=>{
   const T=1_793_000_000;
   const entries:TimelineEntry[]=[
    {id:'p1',time:T,category:'payment',title:'Paid for Pro',line:'Payment',network:'base',technical:{tier:'pro',state:'active',amount:'200.00',token_symbol:'USDC',payer_safe:'base-safe'}},
@@ -108,7 +108,7 @@ describe('Billing',()=>{
   const lines=paymentLines(entries,[{safe:'base-safe',chain:'base',chainId:8453,address:'0x'+'1'.repeat(40)}]);
   expect(lines.map(l=>[l.what,l.from,l.amount,l.status?.words])).toEqual([['Paid for Pro','Your Base wallet','200 USDC','Paid'],['Paid for Basic','Your Base wallet',null,'Confirming']]);
   const t=text(renderToStaticMarkup(<BillingView billing={billing} payments={{lines,failed:false,onRetry:()=>{}}} onChangePlan={()=>{}} onRenew={()=>{}} onRenewal={()=>{}}/>));
-  expect(t).toContain('200 USDC');expect(t).toContain('—');
+  expect(t).toContain('200 USDC');expect(t).toContain('Paid for Basic');expect(t).not.toContain('—');
  });
 });
 
@@ -234,8 +234,74 @@ describe('renewal off says when the plan ends',()=>{
   expect(renewalOffWords('Pro',null)).toBeNull();
   expect(renewalOffWords('Pro','2026-11-26T00:00:00Z')).toBe('Renewal is off. Pro ends on 26 November 2026.');
  });
- it('with renewal on, the current plan says when the next payment is due',()=>{
+ it('with renewal on, the current plan says the next payment is the plan end date',()=>{
   const t=text(renderToStaticMarkup(<ChangePlanView {...props({plans:{available:false}})}/>));
-  expect(t).toContain('Paid · next payment due 26 November 2026');
+  expect(t).toContain('Paid and active · next payment 26 November 2026');expect(t).not.toContain('payment due');
+ });
+});
+
+describe('Last renewal payment (last_collection)',()=>{
+ const view=(lc:BillingRead['last_collection'])=>renderToStaticMarkup(<BillingView billing={{...billing,last_collection:lc}} plans={null} payments={{lines:[],failed:false,onRetry:()=>{}}} onChangePlan={()=>{}} onRenew={()=>{}} onRenewal={()=>{}}/>);
+ it('a short balance shows the balance, the amount and that nothing was taken',()=>{
+  const t=text(view({at:'2026-12-15T08:00:00Z',outcome:'balance_insufficient',amount:'9.00',balance:'4.10'}));
+  expect(t).toContain('Last payment');
+  expect(t).toContain('Your Pro payment didn’t go through. Your Base wallet holds 4.10 USDC, and Pro costs 9.00 USDC.');
+  expect(t).toContain('Nothing was taken.');
+ });
+ it('a failed or refused payment never says nothing was taken',()=>{
+  for(const outcome of ['failed','refused','something_new']){
+   const w=lastCollectionWords({at:null,outcome,amount:'9.00',balance:null});
+   expect(w).not.toBeNull();
+   expect(w).not.toContain('Nothing was taken');
+  }
+  expect(lastCollectionWords({outcome:'refused'})).toBe('Your Pro payment didn’t go through.');
+  expect(lastCollectionWords({outcome:'not_due'})).toBeNull();
+  expect(lastCollectionWords({outcome:'balance_insufficient',amount:null,balance:null})).toBe('Your Base wallet didn’t hold enough USDC, so nothing was taken.');
+ });
+ it('values from Orbit render as text',()=>{
+  const html=view({at:{x:1},outcome:'balance_insufficient',amount:'<b>9</b>',balance:'<img src=x>'});
+  expect(html).not.toContain('<b>9</b>');
+  expect(html).not.toContain('<img');
+  expect(html).toContain('&lt;b&gt;9&lt;/b&gt;');
+ });
+ it('without a payment taken, Last payment says so; a renewal not due yet adds nothing',()=>{
+  for(const lc of [null,undefined,{outcome:'not_due'}]){
+   const t=text(view(lc));
+   expect(t).toMatch(/Last payment\s*No payment yet/);
+   expect(t).not.toContain('not taken yet');expect(t).not.toContain('didn’t go through');
+  }
+ });
+ const line=(id:string,date:string,pill:'done'|'failed'):PaymentLine=>({id,date,what:'Pro plan',from:'Your Base wallet',amount:'200 USDC',status:{pill,words:pill==='done'?'Paid':'Not collected'}});
+ const withLines=(lines:PaymentLine[]|null,lc:BillingRead['last_collection']=null)=>text(renderToStaticMarkup(<BillingView billing={{...billing,last_collection:lc}} plans={null} payments={{lines,failed:false,onRetry:()=>{}}} onChangePlan={()=>{}} onRenew={()=>{}} onRenewal={()=>{}}/>));
+ it('Last payment is the date of the newest payment taken, and Next payment the plan end date',()=>{
+  const t=withLines([line('b','15 December 2026','failed'),line('a','27 October 2026','done')],{outcome:'failed'});
+  expect(t).toContain('Last payment');expect(t).toContain('27 October 2026');expect(t).not.toContain('No payment yet');
+  expect(t).toContain('Your Pro payment didn’t go through.');
+  expect(t).toMatch(/Next payment\s*26 November 2026/);
+  expect(lastPaidDate([line('b','1 December 2026','failed')])).toBeNull();
+ });
+ it('Last payment shows the amount taken with its date',()=>{
+  expect(withLines([line('a','27 October 2026','done')])).toMatch(/Last payment\s*27 October 2026 · 200 USDC/);
+  expect(lastPaymentWords([{...line('a','27 October 2026','done'),amount:null}],null)).toBe('27 October 2026');
+ });
+ it('a payment older than the listed rows still shows, from the curator’s date; never “No payment yet”',()=>{
+  const t=text(renderToStaticMarkup(<BillingView billing={{...billing,last_payment_at:'2026-06-02T10:00:00Z'}} plans={null} payments={{lines:[line('b','1 December 2026','failed')],failed:false,onRetry:()=>{}}} onChangePlan={()=>{}} onRenew={()=>{}} onRenewal={()=>{}}/>));
+  expect(t).toMatch(/Last payment\s*2 June 2026/);expect(t).not.toContain('No payment yet');
+ });
+ it('a Paid row without a date is skipped, not read as no payment',()=>{
+  const rows=[line('c','','done'),line('a','27 October 2026','done')];
+  expect(lastPaidDate(rows)).toBe('27 October 2026');
+  expect(lastPaymentWords(rows,null)).toBe('27 October 2026 · 200 USDC');
+  expect(lastPaymentWords([line('c','','done')],'2026-10-27T08:00:00Z')).toBe('27 October 2026');
+  expect(lastPaymentWords([line('c','','done')],null)).toBeNull();
+ });
+ it('when the payments read fails, Last payment still shows the curator’s date',()=>{
+  const t=text(renderToStaticMarkup(<BillingView billing={{...billing,last_payment_at:'2026-06-02T10:00:00Z'}} plans={null} payments={{lines:null,failed:true,onRetry:()=>{}}} onChangePlan={()=>{}} onRenew={()=>{}} onRenewal={()=>{}}/>));
+  expect(t).toMatch(/Last payment\s*2 June 2026/);expect(t).not.toContain('No payment yet');
+  expect(t).toContain('We couldn’t read your payments just now.');
+ });
+ it('no Last payment row while payments are still being read, or on a plan that isn’t paid',()=>{
+  expect(withLines(null)).not.toContain('Last payment');
+  expect(text(renderToStaticMarkup(<BillingView billing={{...billing,state:'granted'}} plans={null} payments={{lines:[],failed:false,onRetry:()=>{}}} onChangePlan={()=>{}} onRenew={()=>{}} onRenewal={()=>{}}/>))).not.toContain('Last payment');
  });
 });

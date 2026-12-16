@@ -1,3 +1,4 @@
+import {callOrbit} from '../transport';
 import {useEffect,useRef,useState,type ReactNode} from 'react';
 import type {AccessCodeAnswer,AccessCodeRequest,AccessCodeStatus,OnboardingStatus,TermsStatus} from '../api';
 import {TermsWords} from '../termsWords';
@@ -26,7 +27,7 @@ export function AccessCodeGate({chain,token,children,source}:{chain:string;token
  useEffect(()=>{if(answered||needed===null)return;const t=setTimeout(()=>setRound(n=>n+1),ACCESS_RECHECK_MS);return()=>clearTimeout(t);},[answered,needed,round]);
  useEffect(()=>{
   const controller=new AbortController();
-  fetch('/api/console/get_onboarding_status',{method:'POST',signal:controller.signal,headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify(statusArgs(chain,undefined,source))})
+  callOrbit('/api/console/get_onboarding_status',{method:'POST',signal:controller.signal,headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify(statusArgs(chain,undefined,source))})
    .then(r=>r.ok?r.json() as Promise<OnboardingStatus>:null)
    .then(body=>{if(controller.signal.aborted)return;if(body?.access_code)setAnswered(true);
     const ask=body?.access_code?.needed===true||body?.terms?.needed===true;
@@ -66,7 +67,7 @@ export function TermsOnFirstScreen({token,terms,onAccepted,children}:{token:stri
   setBusy(true);setMessage(null);
   try{
    const request:AccessCodeRequest={code:'',terms:{terms_version:terms.terms_version,text_hash:terms.text_hash}};
-   const response=await fetch('/api/owner/access-code',{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify(request)});
+   const response=await callOrbit('/api/owner/access-code',{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify(request)});
    const answer=await response.json() as AccessCodeAnswer;
    if(answer.state==='accepted'){onAccepted();return;}
    setMessage(answer.message||'Orbit couldn’t save that. Try again.');
@@ -104,7 +105,7 @@ export function AccessCodeStep({token,onAccepted,terms,codeNeeded=true,refused,o
  useEffect(()=>{setUnavailable(refused??null);},[refused]);
  const withTerms=!!terms?.needed;
  const post=async(request:AccessCodeRequest)=>{
-  const response=await fetch('/api/owner/access-code',{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify(request)});
+  const response=await callOrbit('/api/owner/access-code',{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify(request)});
   return await response.json() as AccessCodeAnswer;
  };
  // A refusal Orbit remembered is asked again once per opening of this screen (never in a loop), without anything typed.

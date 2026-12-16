@@ -7,9 +7,11 @@ use crate::error::{Error, Result};
 
 mod absence;
 mod attempts;
+mod core_points;
 mod policy_reservations;
 pub use absence::AbsenceRow;
 pub use attempts::AttemptRow;
+pub use core_points::CorePoint;
 pub use policy_reservations::Hold;
 #[cfg(test)]
 mod policy_reservations_tests;
@@ -3178,6 +3180,14 @@ CREATE TABLE IF NOT EXISTS snapshots (
 );
 
 CREATE INDEX IF NOT EXISTS idx_snapshots_machine_ts ON snapshots(machine, ts_unix);
+
+CREATE TABLE IF NOT EXISTS core_points (
+    machine         TEXT NOT NULL,
+    ts_unix         INTEGER NOT NULL,
+    usd             TEXT,
+    partial         INTEGER NOT NULL,
+    PRIMARY KEY (machine, ts_unix)
+);
 
 CREATE TABLE IF NOT EXISTS executions (
     idempotency_key     TEXT PRIMARY KEY,

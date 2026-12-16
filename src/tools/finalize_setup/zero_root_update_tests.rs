@@ -489,15 +489,43 @@ async fn status_never_claims_setup_complete_from_an_unreadable_binding() {
 /// same way the agent does: prepared through compose, not refused as "added through setup".
 /// The draft is basic-ops as a permission change.
 async fn page_prepares_first_permissions(enabled: bool) -> McpError {
+    page_prepares(true, true, enabled).await
+}
+
+/// The owner page prepares basic-ops as a permission change on a Safe with a
+/// zero live root, before or after its first setup. Without a mandate the
+/// package is made one that needs it.
+async fn page_prepares(mandate: bool, finished: bool, enabled: bool) -> McpError {
     // Checkout files refuse a symlinked state path (macOS's /var).
     let dir = tempfile::Builder::new()
         .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
         .unwrap();
-    let (svc, rpc_task) =
-        crate::tools::tests::package_tools::paid_compose_service(dir.path()).await;
+    let (svc, rpc_task) = if mandate {
+        crate::tools::tests::package_tools::paid_compose_service(dir.path()).await
+    } else {
+        let kit = crate::tools::tests::package_tools::corridor_compose_kit(dir.path()).await;
+        // Without its declared directions basic-ops is an undeclared venue,
+        // which needs a mandate.
+        let path = dir.path().join("catalog.json");
+        let mut catalog: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for p in catalog["packages"].as_array_mut().unwrap() {
+            if p["package_id"] == crate::onboard::corridor::BASIC_OPS {
+                p.as_object_mut().unwrap().remove("directions");
+                crate::packages::test_support::sign_manifest(
+                    p,
+                    crate::packages::test_support::VECTORS_KEY,
+                );
+            }
+        }
+        std::fs::write(&path, catalog.to_string()).unwrap();
+        kit
+    };
     let state = svc.settings().state_dir();
     let cfg = svc.machine_cfg("demo").unwrap();
-    setup_finished(&state, cfg.safe);
+    if finished {
+        setup_finished(&state, cfg.safe);
+    }
     let proxy = module_enabled(&svc, enabled).await;
     install_basic_ops(&svc).await;
     crate::setup::cooldowns::save(&state, 1, 120).unwrap();
@@ -564,6 +592,22 @@ async fn a_safe_still_in_first_setup_keeps_the_refusal() {
         "first_selection_through_setup",
         "a module not enabled is not an update from zero"
     );
+}
+
+/// On a Safe still in its first setup, Pending changes names the unfinished
+/// setup before the missing mandate: the mandate comes later in that setup.
+#[tokio::test]
+async fn a_new_safe_names_the_unfinished_setup_before_the_mandate() {
+    let e = page_prepares(false, false, false).await;
+    assert_eq!(e.data.unwrap()["code"], "initial_setup_unfinished");
+}
+
+/// A Safe whose setup finished with no permissions makes an update from
+/// zero, so a missing mandate is the answer there.
+#[tokio::test]
+async fn a_finished_setup_without_a_mandate_is_asked_for_one() {
+    let e = page_prepares(false, true, true).await;
+    assert_eq!(e.data.unwrap()["code"], "mandate_required");
 }
 
 /// The setup that replaces a superseded one is bound at the same Safe nonce, so approving it

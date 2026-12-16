@@ -21,7 +21,7 @@ function PositionRow({position,actions,reason}:{position:unknown;actions:unknown
  return <div className="package-position">
   <strong>{name}</strong>
   <div className="package-action-list" aria-label="Available package actions">{actions.length?actions.map((raw,index)=>{const action=record(raw),label=text(action.label)??text(action.name)??'Action unavailable';return <span className="package-action" key={text(action.name)??index} title={label}>{index>0&&<span aria-hidden="true"> · </span>}{packageActionLabel(label)}</span>;}):<span className="small muted">{reason??'No static actions declared.'}</span>}</div>
-  <button className="package-position-expand" aria-label={`${open?'Collapse':'Expand'} ${name}`} aria-expanded={open} aria-controls={id} onClick={()=>setOpen(!open)}>{open?'−':'+'}</button>
+  <button className="package-position-expand" aria-label={`${open?'Collapse':'Expand'} ${name}`} aria-expanded={open} aria-controls={id} onClick={()=>setOpen(!open)}>{open?'-':'+'}</button>
   {open&&<div id={id} className="package-position-expanded"><PackageEvidence value={positionEvidence}/><h4>Available actions</h4><ol className="package-evidence-list">{actionEvidence.map((raw,i)=>{const action=record(raw),{label,...details}=action;return <li key={i}><strong>{text(label)?.replace(/_/g,' ').replace(/^./,c=>c.toUpperCase())??text(action.name)??'Action'}</strong><PackageEvidence value={details}/></li>;})}</ol></div>}
  </div>;
 }

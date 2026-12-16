@@ -32,24 +32,25 @@ let view:ReactTestRenderer|undefined;
 afterEach(async()=>{await act(async()=>view?.unmount());view=undefined;vi.resetAllMocks();});
 
 describe('Overview lead sentence',()=>{
- it('running, paused, things that need you, a read that failed, not set up',()=>{
-  expect(leadSentence({agent:'running',needs:0,failed:false})).toEqual(['Your agent is running.','Nothing needs you.']);
-  expect(leadSentence({agent:'running',needs:1,failed:false})[1]).toBe('One thing needs you.');
-  expect(leadSentence({agent:'running',needs:4,failed:false})[1]).toBe('4 things need you.');
-  // Not read yet: say nothing about needs rather than a false all-clear.
-  expect(leadSentence({agent:'running',needs:null,failed:false})).toEqual(['Your agent is running.','']);
-  expect(leadSentence({agent:'paused',needs:null,failed:false})[1]).toBe('It won’t open or add to positions until you resume it.');
-  expect(leadSentence({agent:'paused',needs:0,failed:false})).toEqual(['Your agent is paused.','It won’t open or add to positions until you resume it.']);
-  expect(leadSentence({agent:'running',needs:2,failed:true})).toEqual(['Orbit couldn’t read your wallets just now.','Your agent keeps to your rules either way.']);
-  expect(leadSentence({agent:'unknown',needs:0,failed:false})[0]).toBe('Orbit couldn’t check your agent just now.');
-  expect(leadSentence({agent:null,needs:0,failed:false,notSetUp:true})[0]).toBe('Let’s finish setting up your agent.');
+ it('the heading answers what needs you, or why Orbit can’t say',()=>{
+  expect(leadSentence({agent:'running',needs:0})).toEqual(['Nothing needs you.','']);
+  expect(leadSentence({agent:'running',needs:1})[0]).toBe('One thing needs you.');
+  expect(leadSentence({agent:'running',needs:4})[0]).toBe('4 things need you.');
+  // Not read yet: never a false all-clear.
+  expect(leadSentence({agent:'running',needs:null})[0]).toBe('Checking your agent…');
+  expect(leadSentence({agent:'paused',needs:0})).toEqual(['Your agent is paused.','It won’t open or add to positions until you resume it.']);
+  expect(leadSentence({agent:'paused',needs:2})[1]).toBe('It won’t open or add to positions until you resume it. 2 things need you.');
+  expect(leadSentence({agent:'running',needs:2,staleAt:'09:12 today'})).toEqual(['Orbit couldn’t read your wallets just now.','What you see is from 09:12 today, and something may be waiting for you. Orbit keeps trying.']);
+  expect(leadSentence({agent:null,needs:null,down:true})).toEqual(['Orbit isn’t answering just now.','Nothing was changed. This page keeps trying.']);
+  expect(leadSentence({agent:'running',needs:0,empty:true})[0]).toBe('Add money to get started.');
+  expect(leadSentence({agent:null,needs:0,notSetUp:true})).toEqual(['Let’s finish setting up your agent.','A few steps, then it can start.']);
  });
 });
 
 describe('Overview lead while needs are being read',()=>{
  it('never says Nothing needs you before Orbit has answered',()=>{
   const html=renderToStaticMarkup(<HomeView {...props({needs:{server:null,page:[],failed:false}})}/>);
-  expect(html).toContain('Your agent is running.');expect(html).not.toContain('Nothing needs you');
+  expect(html).toContain('Checking your agent…');expect(html).not.toContain('Nothing needs you');
   expect(renderToStaticMarkup(<HomeView {...props()}/>)).toContain('Nothing needs you.');
  });
 });
@@ -69,14 +70,14 @@ describe('Overview portfolio card',()=>{
   expect(s.byType.map(p=>[p.key,p.label,p.color])).toEqual([['tokens','Tokens','var(--c1)'],['earning','Earning','var(--c4)']]);
   expect(s.byNetwork.map(p=>[p.label,p.color])).toEqual([['Base','var(--g1)'],['Ethereum','var(--g2)']]);
   const html=renderToStaticMarkup(<HomeView {...props()}/>);
-  expect(html).toContain('By type');expect(html).toContain('By network');expect(html).toContain('Tokens');expect(html).toContain('Earning');
+  expect(html).toContain('Total value');expect(html).toContain('View portfolio');
  });
- it('one Safe chosen: only By type, and the total is that Safe’s',()=>{
+ it('one wallet chosen: the total is that wallet’s',()=>{
   const d=two(),scope={safe:'mainnet-safe',chain:'mainnet',chainId:1,address:'0x'+'2'.repeat(40)};
   const s=portfolioSummary(scopeDoc(d,scope));
   expect(s.total).toBe(10n**18n);
   const html=renderToStaticMarkup(<HomeView {...props({oneSafe:true,portfolio:{value:s,failed:false,retry:vi.fn()}})}/>);
-  expect(html).toContain('By type');expect(html).not.toContain('By network');expect(html).toContain('$1.00');
+  expect(html).toContain('$1.00');
  });
  it('the total matches Home’s headline, partial or not',()=>{
   for(const d of [two(),doc([safe({}),{safe:'eth-safe',error:'rpc down'}])]){
@@ -121,10 +122,10 @@ describe('Overview portfolio card',()=>{
   expect(sinceYesterday([{series:[{ts:iso(now-1_200),nav:'1'}]}],now)).toBeNull();
   expect(sinceYesterday([],now)).toBeNull();
   const shown=renderToStaticMarkup(<HomeView {...props({since:61240n*10n**16n})}/>);
-  expect(shown).toContain('+$612.40 since yesterday');expect(shown).toContain('Deposits, withdrawals and moves between networks count too');
+  expect(shown).toContain('<b>+$612.40</b> since yesterday');expect(shown).toContain('Deposits, withdrawals and moves between networks count too');
   expect(renderToStaticMarkup(<HomeView {...props({since:null})}/>)).not.toContain('since yesterday');
  });
- it('protection off is a red pill that opens the same action; a loan says what is owned and owed',async()=>{
+ it('protection off is a quiet line that opens the same action; a loan says what is owned and owed',async()=>{
   const p=props({protection:'off',onProtection:vi.fn()});
   await act(async()=>{view=create(<HomeView {...p}/>);});
   const pill=view!.root.findByProps({'data-protection':'off'});
@@ -132,7 +133,7 @@ describe('Overview portfolio card',()=>{
   await act(async()=>pill.props.onClick());
   expect(p.onProtection).toHaveBeenCalledTimes(1);
   const s=portfolioSummary(two());
-  expect(renderToStaticMarkup(<PortfolioSummaryView summary={s} sub="x"/>)).toContain('You own $99.24 and owe $21.00.');
+  expect(renderToStaticMarkup(<PortfolioSummaryView summary={s} sub="x"/>)).toContain('You own $99.24 and owe <span class="v-neg">$21.00</span>.');
  });
  it('top holdings: the five largest, symbol and network, never the small balances line',()=>{
   const rows=topHoldingRows(portfolioSummary(two()));
@@ -146,7 +147,7 @@ describe('the on-chain pause card on Overview (review N3)',()=>{
  it('sits right under Needs you and above the portfolio',()=>{
   const need:NeedItem={id:'onchain:base-safe',kind:'signature',title:'Approve the lift on Base',since:T};
   const html=renderToStaticMarkup(<HomeView {...props({needs:{server:[need],page:[],failed:false},onchain:<section data-onchain-card="">On-chain pause</section>})}/>);
-  const needs=html.indexOf('Approve the lift on Base'),card=html.indexOf('data-onchain-card'),portfolio=html.indexOf('Portfolio value');
+  const needs=html.indexOf('Approve the lift on Base'),card=html.indexOf('data-onchain-card'),portfolio=html.indexOf('Total value');
   expect(needs).toBeGreaterThan(-1);expect(card).toBeGreaterThan(needs);expect(portfolio).toBeGreaterThan(card);
  });
 });
@@ -202,20 +203,22 @@ describe('Activity',()=>{
   // For one Safe, an unmatched change on that Safe's network stays.
   expect(entriesFor([unmatched],{safe:'mainnet-safe',chain:'mainnet',chainId:1,address:'0x'}).map(e=>e.id)).toEqual([unmatched.id]);
  });
- it('groups by day, and a row opens the details drawer with the explorer link',async()=>{
+ it('groups by day, and a row opens its details in place with the explorer link; a waiting one is on top with Review',async()=>{
   const onReview=vi.fn();
   const rows=[entry('execution:a','done',{title:'Swapped 1,500 USDC',technical:{transaction:'https://basescan.org/tx/0x1',requested_by:'agent',safe:'base-safe'}}),entry('execution:w','waiting',{title:'Swap 300 USDC',review_id:'r',line:'Waiting for you · above your review line'})];
   await act(async()=>{view=create(<ActivityView entries={rows} complete failed={false} filter="all" onFilter={vi.fn()} onRetry={vi.fn()} onReview={onReview} onClear={async()=>{}} names={{rows:[{name:'base-safe',display_name:null,chain:'base'}]}}/>);});
-  expect(JSON.stringify(view!.toJSON())).toContain('Today');
-  await act(async()=>view!.root.findAllByType('button').find(b=>text(b)==='Swapped 1,500 USDC')!.props.onClick());
-  const dialog=view!.root.findByProps({role:'dialog'});
-  const body=text(dialog);
-  for(const t of ['Swapped 1,500 USDC','When','Base wallet','Done by','Your agent','View on block explorer'])expect(body).toContain(t);
-  expect(dialog.findAllByType('a').map(a=>a.props.href)).toContain('https://basescan.org/tx/0x1');
-  await act(async()=>dialog.findAllByType('button').find(b=>text(b)==='Close')!.props.onClick());
-  expect(view!.root.findAllByProps({role:'dialog'})).toHaveLength(0);
-  await act(async()=>view!.root.findAllByType('button').find(b=>text(b)==='Swap 300 USDC')!.props.onClick());
-  await act(async()=>view!.root.findByProps({role:'dialog'}).findAllByType('button').find(b=>text(b)==='Review')!.props.onClick());
+  const page=JSON.stringify(view!.toJSON());
+  expect(page).toContain('Today');expect(page.indexOf('Waiting for you')).toBeLessThan(page.indexOf('Swapped 1,500 USDC'));
+  const open=(id:string)=>act(async()=>view!.root.findAll(n=>n.type==='button'&&n.props.className==='v-rh'&&n.parent?.props['data-row']===id)[0].props.onClick());
+  await open('execution:a');
+  const details=view!.root.findByProps({'data-activity-details':true});
+  const body=text(details);
+  for(const t of ['Wallet','Base wallet','Done by','Your agent','View on block explorer'])expect(body).toContain(t);
+  expect(details.findAllByType('a').map(a=>a.props.href)).toContain('https://basescan.org/tx/0x1');
+  await open('execution:a');
+  expect(view!.root.findAllByProps({'data-activity-details':true})).toHaveLength(0);
+  await open('execution:w');
+  await act(async()=>view!.root.findByProps({'data-activity-details':true}).findAllByType('button').find(b=>text(b)==='Review')!.props.onClick());
   expect(onReview).toHaveBeenCalledTimes(1);
  });
  it('offers Show earlier and says a failed read plainly',()=>{
@@ -232,10 +235,10 @@ describe('Portfolio',()=>{
   expect(s.missing).toEqual([{short:'Ethereum',label:'Ethereum wallet'}]);
   const page=renderToStaticMarkup(<PortfolioSummaryView summary={s} sub="x"/>);
   expect(page).toContain('Your Ethereum wallet couldn’t be read just now, so it’s left out of the total.');
-  expect(page).toMatch(/≈ \$77\.24 · without Ethereum</);
+  expect(page).toContain('<span class="drawn-glyph" data-glyph="approx">≈</span> $77.24');
   const home=renderToStaticMarkup(<HomeView {...props({portfolio:{value:s,failed:false,retry:vi.fn()}})}/>);
   expect(home).toContain('Your Ethereum wallet couldn’t be read just now, so it’s left out of the total.');
-  expect(home).toContain('≈ $77.24');expect(home).toContain(' · without Ethereum');
+  expect(home).toContain('<span class="drawn-glyph" data-glyph="approx">≈</span> $77.24');
   expect(home).not.toContain('Some of your wallets');expect(page).not.toContain('Some of your wallets');
   // The owner's own name for a Safe, and an unreadable Hyperliquid account, are named too.
   expect(portfolioSummary(d,[{name:'eth-safe',display_name:'Savings',chain:'mainnet'}]).missing).toEqual([{short:'Savings',label:'Savings wallet'}]);
@@ -244,19 +247,19 @@ describe('Portfolio',()=>{
   expect(c.missing).toEqual([{short:'Hyperliquid',label:'Hyperliquid account'}]);
   expect(renderToStaticMarkup(<PortfolioSummaryView summary={c} sub="x"/>)).toContain('Your Hyperliquid account couldn’t be read just now, so it’s left out of the total.');
  });
- it('a table grouped by type, one row per network for tokens, the loan as indented lines',()=>{
+ it('one line per asset, with where it is, the loan with its two sides',()=>{
   const html=renderToStaticMarkup(<PortfolioSummaryView summary={portfolioSummary(two())} sub="Everything across your 2 Safes."/>);
-  for(const t of ['Total value','$78.24','Asset','Network','Amount','Value','Share','Tokens · Held as they are, one row per network','Earning · Lent out, in a vault or a pool','Leveraged ETH','Collateral · cbETH','Borrowed · USDC'])expect(html).toContain(t);
-  expect((html.match(/data-holding="[^"]*" data-kind="tokens"/g)??[]).length).toBe(5);
+  for(const t of ['Total value','$78.24','What you hold','Holdings','Largest holding','By type','By network','Asset','Protocol','Position','Network','Value','Share','Leveraged ETH','Collateral $40 · Borrowed -$21','In your wallet','In 2 places'])expect(html).toContain(t);
+  // USDC on two networks is one line that opens to each place.
+  expect(html.match(/<b>USDC<\/b>/g)?.length).toBe(1);
+  expect(html).not.toContain('class="b-key"');
  });
- it('an empty type is hidden, never $0; a Safe that couldn’t be read is said, never shown as empty',()=>{
+ it('a wallet that couldn’t be read is said, never shown as empty or $0',()=>{
   const one=portfolioSummary(doc([safe({nav:{amount:'19.13',currency:'USD',decimals:6},idle_balances:[]})]));
   expect(one.groups.map(g=>g.label)).toEqual(['Earning']);
-  const html=renderToStaticMarkup(<PortfolioSummaryView summary={one} sub="x"/>);
-  expect(html).not.toContain('>Tokens');expect(html).not.toContain('Trading');
   const bad=portfolioSummary({safes:[{safe:'base-safe',error:'rpc down'}],global:{warnings:[]}} as unknown as GlobalPortfolioSnapshot);
   const badHtml=renderToStaticMarkup(<PortfolioSummaryView summary={bad} sub="x"/>);
-  expect(bad.unreadable).toBe(true);expect(badHtml).toContain('Your wallet couldn’t be read just now, so it’s left out of the total.');expect(badHtml).toContain('Not available');expect(badHtml).not.toContain('Nothing here yet');
+  expect(bad.unreadable).toBe(true);expect(badHtml).toContain('Your wallet couldn’t be read just now, so it’s left out of the total.');expect(badHtml).toContain('Not available');expect(badHtml).not.toContain('Nothing here yet');expect(badHtml).not.toContain('$0');
  });
  it('a small balance counts in the totals and shows as one Small balances line',()=>{
   const s=safe({});
@@ -271,7 +274,7 @@ describe('Portfolio',()=>{
   const sum=portfolioSummary(doc([s]));
   expect(sum.moving).toEqual({count:1,value:1500n*10n**18n});
   expect(sum.groups.flatMap(g=>g.rows).some(r=>/Bridge/.test(r.name))).toBe(false);
-  expect(renderToStaticMarkup(<PortfolioSummaryView summary={sum} sub="x"/>)).toContain('$1,500 is moving between networks.');
+  expect(renderToStaticMarkup(<PortfolioSummaryView summary={sum} doc={doc([s])} sub="x"/>)).toContain('On its way to Ethereum');
  });
  it('the Hyperliquid account shows its open positions as profit or loss lines',()=>{
   const now=Date.now(),fresh={observed_at_ms:now-60_000,source_time_ms:null,freshness:'fresh'};
@@ -284,14 +287,14 @@ describe('Portfolio',()=>{
   const trading=sum.groups.find(g=>g.kind==='trading')!;
   expect(trading.rows[0].name).toBe('Hyperliquid account');expect(trading.rows[0].network).toBe('Hyperliquid');
   const html=renderToStaticMarkup(<PortfolioSummaryView summary={sum} sub="x"/>);
-  expect(html).toContain('ETH-PERP · Short');expect(html).toContain('Loss ');expect(html).toContain('−$55.00');
+  expect(html).toContain('Hyperliquid account');expect(html).toContain('ETH · Short · Loss -$55.00');
  });
 });
 
 // E2E D6 (overnight): "Nothing needs you." sat above "Approve spending" while setup was unfinished. The lead follows the
 // setup card: while it shows, the lead says setup isn't finished.
 it('never says nothing needs you while setup is unfinished',()=>{
-  const [lead,rest]=leadSentence({agent:'running',needs:0,failed:false,setupUnfinished:true});
+  const [lead,rest]=leadSentence({agent:'running',needs:0,setupUnfinished:true});
   expect(lead).toBe('Let’s finish setting up your agent.');
   expect(rest).not.toContain('Nothing needs you');
 });

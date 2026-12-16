@@ -20,26 +20,26 @@ export function AdvancedPaste({
 
   return (
     <details className="advanced" open={open} onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}>
-      <summary>Advanced: paste a signature (hardware / air-gapped / CLI)</summary>
+      <summary>Approve with another wallet</summary>
       <p className="muted small">
-        Sign this exact message with your tool of choice (EIP-191 personal_sign), then paste the 65-byte hex.
+        Sign the message below with your wallet, then paste the signature here.
       </p>
       <pre className="raw">{message}</pre>
       <label htmlFor={`${id}-signature`}>Signature</label>
       <input
         id={`${id}-signature`}
         className="mono"
-        placeholder="0x… (65 bytes)"
+        placeholder="0x…"
         value={sig}
         onChange={(e) => setSig(e.target.value.trim())}
       />
-      <label htmlFor={`${id}-signer`}>Contract owner address (optional)</label>
-      <p id={`${id}-help`} className="muted small">Only when your approval key is a contract wallet (EIP-1271). Leave blank when signing with a normal wallet.</p>
+      <label htmlFor={`${id}-signer`}>Approval key address (optional)</label>
+      <p id={`${id}-help`} className="muted small">Only needed if your approval key is itself a smart wallet. Leave it empty otherwise.</p>
       <input
         id={`${id}-signer`}
         aria-describedby={`${id}-help`}
         className="mono"
-        placeholder="0x… contract owner"
+        placeholder="0x…"
         value={signer}
         onChange={(e) => setSigner(e.target.value.trim())}
       />
@@ -47,7 +47,7 @@ export function AdvancedPaste({
         disabled={busy || !sig}
         onClick={() => onSubmit(sig, signer || undefined)}
       >
-        Submit pasted signature
+        Approve
       </button>
     </details>
   );

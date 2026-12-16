@@ -22,7 +22,7 @@
 .v15 .v-step-n { width: 28px; height: 28px; border-radius: 50%; flex: none; display: grid; place-items: center; font-size: 13px; font-weight: 500; border: 1.5px solid var(--v-line-strong); color: var(--v-text-2); }
 .v15 .v-step-n svg { width: 15px; height: 15px; }
 .v15 .v-step.now { border-color: var(--v-text); box-shadow: 0 0 0 1px var(--v-text); }
-.v15 .v-step.now .v-step-n { border-color: var(--v-red); color: var(--v-red-text); }
+.v15 .v-step.now .v-step-n { border-color: var(--v-ink); color: var(--v-ink); box-shadow: inset 0 0 0 1.5px var(--v-ink); }
 .v15 .v-step.done .v-step-n { background: var(--v-text); border-color: var(--v-text); color: var(--v-canvas); }
 .v15 .v-step.done h2 { color: var(--v-text-2); }
 .v15 .v-tag { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 6px; background: var(--v-sunken); font-size: 12px; color: var(--v-text-2); white-space: nowrap; flex: none; }

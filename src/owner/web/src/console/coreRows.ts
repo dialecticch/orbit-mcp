@@ -70,7 +70,7 @@ export function agoText(ms:number|null|undefined,now=Date.now()):string{
 }
 /** A venue in plain words, as the chat answer names it. */
 export const venueWords=(v:CoreVenueAccount)=>v.venue?`the ${v.venue} venue`:`venue ${v.dex}`;
-const signedQuantity=(size:string,coin:string)=>{const shown=humanQuantity(size.replace(/^-/,''));return shown===null?null:`${size.startsWith('-')?'−':''}${shown} ${coin}`;};
+const signedQuantity=(size:string,coin:string)=>{const shown=humanQuantity(size.replace(/^-/,''));return shown===null?null:`${size.startsWith('-')?'-':''}${shown} ${coin}`;};
 
 /** Core holdings as portfolio rows. Backend flags decide what counts; nothing is re-derived here. */
 export function coreAccountModels(scope:ManagedCore,now=Date.now()):CoreAccountModel[] {

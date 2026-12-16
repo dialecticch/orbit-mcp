@@ -11,6 +11,19 @@ export const GET_HELP_STEPS='Tell your agent:';
 export const GET_HELP_OR='Or, on the computer where Orbit runs, run this in Terminal:';
 export const GET_HELP_CHECK='Before you send it, look at its list of contents. It shows every file and what was left out. Your keys, passphrases and this page’s sign-in are never included.';
 
+/** The steps, for the "Get help" row on Settings. */
+export function GetHelpBody() {
+ const [copied,setCopied]=useState(false);
+ return <>
+  <p>{GET_HELP_SUB}</p>
+  <p>{GET_HELP_STEPS} “{GET_HELP_ASK}”</p>
+  <p>{GET_HELP_OR}</p>
+  <p className="v-cmd"><code data-support-command>{SUPPORT_COMMAND}</code>
+   <button type="button" className="v-icon-btn sm" aria-label={copied?'Command copied':'Copy command'} title={copied?'Copied':'Copy command'}
+    onClick={()=>navigator.clipboard?.writeText(SUPPORT_COMMAND).then(()=>setCopied(true),()=>setCopied(false))}><Icon name={copied?'check':'copy'}/></button></p>
+  <p>{GET_HELP_CHECK}</p>
+ </>;
+}
 export function GetHelp() {
  const [copied,setCopied]=useState(false);
  return <Card as="section" aria-labelledby="set-help" data-settings-item="get-help">

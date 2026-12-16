@@ -43,6 +43,10 @@ export interface World {
   expired?: boolean;
   /** One Safe's portfolio read fails (partial portfolio). */
   failSafe?: string;
+  /** Sample: this Safe's read failed, its last good value is counted (`read.status: "stale"`). */
+  staleSafe?: string;
+  /** No value history yet (this Orbit doesn't send the total's history): the chart and "since yesterday" stay hidden. */
+  noHistory?: boolean;
   /**
    * v0.1.5 pending changes (contracts.ts, B5-B7, B11): the agent's mandate proposal and the
    * sample Base + HyperEVM checkout drafts; `proposed` = the Base batch is in the Safe app.
@@ -161,6 +165,8 @@ export function buildScenarios(): World[] {
   const fresh = { ...base("new", "Brand-new install · no Safe yet"), safes: [], plan: "free" as Plan, onboarding: "new" as Onboarding, actionsToday: 0, books: [], activity: [] };
 
   const partial = { ...base("partial", "One network not answering"), failSafe: "hyperevm-safe" };
+  const stale = { ...base("stale", "One network stale · last value counted"), staleSafe: "hyperevm-safe" };
+  const noHistory = { ...base("no-history", "No value history yet"), noHistory: true };
   const paused = { ...base("paused", "Agent paused by you"), agent: "paused" as const, actionsToday: 0 };
   const slow = { ...base("slow", "Slow loading (3 s per call)"), delayMs: 3000 };
   const errors = { ...base("errors", "Errors · reads fail"), failReads: true };
@@ -221,5 +227,5 @@ export function buildScenarios(): World[] {
     { ...healthy, id: "rc4-basic-code", label: "rc.4 · Basic from an access code", plan: "free" as Plan, grantedBasic: true },
     { ...healthy, id: "rc4-basic-code-lapsed-pro", label: "rc.4 · Pro ended, Basic from an access code", plan: "free" as Plan, grantedBasic: true, lapsedPro: true },
   ];
-  return [healthy, needsYou, signing, lapsed, mid, fresh, paused, partial, slow, errors, expired, networkPaused, settling, transfers, backend014, ...setup, ...addnet, ...rc5];
+  return [healthy, needsYou, signing, lapsed, mid, fresh, paused, partial, stale, noHistory, slow, errors, expired, networkPaused, settling, transfers, backend014, ...setup, ...addnet, ...rc5];
 }

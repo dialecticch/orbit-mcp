@@ -6,6 +6,7 @@ import { RainbowKitProvider, darkTheme } from "@rainbow-me/rainbowkit";
 import "@rainbow-me/rainbowkit/styles.css";
 import "./styles.css";
 import "./quiet.css";
+import "./flow-v2.css";
 import { consoleCall, getConfig, getPending, TOKEN, type Pending, type NetworkCapability } from "./api";
 import { forgetReadsOnEveryWrite } from "./sharedReads";
 import { installOwnerSign } from "./ownerSign";

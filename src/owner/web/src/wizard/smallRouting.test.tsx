@@ -25,9 +25,9 @@ describe('a connection error clears itself once Orbit reads the network again',(
  });
 });
 // A setup opened without a wallet adopts the single deployed Safe, not only the recorded setup target.
-// A quiet way back to Overview from setup once a wallet exists.
+// A quiet way back to Overview from setup once setup is finished, never in the middle of it.
 describe('App routing',()=>{
  const app=src('../App.tsx');
  it('adopts the single deployed Safe',()=>{expect(app).toContain("['setup_target','single_deployed'].includes(status?.batch_prerequisites?.machine_source??'')");});
- it('offers Back to Overview when a wallet exists',()=>{expect(app).toContain('>Back to Overview</button>');expect(app).toMatch(/!adding&&scopes\.length>0&&/);});
+ it('offers Back to Overview only once setup is finished',()=>{expect(app).toContain('>Back to Overview</button>');expect(app).toMatch(/!adding&&setupDone&&\(scopes\.length>0\|\|!!readError\)&&/);expect(app).not.toMatch(/!adding&&\(scopes\.length>0/);});
 });

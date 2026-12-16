@@ -12,7 +12,7 @@ const networks:NetworkCapability[]=[
 ];
 const address='0x'+'2'.repeat(40);
 
-async function open(search:string){
+async function open(search:string,finished=false){
  const loc={pathname:'/owner',search,hash:''};
  vi.stubGlobal('location',loc);vi.stubGlobal('window',new EventTarget());
  const changeUrl=(_s:unknown,_t:string,url:string)=>{loc.search=new URL(url,'http://localhost').search;};
@@ -20,7 +20,7 @@ async function open(search:string){
  vi.mocked(consoleCall).mockImplementation(async name=>{
   // The workspace read fails, as with the module still waiting in the owner batch.
   if(name==='list_safes')throw new Error('no code at module');
-  if(name==='get_onboarding_status')return {initial_setup:false,initial_chain:'base',initial_corridor:true,onboarding_surface:'wizard',batch_prerequisites:{machine:'base-safe',machine_source:'setup_target',chain:'base',safe_address:address,execution_confirmed:false,local_root_active:false},quick_setup:{}};
+  if(name==='get_onboarding_status')return {initial_setup:false,initial_chain:'base',initial_corridor:true,onboarding_surface:'wizard',batch_prerequisites:{machine:'base-safe',machine_source:'setup_target',chain:'base',safe_address:address,execution_confirmed:finished,local_root_active:finished},quick_setup:{}};
   throw new Error('Unexpected '+name);
  });
  await act(async()=>{view=create(<App pending={null} pollErr={null} wcConfigured={false} onBusy={vi.fn()} initialTab="wizard" onboardingChain="base" presets={{unavailable:'test'}} networks={networks}/>);});
@@ -38,4 +38,19 @@ it('other pages still say the workspace could not be read, and offer setup',asyn
  const html=await open('?nav_v=1&nav_page=home');
  expect(html).toContain('"data-context-recovery":"error"');
  expect(html).toContain('Go to setup');
+});
+
+// A finished wallet whose workspace read fails: setup can't help, so Overview doesn't send the person there, and the
+// setup page says what failed (the workspace, not the network) with a way back.
+it('with setup finished, a failed workspace read offers no Go to setup',async()=>{
+ const html=await open('?nav_v=1&nav_page=home',true);
+ expect(html).toContain('"data-context-recovery":"error"');
+ expect(html).not.toContain('Go to setup');
+});
+it('with setup finished, the setup page says the workspace could not be read and offers Back to Overview',async()=>{
+ const html=await open('?tab=setup',true);
+ expect(html).not.toContain('"data-stop":"adapter"');
+ expect(html).toContain('Your workspace could not be read.');
+ expect(html).toContain('Back to Overview');
+ expect(html).not.toContain('Could not check');
 });

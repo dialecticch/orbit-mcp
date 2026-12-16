@@ -1,3 +1,4 @@
+import {callOrbit} from '../transport';
 import {chainName} from '../console/ChainIcon';
 // The endpoint's answer: turns a transport into one of seven outcomes.
 //
@@ -123,7 +124,7 @@ export async function fetchRail(chain: string, token: string, signal?: AbortSign
   let res: Response;
   let body: string;
   try {
-    res = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal });
+    res = await callOrbit(url, { headers: { Authorization: `Bearer ${token}` }, signal });
     body = await res.text();
   } catch (e) {
     // Nothing answered; only the reader can start Orbit.
@@ -213,7 +214,7 @@ export async function recordRpcProfile(
 ): Promise<void> {
   const body: Record<string, unknown> = { kind: profile.kind, chain };
   if (profile.url) body.url = profile.url;
-  const res = await fetch("/api/console/record_rpc_profile", {
+  const res = await callOrbit("/api/console/record_rpc_profile", {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -238,7 +239,7 @@ export async function recordInputs(
   inputs: RecordableInputs,
   token: string,
 ): Promise<void> {
-  const res = await fetch("/api/console/record_quick_setup_inputs", {
+  const res = await callOrbit("/api/console/record_quick_setup_inputs", {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
     body: JSON.stringify(recordBody(chain, inputs)),
@@ -403,7 +404,7 @@ export function connectionStillDown(code: string | null | undefined, status: obj
 }
 
 export async function runSetup(chain: string, token: string, revisions: { gas_top_up_revision?: string; erc20_allowlist_revision?: string; perp_market_revision?: string; owner_started?: boolean } = {}): Promise<SetupReport> {
-  const res = await fetch("/api/console/run_quick_setup", {
+  const res = await callOrbit("/api/console/run_quick_setup", {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
     body: JSON.stringify({ chain, ...revisions }),

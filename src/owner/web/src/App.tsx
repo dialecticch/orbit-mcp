@@ -39,6 +39,7 @@ import {useOwnerNavigation,type Navigate} from './console/ownerNavigationHost';
 import {scopeForSafe,routeReadKey,readNavigationCatalog,exactReviewedStatus,addChainContextArgs,exactAddChainContext,resolveScopeOnly} from './console/ownerShellModel';
 import type {PackageRow} from './console/PackagesPanel';
 import type {AddChainContext,OwnerShellAdapters} from './console/ownerShellAdapters';
+import {Glyph} from './components/Glyph';
 const NO_NETWORKS:NetworkCapability[]=[];
 interface Reads {key:string;revision:number;safes:ManagedSafe[];catalog?:PackageRow[];batchMatched?:boolean;proposal?:Proposal;checkout?:CheckoutReview;context:AddChainContext|null;error?:string}
 // Each setup failure has its own sentence. A link this Orbit rejects (401/403) can't be fixed by
@@ -150,6 +151,17 @@ export function App({pending,pollErr,wcConfigured,onBusy,initialTab,onboardingCh
    setSetupError(rejectedLink(e)?LINK_TROUBLE:READ_TROUBLE);});
   return()=>{alive=false;};
  },[key,route.page,setupScope,setupChain,setupRefresh,nav.readRevision]);
+ // With the workspace read failed, setup is offered only while the setup itself is unfinished (the wallet's module can
+ // still be waiting in the owner batch, which is what makes that read fail). A finished wallet gets no Go to setup: setup
+ // can't help it, and Orbit refuses setup steps that don't name the wallet the page can't read.
+ const [setupOpen,setSetupOpen]=useState(false);
+ useEffect(()=>{
+  setSetupOpen(false);
+  if(!readError||route.page==='setup')return;
+  let alive=true;
+  consoleCall<OnboardingStatus>('get_onboarding_status',{},{fresh:true}).then(v=>{if(alive)setSetupOpen(!setupLocallyActive(v.batch_prerequisites));},()=>{});
+  return()=>{alive=false;};
+ },[!!readError,route.page]); // eslint-disable-line react-hooks/exhaustive-deps
  // A failed workspace read is read again by itself, so the screen recovers without a click.
  useEffect(()=>{if(!readError)return;const t=setInterval(()=>nav.retry(),WORKSPACE_RETRY_MS);return()=>clearInterval(t);},[readError]); // eslint-disable-line react-hooks/exhaustive-deps
  const currentReads=reads?.key===key&&reads.revision===nav.readRevision?reads:null;
@@ -255,9 +267,11 @@ export function App({pending,pollErr,wcConfigured,onBusy,initialTab,onboardingCh
  // Setup never waits on the workspace reads: before the owner batch runs, the wallet's module
  // isn't deployed yet and those reads can fail, while setup is the one place the owner can reach the approval.
  // Only adding a chain needs them (its saved source and destination context).
- const setupStandsAlone=route.page==='setup'&&route.journey?.kind!=='add-chain'&&!route.review;
+ const setupDone=setupLocallyActive(status?.batch_prerequisites);
+ // A finished setup whose workspace read failed: the setup page says what failed (the workspace), not "Could not check".
+ const setupStandsAlone=route.page==='setup'&&route.journey?.kind!=='add-chain'&&!route.review&&!(readError&&setupDone);
  // The one fitting wallet is being picked; no question flashes up meanwhile.
- if(soleNext)return <OwnerShell route={route} navigate={nav.navigate} agentHidden><div className="op-shell"><section className="wz-stop wz-working" data-stop="reading"><p className="wz-small wz-muted" role="status">Checking your setup…</p></section></div></OwnerShell>;
+ if(soleNext)return <OwnerShell route={route} navigate={nav.navigate} agentHidden><div className="op-shell"><section className="wz-stop wz-working" data-stop="reading"><h2 className="wz-h" role="status">Checking your setup…</h2></section></div></OwnerShell>;
  if(issues.length||((readError||!currentReads)&&!setupStandsAlone)){
   // This screen can't vouch for the agent's state, so its header shows no badge that could disagree.
   return <OwnerShell route={route} navigate={nav.navigate} agentHidden><div className="op-shell"><section aria-live="polite" data-context-recovery={issues.length?'issues':readError?'error':'reading'}><h2 className="wz-h">{issues.length?(issues.some(i=>i.code==='destination_selection_required')?(adding?'Which wallet are you adding this network to?':'Which wallet did you mean?'):adding?'This link is out of date.':'Which wallet did you mean?'):readError?'Your workspace could not be read.':'Reading your workspace…'}</h2>
@@ -266,7 +280,8 @@ export function App({pending,pollErr,wcConfigured,onBusy,initialTab,onboardingCh
    {issues.some(i=>i.code==='destination_selection_required')&&route.journey&&<div className="actions">{scopes.filter(s=>s.chain===route.journey?.destination?.chain).map(scope=><div className="wz-wallet-choice" key={scope.safe}><button className="wz-primary" onClick={()=>navigate({...route,scope,journey:{...route.journey!,destination:{chain:scope.chain,chainId:scope.chainId,scope}}})}>{`Your ${chainName(scope.chain).replace(/ mainnet$/,'')} wallet`}</button><Address value={scope.address} chain={scope.chain}/></div>)}</div>}
    {!!issues.length&&!issues.some(i=>i.code==='destination_selection_required')&&<button className="wz-primary" onClick={()=>nav.navigate({page:'settings'})}>Open Settings</button>}
    {readError&&<button className="wz-primary" onClick={nav.retry}>Check again</button>}
-   {readError&&<button className="wz-ghost" onClick={()=>navigate({page:'setup'})}>Go to setup</button>}
+   {readError&&setupOpen&&route.page!=='setup'&&<button className="wz-ghost" onClick={()=>navigate({page:'setup'})}>Go to setup</button>}
+   {readError&&route.page==='setup'&&<button className="wz-ghost" onClick={()=>navigate({page:'home'})}>Back to Overview</button>}
 
   </section></div></OwnerShell>;
  }
@@ -290,10 +305,10 @@ export function App({pending,pollErr,wcConfigured,onBusy,initialTab,onboardingCh
  const termsOnFirst=!adding&&termsOnly&&!status?.access_code?.masked;
  const codeNeeded=!adding&&(status?.access_code?.needed===true||(termsOnly&&!!status?.access_code?.masked));
  const workspaceUnlocked=status?.initial_corridor===false||setupLocallyActive(status?.batch_prerequisites);
- return <div className="wrap quiet-setup"><header className="quiet-top"><strong className="orbit-wordmark">ORBIT</strong><span>{adding?'Add a network':choosing?'Setup':setupChain?chainName(setupChain):'Setup'}</span>{/* Adding a network keeps one quiet way back to Settings; first setup has none. */}{/* A quiet way back to Overview once a wallet exists. */}{!adding&&scopes.length>0&&<button className="wz-text-link quiet-top-back" onClick={()=>leaveSetup({page:'home',...(route.scope?{scope:route.scope}:{})})}>Back to Overview</button>}{adding&&<button className="wz-text-link quiet-top-back" onClick={()=>leaveSetup(route.returnTo??{page:'settings',...(route.journey?.kind==='add-chain'?{scope:route.journey.source}:route.scope?{scope:route.scope}:{})})}>Back to Settings</button>}</header>
+ return <div className="wrap quiet-setup setup-v2"><header className="quiet-top"><strong className="orbit-wordmark">ORBIT</strong><span>{adding?'Add a network':choosing?'Setup':setupChain?chainName(setupChain):'Setup'}</span>{/* Adding a network keeps one quiet way back to Settings; first setup has none. */}{/* A quiet way back to Overview once a wallet exists. */}{!adding&&setupDone&&(scopes.length>0||!!readError)&&<button className="wz-text-link quiet-top-back" onClick={()=>leaveSetup({page:'home',...(route.scope?{scope:route.scope}:{})})}>Back to Overview</button>}{adding&&<button className="wz-text-link quiet-top-back" onClick={()=>leaveSetup(route.returnTo??{page:'settings',...(route.journey?.kind==='add-chain'?{scope:route.journey.source}:route.scope?{scope:route.scope}:{})})}>Back to Settings</button>}</header>
   {adding&&route.journey?.kind==='add-chain'&&route.journey.destination&&!route.journey.destination.scope&&<p className="wz-small setup-other-network"><button className="wz-text-link" onClick={()=>{if(route.journey?.kind!=='add-chain'||!route.journey.destination)return;void consoleCall('set_aside_add_chain',{source_safe:route.journey.source.safe,expected_source_safe:route.journey.source.address,expected_source_chain_id:route.journey.source.chainId,chain:route.journey.destination.chain}).then(()=>setSetAsideFailed(false),()=>setSetAsideFailed(true)).finally(()=>navigate(chooseAnotherNetwork(route)));}}>Add a different network</button></p>}
   {route.returnTo&&!adding&&<button className="wz-ghost" onClick={()=>leaveSetup(route.returnTo!)}>Return to setup</button>}
-  {leaving&&<section className="wz-stop" data-stop="leave-setup" role="alertdialog" aria-label="Leave setup"><p className="wz-lede">Setup keeps running in the background; you can come back from Settings → Wallets → Add a network.</p><div className="wz-actions"><button className="wz-primary" onClick={()=>{const to=leaving;setLeaving(null);navigate(to);}}>Leave</button><button className="wz-ghost" onClick={()=>setLeaving(null)}>Stay</button></div></section>}
+  {leaving&&<section className="wz-stop" data-stop="leave-setup" role="alertdialog" aria-label="Leave setup"><p className="wz-lede">Setup keeps running in the background; you can come back from Settings <Glyph c="→"/> Wallets <Glyph c="→"/> Add a network.</p><div className="wz-actions"><button className="wz-primary" onClick={()=>{const to=leaving;setLeaving(null);navigate(to);}}>Leave</button><button className="wz-ghost" onClick={()=>setLeaving(null)}>Stay</button></div></section>}
   {setupError?.kind==='source'?<section className="wz-stop" data-stop="choose-source"><h2 className="wz-h">{setupError.sentence}</h2>
    {/* The wallets on other networks; the one picked becomes this network's source, as Add a network does. */}
    <div className="wz-actions">{scopes.filter(s=>s.chain!==setupChain).map(scope=><div className="wz-wallet-choice" key={scope.safe}><button className="wz-ghost" onClick={()=>{const network=networks.find(n=>n.chain===setupChain);if(!network)return;setSetupError(null);navigate({page:'setup',section:'progress',journey:{kind:'add-chain',source:scope,destination:{chain:network.chain,chainId:network.chain_id},returnTo:'manage_networks'},returnTo:settingsRoute('owners-networks',scope)});}}>{`Your ${chainName(scope.chain).replace(/ mainnet$/,'')} wallet`}</button><Address value={scope.address} chain={scope.chain}/></div>)}</div>

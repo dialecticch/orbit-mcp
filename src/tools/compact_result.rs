@@ -1,6 +1,6 @@
 //! What an agent is billed for, again on every later turn.
 //!
-//! Two lossless cuts on the MCP wire only (the owner console and Orbit's own
+//! Cuts on the MCP wire only (the owner console and Orbit's own
 //! internal calls read the full, unchanged answers):
 //!
 //! - **Compact JSON.** A tool answer that is JSON is sent without
@@ -12,6 +12,9 @@
 //!   receipts, the first-sitting questions) are left out by default; every
 //!   other field, including all that can still change, is kept.
 //!   `detail: true` returns the full picture, unchanged.
+//! - **Short answers for the four largest reads** (`get_portfolio`,
+//!   `get_market_context`, `list_actions`, `health_check`), see
+//!   [`super::short_answer`]; `detail: true` returns the full answer.
 use rmcp::model::{CallToolResult, RawContent};
 use serde_json::{Map, Value, json};
 
@@ -118,6 +121,18 @@ pub(crate) fn on_wire(
                 && let Some(brief) = onboarding_brief(&full)
             {
                 t.text = brief.to_string();
+            }
+        }
+    }
+    // The four largest reads answer short unless `detail` (see `short_answer`).
+    if super::short_answer::SHORT_TOOLS.contains(&tool) && !detail && result.is_error != Some(true)
+    {
+        for content in result.content.iter_mut() {
+            if let RawContent::Text(t) = &mut content.raw
+                && let Ok(full) = serde_json::from_str::<Value>(&t.text)
+                && let Some(short) = super::short_answer::shorten(tool, args, &full)
+            {
+                t.text = short.to_string();
             }
         }
     }

@@ -8,6 +8,9 @@ mod approve_review_fork_tests;
 mod bridge_refresh;
 /// The one-tool server that comes up when config cannot be loaded. Present in both build variants.
 pub mod diagnostic;
+pub(crate) mod gas_wallets;
+#[cfg(test)]
+mod gas_wallets_tests;
 #[cfg(feature = "write")]
 pub(crate) mod guardian_location;
 #[cfg(all(test, feature = "write"))]
@@ -54,6 +57,7 @@ mod config_watch_tests;
 #[cfg(test)]
 mod conngate_tests;
 mod cooldown_tools;
+mod core_history;
 #[cfg(feature = "write")]
 mod core_hype_tools;
 #[cfg(feature = "write")]
@@ -69,6 +73,9 @@ mod funded_reading_tests;
 #[cfg(feature = "write")]
 pub(crate) mod funding_plan_tools;
 mod gas_health;
+/// The protection status read names a stopped watchdog by this sentence.
+#[cfg(feature = "write")]
+pub(crate) use gas_health::{PROTECTION_NOT_CHECKED, WATCHDOG_STOPPED};
 #[cfg(feature = "write")]
 pub(crate) mod gas_route_tools;
 mod gas_tools;
@@ -95,6 +102,8 @@ mod owner_change;
 #[cfg(feature = "write")]
 mod owner_console_reads;
 #[cfg(feature = "write")]
+mod owner_recipients;
+#[cfg(feature = "write")]
 mod owner_rules;
 mod owner_tools;
 #[cfg(feature = "write")]
@@ -109,6 +118,8 @@ mod past_activity_stuck_tests;
 mod perp_market_data;
 #[cfg(feature = "write")]
 pub(crate) mod perp_order;
+#[cfg(feature = "write")]
+pub(crate) mod perp_stops;
 pub(crate) mod perp_tools;
 #[cfg(feature = "write")]
 mod plan_move_tools;
@@ -119,11 +130,18 @@ mod protection_tools;
 #[cfg(feature = "write")]
 mod protective_orders;
 #[cfg(feature = "write")]
+pub(crate) use protective_orders::{registry_read as protective_registry_read, resting_order_ids};
+#[cfg(feature = "write")]
 mod queue_route;
 mod read_tools;
 #[cfg(feature = "write")]
 pub(crate) mod setup_approval_tools;
+mod short_answer;
+pub(crate) mod tool_groups;
+mod value_history;
 mod vat_checkout_tools;
+pub(crate) mod wait_next;
+pub(crate) mod what_changed;
 #[cfg(feature = "write")]
 pub(crate) use read_tools::WITHDRAW_AMOUNT_UNIT;
 #[cfg(all(test, feature = "write"))]
@@ -431,6 +449,46 @@ fn version_newer(a: &str, b: &str) -> bool {
         return a > b;
     }
     pa > pb
+}
+
+/// Whether the catalog's manifest is an update for an installed package: a newer
+/// version that changes more than the wording fields. A version whose only change
+/// is its name, description or owner summary is not offered. When the two can't be
+/// compared, the update is reported.
+fn update_available(
+    catalog: &crate::packages::PackageManifest,
+    installed: &crate::packages::registry::InstalledPackage,
+) -> bool {
+    version_newer(&catalog.version, &installed.version)
+        && !same_apart_from_texts(catalog, &installed.manifest)
+}
+
+#[cfg(test)]
+#[path = "package_texts_tests.rs"]
+mod package_texts_tests;
+
+fn same_apart_from_texts(
+    a: &crate::packages::PackageManifest,
+    b: &crate::packages::PackageManifest,
+) -> bool {
+    let strip = |m: &crate::packages::PackageManifest| {
+        let mut v = serde_json::to_value(m).ok()?;
+        let o = v.as_object_mut()?;
+        o.remove("version");
+        // Each version is signed anew, so the signature always differs.
+        if let Some(ver) = o.get_mut("verification").and_then(|v| v.as_object_mut()) {
+            ver.remove("manifest_sig");
+        }
+        let meta = o.get_mut("metadata")?.as_object_mut()?;
+        for k in ["name", "description", "owner_summary"] {
+            meta.remove(k);
+        }
+        Some(v)
+    };
+    match (strip(a), strip(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
 }
 
 /// Functional requirements for a module migration: what the machine needs on the new module,
@@ -1893,6 +1951,8 @@ impl Service {
                 + Self::owner_console_read_tool_router()
                 + Self::vat_checkout_tool_router()
                 + Self::vat_receipt_tool_router()
+                + Self::open_tools_tool_router()
+                + Self::what_changed_tool_router()
         }
         #[cfg(not(feature = "write"))]
         {
@@ -1910,6 +1970,7 @@ impl Service {
                 + Self::compose_tool_router()
                 + Self::owner_tool_router()
                 + Self::vat_receipt_tool_router()
+                + Self::what_changed_tool_router()
         }
     }
 
@@ -3158,6 +3219,11 @@ impl Service {
         // Checkouts that ran, read again until settled.
         #[cfg(feature = "write")]
         self.spawn_checkout_settle_watch();
+        // One Hyperliquid Core reading an hour per HyperEVM wallet, for `get_history`.
+        self.spawn_core_history_watch();
+        // A stop-loss given with a perp order, placed after the order fills.
+        #[cfg(feature = "write")]
+        self.spawn_perp_stop_watch(crate::single_instance::HolderKind::McpHost);
         crate::portfolio::poller::spawn(
             self.inner.settings.clone(),
             self.inner.providers.clone(),
@@ -3745,6 +3811,17 @@ impl Service {
 #[serde(deny_unknown_fields)]
 pub struct EmptyArgs {}
 
+/// `health_check`: only whether to give the full answer.
+#[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
+pub struct HealthCheckArgs {
+    /// Pass true for the full answer. By default the answer is short: anything
+    /// wrong, partial, stale, missing or unreadable is always in it, and
+    /// `left_out` says what was left out.
+    #[serde(default)]
+    pub detail: Option<bool>,
+}
+
 /// `get_onboarding_status`: a safe, a chain, or neither.
 ///
 /// Quick Setup is keyed by CHAIN — the safe does not exist yet while it runs —
@@ -4089,6 +4166,11 @@ pub struct GetPortfolioArgs {
     /// addresses a swap quote returned in `input.token` and `output.token`).
     #[serde(default)]
     pub tokens: Option<Vec<String>>,
+    /// Pass true for the full answer. By default the answer is short: anything
+    /// wrong, partial, stale, missing or unreadable is always in it, and
+    /// `left_out` says what was left out.
+    #[serde(default)]
+    pub detail: Option<bool>,
     /// Internal (the owner page's Home), never part of the tool's input:
     /// serve each Safe's saved reading only, never reading the chain.
     #[serde(skip)]
@@ -4124,6 +4206,11 @@ pub struct GetMarketContextArgs {
     /// process already holds.
     #[serde(default)]
     pub refresh: Option<bool>,
+    /// Pass true for the full answer. By default the answer is short: anything
+    /// wrong, partial, stale, missing or unreadable is always in it, and
+    /// `left_out` says what was left out.
+    #[serde(default)]
+    pub detail: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -4165,6 +4252,11 @@ pub struct ListActionsArgs {
     pub protocol: Option<String>,
     /// Optional filter on instruction kind: "management" | "accounting" | "harvest" | "flashloan_management".
     pub kind: Option<String>,
+    /// Pass true for the full answer. By default the answer is short: anything
+    /// wrong, partial, stale, missing or unreadable is always in it, and
+    /// `left_out` says what was left out.
+    #[serde(default)]
+    pub detail: Option<bool>,
 }
 
 /// `get_billing_status`: the curator's billing picture for one safe.
@@ -4243,6 +4335,10 @@ pub struct IncompleteOpsArgs {
     /// Cap on rows returned. Default 50, maximum 500 — the ledger grows
     /// without limit, so this read is always bounded.
     pub limit: Option<u32>,
+    /// Pass true to also list the action attempts that never reached the
+    /// chain (left out by default, with their count in `never_sent_left_out`).
+    #[serde(default)]
+    pub detail: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -5008,6 +5104,26 @@ impl ServerHandler for Service {
         )
     }
 
+    /// Written out so a finished setup lists fewer tools (`tool_groups`); every
+    /// tool still answers when called by name.
+    async fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, McpError> {
+        let hidden = self.hidden_tools();
+        Ok(rmcp::model::ListToolsResult {
+            tools: self
+                .tool_router
+                .list_all()
+                .into_iter()
+                .filter(|t| !hidden.contains(t.name.as_ref()))
+                .collect(),
+            meta: None,
+            next_cursor: None,
+        })
+    }
+
     fn get_info(&self) -> ServerInfo {
         let mut info = ServerInfo::default();
         // listChanged, so a host refreshes a tool catalog it cached from an older Orbit (see `on_initialized`).
@@ -5043,11 +5159,12 @@ impl ServerHandler for Service {
              (target=fork) happens only when Orbit runs in developer mode (--dev); every \
              result says ran_on. \
              Call health_check first to see machines, signer, and gate state. \
+             Once setup is done the tool list is shorter: open_tools brings a group back, and every tool still works when called by name. \
              Running on a schedule with no owner replying: get_guide orbit-operations, section \
              \"Running unattended\", says what you keep running yourself, including \
              renew_subscription once a day and agent and guardian gas. \
              Orbit's guides: call get_guide (they match this build and supersede copied orbit-* skills). \
-             Reference docs for this version: https://docs.orbit.dialectic.com/0.1.16/llms.txt (fetch single pages, not the whole site; the guides are enough to act)."
+             Reference docs for this version: https://docs.orbit.dialectic.com/0.1.17/llms.txt (fetch single pages, not the whole site; the guides are enough to act)."
                 .to_string()
         } else {
             "MCP server for the makinaX operator surface (read-only build). \
@@ -5055,7 +5172,7 @@ impl ServerHandler for Service {
              execute, rebalance, swap, or move funds. Call health_check first to \
              see machines and data freshness. \
              Orbit's guides: call get_guide (they match this build and supersede copied orbit-* skills). \
-             Reference docs for this version: https://docs.orbit.dialectic.com/0.1.16/llms.txt (fetch single pages, not the whole site; the guides are enough to act)."
+             Reference docs for this version: https://docs.orbit.dialectic.com/0.1.17/llms.txt (fetch single pages, not the whole site; the guides are enough to act)."
                 .to_string()
         });
         info

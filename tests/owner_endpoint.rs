@@ -3451,6 +3451,9 @@ fn every_post_is_owner_signed_unless_listed_as_token_only() {
         "/api/owner-sign/begin",
         // DIA-3417: a notice the owner chose to see goes away; an alert never does.
         "/api/hyperliquid/{machine}/notice-seen",
+        // Stop for good: builds a Safe step that waits for the owner's approval in the Safe app,
+        // or reads back after it; nothing changes without that approval.
+        "/api/owner/stop-for-good",
     ];
     let mut unexpected = Vec::new();
     for (method, path, exposure) in owner::ROUTES {

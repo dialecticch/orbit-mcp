@@ -94,6 +94,11 @@ pub mod reason_code {
     pub const ACCOUNT_CHANGE_NOT_READ_BACK: &str = "account_change_not_read_back";
     /// The network refused a send because the agent wallet couldn't pay the gas. Definitely not sent.
     pub const OPERATOR_GAS_SHORT: &str = "operator_gas_short";
+    /// Execute was called with a simulation receipt that had expired or no longer matched. Refused
+    /// before anything was sent; the same code the refusal carried.
+    pub const SIMULATION_STALE: &str = "simulation_stale";
+    /// Execute was called without a simulation receipt. Refused before anything was sent.
+    pub const SIMULATION_REQUIRED: &str = "simulation_required";
 }
 
 /// How a reader should treat this status.
@@ -134,6 +139,16 @@ pub fn disposition_for(
     // Refused at the door for gas: the agent was told at once with a typed refusal and nothing was
     // sent; the row records it without interrupting anyone.
     if status == status::NEVER_BROADCAST && reason_code == Some(reason_code::OPERATOR_GAS_SHORT) {
+        return "inform";
+    }
+    // Refused at the door for a missing or expired simulation: the agent had the refusal at once,
+    // nothing was sent, and simulating again is all it takes. Not something to raise every run.
+    if status == status::PRECONDITION_MISSING
+        && matches!(
+            reason_code,
+            Some(reason_code::SIMULATION_STALE | reason_code::SIMULATION_REQUIRED)
+        )
+    {
         return "inform";
     }
     if base == "notify" {
@@ -213,6 +228,34 @@ pub fn is_closed(status: &str) -> bool {
 
 /// The SQL fragment matching [`is_closed`], so the query and the predicate cannot drift (guard-tested).
 pub const CLOSED_STATUSES_SQL: &str = "('executed','dev_completed','executed_attested','not_executed_attested','cancelled','not_on_chain','settled')";
+
+/// Does this status prove that nothing reached the chain? Refused, denied, expired or failed in
+/// simulation before any send, or a send whose nonce was never used. `rpc_unavailable` is not here:
+/// it can't tell whether a send went out.
+pub fn never_reached_chain(status: &str) -> bool {
+    matches!(
+        status,
+        status::SIM_FAILED
+            | status::PRECONDITION_MISSING
+            | status::POLICY_DENIED
+            | status::REVIEW_EXPIRED
+            | status::NEVER_BROADCAST
+    )
+}
+
+/// The kinds the action pipeline records for the call that made them, so the caller had the
+/// refusal in that call's answer. Rows other work writes (Hyperliquid order checks, gas, setup)
+/// are not among them.
+pub const CALLER_KINDS: &[&str] = &["execute", "swap", "bridge"];
+
+/// Does this row leave the agent's open list? Only an attempt from an action call that never
+/// reached the chain, with no transaction hash. The row itself is unchanged: `list_operations`, the
+/// owner page and the week-long settle still see it.
+pub fn leaves_open_list(row: &OperationRow) -> bool {
+    CALLER_KINDS.contains(&row.kind.as_str())
+        && never_reached_chain(&row.status)
+        && row.tx_hash.is_none()
+}
 
 /// Settle a policy hold once an operation's outcome is established: proven
 /// non-execution releases it, execution commits it, anything else keeps it.
@@ -328,6 +371,21 @@ pub fn classify_failure(
                 Some(remediation),
             )
         }
+        // The row carries the code the refusal carried, so a reader can tell it from a real unmet need.
+        #[cfg(feature = "write")]
+        Error::SimulationStale { .. } | Error::SimulationExpired { .. } => (
+            status::PRECONDITION_MISSING,
+            Some(reason_code::SIMULATION_STALE.into()),
+            err.to_string(),
+            None,
+        ),
+        #[cfg(feature = "write")]
+        Error::SimulationRequired => (
+            status::PRECONDITION_MISSING,
+            Some(reason_code::SIMULATION_REQUIRED.into()),
+            err.to_string(),
+            None,
+        ),
         other => (status::PRECONDITION_MISSING, None, other.to_string(), None),
     }
 }
@@ -1204,8 +1262,54 @@ pub fn heartbeat_dir_in(state_dir: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
-    /// A guardrail holding is not an incident: each status carries a disposition and the skills read that.
+    /// A refusal for a missing or expired simulation sent nothing and the agent had it at once.
     #[cfg(feature = "write")]
+    #[test]
+    fn an_expired_simulation_is_recorded_not_alarmed() {
+        use crate::error::Error;
+        for (err, code) in [
+            (
+                Error::SimulationExpired {
+                    age_s: 60,
+                    window_s: 40,
+                },
+                reason_code::SIMULATION_STALE,
+            ),
+            (
+                Error::SimulationStale {
+                    issued: 1,
+                    current: 9,
+                    ttl: 4,
+                },
+                reason_code::SIMULATION_STALE,
+            ),
+            (Error::SimulationRequired, reason_code::SIMULATION_REQUIRED),
+        ] {
+            let reason = err.to_string();
+            let (st, rc, text, remediation) = classify_failure(&err);
+            assert_eq!(
+                (st, rc.as_deref()),
+                (status::PRECONDITION_MISSING, Some(code))
+            );
+            // The reason is unchanged: the refusal's own sentence.
+            assert_eq!(text, reason);
+            assert_eq!(
+                disposition_for(st, rc.as_deref(), remediation.as_deref()),
+                "inform"
+            );
+        }
+        // Any other unmet precondition still asks for a human.
+        assert_eq!(
+            disposition_for(status::PRECONDITION_MISSING, None, None),
+            "notify"
+        );
+        assert_eq!(
+            disposition_for(status::PRECONDITION_MISSING, Some("setup_incomplete"), None),
+            "notify"
+        );
+    }
+
+    /// A guardrail holding is not an incident: each status carries a disposition and the skills read that.
     #[test]
     fn every_status_has_a_disposition_and_guardrails_are_not_alarms() {
         // Needs a human: money may have moved, or a wanted action failed.

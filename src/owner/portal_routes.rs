@@ -14,8 +14,13 @@ use axum::{
 };
 use serde_json::{Value, json};
 
+use rmcp::handler::server::wrapper::Parameters;
+
 use super::console::{ConsoleAction, ConsoleOutcome, console_dispatch};
-use super::{AppState, activity_feed, agent_state, authed, needs_sources, needs_you};
+use super::{
+    AppState, activity_feed, agent_state, authed, needs_sources, needs_you, protection_status,
+    readiness,
+};
 
 pub const NEEDS_YOU_ROUTE: &str = "/api/owner/needs-you";
 pub const HOME_ROUTE: &str = "/api/owner/home";
@@ -23,6 +28,7 @@ pub const ACTIVITY_ROUTE: &str = "/api/owner/activity";
 pub const DISMISS_ROUTE: &str = "/api/owner/activity/dismiss";
 /// The Rules and Billing pages' reads, in the owner's words.
 pub const RULES_ROUTE: &str = "/api/owner/rules";
+pub const RECIPIENTS_ROUTE: &str = "/api/owner/recipients";
 pub const BILLING_ROUTE: &str = "/api/owner/billing";
 /// The Rules page's plan layout (the next plan's layers, the new
 /// layout's move, and that a smaller plan isn't available yet).
@@ -62,11 +68,7 @@ fn chains(ctx: &crate::pipeline::PipelineCtx) -> std::collections::BTreeMap<Stri
 /// Whether the owner's signed automatic renewal is on for this
 /// Safe (the active mandate's consent, which Billing's toggle shows).
 fn renewal_consent_in(ctx: &crate::pipeline::PipelineCtx, machine: &str) -> bool {
-    ctx.mandates
-        .active_global()
-        .filter(|g| crate::policy::g1_runtime::names_safe(g, machine))
-        .and_then(|g| g.global.auto_renew)
-        .is_some()
+    readiness::renewal_on(&ctx.mandates, machine)
 }
 
 /// Everything that needs the owner: the store's list plus renewal notices,
@@ -88,6 +90,8 @@ async fn needs(
     ));
     items.extend(needs_sources::layout_from_ctx(ctx, now));
     items.extend(needs_sources::stuck_from_store(ctx));
+    #[cfg(feature = "write")]
+    items.extend(needs_sources::perp_stops_from_state(ctx));
     items.extend(needs_sources::connections_from_settings(ctx, now));
     items.extend(needs_sources::wallets_live(ctx, now).await);
     items.extend(needs_sources::earlier_addresses_live(ctx, now).await);
@@ -494,6 +498,15 @@ async fn timeline(
     (entries, complete)
 }
 
+/// The wallets' readiness line joins the list, in its place by the list's order.
+fn with_readiness(items: &mut Vec<needs_you::NeedItem>, wallets: Option<&[Value]>) {
+    let now = chrono::Utc::now().timestamp();
+    if let Some(n) = wallets.and_then(|w| super::needs_sources::readiness(w, now)) {
+        items.push(n);
+        needs_you::order(items);
+    }
+}
+
 pub(super) async fn needs_you_get(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -502,8 +515,18 @@ pub(super) async fn needs_you_get(
         return unauthorized();
     }
     let ctx = state.ctx();
-    match needs(&ctx, chrono::Utc::now().timestamp()).await {
-        Ok(items) => Json(json!({ "items": items })).into_response(),
+    // Each wallet's readiness beside the list (ORBIT-SHAPES 1.3), when the tools are up.
+    let (items, wallets) = futures::join!(needs(&ctx, chrono::Utc::now().timestamp()), async {
+        match state.service.as_ref() {
+            Some(service) => Some(wallet_reads(service).await.1),
+            None => None,
+        }
+    });
+    match items {
+        Ok(mut items) => {
+            with_readiness(&mut items, wallets.as_deref());
+            Json(json!({ "items": items, "readiness": wallets })).into_response()
+        }
         Err(e) => {
             tracing::warn!(error = %e, "needs-you list could not be read");
             unavailable()
@@ -545,6 +568,124 @@ pub(super) async fn activity_get(
         .into_response()
 }
 
+/// One protection status per Safe, the same answer for Home, Settings and Needs you.
+/// Each Safe's verdict is `get_onboarding_status`'s `protection`, read within the owner-read bound;
+/// a Safe whose setup hasn't finished has no protection entry (its readiness says so).
+/// Each read runs the full status per Safe (paid network calls), so Home and the protection route
+/// share an answer this young while every entry in it was read fresh; anything not read fresh is
+/// read again, so "check again" always checks.
+const PROTECTION_REUSE: std::time::Duration = std::time::Duration::from_secs(60);
+type WalletReads = (Vec<Value>, Vec<Value>);
+static LAST_PROTECTION: std::sync::Mutex<Option<(std::time::Instant, WalletReads)>> =
+    std::sync::Mutex::new(None);
+
+pub(super) async fn protection_networks(service: &crate::tools::Service) -> Vec<Value> {
+    wallet_reads(service).await.0
+}
+
+/// Each Safe's setup status, read once within the owner-read bound, as the protection status per
+/// Safe and the readiness per Safe (`{safe, address, chain, readiness}`). A read where every
+/// protection entry was fresh is shared for `PROTECTION_REUSE`; any other read is redone.
+pub(super) async fn wallet_reads(service: &crate::tools::Service) -> (Vec<Value>, Vec<Value>) {
+    if let Ok(last) = LAST_PROTECTION.lock()
+        && let Some((at, reads)) = last.as_ref()
+        && at.elapsed() < PROTECTION_REUSE
+        && reads.0.iter().all(|n| n["read"]["status"] == "fresh")
+    {
+        return reads.clone();
+    }
+    let reads = read_wallets(service).await;
+    if let Ok(mut last) = LAST_PROTECTION.lock() {
+        *last = Some((std::time::Instant::now(), reads.clone()));
+    }
+    reads
+}
+
+/// The uncached read behind `wallet_reads`. A status that couldn't be read gives protection
+/// `unknown` and readiness `ready: null`, each with its last good answer when there is one.
+async fn read_wallets(service: &crate::tools::Service) -> (Vec<Value>, Vec<Value>) {
+    let settings = service.settings();
+    let state_dir = settings.state_dir();
+    let restart_pending = crate::watchdog_restart::pending_restart(&state_dir).is_some();
+    let saved = protection_status::load_saved(&state_dir);
+    let saved_readiness = readiness::load_saved(&state_dir);
+    let reads = settings.machines.iter().map(|(machine, cfg)| {
+        let svc = service.clone();
+        let machine = machine.clone();
+        let unread = json!({
+            "status": "unknown",
+            "reason": crate::tools::PROTECTION_NOT_CHECKED,
+            "chain": cfg.chain,
+            "safe_address": cfg.safe,
+        });
+        let (chain, address) = (cfg.chain.clone(), cfg.safe);
+        async move {
+            let args = crate::tools::OnboardingStatusArgs {
+                machine: Some(machine.clone()),
+                chain: None,
+                detail: None,
+            };
+            let read = tokio::time::timeout(
+                needs_sources::OWNER_READ_TIMEOUT,
+                svc.get_onboarding_status(Parameters(args)),
+            )
+            .await;
+            let status = match read.map(super::console::unwrap_result) {
+                Ok(ConsoleOutcome::Ok(v)) => Some(v),
+                _ => None,
+            };
+            let verdict = status
+                .as_ref()
+                .map(|v| v["protection"].clone())
+                .unwrap_or(unread);
+            let ready = status.and_then(|v| v.get("readiness").cloned());
+            (machine, chain, address, verdict, ready)
+        }
+    });
+    let now = chrono::Utc::now().timestamp();
+    let mut out = Vec::new();
+    let mut ready_out = Vec::new();
+    let mut fresh_readiness = Vec::new();
+    for (machine, chain, address, verdict, ready) in futures::future::join_all(reads).await {
+        let ready = match ready {
+            Some(r) => {
+                fresh_readiness.push((machine.clone(), r.clone()));
+                r
+            }
+            None => readiness::not_read(saved_readiness.get(&machine)),
+        };
+        ready_out.push(json!({
+            "safe": machine, "address": address, "chain": chain, "readiness": ready,
+        }));
+        if verdict.is_null() {
+            continue;
+        }
+        let fresh = protection_status::entry(&machine, &verdict, restart_pending, now);
+        out.push(protection_status::with_last_good(
+            fresh,
+            saved.get(&machine),
+            now,
+        ));
+    }
+    // Saving is a convenience for the next failed read; a failed save changes nothing now.
+    let _ = protection_status::save(&state_dir, &out);
+    let _ = readiness::save(&state_dir, &fresh_readiness);
+    (out, ready_out)
+}
+
+pub(super) async fn protection_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    if !authed(&state, &headers) {
+        return unauthorized();
+    }
+    let Some(service) = state.service.as_ref() else {
+        return unavailable();
+    };
+    Json(json!({ "networks": protection_networks(service).await })).into_response()
+}
+
 pub(super) async fn home_get(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -560,7 +701,7 @@ pub(super) async fn home_get(
     // What needs the owner (and the timeline after it)
     // runs beside the portfolio, which is the saved readings only: Home opens
     // fast and the Portfolio page is where a fresh read happens.
-    let ((items, (mut activity, _)), portfolio) = futures::join!(
+    let ((items, (mut activity, _)), portfolio, protection) = futures::join!(
         async {
             let items = needs(&ctx, now).await;
             let reviews = items.as_ref().map(Vec::as_slice).unwrap_or_default();
@@ -568,7 +709,13 @@ pub(super) async fn home_get(
             (items, activity)
         },
         super::console::home_portfolio(service),
+        wallet_reads(service),
     );
+    let (protection, wallets) = protection;
+    let items = items.map(|mut items| {
+        with_readiness(&mut items, Some(&wallets));
+        items
+    });
     activity.truncate(HOME_ACTIVITY);
     // The quiet Terms banner for an install that
     // hasn't accepted the current Terms; null once they are.
@@ -580,6 +727,8 @@ pub(super) async fn home_get(
             "limits": agent_state::limits(&ctx) },
         "needs_you": items.as_ref().ok(),
         "portfolio": portfolio,
+        "protection": { "networks": protection },
+        "readiness": wallets,
         "activity": activity,
     }))
     .into_response()
@@ -676,6 +825,28 @@ pub(super) async fn rules_get(
         return unavailable();
     };
     match service.owner_rules(&q.safe) {
+        Ok(v) => Json(v).into_response(),
+        Err(_) => not_found(),
+    }
+}
+
+/// Who one Safe can send to and how much each send may move; the rules
+/// are on `Service::owner_recipients`.
+pub(super) async fn recipients_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    q: Result<Query<SafeQuery>, axum::extract::rejection::QueryRejection>,
+) -> axum::response::Response {
+    if !authed(&state, &headers) {
+        return unauthorized();
+    }
+    let Ok(Query(q)) = q else {
+        return not_found();
+    };
+    let Some(service) = state.service.as_ref() else {
+        return unavailable();
+    };
+    match service.owner_recipients(&q.safe).await {
         Ok(v) => Json(v).into_response(),
         Err(_) => not_found(),
     }

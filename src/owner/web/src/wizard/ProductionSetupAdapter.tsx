@@ -1,3 +1,4 @@
+import {callOrbit} from '../transport';
 import {useCallback,useMemo,useRef,useState} from 'react';
 import {QuietChecking} from './QuietChecking';
 import {consoleCall,type OnboardingStatus,type ReviewedBatchIdentity} from '../api';
@@ -5,6 +6,7 @@ import {addChainContextArgs,exactAddChainContext} from '../console/ownerShellMod
 import type {SafeScope} from '../console/ownerNavigation';
 import {sameScope} from '../console/ownerNavigation';
 import {LiveWizard} from './Wizard';
+import {AddNetworkPhases} from './Stepper';
 import {AccessCodeGate} from './AccessCodeGate';
 import {GatherForm} from './GatherForm';
 import {fetchRail,recordInputs,recordRpcProfile,runSetup,type Envelope} from './envelope';
@@ -132,7 +134,7 @@ export function ProductionSetupAdapter(props:ProductionSetupProps) {
    if(!destination&&(source||configuredOnNetwork))return {chain:'',exists:false};
    if(transport){const current=source?await refreshSource(signal??new AbortController().signal):setupContext;return transport.readLastRun(current,signal);}
    if(source||destination)throw new Error('Scoped request recovery is unavailable.');
-   const response=await fetch(`/api/onboarding/last-run?chain=${encodeURIComponent(network.chain)}`,{signal,headers:{Authorization:`Bearer ${token}`}});
+   const response=await callOrbit(`/api/onboarding/last-run?chain=${encodeURIComponent(network.chain)}`,{signal,headers:{Authorization:`Bearer ${token}`}});
    if(!response.ok)throw new Error('The last setup request could not be checked.');return response.json() as Promise<LastSetupRequest>;
   },
   run:async revisions=>{
@@ -162,5 +164,5 @@ export function ProductionSetupAdapter(props:ProductionSetupProps) {
  }),[rpcReadVersion,contextReadKey,readRail,transport,protection,onStatus,identity?.safe_tx_hash,inherited,token,presets,route.section,props.onExisting]);
  if(route.review&&route.review.kind!=='batch')return <section className="wz-stop"><h2>Open the intended approval</h2><p>This setup journey needs its exact root-batch reference. Mandate and checkout approvals use their own review surfaces.</p></section>;
  if(source&&route.journey?.kind==='add-chain'&&(!currentContext||!exactAddChainContext({...route,journey:{...route.journey,destination:{chain:network.chain,chainId:network.chain_id,...(destination?{scope:destination}:{})}}},currentContext)))return <QuietChecking chain={network.chain} onCheck={()=>{void refreshSource(new AbortController().signal).catch(()=>{});}}/>;
- return <AccessCodeGate chain={network.chain} token={token} source={source?.safe}><>{/* Adding a network: one quiet line says what is being added and from where; the wallet's own screens show addresses when they matter. */}{source&&<p className="wz-small wz-muted setup-adding-line" aria-label="Source and destination">Adding {fundingChainName(network.chain).replace(/ mainnet$/,'')} to your Orbit wallet on {fundingChainName(source.chain).replace(/ mainnet$/,'')}.</p>}<LiveWizard key={contextKey} chain={network.chain} token={token} presets={presets} network={network} integration={integration} onConsole={props.onExisting} onManage={()=>navigate({page:'home',...(destination?{scope:destination}:{})})} onCeremonies={()=>navigate({page:'settings',group:'approvals',item:'mandate-proposals',...(destination?{scope:destination}:{})})}/><div className="wz-col">{!setupBusy&&utilities.rpc&&<RpcRecovery scopeKey={contextKey} onSave={changeRpc}/>}{!setupBusy&&utilities.safeKey&&<SafeKeyRecovery variant="bar" scopeKey={contextKey} onSaved={()=>setRpcReadVersion(v=>v+1)}/>}</div></></AccessCodeGate>;
+ return <AccessCodeGate chain={network.chain} token={token} source={source?.safe}><>{/* Adding a network: one quiet line says what is being added and from where; the wallet's own screens show addresses when they matter. */}{source&&<p className="wz-small wz-muted setup-adding-line" aria-label="Source and destination">Adding {fundingChainName(network.chain).replace(/ mainnet$/,'')} to your Orbit wallet on {fundingChainName(source.chain).replace(/ mainnet$/,'')}.</p>}<AddNetworkPhases.Provider value={Boolean(source||route.journey?.kind==='add-chain')}><LiveWizard key={contextKey} chain={network.chain} token={token} presets={presets} network={network} integration={integration} onConsole={props.onExisting} onManage={()=>navigate({page:'home',...(destination?{scope:destination}:{})})} onCeremonies={()=>navigate({page:'settings',group:'approvals',item:'mandate-proposals',...(destination?{scope:destination}:{})})}/></AddNetworkPhases.Provider><div className="wz-col">{!setupBusy&&utilities.rpc&&<RpcRecovery scopeKey={contextKey} onSave={changeRpc}/>}{!setupBusy&&utilities.safeKey&&<SafeKeyRecovery variant="bar" scopeKey={contextKey} onSaved={()=>setRpcReadVersion(v=>v+1)}/>}</div></></AccessCodeGate>;
 }

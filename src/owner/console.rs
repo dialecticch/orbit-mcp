@@ -347,6 +347,7 @@ pub(crate) async fn home_portfolio_within(
         fresh: false,
         tokens: None,
         saved_only,
+        detail: None,
     };
     let svc = service.clone();
     let args = ask(false);

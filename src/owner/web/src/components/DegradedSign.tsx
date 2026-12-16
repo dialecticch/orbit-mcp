@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { approve, type ApproveResult, type Pending, type Proposal } from "../api";
 import { MandateView, mandateReviewError } from "./MandateView";
 import { AdvancedPaste } from "./AdvancedPaste";
@@ -20,6 +20,8 @@ export function DegradedSign({
   onBusy: (b: boolean) => void;
 }) {
   const proposals: Proposal[] = pending?.proposals ?? [];
+  // The cause is for support, not for the owner: log it, keep the screen plain.
+  useEffect(() => { console.error("owner page: showing the simpler sign view", error); }, [error]);
   return (
     <div className="wrap">
       {/* No tabs: in this view they would be buttons for surfaces that are
@@ -29,31 +31,29 @@ export function DegradedSign({
       <PageHeader />
 
       <div className="warn" data-degraded-sign>
-        The in-page wallet UI hit an error and was disabled ({error.message}). This is a REDUCED VIEW of the
-        same page — the setup corridor and the console are not rendered here, and the one thing that needs no
-        wallet still works: signing a pending mandate by pasting a signature from any wallet.
+        Something went wrong while loading this page, so we're showing a simpler version. You can still approve
+        changes below.
         <p>
-          <strong>Nothing you had set up is lost.</strong> Setup progress lives on the server, not in this
-          tab, and reloading brings the full page back — including the corridor, if that is where you were.
+          <strong>Nothing is lost.</strong> Your setup is saved, and reloading brings the full page back where you
+          left off.
         </p>
         <div style={{ marginTop: 8 }}>
           <button className="primary" onClick={() => location.reload()}>
-            Reload
+            Reload page
           </button>
         </div>
       </div>
 
       <section>
-        <h2>Pending mandate proposals</h2>
-        {proposals.length === 0 && <p className="muted">No mandate awaiting your signature.</p>}
+        <h2>Changes to approve</h2>
+        {proposals.length === 0 && <p className="muted">Nothing needs you.</p>}
         {proposals.map((p) => (
           <PasteOnly key={p.id} proposal={p} onBusy={onBusy} />
         ))}
       </section>
 
       <footer className="muted">
-        Signs the exact message the server verifies (EIP-191). Your signature is checked on-chain against the
-        approval keys that control the wallet. This page never holds your keys.
+        Your approval is checked against your wallet's approval keys. This page never holds your keys.
       </footer>
     </div>
   );
@@ -64,6 +64,11 @@ function PasteOnly({ proposal, onBusy }: { proposal: Proposal; onBusy: (b: boole
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const reviewError = mandateReviewError(proposal);
+  useEffect(() => {
+    if (!proposal.message_to_sign && proposal.message_error) {
+      console.error("owner page: no message to sign", proposal.message_error);
+    }
+  }, [proposal.message_to_sign, proposal.message_error]);
 
   async function submit(signature: string, signerAddress?: string) {
     if (reviewError) { setErr(reviewError); return; }
@@ -73,7 +78,8 @@ function PasteOnly({ proposal, onBusy }: { proposal: Proposal; onBusy: (b: boole
     try {
       setResult(await approve(proposal.id, signature, signerAddress));
     } catch (e) {
-      setErr((e as Error).message);
+      console.error("owner page: approval failed", e);
+      setErr("That didn't go through. Please try again. If it keeps happening, reload the page.");
     } finally {
       setBusy(false);
       onBusy(false);
@@ -84,7 +90,7 @@ function PasteOnly({ proposal, onBusy }: { proposal: Proposal; onBusy: (b: boole
     <div className="proposal card">
       <div className="pr-head">
         <span className="pill">{proposal.machine}</span>
-        <span className="muted small">expires {new Date(proposal.expires_unix * 1000).toLocaleString()}</span>
+        <span className="muted small">Open until {new Date(proposal.expires_unix * 1000).toLocaleString()}</span>
       </div>
       <MandateView proposal={proposal} />
       {result ? (
@@ -96,8 +102,7 @@ function PasteOnly({ proposal, onBusy }: { proposal: Proposal; onBusy: (b: boole
             <AdvancedPaste onSubmit={submit} busy={busy} message={proposal.message_to_sign} />
           ) : (
             <div className="warn">
-              The server served no message for this proposal{proposal.message_error ? `: ${proposal.message_error}` : ""}.
-              There is nothing safe to sign — ask the agent to re-propose.
+              This change can't be approved right now. Ask your agent to suggest it again.
             </div>
           )}
           {err && <div className="warn">{err}</div>}

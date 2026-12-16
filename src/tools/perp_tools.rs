@@ -405,6 +405,8 @@ impl Service {
             &json!({
                 "safe":name,"chain":cfg.chain,"package_installed":package.is_some(),"package_version":package.map(|p| &p.version),
                 "market_binding_supported":market_binding_supported,"draft":draft,
+                // The most markets save_perp_markets accepts for one wallet.
+                "max_markets":crate::perp_markets::MAX_MARKETS,
                 // The same sentence save_perp_markets returns, so the list can be shown with it.
                 "leverage":package.is_some().then(|| self.perp_leverage_sentence(Some(&name))),"markets":markets,"unsupported_market_positions":unsupported,"source_issue":source_issue,
                 "can_review":section.is_some() && source_issue.is_none() && unsupported.is_empty() && active["status"] == "verified",

@@ -23,6 +23,8 @@ export interface PortfolioSnapshot {
   positions: PortfolioPosition[];
   bridges_in_flight?: {op_id: string; dest_chain: string; dest_chain_id?: number; state: string; value_raw?: string | null; bridge?: string; token?: string; amount_raw?: string; sent_unix?: number}[];
   warnings: string[];
+  /** How this wallet's read went; `stale` = the fields are the last good value. */
+  read?: {status:'fresh'|'stale'|'unread';observed_at:number|null;reason?:string|null} | null;
 }
 export interface PortfolioRow {
   indicative?: boolean;displayEligible?:boolean;pricingIssue?:PricingIssue|null;
@@ -32,7 +34,9 @@ export interface PortfolioRow {
   counted?: boolean; countedNote?: string;
   venue?: 'evm' | 'core';
   exposureUsd?: bigint | null;
-  transit?: {opId:string;destinationChainId?:number};
+  transit?: {opId:string;destinationChainId?:number;/** The token on its way, as Orbit names it. */token?:string};
+  /** The protocol a position is at, as Orbit names it ("morpho"). */
+  protocol?: string | null;
   transitCreditEligible?:boolean;
   chain?: string;
   currency?: string;
@@ -58,7 +62,7 @@ function rawValue(value: unknown, decimals: unknown): bigint | null {
 export function moneyParts(value: bigint, currency: string) {
   const abs = value < 0n ? -value : value;
   const cents = (abs * 100n + UNIT / 2n) / UNIT;
-  return {sign: value < 0n ? '−' : '', prefix: currency === 'USD' ? '$' : '', whole: (cents / 100n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ','), cents: '.' + (cents % 100n).toString().padStart(2, '0'), suffix: currency === 'USD' ? '' : ` ${currency}`};
+  return {sign: value < 0n ? '-' : '', prefix: currency === 'USD' ? '$' : '', whole: (cents / 100n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ','), cents: '.' + (cents % 100n).toString().padStart(2, '0'), suffix: currency === 'USD' ? '' : ` ${currency}`};
 }
 export function money(value: bigint | null, currency: string): string {
   if (value === null) return 'Unavailable';
@@ -72,7 +76,7 @@ export function percent(value: bigint, total: bigint): string {
 export function humanQuantity(value: unknown): string | null {
   const parsed=decimal(value);
   if(parsed===null)return null;
-  const abs=parsed<0n?-parsed:parsed,sign=parsed<0n?'−':'';
+  const abs=parsed<0n?-parsed:parsed,sign=parsed<0n?'-':'';
   const precision=10n**12n;
   if(abs>0n&&abs<precision)return `${sign}<0.000001`;
   const rounded=(abs+precision/2n)/precision;
@@ -109,7 +113,7 @@ export function portfolioModel(doc: PortfolioSnapshot) {
     const fallback=p.indicative_value;
     const indicative=value===null&&fallback?.source==='last_good_module_oracle_display_only'&&fallback.price.identity.chain===doc.chain&&Number.isFinite(fallback.age_seconds)&&fallback.age_seconds>=0;
     if(indicative){const amount=decimal(fallback!.amount);if(amount!==null&&amount>=0n)value=p.is_debt?-amount:amount;}
-    return {indicative,pricingIssue:p.pricing_issue,id: `${id}:${index}`, name: p.display_label || p.label || p.position_id, detail: p.collect?.status_for_the_user || (indicative?`${p.is_debt?'Debt · ':''}${p.pricing_issue?.code==='stale_oracle'?'Stale price':'Current price unavailable'} · Last known ${Math.floor(fallback!.age_seconds/60)}m ago`:value===null&&p.pricing_issue?(p.pricing_issue.code==='stale_oracle'?'Stale price':'Current price unavailable'):p.is_debt ? 'Debt' : 'Position'), quantity: quantity(p.quantity, p.quantity_unit), value, category: 'defi', debt: p.is_debt, holdingId: p.holding_id || null, holdingLabel: p.holding_label || null};
+    return {indicative,pricingIssue:p.pricing_issue,id: `${id}:${index}`, name: p.display_label || p.label || p.position_id, detail: p.collect?.status_for_the_user || (indicative?`${p.is_debt?'Debt · ':''}${p.pricing_issue?.code==='stale_oracle'?'Stale price':'Current price unavailable'} · Last known ${Math.floor(fallback!.age_seconds/60)}m ago`:value===null&&p.pricing_issue?(p.pricing_issue.code==='stale_oracle'?'Stale price':'Current price unavailable'):p.is_debt ? 'Debt' : 'Position'), quantity: quantity(p.quantity, p.quantity_unit), value, category: 'defi', debt: p.is_debt, holdingId: p.holding_id || null, holdingLabel: p.holding_label || null, protocol: p.protocol || null};
   });
   for (const [index, b] of doc.idle_balances.entries()) {
     const id = `spot:${b.address || index}`;
@@ -125,7 +129,7 @@ export function portfolioModel(doc: PortfolioSnapshot) {
     // Two transfers to one chain must stay tellable apart and matchable to Activity.
     const ref = bridge.op_id.length > 14 ? `${bridge.op_id.slice(0, 8)}…${bridge.op_id.slice(-4)}` : bridge.op_id;
     const sent = typeof bridge.sent_unix === 'number' && Number.isFinite(bridge.sent_unix) && bridge.sent_unix > 0 ? ` · Sent ${new Date(bridge.sent_unix * 1000).toLocaleDateString()}` : '';
-    rows.push({id: `bridge:${bridge.op_id}`, name: `Bridge to ${chainName(bridge.dest_chain)}`, detail: `In transit · Excluded from subtotal · ${String(bridge.state || 'sent').replace(/_/g, ' ')}${sent} · Ref ${ref}`, transit:{opId:bridge.op_id,destinationChainId:bridge.dest_chain_id}, quantity: null, value: rawValue(bridge.value_raw, doc.nav.decimals), category: 'transit', debt: false, holdingId: null, holdingLabel: null});
+    rows.push({id: `bridge:${bridge.op_id}`, name: `Bridge to ${chainName(bridge.dest_chain)}`, detail: `In transit · Excluded from subtotal · ${String(bridge.state || 'sent').replace(/_/g, ' ')}${sent} · Ref ${ref}`, transit:{opId:bridge.op_id,destinationChainId:bridge.dest_chain_id,token:bridge.token}, quantity: null, value: rawValue(bridge.value_raw, doc.nav.decimals), category: 'transit', debt: false, holdingId: null, holdingLabel: null});
   }
   const nonzeroRows = rows.filter(r => r.category !== 'spot' || r.value !== 0n || r.quantity === null || decimal(r.quantity.split(' ')[0]) !== 0n).sort(compareRows);
   const unpriced = rows.some(r => r.value === null);
@@ -264,8 +268,12 @@ export function chainAllocationModel(allocation?: ChainAllocation | null) {
   return total>0n ? {data,total,reason:null} : unavailable('No positive portfolio value to allocate.');
 }
 
+/** A small wallet that pays network fees. `role` says whose it is; without it the page can't place it. */
+export interface GasWallet {chain:string;address?:string;native:{symbol:string;amount:string};value?:string|null;role?:'agent'|'protection'}
 export interface GlobalPortfolioSnapshot {
  core_accounts?:ManagedCore[];
+ /** Not part of the total; absent on an Orbit without it. */
+ gas_wallets?:GasWallet[];
  safes: (PortfolioSnapshot | {safe:string;error:string})[];
  global: {chain_allocation?:ChainAllocation;nav?:{amount?:string;conservative?:string;evm_amount?:string;partial?:boolean;in_flight_double_count_risk?:{amount:string;ops:{op_id:string;from_safe:string;to_safe:string}[]}};sleeves?:Sleeves;summary?:string[];warnings?:string[]};
 }

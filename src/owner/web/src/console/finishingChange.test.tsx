@@ -55,7 +55,7 @@ describe('Overview never points at a step that is not there',()=>{
   const html=renderToStaticMarkup(<HomeView {...props({setup:<span/>,setupEmpty:true})}/>);
   expect(html).not.toContain('The next step is below.');
   expect(html).not.toContain('finish setting up');
-  expect(html).toContain('Your agent is running.');
+  expect(html).toContain('Nothing needs you.');
  });
  it('with steps showing, the lead still points at them',()=>{
   const html=renderToStaticMarkup(<HomeView {...props({setup:<span/>})}/>);

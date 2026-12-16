@@ -67,6 +67,7 @@ fn expected_tools() -> Vec<&'static str> {
         "set_history_retention",
         "set_rpc_usage_mode",
         "verify_setup",
+        "what_changed",
         "get_add_chain_context",
         "set_aside_add_chain",
         "get_gas_top_up",
@@ -129,6 +130,7 @@ fn expected_tools() -> Vec<&'static str> {
             "present_batch_for_signing",
             "submit_batch_signature",
             "record_review_outcome",
+            "open_tools",
             "resolve_operation",
             "cancel_unresolved_send",
             "set_execution_paused",
@@ -337,6 +339,43 @@ default_context = true
         r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
     )
     .unwrap();
+    // A finished setup lists fewer tools; open_tools brings every group back.
+    #[cfg(feature = "write")]
+    {
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":51,"method":"tools/list"}}"#
+        )
+        .unwrap();
+        let short = rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("short tools/list response");
+        let short: Vec<String> = short["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        for kept in [
+            "open_tools",
+            "record_review_outcome",
+            "set_execution_paused",
+        ] {
+            assert!(
+                short.iter().any(|n| n == kept),
+                "{kept} must always be listed"
+            );
+        }
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":52,"method":"tools/call","params":{{"name":"open_tools","arguments":{{"group":"all"}}}}}}"#
+        )
+        .unwrap();
+        let opened = rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("open_tools response");
+        assert!(opened.get("error").is_none(), "open_tools failed: {opened}");
+    }
     writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list"}}"#).unwrap();
 
     let list = rx

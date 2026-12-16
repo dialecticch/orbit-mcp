@@ -139,6 +139,22 @@ describe('actual saved setup review',()=>{
    expect(vi.mocked(consoleCall).mock.calls.map(c=>c[0])).not.toContain('propose_reviewed_batch');
   }finally{vi.useRealTimers();await act(async()=>view?.unmount());vi.unstubAllGlobals();}
  });
+ // After a reload the route read can answer before the batch's status read. Until the status read answers, the page
+ // can't tell whether the batch already ran or was rejected, so it offers no wallet approval in that window.
+ it('offers no wallet approval until the batch status read has answered, even when the route is already known',async()=>{
+  vi.stubGlobal('sessionStorage',{getItem:()=>null,setItem:vi.fn(),removeItem:vi.fn()});
+  let answer!:(s:ReviewedBatchStatus)=>void;
+  vi.mocked(getReviewedBatchStatus).mockImplementation(()=>new Promise(r=>{answer=r;}));
+  rememberArtifact(artifact);
+  const live={readiness:{proposal_transport:'safe_service'},recheck:vi.fn()} as unknown as LiveSetupContext;
+  let view!:ReactTestRenderer;
+  try{
+   await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={artifact.identity} live={live} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+   expect(buttons(view).map(label)).not.toContain('Approve with your wallet');
+   await act(async()=>{answer(pendingStatus);});
+   expect(buttons(view).map(label)).toContain('Approve with your wallet');
+  }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();vi.mocked(getReviewedBatchStatus).mockReset();}
+ });
  it('shows emitted packages and exact effects, then separates proposal from owner approval and execution',async()=>{
   const storage=new Map<string,string>();
   vi.stubGlobal('sessionStorage',{getItem:(key:string)=>storage.get(key)??null,setItem:(key:string,value:string)=>storage.set(key,value),removeItem:(key:string)=>storage.delete(key)});

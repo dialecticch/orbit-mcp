@@ -1,7 +1,6 @@
 //! Shared status estimate; reads only, never prepares a quote or changes a plan.
 use super::Service;
 use crate::onboard::funding::{Component, reserves, summarize};
-#[cfg(feature = "write")]
 use alloy::primitives::U256;
 use alloy::{primitives::Address, providers::Provider};
 use serde_json::{Value, json};
@@ -902,7 +901,14 @@ impl Service {
     }
 }
 
+/// The bound on [`Service::send_amount_usd`]'s read: the owner page's read
+/// bound where that page is built, the same figure otherwise.
 #[cfg(feature = "write")]
+const NATIVE_PRICE_READ_TIMEOUT: std::time::Duration =
+    crate::owner::needs_sources::OWNER_READ_TIMEOUT;
+#[cfg(not(feature = "write"))]
+const NATIVE_PRICE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
 impl Service {
     /// The US-dollar value of `wei` of this network's native coin, from the
     /// module oracle's reference price for its wrapped native coin, read on
@@ -910,7 +916,14 @@ impl Service {
     /// there is no such Safe, no wrapped-native price route, or the price
     /// can't be read or is stale (the oracle refuses a stale feed): never a
     /// guess.
-    async fn send_amount_usd(&self, chain: &str, wei: U256) -> Option<String> {
+    #[cfg(feature = "write")]
+    pub(crate) async fn send_amount_usd(&self, chain: &str, wei: U256) -> Option<String> {
+        usd_figure(wei, self.native_price(chain).await?)
+    }
+
+    /// The native coin's 18-decimal USD price on `chain`, read through the
+    /// first configured module there; `None` when no route or price is read.
+    pub(crate) async fn native_price(&self, chain: &str) -> Option<U256> {
         let chain_id = crate::chain::chain_id_for(chain)?;
         let wrapped = crate::weth::weth_for(chain_id)?;
         let settings = self.settings();
@@ -924,8 +937,8 @@ impl Service {
         let providers = self.providers();
         let provider = providers.get(chain).ok()?;
         tokio::time::timeout(
-            crate::owner::needs_sources::OWNER_READ_TIMEOUT,
-            native_usd(&provider, module, wrapped, wei),
+            NATIVE_PRICE_READ_TIMEOUT,
+            native_price_of(&provider, module, wrapped),
         )
         .await
         .ok()
@@ -935,28 +948,36 @@ impl Service {
 
 /// [`Service::send_amount_usd`]'s read: a registered route and a price the
 /// oracle answers (it reverts on a stale feed), else `None`.
-#[cfg(feature = "write")]
+#[cfg(all(test, feature = "write"))]
 async fn native_usd<P: Provider<alloy::network::Ethereum>>(
     provider: &P,
     module: Address,
     wrapped: Address,
     wei: U256,
 ) -> Option<String> {
+    usd_figure(wei, native_price_of(provider, module, wrapped).await?)
+}
+
+/// The oracle's 18-decimal price for `wrapped`: a registered route and a
+/// price it answers, else `None`.
+async fn native_price_of<P: Provider<alloy::network::Ethereum>>(
+    provider: &P,
+    module: Address,
+    wrapped: Address,
+) -> Option<U256> {
     let read = crate::reads::oracle::read_price(provider, module, wrapped, None)
         .await
         .ok()?;
     if !read.registered {
         return None;
     }
-    let price: U256 = read.price?.parse().ok()?;
-    usd_figure(wei, price)
+    read.price?.parse().ok()
 }
 
 /// Dollars for `wei` at an 18-decimal reference `price` (USD per whole coin),
 /// to 2 decimals, rounded UP so the figure is never understated. `None` for
 /// a zero price or an overflow.
-#[cfg(feature = "write")]
-fn usd_figure(wei: U256, price: U256) -> Option<String> {
+pub(crate) fn usd_figure(wei: U256, price: U256) -> Option<String> {
     if price.is_zero() {
         return None;
     }

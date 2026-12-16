@@ -1,92 +1,32 @@
-// Settings: a left subnav (Safes, Protection, Recovery, Connections, About Orbit) over the Settings items. Every
-// item route opens in the section it belongs to and hosts its panel. Wording: "your wallets", never anyone else.
-import {useEffect,useState,type ReactNode} from 'react';
-import {getSafeSettings,getWatchdogSettings,type SafeSettings} from '../api';
-import {AddressLink} from './AddressLink';
-import {useSetupStatuses} from './homeReads';
-import {ProtectionOffCard} from './ProtectionTopUp';
-import {protectionOpensSetup,openSetupStep,type OpenSetupStep} from './setupDone';
-import {ConfirmWallets} from './ConfirmWallets';
+// Settings: one page of topics; each row is one line with its state and opens in place.
+// Rows hold today's panels where there is no new form yet; a closed row reads nothing beyond its line.
+import {useEffect,useMemo,useState,type ReactNode} from 'react';
+import {getOrbitVersion,getRpcSettings,getSafeServiceSettings,getSafeSettings,getWatchdogSettings,type RpcSettingsOverview,type SafeServiceSettings,type SafeSettings} from '../api';
+import {NetworkIcon} from '../blocks/tokenIcons';
 import {chainName} from './ChainIcon';
+import {ConfirmWallets} from './ConfirmWallets';
+import {CoreHypeTopUp} from './CoreHypeTopUp';
 import type {ManagedSafe} from './Console';
+import {GetHelpBody} from './GetHelp';
+import {GuardianPlace} from './GuardianPlace';
+import {useSetupStatuses} from './homeReads';
+import {HyperliquidAccountSettings} from './HyperliquidAccountSettings';
+import {HyperliquidSigner} from './HyperliquidSigner';
+import {HyperliquidTransfers} from './HyperliquidTransfers';
 import type {SafeScope,SettingsItem} from './ownerNavigation';
-import {SafeSettingsPanel} from './SafeSettingsPanel';
-import {GetHelp} from './GetHelp';
-import {Card,CardHead,Icon,NetworkLabel,Notice,PageHead,StatusPill,type PillStatus} from './ui';
+import {humanQuantity} from './portfolioModel';
+import {formatUnits} from 'viem';
+import {ProtectionOffCard} from './ProtectionTopUp';
+import {openSetupStep,protectionOpensSetup} from './setupDone';
+import {RpcEditor} from './SettingsPanel';
+import {serviceKeyStatus} from './SafeServiceKeyPanel';
+import {Do,FullAddress,Icon,LinkRow,PageHead,Row,RowGroup,Topic,type RowMark} from './ui';
 import {protectionState,type ControlledWatchdogSettings,type ProtectionState} from './WatchdogPanel';
-import './ui/pages-rules.css';
 
-export type SettingsSub='safes'|'protection'|'recovery'|'connections'|'about';
-/** The subnav in order; each Settings-area item lives in exactly one section. The first item is the section's own route. */
-export const SETTINGS_SUBS:readonly {id:SettingsSub;label:string;items:readonly SettingsItem[]}[]=[
- {id:'safes',label:'Wallets',items:['owners-networks','add-network']},
- {id:'protection',label:'Protection',items:['watchdog','on-chain-limits']},
- {id:'recovery',label:'Recovery',items:['recovery']},
- {id:'connections',label:'Connections',items:['endpoints','api-key','feeds-swappers']},
- {id:'about',label:'About Orbit',items:['orbit-version','kit-configuration']},
-];
-export function settingsSubOf(item?:SettingsItem):SettingsSub {return SETTINGS_SUBS.find(s=>item&&s.items.includes(item))?.id??'safes';}
-export const settingsSubItem=(sub:SettingsSub):SettingsItem=>SETTINGS_SUBS.find(s=>s.id===sub)!.items[0];
-
+const net=(chain:string)=>chainName(chain).replace(/ mainnet$/,'');
 const realSafe=(s:ManagedSafe)=>!/^0x0{40}$/i.test(s.safe);
-function CopyButton({value}:{value:string}) {
- const [done,setDone]=useState(false);
- return <button type="button" className="v-icon-btn sm" aria-label={done?'Address copied':'Copy address'} title={done?'Copied':'Copy address'} onClick={()=>navigator.clipboard?.writeText(value).then(()=>setDone(true),()=>setDone(false))}><Icon name={done?'check':'copy'}/></button>;
-}
 
-/** Your Safes: every configured Safe, one per network. */
-export function YourSafes({safes,onAddNetwork,open=[],onContinue,onOpenStep}:{safes:readonly ManagedSafe[];onAddNetwork?:()=>void;
- /** The step still open on each wallet, with the way to it. */ open?:readonly {safe:string;step:OpenSetupStep}[];onContinue?:(safe:string)=>void;onOpenStep?:(safe:string,step:'protection'|'backup')=>void}) {
- const rows=safes.filter(realSafe);
- return <Card as="section" aria-labelledby="set-safes"><CardHead id="set-safes" title="Your wallets" sub="Each one is a Safe smart wallet that you control. Your agent works inside it, within your rules." actions={onAddNetwork&&<button type="button" className="v-btn" onClick={onAddNetwork}>Add a network</button>}/>
-  {rows.length?<div className="v-table-wrap"><table className="v-table"><thead><tr><th scope="col">Network</th><th scope="col">Address</th><th scope="col"><span className="v-sr">Actions</span></th></tr></thead><tbody>
-   {rows.map(s=><tr key={s.name} data-safe={s.name}><td><NetworkLabel chain={s.chain}/>{s.display_name&&<div className="v-muted v-small">{s.display_name}</div>}{(()=>{const step=open.find(o=>o.safe===s.name)?.step;if(!step)return null;
-     const [pill,action]=step==='setup'?['Setup not finished','Continue setting up']:step==='protection'?['Protection off','Turn on protection']:['Backup not saved','Save backup'];
-     const go=step==='setup'?(onContinue&&(()=>onContinue(s.name))):(onOpenStep&&(()=>onOpenStep(s.name,step)));
-     return <div className="v-small"><StatusPill status="waiting">{pill}</StatusPill>{go&&<> <button type="button" className="v-link" onClick={go}>{action}</button></>}</div>;})()}</td><td><AddressLink chain={s.chain} value={s.safe}/></td><td className="r v-nowrap"><CopyButton value={s.safe}/></td></tr>)}
-  </tbody></table></div>:<p className="v-card-note v-empty">No wallet is set up yet.</p>}
- </Card>;
-}
-
-/** Your wallets: the wallets that approve changes on this Safe, and whether Orbit has them on record. */
-export function YourWalletsView({value,onRefresh}:{value:SafeSettings;onRefresh:()=>void}) {
- const {owners,threshold}=value.onchain;
- const list=owners.status==='observed'?owners.value??[]:null;
- const need=threshold.status==='observed'?threshold.value:null;
- const confirmed=value.owners_record==='confirmed';
- const sub=!list||need===null?'We couldn’t read the approval keys for this wallet just now.':list.length===1?'The approval key you use to approve changes.':`The approval keys you use to approve changes. Every change needs ${need} of your ${list.length} approval keys.`;
- return <Card as="section" aria-labelledby="set-wallets" data-wallets={value.machine}><CardHead id="set-wallets" title="Your approval keys" sub={sub}/>
-  {list&&<div className="v-rows">{list.map((address,i)=><div className="v-row" key={address}><div className="v-row-who"><div>{list.length===1?'Your approval key':`Approval key ${i+1}`}</div><AddressLink chain={value.chain} value={address}/></div>
-   <StatusPill status={confirmed?'done':value.owners_record==='needs_confirmation'?'waiting':'neutral'}>{confirmed?'Confirmed':value.owners_record==='needs_confirmation'?'Not confirmed yet':'Not checked'}</StatusPill></div>)}</div>}
-  {value.owners_record==='needs_confirmation'&&list&&need!==null&&<div className="v-card-body"><ConfirmWallets machine={value.machine} owners={list} threshold={need} onDone={onRefresh}/></div>}
- </Card>;
-}
-function YourWallets({scope}:{scope:SafeScope}) {
- const [value,setValue]=useState<SafeSettings|null>(null),[failed,setFailed]=useState(false),[tick,setTick]=useState(0);
- useEffect(()=>{let alive=true;setFailed(false);getSafeSettings(scope.safe).then(v=>{if(!alive)return;if(v.machine!==scope.safe)throw new Error('changed');setValue(v);}).catch(()=>{if(alive)setFailed(true);});return()=>{alive=false;};},[scope.safe,tick]);
- if(!value)return <Card as="section" aria-labelledby="set-wallets"><CardHead id="set-wallets" title="Your approval keys"/>{failed?<div className="v-card-body"><Notice tone="error" action={<button type="button" className="v-btn" onClick={()=>setTick(t=>t+1)}>Try again</button>}>We couldn’t read your approval keys just now.</Notice></div>:<p className="v-card-note v-muted" role="status">Reading your approval keys…</p>}</Card>;
- return <YourWalletsView value={value} onRefresh={()=>setTick(t=>t+1)}/>;
-}
-/** The existing Safe details, mounted only when opened (it reads the network). */
-function MoreAboutSafe({scope,onApiKey}:{scope:SafeScope;onApiKey:()=>void}) {
- const [open,setOpen]=useState(false);
- return <Card as="section" aria-labelledby="set-more"><CardHead id="set-more" title={`More about your ${chainName(scope.chain)} wallet`} actions={<button type="button" className="v-btn ghost" aria-expanded={open} onClick={()=>setOpen(o=>!o)}>{open?'Hide':'Show'}</button>}/>
-  {open&&<div className="v-card-body v-legacy"><SafeSettingsPanel key={scope.safe} safe={scope.safe} onApiKey={onApiKey}/></div>}
- </Card>;
-}
-
-const PROTECTION:Record<ProtectionState,{status:PillStatus;words:string}>={on:{status:'done',words:'Watching'},restart:{status:'waiting',words:'Needs a restart'},off:{status:'waiting',words:'Off'},unverified:{status:'neutral',words:'Couldn’t check'}};
-/** Protection: one row per Safe, from its watchdog read. */
-export function ProtectionRows({scopes,states,onOpen,setupOff=[],onTurnOn}:{scopes:readonly SafeScope[];states:Readonly<Record<string,ProtectionState|'loading'>>;onOpen:(scope:SafeScope)=>void;
- /** Wallets whose setup protection step is open (Overview says "Protection off"); Turn on goes there. */ setupOff?:readonly string[];onTurnOn?:(scope:SafeScope)=>void}) {
- return <Card as="section" aria-labelledby="set-protection"><CardHead id="set-protection" title="Protection" sub="A watchdog checks each wallet around the clock and stops your agent if losses pass your limit."/>
-  <div className="v-rows">{scopes.map(s=>{const toSetup=!!onTurnOn&&setupOff.includes(s.safe);const st=toSetup?'off':states[s.safe]??'loading';return <div className="v-row" key={s.safe} data-protection={st}><span>{chainName(s.chain)} wallet</span>
-   <span className="v-row-actions">{st==='loading'?<span className="v-muted" role="status">Checking…</span>:<StatusPill status={PROTECTION[st].status}>{PROTECTION[st].words}</StatusPill>}
-    {st!=='loading'&&st!=='on'&&<button type="button" className={st==='off'?'v-btn primary':'v-btn'} onClick={()=>toSetup?onTurnOn!(s):onOpen(s)}>{st==='off'?'Turn on':'Open'}</button>}</span></div>;})}
-  {!scopes.length&&<p className="v-card-note v-empty">No wallet is set up yet.</p>}</div>
- </Card>;
-}
-/** How often a row that isn't on is read again. */
+/** How often a protection row that isn't on is read again. */
 export const PROTECTION_ROWS_RECHECK_MS=10_000;
 export function useProtection(scopes:readonly SafeScope[],refresh=0):Record<string,ProtectionState|'loading'> {
  const key=scopes.map(s=>`${s.safe}:${s.chainId}:${s.address}`).join('|');
@@ -95,69 +35,163 @@ export function useProtection(scopes:readonly SafeScope[],refresh=0):Record<stri
  useEffect(()=>{if(!scopes.length||allOn)return;const t=setTimeout(()=>setTick(n=>n+1),PROTECTION_ROWS_RECHECK_MS);return()=>clearTimeout(t);},[key,allOn,tick]); // eslint-disable-line react-hooks/exhaustive-deps
  useEffect(()=>{let alive=true;if(tick===0&&refresh===0)setStates({});
   for(const s of scopes){const identity={safe:s.safe,expected_safe:s.address,expected_chain_id:s.chainId};
-   getWatchdogSettings(identity).then(v=>{if(alive)setStates(o=>({...o,[s.safe]:protectionState(v as ControlledWatchdogSettings,identity)}));},()=>{if(alive)setStates(o=>({...o,[s.safe]:'unverified'}));});}
+   getWatchdogSettings(identity).then(v=>{let st:ProtectionState;try{st=protectionState(v as ControlledWatchdogSettings,identity);}catch{st='unverified';}if(alive)setStates(o=>({...o,[s.safe]:st}));},()=>{if(alive)setStates(o=>({...o,[s.safe]:'unverified'}));});}
   return()=>{alive=false;};
  },[key,tick,refresh]); // eslint-disable-line react-hooks/exhaustive-deps
  return states;
 }
 
-/** A card that opens one existing panel; the current item's card shows its panel. */
-function ItemCard({id,title,sub,open,onOpen,children}:{id:SettingsItem;title:string;sub?:string;open:boolean;onOpen:()=>void;children?:ReactNode}) {
- return <Card as="section" data-settings-item={id} aria-labelledby={`set-${id}`}><CardHead id={`set-${id}`} title={title} sub={sub} actions={!open&&<button type="button" className="v-btn" onClick={onOpen}>Open</button>}/>
-  {open&&<div className="v-card-body v-legacy">{children}</div>}
- </Card>;
+type Read<T>={value:T|null;failed:boolean};
+function useOne<T>(load:()=>Promise<T>,tick:number):Read<T> {
+ const [r,setR]=useState<Read<T>>({value:null,failed:false});
+ useEffect(()=>{let alive=true;setR(o=>({value:o.value,failed:false}));load().then(value=>{if(alive)setR({value,failed:false});},()=>{if(alive)setR(o=>({value:o.value,failed:true}));});return()=>{alive=false;};},[tick]); // eslint-disable-line react-hooks/exhaustive-deps
+ return r;
+}
+/** Each wallet's settings (approval keys, protection wallet), read once per wallet. */
+function useWalletSettings(scopes:readonly SafeScope[],tick:number):Record<string,SafeSettings|'failed'> {
+ const key=scopes.map(s=>s.safe).join('|');
+ const [m,setM]=useState<Record<string,SafeSettings|'failed'>>({});
+ useEffect(()=>{let alive=true;for(const s of scopes)getSafeSettings(s.safe).then(v=>{if(alive&&v.machine===s.safe)setM(o=>({...o,[s.safe]:v}));},()=>{if(alive)setM(o=>({...o,[s.safe]:'failed'}));});return()=>{alive=false;};},[key,tick]); // eslint-disable-line react-hooks/exhaustive-deps
+ return m;
+}
+
+const PROTECTION:Record<ProtectionState|'loading',{v:string;mark?:RowMark}>={on:{v:'Watching',mark:'ok'},restart:{v:'Needs a restart',mark:'todo'},off:{v:'Off',mark:'todo'},unverified:{v:'Couldn’t check',mark:'todo'},loading:{v:'Checking…'}};
+
+/** The row a link to an old Settings item opens. */
+function rowOf(item:SettingsItem|undefined,scope:SafeScope|undefined,first:SafeScope|undefined):string|null {
+ const at=(scope??first)?.safe;
+ switch(item){
+  case 'owners-networks':return at?`w:${at}`:null;
+  case 'watchdog':return at?`p:${at}`:null;
+  case 'recovery':return 'recovery';
+  case 'api-key':return 'safekey';
+  case 'orbit-version':return 'ver';
+  case 'kit-configuration':return 'conf';
+  default:return null;
+ }
 }
 
 export interface SettingsPageProps {
  item?:SettingsItem;scope?:SafeScope;safes:readonly ManagedSafe[];scopes:readonly SafeScope[];
- /** The current item's existing panel (from Console). */
- panel:ReactNode;
+ /** Today's panel for an item, for one wallet (Console). */
+ panelFor:(item:SettingsItem,scope?:SafeScope)=>ReactNode;
  /** The header's setup and pending-change actions. */
  actions?:ReactNode;note?:ReactNode;
  onOpen:(item:SettingsItem,scope?:SafeScope)=>void;onAddNetwork?:()=>void;onRules:()=>void;
  /** Reopen setup for a wallet whose setup isn't finished. */ onContinueSetup?:(scope:SafeScope)=>void;
 }
-export function SettingsPage({item,scope,safes,scopes,panel,actions,note,onOpen,onAddNetwork,onRules,onContinueSetup}:SettingsPageProps) {
- const sub=settingsSubOf(item),current=item??settingsSubItem(sub);
- const statuses=useSetupStatuses(sub==='safes'||sub==='protection'?[...scopes]:[]);
- // A wallet whose setup protection step is open reads off here too, and its way on is that step.
- const setupOff=sub==='protection'&&statuses.value&&onContinueSetup?scopes.filter(sc=>protectionOpensSetup(statuses.value,scopes,sc)).map(sc=>sc.safe):[];
- const openSteps=sub==='safes'&&statuses.value?scopes.map((sc,i)=>({safe:sc.safe,step:openSetupStep(statuses.value![i],sc)})).filter((o):o is {safe:string;step:OpenSetupStep}=>o.step!==null):[];
- const [protectionRead,setProtectionRead]=useState(0);
- const protection=useProtection(sub==='protection'?scopes:[],protectionRead);
- const choose=<p className="v-muted" role="status">{scopes.length?'Choose a wallet above to see its settings.':'No wallet is configured yet. Finish setup to see its settings here.'}</p>;
- const panes:Record<SettingsSub,()=>ReactNode>={
-  safes:()=><>
-   <YourSafes safes={safes} onAddNetwork={onAddNetwork} open={openSteps} onContinue={onContinueSetup?name=>{const sc=scopes.find(x=>x.safe===name);if(sc)onContinueSetup(sc);}:undefined}
-    onOpenStep={(name,step)=>{const sc=scopes.find(x=>x.safe===name);if(step==='protection'&&sc&&onContinueSetup){onContinueSetup(sc);return;}onOpen(step==='protection'?'watchdog':'recovery',sc);}}/>
-   {current==='add-network'&&<div className="v-legacy">{panel}</div>}
-   {scope?<section data-console-panel="settings" className="v-settings-stack"><YourWallets key={scope.safe} scope={scope}/><MoreAboutSafe key={`more:${scope.safe}`} scope={scope} onApiKey={()=>onOpen('api-key')}/></section>:choose}
-  </>,
-  protection:()=><>
-   <ProtectionRows scopes={scopes} states={protection} onOpen={s=>onOpen('watchdog',s)} setupOff={setupOff} onTurnOn={onContinueSetup}/>
-   <Card as="section" aria-labelledby="set-steps-in"><CardHead id="set-steps-in" title="When it steps in" actions={<button type="button" className="v-link" onClick={onRules}>Change in Rules</button>}/><p className="v-card-note">The losses that stop your agent are part of your agent rules. Closing positions is always allowed.</p></Card>
-   {scope&&(current==='watchdog'||current==='on-chain-limits')&&<Card as="section" data-settings-item={current} aria-labelledby="set-detail"><CardHead id="set-detail" title={current==='watchdog'?`Protection on ${chainName(scope.chain)}`:`On-chain limits on ${chainName(scope.chain)}`}/><div className="v-card-body v-legacy">{current==='watchdog'&&setupOff.includes(scope.safe)&&onContinueSetup?<ProtectionOffCard key={scope.safe} identity={{safe:scope.safe,expected_safe:scope.address,expected_chain_id:scope.chainId}} network={chainName(scope.chain).replace(/ mainnet$/,'')} onSetup={()=>onContinueSetup(scope)} onChanged={()=>{statuses.retry();setProtectionRead(n=>n+1);}}/>:panel}</div></Card>}
-  </>,
-  recovery:()=><Card as="section" data-settings-item="recovery" aria-labelledby="set-recovery"><CardHead id="set-recovery" title="Recovery backup" sub="Lets you restore Orbit on a new computer. Keep it somewhere safe and offline."/><div className="v-card-body v-legacy">{panel}</div></Card>,
-  connections:()=><>
-   <ItemCard id="endpoints" title="Network connections" sub="How Orbit reads the networks. The defaults work for most people." open={current==='endpoints'} onOpen={()=>onOpen('endpoints')}>{panel}</ItemCard>
-   <ItemCard id="api-key" title="Safe app key" sub="Lets Orbit send changes straight to your Safe app." open={current==='api-key'} onOpen={()=>onOpen('api-key')}>{panel}</ItemCard>
-   <ItemCard id="feeds-swappers" title="Prices and swaps" sub="Where your wallet reads prices and makes swaps." open={current==='feeds-swappers'} onOpen={()=>onOpen('feeds-swappers')}>{scope?panel:choose}</ItemCard>
-  </>,
-  about:()=><>
-   <ItemCard id="orbit-version" title="Version" open={current==='orbit-version'} onOpen={()=>onOpen('orbit-version')}>{panel}</ItemCard>
-   <ItemCard id="kit-configuration" title="Orbit configuration" sub="The settings Orbit was set up with." open={current==='kit-configuration'} onOpen={()=>onOpen('kit-configuration')}>{scope?panel:choose}</ItemCard>
-   <GetHelp/>
-  </>,
- };
- return <div className="op-manage v-settings-page" data-settings-page data-settings-sub={sub}>
+export function SettingsPage({item,scope,safes,scopes,panelFor,actions,note,onAddNetwork,onRules,onContinueSetup}:SettingsPageProps) {
+ const shown=useMemo(()=>scope?scopes.filter(s=>s.safe===scope.safe):[...scopes],[scope,scopes]);
+ const [open,setOpen]=useState<string|null>(()=>rowOf(item,scope,shown[0]));
+ useEffect(()=>{const r=rowOf(item,scope,shown[0]);if(r)setOpen(r);},[item,scope?.safe]); // eslint-disable-line react-hooks/exhaustive-deps
+ const toggle=(id:string)=>setOpen(o=>o===id?null:id);
+ const [tick,setTick]=useState(0),[protectionRead,setProtectionRead]=useState(0),[hlTopUp,setHlTopUp]=useState(false);
+ const statuses=useSetupStatuses([...shown]);
+ const protection=useProtection(shown,protectionRead);
+ const wallets=useWalletSettings(shown,tick);
+ const rpc=useOne<RpcSettingsOverview>(getRpcSettings,tick),key=useOne<SafeServiceSettings>(getSafeServiceSettings,tick),version=useOne(getOrbitVersion,0);
+ const status=(sc:SafeScope)=>statuses.value?.[shown.indexOf(sc)]??null;
+ const name=(sc:SafeScope)=>net(sc.chain);
+ const settingsOf=(sc:SafeScope)=>{const v=wallets[sc.safe];return v&&v!=='failed'?v:null;};
+ const rowProps=(id:string)=>({id,open:open===id,onToggle:toggle});
+ const legacy=(node:ReactNode)=><div className="v-legacy">{node}</div>;
+
+ // Your wallets
+ const walletRows=shown.filter(sc=>safes.some(s=>s.name===sc.safe&&realSafe(s))||!safes.length).map(sc=>{
+  const unfinished=statuses.value&&openSetupStep(status(sc),sc)==='setup',s=settingsOf(sc);
+  return <Row key={sc.safe} {...rowProps(`w:${sc.safe}`)} icon={<NetworkIcon chain={sc.chainId} name={name(sc)}/>} label={name(sc)} value={unfinished?'Setup not finished':undefined} mark={unfinished?'todo':undefined}>
+   {unfinished&&onContinueSetup&&<div className="v-fix"><Do><button type="button" className="v-btn primary" onClick={()=>onContinueSetup(sc)}>Continue setup</button></Do></div>}
+   <FullAddress value={sc.address} name={`${name(sc)} wallet`} href={s?.explorer_url}/>
+  </Row>;
+ });
+
+ // Your approval keys: one group when every wallet has the same keys, else one per wallet.
+ const keyed=shown.map(sc=>({sc,s:settingsOf(sc)})).filter((x):x is {sc:SafeScope;s:SafeSettings}=>!!x.s&&x.s.onchain.owners.status==='observed');
+ const lists=keyed.reduce<{sc:SafeScope;s:SafeSettings;also:SafeScope[]}[]>((acc,x)=>{const same=acc.find(a=>JSON.stringify(a.s.onchain.owners.value?.map(o=>o.toLowerCase()).sort())===JSON.stringify(x.s.onchain.owners.value?.map(o=>o.toLowerCase()).sort())&&a.s.onchain.threshold.value===x.s.onchain.threshold.value);if(same)same.also.push(x.sc);else acc.push({...x,also:[]});return acc;},[]);
+ const keysUnread=shown.some(sc=>wallets[sc.safe]==='failed')&&!lists.length;
+ const keysNote=lists.length===1?(()=>{const n=lists[0].s.onchain.owners.value!.length,t=lists[0].s.onchain.threshold.value;return n===1?'The approval key you use to approve changes.':t!==null?`Every change needs ${t} of your ${n} approval keys.`:undefined;})():undefined;
+ const keyGroups=lists.map(({sc,s,also})=>{
+  const owners=s.onchain.owners.value!,needs=[sc,...also].some(x=>settingsOf(x)?.owners_record==='needs_confirmation'),all=[sc,...also].every(x=>settingsOf(x)?.owners_record==='confirmed');
+  const n=owners.length,count=`${n} ${n===1?'key':'keys'}`;
+  return <RowGroup key={sc.safe} id={`g-keys:${sc.safe}`} label={lists.length>1?`Approval keys on ${[sc,...also].map(name).join(', ')}`:'Approval keys'} value={needs?`${count}, not confirmed yet`:all?`${count}, ${n===1?'confirmed':'all confirmed'}`:count} needsYou={needs}>
+   {owners.map((a,i)=><Row key={a} {...rowProps(`k:${sc.safe}:${a}`)} label={`Approval key ${i+1}`} value={needs?'Not confirmed yet':all?'Confirmed':undefined}><FullAddress value={a} name={`Approval key ${i+1}`}/></Row>)}
+   {needs?<Row {...rowProps(`k-do:${sc.safe}`)} label="Confirm these approval keys" mark="todo" open onToggle={()=>{}}>{legacy([sc,...also].filter(x=>settingsOf(x)?.owners_record==='needs_confirmation').map(x=><ConfirmWallets key={x.safe} machine={x.safe} owners={owners} threshold={s.onchain.threshold.value??1} onDone={()=>setTick(t=>t+1)}/>))}</Row>
+    :<Row {...rowProps(`k-do:${sc.safe}`)} label="Change your approval keys"><p>You add, remove or replace approval keys in your Safe app. Orbit then asks you to confirm the new list. Until you confirm, your agent can’t act on that wallet.</p>
+     {(s.settings_url??s.safe_url)&&<Do><a className="v-btn" href={(s.settings_url??s.safe_url)!} target="_blank" rel="noreferrer"><Icon name="out"/>Open your Safe app</a></Do>}</Row>}
+  </RowGroup>;
+ });
+
+ // Protection
+ const setupOff=statuses.value&&onContinueSetup?shown.filter(sc=>protectionOpensSetup(statuses.value,[...shown],sc)).map(sc=>sc.safe):[];
+ const protectionRows=shown.map(sc=>{
+  const st=setupOff.includes(sc.safe)?'off':protection[sc.safe]??'loading',p=PROTECTION[st];
+  return <Row key={sc.safe} {...rowProps(`p:${sc.safe}`)} icon={<NetworkIcon chain={sc.chainId} name={name(sc)}/>} label={name(sc)} value={p.v} mark={p.mark}>
+   {st==='unverified'?<><p className="v-warnp">Couldn’t check protection just now.</p><Do><button type="button" className="v-btn" onClick={()=>setProtectionRead(n=>n+1)}>Try again</button></Do></>
+    :setupOff.includes(sc.safe)?legacy(<ProtectionOffCard identity={{safe:sc.safe,expected_safe:sc.address,expected_chain_id:sc.chainId}} network={name(sc)} onSetup={()=>onContinueSetup!(sc)} onChanged={()=>{statuses.retry();setProtectionRead(n=>n+1);}}/>)
+    :legacy(panelFor('watchdog',sc))}
+  </Row>;
+ });
+ const guarded=shown.map(sc=>({sc,s:settingsOf(sc)})).filter((x):x is {sc:SafeScope;s:SafeSettings}=>!!x.s?.onchain.guardian?.address);
+ const guardians=[...new Set(guarded.map(x=>x.s.onchain.guardian.address!.toLowerCase()))];
+ const protectionWallet=guarded.length>0&&<Row {...rowProps('pw')} label="Protection wallet">
+  <p>It pays the network fees for an emergency pause. It isn’t part of your total.</p>
+  <ul className="v-amounts">{guarded.map(({sc,s})=>{const b=s.onchain.guardian.native_balance_wei;const q=b.status==='observed'&&b.value!==null&&/^\d+$/.test(b.value)?humanQuantity(formatUnits(BigInt(b.value),18)):null;return <li key={sc.safe}><NetworkIcon chain={sc.chainId} name={name(sc)}/><span>{name(sc)}</span><span className="amt">{q&&s.native_symbol?`${q} ${s.native_symbol}`:'Couldn’t check'}</span></li>;})}</ul>
+  {guardians.length===1&&<FullAddress value={guarded[0].s.onchain.guardian.address!} name="protection wallet"/>}
+  {legacy(<GuardianPlace machine={guarded[0].sc.safe} kept={guarded[0].s.guardian_kept} move={guarded[0].s.guardian_move} onDone={()=>setTick(t=>t+1)}/>)}
+ </Row>;
+
+ // Hyperliquid
+ const hl=shown.find(sc=>sc.chainId===999);
+ const hyperliquid=hl&&<Topic id="t-hl" title="Hyperliquid" note="Your account there belongs to your HyperEVM wallet.">
+  <Row {...rowProps('hl-signer')} label="Who signs leverage and margin">{legacy(<HyperliquidSigner safe={hl.safe} safeAddress={hl.address} chainId={hl.chainId} chainLabel={name(hl)}/>)}</Row>
+  <Row {...rowProps('hl-lev')} label="Leverage and margin">{legacy(<HyperliquidAccountSettings safe={hl.safe} safeAddress={hl.address} chainId={hl.chainId} onRegisterSigner={()=>setOpen('hl-signer')}/>)}</Row>
+  <Row {...rowProps('hl-hype')} label="HYPE for Hyperliquid fees">{legacy(hlTopUp?<><CoreHypeTopUp safe={hl.safe} safeAddress={hl.address} chainId={hl.chainId}/><Do><button type="button" className="v-btn" onClick={()=>setHlTopUp(false)}>Back</button></Do></>
+   :<HyperliquidTransfers safe={hl.safe} safeAddress={hl.address} chainId={hl.chainId} onTopUp={()=>setHlTopUp(true)}/>)}</Row>
+ </Topic>;
+
+ // Recovery
+ const backups=shown.map(sc=>status(sc)?.recovery_backup).filter(Boolean);
+ const unsaved=backups.some(b=>b!.required&&!b!.saved_by_user);
+
+ // Connections
+ const chains=new Set(shown.map(sc=>sc.chainId));
+ const rpcRows=rpc.value?rpc.value.rows.filter(r=>r.chain_id===null||chains.has(r.chain_id)):[];
+ const down=rpcRows.filter(r=>r.reachable===false);
+ const netRows=rpc.value&&rpcRows.map(r=><Row key={r.chain} {...rowProps(`c:${r.chain}`)} icon={<NetworkIcon chain={r.chain_id??r.chain} name={net(r.chain)}/>} label={net(r.chain)} value={r.reachable===false?'Not reachable right now':r.reachable===true?'Connected':undefined} mark={r.reachable===false?'todo':undefined}>
+  {r.reachable===false&&<p className="v-warnp">Orbit can’t reach this network just now. It keeps trying.</p>}
+  <p>How Orbit reads this network. The defaults work for most people. If you use your own, its provider can see your activity, and its address is private, like a password.</p>
+  {legacy(<RpcEditor row={r} revision={rpc.value!.revision} onSaved={()=>setTick(t=>t+1)} changedOutside={r.not_approved||r.awaiting_owner?rpc.value!.notice:undefined}/>)}
+ </Row>);
+
+ return <div className="op-manage v-settings-page" data-settings-page>
   <PageHead title="Settings" actions={actions}/>
   {note}
-  <div className="v-settings">
-   <nav className="v-subnav console-nav" aria-label="Settings sections">
-    {SETTINGS_SUBS.map(s=><button type="button" key={s.id} aria-current={s.id===sub?'page':undefined} onClick={()=>{if(s.id!==sub)onOpen(s.items[0]);}}>{s.label}</button>)}
-   </nav>
-   <div className="v-settings-panes">{panes[sub]()}</div>
-  </div>
+  <Topic id="t-wallets" title="Your wallets" note="Each one is a Safe smart wallet that you control. Your agent works inside it, within your rules.">
+   {walletRows}
+   {onAddNetwork&&<LinkRow id="addnet" label="Add a network" sub="Orbit sets up a wallet for you on another network." onClick={onAddNetwork}/>}
+  </Topic>
+  <Topic id="t-keys" title="Your approval keys" note={keysNote}>
+   {keysUnread?<Row {...rowProps('keys-unread')} label="Approval keys" value="Couldn’t check" mark="todo"><p className="v-warnp">We couldn’t read your approval keys just now.</p><Do><button type="button" className="v-btn" onClick={()=>setTick(t=>t+1)}>Try again</button></Do></Row>
+    :keyGroups.length?keyGroups:<div className="v-r"><div className="v-rh plain"><span className="v-sk"/></div></div>}
+  </Topic>
+  <Topic id="t-protection" title="Protection" note="A watchdog checks each wallet while it runs and pauses it if losses pass the watchdog’s own limit. When this computer sleeps or is off, nothing watches.">
+   {protectionRows}{protectionWallet}
+  </Topic>
+  {hyperliquid}
+  <Topic id="t-recovery" title="Recovery" note="Lets you restore Orbit on a new computer. Keep it somewhere safe and offline.">
+   <Row {...rowProps('recovery')} label="Recovery backup" value={!backups.length?undefined:unsaved?'Not saved':'Saved'} mark={!backups.length?undefined:unsaved?'todo':'ok'}>{legacy(panelFor('recovery'))}</Row>
+  </Topic>
+  <Topic id="t-connections" title="Connections" note="How Orbit reaches the networks and your Safe app.">
+   {rpc.failed&&!rpc.value?<Row {...rowProps('c-unread')} label="Networks" value="Couldn’t check" mark="todo"><Do><button type="button" className="v-btn" onClick={()=>setTick(t=>t+1)}>Try again</button></Do></Row>
+    :netRows&&(netRows.length>1?<RowGroup id="g-conn" startOpen={item==='endpoints'} label="Networks" value={down.length?down.map(r=>`${net(r.chain)} is not reachable right now`).join('. '):'All connected'} needsYou={down.length>0}>{netRows}</RowGroup>:netRows)}
+   <Row {...rowProps('safekey')} label="Safe app key" value={key.value?(key.value.source==='environment'?serviceKeyStatus(key.value):key.value.configured?'Added':'None'):undefined}>{legacy(panelFor('api-key'))}</Row>
+   {/* Prices and swaps are rules each wallet keeps; they live on the Rules page. */}
+   <LinkRow id="prices" label="Prices and swaps" sub="Where your wallet reads prices and makes swaps." onClick={onRules}/>
+  </Topic>
+  <Topic id="t-about" title="About Orbit">
+   <Row {...rowProps('ver')} label="Version" value={version.value?.version}>{legacy(panelFor('orbit-version'))}</Row>
+   <Row {...rowProps('conf')} label="Orbit configuration">{shown.map(sc=><div key={sc.safe}>{shown.length>1&&<h3>{name(sc)}</h3>}{legacy(panelFor('kit-configuration',sc))}</div>)}</Row>
+   <Row {...rowProps('help')} label="Get help"><GetHelpBody/></Row>
+  </Topic>
  </div>;
 }

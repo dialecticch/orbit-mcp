@@ -157,6 +157,10 @@ pub fn stuck_from_store(ctx: &PipelineCtx) -> Vec<NeedItem> {
         .collect()
 }
 
+/// The line under "Approve the connections Orbit uses on {network}".
+pub const CONNECTIONS_WAITING: &str =
+    "Your wallet hasn’t approved them yet. Open them, save, and approve with your wallet.";
+
 /// F3: a network whose connections wait for the owner's wallet: its Safe arrived without a
 /// signature that showed them, or with a list other than the one the owner's signature showed.
 pub fn connections(machine: &str, chain: &str, since: i64) -> NeedItem {
@@ -164,7 +168,7 @@ pub fn connections(machine: &str, chain: &str, since: i64) -> NeedItem {
     item(
         format!("connections:{}", crate::connections_approved::key(chain)),
         format!("Approve the connections Orbit uses on {network}"),
-        "Your wallet hasn’t approved them yet. Open them, save, and approve with your wallet.",
+        CONNECTIONS_WAITING,
         Some(crate::kit_chain::canonicalize(chain)),
         "connections",
         Some(machine.to_string()),
@@ -180,17 +184,40 @@ pub fn connections_from_settings(ctx: &PipelineCtx, now: i64) -> Vec<NeedItem> {
     settings
         .machines
         .iter()
-        .filter(|(_, c)| !c.safe.is_zero())
-        .filter_map(|(m, c)| {
-            let id = crate::connections_approved::key(&c.chain);
-            let saved = crate::owner::rpc_settings::saved_list(settings, &c.chain);
-            let differs = saved.as_deref().is_some_and(|saved| {
-                crate::connections_approved::differs_from_approved(settings, &c.chain, saved)
-            });
-            ((waiting.contains(&id) || differs) && seen.insert(id))
-                .then(|| connections(m, &c.chain, now))
+        .filter(|(_, c)| {
+            connections_wait_in(settings, c, &waiting)
+                && seen.insert(crate::connections_approved::key(&c.chain))
         })
+        .map(|(m, c)| connections(m, &c.chain, now))
         .collect()
+}
+
+/// One wallet's network connections wait for the owner's wallet (see [`connections`]).
+pub fn connections_wait(
+    settings: &crate::settings::Settings,
+    cfg: &crate::settings::MachineConfig,
+) -> bool {
+    connections_wait_in(
+        settings,
+        cfg,
+        &crate::connections_approved::awaiting_owner_ids(settings),
+    )
+}
+
+fn connections_wait_in(
+    settings: &crate::settings::Settings,
+    c: &crate::settings::MachineConfig,
+    waiting: &[String],
+) -> bool {
+    if c.safe.is_zero() {
+        return false;
+    }
+    let id = crate::connections_approved::key(&c.chain);
+    let saved = crate::owner::rpc_settings::saved_list(settings, &c.chain);
+    let differs = saved.as_deref().is_some_and(|saved| {
+        crate::connections_approved::differs_from_approved(settings, &c.chain, saved)
+    });
+    waiting.contains(&id) || differs
 }
 
 /// The wallets that control this Safe are not the confirmed record:
@@ -395,3 +422,111 @@ pub async fn earlier_addresses_read(ctx: &PipelineCtx, now: i64) -> Vec<NeedItem
 #[cfg(test)]
 #[path = "needs_sources_tests.rs"]
 mod tests;
+
+/// Readiness keys another Needs-you item already shows: the waiting connections and the plan.
+const SHOWN_ELSEWHERE: [&str; 2] = ["connections_unapproved", "plan_unpaid"];
+
+/// Where a readiness action's button goes on the page.
+fn readiness_open(action: Option<&str>) -> Option<&'static str> {
+    match action? {
+        "pay_plan" => Some("billing"),
+        "open_connections" => Some("connections"),
+        "turn_on" | "restart" | "check_again" | "add_fees" => Some("protection"),
+        "open_setup" => Some("wallets"),
+        _ => None,
+    }
+}
+
+/// One Needs-you line from the wallets' readiness (`wallet_reads`), only when a wallet was read
+/// as not ready. Its title is the readiness item's own words, so a failed or unknown read, or an
+/// item without words, adds nothing. An item that blocks trading comes first.
+pub fn readiness(wallets: &[serde_json::Value], now: i64) -> Option<NeedItem> {
+    let mut best: Option<(&serde_json::Value, &serde_json::Value, &str)> = None;
+    for w in wallets {
+        if w["readiness"]["ready"].as_bool() != Some(false) {
+            continue;
+        }
+        let Some(list) = w["readiness"]["items"].as_array() else {
+            continue;
+        };
+        for it in list {
+            let key = it["key"].as_str().unwrap_or_default();
+            if SHOWN_ELSEWHERE.contains(&key) {
+                continue;
+            }
+            let Some(words) = it["words"].as_str().filter(|s| !s.trim().is_empty()) else {
+                continue;
+            };
+            let blocks = it["blocks_trading"].as_bool() == Some(true);
+            let better = match best {
+                None => true,
+                Some((_, b, _)) => blocks && b["blocks_trading"].as_bool() != Some(true),
+            };
+            if better {
+                best = Some((w, it, words));
+            }
+        }
+    }
+    let (w, it, words) = best?;
+    let chain = it["chain"].as_str().or_else(|| w["chain"].as_str());
+    Some(NeedItem {
+        id: "readiness".to_string(),
+        kind: "notice",
+        title: words.to_string(),
+        detail: None,
+        network: chain.map(crate::kit_chain::canonicalize),
+        since: now,
+        review: None,
+        proposal_id: None,
+        reset_safe: None,
+        batch: None,
+        open: readiness_open(it["action"].as_str()),
+        open_safe: w["safe"].as_str().map(str::to_string),
+        technical: w["readiness"]["items"].clone(),
+    })
+}
+
+/// A stop-loss given with a perp order that Orbit didn't place, or that waits on the owner's stop
+/// switch: one item per order, from the local records only.
+#[cfg(feature = "write")]
+pub fn perp_stops_from_state(ctx: &PipelineCtx) -> Vec<NeedItem> {
+    let state = ctx.settings.state_dir();
+    let mut out = vec![];
+    for (machine, cfg) in &ctx.settings.machines {
+        if crate::chain::chain_id_for(&cfg.chain) != Some(999) {
+            continue;
+        }
+        for intent in crate::tools::perp_stops::intents(&state, cfg.safe) {
+            let reason = intent.reason.as_deref().unwrap_or("");
+            let detail = match (intent.state.as_str(), reason) {
+                ("stale", _) => {
+                    "Orbit didn't place the stop-loss given with a perp order: the position was already closed or had turned the other way."
+                }
+                ("refused", "profit_side") => {
+                    "Orbit didn't place the stop-loss given with a perp order: after the fill, its price was on the profit side of your average entry price."
+                }
+                ("refused", "no_usable_price") => {
+                    "Orbit didn't place the stop-loss given with a perp order: it couldn't work out a price Hyperliquid accepts."
+                }
+                ("refused", _) => {
+                    "Orbit didn't place the stop-loss given with a perp order: its record of that order doesn't match what was confirmed."
+                }
+                ("waiting", "stopped") => {
+                    "A stop-loss given with a perp order is waiting: Orbit has stopped using its Hyperliquid key for this Safe."
+                }
+                _ => continue,
+            };
+            let since = i64::try_from(intent.created_at_ms / 1000).unwrap_or(0);
+            out.push(item(
+                format!("perp-stop:{}", intent.intent_id),
+                "A stop-loss given with a perp order isn't in place".into(),
+                detail,
+                Some(crate::kit_chain::canonicalize(&cfg.chain)),
+                "hyperliquid",
+                Some(machine.clone()),
+                since,
+            ));
+        }
+    }
+    out
+}

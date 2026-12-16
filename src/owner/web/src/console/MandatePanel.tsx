@@ -41,6 +41,7 @@ import { ReadableDetails } from "./ReadableDetails";
 import { ruleDef, ruleValue } from "./rulesModel";
 import { consoleCall } from "../api";
 
+import {Glyph} from '../components/Glyph';
 // The mandate, edit before sign, over `propose_global_mandate` (both call shapes, nothing else):
 //   * open -> `{}`: the interview, every field with the tool's own question, accepted-answer format and rationale
 //     verbatim, pre-filled with the active document's value (`baseline`, a revision) or empty (adoption);
@@ -78,7 +79,7 @@ function ScopeCorrection({interview}:{interview:Interview}) {
   return <section className="card" aria-label="Chain scope migration">
     <h4>{correction.prefill_ready?'Review chain scope update':'Choose corrected chain limits'}</h4>
     <p className="small">{correction.prefill_ready?'Existing values are prefilled below for a new signature. The signed document has not changed.':'Some legacy entries are ambiguous. Choose the canonical chain values below; nothing is merged automatically.'}</p>
-    {correction.proposal?.rows.map(row=><div key={row.source_key} className="small"><strong>{row.source_key}</strong> → {row.proposed_destination?`${chainName(row.proposed_destination.chain)} · ${row.proposed_destination.safes.map(s=>`${s.name} (${s.address})`).join(', ')}`:`Owner choice required${row.candidates.length?` · ${row.candidates.map(c=>chainName(c.chain)).join(', ')}`:''}`}</div>)}
+    {correction.proposal?.rows.map(row=><div key={row.source_key} className="small"><strong>{row.source_key}</strong> <Glyph c="→"/> {row.proposed_destination?`${chainName(row.proposed_destination.chain)} · ${row.proposed_destination.safes.map(s=>`${s.name} (${s.address})`).join(', ')}`:`Owner choice required${row.candidates.length?` · ${row.candidates.map(c=>chainName(c.chain)).join(', ')}`:''}`}</div>)}
     <details><summary>Original values and scope evidence</summary><p>{correction.reason}</p><ReadableDetails value={correction.proposal??correction.prior_entries}/></details>
   </section>;
 }
@@ -185,7 +186,7 @@ export function MandatePanel({settingsView=false,readOnly=false,plainRules=false
       <MandateFields fields={fieldFilter?interview.fields.filter(fieldFilter):interview.fields} values={values} busy={busy||!!proposed} readOnly={readOnly} plainRules={plainRules} onChange={(field,value)=>setValues(v=>withFieldChange(v,field,value))}/>
       {!readOnly&&<div className="actions mandate-apply">{(()=>{const blocked=proposeBlockedReason({busy,proposed:!!proposed,hasBase:!!interview.base_fingerprint,undecided,changed:interview.fields.some(f=>values[f.field]!==f.baseline)});return <>{blocked&&<p className="small muted" role="status" data-propose-blocked>{blocked}</p>}<button className="primary" disabled={busy||blocked!==null} onClick={submitLong}>{busy?'Preparing proposal…':'Propose changes'}</button></>;})()}{(onClose||interview.fields.some(f=>(values[f.field]??'')!==(f.suggested_value??f.baseline??'')))&&<button disabled={busy} onClick={()=>{const v:Record<string,string>={};for(const f of interview.fields)v[f.field]=f.suggested_value??f.baseline??'';setValues(v);onClose?.();}}>Cancel</button>}<p className="small muted">You review and sign the change; nothing changes until then.</p></div>}
     </>}
-    {proposed&&<div role="status"><h4>Proposal v{proposed.proposed_version} recorded</h4><p>Pending owner review and signature. Active values have not changed.</p><dl className="readable-details">{interview?.fields.filter(f=>proposed.owner_values[f.field]!==f.baseline&&f.field in withoutNoReviewLeftovers(proposed.owner_values)).map(f=><div key={f.field}><dt>{mandateFieldName(f)[0]}</dt><dd>{f.baseline??'Not set'} → {proposed.owner_values[f.field]} <span className="small muted">{mandateFieldName(f)[1]}</span></dd></div>)}</dl><details><summary>Everything you proposed</summary><ProposedValues values={proposed.owner_values}/></details></div>}
+    {proposed&&<div role="status"><h4>Proposal v{proposed.proposed_version} recorded</h4><p>Pending owner review and signature. Active values have not changed.</p><dl className="readable-details">{interview?.fields.filter(f=>proposed.owner_values[f.field]!==f.baseline&&f.field in withoutNoReviewLeftovers(proposed.owner_values)).map(f=><div key={f.field}><dt>{mandateFieldName(f)[0]}</dt><dd>{f.baseline??'Not set'} <Glyph c="→"/> {proposed.owner_values[f.field]} <span className="small muted">{mandateFieldName(f)[1]}</span></dd></div>)}</dl><details><summary>Everything you proposed</summary><ProposedValues values={proposed.owner_values}/></details></div>}
   </section>;
   return (
     <section data-console-panel="mandate">
@@ -282,7 +283,7 @@ export function MandatePanel({settingsView=false,readOnly=false,plainRules=false
             <h3 className="wz-h">Proposal v{proposed.proposed_version} is ready for you to sign.</h3>
             <p className="wz-lede">It applies to {proposed.safes.join(", ")}. Nothing is in force until an owner signs it.</p>
             {proposed.consequence_line && <p data-consequence-line>{proposed.consequence_line}</p>}
-            {!!proposed.changes?.length && <table className="rows" data-what-changes><tbody>{proposed.changes.map(c => <tr key={c.field}><td className="k">{fieldName(c.field)}</td><td className="v">{fieldValue(c.field, c.from)} → {fieldValueIn(c.field, c.to, 'proposed')} <span className={`pill ${c.loosening ? "loosen" : c.tightening ? "tighten" : ""}`}>{c.loosening ? "loosens" : c.tightening ? "tightens" : "changes"}</span></td></tr>)}</tbody></table>}
+            {!!proposed.changes?.length && <table className="rows" data-what-changes><tbody>{proposed.changes.map(c => <tr key={c.field}><td className="k">{fieldName(c.field)}</td><td className="v">{fieldValue(c.field, c.from)} <Glyph c="→"/> {fieldValueIn(c.field, c.to, 'proposed')} <span className={`pill ${c.loosening ? "loosen" : c.tightening ? "tighten" : ""}`}>{c.loosening ? "loosens" : c.tightening ? "tightens" : "changes"}</span></td></tr>)}</tbody></table>}
             <details className="advanced">
               <summary>Everything you proposed</summary>
               <ProposedValues values={proposed.owner_values}/>

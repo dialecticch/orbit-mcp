@@ -21,6 +21,7 @@ pub mod console;
 pub mod core_hype_top_up;
 pub(crate) mod first_reading;
 pub mod hyperliquid_signer;
+pub mod module_last_good;
 pub mod module_settings;
 #[cfg(feature = "write")]
 pub mod needs_sources;
@@ -40,13 +41,21 @@ pub mod plain_words;
 mod portal_routes;
 pub(crate) mod proposal_records;
 #[cfg(feature = "write")]
+pub mod protection_status;
+#[cfg(feature = "write")]
+pub mod readiness;
+#[cfg(feature = "write")]
 pub mod renewal_route;
 pub mod rows;
 pub mod rpc_settings;
 #[cfg(feature = "write")]
 pub mod rules_read;
 pub mod safe_settings;
+pub mod stop_for_good;
+#[cfg(feature = "write")]
+pub mod stop_for_good_route;
 pub mod subscription_checkout;
+mod version_check;
 
 use std::sync::Arc;
 
@@ -591,11 +600,30 @@ async fn module_overview(
                 .into_response();
         }
     };
-    let (snapshot, error) = match module_settings::inspect(&ctx, &machine, Default::default()).await
-    {
-        Ok(snapshot) => (Some(snapshot), None),
-        Err(error) => (None, Some(error)),
-    };
+    let now = chrono::Utc::now().timestamp();
+    let state_dir = ctx.settings.state_dir();
+    // A failed read shows the last good one, marked stale; changes always read again.
+    let (snapshot, error, read) =
+        match module_settings::inspect(&ctx, &machine, Default::default()).await {
+            Ok(snapshot) => {
+                let _ = module_last_good::save(&state_dir, &snapshot, now);
+                (
+                    Some(snapshot),
+                    None,
+                    module_last_good::read(true, Some(now)),
+                )
+            }
+            Err(error) => {
+                match module_last_good::load_for(&state_dir, &machine, &cfg.chain, cfg.safe, now) {
+                    Some((saved, at)) => (
+                        Some(saved),
+                        Some(error),
+                        module_last_good::read(false, Some(at)),
+                    ),
+                    None => (None, Some(error), module_last_good::read(false, None)),
+                }
+            }
+        };
     let mut token_metadata = serde_json::Map::new();
     if let Some(snapshot) = &snapshot {
         let guard = ctx.indexer.lock().unwrap();
@@ -607,7 +635,70 @@ async fn module_overview(
             }
         }
     }
-    ([("cache-control", "no-store")], Json(serde_json::json!({"token_metadata":token_metadata,"machine":machine,"snapshot":snapshot,"snapshot_error":error,"reviews":reviews,"local_swappers":cfg.swappers,"safe_url":crate::kit_chain::safe_queue_url(&cfg.chain,cfg.safe)}))).into_response()
+    let feed_symbols = match &snapshot {
+        Some(snapshot) => feed_symbols(&state, &ctx, snapshot).await,
+        None => serde_json::Map::new(),
+    };
+    ([("cache-control", "no-store")], Json(serde_json::json!({"token_metadata":token_metadata,"feed_symbols":feed_symbols,"machine":machine,"snapshot":snapshot,"snapshot_error":error,"read":read,"reviews":reviews,"local_swappers":cfg.swappers,"safe_url":crate::kit_chain::safe_queue_url(&cfg.chain,cfg.safe)}))).into_response()
+}
+
+/// The registered feeds' tokens with the names already stored for them, under the
+/// configured network name or its reference key; `None` where nothing is stored.
+fn stored_feed_tokens(
+    store: &crate::indexer::store::IndexerStore,
+    chain: &str,
+    chain_id: u64,
+    feeds: &std::collections::BTreeMap<alloy::primitives::Address, module_settings::FeedRoute>,
+) -> Vec<crate::packages::manifest_tokens::PackageToken> {
+    let reference = crate::kit_chain::by_id(chain_id).map(|c| c.key.to_string());
+    feeds
+        .iter()
+        .filter(|(_, route)| route.registered)
+        .map(|(token, _)| {
+            let address = format!("0x{token:x}");
+            let symbol = std::iter::once(chain)
+                .chain(reference.as_deref())
+                .find_map(|chain| store.get_token_meta(chain, &address).ok().flatten()?.0);
+            crate::packages::manifest_tokens::PackageToken {
+                chain_id,
+                address,
+                symbol,
+                used_by_positions: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// Each registered feed's token (lower-case address) with the symbol the token
+/// itself reports, or `null` when it can't be read: the stored name first,
+/// then one bounded, cached read of the token (`fill_token_symbols`). Never a
+/// guess.
+async fn feed_symbols(
+    state: &AppState,
+    ctx: &PipelineCtx,
+    snapshot: &module_settings::Snapshot,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut tokens = {
+        let guard = ctx.indexer.lock().unwrap();
+        stored_feed_tokens(
+            &guard,
+            &snapshot.chain,
+            snapshot.chain_id,
+            &snapshot.state.feeds,
+        )
+    };
+    if let Some(service) = state.service.as_ref() {
+        service.fill_token_symbols(&ctx.settings, &mut tokens).await;
+    }
+    tokens
+        .into_iter()
+        .map(|t| {
+            (
+                t.address,
+                t.symbol.map_or(serde_json::Value::Null, Into::into),
+            )
+        })
+        .collect()
 }
 
 async fn module_change(
@@ -5569,6 +5660,7 @@ pub const ROUTES: &[(&str, &str, Exposure)] = &[
         "/api/hyperliquid/{machine}/notice-seen",
         Exposure::TokenGated,
     ),
+    ("GET", version_check::VERSION_ROUTE, Exposure::TokenGated),
     ("GET", "/api/settings/watchdog", Exposure::TokenGated),
     // DIA-3418: only a loosening needs the owner's signature; tightening stays one click.
     (
@@ -5699,6 +5791,8 @@ pub const ROUTES: &[(&str, &str, Exposure)] = &[
     #[cfg(feature = "write")]
     ("GET", portal_routes::HOME_ROUTE, Exposure::TokenGated),
     #[cfg(feature = "write")]
+    ("GET", protection_status::ROUTE, Exposure::TokenGated),
+    #[cfg(feature = "write")]
     ("GET", portal_routes::NEEDS_YOU_ROUTE, Exposure::TokenGated),
     #[cfg(feature = "write")]
     ("GET", portal_routes::ACTIVITY_ROUTE, Exposure::TokenGated),
@@ -5711,6 +5805,8 @@ pub const ROUTES: &[(&str, &str, Exposure)] = &[
     // The Rules and Billing pages' reads.
     #[cfg(feature = "write")]
     ("GET", portal_routes::RULES_ROUTE, Exposure::TokenGated),
+    #[cfg(feature = "write")]
+    ("GET", portal_routes::RECIPIENTS_ROUTE, Exposure::TokenGated),
     #[cfg(feature = "write")]
     ("GET", portal_routes::BILLING_ROUTE, Exposure::TokenGated),
     #[cfg(feature = "write")]
@@ -5731,6 +5827,11 @@ pub const ROUTES: &[(&str, &str, Exposure)] = &[
     ("GET", onchain_pause::ROUTE, Exposure::TokenGated),
     #[cfg(feature = "write")]
     ("POST", onchain_pause::ROUTE, Exposure::TokenGated),
+    // Stop for good: one owner step removes Orbit's keys from the wallet on a network.
+    #[cfg(feature = "write")]
+    ("GET", stop_for_good_route::ROUTE, Exposure::TokenGated),
+    #[cfg(feature = "write")]
+    ("POST", stop_for_good_route::ROUTE, Exposure::TokenGated),
     // DIA-3418: the question for one owner-signed request (nothing changes).
     ("POST", owner_signed::BEGIN_ROUTE, Exposure::TokenGated),
 ];
@@ -5780,6 +5881,10 @@ fn mount(r: Router<AppState>, method: &str, path: &str) -> Router<AppState> {
             post(guardian_save)
                 .layer(axum::extract::DefaultBodyLimit::max(8192))
                 .layer(axum::middleware::from_fn(console_no_store)),
+        ),
+        ("GET", version_check::VERSION_ROUTE) => r.route(
+            path,
+            get(version_check::version_get).layer(axum::middleware::from_fn(console_no_store)),
         ),
         ("GET", "/api/settings/watchdog") => r.route(
             path,
@@ -5943,9 +6048,19 @@ fn mount(r: Router<AppState>, method: &str, path: &str) -> Router<AppState> {
             get(portal_routes::home_get).layer(axum::middleware::from_fn(console_no_store)),
         ),
         #[cfg(feature = "write")]
+        ("GET", protection_status::ROUTE) => r.route(
+            path,
+            get(portal_routes::protection_get).layer(axum::middleware::from_fn(console_no_store)),
+        ),
+        #[cfg(feature = "write")]
         ("GET", portal_routes::RULES_ROUTE) => r.route(
             path,
             get(portal_routes::rules_get).layer(axum::middleware::from_fn(console_no_store)),
+        ),
+        #[cfg(feature = "write")]
+        ("GET", portal_routes::RECIPIENTS_ROUTE) => r.route(
+            path,
+            get(portal_routes::recipients_get).layer(axum::middleware::from_fn(console_no_store)),
         ),
         #[cfg(feature = "write")]
         ("GET", portal_routes::BILLING_ROUTE) => r.route(
@@ -5989,6 +6104,18 @@ fn mount(r: Router<AppState>, method: &str, path: &str) -> Router<AppState> {
         ("POST", onchain_pause::ROUTE) => r.route(
             path,
             post(onchain_pause::onchain_post)
+                .layer(axum::extract::DefaultBodyLimit::max(256))
+                .layer(axum::middleware::from_fn(console_no_store)),
+        ),
+        #[cfg(feature = "write")]
+        ("GET", stop_for_good_route::ROUTE) => r.route(
+            path,
+            get(stop_for_good_route::stop_get).layer(axum::middleware::from_fn(console_no_store)),
+        ),
+        #[cfg(feature = "write")]
+        ("POST", stop_for_good_route::ROUTE) => r.route(
+            path,
+            post(stop_for_good_route::stop_post)
                 .layer(axum::extract::DefaultBodyLimit::max(256))
                 .layer(axum::middleware::from_fn(console_no_store)),
         ),
@@ -8651,6 +8778,62 @@ mod signed_text_scrub_tests {
                 .unwrap()
                 .contains("https://skeep.invalid"),
             "{v}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod feed_symbols_tests {
+    use super::*;
+    use alloy::primitives::Address;
+
+    fn route(registered: bool) -> module_settings::FeedRoute {
+        module_settings::FeedRoute {
+            registered,
+            first: Address::ZERO,
+            second: Address::ZERO,
+        }
+    }
+
+    #[test]
+    fn stored_names_are_used_and_unknown_tokens_stay_empty() {
+        let store =
+            crate::indexer::store::IndexerStore::open(std::path::Path::new(":memory:")).unwrap();
+        let reference = crate::kit_chain::by_id(8453)
+            .expect("a supported network")
+            .key;
+        let named = Address::repeat_byte(0xab);
+        let by_reference = Address::repeat_byte(0xcd);
+        let unknown = Address::repeat_byte(0xef);
+        let unregistered = Address::repeat_byte(0x12);
+        store
+            .put_token_meta("my-base", &format!("0x{named:x}"), Some("WETH"), Some(18))
+            .unwrap();
+        store
+            .put_token_meta(
+                reference,
+                &format!("0x{by_reference:X}"),
+                Some("cbBTC"),
+                Some(8),
+            )
+            .unwrap();
+        let feeds = std::collections::BTreeMap::from([
+            (named, route(true)),
+            (by_reference, route(true)),
+            (unknown, route(true)),
+            (unregistered, route(false)),
+        ]);
+
+        let tokens = stored_feed_tokens(&store, "my-base", 8453, &feeds);
+        let found: Vec<(String, Option<String>)> =
+            tokens.into_iter().map(|t| (t.address, t.symbol)).collect();
+        assert_eq!(
+            found,
+            vec![
+                (format!("0x{named:x}"), Some("WETH".to_string())),
+                (format!("0x{by_reference:x}"), Some("cbBTC".to_string())),
+                (format!("0x{unknown:x}"), None),
+            ]
         );
     }
 }

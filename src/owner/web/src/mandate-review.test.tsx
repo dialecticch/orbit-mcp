@@ -26,7 +26,7 @@ describe("readable mandate terms are required on both signing surfaces",()=>{
     for(const html of [normal,degraded(p)]){
       expect(html).toContain('role="alert"');
       expect(html).toContain("nothing safe to sign");
-      expect(html).not.toContain("Submit pasted signature");
+      expect(html).not.toContain("Approve with another wallet");
       expect(html).not.toContain("<summary>Exact message</summary>");
       expect(html).not.toContain("review the raw mandate below");
     }
@@ -37,7 +37,7 @@ describe("readable mandate terms are required on both signing surfaces",()=>{
     expect(signButton(normal)).not.toContain("disabled");
     for(const html of [normal,degraded(proposal)]){
       expect(html).toContain("$100");
-      expect(html).toContain("Submit pasted signature");
+      expect(html).toContain("Approve with another wallet");
       expect(html).not.toContain("<summary>Exact message</summary>");
       expect(html).not.toContain("Signing is disabled");
     }
@@ -57,8 +57,8 @@ describe("the sign screen says what changes before anything else",()=>{
     expect(html).toContain("Most per action");
     // The left side is signed, the right side is what this proposal asks for; the header says it awaits the signature, so the
     // rows don't repeat it.
-    expect(html).toContain("100 → 200");expect(html).toContain('>loosens</span>');
-    expect(html).toContain("Perp leverage cap");expect(html).toContain("No cap → 2.00");expect(html).toContain('>tightens</span>');
+    expect(html).toContain('100 <span class="drawn-glyph" data-glyph="right">→</span> 200');expect(html).toContain('>loosens</span>');
+    expect(html).toContain("Perp leverage cap");expect(html).toContain('No cap <span class="drawn-glyph" data-glyph="right">→</span> 2.00');expect(html).toContain('>tightens</span>');
     expect(html).not.toContain("Awaiting your signature ·");
     expect(html).toContain("Review expiry");expect(html).toContain('>changes</span>');
     expect(html).toContain("Applies to all your wallets");

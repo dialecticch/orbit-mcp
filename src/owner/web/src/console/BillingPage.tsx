@@ -18,7 +18,8 @@ import type {Availability,PaymentActivityTechnical,PlanTier,Plans,TierId} from '
 import {chainName} from './ChainIcon';
 import type {SafeScope} from './ownerNavigation';
 import {TIER_NAME,TIER_RANK,tierOf} from './packagesModel';
-import {Card,CardHead,Icon,Notice,PageHead,StatusPill,Toggle,type PillStatus} from './ui';
+import {Card,CardHead,Do,FullAddress,Icon,Notice,PageHead,Row,StatusPill,Toggle,Topic,type PillStatus} from './ui';
+import {addressUrl} from '../wizard/Address';
 import './ui/pages-packages.css';
 import {changeCountry,fetchReceipt,requestInvoice} from './checkout';
 import {ReceiptDialog} from './ReceiptDialog';
@@ -27,6 +28,30 @@ import {TURN_OFF_RENEWAL,type RenewalControls,type RenewalTerms} from './Renewal
 import {dueWords} from './homeModel';
 import {ACTIVATING_WORDS,EARLIER_PAYMENT_WORDS,PREPARE_TROUBLE,TRY_MOMENT,priceChangedWords,type PlanApproval} from './planApproval';
 
+/** Why the last renewal payment wasn't taken, in words for the owner; null when nothing went wrong (not due yet).
+ * Only a short balance says nothing was taken; refused, failed and unknown outcomes never do. Values from Orbit go in as plain text. */
+export function lastCollectionWords(c:BillingRead['last_collection'],plan='Pro'):string|null {
+ if(!c||typeof c.outcome!=='string')return null;
+ const amount=typeof c.amount==='string'?c.amount:null,balance=typeof c.balance==='string'?c.balance:null;
+ switch(c.outcome){
+  case 'balance_insufficient':return amount&&balance
+   ?`Your ${plan} payment didn’t go through. Your Base wallet holds ${balance} USDC, and ${plan} costs ${amount} USDC. Nothing was taken.`
+   :'Your Base wallet didn’t hold enough USDC, so nothing was taken.';
+  case 'not_due':return null;
+  default:return `Your ${plan} payment didn’t go through.`;
+ }
+}
+/** The date of the newest payment that was taken, or null when none is listed. */
+export const lastPaidDate=(lines:readonly PaymentLine[])=>lines.find(l=>l.status?.pill==='done'&&l.date)?.date||null;
+/**
+ * The last payment taken, in words: the newest Paid row's date and amount; when the rows Billing lists hold none (they
+ * cover recent months only), the date the curator reports (`at`). Null only when neither knows of a payment.
+ */
+export function lastPaymentWords(lines:readonly PaymentLine[],at:string|null|undefined):string|null {
+ const row=lines.find(l=>l.status?.pill==='done'&&l.date);
+ if(row)return row.amount?`${row.date} · ${row.amount}`:row.date;
+ return dayWords(at);
+}
 /** "12 November 2026", from the server's date. */
 export function dayWords(iso:string|null|undefined):string|null {
  if(!iso)return null;
@@ -103,18 +128,20 @@ export interface BillingViewProps {
  safe?:string|null;
  /** The automatic-renewal step, shown under the switch after it is pressed. */
  renewalStep?:ReactNode;
+ /** The Base wallet the plan is paid from, for its address. */
+ payer?:SafeScope|null;
 }
 
-export function BillingView({billing,failed=false,onRetry=()=>{},plans=null,payments,onChangePlan,onRenew,onRenewal,safe=null,renewalStep=null}:BillingViewProps) {
- // Columns Orbit can't fill yet stay off the table rather than showing a dash on every row.
- const anyAmount=!!payments.lines?.some(l=>l.amount),anyStatus=!!payments.lines?.some(l=>l.status),anyDocs=!!safe&&billing?.receipts!==false&&!!payments.lines?.some(l=>l.tx);
- const head=<PageHead title="Billing" sub="Your Orbit plan and payments." actions={<button type="button" className="v-btn" onClick={onChangePlan}>Change plan</button>}/>;
+export function BillingView({billing,failed=false,onRetry=()=>{},plans=null,payments,onChangePlan,onRenew,onRenewal,safe=null,renewalStep=null,payer=null}:BillingViewProps) {
+ const [open,setOpen]=useState<string|null>(null);
+ const toggle=(id:string)=>setOpen(o=>o===id?null:id);
+ const head=<PageHead title="Billing" sub="Your Orbit plan and payments."/>;
  if(!billing)return <div className="v-bl" data-page="billing">{head}
   {failed?<Notice tone="error" action={<button type="button" className="v-btn" onClick={onRetry}>Try again</button>}>We couldn’t read your plan just now. Nothing has changed.</Notice>:<p className="v-muted" role="status">Reading your plan…</p>}
  </div>;
  // A granted plan (an access code) is never paid: no price, payer or renewal for it.
  const tier=tierFromWords(billing.plan),paid=!!tier&&tier!=='free'&&billing.state!=='granted';
- const price=paid?priceWords(plans?.tiers.find(t=>t.id===tier)):null;
+ const tierData=plans?.tiers.find(t=>t.id===tier),price=paid?priceWords(tierData):null,perks=tierPerks(tierData);
  // A paid plan that ended while a grant keeps another tier on. The notice renews the paid tier that ended.
  const endedPaid=tierFromWords(billing.ended_paid_tier??undefined);
  const ended=billing.state==='ended'||(!!endedPaid&&endedPaid!=='free');
@@ -122,6 +149,8 @@ export function BillingView({billing,failed=false,onRetry=()=>{},plans=null,paym
  // One date: when the next payment is due, which is the end of the period paid for.
  const next=dayWords(billing.next_payment_due);
  const due=billing.state==='due'&&!ended&&(tier==='basic'||tier==='pro');
+ const missed=paid?lastCollectionWords(billing.last_collection,billing.plan):null;
+ const whenEnds='When your paid plan ends, your agent can’t add money to positions that use paid packages. It can still take money out and close them.';
  return <div className="v-bl" data-page="billing">
   {head}
   {ended&&<Notice tone="error" action={<button type="button" className="v-btn primary" onClick={()=>onRenew(renewTier)}>{`Renew ${renewName}`}</button>}>
@@ -132,34 +161,37 @@ export function BillingView({billing,failed=false,onRetry=()=>{},plans=null,paym
    {dueWords(billing.plan,billing.next_payment_due)}
   </Notice>}
   {billing.notices.map((n,i)=><Notice key={i}><strong className="v-pk-strong">{n.title}</strong>{n.detail&&<span className="v-pk-sub">{n.detail}</span>}</Notice>)}
-  <Card as="section" aria-labelledby="bl-plan">
-   <CardHead id="bl-plan" title="Plan"/>
-   <div className="v-card-body v-pk-rows">
-    <div className="v-pk-row" data-cell="plan"><span className="v-pk-k">Current plan</span><span className="v-pk-v">{billing.plan}{price&&<span className="v-muted v-small v-num">{` ${price}`}</span>}<span className="v-pk-sub">{billing.state_words}</span></span></div>
-    {/* One plan, one date, the same label as the chat's status line ("Next payment due …"). */}
-    {next&&!ended&&<div className="v-pk-row" data-cell="next"><span className="v-pk-k">Next payment due</span><span className="v-pk-v">{next}</span></div>}
-    {paid&&<div className="v-pk-row"><span className="v-pk-k">Paid from</span><span className="v-pk-v">Your Base wallet, in USDC</span></div>}
-    {paid&&billing.country&&safe&&(tier==='basic'||tier==='pro')&&<CountryRow safe={safe} tier={tier} country={billing.country} onSaved={onRetry}/>}
-    {paid&&<div className="v-pk-row" data-auto-renew={billing.auto_renew.on?'on':'off'}>
-     <div><div id="bl-renew">Renew automatically</div><div className="v-muted v-small">{billing.auto_renew.words} Changing it needs your signature.</div></div>
-     <Toggle checked={billing.auto_renew.on} labelledBy="bl-renew" onChange={onRenewal}/>
-    </div>}
-    {paid&&renewalStep&&<div className="v-pk-row" data-renewal-row>{renewalStep}</div>}
-   </div>
-  </Card>
-  <Card as="section" aria-labelledby="bl-payments">
-   <CardHead id="bl-payments" title="Payments"/>
-   {payments.lines===null?<div className="v-card-body">{payments.failed?<Notice tone="error" action={<button type="button" className="v-btn" onClick={payments.onRetry}>Try again</button>}>We couldn’t read your payments just now.</Notice>:<p className="v-muted" role="status">Reading your payments…</p>}</div>
-   :!payments.lines.length?<div className="v-card-body"><p className="v-muted">No payments in the last 90 days.</p></div>
-   :<div className="v-pk-scroll"><table className="v-pk-table v-bl-payments">
-    <thead><tr><th scope="col">Date</th><th scope="col">For</th><th scope="col">Paid from</th>{anyAmount&&<th scope="col" className="r">Amount</th>}{anyStatus&&<th scope="col" className="r">Status</th>}{anyDocs&&<th scope="col" className="r"><span className="v-sr">Documents</span></th>}</tr></thead>
-    <tbody>{payments.lines.map(l=><tr key={l.id} data-payment={l.id}>
-     <td className="v-num">{l.date}</td><td>{l.what}</td><td className="v-muted">{l.from}</td>
-     {anyAmount&&<td className="r v-num">{l.amount??<span className="v-muted">—</span>}</td>}{anyStatus&&<td className="r">{l.status&&<StatusPill status={l.status.pill}>{l.status.words}</StatusPill>}</td>}
-     {anyDocs&&<td className="r" data-docs>{safe&&l.tx&&<PaymentDocs safe={safe} tx={l.tx}/>}</td>}
-    </tr>)}</tbody>
-   </table></div>}
-  </Card>
+  <Topic id="bl-plan" title="Plan">
+   <div className="v-r v-bl-top" data-cell="plan"><div className="v-rh plain">
+    <span className="v-rl"><span className="v-bl-name">{billing.plan}</span>{price&&<small className="v-num">{price}</small>}<small>{billing.state_words}</small></span>
+    <button type="button" className="v-btn" onClick={onChangePlan}>Change plan</button>
+   </div></div>
+   {perks&&perks.length>0&&<Row id="inc" label="What’s included" open={open==='inc'} onToggle={toggle}><ul className="v-ticks">{perks.map(x=><li key={x}><Icon name="check"/><span>{x}</span></li>)}</ul></Row>}
+   {/* Last payment: the date of the newest payment taken. A renewal that wasn't taken says why under it.
+       Without the payments read (still reading, or it failed), the server's date alone keeps the row. */}
+   {paid&&(payments.lines!==null||!!dayWords(billing.last_payment_at))&&<div className="v-r" data-cell="last-collection"><div className="v-rh plain"><span className="v-rl">Last payment{missed&&<small>{missed}</small>}</span><span className="v-rv">{lastPaymentWords(payments.lines??[],billing.last_payment_at)??'No payment yet'}</span></div></div>}
+   {/* Next payment: the end of the period paid for, the plan's only end date. */}
+   {next&&!ended&&<div className="v-r" data-cell="next"><div className="v-rh plain"><span className="v-rl">Next payment</span><span className="v-rv">{next}</span></div></div>}
+   {paid&&(payer?<Row id="from" label="Paid from" sub="Your Base wallet, in USDC" open={open==='from'} onToggle={toggle}><p>Send USDC here on Base only.</p><FullAddress value={payer.address} name="Your Base wallet" href={addressUrl(payer.chain,payer.address)}/></Row>
+    :<div className="v-r"><div className="v-rh plain"><span className="v-rl">Paid from</span><span className="v-rv">Your Base wallet, in USDC</span></div></div>)}
+   {paid&&<div className="v-r" data-auto-renew={billing.auto_renew.on?'on':'off'}><div className="v-rh plain">
+    <span className="v-rl"><span id="bl-renew">Renew automatically</span><small>{billing.auto_renew.words} Changing it needs your signature.</small></span>
+    <Toggle checked={billing.auto_renew.on} labelledBy="bl-renew" onChange={onRenewal}/>
+   </div>{renewalStep&&<div className="v-rb" data-renewal-row>{renewalStep}</div>}</div>}
+   {paid&&billing.country&&safe&&(tier==='basic'||tier==='pro')&&<CountryRow safe={safe} tier={tier} country={billing.country} onSaved={onRetry}/>}
+   {paid&&!due&&!ended&&next&&<Row id="end" label="End your plan" open={open==='end'} onToggle={toggle}>
+    {billing.auto_renew.on?<><p>Turn off automatic renewal. Your agent then stops paying by itself, and {billing.plan} ends on {next}. You keep it until then.</p><p>{whenEnds}</p><Do><button type="button" className="v-btn" onClick={onRenewal}>Turn off automatic renewal</button></Do></>
+     :<><p>There’s nothing to cancel. Renewal is off, so {billing.plan} ends on {next} unless you renew it. You keep it until then.</p><p>{whenEnds}</p></>}
+   </Row>}
+  </Topic>
+  <Topic id="bl-payments" title="Payments" note="The last 90 days">
+   {payments.lines===null?<div className="v-r"><div className="v-rh plain">{payments.failed?<><span className="v-rl" role="alert">We couldn’t read your payments just now.</span><button type="button" className="v-btn ghost" onClick={payments.onRetry}>Try again</button></>:<span className="v-rl v-muted" role="status">Reading your payments…</span>}</div></div>
+   :!payments.lines.length?<div className="v-r"><div className="v-rh plain"><span className="v-rl v-muted">No payments in the last 90 days.</span></div></div>
+   :payments.lines.map(l=><Row key={l.id} id={`p:${l.id}`} label={l.what} sub={l.date} value={<>{l.amount&&<span className="v-num">{l.amount}</span>}{l.status&&<small className="v-bl-state">{l.status.words}</small>}</>} open={open===`p:${l.id}`} onToggle={toggle}>
+    <dl className="v-facts"><div><dt>Paid from</dt><dd>{l.from}</dd></div>{l.status&&<div><dt>Status</dt><dd><StatusPill status={l.status.pill}>{l.status.words}</StatusPill></dd></div>}</dl>
+    {safe&&l.tx&&billing.receipts!==false&&<PaymentDocs safe={safe} tx={l.tx}/>}
+   </Row>)}
+  </Topic>
  </div>;
 }
 
@@ -172,16 +204,10 @@ export function countryName(code:string):string {
  *  country-update mode (nothing to pay); saved, the plan reads again. */
 export function CountryRow({safe,tier,country,onSaved,start=changeCountry}:{safe:string;tier:'basic'|'pro';country:string;onSaved:()=>void;start?:typeof changeCountry}) {
  const [open,setOpen]=useState(false),[saved,setSaved]=useState(false),[note,setNote]=useState<string|null>(null);
- return <>
-  <div className="v-pk-row" data-cell="country">
-   <span className="v-pk-k">Country of residence</span>
-   <span className="v-pk-v">{countryName(country)}{!open&&<>{' · '}<button type="button" className="v-link v-small" onClick={()=>{setSaved(false);setNote(null);setOpen(true);}}>Change</button></>}
-    {saved&&<span className="v-pk-sub" role="status">Saved. Nothing was charged; your next renewal uses it.</span>}
-    {note&&!open&&<span className="v-pk-sub" role="status" data-country-note>{note}</span>}</span>
-  </div>
-  {open&&<div data-country-change><CheckoutCard safe={safe} tier={tier} price={null} mode="country" start={start} onReady={()=>{setOpen(false);setSaved(true);onSaved();}} onCancel={()=>setOpen(false)}
-   onStop={words=>{setOpen(false);setNote(words);}}/></div>}
- </>;
+ return <Row id="country" label="Country of residence" sub={saved?<span role="status">Saved. Nothing was charged; your next renewal uses it.</span>:note?<span role="status" data-country-note>{note}</span>:undefined} value={countryName(country)} open={open} onToggle={()=>{setSaved(false);setNote(null);setOpen(o=>!o);}}>
+  <div data-country-change><CheckoutCard safe={safe} tier={tier} price={null} mode="country" start={start} onReady={()=>{setOpen(false);setSaved(true);onSaved();}} onCancel={()=>setOpen(false)}
+   onStop={words=>{setOpen(false);setNote(words);}}/></div>
+ </Row>;
 }
 
 /** "Receipt" (shown in a sandboxed frame) and "Request an invoice" (name and address). */
@@ -191,8 +217,8 @@ export function PaymentDocs({safe,tx,fetch:get=fetchReceipt,request=requestInvoi
  const receipt=async()=>{setSay(null);setBusy(true);try{const r=await get(safe,tx);if('html' in r)setHtml(r.html);else setSay(r.words);}finally{setBusy(false);}};
  const invoice=async()=>{setBusy(true);try{const r=await request(safe,tx,name,postal);setSay(r.owner_words);if(r.state==='requested')setForm(false);}catch{setSay('Your request couldn’t be sent right now. Please try again shortly.');}finally{setBusy(false);}};
  return <span className="v-pk-docs" data-payment-docs>
-  <button type="button" className="v-link v-small" disabled={busy} onClick={()=>void receipt()}>Receipt</button>{' '}
-  <button type="button" className="v-link v-small" disabled={busy} onClick={()=>{setSay(null);setForm(f=>!f);}}>Request an invoice</button>
+  <span className="v-do"><button type="button" className="v-btn" disabled={busy} onClick={()=>void receipt()}>Receipt</button>
+  <button type="button" className="v-btn" disabled={busy} onClick={()=>{setSay(null);setForm(f=>!f);}}>Request an invoice</button></span>
   {form&&<span className="v-co" data-invoice-form>
    <label className="field"><span>Name on the invoice</span><input autoComplete="name" value={name} onChange={e=>setName(e.target.value)}/></label>
    <label className="field"><span>Postal address</span><textarea rows={3} autoComplete="street-address" value={postal} onChange={e=>setPostal(e.target.value)}/></label>
@@ -246,7 +272,7 @@ function CurrentOnly({billing,onRenewal,renewalStep}:Pick<ChangePlanViewProps,'b
  const tier=tierFromWords(billing?.plan),paid=!!tier&&tier!=='free'&&billing?.state!=='granted',due=dayWords(billing?.next_payment_due);
  return <Card as="section" className="v-bl-plan current" aria-labelledby="bl-current" data-plan-card={tier??'unknown'}>
   <div className="v-pk-top"><h3 id="bl-current">{billing?.plan??'Your plan'}</h3><span className="v-pk-tag">Your plan</span></div>
-  {billing&&<p className="v-muted v-small">{billing.state_words}{due&&paid&&billing.auto_renew.on?` · next payment due ${due}`:''}</p>}
+  {billing&&<p className="v-muted v-small">{billing.state_words}{due&&paid&&billing.auto_renew.on?` · next payment ${due}`:''}</p>}
   <div className="v-pk-foot">
    {paid&&billing&&(billing.auto_renew.on?(renewalStep??<button type="button" className="v-btn" onClick={onRenewal}>{TURN_OFF_RENEWAL}</button>):due&&<span className="v-muted v-small">{renewalOffWords(billing.plan,billing.next_payment_due)}</span>)}
   </div>
@@ -368,7 +394,7 @@ export function BillingPage({safe,scopes=[],nav}:{safe:string|null;scopes?:SafeS
   :(()=>{const terms=renewalTerms(catalog?.tiers.find(t=>t.id===tier));return terms?nav.renewal!.offer({safe,terms,onDone:done}):<Notice tone="error">{PLANS_UNAVAILABLE}</Notice>;})();
  return <BillingView billing={read.billing} failed={read.failed} onRetry={read.retry} plans={catalog}
   payments={{lines:payments,failed:payFailed,onRetry:()=>setPayTick(t=>t+1)}}
-  onChangePlan={()=>nav.changePlan()} onRenew={tier=>nav.changePlan(tier)} onRenewal={()=>setStep(s=>s?null:read.billing?.auto_renew.on?'off':'offer')} safe={safe} renewalStep={renewalStep}/>;
+  onChangePlan={()=>nav.changePlan()} onRenew={tier=>nav.changePlan(tier)} onRenewal={()=>setStep(s=>s?null:read.billing?.auto_renew.on?'off':'offer')} safe={safe} renewalStep={renewalStep} payer={scopes.find(s=>s.chainId===8453)??null}/>;
 }
 
 export function ChangePlanPage({safe,pick:initial,nav}:{safe:string|null;pick?:TierId|null;nav:BillingNav}) {

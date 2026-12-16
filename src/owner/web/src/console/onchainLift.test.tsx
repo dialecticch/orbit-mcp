@@ -24,7 +24,6 @@ describe('On-chain pause: what the Pause dialog pauses, Overview can lift',()=>{
  it('pause on-chain → the card appears on Overview → the lift is offered and prepared',async()=>{
   vi.mocked(setOnchain).mockResolvedValueOnce({networks:[{safe:'base-safe',network:'base',state:'sent',sentence:'Base: the pause was sent by your protection key. No signature needed.'}]});
   await act(async()=>{view=create(<OnchainStep onDone={vi.fn()}/>);});
-  await act(async()=>button('Also pause on-chain')!.props.onClick());
   expect(setOnchain).toHaveBeenLastCalledWith('pause');
   await act(async()=>view!.unmount());
 
@@ -99,7 +98,6 @@ describe('On-chain pause: what the Pause dialog pauses, Overview can lift',()=>{
   const refusal=Object.assign(new Error('Nothing changed. The request was not understood.'),{status:400});
   vi.mocked(setOnchain).mockRejectedValueOnce(refusal);
   await act(async()=>{view=create(<OnchainStep onDone={vi.fn()}/>);});
-  await act(async()=>button('Also pause on-chain')!.props.onClick());
   expect(json()).toContain('Nothing changed. The request was not understood.');
   await act(async()=>view!.unmount());
   vi.mocked(getOnchain).mockResolvedValue({networks:PAUSED});

@@ -1,3 +1,4 @@
+import {callOrbit} from '../transport';
 import { formatEther } from "viem";
 import { PhaseSteps } from "./Stepper";
 import {Address} from './Address';
@@ -30,7 +31,7 @@ import { chainKey } from "./timeline";
 import { consoleCall } from "../api";
 import { rememberCarriedLimits, rememberSetupLimits } from "./MandateLimits";
 import { refusalData } from "../api";
-import { SetupProgress } from "./Stepper";
+import { SetupProgress, SetupDoneContext } from "./Stepper";
 import { Working, PreparationProgress, NOTHING_TO_CONTINUE, RUNNING_LEDE, goAheadLede, CHECKING_SETUP } from "./Working";
 import { StopFund } from "./StopFund";
 import { PLAN_RUN_EVERY_MS, PLAN_RUN_MAX, PLAN_TOP_UP_PATIENCE_MS, planBusy, planReadFailure, planUnworked, planRunOutcome, planTopUpOpen, planSourceShort, SourceShortFund, type SourceFunding } from "./SetupFunding";
@@ -255,7 +256,7 @@ export function Outcome({ env, onRetry, checking = false }: { env: Envelope; onR
   switch (env.outcome) {
     case "not_started":
       // The start of a new network, said as what happens, with the step bar like first setup.
-      return <><PhaseSteps phase="Start"/>{card(`Add ${network.replace(/ mainnet$/, "")} to your Orbit.`, `Orbit sets up your Orbit wallet on ${network.replace(/ mainnet$/, "")} with the same owner address and limits you already use.`, retry("Start"))}</>;
+      return <><PhaseSteps phase="Start" addNetwork/>{card(`Add ${network.replace(/ mainnet$/, "")} to your Orbit.`, `Orbit sets up your Orbit wallet on ${network.replace(/ mainnet$/, "")} with the same owner address and limits you already use.`, retry("Start"))}</>;
     case "unreachable":
       return card("Orbit isn’t answering.", "Make sure Orbit is running on this computer, then reconnect.", retry("Reconnect") ?? reload);
     case "malformed":
@@ -439,13 +440,15 @@ export function canStartSetup(stage: Stage | undefined, context: {
 export function SetupSitting({ rail, children, phase, credentialPaymentNotice, checking }: { rail: WizardState | null; children: ReactNode; phase?: string; credentialPaymentNotice?: string|null;
   /** The status answer keeps a fact Orbit could not determine this time: the step stays and says it is checking. */
   checking?: boolean }) {
+  // A done screen inside this frame (see useSetupDone) marks every phase passed.
+  const [done, setDone] = useState(false);
   return <div className="wz-chrome" data-wizard>
 
     <div className="wz-layout">
       <div className="wz-body"><div className="wz-col">
-        {rail && <SetupProgress state={rail} phaseOverride={phase} />}
+        {rail && <SetupProgress state={rail} phaseOverride={done ? "Setup complete" : phase} />}
         {checking&&<p className="wz-small wz-muted wz-quiet-later" role="status" data-held="">Checking your setup…</p>}
-        {credentialPaymentNotice&&<p className="wz-small" role="status">{credentialPaymentNotice}</p>}{children}
+        {credentialPaymentNotice&&<p className="wz-small" role="status">{credentialPaymentNotice}</p>}<SetupDoneContext.Provider value={setDone}>{children}</SetupDoneContext.Provider>
       </div></div>
     </div>
   </div>;
@@ -673,7 +676,7 @@ export function LiveWizard({
         if(integration?.readLastRun){const result=await integration.readLastRun();
           // An answer for another network says nothing about this one: no last run here.
           if(alive){setLastRun(result.chain===chain&&result.exists?result:null);setLastRunReadFor(lastRunScope);}return;}
-        const response = await fetch(`/api/onboarding/last-run?chain=${encodeURIComponent(chain)}`, { headers: { Authorization: `Bearer ${token}` } });
+        const response = await callOrbit(`/api/onboarding/last-run?chain=${encodeURIComponent(chain)}`, { headers: { Authorization: `Bearer ${token}` } });
         if (!response.ok) { if (alive) setLastRunFailedFor(lastRunScope); return; }
         const result = await response.json();
         if (alive && result.chain === chain) { setLastRun(result.exists ? result : null); setLastRunReadFor(lastRunScope); }
@@ -755,7 +758,7 @@ export function LiveWizard({
       const [fresh, log] = await Promise.all([
         integration?.readRail ? integration.readRail(controller.signal) : fetchRail(chain, token, controller.signal),
         integration?.readLastRun ? integration.readLastRun(controller.signal)
-          : fetch(`/api/onboarding/last-run?chain=${encodeURIComponent(chain)}`, { signal: controller.signal, headers: { Authorization: `Bearer ${token}` } })
+          : callOrbit(`/api/onboarding/last-run?chain=${encodeURIComponent(chain)}`, { signal: controller.signal, headers: { Authorization: `Bearer ${token}` } })
             .then(r => { if (!r.ok) throw new Error("unverified"); return r.json(); }),
       ]);
       if (!scopeIsCurrent()) return;
@@ -842,7 +845,7 @@ export function LiveWizard({
       const [fresh, status, response] = await Promise.all([
         integration?.readRail ? integration.readRail(controller.signal) : fetchRail(chain, token, controller.signal),
         readSetupStatus(chain, token, controller.signal,integration?.scope,integration?.sourceSafe),
-        integration?.readLastRun ? integration.readLastRun(controller.signal).then(body=>({ok:true,json:async()=>body})) : fetch(`/api/onboarding/last-run?chain=${encodeURIComponent(chain)}`, {
+        integration?.readLastRun ? integration.readLastRun(controller.signal).then(body=>({ok:true,json:async()=>body})) : callOrbit(`/api/onboarding/last-run?chain=${encodeURIComponent(chain)}`, {
           signal: controller.signal, headers: { Authorization: `Bearer ${token}` },
         }),
       ]);
@@ -1142,7 +1145,7 @@ export function LiveWizard({
     </section>
   </SetupSitting>;
   if (env === null) return <section className="wizard-loading" role="status">
-    <p className="eyebrow">Setup · {chainDisplayName(chain)}</p><h2>Checking your setup</h2>
+    <p className="eyebrow">Setup · {chainDisplayName(chain)}</p><h2>{CHECKING_SETUP}</h2>
     <p className="muted">Reading Orbit’s saved progress and chain evidence. This can take a moment.</p>
   </section>;
   if(dominant==='handoff_waiting')return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={null} rail={rail} phase="Create"><section className="wz-stop" data-stop="handoff-waiting">
@@ -1355,7 +1358,8 @@ export function LiveWizard({
   if(rail&&active&&longWait)return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={null} rail={rail} phase="Create"><Trouble sentence={PLAN_WAIT_LONG} primary={{label:"Check again",onClick:()=>{waitSince.current=Date.now();recheck();setPlanReadTick(n=>n+1);setPlanTick(n=>n+1);}}}/></SetupSitting>;
   if(rail&&active&&fundingWait&&(planFund==="reading"||planFund==="running"||planFund==="unread"))return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={null} rail={rail} phase="Create">
     <section className="wz-stop wz-working" data-stop="plan-funding">
-      <h2 className="wz-h">{`Setting up ${chainDisplayName(chain)}.`}</h2>
+      {/* A short source brings its own fee panel heading; one heading per screen. */}
+      {!sourceShort&&<h2 className="wz-h">{`Setting up ${chainDisplayName(chain)}.`}</h2>}
       {sourceShort?<SourceShortFund funding={sourceShort} to={chainDisplayName(chain)}/>
        :<p className="wz-lede" role="status">{RUNNING_LEDE}</p>}
       <PreparationProgress stage={active} stages={rail.stages} running packageAccess={packageAccessRow} />

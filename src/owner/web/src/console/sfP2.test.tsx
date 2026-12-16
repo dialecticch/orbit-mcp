@@ -88,7 +88,7 @@ describe('(c) copy and state',()=>{
   expect(browseAction(v,1,chainName)).toEqual({kind:'installed'});
   const html=renderToStaticMarkup(<PackagesView {...props({views:[v],notes:{'dialectic/x':{kind:'staged',scopes:[scope]}}})}/>);
   expect(html).not.toMatch(/>Installed<\/span>/);
-  expect(text(html)).toContain('Waiting for your approval');
+  expect(text(html)).toContain('Waiting for you');
  });
 });
 

@@ -2,6 +2,7 @@
 // when the server confirms every saved wallet was never used. The page shows the server's words as they are; the click
 // goes to an owner-only route that re-checks everything, never decided here.
 
+import {callOrbit} from '../transport';
 import { useEffect, useState } from "react";
 
 interface Check {
@@ -24,7 +25,7 @@ const NOT_REACHED = "Orbit couldn’t confirm the wallets were set aside. Check 
 /// refusal carries its typed code and the server's plain words.
 async function postSetAside(): Promise<Done> {
   const { TOKEN } = await import("../api");
-  const res = await fetch(SET_ASIDE_ROUTE, {
+  const res = await callOrbit(SET_ASIDE_ROUTE, {
     method: "POST",
     headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" },
     cache: "no-store",

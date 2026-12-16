@@ -240,10 +240,6 @@ pub fn persist_with(
     choices: &serde_json::Value,
 ) -> std::io::Result<()> {
     let path = store.last_result_path(chain);
-    let dir = path
-        .parent()
-        .ok_or_else(|| std::io::Error::other("no chain directory"))?;
-    std::fs::create_dir_all(dir)?;
     let mut this = finished_body(run_id, outcome);
     this["choices"] = choices.clone();
     let body = match (&outcome.result, read_persisted(store, chain)) {
@@ -253,11 +249,7 @@ pub fn persist_with(
         }
         _ => this,
     };
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    std::io::Write::write_all(&mut tmp, &serde_json::to_vec_pretty(&body)?)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(&path).map_err(|e| e.error)?;
-    Ok(())
+    crate::atomic_file::write_atomic(&path, &serde_json::to_vec_pretty(&body)?)
 }
 
 pub fn read_persisted(

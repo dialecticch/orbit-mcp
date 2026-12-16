@@ -18,9 +18,7 @@ use crate::chain::Providers;
 
 #[cfg(feature = "write")]
 use super::mandate_check_verdict;
-use super::{
-    EmptyArgs, HealthCheckResp, MachineHealth, Service, SignerHealth, VerifySetupArgs, json_pretty,
-};
+use super::{HealthCheckResp, MachineHealth, Service, SignerHealth, VerifySetupArgs, json_pretty};
 
 /// Ruling on concern 2: `recheck_network_pause`'s arguments.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -495,7 +493,7 @@ impl Service {
     )]
     pub(crate) async fn health_check(
         &self,
-        _params: Parameters<EmptyArgs>,
+        _params: Parameters<super::HealthCheckArgs>,
     ) -> Result<CallToolResult, McpError> {
         // Before reporting the role, re-decide it, so an operator who kills a wedged
         // holder and re-runs `health_check` sees recovery. No-op in a process that is

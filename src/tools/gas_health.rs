@@ -646,7 +646,7 @@ pub(super) const PROTECTION_UNCHECKED: &str = "Orbit couldn't check protection j
 /// The protection verdict when the watchdog's read went unanswered for a reason
 /// other than a busy connection (it answered behind its own head, or the
 /// guardian's gas could not be read).
-pub(super) const PROTECTION_NOT_CHECKED: &str =
+pub(crate) const PROTECTION_NOT_CHECKED: &str =
     "Orbit couldn't check protection just now. Check again in a moment.";
 
 /// Whether setup finished could not be read, and not because the network was

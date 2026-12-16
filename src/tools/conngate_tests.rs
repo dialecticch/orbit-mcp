@@ -137,7 +137,10 @@ async fn a_hand_edit_is_not_adopted_and_the_approved_list_keeps_being_used() {
     );
 
     // health_check carries it too.
-    let res = svc.health_check(Parameters(EmptyArgs {})).await.unwrap();
+    let res = svc
+        .health_check(Parameters(crate::tools::HealthCheckArgs::default()))
+        .await
+        .unwrap();
     let text = res.content[0].as_text().unwrap().text.clone();
     let h: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(
@@ -268,7 +271,10 @@ async fn deleting_the_record_while_running_is_said_and_changes_nothing() {
     assert_eq!(warn["chains"], serde_json::json!(["mainnet"]), "{report}");
     assert_eq!(head(&svc).await, 100);
     assert_eq!(approved_mainnet(dir.path()), vec![ok.clone()]);
-    let res = svc.health_check(Parameters(EmptyArgs {})).await.unwrap();
+    let res = svc
+        .health_check(Parameters(crate::tools::HealthCheckArgs::default()))
+        .await
+        .unwrap();
     let h: serde_json::Value =
         serde_json::from_str(&res.content[0].as_text().unwrap().text).unwrap();
     assert_eq!(h["connections_not_used"]["record_changed"], true, "{h}");

@@ -25,7 +25,7 @@ export function QuietChecking({chain,onCheck}:{chain:string;onCheck?:()=>void}){
  },[late,tick,chain]); // eslint-disable-line react-hooks/exhaustive-deps
  // The quiet line fades in only after a moment (CSS), so a read that lands at once (Finishing → Fund your Orbit wallet)
  // never flashes a lone "Checking your setup…" between two screens.
- if(!late)return <section className="wz-stop wz-working" data-stop="reading"><p className="wz-small wz-muted wz-quiet-later" role="status">Checking your setup…</p></section>;
+ if(!late)return <section className="wz-stop wz-working" data-stop="reading"><h2 className="wz-h wz-quiet-later" role="status">Checking your setup…</h2></section>;
  const network=fundingChainName(chain).replace(/ mainnet$/,'');
  const check=onCheck?<> <button type="button" className="wz-text-link" onClick={()=>{onCheck();setTick(n=>n+1);}}>Check now</button></>:null;
  if(gas)return <section className="wz-stop wz-working" data-stop="reading" data-waiting="gas"><h2 className="wz-h">{`Waiting for network fees to arrive on ${network}.`}</h2>

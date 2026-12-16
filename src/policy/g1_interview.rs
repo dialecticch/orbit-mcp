@@ -50,6 +50,10 @@ pub struct InterviewField {
     /// The smallest whole number Orbit accepts, where a decided one exists (the
     /// re-trip escalation window), for the owner page and chat.
     pub minimum: Option<u64>,
+    /// The field this one must stay strictly below, where activation checks the pair
+    /// (a review threshold under its hard cap, the first price age under the second),
+    /// for the owner page and chat to check before signing.
+    pub must_be_below: Option<&'static str>,
 }
 
 impl InterviewField {
@@ -68,11 +72,17 @@ impl InterviewField {
             baseline,
             owner_value: None,
             minimum: None,
+            must_be_below: None,
         }
     }
 
     fn with_minimum(mut self, minimum: u64) -> Self {
         self.minimum = Some(minimum);
+        self
+    }
+
+    fn with_must_be_below(mut self, field: &'static str) -> Self {
+        self.must_be_below = Some(field);
         self
     }
 
@@ -477,7 +487,8 @@ fn body_fields(body: &GlobalBody, base: &dyn Fn(String) -> Option<String>) -> Ve
             "Below your per_tx cap, or it never fires. This is the rail that catches agent \
              misjudgment; caps catch the rest.",
             base(r_per_tx),
-        ),
+        )
+        .with_must_be_below("global.caps.per_tx"),
         InterviewField::new(
             "global.review.above_daily",
             "Once 24h deployment across the portfolio would cross what total, should \
@@ -486,7 +497,8 @@ fn body_fields(body: &GlobalBody, base: &dyn Fn(String) -> Option<String>) -> Ve
             "The cumulative counterpart: many small actions that add up to something you \
              would have wanted to see.",
             base(r_daily),
-        ),
+        )
+        .with_must_be_below("global.caps.daily_deployment"),
         InterviewField::new(
             "global.review.window_s",
             "How long is your objection window, in seconds?",
@@ -558,7 +570,8 @@ fn body_fields(body: &GlobalBody, base: &dyn Fn(String) -> Option<String>) -> Ve
             "Tier 1. Rebalancing and exits still run — the agent stops adding risk it can \
              no longer price, not everything.",
             base(l1_after_s.to_string()),
-        ),
+        )
+        .with_must_be_below("global.staleness.l2_after_s"),
         InterviewField::new(
             "global.staleness.l2_after_s",
             "After how many seconds should the portfolio go L2 (no increases; exits still run)?",
@@ -1326,6 +1339,27 @@ allow_debt_positions = false
             assert_eq!(f.minimum, want, "`{}`", f.field);
         }
         assert_eq!(crate::policy::bleed::RETRIP_ESCALATION_MIN_S, 5);
+    }
+
+    /// Exactly the pairs activation refuses carry `must_be_below`, and each names a
+    /// field the same interview asks.
+    #[test]
+    fn the_pairs_activation_checks_carry_must_be_below() {
+        let draft = interview(Baseline::Adoption, &safes());
+        let pairs = [
+            ("global.review.above_per_tx", "global.caps.per_tx"),
+            ("global.review.above_daily", "global.caps.daily_deployment"),
+            ("global.staleness.l1_after_s", "global.staleness.l2_after_s"),
+        ];
+        for f in &draft.fields {
+            let want = pairs.iter().find(|(a, _)| *a == f.field).map(|(_, b)| *b);
+            assert_eq!(f.must_be_below, want, "`{}`", f.field);
+        }
+        for (a, b) in pairs {
+            for k in [a, b] {
+                assert!(draft.fields.iter().any(|f| f.field == k), "`{k}` is asked");
+            }
+        }
     }
 
     /// Adoption: every question, no baselines, nothing acceptable into existence.

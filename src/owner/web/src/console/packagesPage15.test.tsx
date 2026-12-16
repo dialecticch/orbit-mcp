@@ -65,22 +65,24 @@ describe('packages model',()=>{
 });
 
 describe('Packages page',()=>{
- it('has three tabs and opens on Installed, with the update notice and plan tags',()=>{
+ it('one page: Added, Available and Tokens, with the update notice and plan tags',()=>{
   const html=renderToStaticMarkup(<PackagesView {...viewProps()}/>),t=text(html);
-  expect([...html.matchAll(/data-seg-option="([a-z]+)"/g)].map(m=>m[1])).toEqual(['installed','tokens','browse']);
+  expect(html).not.toContain('data-seg-option');
+  for(const w of ['Added','Available','Tokens','All tokens your agent can use'])expect(t).toContain(w);
   expect(t).toContain('USD Yield 0.4.2 is ready.');expect(t).toContain('Review update');
-  expect(t).toContain('Can add Ethereum');expect(t).toContain('Basic');
-  expect(html).toContain('data-package-row="dialectic/usd-yield"');expect(html).not.toContain('data-package-row="dialectic/borrow"');
+  expect(t).toContain('Added on Base');expect(t).toContain('Basic');
+  expect(t.indexOf('USD Yield')).toBeLessThan(t.indexOf('Available'));expect(t.indexOf('Available')).toBeLessThan(t.lastIndexOf('Borrow'));
  });
- it('Browse says Needs Pro for a package above the plan and sends it to Change plan',async()=>{
+ it('Available says Needs Pro for a package above the plan and sends it to Change plan',async()=>{
   const onNeedsPlan=vi.fn(),onAdd=vi.fn();let view!:ReactTestRenderer;
   await act(async()=>{view=create(<PackagesView {...viewProps({tab:'browse',onNeedsPlan,onAdd})}/>);});
-  const card=view.root.findByProps({'data-package-card':'dialectic/borrow'});
+  const card=view.root.findByProps({'data-package-row':'dialectic/borrow'});
   await act(async()=>card.findAllByType('button').find(b=>b.children.join('')==='Needs Pro')!.props.onClick());
   expect(onNeedsPlan).toHaveBeenCalledWith('pro');
-  const yieldCard=view.root.findByProps({'data-package-card':'dialectic/usd-yield'});
-  await act(async()=>yieldCard.findAllByType('button').find(b=>b.children.join('')==='Add to Ethereum')!.props.onClick());
-  expect(onAdd).toHaveBeenCalledWith(expect.objectContaining({name:'USD Yield'}),[eth]);
+  // An added package has no Add on its row; more networks are added from its own page.
+  const yieldRow=view.root.findByProps({'data-package-row':'dialectic/usd-yield'});
+  expect(yieldRow.findAllByType('button').filter(b=>/^Add/.test(b.children.join('')))).toHaveLength(0);
+  expect(onAdd).not.toHaveBeenCalled();
  });
  it('Tokens shows the full contract with copy, and the network’s own coin',()=>{
   const t=text(renderToStaticMarkup(<PackagesView {...viewProps({tab:'tokens'})}/>));
@@ -145,7 +147,6 @@ describe('Add stages through the catalog’s own install',()=>{
   });
   const stage=vi.fn(async()=>{});let view!:ReactTestRenderer;
   await act(async()=>{view=create(<PackagesPage route={{page:'packages'}} scopes={[base,eth]} navigate={vi.fn()} stage={stage}/>);});
-  await act(async()=>view.root.findAllByType('button').find(b=>b.props['data-seg-option']==='browse')!.props.onClick());
   await act(async()=>view.root.findAllByType('button').find(b=>b.children.join('')==='Add')!.props.onClick());
   expect(vi.mocked(consoleCall).mock.calls.filter(c=>c[0]==='install_package').map(c=>c[1])).toEqual([{safe:'base-safe',package_id:'dialectic/starter'},{safe:'eth-safe',package_id:'dialectic/starter'}]);
   expect(stage.mock.calls).toEqual([[base,{kind:'permission_root',gas_top_up_revision:null,erc20_allowlist_revision:null,package_ids:['dialectic/starter']}],[eth,{kind:'permission_root',gas_top_up_revision:null,erc20_allowlist_revision:null,package_ids:['dialectic/starter']}]]);

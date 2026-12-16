@@ -6,10 +6,11 @@
 //
 // This is the only way an address is rendered in the wizard, so a `short` prop must not be added here.
 
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import {addressExplorerUrl,chainKey} from './timeline';
 import {UtilityButton} from './UtilityButton';
 
+import {withGlyphs} from '../components/Glyph';
 export function addressUrl(chain:string|number|null,value:string):string|null {
   if(!looksLikeAddress(value))return null;
   return addressExplorerUrl(chainKey(chain),value);
@@ -17,7 +18,7 @@ export function addressUrl(chain:string|number|null,value:string):string|null {
 export function AddressText({text,chain}:{text:string;chain:string|number|null}) {
   return <>{text.split(/(0x[0-9a-fA-F]{40})(?![0-9a-fA-F])/g).map((part,i)=>{
     const href=addressUrl(chain,part);
-    return href?<a className="wz-explorer-address" key={i} href={href} target="_blank" rel="noopener noreferrer" title="View address on explorer">{part}</a>:part;
+    return href?<a className="wz-explorer-address" key={i} href={href} target="_blank" rel="noopener noreferrer" title="View address on explorer">{part}</a>:<Fragment key={i}>{withGlyphs(part)}</Fragment>;
   })}</>;
 }
 

@@ -168,3 +168,73 @@ fn renewal_on_drops_the_not_turned_on_banner() {
     // The page gets no cause field (it isn't words for the person).
     assert!(b["notices"][0].get("cause").is_none(), "{b}");
 }
+
+/// The last collection keeps the curator's own outcome; anything other than
+/// a short balance, a refusal or a payment not yet due reads as `failed`.
+#[test]
+fn billing_keeps_why_the_last_payment_was_not_taken() {
+    let short = serde_json::json!({"curators": [{
+        "plan": {"status": "due", "tier": "basic"},
+        "collect": {"outcome": "balance_insufficient", "amount": "9000000"},
+        "renewal_funds": {"status": "short", "balance": "4.10", "amount": "9.00"}}]});
+    let b = billing(&short, &[]);
+    assert_eq!(
+        b["last_collection"],
+        serde_json::json!({"at": null, "outcome": "balance_insufficient",
+            "amount": "9.00", "balance": "4.10"})
+    );
+    for (curator, page) in [
+        ("refused", "refused"),
+        ("not_due", "not_due"),
+        ("approval_missing", "failed"),
+        ("module_unavailable", "failed"),
+        ("screen_unavailable", "failed"),
+        ("something_new", "failed"),
+    ] {
+        let status = serde_json::json!({"curators": [{
+            "plan": {"status": "due", "tier": "basic"},
+            "collect": {"outcome": curator, "at": "2026-12-15T08:00:00Z"}}]});
+        let last = &billing(&status, &[])["last_collection"];
+        assert_eq!(last["outcome"], page, "{curator}");
+        assert_eq!(last["at"], "2026-12-15T08:00:00Z");
+        assert!(
+            last["amount"].is_null() && last["balance"].is_null(),
+            "{last}"
+        );
+    }
+    // Only a text time is passed on; any other shape reads as no time.
+    let odd = serde_json::json!({"curators": [{
+        "plan": {"status": "due", "tier": "basic"},
+        "collect": {"outcome": "refused", "at": {"t": 1}}}]});
+    assert!(billing(&odd, &[])["last_collection"]["at"].is_null());
+    // A taken payment, or no attempt, has nothing to explain.
+    let pulled = serde_json::json!({"curators": [{"plan": {"status": "current", "tier": "pro"},
+        "collect": {"outcome": "pulled", "amount": "20000"}}]});
+    assert!(billing(&pulled, &[])["last_collection"].is_null());
+    let none = serde_json::json!({"curators": [{"plan": {"status": "current", "tier": "pro"}}]});
+    assert!(billing(&none, &[])["last_collection"].is_null());
+    assert!(billing(&serde_json::json!({}), &[])["last_collection"].is_null());
+}
+
+/// The last payment taken comes from the curator's layers, the newest first,
+/// so a payment older than the Activity window is still known.
+#[test]
+fn billing_says_when_the_last_payment_was_taken() {
+    let status = serde_json::json!({"curators": [{
+        "plan": {"status": "current", "tier": "pro"},
+        "billing": {"layers": [
+            {"tier": "basic", "last_payment_at": "2025-11-02T10:00:00Z"},
+            {"tier": "pro", "last_payment_at": "2026-01-20T09:30:00Z"},
+            {"tier": "pro", "last_payment_at": null}]}}]});
+    assert_eq!(
+        billing(&status, &[])["last_payment_at"],
+        "2026-01-20T09:30:00Z"
+    );
+    let never = serde_json::json!({"curators": [{
+        "plan": {"status": "due", "tier": "pro"},
+        "billing": {"layers": [{"tier": "pro", "last_payment_at": ""}]}}]});
+    assert!(billing(&never, &[])["last_payment_at"].is_null());
+    let none = serde_json::json!({"curators": [{"plan": {"status": "current", "tier": "pro"}}]});
+    assert!(billing(&none, &[])["last_payment_at"].is_null());
+    assert!(billing(&serde_json::json!({}), &[])["last_payment_at"].is_null());
+}

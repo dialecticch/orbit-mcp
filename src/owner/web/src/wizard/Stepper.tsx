@@ -3,8 +3,23 @@
 //
 // `skipped` cannot look like `done` (a hollow ring, never a filled dot) and `failed` keeps its own colour.
 
+import { createContext, useContext, useLayoutEffect } from "react";
 import type { Stage, WizardState } from "./types";
 import { activeIndex } from "./types";
+
+/** A setup frame's done screen can sit inside the frame of the step it finished (the add-network end follows Protect).
+ * The frame provides this, and the done screen reports itself through `useSetupDone`, so the rail ticks every phase. */
+export const SetupDoneContext = createContext<((done: boolean) => void) | null>(null);
+
+/** Called by a done screen: while it is shown, the enclosing setup frame reads as complete. */
+export function useSetupDone(): void {
+  const report = useContext(SetupDoneContext);
+  useLayoutEffect(() => {
+    if (!report) return;
+    report(true);
+    return () => report(false);
+  }, [report]);
+}
 
 /// Exported for test: the mapping itself is the cheapest place to assert that a skip never looks done.
 export function stateOf(st: Stage, isCurrent: boolean): string {
@@ -94,16 +109,25 @@ export function SetupProgress({state, phaseOverride}:{state:WizardState; phaseOv
 /** Choosing packages and limits is part of Approve. */
 export const SETUP_PHASES = ["Start", "Fund", "Create", "Approve", "Protect"] as const;
 
+/** Adding a network names its third phase "Add": the wallet on the new network is added to the Orbit, not created
+ * from nothing. Only the shown word changes; the phase keys stay the first-setup ones. */
+export const ADD_NETWORK_PHASES = ["Start", "Fund", "Add", "Approve", "Protect"] as const;
+
+/** Set by the add-network journey so every step bar inside it shows the add-network words. */
+export const AddNetworkPhases = createContext(false);
+
 /** The milestone stepper shown in the setup top bar. The current phase is the one the rail already names; earlier ones
  * read as passed. A finished setup marks every phase passed; any other phase word (such as "Checking setup") marks none
  * and is kept as its own quiet line. */
-export function PhaseSteps({phase: given}:{phase: string}) {
+export function PhaseSteps({phase: given, addNetwork}:{phase: string; addNetwork?: boolean}) {
+  const inAddNetwork = useContext(AddNetworkPhases);
+  const labels: readonly string[] = (addNetwork ?? inAddNetwork) ? ADD_NETWORK_PHASES : SETUP_PHASES;
   const phase = given === "Packages" ? "Approve" : given;
   const complete = phase === "Setup complete";
   const at = complete ? SETUP_PHASES.length : (SETUP_PHASES as readonly string[]).indexOf(phase);
   return <aside className="wz-progress" aria-label="Setup phase" data-phase-at={at < 0 ? "none" : complete ? "complete" : SETUP_PHASES[at]}>
     <ol className="wz-phases">
-      {SETUP_PHASES.map((p, i) => <li key={p} data-phase={at >= 0 && i < at ? "done" : i === at ? "now" : "todo"} aria-current={i === at ? "step" : undefined}>{p}</li>)}
+      {SETUP_PHASES.map((p, i) => <li key={p} data-phase={at >= 0 && i < at ? "done" : i === at ? "now" : "todo"} aria-current={i === at ? "step" : undefined}>{labels[i]}</li>)}
     </ol>
     {(at < 0 || complete) && <span className="wz-milestone sr-only">{phase}</span>}
   </aside>;
@@ -126,7 +150,7 @@ export function Stepper({ state }: { state: WizardState }) {
             aria-current={i === current ? "step" : undefined}
             title={st.id === "proposer_set" && st.status.kind === "done" ? "Confirmed by the Safe transaction service (off chain)" : summarise(st)}
           >
-            <span className="wz-dot" aria-hidden="true">{s === "done" ? "✓" : s === "skipped" ? "−" : i + 1}</span>
+            <span className="wz-dot" aria-hidden="true" data-mark={s === "done" || s === "skipped" ? s : undefined}>{s === "done" || s === "skipped" ? null : i + 1}</span>
             {/* The current step and every not-fine step name themselves, pairing the stage with its state; fine steps stay dots. */}
             {(
               <span className="wz-step-name">{stageTitle(st)}{s === "skipped" && " · not needed"}{i === current && <small className="wz-step-action">{stageAction(st)}</small>}</span>

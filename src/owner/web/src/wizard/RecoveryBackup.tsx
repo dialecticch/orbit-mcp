@@ -1,3 +1,4 @@
+import {callOrbit} from '../transport';
 import {UtilityButton} from "./UtilityButton";
 import { useEffect, useRef, useState } from "react";
 import { Trouble } from "./Trouble";
@@ -107,7 +108,7 @@ export function RecoveryBackup({ onSaved, afterCreate = false, onLater, settings
   const acknowledge = () => run(async () => {
     if (!delivered&&!revision) return;
     const { TOKEN } = await import('../api');
-    const response = await fetch('/api/recovery/acknowledge', {
+    const response = await callOrbit('/api/recovery/acknowledge', {
       method: 'POST', headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' }, cache: 'no-store',
       body: JSON.stringify({ ...(delivered&&(delivery.current?.id??deliveredId)?{download_id:delivery.current?.id??deliveredId}:{delivery_revision:revision}), saved_by_user: true }),
     }).catch(()=>{setDelivered(false);setRevision(null);refresh();throw new Error('Confirmation outcome unknown.');});

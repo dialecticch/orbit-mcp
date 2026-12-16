@@ -43,7 +43,7 @@ describe('production context projections',()=>{
   const scope=scopeForSafe(opSafe,rows);
   expect(scope).toEqual({safe:'op-machine',chain:'optimism',chainId:10,address:opSafe.safe});
   const settings=renderToStaticMarkup(<Console {...props({page:'settings',group:'safe',item:'owners-networks',scope:scope!})} safes={[opSafe]} scopes={[scope!]}/>);
-  expect(settings).toContain('data-console-panel="settings"');expect(settings).toContain(opSafe.safe);
+  expect(settings).toContain('data-settings-page');expect(settings).toContain(opSafe.safe);
   const policy=renderToStaticMarkup(<Console {...props({page:'settings',group:'permissions',item:'mandate',scope:scope!})} safes={[opSafe]} scopes={[scope!]}/>);
   expect(policy).toContain('Agent mandate');expect(policy).toContain(opSafe.safe);
   const manage=renderToStaticMarkup(<Console {...props({page:'settings',group:'safe',item:'owners-networks',scope:scope!})} safes={[opSafe]} scopes={[scope!]} setupRetired={!!rows.find(n=>n.chain===scope!.chain&&(n as NetworkCapability).setup_retired)}/>);
@@ -70,7 +70,7 @@ describe('approved owner shell uses controlled production panels',()=>{
   for(const text of ['Orbit','Portfolio','Activity','Settings','Your wallets','Your wallets',source.address])expect(html).toContain(text);expect(html).not.toContain('>Manage<');expect(html).not.toContain('>Policy<');
   expect(html).not.toContain('previewJourney');expect(html).not.toContain('Continue to sample');expect(consoleCall).not.toHaveBeenCalled();
  });
- it('keeps an unscoped Manage view explicit, without showing actionable settings for another Safe',()=>{const html=renderToStaticMarkup(<Console {...props({page:'settings',group:'safe',item:'owners-networks'})}/>);expect(html).toContain('Choose a wallet above');expect(html).not.toContain('data-console-panel="settings"');});
+ it('All chains: Settings lists every wallet and opens none by itself',()=>{const html=renderToStaticMarkup(<Console {...props({page:'settings',group:'safe',item:'owners-networks'})}/>);expect(html).toContain('data-settings-page');expect(html).not.toContain('data-console-panel="settings"');});
  it('selects Activity category and nested Settings from route',()=>{
   // Activity is the plain timeline; its Payments filter replaces the technical tabs (still one click away).
   const activity=renderToStaticMarkup(<Console {...props({page:'activity',section:'subscription_payments'})}/>);expect(activity).toContain('data-seg-option="payments"');expect(activity).toContain('Show the full technical log');
@@ -133,30 +133,28 @@ describe('mounted package controls keep default Manage navigation valid',()=>{
 
 describe('X2: Settings page, header badge and the seventeen items',()=>{
  const sub={packages:'What your agent can run',permissions:'Limits you have signed',protection:'Watching the wallet for you',approvals:'Waiting for you',safe:'Approval keys, networks, Safe API key'} as const;
- it('the Settings landing shows the five groups with their exact labels and sub-lines, and no Manage or Policy anywhere',()=>{
+ it('Settings is one page of topics; what the agent may do lives under Rules, and no Manage or Policy anywhere',()=>{
   const html=renderToStaticMarkup(<Console {...props({page:'settings',scope:source})}/>);
-  // Settings opens on Safes, with its own sections in a subnav; what the agent may do lives under Rules (and Billing).
-  for(const label of ['Wallets','Protection','Recovery','Connections','About Orbit'])expect(html).toContain(`>${label}</button>`);
-  expect(html).toContain('data-settings-sub="safes"');
+  for(const title of ['Your wallets','Your approval keys','Protection','Recovery','Connections','About Orbit'])expect(html).toContain(`>${title}</h2>`);
   for(const id of ['packages','permissions','approvals'] as const)expect(html).not.toContain(sub[id]);
   const rules=renderToStaticMarkup(<Console {...props({page:'settings',group:'permissions',item:'mandate',scope:source})}/>);
   for(const [id,label] of [['packages','Packages'],['permissions','Permissions'],['approvals','Approvals']] as const){expect(rules).toContain(`<strong>${label}</strong>`);expect(rules).toContain(sub[id]);}
   expect(rules).toContain('<p class="eyebrow">Rules</p>');expect(rules).not.toContain('>Subscription<');
-  expect(html).toContain('aria-label="Settings sections"');expect(html).not.toContain('>Manage<');expect(html).not.toContain('>Policy<');expect(html).not.toMatch(/Manage\b/);expect(html).not.toMatch(/Policy\b/);
+  expect(html).not.toContain('>Manage<');expect(html).not.toContain('>Policy<');expect(html).not.toMatch(/Manage\b/);expect(html).not.toMatch(/Policy\b/);
  });
  const expectations:[string,string,string][]=[
   ['packages','catalog','data-console-panel="packages"'],['packages','package-access','data-console-panel="package-access"'],
   ['permissions','mandate','Agent mandate'],['permissions','gas-top-ups','Fee top-ups'],['permissions','token-transfers','Token transfers'],['permissions','perp-markets','Hyperliquid Perps'],
-  ['protection','watchdog','Watchdog controls are unavailable in this build'],['protection','on-chain-limits','On-chain controls are unavailable in this build'],
+  ['protection','watchdog','Watchdog controls are unavailable in this build'],
   ['approvals','pending-changes','Pending changes are unavailable in this build'],['approvals','mandate-proposals','Real pending proposal component slot'],
-  ['safe','owners-networks','Your wallets'],['safe','add-network','data-console-panel="add-network"'],['safe','endpoints','Reading network settings'],['safe','recovery','Save your backup.'],['safe','feeds-swappers','Price feeds'],['safe','api-key','<h3>Safe API key</h3>'],
+  ['safe','owners-networks','Your wallets'],['safe','add-network','Orbit sets up a wallet for you on another network.'],['safe','endpoints','How Orbit reaches the networks and your Safe app.'],['safe','recovery','Save your backup.'],['safe','feeds-swappers','Where your wallet reads prices and makes swaps.'],['safe','api-key','<h3>Safe API key</h3>'],
  ];
  it.each(expectations)('settings / %s / %s mounts its panel',(group,item,marker)=>{
   const html=renderToStaticMarkup(<Console {...props({page:'settings',group:group as never,item:item as never,scope:source})}/>);
   expect(html).toContain(marker);
   // Billing is one page; every other area keeps its group and item navigation.
   // Settings' own items sit in its subnav, the current section marked.
-  if(group==='safe'||group==='protection')expect(html).toMatch(/v-subnav[^]*?aria-current="page"/);else expect(html).toContain(`aria-pressed="true"`);
+  if(group==='safe'||group==='protection')expect(html).toContain('data-settings-page');else expect(html).toContain(`aria-pressed="true"`);
  });
  // A package that needs a paid plan (catalog) and the Rules plan move open Change plan with
  // that plan picked; the route is a real, serialisable one.

@@ -14,7 +14,7 @@ use rmcp::{
 use super::{
     AuditPackageArgs, AuditRollup, GetPackageArgs, GetPackagePricesArgs, InstallPackageArgs,
     ListPackagesArgs, PackageHealthArgs, RemovePackageArgs, Service, json_pretty,
-    spawn_package_poller, version_newer,
+    spawn_package_poller, update_available,
 };
 
 /// When each token's symbol was last read on chain, this process.
@@ -69,7 +69,7 @@ impl Service {
                 let update_available = installed
                     .iter()
                     .filter(|(_, p)| p.package_id == m.package_id)
-                    .any(|(_, p)| version_newer(&m.version, &p.version));
+                    .any(|(_, p)| update_available(m, p));
                 // An earlier-Orbit install this catalog could not confirm
                 // exactly (fetching it above already tried).
                 let needs_recheck_on: Vec<&String> = installed
@@ -88,6 +88,7 @@ impl Service {
                     "version": m.version,
                     "name": m.metadata.name,
                     "description": m.metadata.description,
+                    "owner_summary": m.metadata.owner_summary,
                     "strategy_type": m.metadata.strategy_type,
                     "asset_universe": m.metadata.asset_universe,
                     "chains": m.chain_ids(),
@@ -164,7 +165,7 @@ impl Service {
                 serde_json::json!({
                     "safe": machine,
                     "version": p.version,
-                    "update_available": version_newer(&m.version, &p.version),
+                    "update_available": update_available(m, p),
                 })
             })
             .collect();

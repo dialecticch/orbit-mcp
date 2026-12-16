@@ -46,13 +46,13 @@ it('a working line turns into Still checking with Check now after a quiet moment
  expect(onCheck).toHaveBeenCalled();
 });
 
-// A lone "Checking your setup…" line is still there for a slow read, but fades in only after a moment,
+// A lone "Checking your setup…" heading is still there for a slow read (never a screen without one), but fades in only after a moment,
 // so a read that lands at once shows no flash.
 it('the quiet line waits a moment before it shows',async()=>{
  const {readFileSync}=await import('node:fs');
  const {renderToStaticMarkup}=await import('react-dom/server');
  const {QuietChecking}=await import('./QuietChecking');
- expect(renderToStaticMarkup(<QuietChecking chain="base"/>)).toContain('class="wz-small wz-muted wz-quiet-later" role="status">Checking your setup…');
+ expect(renderToStaticMarkup(<QuietChecking chain="base"/>)).toContain('<h2 class="wz-h wz-quiet-later" role="status">Checking your setup…</h2>');
  const css=readFileSync(new URL('../quiet.css',import.meta.url),'utf8');
  expect(css).toMatch(/\.wz-quiet-later \{ animation: wz-quiet-later [^;]* \.8s both; \}/);
 });

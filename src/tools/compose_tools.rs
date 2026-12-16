@@ -1201,7 +1201,11 @@ impl Service {
         // MandateDrafted is required only when the selection includes paid venue
         // positions. Corridor-only (starter-kit + basic-ops) composes with no mandate.
         // Runs BEFORE continuity so a paid compose without a mandate still fails by
-        // stage name, not RPC.
+        // stage name, not RPC. Pending changes on a Safe still in its first setup
+        // hold the mandate refusal back until the live root is read: there the
+        // unfinished setup is the step to name first, not the mandate.
+        #[cfg(feature = "write")]
+        let mut held_mandate: Option<McpError> = None;
         {
             let installed = self.inner.packages.list(&machine).unwrap_or_default();
             let ids: Vec<String> = match &args.add_packages {
@@ -1230,6 +1234,13 @@ impl Service {
                     "compose_root",
                 ) {
                     // This gate runs first, so it is the one that must carry the typed code.
+                    #[cfg(feature = "write")]
+                    if checkout.is_some() {
+                        held_mandate = Some(mandate_required(refusal));
+                    } else {
+                        return Err(mandate_required(refusal));
+                    }
+                    #[cfg(not(feature = "write"))]
                     return Err(mandate_required(refusal));
                 }
             }
@@ -1268,6 +1279,36 @@ impl Service {
         // baseline would drop the existing whitelist, and a merkle root cannot be reversed
         // into its preimage. Requires a reachable RPC and fails closed without one.
         let providers = self.providers();
+        // A held mandate refusal is the answer unless the live root reads zero
+        // and the Safe is still in its first setup; a read that fails keeps it.
+        #[cfg(feature = "write")]
+        if let Some(mandate) = held_mandate {
+            let Ok(provider) = providers.get(&cfg.chain) else {
+                return Err(mandate);
+            };
+            let first_setup =
+                match crate::instructions::verify::fetch_onchain_root(provider, cfg.module).await {
+                    Ok(root) if root == alloy::primitives::B256::ZERO => !self
+                        .composes_update_from_zero(&machine, &cfg, root)
+                        .await
+                        .unwrap_or(true),
+                    _ => false,
+                };
+            if first_setup {
+                return Err(zero_root_checkout_refusal(
+                    &settings.state_dir(),
+                    &machine,
+                    &cfg.chain,
+                    cfg.rootfile.is_some(),
+                    Some(&crate::onboard::setup_plan::stage_who(
+                        &settings,
+                        &crate::kit_chain::canonicalize(&cfg.chain),
+                        &machine,
+                    )),
+                ));
+            }
+            return Err(mandate);
+        }
         let provider = providers.get(&cfg.chain).map_err(|e| {
             McpError::invalid_params(
                 crate::redact::scrub(&format!(
@@ -3499,6 +3540,20 @@ impl Service {
         };
         #[cfg(not(feature = "write"))]
         let mandate_state = crate::onboard::root_update::Mandate::Active;
+        // Where the owner's approval of a permission update goes: the Safe app queue
+        // (propose_reviewed_batch, which also hands out the one-time approval link when
+        // Orbit is not approved to send changes yet), or the file when this Safe takes
+        // its changes as a file.
+        let queue = crate::onboard::root_update::update_goes_to_queue(
+            crate::kit_chain::tx_service_slug(chain_id).is_some(),
+            crate::onboard::setup_plan::resolve(&state_dir, &cfg.chain)
+                .ok()
+                .flatten()
+                .is_some_and(|p| {
+                    p.proposal_transport
+                        == crate::onboard::setup_plan::ProposalTransport::OwnerExport
+                }),
+        );
         let (tx_builder_json, next_note) = if installing {
             (
                 serde_json::json!(null),
@@ -3512,11 +3567,7 @@ impl Service {
         } else {
             (
                 serde_json::json!(batch),
-                "ATTACH the tx_builder_json for the OWNER to sign setAllowedInstrRoot; after \
-                 execution call finalize_root_update to verify and activate the exact reviewed \
-                 rootfile, then verify_setup must go green (root_matches) — the composed package positions \
-                 become GOVERNED"
-                    .to_string(),
+                crate::onboard::root_update::update_mandate_note(queue).to_string(),
             )
         };
         // Which ops came from the makinaX-only family. Computed
@@ -3649,7 +3700,7 @@ impl Service {
                 "settings_review": self.settings_review_for(&machine, &reviewed_batch, settings_snapshot.as_ref()),
                 // An update to a Safe that already has permissions goes through THIS reviewed
                 // batch and finalize_root_update, never the first-setup path.
-                "next": super::settings_review::next_with_relay(crate::onboard::root_update::compose_next(installing, requires_mandate, mandate_state), settings_snapshot.as_ref()),
+                "next": super::settings_review::next_with_relay(crate::onboard::root_update::compose_next(installing, requires_mandate, mandate_state, queue), settings_snapshot.as_ref()),
                 "mandate_note": next_note,
             }),
             &machine,

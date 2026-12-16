@@ -1,0 +1,35 @@
+/* Setup frame, new look: a side rail with the wordmark and the phases, a thin top bar, a wider task column and
+   dark pill actions. Loaded after quiet.css; only applies inside .setup-v2. */
+.setup-v2 {--v2-side:232px;--v2-col:624px;}
+.setup-v2 .wz-primary,.setup-v2 button.primary {background:var(--fg);color:var(--quiet-inverse);border:0;border-radius:999px;}
+.setup-v2 .wz-col {width:min(var(--v2-col),calc(100% - 48px));max-width:var(--v2-col);margin:48px auto;}
+.setup-v2 > .wz-stop,.setup-v2 > div > div > .wz-stop {width:min(var(--v2-col),calc(100% - 48px));margin:48px auto;}
+.setup-v2 > button.wz-ghost {margin-left:max(24px,calc((100% - var(--v2-col)) / 2));}
+@media (min-width:1024px){
+  .setup-v2 {padding-left:var(--v2-side);}
+  .setup-v2::before {content:"";position:fixed;inset:0 auto 0 0;width:var(--v2-side);border-right:1px solid var(--line);background:light-dark(#fff,var(--bg));z-index:2;}
+  .setup-v2 .quiet-top {padding:0 32px;}
+  .setup-v2 .quiet-top strong.orbit-wordmark {position:fixed;top:0;left:0;width:var(--v2-side);height:64px;padding:0 28px;display:flex;align-items:center;z-index:3;}
+  .setup-v2 .quiet-top > span {border-left:0;padding-left:0;}
+  .setup-v2 .wz-progress {position:fixed;top:88px;left:16px;width:calc(var(--v2-side) - 32px);height:auto;transform:none;display:block;margin:0;z-index:3;}
+  .setup-v2 .wz-phases {display:grid;gap:2px;font-size:14px;}
+  .setup-v2 .wz-phases li {height:40px;padding:0 12px;gap:12px;}
+  .setup-v2 .wz-phases li::before,.setup-v2 .wz-phases li + li::before {content:"";flex:none;width:20px;height:20px;margin:0;border-radius:50%;background:transparent;box-shadow:inset 0 0 0 1.5px var(--line);}
+  .setup-v2 .wz-phases li[data-phase="now"]::before {box-shadow:inset 0 0 0 6px var(--fg);}
+  .setup-v2 .wz-phases li[data-phase="done"]::before {background:var(--fg);box-shadow:none;}
+  .setup-v2 .wz-phases li {position:relative;}
+  .setup-v2 .wz-phases li[data-phase="done"]::after {content:"";position:absolute;left:20px;top:14px;width:4px;height:8px;border:solid var(--quiet-inverse);border-width:0 1.8px 1.8px 0;transform:rotate(45deg);}
+}
+@media (forced-colors:active){.setup-v2 .wz-phases li::before{border:1px solid ButtonText}}
+/* Add network: the cost summary sits in the same card as the other setup panels; ticks are drawn, not a font glyph. */
+.setup-v2 .setup-add-summary {list-style:none;margin:22px 0 18px;padding:6px 18px;background:var(--card);border:1px solid var(--line);border-radius:16px;font-size:14px;line-height:1.5;}
+.setup-v2 .setup-add-summary li {margin:0;padding:10px 0;}
+.setup-v2 .setup-add-summary li + li {border-top:1px solid var(--line);}
+.setup-v2 .setup-add-plan > .wz-small {margin:0 0 12px;}
+/* Add network: the two quiet lines above the task share the task column's left edge. */
+.setup-v2 .setup-adding-line,.setup-v2 .setup-other-network {max-width:min(var(--v2-col),calc(100% - 48px));padding:0;}
+/* The side rail runs the full page height, also when the page scrolls past the first screen. */
+@media (min-width:1024px){
+  .setup-v2 {position:relative;min-height:100vh;}
+  .setup-v2::before {position:absolute;}
+}

@@ -1,4 +1,5 @@
 // Only explicit API calls carry the bearer; it is never a host-wide cookie.
+import {askOrbit, callOrbit, readLimitMs} from './transport';
 import {captureOwnerToken} from './ownerSession';
 import {READ_TOOLS,forgetReads,keepForPath,sharedRead} from './sharedReads';
 export const TOKEN = captureOwnerToken();
@@ -12,7 +13,7 @@ function api<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 async function send<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
+  const { res, text } = await askOrbit(path, {
     ...init,
     headers: {
       ...(init?.headers ?? {}),
@@ -23,8 +24,7 @@ async function send<T>(path: string, init?: RequestInit): Promise<T> {
         ? { "Content-Type": "application/json" }
         : {}),
     },
-  });
-  const text = await res.text();
+  }, readLimitMs(path, init?.method ?? 'GET'));
   const body = text ? JSON.parse(text) : {};
   if (!res.ok) {
     // The endpoint's error bodies are structured; surface them verbatim.
@@ -199,7 +199,7 @@ export const consoleCall = <T>(tool: string, input: unknown = {}, opts?: { fresh
  * would make the downloaded file a second producer of the batch.
  */
 export async function consoleCallRaw(tool: string, input: unknown = {}): Promise<{ text: string; body: any }> {
-  const res = await fetch(`/api/console/${tool}`, {
+  const res = await callOrbit(`/api/console/${tool}`, {
     method: "POST",
     headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" },
     body: JSON.stringify(input ?? {}),
@@ -625,7 +625,7 @@ export const getGlobalMandate = () => api<GlobalMandateInfo>("/api/global-mandat
 export function deactivateGlobal(signature: string, signerAddress?: string) {
   const body: Record<string, string> = { signature };
   if (signerAddress) body.signer_address = signerAddress;
-  return fetch("/api/global-mandate/deactivate", {
+  return callOrbit("/api/global-mandate/deactivate", {
     method: "POST",
     headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -637,7 +637,7 @@ export function approve(id: string, signature: string, signerAddress?: string) {
   if (signerAddress) body.signer_address = signerAddress;
   // 4xx bodies are meaningful outcomes, not just failures — return the body
   // for BOTH ok and !ok so the UI can render "already_approved" etc.
-  return fetch(`/api/proposals/${id}/approve`, {
+  return callOrbit(`/api/proposals/${id}/approve`, {
     method: "POST",
     headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -690,7 +690,7 @@ export interface ModuleSnapshot { machine:string;chain:string;chain_id:number;sa
 export interface FeedLeg {feed:string;staleness_seconds:number}
 export type ModuleEdit = {kind:'set_feed';token:string;first:FeedLeg;second:FeedLeg|null}|{kind:'remove_feed';token:string}|{kind:'set_swapper';id:number;adapter:string;input_token:string;output_token:string;input_amount_raw:string}|{kind:'remove_swapper';id:number};
 export interface ModuleReview {id:string;created_at:number;edit:ModuleEdit;before:ModuleSnapshot;after:ModuleState;warnings:string[];affected_known_tokens:string[];feed_evidence?:{token_decimals:number;legs:{feed:string;description:string;decimals:number;answer_raw:string;updated_at:number}[]}|null}
-export interface ModuleOverview {machine:string;safe_url?:string|null;snapshot:ModuleSnapshot|null;snapshot_error:string|null;reviews:ModuleReview[];local_swappers:Record<string,number>}
+export interface ModuleOverview {machine:string;safe_url?:string|null;snapshot:ModuleSnapshot|null;snapshot_error:string|null;read?:{status:'fresh'|'stale'|'unread';observed_at:number|null;reason:string|null};reviews:ModuleReview[];local_swappers:Record<string,number>}
 export const getModuleSettings=(safe:string)=>api<ModuleOverview>(`/api/settings/module/${encodeURIComponent(safe)}`,{cache:'no-store'});
 export const moduleSettingsAction=<T>(safe:string,request:unknown)=>api<T>(`/api/settings/module/${encodeURIComponent(safe)}`,{method:'POST',body:JSON.stringify(request)});
 
@@ -765,6 +765,10 @@ export interface BillingRead {
   country?: string | null;
   /** False when this Orbit has no billing service, so payment rows offer no receipt or invoice. */
   receipts?: boolean;
+  /** The last renewal payment the curator did not take, as data; the page owns the words and shows them as text. */
+  last_collection?: { at?: unknown; outcome: string; amount?: string | null; balance?: string | null } | null;
+  /** When the curator last took a payment for this plan; null when it never has. */
+  last_payment_at?: string | null;
 }
 /** The plan layout for one Safe (upgrade only; a smaller plan isn't available yet). */
 export interface LayerAdd { package_id: string; name: string; curator: string; min_tier: string; installed?: boolean }
@@ -800,12 +804,15 @@ export interface NeedItem {
   /** Orbit's own record, shown only behind "details". */
   technical?: unknown;
 }
+export type ActivityKind = "swap" | "bridge" | "perp" | "position" | "payment" | "wallet_change" | "other";
 export type ActivityCategory2 = "done" | "waiting" | "stopped" | "failed" | "progress" | "payment" | "info";
 /** One Activity line in plain words (`src/owner/activity_feed.rs`). */
 export interface TimelineEntry {
   id: string;
   time: number;
   category: ActivityCategory2;
+  /** What sort of thing it was, for filters, whatever the outcome. */
+  kind?: ActivityKind;
   title: string;
   line: string;
   network?: string | null;
@@ -821,6 +828,18 @@ export interface HomeSummary {
   activity: TimelineEntry[];
   /** Orbit's Terms while this install hasn't accepted them (the quiet banner); null once accepted. */
   terms?: TermsStatus | null;
+  /** One protection status per wallet and network; absent on an Orbit without it. */
+  protection?: { networks: ProtectionNetwork[] } | null;
+}
+/** How a chain read went: `stale` keeps the last good value beside it, `unread` has none. */
+export interface ReadState { status: "fresh" | "stale" | "unread"; observed_at: number | null; reason?: string | null }
+/** One wallet's protection on one network. The page never decides `action` itself. */
+export interface ProtectionNetwork {
+  safe: string; address?: string; chain: string;
+  state: "on" | "catching_up" | "off" | "needs_restart" | "unknown";
+  action?: "turn_on" | "add_fees" | "restart" | "check_again" | null;
+  reason?: string | null;
+  read?: ReadState | null;
 }
 export interface TimelinePage { entries: TimelineEntry[]; from: number; to: number; complete: boolean }
 export const getHome = () => api<HomeSummary>("/api/owner/home");

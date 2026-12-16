@@ -1565,14 +1565,14 @@ pub fn owner_page_url_from(settings: &crate::settings::Settings) -> Result<Strin
     ))
 }
 
-/// The page to LAND a human on, by what is actually waiting for them: the
-/// mandate signing view when a mandate awaits, otherwise the console index.
+/// The page to LAND a human on: always the full owner page (the console
+/// index), never the bare signing view (#60). Limits waiting for a signature
+/// are listed there under what needs the owner, so landing on the console
+/// still shows them; `owner-serve` prints [`owner_page_url_from`]'s tokenless
+/// `/proposed_mandate` beside it as the link that is safe to share.
 ///
-/// `a_mandate_awaits` is a LOCAL fact (the indexer's pending proposals), not a
-/// chain read: the caller passes it so the query lives where the service
-/// already is. The owner token file is read best-effort for the console-index
-/// route (see [`landing_root`]), so an unreadable token degrades the link
-/// rather than failing to produce one.
+/// The owner token file is read best-effort (see [`landing_root`]), so an
+/// unreadable token degrades the link rather than failing to produce one.
 ///
 /// [`owner_page_url_from`] is left unchanged for its other caller,
 /// `onboarding.rs`, whose guard refuses to relay a URL that carries a token.
@@ -1580,13 +1580,7 @@ pub fn owner_page_url_from(settings: &crate::settings::Settings) -> Result<Strin
 /// `write`-gated like [`owner_page_url_from`]: the read-only build has no
 /// owner page at all, so `crate::owner` does not exist there.
 #[cfg(feature = "write")]
-pub fn owner_landing_url_from(
-    settings: &crate::settings::Settings,
-    a_mandate_awaits: bool,
-) -> Result<String, String> {
-    if a_mandate_awaits {
-        return owner_page_url_from(settings);
-    }
+pub fn owner_landing_url_from(settings: &crate::settings::Settings) -> Result<String, String> {
     let ip = crate::owner::resolve_bind_addr(&settings.owner.bind).map_err(|e| e.to_string())?;
     let host = if settings.owner.bind == "localhost" {
         "localhost".to_string()
@@ -1598,6 +1592,38 @@ pub fn owner_landing_url_from(
     // `owner_url` has already read the same file, so the common path has it.
     let token = std::fs::read_to_string(&settings.owner.token_file).ok();
     Ok(landing_root(&host, settings.owner.port, token.as_deref()))
+}
+
+/// What `owner-serve` prints once the page answers (#60): the owner page
+/// first, then, when limits wait for a signature, the tokenless signing link
+/// as the one that is safe to share. Plain words for the owner; the port note
+/// is there because an SSH tunnel usually reaches the page on another port.
+#[cfg(feature = "write")]
+pub fn owner_serve_text(landing: &str, signing: Option<&str>) -> String {
+    let mut out = if landing.contains("token=") {
+        format!(
+            "Your owner page: {landing}\n\nOpen it as-is: it carries this session's owner token, \
+             which the page needs to open. Keep it out of chats and shared logs. \
+             `orbit-mcp owner-url --wait` prints it again."
+        )
+    } else {
+        format!(
+            "Your owner page: {landing}\n\nIt needs this session's owner token to open: \
+             run `orbit-mcp owner-url` for the full link."
+        )
+    };
+    if let Some(sign) = signing {
+        out.push_str(&format!(
+            "\n\nNew limits are waiting for your signature. They are listed on your owner \
+             page. To sign them on another device, this link is safe to share — it carries \
+             no token, and only your wallet's signature approves the limits: {sign}"
+        ));
+    }
+    out.push_str(
+        "\n\nThrough an SSH tunnel, open the page on your tunnel's local port: change the \
+         port number in these links to match it.",
+    );
+    out
 }
 
 /// The console index link, isolated so both of its arms
@@ -1668,46 +1694,46 @@ token_file = "{tf}"
         crate::settings::Settings::load_from(&cfg).unwrap()
     }
 
-    /// A blank-slate user's first sight of the console must be the
-    /// decision tree, not the mandate-signing page.
-    ///
-    /// Both directions are checked, because either alone is satisfiable by a
-    /// constant: with nothing pending it lands on the tree, and when a mandate
-    /// awaits it lands on the signing page.
+    /// #60: the owner always lands on the full owner page, even when limits
+    /// wait; the bare signing view is printed beside it as the shareable link,
+    /// never as the landing page.
     #[cfg(feature = "write")]
     #[test]
-    fn the_landing_page_follows_what_is_actually_waiting() {
+    fn the_landing_page_is_the_full_owner_page_even_when_limits_wait() {
         let dir = tempfile::tempdir().unwrap();
         let token_file = dir.path().join("owner-token");
         std::fs::write(&token_file, "tok123\n").unwrap();
         let s = owner_settings(8437, &token_file);
 
-        let blank = owner_landing_url_from(&s, false).unwrap();
-        assert!(
-            !blank.contains("/proposed_mandate"),
-            "a user with nothing to sign was sent to the signing page: {blank}"
-        );
-        assert!(
-            blank.contains(":8437/#token="),
-            "the blank-slate landing page must be the console index, where the \
-             decision tree lives — and it must carry the token that index \
-             requires to render at all: {blank}"
-        );
+        let landing = owner_landing_url_from(&s).unwrap();
+        assert_eq!(landing, "http://localhost:8437/#token=tok123");
+        let signing = owner_page_url_from(&s).unwrap();
+        assert!(signing.ends_with("/proposed_mandate"), "{signing}");
 
-        let awaiting = owner_landing_url_from(&s, true).unwrap();
+        let waiting = owner_serve_text(&landing, Some(&signing));
+        let first_link = waiting.find(&landing).expect("owner page printed");
+        let sign_link = waiting.find(&signing).expect("signing link printed");
         assert!(
-            awaiting.ends_with("/proposed_mandate"),
-            "a mandate awaits and the link must still reach the page that signs \
-             it: {awaiting}"
+            first_link < sign_link,
+            "the owner page must come first: {waiting}"
         );
-        // And when it does, it is the SAME string the existing builder makes —
-        // so the two functions cannot drift into disagreeing about the host or
-        // port while `onboarding.rs` still calls the other one.
-        assert_eq!(
-            awaiting,
-            owner_page_url_from(&s).unwrap(),
-            "the two builders disagree; `onboarding.rs` still calls the other \
-             one, so a divergence here is a divergence between two surfaces"
+        assert!(waiting.contains("safe to share"), "{waiting}");
+        assert!(waiting.contains("tunnel's local port"), "{waiting}");
+
+        let nothing_waiting = owner_serve_text(&landing, None);
+        assert!(
+            !nothing_waiting.contains("/proposed_mandate"),
+            "{nothing_waiting}"
+        );
+        assert!(nothing_waiting.contains("tunnel's local port"));
+
+        // A tokenless landing (tailnet bind, unreadable token) says how to get
+        // the full link instead of claiming it carries a token.
+        let bare = owner_serve_text("http://100.64.0.7:8437/", None);
+        assert!(bare.contains("orbit-mcp owner-url"), "{bare}");
+        assert!(
+            !bare.contains("carries this session's owner token"),
+            "{bare}"
         );
     }
 
