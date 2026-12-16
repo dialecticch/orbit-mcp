@@ -117,7 +117,7 @@ export function HyperliquidAccountSettings({safe,safeAddress,chainId,onRegisterS
    {status.rows_state==='busy'&&<p className="op-caption" role="status">Hyperliquid is busy right now. Try again in a minute; nothing was sent.</p>}
    {status.rows_state==='unavailable'&&<p className="op-caption" role="status">Hyperliquid could not be read right now; the settings will appear when it answers.</p>}
    {status.rows_state==='fresh'&&status.rows.length===0&&<p className="op-caption">No perp markets yet. Enable markets below or open a position first.</p>}
-   {status.agent_orders_paused&&<p className="op-caption" role="status" data-orders-paused>{status.agent_orders_paused_line??'Agent orders paused: a market is isolated and a perp cap is set.'}</p>}
+   {status.agent_orders_paused&&<p className="op-caption" role="status" data-orders-paused>{status.agent_orders_paused_line??'Agent orders paused: a market is isolated and a leverage limit is set.'}</p>}
    {status.rows.length>0&&<div className="permission-list">{status.rows.map(row=><div className="permission-row" key={row.asset} data-market-row={row.market}>
     <span>{rowLine(row)}</span>
     <button type="button" className="wz-ghost" disabled={busy||status.signer_state==='unknown'} onClick={()=>{setEditing(row);setKind('set_leverage');setLeverage(row.leverage??1);setUsdc('');}}>Change</button>

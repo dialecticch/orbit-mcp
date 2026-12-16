@@ -7,7 +7,7 @@ describe("owner permission update review (#131, #137)", () => {
     const text = JSON.stringify({
       tx_builder_json: { transactions: [] },
       approval_scope: [
-        { package_id: "a/perps", sentence: "Approving Perps allows all 2 of its positions: BTC, ETH. These markets don't set any leverage. The only limit is your perp leverage limit: up to 3× the equity of your trading account." },
+        { package_id: "a/perps", sentence: "Approving Perps allows all 2 of its positions: BTC, ETH. These markets don't set any leverage. Your only limit is your leverage limit: up to 3× your trading account's value." },
         { package_id: "a/yield", sentence: "Approving Yield allows its one position: Vault." },
       ],
       approval_scope_note: null,
@@ -16,7 +16,7 @@ describe("owner permission update review (#131, #137)", () => {
     const review = approvalReview(text)!;
     const html = renderToStaticMarkup(<ApprovalCovers review={review} />);
     expect(html).toContain("What this approval covers");
-    expect(html).toContain("The only limit is your perp leverage limit");
+    expect(html).toContain("Your only limit is your leverage limit");
     expect(html).toContain("Approving Yield allows its one position: Vault.");
     expect(html).toContain("In your Safe app this is transaction #2.");
   });

@@ -1023,9 +1023,9 @@ fn core_order(o: &CoreOrder) -> String {
         // Orbit checks: the owner's own limit is named next to it.
         (false, Some(l)) if l > 0 => match &o.owner_limit {
             Some(cap) => s.push_str(&format!(
-                ". Your Hyperliquid account is set to {l}× on this market; your own limit of {cap}× your trading account's value still applies."
+                ". Hyperliquid is set to {l}× on this market; your leverage limit of {cap}× your trading account's value still applies."
             )),
-            None => s.push_str(&format!(". Your Hyperliquid account is set to {l}× on this market.")),
+            None => s.push_str(&format!(". Hyperliquid is set to {l}× on this market.")),
         },
         (false, _) => s.push('.'),
     }
@@ -1777,13 +1777,13 @@ mod tests {
         assert_eq!(
             five_hundred.in_words,
             "Ready to send.\nBuy 500 STRK (up to 205 USDC) at up to 0.41 USDC each. \
-             Your Hyperliquid account is set to 3× on this market. \
+             Hyperliquid is set to 3× on this market. \
              It fills right away as far as it can, and the rest is cancelled."
         );
         assert_eq!(
             fifty.in_words,
             "Ready to send.\nBuy 50 STRK (up to 20.50 USDC) at up to 0.41 USDC each. \
-             Your Hyperliquid account is set to 3× on this market. \
+             Hyperliquid is set to 3× on this market. \
              It fills right away as far as it can, and the rest is cancelled."
         );
     }
@@ -1801,7 +1801,7 @@ mod tests {
         assert_eq!(
             render(&e).in_words,
             "Ready to send.\nBuy 50 STRK (up to 20.50 USDC) at up to 0.41 USDC each. \
-             Your Hyperliquid account is set to 20× on this market; your own limit of 5× your \
+             Hyperliquid is set to 20× on this market; your leverage limit of 5× your \
              trading account's value still applies. \
              It fills right away as far as it can, and the rest is cancelled."
         );
