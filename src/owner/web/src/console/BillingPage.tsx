@@ -28,7 +28,6 @@ import {TURN_OFF_RENEWAL,type RenewalControls,type RenewalTerms} from './Renewal
 import {dueWords} from './homeModel';
 import {ACTIVATING_WORDS,EARLIER_PAYMENT_WORDS,PREPARE_TROUBLE,TRY_MOMENT,priceChangedWords,type PlanApproval} from './planApproval';
 
-/** "12 November 2026", from the server's date. */
 /** Why the last renewal payment wasn't taken, in the owner-approved words (TEXTS-0117-LIST row "Your Pro payment didn't go through").
  * Only a short balance says nothing was taken; refused, failed and unknown outcomes never do. Values from Orbit go in as plain text. */
 export function lastCollectionWords(c:BillingRead['last_collection'],plan='Pro'):string|null {
@@ -42,6 +41,7 @@ export function lastCollectionWords(c:BillingRead['last_collection'],plan='Pro')
   default:return `Your ${plan} payment didn’t go through.`;
  }
 }
+/** "12 November 2026", from the server's date. */
 export function dayWords(iso:string|null|undefined):string|null {
  if(!iso)return null;
  const d=new Date(iso);
