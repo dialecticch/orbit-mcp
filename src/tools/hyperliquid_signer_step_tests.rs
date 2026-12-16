@@ -974,7 +974,31 @@ mod readd_lifts_stop_tests {
     }
 
     fn lifts(cause: Option<&str>, removal: &route::Removal, readd: &route::Artifact) -> bool {
-        readd_lifts_stop(cause, removal, readd, SAFE, &[ORBIT], false, true)
+        readd_lifts_stop(cause, removal, readd, SAFE, &[ORBIT], false, true, NOW)
+    }
+
+    const NOW: u64 = REMOVED_AT + 2;
+
+    #[test]
+    fn a_readd_lifts_only_within_the_max_age_of_the_removal() {
+        let edge = REMOVED_AT + READD_LIFT_MAX_AGE_MS;
+        let at = |now| {
+            readd_lifts_stop(
+                Some(&cause()),
+                &removal(),
+                &readd(),
+                SAFE,
+                &[ORBIT],
+                false,
+                true,
+                now,
+            )
+        };
+        assert!(at(edge));
+        assert!(
+            !at(edge + 1),
+            "past the max age only the owner's resume lifts the stop"
+        );
     }
 
     #[test]
@@ -1012,16 +1036,12 @@ mod readd_lifts_stop_tests {
             &removal(),
             &batch(6, REMOVED_AT, ORBIT)
         ));
-        // A removal that rode the permissions root has no nonce: preparation order decides.
+        // A removal that rode the permissions root has no nonce to order by: a re-add prepared
+        // later can still execute first, so nothing lifts it (only the owner's resume does).
         let mut on_root = removal();
         on_root.batch = None;
         on_root.root = Some(Default::default());
-        assert!(lifts(Some(&cause()), &on_root, &readd()));
-        assert!(!lifts(
-            Some(&cause()),
-            &on_root,
-            &batch(6, REMOVED_AT - 1, ORBIT)
-        ));
+        assert!(!lifts(Some(&cause()), &on_root, &readd()));
     }
 
     #[test]
@@ -1059,7 +1079,8 @@ mod readd_lifts_stop_tests {
             SAFE,
             &[ORBIT],
             true,
-            true
+            true,
+            NOW
         ));
     }
 
@@ -1072,7 +1093,8 @@ mod readd_lifts_stop_tests {
             SAFE,
             &[ORBIT],
             false,
-            false
+            false,
+            NOW
         ));
     }
 }

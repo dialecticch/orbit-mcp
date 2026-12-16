@@ -461,8 +461,14 @@ impl LocalStop {
     /// The stop an executed removal of Orbit's key engages. The file names that removal, so a
     /// later re-add of Orbit's key can tell this stop apart from any other (issue 199). Every
     /// other stop, and any later engage, writes the plain cause and is never lifted that way.
+    /// A stop already on for another reason (or whose cause can't be read) is kept as it is: the
+    /// removal never turns a person's stop into one a re-add could lift.
     pub fn engage_for_removal(&self, removal_created_at_ms: u64) -> Result<(), String> {
-        self.engage_with(removal_cause(removal_created_at_ms).as_bytes())
+        let cause = removal_cause(removal_created_at_ms);
+        self.engage_with_unless(cause.as_bytes(), |current| match current {
+            None => true,
+            Some(c) => !c.starts_with("removal:"),
+        })
     }
 
     /// What engaged the stop: `None` when it is off or its file can't be read (the stop then
@@ -474,18 +480,82 @@ impl LocalStop {
     }
 
     /// Lift the stop only while its cause is still `expected`: a stop engaged for any other
-    /// reason in the meantime stays on. `Ok(false)`: nothing lifted.
+    /// reason in the meantime stays on. `Ok(false)`: nothing lifted. The check and the removal
+    /// happen under the stop's lock, which every engage also takes, so a person's stop can't
+    /// land between them and be removed with the old one.
     pub fn release_if_cause(&self, expected: &str) -> Result<bool, String> {
+        self.release_if_cause_with(expected, || {})
+    }
+
+    /// `release_if_cause`, running `between` after the cause check and before the removal,
+    /// with the lock held: the window a test needs to reach.
+    fn release_if_cause_with(
+        &self,
+        expected: &str,
+        between: impl FnOnce(),
+    ) -> Result<bool, String> {
+        let _lock = self
+            .lock()
+            .map_err(|e| format!("the stop could not be lifted ({e})."))?;
         if self.cause().as_deref() != Some(expected) {
             return Ok(false);
         }
-        self.release().map(|()| true)
+        between();
+        self.remove().map(|()| true)
+    }
+
+    /// The stop's own lock: an advisory `flock` on `stopped-<safe>.lock` beside it, so the
+    /// server and a CLI run never interleave a change to the same stop. Waits up to 5 s.
+    fn lock(&self) -> std::io::Result<crate::file_lock::ExclusiveFileLock> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let lock_path = self.path.with_extension("lock");
+        let started = std::time::Instant::now();
+        loop {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).truncate(false).read(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            match crate::file_lock::ExclusiveFileLock::try_lock(opts.open(&lock_path)?)? {
+                Some(lock) => return Ok(lock),
+                None if started.elapsed() < std::time::Duration::from_secs(5) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                None => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "another Orbit process is changing it",
+                    ));
+                }
+            }
+        }
     }
 
     fn engage_with(&self, cause: &[u8]) -> Result<(), String> {
+        self.engage_with_unless(cause, |_| false)
+    }
+
+    /// Engage with `cause`, unless `keep` says the stop already on (its cause, `None` when it
+    /// can't be read) stays as it is. Decided under the stop's lock.
+    fn engage_with_unless(
+        &self,
+        cause: &[u8],
+        keep: impl FnOnce(Option<&str>) -> bool,
+    ) -> Result<(), String> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("Orbit could not record the stop ({e}), so it is NOT stopped. Remove its Hyperliquid registration at the exchange instead."))?;
+        }
+        // Take the lock so a conditional lift can't remove this stop between its check and its
+        // removal. If the lock can't be had, the stop is written anyway: stopping never waits
+        // on a lift.
+        let _lock = self.lock().ok();
+        if self.engaged() && keep(self.cause().as_deref()) {
+            return Ok(());
         }
         crate::perms::write_private(&self.path, cause)
             .map_err(|e| format!("Orbit could not record the stop ({e}), so it is NOT stopped. Remove its Hyperliquid registration at the exchange instead."))?;
@@ -500,6 +570,13 @@ impl LocalStop {
     }
 
     pub fn release(&self) -> Result<(), String> {
+        let _lock = self
+            .lock()
+            .map_err(|e| format!("the stop could not be lifted ({e})."))?;
+        self.remove()
+    }
+
+    fn remove(&self) -> Result<(), String> {
         match std::fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1254,11 +1331,69 @@ mod tests {
             "a manual stop is never lifted by the re-add"
         );
         // Another removal's cause doesn't lift this one's stop either.
+        stop.release().expect("released");
         stop.engage_for_removal(8).expect("engaged");
         assert_eq!(stop.release_if_cause(&removal_cause(7)), Ok(false));
         assert!(stop.engaged());
         assert_eq!(stop.release_if_cause(&removal_cause(8)), Ok(true));
         assert!(!stop.engaged());
+    }
+
+    /// Issue 199: a stop already on for another reason when a removal executes keeps its cause, so
+    /// the re-add that follows never lifts it. An earlier removal's stop is renamed to the new one.
+    #[test]
+    fn a_removal_keeps_an_earlier_stop_of_another_cause() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stop = LocalStop::for_safe(dir.path(), Address::repeat_byte(2));
+        stop.engage().expect("engaged");
+        stop.engage_for_removal(7).expect("engaged");
+        assert_eq!(stop.cause().as_deref(), Some("stopped"));
+        assert_eq!(stop.release_if_cause(&removal_cause(7)), Ok(false));
+        assert!(
+            stop.engaged(),
+            "the person's stop stays on after the re-add"
+        );
+
+        stop.release().expect("released");
+        stop.engage_for_removal(7).expect("engaged");
+        stop.engage_for_removal(8).expect("engaged");
+        assert_eq!(stop.cause().as_deref(), Some("removal:8"));
+
+        // A stop whose cause can't be read is kept too.
+        stop.release().expect("released");
+        crate::perms::write_private(&stop.path, &[0xff, 0xfe]).expect("written");
+        stop.engage_for_removal(9).expect("engaged");
+        assert_eq!(stop.cause(), None);
+        assert!(stop.engaged());
+    }
+
+    /// Issue 199: a person's stop that arrives after the lift has checked the cause, but before it
+    /// removes the file, waits for the lift and survives it.
+    #[test]
+    fn a_manual_stop_in_the_lifts_window_survives() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let safe = Address::repeat_byte(2);
+        let stop = LocalStop::for_safe(dir.path(), safe);
+        stop.engage_for_removal(7).expect("engaged");
+        let mut person = None;
+        let lifted = stop
+            .release_if_cause_with(&removal_cause(7), || {
+                let state = dir.path().to_path_buf();
+                person = Some(std::thread::spawn(move || {
+                    LocalStop::for_safe(&state, safe).engage()
+                }));
+                // Without the lock the person's stop lands here and the removal below takes it.
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            })
+            .expect("lift");
+        assert!(lifted, "the removal's own stop is lifted");
+        person
+            .expect("spawned")
+            .join()
+            .expect("joined")
+            .expect("the person's stop is recorded");
+        assert!(stop.engaged(), "the person's stop survives the lift");
+        assert_eq!(stop.cause().as_deref(), Some("stopped"));
     }
 
     /// The registration check, and why it is not `eligible_signers`.

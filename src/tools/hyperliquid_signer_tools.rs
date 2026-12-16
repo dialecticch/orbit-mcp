@@ -436,9 +436,14 @@ pub(crate) fn registration_lifts_decline(
 /// Issue 199 (prototype): an executed re-add of Orbit's key stands in for the owner's resume
 /// signature only when every condition holds. The stop must still be the one this removal engaged
 /// (a person's stop, the orders alert or the decline safety net is never lifted here); the re-add
-/// must come after the removal (prepared later and, for a plain removal batch, at a higher Safe
-/// nonce); its own calls must register one of Orbit's wallets for this Safe; and the orders check
-/// must have no open alert and a readable record, since resuming would otherwise acknowledge it.
+/// must come after the removal (prepared later and at a higher Safe nonce than the removal's own
+/// batch; a removal without one, such as one carried by the permissions root, is never lifted); its own calls must register one of Orbit's wallets for this Safe; and the orders check
+/// must have no open alert and a readable record, since resuming would otherwise acknowledge it;
+/// and the removal must be at most `READD_LIFT_MAX_AGE_MS` old.
+/// How long after a removal its stop can still be lifted by a re-add; after that only the owner's
+/// resume lifts it. Placeholder value for the prototype: the owner sets it.
+pub(crate) const READD_LIFT_MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn readd_lifts_stop(
     cause: Option<&str>,
@@ -448,14 +453,16 @@ pub(crate) fn readd_lifts_stop(
     orbit: &[Address],
     alert_open: bool,
     record_readable: bool,
+    now_ms: u64,
 ) -> bool {
+    let recent = now_ms.saturating_sub(removal.created_at_ms) <= READD_LIFT_MAX_AGE_MS;
     let removal_stop =
         cause == Some(crate::hl_agent::removal_cause(removal.created_at_ms).as_str());
     let after_removal = readd.created_at_ms > removal.created_at_ms
         && removal
             .batch
             .as_ref()
-            .is_none_or(|b| readd.preimage.nonce > b.preimage.nonce);
+            .is_some_and(|b| readd.preimage.nonce > b.preimage.nonce);
     removal_stop
         && removal.safe == safe
         && after_removal
@@ -465,6 +472,7 @@ pub(crate) fn readd_lifts_stop(
             .is_some_and(|w| w.iter().any(|a| orbit.contains(a)))
         && !alert_open
         && record_readable
+        && recent
 }
 
 pub(crate) fn declined_still_listed(
@@ -1682,6 +1690,7 @@ impl Service {
                 orbit,
                 false,
                 true,
+                now_ms,
             ) {
                 continue;
             }
@@ -1701,6 +1710,7 @@ impl Service {
                 orbit,
                 facts.alert.is_some(),
                 !facts.unreadable,
+                now_ms,
             ) {
                 return;
             }
