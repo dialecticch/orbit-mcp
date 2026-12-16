@@ -255,3 +255,30 @@
   .v15 .v-nav button[aria-current="page"] { forced-color-adjust: none; background: Highlight; color: HighlightText; }
   .v15 .v-status i { forced-color-adjust: none; }
 }
+
+/* Recovery screens inside the shell ("Checking your setup…", "Which wallet did you mean?", "Your workspace could not be read."):
+   they keep their wizard markup, so they get the page heading, text and pill buttons of the new look here. */
+.v15 .op-shell > [data-context-recovery], .v15 .op-shell > .wz-stop[data-stop="reading"] { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; max-width: 640px; margin: 0; padding: 0; }
+.v15 .op-shell > [data-context-recovery] .wz-h { margin: 0; font-size: 28px; line-height: 1.2; letter-spacing: -0.6px; font-weight: 500; color: var(--v-text); }
+.v15 .op-shell > [data-context-recovery] .wz-lede { margin: 0; font-size: 15px; line-height: 1.5; color: var(--v-text-2); }
+.v15 .op-shell > .wz-stop[data-stop="reading"] .wz-small { margin: 0; font-size: 15px; color: var(--v-text-2); }
+.v15 .op-shell > [data-context-recovery] :is(.wz-primary, .wz-ghost) { display: inline-flex; align-items: center; justify-content: center; height: 44px; min-height: 44px; padding: 0 20px; border: 0; border-radius: var(--v-pill); font-family: inherit; font-size: 15px; font-weight: 500; line-height: 1; cursor: pointer; box-shadow: none; }
+.v15 .op-shell > [data-context-recovery] .wz-primary { background: var(--v-primary-bg); color: var(--v-primary-fg); }
+.v15 .op-shell > [data-context-recovery] .wz-primary:hover:not(:disabled) { background: color-mix(in srgb, var(--v-primary-bg) 86%, var(--v-canvas)); }
+.v15 .op-shell > [data-context-recovery] .wz-ghost { background: var(--v-fill-2); color: var(--v-text); }
+.v15 .op-shell > [data-context-recovery] .wz-ghost:hover:not(:disabled) { background: var(--v-fill); }
+.v15 .op-shell > [data-context-recovery] :is(.wz-primary, .wz-ghost):active { transform: scale(.97); }
+.v15 .op-shell > [data-context-recovery] :is(.wz-primary, .wz-ghost):focus-visible { outline: 2px solid var(--v-focus); outline-offset: 2px; }
+.v15 .op-shell > [data-context-recovery] > .wz-primary + .wz-ghost { margin-top: -4px; }
+/* Wallet choices: one card, one line per wallet, the button on the left and its address beside it. */
+.v15 .op-shell > [data-context-recovery] > .actions { display: flex; flex-direction: column; align-items: stretch; gap: 0; width: 100%; margin: 4px 0 0; padding: 0; border: 1px solid var(--v-line); border-radius: var(--v-radius); background: var(--v-surface); overflow: hidden; }
+.v15 .op-shell > [data-context-recovery] .wz-wallet-choice { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; min-width: 0; padding: 12px 16px; color: var(--v-text-2); font-size: 13px; overflow-wrap: anywhere; }
+.v15 .op-shell > [data-context-recovery] .wz-wallet-choice + .wz-wallet-choice { border-top: 1px solid var(--v-line); }
+.v15 .op-shell > [data-context-recovery] .wz-wallet-choice .wz-primary { flex: none; height: 36px; min-height: 36px; padding: 0 16px; font-size: 14px; }
+@media (max-width: 640px) {
+  .v15 .op-shell > [data-context-recovery] .wz-h { font-size: 24px; }
+  .v15 .op-shell > [data-context-recovery] > :is(.wz-primary, .wz-ghost) { width: 100%; }
+}
+@media (forced-colors: active) {
+  .v15 .op-shell > [data-context-recovery] :is(.wz-primary, .wz-ghost) { border: 1px solid ButtonText; }
+}
