@@ -154,8 +154,19 @@ pub(crate) fn positions_changed(changed: &[(String, String)]) -> McpError {
             "code": "positions_changed",
             "changed": changed
                 .iter()
-                .map(|(position_id, what)| serde_json::json!({"position_id": position_id, "what": what}))
+                .map(|(position_id, what)| {
+                    // Composition's hint names compose_root's parameter; this
+                    // path takes confirm_changed_positions (below).
+                    let what = what
+                        .strip_suffix(crate::compose::CHANGED_HINT)
+                        .unwrap_or(what);
+                    serde_json::json!({"position_id": position_id, "what": what})
+                })
                 .collect::<Vec<_>>(),
+            "confirm_with": {
+                "parameter": "confirm_changed_positions",
+                "position_ids": changed.iter().map(|(id, _)| id).collect::<Vec<_>>(),
+            },
         })),
     )
 }
@@ -1059,6 +1070,16 @@ mod tests {
             serde_json::json!([{"position_id":"2","what":"commands differ"}])
         );
         assert!(!e.message.contains("0x"));
+        assert_eq!(
+            d["confirm_with"],
+            serde_json::json!({"parameter":"confirm_changed_positions","position_ids":["2"]})
+        );
+        // Composition's hint names compose_root's parameter, which this path
+        // does not take: it never reaches the agent here.
+        let what = format!("commands differ{}", crate::compose::CHANGED_HINT);
+        let d = positions_changed(&[("2".into(), what)]).data.unwrap();
+        assert_eq!(d["changed"][0]["what"], "commands differ");
+        assert!(!d.to_string().contains("accept_changed_existing"));
         assert_eq!(
             package_in_both_lists().data.unwrap()["code"],
             "package_in_both_lists"
