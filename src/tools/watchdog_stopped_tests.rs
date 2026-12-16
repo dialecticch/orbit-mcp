@@ -60,3 +60,49 @@ fn health_and_portfolio_carry_it() {
     const READ: &str = include_str!("read_tools.rs");
     assert_eq!(READ.matches("self.protection_stopped_note()").count(), 2);
 }
+
+async fn onboarding_status(svc: &super::Service) -> serde_json::Value {
+    use rmcp::handler::server::wrapper::Parameters;
+    let args = serde_json::from_value(serde_json::json!({})).unwrap();
+    let res = svc.get_onboarding_status(Parameters(args)).await.unwrap();
+    serde_json::from_str(
+        &res.content
+            .iter()
+            .find_map(|c| c.as_text().map(|t| t.text.clone()))
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+/// #154: the watchdog does not start again after this computer restarts. The session's first
+/// read says so, with the one step to start it again; never ran or running says nothing.
+#[tokio::test]
+async fn the_session_start_read_says_a_stopped_watchdog_and_its_restart_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = super::tests::offline_service(dir.path()).await;
+    let state = svc.settings().state_dir();
+    let status = onboarding_status(&svc).await;
+    assert!(
+        status.get("protection_note").is_none(),
+        "never ran: {status}"
+    );
+    crate::watchdog_runtime::record(&state, "d", vec![], None).unwrap();
+    let status = onboarding_status(&svc).await;
+    assert!(status.get("protection_note").is_none(), "running: {status}");
+    stop_the_recorded_watchdog(&state);
+    let status = onboarding_status(&svc).await;
+    assert_eq!(
+        status["protection_note"],
+        super::read_tools::PROTECTION_STOPPED_NOTE,
+        "{status}"
+    );
+    assert_eq!(status["safe"], "demo", "{status}");
+    assert_eq!(status["protection_restart"]["tool"], "prepare_watchdog");
+    assert_eq!(status["protection_restart"]["args"]["safe"], "demo");
+}
+
+#[test]
+fn the_agent_is_told_to_surface_the_note_first() {
+    let mod_rs = include_str!("mod.rs");
+    assert!(mod_rs.contains("carries protection_note, tell the user that line"));
+}

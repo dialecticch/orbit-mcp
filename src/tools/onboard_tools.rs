@@ -3400,6 +3400,17 @@ impl Service {
         {
             body["guardian_move"] = guardian_move;
         }
+        // A watchdog that ran here and stopped (for example after this computer restarted) is said at
+        // the session's first read, with its one step to start it again.
+        if let Some(note) = self.protection_stopped_note() {
+            body["protection_note"] = serde_json::json!(note);
+            if let Some(machine) = body["safe"].as_str().map(str::to_string) {
+                body["protection_restart"] = serde_json::json!({
+                    "tool": "prepare_watchdog",
+                    "args": {"safe": machine},
+                });
+            }
+        }
         })
         .await;
         // `completion` is computed only for a rail about the Safe this status names, on either surface.
