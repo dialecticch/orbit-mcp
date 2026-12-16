@@ -1,13 +1,13 @@
 // What Portfolio's "What you hold" card shows, from the portfolio summary. Pure.
 // One line per asset: a token held in several places (wallets, lending, Hyperliquid) is one line that opens to each place.
 // Asset types (dollars, crypto, stocks) need Orbit's asset class per token, which isn't there yet: until then the card
-// splits by kind of place and by network only, and leaves out "Put to work" and "Idle cash" (product, 15 Dec).
+// splits by kind of place and by network only, and leaves out "Put to work" and "Idle cash".
 import type {Holding,HoldingPlace,RingPart,TokenRef} from '../blocks';
 import {markColor} from '../blocks';
 import {globalPortfolioModel,type GlobalPortfolioSnapshot} from './portfolioModel';
 import {dollars,signedMoney,wholeMoney,type HoldingRow,type PortfolioSummary} from './overviewModel';
 
-/** Where a place sits. Colours as approved (portfolio draft 3). */
+/** Where a place sits, with its colour. */
 export type PlaceKind='wallet'|'earning'|'trading'|'way';
 export const PLACE_KINDS:readonly {key:PlaceKind;label:string;color:string}[]=[
  {key:'wallet',label:'In your wallet',color:'#6f8fd8'},

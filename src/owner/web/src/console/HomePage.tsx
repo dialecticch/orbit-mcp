@@ -1,4 +1,4 @@
-// Overview, as approved (overview draft 1, 15 Dec). The heading answers "is anything waiting for me?"; protection is one
+// Overview. The heading answers "is anything waiting for me?"; protection is one
 // quiet line under it. Then what needs the owner, the total with a week's line, and recent activity, each read and failed
 // on its own. A failed read never blanks a part: it shows the last known value with its time, a plain sentence and
 // Try again. The page changes nothing except through the Needs-you actions.

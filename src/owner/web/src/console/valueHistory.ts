@@ -1,5 +1,5 @@
 // Value over time for Overview's small line and Portfolio's chart, and "since yesterday". Pure, except the hook at the end.
-// Orbit's total history (`get_history` for `safe: "*"`, answering `scope: "all"`, ORBIT-SHAPES 1.4) sums every wallet and the Hyperliquid
+// Orbit's total history (`get_history` for `safe: "*"`, answering `scope: "all"`) sums every wallet and the Hyperliquid
 // account. Until an Orbit has it, the page sums each wallet's own history, but only when no Hyperliquid money is in the
 // total: that history leaves Hyperliquid out, so the line would be wrong. Without either, the chart stays hidden.
 import {useEffect,useState} from 'react';
@@ -35,7 +35,7 @@ export function fromAll(answer:AllHistory|null|undefined):ValueHistory|null {
  if(!answer||answer.scope!=='all'||!Array.isArray(answer.points))return null;
  const points=answer.points.map(p=>({at:p.at,v:decimal(p.total),partial:p.partial===true}))
   .filter(p=>Number.isFinite(p.at)&&p.v!==null).map(p=>({at:p.at,value:dollars(p.v!),partial:p.partial})).sort((a,b)=>a.at-b.at);
- const s=answer.since_yesterday,change=s&&!s.partial?decimal(s.change):null;
+ const s=answer.since_yesterday,change=s&&!s.partial?decimal(s.change)??null:null;
  return {points,since:change};
 }
 

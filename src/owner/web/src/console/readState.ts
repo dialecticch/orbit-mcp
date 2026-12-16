@@ -1,4 +1,4 @@
-// When something shown was read, in the words the approved drafts use ("09:12 today"). Pure.
+// When something shown was read, in plain words ("09:12 today"). Pure.
 import type {ProtectionNetwork} from '../api';
 import {chainName} from './ChainIcon';
 import {clock,dayLabel} from './timelineModel';
@@ -16,7 +16,7 @@ export function readAt(doc:GlobalPortfolioSnapshot|null|undefined):number|null {
  return ts.length?Math.min(...ts):null;
 }
 
-/** Wallets whose read failed but whose last good value is in the total (ORBIT-SHAPES 1.1). */
+/** Wallets whose read failed but whose last good value is in the total. */
 export function staleWallets(doc:GlobalPortfolioSnapshot|null|undefined):{network:string;at:number}[] {
  return (doc?.safes??[]).filter((s):s is PortfolioSnapshot=>!('error' in s)&&s.read?.status==='stale'&&typeof s.read.observed_at==='number')
   .map(s=>({network:chainName(s.chain),at:s.read!.observed_at!}));

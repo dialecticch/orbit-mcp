@@ -1,4 +1,4 @@
-// Portfolio, as approved (portfolio draft 3, 15 Dec): the total with its line over time, then one card for what is held
+// Portfolio: the total with its line over time, then one card for what is held
 // (a few facts, by kind of place and by network, and one line per asset), then the small wallets that pay network fees.
 // The last saved reading shows first, so a slow or failed fresh read never blanks the page; a failed one says so, with
 // the saved value's time and Try again. Parts whose data Orbit doesn't send yet stay out: the asset types, "Put to work"

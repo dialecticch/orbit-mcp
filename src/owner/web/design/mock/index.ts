@@ -116,16 +116,16 @@ function withPackageIds<T extends { positions?: any[] }>(snap: T): T {
 function portfolio(w: World) {
   if (!w.books.length) return { core_accounts: [], safes: [], global: { nav: { amount: "0.00" }, summary: [], warnings: [] } };
   const g = globalPortfolio(w.books, { failSafe: w.failSafe });
-  // Sample of ORBIT-SHAPES 1.1: a stale Safe keeps its last good value, with when it was read.
+  // Sample: a stale Safe keeps its last good value, with when it was read.
   const read = (s: any) => s.safe === w.staleSafe ? { ...s, as_of: new Date((now() - 2 * 3600) * 1000).toISOString(), read: { status: "stale", observed_at: now() - 2 * 3600, reason: "rpc_timeout" } } : s;
-  // Sample of ORBIT-SHAPES 2.5 plus a `role` it doesn't have yet: the small wallets that pay network fees.
+  // Sample, plus a `role` Orbit doesn't send yet: the small wallets that pay network fees.
   const gas_wallets = [...new Set(w.books.map((b) => b.safe.chain))].flatMap((chain) => {
     const sym = chain === "hyperevm" ? "HYPE" : "ETH";
     return [{ chain, native: { symbol: sym, amount: sym === "HYPE" ? "0.42" : "0.0041" }, role: "agent" }, { chain, native: { symbol: sym, amount: sym === "HYPE" ? "0.18" : "0.0018" }, role: "protection" }];
   });
   return { ...g, safes: g.safes.map((s: any) => withPackageIds(read(s))), gas_wallets };
 }
-/** Sample of ORBIT-SHAPES 1.4: the total over time for every wallet, `points` from `from` at the asked resolution. */
+/** Sample: the total over time for every wallet, `points` from `from` at the asked resolution. */
 function allHistory(w: World, body: any) {
   const books = body?.safe && body.safe !== "*" ? w.books.filter((b) => b.safe.name === body.safe) : w.books;
   const all = w.books.reduce((a, x) => a + safeSnapshot(x, new Date().toISOString())._cents, 0) / 100;
@@ -323,7 +323,7 @@ function timeline(w: World, q: URLSearchParams) {
   return { entries, from, to, complete: !w.activity.some((e) => e.time < from) };
 }
 function home(w: World) {
-  // Sample of ORBIT-SHAPES 1.2: protection per network. A Safe with a protection card reads off.
+  // Sample: protection per network. A Safe with a protection card reads off.
   const off = new Set(needs(w).filter((n: any) => typeof n.id === "string" && n.id.startsWith("protection:")).map((n: any) => n.id.slice(11)));
   const protection = { networks: w.safes.map((s) => ({ safe: s.name, chain: s.chain, state: off.has(s.name) ? "off" : "on" })) };
   return { agent: agentState(w), needs_you: needs(w), portfolio: portfolio(w), activity: timeline(w, new URLSearchParams()).entries.slice(0, 6), protection };

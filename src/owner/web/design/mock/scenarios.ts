@@ -43,9 +43,9 @@ export interface World {
   expired?: boolean;
   /** One Safe's portfolio read fails (partial portfolio). */
   failSafe?: string;
-  /** Sample of ORBIT-SHAPES 1.1: this Safe's read failed, its last good value is counted (`read.status: "stale"`). */
+  /** Sample: this Safe's read failed, its last good value is counted (`read.status: "stale"`). */
   staleSafe?: string;
-  /** No value history yet (ORBIT-SHAPES 1.4 not on this Orbit): the chart and "since yesterday" stay hidden. */
+  /** No value history yet (this Orbit doesn't send the total's history): the chart and "since yesterday" stay hidden. */
   noHistory?: boolean;
   /**
    * v0.1.5 pending changes (contracts.ts, B5-B7, B11): the agent's mandate proposal and the

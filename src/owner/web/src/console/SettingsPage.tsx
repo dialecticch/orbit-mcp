@@ -1,5 +1,5 @@
-// Settings, as approved (15 Dec): one page of topics; each row is one line with its state and opens in place.
-// Rows hold today's panels where the approved design has no new form yet; a closed row reads nothing beyond its line.
+// Settings: one page of topics; each row is one line with its state and opens in place.
+// Rows hold today's panels where there is no new form yet; a closed row reads nothing beyond its line.
 import {useEffect,useMemo,useState,type ReactNode} from 'react';
 import {getOrbitVersion,getRpcSettings,getSafeServiceSettings,getSafeSettings,getWatchdogSettings,type RpcSettingsOverview,type SafeServiceSettings,type SafeSettings} from '../api';
 import {NetworkIcon} from '../blocks/tokenIcons';

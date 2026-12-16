@@ -1,4 +1,4 @@
-// Overview and Portfolio as approved (overview draft 1, portfolio draft 3): the read states (saved value with its time,
+// Overview and Portfolio: the read states (saved value with its time,
 // a stale wallet, Orbit not answering), the protection line, value history, and the holdings card.
 import {act,create,type ReactTestRenderer} from 'react-test-renderer';
 import {renderToStaticMarkup} from 'react-dom/server';

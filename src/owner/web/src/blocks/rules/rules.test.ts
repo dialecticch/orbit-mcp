@@ -47,9 +47,11 @@ describe('limits: typing and converting',()=>{
   expect(parseLimit('12.5 %','%')).toEqual({ok:true,limit:{kind:'share',bps:1250}});
   expect(parseLimit('','$')).toEqual({ok:false,code:'empty'});
   expect(parseLimit('abc','$')).toEqual({ok:false,code:'not_a_number'});
+  expect(parseLimit('1.000','$')).toEqual({ok:true,limit:{kind:'fixed',cents:100}});
+  expect(parseLimit('1.0010','$')).toEqual({ok:false,code:'too_many_decimals'});
   expect(parseLimit('0','%')).toEqual({ok:false,code:'zero'});
   expect(parseLimit('1.234','$')).toEqual({ok:false,code:'too_many_decimals'});
-  expect(parseLimit('101','%')).toEqual({ok:false,code:'share_over_100'}); // design test 18
+  expect(parseLimit('101','%')).toEqual({ok:false,code:'share_over_100'});
   expect(parseLimit('100','%').ok).toBe(true);
  });
  it('converts by rounding down, so a flip never allows more',()=>{
@@ -71,12 +73,18 @@ describe('limits: what a share is worth (Orbit gives the base)',()=>{
  it('no money yet: measured against the planned start',()=>{
   expect(worth(share(10),'per_tx',{state:'no_money',startCents:usd(10000)},CAPS)).toEqual({cents:usd(1000),basis:'planned_start'});
  });
- it('unreadable balance: min(share × last base, starting amount), design test 6',()=>{
+ it('nothing known: no amount, no findings built on it',()=>{
+  const none:Caps={startingCents:{},ceilingCents:{}};
+  const unread={state:'unread' as const,lastBaseCents:null};
+  expect(worth(share(10),'per_tx',unread,none)).toEqual({cents:0,basis:'unknown'});
+  expect(checkLimits({per_tx:share(10),daily:fixed(5)},unread,none).filter(f=>f.code==='per_tx_over_daily')).toEqual([]);
+ });
+ it('unreadable balance: min(share × last base, starting amount)',()=>{
   expect(worth(share(10),'per_tx',{state:'unread',lastBaseCents:usd(200)},CAPS)).toEqual({cents:usd(20),basis:'last_known'});
   expect(worth(share(10),'per_tx',{state:'unread',lastBaseCents:usd(5000)},CAPS)).toEqual({cents:usd(100),basis:'starting_amount'});
   expect(worth(share(10),'per_tx',{state:'unread',lastBaseCents:null},CAPS)).toEqual({cents:usd(100),basis:'starting_amount'});
  });
- it('the ceiling caps a share without an error, design test 10',()=>{
+ it('the ceiling caps a share without an error',()=>{
   expect(worth(share(10),'per_tx',read(1_000_000),CAPS)).toEqual({cents:usd(1000),capped:true,basis:'today'});
   expect(checkLimits({per_tx:share(10)},read(1_000_000),CAPS)).toEqual([{key:'per_tx',code:'capped_by_ceiling',level:'hint',cents:usd(1000)}]);
  });
@@ -91,13 +99,13 @@ describe('limits: refused or only a hint',()=>{
   expect(checkLimits({ask_tx:fixed(300),per_tx:fixed(200)},read(5000),CAPS,{edited:'per_tx'})).toContainEqual({key:'per_tx',code:'ask_not_below_limit',level:'refused',other:'ask_tx'});
   expect(checkLimits({ask_tx:share(10),per_tx:share(10)},read(5000),CAPS,{askFirst:false}).filter(f=>f.level==='refused')).toEqual([]);
  });
- it('a share under a fixed ask-first amount is only a hint, design test 17',()=>{
+ it('a share under a fixed ask-first amount is only a hint',()=>{
   const at2000=checkLimits({ask_tx:fixed(250),per_tx:share(10)},read(2000),CAPS);
   expect(at2000).toContainEqual({key:'ask_tx',code:'ask_never_reached',level:'hint',other:'per_tx',cents:usd(200)});
   expect(at2000.some(f=>f.level==='refused')).toBe(false);
   expect(checkLimits({ask_tx:fixed(250),per_tx:share(10)},read(5000),CAPS).some(f=>f.code==='ask_never_reached')).toBe(false);
  });
- it('a fixed amount above the ceiling is refused; above the balance only a hint, design test 18',()=>{
+ it('a fixed amount above the ceiling is refused; above the balance only a hint',()=>{
   expect(checkLimits({daily:fixed(3000)},read(2000),CAPS)).toEqual([{key:'daily',code:'over_ceiling',level:'refused',cents:usd(2500)}]);
   expect(checkLimits({daily:fixed(2400)},read(2000),CAPS)).toEqual([{key:'daily',code:'more_than_balance',level:'hint',cents:usd(2000)}]);
  });

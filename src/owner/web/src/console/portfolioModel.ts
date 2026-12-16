@@ -23,7 +23,7 @@ export interface PortfolioSnapshot {
   positions: PortfolioPosition[];
   bridges_in_flight?: {op_id: string; dest_chain: string; dest_chain_id?: number; state: string; value_raw?: string | null; bridge?: string; token?: string; amount_raw?: string; sent_unix?: number}[];
   warnings: string[];
-  /** How this wallet's read went (ORBIT-SHAPES 1.1); `stale` = the fields are the last good value. */
+  /** How this wallet's read went; `stale` = the fields are the last good value. */
   read?: {status:'fresh'|'stale'|'unread';observed_at:number|null;reason?:string|null} | null;
 }
 export interface PortfolioRow {
@@ -268,11 +268,11 @@ export function chainAllocationModel(allocation?: ChainAllocation | null) {
   return total>0n ? {data,total,reason:null} : unavailable('No positive portfolio value to allocate.');
 }
 
-/** A small wallet that pays network fees (ORBIT-SHAPES 2.5). `role` says whose it is; without it the page can't place it. */
+/** A small wallet that pays network fees. `role` says whose it is; without it the page can't place it. */
 export interface GasWallet {chain:string;address?:string;native:{symbol:string;amount:string};value?:string|null;role?:'agent'|'protection'}
 export interface GlobalPortfolioSnapshot {
  core_accounts?:ManagedCore[];
- /** Not part of the total (ORBIT-SHAPES 2.5); absent on an Orbit without it. */
+ /** Not part of the total; absent on an Orbit without it. */
  gas_wallets?:GasWallet[];
  safes: (PortfolioSnapshot | {safe:string;error:string})[];
  global: {chain_allocation?:ChainAllocation;nav?:{amount?:string;conservative?:string;evm_amount?:string;partial?:boolean;in_flight_double_count_risk?:{amount:string;ops:{op_id:string;from_safe:string;to_safe:string}[]}};sleeves?:Sleeves;summary?:string[];warnings?:string[]};

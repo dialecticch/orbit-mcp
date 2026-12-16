@@ -107,7 +107,7 @@ function PackageLine({view:v,details,rank,busy,notes,onOpen,onAdd,onNeedsPlan}:P
  return <div className="v-r v-pkr" data-row={id} data-package-row={id}>
   <button type="button" className="v-rh" onClick={()=>onOpen(id)} aria-label={`Details for ${v.name}`}>
    <span className="v-rl"><span>{v.name}{v.tier&&v.tier!=='free'&&<> <PlanTag tier={v.tier}/></>}{v.description&&<small>{v.description}</small>}{brief&&<small className="v-pk-brief">{brief}</small>}</span></span>
-   <span className={value?'v-rv todo':'v-rv'}>{value&&<i className="v-mark"/>}{value}</span>
+   <span className={value?'v-rv todo':'v-rv'}>{value&&<i className="v-mark" aria-hidden="true"/>}{value}</span>
    <Icon name="chev" className="v-icon v-rgo"/>
   </button>
   {!added&&act.kind==='needs'&&<button type="button" className="v-btn" onClick={()=>onNeedsPlan(act.tier)}>{`Needs ${TIER_NAME[act.tier]}`}</button>}

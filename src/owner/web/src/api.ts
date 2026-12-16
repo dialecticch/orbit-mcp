@@ -824,12 +824,12 @@ export interface HomeSummary {
   activity: TimelineEntry[];
   /** Orbit's Terms while this install hasn't accepted them (the quiet banner); null once accepted. */
   terms?: TermsStatus | null;
-  /** One protection status per wallet and network (ORBIT-SHAPES 1.2); absent on an Orbit without it. */
+  /** One protection status per wallet and network; absent on an Orbit without it. */
   protection?: { networks: ProtectionNetwork[] } | null;
 }
-/** How a chain read went (ORBIT-SHAPES 1.1): `stale` keeps the last good value beside it, `unread` has none. */
+/** How a chain read went: `stale` keeps the last good value beside it, `unread` has none. */
 export interface ReadState { status: "fresh" | "stale" | "unread"; observed_at: number | null; reason?: string | null }
-/** One wallet's protection on one network (ORBIT-SHAPES 1.2). The page never decides `action` itself. */
+/** One wallet's protection on one network. The page never decides `action` itself. */
 export interface ProtectionNetwork {
   safe: string; address?: string; chain: string;
   state: "on" | "catching_up" | "off" | "needs_restart" | "unknown";

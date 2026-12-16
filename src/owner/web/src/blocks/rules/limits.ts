@@ -1,4 +1,4 @@
-/* Limits as a share of the balance or a fixed amount (DIA-5405 draft 2, sdd/security/DIA-5405-share-limits-design-2026-12-15.md).
+/* Limits as a share of the balance or a fixed amount.
  * The page only previews. Orbit's own answer always decides: pass it to `decide`, and it wins over the page's reading.
  * All amounts are whole cents (integers), shares are basis points (1% = 100). Rounding always goes down: a preview or
  * a conversion never allows more than the person typed. */
@@ -30,14 +30,15 @@ export function parseLimit(raw:string,unit:'%'|'$'):{ok:true;limit:Limit}|{ok:fa
  const s=raw.replace(/[$,%\s]/g,'');
  if(!s)return {ok:false,code:'empty'};
  if(!/^\d*\.?\d*$/.test(s)||s==='.')return {ok:false,code:'not_a_number'};
- if(/\.\d{3,}$/.test(s))return {ok:false,code:'too_many_decimals'};
+ if(/\.\d{3,}$/.test(s.includes('.')?s.replace(/0+$/,''):s))return {ok:false,code:'too_many_decimals'};
  const hundredths=Math.round(Number(s)*100);
  if(hundredths<=0)return {ok:false,code:'zero'};
  if(unit==='%')return hundredths>10_000?{ok:false,code:'share_over_100'}:{ok:true,limit:{kind:'share',bps:hundredths}};
  return {ok:true,limit:{kind:'fixed',cents:hundredths}};
 }
 
-export type Basis='today'|'planned_start'|'last_known'|'starting_amount'|'fixed';
+/** 'unknown': no balance, no last reading and no starting amount; `cents` is 0 and means nothing. */
+export type Basis='today'|'planned_start'|'last_known'|'starting_amount'|'fixed'|'unknown';
 export interface Amount {
  /** What the limit is worth now, in cents, rounded down. */
  cents:number;
@@ -49,9 +50,11 @@ export interface Amount {
  capped?:boolean;
 }
 const share=(bps:number,cents:number)=>Math.floor(cents*bps/10_000);
+/** a above b, only when both amounts are known. */
+const known=(a:Amount,b:Amount)=>a.basis!=='unknown'&&b.basis!=='unknown'&&a.cents>b.cents;
 
-/** What a limit is worth, following the design's formulas: share × base, never above the ceiling; with an unknown base,
- * min(share × last base, starting amount). Fixed amounts are what they say. */
+/** What a limit is worth: share × base, never above the ceiling; with an unread balance, min(share × last base,
+ * starting amount), or 'unknown' when neither is there. Fixed amounts are what they say. */
 export function worth(limit:Limit,key:LimitKey,balance:Balance,caps:Caps):Amount {
  if(limit.kind==='fixed')return {cents:limit.cents,basis:'fixed'};
  const ceiling=caps.ceilingCents[key],cap=(c:number)=>ceiling!==undefined&&c>ceiling?{cents:ceiling,capped:true}:{cents:c};
@@ -59,7 +62,7 @@ export function worth(limit:Limit,key:LimitKey,balance:Balance,caps:Caps):Amount
  if(balance.state==='unread'){
   const start=caps.startingCents[key];
   const last=balance.lastBaseCents===null?null:share(limit.bps,balance.lastBaseCents);
-  if(last===null)return start===undefined?{cents:0,basis:'starting_amount'}:{...cap(start),basis:'starting_amount'};
+  if(last===null)return start===undefined?{cents:0,basis:'unknown'}:{...cap(start),basis:'starting_amount'};
   return start!==undefined&&start<last?{...cap(start),basis:'starting_amount'}:{...cap(last),basis:'last_known'};
  }
  const today=cap(share(limit.bps,balance.baseCents));
@@ -88,7 +91,7 @@ export type LimitCode=
  |'over_ceiling'                 // a fixed amount above the signed ceiling
  // hints
  |'more_than_balance'            // a fixed amount above the whole balance
- |'ask_never_reached'            // the share limit is below a fixed ask-first amount (design 9.1)
+ |'ask_never_reached'            // the share limit is below a fixed ask-first amount
  |'per_tx_over_daily'            // one action may be more than a whole day
  |'capped_by_ceiling'            // the ceiling, not the share, sets the amount now
  |'counts_from_tomorrow'         // new money: more from tomorrow if the balance stays
@@ -111,8 +114,8 @@ export function checkLimits(limits:Partial<Record<LimitKey,Limit>>,balance:Balan
   const a=limits[lo],b=limits[hi];if(!a||!b||!askFirst)continue;
   const tooHigh=a.kind==='share'&&b.kind==='share'?a.bps>=b.bps:a.kind==='fixed'&&b.kind==='fixed'?a.cents>=b.cents:false;
   if(tooHigh){const on=edited===hi?hi:lo;out.push({key:on,code:'ask_not_below_limit',level:'refused',other:on===lo?hi:lo});continue;}
-  // Mixed units: the lower one applies, nothing is refused (design 9.1). Say so when the share sits under a fixed ask amount.
-  if(a.kind==='fixed'&&b.kind==='share'){const lim=w(hi);if(lim.cents<=a.cents)out.push({key:lo,code:'ask_never_reached',level:'hint',other:hi,cents:lim.cents});}
+  // Mixed units: the lower one applies, nothing is refused. Say so when the share sits under a fixed ask amount.
+  if(a.kind==='fixed'&&b.kind==='share'){const lim=w(hi);if(lim.basis!=='unknown'&&lim.cents<=a.cents)out.push({key:lo,code:'ask_never_reached',level:'hint',other:hi,cents:lim.cents});}
  }
  const whole=balance.state==='read'?Math.max(balance.baseCents,balance.nowCents):balance.state==='no_money'?balance.startCents:balance.lastBaseCents;
  for(const k of keys){
@@ -130,7 +133,7 @@ export function checkLimits(limits:Partial<Record<LimitKey,Limit>>,balance:Balan
   }
  }
  const p=limits.per_tx,d=limits.daily;
- if(p&&d){const over=p.kind==='share'&&d.kind==='share'?p.bps>d.bps:w('per_tx').cents>w('daily').cents;
+ if(p&&d){const over=p.kind==='share'&&d.kind==='share'?p.bps>d.bps:known(w('per_tx'),w('daily'));
   if(over)out.push({key:edited==='daily'?'daily':'per_tx',code:'per_tx_over_daily',level:'hint',other:edited==='daily'?'per_tx':'daily'});}
  return out;
 }

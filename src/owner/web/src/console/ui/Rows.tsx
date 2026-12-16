@@ -1,6 +1,6 @@
 // A page of topics: a name and one sentence on the left, rows on the right. A row is one line with its value and opens
 // in place. What is inside is mounted only while it is open, so a closed row reads nothing.
-import {useEffect,useState,type ReactNode} from 'react';
+import {useEffect,useId,useState,type ReactNode} from 'react';
 import {Icon} from './icons';
 import './rows.css';
 
@@ -18,21 +18,23 @@ function Label({id,icon,label,sub}:{id:string;icon?:ReactNode;label:ReactNode;su
  return <span className={icon?'v-rl with-icon':'v-rl'}>{icon}<span>{label}{sub&&<small id={`${id}-sub`}>{sub}</small>}</span></span>;
 }
 function Value({value,mark}:{value?:ReactNode;mark?:RowMark}) {
- return <span className={mark==='todo'?'v-rv todo':'v-rv'}>{mark&&value&&<i className={mark==='ok'?'v-mark ok':'v-mark'}/>}{value}</span>;
+ return <span className={mark==='todo'?'v-rv todo':'v-rv'}>{mark&&value&&<i className={mark==='ok'?'v-mark ok':'v-mark'} aria-hidden="true"/>}{value}</span>;
 }
 export function Row({id,label,sub,icon,value,mark,open,onToggle,children}:{id:string;label:ReactNode;sub?:ReactNode;icon?:ReactNode;value?:ReactNode;mark?:RowMark;open:boolean;onToggle:(id:string)=>void;children?:ReactNode}) {
+ const body=useId();
  return <div className={open?'v-r open':'v-r'} data-row={id}>
-  <button type="button" className="v-rh" aria-expanded={open} onClick={()=>onToggle(id)}><Label id={id} icon={icon} label={label} sub={sub}/><Value value={value} mark={mark}/><Icon name="chev" className="v-icon v-rchev"/></button>
-  {open&&<div className="v-rb">{children}</div>}
+  <button type="button" className="v-rh" aria-expanded={open} aria-controls={open?body:undefined} onClick={()=>onToggle(id)}><Label id={id} icon={icon} label={label} sub={sub}/><Value value={value} mark={mark}/><Icon name="chev" className="v-icon v-rchev"/></button>
+  {open&&<div className="v-rb" id={body}>{children}</div>}
  </div>;
 }
 /** Equal rows in one. Open when something in it needs the person; otherwise as they left it. */
 export function RowGroup({id,label,value,needsYou=false,startOpen=false,children}:{id:string;label:ReactNode;value?:ReactNode;needsYou?:boolean;/** A link led to a row inside. */startOpen?:boolean;children:ReactNode}) {
  const [open,setOpen]=useState(needsYou||startOpen);
+ const body=useId();
  useEffect(()=>{if(needsYou||startOpen)setOpen(true);},[needsYou,startOpen]);
  return <div className={open?'v-r open':'v-r'} data-row={id}>
-  <button type="button" className="v-rh" aria-expanded={open} onClick={()=>setOpen(o=>!o)}><Label id={id} label={label}/><Value value={value} mark={needsYou?'todo':undefined}/><Icon name="chev" className="v-icon v-rchev"/></button>
-  {open&&<div className="v-rkids">{children}</div>}
+  <button type="button" className="v-rh" aria-expanded={open} aria-controls={open?body:undefined} onClick={()=>setOpen(o=>!o)}><Label id={id} label={label}/><Value value={value} mark={needsYou?'todo':undefined}/><Icon name="chev" className="v-icon v-rchev"/></button>
+  {open&&<div className="v-rkids" id={body}>{children}</div>}
  </div>;
 }
 export function LinkRow({id,label,sub,icon,onClick}:{id:string;label:ReactNode;sub?:ReactNode;icon?:ReactNode;onClick:()=>void}) {
