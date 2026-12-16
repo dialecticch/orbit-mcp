@@ -186,7 +186,37 @@ pub fn billing(status: &Value, notices: &[Value]) -> Value {
     if let Some(t) = plan.and_then(|p| p["ended_paid_tier"].as_str()) {
         out["ended_paid_tier"] = json!(t);
     }
+    out["last_collection"] = entry.map(last_collection).unwrap_or(Value::Null);
     out
+}
+
+/// The curator's last collection attempt when it took nothing: its outcome
+/// as the curator reported it (anything other than a short balance, a refusal
+/// or a payment not yet due reads as `failed`), the amount it tried in USDC,
+/// and the Safe's balance from the last funds check. Null when nothing was
+/// attempted or the payment was taken. Data only; the page owns the words.
+fn last_collection(entry: &Value) -> Value {
+    let collect = &entry["collect"];
+    let Some(outcome) = collect["outcome"].as_str() else {
+        return Value::Null;
+    };
+    if outcome == "pulled" {
+        return Value::Null;
+    }
+    let outcome = match outcome {
+        "balance_insufficient" | "refused" | "not_due" => outcome,
+        _ => "failed",
+    };
+    let amount = collect["amount"]
+        .as_str()
+        .and_then(|a| alloy::primitives::U256::from_str_radix(a, 10).ok())
+        .map(crate::onboard::paid_progress::usdc_text);
+    json!({
+        "at": collect.get("at").filter(|v| !v.is_null()),
+        "outcome": outcome,
+        "amount": amount,
+        "balance": entry["renewal_funds"]["balance"].as_str(),
+    })
 }
 
 /// The curator entry the billing read shows: the first that reports a plan.

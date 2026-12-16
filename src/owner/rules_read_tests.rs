@@ -168,3 +168,45 @@ fn renewal_on_drops_the_not_turned_on_banner() {
     // The page gets no cause field (it isn't words for the person).
     assert!(b["notices"][0].get("cause").is_none(), "{b}");
 }
+
+/// The last collection keeps the curator's own outcome; anything other than
+/// a short balance, a refusal or a payment not yet due reads as `failed`.
+#[test]
+fn billing_keeps_why_the_last_payment_was_not_taken() {
+    let short = serde_json::json!({"curators": [{
+        "plan": {"status": "due", "tier": "basic"},
+        "collect": {"outcome": "balance_insufficient", "amount": "9000000"},
+        "renewal_funds": {"status": "short", "balance": "4.10", "amount": "9.00"}}]});
+    let b = billing(&short, &[]);
+    assert_eq!(
+        b["last_collection"],
+        serde_json::json!({"at": null, "outcome": "balance_insufficient",
+            "amount": "9.00", "balance": "4.10"})
+    );
+    for (curator, page) in [
+        ("refused", "refused"),
+        ("not_due", "not_due"),
+        ("approval_missing", "failed"),
+        ("module_unavailable", "failed"),
+        ("screen_unavailable", "failed"),
+        ("something_new", "failed"),
+    ] {
+        let status = serde_json::json!({"curators": [{
+            "plan": {"status": "due", "tier": "basic"},
+            "collect": {"outcome": curator, "at": "2026-12-15T08:00:00Z"}}]});
+        let last = &billing(&status, &[])["last_collection"];
+        assert_eq!(last["outcome"], page, "{curator}");
+        assert_eq!(last["at"], "2026-12-15T08:00:00Z");
+        assert!(
+            last["amount"].is_null() && last["balance"].is_null(),
+            "{last}"
+        );
+    }
+    // A taken payment, or no attempt, has nothing to explain.
+    let pulled = serde_json::json!({"curators": [{"plan": {"status": "current", "tier": "pro"},
+        "collect": {"outcome": "pulled", "amount": "20000"}}]});
+    assert!(billing(&pulled, &[])["last_collection"].is_null());
+    let none = serde_json::json!({"curators": [{"plan": {"status": "current", "tier": "pro"}}]});
+    assert!(billing(&none, &[])["last_collection"].is_null());
+    assert!(billing(&serde_json::json!({}), &[])["last_collection"].is_null());
+}
