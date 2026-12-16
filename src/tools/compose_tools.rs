@@ -3773,7 +3773,7 @@ fn changed_positions_refusal(
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "BLOCKED: This update changes {} position(s) you already have: {names}. Existing positions never change without a deliberate choice. If this is the update you meant to install, call compose_root again with the same arguments plus accept_changed_existing=true; the owner still reviews and signs the update. If not, leave the update out. Details: {}",
+        "BLOCKED: This update changes {} position(s) you already have: {names}. Existing positions never change without a deliberate choice. Ask the user whether to apply these changes. If they choose Apply, call compose_root again with the same arguments plus accept_changed_existing=true; the owner still reviews and signs the update. If they choose to keep their positions, leave the update out. Details: {}",
         changed.len(),
         serde_json::to_string(changed).unwrap_or_default()
     )
@@ -3816,6 +3816,10 @@ mod changed_positions_refusal_tests {
         let msg = changed_positions_refusal(&changed, &positions);
         assert!(msg.contains("changes 3 position(s) you already have: Supply USDC to the lending market (lending-pkg), Swap on the DEX, 9."), "{msg}");
         assert!(msg.contains("accept_changed_existing=true"), "{msg}");
+        assert!(
+            msg.contains("Ask the user whether to apply these changes. If they choose Apply"),
+            "{msg}"
+        );
         assert!(
             msg.contains("the owner still reviews and signs the update"),
             "{msg}"
