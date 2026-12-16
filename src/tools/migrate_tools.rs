@@ -185,7 +185,7 @@ impl Service {
                 };
                 return Err(McpError::invalid_params(
                     sentence,
-                    Some(serde_json::json!({"code": code})),
+                    Some(crate::onboard::setup_batch::refusal_data(code)),
                 ));
             }
         }

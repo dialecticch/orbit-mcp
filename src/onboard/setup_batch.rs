@@ -262,6 +262,22 @@ impl PlannedCalls {
             _ => "module_not_as_predicted",
         }
     }
+
+    /// The error data of [`Self::module_refusal`]: its code, plus `"retry": true` when the
+    /// refusal is temporary (bridge lanes not checked yet), so the owner page offers a retry.
+    pub fn refusal_data(&self) -> serde_json::Value {
+        refusal_data(self.refusal_code())
+    }
+}
+
+/// The error data for a refusal code: `{"code": …}`, plus `"retry": true` for
+/// `bridge_lanes_unverified`, the one that clears on its own once the lanes are checked.
+pub fn refusal_data(code: &str) -> serde_json::Value {
+    if code == "bridge_lanes_unverified" {
+        serde_json::json!({"code": code, "retry": true})
+    } else {
+        serde_json::json!({"code": code})
+    }
 }
 
 /// The accounting currency the module Orbit's setup creates counts value in once the owner's setup
@@ -1793,6 +1809,10 @@ mod tests {
         assert!(plan.calls.is_empty(), "{plan:?}");
         assert_eq!(plan.module_refusal.as_deref(), Some(BRIDGE_LANES_UNCHECKED));
         assert_eq!(plan.refusal_code(), "bridge_lanes_unverified");
+        assert_eq!(
+            plan.refusal_data(),
+            serde_json::json!({"code": "bridge_lanes_unverified", "retry": true})
+        );
         for extra in [vec![lanes(false)], vec![lanes(true), lanes(false)]] {
             let plan = plan_with(&extra);
             assert!(plan.calls.is_empty(), "{plan:?}");
@@ -1801,6 +1821,10 @@ mod tests {
                 Some(BRIDGE_LANES_NOT_COVERED)
             );
             assert_eq!(plan.refusal_code(), "bridge_lanes_not_covered");
+            assert_eq!(
+                plan.refusal_data(),
+                serde_json::json!({"code": "bridge_lanes_not_covered"})
+            );
         }
     }
 
