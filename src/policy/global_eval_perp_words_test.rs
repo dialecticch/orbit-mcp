@@ -83,6 +83,13 @@ fn the_over_limit_refusal_states_the_leverage_and_the_limit_in_plain_words() {
         "{}",
         d.explanation
     );
+    // An isolated position over the limit gets the same plain refusal (#158).
+    let iso = denial(
+        &mandate("max_perp_leverage = \"3\"\n"),
+        Some(Ok(perp(420, 100, true))),
+    );
+    assert_eq!(iso.rule, PERP_RULE);
+    assert_eq!(iso.explanation, d.explanation);
     // The group limit, used for perps when no perp limit is set, says so.
     let d = denial(
         &mandate("max_group_leverage = \"2\"\n"),
@@ -105,7 +112,6 @@ fn every_other_perp_leverage_refusal_is_plain() {
         Some(Err("isolation mode unverifiable: the exchange listed no open positions while the pinned block 0x64 shows".into())),
         Some(Ok(perp(10, 0, false))),
         Some(Ok(perp(10, -5, false))),
-        Some(Ok(perp(10, 100, true))),
     ] {
         let d = denial(&m, perp);
         plain(&d);

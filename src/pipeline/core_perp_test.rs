@@ -812,7 +812,7 @@ async fn another_governed_hyperevm_safe_is_counted_toward_concentration() {
     )
     .unwrap();
     let usdc = |v: u64| U256::from(v) * U256::from(1_000_000u64);
-    let facts = super::super::GatheredFacts {
+    let facts_with = |isolated: bool| super::super::GatheredFacts {
         facts_unconfirmed: None,
         breaker_cooldown_s: None,
         core_order_direction: Some(crate::policy::engine::Direction::Increase),
@@ -822,7 +822,7 @@ async fn another_governed_hyperevm_safe_is_counted_toward_concentration() {
             gross_after: usdc(100),
             equity: 100_000_000,
             block: 100,
-            isolated: false,
+            isolated,
             isolation_requested_at: 0,
             per_dex: vec![],
         })),
@@ -851,6 +851,7 @@ async fn another_governed_hyperevm_safe_is_counted_toward_concentration() {
         acct_ccy: USDC,
         matrix: None,
     };
+    let facts = facts_with(false);
     let gate = || super::super::global_gate(&ctx, "demo", &cfg, &g1, &facts, true, true);
 
     // Total: $100 + $100 on chain, $100 + $300 on Hyperliquid = $600. The
@@ -887,10 +888,34 @@ async fn another_governed_hyperevm_safe_is_counted_toward_concentration() {
             .contains("protocol")
     );
 
+    // #158: the other Safe holds its position on isolated margin. It is counted like a cross
+    // position, not refused for its mode, and its $290 of margin still takes the protocol over
+    // the 50% limit.
+    mode.store(3, Ordering::SeqCst);
+    let (denial, rules, _) = gate().await;
+    let denial = denial.expect("an isolated position on the other Safe still counts");
+    assert!(denial.rule.contains("protocol"), "{denial:?}");
+    assert!(
+        !rules
+            .iter()
+            .any(|r| r.contains("core_exposure.unverifiable"))
+    );
+    // The acting Safe on isolated margin too: the same refusal, by the same limit.
+    let isolated_here = facts_with(true);
+    let (denial, rules, _) =
+        super::super::global_gate(&ctx, "demo", &cfg, &g1, &isolated_here, true, true).await;
+    let denial = denial.expect("isolated on both Safes still counts");
+    assert!(denial.rule.contains("protocol"), "{denial:?}");
+    assert!(!rules.iter().any(|r| r.contains("unverifiable")));
+    // And with nothing posted on the other Safe, the isolated acting Safe is within the limit.
+    mode.store(1, Ordering::SeqCst);
+    let (denial, _, _) =
+        super::super::global_gate(&ctx, "demo", &cfg, &g1, &isolated_here, true, true).await;
+    assert!(denial.is_none(), "isolated within the limits: {denial:?}");
+
     for (m, gap) in [
         (8, Gap::Unreadable),
         (2, Gap::Unreadable),
-        (3, Gap::Isolated),
         (4, Gap::OtherDex),
         (5, Gap::NegativeValue),
         (6, Gap::Unreadable),

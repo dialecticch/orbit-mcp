@@ -13142,7 +13142,6 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
         for gap in [
             Gap::Unreadable,
             Gap::Settling,
-            Gap::Isolated,
             Gap::OtherDex,
             Gap::NegativeValue,
         ] {

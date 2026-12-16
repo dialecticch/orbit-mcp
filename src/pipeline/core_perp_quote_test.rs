@@ -203,7 +203,6 @@ fn an_other_safe_refusal_names_that_safe() {
     for gap in [
         Gap::Unreadable,
         Gap::Settling,
-        Gap::Isolated,
         Gap::OtherDex,
         Gap::NegativeValue,
     ] {

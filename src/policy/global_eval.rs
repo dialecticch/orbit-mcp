@@ -182,7 +182,9 @@ pub struct PerpFacts {
     ///
     /// The order's own market is read at `block`; the account-wide half is an
     /// unpinned HTTP read, and `isolation_requested_at` is when that read was
-    /// issued. Recorded only; nothing judges on it yet.
+    /// issued. Recorded only: the account's margin summary already counts
+    /// isolated positions (their notional and posted margin), so an isolated
+    /// market is measured like any other and never refused for its mode.
     pub isolated: bool,
     /// Unix seconds when the account-wide isolation read was ISSUED: the
     /// moment the question was asked, never the moment the answer arrived.
@@ -774,8 +776,8 @@ pub const CORE_USD_DECIMALS: u8 = 6;
 
 /// Perp leverage: gross open notional after the order ÷ verified
 /// Core equity, on risk-increasing HyperCore orders only. Refuses, never
-/// guesses, when the equity read is missing, stale, non-positive or the
-/// account is in an unsupported (isolated) mode.
+/// guesses, when the equity read is missing, stale or non-positive. Isolated
+/// positions count like cross ones: the margin summary includes them.
 pub fn perp_leverage(m: &GlobalMandate, f: &GlobalFacts<'_>) -> Option<Denial> {
     if !f.is_increase || !f.is_core_order {
         return None;
@@ -829,15 +831,6 @@ pub fn perp_leverage(m: &GlobalMandate, f: &GlobalFacts<'_>) -> Option<Denial> {
             ));
         }
     };
-    if facts.isolated {
-        return Some(deny(
-            &format!("{PERP_RULE}.mode_unsupported"),
-            format!(
-                "A position on your Hyperliquid account uses isolated margin, which {limit} can't measure, so Orbit can't open or add to perp positions. {EXITS}"
-            ),
-            "switch that position to cross margin, or close it",
-        ));
-    }
     if facts.equity <= 0 {
         tracing::info!(
             equity = facts.equity,
@@ -1256,7 +1249,7 @@ above_daily = "200"
         // Exits are exempt even above the cap.
         let (d, rules) = evaluate_global(&m, &core_facts(Some(Ok(perp(450, 100, false))), false));
         assert!(d.is_none() && rules.iter().any(|r| r == "global.direction.exit_exempt"));
-        // Unverifiable equity, non-positive equity and isolated mode refuse, never a ratio.
+        // Unverifiable and non-positive equity refuse, never a ratio.
         for (facts, token) in [
             (core_facts(None, true), ".unverifiable"),
             (
@@ -1270,10 +1263,6 @@ above_daily = "200"
             (
                 core_facts(Some(Ok(perp(10, -1, false))), true),
                 ".equity_non_positive",
-            ),
-            (
-                core_facts(Some(Ok(perp(10, 100, true))), true),
-                ".mode_unsupported",
             ),
         ] {
             let d = evaluate_global(&m, &facts).0.expect(token);
@@ -1847,6 +1836,9 @@ above_daily = "200"
     }
 }
 
+#[cfg(test)]
+#[path = "global_eval_issue158_test.rs"]
+mod issue158_tests;
 #[cfg(test)]
 #[path = "global_eval_per_dex_test.rs"]
 mod per_dex_tests;

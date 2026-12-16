@@ -27,8 +27,6 @@ pub enum Gap {
     Unreadable,
     /// A recent transaction is not yet behind both sides.
     Settling,
-    /// A position on the account uses isolated margin.
-    Isolated,
     /// Positions on another Hyperliquid perp market (DEX).
     OtherDex,
     /// The account's value reads below zero.
@@ -56,7 +54,6 @@ impl Gap {
         match self {
             Gap::Unreadable => "unreadable",
             Gap::Settling => "settling",
-            Gap::Isolated => "isolated_margin",
             Gap::OtherDex => "other_perp_market",
             Gap::NegativeValue => "negative_value",
             Gap::QuoteUndeclared => "quote_undeclared",
@@ -71,9 +68,6 @@ impl Gap {
         match self {
             Gap::Unreadable => NAV_REASON,
             Gap::Settling => SETTLING_REASON,
-            Gap::Isolated => {
-                "A position on your Hyperliquid account uses isolated margin, which your limits can't measure, so Orbit can't open or add to perp positions. Nothing was sent. Closing or reducing positions is not affected."
-            }
             Gap::OtherDex => {
                 "You hold positions on another Hyperliquid perp market that Orbit can't value, so this order can't be checked against your limits. Nothing was sent. Closing or reducing positions is not affected."
             }
@@ -103,7 +97,6 @@ impl Gap {
     pub fn remedy(self) -> &'static str {
         match self {
             Gap::Unreadable | Gap::Settling => "try again shortly",
-            Gap::Isolated => "switch that position to cross margin, or close it",
             Gap::OtherDex => "close your positions on the other Hyperliquid perp markets",
             Gap::NegativeValue => "add funds to the trading account or reduce your positions",
             Gap::QuoteUndeclared | Gap::QuoteInvalid => "update the Hyperliquid package",
@@ -165,9 +158,6 @@ impl ExposureGap {
             Gap::Settling => format!(
                 "The last transaction from your other HyperEVM Safe, {n}, is still settling, so Orbit can't count its Hyperliquid account yet. Nothing was sent. Try again shortly; closing or reducing positions is not affected."
             ),
-            Gap::Isolated => format!(
-                "A position on the Hyperliquid account of your other HyperEVM Safe, {n}, uses isolated margin, which your limits can't measure, so Orbit can't open or add to perp positions. {TAIL}"
-            ),
             Gap::OtherDex => format!(
                 "The Hyperliquid account of your other HyperEVM Safe, {n}, holds positions on another Hyperliquid perp market that Orbit can't value, so this order can't be checked against your limits. {TAIL}"
             ),
@@ -184,7 +174,6 @@ impl ExposureGap {
             return self.gap.remedy().into();
         };
         match self.gap {
-            Gap::Isolated => format!("switch that position on {n} to cross margin, or close it"),
             Gap::OtherDex => {
                 format!("close {n}'s positions on the other Hyperliquid perp markets")
             }
@@ -852,15 +841,15 @@ fn market_split(
 }
 
 /// The account as the limits count it, from the pinned margin summary.
-/// Fails closed on the exact contradictions only, with no invented tolerance: a negative account
-/// value, and an isolated position (posted margin is then not the cross figure this reads).
+/// Fails closed on the exact contradiction only, with no invented tolerance: a negative account
+/// value. Isolated positions are counted, not refused: the margin summary's account value and
+/// margin used include them (#158).
 ///
 /// A market this account never traded may read leverage 0. With no position there, its margin is
 /// counted at full notional (leverage 1, the upper bound) instead of refusing. Leverage 0 on a HELD
 /// position is still a contradiction and refuses.
 pub(crate) fn exposure_from(
     amounts: &crate::reads::hypercore_margin::MarginAmounts,
-    isolated: bool,
     position_now: U256,
     market_gross_after: U256,
     other_markets_resting: U256,
@@ -869,12 +858,6 @@ pub(crate) fn exposure_from(
 ) -> std::result::Result<(U256, U256, U256), ExposureGap> {
     if amounts.account_value < 0 {
         return Err(ExposureGap::new(Gap::NegativeValue, "accountValue < 0"));
-    }
-    if isolated {
-        return Err(ExposureGap::new(
-            Gap::Isolated,
-            "isolated margin on the account",
-        ));
     }
     let leverage = if leverage == 0 && szi == 0 {
         1
@@ -1028,8 +1011,8 @@ pub struct OtherAccounts {
 /// Count every OTHER governed HyperEVM Safe's Hyperliquid account, read at the order's pinned block.
 /// Each one passes the same rules the acting account does, so nothing that cannot be established is
 /// counted (fail closed): the settlement rule against its own snapshot and ledger, a readable
-/// non-negative account, no positions on another perp DEX, and no isolated margin (from a position
-/// list fresh against the pinned block that the pinned block agrees could be complete). Leverage is
+/// non-negative account and no positions on another perp DEX. Isolated margin is counted like any
+/// other: the margin summary includes it (#158). Leverage is
 /// never summed here: the leverage limit applies per Safe's account. The Safes are read
 /// concurrently, each at the same pinned block.
 pub async fn count_other_safes(
@@ -1092,12 +1075,6 @@ pub async fn count_other_safes(
                         "other Safe {}: position list not fresh against the pinned block",
                         other.safe
                     )));
-                }
-                if view.isolated {
-                    return Err(ExposureGap::new(
-                        Gap::Isolated,
-                        format!("other Safe {}: isolated margin", other.safe),
-                    ));
                 }
                 list_may_carry_a_negative(
                     view.listed,
@@ -2206,8 +2183,9 @@ async fn open_orders_in(account: Address, endpoint: &str, dex: &str) -> Result<(
     }
     Ok((body, at))
 }
-/// Isolation is an account property. Any isolated position on the account, from
-/// clearinghouseState, refuses the cap's mode.
+/// Isolation is an account property, read from clearinghouseState and recorded on the facts. It
+/// does not refuse by itself: the margin summary the limits measure already counts isolated
+/// positions (#158). A read that cannot be trusted still refuses as unverifiable.
 ///
 /// The second the read was ISSUED comes back with it and is carried onto the facts. It is NOT a
 /// freshness bound: it is stamped before the request is sent, so it measures when Orbit asked, not
@@ -3239,14 +3217,13 @@ async fn gather_at(
             crate::reads::pinned_call::node_side_text(why),
         ))),
         (Some(Ok(_)), None) => Some(Err(ExposureGap::new(Gap::Unreadable, "account not read"))),
-        (Some(Ok(facts)), Some(amounts)) => Some(
+        (Some(Ok(_)), Some(amounts)) => Some(
             async {
                 let unread = |e: Error| ExposureGap::new(Gap::Unreadable, e.to_string());
                 let (position_now, other_resting) =
                     market_split(&metadata, &position, &orders, mark_wire).map_err(unread)?;
                 let (value, position_margin, account_margin) = exposure_from(
                     &amounts,
-                    facts.isolated,
                     position_now,
                     gross.ok_or_else(|| {
                         ExposureGap::new(Gap::Unreadable, "exposure not computed")
@@ -4028,7 +4005,6 @@ mod r12_exposure {
         assert!(posted_margin(0, U256::from(2u64), U256::from(1u64), U256::ZERO, 3).is_err());
         let negative = exposure_from(
             &amounts(-1, 0),
-            false,
             U256::ZERO,
             U256::from(1u64),
             U256::ZERO,
@@ -4037,21 +4013,30 @@ mod r12_exposure {
         )
         .unwrap_err();
         assert_eq!(negative.gap, Gap::NegativeValue);
-        let isolated = exposure_from(
-            &amounts(5, 0),
-            true,
+        // An account holding an isolated position is measured, not refused: its margin is in
+        // the summary's margin used and counts toward the account's margin (#158).
+        let (_, _, without) = exposure_from(
+            &amounts(1_000_000_000, 0),
             U256::ZERO,
-            U256::from(1u64),
+            U256::from(20_000_000u64),
             U256::ZERO,
-            1,
+            2,
             0,
         )
-        .unwrap_err();
-        assert_eq!(isolated.gap, Gap::Isolated);
+        .unwrap();
+        let (_, _, with_isolated) = exposure_from(
+            &amounts(1_000_000_000, 4_000_000),
+            U256::ZERO,
+            U256::from(20_000_000u64),
+            U256::ZERO,
+            2,
+            0,
+        )
+        .unwrap();
+        assert_eq!(with_isolated, without + U256::from(4_000_000u64));
         // Leverage 0 on a HELD position is a contradiction.
         let held = exposure_from(
             &amounts(5, 0),
-            false,
             U256::from(1u64),
             U256::from(2u64),
             U256::ZERO,
@@ -4062,7 +4047,6 @@ mod r12_exposure {
         assert_eq!(held.gap, Gap::Unreadable);
         let (value, position, account) = exposure_from(
             &amounts(1_000_000_000, 0),
-            false,
             U256::ZERO,
             U256::from(20_000_000u64),
             U256::ZERO,
@@ -4173,7 +4157,6 @@ mod r12_exposure {
     fn a_never_traded_market_with_leverage_zero_counts_at_full_notional() {
         let (_, position, account) = exposure_from(
             &amounts(1_000_000_000, 5_000_000),
-            false,
             U256::ZERO,
             U256::from(30_000_000u64),
             U256::ZERO,
@@ -4304,10 +4287,10 @@ mod r12_exposure {
         );
         assert_eq!((unread.reason, unread.nav), (Some(NAV_REASON), None));
         // The account itself was not established; a close or cancel.
-        for e in [Some(Err(ExposureGap::new(Gap::Isolated, "x"))), None] {
+        for e in [Some(Err(ExposureGap::new(Gap::NegativeValue, "x"))), None] {
             let c = count_into_safe::<()>(e, || panic!("not read"), Some(100), nav, gross);
             let want = if c.exposure.is_some() {
-                Gap::Isolated.sentence()
+                Gap::NegativeValue.sentence()
             } else {
                 NAV_REASON
             };
