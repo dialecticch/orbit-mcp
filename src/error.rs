@@ -237,7 +237,7 @@ pub enum Error {
 
     #[cfg(feature = "write")]
     #[error(
-        "execution is paused (mcp.execution_paused / the set_execution_paused control): new positions wait until actions resume; an exit still runs when Orbit can see it reduces a position, and this action is not one — resume to execute it"
+        "Won't go through yet: your agent is paused. Nothing was sent."
     )]
     ExecutionPaused,
 
