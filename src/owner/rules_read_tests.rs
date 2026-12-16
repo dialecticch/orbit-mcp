@@ -202,6 +202,11 @@ fn billing_keeps_why_the_last_payment_was_not_taken() {
             "{last}"
         );
     }
+    // Only a text time is passed on; any other shape reads as no time.
+    let odd = serde_json::json!({"curators": [{
+        "plan": {"status": "due", "tier": "basic"},
+        "collect": {"outcome": "refused", "at": {"t": 1}}}]});
+    assert!(billing(&odd, &[])["last_collection"]["at"].is_null());
     // A taken payment, or no attempt, has nothing to explain.
     let pulled = serde_json::json!({"curators": [{"plan": {"status": "current", "tier": "pro"},
         "collect": {"outcome": "pulled", "amount": "20000"}}]});

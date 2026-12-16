@@ -212,7 +212,7 @@ fn last_collection(entry: &Value) -> Value {
         .and_then(|a| alloy::primitives::U256::from_str_radix(a, 10).ok())
         .map(crate::onboard::paid_progress::usdc_text);
     json!({
-        "at": collect.get("at").filter(|v| !v.is_null()),
+        "at": collect["at"].as_str(),
         "outcome": outcome,
         "amount": amount,
         "balance": entry["renewal_funds"]["balance"].as_str(),
