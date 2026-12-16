@@ -433,6 +433,40 @@ pub(crate) fn registration_lifts_decline(
             .is_some_and(|w| w.iter().any(|a| orbit.contains(a)))
 }
 
+/// Issue 199 (prototype): an executed re-add of Orbit's key stands in for the owner's resume
+/// signature only when every condition holds. The stop must still be the one this removal engaged
+/// (a person's stop, the orders alert or the decline safety net is never lifted here); the re-add
+/// must come after the removal (prepared later and, for a plain removal batch, at a higher Safe
+/// nonce); its own calls must register one of Orbit's wallets for this Safe; and the orders check
+/// must have no open alert and a readable record, since resuming would otherwise acknowledge it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn readd_lifts_stop(
+    cause: Option<&str>,
+    removal: &route::Removal,
+    readd: &route::Artifact,
+    safe: Address,
+    orbit: &[Address],
+    alert_open: bool,
+    record_readable: bool,
+) -> bool {
+    let removal_stop =
+        cause == Some(crate::hl_agent::removal_cause(removal.created_at_ms).as_str());
+    let after_removal = readd.created_at_ms > removal.created_at_ms
+        && removal
+            .batch
+            .as_ref()
+            .is_none_or(|b| readd.preimage.nonce > b.preimage.nonce);
+    removal_stop
+        && removal.safe == safe
+        && after_removal
+        && readd.safe == safe
+        && readd.preimage.safe == safe
+        && route::registered_wallets(&readd.preimage)
+            .is_some_and(|w| w.iter().any(|a| orbit.contains(a)))
+        && !alert_open
+        && record_readable
+}
+
 pub(crate) fn declined_still_listed(
     declined: bool,
     operator_listed: bool,
@@ -1493,7 +1527,7 @@ impl Service {
     ) -> Result<(), String> {
         let state_dir = self.settings().state_dir();
         crate::hl_agent::LocalStop::for_safe(&state_dir, cfg.safe)
-            .engage()
+            .engage_for_removal(removal.created_at_ms)
             .map_err(|e| e.to_string())?;
         route::record_removal(&state_dir, removal, &self.orbit_hl_wallets(cfg), now_ms)
     }
@@ -1521,6 +1555,9 @@ impl Service {
         }
         // Orbit's wallets: its separate Hyperliquid key and the operator (DIA-3417).
         let orbit = self.orbit_hl_wallets(cfg);
+        // Issue 199 (prototype): the Safe re-added Orbit's key after the removal that stopped it.
+        self.lift_stop_after_readd(machine, cfg, &orbit, now_ms)
+            .await;
         // The Safe approved adding Orbit's key after declining it: the decline no longer stands.
         if self.signer_declined(cfg) {
             self.lift_decline_after_registration(machine, cfg, &orbit, now_ms)
@@ -1611,6 +1648,75 @@ impl Service {
             }
         }
         false
+    }
+
+    /// Issue 199 (prototype): lifts the stop an executed removal engaged once the Safe has executed
+    /// a later batch registering Orbit's key again. That batch is the Safe owners' own approval;
+    /// every condition is checked again under the orders check's lock, with its facts read there,
+    /// and the lift only happens while the stop still carries this removal's cause.
+    async fn lift_stop_after_readd(
+        &self,
+        machine: &str,
+        cfg: &crate::settings::MachineConfig,
+        orbit: &[Address],
+        now_ms: u64,
+    ) {
+        let state = self.settings().state_dir();
+        let stop = crate::hl_agent::LocalStop::for_safe(&state, cfg.safe);
+        let Some(cause) = stop.cause() else {
+            return;
+        };
+        let Some(removal) = route::load_removal(&state, machine) else {
+            return;
+        };
+        if !removal_seen_executed(&state, machine, &removal) {
+            return;
+        }
+        for artifact in route::load_all(&state, machine) {
+            // Cheap pass first; the orders facts are read under the lock below.
+            if !readd_lifts_stop(
+                Some(&cause),
+                &removal,
+                &artifact,
+                cfg.safe,
+                orbit,
+                false,
+                true,
+            ) {
+                continue;
+            }
+            let Ok((state_name, _, _)) = self.signer_observe(cfg, &artifact).await else {
+                continue;
+            };
+            if state_name != "executed" {
+                continue;
+            }
+            let _guard = crate::hl_monitor::lock();
+            let facts = super::hl_owner_steps::ResumeFacts::read(&state, cfg.safe);
+            if !readd_lifts_stop(
+                stop.cause().as_deref(),
+                &removal,
+                &artifact,
+                cfg.safe,
+                orbit,
+                facts.alert.is_some(),
+                !facts.unreadable,
+            ) {
+                return;
+            }
+            // As the owner's resume does: the executed removal is done with, then the stop goes.
+            if route::discard_removal(&state, machine).is_err() {
+                return;
+            }
+            if let Ok(true) = stop.release_if_cause(&cause) {
+                tracing::info!(
+                    safe = %cfg.safe,
+                    at_ms = now_ms,
+                    "the Safe re-added Orbit's Hyperliquid key after removing it; stop lifted"
+                );
+            }
+            return;
+        }
     }
 
     /// Clears the saved "without Orbit's signer" choice once the Safe has executed a registration

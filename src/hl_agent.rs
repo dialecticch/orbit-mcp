@@ -427,6 +427,14 @@ pub struct LocalStop {
     path: std::path::PathBuf,
 }
 
+/// The cause every stop but a removal's records.
+const STOPPED: &[u8] = b"stopped";
+
+/// The cause an executed removal records: the removal it came from.
+pub fn removal_cause(removal_created_at_ms: u64) -> String {
+    format!("removal:{removal_created_at_ms}")
+}
+
 impl LocalStop {
     pub fn for_safe(state_dir: &std::path::Path, safe: Address) -> Self {
         Self {
@@ -447,11 +455,39 @@ impl LocalStop {
     }
 
     pub fn engage(&self) -> Result<(), String> {
+        self.engage_with(STOPPED)
+    }
+
+    /// The stop an executed removal of Orbit's key engages. The file names that removal, so a
+    /// later re-add of Orbit's key can tell this stop apart from any other (issue 199). Every
+    /// other stop, and any later engage, writes the plain cause and is never lifted that way.
+    pub fn engage_for_removal(&self, removal_created_at_ms: u64) -> Result<(), String> {
+        self.engage_with(removal_cause(removal_created_at_ms).as_bytes())
+    }
+
+    /// What engaged the stop: `None` when it is off or its file can't be read (the stop then
+    /// stays on, and only the owner's resume lifts it).
+    pub fn cause(&self) -> Option<String> {
+        std::fs::read(&self.path)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+    }
+
+    /// Lift the stop only while its cause is still `expected`: a stop engaged for any other
+    /// reason in the meantime stays on. `Ok(false)`: nothing lifted.
+    pub fn release_if_cause(&self, expected: &str) -> Result<bool, String> {
+        if self.cause().as_deref() != Some(expected) {
+            return Ok(false);
+        }
+        self.release().map(|()| true)
+    }
+
+    fn engage_with(&self, cause: &[u8]) -> Result<(), String> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("Orbit could not record the stop ({e}), so it is NOT stopped. Remove its Hyperliquid registration at the exchange instead."))?;
         }
-        crate::perms::write_private(&self.path, b"stopped")
+        crate::perms::write_private(&self.path, cause)
             .map_err(|e| format!("Orbit could not record the stop ({e}), so it is NOT stopped. Remove its Hyperliquid registration at the exchange instead."))?;
         // Read it back: this half is only worth anything if it is verifiable.
         if !self.engaged() {
@@ -1197,6 +1233,32 @@ mod tests {
         assert!(!stop.engaged());
         // Releasing twice is not an error: the end state is what was asked for.
         stop.release().expect("idempotent");
+    }
+
+    /// Issue 199: a removal's stop names its removal; any later engage replaces that cause, and
+    /// a conditional lift leaves a stop with another cause on.
+    #[test]
+    fn a_removal_stop_names_its_removal_and_only_that_cause_lifts_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stop = LocalStop::for_safe(dir.path(), Address::repeat_byte(2));
+        assert_eq!(stop.cause(), None);
+        stop.engage_for_removal(7).expect("engaged");
+        assert!(stop.engaged());
+        assert_eq!(stop.cause().as_deref(), Some("removal:7"));
+        // A person's stop on top of it: the removal no longer owns the stop.
+        stop.engage().expect("engaged");
+        assert_eq!(stop.cause().as_deref(), Some("stopped"));
+        assert_eq!(stop.release_if_cause(&removal_cause(7)), Ok(false));
+        assert!(
+            stop.engaged(),
+            "a manual stop is never lifted by the re-add"
+        );
+        // Another removal's cause doesn't lift this one's stop either.
+        stop.engage_for_removal(8).expect("engaged");
+        assert_eq!(stop.release_if_cause(&removal_cause(7)), Ok(false));
+        assert!(stop.engaged());
+        assert_eq!(stop.release_if_cause(&removal_cause(8)), Ok(true));
+        assert!(!stop.engaged());
     }
 
     /// The registration check, and why it is not `eligible_signers`.

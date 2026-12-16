@@ -896,3 +896,183 @@ fn only_orbits_own_registration_after_a_decline_can_clear_it() {
         "prepared without a decline"
     );
 }
+
+/// Issue 199 (prototype): one test per condition for the re-add lifting a removal's stop, and the
+/// manual-stop case.
+mod readd_lifts_stop_tests {
+    use super::*;
+
+    const ORBIT: Address = Address::repeat_byte(0x0b);
+    const THEIRS: Address = Address::repeat_byte(0x0c);
+    const SAFE: Address = Address::repeat_byte(0x0d);
+    const REMOVED_AT: u64 = 1_000;
+
+    fn shown(signers: &[route::Signer]) -> Vec<crate::onboard::batch_show::ShownCall> {
+        route::route_calls(signers)
+            .unwrap()
+            .into_iter()
+            .map(|c| crate::onboard::batch_show::ShownCall {
+                to: c.to,
+                data: format!("0x{}", alloy::hex::encode(&c.data)),
+                value: c.value,
+            })
+            .collect()
+    }
+
+    fn named(address: Address) -> route::Signer {
+        route::Signer {
+            address,
+            name: "orbit".into(),
+        }
+    }
+
+    fn batch(nonce: u64, created_at_ms: u64, wallet: Address) -> route::Artifact {
+        route::Artifact {
+            machine: "hyper".into(),
+            chain: "hyperevm".into(),
+            chain_id: 999,
+            safe: SAFE,
+            signers: vec![named(wallet)],
+            preimage: crate::onboard::batch_show::BatchPreimage {
+                safe: SAFE,
+                chain_id: 999,
+                nonce,
+                calls: shown(&[named(wallet)]),
+                value_route: false,
+            },
+            safe_tx_hash: Default::default(),
+            tx_builder_json: "{}".into(),
+            from_block: 0,
+            created_at_ms,
+            simulation: String::new(),
+            replaces: None,
+            after_decline: false,
+        }
+    }
+
+    /// A removal that rode a plain owner batch at Safe nonce 5.
+    fn removal() -> route::Removal {
+        route::Removal {
+            machine: "hyper".into(),
+            safe: SAFE,
+            operator: ORBIT,
+            names: vec!["orbit".into()],
+            root: None,
+            // Only its nonce matters here.
+            batch: Some(batch(5, REMOVED_AT, THEIRS)),
+            created_at_ms: REMOVED_AT,
+            agent: None,
+        }
+    }
+
+    fn readd() -> route::Artifact {
+        batch(6, REMOVED_AT + 1, ORBIT)
+    }
+
+    fn cause() -> String {
+        crate::hl_agent::removal_cause(REMOVED_AT)
+    }
+
+    fn lifts(cause: Option<&str>, removal: &route::Removal, readd: &route::Artifact) -> bool {
+        readd_lifts_stop(cause, removal, readd, SAFE, &[ORBIT], false, true)
+    }
+
+    #[test]
+    fn all_conditions_hold_the_readd_lifts_the_removals_stop() {
+        assert!(lifts(Some(&cause()), &removal(), &readd()));
+    }
+
+    #[test]
+    fn a_manual_stop_is_never_lifted_by_a_readd() {
+        // The plain cause every other stop writes, including a person's stop on top of the removal's.
+        assert!(!lifts(Some("stopped"), &removal(), &readd()));
+        // An unreadable stop file reads as no cause: it stays on.
+        assert!(!lifts(None, &removal(), &readd()));
+        // Another removal's stop.
+        let other = crate::hl_agent::removal_cause(REMOVED_AT - 1);
+        assert!(!lifts(Some(&other), &removal(), &readd()));
+    }
+
+    #[test]
+    fn the_readd_must_come_after_the_removal() {
+        // Same nonce as the removal's batch, or lower: not a later approval.
+        assert!(!lifts(
+            Some(&cause()),
+            &removal(),
+            &batch(5, REMOVED_AT + 1, ORBIT)
+        ));
+        assert!(!lifts(
+            Some(&cause()),
+            &removal(),
+            &batch(4, REMOVED_AT + 1, ORBIT)
+        ));
+        // Prepared before (or with) the removal, whatever its nonce.
+        assert!(!lifts(
+            Some(&cause()),
+            &removal(),
+            &batch(6, REMOVED_AT, ORBIT)
+        ));
+        // A removal that rode the permissions root has no nonce: preparation order decides.
+        let mut on_root = removal();
+        on_root.batch = None;
+        on_root.root = Some(Default::default());
+        assert!(lifts(Some(&cause()), &on_root, &readd()));
+        assert!(!lifts(
+            Some(&cause()),
+            &on_root,
+            &batch(6, REMOVED_AT - 1, ORBIT)
+        ));
+    }
+
+    #[test]
+    fn the_readd_must_register_one_of_orbits_wallets_for_this_safe() {
+        // Someone else's wallet, whatever the labels say.
+        let mut theirs = readd();
+        theirs.preimage.calls = shown(&[named(THEIRS)]);
+        assert!(!lifts(Some(&cause()), &removal(), &theirs));
+        // Not a registration at all.
+        let mut other = readd();
+        other.preimage.calls = vec![crate::onboard::batch_show::ShownCall {
+            to: Address::repeat_byte(0x22),
+            data: "0x".into(),
+            value: Default::default(),
+        }];
+        assert!(!lifts(Some(&cause()), &removal(), &other));
+        // Another Safe: the artifact, its preimage, or the removal.
+        let mut a = readd();
+        a.safe = THEIRS;
+        assert!(!lifts(Some(&cause()), &removal(), &a));
+        let mut a = readd();
+        a.preimage.safe = THEIRS;
+        assert!(!lifts(Some(&cause()), &removal(), &a));
+        let mut r = removal();
+        r.safe = THEIRS;
+        assert!(!lifts(Some(&cause()), &r, &readd()));
+    }
+
+    #[test]
+    fn an_open_orders_alert_keeps_the_stop() {
+        assert!(!readd_lifts_stop(
+            Some(&cause()),
+            &removal(),
+            &readd(),
+            SAFE,
+            &[ORBIT],
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn an_unreadable_orders_record_keeps_the_stop() {
+        assert!(!readd_lifts_stop(
+            Some(&cause()),
+            &removal(),
+            &readd(),
+            SAFE,
+            &[ORBIT],
+            false,
+            false
+        ));
+    }
+}
