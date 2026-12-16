@@ -432,7 +432,9 @@ fn verdict(g: Gate) -> &'static str {
              check, so nothing was sent."
         }
         Gate::SetupStep => "Won't go through yet: a setup step is needed first.",
-        Gate::Paused => "Won't go through yet: your agent is paused. Nothing was sent.",
+        Gate::Paused => {
+            "Won't go through yet: your agent is paused, so nothing was sent. Closing or reducing a position can still go through; resume your agent to send this."
+        }
         Gate::ReadMissed => {
             "Won't go through yet: Orbit couldn't check it right now, so nothing was sent. Try \
              again in a moment."
@@ -3002,6 +3004,47 @@ mod tests {
             serde_json::from_str(&lead_with("{}", &[("in_words", serde_json::json!("x"))]))
                 .unwrap();
         assert_eq!(v["in_words"], "x");
+    }
+
+    /// #147: a paused agent's execute refusal reads like simulate's, in plain words. How to
+    /// resume travels only in the error data the agent reads.
+    #[cfg(feature = "write")]
+    #[test]
+    fn paused_execute_refusal_is_plain_and_matches_simulate() {
+        let e = crate::tools::write_tools::map_exec_error_payload(crate::Error::ExecutionPaused);
+        let said = e.message.to_string();
+        assert_eq!(said, verdict(Gate::Paused));
+        for internal in ["_", "mcp.", "set_execution", "execution", "control"] {
+            assert!(
+                !said.contains(internal),
+                "internal name {internal:?} in: {said}"
+            );
+        }
+        let data = e.data.expect("error data");
+        assert_eq!(data["code"], "execution_paused");
+        assert!(
+            data["next"]
+                .as_str()
+                .unwrap()
+                .contains("set_execution_paused")
+        );
+    }
+
+    /// #147: the paused sentence says closing or reducing can still go through. That holds
+    /// only because the pause lets an exit with evidence of reduction pass the execute gate
+    /// (the evidence rule is `policy::engine::cadence_exempt_exit`); new risk still waits.
+    #[cfg(feature = "write")]
+    #[test]
+    fn paused_lets_an_evidenced_exit_through_as_the_sentence_says() {
+        use crate::writes::execute::{authorize_mainnet, pause_binds};
+        assert!(
+            verdict(Gate::Paused).contains("Closing or reducing a position can still go through")
+        );
+        assert!(authorize_mainnet(true, true, pause_binds(true, true), "m").is_ok());
+        assert!(matches!(
+            authorize_mainnet(true, true, pause_binds(true, false), "m"),
+            Err(crate::Error::ExecutionPaused)
+        ));
     }
 }
 
