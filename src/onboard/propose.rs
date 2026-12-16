@@ -272,7 +272,7 @@ pub async fn safe_is_indexed(
         ));
     };
     let authenticated = Some(super::service_reads::credential_attached(http, &url));
-    match super::service_reads::get(http, &url).await {
+    match super::service_reads::get_safe_details(http, &url).await {
         Ok(resp) => classify_safe_lookup_with(resp.status, &resp.body, authenticated),
         Err(e) => SafeIndexing::Unasked(format!("{}{e}", super::service_reads::UNREACHABLE_PREFIX)),
     }
@@ -293,6 +293,8 @@ pub async fn propose_batch(
     };
     let url = format!("{base}/multisig-transactions");
     let authenticated = Some(super::service_reads::credential_attached(http, &url));
+    // Whatever the answer, this transaction may change the Safe's owners or threshold.
+    super::service_reads::forget_safe_details(proposal.safe);
     match super::service_reads::post(http, &url, proposal).await {
         Ok(resp) => check_created(
             classify_proposal_with(resp.status, &resp.body, authenticated),

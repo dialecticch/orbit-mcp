@@ -389,6 +389,31 @@ pub fn forget_reads(prefix: &str, needle: &str) {
     }
 }
 
+/// How long a successful Safe-details answer (indexing, owners, threshold) is
+/// reused. Indexing only goes from "not yet" to "yes"; the threshold moves
+/// only with an owner change, and every Safe transaction Orbit sends, proposes
+/// or sees executed drops the answer at once (`forget_safe_details`). So only
+/// a change made outside Orbit can show late, by at most this long; the Safe
+/// contract enforces its real threshold either way. Anything but a success
+/// keeps the short timings, so a newly indexed Safe is seen promptly.
+pub const SAFE_DETAILS_HOLD: Duration = Duration::from_secs(120);
+
+/// Drop every cached Safe-details answer for `safe`, on any network and
+/// identity, after Orbit sent, proposed or saw executed a transaction of it:
+/// that transaction may have changed its owners or threshold.
+pub fn forget_safe_details(safe: alloy::primitives::Address) {
+    let tail = format!("/api/v1/safes/{safe}/");
+    if let Ok(mut reads) = READS.lock() {
+        reads.retain(|key, _| {
+            let url = key
+                .split_once("#credential:")
+                .map_or(key.as_str(), |(url, _)| url);
+            !url.to_ascii_lowercase()
+                .ends_with(&tail.to_ascii_lowercase())
+        });
+    }
+}
+
 struct QuotaStop {
     until: Option<Instant>,
     answer: Answer,
@@ -498,14 +523,34 @@ pub async fn get_fresh(http: &impl CredentialSource, url: &str) -> Result<Answer
     read_with_identity(&identity, url, true).await
 }
 
+/// A Safe-details read (`v1/safes/{safe}/`): a success is reused for
+/// `SAFE_DETAILS_HOLD`, so status polling does not spend a call on the
+/// threshold every time. Everything else is timed as `get`.
+pub async fn get_safe_details(http: &impl CredentialSource, url: &str) -> Result<Answer, String> {
+    let identity = RequestIdentity::from_source(url, http)?;
+    read_held(&identity, url, false, SAFE_DETAILS_HOLD).await
+}
+
 async fn get_with_identity(identity: &RequestIdentity, url: &str) -> Result<Answer, String> {
     read_with_identity(identity, url, false).await
 }
+
+/// How long an ordinary successful answer is reused.
+const ANSWER_HOLD: Duration = Duration::from_secs(10);
 
 async fn read_with_identity(
     identity: &RequestIdentity,
     url: &str,
     fresh: bool,
+) -> Result<Answer, String> {
+    read_held(identity, url, fresh, ANSWER_HOLD).await
+}
+
+async fn read_held(
+    identity: &RequestIdentity,
+    url: &str,
+    fresh: bool,
+    hold: Duration,
 ) -> Result<Answer, String> {
     let origin = identity.quota_key();
     if let Some(answer) = quota_answer(&origin) {
@@ -542,7 +587,7 @@ async fn read_with_identity(
             } else {
                 entry.limited = 0;
                 if (200..300).contains(&status) {
-                    ttl = Duration::from_secs(10);
+                    ttl = hold;
                 }
             }
             let answer = response.answer;
@@ -1391,6 +1436,105 @@ mod tests {
         assert_eq!(count.load(Ordering::SeqCst), 2);
         slot.lock().await.until = None;
         assert_eq!(get(&http, &url).await.unwrap().status, 200);
+        server.abort();
+    }
+
+    /// Safe details are held for two minutes on success only, and any Safe
+    /// transaction Orbit sends or sees executed drops them on every identity.
+    #[tokio::test]
+    async fn safe_details_are_held_and_orbits_own_owner_changes_drop_them() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = count.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut first = String::new();
+                loop {
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if first.is_empty() {
+                        first = line;
+                    }
+                }
+                calls.fetch_add(1, Ordering::SeqCst);
+                let status = if first.contains("/safes/0x2222") {
+                    "404 Not Found"
+                } else {
+                    "200 OK"
+                };
+                let body = "{\"threshold\":1}";
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let http = reqwest::Client::new();
+        let safe = alloy::primitives::Address::repeat_byte(0x11);
+        let other = alloy::primitives::Address::repeat_byte(0x33);
+        let url = format!("{host}/tx-service/base/api/v1/safes/{safe}/");
+        let other_url = format!("{host}/tx-service/base/api/v1/safes/{other}/");
+        let held = |url: &str| {
+            let slot = READS.lock().unwrap()[url].clone();
+            let until = slot.try_lock().unwrap().until.unwrap();
+            until.saturating_duration_since(Instant::now())
+        };
+
+        assert_eq!(get_safe_details(&http, &url).await.unwrap().status, 200);
+        assert_eq!(get_safe_details(&http, &url).await.unwrap().status, 200);
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "the second read is served from the hold"
+        );
+        assert!(held(&url) > Duration::from_secs(100));
+
+        // A Safe the service does not know yet is asked again soon.
+        let missing = alloy::primitives::Address::repeat_byte(0x22);
+        let missing_url = format!("{host}/tx-service/base/api/v1/safes/{missing}/");
+        assert_eq!(
+            get_safe_details(&http, &missing_url).await.unwrap().status,
+            404
+        );
+        assert!(held(&missing_url) <= Duration::from_secs(5));
+
+        // The same details held under a credential are dropped too.
+        let credentialed = format!("{url}#credential:test");
+        let slot = READS.lock().unwrap()[&url].clone();
+        READS.lock().unwrap().insert(credentialed.clone(), slot);
+        assert_eq!(
+            get_safe_details(&http, &other_url).await.unwrap().status,
+            200
+        );
+        let before = count.load(Ordering::SeqCst);
+
+        forget_safe_details(safe);
+        {
+            let reads = READS.lock().unwrap();
+            assert!(!reads.contains_key(&url) && !reads.contains_key(&credentialed));
+            assert!(
+                reads.contains_key(&other_url),
+                "another Safe keeps its answer"
+            );
+        }
+        assert_eq!(get_safe_details(&http, &url).await.unwrap().status, 200);
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            before + 1,
+            "the next read asks the service"
+        );
         server.abort();
     }
 }

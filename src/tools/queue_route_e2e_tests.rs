@@ -51,6 +51,18 @@ struct Double {
     proposals: Vec<(String, serde_json::Value, B256)>,
     /// Every request outside the Queue Service and the Safe-details read.
     strays: Vec<String>,
+    /// Safe service requests per `METHOD path` (hex ids folded), to check
+    /// how many calls a flow spends.
+    calls: std::collections::BTreeMap<String, u32>,
+}
+
+/// `GET /queue/api/v1/multisig-transactions/0xab…` → `GET /queue/api/v1/multisig-transactions/{id}`.
+fn call_key(method: &Method, path: &str) -> String {
+    let folded: Vec<&str> = path
+        .split('/')
+        .map(|seg| if seg.starts_with("0x") { "{id}" } else { seg })
+        .collect();
+    format!("{method} {}", folded.join("/"))
 }
 
 type Shared = Arc<Mutex<Double>>;
@@ -112,8 +124,12 @@ async fn double(
         return rpc(&path, &bytes);
     }
     let mut d = shared.lock().unwrap();
+    if !path.starts_with("/_test/") {
+        *d.calls.entry(call_key(&method, &path)).or_default() += 1;
+    }
     if path == "/_test/log" {
         return axum::Json(serde_json::json!({
+            "calls": d.calls,
             "delegate_posts": d.delegate_posts,
             "proposals": d.proposals.iter().map(|(p, b, _)| serde_json::json!({"path": p, "body": b})).collect::<Vec<_>>(),
             "strays": d.strays,
@@ -431,6 +447,15 @@ async fn proposer_key_flow_probe() {
         }
     };
     let no_strays = |posted: &serde_json::Value| {
+        // Safe details are held, so one flow reads them at most once.
+        let details: u64 = posted["calls"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| k.starts_with("GET ") && k.ends_with("/api/v1/safes/{id}/"))
+            .map(|(_, n)| n.as_u64().unwrap())
+            .sum();
+        assert!(details <= 1, "{mode}: Safe details read {details} times: {}", posted["calls"]);
         assert_eq!(
             posted["strays"],
             serde_json::json!([]),

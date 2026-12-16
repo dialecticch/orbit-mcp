@@ -2028,7 +2028,11 @@ pub(crate) async fn observe_owner_outcome_kept(
                     keep_pointer(state, p);
                 }
                 return Ok(match kind {
-                    ExecutionEvent::Success => Observed::Executed(batch),
+                    ExecutionEvent::Success => {
+                        // It may have changed the owners or threshold.
+                        crate::onboard::service_reads::forget_safe_details(preimage.safe);
+                        Observed::Executed(batch)
+                    }
                     ExecutionEvent::Failure => Observed::Reverted(batch),
                 });
             }
@@ -2227,7 +2231,11 @@ pub(crate) async fn observe_owner_outcome_kept(
         },
     );
     Ok(match kind {
-        ExecutionEvent::Success => Observed::Executed(batch),
+        ExecutionEvent::Success => {
+            // It may have changed the owners or threshold.
+            crate::onboard::service_reads::forget_safe_details(preimage.safe);
+            Observed::Executed(batch)
+        }
         ExecutionEvent::Failure => Observed::Reverted(batch),
     })
 }

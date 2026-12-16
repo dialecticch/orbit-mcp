@@ -125,7 +125,7 @@ impl Transport {
         if let Some(early) = approvals_without_threshold(row.status, &row.body, p, digest) {
             return early;
         }
-        let threshold = match service_reads::get(&self.http, &details).await {
+        let threshold = match service_reads::get_safe_details(&self.http, &details).await {
             Ok(answer) if answer.status == 429 => {
                 return classify_approvals(answer.status, &answer.body, p, digest, None);
             }
@@ -138,7 +138,7 @@ impl Transport {
         let Some(url) = self.safe_details(chain_id, safe) else {
             return propose::SafeIndexing::Unasked("Unsupported Safe service".into());
         };
-        let read = service_reads::get(&self.http, &url).await;
+        let read = service_reads::get_safe_details(&self.http, &url).await;
         self.observe(&url, &read);
         match read {
             Ok(answer) => propose::classify_safe_lookup(answer.status, &answer.body),

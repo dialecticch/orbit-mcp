@@ -566,6 +566,8 @@ where
         );
         let nonce = reader.get_transaction_count(operator).pending().await.ok();
         let broadcast = await_broadcast(call.send().await).await;
+        // The handover changes the owners and threshold: no cached Safe details survive it.
+        super::service_reads::forget_safe_details(predicted);
         let exact = |c: &ChainSays| match c {
             ChainSays::OwnerSet { owners, threshold } => transfer::final_owner_set_is_exact(
                 owners,
