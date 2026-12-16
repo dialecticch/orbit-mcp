@@ -3601,6 +3601,10 @@ mod leverage_tests {
 #[path = "core_dex.rs"]
 pub(crate) mod dex;
 
+#[cfg(test)]
+#[path = "core_perp_isolated_limits_e2e_test.rs"]
+mod isolated_limits_e2e;
+
 #[cfg(all(test, feature = "write"))]
 #[path = "core_perp_test.rs"]
 mod integration_tests;
