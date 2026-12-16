@@ -465,12 +465,14 @@ async fn a_perp_increase_carries_the_pinned_account_or_why_it_could_not() {
                         } else if to.ends_with("0806") || to.ends_with("0807") {
                             1_000_000u64.abi_encode()
                         } else if to.ends_with("0813") {
+                            // Mode 7: the same position on isolated margin with $60 posted
+                            // to it (rawUsd = $60 - $100 entry).
                             Position {
                                 szi: 100,
                                 entryNtl: 100_000_000,
-                                isolatedRawUsd: 0,
+                                isolatedRawUsd: if mode == 7 { -40_000_000 } else { 0 },
                                 leverage: 5,
-                                isIsolated: false,
+                                isIsolated: mode == 7,
                             }
                             .abi_encode()
                         } else if to.ends_with("080f") {
@@ -515,7 +517,7 @@ async fn a_perp_increase_carries_the_pinned_account_or_why_it_could_not() {
                     "clearinghouseState" => (
                         axum::http::StatusCode::OK,
                         Json(
-                            json!({"assetPositions":[{"position":{"coin":"BTC","leverage":{"type":"cross","value":5}}}]}),
+                            json!({"assetPositions":[{"position":{"coin":"BTC","leverage":{"type":if mode == 7 {"isolated"} else {"cross"},"value":5}}}]}),
                         ),
                     ),
                     "perpDexs" if mode == 2 => {
@@ -668,6 +670,13 @@ async fn a_perp_increase_carries_the_pinned_account_or_why_it_could_not() {
         let why = exposure(false).await.unwrap().unwrap_err();
         assert_eq!(why.gap, gap, "mode {m}: {why:?}");
     }
+    // #158 F1: the same order on an isolated position with $60 posted to it. Its margin is what is
+    // posted plus what the order adds ($60 + $20), not the $40 its leverage implies; the account
+    // margin is the summary's, unchanged.
+    mode.store(7, Ordering::SeqCst);
+    let isolated = exposure(false).await.unwrap().unwrap();
+    assert_eq!(isolated.position_margin_after, U256::from(80_000_000u64));
+    assert_eq!(isolated.account_margin_after, U256::from(40_000_000u64));
 
     server.abort();
 }

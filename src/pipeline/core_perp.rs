@@ -848,6 +848,12 @@ fn market_split(
 /// A market this account never traded may read leverage 0. With no position there, its margin is
 /// counted at full notional (leverage 1, the upper bound) instead of refusing. Leverage 0 on a HELD
 /// position is still a contradiction and refuses.
+///
+/// `isolated_raw_usd` is the pinned position's `isolatedRawUsd` when the position is on isolated
+/// margin. Margin added to an isolated position stays posted to it, so its stake can exceed what
+/// its leverage setting implies: the position's margin is then at least the margin posted to it
+/// now (its isolated equity at the mark, `isolatedRawUsd + szi × mark`) plus the margin this order
+/// adds (#158).
 pub(crate) fn exposure_from(
     amounts: &crate::reads::hypercore_margin::MarginAmounts,
     position_now: U256,
@@ -855,6 +861,7 @@ pub(crate) fn exposure_from(
     other_markets_resting: U256,
     leverage: u32,
     szi: i64,
+    isolated_raw_usd: Option<i64>,
 ) -> std::result::Result<(U256, U256, U256), ExposureGap> {
     if amounts.account_value < 0 {
         return Err(ExposureGap::new(Gap::NegativeValue, "accountValue < 0"));
@@ -872,11 +879,39 @@ pub(crate) fn exposure_from(
         leverage,
     )
     .map_err(|why| ExposureGap::new(Gap::Unreadable, why))?;
+    let position = match isolated_raw_usd {
+        None => position,
+        Some(raw) => {
+            let unread = |why| ExposureGap::new(Gap::Unreadable, why);
+            let posted_now = isolated_posted(raw, szi, position_now)
+                .ok_or_else(|| unread("isolated margin arithmetic overflow"))?;
+            let lev = U256::from(leverage);
+            let added = ceil_div(market_gross_after - position_now, lev)
+                .map_err(|_| unread("margin arithmetic failed"))?;
+            let floor = posted_now
+                .checked_add(added)
+                .ok_or_else(|| unread("margin arithmetic overflow"))?;
+            position.max(floor)
+        }
+    };
     Ok((
         U256::from(amounts.account_value.unsigned_abs()),
         position,
         account,
     ))
+}
+
+/// The margin posted to an isolated position now: its isolated equity at the mark,
+/// `isolatedRawUsd + sign(szi) × notional`, in the same 6-decimal USD as the notional. Never below
+/// zero (a position under water has nothing left posted). `None` on overflow.
+fn isolated_posted(raw: i64, szi: i64, position_now: U256) -> Option<U256> {
+    let now = i128::try_from(position_now).ok()?;
+    let equity = match szi.signum() {
+        1 => i128::from(raw).checked_add(now)?,
+        -1 => i128::from(raw).checked_sub(now)?,
+        _ => i128::from(raw),
+    };
+    Some(U256::from(u128::try_from(equity.max(0)).ok()?))
 }
 
 /// The full HyperCore re-read that alone clears a HyperCore pause recorded without its fact: the
@@ -3231,6 +3266,7 @@ async fn gather_at(
                     other_resting,
                     position.leverage,
                     position.szi,
+                    position.isIsolated.then_some(position.isolatedRawUsd),
                 )?;
                 // The other declared dexes join the account: their value, and their posted margin
                 // plus resting orders at full notional.
@@ -4010,6 +4046,7 @@ mod r12_exposure {
             U256::ZERO,
             1,
             0,
+            None,
         )
         .unwrap_err();
         assert_eq!(negative.gap, Gap::NegativeValue);
@@ -4022,6 +4059,7 @@ mod r12_exposure {
             U256::ZERO,
             2,
             0,
+            None,
         )
         .unwrap();
         let (_, _, with_isolated) = exposure_from(
@@ -4031,6 +4069,7 @@ mod r12_exposure {
             U256::ZERO,
             2,
             0,
+            None,
         )
         .unwrap();
         assert_eq!(with_isolated, without + U256::from(4_000_000u64));
@@ -4042,6 +4081,7 @@ mod r12_exposure {
             U256::ZERO,
             0,
             7,
+            None,
         )
         .unwrap_err();
         assert_eq!(held.gap, Gap::Unreadable);
@@ -4052,6 +4092,7 @@ mod r12_exposure {
             U256::ZERO,
             2,
             0,
+            None,
         )
         .unwrap();
         assert_eq!(value, U256::from(1_000_000_000u64));
@@ -4151,6 +4192,54 @@ mod r12_exposure {
         assert!(settled(vec![deposit(p - 1)], Some(p - 1), p));
     }
 
+    /// #158 F1: margin added to an isolated position stays posted to it. Its margin is then at
+    /// least what is posted now (isolated equity at the mark) plus what the order adds, not only
+    /// the figure its leverage setting implies. Long and short read the same; a position under
+    /// water has nothing posted; a cross position is unchanged.
+    #[test]
+    fn an_isolated_position_counts_the_margin_posted_to_it() {
+        // $100 held at the mark, $10 more ordered, 5x: the leverage figure is $22.
+        let held = U256::from(100_000_000u64);
+        let after = U256::from(110_000_000u64);
+        let measure = |raw: Option<i64>, szi: i64| {
+            exposure_from(
+                &amounts(1_000_000_000, 60_000_000),
+                held,
+                after,
+                U256::ZERO,
+                5,
+                szi,
+                raw,
+            )
+            .unwrap()
+            .1
+        };
+        assert_eq!(measure(None, 100), U256::from(22_000_000u64));
+        // $60 posted on a long entered at $100: rawUsd = 60 - 100.
+        assert_eq!(measure(Some(-40_000_000), 100), U256::from(62_000_000u64));
+        // The same $60 on a short: rawUsd = 60 + 100.
+        assert_eq!(measure(Some(160_000_000), -100), U256::from(62_000_000u64));
+        // Posted no more than the leverage figure: the leverage figure stands.
+        assert_eq!(measure(Some(-85_000_000), 100), U256::from(22_000_000u64));
+        // Under water: nothing posted, the leverage figure stands.
+        assert_eq!(measure(Some(-150_000_000), 100), U256::from(22_000_000u64));
+        // The account margin is the summary's, isolated or not.
+        let account = |raw| {
+            exposure_from(
+                &amounts(1_000_000_000, 60_000_000),
+                held,
+                after,
+                U256::ZERO,
+                5,
+                100,
+                raw,
+            )
+            .unwrap()
+            .2
+        };
+        assert_eq!(account(Some(-40_000_000)), account(None));
+    }
+
     /// A market never traded may read leverage 0; with no position there its margin counts at full
     /// notional instead of refusing.
     #[test]
@@ -4162,6 +4251,7 @@ mod r12_exposure {
             U256::ZERO,
             0,
             0,
+            None,
         )
         .unwrap();
         assert_eq!(position, U256::from(30_000_000u64));
