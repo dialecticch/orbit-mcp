@@ -1038,7 +1038,7 @@ pub(crate) struct CancelOutcome {
 /// The scope's "just read" set is built here from a fresh book read, filtered to this market's
 /// resting reduce-only triggers, so the layer-2 check can refuse an oid a caller names wrongly
 /// (the owner's own resting limit order, another market's order).
-async fn cancel_rows<V: Venue>(
+pub(crate) async fn cancel_rows<V: Venue>(
     venue: &V,
     auth: &Authority<'_>,
     coin: &str,

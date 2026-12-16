@@ -8,8 +8,11 @@
 //!
 //! Placing goes through the protective path's three layers: a [`ProtectiveOrder`] whose side and
 //! size come from the position read in the same pass, the scope check before signing, and the
-//! exchange's reduce-only. Here it only ever ADDS a stop: it never cancels, replaces or loosens
-//! one. A stop on the profit side (a long's at or above its average entry, a short's at or below)
+//! exchange's reduce-only. The stop follows the live position's size: when the position grows
+//! (a later fill) or shrinks (a partial close), a stop of the new size is placed first and the
+//! old one cancelled only once the new one is read back; a replacement never loosens the
+//! trigger. A position gone to zero gets no cancel: the stop is left to the exchange's
+//! reduce-only, and the intent closes. A stop on the profit side (a long's at or above its average entry, a short's at or below)
 //! is refused, at the preview and again at placing. A trigger the price already passed is still
 //! placed: that is what a stop is for.
 //!
@@ -21,7 +24,7 @@
 //! No duplicates after a crash: the stop's client order id comes from the intent id, and every
 //! pass reads the open orders before placing. Success is the order read back, never an HTTP 200.
 use super::protective_orders::{
-    Authority, OpenRow, Refusal, Venue, dex_of_coin, registration, stop_slippage,
+    Authority, OpenRow, Refusal, Venue, cancel_rows, dex_of_coin, registration, stop_slippage,
 };
 use crate::hl_exchange::{
     PositionToGuard, ProtectiveAction, ProtectiveGrouping, ProtectiveOrder, WireDecimal,
@@ -121,21 +124,43 @@ pub(crate) struct Intent {
     pub entry_cloid: String,
     pub safe: Address,
     pub created_at_ms: u64,
-    /// Where it stands: `waiting` | `refused` | `stale`. Placed and dropped intents are removed.
+    /// Where it stands: `waiting` | `guarding` | `refused` | `stale`. A placed stop keeps its
+    /// intent in `guarding`, so later passes keep the stop equal to the live position; closed
+    /// positions and dropped entries remove the intent.
     #[serde(default = "waiting")]
     pub state: String,
     /// The last reason code, for the status and Needs you.
     #[serde(default)]
     pub reason: Option<String>,
+    /// How many times the stop was replaced by one of a new size: picks the client order id.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub generation: u32,
+    /// The order id of the stop on the book, once placed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_oid: Option<u64>,
 }
 
 fn waiting() -> String {
     "waiting".into()
 }
 
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
 /// The stop's client order id: from the intent id, so a pass after a crash finds the stop it sent.
+#[cfg(test)]
 pub(crate) fn stop_cloid(intent_id: &str) -> u128 {
-    let h = keccak256(format!("orbit-perp-stop:{intent_id}").as_bytes());
+    stop_cloid_gen(intent_id, 0)
+}
+
+/// The client order id of the stop of a given generation. Generation 0 is [`stop_cloid`].
+pub(crate) fn stop_cloid_gen(intent_id: &str, generation: u32) -> u128 {
+    let h = if generation == 0 {
+        keccak256(format!("orbit-perp-stop:{intent_id}").as_bytes())
+    } else {
+        keccak256(format!("orbit-perp-stop:{intent_id}:{generation}").as_bytes())
+    };
     u128::from_be_bytes(h.as_slice()[..16].try_into().expect("16 bytes"))
 }
 
@@ -224,6 +249,8 @@ pub(crate) fn confirm(
         created_at_ms: now_ms,
         state: waiting(),
         reason: None,
+        generation: 0,
+        stop_oid: None,
     };
     save_intent(state, &intent)?;
     let _ = std::fs::remove_file(pending);
@@ -270,6 +297,8 @@ pub(crate) fn intents(state: &Path, safe: Address) -> Vec<Intent> {
                     created_at_ms: 0,
                     state: "refused".into(),
                     reason: Some("intent_unreadable".into()),
+                    generation: 0,
+                    stop_oid: None,
                 })
         })
         .collect();
@@ -557,7 +586,11 @@ pub(crate) fn parse_position_with_entry(
 pub(crate) enum Step {
     /// The stop is on the book (placed now, or found from an earlier pass). `crossed`: the price
     /// was already past the trigger, so it fires at once.
-    Placed { oid: u64, crossed: bool },
+    Placed {
+        oid: u64,
+        crossed: bool,
+        generation: u32,
+    },
     /// Nothing to do yet; the intent stays. The reason code says why.
     Waiting(&'static str),
     /// The entry never filled (cancelled, rejected, or never arrived): nothing to place.
@@ -578,7 +611,8 @@ fn never_arrived(intent: &Intent, now_ms: u64) -> bool {
         > (super::perp_order::CORE_PROCESSING_DELAY_S as u64) * 1000
 }
 
-/// One pass for one intent: read the entry, read the position, and add the stop. Never cancels.
+/// One pass for one intent: read the entry, read the position, and add the stop or bring it to
+/// the position's size.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn pass_one<V: Venue + FillReads>(
     venue: &V,
@@ -622,18 +656,72 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
             Step::Dropped
         };
     }
-    // The stop already on the book from an earlier pass: found by its client order id.
-    let cloid = stop_cloid(&intent.intent_id);
+    // The stop already on the book from an earlier pass: found by its client order id. Each
+    // replacement of a new size gets the next generation's id, so a pass that stopped between
+    // placing the new stop and cancelling the old one finds both and finishes the swap.
+    let generation = intent.generation;
+    let current = stop_cloid_gen(&intent.intent_id, generation);
+    let next = stop_cloid_gen(&intent.intent_id, generation.saturating_add(1));
     let book = match venue.open_orders(dex_of_coin(&preview.coin)).await {
         Ok(b) => b,
         Err(_) => return Step::Waiting("busy"),
     };
-    if let Some(row) = ours(&book, cloid) {
+    if let Some(row) = ours(&book, next) {
+        let oid = row.oid;
+        if let Some(old) = ours(&book, current) {
+            let _ = cancel_rows(
+                venue,
+                auth,
+                &preview.coin,
+                preview.asset,
+                &[old.oid],
+                signer,
+                nonces,
+            )
+            .await;
+        }
         return Step::Placed {
-            oid: row.oid,
+            oid,
             crossed: false,
+            generation: generation.saturating_add(1),
         };
     }
+    let (cloid, place_generation, replaces) = match ours(&book, current) {
+        Some(row) => {
+            // A stop of the live size stays; any other size is replaced by one of the live
+            // size (larger after a later fill, smaller after a partial close).
+            let (signed, _) = match venue.position_with_entry(&preview.coin).await {
+                Ok(Some(p)) => p,
+                Ok(None) => return Step::Stale("no_position"),
+                Err(_) => return Step::Waiting("busy"),
+            };
+            let Ok(position) =
+                PositionToGuard::from_signed_size(preview.asset, &signed, preview.sz_decimals)
+            else {
+                return Step::Waiting("position_unreadable");
+            };
+            if position.is_long() != preview.entry_is_buy {
+                return Step::Stale("position_turned");
+            }
+            let same = WireDecimal::parse(&row.size).map(|s| s.value_cmp(position.size()))
+                == Ok(std::cmp::Ordering::Equal);
+            if same {
+                return Step::Placed {
+                    oid: row.oid,
+                    crossed: false,
+                    generation,
+                };
+            }
+            (
+                next,
+                generation.saturating_add(1),
+                Some((row.oid, row.trigger_px.clone())),
+            )
+        }
+        // A stop placed earlier and gone from the book filled or was cancelled: nothing to add.
+        None if intent.state == "guarding" => return Step::Dropped,
+        None => (current, generation, None),
+    };
     // Local gates: the owner's stop switch and the check for orders Orbit didn't send hold it;
     // the pause doesn't (it is a close).
     if let Err(r) = (auth.gates)() {
@@ -680,6 +768,21 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
     if !loss_side(&trigger, &entry_px, long) {
         return Step::Refused("profit_side");
     }
+    // A replacement never loosens: the stop it replaces keeps its trigger when that is the
+    // tighter one (a percentage of a new average entry can sit further away).
+    let trigger = match &replaces {
+        Some((_, Some(old)))
+            if old.value_cmp(&trigger)
+                == if long {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Less
+                } =>
+        {
+            old.clone()
+        }
+        _ => trigger,
+    };
     let slippage = stop_slippage(
         None,
         auth.owner_stop_slippage_bps
@@ -737,9 +840,25 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
         if let Ok(book) = venue.open_orders(dex_of_coin(&preview.coin)).await
             && let Some(row) = ours(&book, cloid)
         {
+            let oid = row.oid;
+            // The stop of the old size goes only once the new one is on the book; if the
+            // cancel doesn't land, the next pass finds both and cancels it again.
+            if let Some((old, _)) = &replaces {
+                let _ = cancel_rows(
+                    venue,
+                    auth,
+                    &preview.coin,
+                    preview.asset,
+                    &[*old],
+                    signer,
+                    nonces,
+                )
+                .await;
+            }
             return Step::Placed {
-                oid: row.oid,
+                oid,
                 crossed,
+                generation: place_generation,
             };
         }
     }
@@ -759,13 +878,36 @@ fn ours(book: &[OpenRow], cloid: u128) -> Option<&OpenRow> {
 /// the stop as unconfirmed, so a lost write never hides a stop that needs the user.
 pub(crate) fn settle(state: &Path, intent: &Intent, step: &Step) -> bool {
     let next = match step {
-        Step::Placed { .. } | Step::Dropped => {
+        Step::Dropped => {
+            close_intent(state, intent);
+            return true;
+        }
+        // The intent stays open while the stop is on the book, so a later fill or a partial
+        // close brings the stop to the position's size.
+        Step::Placed {
+            oid, generation, ..
+        } => {
+            let mut next = intent.clone();
+            next.state = "guarding".into();
+            next.reason = None;
+            next.stop_oid = Some(*oid);
+            next.generation = *generation;
+            if next == *intent {
+                return true;
+            }
+            next
+        }
+        // A guarded position that is gone or turned: the stop is left to the exchange's
+        // reduce-only, and the intent is done.
+        Step::Stale(_) | Step::Refused(_) if intent.state == "guarding" => {
             close_intent(state, intent);
             return true;
         }
         Step::Waiting(why) => {
             let mut next = intent.clone();
-            next.state = waiting();
+            if next.state != "guarding" {
+                next.state = waiting();
+            }
             next.reason = Some((*why).into());
             if next == *intent {
                 return true;
@@ -824,7 +966,7 @@ pub(crate) fn waiting_intents(
         .flat_map(|(m, c)| {
             intents(state, c.safe)
                 .into_iter()
-                .filter(|i| i.state == "waiting")
+                .filter(|i| i.state == "waiting" || i.state == "guarding")
                 .map(move |i| (m.clone(), i))
         })
         .collect()
@@ -875,7 +1017,7 @@ impl super::Service {
         loop {
             let open: Vec<Intent> = intents(&state, local.cfg.safe)
                 .into_iter()
-                .filter(|i| i.state == "waiting")
+                .filter(|i| i.state == "waiting" || i.state == "guarding")
                 .filter(|i| only.is_none_or(|o| o == i.intent_id))
                 .collect();
             if open.is_empty() {
@@ -897,12 +1039,18 @@ impl super::Service {
                 .await;
                 if let (Step::Placed { oid, .. }, Some(p)) = (&step, &preview) {
                     // Recorded for the monitor, so it is never taken for an order Orbit didn't send.
-                    let _ = super::protective_orders::registry_add(
-                        &self.placed_registry(local.cfg.safe),
-                        p.asset,
-                        &[*oid],
-                        crate::reads::hypercore::now(),
-                    );
+                    if intent.stop_oid != Some(*oid) {
+                        let _ = super::protective_orders::registry_add(
+                            &self.placed_registry(local.cfg.safe),
+                            p.asset,
+                            &[*oid],
+                            crate::reads::hypercore::now(),
+                        );
+                    }
+                }
+                if let (Step::Placed { oid, .. }, Some(p), false) =
+                    (&step, &preview, intent.state == "guarding")
+                {
                     self.record_protective(
                         &local.machine,
                         &local.cfg.chain,
@@ -1044,7 +1192,7 @@ impl super::Service {
 pub(crate) fn step_json(step: Option<&Step>, intent_id: &str) -> Value {
     use serde_json::json;
     match step {
-        Some(Step::Placed { oid, crossed }) => {
+        Some(Step::Placed { oid, crossed, .. }) => {
             json!({"state": "placed", "oid": oid, "triggered_at_once": crossed})
         }
         Some(Step::Dropped) => json!({"state": "entry_not_filled"}),

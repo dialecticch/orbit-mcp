@@ -3,7 +3,7 @@ use super::*;
 use crate::tools::perp_stops::{
     EntryStatus, Intent, Step, StopAsk, StopPreview, check_at_preview, checked_preview, confirm,
     forget_pending, intents, pass_one, percent_bps, save_pending, settle, stop_cloid,
-    trigger_from_percent,
+    stop_cloid_gen, trigger_from_percent,
 };
 use alloy::primitives::B256;
 
@@ -45,6 +45,8 @@ fn intent_for(p: &StopPreview) -> Intent {
         created_at_ms: p.created_at_ms,
         state: "waiting".into(),
         reason: None,
+        generation: 0,
+        stop_oid: None,
     }
 }
 
@@ -499,4 +501,145 @@ fn a_record_that_cannot_be_written_is_reported_not_dropped() {
     same.reason = Some("entry_resting".into());
     assert!(settle(b, &same, &Step::Waiting("entry_resting")));
     assert!(settle(b, &intent, &Step::Dropped));
+}
+
+/// The same pass, for an intent already guarding a stop.
+async fn run_guarding(venue: &Fake, p: &StopPreview, oid: u64, generation: u32) -> Step {
+    let mut i = intent_for(p);
+    i.state = "guarding".into();
+    i.stop_oid = Some(oid);
+    i.generation = generation;
+    let auth = authority(declared(Some(500)), &open_gates);
+    let (_d, nonces) = nonces();
+    pass_one(venue, &auth, &i, Some(p), &key(), &nonces).await
+}
+
+async fn placed_first(venue: &Fake, p: &StopPreview) -> u64 {
+    match run(venue, &open_gates, p).await {
+        Step::Placed {
+            oid, generation: 0, ..
+        } => oid,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// After a resize: one new order at `size` under the next client id, the old stop cancelled,
+/// and only the new stop left on the book.
+fn assert_resized(venue: &Fake, p: &StopPreview, old: u64, step: &Step, size: &str) {
+    let new = match step {
+        Step::Placed {
+            oid, generation: 1, ..
+        } => *oid,
+        other => panic!("{other:?}"),
+    };
+    assert_ne!(new, old);
+    let sent = venue.submitted();
+    assert_eq!(sent.len(), 3, "first stop, resized stop, cancel: {sent:?}");
+    let order = &sent[1]["action"]["orders"][0];
+    assert_eq!(order["s"], size, "the stop follows the position");
+    assert_eq!(order["r"], true);
+    assert_eq!(order["t"]["trigger"]["triggerPx"], "38");
+    assert_eq!(
+        order["c"],
+        crate::hl_exchange::cloid_text(stop_cloid_gen(&intent_for(p).intent_id, 1))
+    );
+    assert_eq!(sent[2]["action"]["type"], "cancel");
+    assert_eq!(sent[2]["action"]["cancels"][0]["o"], old);
+    let book = venue.book.lock().unwrap();
+    assert_eq!(book.len(), 1, "{book:?}");
+    assert_eq!(book[0].oid, new);
+    assert_eq!(book[0].size, size);
+}
+
+#[tokio::test]
+async fn a_fill_after_the_stop_grows_the_stop_to_the_position() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    let old = placed_first(&venue, &p).await;
+    *venue.positions.lock().unwrap() = vec![Ok(Some("4".into()))];
+    let step = run_guarding(&venue, &p, old, 0).await;
+    assert_resized(&venue, &p, old, &step, "4");
+}
+
+#[tokio::test]
+async fn a_position_that_shrinks_shrinks_its_stop() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    let old = placed_first(&venue, &p).await;
+    *venue.positions.lock().unwrap() = vec![Ok(Some("1".into()))];
+    let step = run_guarding(&venue, &p, old, 0).await;
+    assert_resized(&venue, &p, old, &step, "1");
+}
+
+#[tokio::test]
+async fn a_closed_position_closes_the_record_and_leaves_the_stop_to_the_exchange() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    let old = placed_first(&venue, &p).await;
+    *venue.positions.lock().unwrap() = vec![Ok(None)];
+    let step = run_guarding(&venue, &p, old, 0).await;
+    assert!(matches!(step, Step::Stale("no_position")), "{step:?}");
+    assert_eq!(venue.submitted().len(), 1, "nothing sent on close");
+
+    let dir = tempfile::tempdir().unwrap();
+    let waiting = intent_for(&p);
+    assert!(settle(
+        dir.path(),
+        &waiting,
+        &Step::Placed {
+            oid: old,
+            crossed: false,
+            generation: 0
+        }
+    ));
+    let stored = intents(dir.path(), safe());
+    assert_eq!(stored.len(), 1);
+    let guarding = stored[0].clone();
+    assert_eq!(guarding.state, "guarding");
+    assert_eq!(guarding.stop_oid, Some(old));
+    assert!(settle(dir.path(), &guarding, &step));
+    assert!(intents(dir.path(), safe()).is_empty(), "the record closes");
+}
+
+#[tokio::test]
+async fn an_unchanged_position_sends_nothing() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    let old = placed_first(&venue, &p).await;
+    let step = run_guarding(&venue, &p, old, 0).await;
+    assert!(
+        matches!(step, Step::Placed { oid, generation: 0, .. } if oid == old),
+        "{step:?}"
+    );
+    assert_eq!(venue.submitted().len(), 1);
+}
+
+#[tokio::test]
+async fn a_crash_mid_resize_finishes_by_cancelling_the_old_stop() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    let old = placed_first(&venue, &p).await;
+    *venue.positions.lock().unwrap() = vec![Ok(Some("4".into()))];
+    let new = match run_guarding(&venue, &p, old, 0).await {
+        Step::Placed {
+            oid, generation: 1, ..
+        } => oid,
+        other => panic!("{other:?}"),
+    };
+    // The record was not saved: the old stop comes back on the book, as if never cancelled.
+    let mut r = venue.book.lock().unwrap()[0].clone();
+    r.oid = old;
+    r.cloid = Some(crate::hl_exchange::cloid_text(stop_cloid_gen(
+        &intent_for(&p).intent_id,
+        0,
+    )));
+    venue.book.lock().unwrap().insert(0, r);
+    let step = run_guarding(&venue, &p, old, 0).await;
+    assert!(
+        matches!(step, Step::Placed { oid, generation: 1, .. } if oid == new),
+        "{step:?}"
+    );
+    let book = venue.book.lock().unwrap();
+    assert_eq!(book.len(), 1, "{book:?}");
+    assert_eq!(book[0].oid, new);
 }
