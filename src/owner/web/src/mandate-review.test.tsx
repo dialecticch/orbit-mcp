@@ -26,7 +26,7 @@ describe("readable mandate terms are required on both signing surfaces",()=>{
     for(const html of [normal,degraded(p)]){
       expect(html).toContain('role="alert"');
       expect(html).toContain("nothing safe to sign");
-      expect(html).not.toContain("Submit pasted signature");
+      expect(html).not.toContain("Approve with another wallet");
       expect(html).not.toContain("<summary>Exact message</summary>");
       expect(html).not.toContain("review the raw mandate below");
     }
@@ -37,7 +37,7 @@ describe("readable mandate terms are required on both signing surfaces",()=>{
     expect(signButton(normal)).not.toContain("disabled");
     for(const html of [normal,degraded(proposal)]){
       expect(html).toContain("$100");
-      expect(html).toContain("Submit pasted signature");
+      expect(html).toContain("Approve with another wallet");
       expect(html).not.toContain("<summary>Exact message</summary>");
       expect(html).not.toContain("Signing is disabled");
     }
