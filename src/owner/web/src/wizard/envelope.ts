@@ -374,10 +374,12 @@ export function preparationFailure(report: SetupReport): string | null {
   return report.corridor?.composed?.ok === false ? PREPARATION_COPY.instructions : null;
 }
 
+/** Orbit's code for bridge settings it couldn't check just now: temporary, so marked `retry` like a lost connection. */
+export const BRIDGE_LANES_UNVERIFIED = "bridge_lanes_unverified";
 /** Said once the page has tried a preparation that lost its connection a few times by itself. */
 export const PREPARATION_NETWORK = "Orbit couldn’t reach the network just now. Nothing was sent.";
 /** Preparation stopped only because the connection failed: while the setup was put together (Orbit marks that
- * untyped refusal `retry`), or while a step was checked, so the run waited (Orbit marks the run `retry`, no code).
+ * untyped refusal `retry`, and so the bridge settings it couldn't check yet), or while a step was checked, so the run waited (Orbit marks the run `retry`, no code).
  * Running it again is safe and may well work. Read from the report's fields, never its text.
  * A failed install, a download, or any typed cause is not this. */
 export function preparationRetryable(report: SetupReport): boolean {
@@ -385,7 +387,7 @@ export function preparationRetryable(report: SetupReport): boolean {
   if (failed === null) return report.retry === true && !report.stopped_code;
   if (failed !== PREPARATION_COPY.instructions) return false;
   const c = report.corridor?.composed;
-  return c?.ok === false && !c.code && c.retry === true;
+  return c?.ok === false && (!c.code || c.code === BRIDGE_LANES_UNVERIFIED) && c.retry === true;
 }
 
 /** The network the run needs does not answer, in the user's words. */

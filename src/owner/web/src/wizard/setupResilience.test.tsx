@@ -114,6 +114,10 @@ describe('preparation that lost its connection',()=>{
   expect(preparationRetryable(report({ok:false,error:'compose unavailable'}))).toBe(false);
   expect(preparationRetryable(report({ok:false,code:'mandate_required',retry:true}))).toBe(false);
   expect(preparationRetryable(report({ok:false,code:'package_source_unreachable',retry:true}))).toBe(false);
+  // Bridge settings Orbit couldn't check just now (#64): temporary, so run again; the permanent counterpart is not.
+  expect(preparationRetryable(report({ok:false,code:'bridge_lanes_unverified',retry:true}))).toBe(true);
+  expect(preparationRetryable(report({ok:false,code:'bridge_lanes_unverified'}))).toBe(false);
+  expect(preparationRetryable(report({ok:false,code:'bridge_lanes_not_covered'}))).toBe(false);
   expect(preparationRetryable(report({ok:false,retry:true},[{package_id:'p',ok:false}]))).toBe(false);
   // A run that waited because a step couldn't be read just now (Orbit marks the run retry, with no code).
   const waited=(extra:object)=>({corridor:{packages:[{skipped:true}],composed:{skipped:true}},...extra}) as unknown as SetupReport;
