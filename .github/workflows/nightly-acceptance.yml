@@ -542,7 +542,6 @@ jobs:
       ORBIT_E2E_BLOCK_BASE: ${{ vars.ORBIT_E2E_BLOCK_BASE }}
       ORBIT_E2E_BLOCK_MAINNET: ${{ vars.ORBIT_E2E_BLOCK_MAINNET }}
       ORBIT_E2E_BLOCK_HYPEREVM: ${{ vars.ORBIT_E2E_BLOCK_HYPEREVM }}
-      ORBIT_E2E_WORK_DIR: ${{ runner.temp }}/e2e
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 27 Nov 2026
@@ -613,7 +612,9 @@ jobs:
       - name: Leak gate self-test
         run: ./scripts/e2e-leak-gate-selftest.sh
       - name: Owner-page onboarding flows
+        # The runner context is not allowed in job env, so the work dir is set here.
         run: |
+          export ORBIT_E2E_WORK_DIR="$RUNNER_TEMP/e2e"
           mkdir -p "$ORBIT_E2E_WORK_DIR"
           ./scripts/e2e-onboarding.sh
       # This repository is public, so its artifacts are too. In CI the suite
