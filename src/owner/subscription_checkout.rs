@@ -296,11 +296,23 @@ fn package_snapshot(
         .get(BASIC_OPS)
         .filter(|h| h.parse::<B256>().is_ok())
         .ok_or("Signed subscription package content hash unavailable")?;
+    // Compare what the installed record's SIGNED bytes say, read by this
+    // Orbit, not the typed copy saved at install: that copy drops any field
+    // the Orbit of that day did not know, so after an upgrade it differs from
+    // an identical signed package and would ask for a needless reinstall.
+    // Older records without signed bytes keep the saved-copy compare.
+    let installed_manifest = match installed.pinned_trust(&ctx.settings.packages.trusted_curators) {
+        crate::packages::registry::InstallTrust::Pinned(m) => *m,
+        crate::packages::registry::InstallTrust::NeedsReverification => installed.manifest.clone(),
+        crate::packages::registry::InstallTrust::Untrusted(_) => {
+            return Err(INSTALLED_PACKAGE_STALE.into());
+        }
+    };
     if installed.package_id != manifest.package_id
         || installed.version != manifest.version
-        || installed.manifest.version != manifest.version
+        || installed_manifest.version != manifest.version
         || installed.content_hash.as_ref() != Some(content_hash)
-        || serde_json::to_value(&installed.manifest).ok() != serde_json::to_value(manifest).ok()
+        || serde_json::to_value(&installed_manifest).ok() != serde_json::to_value(manifest).ok()
     {
         return Err(INSTALLED_PACKAGE_STALE.into());
     }
@@ -1306,6 +1318,31 @@ mod tests {
         // A different current signed quote cannot reuse old explicit consent.
         f.quote.terms.amount_raw = "3000000".into();
         assert!(plan(&f, observation(&f)).is_err());
+    }
+    #[tokio::test]
+    async fn current_signed_install_is_not_stale_when_its_saved_copy_is_older() {
+        let t = temp();
+        let mut f = fixture(t.path(), true).await;
+        assert!(plan(&f, observation(&f)).is_ok());
+        // The typed copy saved at install lacks a field this Orbit reads from
+        // the same signed bytes (as after an upgrade).
+        f.package.manifest.subscription = Some(serde_json::json!({"saved_by":"older orbit"}));
+        // Without signed bytes, the saved copy is all there is: unchanged.
+        assert_eq!(
+            plan(&f, observation(&f)).unwrap_err().to_string(),
+            INSTALLED_PACKAGE_STALE
+        );
+        // With the signed bytes, they decide: identical package, no reinstall.
+        f.package.signed_manifest = Some(f.raw_manifest.to_string());
+        assert!(plan(&f, observation(&f)).is_ok());
+        // Stored bytes that no longer verify against the pin are stale.
+        let mut tampered = f.raw_manifest.clone();
+        tampered["metadata"]["tier"] = serde_json::json!("pro");
+        f.package.signed_manifest = Some(tampered.to_string());
+        assert_eq!(
+            plan(&f, observation(&f)).unwrap_err().to_string(),
+            INSTALLED_PACKAGE_STALE
+        );
     }
     #[tokio::test]
     async fn package_version_hash_pin_and_governance_are_not_inferred() {
