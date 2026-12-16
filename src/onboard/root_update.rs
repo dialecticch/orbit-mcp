@@ -48,7 +48,14 @@ pub enum Mandate {
 /// `requires_mandate`: the selection needs a mandate. On an update the owner
 /// signs it in the same sitting; the text names only the calls that work
 /// from `mandate`.
-pub fn compose_next(installing: bool, requires_mandate: bool, mandate: Mandate) -> String {
+/// `queue`: the update reaches the owner through their Safe app queue
+/// (see [`update_goes_to_queue`]); otherwise this Safe takes it as a file.
+pub fn compose_next(
+    installing: bool,
+    requires_mandate: bool,
+    mandate: Mandate,
+    queue: bool,
+) -> String {
     if installing {
         return if requires_mandate {
             "Root composed. Now `propose_global_mandate` (the owner reviews and signs it), then \
@@ -72,14 +79,46 @@ pub fn compose_next(installing: bool, requires_mandate: bool, mandate: Mandate) 
              sitting as this batch; nothing it governs runs until both are signed. "
         }
     };
+    let handoff = if queue {
+        "Send the owner THIS batch the same way as other owner steps: propose_reviewed_batch \
+         with reviewed_batch.safe_tx_hash. It puts the change in their Safe app queue, or, when \
+         Orbit is not yet approved to send changes, returns the one-time /sign# approval link: \
+         relay that link as given. tx_builder_json is a fallback only: hand it over only if \
+         that answer offers the file (export_allowed)."
+    } else {
+        "Hand the owner THIS batch: this Safe takes its changes as a file, so attach \
+         tx_builder_json for them to import in the Safe app."
+    };
     format!(
-        "Permission update composed and reviewed (reviewed_batch). {mandate}Hand the owner THIS \
-         batch: under owner export, attach tx_builder_json for them to import in the Safe app; \
-         otherwise propose_reviewed_batch with reviewed_batch.safe_tx_hash. Do not run \
-         generate_onboarding_batch or run_quick_setup for it: they are for a first setup, and \
-         executing another batch first makes this one stale. When the owner says it is \
+        "Permission update composed and reviewed (reviewed_batch). {mandate}{handoff} Do not \
+         run generate_onboarding_batch or run_quick_setup for it: they are for a first setup, \
+         and executing another batch first makes this one stale. When the owner says it is \
          executed, finalize_root_update, then verify_setup."
     )
+}
+
+/// Whether compose_root's permission update goes to the owner's Safe app queue:
+/// the chain has a Safe transaction service and the setup plan does not hand
+/// owner changes over as a file.
+pub fn update_goes_to_queue(chain_has_tx_service: bool, owner_export: bool) -> bool {
+    chain_has_tx_service && !owner_export
+}
+
+/// `compose_root.mandate_note` for a permission update (not a first setup).
+pub fn update_mandate_note(queue: bool) -> &'static str {
+    if queue {
+        "SEND this reviewed batch with propose_reviewed_batch (reviewed_batch.safe_tx_hash): the \
+         OWNER approves setAllowedInstrRoot in their Safe app, after the one-time /sign# \
+         approval if that answer returns one; the file is only for when that answer offers it. \
+         After execution call finalize_root_update to verify and activate the exact reviewed \
+         rootfile, then verify_setup must go green (root_matches) — the composed package \
+         positions become GOVERNED"
+    } else {
+        "ATTACH the tx_builder_json for the OWNER to sign setAllowedInstrRoot; after \
+         execution call finalize_root_update to verify and activate the exact reviewed \
+         rootfile, then verify_setup must go green (root_matches) — the composed package \
+         positions become GOVERNED"
+    }
 }
 
 /// `generate_onboarding_batch.next` on a Safe that already has permissions
@@ -358,7 +397,7 @@ mod tests {
             (true, Mandate::Proposed),
             (true, Mandate::Missing),
         ] {
-            let compose = compose_next(false, requires, mandate);
+            let compose = compose_next(false, requires, mandate, true);
             let hops: [(&str, String); 3] = [
                 ("install_package", AFTER_INSTALL.to_string()),
                 ("compose_root", compose.clone()),
@@ -390,7 +429,7 @@ mod tests {
                 ]
             );
             // Between compose_root and finalize_root_update the owner
-            // approves THAT batch: owner export or propose_reviewed_batch.
+            // approves THAT batch through propose_reviewed_batch (queue or /sign#).
             let named = steps(&compose);
             let at = |t: &str| named.iter().position(|n| *n == t);
             let finalize = at("finalize_root_update").unwrap();
@@ -398,7 +437,7 @@ mod tests {
                 named[..finalize].contains(&"propose_reviewed_batch"),
                 "{compose}"
             );
-            assert!(compose.contains("owner export"), "{compose}");
+            assert!(compose.contains("/sign#"), "{compose}");
             // A mandate step only when one is needed and not active; a proposal is made before
             // anything is presented.
             let signs = requires && mandate != Mandate::Active;
@@ -643,8 +682,43 @@ mod tests {
     /// The first-setup path carries the root in the onboarding batch.
     #[test]
     fn a_first_setup_still_rides_the_onboarding_batch() {
-        assert!(compose_next(true, false, Mandate::Missing).contains("generate_onboarding_batch"));
-        assert!(compose_next(true, true, Mandate::Missing).contains("propose_global_mandate"));
+        assert!(
+            compose_next(true, false, Mandate::Missing, true).contains("generate_onboarding_batch")
+        );
+        assert!(
+            compose_next(true, true, Mandate::Missing, true).contains("propose_global_mandate")
+        );
+    }
+
+    /// A permission update on a chain with a Safe queue goes the way other owner steps go:
+    /// propose_reviewed_batch (queue, or the one-time /sign# approval link), the file only
+    /// as that answer's fallback. A Safe that takes its changes as a file keeps the file.
+    #[test]
+    fn a_permission_update_goes_to_the_queue_not_the_file() {
+        assert!(update_goes_to_queue(true, false));
+        assert!(!update_goes_to_queue(true, true));
+        assert!(!update_goes_to_queue(false, false));
+        for (requires, mandate) in [
+            (false, Mandate::Missing),
+            (true, Mandate::Proposed),
+            (true, Mandate::Missing),
+        ] {
+            let queued = compose_next(false, requires, mandate, true);
+            assert!(queued.contains("propose_reviewed_batch"), "{queued}");
+            assert!(queued.contains("/sign#"), "{queued}");
+            assert!(queued.contains("fallback only"), "{queued}");
+            assert!(!queued.contains("attach tx_builder_json"), "{queued}");
+            let file = compose_next(false, requires, mandate, false);
+            assert!(file.contains("attach tx_builder_json"), "{file}");
+            assert!(!file.contains("propose_reviewed_batch"), "{file}");
+        }
+        let note = update_mandate_note(true);
+        assert!(
+            note.starts_with("SEND") && note.contains("propose_reviewed_batch"),
+            "{note}"
+        );
+        assert!(note.contains("finalize_root_update"), "{note}");
+        assert!(update_mandate_note(false).starts_with("ATTACH"));
     }
 
     /// Only a Safe that is provably not set up (no rootfile, no record, no local root) leaves

@@ -3540,6 +3540,20 @@ impl Service {
         };
         #[cfg(not(feature = "write"))]
         let mandate_state = crate::onboard::root_update::Mandate::Active;
+        // Where the owner's approval of a permission update goes: the Safe app queue
+        // (propose_reviewed_batch, which also hands out the one-time approval link when
+        // Orbit is not approved to send changes yet), or the file when this Safe takes
+        // its changes as a file.
+        let queue = crate::onboard::root_update::update_goes_to_queue(
+            crate::kit_chain::tx_service_slug(chain_id).is_some(),
+            crate::onboard::setup_plan::resolve(&state_dir, &cfg.chain)
+                .ok()
+                .flatten()
+                .is_some_and(|p| {
+                    p.proposal_transport
+                        == crate::onboard::setup_plan::ProposalTransport::OwnerExport
+                }),
+        );
         let (tx_builder_json, next_note) = if installing {
             (
                 serde_json::json!(null),
@@ -3553,11 +3567,7 @@ impl Service {
         } else {
             (
                 serde_json::json!(batch),
-                "ATTACH the tx_builder_json for the OWNER to sign setAllowedInstrRoot; after \
-                 execution call finalize_root_update to verify and activate the exact reviewed \
-                 rootfile, then verify_setup must go green (root_matches) — the composed package positions \
-                 become GOVERNED"
-                    .to_string(),
+                crate::onboard::root_update::update_mandate_note(queue).to_string(),
             )
         };
         // Which ops came from the makinaX-only family. Computed
@@ -3690,7 +3700,7 @@ impl Service {
                 "settings_review": self.settings_review_for(&machine, &reviewed_batch, settings_snapshot.as_ref()),
                 // An update to a Safe that already has permissions goes through THIS reviewed
                 // batch and finalize_root_update, never the first-setup path.
-                "next": super::settings_review::next_with_relay(crate::onboard::root_update::compose_next(installing, requires_mandate, mandate_state), settings_snapshot.as_ref()),
+                "next": super::settings_review::next_with_relay(crate::onboard::root_update::compose_next(installing, requires_mandate, mandate_state, queue), settings_snapshot.as_ref()),
                 "mandate_note": next_note,
             }),
             &machine,
