@@ -7,6 +7,9 @@ import {useEffect,useRef,useState} from 'react';
 import {formatEther} from 'viem';
 import {BASE_GAS_TOP_UP_CONFIRM,TOKEN,consoleCall,refusalData,type AddNetworkGasCheck,type BaseGasTopUpStatus,type SetupApprovalQuestion} from '../api';
 import {chainName} from '../console/ChainIcon';
+
+/** The network whose agent wallet pays add-network fees: every gas route and the gas check start on Base. */
+const FEE_NETWORK=chainName('base');
 import {hasSpends,noRetryStep,postApproval,type FundingPlan} from './FundingPlanCard';
 import {SetupApprovalOne,askSetupApprovalQuestion,usableQuestion} from './SetupApprovalOne';
 import {SWAP_FEE_LINE,markSwapFeeSaid} from './Signing';
@@ -77,7 +80,7 @@ export function AddNetworkPlan({chain,sourceAddress,onContinue}:{chain:string;so
   <div className="wz-actions"><button className="wz-primary" disabled>{`Add ${name}`}</button></div>
  </div>;
  if(read.kind==='short')return <div className="setup-add-plan" data-add-plan="short">
-  <p className="wz-small">{read.why??'Your agent’s Base wallet is short on network fees for this. Choose where they come from.'}</p>
+  <p className="wz-small">{read.why??`Your agent’s wallet on ${FEE_NETWORK} is short on network fees for this. Choose where they come from.`}</p>
   {/* This click is the owner's go-ahead, so it says what follows. */}
   <p className="wz-small wz-muted">{`Orbit starts adding ${name} as soon as they arrive.`}</p>
   {read.orbitWallet
@@ -90,7 +93,7 @@ export function AddNetworkPlan({chain,sourceAddress,onContinue}:{chain:string;so
  </div>;
  return <div className="setup-add-plan" data-add-plan={pays?'pays':'none'}>
   <ul className="wz-list setup-add-summary">
-   {pays&&<li>Your agent’s Base wallet pays the setup fees.</li>}
+   {pays&&<li>{`Your agent’s wallet on ${FEE_NETWORK} pays the setup fees.`}</li>}
    {shown.flatMap(n=>[...n.lines.map(l=><li key={`${n.chain}:${l.id}`}>{l.words}</li>),...(n.reserve?[<li key={`${n.chain}:reserve`}>{n.reserve}</li>]:[])])}
    {pays&&plan!.note&&<li>{plan!.note}</li>}
    <li>{pays&&plan!.status==='awaiting_approval'?'Add approves these fees now. You approve the setup with your wallet at the end.':'You approve it once with your wallet at the end.'}</li>
@@ -165,7 +168,7 @@ function GasFromOrbitWallet({chain,name,onGo,onGoAhead}:{chain:string;name:strin
  const other=<button className={gas.kind==='ready'?'wz-ghost':'wz-primary'} onClick={onGo}>Send them from another wallet</button>;
  const said=line&&<p className="wz-small" role="status">{line}</p>;
  if(gas.kind==='reading')return <div className="wz-actions">{other}</div>;
- if(gas.kind==='enough')return <><p className="wz-small" role="status">{gas.words||'Your agent’s Base wallet has enough now.'}</p><div className="wz-actions"><button className="wz-primary" onClick={onGo}>{`Add ${name}`}</button></div></>;
+ if(gas.kind==='enough')return <><p className="wz-small" role="status">{gas.words||`Your agent’s wallet on ${FEE_NETWORK} has enough now.`}</p><div className="wz-actions"><button className="wz-primary" onClick={onGo}>{`Add ${name}`}</button></div></>;
  if(gas.kind==='cannot')return <>{said??(gas.words&&<p className="wz-small" role="status">{gas.words}</p>)}<div className="wz-actions">{other}</div></>;
  if(gas.kind==='sending'){
   const st=gas.status;

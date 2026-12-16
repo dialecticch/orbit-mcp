@@ -641,3 +641,33 @@
 }
 @media (prefers-reduced-motion: reduce) { .wrap:has(> [data-degraded-sign]) button.primary { transition: none; } }
 @media (forced-colors: active) { .wrap:has(> [data-degraded-sign]) button.primary { border: 1px solid ButtonText; } }
+
+/* Sign page (SignCeremony outside the Changes tray; the owner sign dialog already has it): the same quiet look as the rest of the
+   portal. Centred column, calm surface card, pill buttons, soft outcome boxes; light and dark come from the v15 tokens.
+   Layout only: no words or markup change. The Changes tray keeps its own flat treatment (pages-changes.css). */
+.v15 [data-sign-screen]:not(.v-tray [data-sign-screen]) {
+  max-width: 560px; margin: 0 auto; padding: 20px 24px; border: 1px solid var(--v-line); border-radius: var(--v-radius);
+  background: var(--v-surface); color: var(--v-text); box-shadow: none; overflow-wrap: anywhere;
+}
+.v15 [data-sign-screen]:not(.v-tray [data-sign-screen]) > h2.wz-h { margin: 0 0 8px; font-size: 20px; font-weight: 500; }
+.v15 [data-sign-screen] .wz-lede { color: var(--v-text); }
+.v15 [data-sign-screen] .wz-small, .v15 [data-sign-screen] .guard { color: var(--v-text-2); }
+.v15 [data-sign-screen] .sign-area { margin-top: 16px; }
+.v15 [data-sign-screen] .connect-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.v15 [data-sign-screen] button { border-radius: var(--v-pill); font-family: inherit; font-weight: 500; }
+.v15 [data-sign-screen] button.primary { min-height: 40px; padding: 0 20px; border: 0; background: var(--v-primary-bg); color: var(--v-primary-fg); }
+.v15 [data-sign-screen] button.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--v-primary-bg) 86%, transparent); }
+.v15 [data-sign-screen] button:disabled { opacity: .5; }
+.v15 [data-sign-screen] :focus-visible { outline: 2px solid var(--v-focus); outline-offset: 2px; }
+.v15 [data-sign-screen] .wz-trouble { margin: 16px 0; padding: 16px 20px; border: 1px solid var(--v-line); border-radius: var(--v-radius-s); background: var(--v-sunken); }
+.v15 [data-sign-screen] .outcome { margin-top: 16px; padding: 16px 20px; border: 0; border-radius: var(--v-radius-s); background: var(--v-sunken); }
+.v15 [data-sign-screen] .outcome.bad { background: var(--v-red-soft); }
+.v15 [data-sign-screen] .outcome.bad .wz-h { color: var(--v-red-text); }
+.v15 [data-sign-screen] details.wz-details { margin-top: 16px; }
+.v15 [data-sign-screen] details.wz-details > summary { cursor: pointer; font-size: 13px; color: var(--v-text-2); }
+.v15 [data-sign-screen] input { min-height: 44px; padding: 10px 12px; border: 1px solid var(--v-line); border-radius: var(--v-radius-s); background: var(--v-surface); color: var(--v-text); }
+@media (max-width: 760px) {
+  .v15 [data-sign-screen]:not(.v-tray [data-sign-screen]) { padding: 16px; }
+  .v15 [data-sign-screen] button.primary { width: 100%; min-height: 44px; }
+}
+@media (forced-colors: active) { .v15 [data-sign-screen] button.primary { border: 1px solid ButtonText; } }

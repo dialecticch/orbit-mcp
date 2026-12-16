@@ -109,16 +109,25 @@ export function SetupProgress({state, phaseOverride}:{state:WizardState; phaseOv
 /** Choosing packages and limits is part of Approve. */
 export const SETUP_PHASES = ["Start", "Fund", "Create", "Approve", "Protect"] as const;
 
+/** Adding a network names its third phase "Add": the wallet on the new network is added to the Orbit, not created
+ * from nothing. Only the shown word changes; the phase keys stay the first-setup ones. */
+export const ADD_NETWORK_PHASES = ["Start", "Fund", "Add", "Approve", "Protect"] as const;
+
+/** Set by the add-network journey so every step bar inside it shows the add-network words. */
+export const AddNetworkPhases = createContext(false);
+
 /** The milestone stepper shown in the setup top bar. The current phase is the one the rail already names; earlier ones
  * read as passed. A finished setup marks every phase passed; any other phase word (such as "Checking setup") marks none
  * and is kept as its own quiet line. */
-export function PhaseSteps({phase: given}:{phase: string}) {
+export function PhaseSteps({phase: given, addNetwork}:{phase: string; addNetwork?: boolean}) {
+  const inAddNetwork = useContext(AddNetworkPhases);
+  const labels: readonly string[] = (addNetwork ?? inAddNetwork) ? ADD_NETWORK_PHASES : SETUP_PHASES;
   const phase = given === "Packages" ? "Approve" : given;
   const complete = phase === "Setup complete";
   const at = complete ? SETUP_PHASES.length : (SETUP_PHASES as readonly string[]).indexOf(phase);
   return <aside className="wz-progress" aria-label="Setup phase" data-phase-at={at < 0 ? "none" : complete ? "complete" : SETUP_PHASES[at]}>
     <ol className="wz-phases">
-      {SETUP_PHASES.map((p, i) => <li key={p} data-phase={at >= 0 && i < at ? "done" : i === at ? "now" : "todo"} aria-current={i === at ? "step" : undefined}>{p}</li>)}
+      {SETUP_PHASES.map((p, i) => <li key={p} data-phase={at >= 0 && i < at ? "done" : i === at ? "now" : "todo"} aria-current={i === at ? "step" : undefined}>{labels[i]}</li>)}
     </ol>
     {(at < 0 || complete) && <span className="wz-milestone sr-only">{phase}</span>}
   </aside>;
