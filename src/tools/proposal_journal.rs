@@ -125,6 +125,11 @@ impl Transport {
         if let Some(early) = approvals_without_threshold(row.status, &row.body, p, digest) {
             return early;
         }
+        // Executed (this exact transaction, checked above): an owner or threshold
+        // change in it must not show against held details, so read them again.
+        if row_executed(&row.body) {
+            service_reads::forget_safe_details(p.safe);
+        }
         let threshold = match service_reads::get_safe_details(&self.http, &details).await {
             Ok(answer) if answer.status == 429 => {
                 return classify_approvals(answer.status, &answer.body, p, digest, None);
@@ -410,6 +415,15 @@ pub(crate) fn safe_threshold(status: u16, body: &str) -> Option<u64> {
     }
     let v = serde_json::from_str::<Value>(body).ok()?;
     number(v.get("threshold")).and_then(|n| u64::try_from(n).ok())
+}
+
+/// The Queue Service row names its executed transaction in `txHash` (there is no
+/// `isExecuted`).
+fn row_executed(body: &str) -> bool {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("txHash").cloned())
+        .is_some_and(|h| !h.is_null())
 }
 
 /// What the row alone already decides, before the threshold is read.
@@ -850,6 +864,14 @@ mod tests {
             );
         }
         assert_eq!(classify_queue(200, "not json", 4, ours), Queue::Unknown);
+    }
+
+    #[test]
+    fn an_executed_row_is_recognised_by_its_tx_hash_only() {
+        assert!(row_executed(r#"{"txHash": "0x01"}"#));
+        assert!(!row_executed(r#"{"txHash": null, "isExecuted": true}"#));
+        assert!(!row_executed(r#"{"isExecuted": true}"#));
+        assert!(!row_executed("not json"));
     }
 
     /// The Queue Service's executed marker is `txHash`, never `isExecuted`: a
