@@ -13,7 +13,7 @@ as "nothing changed".
 ## 0.1.17-rc.1 (2026-12-16)
 
 - Tool answers are short by default, with details on request. A queued action says when it runs and what to check afterwards.
-- A missing, stale or expired simulation receipt is recorded on the operation as information, not as something that needs a person. Attempts that never reached the chain leave the incomplete-operations list.
+- A missing, stale or expired simulation receipt is recorded on the operation as information, not as something the owner has to handle. Attempts that never reached the chain leave the incomplete-operations list.
 - Once every Safe has finished its first setup, `tools/list` is shorter. `open_tools` lists a group again, and a hidden tool still works when called by name.
 - For agents: `what_changed` reports what changed since the last check.
 - Stops can now be placed while paused. A stop-loss or take-profit only closes a position, like a close, so a pause no longer holds it back. The owner's Hyperliquid stop switch and the check for orders Orbit didn't send still do, and a pause still holds back Orbit's own cancels.
