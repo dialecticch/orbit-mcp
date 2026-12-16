@@ -19,6 +19,7 @@ import {countsHyperliquid} from './HomePage';
 import './ui/pages-overview.css';
 import './ui/overview.css';
 
+import {Glyph} from '../components/Glyph';
 /** A quiet amber line with Try again. */
 function Warn({children,onRetry}:{children:ReactNode;onRetry?:()=>void}) {
  return <p className="v-ov-warn" role="status"><span><i className="v-mark" aria-hidden="true"/>{children}</span>{onRetry&&<button type="button" className="v-link" onClick={onRetry}>Try again</button>}</p>;
@@ -92,7 +93,7 @@ export function PortfolioSummaryView({summary:s,sub,doc,asOf,old,stale=[],busy,o
   <section className="v-card v-pf-worth" aria-labelledby="v-tv">
    <div className="v-pf-worth-top"><div>
     <h2 id="v-tv" className="v-ov-label">Total value</h2>
-    <div className={old?'v-ov-big old':'v-ov-big'} data-total>{s.total===null?<span aria-label="Not available">–</span>:`${approx?'≈ ':''}${money(s.total,'USD')}`}</div>
+    <div className={old?'v-ov-big old':'v-ov-big'} data-total>{s.total===null?<span aria-label="Not available">–</span>:<>{approx&&<><Glyph c="≈"/>{' '}</>}{money(s.total,'USD')}</>}</div>
     {note}
     {s.owe!==null&&s.owe>0n&&s.own!==null&&<p className="v-ov-since">You own {money(s.own,'USD')} and owe <span className="v-neg">{money(s.owe,'USD')}</span>.</p>}
    </div>

@@ -4,6 +4,7 @@ import { parseDiff, DIFF_UNREADABLE, type Diff } from "../mandate";
 import type { Proposal } from "../api";
 import { Trouble } from "../wizard/Trouble";
 
+import {Glyph} from './Glyph';
 /** A signing message binds a hash; it cannot replace readable approval terms. */
 export function mandateReviewError(proposal: Proposal): string | null {
   return (proposal.scope_matches===false?"Proposal scope changed. Refresh the mandate before signing.":null) || proposal.rows_error || (Array.isArray(proposal.rows) && proposal.rows.length > 0
@@ -114,7 +115,7 @@ export function MandateView({ proposal }: { proposal: Proposal }) {
                 <td className="k">{fieldName(c.field)}</td>
                 {/* The left side is what was signed; the right side is what this proposal asks for. Plain rows; the
                     header says it awaits the signature, and a first mandate shows values only. */}
-                <td className="v">{first ? fieldValue(c.field, c.to) : <>{fieldValue(c.field, c.from)} → {fieldValue(c.field, c.to)} <span className={`pill ${c.loosening ? "loosen" : c.tightening ? "tighten" : ""}`}>{c.loosening ? "loosens" : c.tightening ? "tightens" : "changes"}</span></>}</td>
+                <td className="v">{first ? fieldValue(c.field, c.to) : <>{fieldValue(c.field, c.from)} <Glyph c="→"/> {fieldValue(c.field, c.to)} <span className={`pill ${c.loosening ? "loosen" : c.tightening ? "tighten" : ""}`}>{c.loosening ? "loosens" : c.tightening ? "tightens" : "changes"}</span></>}</td>
               </tr>
             ))}
           </tbody>

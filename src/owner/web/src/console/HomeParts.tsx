@@ -1,6 +1,7 @@
 // The small building blocks Home and Agent share.
 import type {ReactNode} from 'react';
 
+import {Glyph} from '../components/Glyph';
 export function SummaryCard({label,onOpen,children,tone}:{label:string;onOpen?:()=>void;children:ReactNode;tone?:'alert'}) {
  const body=<><span className="op-card-label">{label}</span>{children}</>;
  return onOpen
@@ -10,7 +11,7 @@ export function SummaryCard({label,onOpen,children,tone}:{label:string;onOpen?:(
 
 export function HomeSection({title,seeAll,seeAllLabel='See all',children,id}:{title:string;seeAll?:()=>void;seeAllLabel?:string;children:ReactNode;id:string}) {
  return <section className="op-home-section" aria-labelledby={`op-home-${id}`} data-home-section={id}>
-  <div className="op-home-section-head"><h2 id={`op-home-${id}`}>{title}</h2>{seeAll&&<button type="button" className="op-link" onClick={seeAll}>{seeAllLabel}{seeAllLabel==='See all'&&<span aria-hidden="true"> →</span>}</button>}</div>
+  <div className="op-home-section-head"><h2 id={`op-home-${id}`}>{title}</h2>{seeAll&&<button type="button" className="op-link" onClick={seeAll}>{seeAllLabel}{seeAllLabel==='See all'&&<span aria-hidden="true"> <Glyph c="→"/></span>}</button>}</div>
   {children}
  </section>;
 }

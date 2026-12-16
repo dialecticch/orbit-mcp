@@ -235,10 +235,10 @@ describe('Portfolio',()=>{
   expect(s.missing).toEqual([{short:'Ethereum',label:'Ethereum wallet'}]);
   const page=renderToStaticMarkup(<PortfolioSummaryView summary={s} sub="x"/>);
   expect(page).toContain('Your Ethereum wallet couldn’t be read just now, so it’s left out of the total.');
-  expect(page).toContain('≈ $77.24');
+  expect(page).toContain('<span class="drawn-glyph" data-glyph="approx">≈</span> $77.24');
   const home=renderToStaticMarkup(<HomeView {...props({portfolio:{value:s,failed:false,retry:vi.fn()}})}/>);
   expect(home).toContain('Your Ethereum wallet couldn’t be read just now, so it’s left out of the total.');
-  expect(home).toContain('≈ $77.24');
+  expect(home).toContain('<span class="drawn-glyph" data-glyph="approx">≈</span> $77.24');
   expect(home).not.toContain('Some of your wallets');expect(page).not.toContain('Some of your wallets');
   // The owner's own name for a Safe, and an unreadable Hyperliquid account, are named too.
   expect(portfolioSummary(d,[{name:'eth-safe',display_name:'Savings',chain:'mainnet'}]).missing).toEqual([{short:'Savings',label:'Savings wallet'}]);

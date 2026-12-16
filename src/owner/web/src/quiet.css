@@ -239,6 +239,17 @@
 .drawn-mark {display:inline-block;vertical-align:-1px;margin-left:4px;}
 @media (forced-colors:active){.wz-dot[data-mark]::before, .op-setup-n[data-mark]::before, .op-mark[data-mark]::before, .drawn-mark[data-mark]::before, .quiet-setup [data-state="done"] > .wz-sign-tick::before, .setup-ready-ticks li::after {background:CanvasText;}}
 
+/* Arrows and the approximate sign are drawn too: the shipped fonts have no U+2192, U+2197, U+2191, U+2193 or U+2248.
+   The character stays in the element (pushed out of view), so copy, search and screen readers keep it. */
+:root {--drawn-right:url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22black%22%20stroke-width%3D%222.4%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20d%3D%22M5%2012h14M13%206l6%206-6%206%22%2F%3E%3C%2Fsvg%3E");--drawn-up-right:url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22black%22%20stroke-width%3D%222.4%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20d%3D%22M7%2017L17%207M8%207h9v9%22%2F%3E%3C%2Fsvg%3E");--drawn-up:url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22black%22%20stroke-width%3D%222.4%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20d%3D%22M12%2019V5M6%2011l6-6%206%206%22%2F%3E%3C%2Fsvg%3E");--drawn-down:url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22black%22%20stroke-width%3D%222.4%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20d%3D%22M12%205v14M6%2013l6%206%206-6%22%2F%3E%3C%2Fsvg%3E");--drawn-approx:url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22black%22%20stroke-width%3D%222.4%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20d%3D%22M5%209.5c2.3-2%204.7-2%207%200s4.7%202%207%200M5%2015.5c2.3-2%204.7-2%207%200s4.7%202%207%200%22%2F%3E%3C%2Fsvg%3E");}
+.drawn-glyph {display:inline-block;width:.85em;height:.85em;overflow:hidden;white-space:nowrap;text-indent:1em;vertical-align:-.08em;background:currentColor;-webkit-mask:var(--drawn-g) center / contain no-repeat;mask:var(--drawn-g) center / contain no-repeat;}
+.drawn-glyph[data-glyph="right"] {--drawn-g:var(--drawn-right);}
+.drawn-glyph[data-glyph="up-right"] {--drawn-g:var(--drawn-up-right);}
+.drawn-glyph[data-glyph="up"] {--drawn-g:var(--drawn-up);}
+.drawn-glyph[data-glyph="down"] {--drawn-g:var(--drawn-down);}
+.drawn-glyph[data-glyph="approx"] {--drawn-g:var(--drawn-approx);}
+@media (forced-colors:active){.drawn-glyph {background:CanvasText;}}
+
 /* Onboarding presentation; domain state remains in production components. */
 .quiet-setup [data-question="owners"] .detail-rows > div {grid-template-columns:64px minmax(0,1fr);align-items:center;gap:12px;}
 .quiet-setup [data-question="owners"] .detail-rows dd {display:flex;align-items:center;gap:8px;flex-wrap:wrap;}

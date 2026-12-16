@@ -11,6 +11,7 @@ import {reviewedControlValue} from './OnchainControlsPanel';
 import {PermissionChanges,type PermissionReview} from './PermissionChanges';
 import {SettingsApproval,settingsBlocked} from '../components/SettingsApproval';
 
+import {withGlyphs} from '../components/Glyph';
 /** Backend checkout scope and durable draft, not transaction authority. */
 export interface CheckoutScope {safe:string;expected_safe:string;expected_chain_id:number;module:string}
 /** A checkout scope as the console tools take it — flat, the module an optional check. */
@@ -404,7 +405,7 @@ function PendingChangesSession(p:PendingChangesPanelProps) {
   {p.error&&!p.prepareRefusal&&<Trouble sentence="That didn’t go through. Check again, then try once more."/>}
   {!m.scopeValid?<Trouble sentence="This wallet couldn’t be verified. Reload." primary={{label:'Reload settings',onClick:()=>window.location.reload()}}/>:<>
    {/* In the tray the step list already says why it is settling; the card does not say it twice. */}
-   <h3>{view.headline}</h3>{view.sentence&&!(p.embedded&&m.settling)&&<p role="status">{view.sentence}</p>}
+   <h3>{view.headline}</h3>{view.sentence&&!(p.embedded&&m.settling)&&<p role="status">{withGlyphs(view.sentence)}</p>}
    {view.consequence&&!(p.embedded&&m.settling)&&<p className="small">{view.consequence}</p>}
    {p.draft?.mandate_pending_signature===true&&!p.mandateRequired&&<p className="small muted">You also sign the new limits, separately, under Approvals.</p>}
    {p.recovery==='empty'&&!m.hasReference&&!p.loading&&<>

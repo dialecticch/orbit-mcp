@@ -84,7 +84,8 @@ describe('sunburst',()=>{
   expect(view!.root.find(n=>n.props.className?.startsWith?.('b-sun')).props.className).toBe('b-sun focusing');
   await act(async()=>buttons()[1].props.onKeyDown(key('Escape')));
   expect(buttons()[1].props['aria-pressed']).toBe(false);
-  expect(JSON.stringify(mid().children.map(c=>typeof c==='string'?c:c.children))).toContain('≈ ');
+  const text=(n:any):string=>typeof n==='string'?n:n.children.map(text).join('');
+  expect(text(mid())).toContain('≈ ');
  });
 });
 
@@ -135,7 +136,7 @@ describe('holdings table',()=>{
   const html=renderToStaticMarkup(<HoldingsTable rows={ROWS} types={TYPES}/>);
   expect(html).toContain('<ul class="b-key" aria-label="Asset types">');
   expect(html).toContain('Dollars<span>67%</span>');expect(html).not.toContain('>Stocks<');
-  expect(html).toContain('No price');expect(html).toContain('≈ $900');
+  expect(html).toContain('No price');expect(html).toContain('<span class="drawn-glyph" data-glyph="approx">≈</span> $900');
   expect(html).toContain('aria-sort="descending"');expect(html).toContain('<caption class="b-sr">Holdings</caption>');
   expect(html).toContain('<div class="b-narrow"><small>Hyperliquid · Perp at 3×</small>');
   expect(html).toContain('There’s no price for this just now');

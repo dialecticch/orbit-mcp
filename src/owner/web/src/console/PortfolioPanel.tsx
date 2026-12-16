@@ -4,6 +4,7 @@ import {clock,dayLabel} from './timelineModel';
 import { consoleCall } from '../api';
 import { partialPortfolio, annularSector, visibleHoldingGroups, hiddenHoldingsCaption, globalPortfolioModel, positionTypes, coreInHeadline, humanQuantity, type GlobalPortfolioSnapshot, chainAllocationModel, type ChainAllocation, decimal, money, moneyParts, percent, portfolioModel, type Allocation, type PortfolioSnapshot } from './portfolioModel';
 
+import {withGlyphs} from '../components/Glyph';
 function AllocationChart({data, total, currency, center, caption, values, reason}: {data: Allocation[];total: bigint | null;currency: string;center: string;caption: string;values?: boolean;reason: string | null}) {
   let angle = -Math.PI / 2, spotIndex = 0, defiIndex = 0;
   // Perps has its own colour token, distinct from the first colour of the spot ramp.
@@ -85,7 +86,7 @@ export function PortfolioView({snapshot, aggregate, chainAllocation, chainError,
     <div className="op-nav-value" title={aggregate || snapshot.nav.currency === 'USD (oracle reference)' ? 'Valued using oracle reference prices' : undefined} aria-label={`${valueLabel}: ${money(displayNav,model.currency)}`}>{parts ? <>{parts.sign}{parts.prefix}{parts.whole}<span className="op-cents">{parts.cents}</span><span className="op-currency">{parts.suffix}</span></> : 'Unavailable'}</div>
     {isPartial&&<p className="op-caption">{hasLastKnown?<>{partial.currentPriced===0?'Current valuation unavailable':'Includes last-known estimates'} · {partial.currentPriced} of {partial.total} prices current</>:<>Indicative subtotal · {partial.priced} of {partial.total} positions priced · Missing values excluded</>}{typeof cachedAge==='string'&&<> · Last read {cachedAge.replace(/^(\d+)m ago$/,'$1 min ago')}</>}{core.note&&<> · {core.note}</>}</p>}
     {!isPartial&&core.note&&<p className="op-caption" data-core-headline="excluded">{core.note}</p>}
-    {sleeves&&<p className="op-sleeves" data-sleeves>{sleeves}</p>}
+    {sleeves&&<p className="op-sleeves" data-sleeves>{withGlyphs(sleeves)}</p>}
     <div className="op-equation"><span>{hasLastKnown?"Estimated assets":"Assets"} <strong>{money(isPartial?partial.assets:model.assets,model.currency)}</strong></span><span aria-hidden="true">-</span><span>{hasLastKnown?"Estimated debt":"Debt"} <strong>{money(isPartial?partial.debt:model.debt,model.currency)}</strong></span></div>
     <p className="op-caption op-selected-scope">{aggregate?(core.present?`All managed wallets · All chains · Hyperliquid Core ${core.included?'included':'could not be included'}`:'All managed wallets · All chains'):`Selected wallet · ${snapshot.safe || snapshot.machine} · ${chainName(snapshot.chain)}`} </p>
     <div className="op-charts">
