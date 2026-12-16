@@ -81,6 +81,34 @@ fn the_unconfirmed_note_says_what_to_do_next() {
     );
 }
 
+/// A refused or needs-review result is still marked unconfirmed, but never
+/// says it can be sent: its own `next` says what to do (#78).
+#[test]
+fn a_refused_or_held_result_never_says_it_can_be_sent() {
+    assert!(UNCONFIRMED_NOTE.starts_with(UNCONFIRMED_FACT));
+    let held = [
+        Verdict::Deny {
+            rule: "circuit_breaker".into(),
+            explanation: "losses in the last window reached the brake".into(),
+            remediation: None,
+        },
+        Verdict::NeedsReview {
+            mode: crate::policy::mandate::ReviewMode::ExplicitApproval,
+            reason: "above the review threshold".into(),
+        },
+    ];
+    for verdict in held {
+        let mut d = draft("increase", verdict);
+        apply(&mut d, Some(WHY));
+        assert_eq!(d.facts_unconfirmed.as_deref(), Some(UNCONFIRMED_FACT));
+        assert!(d.rules_evaluated.iter().any(|r| r == RULE));
+        assert!(d.warnings.iter().any(|w| w.contains(WHY)));
+        let v = serde_json::to_string(&d).unwrap();
+        assert!(!v.contains("still send"), "{v}");
+        assert!(!v.contains("checks everything again"), "{v}");
+    }
+}
+
 /// An increase, a neutral action and a swap go ahead too, marked unconfirmed.
 #[test]
 fn every_action_goes_ahead_on_unconfirmed_facts_and_is_marked() {
