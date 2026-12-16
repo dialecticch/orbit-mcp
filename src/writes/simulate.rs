@@ -1493,6 +1493,8 @@ mod fork_interleaving_tests {
             .with_state((upstream.clone(), schedule.clone()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_url = format!("http://{}", listener.local_addr().unwrap());
+        // The port may have served an earlier stand-in; its pace must not carry over.
+        crate::chain::pacing::forget(&proxy_url);
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let toml = format!(

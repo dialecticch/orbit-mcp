@@ -278,6 +278,8 @@ async fn harness() -> Harness {
         .route("/info", post(info));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
+    // The port may have served an earlier stand-in; its pace must not carry over.
+    crate::chain::pacing::forget(&base);
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let dir = tempfile::tempdir().unwrap();
     let mut settings = crate::setup::requirements::tests_support::demo_settings(false);

@@ -593,6 +593,8 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/private-test-key", server.local_addr().unwrap());
+        // The port may have served an earlier stand-in; its pace must not carry over.
+        crate::chain::pacing::forget(&url);
         let response = format!(
             "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\nLocation: http://127.0.0.1:1/never-follow\r\n\r\n{body}",
             body.len()
@@ -794,6 +796,8 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/k", server.local_addr().unwrap());
+        // The port may have served an earlier stand-in; its pace must not carry over.
+        crate::chain::pacing::forget(&url);
         let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = asked.clone();
         tokio::spawn(async move {

@@ -894,3 +894,12 @@ async fn a_reused_port_starts_with_a_fresh_pace() {
     assert_eq!(bucket(&url).current_rate(), None);
     assert_eq!(bucket(&url).rate_limited_count(), 0);
 }
+
+#[tokio::test]
+async fn a_reused_port_does_not_inherit_a_hold() {
+    let (url, _stub) = serve(Stub::default()).await;
+    bucket(&url).on_rate_limited(Some(std::time::Duration::from_secs(30)));
+    forget(&url);
+    assert_eq!(bucket(&url).acquire(1).await, std::time::Duration::ZERO);
+    assert_eq!(bucket(&url).rate_limited_count(), 0);
+}

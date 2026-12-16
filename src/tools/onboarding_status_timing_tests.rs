@@ -170,6 +170,8 @@ async fn slow_base_rpc(
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    // The port may have served an earlier stand-in; its pace must not carry over.
+    crate::chain::pacing::forget(&url);
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });

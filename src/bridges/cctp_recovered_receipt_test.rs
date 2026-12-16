@@ -134,6 +134,8 @@ async fn recovered_receipt_scan_resumes_after_ten_block_limit_and_429() {
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    // The port may have served an earlier stand-in; its pace must not carry over.
+    crate::chain::pacing::forget(&url);
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let mut settings: Settings =
         serde_json::from_value(json!({"rpc_urls":{"hyper":url},"safes":{}})).unwrap();
