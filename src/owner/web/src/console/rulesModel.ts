@@ -5,6 +5,7 @@ import {fieldName} from '../components/MandateView';
 import {chainName} from './ChainIcon';
 import type {Field} from './MandatePanel';
 import type {ControlKey} from './OnchainControlsPanel';
+import type {RecipientRow,Recipients} from '../api';
 
 export type RuleFormat='usd'|'pct'|'bps'|'dur'|'x'|'n'|'text'|'choice'|'list';
 export interface RuleDef {key:string;label:string;fmt:RuleFormat;options?:readonly {value:string;label:string}[];
@@ -93,6 +94,35 @@ export function belowMinimum(field:Pick<Field,'field'|'minimum'>,value:string|nu
  const fmt=DEFS.get(ruleKey(field.field))?.fmt;
  const words=fmt==='dur'?(min<60||min%60!==0?`${min} seconds`:durationWords(min)):fmt==='bps'?`${+(min/100).toFixed(2)}%`:String(min);
  return `Enter at least ${words}.`;
+}
+/**
+ * The line under one recipient (`/api/owner/recipients` row), in the owner's words. `token` is the
+ * token's name as the page knows it (null when the row names none).
+ */
+export function recipientWords(r:Pick<RecipientRow,'source'|'per_transfer'|'per_day'|'refused'|'symbol'>,general:Recipients['general'],token:string|null):string {
+ if(r.refused)return 'Your agent can’t send here. It has no limit set.';
+ if(r.source==='gas_top_up')return `Network-fee top-ups · up to ${r.per_transfer.amount??'0'} ${r.symbol||'ETH'} each`;
+ const usd=(v:string|null|undefined)=>v==null?null:money(v);
+ if(r.per_transfer.kind==='general'){
+  const parts=[usd(general.per_transfer)&&`${usd(general.per_transfer)} per transfer`,usd(general.per_day)&&`${usd(general.per_day)} per day`].filter(Boolean);
+  return `No limit of its own, so your general limits apply${parts.length?`: ${parts.join(', ')}`:''}.`;
+ }
+ const limits=[r.per_transfer.amount!=null&&`${usd(r.per_transfer.amount)} per transfer`,r.per_day?.amount!=null&&`${usd(r.per_day.amount)} per day`].filter(Boolean).join(', ');
+ return [token,limits].filter(Boolean).join(' · ');
+}
+/** The paired row, in the words the owner knows it by, for "Enter less than …". */
+const BELOW_WORDS:Record<string,string>={'caps.per_tx':'your limit per transaction','caps.daily_deployment':'your limit per day','staleness.l2_after_s':'the age of the second price'};
+/**
+ * Orbit's own pairing (`must_be_below`): this value must stay strictly below the other row's, so an
+ * equal or higher number is caught before Review. A row with no number on either side is left to Orbit.
+ */
+export function notBelowPair(field:Pick<Field,'field'|'must_be_below'>,values:Readonly<Record<string,string>>,fields:readonly Pick<Field,'field'|'baseline'>[]):string|null {
+ const other=field.must_be_below;if(!other)return null;
+ const num=(v:string|null|undefined)=>{const t=(v??'').trim();return /^(0|[1-9][0-9]*)(\.[0-9]+)?$/.test(t)?Number(t):null;};
+ const mine=num(values[field.field]),otherRaw=other in values?values[other]:fields.find(f=>f.field===other)?.baseline,limit=num(otherRaw);
+ if(mine===null||limit===null||mine<limit)return null;
+ const key=ruleKey(other),shown=ruleValue(other,String(otherRaw).trim()),words=BELOW_WORDS[key]??fieldName(key).toLowerCase();
+ return `Enter less than ${shown} (${words}).`;
 }
 /** What "none" means for a row, in plain words. */
 function noneWords(key:string):string {

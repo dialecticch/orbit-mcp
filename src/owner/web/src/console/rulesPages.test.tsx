@@ -6,13 +6,13 @@ import {PROPOSAL_GONE} from './AgentRules';
 import {topUpWords} from './OnchainLimits';
 import {isWaitChoice} from '../components/WaitChoice';
 import {RulesPage,agentProposal,type RulesPageProps} from './RulesPage';
-import {agentSavebarMessage,belowMinimum,changedFields,onchainSavebarMessage,recipients,ruleValue,changedCells,rulesSavebarMessage} from './rulesModel';
+import {agentSavebarMessage,belowMinimum,notBelowPair,recipientWords,changedFields,onchainSavebarMessage,recipients,ruleValue,changedCells,rulesSavebarMessage} from './rulesModel';
 import {parseOwnerNavigation,serializeOwnerNavigation,type OwnerRoute,type SafeScope} from './ownerNavigation';
 import {scopedRoute,sidebarItemOf} from './sidebarModel';
 import type {ControlSnapshot} from './OnchainControlsPanel';
 import type {GasStatus} from '../wizard/GasTopUp';
 
-vi.mock('../api',async original=>({...await original<typeof import('../api')>(),consoleCall:vi.fn(),getModuleSettings:vi.fn(()=>new Promise(()=>{})),getPlanLayout:vi.fn(()=>new Promise(()=>{}))}));
+vi.mock('../api',async original=>({...await original<typeof import('../api')>(),consoleCall:vi.fn(),getModuleSettings:vi.fn(()=>new Promise(()=>{})),getPlanLayout:vi.fn(()=>new Promise(()=>{})),getRecipients:vi.fn(()=>new Promise(()=>{}))}));
 let view:ReactTestRenderer|undefined;
 afterEach(async()=>{await act(async()=>view?.unmount());view=undefined;vi.mocked(consoleCall).mockReset();vi.mocked(getModuleSettings).mockReset();});
 
@@ -377,5 +377,39 @@ describe('Orbit’s own minimum for a rule (interview field `minimum`)',()=>{
   await press('Review and sign');
   expect(submits()[0].answers['global.circuit_breaker.retrip_escalation_window_s']).toBe('60');
   expect(onProposed).toHaveBeenCalledWith('p-9');
+ });
+});
+
+describe('a value Orbit wants below another row (interview field `must_be_below`)',()=>{
+ const pair=(k:string,below:string|null,baseline:string|null='1'):Field=>({...field(k,baseline),must_be_below:below});
+ const fields=[pair('caps.per_tx',null,'500'),pair('caps.daily_deployment',null,'2000'),pair('review.above_per_tx','global.caps.per_tx','100'),pair('review.above_daily','global.caps.daily_deployment','400'),pair('staleness.l1_after_s','global.staleness.l2_after_s','3600'),pair('staleness.l2_after_s',null,'7200')];
+ const vals=(o:Record<string,string>)=>Object.fromEntries(Object.entries(o).map(([k,v])=>[`global.${k}`,v]));
+ it('equal or higher is caught, in the owner’s words for the other row',()=>{
+  expect(notBelowPair(fields[2],vals({'caps.per_tx':'500','review.above_per_tx':'500'}),fields)).toBe('Enter less than $500 (your limit per transaction).');
+  expect(notBelowPair(fields[2],vals({'caps.per_tx':'500','review.above_per_tx':'800'}),fields)).toBe('Enter less than $500 (your limit per transaction).');
+  expect(notBelowPair(fields[3],vals({'caps.daily_deployment':'2000','review.above_daily':'2000'}),fields)).toBe('Enter less than $2,000 (your limit per day).');
+  expect(notBelowPair(fields[4],vals({'staleness.l1_after_s':'7200','staleness.l2_after_s':'7200'}),fields)).toBe('Enter less than 2 hours (the age of the second price).');
+ });
+ it('below, unpaired, or not a number on either side is left alone',()=>{
+  expect(notBelowPair(fields[2],vals({'caps.per_tx':'500','review.above_per_tx':'499.99'}),fields)).toBeNull();
+  expect(notBelowPair(fields[0],vals({'caps.per_tx':'5000000'}),fields)).toBeNull();
+  expect(notBelowPair(fields[2],vals({'caps.per_tx':'none','review.above_per_tx':'800'}),fields)).toBeNull();
+  expect(notBelowPair(fields[2],vals({'caps.per_tx':'500','review.above_per_tx':''}),fields)).toBeNull();
+  // The other row not edited: its saved value counts.
+  expect(notBelowPair(fields[2],vals({'review.above_per_tx':'600'}),fields)).toBe('Enter less than $500 (your limit per transaction).');
+ });
+});
+
+describe('each recipient’s limits, in the owner’s words (`/api/owner/recipients`)',()=>{
+ const general={per_transfer:'500',per_day:'2000',unit:'accounting' as const};
+ const usd=(amount:string|null,kind:'enforced'|'general'|'none'='enforced')=>({amount,unit:'accounting' as const,kind});
+ it('a wallet with its own limits names the token and both amounts',()=>{
+  expect(recipientWords({source:'transfer_destination',per_transfer:usd('200'),per_day:usd('400')},general,'USDC')).toBe('USDC · $200 per transfer, $400 per day');
+  expect(recipientWords({source:'transfer_destination',per_transfer:usd('200'),per_day:usd('2000','general')},general,'USDC')).toBe('USDC · $200 per transfer, $2,000 per day');
+ });
+ it('no limit of its own, refused, and the fee top-up each get their own sentence',()=>{
+  expect(recipientWords({source:'transfer_destination',per_transfer:usd('500','general'),per_day:usd('2000','general')},general,'USDC')).toBe('No limit of its own, so your general limits apply: $500 per transfer, $2,000 per day.');
+  expect(recipientWords({source:'transfer_destination',per_transfer:usd('0.00'),per_day:usd('2000','general'),refused:'no_cap'},general,'USDC')).toBe('Your agent can’t send here. It has no limit set.');
+  expect(recipientWords({source:'gas_top_up',symbol:'ETH',per_transfer:{amount:'0.01',unit:'native',kind:'enforced'},per_day:null},general,null)).toBe('Network-fee top-ups · up to 0.01 ETH each');
  });
 });

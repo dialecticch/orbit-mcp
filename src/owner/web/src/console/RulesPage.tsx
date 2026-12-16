@@ -4,7 +4,7 @@
 // apply them. Limits that aren't a number (fee top-ups, token transfers, perp markets, prices and swaps) open their
 // existing editor inside the row. Signing itself stays in the existing review screens.
 import {useEffect,useState,type ReactNode} from 'react';
-import type {LayerAdd,PlanLayout,Proposal} from '../api';
+import {getRecipients,type LayerAdd,type PlanLayout,type Proposal,type Recipients} from '../api';
 import type {SafeScope,SettingsItem} from './ownerNavigation';
 import type {ManagedSafe} from './Console';
 import {HomeSection} from './HomeParts';
@@ -12,7 +12,7 @@ import {usePlanLayout} from './homeReads';
 import {PROPOSAL_GONE,RuleEditor,useAgentRules,useTargetNames,type AgentRulesState} from './AgentRules';
 import {topUpWords,useOnchainRules,type NetworkReads,type OnchainRulesState,type StageControl} from './OnchainLimits';
 import {mandateFieldHelp,visibleFields,type Field} from './MandatePanel';
-import {ONCHAIN_GROUPS,RULE_GROUPS,TRANSFER_KEYS,cellKey,inheritsGlobal,onchainValue,otherRuleLabel,parseRecipientCaps,ruleKey,ruleValueParts,rulesSavebarMessage,unplacedFields,type RuleDef} from './rulesModel';
+import {ONCHAIN_GROUPS,RULE_GROUPS,TRANSFER_KEYS,cellKey,inheritsGlobal,onchainValue,otherRuleLabel,parseRecipientCaps,recipientWords,ruleKey,ruleValueParts,rulesSavebarMessage,unplacedFields,type RuleDef} from './rulesModel';
 import {chainName} from './ChainIcon';
 import {networksHavePerps} from './sidebarModel';
 import {addressUrl} from '../wizard/Address';
@@ -123,6 +123,9 @@ export function RulesPage({focus,scope,scopes,safes,home,pendingProposal,onOpenP
  const [planBusy,setPlanBusy]=useState(false),[planLine,setPlanLine]=useState<string|null>(null);
  const move=(adds:LayerAdd[])=>{if(!onMove)return;setPlanBusy(true);setPlanLine(null);onMove(adds).then(setPlanLine,(e:Error)=>setPlanLine(e.message)).finally(()=>setPlanBusy(false));};
  const net=scope??scopes.find(s=>s.safe===picked)??(home&&scopes.find(s=>s.safe===home.safe))??scopes[0];
+ // Each recipient's limits as Orbit enforces them; while unread (or on error) the rows keep the mandate's own numbers.
+ const [recipientRead,setRecipientRead]=useState<Recipients|null>(null);
+ useEffect(()=>{const safe=net?.safe;if(!safe)return;let live=true;getRecipients(safe).then(v=>{if(live&&v.safe===safe)setRecipientRead(v);},()=>{});return()=>{live=false;};},[net?.safe]);
  useEffect(()=>{if(focus==='onchain')document.getElementById('rules-net')?.scrollIntoView?.({block:'start'});},[focus]);
  // Opening an agent rule starts editing: with a proposal from your agent waiting, the rules are then read from it.
  const toggle:Toggle=id=>{setOpen(o=>o===id?null:id);if(id.startsWith('a:'))setEditing(true);};
@@ -139,6 +142,9 @@ export function RulesPage({focus,scope,scopes,safes,home,pendingProposal,onOpenP
  const other=otherAll.filter(f=>more.all||isChanged(f));hiddenAll+=otherAll.length-other.length;
 
  // Sending tokens: every wallet this network may send to, with its tokens and the agent's amounts for it.
+ const sent=recipientRead?.safe===net?.safe?recipientRead:null;
+ const sentRow=new Map((sent?.recipients??[]).filter(x=>x.source==='transfer_destination').map(x=>[x.address.toLowerCase(),x]));
+ const feeRows=(sent?.recipients??[]).filter(x=>x.source==='gas_top_up');
  const erc20=net?oc.reads[net.safe]?.erc20:undefined,perms=erc20?.state==='ok'?erc20.value.active.permissions??[]:[];
  const capField=(k:typeof TRANSFER_KEYS[number])=>byKey.get(k);
  const caps=(k:typeof TRANSFER_KEYS[number])=>{const f=capField(k);return new Map(parseRecipientCaps(f?agent.values[f.field]??f.baseline:null).map(c=>[c.address.toLowerCase(),c.amount]));};
@@ -164,14 +170,17 @@ export function RulesPage({focus,scope,scopes,safes,home,pendingProposal,onOpenP
    {perps&&<Topic id="rules-perps" level={3} title="Perp markets" note="Markets your agent can trade on Hyperliquid.">
     {r&&r.perps.state!=='ok'?<Unread read={r.perps} scope={net} onRetry={()=>oc.retry(net.safe)}/>:panelRow('n:markets','Markets',markets.length?markets.map(m=>m.label).join(', '):'No markets selected.','Your agent can open positions only in the markets you choose.','perp-markets')}
    </Topic>}
-   <Topic id="rules-sending" level={3} title="Sending tokens" note={`On ${chainName(net.chain)}, your agent can only send to these wallets. Your ${chainName(net.chain)} wallet keeps this list and the tokens; Orbit checks the amounts.`}>
+   <Topic id="rules-sending" level={3} title="Sending tokens" note="Who your agent can send to, and how much.">
     {erc20&&erc20.state!=='ok'?<Unread read={erc20} scope={net} onRetry={()=>oc.retry(net.safe)}/>:<>
      {wallets.length===0&&<div className="v-r"><div className="v-rh plain"><span className="v-rl v-muted">Your agent can’t send tokens to any wallet.</span></div></div>}
      {wallets.map(a=>{const id=`w:${a.toLowerCase()}`,name=names[a.toLowerCase()]??a,toks=tokensFor(a),x=money(perTransfer.get(a.toLowerCase())),d=money(perDay.get(a.toLowerCase()));
-      return <Row key={id} id={id} label={name} sub={[toks.length?toks.join(', '):'No tokens',x&&`${x} per transfer${d?`, ${d} per day`:''}`].filter(Boolean).join(' · ')} open={open===id} onToggle={toggle}>
+      const own=sentRow.get(a.toLowerCase()),tokenWords=toks.length?toks.join(', '):null;
+      return <Row key={id} id={id} label={name} sub={own&&sent?recipientWords(own,sent.general,tokenWords):[tokenWords??'No tokens',x&&`${x} per transfer${d?`, ${d} per day`:''}`].filter(Boolean).join(' · ')} open={open===id} onToggle={toggle}>
        <FullAddress value={a} name={name} href={addressUrl(net.chain,a)}/>
        <p>Your agent can send only these to this wallet.</p>
       </Row>;})}
+     {sent&&feeRows.map(f=>{const id=`w:fee:${f.address.toLowerCase()}`,name=f.role==='guardian'?'Your protection wallet':f.role==='operator'?'Your agent’s wallet':f.address;
+      return <Row key={id} id={id} label={name} sub={recipientWords(f,sent.general,null)} open={open===id} onToggle={toggle}><FullAddress value={f.address} name={name} href={addressUrl(net.chain,f.address)}/><p>Orbit sends this fixed amount when this wallet runs low on network fees.</p></Row>;})}
      {(extra||TRANSFER_KEYS.some(k=>{const f=capField(k);return !!f&&isChanged(f);}))&&TRANSFER_KEYS.map(k=>{const f=capField(k);return f?<AgentRow key={f.field} f={f} label={k==='caps.per_target'?'Most per transfer, by wallet':'Most per day, by wallet'} st={agent} open={open===`a:${k}`} onToggle={toggle}/>:null;})}
      {panelRow('n:add-wallet','Add a wallet','','Which tokens may be sent to each of your wallets.','token-transfers')}
     </>}

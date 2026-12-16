@@ -5,7 +5,7 @@ import {useEffect,useRef,useState} from 'react';
 import {consoleCall,refusalData} from '../api';
 import {mandateFieldHint,proposeBlockedReason,visibleFields,withFieldChange,type Field,type Interview} from './MandatePanel';
 import {UnitInput} from './UnitInput';
-import {belowMinimum,changedFields,editorUnit,type RuleDef} from './rulesModel';
+import {belowMinimum,changedFields,notBelowPair,editorUnit,type RuleDef} from './rulesModel';
 
 /** Orbit's answer when the agent's proposal is no longer the one waiting (replaced, declined or expired). */
 export const PROPOSAL_GONE='Your agent’s proposal is no longer waiting, so nothing was sent. Your rules are shown as they’re signed now. Make your changes again here.';
@@ -77,7 +77,7 @@ export function useAgentRules({editing,basedOn=null}:{editing:boolean;basedOn?:s
  // Only rows on screen can block: a row hidden by another answer is not submitted from a stale error.
  const onScreen=new Set(visibleFields(fields,values).map(f=>f.field));
  // Orbit's own minimums are checked here too; a typing error on the same row wins.
- const tooLow=Object.fromEntries(fields.filter(f=>onScreen.has(f.field)).flatMap(f=>{const e=belowMinimum(f,values[f.field]);return e?[[f.field,e]]:[];}));
+ const tooLow=Object.fromEntries(fields.filter(f=>onScreen.has(f.field)).flatMap(f=>{const e=belowMinimum(f,values[f.field])??notBelowPair(f,values,fields);return e?[[f.field,e]]:[];}));
  const all={...tooLow,...invalid};
  const errors=Object.fromEntries(Object.entries(all).filter(([k])=>onScreen.has(k)));
  const blocked=!interview?null:Object.keys(errors).length?'Fix the values marked in red first.':changed.length?proposeBlockedReason({busy,proposed:false,hasBase:!!interview.base_fingerprint,undecided,changed:true}):null;

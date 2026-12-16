@@ -10,8 +10,15 @@ const zero='0x0000000000000000000000000000000000000000';
 const address=(v:string)=>isAddress(v)&&v.toLowerCase()!==zero;
 function FeedValue({state,token}:{state:ModuleState;token:string}){
  const route=state.feeds[token];
- if(!route?.registered)return <p>No registered route</p>;
- return <div>{[route.first,route.second].filter(a=>a!==zero).map(a=><p key={a}><code>{a}</code><br/><span className="small">Maximum age {state.feed_thresholds_seconds[a]??'unknown'} seconds</span></p>)}</div>;
+ if(!route?.registered)return <p>No price source for this token.</p>;
+ return <div>{[route.first,route.second].filter(a=>a!==zero).map(a=><p key={a}><code>{a}</code><br/><span className="small">{ageWords(state.feed_thresholds_seconds[a])}</span></p>)}</div>;
+}
+/** A price's allowed age, in words: 3600 → "Price must be newer than 1 hour". */
+export function ageWords(seconds:number|string|null|undefined):string {
+ const n=Number(seconds);
+ if(seconds==null||seconds===''||!Number.isSafeInteger(n)||n<=0)return 'Price age limit unknown';
+ for(const [unit,size] of [['day',86400],['hour',3600],['minute',60]] as const)if(n%size===0){const k=n/size;return `Price must be newer than ${k} ${unit}${k===1?'':'s'}`;}
+ return `Price must be newer than ${n} second${n===1?'':'s'}`;
 }
 function TargetsValue({state,id}:{state:ModuleState;id:number}){
  const t=state.swappers[id];return <dl className="readable-details"><div><dt>Approval</dt><dd><code>{t?.approval??'Unknown'}</code></dd></div><div><dt>Execution</dt><dd><code>{t?.execution??'Unknown'}</code></dd></div></dl>;
@@ -20,8 +27,13 @@ function download(batch:unknown,id:string){const url=URL.createObjectURL(new Blo
 
 /** A feed row's title: the token's own symbol is not Orbit's, so the full
  * address always sits beside it (same rule as the transfer list). */
+/** Orbit's own read of the token's symbol (`feed_symbols`), matched without case; undefined when unread. */
+export function feedSymbol(overview:Pick<ModuleOverview,'feed_symbols'>|null,token:string):string|undefined {
+ const hit=Object.entries(overview?.feed_symbols??{}).find(([a])=>a.toLowerCase()===token.toLowerCase())?.[1];
+ return hit?.trim()||undefined;
+}
 export function FeedRowTitle({label,token}:{label:string|undefined;token:string}){
- return <><summary>{label??'Unnamed token'}</summary><Address value={token} label="Token"/></>;
+ return <><summary>{label??'Token without a name'}</summary><Address value={token} label="Token"/></>;
 }
 export function ModuleSettingsPanel({safe,kind,onStage}:{onStage?:(review:ModuleReview)=>Promise<void>;safe:string|null;kind:'feeds'|'swappers'}){
  const [overview,setOverview]=useState<ModuleOverview|null>(null),[refresh,setRefresh]=useState(0),[busy,setBusy]=useState(false),[error,setError]=useState<string|null>(null);
@@ -46,7 +58,7 @@ export function ModuleSettingsPanel({safe,kind,onStage}:{onStage?:(review:Module
  {!overview&&!error&&<p role="status">Reading configuration…</p>}
  {overview?.snapshot_error&&<Trouble sentence="The current on-chain values couldn’t be read."/>}
  {overview?.snapshot&&<><p className="small muted">{chainName(overview.snapshot.chain)}</p><details><summary>Coverage</summary><p className="small">{overview.snapshot.inventory_note}. Add an address to inspect a custom route.</p></details></>}
- {state&&kind==='feeds'&&Object.entries(state.feeds).filter(([,v])=>v.registered).map(([token])=><details className="card" key={token}><FeedRowTitle label={feedLabels[token.toLowerCase()]} token={token}/><FeedValue state={state} token={token}/><div className="actions"><button disabled={busy} onClick={()=>{const r=state.feeds[token];setReview(null);setEdit({kind:'set_feed',token,first:{feed:r.first,staleness_seconds:Number(state.feed_thresholds_seconds[r.first])},second:r.second===zero?null:{feed:r.second,staleness_seconds:Number(state.feed_thresholds_seconds[r.second])}});}}>Edit route</button><button disabled={busy} onClick={()=>prepare({kind:'remove_feed',token})}>Review removal</button></div></details>)}
+ {state&&kind==='feeds'&&Object.entries(state.feeds).filter(([,v])=>v.registered).map(([token])=><details className="card" key={token}><FeedRowTitle label={feedSymbol(overview,token)??feedLabels[token.toLowerCase()]} token={token}/><FeedValue state={state} token={token}/><div className="actions"><button disabled={busy} onClick={()=>{const r=state.feeds[token];setReview(null);setEdit({kind:'set_feed',token,first:{feed:r.first,staleness_seconds:Number(state.feed_thresholds_seconds[r.first])},second:r.second===zero?null:{feed:r.second,staleness_seconds:Number(state.feed_thresholds_seconds[r.second])}});}}>Edit route</button><button disabled={busy} onClick={()=>prepare({kind:'remove_feed',token})}>Review removal</button></div></details>)}
  {state&&kind==='swappers'&&Object.entries(state.swappers).filter(([,v])=>v.approval!==zero||v.execution!==zero).map(([id])=><details className="card" key={id}><summary>{swapperLabel(Number(id),overview!.local_swappers)}</summary><TargetsValue state={state} id={Number(id)}/><p className="small">Local adapters: {Object.entries(overview!.local_swappers).filter(([,v])=>v===Number(id)).map(([k])=>k).join(', ')||'None'}</p><div className="actions"><button disabled={busy} onClick={()=>{setReview(null);setEdit({kind:'set_swapper',id:Number(id),adapter:Object.entries(overview!.local_swappers).filter(([,value])=>value===Number(id)).length===1?Object.entries(overview!.local_swappers).find(([,value])=>value===Number(id))![0]:'',input_token:'',output_token:'',input_amount_raw:''});}}>Edit targets</button><button disabled={busy} onClick={()=>prepare({kind:'remove_swapper',id:Number(id)})}>Review removal</button></div></details>)}
  {kind==='feeds'&&<div className="card"><label className="field"><span>Look up a token's current route</span><input value={lookup} onChange={e=>{setLookup(e.target.value);setLookupResult(null);}} placeholder="Token address"/></label><button disabled={busy||!address(lookup)} onClick={()=>run(async()=>{setLookupResult(null);const token=lookup;const snapshot=await request<ModuleSnapshot>({action:'inspect',selection:{tokens:[token],swapper_ids:[]}});if(snapshot.machine!==safe)throw new Error('Wallet changed. Refresh before continuing.');setOverview(old=>old?{...old,snapshot,snapshot_error:null}:null);const key=Object.keys(snapshot.state.feeds).find(k=>k.toLowerCase()===token.toLowerCase());if(!key)throw new Error('The token route could not be verified.');setLookupResult({token:key,state:snapshot.state});})}>Inspect route</button>{lookupResult&&<div role="status"><Address value={lookupResult.token} label="Token"/><FeedValue state={lookupResult.state} token={lookupResult.token}/>{!lookupResult.state.feeds[lookupResult.token].registered&&<button disabled={busy} onClick={()=>{setReview(null);setEdit({kind:'set_feed',token:lookupResult.token,first:{feed:'',staleness_seconds:3600},second:null});}}>Configure route</button>}</div>}</div>}
  <button disabled={busy||!state} onClick={()=>{setReview(null);setEdit(kind==='feeds'?{kind:'set_feed',token:'',first:{feed:'',staleness_seconds:3600},second:null}:{kind:'set_swapper',id:Number(Object.entries(state!.swappers).find(([,value])=>value.approval===zero&&value.execution===zero)?.[0]??-1),adapter:'',input_token:'',output_token:'',input_amount_raw:''});}}>Add {kind==='feeds'?'a feed':'or configure a swapper'}</button>

@@ -61,6 +61,8 @@ export interface Field {
   decided: boolean;
   /** The smallest whole number Orbit accepts, in the field's own unit (seconds for a waiting time); null when none is decided. */
   minimum?: number | null;
+  /** The field this one must stay strictly below (Orbit refuses an equal value); absent when none. */
+  must_be_below?: string | null;
 }
 
 export interface Interview {
