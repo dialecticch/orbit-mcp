@@ -484,7 +484,8 @@ pub fn safe_transfer_tokens(
 
 /// Whether `ticket` is an ERC-721 burn from the Safe (`Transfer(safe, 0, id)`) paid for in the same
 /// receipt by the ticket's own contract: a nonzero ERC-20 `Transfer` from that contract to the
-/// Safe. See [`safe_transfer_tokens`].
+/// Safe, at least one for every ticket of that contract the Safe burns in the receipt. See
+/// [`safe_transfer_tokens`].
 fn redeemed_by_issuer(
     logs: &[alloy::rpc::types::Log],
     ticket: &alloy::rpc::types::Log,
@@ -499,8 +500,18 @@ fn redeemed_by_issuer(
     if !is_burn {
         return false;
     }
-    let issuer = ticket.address().into_word();
-    logs.iter().any(|log| {
+    let contract = ticket.address();
+    let issuer = contract.into_word();
+    let is_safe_burn = |log: &alloy::rpc::types::Log| {
+        let t = log.topics();
+        log.address() == contract
+            && log.topic0() == Some(&IERC20::Transfer::SIGNATURE_HASH)
+            && t.len() == 4
+            && log.data().data.is_empty()
+            && t[1] == safe_word
+            && t[2] == alloy::primitives::B256::ZERO
+    };
+    let is_payout = |log: &alloy::rpc::types::Log| {
         let t = log.topics();
         log.topic0() == Some(&IERC20::Transfer::SIGNATURE_HASH)
             && t.len() == 3
@@ -508,7 +519,11 @@ fn redeemed_by_issuer(
             && t[1] == issuer
             && t[2] == safe_word
             && U256::from_be_slice(&log.data().data) > U256::ZERO
-    })
+    };
+    // One payout per burn: a single payout never covers several tickets.
+    let burns = logs.iter().filter(|log| is_safe_burn(log)).count();
+    let payouts = logs.iter().filter(|log| is_payout(log)).count();
+    burns > 0 && payouts >= burns
 }
 
 /// The first token that left `safe` in a transfer with no amount that can be priced (see
@@ -1804,8 +1819,51 @@ mod tests {
             );
         }
         // The ticket sent anywhere but the zero address is not a redemption.
-        let sent = [ticket(queue, safe, elsewhere, 7), paid];
+        let sent = [ticket(queue, safe, elsewhere, 7), paid.clone()];
         assert_eq!(unpriceable_outflow(&sent, safe, &[]), Some(queue));
+    }
+
+    /// One payout covers one burn: two tickets of the same contract burned against a single
+    /// payout are refused; two payouts cover them.
+    #[test]
+    fn one_payout_never_covers_several_burned_tickets() {
+        let safe = Address::repeat_byte(0x5a);
+        let queue = Address::repeat_byte(0x2c);
+        let stock = Address::repeat_byte(0xb2);
+        let two_burns = [
+            ticket(queue, safe, Address::ZERO, 7),
+            ticket(queue, safe, Address::ZERO, 8),
+        ];
+        let one_paid = [
+            two_burns[0].clone(),
+            two_burns[1].clone(),
+            transfer(stock, queue, safe, 1_009),
+        ];
+        assert_eq!(unpriceable_outflow(&one_paid, safe, &[]), Some(queue));
+        let two_paid = [
+            two_burns[0].clone(),
+            two_burns[1].clone(),
+            transfer(stock, queue, safe, 1_009),
+            transfer(stock, queue, safe, 2_018),
+        ];
+        assert_eq!(unpriceable_outflow(&two_paid, safe, &[]), None);
+    }
+
+    /// orbit-mcp#206: an early exit from a position whose NFT the valuation does not count (a
+    /// vault that burns the Safe's receipt NFT and refunds part of the deposit) must not be
+    /// valued by that refund; it stays unpriceable, as any amount-less outflow.
+    #[test]
+    #[ignore = "orbit-mcp#206: needs the rule for which burned tickets the valuation counts"]
+    fn a_partial_refund_for_an_uncounted_position_nft_is_not_valued_by_the_refund() {
+        let safe = Address::repeat_byte(0x5a);
+        let vault = Address::repeat_byte(0x3d);
+        let usdc = Address::repeat_byte(0xc0);
+        // Deposited 1_000, refunded 600 on early exit.
+        let logs = [
+            ticket(vault, safe, Address::ZERO, 1),
+            transfer(usdc, vault, safe, 600),
+        ];
+        assert_eq!(unpriceable_outflow(&logs, safe, &[]), Some(vault));
     }
 
     /// orbit-mcp#201: three matured redeem-queue claims (representative amounts, at about 1.008,
