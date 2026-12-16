@@ -36,6 +36,8 @@ pub mod access_code;
 pub mod activation;
 /// Orbit-supported chains. Adding a chain is a row here, not a guessed address.
 pub mod activity;
+/// Whole-file writes a reader never catches half-done.
+pub mod atomic_file;
 pub mod bridges;
 /// What the chain said about a hash we broadcast. Not write-gated, like
 /// [`truth`]: the budget reconciler in `indexer` reaches the same decision
