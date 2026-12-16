@@ -16,6 +16,7 @@ fn install_args() -> InstallPackageArgs {
         api_key: Some("k-1".into()),
         accept_issues: None,
         deep_audit: None,
+        allow_older_version: None,
     }
 }
 

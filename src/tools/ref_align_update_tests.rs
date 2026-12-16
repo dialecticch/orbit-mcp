@@ -200,6 +200,7 @@ async fn install(svc: &Service, id: &str) -> Result<CallToolResult, McpError> {
         api_key: Some("k-1".into()),
         accept_issues: None,
         deep_audit: None,
+        allow_older_version: None,
     }))
     .await
 }
@@ -448,4 +449,47 @@ async fn ref_align_owner_update_of_both_packages_together_is_refused_at_prepare(
     let e = prepare(&svc, &draft).await.unwrap_err();
     println!("prepare_checkout: {}", e.message);
     assert!(is_retained_source_refusal(&e), "{}", e.message);
+}
+
+/// A catalog that offers an older version than the one installed is refused,
+/// and nothing changes; asking for it on purpose installs it.
+#[tokio::test]
+async fn install_of_an_older_catalog_version_is_refused_unless_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = fixture(dir.path()).await;
+    republish(dir.path(), &[BASIC_OPS]);
+    install(&svc, BASIC_OPS).await.unwrap();
+
+    // The catalog goes back to 0.2.7.
+    republish(dir.path(), &[]);
+    let e = install(&svc, BASIC_OPS).await.unwrap_err();
+    let data = e.data.clone().unwrap();
+    assert_eq!(data["code"], "older_than_installed", "{}", e.message);
+    assert_eq!(data["installed_version"], "0.2.8");
+    assert_eq!(data["offered_version"], "0.2.7");
+    assert!(e.message.contains("Nothing was changed"), "{}", e.message);
+    assert!(
+        e.message.contains("allow_older_version=true"),
+        "{}",
+        e.message
+    );
+    let version = |svc: &Service| {
+        installed(svc)
+            .into_iter()
+            .find(|r| r.0 == BASIC_OPS)
+            .map(|r| r.1)
+    };
+    assert_eq!(version(&svc).as_deref(), Some("0.2.8"));
+
+    svc.install_package(Parameters(InstallPackageArgs {
+        machine: Some("demo".into()),
+        package_id: BASIC_OPS.into(),
+        api_key: Some("k-1".into()),
+        accept_issues: None,
+        deep_audit: None,
+        allow_older_version: Some(true),
+    }))
+    .await
+    .expect("an older version asked for on purpose installs");
+    assert_eq!(version(&svc).as_deref(), Some("0.2.7"));
 }

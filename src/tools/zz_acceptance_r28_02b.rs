@@ -156,6 +156,7 @@ async fn retired_chain_config_is_readable_but_refuses_setup_add_chain_and_quote(
             api_key: None,
             accept_issues: Some(false),
             deep_audit: None,
+            allow_older_version: None,
         }))
         .await
         .unwrap_err();
@@ -244,6 +245,7 @@ async fn legacy_unscoped_key_never_reaches_billing_and_never_opens_a_quote() {
             api_key: None,
             accept_issues: Some(false),
             deep_audit: None,
+            allow_older_version: None,
         }))
         .await
         .unwrap_err();
