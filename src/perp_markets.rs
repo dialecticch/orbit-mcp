@@ -840,6 +840,9 @@ fn persist(state: &Path, d: &Draft) -> Result<()> {
     )?;
     Ok(())
 }
+/// The most perp markets one wallet may have selected.
+pub const MAX_MARKETS: usize = 64;
+
 pub fn save_at_root(
     state: &Path,
     safe: Address,
@@ -849,7 +852,7 @@ pub fn save_at_root(
     baseline_root: B256,
     without_signer: bool,
 ) -> Result<Draft> {
-    if refs.len() > 64 {
+    if refs.len() > MAX_MARKETS {
         return Err(bad("At most 64 perp markets may be selected"));
     }
     let mut seen = BTreeSet::new();
@@ -1540,6 +1543,25 @@ mod tests {
             .unwrap()
             .market
             .clone()
+    }
+    #[test]
+    fn the_published_maximum_is_the_one_save_enforces() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = snapshot();
+        let one = sol(&s);
+        let refs: Vec<_> = (0..=MAX_MARKETS).map(|_| one.clone()).collect();
+        let e = save(dir.path(), Address::ZERO, "h".into(), &refs, &s).unwrap_err();
+        assert!(e.to_string().contains("At most 64"), "{e}");
+        // Exactly the maximum passes the count check.
+        let e = save(
+            dir.path(),
+            Address::ZERO,
+            "h".into(),
+            &refs[..MAX_MARKETS],
+            &s,
+        )
+        .unwrap_err();
+        assert!(!e.to_string().contains("At most"), "{e}");
     }
     #[test]
     fn official_snapshot_resolves_beyond_original_markets_and_precision() {
