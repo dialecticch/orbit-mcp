@@ -431,6 +431,16 @@ pub fn flow_exempt_tokens(calldata: &[u8]) -> Vec<Address> {
 /// left `safe` in a transfer with no amount that can be priced: an ERC-721 `Transfer` (the id
 /// indexed), an ERC-1155 `TransferSingle`/`TransferBatch`, or any other shape of `Transfer` out of
 /// the Safe. Both loss checks start from this one list, so no Safe transfer is left out by either.
+///
+/// One shape is valued, not refused: a claim ticket redeemed by its own issuer. An ERC-721 that the
+/// Safe's ticket burns (`Transfer` from the Safe to the zero address) is valued by what that same
+/// contract paid the Safe in the same transaction (a nonzero ERC-20 `Transfer` from the ticket
+/// contract to the Safe, which is in the fungible list and counted as an inflow like any other).
+/// This is how an async redeem queue (a Makina redeem queue's `claimAssets`, for one) settles a
+/// matured request: the ticket is the claim on exactly those assets, and the position's value
+/// before the claim already carries the pending redemption, so its drop against the payout is the
+/// loss. A ticket sent anywhere but the zero address, a burn with no payout from the ticket
+/// contract, or a payout from any other contract stays amount-less and is refused as before.
 pub fn safe_transfer_tokens(
     logs: &[alloy::rpc::types::Log],
     safe: Address,
@@ -463,10 +473,42 @@ pub fn safe_transfer_tokens(
                 fungible.push(token);
             }
         } else if topics.get(1) == Some(&safe_word) && !no_amount_out.contains(&token) {
+            if redeemed_by_issuer(logs, log, safe_word) {
+                continue;
+            }
             no_amount_out.push(token);
         }
     }
     (fungible, no_amount_out)
+}
+
+/// Whether `ticket` is an ERC-721 burn from the Safe (`Transfer(safe, 0, id)`) paid for in the same
+/// receipt by the ticket's own contract: a nonzero ERC-20 `Transfer` from that contract to the
+/// Safe. See [`safe_transfer_tokens`].
+fn redeemed_by_issuer(
+    logs: &[alloy::rpc::types::Log],
+    ticket: &alloy::rpc::types::Log,
+    safe_word: alloy::primitives::B256,
+) -> bool {
+    use crate::chain::module::IERC20;
+    use alloy::sol_types::SolEvent as _;
+    let topics = ticket.topics();
+    let is_burn = topics.len() == 4
+        && ticket.data().data.is_empty()
+        && topics[2] == alloy::primitives::B256::ZERO;
+    if !is_burn {
+        return false;
+    }
+    let issuer = ticket.address().into_word();
+    logs.iter().any(|log| {
+        let t = log.topics();
+        log.topic0() == Some(&IERC20::Transfer::SIGNATURE_HASH)
+            && t.len() == 3
+            && log.data().data.len() == 32
+            && t[1] == issuer
+            && t[2] == safe_word
+            && U256::from_be_slice(&log.data().data) > U256::ZERO
+    })
 }
 
 /// The first token that left `safe` in a transfer with no amount that can be priced (see
@@ -1711,6 +1753,90 @@ mod tests {
                     new < prev
                 );
             }
+        }
+    }
+
+    /// An ERC-721 `Transfer(from, to, id)`: all three indexed, no data.
+    fn ticket(nft: Address, from: Address, to: Address, id: u64) -> alloy::rpc::types::Log {
+        use crate::chain::module::IERC20;
+        use alloy::sol_types::SolEvent as _;
+        alloy::rpc::types::Log {
+            inner: alloy::primitives::Log::new_unchecked(
+                nft,
+                vec![
+                    IERC20::Transfer::SIGNATURE_HASH,
+                    from.into_word(),
+                    to.into_word(),
+                    U256::from(id).into(),
+                ],
+                alloy::primitives::Bytes::new(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    /// A ticket the Safe burns is valued by what its own contract pays the Safe in the same
+    /// transaction; every other amount-less outflow is still refused.
+    #[test]
+    fn a_burned_ticket_paid_out_by_its_issuer_is_valued_by_the_payout() {
+        let safe = Address::repeat_byte(0x5a);
+        let queue = Address::repeat_byte(0x2c);
+        let stock = Address::repeat_byte(0xb2);
+        let elsewhere = Address::repeat_byte(0x77);
+        let burn = ticket(queue, safe, Address::ZERO, 7);
+        let paid = transfer(stock, queue, safe, 1_009);
+
+        let claim = [burn.clone(), paid.clone()];
+        assert_eq!(unpriceable_outflow(&claim, safe, &[]), None);
+        assert_eq!(safe_transfer_tokens(&claim, safe), (vec![stock], vec![]));
+
+        // No payout, a zero payout, or a payout from another contract: refused as before.
+        for logs in [
+            vec![burn.clone()],
+            vec![burn.clone(), transfer(stock, queue, safe, 0)],
+            vec![burn.clone(), transfer(stock, elsewhere, safe, 1_009)],
+            vec![burn.clone(), transfer(stock, queue, elsewhere, 1_009)],
+        ] {
+            assert_eq!(
+                unpriceable_outflow(&logs, safe, &[]),
+                Some(queue),
+                "{logs:?}"
+            );
+        }
+        // The ticket sent anywhere but the zero address is not a redemption.
+        let sent = [ticket(queue, safe, elsewhere, 7), paid];
+        assert_eq!(unpriceable_outflow(&sent, safe, &[]), Some(queue));
+    }
+
+    /// orbit-mcp#201: three matured redeem-queue claims (representative amounts, at about 1.008,
+    /// 1.009 and 1.010 assets per share). Each burns the claim ticket and pays the stock out; each
+    /// is now valued by that payout, counted as an inflow, and so never reads as a loss.
+    #[test]
+    fn matured_redeem_queue_claims_are_valued_by_their_payout_not_counted_as_loss() {
+        let safe = Address::repeat_byte(0x5a);
+        let e18 = 1_000_000_000_000_000_000u64;
+        let claims: [(u8, u64, u64); 3] = [
+            (0x21, 4 * e18, 4_032_000_000_000_000_000),
+            (0x22, 2 * e18, 2_018_000_000_000_000_000),
+            (0x23, 3 * e18, 3_030_000_000_000_000_000),
+        ];
+        for (n, (byte, shares, assets)) in claims.into_iter().enumerate() {
+            let queue = Address::repeat_byte(byte);
+            let stock = Address::repeat_byte(byte ^ 0x80);
+            let paid = transfer(stock, queue, safe, assets);
+            let logs = [ticket(queue, safe, Address::ZERO, n as u64 + 1), paid];
+            assert_eq!(unpriceable_outflow(&logs, safe, &[]), None, "claim {n}");
+            let (tokens, refused) = safe_transfer_tokens(&logs, safe);
+            assert!(refused.is_empty(), "claim {n}");
+            let flows = safe_token_flows(&logs, safe, &tokens);
+            assert_eq!(
+                flows,
+                vec![(stock, U256::from(assets), U256::ZERO)],
+                "claim {n}"
+            );
+            // The pending redemption the position carried is what was paid: at or above par,
+            // so the claim's drop in position value is covered by the inflow.
+            assert!(assets >= shares, "claim {n}");
         }
     }
 }

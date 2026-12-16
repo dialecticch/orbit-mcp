@@ -7072,6 +7072,9 @@ mod manage_measurement_tests {
         /// The Safe sends an NFT the call declares as its position token
         /// (an LP-position NFT).
         DeclaredNft,
+        /// A matured redeem-queue claim: the Safe's claim ticket (an NFT of
+        /// the paying contract) is burned and that contract pays the Safe.
+        RedeemClaim,
         /// The deposit pays in [`PRICED`], which the call does not declare:
         /// a flow that must be priced.
         PaysPriced,
@@ -7126,6 +7129,8 @@ mod manage_measurement_tests {
         out_token: Address,
         /// The Safe also sends an NFT out.
         nft_out: bool,
+        /// The NFT out is a ticket of the paying contract, burned.
+        nft_burn: bool,
         /// The token the shares are.
         share_token: Address,
     }
@@ -7381,12 +7386,17 @@ mod manage_measurement_tests {
                     }));
                 }
                 if a.nft_out {
+                    let (nft, to) = if a.nft_burn {
+                        (pool, Address::ZERO)
+                    } else {
+                        (NFT, pool)
+                    };
                     logs.push(json!({
-                        "address": format!("{:#x}", NFT),
+                        "address": format!("{:#x}", nft),
                         "topics": [
                             format!("{:#x}", IERC20::Transfer::SIGNATURE_HASH),
                             topic(s.safe),
-                            topic(pool),
+                            topic(to),
                             word(U256::from(9)),
                         ],
                         "data": "0x",
@@ -7766,7 +7776,11 @@ mod manage_measurement_tests {
                     Vault::ZeroPriced => ZERO_PRICED,
                     _ => ccy,
                 },
-                nft_out: matches!(s.vault, Vault::NftOut | Vault::DeclaredNft),
+                nft_out: matches!(
+                    s.vault,
+                    Vault::NftOut | Vault::DeclaredNft | Vault::RedeemClaim
+                ),
+                nft_burn: s.vault == Vault::RedeemClaim,
                 share_token: if s.vault == Vault::PricedShares {
                     PRICED
                 } else {
@@ -7782,6 +7796,7 @@ mod manage_measurement_tests {
                         | Vault::NftOut
                         | Vault::ZeroPriced
                         | Vault::DeclaredNft
+                        | Vault::RedeemClaim
                         | Vault::Debt
                 ) {
                     0
@@ -9428,6 +9443,27 @@ mod manage_measurement_tests {
             assert_eq!(saved.observations.len(), 1, "{vault:?}");
             assert_eq!(saved.observations[0].kind, "unvalued", "{vault:?}");
             assert_eq!(saved.cursor_block, h.head(), "{vault:?}");
+        }
+    }
+
+    /// orbit-mcp#201: matured redeem-queue claims burn the Safe's claim ticket
+    /// and the queue pays the Safe. The ticket is valued by that payout, so
+    /// three claims in a row are measured, none at a loss, none unvalued, and
+    /// the breaker does not trip. A ticket sent elsewhere still fails closed
+    /// (above).
+    #[tokio::test]
+    async fn matured_redeem_queue_claims_are_valued_by_their_payout() {
+        let claim = Step {
+            vault: Vault::RedeemClaim,
+            ..step(0, -SIZE, 0)
+        };
+        let h = harness(&[claim, claim, claim], true, None).await;
+        let (result, saved) = h.poll().await;
+        result.expect("valued");
+        assert_eq!(saved.observations.len(), 3);
+        for o in &saved.observations {
+            assert_ne!(o.kind, "unvalued");
+            assert_eq!(o.realized_loss_raw, U256::ZERO);
         }
     }
 
