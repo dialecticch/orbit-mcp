@@ -1145,7 +1145,7 @@ export function LiveWizard({
     </section>
   </SetupSitting>;
   if (env === null) return <section className="wizard-loading" role="status">
-    <p className="eyebrow">Setup · {chainDisplayName(chain)}</p><h2>Checking your setup</h2>
+    <p className="eyebrow">Setup · {chainDisplayName(chain)}</p><h2>{CHECKING_SETUP}</h2>
     <p className="muted">Reading Orbit’s saved progress and chain evidence. This can take a moment.</p>
   </section>;
   if(dominant==='handoff_waiting')return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={null} rail={rail} phase="Create"><section className="wz-stop" data-stop="handoff-waiting">
