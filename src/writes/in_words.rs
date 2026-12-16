@@ -1003,7 +1003,7 @@ fn core_order(o: &CoreOrder) -> String {
     let quote = o.quote.as_deref().and_then(safe_symbol);
     let in_quote = |amount: String| match &quote {
         Some(q) => format!("{amount} {q}"),
-        None => format!("{amount} quote units"),
+        None => format!("{amount} in the market's margin token"),
     };
     let price = in_quote(quote_amount(U256::from(o.limit_px_wire), 8));
     let notional = in_quote(quote_amount(
@@ -1604,14 +1604,21 @@ pub fn quote_from_meta(meta: &serde_json::Value, spot: &serde_json::Value) -> Op
     safe_symbol(token.get("name")?.as_str()?)
 }
 
-/// The quote token of the native perp dex (assets below 10,000), read from
-/// Hyperliquid's market metadata. Builder dexes are not named: their words
-/// say "quote units".
+/// The `meta` request's `dex` field for a perp dex: "" for the default dex,
+/// otherwise the dex's `perpDexs` name. None when that entry is missing.
+pub fn meta_dex_name(dexs: Option<&serde_json::Value>, dex: u32) -> Option<String> {
+    if dex == 0 {
+        return Some(String::new());
+    }
+    Some(dexs?.get(dex as usize)?.get("name")?.as_str()?.to_owned())
+}
+
+/// The quote (margin) token of a perp market's dex, the default dex or a
+/// HIP-3 dex, read from Hyperliquid's market metadata. None when any read
+/// fails; the words then say "in the market's margin token", never a guess.
 pub(crate) async fn read_quote(asset: u32) -> Option<String> {
     const INFO: &str = "https://api.hyperliquid.xyz/info";
-    if asset >= 10_000 {
-        return None;
-    }
+    let dex = crate::packages::dex_of_asset(asset)?;
     let client = reqwest::Client::builder()
         .timeout(READ_DEADLINE)
         .redirect(reqwest::redirect::Policy::none())
@@ -1634,8 +1641,14 @@ pub(crate) async fn read_quote(asset: u32) -> Option<String> {
                 .ok()
         }
     };
+    let dexs = if dex == 0 {
+        None
+    } else {
+        Some(ask(serde_json::json!({"type": "perpDexs"})).await?)
+    };
+    let name = meta_dex_name(dexs.as_ref(), dex)?;
     let (meta, spot) = tokio::join!(
-        ask(serde_json::json!({"type": "meta", "dex": ""})),
+        ask(serde_json::json!({"type": "meta", "dex": name})),
         ask(serde_json::json!({"type": "spotMeta"})),
     );
     quote_from_meta(&meta?, &spot?)
@@ -2425,7 +2438,7 @@ mod tests {
         assert!(
             render(&e)
                 .in_words
-                .contains("Buy 500 units on a market Orbit couldn't name (up to 205 quote units)"),
+                .contains("Buy 500 units on a market Orbit couldn't name (up to 205 in the market's margin token)"),
             "{}",
             render(&e).in_words
         );
@@ -2951,7 +2964,8 @@ mod tests {
     }
 
     /// The quote token is the market's own collateral, named from
-    /// the per-dex metadata; anything unreadable is "quote units".
+    /// the per-dex metadata, for the default dex and HIP-3 dexes alike;
+    /// anything unreadable is "the market's margin token", never USDC.
     #[test]
     fn the_quote_token_comes_from_the_market_metadata() {
         use serde_json::json;
@@ -2975,10 +2989,31 @@ mod tests {
         }
         let words = render(&e).in_words;
         assert!(
-            words.contains("Buy 500 STRK (up to 205 quote units) at up to 0.41 quote units each"),
+            words.contains(
+                "Buy 500 STRK (up to 205 in the market's margin token) \
+                 at up to 0.41 in the market's margin token each"
+            ),
             "{words}"
         );
         assert!(!words.contains("USDC"), "{words}");
+        assert!(!words.contains("quote units"), "{words}");
+        // A HIP-3 dex is asked by its perpDexs name; the default dex by "".
+        let dexs = json!([null, {"name": "xyz"}, {"name": "flx"}]);
+        assert_eq!(meta_dex_name(None, 0).as_deref(), Some(""));
+        assert_eq!(meta_dex_name(Some(&dexs), 1).as_deref(), Some("xyz"));
+        assert_eq!(meta_dex_name(Some(&dexs), 2).as_deref(), Some("flx"));
+        assert_eq!(meta_dex_name(Some(&dexs), 3), None, "absent dex");
+        assert_eq!(meta_dex_name(None, 1), None, "unread list");
+        // A HIP-3 market with its dex's quote read names it like the default dex.
+        let mut e = strk_buy(500);
+        if let Core::Order(o) = &mut e.core {
+            o.quote = Some("USDC".into());
+        }
+        let words = render(&e).in_words;
+        assert!(
+            words.contains("(up to 205 USDC) at up to 0.41 USDC each"),
+            "{words}"
+        );
     }
 
     /// A host that truncates long output still sees the words.
