@@ -432,8 +432,11 @@ impl AccountAction {
     /// The card, with the consequence sentences.
     pub fn card(&self, market: &str, current: &str, mandate_cap: Option<&str>) -> Card {
         let cap = mandate_cap
-            .map(|c| format!("the mandate's cap of {c} still applies"))
-            .unwrap_or_else(|| "the mandate still applies".into());
+            .map(|c| match c {
+                "no perps" => "your limits allow no perp positions".into(),
+                c => format!("your leverage limit of {c} still applies"),
+            })
+            .unwrap_or_else(|| "your limits still apply".into());
         match self {
             Self::SetLeverage {
                 cross, leverage, ..
@@ -444,7 +447,7 @@ impl AccountAction {
                     setting_from: current.into(),
                     setting_to: format!("{} {leverage}×", if *cross { "Cross" } else { "Isolated" }),
                     consequence: format!(
-                        "This changes how much margin Hyperliquid requires and where liquidation sits for {market}. It does not change what your agent is allowed to do: {cap}."
+                        "This changes how much margin Hyperliquid requires and where liquidation sits for {market}. This does not change what your agent may do: {cap}."
                     ),
                     agent_orders_paused: !*cross && mandate_cap.is_some(),
                 }
@@ -455,9 +458,9 @@ impl AccountAction {
                 setting_to: format!("Isolated {leverage}×"),
                 // The pause is account-wide and needs a cap.
                 consequence: if mandate_cap.is_some() {
-                    "While any market on this account is isolated and a perp leverage cap is set, your agent cannot open or increase any perp position on this Safe. Existing positions stay. Switch back to cross to let the agent trade again.".into()
+                    "While any market on this account is isolated and a leverage limit is set, your agent cannot open or increase any perp position on this Safe. Existing positions stay. Switch back to cross to let the agent trade again.".into()
                 } else {
-                    "Your agent's mandate sets no perp cap, so nothing pauses; existing positions stay.".into()
+                    "You have no leverage limit set, so nothing pauses; existing positions stay.".into()
                 },
                 agent_orders_paused: mandate_cap.is_some(),
             },
@@ -1115,7 +1118,11 @@ mod tests {
                 cross: true,
                 leverage: 2,
             }
-            .card("ETH-PERP", "Cross 20×", Some("3× equity")),
+            .card(
+                "ETH-PERP",
+                "Cross 20×",
+                Some("3× your trading account's value"),
+            ),
             AccountAction::SwitchToIsolated {
                 asset: 1,
                 leverage: 20,
@@ -1140,7 +1147,7 @@ mod tests {
         assert_eq!(cards[0].headline, "Set ETH-PERP to cross 2×.");
         assert_eq!(
             cards[0].consequence,
-            "This changes how much margin Hyperliquid requires and where liquidation sits for ETH-PERP. It does not change what your agent is allowed to do: the mandate's cap of 3× equity still applies."
+            "This changes how much margin Hyperliquid requires and where liquidation sits for ETH-PERP. This does not change what your agent may do: your leverage limit of 3× your trading account's value still applies."
         );
         assert_eq!(cards[0].setting_to, "Cross 2×");
         assert!(!cards[0].agent_orders_paused);
@@ -1148,17 +1155,21 @@ mod tests {
         // No cap set, nothing pauses.
         assert_eq!(
             cards[1].consequence,
-            "Your agent's mandate sets no perp cap, so nothing pauses; existing positions stay."
+            "You have no leverage limit set, so nothing pauses; existing positions stay."
         );
         assert!(!cards[1].agent_orders_paused);
         let capped = AccountAction::SwitchToIsolated {
             asset: 1,
             leverage: 20,
         }
-        .card("ETH-PERP", "Cross 20×", Some("3× equity"));
+        .card(
+            "ETH-PERP",
+            "Cross 20×",
+            Some("3× your trading account's value"),
+        );
         assert_eq!(
             capped.consequence,
-            "While any market on this account is isolated and a perp leverage cap is set, your agent cannot open or increase any perp position on this Safe. Existing positions stay. Switch back to cross to let the agent trade again."
+            "While any market on this account is isolated and a leverage limit is set, your agent cannot open or increase any perp position on this Safe. Existing positions stay. Switch back to cross to let the agent trade again."
         );
         assert!(capped.agent_orders_paused);
         assert!(
