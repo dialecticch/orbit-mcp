@@ -1586,7 +1586,7 @@ impl Service {
         if let Some(refusal) = &plan.module_refusal {
             return Err(McpError::invalid_params(
                 refusal.clone(),
-                Some(serde_json::json!({"code": plan.refusal_code()})),
+                Some(plan.refusal_data()),
             ));
         }
         // On an OrbitProvider Safe, enableModule only for the module this same batch creates.

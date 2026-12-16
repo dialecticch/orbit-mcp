@@ -967,7 +967,7 @@ impl Service {
         if let Some(refusal) = &plan.module_refusal {
             return Err(McpError::invalid_params(
                 refusal.clone(),
-                Some(serde_json::json!({"code": plan.refusal_code()})),
+                Some(plan.refusal_data()),
             ));
         }
         if let Some(e) = super::aggregator_conflict_refusal(&plan.aggregator_conflicts) {
@@ -2545,7 +2545,7 @@ impl Service {
             if let Some(refusal) = &planned.module_refusal {
                 return Err(McpError::invalid_params(
                     refusal.clone(),
-                    Some(serde_json::json!({"code": planned.refusal_code()})),
+                    Some(planned.refusal_data()),
                 ));
             }
             if let Some(e) = super::aggregator_conflict_refusal(&planned.aggregator_conflicts) {
@@ -2854,7 +2854,7 @@ impl Service {
             if let Some(refusal) = &plan.module_refusal {
                 return Err(audit_error(McpError::invalid_params(
                     refusal.clone(),
-                    Some(serde_json::json!({"code": plan.refusal_code()})),
+                    Some(plan.refusal_data()),
                 )));
             }
             if let Some(e) = super::aggregator_conflict_refusal(&plan.aggregator_conflicts) {
