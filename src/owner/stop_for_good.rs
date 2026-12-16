@@ -232,8 +232,30 @@ fn module_call(module: Address, key: &Key) -> ValueCall {
 /// for a key the module lists now (never the Safe), or the CoreWriter removal for a name
 /// Hyperliquid lists now and the step removes. Anything else, or anything that changed since the
 /// batch was built, is refused, and the step is reviewed again from the top.
-pub fn verify(calls: &[ValueCall], fresh: &Inputs) -> Result<(), String> {
-    let expected = plan(fresh).map_err(|_| "nothing to remove any more".to_string())?;
+/// Why a prepared step is not approved on the re-check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VerifyError {
+    /// A fresh plan has no step: show the matching message (nothing left, list unreadable,
+    /// a name to remove at Hyperliquid), not a generic one.
+    NoStep(NoStep),
+    /// The prepared calls no longer match what the step should be.
+    Mismatch(String),
+}
+
+impl From<String> for VerifyError {
+    fn from(e: String) -> Self {
+        VerifyError::Mismatch(e)
+    }
+}
+
+impl From<&str> for VerifyError {
+    fn from(e: &str) -> Self {
+        VerifyError::Mismatch(e.to_string())
+    }
+}
+
+pub fn verify(calls: &[ValueCall], fresh: &Inputs) -> Result<(), VerifyError> {
+    let expected = plan(fresh).map_err(VerifyError::NoStep)?;
     if calls.len() != expected.calls.len() {
         return Err("the step changed since it was prepared".into());
     }

@@ -307,7 +307,10 @@ fn an_unreadable_hyperliquid_list_prepares_nothing() {
     i.hyperliquid = HyperliquidSide::Read(hyperliquid(&["safe-operator"]));
     let p = plan(&i).unwrap();
     i.hyperliquid = HyperliquidSide::Unreadable;
-    assert!(verify(&p.calls, &i).is_err());
+    assert_eq!(
+        verify(&p.calls, &i).unwrap_err(),
+        VerifyError::NoStep(NoStep::HyperliquidUnreadable)
+    );
 }
 
 #[test]
