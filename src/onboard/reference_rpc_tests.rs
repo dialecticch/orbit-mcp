@@ -1124,3 +1124,95 @@ fn the_pause_lift_rule() {
         assert_eq!(after.is_none(), lifts, "{name}: {after:?}");
     }
 }
+
+/// A failed read is asked once more after a short pause; a read that answered, or a call that
+/// reverts, is never asked again; both tries share the one bound.
+mod read_retry {
+    use super::*;
+    use alloy::rpc::json_rpc::{ErrorPayload, RpcError};
+    use alloy::transports::{TransportErrorKind, TransportResult};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn answer(code: i64, message: &str) -> TransportResult<u64> {
+        Err(RpcError::<TransportErrorKind>::ErrorResp(ErrorPayload {
+            code,
+            message: message.to_string().into(),
+            data: None,
+        }))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_read_is_asked_once_more() {
+        let asked = AtomicU32::new(0);
+        let got =
+            bounded(|| async { (asked.fetch_add(1, Ordering::SeqCst) > 0).then_some(7u64) }).await;
+        assert_eq!(got, Some(7));
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_unanswered_twice_stays_unanswered() {
+        let asked = AtomicU32::new(0);
+        let got: Option<u64> = bounded(|| async {
+            asked.fetch_add(1, Ordering::SeqCst);
+            None
+        })
+        .await;
+        assert_eq!(got, None);
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "one retry only");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_is_not_asked_again() {
+        let asked = AtomicU32::new(0);
+        let got = bounded_r(|| async {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Ok(5u64)
+        })
+        .await;
+        assert!(matches!(side(got), Side::Got(5)));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_revert_is_the_calls_own_answer_and_not_asked_again() {
+        let asked = AtomicU32::new(0);
+        let got = bounded_r(|| async {
+            asked.fetch_add(1, Ordering::SeqCst);
+            answer(3, "execution reverted")
+        })
+        .await;
+        assert!(matches!(side(got), Side::Reverted));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_error_then_an_answer_goes_through() {
+        let asked = AtomicU32::new(0);
+        let got = bounded_r(|| async {
+            if asked.fetch_add(1, Ordering::SeqCst) == 0 {
+                answer(-32603, "header not found")
+            } else {
+                Ok(9u64)
+            }
+        })
+        .await;
+        assert!(matches!(side(got), Side::Got(9)));
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn both_tries_share_the_one_bound() {
+        let start = tokio::time::Instant::now();
+        let got: Option<u64> = bounded(|| async {
+            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+            None
+        })
+        .await;
+        assert_eq!(got, None);
+        assert_eq!(
+            start.elapsed(),
+            std::time::Duration::from_secs(REFERENCE_READ_TIMEOUT_S)
+        );
+    }
+}
