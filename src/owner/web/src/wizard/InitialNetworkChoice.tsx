@@ -43,7 +43,7 @@ export function InitialNetworkChoice({ networks, selected, busy, onSelect, onCon
     : supersededChain && enabledNames.length === 1 ? `${networkName(supersededChain)} was selected earlier. Initial setup now starts on ${enabledNames[0]}.`
     : later ?? "Choose one network. Add more later.";
   return <section className="wz-stop" data-stop="initial-chain">
-    <PhaseSteps phase="Start"/>
+    <PhaseSteps phase="Start" addNetwork={adding}/>
     <h2 className="wz-h">{adding ? "Which network would you like to add?" : "Where would you like to start?"}</h2>
     {!adding && <p className="wz-lede">Orbit creates a Safe smart wallet that you control.</p>}
     <p className="wz-small wz-muted">{lede}</p>

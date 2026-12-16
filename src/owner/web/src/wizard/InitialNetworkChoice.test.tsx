@@ -91,3 +91,12 @@ it("Add a network leaves out the source and every network already added", () => 
   expect(addableNetworks(all, 8453, [{ chain: "base" }]).map(x => x.chain)).toEqual(["mainnet", "hyperevm"]);
   expect(addableNetworks(all, 8453, [{ chain: "base" }, { chain: "mainnet" }, { chain: "hyperevm" }])).toEqual([]);
 });
+
+it("names the third phase Add when adding a network and Create on a first setup", () => {
+  const networks: NetworkCapability[] = [{ chain: "base", chain_id: 8453, native_symbol: "ETH", environment: "mainnet", quick_setup: true, existing_safe_config: true, note: "" }];
+  const rail = (adding: boolean) => renderToStaticMarkup(<InitialNetworkChoice adding={adding} networks={networks} selected="base" busy={false} onSelect={() => {}} onContinue={() => {}} />);
+  expect(rail(true)).toContain(">Add<");
+  expect(rail(true)).not.toContain(">Create<");
+  expect(rail(false)).toContain(">Create<");
+  expect(rail(false)).not.toContain(">Add<");
+});
