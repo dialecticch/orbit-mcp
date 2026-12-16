@@ -924,6 +924,15 @@ mod tests {
             .unwrap()
     }
     async fn fixture(dir: &std::path::Path, accounting: bool) -> Fixture {
+        fixture_with(dir, accounting, &[]).await
+    }
+    /// `extra` adds more signed approval leaves `(position, raw amount)` to
+    /// the same package, as a package carrying two prices does.
+    async fn fixture_with(
+        dir: &std::path::Path,
+        accounting: bool,
+        extra: &[(u64, u64)],
+    ) -> Fixture {
         let mut ctx = crate::tools::tests::offline_service(dir)
             .await
             .pipeline_snapshot();
@@ -940,6 +949,12 @@ mod tests {
         let mut manifest = crate::packages::test_support::demo_manifest(BASIC_OPS, None);
         manifest["chains"]["8453"]["positions"] =
             serde_json::json!([{"instructionKey":"approve","positionId":"1001","vars":{}}]);
+        for (pos, _) in extra {
+            manifest["chains"]["8453"]["positions"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({"instructionKey":"approve","positionId":pos.to_string(),"vars":{}}));
+        }
         manifest["metadata"]["tier"] = serde_json::json!("free");
         crate::packages::test_support::sign_manifest(
             &mut manifest,
@@ -1025,20 +1040,40 @@ mod tests {
         } else {
             acct.commands.clear();
         }
-        let root = transpiler::types::Rootfile::from(vec![
-            transpiler::types::NamedMakinaInstruction {
-                protocol_name: "approve".into(),
-                instruction_name: "approve_spender".into(),
-                token_name: "basic".into(),
-                inner: management,
-            },
-            transpiler::types::NamedMakinaInstruction {
-                protocol_name: "approve".into(),
-                instruction_name: "account_approval".into(),
-                token_name: "basic".into(),
-                inner: acct,
-            },
-        ]);
+        let mut named = Vec::new();
+        for (pos, amount) in extra {
+            let mut m = management.clone();
+            m.position_id = U256::from(*pos);
+            m.state[1] = Bytes::copy_from_slice(&U256::from(*amount).to_be_bytes::<32>());
+            let mut a = acct.clone();
+            a.position_id = U256::from(*pos);
+            for (name, inner) in [("approve_spender", m), ("account_approval", a)] {
+                named.push(transpiler::types::NamedMakinaInstruction {
+                    protocol_name: "approve".into(),
+                    instruction_name: name.into(),
+                    token_name: format!("p{pos}"),
+                    inner,
+                });
+            }
+        }
+        named.splice(
+            0..0,
+            [
+                transpiler::types::NamedMakinaInstruction {
+                    protocol_name: "approve".into(),
+                    instruction_name: "approve_spender".into(),
+                    token_name: "basic".into(),
+                    inner: management,
+                },
+                transpiler::types::NamedMakinaInstruction {
+                    protocol_name: "approve".into(),
+                    instruction_name: "account_approval".into(),
+                    token_name: "basic".into(),
+                    inner: acct,
+                },
+            ],
+        );
+        let root = transpiler::types::Rootfile::from(named);
         let rootpath = dir.join("synthetic-root.toml");
         std::fs::write(&rootpath, toml::to_string(&root).unwrap()).unwrap();
         let lib = InstructionLibrary::load(&crate::settings::RootfileSource::Local(rootpath))
@@ -1046,15 +1081,17 @@ mod tests {
             .unwrap();
         ctx.libraries = Arc::new(BTreeMap::from([("demo".into(), lib)]));
         let mut provenance = crate::packages::provenance::MachineProvenance::default();
-        provenance.governors.insert(
-            "1001".into(),
-            vec![crate::packages::provenance::PackageRef {
-                package_id: BASIC_OPS.into(),
-                has_feed: false,
-                directions: Default::default(),
-                egress: vec![],
-            }],
-        );
+        for pos in std::iter::once(1001).chain(extra.iter().map(|(p, _)| *p)) {
+            provenance.governors.insert(
+                pos.to_string(),
+                vec![crate::packages::provenance::PackageRef {
+                    package_id: BASIC_OPS.into(),
+                    has_feed: false,
+                    directions: Default::default(),
+                    egress: vec![],
+                }],
+            );
+        }
         ctx.provenance
             .write()
             .unwrap()
@@ -1092,6 +1129,34 @@ mod tests {
             &f.package,
             o,
         )
+    }
+    #[tokio::test]
+    async fn two_price_package_uses_the_leaf_matching_the_confirmed_price() {
+        // A package carrying the old and the new price side by side: only
+        // the leaf whose amount matches the confirmed quote is used.
+        let t = temp();
+        let f = fixture_with(t.path(), true, &[(1003, 500_000)]).await;
+        let p = plan(&f, observation(&f)).unwrap();
+        assert_eq!(p.status, Status::Ready);
+        assert_eq!(p.allowance.expected_raw, "1000000");
+        let CallSpec::ManagePosition { acct_action, .. } = &p.continuation.as_ref().unwrap().call
+        else {
+            panic!("not module management")
+        };
+        assert_eq!(
+            acct_action.as_deref(),
+            Some("approve.account_approval.basic")
+        );
+    }
+    #[tokio::test]
+    async fn two_leaves_at_the_confirmed_price_are_refused_as_ambiguous() {
+        let t = temp();
+        let f = fixture_with(t.path(), true, &[(1003, 1_000_000)]).await;
+        let shown = match plan(&f, observation(&f)) {
+            Ok(p) => format!("{:?}", p.status),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(shown.contains("Ambiguous"), "{shown}");
     }
     #[tokio::test]
     async fn real_signed_position_and_builder_produce_module_continuation_not_owner_approve() {
