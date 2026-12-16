@@ -4445,6 +4445,10 @@ pub struct InstallPackageArgs {
     /// accounting tier. Slow and RPC-heavy; worth it for a package you have
     /// never installed before.
     pub deep_audit: Option<bool>,
+    /// Install a catalog version older than the one installed on this Safe.
+    /// Without it such an install is refused (`older_than_installed`). Pass
+    /// it only when the user chose to go back to the older version.
+    pub allow_older_version: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

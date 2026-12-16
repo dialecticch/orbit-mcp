@@ -396,6 +396,7 @@ async fn installing_a_code_holders_waiting_paid_package_asks_to_retry_not_to_pay
             api_key: None,
             accept_issues: Some(true),
             deep_audit: None,
+            allow_older_version: None,
         })),
     )
     .await

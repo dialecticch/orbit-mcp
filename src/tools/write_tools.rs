@@ -4656,6 +4656,7 @@ impl Service {
                 api_key: None,
                 accept_issues: None,
                 deep_audit: None,
+                allow_older_version: None,
             }))
             .await
         {

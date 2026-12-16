@@ -2808,6 +2808,10 @@ fn label_is_display_only(body: &str) -> bool {
     })
 }
 
+/// The hint composition appends to each changed position: names
+/// `compose_root`'s parameter. Paths that take another parameter strip it.
+pub(crate) const CHANGED_HINT: &str = " — likely cause: integrations-ref drift or config drift; pass accept_changed_existing=true ONLY for a deliberate migration";
+
 #[derive(Debug, Default, serde::Serialize)]
 pub struct PreservationOutcome {
     pub unchanged: Vec<String>,
@@ -2871,10 +2875,8 @@ pub fn preservation_proof(
         if diffs.is_empty() {
             out.unchanged.push(pid.clone());
         } else {
-            out.changed.push((pid.clone(), format!(
-                "{} — likely cause: integrations-ref drift or config drift; pass accept_changed_existing=true ONLY for a deliberate migration",
-                diffs.join("; ")
-            )));
+            out.changed
+                .push((pid.clone(), format!("{}{CHANGED_HINT}", diffs.join("; "))));
         }
     }
     out

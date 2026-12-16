@@ -1324,6 +1324,28 @@ impl Service {
         let (manifest, signed_manifest) =
             pinned_catalog_manifest(&cat, &args.package_id, &settings.packages.trusted_curators)
                 .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?;
+        // A catalog can offer an older version than the one installed (a
+        // curator rolling back, a stale mirror). Installing it silently would
+        // leave the Safe's package behind what the owner approved, so it is
+        // refused unless asked for.
+        if args.allow_older_version != Some(true) {
+            let installed = self
+                .inner
+                .packages
+                .list(&machine)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|p| p.package_id == manifest.package_id);
+            if let Some(installed) = installed
+                && crate::packages::version_is_older(&manifest.version, &installed.version)
+            {
+                return Err(older_than_installed(
+                    &args.package_id,
+                    &installed.version,
+                    &manifest.version,
+                ));
+            }
+        }
         if !manifest.chain_ids().is_empty() && !manifest.chain_ids().contains(&chain_id) {
             let e = crate::Error::PackageChainMismatch {
                 package_id: args.package_id.clone(),
@@ -2650,6 +2672,21 @@ pub(crate) fn paid_access_pending(id: &str, name: &str, tier: Option<&str>) -> M
             "min_tier": tier,
             "retry": true,
             "next": "Confirm access with get_billing_status for this Safe, then retry; or select_setup_packages without this package.",
+        })),
+    )
+}
+
+/// The refusal for a catalog version older than the installed one.
+fn older_than_installed(package_id: &str, installed: &str, offered: &str) -> McpError {
+    McpError::invalid_params(
+        format!(
+            "This Safe already has version {installed} of `{package_id}`, and the catalog now offers the older version {offered}. Nothing was changed. To go back to {offered} on purpose, install again with allow_older_version=true."
+        ),
+        Some(serde_json::json!({
+            "code": "older_than_installed",
+            "package_id": package_id,
+            "installed_version": installed,
+            "offered_version": offered,
         })),
     )
 }

@@ -2093,6 +2093,7 @@ rootfile = "local:{rootfile}"
             // The synthetic catalog fixture has L2 claim issues; accepting them keeps this walk focused on root continuity.
             accept_issues: Some(true),
             deep_audit: None,
+            allow_older_version: None,
         }))
         .await
         .expect("package installation remains valid before a root is recovered");
@@ -2203,6 +2204,7 @@ rootfile = "local:{rootfile}"
             api_key: Some("k-1".into()),
             accept_issues: Some(true),
             deep_audit: None,
+            allow_older_version: None,
         }))
         .await
         .expect("install must succeed — it is the stage BEFORE the mandate");
@@ -2323,6 +2325,7 @@ rootfile = "local:{rootfile}"
             api_key: Some("k-1".into()),
             accept_issues: Some(true),
             deep_audit: None,
+            allow_older_version: None,
         }))
         .await
         .expect("install");
@@ -2376,6 +2379,7 @@ rootfile = "local:{rootfile}"
                 api_key: Some("k-1".into()),
                 accept_issues: Some(true),
                 deep_audit: None,
+                allow_older_version: None,
             }))
             .await
             .unwrap_or_else(|e| panic!("{package_id} must install: {e}"));
@@ -2499,6 +2503,7 @@ rootfile = "local:{rootfile}"
                 api_key: Some("k-1".into()),
                 accept_issues: None,
                 deep_audit: None,
+                allow_older_version: None,
             }))
             .await
             .unwrap_or_else(|e| {
@@ -2805,6 +2810,7 @@ rootfile = "local:{rootfile}"
                 api_key: Some("k-1".into()),
                 accept_issues: None,
                 deep_audit: None,
+                allow_older_version: None,
             }))
         );
         walk!(
@@ -3508,6 +3514,7 @@ rootfile = "local:{rootfile}"
                 api_key: None,
                 accept_issues: None,
                 deep_audit: None,
+                allow_older_version: None,
             }))
             .await
             .expect_err("a debt package under a no-debt mandate must refuse at install");
@@ -3533,6 +3540,7 @@ rootfile = "local:{rootfile}"
                 api_key: None,
                 accept_issues: None,
                 deep_audit: None,
+                allow_older_version: None,
             }))
             .await;
         if let Err(e) = res {
@@ -3607,6 +3615,7 @@ rootfile = "local:{rootfile}"
                 api_key: None,
                 accept_issues: None,
                 deep_audit: None,
+                allow_older_version: None,
             }))
             .await
             .expect_err("an unclassifiable instruction must fail CLOSED under a no-debt mandate");
@@ -3753,6 +3762,7 @@ rootfile = "local:{rootfile}"
                 api_key: None,
                 accept_issues: None,
                 deep_audit: None,
+                allow_older_version: None,
             }))
             .await;
         assert!(res.is_err(), "the claim-false package must be refused");
@@ -3776,6 +3786,7 @@ rootfile = "local:{rootfile}"
             api_key: Some("k-1".into()),
             accept_issues: Some(true),
             deep_audit: None,
+            allow_older_version: None,
         }))
         .await
         .expect("the first package installs");
@@ -3821,6 +3832,7 @@ rootfile = "local:{rootfile}"
                 api_key: None,
                 accept_issues: Some(true),
                 deep_audit: None,
+                allow_older_version: None,
             }))
             .await
             .expect_err("a cross-package tolerance conflict must block the install");
@@ -4038,6 +4050,7 @@ rootfile = "local:{rootfile}"
                 api_key: None,
                 accept_issues: Some(true),
                 deep_audit: None,
+                allow_older_version: None,
             }))
             .await
             .unwrap_err();
@@ -4133,6 +4146,7 @@ rootfile = "local:{rootfile}"
                 api_key: None,
                 accept_issues: None,
                 deep_audit: None,
+                allow_older_version: None,
             }))
             .await
         }
@@ -4300,6 +4314,7 @@ rootfile = "local:{rootfile}"
                 api_key: None,
                 accept_issues: None,
                 deep_audit: None,
+                allow_older_version: None,
             }))
             .await
             .expect_err("hard audit issue must block install");
@@ -4313,6 +4328,7 @@ rootfile = "local:{rootfile}"
                 api_key: None,
                 accept_issues: Some(true),
                 deep_audit: None,
+                allow_older_version: None,
             }))
             .await
             .expect("accept_issues overrides, loudly");
@@ -4574,6 +4590,7 @@ rootfile = "local:{rootfile}"
                 api_key: key.map(str::to_string),
                 accept_issues: Some(true),
                 deep_audit: None,
+                allow_older_version: None,
             }))
             .await
         };
@@ -4724,6 +4741,7 @@ rootfile = "local:{rootfile}"
                 api_key: Some("k-1".into()),
                 accept_issues: None,
                 deep_audit: None,
+                allow_older_version: None,
             }))
             .await
             .unwrap();
@@ -4797,6 +4815,7 @@ rootfile = "local:{rootfile}"
                 api_key: None,
                 accept_issues: Some(true),
                 deep_audit: None,
+                allow_older_version: None,
             }))
             .await
             .expect_err("an unpinned curator is not installable");
@@ -4962,6 +4981,7 @@ rootfile = "local:{rootfile}"
             api_key: None,
             accept_issues: None,
             deep_audit: None,
+            allow_older_version: None,
         }))
         .await
         .unwrap();
@@ -5182,6 +5202,7 @@ rootfile = "local:{rootfile}"
             api_key: Some("k-1".into()),
             accept_issues: None,
             deep_audit: None,
+            allow_older_version: None,
         }))
         .await
         .unwrap();
@@ -5276,6 +5297,7 @@ rootfile = "local:{rootfile}"
             api_key: Some("k-1".into()),
             accept_issues: None,
             deep_audit: None,
+            allow_older_version: None,
         }))
         .await
         .unwrap();
@@ -5359,6 +5381,7 @@ rootfile = "local:{rootfile}"
                 api_key: Some("k-1".into()),
                 accept_issues: None,
                 deep_audit: None,
+                allow_older_version: None,
             })),
             async { svc.start_feed_pollers() }
         );
@@ -5409,6 +5432,7 @@ rootfile = "local:{rootfile}"
             api_key: Some("k-1".into()),
             accept_issues: None,
             deep_audit: None,
+            allow_older_version: None,
         }))
         .await
         .unwrap();
@@ -5566,6 +5590,7 @@ rootfile = "local:{rootfile}"
                         api_key: None,
                         accept_issues: Some(true),
                         deep_audit: None,
+                        allow_older_version: None,
                     }))
                     .await;
                 assert_eq!(result.is_ok(), expected, "{case}/{version}: {result:?}");
@@ -5670,6 +5695,7 @@ rootfile = "local:{rootfile}"
                     api_key: Some("fixture-key".into()),
                     accept_issues: Some(true),
                     deep_audit: None,
+                    allow_older_version: None,
                 }))
                 .await;
             server.abort();
@@ -5719,6 +5745,7 @@ rootfile = "local:{rootfile}"
                 api_key: Some("k-1".into()),
                 accept_issues: Some(true),
                 deep_audit: None,
+                allow_older_version: None,
             }))
             .await
             .expect_err("lapsed billing must refuse paid persist");
@@ -5743,6 +5770,7 @@ rootfile = "local:{rootfile}"
                 api_key: None,
                 accept_issues: None,
                 deep_audit: None,
+                allow_older_version: None,
             }))
             .await
             .unwrap_err();
@@ -5760,6 +5788,7 @@ rootfile = "local:{rootfile}"
             api_key: Some("k-1".into()),
             accept_issues: None,
             deep_audit: None,
+            allow_older_version: None,
         }))
         .await
         .unwrap();
@@ -5826,6 +5855,7 @@ rootfile = "local:{rootfile}"
             api_key: Some("k-1".into()),
             accept_issues: None,
             deep_audit: None,
+            allow_older_version: None,
         }))
         .await
         .unwrap();
@@ -5898,6 +5928,7 @@ rootfile = "local:{rootfile}"
             api_key: Some("k-1".into()),
             accept_issues: None,
             deep_audit: None,
+            allow_older_version: None,
         }))
         .await
         .unwrap();
@@ -6079,6 +6110,7 @@ rootfile = "local:{rootfile}"
             api_key: Some("k-1".into()),
             accept_issues: None,
             deep_audit: None,
+            allow_older_version: None,
         }))
         .await
         .unwrap();
@@ -6436,6 +6468,7 @@ rootfile = "local:{rootfile}"
             api_key: None,
             accept_issues: None,
             deep_audit: None,
+            allow_older_version: None,
         }))
         .await
         .expect("a local catalog installs without a key");
@@ -6544,6 +6577,7 @@ default_context = true
             api_key: None,
             accept_issues: None,
             deep_audit: None,
+            allow_older_version: None,
         }))
         .await
         .expect("starter-kit installs");
@@ -6589,6 +6623,7 @@ default_context = true
                 api_key: None,
                 accept_issues: None,
                 deep_audit: None,
+                allow_older_version: None,
             }))
             .await
             .expect("starter-kit installs");
@@ -6636,6 +6671,7 @@ default_context = true
                     api_key: Some("k-1".into()),
                     accept_issues: None,
                     deep_audit: None,
+                    allow_older_version: None,
                 }))
                 .await
                 .unwrap();
@@ -6975,6 +7011,7 @@ default_context = true
                 api_key: Some("k-1".into()),
                 accept_issues: None,
                 deep_audit: None,
+                allow_older_version: None,
             }))
             .await
             .unwrap();
@@ -7052,6 +7089,7 @@ default_context = true
             api_key: Some("k-1".into()),
             accept_issues: None,
             deep_audit: None,
+            allow_older_version: None,
         }))
         .await
         .unwrap();
@@ -7103,6 +7141,7 @@ default_context = true
                 api_key: None,
                 accept_issues: None,
                 deep_audit: None,
+                allow_older_version: None,
             }))
             .await
             .unwrap();
@@ -7740,6 +7779,7 @@ default_context = true
             api_key: Some("k-1".into()),
             accept_issues: Some(true),
             deep_audit: None,
+            allow_older_version: None,
         }))
         .await
         .expect("basic-ops installs");
@@ -7826,6 +7866,7 @@ default_context = true
                 api_key: Some("k-1".into()),
                 accept_issues: Some(true),
                 deep_audit: None,
+                allow_older_version: None,
             }))
             .await
             .unwrap_or_else(|e| panic!("{id} installs: {e:?}"));
@@ -7892,6 +7933,7 @@ default_context = true
             api_key: Some("k-1".into()),
             accept_issues: Some(true),
             deep_audit: None,
+            allow_older_version: None,
         }))
         .await
         .expect("basic-ops must install — compose has nothing to root otherwise");
@@ -7997,6 +8039,7 @@ default_context = true
                             api_key: Some("local-entitlement-test-only".into()),
                             accept_issues: Some(true),
                             deep_audit: None,
+                            allow_older_version: None,
                         }))
                         .await
                         .expect("real signed package install with simulated local entitlement");
@@ -8114,6 +8157,7 @@ default_context = true
                 api_key: Some("k-1".into()),
                 accept_issues: Some(true),
                 deep_audit: None,
+                allow_older_version: None,
             }))
             .await
             .expect("signed fixture install");
@@ -8324,6 +8368,7 @@ default_context = true
             api_key: None,
             accept_issues: None,
             deep_audit: None,
+            allow_older_version: None,
         }))
         .await
         .unwrap();
@@ -8400,6 +8445,7 @@ default_context = true
             api_key: None,
             accept_issues: None,
             deep_audit: None,
+            allow_older_version: None,
         }))
         .await
         .unwrap();
@@ -8475,6 +8521,7 @@ default_context = true
             api_key: None,
             accept_issues: None,
             deep_audit: None,
+            allow_older_version: None,
         }))
         .await
         .expect("the free starter kit installs");
@@ -8582,6 +8629,7 @@ default_context = true
             api_key: None,
             accept_issues: None,
             deep_audit: None,
+            allow_older_version: None,
         }))
         .await
         .expect("the free starter kit installs");
@@ -8653,6 +8701,7 @@ default_context = true
             api_key: None,
             accept_issues: None,
             deep_audit: None,
+            allow_older_version: None,
         }))
         .await
         .expect("the free starter kit installs");
@@ -8764,6 +8813,7 @@ default_context = true
             api_key: None,
             accept_issues: None,
             deep_audit: None,
+            allow_older_version: None,
         }))
         .await
         .expect("the free starter kit installs");
