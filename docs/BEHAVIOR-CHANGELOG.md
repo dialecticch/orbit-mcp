@@ -32,7 +32,6 @@ as "nothing changed".
 - Order previews name Hyperliquid's leverage apart from the owner's limit: "Your Hyperliquid account is set to N× on this market; your own limit of M× your trading account's value still applies." Without a known owner limit, only the first part is shown. Orbit checks the owner's limit, not Hyperliquid's setting.
 - A read that went unanswered (a rate limit, a dropped connection, a node error) is asked once more before Orbit refuses, within the same time bound. A revert is never asked again, and nothing that sends is retried.
 - An owner wallet with an EIP-7702 delegation whose signature is wrapped (a smart wallet) is now accepted when the wallet itself confirms the signature on two connections.
-- The owner page has a "Stop Orbit for good" route: one Safe step removes this install's keys and its Hyperliquid key names. Keys from other installs are listed, not removed.
 - The owner page shows the last payment and the next one on Billing, the last renewal payment that wasn't taken, whether a newer Orbit release exists, and the token behind each price feed. `owner-serve` always opens the full owner page; when limits wait, the link to sign them is printed after it.
 
 ## 0.1.16-rc.3 (2026-12-15)
