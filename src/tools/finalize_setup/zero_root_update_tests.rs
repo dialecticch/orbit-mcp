@@ -99,6 +99,7 @@ async fn install_basic_ops(svc: &Service) {
         api_key: Some("k-1".into()),
         accept_issues: Some(true),
         deep_audit: None,
+        allow_older_version: None,
     }))
     .await
     .expect("basic-ops installs");

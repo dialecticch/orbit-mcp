@@ -4752,3 +4752,40 @@ mod protective_orders_manifest_tests {
 #[cfg(test)]
 #[path = "hip3_block_tests.rs"]
 pub(crate) mod hip3_block_tests;
+
+/// Whether `offered` is a strictly older dotted numeric version than
+/// `installed` ("0.2.0" < "0.3.0"; a leading "v" and any "-pre"/"+build"
+/// suffix are ignored). Anything that does not parse is not called older, so
+/// an odd version string never blocks an install.
+pub(crate) fn version_is_older(offered: &str, installed: &str) -> bool {
+    fn parts(v: &str) -> Option<Vec<u64>> {
+        let v = v.trim().trim_start_matches('v');
+        let core = v.split(['-', '+']).next()?;
+        core.split('.').map(|p| p.parse::<u64>().ok()).collect()
+    }
+    let (Some(mut a), Some(mut b)) = (parts(offered), parts(installed)) else {
+        return false;
+    };
+    let n = a.len().max(b.len());
+    a.resize(n, 0);
+    b.resize(n, 0);
+    a < b
+}
+
+#[cfg(test)]
+mod version_is_older_tests {
+    use super::version_is_older;
+
+    #[test]
+    fn compares_dotted_numeric_versions() {
+        assert!(version_is_older("0.2.0", "0.3.0"));
+        assert!(version_is_older("0.9.9", "0.10.0"));
+        assert!(version_is_older("1.2", "1.2.1"));
+        assert!(version_is_older("v1.0.0", "1.0.1-rc.1"));
+        assert!(!version_is_older("0.3.0", "0.3.0"));
+        assert!(!version_is_older("0.4.0", "0.3.0"));
+        assert!(!version_is_older("1.2.0", "1.2"));
+        assert!(!version_is_older("weird", "0.3.0"));
+        assert!(!version_is_older("0.2.0", ""));
+    }
+}

@@ -495,6 +495,7 @@ async fn the_plan_follows_the_draft_reads_mandate_gate() {
         api_key: Some("k-1".into()),
         accept_issues: Some(true),
         deep_audit: None,
+        allow_older_version: None,
     }))
     .await
     .expect("install");
