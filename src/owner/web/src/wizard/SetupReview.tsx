@@ -1,3 +1,4 @@
+import {signerHint} from '../ownerSign';
 import { useAccount, useSignMessage } from "wagmi";
 import { useConnectModal } from "@rainbow-me/rainbowkit";
 import {QuietChecking,LateLine} from './QuietChecking';
@@ -405,7 +406,7 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  const retryLimits=()=>{limitsFails.current=0;setLimitsTry(v=>v+1);};
  const {signMessageAsync:signLimitsMessage}=useSignMessage();
  // A user who pasted their address (or opened a new browser) has no wallet connected; connect first, in the same click.
- const {isConnected:walletConnected}=useAccount();
+ const {isConnected:walletConnected,address:walletAddress}=useAccount();
  const {openConnectModal}=useConnectModal();
  const limitsFlight=useRef<Promise<boolean>|null>(null);
  const [limitsSigning,setLimitsSigning]=useState(false);
@@ -419,11 +420,11 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
   if(!walletConnected){setLimitsLine(LIMITS_CONNECT_FIRST);openConnectModal?.();return false;}
   try{const kept=keptLimitsSig.current?.id===limits.id&&keptLimitsSig.current.message===limits.message_to_sign?keptLimitsSig.current:null;
    if(!kept)keptLimitsSig.current=null;
-   let r:ApproveResult=kept?await approve(kept.id,kept.signature):await signAndApproveMandate(limits,signLimitsMessage,undefined,signature=>{keptLimitsSig.current={id:limits.id,message:limits.message_to_sign??'',signature};});
+   let r:ApproveResult=kept?await approve(kept.id,kept.signature,signerHint(kept.signature,walletAddress)):await signAndApproveMandate(limits,signLimitsMessage,walletAddress,signature=>{keptLimitsSig.current={id:limits.id,message:limits.message_to_sign??'',signature};});
    // Orbit couldn't check the signature just now (say its owner read dropped): the same signature again, a few times.
    for(let i=0;!mandateActive(r)&&r.retryable===true&&keptLimitsSig.current&&i<LIMITS_RESEND_TRIES;i++){
     await new Promise(res=>setTimeout(res,LIMITS_RESEND_MS));
-    r=await approve(keptLimitsSig.current.id,keptLimitsSig.current.signature);
+    r=await approve(keptLimitsSig.current.id,keptLimitsSig.current.signature,signerHint(keptLimitsSig.current.signature,walletAddress));
    }
    if(mandateActive(r)||r.retryable!==true)keptLimitsSig.current=null;
    if(mandateActive(r)){setLimitsDone(true);setLimitsLine(null);live.recheck();return true;}

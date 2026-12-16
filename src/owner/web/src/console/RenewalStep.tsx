@@ -128,11 +128,11 @@ export function RenewalOff({safe,tier,onDone,deps,started=false}:{safe:string;ti
 
 /** The wallet's part: sign the limits Orbit prepared, exactly as every limits approval does. */
 export function useRenewalSigner():RenewalSign {
- const {signMessageAsync}=useSignMessage(),{isConnected}=useAccount(),{openConnectModal}=useConnectModal();
+ const {signMessageAsync}=useSignMessage(),{isConnected,address}=useAccount(),{openConnectModal}=useConnectModal();
  return async proposal=>{
   if(!isConnected){openConnectModal?.();return 'connect';}
   try{
-   const r=await signAndApproveMandate(proposal,signMessageAsync);
+   const r=await signAndApproveMandate(proposal,signMessageAsync,address);
    return mandateActive(r)?'active':r.error==='owner_signature_invalid'?'wrong_key':'failed';
   }catch(e){return /rejected|cancel/i.test(String((e as Error).message))?'cancelled':'failed';}
  };

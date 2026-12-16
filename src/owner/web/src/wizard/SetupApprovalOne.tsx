@@ -2,6 +2,7 @@
 // Security requirement: every limits row is shown in plain words above the sign button, every time; the page signs
 // Orbit's message byte for byte (personal_sign) and nothing else. What the check code covers and a new wallet's
 // owners are shown. When Orbit says the two can't be signed together, the existing two steps (`fallback`) show.
+import {signerHint} from '../ownerSign';
 import {callOrbit} from '../transport';
 import {useEffect,useRef,useState,type ReactNode} from 'react';
 import {useAccount,useSignMessage} from 'wagmi';
@@ -35,7 +36,7 @@ export function SetupApprovalOne({onApproved,onPartial,fallback,question}:{onApp
  // A wallet that can't sign the message (a contract wallet, say) can approve in two steps instead.
  const [cantSign,setCantSign]=useState(false);
  const {signMessageAsync}=useSignMessage();
- const {isConnected}=useAccount();
+ const {isConnected,address}=useAccount();
  const {openConnectModal}=useConnectModal();
  useEffect(()=>{
   if(given.current){given.current=false;return;}
@@ -62,7 +63,7 @@ export function SetupApprovalOne({onApproved,onPartial,fallback,question}:{onApp
   try{signature=await signMessageAsync({message:q.message_to_sign});}
   catch(e){const cancelled=/reject|denied|cancel/i.test(String((e as Error)?.message??''));setLine(cancelled?'You cancelled in your wallet. Nothing was signed.':'Your wallet didn’t sign. Nothing was changed; try again.');setCantSign(!cancelled);setBusy(false);return;}
   try{
-   const r=await post<SetupApprovalResult>(SETUP_APPROVAL_APPROVE,{confirm:q.confirm,signature});
+   const r=await post<SetupApprovalResult>(SETUP_APPROVAL_APPROVE,{confirm:q.confirm,signature,...(signerHint(signature,address)?{signer_address:signerHint(signature,address)}:{})});
    if(r.ok){
     setAsk({kind:'done',sentence:r.body.owner_sentence});
     if(r.body.status==='approved')onApproved(r.body);else onPartial(r.body);

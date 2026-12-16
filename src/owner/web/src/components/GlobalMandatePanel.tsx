@@ -1,3 +1,4 @@
+import { signerHint } from "../ownerSign";
 import {Trouble} from '../wizard/Trouble';
 import { useEffect, useState } from "react";
 import { useAccount, useSignMessage } from "wagmi";
@@ -54,7 +55,7 @@ export function GlobalMandatePanel({ onBusy }: { onBusy: (b: boolean) => void })
       // rollback domain differs from the activation domain by one line, and a
       // client that rebuilt it could quietly produce the wrong one.
       const signature = await signMessageAsync({ message: info!.deactivation_message_to_sign! });
-      await submitSignature(signature);
+      await submitSignature(signature, signerHint(signature, address));
     } catch (e) {
       const msg = (e as Error).message || "signing was cancelled";
       setError(msg.includes("User rejected") ? "You cancelled the signing request." : msg);

@@ -5,7 +5,7 @@
 import {useEffect,useId,useRef,useState} from 'react';
 import {useAccount,useSignMessage} from 'wagmi';
 import {useConnectModal} from '@rainbow-me/rainbowkit';
-import {beginOwnerSign,forgetOpen,keepOpen,onOwnerSign,openAfterReload,ownerProof,sendAgain,type OwnerQuestion,type OwnerSignRequest} from '../ownerSign';
+import {beginOwnerSign,forgetOpen,keepOpen,onOwnerSign,openAfterReload,ownerProof,sendAgain,signerHint,type OwnerQuestion,type OwnerSignRequest} from '../ownerSign';
 import {forgetReads} from '../sharedReads';
 
 type View={kind:'loading'}|{kind:'failed';line:string}|{kind:'question';q:OwnerQuestion};
@@ -27,7 +27,7 @@ export function OwnerSignDialog({onResumed}:{onResumed?:()=>void}={}) {
  const [line,setLine]=useState<string|null>(null);
  const [busy,setBusy]=useState(false);
  const [sig,setSig]=useState(''),[signer,setSigner]=useState('');
- const {isConnected}=useAccount();
+ const {isConnected,address}=useAccount();
  const {signMessageAsync}=useSignMessage();
  const {openConnectModal}=useConnectModal();
  const primary=useRef<HTMLButtonElement>(null);
@@ -75,7 +75,7 @@ export function OwnerSignDialog({onResumed}:{onResumed?:()=>void}={}) {
   if(!fresh(q))return;
   if(!isConnected){openConnectModal?.();return;}
   setBusy(true);setLine(null);
-  try{finish(ownerProof(q,await signMessageAsync({message:q.message_to_sign})));}
+  try{const s=await signMessageAsync({message:q.message_to_sign});finish(ownerProof(q,s,signerHint(s,address)));}
   catch(e){setLine(/reject|denied|cancel/i.test(String((e as Error)?.message??''))?WALLET_WORDS.cancelled:WALLET_WORDS.failed);}
   finally{setBusy(false);}
  };
