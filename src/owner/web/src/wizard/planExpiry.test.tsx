@@ -96,3 +96,17 @@ it('already-funded plans show no zero reserve or fee lines, and a changed plan s
  const changed=renderToStaticMarkup(<GuardianPlanView {...props} plan={{...base,lastEnable:'refused'}} attemptedHere refusal={{line:'The protection plan changed since you approved it. Approve it again.',waiting:false,changed:true}}/>);
  expect(changed).toContain('changed since you approved');expect(changed).not.toContain('wasn’t turned on last time');
 });
+
+it('a device clock running ahead of Orbit keeps Approve and reads at the regular pace, not every second',async()=>{
+ // Every plan arrives already past its expiry by this device's clock.
+ const ahead={...base,expires_at:sec()-600};
+ const {plan}=await render([ahead]);
+ expect(text()).toContain('Approve and turn on protection');
+ expect(text()).not.toContain('Checking what your protection wallet needs');
+ const reads=plan.mock.calls.length;
+ await act(async()=>{await vi.advanceTimersByTimeAsync(9_000);});await settle();
+ expect(plan.mock.calls.length).toBe(reads);
+ await act(async()=>{await vi.advanceTimersByTimeAsync(31_000);});await settle();
+ expect(plan.mock.calls.length-reads).toBeLessThanOrEqual(4);
+ expect(text()).toContain('Approve and turn on protection');
+});

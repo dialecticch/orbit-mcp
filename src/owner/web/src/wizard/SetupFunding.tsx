@@ -40,18 +40,24 @@ export const sameApprovedFigures=(a:GuardianFundingPlan,b:GuardianFundingPlan)=>
  */
 export function useGuardianPlanFresh({plan,active,read}:{plan:GuardianFundingPlan|null;active:boolean;read:()=>Promise<boolean>}){
  const [stale,setStale]=useState(false),[tick,setTick]=useState(0);
+ // A plan that is already past its expiry when it arrives means this device's clock runs ahead of Orbit's.
+ // Its expiry can't be judged here then: it is never shown as stale (Orbit itself refuses an expired plan),
+ // and it is read again at the regular pace instead of about once a second.
+ const skewed=useRef<{plan:GuardianFundingPlan|null;skewed:boolean}>({plan:null,skewed:false});
+ if(skewed.current.plan!==plan)skewed.current={plan,skewed:!!plan&&guardianPlanExpired(plan)};
+ const clockAhead=skewed.current.skewed;
  useEffect(()=>{setStale(false);},[plan]);
  useEffect(()=>{if(!plan||!active)return;let alive=true;
-  const left=typeof plan.expires_at==='number'?Math.max(0,plan.expires_at*1000-Date.now()):Infinity;
-  const short=plan.route==='already_funded'||!plan.available||plan.lastEnable==='pending'||plan.lastEnable==='unknown';
+  const left=clockAhead?Infinity:typeof plan.expires_at==='number'?Math.max(0,plan.expires_at*1000-Date.now()):Infinity;
+  const short=clockAhead||plan.route==='already_funded'||!plan.available||plan.lastEnable==='pending'||plan.lastEnable==='unknown';
   const wait=Math.max(1_000,Math.min(left,short?GUARDIAN_PLAN_RECHECK_MS:Infinity));
   if(!Number.isFinite(wait))return;
-  const t=setTimeout(()=>{if(!alive)return;if(guardianPlanExpired(plan))setStale(true);
+  const t=setTimeout(()=>{if(!alive)return;if(!clockAhead&&guardianPlanExpired(plan))setStale(true);
    // A failed read keeps the last plan (stale if expired) and tries again at the regular pace.
    void read().then(ok=>{if(alive&&!ok)setTimeout(()=>{if(alive)setTick(n=>n+1);},GUARDIAN_PLAN_RECHECK_MS);});},Math.min(wait,2147483647));
   return()=>{alive=false;clearTimeout(t);};
  },[plan,active,tick]); // eslint-disable-line react-hooks/exhaustive-deps
- return active&&(stale||guardianPlanExpired(plan));
+ return active&&!clockAhead&&(stale||guardianPlanExpired(plan));
 }
 /** How often the finishing list re-checks while the watchdog starts. */
 export const PROTECTION_RECHECK_MS=4_000;
