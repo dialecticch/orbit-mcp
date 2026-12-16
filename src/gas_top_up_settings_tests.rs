@@ -255,7 +255,7 @@ fn rows_describe_each_recipient_from_the_composed_positions() {
             ),
             (
                 format!(
-                    "0.00025 ETH each time to your guardian wallet {}",
+                    "0.00025 ETH each time to your protection wallet {}",
                     guard.to_checksum(None)
                 )
                 .as_str(),

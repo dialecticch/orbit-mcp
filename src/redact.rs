@@ -776,6 +776,17 @@ fn starts_orbit_origin(host: &str) -> bool {
     orbit_hosts().any(|h| h.starts_with(&host))
 }
 
+/// Whether `u` is a link to the owner signing page and nothing else: no user, password or query.
+fn signing_page_link(u: &url::Url) -> bool {
+    url::Url::parse(crate::signing_page::SIGNING_PAGE_URL).is_ok_and(|page| {
+        u.origin() == page.origin()
+            && u.path().trim_end_matches('/') == page.path()
+            && u.query().is_none()
+            && u.username().is_empty()
+            && u.password().is_none()
+    })
+}
+
 fn orbit_hosts() -> impl Iterator<Item = String> {
     [
         crate::signing_page::SIGNING_PAGE_URL,
@@ -949,6 +960,11 @@ mod known {
             }
             return;
         };
+        // A link to Orbit's own signing page, whole or cut off: everything in it is the text the
+        // owner is asked to sign, and its start is part of every other signing link.
+        if super::signing_page_link(&u) {
+            return;
+        }
         {
             for seg in u.path_segments().into_iter().flatten() {
                 pieces.push(seg.to_string());
@@ -1497,6 +1513,9 @@ mod two_layer_tests {
             "https://orbit.dialectic.com",
             "https://orbit.dialectic.com/s",
             "https://orbit.dialectic.com/sign",
+            "https://orbit.dialectic.com/sign#v=1&kind=message",
+            "https://orbit.dialectic.com/sign#v=1&kind=message&text=",
+            "https://orbit.dialectic.com/sign/#v=1&kind=message",
         ] {
             register_endpoint(typed, Some("your Base endpoint"));
         }

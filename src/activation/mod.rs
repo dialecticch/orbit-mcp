@@ -105,14 +105,18 @@ pub fn leaf_names(a: &Action, who: Address) -> bool {
         .any(|s| s.as_ref() == word.as_slice())
 }
 
-/// The identity rule: the operator sends, and the leaf names it, or names Orbit's separate
-/// Hyperliquid key in a Hyperliquid signer step. A leaf naming any other address is refused.
+/// The identity rule: the operator sends, and the leaf names it. A Hyperliquid signer step names
+/// the Safe's current Hyperliquid key instead, and is refused while there is none: the operator is
+/// never registered there, and an older key would put back a wallet the owner replaced. A leaf
+/// naming any other address is refused.
 pub fn sender_fits(ctx: &Ctx<'_>, d: &Declared, a: &Action) -> bool {
     match (ctx.operator, ctx.signer) {
         (Some(op), Some(signer)) if op == signer => {
-            leaf_names(a, signer)
-                || (d.instruction_key == crate::perp_markets::SIGNER_KEY
-                    && ctx.hyperliquid_key.is_some_and(|k| leaf_names(a, k)))
+            if d.instruction_key == crate::perp_markets::SIGNER_KEY {
+                ctx.hyperliquid_key.is_some_and(|key| leaf_names(a, key))
+            } else {
+                leaf_names(a, signer)
+            }
         }
         _ => false,
     }
@@ -341,6 +345,14 @@ pub fn matches_expect(expect: &str, ret: &[u8]) -> bool {
     }
 }
 
+/// HyperEVM's read precompiles (`0x…0800` to `0x…08ff`) take the bare arguments: they have no
+/// functions, so a selector in front makes the call fail.
+fn is_l1_read(chain_id: u64, target: Address) -> bool {
+    chain_id == crate::watchdog_hyperliquid::CHAIN_ID
+        && target[..18].iter().all(|b| *b == 0)
+        && target[18] == 0x08
+}
+
 /// Every `when` check of `d` at `block`: `Some(true)` when all hold,
 /// `Some(false)` when one is false, `None` when one can't be read.
 pub async fn when_holds(
@@ -352,10 +364,12 @@ pub async fn when_holds(
     let mut all = true;
     for check in &d.step.when {
         let args: Option<Vec<String>> = check.args.iter().map(|a| resolve_arg(a, ctx)).collect();
-        let data = crate::setup::dyn_call::encode_call(&check.fn_sig, &args?).ok()?;
-        let ret = chain
-            .call(check.target.unwrap_or(ctx.module), data, block)
-            .await?;
+        let target = check.target.unwrap_or(ctx.module);
+        let mut data = crate::setup::dyn_call::encode_call(&check.fn_sig, &args?).ok()?;
+        if is_l1_read(ctx.chain_id, target) {
+            data.drain(..4);
+        }
+        let ret = chain.call(target, data, block).await?;
         if !matches_expect(check.expect.as_deref().unwrap_or("true"), &ret) {
             all = false;
         }
@@ -574,6 +588,54 @@ fn write(
     edit(&mut r);
     r.updated_at_ms = ctx_now();
     store::save(ctx.state, &r)
+}
+
+/// The feature that uses a step found its effect already there, though Orbit never sent this leaf:
+/// the key was registered another way. Recorded as done, so the leaf is never sent and leaves the
+/// root at the next update. Returns whether anything was recorded.
+pub fn already_in_effect(
+    state: &Path,
+    safe: Address,
+    chain_id: u64,
+    step: &Candidate<'_>,
+    now_ms: u64,
+) -> crate::Result<bool> {
+    let Candidate::Live {
+        declared,
+        position_id,
+        action,
+        digest,
+        ..
+    } = step
+    else {
+        return Ok(false);
+    };
+    let before = store::load(state, safe, chain_id, *digest)?;
+    if before.as_ref().is_some_and(|r| r.status == Status::Sent) {
+        return Ok(false);
+    }
+    store::save(
+        state,
+        &Record {
+            digest: *digest,
+            safe,
+            chain_id,
+            package_id: declared.package_id.clone(),
+            version: declared.version.clone(),
+            instruction_key: declared.instruction_key.clone(),
+            position_id: position_id.to_string(),
+            verb: declared.step.verb.clone(),
+            action: action.qualified_name.clone(),
+            status: Status::Sent,
+            tx: None,
+            block: None,
+            error: None,
+            sends: before.map_or(0, |r| r.sends),
+            updated_at_ms: now_ms,
+            effect_confirmed_at_ms: Some(now_ms),
+        },
+    )?;
+    Ok(true)
 }
 
 fn ctx_now() -> u64 {

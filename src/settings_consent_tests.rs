@@ -585,6 +585,7 @@ async fn package_steps_get_their_own_sealed_section() {
         library: &lib,
         bound: vec![],
         skipped: vec![],
+        agent_skipped_markets: false,
         ctx: RowsContext::default(),
         also: vec![row.clone()],
     })
@@ -619,10 +620,62 @@ async fn package_steps_get_their_own_sealed_section() {
             library: &lib,
             bound: vec![],
             skipped: vec![],
+            agent_skipped_markets: false,
             ctx: RowsContext::default(),
             also: vec![],
         })
         .unwrap()
         .is_none()
+    );
+}
+
+/// A market list the agent skipped, with no market trading: the review says so in the owner's
+/// approved words. The owner's own skip (Cancel changes), or a market still trading, keeps the
+/// plain "not changed".
+#[tokio::test]
+async fn an_agent_skip_with_no_market_says_the_agent_skipped_choosing() {
+    let (_d, lib) = library(|s| s).await;
+    let btc = crate::compose::CaliberPosition {
+        position_id: "0".into(),
+        group_id: "0".into(),
+        description: "BTC perpetual (USDC margin)".into(),
+        instruction_key: "hyperliquid-perp".into(),
+        vars: [("asset".to_string(), "0".to_string())].into(),
+        position_tokens: vec![],
+        tags: vec![],
+        source: crate::perp_markets::SOURCE.into(),
+        also_from: Vec::new(),
+    };
+    let note = |live: &[crate::compose::CaliberPosition], agent: bool| {
+        build_snapshot(Composition {
+            root: lib.root(),
+            chain_id: 999,
+            safe: Address::repeat_byte(1),
+            existing: live,
+            composed: live,
+            library: &lib,
+            bound: vec![],
+            skipped: vec![Kind::PerpMarkets],
+            agent_skipped_markets: agent,
+            ctx: RowsContext::default(),
+            also: vec![],
+        })
+        .unwrap()
+        .expect("a skipped kind still shows")
+        .owner_text
+        .sections[0]
+            .note
+            .clone()
+    };
+    assert_eq!(
+        note(&[], true).as_deref(),
+        Some(
+            "Your agent skipped choosing Hyperliquid markets. It can't trade there until you add some."
+        )
+    );
+    assert_eq!(note(&[], false).as_deref(), Some(NOT_CHANGED));
+    assert_eq!(
+        note(std::slice::from_ref(&btc), true).as_deref(),
+        Some(NOT_CHANGED)
     );
 }

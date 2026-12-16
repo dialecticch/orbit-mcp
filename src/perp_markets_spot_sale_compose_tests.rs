@@ -68,3 +68,82 @@ fn spot_sale_present_then_markets_picked_still_adds_the_cash_prototype() {
     assert!(!initialize_cash(&[perp()]));
     assert!(initialize_cash(&[]));
 }
+
+#[test]
+fn the_signer_step_comes_with_an_update_of_a_safe_that_already_has_markets() {
+    let step = proto(SIGNER_KEY, "1106", SOURCE);
+    assert!(keep_template_prototype(&step, false, true, true), "update");
+    assert!(
+        keep_template_prototype(&step, true, true, true),
+        "first use"
+    );
+    assert!(
+        !keep_template_prototype(&step, false, true, false),
+        "a settings-only change"
+    );
+    assert!(
+        !keep_template_prototype(&step, false, false, true),
+        "no markets"
+    );
+}
+
+#[test]
+fn markets_stay_unless_the_saved_list_is_empty() {
+    let mut d = Draft {
+        chain_id: 999,
+        safe: Address::ZERO,
+        package_hash: String::new(),
+        baseline_root: B256::ZERO,
+        markets: vec![],
+        metadata_snapshot_digest: String::new(),
+        revision: String::new(),
+        confirmed_revision: None,
+        skipped: false,
+        without_signer: false,
+        declined_at_nonce: None,
+        declined_at_ms: None,
+        decline_kept: false,
+        skipped_by_agent: false,
+    };
+    assert!(markets_stay(None, &[perp()]));
+    assert!(!markets_stay(None, &[cash()]));
+    assert!(
+        !markets_stay(Some(&d), &[perp()]),
+        "removing every market brings no signer step"
+    );
+    d.skipped = true;
+    assert!(
+        markets_stay(Some(&d), &[perp()]),
+        "skipped: the active ones stay"
+    );
+}
+
+#[test]
+fn an_approved_empty_list_is_unchanged_and_blocks_no_later_update() {
+    let mut d = Draft {
+        chain_id: 999,
+        safe: Address::ZERO,
+        package_hash: String::new(),
+        baseline_root: B256::ZERO,
+        markets: vec![],
+        metadata_snapshot_digest: String::new(),
+        revision: String::new(),
+        confirmed_revision: None,
+        skipped: false,
+        without_signer: false,
+        declined_at_nonce: None,
+        declined_at_ms: None,
+        decline_kept: false,
+        skipped_by_agent: false,
+    };
+    d.revision = revision(&d).unwrap();
+    assert!(markets_unchanged(&d, &[perp()], &[cash(), spot()]));
+    assert!(
+        !markets_unchanged(&d, &[perp()], &[cash(), perp()]),
+        "it still has a market to remove"
+    );
+    assert!(
+        !markets_unchanged(&d, &[perp()], &[]),
+        "the package was never set up here"
+    );
+}

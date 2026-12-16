@@ -47,7 +47,7 @@ sol! {
 
 /// Whether a JSON-RPC error answering `method` is a "slow down": the one rule every RPC path
 /// shares ([`crate::chain::pacing::is_rate_limit_error`]).
-fn is_rate_limit(method: &str, e: &serde_json::Value) -> bool {
+pub(crate) fn is_rate_limit(method: &str, e: &serde_json::Value) -> bool {
     let Some(code) = e.get("code").and_then(serde_json::Value::as_i64) else {
         return false;
     };

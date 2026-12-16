@@ -802,6 +802,60 @@ pub async fn run_checks(
 }
 
 /// `run_checks`, consulting a satisfied-only cache. `cache: None` bypasses it (what `verify_setup` passes).
+/// The short pause before the one re-read of the requirements the chain did not answer.
+pub const REREAD_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// [`run_checks`], then, after [`REREAD_PAUSE`], one more read of only the requirements the chain
+/// did not answer, so one busy moment of the endpoint doesn't decide a setup batch. Never more than
+/// one retry, so a busy endpoint isn't hit harder.
+pub async fn run_checks_rereading_unread(
+    providers: &Providers,
+    settings: &Settings,
+    machine: &str,
+    cfg: &MachineConfig,
+    lib: &InstructionLibrary,
+    reqs: &[Requirement],
+) -> Vec<Check> {
+    let first = run_checks(providers, settings, machine, cfg, lib, reqs).await;
+    reread_unread(
+        first,
+        reqs,
+        REREAD_PAUSE,
+        |unread: Vec<Requirement>| async move {
+            run_checks(providers, settings, machine, cfg, lib, &unread).await
+        },
+    )
+    .await
+}
+
+/// Reads the unread requirements of `checks` (parallel to `reqs`) once more after `pause`, and
+/// keeps each new answer that the chain did give.
+pub(crate) async fn reread_unread<F, Fut>(
+    mut checks: Vec<Check>,
+    reqs: &[Requirement],
+    pause: std::time::Duration,
+    read: F,
+) -> Vec<Check>
+where
+    F: FnOnce(Vec<Requirement>) -> Fut,
+    Fut: std::future::Future<Output = Vec<Check>>,
+{
+    let unread: Vec<usize> = (0..checks.len().min(reqs.len()))
+        .filter(|&i| checks[i].status == CheckStatus::Unverified)
+        .collect();
+    if unread.is_empty() {
+        return checks;
+    }
+    tokio::time::sleep(pause).await;
+    let again = read(unread.iter().map(|&i| reqs[i].clone()).collect()).await;
+    for (&i, check) in unread.iter().zip(again) {
+        if check.status != CheckStatus::Unverified {
+            checks[i] = check;
+        }
+    }
+    checks
+}
+
 pub async fn run_checks_cached(
     cache: Option<&crate::setup::cache::VerificationCache>,
     providers: &Providers,
@@ -2067,6 +2121,89 @@ mod u2_module_presence {
 mod tests {
     use super::*;
     use crate::setup::{CheckStatus, requirements};
+
+    fn answered(req: &Requirement) -> Check {
+        Check {
+            requirement: label(req),
+            status: CheckStatus::Ok,
+            detail: String::new(),
+            fix: None,
+            out_of_scope: None,
+        }
+    }
+
+    /// One busy moment of the endpoint recovers by itself: only the unread requirement is read again,
+    /// once, and its answer replaces the unread one.
+    #[tokio::test]
+    async fn one_unread_check_is_read_again_once_and_recovers() {
+        let reqs = vec![
+            Requirement::RootMatches,
+            Requirement::FeedRoute {
+                token: Address::ZERO,
+            },
+        ];
+        let first = vec![answered(&reqs[0]), unverified(&reqs[1], "rate limited")];
+        let asked = std::cell::RefCell::new(Vec::new());
+        let checks = reread_unread(
+            first,
+            &reqs,
+            std::time::Duration::ZERO,
+            |again: Vec<Requirement>| {
+                asked.borrow_mut().push(again.clone());
+                async move { again.iter().map(answered).collect() }
+            },
+        )
+        .await;
+        assert_eq!(*asked.borrow(), vec![vec![reqs[1].clone()]]);
+        assert!(
+            checks.iter().all(|c| c.status == CheckStatus::Ok),
+            "{checks:?}"
+        );
+    }
+
+    /// Reads that keep failing stay unread after the one retry (no loop), and nothing is read again
+    /// when everything answered the first time.
+    #[tokio::test]
+    async fn reads_that_keep_failing_stay_unread_after_one_retry() {
+        let reqs = vec![Requirement::FeedRoute {
+            token: Address::ZERO,
+        }];
+        let calls = std::cell::Cell::new(0);
+        let checks = reread_unread(
+            vec![unverified(&reqs[0], "rate limited")],
+            &reqs,
+            std::time::Duration::ZERO,
+            |again: Vec<Requirement>| {
+                calls.set(calls.get() + 1);
+                async move {
+                    again
+                        .iter()
+                        .map(|r| unverified(r, "rate limited"))
+                        .collect()
+                }
+            },
+        )
+        .await;
+        assert_eq!(calls.get(), 1);
+        assert_eq!(checks[0].status, CheckStatus::Unverified);
+
+        let untouched = reread_unread(
+            vec![answered(&reqs[0])],
+            &reqs,
+            std::time::Duration::ZERO,
+            |again: Vec<Requirement>| {
+                calls.set(calls.get() + 1);
+                async move { again.iter().map(answered).collect() }
+            },
+        )
+        .await;
+        assert_eq!(
+            calls.get(),
+            1,
+            "nothing was unread, so nothing is read again"
+        );
+        assert_eq!(untouched[0].status, CheckStatus::Ok);
+    }
 
     /// #75: a mismatch where the chain already runs the waiting reviewed update tells the host
     /// agent to finalize it, never the owner to rotate back to the loaded (old) root. Any other

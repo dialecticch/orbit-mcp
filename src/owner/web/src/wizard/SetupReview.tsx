@@ -26,9 +26,10 @@ import {proposalKey,readProposalAttempt,recordProposalResult,type ProposalAttemp
 import {safeAppsBase,safeQueueUrl} from './safeApp';
 import {ProposerApprove,registrationFellBack} from './ProposerApprove';
 import {Address} from './Address';
-import {SetupEffects,hasDroppedRequirements} from './SetupEffects';
+import {OMISSION_COPY,SetupEffects,hasDroppedRequirements,onlyUnreadDropped} from './SetupEffects';
 import {WaitChoice,asksForWait} from '../components/WaitChoice';
-import {settingsBlocked} from '../components/SettingsApproval';
+import {SettingsApproval,settingsBlocked} from '../components/SettingsApproval';
+import {MARKET_LIST_NEEDED} from '../components/MarketsChoice';
 import {exactExecution,reviewedMatchesScope,type LiveSetupContext,type SetupArtifact,type SetupEffectReview,type SetupContext,type ScopedSetupTransport} from './setupIntegration';
 import {generateSetupArtifact,validateSetupArtifact} from './setupReads';
 import {SetupApprovalOne} from './SetupApprovalOne';
@@ -223,6 +224,8 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
    if(asksForWait(error)){if(valid())setWaitNeeded(true);return;}
    // Limits that must come first (a new wallet to cover, or the setup refused until they're signed) are signed here.
    if(['limits_cover_new_safe_first','mandate_required'].includes(refusalData(error)?.code??'')){const id=(refusalData(error) as {limits_proposal_id?:string|null}|null)?.limits_proposal_id;if(id){namedLimits.current=id;setLimitsTry(v=>v+1);}if(valid())setLimitsFirst(true);return;}
+   // The Hyperliquid markets are still to choose: the setup's own step, never an error.
+   if(refusalData(error)?.code===MARKET_LIST_NEEDED&&live.askMarkets){if(valid())live.askMarkets();return;}
    // The packages aren't installed yet (Orbit installs them on its next run). A wait, never an error: start
    // that run once, show the preparing list, and ask again shortly.
    // An update already sent, downloaded or signed is never replaced; Orbit's words say what to do.
@@ -361,6 +364,8 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  const simulation=status?.simulation;
  // The plain summary only stands in for the technical list when it has something to say.
  const plainSummary=!!artifact?.body.effect_review?.packages.length;
+ // Only with the plain summary, which names every top-up's amount and wallet; without it they stay in plain view.
+ const foldsSettings=plainSummary;
  // The network's own native unit for gas (HYPE on HyperEVM), as Orbit names it; never assumed.
  const gasUnit=live.reviewedGas?.draft.values.unit??live.status?.operator_funding?.asset??null;
  // The agent's limits are signed here, first, in the same sitting as the setup; never on a console page.
@@ -437,6 +442,8 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  // While limits wait for a signature, nothing is approved until they are shown (they go first; the server needs that order).
  const limitsBlock=limitsPendingFlag&&!limitsDone&&!limitsShown;
  // Approving with the owner's own wallet is the one main action; the Safe app routes sit behind "Other ways to approve".
+ // The network left checks unanswered: nothing here can be approved, and preparing again reads them afresh.
+ const unreadAgain=!dead&&!signing&&!!artifact&&!!transport?.discardBatch&&onlyUnreadDropped(artifact);
  const walletApprove=!dead&&!signing&&!!scope&&routeKnown&&!!artifact&&!missingRequirements&&!pending&&attemptReady;
  const historicalVerified=!!simulation&&!!currentId&&simulationMatches(simulation,currentId)&&simulation.status==='verified'&&simulation.historical===true&&typeof simulation.block_number==='number';
  const simNote=historicalVerified||!artifact?null:simulationNote(artifact.body as {sim?:unknown;simulation_unverified?:SimulationUnverified|null},simulation as never);
@@ -493,18 +500,22 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
   {/* The plain summary is read from the saved transaction itself (its effect review), never from drafts, so it always
       describes what is signed. Without that review there is no summary and the full technical list stays open. */}
   {artifact&&!executed&&!signing&&plainSummary&&<SetupAllows review={artifact.body.effect_review!} tokens={live.reviewedAllowlist} chain={context.chain} unit={gasUnit} onChange={addedName?undefined:live.backToPackages}/>}
+  {/* What this approval also approves, word for word: the chosen markets, Orbit's Hyperliquid signer and anything else
+      in plain view. Only the fee top-ups (named in the summary above) and the wait fold into Technical details. */}
+  {artifact&&!executed&&<SettingsApproval value={artifact.body.settings_review} chain={artifact.identity.expected_chain_id} part={foldsSettings?'plain':undefined}/>}
   {/* Adding a network: said once before the approval, here unless the spending-plan summary already said it. */}
   {artifact&&!executed&&!signing&&addedName&&!swapFeeSaid(context.chain)&&<p className="wz-small" data-swap-fee="">{SWAP_FEE_LINE}</p>}
   {artifact&&!executed&&!signing&&<ProtectionDisclosureLine disclosure={disclosure}/>}
   {limitsOwed&&!executed&&<YourLimits proposal={limits!} onRetry={retryLimits} adding={carried?addedName:null} addingNetwork={!!addedName}/>}
   {limitsPendingFlag&&!limitsDone&&!limits&&!executed&&<p className="wz-small" role="status">{limitsAmbiguous?'More than one set of limits is waiting, so Orbit can’t tell which to sign. Ask your agent to clear the extra one, then check again.':limitsFailed?'Orbit couldn’t read your limits just now. Checking again…':'Reading your limits…'}{(limitsAmbiguous||limitsFailed)&&<> <button type="button" className="wz-text-link" onClick={retryLimits}>Try again</button></>}</p>}
   {limitsLine&&<p className="wz-small" role="alert">{limitsLine}</p>}
-  {artifact&&!executed&&!plainSummary&&!signing&&<section className="setup-readable-review" aria-label="Setup summary"><SetupEffects artifact={artifact} exportMode={exportMode}/></section>}
+  {artifact&&!executed&&!plainSummary&&!signing&&<section className="setup-readable-review" aria-label="Setup summary"><SetupEffects artifact={artifact} exportMode={exportMode} settings={false}/></section>}
   {currentId&&<div className="setup-owner-actions">{performed?<>{status?.local_root_active?<p role="status">Your setup is active.</p>:error?<button className="wz-primary" disabled={busy||!transport} onClick={()=>void finalize()}>{busy?'Finishing…':'Finish'}</button>:<p role="status">{busy?'Finishing…':'Activating your setup.'}</p>}</>:executed?<><p>Check the current setup in the console. Do not sign or execute this historical batch again.</p><button className="wz-ghost" disabled={busy} onClick={()=>void check()}>{busy?'Checking current state…':'Check current state'}</button></>:<>
     {/* The same gates as every other approve action — a ready
         artifact, complete requirements, a known route, nothing in flight. */}
     {walletApprove&&!limitsBlock&&<WalletApproveSetup key={currentId.safe_tx_hash} autoStart={secondStep} owners={live.status?.predicted_safe?.owners??null} acknowledge={ackProtection} expectedSafeTxHash={currentId.safe_tx_hash} before={limitsOwed?{run:signLimits}:undefined} safe={scope.safe} chainId={context.chainId} onDone={()=>{live.recheck();void check();}}/>}
-    {!signing&&!dead&&(!routeKnown?(routeLate?<><p role="status">We couldn’t confirm how you approve.</p><button className="wz-primary" onClick={()=>live.recheck()}>Check again</button><button className="wz-ghost" disabled={busy} onClick={()=>setOwnerExport(true)}>Download for your Safe app instead</button></>:<p className="wz-small" role="status">Checking how you approve…</p>):exportMode?<><p>Download the transaction, then import it under New transaction → Transaction Builder in your Safe app.</p>{exportMode&&scope&&!downloaded&&status?.owner_exported!==true&&(context.chainId===1||context.chainId===8453)&&<div className="setup-proposer-offer"><p className="wz-small">Rather not import files? Approve Orbit’s proposal key once with your approval key. After that, changes wait in the queue of your wallet, a Safe smart wallet that you control, for you to approve; the file stays available if the queue can’t be used.</p><ProposerApprove safe={scope.safe} safeAddress={scope.address} chain={context.chain} chainId={context.chainId} label="Approve once with your approval key" className="wz-ghost" onDone={async()=>{try{await consoleCall('use_safe_service_for_setup',{chain:context.chain,safe:scope.safe,expected_safe:scope.address,expected_chain_id:context.chainId});setOwnerExport(false);}catch{/* not confirmed yet: the file route stays */}live.recheck();}}/></div>}<button className="wz-primary" disabled={busy||!artifact||missingRequirements} onClick={()=>void download()}>Download for your Safe app</button></>:(()=>{const safeRoutes=<>{proposerApproved||!scope?<button className={walletApprove?"wz-ghost":"wz-primary"} disabled={busy||pending||!artifact||!attemptReady||live.registrationUnknown||missingRequirements} onClick={()=>void propose()}>Send to your Safe app instead</button>
+    {unreadAgain&&<>{plainSummary&&<p className="wz-small" role="alert">{OMISSION_COPY.chain_did_not_answer}</p>}<button className="wz-primary" disabled={busy} onClick={()=>void prepareAgain()}>Prepare again</button></>}
+    {!signing&&!dead&&!unreadAgain&&(!routeKnown?(routeLate?<><p role="status">We couldn’t confirm how you approve.</p><button className="wz-primary" onClick={()=>live.recheck()}>Check again</button><button className="wz-ghost" disabled={busy} onClick={()=>setOwnerExport(true)}>Download for your Safe app instead</button></>:<p className="wz-small" role="status">Checking how you approve…</p>):exportMode?<><p>Download the transaction, then import it under New transaction → Transaction Builder in your Safe app.</p>{exportMode&&scope&&!downloaded&&status?.owner_exported!==true&&(context.chainId===1||context.chainId===8453)&&<div className="setup-proposer-offer"><p className="wz-small">Rather not import files? Approve Orbit’s proposal key once with your approval key. After that, changes wait in the queue of your wallet, a Safe smart wallet that you control, for you to approve; the file stays available if the queue can’t be used.</p><ProposerApprove safe={scope.safe} safeAddress={scope.address} chain={context.chain} chainId={context.chainId} label="Approve once with your approval key" className="wz-ghost" onDone={async()=>{try{await consoleCall('use_safe_service_for_setup',{chain:context.chain,safe:scope.safe,expected_safe:scope.address,expected_chain_id:context.chainId});setOwnerExport(false);}catch{/* not confirmed yet: the file route stays */}live.recheck();}}/></div>}<button className="wz-primary" disabled={busy||!artifact||missingRequirements} onClick={()=>void download()}>Download for your Safe app</button></>:(()=>{const safeRoutes=<>{proposerApproved||!scope?<button className={walletApprove?"wz-ghost":"wz-primary"} disabled={busy||pending||!artifact||!attemptReady||live.registrationUnknown||missingRequirements} onClick={()=>void propose()}>Send to your Safe app instead</button>
       // The proposal key isn't approved at first setup; choosing the Safe app asks for it once here, and Orbit then
       // sends the waiting setup to the queue itself (submit_proposer_signature).
       :<ProposerApprove safe={scope.safe} safeAddress={scope.address} chain={context.chain} chainId={context.chainId} owners={live.status?.predicted_safe?.owners??null} label="Send to your Safe app instead" className={walletApprove?"wz-ghost":"wz-primary"} onOutcome={outcome=>{if(registrationFellBack(outcome)&&transport)void run(async valid=>{await transport.selectTransport(context,'owner_export');if(valid())setOwnerExport(true);});}} onDone={async()=>{setResult(null);live.recheck();setRetry(v=>v+1);}}/>}{fileAllowed&&<button className="wz-ghost" disabled={busy} onClick={()=>setOwnerExport(true)}>Download for your Safe app</button>}</>;
@@ -528,7 +539,7 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
   {!currentId&&!askWait&&!live.stopped&&live.readiness?.can_generate&&(error?<button className="wz-primary" disabled={busy||pending||!scope||!attemptReady||!recoveryReady} onClick={()=>void prepare()}>{busy?'Preparing…':'Try again'}</button>:<p className="wz-small" role="status">{busy?'Preparing your setup…':!recoveryReady?'Checking for an existing transaction…':'Preparing your setup…'}</p>)}
   {/* The one collapsed fold. It holds the exact calls whenever the plain summary shows or the owner is
       signing, and Orbit's raw reason when the limits couldn't be shown. */}
-  {artifact&&!executed&&(plainSummary||signing)&&<details className="setup-readable-review"><summary>Technical details</summary>{limits?.rows_error&&<p className="wz-small">Limits: {limits.rows_error}</p>}<SetupEffects artifact={artifact} exportMode={exportMode}/></details>}
+  {artifact&&!executed&&(plainSummary||signing)&&<details className="setup-readable-review"><summary>Technical details</summary>{limits?.rows_error&&<p className="wz-small">Limits: {limits.rows_error}</p>}{foldsSettings&&<SettingsApproval value={artifact.body.settings_review} chain={artifact.identity.expected_chain_id} part="folded"/>}<SetupEffects artifact={artifact} exportMode={exportMode} settings={false}/></details>}
   {currentId&&!artifact&&<Trouble sentence="The reviewed transaction is on record, but its export file is unavailable. Check execution or recover the saved file; nothing is generated again."/>}
   <div className="wz-actions setup-recovery-actions">{error&&<button className="wz-ghost" disabled={busy} onClick={()=>setRetry(v=>v+1)}>Recover reviewed transaction</button>}</div>
  </section>;

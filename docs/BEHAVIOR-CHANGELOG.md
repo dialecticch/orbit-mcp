@@ -10,6 +10,24 @@ RC30 and then resumed at RC36; rc.31 through rc.35 are described in the release
 notes on their own tags, not here. Read an absence as "look at the tag", never
 as "nothing changed".
 
+## 0.1.16-rc.3 (2026-12-15)
+
+- Each Safe has its own Hyperliquid key. Hyperliquid keeps a named key on one account only, so two Safes can no longer share one. A key made by an earlier 0.1.16 release candidate keeps working where Hyperliquid lists it.
+- Orbit says when its Hyperliquid key for a wallet is about to expire, has expired or is no longer listed, and the owner page offers "Replace key": one approval registers a new key and removes the old one. Nothing is replaced on its own.
+- For agents: `get_hyperliquid_signer_status` has `key_life` (`state`, `notice` for the owner, `note` for you) and `key_replacement`. `prepare_hyperliquid_signer` takes `replace: true`, only on the owner's word and with Orbit's wallet as the only wallet. When Orbit's last key has expired or is no longer listed, preparing Orbit's wallet names a new key without it.
+- A signer step in the permissions runs only when it names the Safe's own current Hyperliquid key. One that names the operator, or an older key, is refused, and the status offers `prepare_hyperliquid_signer` instead.
+- Orbit remembers every Hyperliquid key it has seen listed, also beside the key itself, and never registers one again. `prepare_hyperliquid_signer` answers `signer_still_being_added` while a step that was just sent isn't listed yet: try again in a minute.
+- When Hyperliquid can't say which signer acts, stop-loss and take-profit calls answer `busy`, not `signer_not_registered`.
+- When a network connection isn't saved, the owner page gives the reason where Orbit has a plain sentence for it.
+- Saving a connection no longer fails at once when one on the list is busy. Orbit waits as long as that connection asks, within limits, and asks again. Every connection still has to pass the same checks.
+- Edit markets shows the markets of every venue the installed perps package declares.
+- The reviewed Hyperliquid source has a new repository name, and Orbit treats both names as one source. Updating to a package published under the new name moves a Safe's permissions to it in one approval; nothing moves back. Instructions that change are still listed for the owner to confirm.
+- Updating the Hyperliquid perps package from the owner page works for a wallet with a market you added yourself, and keeps that market. Before, Orbit counted it as removed and refused the update.
+- The Hyperliquid perps package can be updated from the owner page again after you removed all your markets. Before, the update was refused.
+- When an update asks you to confirm changed permissions, confirming works at once. Before, it could fail until Orbit was restarted.
+- An Orbit installed without Homebrew now updates itself in the folder it runs from, and a read-only Orbit stays read-only. Before, the update went to `~/.orbit/bin`, so an agent pointed at another folder stayed on the old version. Coming from an earlier version, unpack this release over your folder once by hand.
+- For agents: outside macOS, `self_update` says this session must be restarted to run the new version. It answers `managed_by_homebrew` when Homebrew has to do the update, and `cant_update_in_place` when Orbit can't replace its own files; nothing is changed in either case.
+
 ## 0.1.16-rc.2 (2026-12-14)
 
 - Changing a network connection on the owner page no longer fails with a signature error when one of the connections is a plain web address. The text you confirm with your wallet now names each connection by its site name only (for one Orbit keeps hidden, "a private address" and the provider's name), says which connections are new and which are unchanged, and says when a connection is not encrypted. Changing the Safe service says the same: whether it is new or the one you already use.

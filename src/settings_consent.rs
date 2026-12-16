@@ -355,6 +355,9 @@ impl RowsContext {
 #[serde(rename_all = "snake_case")]
 pub enum How {
     SignedBatch,
+    /// A "without Orbit's signer" choice cleared because the Safe executed a registration of
+    /// Orbit's key: `safe_tx_hash` is that registration, not a batch carrying the list.
+    SignerRegistered,
     ConfirmedInChat,
     AlreadyActive,
 }
@@ -425,7 +428,10 @@ pub fn record_adoption(
         && existing.revision == row.revision
         && !existing.draft_moved_on
         && !row.draft_moved_on
-        && matches!(existing.how, How::SignedBatch | How::AlreadyActive)
+        && matches!(
+            existing.how,
+            How::SignedBatch | How::SignerRegistered | How::AlreadyActive
+        )
     {
         return Ok(());
     }
@@ -665,6 +671,8 @@ pub struct Composition<'a> {
     pub bound: Vec<Bound>,
     /// Kinds the selection carries but whose draft is skipped.
     pub skipped: Vec<Kind>,
+    /// The market list is skipped by the agent (not by the owner's Cancel changes).
+    pub agent_skipped_markets: bool,
     pub ctx: RowsContext,
     /// The "Also approved with this transaction" rows (package steps the root carries or drops).
     /// Empty: no such section.
@@ -727,7 +735,7 @@ pub fn build_snapshot(c: Composition<'_>) -> Result<Option<Snapshot>> {
             };
             let (before, after) = (owned(c.existing), owned(c.composed));
             let same = serde_json::to_value(&before).ok() == serde_json::to_value(&after).ok();
-            sections.push(if same {
+            let mut section = if same {
                 Section {
                     kind,
                     title: kind.title(&c.ctx.network()),
@@ -736,7 +744,12 @@ pub fn build_snapshot(c: Composition<'_>) -> Result<Option<Snapshot>> {
                 }
             } else {
                 s.rows(&before, &after, &c.ctx)
-            });
+            };
+            // The agent skipped the market list and no market trades after this batch.
+            if kind == Kind::PerpMarkets && c.agent_skipped_markets && after.is_empty() {
+                section.note = Some(crate::perp_markets::SKIPPED_BY_AGENT.into());
+            }
+            sections.push(section);
         }
     }
     if !c.also.is_empty() {
@@ -911,7 +924,10 @@ pub fn adoption_pending(state: &Path, snapshot: &Snapshot) -> bool {
             read_ledger(state, e.safe, e.kind, &e.chain),
             Ok(Some(ref r)) if r.revision == e.revision
                 && !r.draft_moved_on
-                && matches!(r.how, How::SignedBatch | How::AlreadyActive)
+                && matches!(
+                    r.how,
+                    How::SignedBatch | How::SignerRegistered | How::AlreadyActive
+                )
         );
         same && !recorded
     })
@@ -955,7 +971,7 @@ pub fn approval_state(
         .as_ref()
         .filter(|r| r.revision == revision && r.how != How::ConfirmedInChat)
     {
-        let name = if row.how == How::SignedBatch {
+        let name = if matches!(row.how, How::SignedBatch | How::SignerRegistered) {
             "approved_with_batch"
         } else {
             "already_active"

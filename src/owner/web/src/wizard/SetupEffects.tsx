@@ -49,6 +49,12 @@ function callRows(call:Call,kept?:'this_computer'|'another_device'|null):{label:
  }
 }
 export function hasDroppedRequirements(artifact:SetupArtifact):boolean{return hasNotes(artifact.body.requirements_dropped);}
+/** Everything left out is a check the network didn't answer: preparing again can include it. Any other entry, or one
+ *  without a code, is not a retry. */
+export function onlyUnreadDropped(artifact:SetupArtifact):boolean{
+ const drops=artifact.body.requirements_dropped as unknown;
+ return Array.isArray(drops)&&drops.length>0&&drops.every(d=>(d as {code?:unknown}|null)?.code==='chain_did_not_answer');
+}
 /** What a batch leaves out, in owner words, from
  * each dropped requirement's typed `code`. The planner's prose (notes,
  * details, remedies) stays with the agent. */
@@ -98,7 +104,8 @@ function recordedModule(artifact:SetupArtifact):string|null {
  return safe&&safe.toLowerCase()===artifact.identity.expected_safe.toLowerCase()?address(contracts?.module):null;
 }
 
-export function SetupEffects({artifact,exportMode}:{artifact:SetupArtifact;exportMode:boolean}) {
+/** `settings` false: the page shows the settings this approval also approves itself, in plain view. */
+export function SetupEffects({artifact,exportMode,settings=true}:{artifact:SetupArtifact;exportMode:boolean;settings?:boolean}) {
  const review=artifact.body.effect_review,id=artifact.identity;
  const ctx:LabelContext={safe:id.expected_safe,module:review?.module??recordedModule(artifact),operator:review?.operator,guardian:review?.guardian};
  // One label per call, computed once; a call that could
@@ -112,7 +119,7 @@ export function SetupEffects({artifact,exportMode}:{artifact:SetupArtifact;expor
    return calls.length>0&&<section key={group}><h3>{group}</h3><ul className="setup-effect-list">{entries.map(({call,label},i)=>{const rows=callRows(call,method(call)==='addGuardian'&&review.guardian&&call.args[0]?.toLowerCase()===review.guardian.toLowerCase()?review.guardian_kept:null);return <li key={i}><strong>{label.label}</strong>{label.open&&<DetailRows rows={[{label:'Target',value:call.to},{label:'Function',value:call.sig},{label:'Arguments',value:call.args.join(', ')}]}/>}{!label.open&&rows.length>0&&<DetailRows rows={rows.map(row=>({...row,value:<AddressText text={row.value} chain={method(call)==='addRecipient'?Number(call.args[0]):id.expected_chain_id}/>}))}/>}</li>;})}</ul></section>;
   })}{review.permissions===null&&<p role="status">Instruction permission details are unavailable for this saved root.</p>}{!!review.permissions?.length&&<section><h3>Instruction permissions</h3><ul className="setup-effect-list">{review.permissions.map(p=><li key={p.position_id}><strong><AddressText text={permissionLabel(p,review)} chain={id.expected_chain_id}/></strong>{!['package:dialectic/gas-top-up','package:dialectic/erc20-transfers'].includes(p.source)&&<DetailRows rows={Object.entries(p.vars).filter(([key])=>key!=='label').map(([label,value])=>({label:label==='amount'?'Amount (base units)':label.replace(/_/g,' '),value:<AddressText text={value} chain={id.expected_chain_id}/>}))}/>}</li>)}</ul></section>}</>:<><p className="wz-small">Review these configuration changes with your agent before approving.</p><EvidenceValue value={artifact.body.calls}/></>}
   {artifact.body.review&&<section><h3>{artifact.body.review.section}</h3><dl className="readable-details">{artifact.body.review.rows.map((row,i)=><div key={i}><dt>{row.label}</dt><dd>{row.value}</dd></div>)}</dl></section>}
-  <SettingsApproval value={artifact.body.settings_review} chain={id.expected_chain_id}/>
+  {settings&&<SettingsApproval value={artifact.body.settings_review} chain={id.expected_chain_id}/>}
   <SetupOmissions omitted={artifact.body.omitted} dropped={artifact.body.requirements_dropped}/>
  </div>;
 }

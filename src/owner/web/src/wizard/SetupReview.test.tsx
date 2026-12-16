@@ -57,6 +57,42 @@ describe('actual saved setup review',()=>{
    expect(vi.mocked(consoleCall)).not.toHaveBeenCalled();
   }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
  });
+ // A check the network didn't answer is a retry, not a refusal: the owner gets the reason and "Prepare again" in plain
+ // view, and still no way to approve a setup with something missing.
+ const unread={label:'x',reason:'chain_did_not_answer',code:'chain_did_not_answer',detail:'raw planner words'};
+ const theirs={label:'y',reason:'not_the_safe_owners',code:'not_the_safe_owners',owned_by:'makina',detail:'raw planner words'};
+ const withDrops=async(drops:unknown[],seen:(view:ReactTestRenderer,discardBatch:ReturnType<typeof vi.fn>,runAuto:ReturnType<typeof vi.fn>)=>Promise<void>)=>{
+  vi.stubGlobal('sessionStorage',{getItem:()=>null,setItem:vi.fn(),removeItem:vi.fn()});
+  const id={...artifact.identity,safe_tx_hash:'0x'+'e'.repeat(64)};
+  const dropped={...artifact,identity:id,body:{...artifact.body,reviewed_batch:id,requirements_dropped:drops}} as unknown as SetupArtifact;
+  rememberArtifact(dropped);
+  vi.mocked(getReviewedBatchStatus).mockResolvedValue({...pendingStatus,safe_tx_hash:id.safe_tx_hash});
+  const discardBatch=vi.fn(async()=>{}),runAuto=vi.fn();
+  let view!:ReactTestRenderer;
+  try{
+   await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={id} transport={{discardBatch} as never} live={{readiness:{proposal_transport:'owner_export'},runAuto,recheck:vi.fn()} as unknown as LiveSetupContext} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+   await seen(view,discardBatch,runAuto);
+  }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
+ };
+ const inPlainView=(view:ReactTestRenderer,words:string)=>view.root.findAll(n=>n.type==='p'&&n.children.join('').includes(words)).filter(n=>{for(let at=n.parent;at;at=at.parent)if(at.type==='details')return false;return true;}).length;
+ it('offers Prepare again, and nothing to approve, when the network left checks unanswered',async()=>{
+  await withDrops([unread,unread],async(view,discardBatch,runAuto)=>{
+   expect(inPlainView(view,'The network didn’t answer some checks')).toBe(1);
+   const names=buttons(view).map(label);
+   expect(names).toContain('Prepare again');
+   expect(names.filter(n=>/Download|Approve|Send to/.test(n))).toEqual([]);
+   expect(JSON.stringify(view.toJSON())).not.toContain('raw planner words');
+   await act(async()=>{buttons(view).find(n=>label(n)==='Prepare again')!.props.onClick();});
+   expect(discardBatch).toHaveBeenCalledTimes(1);
+   expect(runAuto).toHaveBeenCalledTimes(1);
+  });
+ });
+ it.each([['someone else’s setup',[theirs]],['a mix of both',[unread,theirs]],['an untyped entry',[unread,'Selected recipient is missing']]])('keeps approval blocked without Prepare again for %s',async(_name,drops)=>{
+  await withDrops(drops,async view=>{
+   expect(buttons(view).map(label)).not.toContain('Prepare again');
+   expect(buttons(view).find(n=>label(n)==='Download for your Safe app')!.props.disabled).toBe(true);
+  });
+ });
  // Before the readiness read lands, the plan's route is unknown. The review must not offer the Safe-service send in that
  // window (an owner-export plan has no proposer), and it swaps straight to the right action once known.
  it('offers no Safe-service send until the plan route is known',async()=>{
@@ -562,6 +598,71 @@ describe('an unchecked setup is tried again',()=>{
    await rerender({...base,stopped:false});
    for(let i=0;i<6;i++)await act(async()=>{await Promise.resolve();});
    expect(JSON.stringify(view.toJSON())).not.toContain('Preparing your setup.');
+  }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
+ });
+});
+
+// The signer step (and any setting) this approval also approves is shown before the approve button, never only
+// inside the closed "Technical details".
+describe('what the setup also approves',()=>{
+ const steps={kind:'activation_steps',title:'Also approved with this transaction',rows:[{text:'Orbit’s signer on your Hyperliquid account',status:'added' as const,detail:'Lets Orbit set stop-loss and take-profit orders for you.'}]};
+ const settings_review={digest:hash,root:hash,entries:[{kind:'activation_steps',chain:'base',revision:'0xr',approval:'with_this_batch',position_ids:['1'],removed_position_ids:[],leaf_digest:hash}],owner_text:{heading:'Settings you approve with this transaction',lead:'You also approve the settings below.',sections:[steps]}};
+ const artifact={identity:actual.body.reviewed_batch,json:JSON.stringify(actual.body.tx_builder_json),body:{...actual.body,effect_review:emitted,settings_review}} as unknown as SetupArtifact;
+ const destination={safe:artifact.identity.safe,chain:'base',chainId:8453,address:artifact.identity.expected_safe};
+ const pendingStatus={...confirmed,safe:destination.safe,safe_address:destination.address,chain:'base',chain_id:8453,safe_tx_hash:artifact.identity.safe_tx_hash,execution_status:'pending',execution:null,nonce_matches:true} as ReviewedBatchStatus;
+ const inside=(node:{type:unknown;parent:unknown}):boolean=>{let n=node as {type:unknown;parent:unknown}|null;while(n){if(n.type==='details')return true;n=n.parent as typeof n;}return false;};
+ const shown=async(sections:object[],check:(view:ReactTestRenderer,placed:(words:string)=>string[])=>void)=>{
+  const a={...artifact,body:{...artifact.body,settings_review:{...settings_review,owner_text:{...settings_review.owner_text,sections}}}} as unknown as SetupArtifact;
+  vi.stubGlobal('sessionStorage',{getItem:()=>null,setItem:vi.fn(),removeItem:vi.fn()});vi.mocked(getReviewedBatchStatus).mockResolvedValue(pendingStatus);rememberArtifact(a);
+  let view!:ReactTestRenderer;
+  try{
+   await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={a.identity} live={{readiness:{proposal_transport:'safe_service'},recheck:vi.fn()} as unknown as LiveSetupContext} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+   check(view,words=>view.root.findAll(n=>n.children.some(c=>typeof c==='string'&&c.includes(words))).map(n=>inside(n as never)?'folded':'plain'));
+  }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
+ };
+ it('folds only the fee top-ups and the wait, complete, and keeps markets, signer and anything unknown in plain view',async()=>{
+  const row=(text:string,detail?:string)=>({text,status:'added',detail});
+  await shown([{kind:'gas_top_up',title:'Gas top-ups on Base',rows:[row('0.0005 ETH each time')],note:'It is not a total.'},{kind:'perp_markets',title:'Trading markets on Base',rows:[row('BTC perpetual, USDC margin')],note:'About leverage.'},steps,
+   {kind:'module_cooldowns',title:'Wait between actions',rows:[row('At most one swap every 2 minutes')],note:'You chose this wait.'},{kind:'something_new',title:'A new setting',rows:[row('A new row')]}],(_view,placed)=>{
+   for(const words of ['Gas top-ups on Base','0.0005 ETH each time','It is not a total.','Wait between actions','At most one swap every 2 minutes','You chose this wait.'])expect(placed(words),words).toEqual(['folded']);
+   for(const words of ['Trading markets on Base','BTC perpetual, USDC margin','About leverage.','Orbit’s signer on your Hyperliquid account','A new setting','A new row'])expect(placed(words),words).toEqual(['plain']);
+   expect(placed('You also approve the settings below.')).toEqual(['plain','folded']);
+  });
+ });
+ it('folds nothing without the summary that names the top-ups, also once the approval has started',async()=>{
+  const sections=[{kind:'gas_top_up',title:'Gas top-ups on Base',rows:[{text:'0.0005 ETH each time to a wallet',status:'added'}]},steps];
+  const a={...artifact,body:{...artifact.body,effect_review:{...emitted,packages:[]},settings_review:{...settings_review,owner_text:{...settings_review.owner_text,sections}}}} as unknown as SetupArtifact;
+  vi.stubGlobal('sessionStorage',{getItem:()=>null,setItem:vi.fn(),removeItem:vi.fn()});vi.stubGlobal('document',{createElement:()=>({click:vi.fn(),href:'',download:''})});
+  const url=vi.spyOn(URL,'createObjectURL').mockReturnValue('blob:test');
+  vi.mocked(getReviewedBatchStatus).mockResolvedValue(pendingStatus);vi.mocked(consoleCall).mockReset().mockResolvedValue({recorded:true});rememberArtifact(a);
+  let view!:ReactTestRenderer;const press=(name:string)=>view.root.findAllByType('button').find(b=>b.children.join('')===name);
+  const where=()=>view.root.findAll(n=>n.children.some(c=>typeof c==='string'&&c.includes('0.0005 ETH each time to a wallet'))).map(n=>inside(n as never)?'folded':'plain');
+  try{
+   await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={a.identity} live={{readiness:{proposal_transport:'owner_export'},recheck:vi.fn()} as unknown as LiveSetupContext} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+   expect(where()).toEqual(['plain']);
+   await act(async()=>{press('Download for your Safe app')!.props.onClick();});for(let i=0;i<6;i++)await act(async()=>{await Promise.resolve();});
+   expect(press('Download again')).toBeTruthy();expect(where()).toEqual(['plain']);
+  }finally{await act(async()=>view?.unmount());url.mockRestore();vi.unstubAllGlobals();}
+ });
+ it('shows settings that can’t be read as one warning in plain view',async()=>{
+  await shown([{kind:'activation_steps',title:'t',rows:[{text:'',status:'added'}]}],(_view,placed)=>expect(placed('couldn\'t be shown')).toEqual(['plain']));
+ });
+ it('shows it once, in plain view, with the summary',async()=>{
+  vi.stubGlobal('sessionStorage',{getItem:()=>null,setItem:vi.fn(),removeItem:vi.fn()});
+  vi.mocked(getReviewedBatchStatus).mockResolvedValue(pendingStatus);
+  rememberArtifact(artifact);
+  let view!:ReactTestRenderer;
+  try{
+   await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={artifact.identity} live={{readiness:{proposal_transport:'safe_service'},recheck:vi.fn()} as unknown as LiveSetupContext} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+   const text=JSON.stringify(view.toJSON());
+   // The plain summary shows, so the technical list is folded away.
+   expect(view.root.findAll(n=>n.type==='summary').map(n=>n.children.join(''))).toContain('Technical details');
+   for(const words of ['Also approved with this transaction','Orbit’s signer on your Hyperliquid account','Lets Orbit set stop-loss and take-profit orders for you.']){
+    expect(text.split(words).length-1,words).toBe(1);
+    const at=view.root.findAll(n=>n.children.some(c=>typeof c==='string'&&c.includes(words)));
+    expect(at.length,words).toBeGreaterThan(0);
+    for(const node of at)expect(inside(node as never),words).toBe(false);
+   }
   }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
  });
 });

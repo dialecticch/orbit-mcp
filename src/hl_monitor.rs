@@ -1068,7 +1068,7 @@ pub async fn check<B, F>(
     store: &std::sync::Mutex<crate::indexer::store::IndexerStore>,
     machine: &str,
     safe: Address,
-    key: Option<Address>,
+    keys: &[Address],
     operator: Option<Address>,
     now_ms: u64,
     block_ms: B,
@@ -1077,7 +1077,7 @@ where
     B: Fn(u64) -> F,
     F: std::future::Future<Output = Option<u64>>,
 {
-    let orbit: Vec<Address> = key.into_iter().chain(operator).collect();
+    let orbit: Vec<Address> = keys.iter().copied().chain(operator).collect();
     use serde_json::json;
     let window_s = crate::tools::perp_order::CORE_PROCESSING_DELAY_S;
     let window_ms = u64::try_from(window_s).unwrap_or_default() * 1000;
@@ -1113,6 +1113,12 @@ where
         .await
         .map_err(|_| "cant_check")?
         .0;
+    // Remembered here too: a key may be listed and dropped again without anyone opening its status.
+    if let Err(why) =
+        crate::owner::hyperliquid_signer::observe_agents(state, machine, safe, &agents, now_ms)
+    {
+        tracing::warn!(%why, "Hyperliquid's list of signers could not be recorded");
+    }
     let operator_is_agent = crate::hl_key::operator_is_agent(operator, &agents);
     if !agents.iter().any(|a| orbit.contains(&a.address)) {
         let _l = lock();

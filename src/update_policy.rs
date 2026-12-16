@@ -148,6 +148,30 @@ pub const OWNER_STEP: &str = "Going back to an earlier version of Orbit, or inst
 pub const DOWNGRADE_EXIT: i32 = 3;
 /// Another update holds the script's cross-process lock (exit status 4).
 pub const LOCKED_EXIT: i32 = 4;
+/// Homebrew installed this Orbit, so only Homebrew updates it; nothing changed.
+pub const HOMEBREW_EXIT: i32 = 5;
+/// What to do instead of [`HOMEBREW_EXIT`]'s update.
+pub const USE_HOMEBREW: &str = if cfg!(feature = "write") {
+    "Homebrew installed this Orbit, so Homebrew updates it. Run `brew upgrade orbit-mcp` in a terminal, then restart your agent. Nothing was changed."
+} else {
+    "Homebrew installed this Orbit, so Homebrew updates it. Run `brew upgrade orbit-mcp-readonly` in a terminal, then restart your agent. Nothing was changed."
+};
+/// What an agent is told after an update. Only macOS has services the updater restarts.
+pub const UPDATED_NOTE: &str = if cfg!(target_os = "macos") {
+    "binaries swapped atomically; services restarted (MCP last — if this connection dropped, reconnect and run health_check). Going back to the previous version needs the owner's yes: call self_update with rollback to get the question for them."
+} else {
+    "binaries swapped atomically, in the folder this Orbit runs from. This session still runs the old version: restart it (reconnect Orbit in your app), then run health_check. A watchdog that runs as a service needs its own restart. Going back to the previous version needs the owner's yes: call self_update with rollback to get the question for them."
+};
+/// The same for the owner page.
+pub const UPDATED_PAGE_NOTE: &str = if cfg!(target_os = "macos") {
+    "Orbit restarts with this version. Refresh this page in a minute."
+} else {
+    "This version is installed. Restart your agent to start using it."
+};
+/// The folder Orbit runs from can't be updated in place (exit status 6); nothing changed.
+pub const NOT_IN_PLACE_EXIT: i32 = 6;
+/// What to do instead of [`NOT_IN_PLACE_EXIT`]'s update.
+pub const NOT_IN_PLACE: &str = "Orbit couldn't update itself in the folder it runs from, so nothing was changed. Restart your agent and try the update once more. If that doesn't help, download the new release, unpack it into a new folder, and point your agent at the Orbit in it.";
 /// On a test (rc) release, "newest" is usually the older stable one, so this
 /// refusal is the normal answer there. A later test release can be installed
 /// by its name.
@@ -468,7 +492,16 @@ impl AttemptOutcome {
                 Self::Refused("owner_step_required")
             }
             Ok(status) if status.code() == Some(LOCKED_EXIT) => Self::Refused("update_running"),
+            Ok(status) if status.code() == Some(HOMEBREW_EXIT) => {
+                Self::Refused("managed_by_homebrew")
+            }
+            Ok(status) if status.code() == Some(NOT_IN_PLACE_EXIT) => {
+                Self::Refused("cant_update_in_place")
+            }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Self::Refused("update_running"),
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                Self::Refused("cant_update_in_place")
+            }
             Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
                 Self::Refused("invalid_release_name")
             }

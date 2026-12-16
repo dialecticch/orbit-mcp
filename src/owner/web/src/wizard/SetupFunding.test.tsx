@@ -1,6 +1,6 @@
 import {act,create,type ReactTestRenderer} from 'react-test-renderer';
 import {afterEach,beforeEach,expect,it,vi} from 'vitest';
-import {SetupFunding,WAITING_GAS_RECHECK_MS} from './SetupFunding';
+import {PROTECTION_RECHECK_MS,SetupFunding,WAITING_GAS_RECHECK_MS} from './SetupFunding';
 import type {LiveSetupContext,GuardianFundingPlan} from './setupIntegration';
 import {getReviewedBatchStatus,consoleCall} from '../api';
 vi.mock('../api',()=>({getReviewedBatchStatus:vi.fn(async()=>({local_root_active:true})),consoleCall:vi.fn(async()=>({})),refusalData:(e:{body?:{data?:unknown}}|null)=>(e?.body?.data as object|undefined)??null}));
@@ -376,4 +376,24 @@ it('an automatic request that was refused never reads as a failed attempt',async
   expect(t).toContain('Your protection wallet needs a little for network fees to keep protecting your wallet.');
   expect(t).not.toContain('wasn’t turned on last time');
  }finally{vi.useRealTimers();}
+});
+
+// Under the setup approval Orbit turns protection on itself and the page only watches. The plan is the only thing that
+// says so, and it lands after the list is already up; the page must start re-reading then, whatever the first status said.
+it('keeps reading while Orbit turns protection on under the setup approval',async()=>{
+ vi.stubGlobal('sessionStorage',{getItem:()=>null,setItem:()=>{},removeItem:()=>{}});
+ const {readSetupStatus}=await import('./useSetupStatus');
+ vi.mocked(readSetupStatus).mockImplementation(async()=>({protection:null}) as never);
+ vi.useFakeTimers({shouldAdvanceTime:false});
+ try{
+  const current={...plan,already_approved_by:'setup_approval'} as unknown as GuardianFundingPlan;
+  const planRead=vi.fn(async()=>current),enable=vi.fn();
+  await act(async()=>{view=create(<SetupFunding context={{chain:'base',chainId:8453,destination:scope}} identity={{safe:scope.safe,expected_safe:scope.address,expected_chain_id:8453,safe_tx_hash:'0x'+'4'.repeat(64)}} live={{recheck:()=>{}} as LiveSetupContext} protection={{plan:planRead,enable}} token="" onIdentity={()=>{}} navigate={()=>{}} onAddChain={()=>{}}/>);});
+  await act(async()=>{await vi.advanceTimersByTimeAsync(0);});
+  expect(planRead).toHaveBeenCalledTimes(1);
+  expect(JSON.stringify(view.toJSON())).toContain('Finishing your setup.');
+  for(let i=0;i<3;i++)await act(async()=>{await vi.advanceTimersByTimeAsync(PROTECTION_RECHECK_MS);});
+  expect(planRead.mock.calls.length).toBeGreaterThanOrEqual(3);
+  expect(enable).not.toHaveBeenCalled();
+ }finally{vi.useRealTimers();vi.mocked(readSetupStatus).mockImplementation(async()=>({protection:{status:'needs_funding'}}) as never);}
 });

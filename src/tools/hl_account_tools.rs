@@ -1258,7 +1258,7 @@ impl Service {
         // The key that signs must be the key whose registration was just proved: `hl_signer`
         // refuses any other (a stale `operator_address` would otherwise prove registration for A
         // and sign with B).
-        let signer = self.hl_signer(identity).await.map_err(err)?;
+        let signer = self.hl_signer(cfg.safe, identity).await.map_err(err)?;
         let nonces = crate::hl_agent::Nonces::for_agent(&settings.state_dir(), operator);
         let signed =
             crate::hl_agent::sign_account_action(&action, signer.as_ref(), &nonces, now_ms)
@@ -2606,6 +2606,7 @@ mod acceptance_stale_owner_set {
             operator: Some(operator()),
             stopped: stop,
             everyone: false,
+            step_approved: false,
         };
         let listed: Vec<crate::owner::hyperliquid_signer::Signer> = parsed
             .iter()
@@ -2757,7 +2758,98 @@ mod acceptance_stale_owner_set {
         settings.owner.token_file = dir.join("owner-token");
         settings.config_path = Some(dir.join("config.toml"));
         let svc = crate::tools::Service::new(settings).await.unwrap();
-        let key = svc.ensure_hl_key().unwrap();
+        let key = svc.step_hl_key_from("demo", safe, None).unwrap();
+        // A step names that key until Hyperliquid has listed it and dropped it; then a new one, and
+        // none at all while nobody can say whether the used one still works.
+        {
+            let listed = [crate::reads::hypercore::ExtraAgent {
+                address: key,
+                name: "safe-operator".into(),
+                valid_until_ms: None,
+                expiry_unreadable: false,
+            }];
+            let other = Address::repeat_byte(0x44);
+            let name = |on: Option<&[crate::reads::hypercore::ExtraAgent]>| {
+                svc.step_hl_key_from("other", other, on)
+            };
+            let in_place = |on: Option<&[crate::reads::hypercore::ExtraAgent]>| {
+                svc.own_key_in_place("other", other, on)
+            };
+            let first = name(None).unwrap();
+            assert_ne!(first, key, "each Safe has its own");
+            assert!(!in_place(None), "never listed: the step is offered");
+            assert!(!in_place(Some(&[])));
+            let on = [crate::reads::hypercore::ExtraAgent {
+                address: first,
+                ..listed[0].clone()
+            }];
+            assert_eq!(name(Some(&on)).unwrap(), first);
+            assert!(name(None).is_err());
+            assert!(in_place(Some(&on)), "it works: nothing to approve");
+            assert!(
+                in_place(None),
+                "nobody can say: an unrelated update leaves the step out"
+            );
+            let unreadable = [crate::reads::hypercore::ExtraAgent {
+                expiry_unreadable: true,
+                ..on[0].clone()
+            }];
+            assert!(in_place(Some(&unreadable)), "it is registered");
+            assert!(!in_place(Some(&[])), "dropped: the step is offered");
+            let second = name(Some(&[])).unwrap();
+            assert_ne!(second, first, "a used key is never offered again");
+            assert_eq!(
+                name(Some(&[])).unwrap(),
+                second,
+                "asking twice makes one key"
+            );
+            assert!(
+                in_place(None),
+                "a waiting replacement is not approved by an unrelated update"
+            );
+            assert_eq!(
+                name(Some(&on)).unwrap(),
+                first,
+                "a waiting replacement changes nothing while the old key works"
+            );
+            let state = svc.settings().state_dir();
+            crate::owner::hyperliquid_signer::record_removed(&state, "other", first, 9).unwrap();
+            assert_eq!(
+                name(Some(&on)).unwrap(),
+                second,
+                "never one the owner removed, even while it is still listed"
+            );
+        }
+        // A decline holds the step back, also after the market list is skipped without a signature.
+        {
+            let state = svc.settings().state_dir();
+            let other = Address::repeat_byte(0x55);
+            let s = crate::perp_markets::Snapshot {
+                digest: "d".into(),
+                candidates: Vec::new(),
+            };
+            let save = |without| {
+                crate::perp_markets::save_at_root(
+                    &state,
+                    other,
+                    "hash".into(),
+                    &[],
+                    &s,
+                    alloy::primitives::B256::ZERO,
+                    without,
+                )
+                .unwrap()
+            };
+            let removes_all = save(false);
+            assert!(!svc.signer_step_refused("other", other));
+            assert!(!crate::perp_markets::markets_stay(Some(&removes_all), &[]));
+            save(true);
+            assert!(svc.signer_step_refused("other", other));
+            crate::perp_markets::skip(&state, other, "hash".into(), false).unwrap();
+            assert!(svc.signer_step_refused("other", other));
+            save(false);
+            assert!(!svc.signer_step_refused("other", other));
+        }
         let far = crate::reads::hypercore::now() + 86_400_000;
         let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

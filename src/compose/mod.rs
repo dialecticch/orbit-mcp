@@ -30,12 +30,13 @@ pub const INTEGRATIONS_REPO: &str = "https://github.com/MakinaHQ/makina-integrat
 /// Reviewed catalog for makinaX-only ops (basic-ops).
 pub const TEST_INTEGRATIONS_REPO: &str = "https://github.com/MakinaHQ/makina-test-integrations";
 
-/// Sources Orbit will stage and compose from: the two MakinaHQ catalogs and one exact reviewed
-/// Hyperliquid repository, not a wildcard.
+/// Sources Orbit will stage and compose from: the two MakinaHQ catalogs and the reviewed
+/// Hyperliquid repository under its earlier and its current name, not a wildcard.
 pub const ALLOWLISTED_SOURCES: &[&str] = &[
     "MakinaHQ/makina-integrations",
     "MakinaHQ/makina-test-integrations",
     "Meph1587/hypercore-integrations",
+    "dialecticch/hypercore-integrations",
 ];
 
 /// The makina-integrations commit this release was built and tested against.

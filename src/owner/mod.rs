@@ -1131,11 +1131,13 @@ async fn rpc_save(
     let current = state.ctx();
     match rpc_settings::save(&current.settings, edit).await {
         Ok(value) => ([("cache-control", "no-store")], Json(value)).into_response(),
-        Err(error) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({"error":error})),
-        )
-            .into_response(),
+        Err(error) => {
+            let mut body = serde_json::json!({"error": error});
+            if let Some(sentence) = rpc_settings::owner_sentence(error) {
+                body["sentence"] = sentence.into();
+            }
+            (StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response()
+        }
     }
 }
 
@@ -4838,12 +4840,22 @@ async fn self_update_owner(
     match attempt {
         AttemptOutcome::Installed => Json(serde_json::json!({
             "installed": true,
-            "note": "Orbit restarts with this version. Refresh this page in a minute.",
+            "note": crate::update_policy::UPDATED_PAGE_NOTE,
         }))
         .into_response(),
         AttemptOutcome::Refused("update_running") => (
             StatusCode::CONFLICT,
             Json(serde_json::json!({"error": crate::update_policy::ALREADY_RUNNING, "code": "update_running"})),
+        )
+            .into_response(),
+        AttemptOutcome::Refused("managed_by_homebrew") => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": crate::update_policy::USE_HOMEBREW, "code": "managed_by_homebrew"})),
+        )
+            .into_response(),
+        AttemptOutcome::Refused("cant_update_in_place") => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": crate::update_policy::NOT_IN_PLACE, "code": "cant_update_in_place"})),
         )
             .into_response(),
         AttemptOutcome::Refused("owner_step_required") => (
@@ -5383,9 +5395,7 @@ async fn onboarding_finalize(
             if let Some(machine) = args.reviewed_batch.as_ref().map(|id| id.safe.clone()) {
                 let service = service.clone();
                 tokio::spawn(async move {
-                    let _ = service
-                        .enable_protection_under_setup_consent(&machine)
-                        .await;
+                    let _ = service.enable_protection_after_setup(&machine).await;
                 });
             }
             Json(v).into_response()

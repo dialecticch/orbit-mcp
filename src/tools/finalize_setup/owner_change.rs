@@ -571,6 +571,8 @@ mod tests {
                 from_block: 1,
                 created_at_ms: 1,
                 simulation: "fixture".into(),
+                replaces: None,
+                after_decline: false,
             },
         )
         .unwrap();
@@ -711,6 +713,8 @@ mod tests {
                 from_block: 1,
                 created_at_ms: 1,
                 simulation: "fixture".into(),
+                replaces: None,
+                after_decline: false,
             },
         )
         .unwrap();
@@ -788,6 +792,8 @@ mod tests {
                 from_block: 1,
                 created_at_ms: 1,
                 simulation: "fixture".into(),
+                replaces: None,
+                after_decline: false,
             },
         )
         .unwrap();

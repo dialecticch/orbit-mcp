@@ -122,7 +122,9 @@ impl Chain for Script {
             alloy::primitives::address!("0000000000000000000000000000000000000810")
         );
         // coreUserExists(<the Safe>): the closed vocabulary resolved.
-        assert_eq!(&data[16..36], SAFE.as_slice());
+        // A read precompile takes the bare argument, with no selector in front.
+        assert_eq!(data.len(), 32);
+        assert_eq!(&data[12..], SAFE.as_slice());
         if self.unreadable {
             return None;
         }
@@ -159,7 +161,8 @@ fn ctx(state: &Path) -> Ctx<'_> {
         module: MODULE,
         operator: Some(OP),
         signer: Some(OP),
-        hyperliquid_key: None,
+        // These steps name OP: here it stands for the Safe's own Hyperliquid key.
+        hyperliquid_key: Some(OP),
         stopped: Default::default(),
     }
 }
@@ -322,10 +325,10 @@ async fn the_sending_key_must_be_the_operator_the_leaf_names() {
     assert!(chain.sends().is_empty());
 }
 
-/// DIA-3417: a signer step naming Orbit's separate Hyperliquid key is sent by the operator; one
-/// naming the operator (an older package) still is; one naming any other key is refused.
+/// DIA-3417: a signer step naming the Safe's own Hyperliquid key is sent by the operator; one
+/// naming the operator or any other key is refused, also while the Safe has no key of its own.
 #[tokio::test]
-async fn a_signer_step_may_name_the_separate_key_and_the_operator_still_works() {
+async fn a_signer_step_names_the_safes_own_key_and_never_the_operator() {
     const HL: Address = alloy::primitives::address!("3333333333333333333333333333333333333333");
     let dir = tempfile::tempdir().unwrap();
     let pkgs = installed();
@@ -340,7 +343,7 @@ async fn a_signer_step_may_name_the_separate_key_and_the_operator_still_works() 
     let out = run_due(&with_key, &chain, &c, Mode::Explicit).await;
     assert_eq!(out[0].state, "sent", "{out:?}");
     assert_eq!(chain.sends().len(), 1);
-    // The operator's leaf keeps today's behaviour.
+    // Once the Safe has its key, a step that names the operator would put the operator back.
     let legacy_dir = tempfile::tempdir().unwrap();
     let legacy = library(&rootfile(OP, false)).await;
     let chain = Script::new(100, 0);
@@ -353,7 +356,19 @@ async fn a_signer_step_may_name_the_separate_key_and_the_operator_still_works() 
         Mode::Explicit,
     )
     .await;
-    assert_eq!(out[0].state, "sent", "{out:?}");
+    assert_eq!(out[0].reason.as_deref(), Some(NOT_THE_OPERATOR), "{out:?}");
+    assert!(chain.sends().is_empty());
+    // Also before the Safe has one: the operator is never registered at Hyperliquid.
+    ctx2.hyperliquid_key = None;
+    let out = run_due(
+        &ctx2,
+        &chain,
+        &candidates(&pkgs, 999, &legacy),
+        Mode::Explicit,
+    )
+    .await;
+    assert_eq!(out[0].reason.as_deref(), Some(NOT_THE_OPERATOR), "{out:?}");
+    assert!(chain.sends().is_empty());
 }
 
 #[tokio::test]
@@ -369,6 +384,7 @@ async fn a_rotation_is_a_new_leaf_that_runs_once_in_its_turn() {
     let mut rotated = ctx(dir.path());
     rotated.operator = Some(OTHER);
     rotated.signer = Some(OTHER);
+    rotated.hyperliquid_key = Some(OTHER);
     let second = run_due(&rotated, &chain, &c, Mode::Background).await;
     assert_eq!(second[0].state, "sent");
     assert_ne!(first[0].digest, second[0].digest);
@@ -647,4 +663,37 @@ async fn a_stale_run_never_overwrites_a_newer_send() {
         .unwrap()
         .unwrap();
     assert_eq!((rec.status, rec.sends), (Status::Sent, 1));
+}
+
+#[test]
+fn only_hyperevms_read_precompiles_are_asked_without_a_selector() {
+    let exists = alloy::primitives::address!("0000000000000000000000000000000000000810");
+    assert!(is_l1_read(999, exists));
+    assert!(!is_l1_read(8453, exists), "another chain");
+    assert!(!is_l1_read(999, SAFE), "a contract");
+    let writer = alloy::primitives::address!("3333333333333333333333333333333333333333");
+    assert!(!is_l1_read(999, writer));
+}
+
+#[tokio::test]
+async fn a_step_whose_key_is_already_registered_is_never_sent_and_leaves_the_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = library(&rootfile(OP, false)).await;
+    let pkgs = installed();
+    let record = |now| {
+        let steps = candidates(&pkgs, 999, &lib);
+        already_in_effect(dir.path(), SAFE, 999, &steps[0], now).unwrap()
+    };
+    assert!(record(5));
+    assert!(!record(6), "recorded once");
+    let chain = Script::new(100, 50);
+    for mode in [Mode::AfterSetup, Mode::Background, Mode::Explicit] {
+        assert_eq!(
+            run(dir.path(), &chain, &lib, mode).await[0].state,
+            "already_sent"
+        );
+    }
+    assert!(chain.sends().is_empty());
+    let rec = &store::load_all(dir.path(), SAFE, 999)[0];
+    assert_eq!((rec.sends, rec.effect_confirmed_at_ms), (0, Some(5)));
 }

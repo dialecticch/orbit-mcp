@@ -280,6 +280,32 @@ fn assets_ok(dir: &str) -> bool {
         && d.join("token-lists/prod-token-list.json").is_file()
 }
 
+/// Link the source's definition folders into the work dir. A link an earlier run left there is
+/// replaced: it points at that run's sources, which may be gone.
+fn stage_links(integrations_dir: &Path, work: &Path) -> Result<()> {
+    for sub in [
+        "instructions",
+        "blueprints",
+        "instructions-x",
+        "blueprints-x",
+    ] {
+        let src = integrations_dir.join(sub);
+        let link = work.join(sub);
+        if std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()) {
+            std::fs::remove_file(&link).map_err(|e| Error::Config(format!("stage {sub}: {e}")))?;
+        }
+        if !src.is_dir() {
+            continue;
+        }
+        if !link.exists() {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(src, &link)
+                .map_err(|e| Error::Config(format!("stage {sub}: {e}")))?;
+        }
+    }
+    Ok(())
+}
+
 /// Rendered caliber to rootfile.toml plus parsed library. Stages the PoC's nesting
 /// (`<work>/calibers/<chain>/<name>/caliber.yaml`) so the rendered
 /// `!include "../../../instructions/…"` resolves against the staged assets.
@@ -299,23 +325,7 @@ pub async fn transpile(
     // The rendered `!include "../../../instructions/<file>"` (and `instructions-x/` for
     // `-x`-sourced positions) resolves against links staged at <work>/<sub>, with blueprints
     // beside them; the `-x` links are staged only when the source has them.
-    for sub in [
-        "instructions",
-        "blueprints",
-        "instructions-x",
-        "blueprints-x",
-    ] {
-        let src = Path::new(integrations_dir).join(sub);
-        if !src.is_dir() {
-            continue;
-        }
-        let link = work.join(sub);
-        if !link.exists() {
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(src, &link)
-                .map_err(|e| Error::Config(format!("stage {sub}: {e}")))?;
-        }
-    }
+    stage_links(Path::new(integrations_dir), work)?;
     let input = nest.join("caliber.yaml");
     std::fs::write(&input, caliber_yaml)
         .map_err(|e| Error::Config(format!("write caliber: {e}")))?;
@@ -529,6 +539,28 @@ mod union_tests {
         let d = dir.join(family);
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join(format!("{stem}.yaml")), body).unwrap();
+    }
+
+    /// A refused compose leaves its work dir, and the sources it linked to can be gone by the next
+    /// try: the confirmed retry stages the new ones.
+    #[cfg(unix)]
+    #[test]
+    fn a_retry_replaces_the_links_of_an_earlier_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (gone, now, work) = (
+            tmp.path().join("gone"),
+            tmp.path().join("now"),
+            tmp.path().join("work"),
+        );
+        std::fs::create_dir_all(&work).unwrap();
+        write_yaml(&gone, "instructions", "old", "a: 1");
+        write_yaml(&gone, "blueprints-x", "old", "a: 1");
+        write_yaml(&now, "instructions", "new", "a: 2");
+        stage_links(&gone, &work).unwrap();
+        std::fs::remove_dir_all(&gone).unwrap();
+        stage_links(&now, &work).unwrap();
+        assert!(work.join("instructions/new.yaml").is_file());
+        assert!(std::fs::symlink_metadata(work.join("blueprints-x")).is_err());
     }
 
     #[test]

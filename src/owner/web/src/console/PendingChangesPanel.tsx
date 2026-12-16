@@ -1,4 +1,5 @@
 import {WaitChoice,WAIT_CHOICE_NEEDED} from '../components/WaitChoice';
+import {MarketsChoice,MARKET_LIST_NEEDED,PERPS_PACKAGE} from '../components/MarketsChoice';
 import {Address} from '../wizard/Address';
 import {setupPackageName} from '../wizard/PackageSelection';
 import {SignedSteps,textStep,typedStep} from './SignedSteps';
@@ -19,7 +20,7 @@ export interface CheckoutPaymentReference {
 }
 export type CheckoutIntent =
  | {kind:'module_control';review_id:string}
- | {kind:'permission_root';gas_top_up_revision:string|null;erc20_allowlist_revision:string|null;package_ids:string[]}
+ | {kind:'permission_root';gas_top_up_revision:string|null;erc20_allowlist_revision:string|null;package_ids:string[];/** The saved market list this change carries. */perp_market_revision?:string|null}
  | {kind:'subscription';tier:string;payment:CheckoutPaymentReference};
 export interface CheckoutItem {id:string;intent:CheckoutIntent}
 export interface CheckoutDraft {schema_version:1;scope:CheckoutScope;revision:number;items:CheckoutItem[];digest:string;/** A paid package here needs a mandate before Prepare can succeed. */mandate_required?:boolean;/** Limits are drafted but not signed yet. */mandate_pending_signature?:boolean;/** The configured agent wallet and guardian. */operator?:string|null;guardian?:string|null}
@@ -94,6 +95,8 @@ export interface PendingChangesActions {
  download:(review:CheckoutReview)=>void;
  finalize:(scope:CheckoutScope,id:string)=>void;
  edit?:(scope:CheckoutScope,item:CheckoutItem)=>void;
+ /** The markets a pending Hyperliquid package was missing, just saved: they join its change. `prepare` goes straight on. */
+ chooseMarkets?:(scope:CheckoutScope,revision:string,prepare:boolean)=>void;
  backToEditing?:()=>void;
  close?:(scope:CheckoutScope,id:string)=>void;
  replace?:(scope:CheckoutScope,id:string)=>void;
@@ -247,6 +250,8 @@ export function dispatchPendingChanges(p:PendingChangesPanelProps,action:Pending
 export function settingsOnlyReview(review:CheckoutReview,draft:CheckoutDraft|null):boolean {
  return review.root===null&&Array.isArray(review.authority_changes)&&review.authority_changes.length===0&&!!draft?.items.some(i=>i.intent.kind==='permission_root');
 }
+/** A change that adds Hyperliquid Perpetuals for the first time: an update keeps the markets the wallet has. */
+const firstMarkets=(item:CheckoutItem)=>item.intent.kind==='permission_root'&&item.intent.package_ids.includes(PERPS_PACKAGE)&&(item.intent as {update?:boolean}).update!==true;
 function itemLabel(item:CheckoutItem):string {
  switch(item.intent.kind){case 'module_control':return 'On-chain controls';case 'permission_root':return item.intent.gas_top_up_revision&&item.intent.erc20_allowlist_revision?'Gas and token permissions':item.intent.gas_top_up_revision?'Gas top-ups':item.intent.erc20_allowlist_revision?'Token transfers':'Package permissions';case 'subscription':return 'Subscription approval';}
 }
@@ -300,6 +305,7 @@ export function checkoutPresentation(p:PendingChangesPanelProps,exportMode=false
   // Two instruction sources disagree; only the curator's update helps.
   // One question, answered here; Prepare runs again after it.
   if(p.prepareRefusal?.code===WAIT_CHOICE_NEEDED)return {headline:'One choice before you approve.',sentence:'Choose how long your agent waits between actions of the same kind. It goes into this approval.'};
+  if(p.prepareRefusal?.code===MARKET_LIST_NEEDED&&p.actions.chooseMarkets)return {headline:'Choose markets',sentence:'Hyperliquid · USDC margin'};
   if(p.prepareRefusal?.code==='instruction_key_collision')return {headline:'This package can’t be prepared with your current setup.',sentence:'Your curator needs to publish an update. Nothing was sent.',primary:{label:'Copy details for your agent',action:'copy-details'}};
   // Preparing again cannot help: the Safe's setup hasn't finished on chain.
   if(p.prepareRefusal?.code==='first_selection_through_setup')return {headline:'Finish setting up this wallet first.',sentence:'This wallet has no package permissions yet. Once its setup is done you can add them here; you’ll approve the permissions once. Nothing was sent.'};
@@ -356,7 +362,7 @@ export function PendingChangesPanel(p:PendingChangesPanelProps) {
  return <PendingChangesSession key={key} {...p}/>;
 }
 function PendingChangesSession(p:PendingChangesPanelProps) {
- const [exportMode,setExportMode]=useState(false),[acknowledgedRevision,setAcknowledgedRevision]=useState<string|null>(null);
+ const [exportMode,setExportMode]=useState(false),[editingMarkets,setEditingMarkets]=useState(false),[acknowledgedRevision,setAcknowledgedRevision]=useState<string|null>(null);
  const acknowledgmentKey=JSON.stringify([p.reviewReference,p.review?.safe_tx_hash,p.draft?.revision,p.draft?.digest]);
  const replacementAcknowledged=acknowledgedRevision===acknowledgmentKey;
  // The card changes by itself at the boundary: one timeout, set to the expiry itself, not a poll.
@@ -381,6 +387,9 @@ function PendingChangesSession(p:PendingChangesPanelProps) {
  // Activation after owner execution is automatic; the Finish button only appears when that attempt failed.
  const finalized=useRef<string|null>(null);
  useEffect(()=>{if(m.canFinalize&&!p.error&&review&&finalized.current!==review.id){finalized.current=review.id;act('finalize');}},[m.canFinalize,p.error,review?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+ // A first Hyperliquid package is edited by its markets, right here.
+ const marketsAsked=p.prepareRefusal?.code===MARKET_LIST_NEEDED,marketsEdited=!marketsAsked&&editingMarkets&&!!p.draft?.items.some(firstMarkets);
+ const marketsForm=p.actions.chooseMarkets&&m.draftValid&&<section data-stop="markets" aria-label="Choose markets">{!marketsAsked&&<><h3>Choose markets</h3><p className="small muted">Hyperliquid · USDC margin</p></>}<MarketsChoice safe={p.scope.safe} busy={m.locked} onSaved={revision=>{setEditingMarkets(false);p.actions.chooseMarkets!(p.scope,revision,marketsAsked);}}/></section>;
  const primary=view.primary&&!(view.primary.action==='finalize'&&!p.error)?view.primary:null;
  const copyDetails=()=>{try{void navigator.clipboard?.writeText(`Pending changes for wallet ${p.scope.safe} could not be prepared: ${p.prepareRefusal?.detail??''}`);}catch{/* the agent can read the refusal itself */}};
  const primaryButton=primary&&<button className="primary" disabled={!enabled[primary.action]} onClick={()=>primary.action==='safe'?window.open(url!,'_blank','noopener'):primary.action==='copy-details'?copyDetails():act(primary.action)}>{primary.label}</button>;
@@ -399,11 +408,14 @@ function PendingChangesSession(p:PendingChangesPanelProps) {
    {view.consequence&&!(p.embedded&&m.settling)&&<p className="small">{view.consequence}</p>}
    {p.draft?.mandate_pending_signature===true&&!p.mandateRequired&&<p className="small muted">You also sign the new limits, separately, under Approvals.</p>}
    {p.recovery==='empty'&&!m.hasReference&&!p.loading&&<>
-    {!m.draftValid?<Trouble sentence="Your saved changes couldn’t be read for this wallet." primary={{label:'Refresh',onClick:()=>act('refresh')}}/>:p.draft!.items.length>0&&<div>{p.draft!.items.map(item=>{const detail=p.itemDetails?.[item.id],label=detail?.label??itemLabel(item);return <div className="pending-preview-item" key={item.id}><div><strong>{label}</strong><IntentDetails item={item}/>{(detail?.before!==undefined||detail?.requested!==undefined)&&<dl className="readable-details">{detail.before!==undefined&&<div><dt>Now</dt><dd>{detail.before}</dd></div>}{detail.requested!==undefined&&<div><dt>After approval</dt><dd>{detail.requested}</dd></div>}</dl>}</div><div className="pending-item-actions">{p.actions.edit&&<button disabled={!m.editable} aria-label={`Edit pending ${label}`} onClick={()=>act('edit',item.id)}>Edit</button>}<button disabled={!m.editable} aria-label={`Remove pending ${label}`} onClick={()=>act('remove',item.id)}>Remove</button></div></div>;})}</div>}
+    {/* Orbit's question comes right under its headline, before the changes it belongs to. */}
+    {marketsAsked&&marketsForm}
+    {!m.draftValid?<Trouble sentence="Your saved changes couldn’t be read for this wallet." primary={{label:'Refresh',onClick:()=>act('refresh')}}/>:p.draft!.items.length>0&&<div>{p.draft!.items.map(item=>{const detail=p.itemDetails?.[item.id],label=detail?.label??itemLabel(item);return <div className="pending-preview-item" key={item.id}><div><strong>{label}</strong><IntentDetails item={item}/>{(detail?.before!==undefined||detail?.requested!==undefined)&&<dl className="readable-details">{detail.before!==undefined&&<div><dt>Now</dt><dd>{detail.before}</dd></div>}{detail.requested!==undefined&&<div><dt>After approval</dt><dd>{detail.requested}</dd></div>}</dl>}</div><div className="pending-item-actions">{p.actions.edit&&<button disabled={!m.editable} aria-label={`Edit pending ${label}`} onClick={()=>p.actions.chooseMarkets&&firstMarkets(item)?setEditingMarkets(open=>!open):act('edit',item.id)}>Edit</button>}<button disabled={!m.editable} aria-label={`Remove pending ${label}`} onClick={()=>act('remove',item.id)}>Remove</button></div></div>;})}</div>}
     {m.draftValid&&m.permissionPrerequisites.map(required=>{const item=p.draft!.items.find(item=>item.intent.kind==='permission_root'&&item.intent.package_ids.includes(required.id));return <div key={required.id} role="status"><p>{required.need}</p>{item&&p.actions.configurePermission&&<button disabled={!m.editable} onClick={()=>configurePendingPermission(p,required.id)}>{required.action}</button>}</div>;})}
     {m.draftValid&&p.draft!.items.length>0&&<p className="small muted">Nothing changes until you approve.</p>}
     {p.prepareRefusal?.code===WAIT_CHOICE_NEEDED&&m.draftValid&&<WaitChoice chainId={p.scope.expected_chain_id} busy={m.locked} onSaved={()=>act('prepare')}/>}
-    <div className="actions">{primaryButton}{secondaryView}{m.draftValid&&<button disabled={m.locked} onClick={()=>act('refresh')}>Refresh</button>}</div>
+    {marketsEdited&&marketsForm}
+    <div className="actions">{!marketsEdited&&primaryButton}{secondaryView}{m.draftValid&&<button disabled={m.locked} onClick={()=>act('refresh')}>Refresh</button>}</div>
    </>}
    {review&&<>
     <div className="actions">

@@ -20,11 +20,22 @@ export function endpointStatus(row:{active_endpoints:string[];reachable:boolean|
  const count=`${n} endpoint${n===1?'':'s'}`;
  return row.reachable===true?`Connected · ${count}`:`Not checked yet · ${count}`;
 }
+const SAVE_FAILED='Couldn’t save these endpoints.';
+/** A signature Orbit refused: for these its answer's text is one of Orbit's own owner sentences. */
+const REFUSED_SIGNATURE=new Set(['owner_signature_invalid','owner_signature_unreadable','confirmation_expired','confirmation_unknown','confirmation_changed','no_common_owner']);
+const text=(v:unknown):string|null=>typeof v==='string'&&v.trim()?v:null;
+/** Orbit's own sentence for a refused save, when its answer carries one; every other failure keeps the page's line. */
+function refusalSentence(e:unknown):string|null {
+ const {status,body}=(e??{}) as {status?:number;body?:{sentence?:unknown;code?:unknown;error?:unknown}};
+ if(status===422)return text(body?.sentence);
+ if(status===403&&typeof body?.code==='string'&&REFUSED_SIGNATURE.has(body.code))return text(body.error);
+ return null;
+}
 export function RpcEditor({row,revision,onSaved,notice,changedOutside}: {row:RpcSettingsRow;revision:string;onSaved:(notice?:string)=>void;notice?:string;changedOutside?:string}) {
  const [editing,setEditing]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState<string|null>(null);
  const [values,setValues]=useState<(string|{retain_index:number})[]>([]);
  const begin=()=>{setValues(row.saved_endpoints.map((_,retain_index)=>({retain_index})));setError(null);setEditing(true);};
- const save=async()=>{setBusy(true);setError(null);try{const saved=await saveRpcSettings(row.chain,values,revision);setEditing(false);setValues([]);onSaved(saved.notice);}catch{setError('Could not save these endpoints. Check the network, chain and settings revision, then refresh and retry.');}finally{setBusy(false);}};
+ const save=async()=>{setBusy(true);setError(null);try{const saved=await saveRpcSettings(row.chain,values,revision);setEditing(false);setValues([]);onSaved(saved.notice);}catch(e){setError(refusalSentence(e)??SAVE_FAILED);}finally{setBusy(false);}};
  return <div className="card"><div className="pr-head"><strong>{chainName(row.chain)}</strong>{!editing&&<button disabled={!row.editable} onClick={begin}>Edit</button>}</div>
   {!editing&&<><p className="muted small" role="status">{endpointStatus(row)}</p>{(row.not_approved||row.awaiting_owner)&&changedOutside?<p className="muted small" role="status">{changedOutside}</p>:row.activation_pending&&<p role="status">Saved. Restart Orbit to use the new endpoints.</p>}{notice&&<p className="small" role="status">{notice}</p>}</>}
   {editing&&<><p className="small">Each endpoint must answer for {chainName(row.chain)}. Unchanged endpoints stay private.</p>
@@ -32,7 +43,7 @@ export function RpcEditor({row,revision,onSaved,notice,changedOutside}: {row:Rpc
     <button disabled={busy||values.length>=8} onClick={()=>setValues(v=>[...v,''])}>Add fallback endpoint</button>
     <p className="small">Every endpoint is checked before saving. Restart Orbit to use the new endpoints.</p>
     <div className="actions"><button className="primary" disabled={busy||!values.length||values.some(v=>typeof v==='string'&&!v.trim())} onClick={save}>{busy?'Checking…':'Save'}</button><button disabled={busy} onClick={()=>{setEditing(false);setValues([]);setError(null);}}>Cancel</button></div>
-  </>}{error&&<Trouble sentence="Couldn’t save these endpoints." primary={{label:"Try again",onClick:()=>void save()}}/>}
+  </>}{error&&<Trouble sentence={error} primary={{label:"Try again",onClick:()=>void save()}}/>}
  </div>;
 }
 /** `bare`: render one section only, without the panel's own heading and sub-nav (Settings items own the navigation). */

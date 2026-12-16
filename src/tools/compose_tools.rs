@@ -102,6 +102,10 @@ fn composition_sources(
         default_ref,
     )?;
     if let Some(retained) = retained_ref {
+        let (old_name, new_name) = crate::perp_markets::MOVED_SOURCE;
+        // What the selected packages bring, before any kept pin joins it.
+        let selected_old = sources.contains_key(old_name);
+        let selected_new = sources.get(new_name).cloned();
         // A stored field without `@` is a bare SHA from a single-source composition.
         let legacy;
         let retained = if retained.contains('@') {
@@ -116,6 +120,29 @@ fn composition_sources(
             if !crate::compose::source_is_allowlisted(&source) {
                 return Err(format!(
                     "Retained root source `{source}` is not allowlisted"
+                ));
+            }
+            // The Hyperliquid repository has a new name, so its two names are one source. A live
+            // root composed under the old name moves to the selected package's pin under the new
+            // one. That direction only, and only between two reviewed refs: keeping both would put
+            // the same instructions in the new root twice.
+            if source == old_name
+                && let Some(selected) = &selected_new
+            {
+                if selected_old
+                    || !crate::perp_markets::is_reviewed_source(&format!("{source}@{}", pin.sha))
+                    || !crate::perp_markets::is_reviewed_source(&format!("{new_name}@{selected}"))
+                {
+                    return Err(format!(
+                        "Retained root source `{source}` at {} cannot move to `{new_name}` at {selected}; review an explicit source migration",
+                        pin.sha
+                    ));
+                }
+                continue;
+            }
+            if source == new_name && selected_old {
+                return Err(format!(
+                    "Retained root source `{source}` cannot move back to `{old_name}`; select a package published from `{source}`"
                 ));
             }
             if let Some(selected) = sources.get(&source) {
@@ -493,6 +520,7 @@ pub(super) fn approved_unchanged(
                 && matches!(
                     row.how,
                     crate::settings_consent::How::SignedBatch
+                        | crate::settings_consent::How::SignerRegistered
                         | crate::settings_consent::How::AlreadyActive
                 )
         })
@@ -778,7 +806,7 @@ impl Service {
         );
         reqs.extend(recipients);
         scope_safe_health_to_async_exits(&mut reqs, effect_packages, chain_id);
-        let checks = crate::setup::probe::run_checks(
+        let checks = crate::setup::probe::run_checks_rereading_unread(
             &self.providers(),
             settings,
             machine,
@@ -881,9 +909,15 @@ impl Service {
         // the Safe-health check; scoped anyway so the rule holds for both
         // compose paths by construction.
         scope_safe_health_to_async_exits(&mut reqs, effect_packages, chain_id);
-        let checks =
-            crate::setup::probe::run_checks(&providers, settings, machine, cfg, current_lib, &reqs)
-                .await;
+        let checks = crate::setup::probe::run_checks_rereading_unread(
+            &providers,
+            settings,
+            machine,
+            cfg,
+            current_lib,
+            &reqs,
+        )
+        .await;
         let suspect_labels: std::collections::BTreeSet<String> = checks
             .iter()
             .filter(|c| {
@@ -1981,7 +2015,7 @@ impl Service {
             } else {
                 return Err(McpError::invalid_params(
                     "Save a complete market list, or skip_perp_markets before composition",
-                    None,
+                    Some(serde_json::json!({"code": crate::perp_markets::LIST_NEEDED})),
                 ));
             }
             (draft, carried)
@@ -2031,6 +2065,24 @@ impl Service {
             perp_draft = Some(d.clone());
         }
         add.retain(|p| !step_changes.excludes(p));
+        // Nothing to approve where no market stays, where a key of Orbit's already works, or where
+        // the owner stopped, declined or removed the signer: the step is neither offered again nor
+        // brought back by an update. A read-only build can't tell, so it never adds the step.
+        let step = |p: &crate::compose::CaliberPosition| {
+            p.instruction_key == crate::perp_markets::SIGNER_KEY
+                && crate::perp_markets::is_template_source(&p.source)
+        };
+        if add.iter().any(step) {
+            #[cfg(feature = "write")]
+            let offer =
+                crate::perp_markets::markets_stay(perp_choice.as_ref(), &existing_doc.positions)
+                    && !self.signer_step_not_needed(&machine, cfg.safe).await;
+            #[cfg(not(feature = "write"))]
+            let offer = false;
+            if !offer {
+                add.retain(|p| !step(p));
+            }
+        }
         remove.extend(step_changes.remove.iter().cloned());
         // Declining a live signer step is a removal: the same batch
         // also removes Orbit's signer under every name Hyperliquid lists for it.
@@ -2230,24 +2282,22 @@ impl Service {
                 .any(|p| p.instruction_key == crate::perp_markets::SIGNER_KEY)
             {
                 Some(
-                    self.ensure_hl_key()
+                    self.step_hl_key(&machine, cfg.safe)
+                        .await
                         .map_err(|why| {
                             McpError::invalid_params(
-                                format!(
-                                    "Orbit couldn't create its Hyperliquid key on this computer, so nothing was prepared. Try again. ({})",
-                                    crate::redact::scrub(&why)
-                                ),
+                                super::hyperliquid_signer_tools::key_not_made(&why),
                                 None,
                             )
                         })?
                         .to_checksum(None),
                 )
             } else {
-                crate::hl_key::key_address(&state_dir).map(|a| a.to_checksum(None))
+                crate::hl_key::current(&state_dir, cfg.safe).map(|a| a.to_checksum(None))
             },
             // A read-only build makes no key: it names one only when one exists.
             #[cfg(not(feature = "write"))]
-            hyperliquid_signer_address: crate::hl_key::key_address(&state_dir)
+            hyperliquid_signer_address: crate::hl_key::current(&state_dir, cfg.safe)
                 .map(|a| a.to_checksum(None)),
         };
         let gas_confirmation = if let Some(draft) = &gas_draft {
@@ -2381,11 +2431,33 @@ impl Service {
             erc20_draft.as_ref(),
             perp_draft.as_ref(),
             &subscriber_identity,
-            crate::packages::activation_steps::settings_rows(
-                &step_declared,
-                &existing_doc.positions,
-                &doc.positions,
-            ),
+            {
+                #[allow(unused_mut)]
+                let mut rows = crate::packages::activation_steps::settings_rows(
+                    &step_declared,
+                    &existing_doc.positions,
+                    &doc.positions,
+                );
+                // The signer step a replacement left behind, removed now that the new key works.
+                #[cfg(feature = "write")]
+                if let Some(title) = step_declared
+                    .iter()
+                    .find(|d| d.instruction_key == crate::perp_markets::SIGNER_KEY)
+                    .and_then(|d| d.text())
+                    .map(|t| t.title.clone())
+                    && rows.iter().any(|r| {
+                        r.status == crate::settings_consent::RowStatus::Removed && r.text == title
+                    })
+                    && self.replaced_key_registered(&machine, &cfg).await
+                {
+                    for r in rows.iter_mut().filter(|r| {
+                        r.status == crate::settings_consent::RowStatus::Removed && r.text == title
+                    }) {
+                        r.detail = Some(crate::hl_key_life::REPLACED_STEP_REMOVED.to_owned());
+                    }
+                }
+                rows
+            },
         )?;
 
         let new_root = format!("{:?}", fresh_lib.root());
@@ -4211,6 +4283,77 @@ mod checkout_effect_tests {
             "c".repeat(40)
         );
         assert!(composition_sources(&selected, &default, revision, Some(&unreviewed)).is_err());
+    }
+
+    /// The reviewed Hyperliquid repository has a new name. Every reviewed ref under the old name
+    /// moves to a package published under the new one, and the new root records only the new name.
+    /// Nothing moves back, and an unreviewed ref on either side refuses.
+    #[test]
+    fn a_retained_hyperliquid_source_moves_to_its_new_name_and_never_back() {
+        let default = crate::compose::default_source();
+        let revision = crate::compose::REVIEWED_INTEGRATIONS_REF;
+        let (old_name, new_name) = crate::perp_markets::MOVED_SOURCE;
+        let new = crate::perp_markets::SIGNER_STEP_SOURCES[0];
+        let new_sha = new
+            .strip_prefix(new_name)
+            .unwrap()
+            .strip_prefix('@')
+            .unwrap();
+        let with_source = |source: String| {
+            let mut perps = starter();
+            perps.package_id = crate::perp_markets::PACKAGE.into();
+            perps.manifest.package_id = crate::perp_markets::PACKAGE.into();
+            perps.manifest.metadata.integrations_ref = Some(source);
+            vec![perps]
+        };
+        let retained = |source: &str| format!("{default}@{revision}+{source}");
+        let moved = with_source(new.into());
+        let old_refs: Vec<&str> = crate::perp_markets::REVIEWED_SOURCES
+            .into_iter()
+            .chain(crate::perp_markets::SPOT_SALE_SOURCES)
+            .chain(crate::perp_markets::DEX_MARGIN_SOURCES)
+            .filter(|s| s.starts_with(old_name))
+            .collect();
+        assert_eq!(old_refs.len(), 6);
+        for old in old_refs {
+            let sources =
+                composition_sources(&moved, &default, revision, Some(&retained(old))).unwrap();
+            assert_eq!(
+                sources,
+                BTreeMap::from([
+                    (default.clone(), revision.to_string()),
+                    (new_name.to_string(), new_sha.to_string()),
+                ]),
+                "{old}"
+            );
+        }
+        // An unreviewed ref, kept or selected.
+        let unreviewed = "c".repeat(40);
+        for (selected, kept) in [
+            (moved.clone(), format!("{old_name}@{unreviewed}")),
+            (
+                with_source(format!("{new_name}@{unreviewed}")),
+                crate::perp_markets::DEX_MARGIN_SOURCES[0].to_string(),
+            ),
+        ] {
+            assert!(
+                composition_sources(&selected, &default, revision, Some(&retained(&kept))).is_err(),
+                "{kept}"
+            );
+        }
+        // Back to the old name.
+        let back = with_source(crate::perp_markets::DEX_MARGIN_SOURCES[0].into());
+        let err = composition_sources(&back, &default, revision, Some(&retained(new))).unwrap_err();
+        assert!(err.contains("cannot move back"), "{err}");
+        // With nothing selected, a kept root stays on the name it was composed under.
+        let kept = composition_sources(
+            &[],
+            &default,
+            revision,
+            Some(&retained(crate::perp_markets::DEX_MARGIN_SOURCES[0])),
+        )
+        .unwrap();
+        assert!(kept.contains_key(old_name) && !kept.contains_key(new_name));
     }
 
     #[test]

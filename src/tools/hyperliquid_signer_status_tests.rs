@@ -29,6 +29,8 @@ fn artifact(signers: Vec<route::Signer>) -> route::Artifact {
         from_block: 1,
         created_at_ms: 1,
         simulation: "test".into(),
+        replaces: None,
+        after_decline: false,
     }
 }
 
@@ -45,6 +47,7 @@ fn standing(operator: Option<Address>) -> Standing {
         operator,
         stopped: false,
         everyone: false,
+        step_approved: false,
     }
 }
 
@@ -289,4 +292,34 @@ fn a_registering_answer_keeps_the_batch_and_the_hint() {
         "summary": "s",
     });
     assert_eq!(registered_view(body.clone()), body);
+}
+
+/// Right after the owner approved Orbit's signer step, before it ran, the status says so instead
+/// of "No signer yet".
+#[test]
+fn an_approved_step_that_has_not_run_says_approved() {
+    let mut s = standing(None);
+    let (state, _, summary) = decide_with(Some(&[][..]), &[], None, 0, false, &s);
+    assert_eq!(state, "not_registered");
+    assert!(summary.starts_with("No signer yet."));
+    s.step_approved = true;
+    let (state, _, summary) = decide_with(Some(&[][..]), &[], None, 0, false, &s);
+    assert_eq!(state, "not_registered");
+    assert_eq!(
+        summary,
+        "Approved. Orbit registers its own key on Hyperliquid the next time it needs it."
+    );
+}
+
+/// Hyperliquid not answering gets its own sentence; any other reason keeps the old one.
+#[test]
+fn a_busy_hyperliquid_says_so_when_nothing_was_prepared() {
+    assert_eq!(
+        key_not_made(HL_BUSY),
+        "Hyperliquid is busy right now, so nothing was prepared. Try again."
+    );
+    assert!(
+        key_not_made("disk full")
+            .starts_with("Orbit couldn't create its Hyperliquid key on this computer")
+    );
 }

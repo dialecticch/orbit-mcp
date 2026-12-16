@@ -734,6 +734,41 @@ mod tests {
         v.iter().map(|(id, _)| id.as_str()).collect()
     }
 
+    /// A market the owner added is in no manifest. Updating the perps package keeps it; removing the
+    /// package takes it away. A position of another kind that the new version drops still leaves.
+    #[test]
+    fn an_update_keeps_the_markets_the_owner_added() {
+        let perps = "dialectic/hyperliquid-perps";
+        let source = format!("package:{perps}");
+        let mut root = doc(&[
+            ("1101", &[source.as_str()]),
+            ("1150", &[source.as_str()]),
+            ("1104", &[source.as_str()]),
+        ]);
+        for p in &mut root.positions {
+            if p.position_id != "1104" {
+                p.instruction_key = "hyperliquid-perp".into();
+            }
+        }
+        let now = governed(&[("1101", &[perps])]);
+        let declares =
+            |pkg: &str, id: &str| now.get(id).is_some_and(|g| g.iter().any(|p| p == pkg));
+        let on = InstalledLeaves::ids(&[perps]);
+        let set_for = |removed: &[&str], updated: &[&str]| {
+            root_removal_set(
+                Some(&root),
+                &set(removed),
+                &set(updated),
+                &declares,
+                &now,
+                &on,
+            )
+            .unwrap()
+        };
+        assert_eq!(ids(&set_for(&[], &[perps])), ["1104"]);
+        assert_eq!(ids(&set_for(&[perps], &[])), ["1101", "1150", "1104"]);
+    }
+
     /// The removal set is the live root's record, from any version. v1 put 1 and
     /// 2 in the root; v2 declares only 1. Updating removes 2; removing afterwards
     /// removes 1, so nothing is left. Shared positions and owner targets stay.

@@ -368,6 +368,8 @@ export function preparationFailure(report: SetupReport): string | null {
   if (packages.length) return PREPARATION_COPY.packages;
   // A paid package waiting for an access code's grant is a short wait, said by paidAccessWait.
   if (report.corridor?.composed?.ok === false && report.corridor.composed.code === "paid_access_pending") return null;
+  // Markets still to choose are the setup's own step (SetupMarkets), never a failure.
+  if (report.corridor?.composed?.ok === false && report.corridor.composed.code === "perp_market_list_needed") return null;
   return report.corridor?.composed?.ok === false ? PREPARATION_COPY.instructions : null;
 }
 

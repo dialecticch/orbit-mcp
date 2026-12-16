@@ -256,7 +256,7 @@ impl Service {
             module: cfg.module,
             operator: cfg.read_operator(self.signer_operator()),
             signer: self.signer_state().operator_address,
-            hyperliquid_key: crate::hl_key::key_address(&state_dir),
+            hyperliquid_key: crate::hl_key::current(&state_dir, cfg.safe),
             stopped: self.signer_stopped_keys(machine, &cfg),
         };
         let chain = LiveChain {
@@ -383,7 +383,7 @@ impl Service {
             module: cfg.module,
             operator: cfg.read_operator(self.signer_operator()),
             signer: self.signer_state().operator_address,
-            hyperliquid_key: crate::hl_key::key_address(&state),
+            hyperliquid_key: crate::hl_key::current(&state, cfg.safe),
             stopped: Default::default(),
         };
         let chain = LiveChain {
@@ -394,12 +394,18 @@ impl Service {
         };
         for c in activation::candidates(&installed, chain_id, lib) {
             let Candidate::Live {
-                declared, digest, ..
+                declared,
+                digest,
+                action,
+                ..
             } = c
             else {
                 continue;
             };
-            if declared.instruction_key != instruction_key {
+            // A step the runner would refuse (it names a replaced key) is never offered.
+            if declared.instruction_key != instruction_key
+                || !activation::sender_fits(&ctx, &declared, action)
+            {
                 continue;
             }
             match activation::store::load(&state, cfg.safe, chain_id, digest) {

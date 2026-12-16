@@ -67,6 +67,31 @@ fn operator_guardian_and_every_proposal_key_are_held_on_every_network() {
     assert!(!held.contains(Address::ZERO));
 }
 
+/// Every Safe's Hyperliquid key, a replaced one included, is Orbit's own wallet; one that can't be
+/// read refuses.
+#[cfg(feature = "write")]
+#[test]
+fn every_safes_hyperliquid_key_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.toml");
+    std::fs::write(&cfg, "").unwrap();
+    let one = crate::hl_key::ensure(dir.path(), addr(0x01), &cfg).unwrap();
+    let two = crate::hl_key::ensure(dir.path(), addr(0x02), &cfg).unwrap();
+    let s = settings(dir.path(), "");
+    let held = HeldAddresses::collect(&s, None).unwrap();
+    for key in [one, two] {
+        assert!(held.refuse(key).unwrap_err().to_string().contains(REFUSED));
+    }
+    let replaced = dir
+        .path()
+        .join("keystore/hyperliquid")
+        .join(format!("{:#x}", addr(0x01)))
+        .join("2");
+    std::fs::create_dir_all(&replaced).unwrap();
+    std::fs::write(replaced.join("hyperliquid.json"), "{}").unwrap();
+    assert!(HeldAddresses::collect(&s, None).is_err());
+}
+
 #[test]
 fn gas_top_up_roles_may_be_allowed_explicitly() {
     let held = HeldAddresses::from_addresses([addr(1), addr(2), addr(3)]);
