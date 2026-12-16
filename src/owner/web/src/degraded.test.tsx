@@ -36,20 +36,19 @@ describe("the degraded fallback", () => {
 
   it("says where the user is, what is missing, and that setup survived", () => {
     const html = render();
-    // Three orientation facts, each separately losable: what this screen is, why the setup corridor is not on it, and whether the
-    // work done is gone.
-    expect(html, "must say this is a reduced view of the same page").toContain("REDUCED VIEW");
-    expect(html, "must name what is not rendered here").toContain("setup corridor");
-    expect(html, "must answer the question a mid-setup reader asks first").toContain(
-      "Nothing you had set up is lost",
-    );
+    // Three orientation facts, each separately losable: this is a simpler view, the user can still approve, and setup is not gone.
+    expect(html, "must say this is a simpler view of the same page").toContain("simpler version");
+    expect(html, "must say what still works here").toContain("approve changes");
+    expect(html, "must answer the question a mid-setup reader asks first").toContain("Nothing is lost");
+    expect(html, "must say reloading restores the full page").toContain("full page back");
   });
 
-  it("still carries the wallet-free signing path and the real cause", () => {
+  it("still carries the wallet-free signing path and keeps the raw cause off screen", () => {
     const html = render();
-    // The wallet-free signing path must survive any orientation rewrite.
-    expect(html).toContain("pasting a signature");
-    expect(html).toContain("wagmi exploded");
+    // The wallet-free signing path must survive any orientation rewrite: the page still promises approval works here.
+    expect(html).toContain("You can still approve changes below");
+    // The cause goes to the console, never onto the page.
+    expect(html).not.toContain("wagmi exploded");
   });
 });
 
