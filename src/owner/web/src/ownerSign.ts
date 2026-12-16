@@ -193,3 +193,13 @@ export function installOwnerSign() {
   w.__orbitNativeFetch = w.fetch.bind(window);
   w.fetch = Object.assign(ownerSignFetch, {ownerSign: true});
 }
+
+/** The connected wallet to name next to a signature it made, or nothing. A plain 65-byte signature is
+ *  checked by recovering its key, which needs no name. Any other shape (a smart wallet's wrapped
+ *  signature, such as a Coinbase account upgraded under EIP-7702) can only be checked by asking the
+ *  account itself, so Orbit is told which account signed. Naming it for plain signatures too would make
+ *  Orbit's check depend on a second network connection it doesn't need (F-CB7702). */
+export function signerHint(signature: string, connected?: string | null): string | undefined {
+  if (!connected) return undefined;
+  return /^0x[0-9a-fA-F]{130}$/.test(signature.trim()) ? undefined : connected;
+}

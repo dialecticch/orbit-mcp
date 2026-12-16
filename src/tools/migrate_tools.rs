@@ -185,7 +185,7 @@ impl Service {
                 };
                 return Err(McpError::invalid_params(
                     sentence,
-                    Some(serde_json::json!({"code": code})),
+                    Some(crate::onboard::setup_batch::refusal_data(code)),
                 ));
             }
         }
@@ -532,6 +532,20 @@ impl Service {
             .unwrap()
             .delete_interface(&machine);
         let refresh = self.apply_refresh().await;
+        // The saved history (checkpoint and synced events) is keyed by machine name and was read
+        // from the OLD module. Forget it once the config points at the new one, so the next sync
+        // reads the new module from its deploy block and nothing set on it before the switch is
+        // missed (the Stop for good list reads roles from this history).
+        if config_report["applied"] == true
+            && let Err(e) = crate::indexer::event_sync::forget_module_history(
+                &self.inner.indexer.lock().unwrap(),
+                &machine,
+            )
+        {
+            warnings.push(crate::redact::scrub(&format!(
+                "could not clear the saved history for {machine}: {e}; run a rebuild before Stop for good"
+            )));
+        }
         drop(config_write);
         let readiness = self
             .verify_setup(Parameters(VerifySetupArgs {

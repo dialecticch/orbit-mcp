@@ -42,6 +42,10 @@ pub fn kind_for_topic(topic: B256) -> Option<&'static str> {
         Some("OperatorAdded")
     } else if topic == M::OperatorRemoved::SIGNATURE_HASH {
         Some("OperatorRemoved")
+    } else if topic == M::GuardianAdded::SIGNATURE_HASH {
+        Some("GuardianAdded")
+    } else if topic == M::GuardianRemoved::SIGNATURE_HASH {
+        Some("GuardianRemoved")
     } else if topic == M::SwapperTargetsSet::SIGNATURE_HASH {
         Some("SwapperTargetsSet")
     } else if topic == M::FeedRouteRegistered::SIGNATURE_HASH {
@@ -86,6 +90,12 @@ fn payload_for(log: &Log) -> serde_json::Value {
     }
     if let Ok(ev) = log.log_decode::<M::OperatorRemoved>() {
         return serde_json::json!({ "operator": format!("{:?}", ev.inner.data.operator) });
+    }
+    if let Ok(ev) = log.log_decode::<M::GuardianAdded>() {
+        return serde_json::json!({ "guardian": format!("{:?}", ev.inner.data.guardian) });
+    }
+    if let Ok(ev) = log.log_decode::<M::GuardianRemoved>() {
+        return serde_json::json!({ "guardian": format!("{:?}", ev.inner.data.guardian) });
     }
     if let Ok(ev) = log.log_decode::<M::SwapperTargetsSet>() {
         let d = ev.inner.data;
@@ -228,6 +238,25 @@ pub(crate) fn deploy_agreed_key(machine: &str, module: Address) -> String {
 /// so it is done once per pair.
 pub(crate) fn deploy_lowered_key(machine: &str) -> String {
     format!("deploy_block_lowered:{machine}")
+}
+
+/// Forget everything read for `machine` from its module: the index
+/// ([`IndexerStore::reset`]) and the deploy block found for it. Used when the
+/// machine moves to a new module, so the next sync finds the new module's
+/// deploy block and reads it from there; the old module's history (and its
+/// start) would otherwise hide roles set on the new module.
+pub(crate) fn forget_module_history(store: &IndexerStore, machine: &str) -> Result<()> {
+    store.reset(Some(machine))?;
+    for key in [
+        deploy_cache_key(machine),
+        deploy_checked_key(machine),
+        deploy_unchecked_key(machine),
+        deploy_raised_key(machine),
+        deploy_lowered_key(machine),
+    ] {
+        store.clear_flag(&key)?;
+    }
+    Ok(())
 }
 
 /// The creation block several sources agreed on for `module`.
@@ -1033,6 +1062,14 @@ mod tests {
         assert_eq!(
             kind_for_topic(M::OperatorAdded::SIGNATURE_HASH),
             Some("OperatorAdded")
+        );
+        assert_eq!(
+            kind_for_topic(M::GuardianAdded::SIGNATURE_HASH),
+            Some("GuardianAdded")
+        );
+        assert_eq!(
+            kind_for_topic(M::GuardianRemoved::SIGNATURE_HASH),
+            Some("GuardianRemoved")
         );
         assert_eq!(
             kind_for_topic(M::SwapperTargetsSet::SIGNATURE_HASH),

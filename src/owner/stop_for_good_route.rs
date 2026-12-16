@@ -426,6 +426,130 @@ fn own_guardian(ctx: &PipelineCtx, cfg: &MachineConfig) -> Option<Address> {
     .flatten()
 }
 
+/// At most this many chunks of the newest blocks are scanned per read: the blocks the chain
+/// indexer has not reached yet. Never a scan from the module's deploy block (paid RPC budget).
+const MAX_TAIL_CHUNKS: u64 = 20;
+/// At most this many blocks are fetched again to recover the address of a guardian event
+/// that an older Orbit saved without it.
+const MAX_LEGACY_BLOCKS: usize = 8;
+
+fn role_topics() -> [alloy::primitives::B256; 4] {
+    use IMakinaXModule as M;
+    use alloy::sol_types::SolEvent;
+    [
+        M::OperatorAdded::SIGNATURE_HASH,
+        M::OperatorRemoved::SIGNATURE_HASH,
+        M::GuardianAdded::SIGNATURE_HASH,
+        M::GuardianRemoved::SIGNATURE_HASH,
+    ]
+}
+
+/// The address a role event names: its one indexed topic.
+fn named_address(log: &alloy::rpc::types::Log) -> Option<Address> {
+    let topics = log.topics();
+    (topics.len() == 2 && role_topics().contains(&topics[0])).then(|| Address::from_word(topics[1]))
+}
+
+/// Every address the module's role events ever named, from the chain indexer's saved history
+/// plus a short capped scan of the blocks it has not reached yet. Fails when the history is
+/// missing or too far behind, never falling back to a scan from the deploy block.
+async fn role_candidates(
+    history: &std::sync::Mutex<crate::indexer::IndexerStore>,
+    provider: &alloy::providers::DynProvider,
+    name: &str,
+    module: Address,
+    chunk: u64,
+) -> Result<std::collections::BTreeSet<Address>, String> {
+    use alloy::providers::Provider;
+    use alloy::rpc::types::Filter;
+    use alloy::sol_types::SolEvent;
+    let legacy_topics: Vec<String> = [
+        IMakinaXModule::GuardianAdded::SIGNATURE_HASH,
+        IMakinaXModule::GuardianRemoved::SIGNATURE_HASH,
+    ]
+    .iter()
+    .map(|t| format!("{t:?}"))
+    .collect();
+    // Never hold the store across an await.
+    let (checkpoint, rows) = {
+        let store = history
+            .lock()
+            .map_err(|_| "history unavailable".to_string())?;
+        let cp = store
+            .checkpoint(name)
+            .map_err(|e| format!("history checkpoint: {e}"))?;
+        let rows = store
+            .role_events(name, &legacy_topics)
+            .map_err(|e| format!("history: {e}"))?;
+        (cp, rows)
+    };
+    let checkpoint = checkpoint.ok_or("history not synced yet")?;
+    let mut found = std::collections::BTreeSet::new();
+    let mut legacy_blocks = std::collections::BTreeSet::new();
+    for row in &rows {
+        let payload: Value = serde_json::from_str(&row.payload_json).unwrap_or(Value::Null);
+        let field = if row.kind.starts_with("Operator") {
+            "operator"
+        } else {
+            "guardian"
+        };
+        match payload[field]
+            .as_str()
+            .and_then(|a| a.parse::<Address>().ok())
+        {
+            Some(a) => {
+                found.insert(a);
+            }
+            None => {
+                legacy_blocks.insert(row.block);
+            }
+        }
+    }
+    if legacy_blocks.len() > MAX_LEGACY_BLOCKS {
+        return Err("history needs a rebuild".into());
+    }
+    let topics = role_topics();
+    for block in legacy_blocks {
+        let filter = Filter::new()
+            .address(module)
+            .event_signature(topics.to_vec())
+            .from_block(block)
+            .to_block(block);
+        let logs = provider
+            .get_logs(&filter)
+            .await
+            .map_err(|e| format!("role events: {e}"))?;
+        found.extend(logs.iter().filter_map(named_address));
+    }
+    let head = provider
+        .get_block_number()
+        .await
+        .map_err(|e| format!("head: {e}"))?;
+    let chunk = chunk.max(1);
+    let from = checkpoint.saturating_add(1);
+    if head >= from {
+        if (head - from) / chunk >= MAX_TAIL_CHUNKS {
+            return Err("history too far behind".into());
+        }
+        let mut at = from;
+        while at <= head {
+            let to = at.saturating_add(chunk - 1).min(head);
+            let filter = Filter::new()
+                .address(module)
+                .event_signature(topics.to_vec())
+                .from_block(at)
+                .to_block(to);
+            let logs = provider
+                .get_logs(&filter)
+                .await
+                .map_err(|e| format!("role events: {e}"))?;
+            found.extend(logs.iter().filter_map(named_address));
+            at = to.saturating_add(1);
+        }
+    }
+    Ok(found)
+}
+
 /// The module's operators and guardians: every address its events ever named, plus this
 /// computer's own, each confirmed by the module now. Any failed read is an error.
 async fn read_roles(
@@ -438,32 +562,19 @@ async fn read_roles(
             .providers
             .get(&cfg.chain)
             .map_err(|_| "network unavailable".to_string())?;
-        let start = crate::indexer::event_sync::resolve_scan_start(
-            provider,
-            cfg.module,
-            name,
-            cfg.deploy_block,
+        let candidates: std::collections::BTreeSet<Address> = role_candidates(
             &ctx.indexer,
-        )
-        .await
-        .map_err(|e| format!("scan start: {e}"))?;
-        let (events, _, _) = crate::migrate::export::scan_module_events(
             provider,
+            name,
             cfg.module,
-            start.block,
             ctx.settings.mcp.event_chunk_size,
         )
-        .await
-        .map_err(|e| format!("module events: {e}"))?;
-        let folded = crate::migrate::export::fold_events(&events);
-        let candidates: std::collections::BTreeSet<Address> = folded
-            .operators
-            .into_iter()
-            .chain(folded.guardians)
-            .chain(own_operator(ctx, cfg))
-            .chain(own_guardian(ctx, cfg))
-            .filter(|a| !a.is_zero())
-            .collect();
+        .await?
+        .into_iter()
+        .chain(own_operator(ctx, cfg))
+        .chain(own_guardian(ctx, cfg))
+        .filter(|a| !a.is_zero())
+        .collect();
         let module = IMakinaXModule::new(cfg.module, provider);
         let mut roles = OnChainRoles::default();
         for a in candidates {
