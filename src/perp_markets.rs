@@ -886,10 +886,6 @@ pub fn save_at_root(
     persist(state, &d)?;
     Ok(d)
 }
-/// Clears a saved "without Orbit's signer" choice after the Safe executed a registration of
-/// Orbit's own key (`safe_tx_hash`) prepared at `prepared_at_ms`, after the choice was made. A
-/// confirmed list stays confirmed: the Safe's approval of the key is the owner's word on it.
-/// Returns whether the choice was cleared.
 /// Record the Safe's next transaction number on a saved "without Orbit's signer" choice, so
 /// only a registration executed from then on can clear it.
 pub fn stamp_decline(state: &Path, safe: Address, revision: &str, nonce: u64) -> Result<()> {
@@ -902,6 +898,48 @@ pub fn stamp_decline(state: &Path, safe: Address, revision: &str, nonce: u64) ->
     }
     Ok(())
 }
+/// Bound a "without Orbit's signer" choice saved before choices carried a transaction number or
+/// time: it is stamped with the Safe's next transaction number (`nonce`) and `now_ms` when Orbit
+/// prepares a registration of its own key, so the owner executing that registration clears it.
+/// A choice that already has a number is left as it is. Returns whether it was stamped.
+pub fn stamp_unstamped_decline(
+    state: &Path,
+    safe: Address,
+    nonce: u64,
+    now_ms: u64,
+) -> Result<bool> {
+    let Some(mut d) = load(state, safe)? else {
+        return Ok(false);
+    };
+    if !declined(&d) || d.declined_at_nonce.is_some() {
+        return Ok(false);
+    }
+    d.declined_at_nonce = Some(nonce);
+    d.declined_at_ms = d.declined_at_ms.or(Some(now_ms));
+    persist(state, &d)?;
+    Ok(true)
+}
+/// The latest time a choice saved before choices carried a number or time can have been made:
+/// when the owner signed a list that includes it. `None` when no signed list names it.
+fn legacy_decline_bound_ms(state: &Path, d: &Draft) -> Result<Option<u64>> {
+    if d.declined_at_nonce.is_some() || d.declined_at_ms.is_some() {
+        return Ok(None);
+    }
+    let row = crate::settings_consent::read_ledger(
+        state,
+        d.safe,
+        crate::settings_consent::Kind::PerpMarkets,
+        CHAIN,
+    )?;
+    Ok(row
+        .filter(|r| r.revision == d.revision && r.at > 0)
+        .map(|r| (r.at as u64).saturating_mul(1_000)))
+}
+/// Clears a saved "without Orbit's signer" choice after the Safe executed a registration of
+/// Orbit's own key (`safe_tx_hash`) prepared at `prepared_at_ms`, after the choice was made. A
+/// confirmed list stays confirmed: the Safe's approval of the key is the owner's word on it.
+/// A choice saved before choices carried a number or time counts as made when the owner signed
+/// the list that includes it. Returns whether the choice was cleared.
 pub fn lift_decline(
     state: &Path,
     safe: Address,
@@ -912,10 +950,17 @@ pub fn lift_decline(
     let Some(mut d) = load(state, safe)? else {
         return Ok(false);
     };
-    if !declined(&d)
-        || d.declined_at_nonce.is_none_or(|n| executed_nonce < n)
-        || d.declined_at_ms.is_none_or(|t| prepared_at_ms < t)
-    {
+    if !declined(&d) {
+        return Ok(false);
+    }
+    let after_choice = match legacy_decline_bound_ms(state, &d)? {
+        Some(signed_ms) => prepared_at_ms >= signed_ms,
+        None => {
+            d.declined_at_nonce.is_some_and(|n| executed_nonce >= n)
+                && d.declined_at_ms.is_some_and(|t| prepared_at_ms >= t)
+        }
+    };
+    if !after_choice {
         return Ok(false);
     }
     let was_confirmed = d.confirmed_revision.as_deref() == Some(d.revision.as_str());
@@ -1726,6 +1771,78 @@ mod tests {
         // Prepared before the decline was saved: refused even when executed afterwards.
         assert!(!lift_decline(dir.path(), third, hash, 9, 999).unwrap());
         assert!(lift_decline(dir.path(), third, hash, 9, 1_000).unwrap());
+    }
+
+    /// A choice saved before choices carried a number or time: cleared by a registration prepared
+    /// after the owner signed the list that includes it, never by one before, nor when the signed
+    /// list is another; and once Orbit prepares a registration it is stamped, so that one clears it.
+    #[test]
+    fn a_choice_saved_without_number_or_time_can_still_be_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let safe = Address::repeat_byte(5);
+        let hash = B256::repeat_byte(9);
+        let mut d = declined_draft(dir.path(), safe, 1, true);
+        d.declined_at_nonce = None;
+        d.declined_at_ms = None;
+        persist(dir.path(), &d).unwrap();
+        let signed = |revision: &str| {
+            crate::settings_consent::write_ledger(
+                dir.path(),
+                safe,
+                crate::settings_consent::Kind::PerpMarkets,
+                CHAIN,
+                &crate::settings_consent::LedgerRow {
+                    revision: revision.to_string(),
+                    how: crate::settings_consent::How::SignedBatch,
+                    safe_tx_hash: Some(B256::repeat_byte(1)),
+                    root: None,
+                    at: 1_700_000_000,
+                    draft_moved_on: false,
+                },
+            )
+            .unwrap()
+        };
+        // No signed list: nothing bounds the choice.
+        assert!(!lift_decline(dir.path(), safe, hash, 13, u64::MAX).unwrap());
+        signed("0xother");
+        assert!(
+            !lift_decline(dir.path(), safe, hash, 13, u64::MAX).unwrap(),
+            "another list"
+        );
+        signed(&d.revision);
+        assert!(
+            !lift_decline(dir.path(), safe, hash, 13, 1_699_999_999_999).unwrap(),
+            "prepared before the signed list"
+        );
+        assert!(lift_decline(dir.path(), safe, hash, 13, 1_700_000_000_000).unwrap());
+        let d = load(dir.path(), safe).unwrap().unwrap();
+        assert!(!d.without_signer);
+        require_confirmed(&d).unwrap();
+
+        // Stamped when Orbit prepares a registration: that registration clears it, an older one
+        // doesn't.
+        let other = Address::repeat_byte(3);
+        let mut d = declined_draft(dir.path(), other, 1, false);
+        d.declined_at_nonce = None;
+        d.declined_at_ms = None;
+        persist(dir.path(), &d).unwrap();
+        assert!(stamp_unstamped_decline(dir.path(), other, 13, 5_000).unwrap());
+        assert!(
+            !stamp_unstamped_decline(dir.path(), other, 20, 9_000).unwrap(),
+            "stamped once"
+        );
+        let d = load(dir.path(), other).unwrap().unwrap();
+        assert_eq!(
+            (d.declined_at_nonce, d.declined_at_ms),
+            (Some(13), Some(5_000))
+        );
+        assert!(!lift_decline(dir.path(), other, hash, 12, 5_000).unwrap());
+        assert!(!lift_decline(dir.path(), other, hash, 13, 4_999).unwrap());
+        assert!(lift_decline(dir.path(), other, hash, 13, 5_000).unwrap());
+        assert!(
+            !stamp_unstamped_decline(dir.path(), other, 14, 6_000).unwrap(),
+            "nothing declined"
+        );
     }
 
     /// The setup's market-list step: absent without the perps package, waiting for its install,
