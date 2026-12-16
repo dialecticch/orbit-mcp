@@ -141,6 +141,8 @@ fn only_the_cli_and_the_local_opener_build_the_owner_link() {
         [
             "landing_url_from",
             "page_url_from",
+            // Only wraps text around a link the CLI already built; builds none.
+            "serve_text",
             "url",
             "url_from",
             "url_waiting"
