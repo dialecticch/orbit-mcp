@@ -1690,6 +1690,10 @@ async fn poll_machine(
             if span > SCAN_FLOOR && st.cursor_block == started_at {
                 span = (span / 2).max(SCAN_FLOOR);
                 learn(states, st, span);
+                // A provider that is already limiting is not asked again at
+                // once: a short pause before each narrower ask, bounded by
+                // the few halvings down to the floor.
+                tokio::time::sleep(RATE_LIMIT_RETRY_DELAY).await;
                 continue;
             }
             tracing::info!(machine = %name, "the RPC asked to slow down; the next poll reads again");
@@ -2565,6 +2569,12 @@ async fn block_time<P: Provider<alloy::network::Ethereum>>(provider: &P, n: u64)
 
 /// Floor of the scan range, shared with the portfolio indexer.
 const SCAN_FLOOR: u64 = orbit_mcp::watchdog_runtime::LOG_CHUNK_FLOOR;
+
+/// Pause before a narrower log read after a rate limit that names no wait.
+#[cfg(not(test))]
+const RATE_LIMIT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+#[cfg(test)]
+const RATE_LIMIT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// Observation kind of a deposit or withdrawal Orbit never sends (another
 /// destination, a batch, accounting for another position, several position
@@ -4635,7 +4645,8 @@ mod checkpoint_tests {
     /// it. A provider that answers wide ranges with a bare rate limit (HTTP
     /// 429, no wait named) is narrowed until a read lands, so the cursor
     /// moves in the same poll, and the next poll starts from the learned
-    /// range, not from the full span again.
+    /// range, not from the full span again. Each narrower ask waits a short
+    /// pause after the refusal, never fired back at once.
     #[tokio::test]
     async fn a_bare_rate_limit_on_wide_reads_still_moves_the_cursor_and_is_remembered() {
         use axum::{
@@ -4652,6 +4663,7 @@ mod checkpoint_tests {
         struct Rpc {
             head: Arc<AtomicU64>,
             asks: Arc<Mutex<Vec<(u64, u64)>>>,
+            at: Arc<Mutex<Vec<std::time::Instant>>>,
         }
         async fn rpc(State(state): State<Rpc>, Json(req): Json<Value>) -> Response {
             let method = req["method"].as_str().unwrap();
@@ -4667,6 +4679,7 @@ mod checkpoint_tests {
                     let f = &req["params"][0];
                     let (from, to) = (hex(&f["fromBlock"]), hex(&f["toBlock"]));
                     state.asks.lock().unwrap().push((from, to));
+                    state.at.lock().unwrap().push(std::time::Instant::now());
                     if to - from + 1 > 500 {
                         return (axum::http::StatusCode::TOO_MANY_REQUESTS, "slow down")
                             .into_response();
@@ -4700,9 +4713,11 @@ mod checkpoint_tests {
         let endpoint = crate::mock_rpc_url(&listener);
         let head = Arc::new(AtomicU64::new(23_000));
         let asks = Arc::new(Mutex::new(Vec::new()));
+        let at = Arc::new(Mutex::new(Vec::new()));
         let app = Router::new().route("/{mock}", post(rpc)).with_state(Rpc {
             head: head.clone(),
             asks: asks.clone(),
+            at: at.clone(),
         });
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
@@ -4773,6 +4788,18 @@ mod checkpoint_tests {
             "the first ask is one window"
         );
         check(&first, 3000, 23_000);
+        let times: Vec<_> = std::mem::take(&mut *at.lock().unwrap());
+        let refused: Vec<_> = first
+            .iter()
+            .zip(times.windows(2))
+            .filter(|((f, t), _)| t - f >= 500)
+            .map(|(_, w)| w[1] - w[0])
+            .collect();
+        assert!(!refused.is_empty(), "{first:?}");
+        assert!(
+            refused.iter().all(|gap| *gap >= RATE_LIMIT_RETRY_DELAY),
+            "a narrower ask after a bare rate limit waits first: {refused:?}"
+        );
 
         // The next poll starts one step wider than what was answered, not at
         // the full span, and again reaches the head.
