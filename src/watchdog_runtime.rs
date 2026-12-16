@@ -275,6 +275,20 @@ fn retry_after_words(message: &str) -> Option<std::time::Duration> {
 pub const MAX_LOG_CALLS: usize = 500;
 /// Smallest `eth_getLogs` range a halving scan shrinks to; the indexer's floor.
 pub const LOG_CHUNK_FLOOR: u64 = 10;
+/// Widest `eth_getLogs` range one read asks for. A long backlog is read in
+/// windows of at most this many blocks, never in one ask for all of it: public
+/// endpoints refuse wide ranges, and a refused ask moves nothing.
+pub const LOG_WINDOW_MAX: u64 = 2_000;
+
+/// The first range a poll asks for. One step wider than the range the
+/// connection last answered, so a limit that was lifted is found again, and
+/// never wider than [`LOG_WINDOW_MAX`] or the blocks left to read.
+pub fn scan_window(learned: Option<u64>, behind: u64) -> u64 {
+    learned
+        .map_or(LOG_WINDOW_MAX, |s| s.saturating_mul(2))
+        .clamp(LOG_CHUNK_FLOOR, LOG_WINDOW_MAX)
+        .min(behind)
+}
 
 pub fn directory(state: &Path) -> PathBuf {
     state.join("watchdog-runtime")
