@@ -1,6 +1,7 @@
 import {readdirSync,readFileSync} from 'node:fs';
 import {join,relative} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {isValidElement,type ReactNode} from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {describe,expect,it} from 'vitest';
 import {Glyph,withGlyphs} from './components/Glyph';
@@ -8,6 +9,14 @@ import {Glyph,withGlyphs} from './components/Glyph';
 // The shipped fonts cannot draw these characters, so a bare one shows as a
 // missing-glyph box. Rendered text routes them through Glyph, which draws the
 // mark and keeps the character for copy, search and screen readers.
+
+// Text a node carries, read from the React tree rather than from markup.
+const textOf=(n:ReactNode):string=>{
+ if(typeof n==='string')return n;
+ if(Array.isArray(n))return n.map(textOf).join('');
+ if(isValidElement(n)){const p=n.props as {children?:ReactNode;c?:string};return p.children!==undefined?textOf(p.children):(p.c??'');}
+ return '';
+};
 
 const root=fileURLToPath(new URL('.',import.meta.url));
 function sources(dir=root,out:string[]=[]):string[]{
@@ -49,6 +58,6 @@ describe('drawn glyphs',()=>{
   expect(withGlyphs('plain text')).toBe('plain text');
   const html=renderToStaticMarkup(<p>{withGlyphs('Spend USDC → Base ≈ 4')}</p>);
   expect(html).toBe('<p>Spend USDC <span class="drawn-glyph" data-glyph="right">→</span> Base <span class="drawn-glyph" data-glyph="approx">≈</span> 4</p>');
-  expect(html.replace(/<[^>]+>/g,'')).toBe('Spend USDC → Base ≈ 4');
+  expect(textOf(withGlyphs('Spend USDC → Base ≈ 4'))).toBe('Spend USDC → Base ≈ 4');
  });
 });

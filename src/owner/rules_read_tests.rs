@@ -197,10 +197,8 @@ fn billing_keeps_why_the_last_payment_was_not_taken() {
         let last = &billing(&status, &[])["last_collection"];
         assert_eq!(last["outcome"], page, "{curator}");
         assert_eq!(last["at"], "2026-12-15T08:00:00Z");
-        assert!(
-            last["amount"].is_null() && last["balance"].is_null(),
-            "{last}"
-        );
+        assert!(last["amount"].is_null(), "amount must be absent");
+        assert!(last["balance"].is_null(), "balance must be absent");
     }
     // Only a text time is passed on; any other shape reads as no time.
     let odd = serde_json::json!({"curators": [{
