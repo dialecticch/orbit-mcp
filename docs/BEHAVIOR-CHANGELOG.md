@@ -10,6 +10,20 @@ RC30 and then resumed at RC36; rc.31 through rc.35 are described in the release
 notes on their own tags, not here. Read an absence as "look at the tag", never
 as "nothing changed".
 
+## 0.1.17-rc.2 (2026-12-16)
+
+- When paused, simulate and `execute_action` say: "Won't go through yet: your agent is paused, so nothing was sent. Closing or reducing an open position can still go through; resume your agent to send this." A close or reduce that Orbit can tell lowers a position still goes through; everything else is held. The error is still `execution_paused` with `retry: false`.
+- With a perp leverage limit set, an isolated position no longer refuses every new perp open or increase. The account's margin figures already count isolated positions, so the leverage and value limits apply to them as to cross positions. On HIP-3 markets, an isolated position's posted margin is now read; if Orbit can't read it, the order is refused rather than counted as 0.
+- HIP-3 perp order amounts name the market's margin token (USDC or the dex's own token), like other perp orders. When the token can't be read, the words say "in the market's margin token".
+- `get_onboarding_status` carries `protection_note` and `protection_restart` when a watchdog that ran here has stopped. Say the note first and offer the restart step. Nothing is added when no watchdog has run here or when it is running.
+- While an executed root update waits for `finalize_root_update`, `verify_setup` lists finalize as the first step, with a note: finalize next, never rotate the root back, the other steps are checked again after it.
+- A root update for a Safe set up with the Transaction Builder file now goes through `propose_reviewed_batch` on chains with a Safe queue: it queues the batch, or returns the one-time /sign# link first. The file is offered only when that answer offers it.
+- The `bridge_lanes_unverified` refusal carries `retry: true`. It is temporary; try again later.
+- The guardian top-up advice, its quote and the send now agree: under a reviewed plan, a small drop in gas no longer turns a due top-up into `already_funded`.
+- The owner page has a "Stop Orbit for good" screen.
+- The owner page runs setup again by itself when the bridge settings could not be checked yet (`bridge_lanes_unverified`), instead of showing "needs attention".
+- A Hyperliquid balance Orbit cannot price is said to be left out of the portfolio total, not counted as an estimate.
+
 ## 0.1.17-rc.1 (2026-12-16)
 
 - Tool answers are short by default, with details on request. A queued action says when it runs and what to check afterwards.
@@ -28,7 +42,7 @@ as "nothing changed".
 - A permission update after setup, such as removing a market, now ends like other owner steps: send the reviewed batch with `propose_reviewed_batch`, which queues it in the Safe app or returns the one-time /sign# link. Hand over the Transaction Builder file only when that answer offers it.
 - On a Safe still in its first setup, a permission change answers `initial_setup_unfinished` before `mandate_required`. A finished setup without a mandate still answers `mandate_required`.
 - A Hyperliquid choice to go "without Orbit's signer" that was saved without a transaction number can now be cleared: registering Orbit's key with `prepare_hyperliquid_signer` clears it.
-- When paused, `execute_action` refuses with the same words as simulate: "Won't go through yet: your agent is paused, so nothing was sent. Closing or reducing an open position can still go through; resume your agent to send this." The error (`execution_paused`) carries `retry: false` and a `next` line for you.
+- When paused, `execute_action` refuses with the same words as simulate: "Won't go through yet: your agent is paused. Nothing was sent." The error (`execution_paused`) carries `retry: false` and a `next` line for you.
 - Order previews name Hyperliquid's leverage apart from the owner's limit: "Your Hyperliquid account is set to N× on this market; your own limit of M× your trading account's value still applies." Without a known owner limit, only the first part is shown. Orbit checks the owner's limit, not Hyperliquid's setting.
 - A read that went unanswered (a rate limit, a dropped connection, a node error) is asked once more before Orbit refuses, within the same time bound. A revert is never asked again, and nothing that sends is retried.
 - An owner wallet with an EIP-7702 delegation whose signature is wrapped (a smart wallet) is now accepted when the wallet itself confirms the signature on two connections.
