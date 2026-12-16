@@ -56,7 +56,7 @@ const navigatedToHyperEvm=()=>pushed.some(url=>/nav_destination_chain=hyperevm/.
 it('reads the spending plan for the picked network and says what will happen before Add',async()=>{
  await mount(async()=>plan());
  expect(planCalls()).toContainEqual({chains:['hyperevm'],refresh:true});
- expect(text()).toContain('Your agent’s Base wallet pays the setup fees.');
+ expect(text()).toContain('Your agent’s wallet on Base pays the setup fees.');
  expect(text()).toContain(LINE);
  expect(text()).toContain('Add approves these fees now. You approve the setup with your wallet at the end.');
  // The new network's wallet may pay a swap fee that follows the plan; said before the Add click.
@@ -91,7 +91,7 @@ it('an already approved plan covering the network needs no second approval',asyn
 it('a short agent wallet offers funding gas from another address, with no Orbit-wallet button yet',async()=>{
  const fetchMock=vi.fn(async()=>new Response('{}'));vi.stubGlobal('fetch',fetchMock);
  await mount(async()=>{throw refusal({code:'source_reserve_short',retry:false});});
- expect(text()).toContain('Your agent’s Base wallet is short on network fees for this. Choose where they come from.');
+ expect(text()).toContain('Your agent’s wallet on Base is short on network fees for this. Choose where they come from.');
  expect(button('Fund gas from Orbit wallet')).toBeUndefined();
  await act(async()=>{button('Send them from another wallet')!.props.onClick();});
  await act(async()=>{await new Promise(r=>setTimeout(r,0));});
@@ -129,7 +129,7 @@ it('never approves a plan that isn’t well formed',async()=>{
  await act(async()=>{button('Add HyperEVM')!.props.onClick();});
  await act(async()=>{await new Promise(r=>setTimeout(r,0));});
  expect(approvals(f)).toHaveLength(0);
- expect(text()).not.toContain('Your agent’s Base wallet pays the setup fees.');
+ expect(text()).not.toContain('Your agent’s wallet on Base pays the setup fees.');
 });
 // A refused approval (the plan changed or ran out) never goes ahead. The page reads the plan again
 // and waits for a new click; the next Add approves the new plan, never the old one.
