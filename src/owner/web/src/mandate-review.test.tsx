@@ -57,8 +57,8 @@ describe("the sign screen says what changes before anything else",()=>{
     expect(html).toContain("Most per action");
     // The left side is signed, the right side is what this proposal asks for; the header says it awaits the signature, so the
     // rows don't repeat it.
-    expect(html).toContain("100 → 200");expect(html).toContain('>loosens</span>');
-    expect(html).toContain("Perp leverage cap");expect(html).toContain("No cap → 2.00");expect(html).toContain('>tightens</span>');
+    expect(html).toContain('100 <span class="drawn-glyph" data-glyph="right">→</span> 200');expect(html).toContain('>loosens</span>');
+    expect(html).toContain("Perp leverage cap");expect(html).toContain('No cap <span class="drawn-glyph" data-glyph="right">→</span> 2.00');expect(html).toContain('>tightens</span>');
     expect(html).not.toContain("Awaiting your signature ·");
     expect(html).toContain("Review expiry");expect(html).toContain('>changes</span>');
     expect(html).toContain("Applies to all your wallets");

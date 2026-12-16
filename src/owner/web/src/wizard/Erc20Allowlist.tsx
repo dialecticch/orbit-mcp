@@ -9,6 +9,7 @@ import { Trouble } from "./Trouble";
 import { editorTrouble } from "./editorTrouble";
 import { chainDisplayName } from "./Wizard";
 import { settingsSaved, type SettingsApprovalState } from "../components/SettingsApproval";
+import {Glyph} from '../components/Glyph';
 export interface AllowlistEntry { token_address:string; recipient:string }
 export interface AllowlistStatus extends FeatureDraftStatus { chain:string; draft:{safe_address?:string|null;entries:AllowlistEntry[];revision:string;skipped:boolean};confirmed:boolean;approval?:SettingsApprovalState|null;active:{status:string;permissions?:AllowlistEntry[];other_package_permissions?:AllowlistEntry[]};diff:{added:AllowlistEntry[];removed:AllowlistEntry[]};
  /** The tokens Orbit knows on this network, and the symbol of every listed token it could read. */
@@ -152,7 +153,7 @@ export function Erc20Allowlist({status,chain,onChanged,onReviewed,error:loadErro
    </div>:<div className="permission-recipient" key={i} data-transfer-row={i}>
     <div className="permission-recipient-info">
     <span>{entry.token_address?tokenLabel(status,entry.token_address,checked)??"Unnamed token":"No token yet"}</span>
-    <span>→</span>{entry.recipient?<Address value={entry.recipient} label="Recipient" chain={chain}/>:<span>No address yet</span>}
+    <span><Glyph c="→"/></span>{entry.recipient?<Address value={entry.recipient} label="Recipient" chain={chain}/>:<span>No address yet</span>}
     {entry.token_address&&<details className="small muted"><summary>Token details</summary><Address value={entry.token_address} label="Token" chain={chain}/></details>}
     {entry.token_address&&<TokenLookalike status={status} address={entry.token_address} checked={checked}/>}
     </div>

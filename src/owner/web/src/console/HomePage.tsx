@@ -29,6 +29,7 @@ import {atText,protectionLine,readAt,staleWallets} from './readState';
 import './ui/pages-overview.css';
 import './ui/overview.css';
 
+import {Glyph} from '../components/Glyph';
 /** The words for a setup Orbit can't read right now. */
 export const SETUP_UNREAD='Orbit can’t check your setup right now.';
 /**
@@ -138,7 +139,7 @@ function MoneyCard({portfolio,since,week,notSetUp,wallets=[],staleAt,onOpen}:Pic
   :s!.missing.length?<Warn onRetry={portfolio.retry}>{s!.missing.map(missingSentence).join(' ')}</Warn>
   :s!.approximate?<p className="v-ov-since">Some holdings couldn’t be priced, so this is what could be.</p>
   :since!=null?<p className="v-ov-since" data-since><b>{signedMoney(since)}</b> since yesterday<span className="v-sr">. Deposits, withdrawals and moves between networks count too, so this isn’t profit.</span></p>:null;
- const big=<div className={old?'v-ov-big old':'v-ov-big'} data-total>{approx?'≈ ':''}{money(s!.total,'USD')}</div>;
+ const big=<div className={old?'v-ov-big old':'v-ov-big'} data-total>{approx&&<><Glyph c="≈"/>{' '}</>}{money(s!.total,'USD')}</div>;
  const line=(week?.length??0)>=2?week!:null;
  if(!line)return <section className="v-card v-ov-money alone" aria-labelledby="v-mh" data-home-section="portfolio"><div>{head}{big}{note}</div>{link}</section>;
  return <section className="v-card v-ov-money" aria-labelledby="v-mh" data-home-section="portfolio">

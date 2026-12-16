@@ -113,7 +113,7 @@ describe('Overview when reads fail',()=>{
  it('a stale wallet is counted at its last value, said by name, and the total is marked about',()=>{
   const html=renderToStaticMarkup(<HomeView {...props({portfolio:{value:portfolioSummary(doc([safe()])),failed:false,retry:vi.fn(),stale:[{network:'HyperEVM',at:'08:40 today'}]}})}/>);
   expect(html).toContain('Couldn’t read HyperEVM just now. Its last known value is counted, from 08:40 today.');
-  expect(html).toContain('≈ $77.24');
+  expect(html).toContain('<span class="drawn-glyph" data-glyph="approx">≈</span> $77.24');
  });
  it('while reading, a skeleton and a plain line; never a blank',()=>{
   const html=renderToStaticMarkup(<HomeView {...props({portfolio:{value:null,failed:false,retry:vi.fn()},activity:{entries:null,failed:false,retry:vi.fn()}})}/>);

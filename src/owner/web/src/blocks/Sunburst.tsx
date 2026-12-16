@@ -2,6 +2,7 @@ import {useMemo,useRef,useState,type CSSProperties,type KeyboardEvent,type React
 import {TokenIcon,type TokenRef} from './tokenIcons';
 import {share,usd} from './format';
 
+import {Glyph} from '../components/Glyph';
 /** One holding in the outer ring. Places of the same token share its colour in fading shades. */
 export interface SunItem {key:string;label:string;detail?:string;value:number;color:string;token?:TokenRef;approx?:boolean}
 /** One asset type in the inner ring, e.g. Dollars or Crypto. `color` is fixed per type, never per rank. */
@@ -77,7 +78,7 @@ export function Sunburst({title='What you hold',groups,total:given,totalLabel='T
    </svg>
    <div className="b-mid" aria-hidden="true">
     {mid?<><b>{share(mid.value,total)}</b><span>{mid.label}</span><span>{usd(mid.value)}</span></>
-     :<><span>{totalLabel}</span><b>{approx?'≈ ':''}{usd(total,false)}</b></>}
+     :<><span>{totalLabel}</span><b>{approx&&<><Glyph c="≈"/>{' '}</>}{usd(total,false)}</b></>}
    </div>
   </div>
   <div className="b-sun-leg" ref={legend} aria-label={title} role="group">
@@ -86,7 +87,7 @@ export function Sunburst({title='What you hold',groups,total:given,totalLabel='T
     <ul>{g.items.map((i,n)=><li key={i.key}>{button(`${g.key}:${i.key}`,<>
      <i style={{background:i.color,opacity:sh[n]}}/>{i.token?<TokenIcon token={i.token} size="sm"/>:<span/>}
      <span className="nm"><b>{i.label}</b> {i.detail?<small>{i.detail}</small>:null}</span>
-     <span>{i.approx?'≈ ':''}{usd(i.value)}</span><span className="pc">{share(i.value,total)}</span></>,'b-li')}</li>)}</ul>
+     <span>{i.approx&&<><Glyph c="≈"/>{' '}</>}{usd(i.value)}</span><span className="pc">{share(i.value,total)}</span></>,'b-li')}</li>)}</ul>
    </div>;})}
   </div>
  </div>;

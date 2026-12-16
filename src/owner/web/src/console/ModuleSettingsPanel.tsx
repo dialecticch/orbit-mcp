@@ -5,6 +5,7 @@ import {useEffect,useState,useRef} from 'react';
 import {formatUnits,isAddress} from 'viem';
 import {getModuleSettings,moduleSettingsAction,type ModuleEdit,type ModuleOverview,type ModuleReview,type ModuleState,type ModuleSnapshot} from '../api';
 import {readFeedLabels,swapperLabel} from './moduleDisplayLabels';
+import {Glyph} from '../components/Glyph';
 const zero='0x0000000000000000000000000000000000000000';
 const address=(v:string)=>isAddress(v)&&v.toLowerCase()!==zero;
 function FeedValue({state,token}:{state:ModuleState;token:string}){
@@ -62,7 +63,7 @@ export function ModuleSettingsPanel({safe,kind,onStage}:{onStage?:(review:Module
    <button disabled={busy} onClick={()=>run(async()=>{await request({action:'cancel',review_id:review.id});setOutcome('cancelled');setAck(false);})}>Cancel draft</button></div>
    {outcome==='observed_active'&&review.edit.kind==='set_swapper'&&<button disabled={busy||!ack} onClick={()=>run(async()=>{if(review.edit.kind!=='set_swapper')return;await request({action:'save_mapping',review_id:review.id,adapter:review.edit.adapter,expected:overview?.local_swappers[review.edit.adapter]??null});setOutcome('mapping_saved');})}>Save matching local adapter mapping</button>}
    {outcome==='observed_active'&&review.edit.kind==='remove_swapper'&&Object.entries(overview?.local_swappers??{}).filter(([,id])=>'id' in review.edit&&id===review.edit.id).map(([adapter,id])=><button key={adapter} disabled={busy||!ack} onClick={()=>run(async()=>{await request({action:'save_mapping',review_id:review.id,adapter,expected:id});setOutcome('mapping_saved');})}>Remove local {adapter} mapping</button>)}
-   {outcome==='exported'&&overview?.safe_url&&<a href={overview.safe_url} target="_blank" rel="noreferrer">Open this wallet ↗</a>}
+   {outcome==='exported'&&overview?.safe_url&&<a href={overview.safe_url} target="_blank" rel="noreferrer">Open this wallet <Glyph c="↗"/></a>}
    {outcome&&<p role="status">{({staged:'Added to Pending changes. The combined owner batch still needs review and execution.',mapping_saved:'Saved. Restart Orbit to apply; on-chain settings are unchanged.',exported:'Simulation passed. Import the downloaded file in Safe Transaction Builder, review and execute it, then check the active configuration here.',observed_active:'The reviewed configuration is active on chain.',awaiting_owner_execution:'The previous configuration is still active. Owner execution has not been observed.',changed_since_review:'Configuration changed since this review. Refresh and prepare a new review.',cancelled:'Draft cancelled. An already downloaded or signed wallet transaction is not revoked.'} as Record<string,string>)[outcome]??'Refresh to verify the current configuration.'}</p>}
  </div>}
  {reviews.length>0&&<details><summary>Drafts ({reviews.length})</summary>{reviews.map(r=><div key={r.id}><button disabled={busy} onClick={()=>open(r)}>{draftKind[r.edit.kind]??r.edit.kind.replace(/_/g,' ')} · {new Date(r.created_at*1000).toLocaleString()}</button></div>)}</details>}

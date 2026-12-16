@@ -2,6 +2,7 @@ import {Fragment,useState,type ReactNode} from 'react';
 import {NetworkIcon,NetworkPile,TokenIcon,type TokenRef} from './tokenIcons';
 import {share,usd} from './format';
 
+import {Glyph} from '../components/Glyph';
 /** One place a holding sits, shown when its row is opened. */
 export interface HoldingPlace {key:string;protocol?:string;position:string;network:string;chain?:string|number;quantity?:string;value:number}
 /** One line per asset. A perp is its own line: a long BTC position isn't the same as holding BTC. */
@@ -53,11 +54,11 @@ export function HoldingsTable({rows,types,caption='Holdings',showKey=true}:{rows
  const sortBy=(k:SortBy)=>{if(k===by)setDown(d=>!d);else{setBy(k);setDown(k==='value');}};
  const toggle=(id:string)=>setOpen(s=>{const n=new Set(s);n.has(id)?n.delete(id):n.add(id);return n;});
  const head=(k:SortBy,className?:string)=><th scope="col" className={className} aria-sort={by===k?(down?'descending':'ascending'):undefined}>
-  <button type="button" className="b-sort" onClick={()=>sortBy(k)}>{LABEL[k]}<span className="b-sr">{by===k?(down?', sorted high to low':', sorted A to Z'):', sort'}</span><span className="b-arrow" aria-hidden="true">{by===k?(down?'↓':'↑'):''}</span></button>
+  <button type="button" className="b-sort" onClick={()=>sortBy(k)}>{LABEL[k]}<span className="b-sr">{by===k?(down?', sorted high to low':', sorted A to Z'):', sort'}</span><span className="b-arrow" aria-hidden="true">{by===k?<Glyph c={down?'↓':'↑'}/>:null}</span></button>
  </th>;
  const used=types.map(t=>({...t,v:rows.filter(r=>r.type===t.key).reduce((a,r)=>a+(r.value??0),0)})).filter(t=>t.v>0);
  const dash=<><span className="b-sr">None</span><span aria-hidden="true">–</span></>;
- const money=(v:number|null,approx?:boolean)=><span className={v===null||approx?'b-money old':'b-money'}>{v===null?'No price':(approx?'≈ ':'')+usd(v)}</span>;
+ const money=(v:number|null,approx?:boolean)=><span className={v===null||approx?'b-money old':'b-money'}>{v===null?'No price':<>{approx&&<><Glyph c="≈"/>{' '}</>}{usd(v)}</>}</span>;
  const bar=(v:number|null,c:string)=>v===null?dash:<>{share(v,total)}<span className="b-wbar" aria-hidden="true"><i style={{width:`${Math.max(1.5,v/total*100).toFixed(1)}%`,background:c}}/></span></>;
  return <div className="b-hold">
   {showKey&&<ul className="b-key" aria-label="Asset types">

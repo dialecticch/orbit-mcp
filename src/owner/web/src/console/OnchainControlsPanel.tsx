@@ -10,6 +10,7 @@ import {sameScope} from './ownerNavigation';
 import {ScopedOperation} from './scopedOperation';
 import './onchainControls.css';
 
+import {Glyph} from '../components/Glyph';
 // Exact projections of owner/module_settings.rs and its controls module.
 export type ControlKey='position_increase_loss_bps'|'position_decrease_loss_bps'|'swap_loss_bps'|'instruction_cooldown_seconds'|'swap_cooldown_seconds'|'bridge_cooldown_seconds';
 export interface ControlRecipient {destination_chain_id:string;recipient:string}
@@ -219,7 +220,7 @@ export function ControlReviewPanel({scope,review,safeUrl,onObserved}:{scope:Safe
  const link=(()=>{try{const url=new URL(safeUrl??'');return url.protocol==='https:'?url.href:null;}catch{return null;}})();
  return <section className="module-controls-review"><h3>Review on-chain change</h3><p>{bound?label(review.edit):'Review unavailable'}</p><p className="small">{chainName(review.before.chain)}</p><Address value={review.before.safe} label="Wallet" chain={review.before.chain}/>{!bound&&<Trouble sentence="This review belongs to another wallet or is no longer valid."/>}{bound&&<>{review.edit.kind==='set_bridge_recipient'&&<><p>Destination: {chainName(review.edit.destination_chain_id)}</p><Address value={review.edit.recipient} label="Recipient"/></>}<dl className="readable-details"><div><dt>Before</dt><dd>{displayControl(review.edit,review.before.state)}</dd></div><div><dt>After owner execution</dt><dd>{displayControl(review.edit,review.after)}</dd></div></dl>{review.warnings.map((w,i)=><p className="small" key={i}>{w}</p>)}</>}{error&&<Trouble sentence="That didn’t go through." primary={{label:"Check again",onClick:()=>void act('confirm')}}/>}
   <div className="actions"><button className="primary" disabled={busy||!bound||outcome==='cancelled'||outcome==='observed_active'} onClick={()=>void act('export')}>Simulate and download wallet transaction</button><button disabled={busy||!bound} onClick={()=>void act('confirm')}>Check active configuration</button><button disabled={busy||!bound||outcome==='cancelled'} onClick={()=>void act('cancel')}>Cancel draft</button></div>
-  {outcome==='exported'&&<><p>Import this file in Safe Transaction Builder, review and execute it, then return to check the active configuration.</p>{link&&<a href={link} target="_blank" rel="noreferrer">Open this wallet ↗</a>}</>}
+  {outcome==='exported'&&<><p>Import this file in Safe Transaction Builder, review and execute it, then return to check the active configuration.</p>{link&&<a href={link} target="_blank" rel="noreferrer">Open this wallet <Glyph c="↗"/></a>}</>}
   {outcome&&<p role="status">{({exported:'Simulation passed for this exact reviewed control. No live transaction was sent.',observed_active:'Your wallet currently matches this reviewed configuration. This check does not identify a specific execution transaction.',awaiting_owner_execution:'The previous configuration is still active.',changed_since_review:'Configuration changed since this review. Refresh and prepare a new review.',cancelled:'Draft cancelled. An already downloaded or signed wallet transaction is not revoked.'} as Record<string,string>)[outcome]}</p>}
  </section>;
 }
