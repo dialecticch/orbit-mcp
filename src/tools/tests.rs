@@ -9109,7 +9109,9 @@ default_context = true
     }
 
     #[cfg(feature = "write")]
-    async fn corridor_compose_kit(dir: &std::path::Path) -> (Service, tokio::task::JoinHandle<()>) {
+    pub(crate) async fn corridor_compose_kit(
+        dir: &std::path::Path,
+    ) -> (Service, tokio::task::JoinHandle<()>) {
         const ZERO_ROOT: &str =
             "0x0000000000000000000000000000000000000000000000000000000000000000";
         let (rpc_url, rpc_task) = compose_ready_rpc(ZERO_ROOT).await;
