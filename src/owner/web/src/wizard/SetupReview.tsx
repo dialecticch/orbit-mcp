@@ -172,7 +172,10 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  useEffect(()=>{if(!live.preparationRetry||live.running||currentId||live.stopped||prepTries>=PREP_TRIES)return;const t=setTimeout(()=>{setPrepTries(n=>n+1);void (live.runAuto??live.run)();},PREP_RETRY_MS);return()=>clearTimeout(t);},[live.preparationRetry,live.running,currentId,live.stopped,prepTries]); // eslint-disable-line react-hooks/exhaustive-deps
  // Orbit's words when the waiting update can't be replaced (no retry from here).
  const [keptWords,setKeptWords]=useState<string|null>(null);
- useEffect(()=>{if(currentId)setKeptWords(null);},[currentId]);const installStarted=useRef(false);
+ useEffect(()=>{if(currentId)setKeptWords(null);},[currentId]);
+ // The first automatic preparation run starts once per setup, whichever path asks first: preparing that finds the
+ // packages not installed, or Orbit's read that shows them installing. Two guards started it twice, 20 ms apart.
+ const autoRunFor=useRef<string|null>(null);
  const [limitsFirst,setLimitsFirst]=useState(!!live.limitsFirst);
  // One button for both signatures: the limits (step 1) were just signed from "Approve with your wallet", so once the setup
  // is prepared the wallet is asked for step 2 without another click. A reload starts at step 2 by itself (limits active).
@@ -242,7 +245,7 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
    if(['packages_installing','packages_not_installed'].includes(refusalData(error)?.code??'')||live.readiness?.packages_ready===false){
     if(!valid())return;
     try{const saved=await transport.recoverBatch(context);if(saved&&valid()){const checked=validateSetupArtifact(saved,scope);rememberArtifact(checked);setArtifact(checked);onIdentity(checked.identity);setInstallWait(0);return;}}catch{/* asked again shortly */}
-    if(!installStarted.current&&live.runAuto&&!live.running){installStarted.current=true;void live.runAuto();}
+    if(autoRunFor.current!==key&&live.runAuto&&!live.running){autoRunFor.current=key;void live.runAuto();}
     setInstallWait(n=>n+1);return;
    }
    // Preparation may have saved the original after our first recovery read.
@@ -345,8 +348,7 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  // nothing is sent or paid), so it starts by itself and shows as a running list. Any trouble, or a run that can't start
  // (so nothing would be running), keeps the usual controls.
  const installing=!askWait&&!currentId&&!live.readiness?.can_generate&&!live.preparationCause&&live.readiness?.owner_batch_ready!==true;
- const autoInstalled=useRef<string|null>(null);
- useEffect(()=>{if(installing&&live.canRun&&!live.running&&!live.awaitingConfirmation&&!live.runError&&!live.registrationUnknown&&!live.preparationError&&autoInstalled.current!==key){autoInstalled.current=key;void (live.runAuto??live.run)();}},[installing,live.canRun,live.running,live.awaitingConfirmation,live.runError,live.registrationUnknown,live.preparationError,key]); // eslint-disable-line react-hooks/exhaustive-deps
+ useEffect(()=>{if(installing&&live.canRun&&!live.running&&!live.awaitingConfirmation&&!live.runError&&!live.registrationUnknown&&!live.preparationError&&autoRunFor.current!==key){autoRunFor.current=key;void (live.runAuto??live.run)();}},[installing,live.canRun,live.running,live.awaitingConfirmation,live.runError,live.registrationUnknown,live.preparationError,key]); // eslint-disable-line react-hooks/exhaustive-deps
  // Never once the setup has run: an executed setup that is still loading its saved transaction is not being prepared.
  const quietPrepare=!live.stopped&&!prepGaveUp&&!limitsFirst&&!error&&!paidRefused&&!unchecked&&!keptWords&&!askWait&&!currentId&&!live.readiness?.execution_confirmed&&(installWait>0||(installing&&(live.canRun||live.running)&&!live.runError&&!live.registrationUnknown&&!live.preparationError&&!live.awaitingConfirmation)||(!!live.readiness?.can_generate));
  useEffect(()=>{if(!live.stopped&&!askWait&&!currentId&&!pending&&!busy&&!error&&recoveryReady&&attemptReady&&!!transport&&!!scope&&live.readiness?.can_generate&&autoPrepared.current!==key){autoPrepared.current=key;void prepare();}},[currentId,pending,busy,error,recoveryReady,attemptReady,transport,scope?.address,live.readiness?.can_generate,key,askWait,live.stopped]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -461,7 +463,7 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  // Orbit couldn't download what the setup needs. Said as that as soon as the run reports it, with one retry.
  if(downloadFailed)return <section className="wz-stop" data-stop="setup-review" data-download-failed="">
   <h2 className="wz-h">Your setup couldn’t be prepared.</h2>
-  <Trouble sentence={PREPARATION_COPY.download} primary={{label:'Try again',onClick:()=>{setError(null);setInstallWait(0);installStarted.current=false;void live.run();}}}/>
+  <Trouble sentence={PREPARATION_COPY.download} primary={{label:'Try again',onClick:()=>{setError(null);setInstallWait(0);autoRunFor.current=key;void live.run();}}}/>
  </section>;
  if(quietPrepare)return <section className="wz-stop wz-working" data-stop="setup-review" data-preparing="">
   <h2 className="wz-h">Preparing your setup.</h2>

@@ -682,3 +682,23 @@ describe('what the setup also approves',()=>{
   }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
  });
 });
+
+// After the limits signature, preparing found the packages not installed and started the install run; Orbit's next read
+// (can_generate false) then started a second identical run 20 ms later. The first automatic run starts once per setup.
+it('starts the first automatic preparation run once, from either path',async()=>{
+ vi.stubGlobal('sessionStorage',{getItem:()=>null});
+ vi.mocked(consoleCallRaw).mockReset().mockRejectedValue(Object.assign(new Error('not installed'),{status:400,data:{code:'packages_not_installed'}}));
+ const id=actual.body.reviewed_batch,destination={safe:id.safe,chain:'base',chainId:8453,address:id.expected_safe};
+ const transport={recoverBatch:vi.fn().mockResolvedValue(null)} as unknown as ScopedSetupTransport;
+ const runAuto=vi.fn(async()=>undefined);
+ const live=(can_generate:boolean)=>({readiness:{can_generate},registrationUnknown:false,canRun:true,running:false,backToPackages:vi.fn(),recheck:vi.fn(),run:vi.fn(),runAuto}) as unknown as LiveSetupContext;
+ const page=(l:LiveSetupContext)=><SetupReview context={{chain:'base',chainId:8453,destination}} identity={null} live={l} transport={transport} onIdentity={vi.fn()} onVerified={vi.fn()}/>;
+ let view!:ReactTestRenderer;
+ try{
+  await act(async()=>{view=create(page(live(true)));});
+  expect(runAuto).toHaveBeenCalledTimes(1);
+  // Orbit's next read: still not ready to generate, so the page shows the install as running.
+  await act(async()=>{view.update(page(live(false)));});
+  expect(runAuto).toHaveBeenCalledTimes(1);
+ }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
+});
