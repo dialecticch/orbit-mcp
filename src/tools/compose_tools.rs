@@ -2752,12 +2752,10 @@ impl Service {
             return Err(McpError::invalid_params(
                 changed_positions_refusal(&proof.changed, &existing_doc.positions),
                 // Typed, so checkout can show each change and ask.
-                Some(serde_json::json!({
-                    "code": "positions_changed",
-                    "changed": proof.changed.iter().map(|(position_id, what)| {
-                        serde_json::json!({"position_id": position_id, "what": what})
-                    }).collect::<Vec<_>>(),
-                })),
+                Some(changed_positions_data(
+                    &proof.changed,
+                    &existing_doc.positions,
+                )),
             ));
         }
 
@@ -3763,20 +3761,47 @@ fn changed_position_name(
 
 /// compose_root's refusal when an update would change positions the Safe already has:
 /// names each one in plain words and the exact argument that accepts the change.
+fn changed_position_names(
+    changed: &[(String, String)],
+    positions: &[crate::compose::CaliberPosition],
+) -> String {
+    changed
+        .iter()
+        .map(|(id, _)| changed_position_name(id, positions))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn changed_positions_refusal(
     changed: &[(String, String)],
     positions: &[crate::compose::CaliberPosition],
 ) -> String {
-    let names = changed
-        .iter()
-        .map(|(id, _)| changed_position_name(id, positions))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let names = changed_position_names(changed, positions);
     format!(
         "BLOCKED: This update changes {} position(s) you already have: {names}. Existing positions never change without a deliberate choice. Ask the user whether to apply these changes. If they choose Apply, call compose_root again with the same arguments plus accept_changed_existing=true; the owner still reviews and signs the update. If they choose to keep their positions, leave the update out. Details: {}",
         changed.len(),
         serde_json::to_string(changed).unwrap_or_default()
     )
+}
+
+/// The refusal's typed data: the changed positions (checkout parses these) and the
+/// owner's question as a real choice, with the argument each option passes.
+fn changed_positions_data(
+    changed: &[(String, String)],
+    positions: &[crate::compose::CaliberPosition],
+) -> serde_json::Value {
+    let names = changed_position_names(changed, positions);
+    serde_json::json!({
+        "code": "positions_changed",
+        "changed": changed.iter().map(|(position_id, what)| {
+            serde_json::json!({"position_id": position_id, "what": what})
+        }).collect::<Vec<_>>(),
+        "question": format!("This update changes positions you already have: {names}. Apply the changes?"),
+        "options": [
+            {"label": "Apply the changes", "pass": {"accept_changed_existing": true}},
+            {"label": "Keep my positions as they are", "effect": "leave this update out; nothing changes"},
+        ],
+    })
 }
 
 #[cfg(test)]
@@ -3825,6 +3850,35 @@ mod changed_positions_refusal_tests {
             "{msg}"
         );
         assert!(msg.contains("instruction differs"), "{msg}");
+    }
+
+    #[test]
+    fn refusal_data_asks_a_real_choice_and_keeps_the_changed_list() {
+        let positions = vec![position(
+            "7",
+            "Supply USDC to the lending market",
+            "package:lending-pkg",
+        )];
+        let changed = vec![("7".to_string(), "instruction differs".to_string())];
+        let data = changed_positions_data(&changed, &positions);
+        assert_eq!(data["code"], "positions_changed");
+        assert_eq!(data["changed"][0]["position_id"], "7");
+        assert_eq!(
+            data["question"],
+            "This update changes positions you already have: Supply USDC to the lending market (lending-pkg). Apply the changes?"
+        );
+        assert_eq!(data["options"][0]["pass"]["accept_changed_existing"], true);
+        assert_eq!(data["options"][1]["label"], "Keep my positions as they are");
+        assert!(data["options"][1].get("pass").is_none());
+        // Checkout still reads the changed list from it.
+        #[cfg(feature = "write")]
+        {
+            let e = McpError::invalid_params("x", Some(data));
+            assert_eq!(
+                super::super::checkout_package_change::changed_in(&e),
+                Some(changed)
+            );
+        }
     }
 }
 
