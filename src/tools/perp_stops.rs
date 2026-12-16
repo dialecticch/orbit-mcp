@@ -755,21 +755,27 @@ fn ours(book: &[OpenRow], cloid: u128) -> Option<&OpenRow> {
 }
 
 /// What a pass result does to the intent's record, and the refusal shape for a preview.
-pub(crate) fn settle(state: &Path, intent: &Intent, step: &Step) {
-    match step {
-        Step::Placed { .. } | Step::Dropped => close_intent(state, intent),
+/// Returns false when the record could not be written; the caller then reports
+/// the stop as unconfirmed, so a lost write never hides a stop that needs the user.
+pub(crate) fn settle(state: &Path, intent: &Intent, step: &Step) -> bool {
+    let next = match step {
+        Step::Placed { .. } | Step::Dropped => {
+            close_intent(state, intent);
+            return true;
+        }
         Step::Waiting(why) => {
             let mut next = intent.clone();
             next.state = waiting();
             next.reason = Some((*why).into());
-            if next != *intent {
-                let _ = save_intent(state, &next);
+            if next == *intent {
+                return true;
             }
+            next
         }
         Step::Unconfirmed => {
             let mut next = intent.clone();
             next.reason = Some("unconfirmed".into());
-            let _ = save_intent(state, &next);
+            next
         }
         Step::Stale(why) | Step::Refused(why) => {
             let mut next = intent.clone();
@@ -779,7 +785,14 @@ pub(crate) fn settle(state: &Path, intent: &Intent, step: &Step) {
                 "refused".into()
             };
             next.reason = Some((*why).into());
-            let _ = save_intent(state, &next);
+            next
+        }
+    };
+    match save_intent(state, &next) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(intent_id = %intent.intent_id, error = %e.kind(), "perp stop record not written");
+            false
         }
     }
 }
@@ -899,7 +912,11 @@ impl super::Service {
                         serde_json::json!({"market": format!("{}-PERP", p.coin), "kind": "sl", "oid": oid, "intent_id": intent.intent_id}),
                     );
                 }
-                settle(&state, &intent, &step);
+                let step = if settle(&state, &intent, &step) {
+                    step
+                } else {
+                    Step::Unconfirmed
+                };
                 if matches!(step, Step::Waiting(_) | Step::Unconfirmed) {
                     settled_all = false;
                 }

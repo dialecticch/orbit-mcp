@@ -2,7 +2,8 @@
 use super::*;
 use crate::tools::perp_stops::{
     EntryStatus, Intent, Step, StopAsk, StopPreview, check_at_preview, checked_preview, confirm,
-    forget_pending, intents, pass_one, percent_bps, save_pending, stop_cloid, trigger_from_percent,
+    forget_pending, intents, pass_one, percent_bps, save_pending, settle, stop_cloid,
+    trigger_from_percent,
 };
 use alloy::primitives::B256;
 
@@ -467,4 +468,35 @@ fn the_preview_checks_the_stop_before_anything_is_recorded() {
             .as_str(),
         "44.648"
     );
+}
+
+#[test]
+fn a_record_that_cannot_be_written_is_reported_not_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let intent = intent_for(&preview_of(price("38"), NOW - 1_000));
+    // Written normally, the refusal lands on the record.
+    assert!(settle(state, &intent, &Step::Refused("profit_side")));
+    let saved = intents(state, safe());
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].state, "refused");
+
+    // A folder that cannot hold records: every write that matters says so.
+    let blocked = tempfile::tempdir().unwrap();
+    let stops = blocked
+        .path()
+        .join("perp-stops")
+        .join(format!("{:x}", safe()));
+    std::fs::create_dir_all(&stops).unwrap();
+    std::fs::write(stops.join("intents"), b"not a folder").unwrap();
+    let b = blocked.path();
+    assert!(!settle(b, &intent, &Step::Refused("profit_side")));
+    assert!(!settle(b, &intent, &Step::Stale("entry_gone")));
+    assert!(!settle(b, &intent, &Step::Unconfirmed));
+    assert!(!settle(b, &intent, &Step::Waiting("entry_resting")));
+    // Nothing to write: an unchanged wait and a closed stop are fine.
+    let mut same = intent.clone();
+    same.reason = Some("entry_resting".into());
+    assert!(settle(b, &same, &Step::Waiting("entry_resting")));
+    assert!(settle(b, &intent, &Step::Dropped));
 }
