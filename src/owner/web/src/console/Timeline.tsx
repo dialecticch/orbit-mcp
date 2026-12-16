@@ -6,7 +6,7 @@ import {chainName} from './ChainIcon';
 import {ReadableDetails} from './ReadableDetails';
 import {clock,reasonLine,transactionLink,type TimelineDay,type TimelineLine} from './timelineModel';
 
-const MARK:Record<TimelineEntry['category'],string>={done:'',waiting:'!',stopped:'✕',failed:'✕',progress:'…',payment:'',info:'·'};
+const MARK:Record<TimelineEntry['category'],string>={done:'',waiting:'!',stopped:'',failed:'',progress:'…',payment:'',info:'·'};
 
 function Details({line,onClear}:{line:TimelineLine;onClear?:(ids:string[])=>Promise<void>}) {
  const [open,setOpen]=useState(false),[busy,setBusy]=useState(false),[failed,setFailed]=useState(false);
@@ -31,7 +31,7 @@ export function TimelineLineView({line,onReview,onClear}:{line:TimelineLine;onRe
  const network=line.network?chainName(line.network):null;
  return <li className="op-tl-line" data-category={line.category} data-line={line.id}>
   <span className="op-tl-time">{clock(line.time)}</span>
-  <span className="op-mark" aria-hidden="true" data-mark={line.category==='done'||line.category==='payment'?'done':undefined}>{MARK[line.category]}</span>
+  <span className="op-mark" aria-hidden="true" data-mark={line.category==='done'||line.category==='payment'?'done':line.category==='stopped'||line.category==='failed'?'cross':undefined}>{MARK[line.category]}</span>
   <div className="op-tl-body">
    <div className="op-tl-title"><strong>{line.title}</strong>{network&&<span className="op-tag">{network}</span>}<span className="op-tl-meta">{reasonLine(line)}</span> <Details line={line} onClear={onClear}/></div>
   </div>
