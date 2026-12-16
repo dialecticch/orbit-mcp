@@ -130,6 +130,8 @@ mod protection_tools;
 #[cfg(feature = "write")]
 mod protective_orders;
 #[cfg(feature = "write")]
+pub(crate) use protective_orders::{registry_read as protective_registry_read, resting_order_ids};
+#[cfg(feature = "write")]
 mod queue_route;
 mod read_tools;
 #[cfg(feature = "write")]

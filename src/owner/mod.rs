@@ -52,6 +52,8 @@ pub mod rpc_settings;
 pub mod rules_read;
 pub mod safe_settings;
 pub mod stop_for_good;
+#[cfg(feature = "write")]
+pub mod stop_for_good_route;
 pub mod subscription_checkout;
 mod version_check;
 
@@ -5825,6 +5827,11 @@ pub const ROUTES: &[(&str, &str, Exposure)] = &[
     ("GET", onchain_pause::ROUTE, Exposure::TokenGated),
     #[cfg(feature = "write")]
     ("POST", onchain_pause::ROUTE, Exposure::TokenGated),
+    // Stop for good: one owner step removes Orbit's keys from the wallet on a network.
+    #[cfg(feature = "write")]
+    ("GET", stop_for_good_route::ROUTE, Exposure::TokenGated),
+    #[cfg(feature = "write")]
+    ("POST", stop_for_good_route::ROUTE, Exposure::TokenGated),
     // DIA-3418: the question for one owner-signed request (nothing changes).
     ("POST", owner_signed::BEGIN_ROUTE, Exposure::TokenGated),
 ];
@@ -6097,6 +6104,18 @@ fn mount(r: Router<AppState>, method: &str, path: &str) -> Router<AppState> {
         ("POST", onchain_pause::ROUTE) => r.route(
             path,
             post(onchain_pause::onchain_post)
+                .layer(axum::extract::DefaultBodyLimit::max(256))
+                .layer(axum::middleware::from_fn(console_no_store)),
+        ),
+        #[cfg(feature = "write")]
+        ("GET", stop_for_good_route::ROUTE) => r.route(
+            path,
+            get(stop_for_good_route::stop_get).layer(axum::middleware::from_fn(console_no_store)),
+        ),
+        #[cfg(feature = "write")]
+        ("POST", stop_for_good_route::ROUTE) => r.route(
+            path,
+            post(stop_for_good_route::stop_post)
                 .layer(axum::extract::DefaultBodyLimit::max(256))
                 .layer(axum::middleware::from_fn(console_no_store)),
         ),

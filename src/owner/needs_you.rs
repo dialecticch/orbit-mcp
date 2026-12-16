@@ -467,6 +467,11 @@ pub fn collect(
             .iter()
             .map(super::onchain_pause::need_item),
     );
+    items.extend(
+        super::stop_for_good_route::waiting(state)
+            .iter()
+            .map(super::stop_for_good_route::need_item),
+    );
     items.extend(hyperliquid_items(state, chains));
     order(&mut items);
     Ok(items)

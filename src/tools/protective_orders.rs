@@ -1630,6 +1630,19 @@ pub(crate) fn parse_open_orders(body: &Value) -> Result<Vec<OpenRow>, &'static s
     Ok(out)
 }
 
+/// The ids of the orders resting on Hyperliquid for this Safe, on every dex these assets are
+/// on. A failed read is an error, never "no orders".
+pub(crate) async fn resting_order_ids(
+    safe: alloy::primitives::Address,
+    assets: impl IntoIterator<Item = u32>,
+) -> Result<Vec<u64>, &'static str> {
+    Ok(open_orders_across(&HttpVenue { safe }, assets)
+        .await?
+        .into_iter()
+        .map(|r| r.oid)
+        .collect())
+}
+
 /// The resting orders on every dex these assets are on: the default dex always, and each HIP-3
 /// dex (`100000 + dex * 10000 + index`) by its `perpDexs` name. One failed read fails the whole
 /// book; it is never read as "no orders".
