@@ -1201,7 +1201,11 @@ impl Service {
         // MandateDrafted is required only when the selection includes paid venue
         // positions. Corridor-only (starter-kit + basic-ops) composes with no mandate.
         // Runs BEFORE continuity so a paid compose without a mandate still fails by
-        // stage name, not RPC.
+        // stage name, not RPC. Pending changes on a Safe still in its first setup
+        // hold the mandate refusal back until the live root is read: there the
+        // unfinished setup is the step to name first, not the mandate.
+        #[cfg(feature = "write")]
+        let mut held_mandate: Option<McpError> = None;
         {
             let installed = self.inner.packages.list(&machine).unwrap_or_default();
             let ids: Vec<String> = match &args.add_packages {
@@ -1230,6 +1234,13 @@ impl Service {
                     "compose_root",
                 ) {
                     // This gate runs first, so it is the one that must carry the typed code.
+                    #[cfg(feature = "write")]
+                    if checkout.is_some() {
+                        held_mandate = Some(mandate_required(refusal));
+                    } else {
+                        return Err(mandate_required(refusal));
+                    }
+                    #[cfg(not(feature = "write"))]
                     return Err(mandate_required(refusal));
                 }
             }
@@ -1268,6 +1279,36 @@ impl Service {
         // baseline would drop the existing whitelist, and a merkle root cannot be reversed
         // into its preimage. Requires a reachable RPC and fails closed without one.
         let providers = self.providers();
+        // A held mandate refusal is the answer unless the live root reads zero
+        // and the Safe is still in its first setup; a read that fails keeps it.
+        #[cfg(feature = "write")]
+        if let Some(mandate) = held_mandate {
+            let Ok(provider) = providers.get(&cfg.chain) else {
+                return Err(mandate);
+            };
+            let first_setup =
+                match crate::instructions::verify::fetch_onchain_root(provider, cfg.module).await {
+                    Ok(root) if root == alloy::primitives::B256::ZERO => !self
+                        .composes_update_from_zero(&machine, &cfg, root)
+                        .await
+                        .unwrap_or(true),
+                    _ => false,
+                };
+            if first_setup {
+                return Err(zero_root_checkout_refusal(
+                    &settings.state_dir(),
+                    &machine,
+                    &cfg.chain,
+                    cfg.rootfile.is_some(),
+                    Some(&crate::onboard::setup_plan::stage_who(
+                        &settings,
+                        &crate::kit_chain::canonicalize(&cfg.chain),
+                        &machine,
+                    )),
+                ));
+            }
+            return Err(mandate);
+        }
         let provider = providers.get(&cfg.chain).map_err(|e| {
             McpError::invalid_params(
                 crate::redact::scrub(&format!(
