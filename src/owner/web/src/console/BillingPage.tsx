@@ -271,7 +271,7 @@ function CurrentOnly({billing,onRenewal,renewalStep}:Pick<ChangePlanViewProps,'b
  const tier=tierFromWords(billing?.plan),paid=!!tier&&tier!=='free'&&billing?.state!=='granted',due=dayWords(billing?.next_payment_due);
  return <Card as="section" className="v-bl-plan current" aria-labelledby="bl-current" data-plan-card={tier??'unknown'}>
   <div className="v-pk-top"><h3 id="bl-current">{billing?.plan??'Your plan'}</h3><span className="v-pk-tag">Your plan</span></div>
-  {billing&&<p className="v-muted v-small">{billing.state_words}{due&&paid&&billing.auto_renew.on?` · next payment due ${due}`:''}</p>}
+  {billing&&<p className="v-muted v-small">{billing.state_words}{due&&paid&&billing.auto_renew.on?` · next payment ${due}`:''}</p>}
   <div className="v-pk-foot">
    {paid&&billing&&(billing.auto_renew.on?(renewalStep??<button type="button" className="v-btn" onClick={onRenewal}>{TURN_OFF_RENEWAL}</button>):due&&<span className="v-muted v-small">{renewalOffWords(billing.plan,billing.next_payment_due)}</span>)}
   </div>

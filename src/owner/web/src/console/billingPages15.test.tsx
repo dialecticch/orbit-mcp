@@ -234,9 +234,9 @@ describe('renewal off says when the plan ends',()=>{
   expect(renewalOffWords('Pro',null)).toBeNull();
   expect(renewalOffWords('Pro','2026-11-26T00:00:00Z')).toBe('Renewal is off. Pro ends on 26 November 2026.');
  });
- it('with renewal on, the current plan says when the next payment is due',()=>{
+ it('with renewal on, the current plan says the next payment is the plan end date',()=>{
   const t=text(renderToStaticMarkup(<ChangePlanView {...props({plans:{available:false}})}/>));
-  expect(t).toContain('Paid · next payment due 26 November 2026');
+  expect(t).toContain('Paid · next payment 26 November 2026');expect(t).not.toContain('payment due');
  });
 });
 
