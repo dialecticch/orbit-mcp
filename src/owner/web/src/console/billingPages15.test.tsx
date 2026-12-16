@@ -8,7 +8,7 @@ import type {Plans} from '../contracts/v015';
 import {BASE_USDC,BillingView,ChangePlanView,baseUsdc,lastCollectionWords,lastPaidDate,lastPaymentWords,paymentLines,type PaymentLine,renewalOffWords,usdcShortfall,type ChangePlanViewProps} from './BillingPage';
 
 const text=(html:string)=>html.replace(/<[^>]+>/g,' ').replace(/&#x27;/g,"'").replace(/\s+/g,' ');
-const billing:BillingRead={plan:'Pro',state:'current',state_words:'Paid',next_payment_due:'2026-11-26T00:00:00Z',
+const billing:BillingRead={plan:'Pro',state:'current',state_words:'Paid and active',next_payment_due:'2026-11-26T00:00:00Z',
  auto_renew:{on:true,words:'On: your agent pays up to 200 USDC when it’s due.'},status_line:null,notices:[]};
 const lapsed:BillingRead={...billing,state:'ended',state_words:'Ended',next_payment_due:'2026-11-03T00:00:00Z',auto_renew:{on:false,words:'Off: you approve each renewal.'},status_line:'Your paid plan has ended. Renew to get paid access back.'};
 const tiers:Plans['tiers']=[
@@ -236,7 +236,7 @@ describe('renewal off says when the plan ends',()=>{
  });
  it('with renewal on, the current plan says the next payment is the plan end date',()=>{
   const t=text(renderToStaticMarkup(<ChangePlanView {...props({plans:{available:false}})}/>));
-  expect(t).toContain('Paid · next payment 26 November 2026');expect(t).not.toContain('payment due');
+  expect(t).toContain('Paid and active · next payment 26 November 2026');expect(t).not.toContain('payment due');
  });
 });
 
@@ -294,6 +294,11 @@ describe('Last renewal payment (last_collection)',()=>{
   expect(lastPaymentWords(rows,null)).toBe('27 October 2026 · 200 USDC');
   expect(lastPaymentWords([line('c','','done')],'2026-10-27T08:00:00Z')).toBe('27 October 2026');
   expect(lastPaymentWords([line('c','','done')],null)).toBeNull();
+ });
+ it('when the payments read fails, Last payment still shows the curator’s date',()=>{
+  const t=text(renderToStaticMarkup(<BillingView billing={{...billing,last_payment_at:'2026-06-02T10:00:00Z'}} plans={null} payments={{lines:null,failed:true,onRetry:()=>{}}} onChangePlan={()=>{}} onRenew={()=>{}} onRenewal={()=>{}}/>));
+  expect(t).toMatch(/Last payment\s*2 June 2026/);expect(t).not.toContain('No payment yet');
+  expect(t).toContain('We couldn’t read your payments just now.');
  });
  it('no Last payment row while payments are still being read, or on a plan that isn’t paid',()=>{
   expect(withLines(null)).not.toContain('Last payment');

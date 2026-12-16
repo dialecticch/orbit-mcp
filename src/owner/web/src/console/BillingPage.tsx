@@ -167,8 +167,9 @@ export function BillingView({billing,failed=false,onRetry=()=>{},plans=null,paym
     <button type="button" className="v-btn" onClick={onChangePlan}>Change plan</button>
    </div></div>
    {perks&&perks.length>0&&<Row id="inc" label="What’s included" open={open==='inc'} onToggle={toggle}><ul className="v-ticks">{perks.map(x=><li key={x}><Icon name="check"/><span>{x}</span></li>)}</ul></Row>}
-   {/* Last payment: the date of the newest payment taken. A renewal that wasn't taken says why under it. */}
-   {paid&&payments.lines!==null&&<div className="v-r" data-cell="last-collection"><div className="v-rh plain"><span className="v-rl">Last payment{missed&&<small>{missed}</small>}</span><span className="v-rv">{lastPaymentWords(payments.lines,billing.last_payment_at)??'No payment yet'}</span></div></div>}
+   {/* Last payment: the date of the newest payment taken. A renewal that wasn't taken says why under it.
+       Without the payments read (still reading, or it failed), the server's date alone keeps the row. */}
+   {paid&&(payments.lines!==null||!!dayWords(billing.last_payment_at))&&<div className="v-r" data-cell="last-collection"><div className="v-rh plain"><span className="v-rl">Last payment{missed&&<small>{missed}</small>}</span><span className="v-rv">{lastPaymentWords(payments.lines??[],billing.last_payment_at)??'No payment yet'}</span></div></div>}
    {/* Next payment: the end of the period paid for, the plan's only end date. */}
    {next&&!ended&&<div className="v-r" data-cell="next"><div className="v-rh plain"><span className="v-rl">Next payment</span><span className="v-rv">{next}</span></div></div>}
    {paid&&(payer?<Row id="from" label="Paid from" sub="Your Base wallet, in USDC" open={open==='from'} onToggle={toggle}><p>Send USDC here on Base only.</p><FullAddress value={payer.address} name="Your Base wallet" href={addressUrl(payer.chain,payer.address)}/></Row>
