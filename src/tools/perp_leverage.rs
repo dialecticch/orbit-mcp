@@ -37,18 +37,16 @@ fn shown(v: &str) -> &str {
 pub(crate) fn leverage_sentence(cap: &LeverageCap) -> String {
     match cap {
         LeverageCap::Unreadable => format!(
-            "{HEAD} Your mandate's leverage limit couldn't be read here, so check it before you approve."
+            "{HEAD} Your leverage limit couldn't be read here, so check it before you approve."
         ),
         LeverageCap::NoMandate => format!(
-            "{HEAD} Your agent can't trade until you approve a mandate, and only a mandate can limit leverage."
+            "{HEAD} Your agent can't trade until you approve your limits; that is also where your leverage limit is set."
         ),
         LeverageCap::NotLimited => {
-            format!(
-                "{HEAD} Your mandate sets no leverage limit, so leverage is not limited right now."
-            )
+            format!("{HEAD} You have no leverage limit set, so leverage is not limited right now.")
         }
         LeverageCap::Limited { raw, .. } if is_no_perps(raw) => {
-            format!("{HEAD} Your mandate allows no perpetual positions.")
+            format!("{HEAD} Your leverage limit allows no perpetual positions.")
         }
         LeverageCap::Limited { raw } => format!(
             "{HEAD} Your only limit is your leverage limit: up to {}× your trading account's value.",
@@ -194,7 +192,7 @@ mod tests {
         #[cfg(feature = "write")]
         assert_eq!(
             leverage_sentence(&limited("no perps")),
-            "These markets don't set any leverage. Your mandate allows no perpetual positions."
+            "These markets don't set any leverage. Your leverage limit allows no perpetual positions."
         );
         assert!(
             leverage_sentence(&LeverageCap::NotLimited)
@@ -202,7 +200,7 @@ mod tests {
         );
         assert!(
             leverage_sentence(&LeverageCap::NoMandate)
-                .contains("can't trade until you approve a mandate")
+                .contains("can't trade until you approve your limits")
         );
         assert!(leverage_sentence(&LeverageCap::Unreadable).contains("couldn't be read here"));
         for cap in [
