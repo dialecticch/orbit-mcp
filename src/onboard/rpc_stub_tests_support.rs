@@ -463,8 +463,11 @@ pub async fn serve(stub: Stub) -> String {
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}");
+    // The port may have served an earlier stand-in; its pace must not carry over.
+    crate::chain::pacing::forget(&url);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    format!("http://{addr}")
+    url
 }
 
 /// Append a log emitted by `address` to a [`receipt`], with the next index.

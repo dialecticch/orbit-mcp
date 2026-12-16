@@ -103,8 +103,10 @@ async fn serve(stub: Stub) -> (String, Shared) {
         .with_state(shared.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}/");
+    forget(&url);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (format!("http://{addr}/"), shared)
+    (url, shared)
 }
 
 /// The most requests that arrived within any one second.
@@ -879,4 +881,16 @@ async fn a_loopback_endpoint_is_not_capped_by_a_429_unless_configured() {
     assert_eq!(stub.lock().unwrap().refused, 1);
     assert_eq!(bucket(&url).current_rate(), None);
     assert_eq!(bucket(&url).rate_limited_count(), 1);
+}
+
+#[tokio::test]
+async fn a_reused_port_starts_with_a_fresh_pace() {
+    let (url, _stub) = serve(Stub::default()).await;
+    set_max_requests_per_second(&url, Some(0.5));
+    bucket(&url).on_rate_limited(None);
+    assert_eq!(bucket(&url).rate_limited_count(), 1);
+    forget(&url);
+    assert_eq!(bucket(&url).configured_rate(), None);
+    assert_eq!(bucket(&url).current_rate(), None);
+    assert_eq!(bucket(&url).rate_limited_count(), 0);
 }

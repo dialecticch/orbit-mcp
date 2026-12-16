@@ -311,6 +311,16 @@ pub fn bucket(url: &str) -> Arc<Bucket> {
         .clone()
 }
 
+/// Drops whatever pace was kept for `url`, so a test stand-in that was just given a port starts
+/// fresh instead of inheriting the caps or holds of an earlier stand-in on the same port.
+#[cfg(test)]
+pub(crate) fn forget(url: &str) {
+    BUCKETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&endpoint_key(url));
+}
+
 /// Lets a test stand-in on loopback be capped after "too many requests", as a remote endpoint is.
 #[cfg(test)]
 pub(crate) fn make_reactive(url: &str) {
