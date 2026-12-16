@@ -260,15 +260,15 @@ pub(crate) fn mandate_cap_line(cap: Option<&str>) -> (String, Option<String>) {
         {
             let shown = cap_shown(v);
             (
-                format!("Mandate cap: perp exposure up to {shown}× equity (set in Agent mandate)"),
-                Some(format!("{shown}× equity")),
+                format!("Your leverage limit: up to {shown}× your trading account's value"),
+                Some(format!("{shown}× your trading account's value")),
             )
         }
         Some(v) if v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("no perps") => (
-            "Mandate cap: no perps allowed (set in Agent mandate)".into(),
+            "Your limits allow no perp positions".into(),
             Some("no perps".into()),
         ),
-        _ => ("Mandate cap: not set (set in Agent mandate)".into(), None),
+        _ => ("Your leverage limit: not set".into(), None),
     }
 }
 
@@ -292,11 +292,8 @@ pub(crate) fn mandate_cap_line_for(
         (None, Some(g)) => {
             let shown = cap_shown(g);
             (
-                format!(
-                    "Mandate cap: perp exposure up to {shown}× equity (your group leverage limit; \
-                     your mandate sets no perp leverage limit)"
-                ),
-                Some(format!("{shown}× equity")),
+                format!("Your leverage limit: up to {shown}× your trading account's value"),
+                Some(format!("{shown}× your trading account's value")),
             )
         }
         _ => mandate_cap_line(perp),
@@ -377,9 +374,11 @@ pub(crate) fn eligible_signers(
     (view.owner_signers, lapsed)
 }
 
-/// The pause is account-wide: any isolated market plus a perp cap.
-pub(crate) fn agent_orders_paused(rows: &[MarketRow], cap: Option<&str>) -> bool {
-    cap.is_some() && rows.iter().any(|r| r.mode == Some("isolated"))
+/// Always false: isolated positions are in the account's margin summary, so
+/// every limit already counts them and an isolated market pauses nothing
+/// (#158). The fields stay so existing readers keep their shape.
+pub(crate) fn agent_orders_paused(_rows: &[MarketRow], _cap: Option<&str>) -> bool {
+    false
 }
 
 /// The plain, calm owner line for a registered Hyperliquid wallet that is neither
@@ -828,9 +827,7 @@ impl Service {
                     self.close_read_back_rows(safe, cfg, &rows);
                     let paused = agent_orders_paused(&rows, cap_value.as_deref());
                     body["agent_orders_paused"] = json!(paused);
-                    body["agent_orders_paused_line"] = json!(paused.then_some(
-                        "Agent orders paused: a market is isolated and a perp cap is set."
-                    ));
+                    body["agent_orders_paused_line"] = Value::Null;
                     body["rows"] = json!(rows);
                     body["rows_state"] = json!("fresh");
                 }
@@ -854,7 +851,7 @@ impl Service {
         }
         body["summary"] = json!(match body["rows_state"].as_str() {
             Some("fresh") =>
-                "Each row is the exchange's margin setting for that market; the mandate cap above is a separate limit on what the agent may do.",
+                "Each row is the exchange's margin setting for that market; your leverage limit above is a separate limit on what your agent may do.",
             Some("busy") =>
                 "Hyperliquid is busy right now. Try again in a minute; nothing was sent.",
             _ =>
@@ -1792,7 +1789,7 @@ mod tests {
     }
 
     #[test]
-    fn the_pause_is_account_wide_and_needs_a_cap() {
+    fn an_isolated_market_pauses_nothing_even_with_a_cap() {
         let row = |mode: &'static str| MarketRow {
             asset: 1,
             coin: "ETH".into(),
@@ -1804,12 +1801,15 @@ mod tests {
             position_open: true,
             max_leverage: None,
         };
-        assert!(agent_orders_paused(
+        assert!(!agent_orders_paused(
             &[row("cross"), row("isolated")],
-            Some("3× equity")
+            Some("3× your trading account's value")
         ));
         assert!(!agent_orders_paused(&[row("cross"), row("isolated")], None));
-        assert!(!agent_orders_paused(&[row("cross")], Some("3× equity")));
+        assert!(!agent_orders_paused(
+            &[row("cross")],
+            Some("3× your trading account's value")
+        ));
     }
 
     /// A whole-number cap keeps its digits ("10" is 10×, never 1×).
@@ -1826,12 +1826,12 @@ mod tests {
         ] {
             assert_eq!(
                 mandate_cap_line(Some(raw)).1,
-                Some(format!("{shown}× equity")),
+                Some(format!("{shown}× your trading account's value")),
                 "{raw}"
             );
             assert_eq!(
                 mandate_cap_line_for(None, Some(raw)).1,
-                Some(format!("{shown}× equity")),
+                Some(format!("{shown}× your trading account's value")),
                 "group {raw}"
             );
         }
@@ -1841,7 +1841,7 @@ mod tests {
     fn the_mandate_cap_line_is_separate_wording_from_the_exchange_setting() {
         assert_eq!(
             mandate_cap_line(Some("3.00")).0,
-            "Mandate cap: perp exposure up to 3× equity (set in Agent mandate)"
+            "Your leverage limit: up to 3× your trading account's value"
         );
         assert_eq!(
             mandate_cap_line(Some("none")).1.as_deref(),
@@ -1851,12 +1851,11 @@ mod tests {
         // No perp limit, a group limit: the group limit is named.
         assert_eq!(
             mandate_cap_line_for(None, Some("2")).0,
-            "Mandate cap: perp exposure up to 2× equity (your group leverage limit; your mandate \
-             sets no perp leverage limit)"
+            "Your leverage limit: up to 2× your trading account's value"
         );
         assert_eq!(
             mandate_cap_line_for(None, Some("2.50")).1.as_deref(),
-            Some("2.5× equity")
+            Some("2.5× your trading account's value")
         );
         // A perp limit, when set, is the one shown; neither is "not set".
         assert_eq!(

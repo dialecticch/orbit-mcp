@@ -109,8 +109,20 @@ impl Plan {
 /// with room for gas to double before it is under its reserve again, and a top-up is still
 /// offered only once it is under that reserve.
 pub fn funding_amounts(balance: U256, price: u128, ceiling: u128) -> (U256, U256) {
+    funding_amounts_judged(balance, price, price, ceiling)
+}
+
+/// [`funding_amounts`] with whether a top-up is due judged at `judged`
+/// ([`crate::setup::top_up_price`]) while the amount stays priced from
+/// today's `price` and `ceiling`, so a cap that falls with gas still falls.
+pub(crate) fn funding_amounts_judged(
+    balance: U256,
+    judged: u128,
+    price: u128,
+    ceiling: u128,
+) -> (U256, U256) {
     use crate::setup::{GasReserve, GasRole, gas_floor_wei, guardian_reserve};
-    if guardian_reserve(balance, price) == GasReserve::Funded {
+    if guardian_reserve(balance, judged) == GasReserve::Funded {
         return (U256::ZERO, U256::ZERO);
     }
     let target = gas_floor_wei(GasRole::Guardian, ceiling.max(price)).saturating_sub(balance);
@@ -807,6 +819,7 @@ async fn observe(ctx: &PipelineCtx, identity: &Identity, reviewed: Reviewed) -> 
     let Reviewed {
         gas_price: ceiling,
         fee_budget,
+        bid,
     } = reviewed;
     let (cfg, operator, guardian) = current(ctx, identity)?;
     let provider = ctx
@@ -864,7 +877,10 @@ async fn observe(ctx: &PipelineCtx, identity: &Identity, reviewed: Reviewed) -> 
         .get_balance(operator)
         .await
         .map_err(|_| "Operator balance is unavailable")?;
-    let guardian_reserve = crate::setup::gas_floor_wei(crate::setup::GasRole::Guardian, price);
+    // Whether a top-up is due is judged at the reviewed plan's own price when
+    // it is higher, the same rule as the advice and the quote (#155).
+    let judged = crate::setup::top_up_price(price, bid);
+    let guardian_reserve = crate::setup::gas_floor_wei(crate::setup::GasRole::Guardian, judged);
     let operator_reserve = crate::setup::gas_floor_wei(crate::setup::GasRole::Operator, price);
     let kept = ceiling
         // Never under the current price, and never past the largest ceiling
@@ -874,7 +890,7 @@ async fn observe(ctx: &PipelineCtx, identity: &Identity, reviewed: Reviewed) -> 
     // the current price (the usual rule) when that is lower, so its funding
     // cap falls with gas; it never rises past the reviewed ceiling.
     let gas_price = kept.map_or(price * 2, |c| c.min(price * 2));
-    let (target, cap) = funding_amounts(guardian_balance, price, gas_price);
+    let (target, cap) = funding_amounts_judged(guardian_balance, judged, price, gas_price);
     let fee = if target.is_zero() {
         U256::ZERO
     } else {
@@ -884,7 +900,12 @@ async fn observe(ctx: &PipelineCtx, identity: &Identity, reviewed: Reviewed) -> 
     };
     let amount = affordable_amount(
         target,
-        guardian_reserve.saturating_sub(guardian_balance),
+        // The plain amount: up to the judged reserve, never past the cap.
+        crate::setup::gas_floor_wei(
+            crate::setup::GasRole::Guardian,
+            judged.min(gas_price.max(price)),
+        )
+        .saturating_sub(guardian_balance),
         fee,
         crate::setup::gas_floor_wei(crate::setup::GasRole::Operator, gas_price),
         operator_balance,
@@ -923,6 +944,9 @@ async fn observe(ctx: &PipelineCtx, identity: &Identity, reviewed: Reviewed) -> 
 pub(crate) struct Reviewed {
     pub gas_price: Option<u128>,
     pub fee_budget: Option<U256>,
+    /// The price the reviewed plan judged its top-up at. Under it, gas
+    /// easing below that price does not make the guardian read as funded.
+    pub bid: Option<u128>,
 }
 impl Reviewed {
     /// A reviewed ceiling with no fee budget to keep.
@@ -931,6 +955,7 @@ impl Reviewed {
         Self {
             gas_price,
             fee_budget: None,
+            bid: None,
         }
     }
     /// A reviewed ceiling and fee budget.
@@ -938,7 +963,12 @@ impl Reviewed {
         Self {
             gas_price: Some(gas_price),
             fee_budget: Some(fee_budget),
+            bid: None,
         }
+    }
+    /// The same, judged at the reviewed plan's own observed price.
+    pub(crate) fn judged_at(self, bid: Option<u128>) -> Self {
+        Self { bid, ..self }
     }
 }
 pub(crate) async fn inspect(ctx: &PipelineCtx, identity: &Identity) -> Result<Plan> {
@@ -1250,7 +1280,8 @@ pub async fn execute(
             observe(
                 &ctx,
                 identity,
-                Reviewed::of(record.plan.gas_price, record.plan.fee_budget_raw),
+                Reviewed::of(record.plan.gas_price, record.plan.fee_budget_raw)
+                    .judged_at(record.plan.gas_bid),
             )
         })
         .await?;
@@ -1480,6 +1511,8 @@ mod tests {
         pub(super) price: u128,
         balance: U256,
         guardian_funded: bool,
+        /// The guardian's balance, when set; otherwise zero, or `balance` once funded.
+        pub(super) guardian_balance: Option<U256>,
         authorized: bool,
         guardian_contract: bool,
         pub(super) sends: Vec<Bytes>,
@@ -1545,7 +1578,9 @@ mod tests {
                     == Address::repeat_byte(3);
                 json!(format!(
                     "0x{:x}",
-                    if guardian && !s.guardian_funded {
+                    if guardian && let Some(b) = s.guardian_balance {
+                        b
+                    } else if guardian && !s.guardian_funded {
                         U256::ZERO
                     } else {
                         s.balance
@@ -1977,6 +2012,41 @@ mod tests {
                 .contains("EOA")
         );
         assert!(f.rpc.lock().unwrap().sends.is_empty());
+    }
+
+    /// #155: the quote said a top-up is due, then gas eased a little before
+    /// the send. The guardian's balance did not move, so the send still
+    /// tops it up; only a higher balance reads as already funded.
+    #[tokio::test]
+    async fn gas_easing_after_the_quote_does_not_turn_a_due_top_up_into_already_funded() {
+        use crate::setup::{GasReserve, GasRole, gas_floor_wei, guardian_reserve};
+        let f = fixture().await;
+        let bid = f.rpc.lock().unwrap().price;
+        let just_under = gas_floor_wei(GasRole::Guardian, bid) - U256::from(1u64);
+        f.rpc.lock().unwrap().guardian_balance = Some(just_under);
+        let quoted = prepare(&f.ctx, &f.identity).await.unwrap();
+        assert_eq!(quoted["status"], "review_required", "{quoted}");
+        let id: B256 = quoted["plan_id"].as_str().unwrap().parse().unwrap();
+        // Gas eases 0.1%: at today's price alone the guardian would read as funded.
+        let eased = bid - bid / 1000;
+        assert_eq!(guardian_reserve(just_under, eased), GasReserve::Funded);
+        f.rpc.lock().unwrap().price = eased;
+        let sent = execute(f.ctx.clone(), id, &f.identity, || true)
+            .await
+            .unwrap();
+        assert_ne!(sent["status"], "already_funded", "{sent}");
+        assert_eq!(f.rpc.lock().unwrap().sends.len(), 1);
+
+        // Someone else tops the guardian up before the send: that one is already funded.
+        let g = fixture().await;
+        g.rpc.lock().unwrap().guardian_balance = Some(just_under);
+        let id = quote(&g).await;
+        g.rpc.lock().unwrap().guardian_balance = Some(gas_floor_wei(GasRole::Guardian, bid));
+        let done = execute(g.ctx.clone(), id, &g.identity, || true)
+            .await
+            .unwrap();
+        assert_eq!(done["status"], "already_funded", "{done}");
+        assert!(g.rpc.lock().unwrap().sends.is_empty());
     }
 
     #[tokio::test]

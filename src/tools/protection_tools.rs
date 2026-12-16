@@ -643,7 +643,10 @@ async fn guardian_funded_now(ctx: &PipelineCtx, r: &Review) -> bool {
     let read = async {
         let balance = provider.get_balance(r.guardian).await.ok()?;
         let price = provider.get_gas_price().await.ok()?;
-        Some(crate::setup::guardian_reserve(balance, price) == crate::setup::GasReserve::Funded)
+        Some(
+            crate::setup::guardian_reserve(balance, crate::setup::top_up_price(price, r.gas_bid))
+                == crate::setup::GasReserve::Funded,
+        )
     };
     tokio::time::timeout(crate::owner::needs_sources::OWNER_READ_TIMEOUT, read)
         .await
@@ -1378,7 +1381,10 @@ impl Service {
             };
             // A cached plan that sends gas is served only while the guardian still needs it; once the
             // guardian has its gas the plan is built again (nothing to send).
+            // A plan that sends nothing (already funded) is never served from the cache: the reserve
+            // can rise above the guardian's balance at any time, so it is read again each time.
             if record.status == "prepared"
+                && !record.review.amount.is_zero()
                 && record.review.gas_bid.is_some()
                 && record.review.shortfall.is_zero()
                 && chrono::Utc::now().timestamp() <= record.review.expires_at
@@ -1619,7 +1625,8 @@ impl Service {
             let fresh = writes::guardian_funding::inspect_within(
                 ctx,
                 identity,
-                writes::guardian_funding::Reviewed::of(plan.gas_price, plan.fee_budget_raw),
+                writes::guardian_funding::Reviewed::of(plan.gas_price, plan.fee_budget_raw)
+                    .judged_at(plan.gas_bid),
             )
             .await?;
             // A review the agent wallet can no longer pay, while the fresh one needs less, is refreshed
@@ -1669,7 +1676,7 @@ impl Service {
             .build_review(
                 ctx,
                 identity,
-                Reviewed::of(original.gas_price, original.fee),
+                Reviewed::of(original.gas_price, original.fee).judged_at(original.gas_bid),
             )
             .await?;
         let Some(gap) = consent_gap(original, &review) else {
@@ -2801,6 +2808,22 @@ mod protection_recovery_tests {
         assert_eq!(now["route"], "already_funded", "{now}");
         assert_eq!(now["amountBaseUnits"], "0", "{now}");
         assert!(f.rpc.lock().unwrap().sends.is_empty());
+    }
+
+    /// A plan that sends nothing is never served from the cache: once the reserve rises above the
+    /// guardian's balance, the next read asks for the gas instead of saying it has enough.
+    #[tokio::test]
+    async fn an_already_funded_plan_is_not_served_once_the_guardian_needs_gas() {
+        let f = fixture().await;
+        f.rpc.lock().unwrap().guardian_funded = true;
+        let first = f.service.protection_plan(f.identity.clone()).await.unwrap();
+        assert_eq!(first["route"], "already_funded", "{first}");
+        // Fees rise: the guardian's balance is now below today's reserve.
+        f.rpc.lock().unwrap().guardian_funded = false;
+        let now = f.service.protection_plan(f.identity.clone()).await.unwrap();
+        assert_eq!(now["route"], "operator_native", "{now}");
+        assert_ne!(now["amountBaseUnits"], "0", "{now}");
+        assert_ne!(now["already_approved_by"], "nothing_to_send", "{now}");
     }
 
     /// Enable re-reads the guardian at send time; one that already has its gas gets nothing, and

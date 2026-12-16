@@ -967,7 +967,7 @@ impl Service {
         if let Some(refusal) = &plan.module_refusal {
             return Err(McpError::invalid_params(
                 refusal.clone(),
-                Some(serde_json::json!({"code": plan.refusal_code()})),
+                Some(plan.refusal_data()),
             ));
         }
         if let Some(e) = super::aggregator_conflict_refusal(&plan.aggregator_conflicts) {
@@ -2545,7 +2545,7 @@ impl Service {
             if let Some(refusal) = &planned.module_refusal {
                 return Err(McpError::invalid_params(
                     refusal.clone(),
-                    Some(serde_json::json!({"code": planned.refusal_code()})),
+                    Some(planned.refusal_data()),
                 ));
             }
             if let Some(e) = super::aggregator_conflict_refusal(&planned.aggregator_conflicts) {
@@ -2854,7 +2854,7 @@ impl Service {
             if let Some(refusal) = &plan.module_refusal {
                 return Err(audit_error(McpError::invalid_params(
                     refusal.clone(),
-                    Some(serde_json::json!({"code": plan.refusal_code()})),
+                    Some(plan.refusal_data()),
                 )));
             }
             if let Some(e) = super::aggregator_conflict_refusal(&plan.aggregator_conflicts) {
@@ -3542,17 +3542,10 @@ impl Service {
         let mandate_state = crate::onboard::root_update::Mandate::Active;
         // Where the owner's approval of a permission update goes: the Safe app queue
         // (propose_reviewed_batch, which also hands out the one-time approval link when
-        // Orbit is not approved to send changes yet), or the file when this Safe takes
-        // its changes as a file.
+        // Orbit is not approved to send changes yet) on every chain with one, also for a
+        // Safe whose first setup went out as a file (#150); the file on other chains.
         let queue = crate::onboard::root_update::update_goes_to_queue(
             crate::kit_chain::tx_service_slug(chain_id).is_some(),
-            crate::onboard::setup_plan::resolve(&state_dir, &cfg.chain)
-                .ok()
-                .flatten()
-                .is_some_and(|p| {
-                    p.proposal_transport
-                        == crate::onboard::setup_plan::ProposalTransport::OwnerExport
-                }),
         );
         let (tx_builder_json, next_note) = if installing {
             (

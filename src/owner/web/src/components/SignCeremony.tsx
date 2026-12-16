@@ -1,3 +1,4 @@
+import { signerHint } from "../ownerSign";
 import { Address } from "../wizard/Address";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useAccount, useSignMessage } from "wagmi";
@@ -29,11 +30,12 @@ export async function signMandateMessage(proposal: Proposal, signMessage: (args:
   if (!proposal.message_to_sign) throw new Error("There is nothing safe to sign for this proposal.");
   return signMessage({ message: proposal.message_to_sign });
 }
-export async function signAndApproveMandate(proposal: Proposal, signMessage: (args: { message: string }) => Promise<string>, signerAddress?: string, onSigned?: (signature: string) => void): Promise<ApproveResult> {
+/** `connected` is the wallet that signs; it is named to Orbit only when its signature needs it (see `signerHint`). */
+export async function signAndApproveMandate(proposal: Proposal, signMessage: (args: { message: string }) => Promise<string>, connected?: string, onSigned?: (signature: string) => void): Promise<ApproveResult> {
   const signature = await signMandateMessage(proposal, signMessage);
   // The caller keeps the signature, so an answer that says "try again" is resent without asking the wallet again.
   onSigned?.(signature);
-  return approve(proposal.id, signature, signerAddress);
+  return approve(proposal.id, signature, signerHint(signature, connected));
 }
 /** Whether an approve answer left the limits active. */
 export const mandateActive = (r: ApproveResult) => r.outcome === "activated" || r.outcome === "already_approved" || (!r.outcome && !!r.approved && !r.error);
@@ -112,7 +114,7 @@ export function SignCeremony({
       }
       const signature = await signMandateMessage(proposal, signMessageAsync);
       if(current!==generation.current)return;
-      await submitSignature(signature);
+      await submitSignature(signature, signerHint(signature, address));
     } catch (e) {
       const msg = (e as Error).message || "signing was cancelled";
       if(current===generation.current)setError(msg.includes("User rejected") ? "You cancelled the signing request." : msg);

@@ -135,6 +135,10 @@ pub struct CoreSleeves {
     /// Each Core token whose link or quote Orbit couldn't confirm, and whether the
     /// Safe holds a balance of it. Only one with a balance makes the value partial.
     pub unconfirmed_tokens: Vec<UnconfirmedToken>,
+    /// True when a balance is left out of the total (no price, or not read), not
+    /// only estimated: the total's note then says something is missing.
+    #[serde(skip)]
+    pub left_out: bool,
     #[serde(skip)]
     pub spot: crate::portfolio::Signed,
     #[serde(skip)]
@@ -204,6 +208,7 @@ pub fn core_sleeves(scopes: &[ManagedCore], now_ms: u64) -> CoreSleeves {
     let mut perps = Signed::ZERO;
     let mut partial = false;
     let mut cached = false;
+    let mut left_out = false;
     let mut unconfirmed_tokens: Vec<UnconfirmedToken> = vec![];
     let mut notes: Vec<String> = vec![];
     let mut note = |text: String| {
@@ -329,6 +334,7 @@ pub fn core_sleeves(scopes: &[ManagedCore], now_ms: u64) -> CoreSleeves {
                 "fresh" => {}
                 _ => {
                     partial = true;
+                    left_out = true;
                     note("Hyperliquid is busy right now; spot balances are missing.".into());
                 }
             }
@@ -337,7 +343,11 @@ pub fn core_sleeves(scopes: &[ManagedCore], now_ms: u64) -> CoreSleeves {
                     (true, Some(v)) => spot = Signed::sum([spot, v]),
                     _ => {
                         partial = true;
-                        note(format!("{} spot value is an estimate.", row.coin));
+                        left_out = true;
+                        note(format!(
+                            "{} has no price right now, so the total leaves it out.",
+                            row.coin
+                        ));
                     }
                 }
             }
@@ -405,6 +415,7 @@ pub fn core_sleeves(scopes: &[ManagedCore], now_ms: u64) -> CoreSleeves {
                     "fresh" => {}
                     _ => {
                         partial = true;
+                        left_out = true;
                         note(format!(
                             "Orbit couldn't read {label} on Hyperliquid just now, so the total \
                              leaves out its money and positions."
@@ -415,6 +426,7 @@ pub fn core_sleeves(scopes: &[ManagedCore], now_ms: u64) -> CoreSleeves {
                     // Shown, never added: the account mode may already hold it in the main account.
                     if holds_anything(perp) {
                         partial = true;
+                        left_out = true;
                         note(format!(
                             "Your Hyperliquid account mode may already count {label} in your \
                              main account, so the total leaves it out rather than count it twice."
@@ -448,6 +460,7 @@ pub fn core_sleeves(scopes: &[ManagedCore], now_ms: u64) -> CoreSleeves {
         notes,
         cached,
         unconfirmed_tokens,
+        left_out,
         spot,
         perps,
     }
@@ -2592,11 +2605,11 @@ mod spec1_tests {
         let fresh = core_sleeves(std::slice::from_ref(&second), now);
         assert_eq!(fresh.spot_usd, "5.00");
         assert_eq!(fresh.perps_equity_usd, "1.00");
-        // HYPE is unpriced: partial through one named note.
-        assert!(fresh.partial && !fresh.cached);
+        // HYPE is unpriced: left out of the total, said so in one named note (#83).
+        assert!(fresh.partial && !fresh.cached && fresh.left_out);
         assert_eq!(
             fresh.notes,
-            vec!["HYPE spot value is an estimate.".to_string()]
+            vec!["HYPE has no price right now, so the total leaves it out.".to_string()]
         );
 
         let later = now + 3 * 60_000;

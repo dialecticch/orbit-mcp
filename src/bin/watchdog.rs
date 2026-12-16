@@ -55,6 +55,11 @@ struct MachineState {
     /// log reads wait; detection and a pause never do.
     #[serde(default)]
     scan_not_before_ms: Option<i64>,
+    /// The widest log range the connection last answered, learned by
+    /// halving and kept across polls, so a range limit is not learned again
+    /// from the full backlog every poll. Kept for this process only.
+    #[serde(skip)]
+    scan_span: Option<u64>,
     /// Observations (by `ref_id`) whose flows were priced at the latest block
     /// because the node no longer serves the transaction's block.
     #[serde(default)]
@@ -1536,6 +1541,7 @@ async fn poll_machine(
                 pause_attempt: None,
                 pending_measures: Vec::new(),
                 scan_not_before_ms: None,
+                scan_span: None,
                 priced_late: Vec::new(),
                 no_history: false,
                 rpc_endpoints: Vec::new(),
@@ -1599,12 +1605,13 @@ async fn poll_machine(
         "Watchdog chain is behind its saved observation cursor"
     );
     let started_at = st.cursor_block;
-    // Scan `cursor+1..=latest` in chunks. The first ask is the whole span and
-    // a failed ask halves it down to the indexer's floor (event_sync), so a
-    // provider's block-range limit is learned, never mistaken for head lag.
-    // Each finished chunk is observed, advanced and saved before the next, so
-    // progress survives any later failure.
-    let mut span = latest - st.cursor_block;
+    // Scan `cursor+1..=latest` in windows. The first ask is at most
+    // LOG_WINDOW_MAX blocks (one step above the range last answered), and a
+    // failed ask halves it down to the indexer's floor (event_sync), so a
+    // provider's block-range limit is learned, kept for the next poll, and
+    // never mistaken for head lag. Each finished window is observed, advanced
+    // and saved before the next, so progress survives any later failure.
+    let mut span = orbit_mcp::watchdog_runtime::scan_window(st.scan_span, latest - st.cursor_block);
     let mut calls = 0usize;
     let mut deferred: Option<eyre::Report> = None;
     let mut clamped_once = false;
@@ -1632,7 +1639,14 @@ async fn poll_machine(
     // is used for the rest of this poll.
     let mut logs_provider = provider.clone();
     let mut tried_others = false;
-    let mut halved_on_limit = false;
+    // A narrowed range is remembered at once, also when this poll ends
+    // without reading anything, so the next poll does not start wide again.
+    let learn = |states: &mut BTreeMap<String, MachineState>, st: &mut MachineState, span: u64| {
+        st.scan_span = Some(span);
+        if let Some(saved) = states.get_mut(name) {
+            saved.scan_span = Some(span);
+        }
+    };
     while !paced && st.cursor_block < latest {
         if calls == orbit_mcp::watchdog_runtime::MAX_LOG_CALLS {
             // Per-poll bound: still catching up, and making progress.
@@ -1663,18 +1677,23 @@ async fn poll_machine(
             break;
         }
         // A rate limit that names no wait (Hyperliquid's -32005) is never read as
-        // missing history. Some providers send -32005 for a range limit too, so a
-        // wide range is halved once first. Then the scan stops, keeps what it
-        // read, and the next poll asks again. It is tolerated like a lagging
-        // connection only while this process read to the head recently (see
-        // `slowed`); otherwise it is said plainly as catching up, never as
-        // protected.
+        // missing history. Some providers send it (or HTTP 429) for a range
+        // limit too, so until a window is read this poll the range is halved
+        // down to the floor. After that, or at the floor, the scan stops,
+        // keeps what it read, and the next poll asks again. It is tolerated
+        // like a lagging connection only while this process read to the head
+        // recently (see `slowed`); otherwise it is said plainly as catching
+        // up, never as protected.
         if let Err(e) = &answer
             && orbit_mcp::watchdog_runtime::rate_limited(e)
         {
-            if span > SCAN_FLOOR && !halved_on_limit {
-                halved_on_limit = true;
+            if span > SCAN_FLOOR && st.cursor_block == started_at {
                 span = (span / 2).max(SCAN_FLOOR);
+                learn(states, st, span);
+                // A provider that is already limiting is not asked again at
+                // once: a short pause before each narrower ask, bounded by
+                // the few halvings down to the floor.
+                tokio::time::sleep(RATE_LIMIT_RETRY_DELAY).await;
                 continue;
             }
             tracing::info!(machine = %name, "the RPC asked to slow down; the next poll reads again");
@@ -1713,6 +1732,7 @@ async fn poll_machine(
                             // A range limit worded like lag (same code, no
                             // known wording): narrow it before calling it lag.
                             span = (width / 2).max(SCAN_FLOOR);
+                            learn(states, st, span);
                             continue;
                         }
                         // Never returned from here: the reserve check below
@@ -1731,6 +1751,7 @@ async fn poll_machine(
             }
             Err(e) if span > SCAN_FLOOR => {
                 span = (span / 2).max(SCAN_FLOOR);
+                learn(states, st, span);
                 tracing::warn!(machine = %name, error = %orbit_mcp::redact::url(&e.to_string()), span, "get_logs failed; halving the scan range");
                 continue;
             }
@@ -1746,7 +1767,9 @@ async fn poll_machine(
                     tried_others = true;
                     tracing::info!(machine = %name, from, "the first network connection doesn't serve these logs; reading them from another configured one");
                     logs_provider = other;
-                    span = latest - st.cursor_block;
+                    // Another connection: its own range limit is learned anew.
+                    st.scan_span = None;
+                    span = orbit_mcp::watchdog_runtime::scan_window(None, latest - st.cursor_block);
                     continue;
                 }
                 tried_others = true;
@@ -1852,8 +1875,12 @@ async fn poll_machine(
                 // Read on from the connection that keeps the oldest logs.
                 if let Some(serving) = serving {
                     logs_provider = serving;
+                    st.scan_span = None;
                 }
-                span = latest - st.cursor_block;
+                span = orbit_mcp::watchdog_runtime::scan_window(
+                    st.scan_span,
+                    latest - st.cursor_block,
+                );
                 continue;
             }
         };
@@ -1869,6 +1896,11 @@ async fn poll_machine(
         }
         staged.cursor_block = read_to;
         staged.unserved = None;
+        // A full-width window that was answered is the range to start from
+        // next poll; one cut short by the head says nothing about the limit.
+        if to - from + 1 == span.max(1) {
+            staged.scan_span = Some(span.max(1));
+        }
         save_checkpoint(state_dir, &scope, &staged)?;
         states.insert(name.to_owned(), staged.clone());
         *st = staged;
@@ -2537,6 +2569,12 @@ async fn block_time<P: Provider<alloy::network::Ethereum>>(provider: &P, n: u64)
 
 /// Floor of the scan range, shared with the portfolio indexer.
 const SCAN_FLOOR: u64 = orbit_mcp::watchdog_runtime::LOG_CHUNK_FLOOR;
+
+/// Pause before a narrower log read after a rate limit that names no wait.
+#[cfg(not(test))]
+const RATE_LIMIT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+#[cfg(test)]
+const RATE_LIMIT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// Observation kind of a deposit or withdrawal Orbit never sends (another
 /// destination, a batch, accounting for another position, several position
@@ -4224,6 +4262,7 @@ mod checkpoint_tests {
             pause_attempt: None,
             pending_measures: Vec::new(),
             scan_not_before_ms: None,
+            scan_span: None,
             priced_late: Vec::new(),
             no_history: false,
             rpc_endpoints: Vec::new(),
@@ -4602,6 +4641,199 @@ mod checkpoint_tests {
         }
     }
 
+    /// A long backlog is read in bounded windows, never in one ask for all of
+    /// it. A provider that answers wide ranges with a bare rate limit (HTTP
+    /// 429, no wait named) is narrowed until a read lands, so the cursor
+    /// moves in the same poll, and the next poll starts from the learned
+    /// range, not from the full span again. Each narrower ask waits a short
+    /// pause after the refusal, never fired back at once.
+    #[tokio::test]
+    async fn a_bare_rate_limit_on_wide_reads_still_moves_the_cursor_and_is_remembered() {
+        use axum::{
+            Json, Router,
+            extract::State,
+            response::{IntoResponse, Response},
+            routing::post,
+        };
+        use orbit_mcp::watchdog_runtime::LOG_WINDOW_MAX;
+        use serde_json::{Value, json};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone)]
+        struct Rpc {
+            head: Arc<AtomicU64>,
+            asks: Arc<Mutex<Vec<(u64, u64)>>>,
+            at: Arc<Mutex<Vec<std::time::Instant>>>,
+        }
+        async fn rpc(State(state): State<Rpc>, Json(req): Json<Value>) -> Response {
+            let method = req["method"].as_str().unwrap();
+            let hex = |v: &Value| {
+                u64::from_str_radix(v.as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
+            };
+            let result = match method {
+                "eth_chainId" => json!("0x1"),
+                "eth_gasPrice" => json!("0x3b9aca00"),
+                "eth_getBalance" => json!("0xde0b6b3a7640000"),
+                "eth_blockNumber" => json!(format!("0x{:x}", state.head.load(Ordering::SeqCst))),
+                "eth_getLogs" => {
+                    let f = &req["params"][0];
+                    let (from, to) = (hex(&f["fromBlock"]), hex(&f["toBlock"]));
+                    state.asks.lock().unwrap().push((from, to));
+                    state.at.lock().unwrap().push(std::time::Instant::now());
+                    if to - from + 1 > 500 {
+                        return (axum::http::StatusCode::TOO_MANY_REQUESTS, "slow down")
+                            .into_response();
+                    }
+                    json!([])
+                }
+                "eth_call" if crate::mock_multicall::is_batch(&req["params"][0]) => json!("0x"),
+                "eth_call" => {
+                    let input = req["params"][0]["input"]
+                        .as_str()
+                        .or_else(|| req["params"][0]["data"].as_str())
+                        .unwrap();
+                    let input: alloy::primitives::Bytes = input.parse().unwrap();
+                    let is = |sig: &str| input[..4] == alloy::primitives::keccak256(sig)[..4];
+                    let n = if is("isModuleEnabled(address)") || is("isGuardian(address)") {
+                        1
+                    } else if is("accountingCurrency()") || is("paused()") {
+                        0
+                    } else if is("instrCooldownDuration()") {
+                        60
+                    } else {
+                        panic!("Unexpected call {input}")
+                    };
+                    json!(format!("0x{n:064x}"))
+                }
+                _ => panic!("Unexpected RPC method {method}"),
+            };
+            Json(json!({"jsonrpc":"2.0","id":req["id"],"result":result})).into_response()
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = crate::mock_rpc_url(&listener);
+        let head = Arc::new(AtomicU64::new(23_000));
+        let asks = Arc::new(Mutex::new(Vec::new()));
+        let at = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new().route("/{mock}", post(rpc)).with_state(Rpc {
+            head: head.clone(),
+            asks: asks.clone(),
+            at: at.clone(),
+        });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (scope, mut original) = fixture();
+        original.acct_ccy = Address::ZERO;
+        original.observations.clear();
+        original.position_values.clear();
+        original.cursor_block = 3000; // 20,000 behind the head
+        save_checkpoint(dir.path(), &scope, &original).unwrap();
+        let machine = MachineEntry {
+            chain: "mainnet".into(),
+            safe: scope.safe,
+            module: scope.module,
+        };
+        let cfg = WatchdogConfig {
+            rpc_urls: BTreeMap::from([(
+                "mainnet".into(),
+                serde_json::from_value(json!(endpoint)).unwrap(),
+            )]),
+            state_dir: Some(dir.path().to_owned()),
+            machines: BTreeMap::from([("test".into(), machine.clone())]),
+            guardian: orbit_mcp::settings::SignerConfig::Unsigned,
+            circuit_breaker: Default::default(),
+            max_window_loss: None,
+            max_cycles: None,
+            poll_interval_s: 1,
+            webhook_url: None,
+            supervisor: None,
+        };
+        let wallet = EthereumWallet::from(alloy::signers::local::PrivateKeySigner::random());
+        let mut states = BTreeMap::new();
+        // Contiguous reads that landed (no gap, no overlap) end at `head`.
+        let check = |asks: &[(u64, u64)], start: u64, head: u64| {
+            assert!(
+                asks.iter().all(|(f, t)| t - f < LOG_WINDOW_MAX),
+                "no ask is wider than the window cap: {asks:?}"
+            );
+            let mut next = start + 1;
+            for (from, to) in asks.iter().filter(|(f, t)| t - f < 500) {
+                assert_eq!(*from, next, "{asks:?}");
+                next = to + 1;
+            }
+            assert_eq!(next, head + 1, "{asks:?}");
+        };
+
+        poll_machine(
+            &cfg,
+            dir.path(),
+            "test",
+            &machine,
+            &wallet,
+            scope.guardian,
+            &mut states,
+        )
+        .await
+        .expect("a rate limit is not an unhealthy cycle");
+        let saved = load_checkpoint(dir.path(), &scope).unwrap().unwrap();
+        assert_eq!(
+            saved.cursor_block, 23_000,
+            "the cursor reaches the head in one poll"
+        );
+        let first: Vec<_> = std::mem::take(&mut *asks.lock().unwrap());
+        assert_eq!(
+            first[0],
+            (3001, 3000 + LOG_WINDOW_MAX),
+            "the first ask is one window"
+        );
+        check(&first, 3000, 23_000);
+        let times: Vec<_> = std::mem::take(&mut *at.lock().unwrap());
+        let refused: Vec<_> = first
+            .iter()
+            .zip(times.windows(2))
+            .filter(|((f, t), _)| t - f >= 500)
+            .map(|(_, w)| w[1] - w[0])
+            .collect();
+        assert!(!refused.is_empty(), "{first:?}");
+        assert!(
+            refused.iter().all(|gap| *gap >= RATE_LIMIT_RETRY_DELAY),
+            "a narrower ask after a bare rate limit waits first: {refused:?}"
+        );
+
+        // The next poll starts one step wider than what was answered, not at
+        // the full span, and again reaches the head.
+        head.store(26_000, Ordering::SeqCst);
+        poll_machine(
+            &cfg,
+            dir.path(),
+            "test",
+            &machine,
+            &wallet,
+            scope.guardian,
+            &mut states,
+        )
+        .await
+        .expect("a rate limit is not an unhealthy cycle");
+        let saved = load_checkpoint(dir.path(), &scope).unwrap().unwrap();
+        assert_eq!(saved.cursor_block, 26_000);
+        let second: Vec<_> = std::mem::take(&mut *asks.lock().unwrap());
+        assert_eq!(second[0], (23_001, 24_000), "starts from the learned range");
+        check(&second, 23_000, 26_000);
+        server.abort();
+    }
+
+    #[test]
+    fn the_scan_window_is_bounded_and_grows_one_step_per_poll() {
+        use orbit_mcp::watchdog_runtime::{LOG_CHUNK_FLOOR, LOG_WINDOW_MAX, scan_window};
+        assert_eq!(scan_window(None, 4_000_000), LOG_WINDOW_MAX);
+        assert_eq!(scan_window(None, 7), 7);
+        assert_eq!(scan_window(Some(500), 4_000_000), 1000);
+        assert_eq!(scan_window(Some(LOG_WINDOW_MAX), 4_000_000), LOG_WINDOW_MAX);
+        assert_eq!(scan_window(Some(1), 4_000_000), LOG_CHUNK_FLOOR);
+        assert_eq!(scan_window(Some(500), 0), 0);
+    }
+
     /// A provider that rate-limits a log read and says how long to wait is
     /// waited for, and the same range is asked again: never halved (it is not
     /// a range limit). A wait longer than the poll interval is not taken inside
@@ -4688,7 +4920,7 @@ mod checkpoint_tests {
             original.acct_ccy = Address::ZERO;
             original.observations.clear();
             original.position_values.clear();
-            original.cursor_block = 3000;
+            original.cursor_block = 7000; // within one read window of the head
             save_checkpoint(dir.path(), &scope, &original).unwrap();
             let machine = MachineEntry {
                 chain: "mainnet".into(),
@@ -4744,7 +4976,7 @@ mod checkpoint_tests {
             );
             let e = first.expect_err("stopped short of the head");
             assert!(e.to_string().contains("asked"), "{e}");
-            assert_eq!(asks.lock().unwrap().clone(), vec![(3001, 8000)]);
+            assert_eq!(asks.lock().unwrap().clone(), vec![(7001, 8000)]);
             if retried {
                 // After the time asked for, the same range is asked again,
                 // never halved, until it is answered.
@@ -4756,15 +4988,15 @@ mod checkpoint_tests {
                 assert_eq!(saved.cursor_block, 8000, "{error}");
                 assert_eq!(
                     asks.lock().unwrap().clone(),
-                    vec![(3001, 8000); 3],
+                    vec![(7001, 8000); 3],
                     "same range, never halved: {error}"
                 );
             } else {
                 // Before the time asked for: no log read at all.
                 let _ = poll!();
                 let saved = load_checkpoint(dir.path(), &scope).unwrap().unwrap();
-                assert_eq!(saved.cursor_block, 3000);
-                assert_eq!(asks.lock().unwrap().clone(), vec![(3001, 8000)]);
+                assert_eq!(saved.cursor_block, 7000);
+                assert_eq!(asks.lock().unwrap().clone(), vec![(7001, 8000)]);
             }
             server.abort();
         }
@@ -6840,6 +7072,9 @@ mod manage_measurement_tests {
         /// The Safe sends an NFT the call declares as its position token
         /// (an LP-position NFT).
         DeclaredNft,
+        /// A matured redeem-queue claim: the Safe's claim ticket (an NFT of
+        /// the paying contract) is burned and that contract pays the Safe.
+        RedeemClaim,
         /// The deposit pays in [`PRICED`], which the call does not declare:
         /// a flow that must be priced.
         PaysPriced,
@@ -6894,6 +7129,8 @@ mod manage_measurement_tests {
         out_token: Address,
         /// The Safe also sends an NFT out.
         nft_out: bool,
+        /// The NFT out is a ticket of the paying contract, burned.
+        nft_burn: bool,
         /// The token the shares are.
         share_token: Address,
     }
@@ -7149,12 +7386,17 @@ mod manage_measurement_tests {
                     }));
                 }
                 if a.nft_out {
+                    let (nft, to) = if a.nft_burn {
+                        (pool, Address::ZERO)
+                    } else {
+                        (NFT, pool)
+                    };
                     logs.push(json!({
-                        "address": format!("{:#x}", NFT),
+                        "address": format!("{:#x}", nft),
                         "topics": [
                             format!("{:#x}", IERC20::Transfer::SIGNATURE_HASH),
                             topic(s.safe),
-                            topic(pool),
+                            topic(to),
                             word(U256::from(9)),
                         ],
                         "data": "0x",
@@ -7534,7 +7776,11 @@ mod manage_measurement_tests {
                     Vault::ZeroPriced => ZERO_PRICED,
                     _ => ccy,
                 },
-                nft_out: matches!(s.vault, Vault::NftOut | Vault::DeclaredNft),
+                nft_out: matches!(
+                    s.vault,
+                    Vault::NftOut | Vault::DeclaredNft | Vault::RedeemClaim
+                ),
+                nft_burn: s.vault == Vault::RedeemClaim,
                 share_token: if s.vault == Vault::PricedShares {
                     PRICED
                 } else {
@@ -7550,6 +7796,7 @@ mod manage_measurement_tests {
                         | Vault::NftOut
                         | Vault::ZeroPriced
                         | Vault::DeclaredNft
+                        | Vault::RedeemClaim
                         | Vault::Debt
                 ) {
                     0
@@ -7665,6 +7912,7 @@ mod manage_measurement_tests {
                 pause_attempt: None,
                 pending_measures: Vec::new(),
                 scan_not_before_ms: None,
+                scan_span: None,
                 priced_late: Vec::new(),
                 no_history: false,
                 rpc_endpoints: Vec::new(),
@@ -9198,6 +9446,27 @@ mod manage_measurement_tests {
         }
     }
 
+    /// orbit-mcp#201: matured redeem-queue claims burn the Safe's claim ticket
+    /// and the queue pays the Safe. The ticket is valued by that payout, so
+    /// three claims in a row are measured, none at a loss, none unvalued, and
+    /// the breaker does not trip. A ticket sent elsewhere still fails closed
+    /// (above).
+    #[tokio::test]
+    async fn matured_redeem_queue_claims_are_valued_by_their_payout() {
+        let claim = Step {
+            vault: Vault::RedeemClaim,
+            ..step(0, -SIZE, 0)
+        };
+        let h = harness(&[claim, claim, claim], true, None).await;
+        let (result, saved) = h.poll().await;
+        result.expect("valued");
+        assert_eq!(saved.observations.len(), 3);
+        for o in &saved.observations {
+            assert_ne!(o.kind, "unvalued");
+            assert_eq!(o.realized_loss_raw, U256::ZERO);
+        }
+    }
+
     /// An NFT out of the Safe is left out only when the executed call declares
     /// it as its position (an LP-position NFT), and only on the exact path;
     /// otherwise the action is not valued.
@@ -9819,6 +10088,7 @@ mod manage_measurement_tests {
                 pause_attempt: None,
                 pending_measures: Vec::new(),
                 scan_not_before_ms: None,
+                scan_span: None,
                 priced_late: Vec::new(),
                 no_history: false,
                 rpc_endpoints: Vec::new(),

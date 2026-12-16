@@ -322,7 +322,7 @@ fn generation_reads_the_prediction_and_never_delivers_an_unverified_creation() {
     assert!(read < plan);
     // The refusal's code comes from the plan, which names this one for a
     // module refusal (and `bridge_lanes_unverified` for unverified lanes).
-    assert!(SRC.contains("plan.refusal_code()"));
+    assert!(SRC.contains("plan.refusal_data()"));
     assert!(include_str!("setup_batch.rs").contains("\"module_not_as_predicted\""));
     assert!(SRC.contains("\"module_creation_unverified\""));
     // Composition never reads a creating prediction (tools::tests guard

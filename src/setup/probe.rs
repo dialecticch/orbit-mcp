@@ -130,7 +130,7 @@ fn root_mismatch(
             ),
             Fix {
                 owner: Fixer::HostAgent,
-                action: "call finalize_root_update for this Safe. Do not rotate the root: the owner already approved this update".into(),
+                action: super::FINALIZE_PENDING_ACTION.into(),
                 params,
                 where_: "host agent".into(),
             },

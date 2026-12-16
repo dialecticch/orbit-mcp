@@ -5138,6 +5138,8 @@ impl ServerHandler for Service {
         info.instructions = Some(if cfg!(feature = "write") {
             "MCP server for the makinaX operator surface (read-write build). \
              Onboarding is linear: get_onboarding_status.next is the only next. \
+             When get_onboarding_status carries protection_note, tell the user that line in plain words first \
+             and offer protection_restart as the one step to start protection again. \
              Use onboarding_access and ask_first.choices before record_onboarding_surface; \
              ask once and always allow wizard or chat, including on a VM. If a remote link cannot open, continue in chat with saved progress; do not ask for environment proof. Chat never \
              starts owner-serve or the owner portal. Follow the selected network's \

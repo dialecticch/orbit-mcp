@@ -1586,7 +1586,7 @@ impl Service {
         if let Some(refusal) = &plan.module_refusal {
             return Err(McpError::invalid_params(
                 refusal.clone(),
-                Some(serde_json::json!({"code": plan.refusal_code()})),
+                Some(plan.refusal_data()),
             ));
         }
         // On an OrbitProvider Safe, enableModule only for the module this same batch creates.
@@ -3399,6 +3399,17 @@ impl Service {
                 crate::guardian_move::read_status(&settings, &self.providers(), &machine).await
         {
             body["guardian_move"] = guardian_move;
+        }
+        // A watchdog that ran here and stopped (for example after this computer restarted) is said at
+        // the session's first read, with its one step to start it again.
+        if let Some(note) = self.protection_stopped_note() {
+            body["protection_note"] = serde_json::json!(note);
+            if let Some(machine) = body["safe"].as_str().map(str::to_string) {
+                body["protection_restart"] = serde_json::json!({
+                    "tool": "prepare_watchdog",
+                    "args": {"safe": machine},
+                });
+            }
         }
         })
         .await;

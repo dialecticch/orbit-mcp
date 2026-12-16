@@ -167,7 +167,7 @@ fn a_hip3_market_and_its_mark_come_from_meta_and_asset_ctxs() {
 fn a_hip3_position_comes_from_clearinghouse_state_in_lots() {
     let state = json!({"assetPositions":[
         {"type":"oneWay","position":{"coin":"xyz:NVDA","szi":"-1.25","leverage":{"type":"cross","value":5}}},
-        {"type":"oneWay","position":{"coin":"xyz:TSLA","szi":"0.5","leverage":{"type":"isolated","value":3}}}
+        {"type":"oneWay","position":{"coin":"xyz:TSLA","szi":"0.5","leverage":{"type":"isolated","value":3,"rawUsd":"-80.5"}}}
     ]});
     let p = dex_position(&state, "xyz:NVDA", 3).unwrap();
     assert_eq!((p.szi, p.leverage, p.isIsolated), (-1250, 5, false));
@@ -180,6 +180,58 @@ fn a_hip3_position_comes_from_clearinghouse_state_in_lots() {
     assert!(dex_position(&state, "xyz:NVDA", 1).is_err());
     assert!(dex_position(&json!({}), "xyz:NVDA", 3).is_err());
     assert_eq!(size_lots("2", 2).unwrap(), 200);
+}
+
+#[test]
+fn an_isolated_hip3_position_carries_its_posted_margin() {
+    let state = |coin: &str, szi: &str, leverage: Value| {
+        json!({"assetPositions":[
+            {"type":"oneWay","position":{"coin":coin,"szi":szi,"leverage":leverage}}
+        ]})
+    };
+    // A long pays for its size, so rawUsd is negative: posted margin minus
+    // the notional bought.
+    let long = state(
+        "xyz:TSLA",
+        "0.5",
+        json!({"type":"isolated","value":3,"rawUsd":"-80.5"}),
+    );
+    let p = dex_position(&long, "xyz:TSLA", 3).unwrap();
+    assert_eq!((p.szi, p.isIsolated), (500, true));
+    assert_eq!(p.isolatedRawUsd, -80_500_000);
+    // A short receives its notional, so rawUsd is positive.
+    let short = state(
+        "xyz:NVDA",
+        "-1.25",
+        json!({"type":"isolated","value":5,"rawUsd":"262.123456"}),
+    );
+    let p = dex_position(&short, "xyz:NVDA", 3).unwrap();
+    assert_eq!((p.szi, p.isIsolated), (-1250, true));
+    assert_eq!(p.isolatedRawUsd, 262_123_456);
+    // Isolated without rawUsd, or with a malformed one, refuses rather
+    // than counting zero margin.
+    for leverage in [
+        json!({"type":"isolated","value":5}),
+        json!({"type":"isolated","value":5,"rawUsd":12}),
+        json!({"type":"isolated","value":5,"rawUsd":"1.2345678"}),
+        json!({"type":"isolated","value":5,"rawUsd":"abc"}),
+    ] {
+        let err = dex_position(&state("xyz:NVDA", "-1.25", leverage), "xyz:NVDA", 3);
+        assert!(err.is_err());
+    }
+    // Cross ignores rawUsd.
+    let cross = state(
+        "xyz:NVDA",
+        "-1.25",
+        json!({"type":"cross","value":5,"rawUsd":"262.1"}),
+    );
+    assert_eq!(
+        dex_position(&cross, "xyz:NVDA", 3).unwrap().isolatedRawUsd,
+        0
+    );
+    assert_eq!(usd_raw("-0.000001").unwrap(), -1);
+    assert_eq!(usd_raw("7").unwrap(), 7_000_000);
+    assert!(usd_raw("-").is_err() && usd_raw("").is_err() && usd_raw("1.").is_ok());
 }
 
 fn amounts(value: i64, used: u64, ntl: u64) -> crate::reads::hypercore_margin::MarginAmounts {
@@ -219,9 +271,13 @@ fn combine_sums_every_dex_and_keeps_each_row() {
         others_exposure(&[negative]).unwrap_err().gap,
         Gap::NegativeValue
     );
+    // #158: an isolated position is counted with the same value and margin, not refused.
     let mut iso = other;
     iso.isolated = true;
-    assert_eq!(others_exposure(&[iso]).unwrap_err().gap, Gap::Isolated);
+    assert_eq!(
+        others_exposure(&[iso]).unwrap(),
+        (U256::from(1_000u64), U256::from(75u64))
+    );
 }
 
 /// One stub Info endpoint answering per `type` and `dex`, recording each body.

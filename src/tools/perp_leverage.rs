@@ -17,8 +17,9 @@ pub(crate) enum LeverageCap {
     /// or a global one with neither a perp nor a group limit).
     NotLimited,
     /// The global mandate's binding limit (`perp_leverage_source`): its raw
-    /// value and how to name it.
-    Limited { raw: String, named: &'static str },
+    /// value. A perp limit and a group limit read the same to the owner:
+    /// "your leverage limit".
+    Limited { raw: String },
 }
 
 const HEAD: &str = "These markets don't set any leverage.";
@@ -36,22 +37,19 @@ fn shown(v: &str) -> &str {
 pub(crate) fn leverage_sentence(cap: &LeverageCap) -> String {
     match cap {
         LeverageCap::Unreadable => format!(
-            "{HEAD} Your mandate's leverage limit couldn't be read here, so check it before you approve."
+            "{HEAD} Your leverage limit couldn't be read here, so check it before you approve."
         ),
         LeverageCap::NoMandate => format!(
-            "{HEAD} Your agent can't trade until you approve a mandate, and only a mandate can limit leverage."
+            "{HEAD} Your agent can't trade until you approve your limits; that is also where your leverage limit is set."
         ),
         LeverageCap::NotLimited => {
-            format!(
-                "{HEAD} Your mandate sets no leverage limit, so leverage is not limited right now."
-            )
+            format!("{HEAD} You have no leverage limit set, so leverage is not limited right now.")
         }
         LeverageCap::Limited { raw, .. } if is_no_perps(raw) => {
-            format!("{HEAD} Your mandate allows no perpetual positions.")
+            format!("{HEAD} Your leverage limit allows no perpetual positions.")
         }
-        LeverageCap::Limited { raw, named } => format!(
-            "{HEAD} The only limit is {}: up to {}× the equity of your trading account.",
-            named.trim_end_matches(','),
+        LeverageCap::Limited { raw } => format!(
+            "{HEAD} Your only limit is your leverage limit: up to {}× your trading account's value.",
             shown(raw)
         ),
     }
@@ -87,9 +85,8 @@ impl Service {
             let mandates = self.pipeline().mandates;
             if let Some(g) = mandates.active_global() {
                 return match crate::policy::global_eval::perp_leverage_source(&g) {
-                    Some((raw, named)) => LeverageCap::Limited {
+                    Some((raw, _)) => LeverageCap::Limited {
                         raw: raw.to_string(),
-                        named,
                     },
                     None => LeverageCap::NotLimited,
                 };
@@ -179,29 +176,23 @@ pub(crate) fn pinned_names(
 mod tests {
     use super::*;
 
-    /// Every case says plainly whether leverage is limited, and the limit comes
-    /// from `perp_leverage_source`'s own naming.
+    /// Every case says plainly whether leverage is limited; a perp limit and a
+    /// group limit are both "your leverage limit".
     #[test]
     fn the_leverage_sentence_never_claims_a_limit_that_does_not_exist() {
-        let limited = |raw: &str, named| LeverageCap::Limited {
-            raw: raw.into(),
-            named,
-        };
+        let limited = |raw: &str| LeverageCap::Limited { raw: raw.into() };
         assert_eq!(
-            leverage_sentence(&limited("3.00", "your perp leverage limit")),
-            "These markets don't set any leverage. The only limit is your perp leverage limit: up to 3× the equity of your trading account."
+            leverage_sentence(&limited("3.00")),
+            "These markets don't set any leverage. Your only limit is your leverage limit: up to 3× your trading account's value."
         );
         assert_eq!(
-            leverage_sentence(&limited(
-                "2.5",
-                "your group leverage limit, which also covers perps,"
-            )),
-            "These markets don't set any leverage. The only limit is your group leverage limit, which also covers perps: up to 2.5× the equity of your trading account."
+            leverage_sentence(&limited("2.5")),
+            "These markets don't set any leverage. Your only limit is your leverage limit: up to 2.5× your trading account's value."
         );
         #[cfg(feature = "write")]
         assert_eq!(
-            leverage_sentence(&limited("no perps", "your perp leverage limit")),
-            "These markets don't set any leverage. Your mandate allows no perpetual positions."
+            leverage_sentence(&limited("no perps")),
+            "These markets don't set any leverage. Your leverage limit allows no perpetual positions."
         );
         assert!(
             leverage_sentence(&LeverageCap::NotLimited)
@@ -209,7 +200,7 @@ mod tests {
         );
         assert!(
             leverage_sentence(&LeverageCap::NoMandate)
-                .contains("can't trade until you approve a mandate")
+                .contains("can't trade until you approve your limits")
         );
         assert!(leverage_sentence(&LeverageCap::Unreadable).contains("couldn't be read here"));
         for cap in [

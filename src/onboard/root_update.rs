@@ -49,7 +49,7 @@ pub enum Mandate {
 /// signs it in the same sitting; the text names only the calls that work
 /// from `mandate`.
 /// `queue`: the update reaches the owner through their Safe app queue
-/// (see [`update_goes_to_queue`]); otherwise this Safe takes it as a file.
+/// (see [`update_goes_to_queue`]); otherwise, on a chain without one, as a file.
 pub fn compose_next(
     installing: bool,
     requires_mandate: bool,
@@ -86,7 +86,7 @@ pub fn compose_next(
          relay that link as given. tx_builder_json is a fallback only: hand it over only if \
          that answer offers the file (export_allowed)."
     } else {
-        "Hand the owner THIS batch: this Safe takes its changes as a file, so attach \
+        "Hand the owner THIS batch: this chain has no Safe app queue, so attach \
          tx_builder_json for them to import in the Safe app."
     };
     format!(
@@ -98,10 +98,12 @@ pub fn compose_next(
 }
 
 /// Whether compose_root's permission update goes to the owner's Safe app queue:
-/// the chain has a Safe transaction service and the setup plan does not hand
-/// owner changes over as a file.
-pub fn update_goes_to_queue(chain_has_tx_service: bool, owner_export: bool) -> bool {
-    chain_has_tx_service && !owner_export
+/// whenever the chain has a Safe transaction service. A Safe whose first setup
+/// went out as a file still gets later updates through propose_reviewed_batch:
+/// the one-time /sign# approval link the first time, the queue after that, the
+/// file only as that answer's fallback (#150).
+pub fn update_goes_to_queue(chain_has_tx_service: bool) -> bool {
+    chain_has_tx_service
 }
 
 /// `compose_root.mandate_note` for a permission update (not a first setup).
@@ -692,12 +694,12 @@ mod tests {
 
     /// A permission update on a chain with a Safe queue goes the way other owner steps go:
     /// propose_reviewed_batch (queue, or the one-time /sign# approval link), the file only
-    /// as that answer's fallback. A Safe that takes its changes as a file keeps the file.
+    /// as that answer's fallback, also when the first setup went out as a file (#150).
+    /// Only a chain without a Safe queue gets the file.
     #[test]
     fn a_permission_update_goes_to_the_queue_not_the_file() {
-        assert!(update_goes_to_queue(true, false));
-        assert!(!update_goes_to_queue(true, true));
-        assert!(!update_goes_to_queue(false, false));
+        assert!(update_goes_to_queue(true));
+        assert!(!update_goes_to_queue(false));
         for (requires, mandate) in [
             (false, Mandate::Missing),
             (true, Mandate::Proposed),

@@ -107,15 +107,12 @@ fn removing_the_cap_shows_a_consequence_line() {
     );
 }
 
-/// An isolated position anywhere on the account refuses the mode; the rule reads the
-/// account-wide flag, so a non-ordered isolated market refuses exactly like the ordered one.
+/// An isolated position anywhere on the account is measured, not refused for its mode
+/// (#158): the margin summary counts it. An isolation read that fails still refuses.
 #[test]
-fn isolated_anywhere_refuses_mode_and_unverifiable_isolation_refuses_unverifiable() {
+fn isolated_anywhere_is_measured_and_unverifiable_isolation_refuses_unverifiable() {
     let m = parse_global(&v6_with("max_perp_leverage = \"3.00\"\n")).unwrap();
-    assert_eq!(
-        perp_leverage(&m, &facts(ok_facts(true))).unwrap().rule,
-        format!("{PERP_RULE}.mode_unsupported")
-    );
+    assert!(perp_leverage(&m, &facts(ok_facts(true))).is_none());
     assert!(perp_leverage(&m, &facts(ok_facts(false))).is_none());
     let d = perp_leverage(
         &m,

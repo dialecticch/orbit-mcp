@@ -16,9 +16,13 @@
 //! - A read answered "too many requests" waits for `Retry-After`, or an exponential backoff with
 //!   jitter, and asks again, at most [`MAX_RETRIES`] times within [`RETRY_BUDGET`]; past that the
 //!   original error is returned unchanged.
-//! - A request that can change chain state (any `*send*` method, and anything outside the read-only
-//!   `eth_`/`net_`/`web3_` families) is paced but never asked again: a 429 does not prove it was not
-//!   accepted, and the caller's own uncertain-send handling decides what happens next.
+//! - A read that fails in a way that passes on its own (the request timed out, the connection could
+//!   not be made or was reset, or the endpoint answered HTTP 5xx; see [`is_transient`]) is asked
+//!   again exactly once, after [`TRANSIENT_RETRY_DELAY`]. The second answer is returned as it is.
+//! - A request that can change chain state or sign (any `*send*`, `*sign*` or `*submit*` method,
+//!   and anything outside the read-only `eth_`/`net_`/`web3_` families) is paced but never asked
+//!   again: a 429 or a failed answer does not prove it was not accepted, and the caller's own
+//!   uncertain-send handling decides what happens next.
 //! - Endpoint URLs carry keys. They are bucket keys in memory only, and are never logged except
 //!   through [`crate::redact::url`].
 
@@ -399,13 +403,60 @@ pub fn is_rate_limit_error(method: &str, code: i64, message: &str, has_data: boo
     RATE_LIMIT_PHRASES.iter().any(|p| message.contains(p))
 }
 
-/// Whether every request in `req` may be asked again: read-only families, nothing that sends.
+/// Whether every request in `req` may be asked again: read-only families, nothing that sends,
+/// signs or submits.
 pub fn retryable(req: &RequestPacket) -> bool {
     req.method_names().all(|m| {
         let lower = m.to_ascii_lowercase();
         (lower.starts_with("eth_") || lower.starts_with("net_") || lower.starts_with("web3_"))
-            && !lower.contains("send")
+            && !["send", "sign", "submit"].iter().any(|w| lower.contains(w))
     })
+}
+
+/// How long a read waits before its one further try after a transient failure.
+pub const TRANSIENT_RETRY_DELAY: Duration = if cfg!(test) {
+    Duration::from_millis(5)
+} else {
+    Duration::from_millis(500)
+};
+
+/// Whether a failed answer is one that usually passes when asked again: the endpoint answered
+/// HTTP 5xx, or the request timed out, could not connect, or lost its connection. An answer the
+/// endpoint gave (a JSON-RPC error, a revert, 4xx) never is.
+pub fn is_transient(res: &TransportResult<ResponsePacket>) -> bool {
+    match res {
+        Ok(_) => false,
+        Err(alloy::transports::RpcError::Transport(TransportErrorKind::HttpError(h))) => {
+            (500..=599).contains(&h.status)
+        }
+        Err(alloy::transports::RpcError::Transport(TransportErrorKind::Custom(inner))) => {
+            let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(inner.as_ref());
+            while let Some(e) = cause {
+                if let Some(r) = e.downcast_ref::<alloy::transports::http::reqwest::Error>()
+                    && (r.is_timeout() || r.is_connect())
+                {
+                    return true;
+                }
+                if let Some(io) = e.downcast_ref::<std::io::Error>() {
+                    use std::io::ErrorKind::*;
+                    if matches!(
+                        io.kind(),
+                        TimedOut
+                            | ConnectionReset
+                            | ConnectionAborted
+                            | ConnectionRefused
+                            | BrokenPipe
+                            | UnexpectedEof
+                    ) {
+                        return true;
+                    }
+                }
+                cause = e.source();
+            }
+            false
+        }
+        Err(_) => false,
+    }
 }
 
 /// Whether an answer says "too many requests".
@@ -513,8 +564,8 @@ const PRIORITY: Policy = Policy {
 };
 
 /// Sends `req` through `attempt` at the pace of `buckets` (when `policy` paces), and asks again
-/// after a "too many requests" while that is safe and within the budget. The last answer is
-/// returned unchanged.
+/// after a "too many requests" while that is safe and within the budget, or once after a transient
+/// failure ([`is_transient`]) when that is safe. The last answer is returned unchanged.
 async fn paced<F, Fut>(
     buckets: &[Arc<Bucket>],
     policy: Policy,
@@ -529,6 +580,7 @@ where
     let may_retry = retryable(&req);
     let mut tries = 0u32;
     let mut waited = Duration::ZERO;
+    let mut transient_retried = false;
     loop {
         if policy.pace {
             for b in buckets {
@@ -537,6 +589,14 @@ where
         }
         let (res, retry_after) = attempt(req.clone()).await;
         if !says_rate_limited(&req, &res) {
+            if may_retry && !transient_retried && is_transient(&res) {
+                transient_retried = true;
+                tracing::debug!(
+                    "an RPC read failed in a way that usually passes; asking once more"
+                );
+                tokio::time::sleep(TRANSIENT_RETRY_DELAY.min(policy.max_wait)).await;
+                continue;
+            }
             for b in buckets {
                 b.on_answered();
             }

@@ -465,12 +465,14 @@ async fn a_perp_increase_carries_the_pinned_account_or_why_it_could_not() {
                         } else if to.ends_with("0806") || to.ends_with("0807") {
                             1_000_000u64.abi_encode()
                         } else if to.ends_with("0813") {
+                            // Mode 7: the same position on isolated margin with $60 posted
+                            // to it (rawUsd = $60 - $100 entry).
                             Position {
                                 szi: 100,
                                 entryNtl: 100_000_000,
-                                isolatedRawUsd: 0,
+                                isolatedRawUsd: if mode == 7 { -40_000_000 } else { 0 },
                                 leverage: 5,
-                                isIsolated: false,
+                                isIsolated: mode == 7,
                             }
                             .abi_encode()
                         } else if to.ends_with("080f") {
@@ -515,7 +517,7 @@ async fn a_perp_increase_carries_the_pinned_account_or_why_it_could_not() {
                     "clearinghouseState" => (
                         axum::http::StatusCode::OK,
                         Json(
-                            json!({"assetPositions":[{"position":{"coin":"BTC","leverage":{"type":"cross","value":5}}}]}),
+                            json!({"assetPositions":[{"position":{"coin":"BTC","leverage":{"type":if mode == 7 {"isolated"} else {"cross"},"value":5}}}]}),
                         ),
                     ),
                     "perpDexs" if mode == 2 => {
@@ -668,6 +670,13 @@ async fn a_perp_increase_carries_the_pinned_account_or_why_it_could_not() {
         let why = exposure(false).await.unwrap().unwrap_err();
         assert_eq!(why.gap, gap, "mode {m}: {why:?}");
     }
+    // #158 F1: the same order on an isolated position with $60 posted to it. Its margin is what is
+    // posted plus what the order adds ($60 + $20), not the $40 its leverage implies; the account
+    // margin is the summary's, unchanged.
+    mode.store(7, Ordering::SeqCst);
+    let isolated = exposure(false).await.unwrap().unwrap();
+    assert_eq!(isolated.position_margin_after, U256::from(80_000_000u64));
+    assert_eq!(isolated.account_margin_after, U256::from(40_000_000u64));
 
     server.abort();
 }
@@ -812,7 +821,7 @@ async fn another_governed_hyperevm_safe_is_counted_toward_concentration() {
     )
     .unwrap();
     let usdc = |v: u64| U256::from(v) * U256::from(1_000_000u64);
-    let facts = super::super::GatheredFacts {
+    let facts_with = |isolated: bool| super::super::GatheredFacts {
         facts_unconfirmed: None,
         breaker_cooldown_s: None,
         core_order_direction: Some(crate::policy::engine::Direction::Increase),
@@ -822,7 +831,7 @@ async fn another_governed_hyperevm_safe_is_counted_toward_concentration() {
             gross_after: usdc(100),
             equity: 100_000_000,
             block: 100,
-            isolated: false,
+            isolated,
             isolation_requested_at: 0,
             per_dex: vec![],
         })),
@@ -851,6 +860,7 @@ async fn another_governed_hyperevm_safe_is_counted_toward_concentration() {
         acct_ccy: USDC,
         matrix: None,
     };
+    let facts = facts_with(false);
     let gate = || super::super::global_gate(&ctx, "demo", &cfg, &g1, &facts, true, true);
 
     // Total: $100 + $100 on chain, $100 + $300 on Hyperliquid = $600. The
@@ -887,10 +897,34 @@ async fn another_governed_hyperevm_safe_is_counted_toward_concentration() {
             .contains("protocol")
     );
 
+    // #158: the other Safe holds its position on isolated margin. It is counted like a cross
+    // position, not refused for its mode, and its $290 of margin still takes the protocol over
+    // the 50% limit.
+    mode.store(3, Ordering::SeqCst);
+    let (denial, rules, _) = gate().await;
+    let denial = denial.expect("an isolated position on the other Safe still counts");
+    assert!(denial.rule.contains("protocol"), "{denial:?}");
+    assert!(
+        !rules
+            .iter()
+            .any(|r| r.contains("core_exposure.unverifiable"))
+    );
+    // The acting Safe on isolated margin too: the same refusal, by the same limit.
+    let isolated_here = facts_with(true);
+    let (denial, rules, _) =
+        super::super::global_gate(&ctx, "demo", &cfg, &g1, &isolated_here, true, true).await;
+    let denial = denial.expect("isolated on both Safes still counts");
+    assert!(denial.rule.contains("protocol"), "{denial:?}");
+    assert!(!rules.iter().any(|r| r.contains("unverifiable")));
+    // And with nothing posted on the other Safe, the isolated acting Safe is within the limit.
+    mode.store(1, Ordering::SeqCst);
+    let (denial, _, _) =
+        super::super::global_gate(&ctx, "demo", &cfg, &g1, &isolated_here, true, true).await;
+    assert!(denial.is_none(), "isolated within the limits: {denial:?}");
+
     for (m, gap) in [
         (8, Gap::Unreadable),
         (2, Gap::Unreadable),
-        (3, Gap::Isolated),
         (4, Gap::OtherDex),
         (5, Gap::NegativeValue),
         (6, Gap::Unreadable),

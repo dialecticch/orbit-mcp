@@ -86,6 +86,8 @@ export interface GuardianFundingPlan {
  operatorBalanceBaseUnits:string|null;operatorReserveBaseUnits:string;estimatedFeeBaseUnits:string;
  conversion?:{asset:string;amount:string}|null;
  operatorFunding?:{address:string;shortfallBaseUnits:string};
+ /** Unix seconds after which Orbit no longer sends this plan; a re-read gives the current one. */
+ expires_at?:number;
 }
 export interface SetupProtectionTransport {
  plan:(context:SetupContext)=>Promise<GuardianFundingPlan>;

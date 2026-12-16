@@ -127,9 +127,10 @@ fn none_disallows_perp_increases_and_only_those() {
     );
 }
 
-/// 4. Refusals before any ratio: unverifiable (missing or errored), isolated, equity ≤ 0.
+/// 4. Refusals before any ratio: unverifiable (missing or errored), equity ≤ 0.
+/// An isolated position is not one of them: it is judged by the ratio (#158).
 #[test]
-fn unverifiable_isolated_and_nonpositive_equity_refuse_before_any_ratio() {
+fn unverifiable_and_nonpositive_equity_refuse_before_any_ratio_isolated_is_measured() {
     let m = mandate("max_perp_leverage = \"3.00\"\n");
     let d = perp_leverage(&m, &facts(true, true, None)).unwrap();
     assert_eq!(d.rule, format!("{PERP_RULE}.unverifiable"));
@@ -145,8 +146,9 @@ fn unverifiable_isolated_and_nonpositive_equity_refuse_before_any_ratio() {
     assert_eq!(d.rule, format!("{PERP_RULE}.unverifiable"));
     // The measured reason goes to the log, never to the user.
     assert!(!d.explanation.contains("disagree by block"));
-    let d = perp_leverage(&m, &facts(true, true, Some(Ok(perp(1, 100, true))))).unwrap();
-    assert_eq!(d.rule, format!("{PERP_RULE}.mode_unsupported"));
+    assert!(perp_leverage(&m, &facts(true, true, Some(Ok(perp(1, 100, true))))).is_none());
+    let d = perp_leverage(&m, &facts(true, true, Some(Ok(perp(301, 100, true))))).unwrap();
+    assert_eq!(d.rule, PERP_RULE);
     for equity in [0i128, -1, i128::MIN / 1_000_000] {
         let d = perp_leverage(&m, &facts(true, true, Some(Ok(perp(1, equity, false))))).unwrap();
         assert_eq!(
