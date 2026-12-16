@@ -280,6 +280,7 @@ impl Service {
                     fresh: false,
                     tokens: None,
                     saved_only: false,
+                    detail: Some(true),
                 },
                 super::read_tools::PORTFOLIO_CALL_DEADLINE,
             )
