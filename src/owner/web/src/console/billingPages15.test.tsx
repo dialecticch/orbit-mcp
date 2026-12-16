@@ -5,7 +5,7 @@ import {act,create,type ReactTestRenderer} from 'react-test-renderer';
 import {describe,expect,it,vi} from 'vitest';
 import type {BillingRead,TimelineEntry} from '../api';
 import type {Plans} from '../contracts/v015';
-import {BASE_USDC,BillingView,ChangePlanView,baseUsdc,paymentLines,renewalOffWords,usdcShortfall,type ChangePlanViewProps} from './BillingPage';
+import {BASE_USDC,BillingView,ChangePlanView,baseUsdc,lastCollectionWords,paymentLines,renewalOffWords,usdcShortfall,type ChangePlanViewProps} from './BillingPage';
 
 const text=(html:string)=>html.replace(/<[^>]+>/g,' ').replace(/&#x27;/g,"'").replace(/\s+/g,' ');
 const billing:BillingRead={plan:'Pro',state:'current',state_words:'Paid',next_payment_due:'2026-11-26T00:00:00Z',
@@ -237,5 +237,36 @@ describe('renewal off says when the plan ends',()=>{
  it('with renewal on, the current plan says when the next payment is due',()=>{
   const t=text(renderToStaticMarkup(<ChangePlanView {...props({plans:{available:false}})}/>));
   expect(t).toContain('Paid · next payment due 26 November 2026');
+ });
+});
+
+describe('Last renewal payment (last_collection)',()=>{
+ const view=(lc:BillingRead['last_collection'])=>renderToStaticMarkup(<BillingView billing={{...billing,last_collection:lc}} plans={null} payments={{lines:[],failed:false,onRetry:()=>{}}} onChangePlan={()=>{}} onRenew={()=>{}} onRenewal={()=>{}}/>);
+ it('a short balance shows the balance, the amount and that nothing was taken',()=>{
+  const t=text(view({at:'2026-12-15T08:00:00Z',outcome:'balance_insufficient',amount:'9.00',balance:'4.10'}));
+  expect(t).toContain('Last payment');
+  expect(t).toContain('4.10 USDC');
+  expect(t).toContain('9.00 USDC payment');
+  expect(t).toContain('Nothing was taken.');
+ });
+ it('a failed or refused payment never says nothing was taken',()=>{
+  for(const outcome of ['failed','refused','something_new']){
+   const w=lastCollectionWords({at:null,outcome,amount:'9.00',balance:null});
+   expect(w).not.toBeNull();
+   expect(w).not.toContain('Nothing was taken');
+  }
+  expect(lastCollectionWords({outcome:'refused'})).toContain('refused');
+  expect(lastCollectionWords({outcome:'not_due'})).toContain('wasn’t due yet');
+ });
+ it('values from Orbit render as text, and a non-string date shows no date',()=>{
+  const html=view({at:{x:1},outcome:'balance_insufficient',amount:'<b>9</b>',balance:'<img src=x>'});
+  expect(html).not.toContain('<b>9</b>');
+  expect(html).not.toContain('<img');
+  expect(html).toContain('&lt;b&gt;9&lt;/b&gt;');
+  expect(lastCollectionWords({at:42,outcome:'not_due'})).toBe('Not taken: it wasn’t due yet. Nothing was taken.');
+ });
+ it('no row without a last collection',()=>{
+  expect(view(null)).not.toContain('data-cell="last-collection"');
+  expect(view(undefined)).not.toContain('data-cell="last-collection"');
  });
 });

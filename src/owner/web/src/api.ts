@@ -765,6 +765,8 @@ export interface BillingRead {
   country?: string | null;
   /** False when this Orbit has no billing service, so payment rows offer no receipt or invoice. */
   receipts?: boolean;
+  /** The last renewal payment the curator did not take, as data; the page owns the words and shows them as text. */
+  last_collection?: { at?: unknown; outcome: string; amount?: string | null; balance?: string | null } | null;
 }
 /** The plan layout for one Safe (upgrade only; a smaller plan isn't available yet). */
 export interface LayerAdd { package_id: string; name: string; curator: string; min_tier: string; installed?: boolean }
