@@ -48,6 +48,26 @@ pub struct NeedItem {
     pub open_safe: Option<String>,
     /// Orbit's own record, for "details". Never the primary text.
     pub technical: Value,
+    /// Whether the owner's signature came back from a paired browser
+    /// (`signature` items only). Orbit Dev fills it; absent means unknown, and
+    /// the page then says nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_return: Option<SignReturn>,
+}
+
+/// Where a signature sent to a paired browser stands.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SignReturn {
+    /// `sent` (waiting in the paired browser) or `received` (back in Orbit).
+    pub state: SignReturnState,
+    pub at_unix: i64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SignReturnState {
+    Sent,
+    Received,
 }
 
 /// What the review builder needs to know about the world.
@@ -329,6 +349,7 @@ pub fn review_item(c: &PendingConfirmation, chain: &str, look: &dyn Lookup) -> N
         .or_else(|| summary["action"].as_str())
         .and_then(|n| look.protocol(&c.machine, n));
     NeedItem {
+        sign_return: None,
         id: format!("review:{}", c.id),
         kind: "review",
         title,
@@ -360,6 +381,7 @@ pub fn review_item(c: &PendingConfirmation, chain: &str, look: &dyn Lookup) -> N
 /// New limits waiting for the owner's signature.
 pub fn proposal_item(p: &MandateProposal) -> NeedItem {
     NeedItem {
+        sign_return: None,
         id: format!("proposal:{}", p.id),
         kind: "signature",
         title: "Approve your agent’s new limits".into(),
@@ -385,6 +407,7 @@ pub fn breaker_item(
     reason: &str,
 ) -> NeedItem {
     NeedItem {
+        sign_return: None,
         id: format!("breaker:{machine}"),
         kind: "notice",
         title: "Your loss limit paused new positions".into(),
@@ -495,6 +518,7 @@ pub fn hyperliquid_items(
             |rows: &[crate::hl_monitor::Foreign]| json!({"safe": safe, "orders_and_fills": rows});
         if !w.foreign.is_empty() {
             out.push(NeedItem {
+                sign_return: None,
                 id: format!("{HL_ORDERS_PREFIX}{safe:#x}"),
                 kind: "notice",
                 title: words::ALERT_TITLE.into(),
@@ -512,6 +536,7 @@ pub fn hyperliquid_items(
         }
         if !w.noticed.is_empty() {
             out.push(NeedItem {
+                sign_return: None,
                 id: format!("{HL_NOTICE_PREFIX}{safe:#x}"),
                 kind: "notice",
                 title: words::ALERT_TITLE.into(),

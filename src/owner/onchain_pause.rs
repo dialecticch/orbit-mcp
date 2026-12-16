@@ -182,6 +182,7 @@ pub fn need_item(w: &WaitingBatch) -> super::needs_you::NeedItem {
     let network = network_name(&w.chain);
     let pausing = w.function == "pause";
     super::needs_you::NeedItem {
+        sign_return: None,
         id: format!("onchain:{}", w.safe),
         kind: "signature",
         title: if pausing {

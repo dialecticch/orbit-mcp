@@ -140,6 +140,7 @@ fn payments_and_account_changes_come_from_events_and_chain_actions_do_not_repeat
 #[test]
 fn reviews_lead_as_waiting_for_you_with_their_review_id() {
     let need = super::super::needs_you::NeedItem {
+        sign_return: None,
         id: "review:pc_1".into(),
         kind: "review",
         title: "Swap 300 USDC for NVDAc".into(),
@@ -477,6 +478,7 @@ fn payments_and_permission_changes_from_events_carry_their_kind() {
 #[test]
 fn a_review_is_kinded_by_its_action_and_protocol() {
     let need = |technical: Value| super::super::needs_you::NeedItem {
+        sign_return: None,
         id: "review:pc_2".into(),
         kind: "review",
         title: "t".into(),

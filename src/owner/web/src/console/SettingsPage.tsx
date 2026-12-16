@@ -1,7 +1,7 @@
 // Settings: one page of topics; each row is one line with its state and opens in place.
 // Rows hold today's panels where there is no new form yet; a closed row reads nothing beyond its line.
 import {useEffect,useMemo,useState,type ReactNode} from 'react';
-import {getOrbitVersion,getRpcSettings,getSafeServiceSettings,getSafeSettings,getWatchdogSettings,type RpcSettingsOverview,type SafeServiceSettings,type SafeSettings} from '../api';
+import {getOrbitVersion,getPortalPairings,getRpcSettings,getSafeServiceSettings,getSafeSettings,getWatchdogSettings,type RpcSettingsOverview,type SafeServiceSettings,type SafeSettings} from '../api';
 import {NetworkIcon} from '../blocks/tokenIcons';
 import {chainName} from './ChainIcon';
 import {ConfirmWallets} from './ConfirmWallets';
@@ -18,6 +18,7 @@ import {humanQuantity} from './portfolioModel';
 import {formatUnits} from 'viem';
 import {ProtectionOffCard} from './ProtectionTopUp';
 import {openSetupStep,protectionOpensSetup} from './setupDone';
+import {PairedBrowsers} from './PairedBrowsers';
 import {RpcEditor} from './SettingsPanel';
 import {serviceKeyStatus} from './SafeServiceKeyPanel';
 import {StopForGoodTopic} from './StopForGood';
@@ -90,7 +91,7 @@ export function SettingsPage({item,scope,safes,scopes,panelFor,actions,note,onAd
  const statuses=useSetupStatuses([...shown]);
  const protection=useProtection(shown,protectionRead);
  const wallets=useWalletSettings(shown,tick);
- const rpc=useOne<RpcSettingsOverview>(getRpcSettings,tick),key=useOne<SafeServiceSettings>(getSafeServiceSettings,tick),version=useOne(getOrbitVersion,0);
+ const rpc=useOne<RpcSettingsOverview>(getRpcSettings,tick),key=useOne<SafeServiceSettings>(getSafeServiceSettings,tick),version=useOne(getOrbitVersion,0),paired=useOne(getPortalPairings,tick);
  const status=(sc:SafeScope)=>statuses.value?.[shown.indexOf(sc)]??null;
  const name=(sc:SafeScope)=>net(sc.chain);
  const settingsOf=(sc:SafeScope)=>{const v=wallets[sc.safe];return v&&v!=='failed'?v:null;};
@@ -186,6 +187,7 @@ export function SettingsPage({item,scope,safes,scopes,panelFor,actions,note,onAd
    {rpc.failed&&!rpc.value?<Row {...rowProps('c-unread')} label="Networks" value="Couldn’t check" mark="todo"><Do><button type="button" className="v-btn" onClick={()=>setTick(t=>t+1)}>Try again</button></Do></Row>
     :netRows&&(netRows.length>1?<RowGroup id="g-conn" startOpen={item==='endpoints'} label="Networks" value={down.length?down.map(r=>`${net(r.chain)} is not reachable right now`).join('. '):'All connected'} needsYou={down.length>0}>{netRows}</RowGroup>:netRows)}
    <Row {...rowProps('safekey')} label="Safe app key" value={key.value?(key.value.source==='environment'?serviceKeyStatus(key.value):key.value.configured?'Added':'None'):undefined}>{legacy(panelFor('api-key'))}</Row>
+   <PairedBrowsers pairings={paired.value?.pairings??null} failed={paired.failed} rowProps={rowProps} onChanged={()=>setTick(t=>t+1)}/>
    {/* Prices and swaps are rules each wallet keeps; they live on the Rules page. */}
    <LinkRow id="prices" label="Prices and swaps" sub="Where your wallet reads prices and makes swaps." onClick={onRules}/>
   </Topic>

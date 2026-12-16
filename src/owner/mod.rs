@@ -37,6 +37,8 @@ pub mod pending_changes;
 pub mod permission_review;
 #[cfg(feature = "write")]
 pub mod plain_words;
+pub mod portal_pairings;
+mod portal_pairings_route;
 #[cfg(feature = "write")]
 mod portal_routes;
 pub(crate) mod proposal_records;
@@ -64,7 +66,7 @@ use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Json},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 
 use crate::{
@@ -219,7 +221,7 @@ fn host_is_ours(headers: &HeaderMap, cfg: &GuardConfig) -> bool {
 /// 2. an `Origin`, when sent, is that same origin, and `Sec-Fetch-Site`, when
 ///    sent, is same-origin or none (defeats cross-site requests), except a
 ///    top-level navigation to a page;
-/// 3. a POST carries `Content-Type: application/json` (a cross-site form
+/// 3. a POST or DELETE carries `Content-Type: application/json` (a cross-site form
 ///    cannot, and no CORS preflight is ever granted).
 pub(crate) fn guard_request(
     exposure: Exposure,
@@ -251,7 +253,7 @@ pub(crate) fn guard_request(
             return Err((StatusCode::FORBIDDEN, ELSEWHERE));
         }
     }
-    if method == axum::http::Method::POST {
+    if method == axum::http::Method::POST || method == axum::http::Method::DELETE {
         let json = headers
             .get(axum::http::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
@@ -5832,6 +5834,9 @@ pub const ROUTES: &[(&str, &str, Exposure)] = &[
     ("GET", stop_for_good_route::ROUTE, Exposure::TokenGated),
     #[cfg(feature = "write")]
     ("POST", stop_for_good_route::ROUTE, Exposure::TokenGated),
+    // Browsers paired through the remote portal (relay protocol §4.1a): list, end one.
+    ("GET", portal_pairings_route::ROUTE, Exposure::TokenGated),
+    ("DELETE", portal_pairings_route::ROUTE, Exposure::TokenGated),
     // DIA-3418: the question for one owner-signed request (nothing changes).
     ("POST", owner_signed::BEGIN_ROUTE, Exposure::TokenGated),
 ];
@@ -6117,6 +6122,17 @@ fn mount(r: Router<AppState>, method: &str, path: &str) -> Router<AppState> {
             path,
             post(stop_for_good_route::stop_post)
                 .layer(axum::extract::DefaultBodyLimit::max(256))
+                .layer(axum::middleware::from_fn(console_no_store)),
+        ),
+        ("GET", portal_pairings_route::ROUTE) => r.route(
+            path,
+            get(portal_pairings_route::pairings_get)
+                .layer(axum::middleware::from_fn(console_no_store)),
+        ),
+        ("DELETE", portal_pairings_route::ROUTE) => r.route(
+            path,
+            delete(portal_pairings_route::pairings_delete)
+                .layer(axum::extract::DefaultBodyLimit::max(512))
                 .layer(axum::middleware::from_fn(console_no_store)),
         ),
         ("POST", owner_signed::BEGIN_ROUTE) => r.route(
@@ -7348,6 +7364,37 @@ mod owner_session_tests {
         for bad in ["localhost:8437", "box.other.ts.net:8437"] {
             assert!(!ok_tail(bad), "{bad}");
         }
+    }
+
+    /// A DELETE (ending a paired browser) needs JSON like a POST: a cross-site
+    /// fetch without it is refused before the handler runs.
+    #[test]
+    fn a_delete_without_json_is_refused() {
+        let local = GuardConfig {
+            hosts: guard_hosts(false, "127.0.0.1".parse().unwrap(), None),
+        };
+        let delete = axum::http::Method::DELETE;
+        let host = ("host", "localhost:8437");
+        let check = |h: &[(&'static str, &str)]| {
+            guard_request(
+                Exposure::TokenGated,
+                &delete,
+                "/api/owner/portal-pairings",
+                &headers(h),
+                &local,
+            )
+            .map_err(|e| e.0.as_u16())
+        };
+        assert_eq!(check(&[host]), Err(415));
+        assert_eq!(check(&[host, ("content-type", "text/plain")]), Err(415));
+        assert_eq!(
+            check(&[host, ("content-type", "application/x-www-form-urlencoded")]),
+            Err(415)
+        );
+        assert_eq!(
+            check(&[host, ("content-type", "application/json; charset=utf-8")]),
+            Ok(())
+        );
     }
 
     /// The browser signals, one by one.

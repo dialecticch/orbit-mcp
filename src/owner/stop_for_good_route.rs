@@ -115,6 +115,7 @@ fn forget(state: &Path, safe: &str) -> std::io::Result<()> {
 pub fn need_item(w: &WaitingStop) -> super::needs_you::NeedItem {
     let network = super::onchain_pause::network_name(&w.chain);
     super::needs_you::NeedItem {
+        sign_return: None,
         id: format!("stop-for-good:{}", w.safe),
         kind: "signature",
         title: format!("Approve stopping Orbit for good on {network}"),

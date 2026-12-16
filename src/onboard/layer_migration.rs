@@ -82,6 +82,7 @@ pub fn notice(
         )
     };
     Some(NeedItem {
+        sign_return: None,
         id: format!("layout:{machine}"),
         kind: "notice",
         title: "Your plan has a new layout".into(),

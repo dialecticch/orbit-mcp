@@ -19,6 +19,7 @@ fn item(
     since: i64,
 ) -> NeedItem {
     NeedItem {
+        sign_return: None,
         id,
         kind: "notice",
         title,
@@ -470,6 +471,7 @@ pub fn readiness(wallets: &[serde_json::Value], now: i64) -> Option<NeedItem> {
     let (w, it, words) = best?;
     let chain = it["chain"].as_str().or_else(|| w["chain"].as_str());
     Some(NeedItem {
+        sign_return: None,
         id: "readiness".to_string(),
         kind: "notice",
         title: words.to_string(),

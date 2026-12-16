@@ -470,6 +470,7 @@ pub fn needs_item(c: &PendingCheckout, now: i64) -> NeedItem {
         technical["review_id"] = json!(id);
     }
     NeedItem {
+        sign_return: None,
         id: format!("checkout_pending:{}", c.safe),
         kind: "notice",
         title: "Finish approving your changes".into(),

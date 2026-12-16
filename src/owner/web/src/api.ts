@@ -808,6 +808,8 @@ export interface NeedItem {
   open_safe?: string | null;
   /** Orbit's own record, shown only behind "details". */
   technical?: unknown;
+  /** Whether a signature request reached the owner's paired browser; absent when not known. */
+  sign_return?: { state: "sent" | "received"; at_unix: number } | null;
 }
 export type ActivityKind = "swap" | "bridge" | "perp" | "position" | "payment" | "wallet_change" | "other";
 export type ActivityCategory2 = "done" | "waiting" | "stopped" | "failed" | "progress" | "payment" | "info";
@@ -851,6 +853,19 @@ export const getHome = () => api<HomeSummary>("/api/owner/home");
 export const getNeedsYou = () => api<{ items: NeedItem[] }>("/api/owner/needs-you");
 export const getTimeline = (days = 7, before?: number) =>
   api<TimelinePage>(`/api/owner/activity?days=${days}${before ? `&before=${before}` : ""}`);
+/** A browser the owner paired for signing (`src/owner/portal_pairings_route.rs`). */
+export interface PortalPairing {
+  id: string;
+  owner: string;
+  created_unix: number;
+  expires_unix: number;
+  last_used_unix?: number | null;
+  expired: boolean;
+}
+export const getPortalPairings = () => api<{ pairings: PortalPairing[] }>("/api/owner/portal-pairings");
+/** End one pairing: that browser can no longer receive signature requests. */
+export const endPortalPairing = (id: string) =>
+  api<{ ended: boolean }>("/api/owner/portal-pairings", { method: "DELETE", body: JSON.stringify({ id }) });
 /** Clear a failed attempt that can no longer run. */
 export const clearOperation = (id: string) =>
   api<{ cleared: boolean }>("/api/owner/activity/dismiss", { method: "POST", body: JSON.stringify({ id }) });

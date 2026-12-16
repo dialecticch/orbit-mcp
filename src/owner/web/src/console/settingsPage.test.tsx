@@ -1,8 +1,8 @@
 import {act,create,type ReactTestRenderer} from 'react-test-renderer';
 import {afterEach,beforeEach,expect,it,vi} from 'vitest';
 import {SettingsPage} from './SettingsPage';
-import {consoleCall,getStopForGood,getOrbitVersion,getRpcSettings,getSafeServiceSettings,getSafeSettings,getWatchdogSettings} from '../api';
-vi.mock('../api',async orig=>({...await orig<typeof import('../api')>(),consoleCall:vi.fn(),getSafeSettings:vi.fn(),getRpcSettings:vi.fn(),getSafeServiceSettings:vi.fn(),getOrbitVersion:vi.fn(),getWatchdogSettings:vi.fn(),getStopForGood:vi.fn()}));
+import {consoleCall,endPortalPairing,getStopForGood,getOrbitVersion,getPortalPairings,getRpcSettings,getSafeServiceSettings,getSafeSettings,getWatchdogSettings} from '../api';
+vi.mock('../api',async orig=>({...await orig<typeof import('../api')>(),consoleCall:vi.fn(),getSafeSettings:vi.fn(),getRpcSettings:vi.fn(),getSafeServiceSettings:vi.fn(),getOrbitVersion:vi.fn(),getWatchdogSettings:vi.fn(),getStopForGood:vi.fn(),getPortalPairings:vi.fn(),endPortalPairing:vi.fn()}));
 // Settings in the approved layout: topics, one line per row, opened in place; each row says its state while closed.
 const A='0x'+'1'.repeat(40),B='0x'+'2'.repeat(40),K=['0x'+'a'.repeat(40),'0x'+'b'.repeat(40),'0x'+'c'.repeat(40)],G='0x'+'d'.repeat(40);
 const base={safe:'base-safe',chain:'base',chainId:8453,address:A},hyper={safe:'hyper-safe',chain:'hyperevm',chainId:999,address:B};
@@ -17,6 +17,7 @@ beforeEach(()=>{
  vi.mocked(getSafeServiceSettings).mockResolvedValue({configured:true,source:'managed',editable:true,revision:'r',origin:null,verification:'not_checked'});
  vi.mocked(getOrbitVersion).mockResolvedValue({version:'0.1.17'} as never);
  vi.mocked(getStopForGood).mockResolvedValue({networks:[{safe:'base-safe',network:'base',network_name:'Base',state:'nothing_to_remove',sentence:'Nothing to remove.'}]});
+ vi.mocked(getPortalPairings).mockResolvedValue({pairings:[]});
  vi.mocked(getWatchdogSettings).mockRejectedValue(new Error('down'));
  vi.mocked(consoleCall).mockImplementation(async(tool:string,args:unknown)=>tool==='get_onboarding_status'?done((args as {safe:string}).safe) as never:new Promise(()=>{}) as never);
 });
@@ -87,4 +88,21 @@ it('About Orbit: version on the row, Get help inside',async()=>{
 });
 it('no technical words',async()=>{
  await show();const m=text().replace(/"[a-zA-Z-]+":/g,'').match(/[^"]{0,40}(owner|guardian|endpoint|RPC|module)[^"]{0,40}/i);expect(m?.[0]).toBeUndefined();
+});
+it('paired browsers: none says so; each one can be unpaired; a failed read offers Try again',async()=>{
+ await show();
+ expect(text()).toContain('Paired browsers');expect(row('pb-none')).toBeTruthy();
+ const P={id:'p1',owner:K[0],created_unix:1_700_000_000,expires_unix:1_800_000_000,last_used_unix:null,expired:false};
+ vi.mocked(getPortalPairings).mockResolvedValue({pairings:[P,{...P,id:'p2',expired:true}]});
+ vi.mocked(endPortalPairing).mockResolvedValue({ended:true});
+ await show();
+ expect(text()).toContain('2 paired');
+ await press('g-paired');expect(text()).toContain('Expired');await press('pb:p1');expect(text()).toContain('Not used yet.');expect(text()).toContain('ending aaaa');
+ const calls=vi.mocked(getPortalPairings).mock.calls.length;
+ await act(async()=>row('pb:p1').findAllByType('button').find(b=>b.children.join('')==='Unpair this browser')!.props.onClick());
+ await act(async()=>{await Promise.resolve();});
+ expect(endPortalPairing).toHaveBeenCalledWith('p1');expect(vi.mocked(getPortalPairings).mock.calls.length).toBeGreaterThan(calls);
+ vi.mocked(getPortalPairings).mockRejectedValue(new Error('down'));
+ await show();
+ expect(row('pb-unread')).toBeTruthy();
 });

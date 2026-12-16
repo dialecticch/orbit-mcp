@@ -412,3 +412,19 @@ fn a_venue_move_reads_in_the_approved_words_with_its_8_decimal_amount() {
     let lines = review_terms(&extra, "hyperevm", &Venues).unwrap();
     assert!(!lines.iter().any(|l| l.starts_with("Move ")), "{lines:?}");
 }
+
+#[test]
+fn sign_return_is_sent_only_when_known() {
+    let mut item = crate::owner::needs_sources::stuck("base-safe", "base", 1);
+    let plain = serde_json::to_value(&item).unwrap();
+    assert!(plain.get("sign_return").is_none());
+    item.sign_return = Some(SignReturn {
+        state: SignReturnState::Received,
+        at_unix: 42,
+    });
+    let v = serde_json::to_value(&item).unwrap();
+    assert_eq!(
+        v["sign_return"],
+        serde_json::json!({"state": "received", "at_unix": 42})
+    );
+}
