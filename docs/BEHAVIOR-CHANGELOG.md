@@ -10,6 +10,12 @@ RC30 and then resumed at RC36; rc.31 through rc.35 are described in the release
 notes on their own tags, not here. Read an absence as "look at the tag", never
 as "nothing changed".
 
+## 0.1.16 (2026-12-16)
+
+- The stable release. Everything under the 0.1.16-rc.3, rc.2 and rc.1 headings below ships in 0.1.16; read them as one release. The release notes on the v0.1.16 tag describe it for people. Two changes after rc.3:
+- For agents: `install_package` refuses with `code: older_than_installed` (with `installed_version` and `offered_version`) when the catalog offers an older version than the one installed on the Safe, and changes nothing. Pass `allow_older_version: true` only to go back on purpose.
+- For agents: a `positions_changed` refusal on the draft path no longer suggests `accept_changed_existing`, which that path does not take. Its `confirm_with` names `confirm_changed_positions` and the position ids to pass.
+
 ## 0.1.16-rc.3 (2026-12-15)
 
 - Each Safe has its own Hyperliquid key. Hyperliquid keeps a named key on one account only, so two Safes can no longer share one. A key made by an earlier 0.1.16 release candidate keeps working where Hyperliquid lists it.
