@@ -276,7 +276,25 @@ fn installed(ctx: &PipelineCtx, payment: &consent::Reference) -> Result<Installe
     if candidates.next().is_some() {
         return Err("Duplicate subscription package registry entries".into());
     }
-    Ok(package)
+    Ok(with_verified_manifest(
+        package,
+        &ctx.settings.packages.trusted_curators,
+    ))
+}
+
+/// Every later read (the compose pin, positions, the curator re-check) uses
+/// the manifest read from the record's pin-verified signed bytes, not the
+/// typed copy saved at install, which an older Orbit may have written.
+/// Records without verifiable bytes are left as they are: `package_snapshot`
+/// refuses an untrusted one and keeps the saved-copy compare for the rest.
+fn with_verified_manifest(
+    mut package: InstalledPackage,
+    trusted: &std::collections::BTreeMap<String, Address>,
+) -> InstalledPackage {
+    if let crate::packages::registry::InstallTrust::Pinned(m) = package.pinned_trust(trusted) {
+        package.manifest = *m;
+    }
+    package
 }
 fn package_snapshot(
     ctx: &PipelineCtx,
@@ -1335,6 +1353,13 @@ mod tests {
         // With the signed bytes, they decide: identical package, no reinstall.
         f.package.signed_manifest = Some(f.raw_manifest.to_string());
         assert!(plan(&f, observation(&f)).is_ok());
+        // Later reads use the manifest from those bytes, not the saved copy.
+        let trusted = f.ctx.settings.packages.trusted_curators.clone();
+        let verified = with_verified_manifest(f.package.clone(), &trusted);
+        assert_eq!(
+            serde_json::to_value(&verified.manifest).ok(),
+            serde_json::to_value(crate::packages::verify_manifest(&f.raw_manifest).unwrap()).ok()
+        );
         // Stored bytes that no longer verify against the pin are stale.
         let mut tampered = f.raw_manifest.clone();
         tampered["metadata"]["tier"] = serde_json::json!("pro");
@@ -1342,6 +1367,12 @@ mod tests {
         assert_eq!(
             plan(&f, observation(&f)).unwrap_err().to_string(),
             INSTALLED_PACKAGE_STALE
+        );
+        // ...and they never replace the saved copy.
+        let kept = with_verified_manifest(f.package.clone(), &trusted);
+        assert_eq!(
+            serde_json::to_value(&kept.manifest).ok(),
+            serde_json::to_value(&f.package.manifest).ok()
         );
     }
     #[tokio::test]
