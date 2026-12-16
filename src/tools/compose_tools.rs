@@ -2750,11 +2750,7 @@ impl Service {
             });
         if !proof.changed.is_empty() && !accept_changed {
             return Err(McpError::invalid_params(
-                format!(
-                    "BLOCKED: {} KEPT position(s) would CHANGE under the new root — your existing action space is never silently re-derived. {}",
-                    proof.changed.len(),
-                    serde_json::to_string(&proof.changed).unwrap_or_default()
-                ),
+                changed_positions_refusal(&proof.changed, &existing_doc.positions),
                 // Typed, so checkout can show each change and ask.
                 Some(serde_json::json!({
                     "code": "positions_changed",
@@ -3735,6 +3731,96 @@ impl Service {
         #[cfg(feature = "write")]
         self.save_reviewed_setup_artifact(&machine, &response)?;
         Ok(CallToolResult::success(vec![Content::text(response)]))
+    }
+}
+
+/// Plain-words name of a kept position: its description and the package it comes
+/// from, or its id when the caliber has no description for it.
+fn changed_position_name(
+    position_id: &str,
+    positions: &[crate::compose::CaliberPosition],
+) -> String {
+    let package = |p: &crate::compose::CaliberPosition| {
+        p.source
+            .trim()
+            .strip_prefix("package:")
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+    };
+    match positions.iter().find(|p| p.position_id == position_id) {
+        Some(p) if !p.description.trim().is_empty() && package(p).is_some() => {
+            format!(
+                "{} ({})",
+                p.description.trim(),
+                package(p).unwrap_or_default()
+            )
+        }
+        Some(p) if !p.description.trim().is_empty() => p.description.trim().to_string(),
+        _ => position_id.to_string(),
+    }
+}
+
+/// compose_root's refusal when an update would change positions the Safe already has:
+/// names each one in plain words and the exact argument that accepts the change.
+fn changed_positions_refusal(
+    changed: &[(String, String)],
+    positions: &[crate::compose::CaliberPosition],
+) -> String {
+    let names = changed
+        .iter()
+        .map(|(id, _)| changed_position_name(id, positions))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "BLOCKED: This update changes {} position(s) you already have: {names}. Existing positions never change without a deliberate choice. If this is the update you meant to install, call compose_root again with the same arguments plus accept_changed_existing=true; the owner still reviews and signs the update. If not, leave the update out. Details: {}",
+        changed.len(),
+        serde_json::to_string(changed).unwrap_or_default()
+    )
+}
+
+#[cfg(test)]
+mod changed_positions_refusal_tests {
+    use super::*;
+
+    fn position(id: &str, description: &str, source: &str) -> crate::compose::CaliberPosition {
+        crate::compose::CaliberPosition {
+            position_id: id.into(),
+            group_id: String::new(),
+            description: description.into(),
+            instruction_key: String::new(),
+            vars: Default::default(),
+            position_tokens: vec![],
+            tags: vec![],
+            source: source.into(),
+            also_from: vec![],
+        }
+    }
+
+    #[test]
+    fn refusal_names_changed_positions_and_the_argument() {
+        let positions = vec![
+            position(
+                "7",
+                "Supply USDC to the lending market",
+                "package:lending-pkg",
+            ),
+            position("8", "Swap on the DEX", "existing"),
+            position("9", "", ""),
+        ];
+        let changed = vec![
+            ("7".to_string(), "instruction differs".to_string()),
+            ("8".to_string(), "instruction differs".to_string()),
+            ("9".to_string(), "instruction differs".to_string()),
+        ];
+        let msg = changed_positions_refusal(&changed, &positions);
+        assert!(msg.contains("changes 3 position(s) you already have: Supply USDC to the lending market (lending-pkg), Swap on the DEX, 9."), "{msg}");
+        assert!(msg.contains("accept_changed_existing=true"), "{msg}");
+        assert!(
+            msg.contains("the owner still reviews and signs the update"),
+            "{msg}"
+        );
+        assert!(msg.contains("instruction differs"), "{msg}");
     }
 }
 
