@@ -245,8 +245,7 @@ describe('Last renewal payment (last_collection)',()=>{
  it('a short balance shows the balance, the amount and that nothing was taken',()=>{
   const t=text(view({at:'2026-12-15T08:00:00Z',outcome:'balance_insufficient',amount:'9.00',balance:'4.10'}));
   expect(t).toContain('Last payment');
-  expect(t).toContain('4.10 USDC');
-  expect(t).toContain('9.00 USDC payment');
+  expect(t).toContain('Your Pro payment didn’t go through. Your Base wallet holds 4.10 USDC, and Pro costs 9.00 USDC.');
   expect(t).toContain('Nothing was taken.');
  });
  it('a failed or refused payment never says nothing was taken',()=>{
@@ -255,15 +254,15 @@ describe('Last renewal payment (last_collection)',()=>{
    expect(w).not.toBeNull();
    expect(w).not.toContain('Nothing was taken');
   }
-  expect(lastCollectionWords({outcome:'refused'})).toContain('refused');
-  expect(lastCollectionWords({outcome:'not_due'})).toContain('wasn’t due yet');
+  expect(lastCollectionWords({outcome:'refused'})).toBe('Your Pro payment didn’t go through.');
+  expect(lastCollectionWords({outcome:'not_due'})).toBe('Pro payment not taken yet');
+  expect(lastCollectionWords({outcome:'balance_insufficient',amount:null,balance:null})).toBe('Your Base wallet didn’t hold enough USDC, so nothing was taken.');
  });
- it('values from Orbit render as text, and a non-string date shows no date',()=>{
+ it('values from Orbit render as text',()=>{
   const html=view({at:{x:1},outcome:'balance_insufficient',amount:'<b>9</b>',balance:'<img src=x>'});
   expect(html).not.toContain('<b>9</b>');
   expect(html).not.toContain('<img');
   expect(html).toContain('&lt;b&gt;9&lt;/b&gt;');
-  expect(lastCollectionWords({at:42,outcome:'not_due'})).toBe('Not taken: it wasn’t due yet. Nothing was taken.');
  });
  it('no row without a last collection',()=>{
   expect(view(null)).not.toContain('data-cell="last-collection"');

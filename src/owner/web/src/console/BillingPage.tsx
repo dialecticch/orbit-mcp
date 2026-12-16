@@ -29,17 +29,17 @@ import {dueWords} from './homeModel';
 import {ACTIVATING_WORDS,EARLIER_PAYMENT_WORDS,PREPARE_TROUBLE,TRY_MOMENT,priceChangedWords,type PlanApproval} from './planApproval';
 
 /** "12 November 2026", from the server's date. */
-/** Why the last renewal payment wasn't taken. Only a short balance or a payment not yet due says nothing was taken;
- * a failed or refused one never does. Values from Orbit go in as plain text, and only a date string is shown as a date. */
-export function lastCollectionWords(c:BillingRead['last_collection']):string|null {
+/** Why the last renewal payment wasn't taken, in the owner-approved words (TEXTS-0117-LIST row "Your Pro payment didn't go through").
+ * Only a short balance says nothing was taken; refused, failed and unknown outcomes never do. Values from Orbit go in as plain text. */
+export function lastCollectionWords(c:BillingRead['last_collection'],plan='Pro'):string|null {
  if(!c||typeof c.outcome!=='string')return null;
- const day=typeof c.at==='string'?dayWords(c.at):null,on=day?` on ${day}`:'';
  const amount=typeof c.amount==='string'?c.amount:null,balance=typeof c.balance==='string'?c.balance:null;
  switch(c.outcome){
-  case 'balance_insufficient':return `Not taken${on}: your wallet held${balance?` ${balance} USDC`:' too little USDC'}${amount?` for a ${amount} USDC payment`:''}. Nothing was taken.`;
-  case 'not_due':return `Not taken${on}: it wasn’t due yet. Nothing was taken.`;
-  case 'refused':return `Not taken${on}: the payment was refused.`;
-  default:return `The payment${on} didn’t go through.`;
+  case 'balance_insufficient':return amount&&balance
+   ?`Your ${plan} payment didn’t go through. Your Base wallet holds ${balance} USDC, and ${plan} costs ${amount} USDC. Nothing was taken.`
+   :'Your Base wallet didn’t hold enough USDC, so nothing was taken.';
+  case 'not_due':return `${plan} payment not taken yet`;
+  default:return `Your ${plan} payment didn’t go through.`;
  }
 }
 export function dayWords(iso:string|null|undefined):string|null {
@@ -157,7 +157,7 @@ export function BillingView({billing,failed=false,onRetry=()=>{},plans=null,paym
    {perks&&perks.length>0&&<Row id="inc" label="What’s included" open={open==='inc'} onToggle={toggle}><ul className="v-ticks">{perks.map(x=><li key={x}><Icon name="check"/><span>{x}</span></li>)}</ul></Row>}
    {/* One plan, one date, the same label as the chat's status line ("Next payment due …"). */}
    {next&&!ended&&<div className="v-r" data-cell="next"><div className="v-rh plain"><span className="v-rl">Next payment due</span><span className="v-rv">{next}</span></div></div>}
-   {paid&&lastCollectionWords(billing.last_collection)&&<div className="v-r" data-cell="last-collection"><div className="v-rh plain"><span className="v-rl">Last payment</span><span className="v-rv">{lastCollectionWords(billing.last_collection)}</span></div></div>}
+   {paid&&lastCollectionWords(billing.last_collection,billing.plan)&&<div className="v-r" data-cell="last-collection"><div className="v-rh plain"><span className="v-rl">Last payment</span><span className="v-rv">{lastCollectionWords(billing.last_collection,billing.plan)}</span></div></div>}
    {paid&&(payer?<Row id="from" label="Paid from" sub="Your Base wallet, in USDC" open={open==='from'} onToggle={toggle}><p>Send USDC here on Base only.</p><FullAddress value={payer.address} name="Your Base wallet" href={addressUrl(payer.chain,payer.address)}/></Row>
     :<div className="v-r"><div className="v-rh plain"><span className="v-rl">Paid from</span><span className="v-rv">Your Base wallet, in USDC</span></div></div>)}
    {paid&&<div className="v-r" data-auto-renew={billing.auto_renew.on?'on':'off'}><div className="v-rh plain">
