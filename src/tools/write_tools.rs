@@ -8610,7 +8610,7 @@ pub(crate) fn map_exec_error_payload(e: crate::Error) -> McpError {
         crate::Error::ExecutionPaused => Some(serde_json::json!({
             "code": "execution_paused",
             "retry": false,
-            "next": "set_execution_paused with paused false resumes it, once the user agrees. An exit that Orbit can see reduces a position still runs while paused.",
+            "next": "set_execution_paused with paused false resumes it, once the user agrees. An exit still runs while paused when Orbit can see it reduces a position.",
         })),
         // A held subscription lock on the agent's execute path.
         crate::Error::SubscriptionBusy => {

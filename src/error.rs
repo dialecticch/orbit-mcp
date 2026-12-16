@@ -236,9 +236,7 @@ pub enum Error {
     MainnetMandateRequired(String),
 
     #[cfg(feature = "write")]
-    #[error(
-        "Won't go through yet: your agent is paused. Nothing was sent."
-    )]
+    #[error("Won't go through yet: your agent is paused. Nothing was sent.")]
     ExecutionPaused,
 
     #[cfg(feature = "write")]
