@@ -59,7 +59,7 @@ export function PreparePackages({ readiness, registrationUnknown, running, canRu
         {label:"Selected packages", done:readiness.packages_ready},
         {label:"Instructions", done:readiness.composition_available},
       ].map(row => <li key={row.label} data-status={row.done ? "done" : "pending"}>
-        <span className="wz-stage-mark" aria-hidden="true">{row.done ? "✓" : ""}</span>
+        <span className="wz-stage-mark" aria-hidden="true" data-mark={row.done ? "done" : undefined}/>
         <span className="wz-row-label">{row.label}</span>
         <span className="wz-stage-status">{row.done ? "Complete" : registrationUnknown ? "Status unavailable" : waiting ? "Waiting" : "Up next"}</span>
       </li>)}

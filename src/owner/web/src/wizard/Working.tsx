@@ -66,7 +66,7 @@ export function PreparationProgress({ stage, stages: all, running = false, packa
     <div className="wz-progress-bar" data-moving={moving || undefined} role="progressbar" aria-label="Setup progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}><span style={{ width: `${pct}%` }}/></div>
     <ol className="wz-preparation" aria-label="Setup stages">
       {stages.map(st => <li key={st.id} data-row={st.id} data-status={shown(st)} aria-current={st.id === stage.id ? "step" : undefined}>
-        <span className="wz-stage-mark" aria-hidden="true">{st.status.kind === "done" ? "✓" : st.status.kind === "skipped" ? "−" : st.status.kind === "failed" || st.status.kind === "contradicted" ? "!" : st.status.kind === "could_not_observe" && !blocked(st) ? "?" : ""}</span>
+        <span className="wz-stage-mark" aria-hidden="true" data-mark={st.status.kind === "done" || st.status.kind === "skipped" ? st.status.kind : undefined}>{st.status.kind === "done" || st.status.kind === "skipped" ? "" : st.status.kind === "failed" || st.status.kind === "contradicted" ? "!" : st.status.kind === "could_not_observe" && !blocked(st) ? "?" : ""}</span>
         <span className="wz-row-label">{stageTitle(st)}</span>
         <span className="wz-stage-status">{shown(st) === "active" ? "Running…" : status(st)}</span>
       </li>)}
