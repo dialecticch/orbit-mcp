@@ -21,9 +21,15 @@ pub(crate) use crate::writes::simulate::{
 /// The rule a difference refuses with.
 pub(crate) const MISMATCH_RULE: &str = "facts.reference";
 
-/// Shown on a result whose facts were not double-checked: what was not
-/// checked, whether it can still be sent, and what to do for a double-check.
-/// Sending runs the whole check again (`execution_policy`).
+/// What was not double-checked. Alone on a result that is refused or needs
+/// review: there the result's own `next` says what to do.
+pub(crate) const UNCONFIRMED_FACT: &str = "Orbit's own check connections didn't answer, so the \
+     balances and settings behind this result come only from your network connection and \
+     weren't double-checked against a second source.";
+
+/// Shown on a result that is going ahead on facts that were not double-checked:
+/// [`UNCONFIRMED_FACT`], that it can still be sent, and what to do for a
+/// double-check. Sending runs the whole check again (`execution_policy`).
 pub(crate) const UNCONFIRMED_NOTE: &str = "Orbit's own check connections didn't answer, so the \
      balances and settings behind this result come only from your network connection and \
      weren't double-checked against a second source. You can still send it: Orbit checks \
@@ -87,11 +93,18 @@ pub(crate) fn apply(draft: &mut PolicyDraft, unconfirmed: Option<&str>) {
     let Some(why) = unconfirmed else {
         return;
     };
-    draft.facts_unconfirmed = Some(UNCONFIRMED_NOTE.to_string());
+    // "You can still send it" only where the result goes ahead: a refused or
+    // needs-review result's own `next` says what to do.
+    let note = if matches!(draft.verdict, crate::policy::engine::Verdict::Allow) {
+        UNCONFIRMED_NOTE
+    } else {
+        UNCONFIRMED_FACT
+    };
+    draft.facts_unconfirmed = Some(note.to_string());
     draft.rules_evaluated.push(RULE.to_string());
     draft
         .warnings
-        .push(format!("{UNCONFIRMED_NOTE} Why they didn't answer: {why}"));
+        .push(format!("{note} Why they didn't answer: {why}"));
 }
 
 /// The readiness `next` for a refusal by the reference check, if it is one.
