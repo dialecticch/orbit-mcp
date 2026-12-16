@@ -240,6 +240,25 @@ pub(crate) fn deploy_lowered_key(machine: &str) -> String {
     format!("deploy_block_lowered:{machine}")
 }
 
+/// Forget everything read for `machine` from its module: the index
+/// ([`IndexerStore::reset`]) and the deploy block found for it. Used when the
+/// machine moves to a new module, so the next sync finds the new module's
+/// deploy block and reads it from there; the old module's history (and its
+/// start) would otherwise hide roles set on the new module.
+pub(crate) fn forget_module_history(store: &IndexerStore, machine: &str) -> Result<()> {
+    store.reset(Some(machine))?;
+    for key in [
+        deploy_cache_key(machine),
+        deploy_checked_key(machine),
+        deploy_unchecked_key(machine),
+        deploy_raised_key(machine),
+        deploy_lowered_key(machine),
+    ] {
+        store.clear_flag(&key)?;
+    }
+    Ok(())
+}
+
 /// The creation block several sources agreed on for `module`.
 pub fn agreed_deploy_block(store: &IndexerStore, machine: &str, module: Address) -> Option<u64> {
     store
