@@ -42,6 +42,10 @@ pub fn kind_for_topic(topic: B256) -> Option<&'static str> {
         Some("OperatorAdded")
     } else if topic == M::OperatorRemoved::SIGNATURE_HASH {
         Some("OperatorRemoved")
+    } else if topic == M::GuardianAdded::SIGNATURE_HASH {
+        Some("GuardianAdded")
+    } else if topic == M::GuardianRemoved::SIGNATURE_HASH {
+        Some("GuardianRemoved")
     } else if topic == M::SwapperTargetsSet::SIGNATURE_HASH {
         Some("SwapperTargetsSet")
     } else if topic == M::FeedRouteRegistered::SIGNATURE_HASH {
@@ -86,6 +90,12 @@ fn payload_for(log: &Log) -> serde_json::Value {
     }
     if let Ok(ev) = log.log_decode::<M::OperatorRemoved>() {
         return serde_json::json!({ "operator": format!("{:?}", ev.inner.data.operator) });
+    }
+    if let Ok(ev) = log.log_decode::<M::GuardianAdded>() {
+        return serde_json::json!({ "guardian": format!("{:?}", ev.inner.data.guardian) });
+    }
+    if let Ok(ev) = log.log_decode::<M::GuardianRemoved>() {
+        return serde_json::json!({ "guardian": format!("{:?}", ev.inner.data.guardian) });
     }
     if let Ok(ev) = log.log_decode::<M::SwapperTargetsSet>() {
         let d = ev.inner.data;
@@ -1033,6 +1043,14 @@ mod tests {
         assert_eq!(
             kind_for_topic(M::OperatorAdded::SIGNATURE_HASH),
             Some("OperatorAdded")
+        );
+        assert_eq!(
+            kind_for_topic(M::GuardianAdded::SIGNATURE_HASH),
+            Some("GuardianAdded")
+        );
+        assert_eq!(
+            kind_for_topic(M::GuardianRemoved::SIGNATURE_HASH),
+            Some("GuardianRemoved")
         );
         assert_eq!(
             kind_for_topic(M::SwapperTargetsSet::SIGNATURE_HASH),

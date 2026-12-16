@@ -275,6 +275,8 @@ pub const SYNCED_EVENT_KINDS: &[&str] = &[
     "Unsuspended",
     "OperatorAdded",
     "OperatorRemoved",
+    "GuardianAdded",
+    "GuardianRemoved",
     "SwapperTargetsSet",
     "FeedRouteRegistered",
     "FeedRouteCleared",
@@ -1258,6 +1260,43 @@ impl IndexerStore {
             )
             .map_err(|e| Error::Internal(eyre::eyre!("{}", crate::redact::scrub(&format!("insert event: {}", e)))))?;
         Ok(n > 0)
+    }
+
+    /// The module's saved role events for `machine`: operator and guardian added/removed,
+    /// plus the older rows that saved a guardian event as "unknown" (only its topic0,
+    /// listed in `legacy_topics`), oldest first.
+    pub fn role_events(&self, machine: &str, legacy_topics: &[String]) -> Result<Vec<EventRow>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT machine, block, tx_hash, log_index, kind, initiator, payload_json, ts_unix \
+                 FROM events WHERE machine = ?1 AND (kind IN \
+                 ('OperatorAdded','OperatorRemoved','GuardianAdded','GuardianRemoved') \
+                 OR (kind = 'unknown' AND json_extract(payload_json, '$.topic0') IN \
+                 (SELECT value FROM json_each(?2)))) \
+                 ORDER BY block ASC, log_index ASC",
+            )
+            .map_err(|e| {
+                Error::Internal(eyre::eyre!(
+                    "{}",
+                    crate::redact::scrub(&format!("prepare role events: {}", e))
+                ))
+            })?;
+        let topics = serde_json::to_string(legacy_topics).unwrap_or_else(|_| "[]".into());
+        let rows = stmt
+            .query_map(params![machine, topics], event_from_row)
+            .map_err(|e| {
+                Error::Internal(eyre::eyre!(
+                    "{}",
+                    crate::redact::scrub(&format!("query role events: {}", e))
+                ))
+            })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| {
+            Error::Internal(eyre::eyre!(
+                "{}",
+                crate::redact::scrub(&format!("read role events: {}", e))
+            ))
+        })
     }
 
     pub fn events_between(
