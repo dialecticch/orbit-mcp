@@ -21,9 +21,13 @@ pub(crate) use crate::writes::simulate::{
 /// The rule a difference refuses with.
 pub(crate) const MISMATCH_RULE: &str = "facts.reference";
 
-/// Shown on a result whose facts were not double-checked.
-pub(crate) const UNCONFIRMED_NOTE: &str = "Orbit couldn't double-check the network right \
-     now, so this uses what your network connection reports.";
+/// Shown on a result whose facts were not double-checked: what was not
+/// checked, whether it can still be sent, and what to do for a double-check.
+/// Sending runs the whole check again (`execution_policy`).
+pub(crate) const UNCONFIRMED_NOTE: &str = "Orbit's own check connections didn't answer, so the \
+     balances and settings behind this result come only from your network connection and \
+     weren't double-checked against a second source. You can still send it: Orbit checks \
+     everything again when you do. To have it double-checked first, try again in a few minutes.";
 
 /// `next` when the references could not be reached. `in_words` reads it.
 pub(crate) const UNAVAILABLE_NEXT: &str = "Orbit couldn't double-check the network right now, \
@@ -85,9 +89,9 @@ pub(crate) fn apply(draft: &mut PolicyDraft, unconfirmed: Option<&str>) {
     };
     draft.facts_unconfirmed = Some(UNCONFIRMED_NOTE.to_string());
     draft.rules_evaluated.push(RULE.to_string());
-    draft.warnings.push(format!(
-        "{UNCONFIRMED_NOTE} Orbit's own reference connections could not answer: {why}"
-    ));
+    draft
+        .warnings
+        .push(format!("{UNCONFIRMED_NOTE} Why they didn't answer: {why}"));
 }
 
 /// The readiness `next` for a refusal by the reference check, if it is one.

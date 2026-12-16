@@ -60,6 +60,27 @@ fn an_exit_goes_ahead_and_is_marked_unconfirmed() {
     assert_eq!(v["verdict"], "allow");
 }
 
+/// The note says what was not double-checked, that it can still be sent, and
+/// when to try again for a double-check (#78).
+#[test]
+fn the_unconfirmed_note_says_what_to_do_next() {
+    for words in [
+        "weren't double-checked",
+        "You can still send",
+        "checks everything again",
+        "try again in a few minutes",
+    ] {
+        assert!(UNCONFIRMED_NOTE.contains(words), "{words}");
+    }
+    let mut d = draft("increase", Verdict::Allow);
+    apply(&mut d, Some(WHY));
+    assert!(
+        d.warnings
+            .iter()
+            .any(|w| w.starts_with(UNCONFIRMED_NOTE) && w.contains(WHY))
+    );
+}
+
 /// An increase, a neutral action and a swap go ahead too, marked unconfirmed.
 #[test]
 fn every_action_goes_ahead_on_unconfirmed_facts_and_is_marked() {
