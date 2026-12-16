@@ -240,6 +240,8 @@ pub(crate) struct RestingOrder {
     /// `isPositionTpsl`: this order closes the whole position, not a sized
     /// amount.
     pub whole_position: bool,
+    /// The exchange's own `orderType` label (`Stop Market`, `Take Profit Limit`, ...), when given.
+    pub order_type: Option<String>,
     /// Orders grouped under this one (a TP/SL attached to a parent). Each child's own `reduceOnly`
     /// must be exactly `true` (checked in `parse_resting_order`); each child is carried as its own
     /// `Result`.
@@ -273,8 +275,48 @@ pub struct OrderFacts {
     pub is_trigger: bool,
     pub trigger_price: Option<String>,
     pub whole_position: bool,
+    /// Stop-loss or take-profit, for a trigger order only (see [`trigger_kind`]). Not serialized:
+    /// the per-perp stop status carries the outcome.
+    #[serde(skip)]
+    pub trigger_kind: Option<TriggerKind>,
     /// Shown nested under the parent, never flattened into the surface's own row list.
     pub children: Vec<OpenOrder>,
+}
+
+/// Which way a trigger order closes a position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TriggerKind {
+    StopLoss,
+    TakeProfit,
+}
+
+/// A trigger order's kind from its side and the direction it triggers in: a sell that triggers
+/// below (or a buy above) closes at a loss, so it is a stop-loss; the other way round it is a
+/// take-profit. When the exchange's own `orderType` label is given and disagrees, the order is
+/// neither (never counted as a stop).
+pub fn trigger_kind(
+    side: &str,
+    direction: Option<&str>,
+    order_type: Option<&str>,
+) -> Option<TriggerKind> {
+    let by_direction = match (side, direction?) {
+        ("sell", "below") | ("buy", "above") => TriggerKind::StopLoss,
+        ("sell", "above") | ("buy", "below") => TriggerKind::TakeProfit,
+        _ => return None,
+    };
+    let by_label = order_type.and_then(|t| {
+        if t.starts_with("Stop") {
+            Some(TriggerKind::StopLoss)
+        } else if t.starts_with("Take Profit") {
+            Some(TriggerKind::TakeProfit)
+        } else {
+            None
+        }
+    });
+    match by_label {
+        Some(label) if label != by_direction => None,
+        _ => Some(by_direction),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -866,6 +908,10 @@ pub(crate) fn parse_resting_order(row: &Value) -> std::result::Result<RestingOrd
     if whole_position && !reduce_only {
         return Err("order_whole_position_not_reduce_only");
     }
+    let order_type = row["orderType"]
+        .as_str()
+        .filter(|t| !t.is_empty() && t.len() <= 64)
+        .map(str::to_owned);
     let raw_children = row
         .get("children")
         .and_then(Value::as_array)
@@ -886,6 +932,7 @@ pub(crate) fn parse_resting_order(row: &Value) -> std::result::Result<RestingOrd
         reduce_only,
         trigger,
         whole_position,
+        order_type,
         children,
     })
 }
@@ -1059,6 +1106,10 @@ fn render_order(order: &RestingOrder, spot_meta: Option<&Value>) -> OpenOrder {
             is_trigger: order.trigger.is_some(),
             trigger_price: order.trigger.as_ref().map(|t| t.price.clone()),
             whole_position: order.whole_position,
+            trigger_kind: order
+                .trigger
+                .as_ref()
+                .and_then(|t| trigger_kind(side, t.direction, order.order_type.as_deref())),
             children,
         }),
         issue: None,

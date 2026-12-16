@@ -82,6 +82,29 @@ fn served_tools() -> Vec<(String, String, serde_json::Value)> {
         r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
     )
     .expect("send initialized");
+    // A finished setup lists fewer tools; check the whole served set.
+    #[cfg(feature = "write")]
+    {
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"open_tools","arguments":{{"group":"all"}}}}}}"#
+        )
+        .expect("send open_tools");
+        let mut opened = serde_json::Value::Null;
+        for _ in 0..10 {
+            let v = rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("open_tools response");
+            if v["id"] == 3 {
+                opened = v;
+                break;
+            }
+        }
+        assert!(
+            opened.get("error").is_none() && opened["result"]["isError"] != true,
+            "open_tools failed: {opened}"
+        );
+    }
     writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list"}}"#)
         .expect("send tools/list");
     // Take the response whose id is 2. A notification or another frame can

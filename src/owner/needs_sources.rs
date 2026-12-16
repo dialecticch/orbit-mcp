@@ -485,3 +485,48 @@ pub fn readiness(wallets: &[serde_json::Value], now: i64) -> Option<NeedItem> {
         technical: w["readiness"]["items"].clone(),
     })
 }
+
+/// A stop-loss given with a perp order that Orbit didn't place, or that waits on the owner's stop
+/// switch: one item per order, from the local records only.
+#[cfg(feature = "write")]
+pub fn perp_stops_from_state(ctx: &PipelineCtx) -> Vec<NeedItem> {
+    let state = ctx.settings.state_dir();
+    let mut out = vec![];
+    for (machine, cfg) in &ctx.settings.machines {
+        if crate::chain::chain_id_for(&cfg.chain) != Some(999) {
+            continue;
+        }
+        for intent in crate::tools::perp_stops::intents(&state, cfg.safe) {
+            let reason = intent.reason.as_deref().unwrap_or("");
+            let detail = match (intent.state.as_str(), reason) {
+                ("stale", _) => {
+                    "Orbit didn't place the stop-loss given with a perp order: the position was already closed or had turned the other way."
+                }
+                ("refused", "profit_side") => {
+                    "Orbit didn't place the stop-loss given with a perp order: after the fill, its price was on the profit side of your average entry price."
+                }
+                ("refused", "no_usable_price") => {
+                    "Orbit didn't place the stop-loss given with a perp order: it couldn't work out a price Hyperliquid accepts."
+                }
+                ("refused", _) => {
+                    "Orbit didn't place the stop-loss given with a perp order: its record of that order doesn't match what was confirmed."
+                }
+                ("waiting", "stopped") => {
+                    "A stop-loss given with a perp order is waiting: Orbit has stopped using its Hyperliquid key for this Safe."
+                }
+                _ => continue,
+            };
+            let since = i64::try_from(intent.created_at_ms / 1000).unwrap_or(0);
+            out.push(item(
+                format!("perp-stop:{}", intent.intent_id),
+                "A stop-loss given with a perp order isn't in place".into(),
+                detail,
+                Some(crate::kit_chain::canonicalize(&cfg.chain)),
+                "hyperliquid",
+                Some(machine.clone()),
+                since,
+            ));
+        }
+    }
+    out
+}

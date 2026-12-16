@@ -297,6 +297,11 @@ fn resolved<'a>(
 #[test]
 fn the_served_schema_offers_one_identity_shape() {
     let mut server = Server::start();
+    // A finished setup lists fewer tools; check the whole served set.
+    #[cfg(feature = "write")]
+    server
+        .call("open_tools", serde_json::json!({"group": "all"}))
+        .expect("open every tool group");
     let list = server.request("tools/list", serde_json::json!({}));
     let tools = list["result"]["tools"].as_array().expect("tools");
     let mut checked = 0;

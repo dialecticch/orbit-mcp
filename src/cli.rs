@@ -249,6 +249,13 @@ async fn call_tool_for(
             .claim_in_flight_once(crate::single_instance::HolderKind::Cli)
             .await;
         tracing::debug!(?outcome, "one-shot bridge pass");
+        #[cfg(feature = "write")]
+        {
+            let outcome = service
+                .perp_stops_once(crate::single_instance::HolderKind::Cli)
+                .await;
+            tracing::debug!(outcome, "one-shot perp stop pass");
+        }
     }
     // Hold the fork manager outside the task the service is moved into, so the
     // anvil children can be reaped when the call ends: the one-shot exits via

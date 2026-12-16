@@ -4,8 +4,8 @@
 //! Sources: Hyperliquid Docs, Info endpoint and Interacting with HyperCore.
 use super::hypercore_account::{
     AccountIdentity, AccountKind, AccountMode, CoreSnapshot, Freshness, Observation, PerpAccount,
-    Provenance, SpotBalance, Surface, VenueAccount, apply_venue_overlap, parse_account,
-    parse_perps,
+    Provenance, SpotBalance, Surface, TriggerKind, VenueAccount, apply_venue_overlap,
+    parse_account, parse_perps,
 };
 use alloy::primitives::Address;
 use serde::Serialize;
@@ -572,8 +572,8 @@ pub fn known_positions(scopes: &[ManagedCore]) -> (Vec<Value>, &'static str) {
 /// The one plain sentence the portfolio summary and the fleet answer both add,
 /// from the already-read `open_orders` surface on each account: no new read, no
 /// "$", never touches the NAV figures. Counts top-level orders only (a child, such
-/// as an attached TP/SL, is nested under its parent); `is_trigger` is counted as a
-/// "stop" without splitting stop-loss from take-profit.
+/// as an attached TP/SL, is nested under its parent); only a stop-loss trigger is
+/// counted as a "stop", never a take-profit (see `hypercore_account::trigger_kind`).
 ///
 /// A row the shared parser could not read is counted separately and named, never
 /// folded into or hidden by the readable count. `None` only when there is nothing
@@ -588,7 +588,7 @@ pub fn open_orders_line(scopes: &[ManagedCore]) -> Option<String> {
                 match &row.order {
                     Some(order) => {
                         readable += 1;
-                        if order.is_trigger {
+                        if order.trigger_kind == Some(TriggerKind::StopLoss) {
                             stops += 1;
                         }
                     }
@@ -619,6 +619,142 @@ pub fn open_orders_line(scopes: &[ManagedCore]) -> Option<String> {
         line.push_str(&format!(", and {unreadable} Orbit can't read."));
     }
     Some(line)
+}
+
+/// Whether an open perp's stop-losses cover it, from the already-read positions and open orders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopState {
+    /// Reduce-only stop-losses on the same coin, closing side, cover the whole size.
+    Protected,
+    /// They cover part of it.
+    PartlyProtected,
+    /// None on this coin.
+    NoStop,
+    /// The orders (or the position) could not be read now, so Orbit can't say.
+    CantTell,
+}
+
+impl StopState {
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Protected => "Protected",
+            Self::PartlyProtected => "Partly protected",
+            Self::NoStop => "No stop",
+            Self::CantTell => "Can't tell",
+        }
+    }
+}
+
+/// A decimal string at a fixed 36-place scale, for comparing sizes exactly.
+fn scaled(text: &str) -> Option<alloy::primitives::U256> {
+    let (value, places) = super::hypercore_prices::parts(text)?;
+    let up = 36usize.checked_sub(places)?;
+    value.checked_mul(alloy::primitives::U256::from(10u8).pow(alloy::primitives::U256::from(up)))
+}
+
+/// The stop state of one position from one account's open-orders surface. Only top-level, readable,
+/// reduce-only stop-loss triggers on the same coin and the closing side count; a whole-position
+/// order (`isPositionTpsl`, size 0) covers the whole position. A failed or substituted read is
+/// "can't tell", never "no stop" or "protected"; with unreadable rows, only a full cover from the
+/// readable ones is still "protected".
+pub fn stop_state(
+    coin: &str,
+    signed_size: &str,
+    positions_source: &str,
+    orders: &Surface<super::hypercore_account::OpenOrder>,
+) -> StopState {
+    if positions_source != "fresh" || orders.source != "fresh" {
+        return StopState::CantTell;
+    }
+    let (long, magnitude) = match signed_size.strip_prefix('-') {
+        Some(m) => (false, m),
+        None => (true, signed_size),
+    };
+    let Some(size) = scaled(magnitude).filter(|s| !s.is_zero()) else {
+        return StopState::CantTell;
+    };
+    let closing = if long { "sell" } else { "buy" };
+    let mut covered = alloy::primitives::U256::ZERO;
+    let mut whole = false;
+    let mut unreadable = !orders.complete;
+    for row in &orders.rows {
+        let Some(order) = &row.order else {
+            unreadable = true;
+            continue;
+        };
+        let same_market = matches!(
+            &order.market,
+            super::hypercore_account::OrderMarket::Perp { dex: None, name } if name == coin
+        );
+        if !same_market
+            || !order.reduce_only
+            || order.side != closing
+            || order.trigger_kind != Some(TriggerKind::StopLoss)
+        {
+            continue;
+        }
+        if order.whole_position {
+            whole = true;
+            continue;
+        }
+        match scaled(&order.size) {
+            Some(s) => covered = covered.saturating_add(s),
+            None => unreadable = true,
+        }
+    }
+    if whole || covered >= size {
+        StopState::Protected
+    } else if unreadable {
+        StopState::CantTell
+    } else if covered.is_zero() {
+        StopState::NoStop
+    } else {
+        StopState::PartlyProtected
+    }
+}
+
+/// One entry per open perp: its stop state, machine-readable, with the plain label. A perp on a
+/// HIP-3 venue is "can't tell": its orders rest on its own dex, which this read doesn't cover.
+pub fn perp_stops(scopes: &[ManagedCore]) -> Vec<Value> {
+    let mut out = vec![];
+    for scope in scopes {
+        for account in &scope.accounts {
+            let books = std::iter::once((None, &account.native_perps))
+                .chain(account.venues.iter().map(|v| (Some(v), &v.perps)));
+            for (venue, perps) in books {
+                for p in &perps.positions.rows {
+                    if super::hypercore_prices::parts(p.signed_size.trim_start_matches('-'))
+                        .is_none_or(|(v, _)| v.is_zero())
+                    {
+                        continue;
+                    }
+                    let state = if venue.is_some() {
+                        StopState::CantTell
+                    } else {
+                        stop_state(
+                            &p.coin,
+                            &p.signed_size,
+                            perps.positions_source,
+                            &account.open_orders,
+                        )
+                    };
+                    let mut row = json!({
+                        "safe": scope.safe,
+                        "coin": p.coin,
+                        "signed_size": p.signed_size,
+                        "stop": state,
+                        "stop_words": state.words(),
+                    });
+                    if let Some(v) = venue {
+                        row["perp_venue"] = json!(v.venue);
+                    }
+                    out.push(row);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// One open position's margin settings, straight from `clearinghouseState`, for the
@@ -2666,9 +2802,24 @@ mod spec1_tests {
         let mut readable_only = good(now);
         readable_only.open_orders = surface_of(readable_rows.clone());
         assert_eq!(readable_only.open_orders.rows.len(), 2);
+        // The trigger is a sell above the price: a take-profit, never counted as a stop.
         assert_eq!(
             open_orders_line(&[scope(vec![readable_only], vec![])]).as_deref(),
-            Some("2 open orders on Hyperliquid (1 stop).")
+            Some("2 open orders on Hyperliquid.")
+        );
+        let mut readable_rows = readable_rows.as_array().unwrap().clone();
+        readable_rows.push(json!(
+            {"coin": "BTC", "side": "A", "limitPx": "79000.0", "sz": "0.0",
+             "oid": 4, "isTrigger": true, "triggerPx": "79000.0",
+             "triggerCondition": "Price below 79000", "orderType": "Stop Market",
+             "isPositionTpsl": true, "reduceOnly": true, "children": []}
+        ));
+        let readable_rows = json!(readable_rows);
+        let mut with_stop = good(now);
+        with_stop.open_orders = surface_of(readable_rows.clone());
+        assert_eq!(
+            open_orders_line(&[scope(vec![with_stop], vec![])]).as_deref(),
+            Some("3 open orders on Hyperliquid (1 stop).")
         );
 
         // Readable plus unreadable: the unreadable row is counted separately and named.
@@ -2678,13 +2829,13 @@ mod spec1_tests {
         mixed.open_orders = surface_of(json!(rows));
         assert_eq!(
             mixed.open_orders.rows.len(),
-            3,
+            4,
             "{:?}",
             mixed.open_orders.rows
         );
         assert_eq!(
             open_orders_line(&[scope(vec![mixed], vec![])]).as_deref(),
-            Some("2 open orders on Hyperliquid (1 stop), and 1 Orbit can't read.")
+            Some("3 open orders on Hyperliquid (1 stop), and 1 Orbit can't read.")
         );
 
         // Readable, no triggers, plus unreadable: no parenthetical, but the unreadable count appears.
@@ -2715,6 +2866,151 @@ mod spec1_tests {
             open_orders_line(&[scope(vec![all_unreadable_plural], vec![])]).as_deref(),
             Some("2 open orders on Hyperliquid that Orbit can't read.")
         );
+    }
+
+    fn with_orders(now: u64, rows: Value) -> CoreSnapshot {
+        let mut account = good(now);
+        account.open_orders = super::super::hypercore_account::open_orders_surface(
+            &account.account,
+            Some(&observation(&rows, now)),
+            now,
+            60_000,
+            None,
+        );
+        account
+    }
+
+    /// A reduce-only stop on the short ETH position (-1.5): a buy that triggers above.
+    fn eth_stop(oid: u64, size: &str, whole: bool) -> Value {
+        json!({"coin": "ETH", "side": "B", "limitPx": "3300", "sz": size, "oid": oid,
+               "isTrigger": true, "triggerPx": "3300", "triggerCondition": "Price above 3300",
+               "orderType": "Stop Market", "isPositionTpsl": whole, "reduceOnly": true,
+               "children": []})
+    }
+
+    fn eth_state(account: CoreSnapshot) -> Value {
+        let stops = perp_stops(&[scope(vec![account], vec![])]);
+        assert_eq!(stops.len(), 1, "{stops:?}");
+        assert_eq!(stops[0]["coin"], "ETH");
+        stops[0]["stop"].clone()
+    }
+
+    #[test]
+    fn perp_stop_state_has_four_answers() {
+        let now = 1_000_000_000;
+        // A whole-position stop (size 0) covers the whole position.
+        assert_eq!(
+            eth_state(with_orders(now, json!([eth_stop(1, "0.0", true)]))),
+            "protected"
+        );
+        // Sized stops adding up to the position.
+        assert_eq!(
+            eth_state(with_orders(
+                now,
+                json!([eth_stop(1, "1.0", false), eth_stop(2, "0.5", false)])
+            )),
+            "protected"
+        );
+        // A stop smaller than the position.
+        assert_eq!(
+            eth_state(with_orders(now, json!([eth_stop(1, "1.0", false)]))),
+            "partly_protected"
+        );
+        // No orders at all.
+        assert_eq!(eth_state(with_orders(now, json!([]))), "no_stop");
+        // The orders couldn't be read: can't tell, never "no stop".
+        let mut unread = good(now);
+        unread.open_orders = super::super::hypercore_account::open_orders_surface(
+            &unread.account,
+            None,
+            now,
+            60_000,
+            None,
+        );
+        assert_eq!(eth_state(unread), "cant_tell");
+        let stops = perp_stops(&[scope(vec![with_orders(now, json!([]))], vec![])]);
+        assert_eq!(stops[0]["stop_words"], "No stop");
+    }
+
+    #[test]
+    fn a_take_profit_or_an_opening_trigger_is_never_a_stop() {
+        let now = 1_000_000_000;
+        // A buy below on a short is a take-profit, whatever its size.
+        let tp = json!({"coin": "ETH", "side": "B", "limitPx": "2500", "sz": "0.0", "oid": 1,
+            "isTrigger": true, "triggerPx": "2500", "triggerCondition": "Price below 2500",
+            "orderType": "Take Profit Market", "isPositionTpsl": true, "reduceOnly": true,
+            "children": []});
+        assert_eq!(eth_state(with_orders(now, json!([tp]))), "no_stop");
+        // The label and the direction disagree: not counted.
+        let mut odd = eth_stop(1, "0.0", true);
+        odd["orderType"] = json!("Take Profit Market");
+        assert_eq!(eth_state(with_orders(now, json!([odd]))), "no_stop");
+        // Not reduce-only: it could open, so it is not a stop.
+        let mut opening = eth_stop(1, "1.5", false);
+        opening["reduceOnly"] = json!(false);
+        assert_eq!(eth_state(with_orders(now, json!([opening]))), "no_stop");
+        // A stop on another coin does not cover ETH.
+        let mut btc = eth_stop(1, "0.0", true);
+        btc["coin"] = json!("BTC");
+        assert_eq!(eth_state(with_orders(now, json!([btc]))), "no_stop");
+    }
+
+    #[test]
+    fn an_unreadable_row_makes_an_uncovered_perp_cant_tell() {
+        let now = 1_000_000_000;
+        let unreadable = json!({"coin": "@591", "side": "A", "limitPx": "1", "sz": "1",
+            "oid": 3, "isTrigger": false, "children": []});
+        assert_eq!(
+            eth_state(with_orders(now, json!([unreadable.clone()]))),
+            "cant_tell"
+        );
+        assert_eq!(
+            eth_state(with_orders(
+                now,
+                json!([unreadable, eth_stop(1, "0.0", true)])
+            )),
+            "protected"
+        );
+    }
+
+    #[test]
+    fn two_perps_on_different_coins_each_get_their_own_state() {
+        let now = 1_000_000_000;
+        let perps = json!({"time": now - 1000, "marginSummary": {"accountValue": "1.00", "totalNtlPos": "4500"},
+            "withdrawable": "1.00", "assetPositions": [
+            {"type":"oneWay","position":{"coin":"ETH","szi":"-1.5","positionValue":"4500","entryPx":"3000","unrealizedPnl":"0","leverage":{"type":"cross","value":20},"marginUsed":"225","cumFunding":{"allTime":"0"},"returnOnEquity":"0"}},
+            {"type":"oneWay","position":{"coin":"BTC","szi":"0.1","positionValue":"8000","entryPx":"80000","unrealizedPnl":"0","leverage":{"type":"cross","value":20},"marginUsed":"400","cumFunding":{"allTime":"0"},"returnOnEquity":"0"}}]});
+        let mode = json!("default");
+        let spot = spot_body();
+        let mut account = parse_account(
+            AccountIdentity::configured(SAFE, AccountKind::Master).unwrap(),
+            Some(&observation(&mode, now - 1000)),
+            Some(&observation(&spot, now - 1000)),
+            Some(&observation(&perps, now - 1000)),
+            now,
+            60_000,
+        );
+        let btc_stop = json!({"coin": "BTC", "side": "A", "limitPx": "75000", "sz": "0.0",
+            "oid": 9, "isTrigger": true, "triggerPx": "75000",
+            "triggerCondition": "Price below 75000", "orderType": "Stop Market",
+            "isPositionTpsl": true, "reduceOnly": true, "children": []});
+        let rows = json!([btc_stop]);
+        account.open_orders = super::super::hypercore_account::open_orders_surface(
+            &account.account,
+            Some(&observation(&rows, now)),
+            now,
+            60_000,
+            None,
+        );
+        let stops = perp_stops(&[scope(vec![account], vec![])]);
+        let state = |coin: &str| {
+            stops
+                .iter()
+                .find(|s| s["coin"] == coin)
+                .map(|s| s["stop"].clone())
+        };
+        assert_eq!(state("BTC"), Some(json!("protected")));
+        assert_eq!(state("ETH"), Some(json!("no_stop")));
     }
 
     #[test]
