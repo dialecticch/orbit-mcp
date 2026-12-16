@@ -209,9 +209,42 @@ pub(crate) fn size_lots(text: &str, sz_decimals: u8) -> Result<i64> {
     Ok(if negative { -lots } else { lots })
 }
 
+/// A signed USD decimal string (`"-80.5"`) as the precompile's 6-decimal
+/// integer. More than 6 fraction digits, or anything not a plain decimal,
+/// refuses. Pure.
+pub(crate) fn usd_raw(text: &str) -> Result<i64> {
+    let malformed = || bad("Core position isolated margin is malformed");
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (whole, frac) = digits.split_once('.').unwrap_or((digits, ""));
+    let plain = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if whole.is_empty() || !plain(whole) || !plain(frac) || frac.len() > 6 {
+        return Err(malformed());
+    }
+    let scale = 10i64.pow(6 - frac.len() as u32);
+    let value = whole
+        .parse::<i64>()
+        .ok()
+        .and_then(|w| w.checked_mul(1_000_000))
+        .and_then(|w| {
+            let f = if frac.is_empty() {
+                0
+            } else {
+                frac.parse::<i64>().ok()?
+            };
+            w.checked_add(f.checked_mul(scale)?)
+        })
+        .ok_or_else(malformed)?;
+    Ok(if negative { -value } else { value })
+}
+
 /// This market's position from a `clearinghouseState{dex}` answer, in the
 /// default dex's precompile shape. No row is no position. Two rows for one
-/// market, or a malformed row, refuse. Pure.
+/// market, or a malformed row, refuse. An isolated row carries its margin
+/// as `leverage.rawUsd`; without it the row refuses, so isolated margin is
+/// never read as zero. Pure.
 pub(crate) fn dex_position(body: &Value, coin: &str, sz_decimals: u8) -> Result<Position> {
     let rows = body["assetPositions"]
         .as_array()
@@ -243,12 +276,22 @@ pub(crate) fn dex_position(body: &Value, coin: &str, sz_decimals: u8) -> Result<
         .as_u64()
         .and_then(|v| u32::try_from(v).ok())
         .ok_or_else(|| bad("Core position leverage missing"))?;
+    let is_isolated = position_is_isolated(&json!({"position": row}));
+    let isolated_raw_usd = if is_isolated {
+        usd_raw(
+            row["leverage"]["rawUsd"]
+                .as_str()
+                .ok_or_else(|| bad("Core position isolated margin missing"))?,
+        )?
+    } else {
+        0
+    };
     Ok(Position {
         szi,
         entryNtl: 0,
-        isolatedRawUsd: 0,
+        isolatedRawUsd: isolated_raw_usd,
         leverage,
-        isIsolated: position_is_isolated(&json!({"position": row})),
+        isIsolated: is_isolated,
     })
 }
 
