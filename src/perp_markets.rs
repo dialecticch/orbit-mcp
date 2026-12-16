@@ -1085,6 +1085,80 @@ pub fn keep_dex_margin_prototype(
         && names_package
         && p.vars.get("dex").is_some_and(|d| margin_dexes.contains(d))
 }
+/// The HIP-3 dexes the installed package declares markets on that this Safe has
+/// neither active (no dex-margin position yet) nor in a saved list. A compose binds
+/// no market on them until one is saved with `save_perp_markets`.
+pub fn unsaved_dexes(
+    declared: Option<&crate::packages::HyperliquidBlock>,
+    draft: Option<&Draft>,
+    existing: &[CaliberPosition],
+) -> BTreeSet<u32> {
+    let Some(block) = declared else {
+        return BTreeSet::new();
+    };
+    let saved: BTreeSet<u32> = draft
+        .filter(|d| !d.skipped)
+        .map(|d| d.markets.iter().map(|m| m.dex_index).collect())
+        .unwrap_or_default();
+    block
+        .markets
+        .iter()
+        .map(|m| m.dex)
+        .filter(|dex| *dex != 0 && !saved.contains(dex))
+        .filter(|dex| {
+            let dex = dex.to_string();
+            !existing.iter().any(|p| {
+                is_template_source(&p.source)
+                    && p.instruction_key == crate::packages::DEX_MARGIN_KEY
+                    && p.vars.get("dex") == Some(&dex)
+            })
+        })
+        .collect()
+}
+
+/// The exchange's names for `dexes`, in index order. `None` when the list can't be
+/// read in time or one of them isn't listed: the caller then names no venue.
+pub async fn dex_names(dexes: &BTreeSet<u32>) -> Option<Vec<String>> {
+    let client = client().ok()?;
+    let ds = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        info(&client, json!({"type":"perpDexs"})),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    names_of(&ds, dexes)
+}
+
+fn names_of(ds: &Value, dexes: &BTreeSet<u32>) -> Option<Vec<String>> {
+    let ds = ds.as_array().filter(|v| v.len() <= 256)?;
+    dexes
+        .iter()
+        .map(|d| {
+            ds.get(*d as usize)
+                .and_then(|row| row["name"].as_str())
+                .filter(|n| check_dex_name(n).is_ok() && !n.is_empty())
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+/// What compose_root's next step adds when the package offers markets on a venue
+/// with none saved for this Safe.
+pub fn unsaved_dexes_next(names: Option<&[String]>) -> String {
+    match names {
+        Some(names) if !names.is_empty() => {
+            let quoted: Vec<String> = names.iter().map(|n| format!("\"{n}\"")).collect();
+            format!(
+                " This update adds no markets on {}: the package offers them there, but none are saved for this wallet. To add some, find them with search_perp_markets (dex {}), save the complete list with save_perp_markets, then call compose_root again.",
+                names.join(", "),
+                quoted.join(" or ")
+            )
+        }
+        _ => " This update adds no markets on the package's other Hyperliquid venues: none are saved for this wallet. To add some, find them with search_perp_markets (its declared_dexes names the venues), save the complete list with save_perp_markets, then call compose_root again.".to_string(),
+    }
+}
+
 pub fn validate_baseline(d: &Draft, root: B256) -> Result<()> {
     if d.baseline_root != root {
         return Err(bad(
@@ -1692,6 +1766,93 @@ mod tests {
             parse_snapshot("xyz", &json!([null,{"name":"xyz"},{"name":"xyz"}]), &m, &s).is_err()
         );
     }
+    /// compose_root names the venues the package offers markets on but this wallet has
+    /// none saved or active (#74): dex 0 never counts, a saved (not skipped) list or an
+    /// active dex-margin position covers its dex.
+    #[test]
+    fn unsaved_dexes_are_declared_venues_with_nothing_saved_or_active() {
+        let market = |dex: u32, asset: u32| crate::packages::HyperliquidMarket {
+            position: format!("p{dex}-{asset}"),
+            dex,
+            asset,
+            name: "X".into(),
+            sz_decimals: 2,
+            cross: true,
+        };
+        let block = crate::packages::HyperliquidBlock {
+            dexes: vec![],
+            markets: vec![market(0, 1), market(1, 2), market(2, 3), market(3, 4)],
+        };
+        let identity = |dex_index: u32| MarketIdentity {
+            market: MarketRef {
+                environment: "mainnet".into(),
+                dex: "d".into(),
+                asset_id: 0,
+                name: "X".into(),
+            },
+            dex_index,
+            meta_index: 0,
+            sz_decimals: 2,
+            size_scale_factor: 1,
+            collateral_token: 0,
+            collateral_contract: String::new(),
+            margin_mode: "cross".into(),
+        };
+        let mut draft = Draft {
+            chain_id: 999,
+            safe: Address::repeat_byte(1),
+            package_hash: "h".into(),
+            baseline_root: B256::ZERO,
+            markets: vec![identity(1)],
+            metadata_snapshot_digest: String::new(),
+            revision: String::new(),
+            confirmed_revision: None,
+            skipped: false,
+            without_signer: false,
+            declined_at_nonce: None,
+            declined_at_ms: None,
+            decline_kept: false,
+            skipped_by_agent: false,
+        };
+        let margin = CaliberPosition {
+            position_id: "1".into(),
+            group_id: "0".into(),
+            description: "margin".into(),
+            instruction_key: crate::packages::DEX_MARGIN_KEY.into(),
+            vars: [("dex".into(), "2".into())].into(),
+            position_tokens: vec![],
+            tags: vec![],
+            source: SOURCE.into(),
+            also_from: Vec::new(),
+        };
+        let set = |v: &[u32]| v.iter().copied().collect::<BTreeSet<u32>>();
+        assert!(unsaved_dexes(None, Some(&draft), &[]).is_empty());
+        assert_eq!(unsaved_dexes(Some(&block), None, &[]), set(&[1, 2, 3]));
+        assert_eq!(
+            unsaved_dexes(Some(&block), Some(&draft), std::slice::from_ref(&margin)),
+            set(&[3])
+        );
+        draft.skipped = true;
+        assert_eq!(
+            unsaved_dexes(Some(&block), Some(&draft), std::slice::from_ref(&margin)),
+            set(&[1, 3])
+        );
+        let mut other = margin.clone();
+        other.source = "package:someone/else".into();
+        assert_eq!(unsaved_dexes(Some(&block), None, &[other]), set(&[1, 2, 3]));
+
+        let ds = json!([null, {"name": "abc"}, {"name": "Bad Name!"}]);
+        assert_eq!(names_of(&ds, &set(&[1])), Some(vec!["abc".to_string()]));
+        assert_eq!(names_of(&ds, &set(&[1, 2])), None);
+        assert_eq!(names_of(&ds, &set(&[5])), None);
+
+        let named = unsaved_dexes_next(Some(&["abc".to_string()]));
+        assert!(named.contains("no markets on abc") && named.contains("save_perp_markets"));
+        assert!(named.contains("(dex \"abc\")"));
+        let generic = unsaved_dexes_next(None);
+        assert!(generic.contains("declared_dexes") && generic.contains("save_perp_markets"));
+    }
+
     fn declined_draft(state: &Path, safe: Address, at_ms: u64, confirmed: bool) -> Draft {
         let mut d = Draft {
             chain_id: 999,

@@ -2068,6 +2068,21 @@ impl Service {
             (d, true) => (d, None, true),
             (d, false) => (d.clone(), d, false),
         };
+        // Venues the package offers markets on that this wallet has neither
+        // saved nor already active: this update adds nothing there (#74).
+        let unsaved_dexes = if perp_package_hash.is_some() {
+            let declared =
+                crate::packages::declared_hyperliquid(installed.iter().map(|p| &p.manifest), 999)
+                    .ok()
+                    .flatten();
+            crate::perp_markets::unsaved_dexes(
+                declared.as_ref(),
+                perp_choice.as_ref(),
+                &existing_doc.positions,
+            )
+        } else {
+            Default::default()
+        };
         // The feature that uses a step records what it read first.
         #[cfg(feature = "write")]
         self.settle_signer_route(&machine, &cfg).await;
@@ -3565,6 +3580,12 @@ impl Service {
         };
         // Which ops came from the makinaX-only family. Computed
         // before the payload because `json!` takes values, not blocks.
+        let unsaved_next = if unsaved_dexes.is_empty() {
+            String::new()
+        } else {
+            let names = crate::perp_markets::dex_names(&unsaved_dexes).await;
+            crate::perp_markets::unsaved_dexes_next(names.as_deref())
+        };
         let makinax_only = {
             let x = crate::compose::makinax_only_keys(&doc, &integrations_dir);
             if x.is_empty() {
@@ -3693,7 +3714,7 @@ impl Service {
                 "settings_review": self.settings_review_for(&machine, &reviewed_batch, settings_snapshot.as_ref()),
                 // An update to a Safe that already has permissions goes through THIS reviewed
                 // batch and finalize_root_update, never the first-setup path.
-                "next": super::settings_review::next_with_relay(crate::onboard::root_update::compose_next(installing, requires_mandate, mandate_state, queue), settings_snapshot.as_ref()),
+                "next": super::settings_review::next_with_relay(crate::onboard::root_update::compose_next(installing, requires_mandate, mandate_state, queue), settings_snapshot.as_ref()) + &unsaved_next,
                 "mandate_note": next_note,
             }),
             &machine,
