@@ -1007,3 +1007,27 @@ async fn a_reused_port_does_not_inherit_a_hold() {
     assert_eq!(bucket(&url).acquire(1).await, std::time::Duration::ZERO);
     assert_eq!(bucket(&url).rate_limited_count(), 0);
 }
+
+#[test]
+fn a_fresh_stand_in_does_not_inherit_a_port_cap_another_test_loaded() {
+    // Port 1 is never given to a stand-in, so no other test shares this pace.
+    let url = "http://127.0.0.1:1/";
+    let load = |toml: &str| {
+        let settings: crate::settings::Settings = toml::from_str(toml).unwrap();
+        apply_settings(&settings);
+    };
+    load("[rpc_pacing.\"127.0.0.1:1\"]\nmax_requests_per_second = 10\n");
+    BUCKETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&endpoint_key(url));
+    // Without a fresh start, a stand-in later given the port picks up the loaded cap.
+    assert_eq!(bucket(url).configured_rate(), Some(10.0));
+    forget(url);
+    let fresh = bucket(url);
+    load("");
+    assert_eq!(fresh.configured_rate(), None);
+    // "Too many requests" from a loopback stand-in leaves it uncapped.
+    fresh.on_rate_limited(None);
+    assert_eq!(fresh.lock().cap, None);
+}

@@ -315,14 +315,19 @@ pub fn bucket(url: &str) -> Arc<Bucket> {
         .clone()
 }
 
-/// Drops whatever pace was kept for `url`, so a test stand-in that was just given a port starts
-/// fresh instead of inheriting the caps or holds of an earlier stand-in on the same port.
+/// Starts `url`'s pace fresh, so a test stand-in that was just given a port does not inherit the
+/// caps or holds of an earlier stand-in on the same port, nor an `[rpc_pacing]` cap another test
+/// loaded for that port (the loaded section is process-wide and stays until the next load).
 #[cfg(test)]
 pub(crate) fn forget(url: &str) {
-    BUCKETS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&endpoint_key(url));
+    BUCKETS.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        endpoint_key(url),
+        Arc::new(Bucket::labelled(
+            None,
+            endpoint_label(url),
+            !crate::chain::endpoint_is_local(url),
+        )),
+    );
 }
 
 /// Lets a test stand-in on loopback be capped after "too many requests", as a remote endpoint is.
