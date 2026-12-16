@@ -619,3 +619,29 @@ async fn an_unchanged_root_audits_settings_it_could_not_adopt() {
         "{audit}"
     );
 }
+
+/// finalize_root_update's optional safe_tx_hash (#76): the saved update's hash passes, any
+/// other is refused before anything runs, and with no saved update it is not checked.
+#[tokio::test]
+async fn finalize_checks_a_given_safe_tx_hash_against_the_saved_update() {
+    let w = world(true).await;
+    let snap = settings(&w, false);
+    use super::super::check_saved_update_hash as check;
+    check(&w.state, "demo", B256::repeat_byte(3)).unwrap();
+    let b = binding(&w, Some(snap), true).await;
+    write_pointer(&w, &b);
+    let saved = crate::onboard::batch_show::digest(&b.preimage).unwrap();
+    check(&w.state, "demo", saved).unwrap();
+    let e = check(&w.state, "demo", B256::repeat_byte(3)).unwrap_err();
+    assert!(e.message.contains(&saved.to_string()), "{e:?}");
+    assert!(e.message.contains("with safe only"), "{e:?}");
+    let args: super::super::FinalizeRootUpdateArgs =
+        serde_json::from_value(serde_json::json!({"safe": "demo", "safe_tx_hash": saved})).unwrap();
+    assert_eq!(args.safe_tx_hash, Some(saved));
+    assert!(
+        serde_json::from_value::<super::super::FinalizeRootUpdateArgs>(
+            serde_json::json!({"safe": "demo", "nonce": 1})
+        )
+        .is_err()
+    );
+}

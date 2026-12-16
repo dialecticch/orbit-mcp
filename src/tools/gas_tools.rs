@@ -710,11 +710,18 @@ impl Service {
     )]
     pub(crate) async fn finalize_root_update(
         &self,
-        Parameters(args): Parameters<super::MachineArg>,
+        Parameters(args): Parameters<super::finalize_setup::FinalizeRootUpdateArgs>,
     ) -> Result<CallToolResult, McpError> {
         let (machine, _) = self.resolve_machine(args.machine)?;
         let pipeline = self.pipeline();
         let _guard = pipeline.send_lock.lock().await;
+        if let Some(hash) = args.safe_tx_hash {
+            super::finalize_setup::check_saved_update_hash(
+                &self.settings().state_dir(),
+                &machine,
+                hash,
+            )?;
+        }
         self.finalize_reviewed_root_update(&machine).await
     }
 }

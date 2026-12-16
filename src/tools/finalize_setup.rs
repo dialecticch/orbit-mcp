@@ -545,6 +545,46 @@ pub(crate) fn review_exists_next_action(id: &ReviewedBatchStatusArgs) -> serde_j
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct FinalizeRootUpdateArgs {
+    /// Machine name from `[safes.*]` config. Falls back to default_context if omitted.
+    #[serde(rename = "safe")]
+    pub machine: Option<String>,
+    // This doc ships in the tool schema.
+    /// Optional: the safe_tx_hash from propose_reviewed_batch or
+    /// get_reviewed_batch_status. If given, it must match the saved update. Not needed.
+    #[serde(default)]
+    #[schemars(with = "Option<crate::tools::arg_schema::Bytes32>")]
+    pub safe_tx_hash: Option<B256>,
+}
+
+/// finalize_root_update's optional `safe_tx_hash` (#76): when a reviewed update is saved for
+/// this Safe, the hash must be that update's, or nothing runs. With none saved (an update
+/// reviewed elsewhere) there is nothing to compare it with; finalize then proves itself
+/// against the live root as without the hash.
+pub(crate) fn check_saved_update_hash(
+    state: &Path,
+    machine: &str,
+    hash: B256,
+) -> Result<(), McpError> {
+    let bytes = match std::fs::read(binding_path(state, machine)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(err(e)),
+    };
+    let b: Binding = serde_json::from_slice(&bytes).map_err(err)?;
+    let saved = crate::onboard::batch_show::digest(&b.preimage).map_err(err)?;
+    if saved == hash {
+        return Ok(());
+    }
+    Err(err(format!(
+        "This safe_tx_hash is not the permission update saved for this wallet (saved: {saved}). \
+         Nothing was activated. Call finalize_root_update with safe only: it finds the saved \
+         update itself."
+    )))
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ReviewedBatchStatusArgs {
     pub safe: String,
     #[schemars(with = "crate::tools::arg_schema::EvmAddress")]
