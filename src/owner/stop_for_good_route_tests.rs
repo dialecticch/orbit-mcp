@@ -153,6 +153,13 @@ fn hyperliquid_unreadable_is_pending_not_removed() {
     );
     assert!(!drop);
     assert_eq!(v["hyperliquid"]["state"], "pending");
+    assert_eq!(v["hyperliquid"]["buttons"], json!(["Check again"]));
+    assert!(
+        v["hyperliquid"]["sentence"]
+            .as_str()
+            .unwrap()
+            .ends_with("Press Check again to see if it's done.")
+    );
 }
 
 #[test]

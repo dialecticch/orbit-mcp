@@ -215,8 +215,8 @@ fn raw_action() -> String {
     )
 }
 
-const HL_PENDING: &str = "Removing Orbit's key on Hyperliquid. This can take a moment; Orbit \
-                          checks Hyperliquid until it's gone.";
+const HL_PENDING: &str = "Removing Orbit's key on Hyperliquid. This can take a moment. Press \
+                          Check again to see if it's done.";
 const HL_STILL_LISTED: &str = "Hyperliquid still lists Orbit's key, so it isn't removed there \
                                yet. Orbit can still trade your Hyperliquid account until it is.";
 const HL_ORDERS_UNREAD: &str = "Orbit couldn't read Hyperliquid's open orders just now, so it \
@@ -331,7 +331,10 @@ pub fn check_view(
     let (hyperliquid_view, hl_done_now) = if row.hyperliquid_names.is_empty() {
         (Value::Null, true)
     } else if after.hyperliquid_unchecked {
-        (json!({"state": "pending", "sentence": HL_PENDING}), false)
+        (
+            json!({"state": "pending", "sentence": HL_PENDING, "buttons": ["Check again"]}),
+            false,
+        )
     } else if !after.hyperliquid_still_listed.is_empty() {
         let sentence = if module_done {
             HL_STILL_LISTED
