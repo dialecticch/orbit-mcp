@@ -21,6 +21,8 @@ as "nothing changed".
 - The `bridge_lanes_unverified` refusal carries `retry: true`. It is temporary; try again later.
 - The guardian top-up advice, its quote and the send now agree: under a reviewed plan, a small drop in gas no longer turns a due top-up into `already_funded`.
 - The owner page has a "Stop Orbit for good" screen.
+- On the owner page, when protection is off and the protection wallet needs a top-up, Settings now leads to the top-up card instead of a dead end, and the page no longer says "Protection on" while protection is off.
+- The owner page no longer shows an out-of-date "the protection wallet has enough" top-up plan: it checks the plan again before showing it, and a plan that sends nothing is rebuilt on every read instead of reused. The Settings rows keep checking while protection is on, so the row and its detail agree.
 - The owner page runs setup again by itself when the bridge settings could not be checked yet (`bridge_lanes_unverified`), instead of showing "needs attention".
 - A Hyperliquid balance Orbit cannot price is said to be left out of the portfolio total, not counted as an estimate.
 
