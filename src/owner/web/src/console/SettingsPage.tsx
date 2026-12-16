@@ -27,13 +27,13 @@ import {protectionState,type ControlledWatchdogSettings,type ProtectionState} fr
 const net=(chain:string)=>chainName(chain).replace(/ mainnet$/,'');
 const realSafe=(s:ManagedSafe)=>!/^0x0{40}$/i.test(s.safe);
 
-/** How often a protection row that isn't on is read again. */
+/** How often a protection row is read again (also while on, so the row never says "Watching" next to a detail that
+ *  couldn't verify it). */
 export const PROTECTION_ROWS_RECHECK_MS=10_000;
 export function useProtection(scopes:readonly SafeScope[],refresh=0):Record<string,ProtectionState|'loading'> {
  const key=scopes.map(s=>`${s.safe}:${s.chainId}:${s.address}`).join('|');
  const [states,setStates]=useState<Record<string,ProtectionState|'loading'>>({}),[tick,setTick]=useState(0);
- const allOn=scopes.length>0&&scopes.every(s=>states[s.safe]==='on');
- useEffect(()=>{if(!scopes.length||allOn)return;const t=setTimeout(()=>setTick(n=>n+1),PROTECTION_ROWS_RECHECK_MS);return()=>clearTimeout(t);},[key,allOn,tick]); // eslint-disable-line react-hooks/exhaustive-deps
+ useEffect(()=>{if(!scopes.length)return;const t=setTimeout(()=>setTick(n=>n+1),PROTECTION_ROWS_RECHECK_MS);return()=>clearTimeout(t);},[key,tick]); // eslint-disable-line react-hooks/exhaustive-deps
  useEffect(()=>{let alive=true;if(tick===0&&refresh===0)setStates({});
   for(const s of scopes){const identity={safe:s.safe,expected_safe:s.address,expected_chain_id:s.chainId};
    getWatchdogSettings(identity).then(v=>{let st:ProtectionState;try{st=protectionState(v as ControlledWatchdogSettings,identity);}catch{st='unverified';}if(alive)setStates(o=>({...o,[s.safe]:st}));},()=>{if(alive)setStates(o=>({...o,[s.safe]:'unverified'}));});}
