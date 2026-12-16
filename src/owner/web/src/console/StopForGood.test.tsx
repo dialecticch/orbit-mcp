@@ -5,7 +5,7 @@ import {CHECK_AGAIN,OTHERS_TOO,PREPARE_AGAIN,STOP_UNREAD,StopForGoodTopic,stopBu
 import {PAGE_EXPIRED} from './OnchainPause';
 
 const base={safe:'main',network:'base',network_name:'Base'};
-const ready:StopForGoodView={...base,state:'ready',heading:'Stop your agent for good on Base',body:'This removes Orbit\'s keys from your wallet on Base.',line:'You approve this once in the Safe app.',button:'Prepare in the Safe app',close_first:'You may want to close your packages first.',other_keys:'Other keys can act here too. Tick any you want removed too.',raw_action:'Removes 2 keys.'};
+const ready:StopForGoodView={...base,state:'ready',heading:'Stop your agent for good on Base',body:'This removes Orbit\'s keys from your wallet on Base.',line:'You approve this once in the Safe app.',button:'Prepare in the Safe app',close_first:'You may want to close your packages first.',other_keys:'Other keys can act here too. Tick the box to remove them too.',raw_action:'Removes 2 keys.'};
 const waiting:StopForGoodView={...base,state:'waiting',sentence:'Waiting for your approval in the Safe app.',raw_action:'Removes 2 keys.',batch:{file_name:'stop.json',tx_builder_json:{},safe_app_url:'https://app.safe.global/x'}};
 const shown=[{safe:'main',chainId:8453},{safe:'other',chainId:1}];
 const rowProps=(id:string)=>({id,open:true,onToggle:()=>{}});

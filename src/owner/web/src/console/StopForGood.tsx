@@ -9,7 +9,7 @@ import {NetworkIcon} from '../blocks/tokenIcons';
 import {Do,Notice,Row,Topic,type RowMark} from './ui';
 
 export const CHECK_AGAIN='Check again',PREPARE_AGAIN='Prepare it again';
-/** The one line this page adds: the box under the server's "Tick any you want removed too." */
+/** The one line this page adds: the box under the server's "Tick the box to remove them too." */
 export const OTHERS_TOO='Remove these keys too';
 export const STOP_UNREAD='We couldn’t read your wallets just now.';
 
