@@ -50,7 +50,19 @@ pub struct OnChainRoles {
     pub guardians: BTreeSet<Address>,
 }
 
-/// Hyperliquid's side, on HyperEVM only.
+/// Hyperliquid's side of the step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HyperliquidSide {
+    /// The network is not HyperEVM: there is no Hyperliquid signer to remove.
+    NotHyperEvm,
+    /// HyperEVM, and Hyperliquid's list was read.
+    Read(HyperliquidRead),
+    /// HyperEVM, but the list could not be read. No step is prepared: without the list the step
+    /// could leave a signer in place and still look complete.
+    Unreadable,
+}
+
+/// Hyperliquid's list, on HyperEVM.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HyperliquidRead {
     /// `extraAgents` for the Safe, as Hyperliquid lists it now.
@@ -69,7 +81,7 @@ pub struct Inputs {
     pub roles: OnChainRoles,
     /// The person chose to remove keys that aren't this computer's too. Off unless they ask.
     pub include_others: bool,
-    pub hyperliquid: Option<HyperliquidRead>,
+    pub hyperliquid: HyperliquidSide,
     /// Packages that still hold money. Shown as "close positions first"; never blocks.
     pub packages_with_money: Vec<String>,
 }
@@ -85,6 +97,9 @@ pub struct Plan {
     pub still_able: Vec<Key>,
     /// The Hyperliquid names the step removes (empty off HyperEVM or when none is listed).
     pub hyperliquid_names: Vec<String>,
+    /// Hyperliquid signers that stay and can still trade after the step: other wallets' names,
+    /// unless the person chose to remove those too (a name Orbit can't remove itself stays here).
+    pub hyperliquid_still_able: Vec<Signer>,
     /// Packages to offer "close positions first" for.
     pub close_first: Vec<String>,
 }
@@ -94,7 +109,19 @@ pub struct Plan {
 pub enum NoStep {
     /// The module lists none of this computer's keys, and Hyperliquid lists no signer of
     /// Orbit's: there is nothing to remove.
-    NothingToRemove { still_able: Vec<Key> },
+    NothingToRemove {
+        still_able: Vec<Key>,
+        hyperliquid_still_able: Vec<Signer>,
+    },
+    /// HyperEVM, and Hyperliquid's list could not be read. Try again later.
+    HyperliquidUnreadable,
+    /// Hyperliquid lists a name for this install that one step can't remove (a name Hyperliquid
+    /// accepts but the CoreWriter action can't carry, or more than eight names). The person
+    /// removes it at Hyperliquid; nothing is prepared, so the screen never says the keys are gone.
+    HyperliquidNameUnremovable {
+        names: Vec<String>,
+        removed: Vec<Key>,
+    },
 }
 
 /// Build the step from on-chain reads. The Safe address is never removed: the module keeps it as
@@ -127,21 +154,40 @@ pub fn plan(inputs: &Inputs) -> Result<Plan, NoStep> {
         }
     }
 
-    let hyperliquid_names = inputs
-        .hyperliquid
-        .as_ref()
-        .map(|h| hl::listed_names(&h.listed, h.own_agent))
-        .unwrap_or_default();
+    let mut hyperliquid_names = Vec::new();
+    let mut hyperliquid_still_able = Vec::new();
+    match &inputs.hyperliquid {
+        HyperliquidSide::NotHyperEvm => {}
+        HyperliquidSide::Unreadable => return Err(NoStep::HyperliquidUnreadable),
+        HyperliquidSide::Read(h) => {
+            for signer in &h.listed {
+                if signer.address == hl::REMOVED_AGENT {
+                    continue;
+                }
+                if signer.address == h.own_agent
+                    || (inputs.include_others && hl::valid_name(&signer.name))
+                {
+                    hyperliquid_names.push(signer.name.clone());
+                } else {
+                    hyperliquid_still_able.push(signer.clone());
+                }
+            }
+        }
+    }
 
     if removed.is_empty() && hyperliquid_names.is_empty() {
-        return Err(NoStep::NothingToRemove { still_able });
+        return Err(NoStep::NothingToRemove {
+            still_able,
+            hyperliquid_still_able,
+        });
     }
 
     let mut calls = if hyperliquid_names.is_empty() {
         Vec::new()
     } else {
-        hl::removal_calls(&hyperliquid_names).map_err(|_| NoStep::NothingToRemove {
-            still_able: still_able.clone(),
+        hl::removal_calls(&hyperliquid_names).map_err(|_| NoStep::HyperliquidNameUnremovable {
+            names: hyperliquid_names.clone(),
+            removed: removed.clone(),
         })?
     };
     calls.extend(removed.iter().map(|k| module_call(inputs.module, k)));
@@ -151,6 +197,7 @@ pub fn plan(inputs: &Inputs) -> Result<Plan, NoStep> {
         removed,
         still_able,
         hyperliquid_names,
+        hyperliquid_still_able,
         close_first: inputs.packages_with_money.clone(),
     })
 }
@@ -183,7 +230,7 @@ fn module_call(module: Address, key: &Key) -> ValueCall {
 /// Check a batch before it is shown or approved: it must be exactly a plan built from fresh
 /// reads. Every call has value 0 and is either `removeOperator` / `removeGuardian` on the module
 /// for a key the module lists now (never the Safe), or the CoreWriter removal for a name
-/// Hyperliquid lists now for this install. Anything else, or anything that changed since the
+/// Hyperliquid lists now and the step removes. Anything else, or anything that changed since the
 /// batch was built, is refused, and the step is reviewed again from the top.
 pub fn verify(calls: &[ValueCall], fresh: &Inputs) -> Result<(), String> {
     let expected = plan(fresh).map_err(|_| "nothing to remove any more".to_string())?;
@@ -237,34 +284,38 @@ fn check_module_call(data: &[u8], fresh: &Inputs) -> Result<(), String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AfterStep {
     pub module_keys_gone: bool,
-    /// Names Hyperliquid still lists for this install's agent.
+    /// Names the step removed that Hyperliquid still lists.
     pub hyperliquid_still_listed: Vec<String>,
+    /// The step removed Hyperliquid names but the list could not be read again: show
+    /// "checking Hyperliquid", never "removed".
+    pub hyperliquid_unchecked: bool,
 }
 
-pub fn after_step(
-    plan: &Plan,
-    roles: &OnChainRoles,
-    listed: Option<&HyperliquidRead>,
-) -> AfterStep {
+pub fn after_step(plan: &Plan, roles: &OnChainRoles, hyperliquid: &HyperliquidSide) -> AfterStep {
     let module_keys_gone = plan.removed.iter().all(|k| match k.role {
         Role::Operator => !roles.operators.contains(&k.address),
         Role::Guardian => !roles.guardians.contains(&k.address),
     });
-    let hyperliquid_still_listed = listed
-        .map(|h| {
-            hl::listed_names(&h.listed, h.own_agent)
-                .into_iter()
+    let (hyperliquid_still_listed, hyperliquid_unchecked) = match hyperliquid {
+        HyperliquidSide::Read(h) => (
+            h.listed
+                .iter()
+                .filter(|s| s.address != hl::REMOVED_AGENT)
+                .map(|s| s.name.clone())
                 .filter(|n| {
                     plan.hyperliquid_names
                         .iter()
                         .any(|p| p.eq_ignore_ascii_case(n))
                 })
-                .collect()
-        })
-        .unwrap_or_default();
+                .collect(),
+            false,
+        ),
+        _ => (Vec::new(), !plan.hyperliquid_names.is_empty()),
+    };
     AfterStep {
         module_keys_gone,
         hyperliquid_still_listed,
+        hyperliquid_unchecked,
     }
 }
 

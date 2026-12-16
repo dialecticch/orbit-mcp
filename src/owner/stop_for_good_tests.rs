@@ -22,7 +22,7 @@ fn inputs() -> Inputs {
             guardians: [SAFE, OWN_GUARD, OTHER_GUARD].into(),
         },
         include_others: false,
-        hyperliquid: None,
+        hyperliquid: HyperliquidSide::NotHyperEvm,
         packages_with_money: vec![],
     }
 }
@@ -110,19 +110,23 @@ fn nothing_of_this_computers_left_prepares_nothing() {
     let mut i = inputs();
     i.roles.operators.remove(&OWN_OP);
     i.roles.guardians.remove(&OWN_GUARD);
-    let NoStep::NothingToRemove { still_able } = plan(&i).unwrap_err();
+    let NoStep::NothingToRemove { still_able, .. } = plan(&i).unwrap_err() else {
+        panic!("expected nothing to remove")
+    };
     assert_eq!(still_able.len(), 2);
     // Only the Safe left: nothing to remove, nothing still able to act.
     i.roles.operators.clear();
     i.roles.guardians = [SAFE].into();
-    let NoStep::NothingToRemove { still_able } = plan(&i).unwrap_err();
+    let NoStep::NothingToRemove { still_able, .. } = plan(&i).unwrap_err() else {
+        panic!("expected nothing to remove")
+    };
     assert!(still_able.is_empty());
 }
 
 #[test]
 fn hyperevm_removes_every_listed_name_first() {
     let mut i = inputs();
-    i.hyperliquid = Some(hyperliquid(&["safe-operator", "orbit-2"]));
+    i.hyperliquid = HyperliquidSide::Read(hyperliquid(&["safe-operator", "orbit-2"]));
     let plan = plan(&i).unwrap();
     assert_eq!(plan.hyperliquid_names.len(), 2);
     assert!(!plan.hyperliquid_names.iter().any(|n| n == "theirs"));
@@ -143,7 +147,7 @@ fn hyperliquid_alone_still_makes_a_step() {
     let mut i = inputs();
     i.roles.operators.remove(&OWN_OP);
     i.roles.guardians.remove(&OWN_GUARD);
-    i.hyperliquid = Some(hyperliquid(&["safe-operator"]));
+    i.hyperliquid = HyperliquidSide::Read(hyperliquid(&["safe-operator"]));
     let plan = plan(&i).unwrap();
     assert!(plan.removed.is_empty());
     assert_eq!(plan.calls.len(), 1);
@@ -230,7 +234,7 @@ fn raw_action(action: [u8; 4], agent: Address, name: &str) -> Vec<u8> {
 #[test]
 fn core_writer_calls_other_than_the_listed_removal_are_refused() {
     let mut i = inputs();
-    i.hyperliquid = Some(hyperliquid(&["safe-operator"]));
+    i.hyperliquid = HyperliquidSide::Read(hyperliquid(&["safe-operator"]));
     let good = plan(&i).unwrap().calls;
     verify(&good, &i).unwrap();
 
@@ -252,24 +256,111 @@ fn core_writer_calls_other_than_the_listed_removal_are_refused() {
 #[test]
 fn a_name_still_listed_after_the_step_is_not_reported_removed() {
     let mut i = inputs();
-    i.hyperliquid = Some(hyperliquid(&["safe-operator"]));
+    i.hyperliquid = HyperliquidSide::Read(hyperliquid(&["safe-operator"]));
     let plan = plan(&i).unwrap();
     // The Safe transaction went through (module keys gone) but CoreWriter failed later.
     let roles = OnChainRoles {
         operators: [OTHER_OP].into(),
         guardians: [SAFE, OTHER_GUARD].into(),
     };
-    let after = after_step(&plan, &roles, i.hyperliquid.as_ref());
+    let after = after_step(&plan, &roles, &i.hyperliquid);
     assert!(after.module_keys_gone);
     assert_eq!(
         after.hyperliquid_still_listed,
         vec!["safe-operator".to_string()]
     );
     // Once Hyperliquid no longer lists it, it counts as removed.
-    let gone = hyperliquid(&[]);
-    let after = after_step(&plan, &roles, Some(&gone));
+    let gone = HyperliquidSide::Read(hyperliquid(&[]));
+    let after = after_step(&plan, &roles, &gone);
     assert!(after.hyperliquid_still_listed.is_empty());
     // A module key that is still listed is not gone.
-    let after = after_step(&plan, &inputs().roles, Some(&gone));
+    let after = after_step(&plan, &inputs().roles, &gone);
     assert!(!after.module_keys_gone);
+}
+
+#[test]
+fn a_name_one_step_cannot_remove_refuses_instead_of_saying_nothing_is_left() {
+    let mut i = inputs();
+    // Hyperliquid accepts a name the CoreWriter action can't carry.
+    i.hyperliquid = HyperliquidSide::Read(hyperliquid(&["orbit_signer"]));
+    let Err(NoStep::HyperliquidNameUnremovable { names, removed }) = plan(&i) else {
+        panic!("expected an unremovable name")
+    };
+    assert_eq!(names, vec!["orbit_signer".to_string()]);
+    assert_eq!(removed.len(), 2);
+    // More than eight names can't go in one step either.
+    let many: Vec<String> = (1..=9).map(|n| format!("orbit-{n}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    i.hyperliquid = HyperliquidSide::Read(hyperliquid(&many));
+    assert!(matches!(
+        plan(&i),
+        Err(NoStep::HyperliquidNameUnremovable { .. })
+    ));
+}
+
+#[test]
+fn an_unreadable_hyperliquid_list_prepares_nothing() {
+    let mut i = inputs();
+    i.hyperliquid = HyperliquidSide::Unreadable;
+    assert_eq!(plan(&i).unwrap_err(), NoStep::HyperliquidUnreadable);
+    // A batch can't be verified against an unreadable list either.
+    i.hyperliquid = HyperliquidSide::Read(hyperliquid(&["safe-operator"]));
+    let p = plan(&i).unwrap();
+    i.hyperliquid = HyperliquidSide::Unreadable;
+    assert!(verify(&p.calls, &i).is_err());
+}
+
+#[test]
+fn an_unreadable_list_after_the_step_is_not_reported_removed() {
+    let mut i = inputs();
+    i.hyperliquid = HyperliquidSide::Read(hyperliquid(&["safe-operator"]));
+    let p = plan(&i).unwrap();
+    let roles = OnChainRoles {
+        operators: [OTHER_OP].into(),
+        guardians: [SAFE, OTHER_GUARD].into(),
+    };
+    let after = after_step(&p, &roles, &HyperliquidSide::Unreadable);
+    assert!(after.hyperliquid_unchecked);
+    // Off HyperEVM there is nothing to check.
+    let p = plan(&inputs()).unwrap();
+    let after = after_step(&p, &roles, &HyperliquidSide::NotHyperEvm);
+    assert!(!after.hyperliquid_unchecked);
+    assert!(after.hyperliquid_still_listed.is_empty());
+}
+
+#[test]
+fn other_hyperliquid_signers_are_listed_and_removed_only_when_asked() {
+    let mut i = inputs();
+    i.hyperliquid = HyperliquidSide::Read(hyperliquid(&["safe-operator"]));
+    let p = plan(&i).unwrap();
+    assert_eq!(p.hyperliquid_names, vec!["safe-operator".to_string()]);
+    assert_eq!(
+        p.hyperliquid_still_able,
+        vec![Signer {
+            address: OTHER_OP,
+            name: "theirs".into()
+        }]
+    );
+    // Only other signers listed: nothing to remove, but they are shown as still able.
+    let mut only_others = inputs();
+    only_others.own_operator = None;
+    only_others.own_guardian = None;
+    only_others.hyperliquid = HyperliquidSide::Read(hyperliquid(&[]));
+    let Err(NoStep::NothingToRemove {
+        hyperliquid_still_able,
+        ..
+    }) = plan(&only_others)
+    else {
+        panic!("expected nothing to remove")
+    };
+    assert_eq!(hyperliquid_still_able.len(), 1);
+    // Asked to: they are removed with the same CoreWriter shape, and verify accepts it.
+    i.include_others = true;
+    let p = plan(&i).unwrap();
+    assert_eq!(
+        p.hyperliquid_names,
+        vec!["safe-operator".to_string(), "theirs".to_string()]
+    );
+    assert!(p.hyperliquid_still_able.is_empty());
+    verify(&p.calls, &i).unwrap();
 }
