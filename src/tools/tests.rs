@@ -1401,6 +1401,7 @@ fn tool_surface_matches_build() {
         "set_history_retention",
         "set_rpc_usage_mode",
         "verify_setup",
+        "what_changed",
         // The makinaX server's reviewed allowlist (makinax_surface::ALLOW).
         "get_module_state",
         "get_module_events",
@@ -1517,6 +1518,7 @@ fn tool_surface_matches_build() {
         "present_batch_for_signing",
         "submit_batch_signature",
         "record_review_outcome",
+        "open_tools",
         "resolve_operation",
         "cancel_unresolved_send",
         "set_execution_paused",

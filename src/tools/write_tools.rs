@@ -2344,7 +2344,9 @@ impl Service {
             &args.call,
             "executing an action against a safe",
         )?;
-        let _ = self.machine_cfg(&machine)?;
+        let safe = self.machine_cfg(&machine)?.safe;
+        // The call as prepared: a perp order previewed with a stop-loss is found by it.
+        let call_key = serde_json::to_value(&args.call).unwrap_or_default();
         // Settled exactly as simulate settled it, so the receipt matches.
         let call = crate::heap_future::on_heap(|| self.settled_call(&machine, args.call)).await?;
         let run_on = RunOn::resolve(args.target, self.settings().mcp.dev_mode);
@@ -2389,13 +2391,40 @@ impl Service {
             })
             .await;
         let ctx = self.pipeline();
+        // A stop-loss given with this perp order: its intent is written before the order is sent.
+        // No intent, no send.
+        let state_dir = self.settings().state_dir();
+        let stop_intent = if run_on == RunOn::Live {
+            super::perp_stops::confirm(
+                &state_dir,
+                safe,
+                &call_key,
+                crate::reads::hypercore::now(),
+            )
+            .map_err(|_| {
+                McpError::invalid_params(
+                    "Orbit couldn't record the stop-loss for this order, so it sent nothing. Prepare the order again.",
+                    None,
+                )
+            })?
+        } else {
+            None
+        };
         let stall = crate::writes::timings::StallMarker::new();
         let outcome = tokio::time::timeout(
             deadline.remaining(),
             pipeline::execute_with_policy(&ctx, &machine, &call, core, &stall),
         )
         .await
-        .map_err(|_| stall_refusal("execute_action", &machine, &stall))?;
+        .map_err(|_| {
+            // The fate of the send is unknown: the intent stays, and the pass decides by the
+            // entry's own status.
+            stall_refusal("execute_action", &machine, &stall)
+        })?;
+        // Nothing was sent: the intent goes, so a later order in the same slot never takes it.
+        if let (Some(intent), Err(_)) = (&stop_intent, &outcome) {
+            super::perp_stops::close_intent(&state_dir, intent);
+        }
         // A rewards claim with nothing to claim is an answer.
         if let Some(answer) = nothing_to_claim(&outcome, &call) {
             return Ok(CallToolResult::success(vec![Content::text(Self::stamped(
@@ -2418,6 +2447,11 @@ impl Service {
         };
         let mut value = serde_json::to_value(&outcome)
             .map_err(|e| McpError::internal_error(crate::redact::scrub(&e.to_string()), None))?;
+        if let Some(intent) = &stop_intent {
+            value["stop_loss"] = self
+                .stop_after_entry(&machine, &state_dir, intent, &value)
+                .await;
+        }
         crate::writes::run_on::annotate(&mut value, ran_on);
         crate::writes::execute::add_uncertain_next(&mut value);
         crate::writes::execute::flag_requote(&mut value);

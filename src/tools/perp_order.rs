@@ -157,6 +157,14 @@ pub struct PreparePerpOrderArgs {
     /// answer returns the slot used.
     #[serde(default)]
     pub slot: Option<String>,
+    /// Optional, for an order that opens or adds: a stop-loss trigger price in USDC that Orbit
+    /// places after the order fills. Give this OR `stop_loss_percent`.
+    #[serde(default)]
+    pub stop_loss_price: Option<String>,
+    /// Optional, for an order that opens or adds: a stop-loss this many percent from the fill
+    /// price (for example "5"), placed by Orbit after the order fills.
+    #[serde(default)]
+    pub stop_loss_percent: Option<String>,
 }
 
 /// One market the package declares and this Safe's root covers.
@@ -1126,7 +1134,7 @@ fn refusal_json(r: &Refusal) -> Value {
 #[tool_router(router = perp_order_tool_router, vis = "pub(crate)")]
 impl Service {
     #[tool(
-        description = "READ. Prepare one Hyperliquid perp order for a HyperEVM Safe: the exact `call` for simulate_action and execute_action, with the words its simulation will show. Never hand-encode limit_px or sz yourself. Pass safe, market (its coin such as BTC, or its package label), side (buy or sell), the size in coins (size) OR dollars (size_usd), order_type limit with limit_price, or market with slippage_bps (basis points from the current price, required: Orbit picks none, so ask the user). Optional: reduce_only, tif (gtc, ioc, alo), close_position (reduce-only, fills right away; without a size it closes the whole position), slot (0, 1 or 2; omit it and Orbit picks one no open order of this market holds; the answer's order.slot is what the package's cancel names). Size and price are rounded to the market's steps, never in your disfavour, and each rounding is said in in_words; too small, unknown or mismatched markets are refused in plain words. It sends nothing: show in_words, then pass call unchanged to simulate_action and execute_action as usual."
+        description = "READ. Prepare one Hyperliquid perp order for a HyperEVM Safe: the exact `call` for simulate_action and execute_action, with the words its simulation will show. Never hand-encode limit_px or sz yourself. Pass safe, market (its coin such as BTC, or its package label), side (buy or sell), the size in coins (size) OR dollars (size_usd), order_type limit with limit_price, or market with slippage_bps (basis points from the current price, required: Orbit picks none, so ask the user). Optional: reduce_only, tif (gtc, ioc, alo), close_position (reduce-only, fills right away; without a size it closes the whole position), slot (0, 1 or 2; omit it and Orbit picks one no open order of this market holds; the answer's order.slot is what the package's cancel names), stop_loss_price OR stop_loss_percent (for an order that opens or adds: a stop-loss Orbit places after the order fills, for the whole position on that market; it is part of in_words, and execute_action's answer says in stop_loss whether it is in place). Size and price are rounded to the market's steps, never in your disfavour, and each rounding is said in in_words; too small, unknown or mismatched markets are refused in plain words. It sends nothing: show in_words, then pass call unchanged to simulate_action and execute_action as usual."
     )]
     pub(crate) async fn prepare_perp_order(
         &self,
@@ -1304,12 +1312,105 @@ impl Service {
             ));
         }
         let quote = crate::writes::in_words::read_quote(market.asset).await;
-        let Some(in_words) = words(&prepared, cfg.safe, quote) else {
+        let Some(mut in_words) = words(&prepared, cfg.safe, quote) else {
             return Err(McpError::internal_error(
                 "the prepared order could not be restated",
                 None,
             ));
         };
+        // A stop given with the order: checked now, recorded for the confirm, placed after the fill.
+        let as_refusal = |r: super::protective_orders::Refusal| {
+            output(refusal_json(&refuse(r.state, r.sentence)))
+        };
+        let stop_ask = match super::perp_stops::read_ask(
+            args.stop_loss_price.as_deref(),
+            args.stop_loss_percent.as_deref(),
+        ) {
+            Ok(a) => a,
+            Err(r) => return as_refusal(r),
+        };
+        let state_dir = self.settings().state_dir();
+        let call_key = serde_json::to_value(&call)
+            .map_err(|e| McpError::internal_error(crate::redact::scrub(&e.to_string()), None))?;
+        let mut stop_out = Value::Null;
+        match stop_ask {
+            None => super::perp_stops::forget_pending(&state_dir, cfg.safe, &call_key),
+            Some(stop) => {
+                let existing = match position.clone() {
+                    Some(p) => Some(p),
+                    None => match (HttpVenue { safe: cfg.safe }).position(&coin).await {
+                        Ok(p) => p,
+                        Err(_) => {
+                            return output(refusal_json(&refuse(
+                                "position_unreadable",
+                                format!(
+                                    "Hyperliquid's answer about your {coin} position couldn't be read, so Orbit prepared nothing. Try again in a minute."
+                                ),
+                            )));
+                        }
+                    },
+                };
+                let reference = match ask.order_type {
+                    OrderType::Market => facts.mark.clone(),
+                    OrderType::Limit => match WireDecimal::parse(&prepared.limit_price) {
+                        Ok(p) => p,
+                        Err(_) => return output(busy()),
+                    },
+                };
+                let whole = match super::perp_stops::check_at_preview(
+                    &stop,
+                    prepared.is_buy,
+                    prepared.reduce_only,
+                    &reference,
+                    facts.sz_decimals,
+                    existing.as_deref(),
+                    &coin,
+                ) {
+                    Ok(w) => w,
+                    Err(r) => return as_refusal(r),
+                };
+                let (stop_price, stop_percent_bps) = match &stop {
+                    super::perp_stops::StopAsk::Price(p) => (Some(p.as_str().to_owned()), None),
+                    super::perp_stops::StopAsk::Percent(b) => (None, Some(*b)),
+                };
+                let preview = super::perp_stops::StopPreview {
+                    safe: cfg.safe,
+                    chain_id: 999,
+                    coin: coin.clone(),
+                    asset: market.asset,
+                    sz_decimals: facts.sz_decimals,
+                    entry_is_buy: prepared.is_buy,
+                    entry_cloid: crate::hl_exchange::cloid_text(prepared.cloid),
+                    entry_tif: prepared.tif.name().into(),
+                    entry_call_hash: super::perp_stops::call_hash(&call_key),
+                    stop_price: stop_price.clone(),
+                    stop_percent_bps,
+                    whole_position: whole,
+                    created_at_ms: crate::reads::hypercore::now(),
+                };
+                if super::perp_stops::save_pending(&state_dir, &call_key, &preview).is_err() {
+                    return output(refusal_json(&refuse(
+                        "stop_unrecorded",
+                        "Orbit couldn't record the stop-loss for this order, so it prepared nothing. Try again.",
+                    )));
+                }
+                in_words.push(' ');
+                in_words.push_str(&super::perp_stops::preview_words(
+                    &stop,
+                    prepared.is_buy,
+                    whole,
+                    &coin,
+                    prepared.tif != Tif::Ioc,
+                ));
+                stop_out = json!({
+                    "preview_id": preview.preview_id(),
+                    "price": stop_price,
+                    "percent": stop_percent_bps.map(super::protective_orders::percent),
+                    "whole_position": whole,
+                    "placed": if prepared.tif == Tif::Ioc { "in the confirming call, after the fill" } else { "after the fill, by Orbit" },
+                });
+            }
+        }
         output(json!({
             "ready": true,
             "state": "prepared",
@@ -1327,6 +1428,7 @@ impl Service {
                 "slot": prepared.slot,
                 "cloid": format!("{:#034x}", prepared.cloid),
             },
+            "stop_loss": stop_out,
             "next": "show in_words to the user; then call simulate_action with this call unchanged, relay its in_words, and execute_action with the same call. Send this order (or drop it) before preparing another order on the same market; a prepared order reserves nothing.",
         }))
     }
