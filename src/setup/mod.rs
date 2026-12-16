@@ -1018,6 +1018,23 @@ pub fn guardian_reserve(balance_wei: alloy::primitives::U256, gas_price_wei: u12
     gas_reserve(GasRole::Guardian, balance_wei, gas_price_wei)
 }
 
+/// The price a guardian top-up is judged at: today's, or a reviewed plan's
+/// own observed price when that is higher. The advice, the quote and the
+/// send all judge "is a top-up due" with [`guardian_reserve`] at this price,
+/// so once a plan says a top-up is due, gas easing a little before the send
+/// does not turn it into "already funded"; only a higher balance does.
+pub fn top_up_price(gas_price_wei: u128, reviewed_bid: Option<u128>) -> u128 {
+    reviewed_bid.map_or(gas_price_wei, |bid| bid.max(gas_price_wei))
+}
+
+#[cfg(test)]
+#[test]
+fn a_top_up_is_judged_at_the_reviewed_price_until_gas_rises_past_it() {
+    assert_eq!(top_up_price(100, None), 100);
+    assert_eq!(top_up_price(99, Some(100)), 100);
+    assert_eq!(top_up_price(120, Some(100)), 120);
+}
+
 /// The operator's levels: [`gas_reserve`] for [`GasRole::Operator`].
 pub fn operator_reserve(balance_wei: alloy::primitives::U256, gas_price_wei: u128) -> GasReserve {
     gas_reserve(GasRole::Operator, balance_wei, gas_price_wei)

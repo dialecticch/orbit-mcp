@@ -1478,6 +1478,7 @@ impl Service {
                 let reviewed = crate::writes::guardian_funding::Reviewed {
                     gas_price: line.gas_ceiling.and_then(|c| u128::try_from(c).ok()),
                     fee_budget: Some(line.fee_cap),
+                    bid: None,
                 };
                 let plan = match crate::heap_future::on_heap(|| {
                     crate::writes::guardian_funding::prepare_within(&ctx, &identity, reviewed)
