@@ -865,6 +865,18 @@ export interface OnchainLine { safe: string; network: string; state: "paused" | 
 export const getOnchain = () => api<{ networks: OnchainLine[] }>("/api/owner/agent/onchain");
 export const setOnchain = (action: "pause" | "resume") =>
   api<{ networks: OnchainLine[] }>("/api/owner/agent/onchain", { method: "POST", body: JSON.stringify({ action }) });
+/** Stop for good: one view per network. Every sentence and button label comes from the server. */
+export interface StopForGoodPart { state: string; sentence: string; buttons?: string[]; keys_left?: string | null }
+export interface StopForGoodView {
+  safe: string; network: string; network_name: string; state: string;
+  sentence?: string; heading?: string; body?: string; line?: string; button?: string;
+  close_first?: string | null; other_keys?: string | null; raw_action?: string | null;
+  batch?: { file_name: string; tx_builder_json: unknown; safe_app_url?: string | null } | null;
+  module?: StopForGoodPart; hyperliquid?: StopForGoodPart | null;
+}
+export const getStopForGood = () => api<{ networks: StopForGoodView[] }>("/api/owner/stop-for-good");
+export const postStopForGood = (action: "prepare" | "check", safe: string, include_others = false) =>
+  api<StopForGoodView>("/api/owner/stop-for-good", { method: "POST", body: JSON.stringify(action === "prepare" ? { action, safe, include_others } : { action, safe }) });
 
 /**
  * Adding a network when the agent's Base wallet is
