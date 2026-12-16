@@ -20,6 +20,7 @@ import {ProtectionOffCard} from './ProtectionTopUp';
 import {openSetupStep,protectionOpensSetup} from './setupDone';
 import {RpcEditor} from './SettingsPanel';
 import {serviceKeyStatus} from './SafeServiceKeyPanel';
+import {StopForGoodTopic} from './StopForGood';
 import {Do,FullAddress,Icon,LinkRow,PageHead,Row,RowGroup,Topic,type RowMark} from './ui';
 import {protectionState,type ControlledWatchdogSettings,type ProtectionState} from './WatchdogPanel';
 
@@ -188,6 +189,7 @@ export function SettingsPage({item,scope,safes,scopes,panelFor,actions,note,onAd
    {/* Prices and swaps are rules each wallet keeps; they live on the Rules page. */}
    <LinkRow id="prices" label="Prices and swaps" sub="Where your wallet reads prices and makes swaps." onClick={onRules}/>
   </Topic>
+  <StopForGoodTopic shown={shown} rowProps={rowProps}/>
   <Topic id="t-about" title="About Orbit">
    <Row {...rowProps('ver')} label="Version" value={version.value?.version}>{legacy(panelFor('orbit-version'))}</Row>
    <Row {...rowProps('conf')} label="Orbit configuration">{shown.map(sc=><div key={sc.safe}>{shown.length>1&&<h3>{name(sc)}</h3>}{legacy(panelFor('kit-configuration',sc))}</div>)}</Row>
