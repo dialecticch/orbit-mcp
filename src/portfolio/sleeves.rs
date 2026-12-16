@@ -87,6 +87,8 @@ pub struct Sleeves {
     pub evm_unpriced: bool,
     /// The Hyperliquid part is estimated, cached or missing.
     pub core_partial: bool,
+    /// Some Hyperliquid balance is left out of the total (no price, or not read).
+    pub core_left_out: bool,
     /// Core tokens Orbit could not confirm, each with whether the Safe holds a
     /// balance of it (only a held one makes the value partial).
     pub unconfirmed_tokens: Vec<crate::reads::hypercore::UnconfirmedToken>,
@@ -113,6 +115,7 @@ pub fn sleeves(docs: &[PortfolioDoc], core: &[ManagedCore], now_ms: u64) -> Slee
         evm_non_usd: evm.non_usd,
         evm_unpriced: evm.unpriced,
         core_partial: hl.partial,
+        core_left_out: hl.left_out,
         unconfirmed_tokens: hl.unconfirmed_tokens,
     }
 }
@@ -270,6 +273,12 @@ pub fn apply_headline(target: &mut Value, sleeves: &Sleeves, core: CoreRead) -> 
         ))
     } else if core == CoreRead::Unavailable {
         Some("Hyperliquid could not be read just now, so this total leaves it out.".to_owned())
+    } else if estimated && sleeves.core_left_out {
+        Some(
+            "This total leaves out some Hyperliquid balances that have no price or could not \
+             be read right now."
+                .to_owned(),
+        )
     } else if estimated {
         Some(
             "Part of this total is an estimate: some Hyperliquid figures could not be priced \
@@ -544,6 +553,21 @@ mod tests {
             !note.contains('`') && !note.contains("nav"),
             "plain: {note}"
         );
+    }
+
+    // A Hyperliquid balance with no price is left out of the total, not estimated:
+    // the note says something is missing, never "estimate" (#83).
+    #[test]
+    fn a_left_out_balance_says_it_is_missing_not_an_estimate() {
+        let mut v = single("10.5");
+        let mut s = with_core("10.5", "1.00", "0", true);
+        s.core_left_out = true;
+        apply_headline(&mut v, &s, CoreRead::Counted);
+        assert_eq!(v["nav"]["amount"], "11.50");
+        assert_eq!(v["nav"]["partial"], true);
+        let note = v["value_note"].as_str().unwrap();
+        assert!(note.contains("leaves out"), "{note}");
+        assert!(!note.contains("estimate"), "{note}");
     }
 
     // A rate-limited Hyperliquid read counted nothing: the headline never claims
