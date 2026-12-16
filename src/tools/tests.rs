@@ -9654,6 +9654,60 @@ mod migration_tools {
         })
     }
 
+    /// After the config moves to the new module, the history read from the old one (keyed by
+    /// machine name) is forgotten, with the deploy block found for it: otherwise the Stop for
+    /// good list, which reads roles from that history, would miss roles set on the new module
+    /// at blocks already read for the old one. Printing the edit only (apply_config=false)
+    /// changes nothing, so the history stays.
+    #[tokio::test]
+    async fn complete_migration_forgets_the_old_modules_history() {
+        use crate::indexer::event_sync::{checked_deploy_block, deploy_cache_key};
+        for apply in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let svc = offline_service(dir.path()).await;
+            let config = svc.settings().config_path();
+            std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+            std::fs::write(
+                &config,
+                "[safes.demo]\nmodule = \"0x0000000000000000000000000000000000000002\"\n",
+            )
+            .unwrap();
+            {
+                let g = svc.inner.indexer.lock().unwrap();
+                g.set_checkpoint("demo", 54_000_000).unwrap();
+                g.insert_event(&crate::indexer::store::EventRow {
+                    machine: "demo".into(),
+                    block: 53_000_000,
+                    tx_hash: "0xaa".into(),
+                    log_index: 0,
+                    kind: "GuardianAdded".into(),
+                    initiator: "external".into(),
+                    payload_json: "{}".into(),
+                    ts_unix: None,
+                })
+                .unwrap();
+                g.set_flag(&deploy_cache_key("demo"), "48873937").unwrap();
+                g.set_flag("deploy_block_checked:demo", "48873937").unwrap();
+            }
+            crate::onboard::reference_rpc::set_test_references(vec![mainnet_stub(true).await]);
+            let v = text_of(&svc.complete_migration(complete_args(apply)).await.unwrap());
+            assert_eq!(v["config"]["applied"], apply);
+
+            let g = svc.inner.indexer.lock().unwrap();
+            let guardians = g.role_events("demo", &[]).unwrap().len();
+            if apply {
+                assert_eq!(g.checkpoint("demo").unwrap(), None);
+                assert_eq!(guardians, 0);
+                assert_eq!(g.get_flag(&deploy_cache_key("demo")).unwrap(), None);
+                assert_eq!(checked_deploy_block(&g, "demo"), None);
+            } else {
+                assert_eq!(g.checkpoint("demo").unwrap(), Some(54_000_000));
+                assert_eq!(guardians, 1);
+                assert_eq!(checked_deploy_block(&g, "demo"), Some(48_873_937));
+            }
+        }
+    }
+
     /// A contract neither the factory nor the provider created for this Safe is never the module
     /// Orbit re-points to, and nothing is written; with no reference connection the answer is a
     /// wait, not a cutover.

@@ -324,3 +324,235 @@ fn orders_read_fails_closed() {
         OrdersRead::Resting(vec![6])
     );
 }
+
+// ── role_candidates: saved history plus a short capped tail, never the deploy block ──
+
+mod old_module {
+    use super::super::*;
+    use crate::indexer::{EventRow, IndexerStore};
+    use alloy::primitives::{Address, B256, address};
+    use alloy::providers::{Provider, ProviderBuilder};
+    use alloy::sol_types::SolEvent;
+    use std::sync::{Arc, Mutex};
+
+    const MODULE: Address = address!("5AfE00000000000000000000000000000000b001");
+    /// Deployed millions of blocks before head, as on HyperEVM.
+    const DEPLOY_BLOCK: u64 = 48_873_937;
+    const HEAD: u64 = 54_072_035;
+    const CHUNK: u64 = 2_000;
+    const OP: Address = address!("00000000000000000000000000000000000000a1");
+    const GU: Address = address!("00000000000000000000000000000000000000b2");
+    const LEGACY_GU: Address = address!("00000000000000000000000000000000000000d4");
+    const TAIL_GU: Address = address!("00000000000000000000000000000000000000e5");
+    const LEGACY_BLOCK: u64 = 49_000_000;
+
+    fn word(a: Address) -> String {
+        format!("{:?}", B256::left_padding_from(a.as_slice()))
+    }
+
+    fn log(topic: B256, who: Address, block: u64) -> serde_json::Value {
+        serde_json::json!({
+            "address": format!("{MODULE:?}"),
+            "topics": [format!("{topic:?}"), word(who)],
+            "data": "0x",
+            "blockNumber": format!("0x{block:x}"),
+            "transactionHash": format!("0x{:064x}", block),
+            "transactionIndex": "0x0",
+            "blockHash": format!("0x{:064x}", block + 1),
+            "logIndex": "0x0",
+            "removed": false
+        })
+    }
+
+    /// A network at HEAD. Every eth_getLogs range is recorded; the legacy block
+    /// and the last tail chunk each hold one guardian event.
+    async fn rpc() -> (
+        alloy::providers::DynProvider,
+        Arc<Mutex<Vec<(u64, u64)>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let ranges: Arc<Mutex<Vec<(u64, u64)>>> = Arc::default();
+        let seen = ranges.clone();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(move |axum::Json(rpc): axum::Json<serde_json::Value>| {
+                let seen = seen.clone();
+                async move {
+                    let one = |m: &serde_json::Value| -> serde_json::Value {
+                        let hex = |v: &serde_json::Value| {
+                            u64::from_str_radix(
+                                v.as_str().unwrap_or("0x0").trim_start_matches("0x"),
+                                16,
+                            )
+                            .unwrap()
+                        };
+                        let result = match m["method"].as_str().unwrap_or_default() {
+                            "eth_chainId" => serde_json::json!("0x3e7"),
+                            "eth_blockNumber" => serde_json::json!(format!("0x{HEAD:x}")),
+                            "eth_getLogs" => {
+                                let f = &m["params"][0];
+                                let (from, to) = (hex(&f["fromBlock"]), hex(&f["toBlock"]));
+                                seen.lock().unwrap().push((from, to));
+                                let added = IMakinaXModule::GuardianAdded::SIGNATURE_HASH;
+                                let mut out = vec![];
+                                if (from..=to).contains(&LEGACY_BLOCK) {
+                                    out.push(log(added, LEGACY_GU, LEGACY_BLOCK));
+                                }
+                                if (from..=to).contains(&HEAD) {
+                                    out.push(log(added, TAIL_GU, HEAD));
+                                }
+                                serde_json::Value::Array(out)
+                            }
+                            _ => serde_json::Value::Null,
+                        };
+                        serde_json::json!({"jsonrpc": "2.0", "id": m["id"], "result": result})
+                    };
+                    axum::Json(match rpc.as_array() {
+                        Some(batch) => serde_json::Value::Array(batch.iter().map(one).collect()),
+                        None => one(&rpc),
+                    })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let provider = ProviderBuilder::new()
+            .connect_http(url.parse().unwrap())
+            .erased();
+        (provider, ranges, server)
+    }
+
+    fn store() -> (tempfile::TempDir, Mutex<IndexerStore>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = IndexerStore::open(&dir.path().join("idx.sqlite3")).unwrap();
+        (dir, Mutex::new(store))
+    }
+
+    fn event(block: u64, kind: &str, payload: serde_json::Value) -> EventRow {
+        EventRow {
+            machine: "m".into(),
+            block,
+            tx_hash: format!("0x{block:064x}"),
+            log_index: 0,
+            kind: kind.into(),
+            initiator: "external".into(),
+            payload_json: payload.to_string(),
+            ts_unix: None,
+        }
+    }
+
+    /// An old module: the read uses saved history, refetches the one legacy row's
+    /// block, scans only the short tail past the checkpoint, and never goes near
+    /// the deploy block.
+    #[tokio::test]
+    async fn an_old_module_is_read_without_a_scan_from_the_deploy_block() {
+        let (_dir, history) = store();
+        {
+            let s = history.lock().unwrap();
+            s.set_checkpoint("m", HEAD - 3 * CHUNK).unwrap();
+            s.insert_event(&event(
+                DEPLOY_BLOCK + 10,
+                "OperatorAdded",
+                serde_json::json!({"operator": format!("{OP:?}")}),
+            ))
+            .unwrap();
+            s.insert_event(&event(
+                DEPLOY_BLOCK + 11,
+                "GuardianAdded",
+                serde_json::json!({"guardian": format!("{GU:?}")}),
+            ))
+            .unwrap();
+            // Synced before this release knew guardian events: kept as unknown.
+            s.insert_event(&event(
+                LEGACY_BLOCK,
+                "unknown",
+                serde_json::json!({
+                    "topic0": format!("{:?}", IMakinaXModule::GuardianAdded::SIGNATURE_HASH)
+                }),
+            ))
+            .unwrap();
+        }
+        let (provider, ranges, server) = rpc().await;
+        let found = role_candidates(&history, &provider, "m", MODULE, CHUNK)
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(
+            found,
+            [OP, GU, LEGACY_GU, TAIL_GU].into_iter().collect(),
+            "saved rows, the legacy refetch and the tail all count"
+        );
+        let ranges = ranges.lock().unwrap().clone();
+        assert!(
+            ranges.len() <= 1 + MAX_TAIL_CHUNKS as usize,
+            "bounded calls: {ranges:?}"
+        );
+        assert!(ranges.contains(&(LEGACY_BLOCK, LEGACY_BLOCK)));
+        for (from, to) in &ranges {
+            assert!(to - from < CHUNK, "chunked: {from}..{to}");
+            assert!(
+                *from == LEGACY_BLOCK || *from > HEAD - 3 * CHUNK,
+                "only the tail past the checkpoint: {from}"
+            );
+            assert_ne!(*from, DEPLOY_BLOCK);
+        }
+    }
+
+    #[tokio::test]
+    async fn no_checkpoint_is_an_error_not_a_full_scan() {
+        let (_dir, history) = store();
+        let (provider, ranges, server) = rpc().await;
+        let err = role_candidates(&history, &provider, "m", MODULE, CHUNK)
+            .await
+            .unwrap_err();
+        server.abort();
+        assert_eq!(err, "history not synced yet");
+        assert!(ranges.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_far_behind_head_is_an_error_not_a_long_scan() {
+        let (_dir, history) = store();
+        history
+            .lock()
+            .unwrap()
+            .set_checkpoint("m", DEPLOY_BLOCK)
+            .unwrap();
+        let (provider, ranges, server) = rpc().await;
+        let err = role_candidates(&history, &provider, "m", MODULE, CHUNK)
+            .await
+            .unwrap_err();
+        server.abort();
+        assert_eq!(err, "history too far behind");
+        assert!(ranges.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn too_many_legacy_rows_ask_for_a_rebuild() {
+        let (_dir, history) = store();
+        {
+            let s = history.lock().unwrap();
+            s.set_checkpoint("m", HEAD).unwrap();
+            for i in 0..=MAX_LEGACY_BLOCKS as u64 {
+                s.insert_event(&event(
+                    LEGACY_BLOCK + i,
+                    "unknown",
+                    serde_json::json!({
+                        "topic0": format!("{:?}", IMakinaXModule::GuardianRemoved::SIGNATURE_HASH)
+                    }),
+                ))
+                .unwrap();
+            }
+        }
+        let (provider, ranges, server) = rpc().await;
+        let err = role_candidates(&history, &provider, "m", MODULE, CHUNK)
+            .await
+            .unwrap_err();
+        server.abort();
+        assert_eq!(err, "history needs a rebuild");
+        assert!(ranges.lock().unwrap().is_empty());
+    }
+}
