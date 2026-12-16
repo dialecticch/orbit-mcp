@@ -1381,7 +1381,10 @@ impl Service {
             };
             // A cached plan that sends gas is served only while the guardian still needs it; once the
             // guardian has its gas the plan is built again (nothing to send).
+            // A plan that sends nothing (already funded) is never served from the cache: the reserve
+            // can rise above the guardian's balance at any time, so it is read again each time.
             if record.status == "prepared"
+                && !record.review.amount.is_zero()
                 && record.review.gas_bid.is_some()
                 && record.review.shortfall.is_zero()
                 && chrono::Utc::now().timestamp() <= record.review.expires_at
@@ -2805,6 +2808,22 @@ mod protection_recovery_tests {
         assert_eq!(now["route"], "already_funded", "{now}");
         assert_eq!(now["amountBaseUnits"], "0", "{now}");
         assert!(f.rpc.lock().unwrap().sends.is_empty());
+    }
+
+    /// A plan that sends nothing is never served from the cache: once the reserve rises above the
+    /// guardian's balance, the next read asks for the gas instead of saying it has enough.
+    #[tokio::test]
+    async fn an_already_funded_plan_is_not_served_once_the_guardian_needs_gas() {
+        let f = fixture().await;
+        f.rpc.lock().unwrap().guardian_funded = true;
+        let first = f.service.protection_plan(f.identity.clone()).await.unwrap();
+        assert_eq!(first["route"], "already_funded", "{first}");
+        // Fees rise: the guardian's balance is now below today's reserve.
+        f.rpc.lock().unwrap().guardian_funded = false;
+        let now = f.service.protection_plan(f.identity.clone()).await.unwrap();
+        assert_eq!(now["route"], "operator_native", "{now}");
+        assert_ne!(now["amountBaseUnits"], "0", "{now}");
+        assert_ne!(now["already_approved_by"], "nothing_to_send", "{now}");
     }
 
     /// Enable re-reads the guardian at send time; one that already has its gas gets nothing, and

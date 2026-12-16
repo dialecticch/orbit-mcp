@@ -6,7 +6,7 @@
 import {useEffect,useRef,useState} from 'react';
 import {consoleCall,type WatchdogIdentity} from '../api';
 
-export interface TopUpPlan {revision:string;available:boolean;route?:string;lastEnable?:string;plain?:{amount?:string|null;estimatedFee?:string|null}|null}
+export interface TopUpPlan {revision:string;available:boolean;route?:string;lastEnable?:string;expires_at?:number;plain?:{amount?:string|null;estimatedFee?:string|null}|null}
 const refusalWords=(e:unknown):string=>{
  const x=e as {status?:number;data?:{owner_words?:unknown};body?:{data?:{owner_words?:unknown}}}|null;
  const w=x?.body?.data?.owner_words??x?.data?.owner_words;
@@ -47,15 +47,27 @@ export function protectionOffWords(network:string,plan:TopUpPlan|null):string{
   :`Your protection wallet on ${network} needs network fees to keep protecting your wallet.`;
 }
 
+/** How often a plan that can go stale on its own (nothing to send, not sendable, or a request still confirming) is read again. */
+export const PROTECTION_PLAN_RECHECK_MS=10_000;
+const planExpired=(p:TopUpPlan|null,nowMs=Date.now())=>!!p&&typeof p.expires_at==='number'&&p.expires_at*1000<=nowMs;
+
 /** Settings › Protection for a wallet whose protection is off: Orbit's plan read here, its top-up approved here. A plan
  *  this page can't send (the spending plan pays it, or the agent wallet itself is short) goes to the setup step. */
 export function ProtectionOffCard({identity,network,onSetup,onChanged}:{identity:WatchdogIdentity;network:string;onSetup:()=>void;onChanged:()=>void}){
  const [plan,setPlan]=useState<(TopUpPlan&{already_approved_by?:string|null})|null>(null),[state,setState]=useState<'reading'|'read'|'failed'>('reading'),[tick,setTick]=useState(0);
  useEffect(()=>{let alive=true;setState('reading');
-  consoleCall<TopUpPlan&{already_approved_by?:string|null}>('get_protection_plan',identity).then(p=>{if(alive){setPlan(p&&typeof p.revision==='string'?p:null);setState(p&&typeof p.revision==='string'?'read':'failed');}},()=>{if(alive)setState('failed');});
+  consoleCall<TopUpPlan&{already_approved_by?:string|null}>('get_protection_plan',identity).then(p=>{if(alive){setPlan(p&&typeof p.revision==='string'?p:null);setState(p&&typeof p.revision==='string'?'read':'failed');}},()=>{if(alive){setPlan(p=>planExpired(p)?null:p);setState('failed');}});
   return()=>{alive=false;};
  },[identity.safe,identity.expected_chain_id,tick]); // eslint-disable-line react-hooks/exhaustive-deps
- if(state==='reading'&&!plan)return <p className="small muted" role="status">Checking protection…</p>;
+ // A plan is never shown past its expiry, and one that says "has enough" (or can't be sent) is read again while shown:
+ // fees can rise above the protection wallet's balance at any time.
+ useEffect(()=>{if(!plan)return;
+  const left=typeof plan.expires_at==='number'?Math.max(0,plan.expires_at*1000-Date.now()):Infinity;
+  const short=plan.route==='already_funded'||!plan.available||plan.lastEnable==='pending'||plan.lastEnable==='unknown';
+  const wait=Math.max(1_000,Math.min(left,short?PROTECTION_PLAN_RECHECK_MS:Infinity));
+  if(!Number.isFinite(wait))return;const t=setTimeout(()=>setTick(n=>n+1),wait);return()=>clearTimeout(t);
+ },[plan,state]);
+ if((state==='reading'&&!plan)||planExpired(plan))return <p className="small muted" role="status">Checking protection…</p>;
  const viaSetup=state==='failed'||!plan||plan.already_approved_by==='spending_plan'||plan.route==='operator_recovery';
  if(viaSetup)return <div data-protection-setup-off=""><p role="status">{protectionOffWords(network,plan)}</p><div className="actions"><button type="button" className="primary" onClick={onSetup}>Turn on protection</button></div></div>;
  return <ProtectionTopUp key={plan.revision} identity={identity} words={protectionOffWords(network,plan)} plan={plan} onDone={()=>{setTick(n=>n+1);onChanged();}} onCheck={()=>{setPlan(null);setTick(n=>n+1);}}/>;
