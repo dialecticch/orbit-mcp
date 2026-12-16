@@ -38,7 +38,24 @@ permissions:
 # account is unset fails here instead of skipping, so the run cannot pass
 # without having tested anything (tests/support/e2e_accounts.rs).
 jobs:
+  # The `nightly` environment releases its secrets to main only, so on any
+  # other ref the fork jobs below are skipped and this job says why.
+  secrets-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Say which ref the fork jobs run on
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            echo "On main: the fork jobs run in the nightly environment."
+          else
+            echo "::notice::Fork jobs skipped on $REF_NAME: the nightly environment releases its secrets to main only."
+          fi
+
   fork-lane:
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     environment: nightly
     timeout-minutes: 90
@@ -177,7 +194,7 @@ jobs:
     # Runs after fork-dark, not beside it: both fork the same upstream RPC.
     # always(): corridor still runs when fork-dark fails.
     needs: [fork-dark]
-    if: ${{ always() }}
+    if: ${{ always() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     environment: nightly
     # Includes the second (acceptance-fixtures) build of the beta walk.
@@ -290,6 +307,7 @@ jobs:
   # `every_ignored_test_runs_in_a_workflow_or_is_a_named_harness` fails when a
   # new ignored test is not listed here (or named as a harness).
   fork-dark:
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     environment: nightly
     timeout-minutes: 150
@@ -530,7 +548,7 @@ jobs:
   owner-page-e2e:
     # After the corridor: all three fork the same upstream RPCs.
     needs: [corridor]
-    if: ${{ always() }}
+    if: ${{ always() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     environment: nightly
     timeout-minutes: 120
