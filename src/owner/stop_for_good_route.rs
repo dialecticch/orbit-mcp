@@ -64,10 +64,21 @@ fn records_path(state: &Path) -> PathBuf {
 }
 
 pub fn waiting(state: &Path) -> Vec<WaitingStop> {
-    std::fs::read(records_path(state))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    read_rows(state).unwrap_or_default()
+}
+
+/// Serialises every read-change-write of the saved steps in this process.
+static RECORDS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The saved steps; a missing file is empty, an unreadable or damaged one is an error,
+/// so a later write never replaces rows it could not read.
+fn read_rows(state: &Path) -> std::io::Result<Vec<WaitingStop>> {
+    match std::fs::read(records_path(state)) {
+        Ok(b) => serde_json::from_slice(&b)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
 }
 
 fn save(state: &Path, rows: &[WaitingStop]) -> std::io::Result<()> {
@@ -75,21 +86,23 @@ fn save(state: &Path, rows: &[WaitingStop]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     std::fs::write(&tmp, serde_json::to_vec_pretty(rows).unwrap_or_default())?;
     std::fs::rename(tmp, path)
 }
 
 /// Replace any waiting step for this Safe with `row`.
 pub fn remember(state: &Path, row: WaitingStop) -> std::io::Result<()> {
-    let mut rows = waiting(state);
+    let _guard = RECORDS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let mut rows = read_rows(state)?;
     rows.retain(|r| r.safe != row.safe);
     rows.push(row);
     save(state, &rows)
 }
 
 fn forget(state: &Path, safe: &str) -> std::io::Result<()> {
-    let mut rows = waiting(state);
+    let _guard = RECORDS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let mut rows = read_rows(state)?;
     let before = rows.len();
     rows.retain(|r| r.safe != safe);
     if rows.len() != before {
@@ -207,11 +220,11 @@ const HL_PENDING: &str = "Removing Orbit's key on Hyperliquid. This can take a m
 const HL_STILL_LISTED: &str = "Hyperliquid still lists Orbit's key, so it isn't removed there \
                                yet. Orbit can still trade your Hyperliquid account until it is.";
 const HL_ORDERS_UNREAD: &str = "Orbit couldn't read Hyperliquid's open orders just now, so it \
-                                can't list the ones it placed yet. Check again in a moment.";
+                                can't list the orders it placed. Check again in a moment.";
 const MODULE_PENDING: &str = "Waiting for your approval in the Safe app.";
 const MODULE_UNCHECKED: &str = "Orbit couldn't check your wallet just now. Check again in a \
                                 moment.";
-const NOT_UNDERSTOOD: &str = "Nothing changed. The request was not understood.";
+const NOT_UNDERSTOOD: &str = "Nothing changed. Try again in a moment.";
 
 fn hl_done(orders: &[u64]) -> String {
     let start = "Orbit's key is removed on Hyperliquid. Your positions there stay open, and you \
@@ -480,7 +493,12 @@ async fn hyperliquid_side(ctx: &PipelineCtx, cfg: &MachineConfig) -> Hyperliquid
     if !is_hyperevm(&cfg.chain) {
         return HyperliquidSide::NotHyperEvm;
     }
-    let Ok((agents, _)) = crate::reads::hypercore::extra_agents(cfg.safe).await else {
+    let Ok(Ok((agents, _))) = tokio::time::timeout(
+        READ_TIMEOUT,
+        crate::reads::hypercore::extra_agents(cfg.safe),
+    )
+    .await
+    else {
         return HyperliquidSide::Unreadable;
     };
     let keys = crate::hl_key::keys(&ctx.settings.state_dir(), cfg.safe);
@@ -649,12 +667,14 @@ async fn prepare(
         Ok(p) => p.clone(),
         Err(_) => return fail("network unavailable".into()),
     };
-    let nonce = match StopSafe::new(cfg.safe, provider).nonce().call().await {
-        Ok(n) => match u64::try_from(n) {
+    let safe = StopSafe::new(cfg.safe, provider);
+    let nonce = match tokio::time::timeout(READ_TIMEOUT, safe.nonce().call()).await {
+        Ok(Ok(n)) => match u64::try_from(n) {
             Ok(n) => n,
             Err(_) => return fail("nonce out of range".into()),
         },
-        Err(e) => return fail(format!("nonce: {e}")),
+        Ok(Err(e)) => return fail(format!("nonce: {e}")),
+        Err(_) => return fail("nonce: timed out".into()),
     };
     let now_ms = chrono::Utc::now().timestamp_millis() as u64;
     let batch = match crate::owner_tx::build_value_batch(

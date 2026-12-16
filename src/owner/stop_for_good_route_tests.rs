@@ -275,6 +275,18 @@ fn records_keep_one_row_per_safe_and_forget() {
 }
 
 #[test]
+fn damaged_records_are_never_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("owner-page").join("stop-for-good.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"not json").unwrap();
+    assert!(waiting(dir.path()).is_empty());
+    assert!(remember(dir.path(), row(false)).is_err());
+    assert!(forget(dir.path(), "base-main").is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"not json");
+}
+
+#[test]
 fn body_rejects_unknown_fields() {
     assert!(serde_json::from_value::<Body>(json!({"action": "prepare", "safe": "a"})).is_ok());
     assert!(
