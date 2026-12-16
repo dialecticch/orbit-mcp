@@ -459,12 +459,6 @@ pub(crate) fn others_exposure(
                 format!("perp DEX {}: accountValue < 0", o.dex),
             ));
         }
-        if o.isolated {
-            return Err(ExposureGap::new(
-                Gap::Isolated,
-                format!("perp DEX {}: isolated margin", o.dex),
-            ));
-        }
         let overflow = || ExposureGap::new(Gap::Unreadable, "other dexes: arithmetic overflow");
         value = value
             .checked_add(U256::from(o.amounts.account_value.unsigned_abs()))

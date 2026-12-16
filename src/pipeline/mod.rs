@@ -12962,6 +12962,74 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
         assert!(denial.is_none());
     }
 
+    /// #158 F1: an isolated position still answers to the per-position limit by the margin posted
+    /// to it. $5,000 held at 5x with $2,500 posted, $1,000 more ordered, $3,000 in the Hyperliquid
+    /// account: the total is $13,000 and 20% of it is $2,600. Leverage alone implies $1,200, inside;
+    /// the position really carries $2,500 + $200 = $2,700, so the increase is refused.
+    #[tokio::test]
+    async fn an_isolated_position_over_the_position_limit_still_refuses_an_increase() {
+        let settings = settings_one_usdc_safe();
+        let ctx = crate::setup::requirements::tests_support::offline_pipeline_ctx(&settings).await;
+        seed_nav_10k(&ctx);
+        let cfg = ctx.settings.machines["usdc_safe"].clone();
+        let g1 = g1_concentration_20();
+        let usd = |v: u64| U256::from(v) * U256::from(1_000_000u64);
+        let whole = |v: U256| u64::try_from(v / U256::from(1_000_000u64)).unwrap();
+        let amounts = crate::reads::hypercore_margin::MarginAmounts {
+            account_value: 3_000_000_000,
+            margin_used: 2_500_000_000,
+            gross_position_notional: 0,
+            raw_usd: 0,
+        };
+        let measure = |isolated: Option<i64>| {
+            let (value, position, account) = core_perp::exposure_from(
+                &amounts,
+                usd(5_000),
+                usd(6_000),
+                U256::ZERO,
+                5,
+                1,
+                isolated,
+            )
+            .unwrap();
+            (whole(value), whole(position), whole(account))
+        };
+        // rawUsd on a long is posted margin minus entry notional: 2,500 - 5,000.
+        let isolated = measure(Some(-2_500_000_000));
+        assert_eq!(isolated.1, 2_700);
+        let (denial, _, _) = global_gate(
+            &ctx,
+            "usdc_safe",
+            &cfg,
+            &g1,
+            &core_increase(Ok(isolated)),
+            true,
+            true,
+        )
+        .await;
+        let denial = denial.expect("an isolated position over the limit is refused");
+        assert_eq!(denial.rule, "global.caps.concentration");
+        assert!(
+            denial.explanation.contains("2700.00 of margin"),
+            "{}",
+            denial.explanation
+        );
+        // The same position on cross margin is measured by its leverage and goes through.
+        let cross = measure(None);
+        assert_eq!(cross.1, 1_200);
+        let (denial, _, _) = global_gate(
+            &ctx,
+            "usdc_safe",
+            &cfg,
+            &g1,
+            &core_increase(Ok(cross)),
+            true,
+            true,
+        )
+        .await;
+        assert!(denial.is_none(), "{denial:?}");
+    }
+
     /// Protocol half: every margin on the account counts toward the protocol, not only this position's.
     #[tokio::test]
     async fn the_whole_hyperliquid_margin_counts_toward_the_protocol_limit() {
@@ -13142,7 +13210,6 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
         for gap in [
             Gap::Unreadable,
             Gap::Settling,
-            Gap::Isolated,
             Gap::OtherDex,
             Gap::NegativeValue,
         ] {

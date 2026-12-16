@@ -253,9 +253,8 @@ pub struct CurrentSetting {
 /// Only lowering, or leaving, the leverage of a market already on cross margin
 /// may be silent; everything else asks.
 ///
-/// With a perp cap in the mandate, any isolated market pauses the agent's perp
-/// orders account-wide, so switching to cross lifts that brake and always asks.
-/// Both directions of a margin move ask too.
+/// Margin mode changes where liquidation sits, so a switch either way always
+/// asks a person. Both directions of a margin move ask too.
 ///
 /// `current` is `None` when the exchange could not be read, and then everything
 /// asks.
@@ -266,9 +265,8 @@ pub fn needs_a_human_click(action: &AccountAction, current: Option<CurrentSettin
             leverage,
             ..
         } => !current.is_some_and(|now| now.cross && *leverage <= now.leverage),
-        // Lifts the account-wide pause when a perp cap is set. Never silent.
+        // Margin mode changes are never silent, in either direction.
         AccountAction::SwitchToCross { .. } => true,
-        // Applies it. Never silent either.
         AccountAction::SetLeverage { cross: false, .. }
         | AccountAction::SwitchToIsolated { .. } => true,
         AccountAction::AddIsolatedMargin { .. } | AccountAction::RemoveIsolatedMargin { .. } => {
@@ -912,9 +910,8 @@ mod tests {
         assert!(protective_in_scope(&setting, &just_read).is_err());
     }
 
-    /// What the agent may do without asking, and what it may not. Switching to
-    /// cross lifts the agent's own account-wide order pause when a perp cap is
-    /// set, so it is an authority change and is never silent.
+    /// What the agent may do without asking, and what it may not. Margin mode
+    /// changes move where liquidation sits, so they are never silent.
     #[test]
     fn the_agent_can_never_lift_its_own_pause_or_touch_an_isolated_market_unasked() {
         let cross_ten = Some(CurrentSetting {
@@ -1001,8 +998,7 @@ mod tests {
             },
             at_ten
         ));
-        // Isolated in any form: click, because with a perp cap set it pauses
-        // the agent's orders account-wide.
+        // Isolated in any form: click, because it moves where liquidation sits.
         assert!(needs_a_human_click(
             &AccountAction::SetLeverage {
                 asset: 0,

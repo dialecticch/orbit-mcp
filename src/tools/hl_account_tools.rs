@@ -374,9 +374,11 @@ pub(crate) fn eligible_signers(
     (view.owner_signers, lapsed)
 }
 
-/// The pause is account-wide: any isolated market plus a perp cap.
-pub(crate) fn agent_orders_paused(rows: &[MarketRow], cap: Option<&str>) -> bool {
-    cap.is_some() && rows.iter().any(|r| r.mode == Some("isolated"))
+/// Always false: isolated positions are in the account's margin summary, so
+/// every limit already counts them and an isolated market pauses nothing
+/// (#158). The fields stay so existing readers keep their shape.
+pub(crate) fn agent_orders_paused(_rows: &[MarketRow], _cap: Option<&str>) -> bool {
+    false
 }
 
 /// The plain, calm owner line for a registered Hyperliquid wallet that is neither
@@ -825,9 +827,7 @@ impl Service {
                     self.close_read_back_rows(safe, cfg, &rows);
                     let paused = agent_orders_paused(&rows, cap_value.as_deref());
                     body["agent_orders_paused"] = json!(paused);
-                    body["agent_orders_paused_line"] = json!(paused.then_some(
-                        "Agent orders paused: a market is isolated and a leverage limit is set."
-                    ));
+                    body["agent_orders_paused_line"] = Value::Null;
                     body["rows"] = json!(rows);
                     body["rows_state"] = json!("fresh");
                 }
@@ -1789,7 +1789,7 @@ mod tests {
     }
 
     #[test]
-    fn the_pause_is_account_wide_and_needs_a_cap() {
+    fn an_isolated_market_pauses_nothing_even_with_a_cap() {
         let row = |mode: &'static str| MarketRow {
             asset: 1,
             coin: "ETH".into(),
@@ -1801,7 +1801,7 @@ mod tests {
             position_open: true,
             max_leverage: None,
         };
-        assert!(agent_orders_paused(
+        assert!(!agent_orders_paused(
             &[row("cross"), row("isolated")],
             Some("3× your trading account's value")
         ));

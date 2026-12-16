@@ -219,9 +219,13 @@ fn combine_sums_every_dex_and_keeps_each_row() {
         others_exposure(&[negative]).unwrap_err().gap,
         Gap::NegativeValue
     );
+    // #158: an isolated position is counted with the same value and margin, not refused.
     let mut iso = other;
     iso.isolated = true;
-    assert_eq!(others_exposure(&[iso]).unwrap_err().gap, Gap::Isolated);
+    assert_eq!(
+        others_exposure(&[iso]).unwrap(),
+        (U256::from(1_000u64), U256::from(75u64))
+    );
 }
 
 /// One stub Info endpoint answering per `type` and `dex`, recording each body.
