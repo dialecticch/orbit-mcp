@@ -5,7 +5,7 @@ import {act,create,type ReactTestRenderer} from 'react-test-renderer';
 import {describe,expect,it,vi} from 'vitest';
 import type {BillingRead,TimelineEntry} from '../api';
 import type {Plans} from '../contracts/v015';
-import {BASE_USDC,BillingView,ChangePlanView,baseUsdc,lastCollectionWords,paymentLines,renewalOffWords,usdcShortfall,type ChangePlanViewProps} from './BillingPage';
+import {BASE_USDC,BillingView,ChangePlanView,baseUsdc,lastCollectionWords,lastPaidDate,paymentLines,type PaymentLine,renewalOffWords,usdcShortfall,type ChangePlanViewProps} from './BillingPage';
 
 const text=(html:string)=>html.replace(/<[^>]+>/g,' ').replace(/&#x27;/g,"'").replace(/\s+/g,' ');
 const billing:BillingRead={plan:'Pro',state:'current',state_words:'Paid',next_payment_due:'2026-11-26T00:00:00Z',
@@ -79,7 +79,7 @@ describe('Billing',()=>{
   const onRenewal=vi.fn();
   const p={billing,plans:plans('current'),payments:{lines:[],failed:false,onRetry:()=>{}},onChangePlan:()=>{},onRenew:()=>{},onRenewal};
   const t=text(renderToStaticMarkup(<BillingView {...p}/>));
-  for(const w of ['Change plan','200 USDC every 30 days','Next payment due','26 November 2026','Your Base wallet, in USDC','Renew automatically','it needs your signature'])expect(t).toContain(w);
+  for(const w of ['Change plan','200 USDC every 30 days','Next payment','26 November 2026','Your Base wallet, in USDC','Renew automatically','it needs your signature'])expect(t).toContain(w);
   // One date: the end of the period paid for. No later date and no second row.
   expect(t).not.toContain('Plan stays on until');expect(t).not.toContain('28 November 2026');
   let view!:ReactTestRenderer;
@@ -255,7 +255,7 @@ describe('Last renewal payment (last_collection)',()=>{
    expect(w).not.toContain('Nothing was taken');
   }
   expect(lastCollectionWords({outcome:'refused'})).toBe('Your Pro payment didn’t go through.');
-  expect(lastCollectionWords({outcome:'not_due'})).toBe('Pro payment not taken yet');
+  expect(lastCollectionWords({outcome:'not_due'})).toBeNull();
   expect(lastCollectionWords({outcome:'balance_insufficient',amount:null,balance:null})).toBe('Your Base wallet didn’t hold enough USDC, so nothing was taken.');
  });
  it('values from Orbit render as text',()=>{
@@ -264,8 +264,24 @@ describe('Last renewal payment (last_collection)',()=>{
   expect(html).not.toContain('<img');
   expect(html).toContain('&lt;b&gt;9&lt;/b&gt;');
  });
- it('no row without a last collection',()=>{
-  expect(view(null)).not.toContain('data-cell="last-collection"');
-  expect(view(undefined)).not.toContain('data-cell="last-collection"');
+ it('without a payment taken, Last payment says so; a renewal not due yet adds nothing',()=>{
+  for(const lc of [null,undefined,{outcome:'not_due'}]){
+   const t=text(view(lc));
+   expect(t).toMatch(/Last payment\s*No payment yet/);
+   expect(t).not.toContain('not taken yet');expect(t).not.toContain('didn’t go through');
+  }
+ });
+ const line=(id:string,date:string,pill:'done'|'failed'):PaymentLine=>({id,date,what:'Pro plan',from:'Your Base wallet',amount:'200 USDC',status:{pill,words:pill==='done'?'Paid':'Not collected'}});
+ const withLines=(lines:PaymentLine[]|null,lc:BillingRead['last_collection']=null)=>text(renderToStaticMarkup(<BillingView billing={{...billing,last_collection:lc}} plans={null} payments={{lines,failed:false,onRetry:()=>{}}} onChangePlan={()=>{}} onRenew={()=>{}} onRenewal={()=>{}}/>));
+ it('Last payment is the date of the newest payment taken, and Next payment the plan end date',()=>{
+  const t=withLines([line('b','15 December 2026','failed'),line('a','27 October 2026','done')],{outcome:'failed'});
+  expect(t).toContain('Last payment');expect(t).toContain('27 October 2026');expect(t).not.toContain('No payment yet');
+  expect(t).toContain('Your Pro payment didn’t go through.');
+  expect(t).toMatch(/Next payment\s*26 November 2026/);
+  expect(lastPaidDate([line('b','1 December 2026','failed')])).toBeNull();
+ });
+ it('no Last payment row while payments are still being read, or on a plan that isn’t paid',()=>{
+  expect(withLines(null)).not.toContain('Last payment');
+  expect(text(renderToStaticMarkup(<BillingView billing={{...billing,state:'granted'}} plans={null} payments={{lines:[],failed:false,onRetry:()=>{}}} onChangePlan={()=>{}} onRenew={()=>{}} onRenewal={()=>{}}/>))).not.toContain('Last payment');
  });
 });

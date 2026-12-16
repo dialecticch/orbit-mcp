@@ -28,7 +28,7 @@ import {TURN_OFF_RENEWAL,type RenewalControls,type RenewalTerms} from './Renewal
 import {dueWords} from './homeModel';
 import {ACTIVATING_WORDS,EARLIER_PAYMENT_WORDS,PREPARE_TROUBLE,TRY_MOMENT,priceChangedWords,type PlanApproval} from './planApproval';
 
-/** Why the last renewal payment wasn't taken, in words for the owner.
+/** Why the last renewal payment wasn't taken, in words for the owner; null when nothing went wrong (not due yet).
  * Only a short balance says nothing was taken; refused, failed and unknown outcomes never do. Values from Orbit go in as plain text. */
 export function lastCollectionWords(c:BillingRead['last_collection'],plan='Pro'):string|null {
  if(!c||typeof c.outcome!=='string')return null;
@@ -37,10 +37,12 @@ export function lastCollectionWords(c:BillingRead['last_collection'],plan='Pro')
   case 'balance_insufficient':return amount&&balance
    ?`Your ${plan} payment didn’t go through. Your Base wallet holds ${balance} USDC, and ${plan} costs ${amount} USDC. Nothing was taken.`
    :'Your Base wallet didn’t hold enough USDC, so nothing was taken.';
-  case 'not_due':return `${plan} payment not taken yet`;
+  case 'not_due':return null;
   default:return `Your ${plan} payment didn’t go through.`;
  }
 }
+/** The date of the newest payment that was taken, or null when none is listed. */
+export const lastPaidDate=(lines:readonly PaymentLine[])=>lines.find(l=>l.status?.pill==='done')?.date||null;
 /** "12 November 2026", from the server's date. */
 export function dayWords(iso:string|null|undefined):string|null {
  if(!iso)return null;
@@ -138,6 +140,7 @@ export function BillingView({billing,failed=false,onRetry=()=>{},plans=null,paym
  // One date: when the next payment is due, which is the end of the period paid for.
  const next=dayWords(billing.next_payment_due);
  const due=billing.state==='due'&&!ended&&(tier==='basic'||tier==='pro');
+ const missed=paid?lastCollectionWords(billing.last_collection,billing.plan):null;
  const whenEnds='When your paid plan ends, your agent can’t add money to positions that use paid packages. It can still take money out and close them.';
  return <div className="v-bl" data-page="billing">
   {head}
@@ -155,9 +158,10 @@ export function BillingView({billing,failed=false,onRetry=()=>{},plans=null,paym
     <button type="button" className="v-btn" onClick={onChangePlan}>Change plan</button>
    </div></div>
    {perks&&perks.length>0&&<Row id="inc" label="What’s included" open={open==='inc'} onToggle={toggle}><ul className="v-ticks">{perks.map(x=><li key={x}><Icon name="check"/><span>{x}</span></li>)}</ul></Row>}
-   {/* One plan, one date, the same label as the chat's status line ("Next payment due …"). */}
-   {next&&!ended&&<div className="v-r" data-cell="next"><div className="v-rh plain"><span className="v-rl">Next payment due</span><span className="v-rv">{next}</span></div></div>}
-   {paid&&lastCollectionWords(billing.last_collection,billing.plan)&&<div className="v-r" data-cell="last-collection"><div className="v-rh plain"><span className="v-rl">Last payment</span><span className="v-rv">{lastCollectionWords(billing.last_collection,billing.plan)}</span></div></div>}
+   {/* Last payment: the date of the newest payment taken. A renewal that wasn't taken says why under it. */}
+   {paid&&payments.lines!==null&&<div className="v-r" data-cell="last-collection"><div className="v-rh plain"><span className="v-rl">Last payment{missed&&<small>{missed}</small>}</span><span className="v-rv">{lastPaidDate(payments.lines)??'No payment yet'}</span></div></div>}
+   {/* Next payment: the end of the period paid for, the plan's only end date. */}
+   {next&&!ended&&<div className="v-r" data-cell="next"><div className="v-rh plain"><span className="v-rl">Next payment</span><span className="v-rv">{next}</span></div></div>}
    {paid&&(payer?<Row id="from" label="Paid from" sub="Your Base wallet, in USDC" open={open==='from'} onToggle={toggle}><p>Send USDC here on Base only.</p><FullAddress value={payer.address} name="Your Base wallet" href={addressUrl(payer.chain,payer.address)}/></Row>
     :<div className="v-r"><div className="v-rh plain"><span className="v-rl">Paid from</span><span className="v-rv">Your Base wallet, in USDC</span></div></div>)}
    {paid&&<div className="v-r" data-auto-renew={billing.auto_renew.on?'on':'off'}><div className="v-rh plain">

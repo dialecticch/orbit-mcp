@@ -18,13 +18,13 @@ describe('Billing page',()=>{
  const props={payments,onChangePlan:()=>{},onRenew:()=>{},onRenewal:()=>{}};
  it('shows the plan and the next payment as words',()=>{
   const t=text(renderToStaticMarkup(<BillingView billing={{...billing,next_payment_due:'2026-11-10T00:00:00Z'}} {...props}/>));
-  for(const w of ['Pro','Active','Next payment due','10 November 2026','Renews by itself from your Safe','Your plan renews soon'])expect(t).toContain(w);
+  for(const w of ['Pro','Active','Next payment','10 November 2026','Renews by itself from your Safe','Your plan renews soon'])expect(t).toContain(w);
   // One plan, one date: the end of the period paid for. Never a later one.
   expect(t).not.toContain('Paid through');expect(t).not.toContain('Plan stays on until');expect(t).not.toContain('12 November 2026');
  });
  it('leaves out dates it does not have',()=>{
   const t=text(renderToStaticMarkup(<BillingView billing={{...billing,next_payment_due:null,notices:[]}} {...props}/>));
-  expect(t).not.toContain('Next payment due');expect(t).not.toContain('Plan stays on until');expect(t).not.toContain('Invalid');expect(t).toContain('No payments in the last 90 days.');
+  expect(t).not.toContain('Next payment');expect(t).not.toContain('Plan stays on until');expect(t).not.toContain('Invalid');expect(t).toContain('No payments in the last 90 days.');
   expect(dayWords('not a date')).toBeNull();
  });
  it('opens Change plan',async()=>{
