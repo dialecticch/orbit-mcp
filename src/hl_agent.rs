@@ -142,8 +142,18 @@ pub fn protective_in_scope<'a>(packed: &'a Pack, just_read: &JustRead) -> Result
             }
             let mut market_and_side = None;
             for order in orders {
-                if !keys_are(order, &["a", "b", "p", "s", "r", "t"]) {
+                // `c`, a client order id, is the only optional field: an id, never a power.
+                let with_id = keys_are(order, &["a", "b", "p", "s", "r", "t", "c"]);
+                if !keys_are(order, &["a", "b", "p", "s", "r", "t"]) && !with_id {
                     return refuse("an order carries other fields");
+                }
+                if with_id
+                    && !matches!(map_get(order, "c"), Some(Pack::Str(c))
+                        if c.len() == 34
+                            && c.starts_with("0x")
+                            && c[2..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+                {
+                    return refuse("an order's client id is not one");
                 }
                 if map_get(order, "r") != Some(&Pack::Bool(true)) {
                     return refuse("an order is not reduce-only");
@@ -785,7 +795,15 @@ mod tests {
         .unwrap();
         assert_eq!(
             sample.every_field_for_the_guard_test(),
-            ["asset", "is_buy", "size", "kind", "trigger_px", "worst_px"],
+            [
+                "asset",
+                "is_buy",
+                "size",
+                "kind",
+                "trigger_px",
+                "worst_px",
+                "cloid"
+            ],
             "ProtectiveOrder changed shape: re-review layer 1 of the reduce-only invariant"
         );
         let named = [
@@ -1308,6 +1326,38 @@ mod protective_scope_tests {
         assert_eq!(protective_in_scope(&ok, &JustRead::default()), Ok("order"));
     }
 
+    /// A client order id (`c`, last, `0x` and 32 lowercase hex digits) is allowed; anything else
+    /// in its place is refused, and `r` must still be `true`.
+    #[test]
+    fn a_client_order_id_is_the_one_optional_field() {
+        let with = |r: Pack, c: Pack| {
+            let Pack::Map(mut fields) = order(r, trigger("sl")) else {
+                unreachable!()
+            };
+            fields.push(("c".into(), c));
+            action(vec![Pack::Map(fields)], "positionTpsl")
+        };
+        let id = crate::hl_exchange::cloid_text(0xabc);
+        assert_eq!(id.len(), 34);
+        assert_eq!(
+            protective_in_scope(&with(Pack::Bool(true), s(&id)), &JustRead::default()),
+            Ok("order")
+        );
+        for bad in [
+            s("0xABC"),
+            s(&id.to_uppercase()),
+            Pack::UInt(1),
+            s(&format!("{id}0")),
+        ] {
+            assert!(
+                protective_in_scope(&with(Pack::Bool(true), bad), &JustRead::default()).is_err()
+            );
+        }
+        assert!(
+            protective_in_scope(&with(Pack::Bool(false), s(&id)), &JustRead::default()).is_err()
+        );
+    }
+
     /// `r:false`, no trigger, a resting limit, an unknown tpsl, an extra field (a
     /// builder fee is a payment), an unknown grouping, or orders on two markets or
     /// two sides: all refused, by name.
@@ -1329,7 +1379,7 @@ mod protective_scope_tests {
         ]);
         let mut extra_order_field = order(Pack::Bool(true), trigger("sl"));
         if let Pack::Map(f) = &mut extra_order_field {
-            f.push(("c".into(), s("0x00000000000000000000000000000001")));
+            f.push(("x".into(), s("0x00000000000000000000000000000001")));
         }
         let mut other_market = order(Pack::Bool(true), trigger("tp"));
         if let Pack::Map(f) = &mut other_market {

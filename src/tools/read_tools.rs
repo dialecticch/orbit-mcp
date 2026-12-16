@@ -851,6 +851,10 @@ impl Service {
             // the single-Safe `get_portfolio` and `list_known_positions`.
             let mut summary = crate::portfolio::sleeves::summary(&sleeves, &core_accounts);
             summary.extend(crate::reads::hypercore::open_orders_line(&core_accounts));
+            let perp_stops = crate::reads::hypercore::perp_stops(&core_accounts);
+            if !perp_stops.is_empty() {
+                global["perp_stops"] = serde_json::json!(perp_stops);
+            }
             // Name what didn't answer in time; the totals leave it out.
             // `error` carries the code in front ("-32603: ..."), so the
             // sentence is matched at its end.
@@ -939,6 +943,10 @@ impl Service {
         let mut summary = crate::portfolio::sleeves::summary(&sleeves, &core_accounts);
         if !core_accounts.is_empty() {
             summary.extend(crate::reads::hypercore::open_orders_line(&core_accounts));
+            let perp_stops = crate::reads::hypercore::perp_stops(&core_accounts);
+            if !perp_stops.is_empty() {
+                encoded["perp_stops"] = serde_json::json!(perp_stops);
+            }
             summary.extend(
                 tokio::time::timeout(left(), self.foreign_wallet_caption_for(&cfg))
                     .await

@@ -10,6 +10,12 @@ RC30 and then resumed at RC36; rc.31 through rc.35 are described in the release
 notes on their own tags, not here. Read an absence as "look at the tag", never
 as "nothing changed".
 
+## Unreleased
+
+- Stops can now be placed while paused. A stop-loss or take-profit only closes a position, like a close, so a pause no longer holds it back. The owner's Hyperliquid stop switch and the check for orders Orbit didn't send still do, and a pause still holds back Orbit's own cancels.
+- For agents: `get_portfolio` lists each open perp in `perp_stops` with `stop`: `protected`, `partly_protected`, `no_stop` or `cant_tell` (`stop_words` says it in words). Only reduce-only stop-losses on the same market count; a take-profit is never a stop. When the orders couldn't be read, it is `cant_tell`. The open-orders sentence now counts stop-losses only.
+- For agents: `prepare_perp_order` takes `stop_loss_price` or `stop_loss_percent` for an order that opens or adds. Orbit places that stop-loss after the order fills, for the whole position on that market, and never changes or removes a stop already there. A market order's `execute_action` waits briefly for the fill and says in `stop_loss` whether the stop is in place; otherwise Orbit places it when the order fills.
+
 ## 0.1.16-rc.3 (2026-12-15)
 
 - Each Safe has its own Hyperliquid key. Hyperliquid keeps a named key on one account only, so two Safes can no longer share one. A key made by an earlier 0.1.16 release candidate keeps working where Hyperliquid lists it.
