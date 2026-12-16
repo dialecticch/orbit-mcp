@@ -367,3 +367,19 @@ fn other_hyperliquid_signers_are_listed_and_removed_only_when_asked() {
     assert!(p.hyperliquid_still_able.is_empty());
     verify(&p.calls, &i).unwrap();
 }
+
+#[test]
+fn orbit_orders_left_on_the_book_are_listed_for_every_generation() {
+    use std::collections::BTreeMap;
+    // Market 3: a first-generation stop (11) and a later generation (12) whose tracking
+    // already ended; market 7: an order that has since filled (21).
+    let placed = BTreeMap::from([
+        (3u32, BTreeMap::from([(11u64, 1_000u64), (12, 2_000)])),
+        (7, BTreeMap::from([(21, 3_000)])),
+    ]);
+    // 99 is the person's own order: never listed.
+    let resting = [12u64, 99, 11, 12];
+    assert_eq!(orbit_orders_resting(&placed, &resting), vec![11, 12]);
+    assert!(orbit_orders_resting(&placed, &[99]).is_empty());
+    assert!(orbit_orders_resting(&BTreeMap::new(), &resting).is_empty());
+}

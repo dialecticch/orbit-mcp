@@ -12,7 +12,7 @@
 //! reads into the calls, and checks a batch against them before it is shown or approved.
 //! Nothing here sends, signs or reads the network.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use alloy::{
     primitives::{Address, U256},
@@ -339,6 +339,28 @@ pub fn after_step(plan: &Plan, roles: &OnChainRoles, hyperliquid: &HyperliquidSi
         hyperliquid_still_listed,
         hyperliquid_unchecked,
     }
+}
+
+/// Orders Orbit placed at Hyperliquid that are still on the book after the step.
+///
+/// The step does not cancel orders: an order a removed key placed can stay on the book until
+/// it fills or is cancelled, and the owner screen lists it. `placed` is Orbit's record of the
+/// orders it placed (market → order id → placement time), which keeps every order of every
+/// stop generation, also of stops Orbit no longer tracks. `resting` is the order ids the
+/// account's open-orders read returned. An order Orbit did not place is never listed.
+pub fn orbit_orders_resting(
+    placed: &BTreeMap<u32, BTreeMap<u64, u64>>,
+    resting: &[u64],
+) -> Vec<u64> {
+    let ours: BTreeSet<u64> = placed.values().flat_map(|m| m.keys().copied()).collect();
+    let mut out: Vec<u64> = resting
+        .iter()
+        .copied()
+        .filter(|o| ours.contains(o))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 #[cfg(test)]
