@@ -105,6 +105,16 @@ impl Service {
         }
     }
 
+    /// The owner's perp leverage limit for `machine` as the owner wrote it
+    /// (e.g. "5"), for the order words; `None` when no number applies.
+    #[cfg(feature = "write")]
+    pub(crate) fn perp_limit_shown(&self, machine: &str) -> Option<String> {
+        match self.perp_leverage_cap(Some(machine)) {
+            LeverageCap::Limited { raw, .. } if !is_no_perps(&raw) => Some(shown(&raw).to_owned()),
+            _ => None,
+        }
+    }
+
     /// [`leverage_sentence`] for `machine`.
     pub(crate) fn perp_leverage_sentence(&self, machine: Option<&str>) -> String {
         leverage_sentence(&self.perp_leverage_cap(machine))

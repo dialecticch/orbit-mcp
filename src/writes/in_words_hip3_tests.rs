@@ -12,6 +12,7 @@ fn order(coin: Option<&str>) -> CoreOrder {
         reduce_only: false,
         tif: 3,
         leverage: None,
+        owner_limit: None,
         quote: Some("USDC".into()),
     }
 }
