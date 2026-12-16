@@ -1540,6 +1540,10 @@ mod settings_tests;
 pub(crate) mod hip3_tests;
 
 #[cfg(test)]
+#[path = "perp_markets_package_harness_tests.rs"]
+mod package_harness_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     fn save(
