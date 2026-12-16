@@ -666,6 +666,23 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
         Ok(b) => b,
         Err(_) => return Step::Waiting("busy"),
     };
+    // Stops of earlier generations whose cancel didn't land: the record has moved past them, so
+    // nothing else looks for them. Each pass sweeps them until they are gone from the book.
+    let stale: Vec<u64> = (0..generation)
+        .filter_map(|g| ours(&book, stop_cloid_gen(&intent.intent_id, g)).map(|r| r.oid))
+        .collect();
+    if !stale.is_empty() {
+        let _ = cancel_rows(
+            venue,
+            auth,
+            &preview.coin,
+            preview.asset,
+            &stale,
+            signer,
+            nonces,
+        )
+        .await;
+    }
     if let Some(row) = ours(&book, next) {
         let oid = row.oid;
         if let Some(old) = ours(&book, current) {
@@ -842,7 +859,7 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
         {
             let oid = row.oid;
             // The stop of the old size goes only once the new one is on the book; if the
-            // cancel doesn't land, the next pass finds both and cancels it again.
+            // cancel doesn't land, every later pass sweeps it as an earlier generation.
             if let Some((old, _)) = &replaces {
                 let _ = cancel_rows(
                     venue,

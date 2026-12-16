@@ -643,3 +643,42 @@ async fn a_crash_mid_resize_finishes_by_cancelling_the_old_stop() {
     assert_eq!(book.len(), 1, "{book:?}");
     assert_eq!(book[0].oid, new);
 }
+
+#[tokio::test]
+async fn an_old_stop_whose_cancel_failed_is_swept_after_the_record_moves_on() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    let old = placed_first(&venue, &p).await;
+    *venue.positions.lock().unwrap() = vec![Ok(Some("4".into()))];
+    let new = match run_guarding(&venue, &p, old, 0).await {
+        Step::Placed {
+            oid, generation: 1, ..
+        } => oid,
+        other => panic!("{other:?}"),
+    };
+    // The cancel didn't land, and the record was saved at the new generation.
+    let mut r = venue.book.lock().unwrap()[0].clone();
+    r.oid = old;
+    r.cloid = Some(crate::hl_exchange::cloid_text(stop_cloid_gen(
+        &intent_for(&p).intent_id,
+        0,
+    )));
+    venue.book.lock().unwrap().insert(0, r);
+    *venue.positions.lock().unwrap() = vec![Ok(Some("4".into()))];
+    let step = run_guarding(&venue, &p, new, 1).await;
+    assert!(
+        matches!(step, Step::Placed { oid, generation: 1, .. } if oid == new),
+        "{step:?}"
+    );
+    let sent = venue.submitted();
+    assert_eq!(
+        sent.len(),
+        4,
+        "first stop, resized stop, cancel, sweep: {sent:?}"
+    );
+    assert_eq!(sent[3]["action"]["type"], "cancel");
+    assert_eq!(sent[3]["action"]["cancels"][0]["o"], old);
+    let book = venue.book.lock().unwrap();
+    assert_eq!(book.len(), 1, "{book:?}");
+    assert_eq!(book[0].oid, new);
+}
