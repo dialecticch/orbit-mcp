@@ -51,6 +51,7 @@ pub mod rpc_settings;
 #[cfg(feature = "write")]
 pub mod rules_read;
 pub mod safe_settings;
+pub mod stop_for_good;
 pub mod subscription_checkout;
 mod version_check;
 
