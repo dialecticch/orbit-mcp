@@ -66,8 +66,9 @@ struct Harness {
     _dir: tempfile::TempDir,
 }
 
-fn block_json(header: Option<(u64, u8)>, asked: u64) -> Value {
-    let now = chrono::Utc::now().timestamp() as u64;
+/// `now` is the harness's one block time: a block read twice across a second boundary must not
+/// look like a different block ("source block changed").
+fn block_json(header: Option<(u64, u8)>, asked: u64, now: u64) -> Value {
     let (number, hash) = header.unwrap_or((asked, 1));
     json!({"number":format!("{number:#x}"),"hash":format!("{:#x}",B256::repeat_byte(hash)),"parentHash":format!("{:#x}",B256::repeat_byte(2)),"sha3Uncles":format!("{:#x}",B256::ZERO),"miner":format!("{:#x}",Address::ZERO),"stateRoot":format!("{:#x}",B256::ZERO),"transactionsRoot":format!("{:#x}",B256::ZERO),"receiptsRoot":format!("{:#x}",B256::ZERO),"logsBloom":format!("0x{}","00".repeat(256)),"difficulty":"0x0","gasLimit":"0x1c9c380","gasUsed":"0x0","timestamp":format!("{now:#x}"),"extraData":"0x","mixHash":format!("{:#x}",B256::ZERO),"nonce":"0x0000000000000000","transactions":[],"uncles":[]})
 }
@@ -86,6 +87,7 @@ async fn harness() -> Harness {
         core_wei: (8, -2),
         ..Default::default()
     }));
+    let block_time = chrono::Utc::now().timestamp() as u64;
     let rpc = {
         let chain = chain.clone();
         move |Json(req): Json<Value>| {
@@ -115,7 +117,7 @@ async fn harness() -> Harness {
                             .as_str()
                             .and_then(|t| u64::from_str_radix(t.strip_prefix("0x")?, 16).ok())
                             .unwrap_or(head);
-                        block_json(header, asked)
+                        block_json(header, asked, block_time)
                     }
                     "eth_getCode" => {
                         let at: Address = req["params"][0].as_str().unwrap().parse().unwrap();
