@@ -130,6 +130,9 @@ describe('Overview portfolio card',()=>{
   await act(async()=>{view=create(<HomeView {...p}/>);});
   const pill=view!.root.findByProps({'data-protection':'off'});
   expect(text(pill)).toBe('Protection off');
+  // rc.2 E2E note 4: the agent chip never says plain "running" while nothing protects it.
+  expect(renderToStaticMarkup(<HomeView {...p}/>)).toContain('Agent running without protection');
+  expect(renderToStaticMarkup(<HomeView {...props()}/>)).not.toContain('without protection');
   await act(async()=>pill.props.onClick());
   expect(p.onProtection).toHaveBeenCalledTimes(1);
   const s=portfolioSummary(two());

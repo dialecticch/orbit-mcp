@@ -236,12 +236,12 @@ fn no_step_passes_through() {
         },
     );
     assert_eq!(v["state"], "nothing_to_remove");
-    assert!(
-        v["other_keys"]
-            .as_str()
-            .unwrap()
-            .contains("still able to act")
-    );
+    let other = v["other_keys"].as_str().unwrap();
+    assert!(other.contains("still able to act"));
+    // The sentence names the key the way the rest of the page does.
+    let full = OP.to_checksum(None);
+    assert!(other.contains(&format!("{}…{}", &full[..6], &full[full.len() - 4..])));
+    assert!(!other.contains(&full));
 }
 
 #[test]
@@ -254,7 +254,12 @@ fn close_first_is_one_line_never_blocking() {
     assert!(
         close_first(&["A".into(), "B".into()])
             .unwrap()
-            .starts_with("If any of these packages")
+            .starts_with("If A or B still holds money")
+    );
+    assert!(
+        close_first(&["A".into(), "B".into(), "C".into()])
+            .unwrap()
+            .starts_with("If A, B or C still holds money")
     );
 }
 

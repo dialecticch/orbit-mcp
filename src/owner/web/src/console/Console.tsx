@@ -21,7 +21,7 @@ import {wiredRenewal} from './RenewalStep';
 import {PackagesPage} from './PackagesPage';
 import {ActivityPage} from './ActivityPage';
 import {planScope,usePlanStatus,useRereadOnReturn} from './homeReads';
-import {planDueNeeds,planLine} from './homeModel';
+import {planDueNeeds,planLine,protectionWord} from './homeModel';
 import {startPlanApproval} from './planApproval';
 import {AREA_LABELS,AREA_LEDES,areaDefaultItem,areaOfRoute,groupsForArea,networksHavePerps,sidebarRoute,type SidebarItem} from './sidebarModel';
 import type {NeedsYouAction} from './homeModel';
@@ -246,10 +246,13 @@ function ControlledConsole({route,navigate,safes,scopes,safesError=null,onboardi
  // An unfinished setup is a Needs-you item in the bell, and the badge reads Setting up meanwhile.
  const shellNeeds=overviewPageNeeds(scopes,overview.statuses.value,noSafes,onboardingChain,true);
  const planNeeds=noSafes?[]:planDueNeeds(planRead.value,serverNeeds);
- const settingUp=!!overviewPageNeeds(scopes,overview.statuses.value,noSafes,onboardingChain).setupChain;
+ const pageState=overviewPageNeeds(scopes,overview.statuses.value,noSafes,onboardingChain);
+ const settingUp=!!pageState.setupChain;
+ // Same reading as Overview's protection line, for the wallet in view (or all of them).
+ const protectionOff=!noSafes&&!!overview.statuses.value&&protectionWord((scope?[scope]:scopes).map(sc=>pageState.rows[scopes.findIndex(x=>x.safe===sc.safe)]??null))==='off';
  const bell=serverNeeds?bellNeeds(serverNeeds,[...planNeeds,...shellNeeds.items],onNeed,()=>navigate({page:'home',...(scope?{scope}:{})})):undefined;
  const scopeLabel=scope?shellSafes(safes,scopes).find(x=>x.scope.safe===scope.safe)?.label:undefined;
- return <OwnerShell route={route} navigate={navigate} waiting={pendingCount} needs={bell} settingUp={settingUp} changesChip={section!=='changes'?<ChangesChip count={changesTotal} onOpen={()=>navigate(CHANGES_ROUTE)}/>:null} plan={plan} defaultScope={planScope(scopes)} safes={shellSafes(safes,scopes)}><div data-console-root className="op-shell">
+ return <OwnerShell route={route} navigate={navigate} waiting={pendingCount} needs={bell} settingUp={settingUp} protectionOff={protectionOff} changesChip={section!=='changes'?<ChangesChip count={changesTotal} onOpen={()=>navigate(CHANGES_ROUTE)}/>:null} plan={plan} defaultScope={planScope(scopes)} safes={shellSafes(safes,scopes)}><div data-console-root className="op-shell">
   <LossCheckHold pending={pending}/>
   <TermsBanner terms={overview.summary.value?.terms} onAccepted={overview.summary.retry}/>
   {route.review&&scope?(adapters.review?.({scope,reference:route.review,route,navigate})??<section role="status"><h2>Saved review</h2><p>This review cannot be reopened in this build. Its reference is preserved; no new transaction was submitted.</p></section>):<>

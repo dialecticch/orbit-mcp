@@ -109,7 +109,9 @@ function Warn({children,onRetry,className='v-ov-warn'}:{children:ReactNode;onRet
 
 /** Protection, one quiet line. Left out where a card below already says it's off. */
 function Guard({protection,count,oneSafe,agent,cardSaysOff,onOpen,onRetry}:{protection:ProtectionState;count:number;oneSafe:boolean;agent:AgentRunState|null;cardSaysOff:boolean;onOpen?:()=>void;onRetry?:()=>void}) {
- const running=agent==='running'&&<span className="v-ov-phone"><i className="v-mark ok" aria-hidden="true"/>Agent running</span>;
+ // With protection off nothing watches the agent, so "running" alone would read as all clear.
+ const bare=protection==='off';
+ const running=agent==='running'&&<span className="v-ov-phone" data-agent-unprotected={bare||undefined}><i className={bare?'v-mark':'v-mark ok'} aria-hidden="true"/>{bare?'Agent running without protection':'Agent running'}</span>;
  if(protection==='unread')return <Warn className="v-ov-guard warn" onRetry={onRetry}>Couldn’t check protection just now.</Warn>;
  if(protection==='off'&&cardSaysOff)return running?<p className="v-ov-guard">{running}</p>:null;
  if(protection==='on'||protection==='off')return <p className="v-ov-guard">{running}<button type="button" className="v-ov-guard-btn" data-protection={protection} onClick={onOpen}>

@@ -57,6 +57,10 @@ describe('top bar',()=>{
  it('shows the agent state once, with Pause or Resume, and nothing it could not read',()=>{
   const running=renderToStaticMarkup(<AgentStatus agent={agent()}/>);
   expect(running).toContain('data-agent-state="running"');expect(running).toContain('Agent running');expect(running).toContain('>Pause</button>');
+  expect(running).not.toContain('without protection');
+  // rc.2 E2E note 4: with protection off "running" alone reads as all clear.
+  expect(renderToStaticMarkup(<AgentStatus agent={agent()} protectionOff/>)).toContain('Agent running without protection');
+  expect(renderToStaticMarkup(<AgentStatus agent={agent({state:'paused'})} protectionOff/>)).toContain('Agent paused');
   const paused=renderToStaticMarkup(<AgentStatus agent={agent({state:'paused'})}/>);
   expect(paused).toContain('Agent paused');expect(paused).toContain('>Resume</button>');
   for(const state of ['unknown',null] as const)expect(renderToStaticMarkup(<AgentStatus agent={agent({state})}/>)).toBe('');

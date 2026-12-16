@@ -170,7 +170,7 @@ fn close_first(packages: &[String]) -> Option<String> {
     let package = match packages {
         [] => return None,
         [one] => one.clone(),
-        _ => "any of these packages".to_string(),
+        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
     };
     Some(format!(
         "If {package} still holds money, close it first. After this step Orbit can't move money \
@@ -185,13 +185,20 @@ fn role_words(role: Role) -> &'static str {
     }
 }
 
+/// "0x8335…2913", the form the rest of the page uses for an address in a
+/// sentence; the full address stays in `still_able` for the key list itself.
+fn short_address(a: Address) -> String {
+    let full = a.to_checksum(None);
+    format!("{}…{}", &full[..6], &full[full.len() - 4..])
+}
+
 fn key_list(keys: &[Key], hyperliquid: &[Signer]) -> String {
     keys.iter()
-        .map(|k| format!("{} ({})", k.address, role_words(k.role)))
+        .map(|k| format!("{} ({})", short_address(k.address), role_words(k.role)))
         .chain(
             hyperliquid
                 .iter()
-                .map(|s| format!("{} ({}, on Hyperliquid)", s.address, s.name)),
+                .map(|s| format!("{} ({}, on Hyperliquid)", short_address(s.address), s.name)),
         )
         .collect::<Vec<_>>()
         .join(", ")

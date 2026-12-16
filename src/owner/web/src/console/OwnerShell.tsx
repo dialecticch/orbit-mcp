@@ -95,11 +95,12 @@ export function NeedsBell({needs,waiting,open,onToggle,onOverview}:{needs?:reado
 }
 
 /** The agent's state and its one control. Nothing shows while the state is unknown. */
-export function AgentStatus({agent,settingUp=false}:{agent:AgentControl;/** A wallet's setup is open, so the badge says so. */settingUp?:boolean}) {
+export function AgentStatus({agent,settingUp=false,protectionOff=false}:{agent:AgentControl;/** A wallet's setup is open, so the badge says so. */settingUp?:boolean;
+ /** Protection is off where the owner is looking: "running" alone would read as all clear. */protectionOff?:boolean}) {
  if(agent.state!=='running'&&agent.state!=='paused')return null;
  const paused=agent.state==='paused';
  return <>
-  <span className={paused?'v-status paused':'v-status'} data-agent-state={agent.state}><i aria-hidden="true"/><span className="v-status-text">{paused?'Agent paused':settingUp?'Setting up':'Agent running'}</span></span>
+  <span className={paused?'v-status paused':'v-status'} data-agent-state={agent.state}><i aria-hidden="true"/><span className="v-status-text">{paused?'Agent paused':settingUp?'Setting up':protectionOff?'Agent running without protection':'Agent running'}</span></span>
   {paused
    ?<button type="button" className="v-btn" disabled={agent.busy} onClick={agent.resume}>Resume</button>
    :<button type="button" className="v-btn" disabled={agent.busy} onClick={agent.requestPause}>Pause</button>}
@@ -157,9 +158,10 @@ function CopyAddress({address,label}:{address:string;label:string}) {
  return <><button type="button" className="v-icon-btn" aria-label={`Copy address: ${label}`} title={said||'Copy address'} onClick={copy}><Icon name={said==='Address copied'?'check':'copy'}/></button><span className="v-sr" role="status">{said}</span></>;
 }
 
-export function OwnerShell({route,navigate,waiting=0,plan=null,defaultScope,safes=[],needs,changesChip,children,settingUp=false,agentHidden=false}:{route:OwnerRoute;navigate:Navigate;waiting?:number;
+export function OwnerShell({route,navigate,waiting=0,plan=null,defaultScope,safes=[],needs,changesChip,children,settingUp=false,protectionOff=false,agentHidden=false}:{route:OwnerRoute;navigate:Navigate;waiting?:number;
  /** A screen that can't vouch for the agent's state shows no badge. */ agentHidden?:boolean;
  /** A wallet's setup is open; the badge reads Setting up. */ settingUp?:boolean;
+ /** Protection is off in the current view; the badge says the agent runs without it. */ protectionOff?:boolean;
  /** The plan line; pages read it from ShellContext. */
  plan?:string|null;
  /** The Safe Rules, Billing and Settings open on when none is chosen yet (the Base Safe, where plans are paid). */
@@ -213,7 +215,7 @@ export function OwnerShell({route,navigate,waiting=0,plan=null,defaultScope,safe
      {shown&&<CopyAddress address={shown.scope.address} label={shown.label}/>}
      <div className="v-spacer"/>
      {changesChip}
-     {!agentHidden&&<AgentStatus agent={control} settingUp={settingUp}/>}
+     {!agentHidden&&<AgentStatus agent={control} settingUp={settingUp} protectionOff={protectionOff}/>}
      <NeedsBell needs={needs} waiting={waiting} open={menu==='needs'} onToggle={()=>toggle('needs')} onOverview={()=>{setMenu(null);go('home');}}/>
     </header>
     <main className="v-content" id="page" tabIndex={-1}>{children}</main>

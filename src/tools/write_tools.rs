@@ -3768,7 +3768,7 @@ impl Service {
             serde_json::json!({
                 "execution_paused": args.paused,
                 "note": if args.paused {
-                    "mainnet execution is PAUSED (soft): new positions wait; an exit Orbit can see reduces a position still runs. The mandate is untouched; resume with set_execution_paused{paused:false}."
+                    "mainnet execution is PAUSED (soft): new positions wait; an exit Orbit can see reduces a position still runs. Your limits are untouched; resume with set_execution_paused{paused:false}."
                 } else {
                     "mainnet execution resumed."
                 },
