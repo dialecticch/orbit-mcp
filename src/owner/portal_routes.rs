@@ -496,6 +496,15 @@ async fn timeline(
     (entries, complete)
 }
 
+/// The wallets' readiness line joins the list, in its place by the list's order.
+fn with_readiness(items: &mut Vec<needs_you::NeedItem>, wallets: Option<&[Value]>) {
+    let now = chrono::Utc::now().timestamp();
+    if let Some(n) = wallets.and_then(|w| super::needs_sources::readiness(w, now)) {
+        items.push(n);
+        needs_you::order(items);
+    }
+}
+
 pub(super) async fn needs_you_get(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -512,7 +521,10 @@ pub(super) async fn needs_you_get(
         }
     });
     match items {
-        Ok(items) => Json(json!({ "items": items, "readiness": wallets })).into_response(),
+        Ok(mut items) => {
+            with_readiness(&mut items, wallets.as_deref());
+            Json(json!({ "items": items, "readiness": wallets })).into_response()
+        }
         Err(e) => {
             tracing::warn!(error = %e, "needs-you list could not be read");
             unavailable()
@@ -698,6 +710,10 @@ pub(super) async fn home_get(
         wallet_reads(service),
     );
     let (protection, wallets) = protection;
+    let items = items.map(|mut items| {
+        with_readiness(&mut items, Some(&wallets));
+        items
+    });
     activity.truncate(HOME_ACTIVITY);
     // The quiet Terms banner for an install that
     // hasn't accepted the current Terms; null once they are.

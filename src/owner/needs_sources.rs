@@ -422,3 +422,66 @@ pub async fn earlier_addresses_read(ctx: &PipelineCtx, now: i64) -> Vec<NeedItem
 #[cfg(test)]
 #[path = "needs_sources_tests.rs"]
 mod tests;
+
+/// Readiness keys another Needs-you item already shows: the waiting connections and the plan.
+const SHOWN_ELSEWHERE: [&str; 2] = ["connections_unapproved", "plan_unpaid"];
+
+/// Where a readiness action's button goes on the page.
+fn readiness_open(action: Option<&str>) -> Option<&'static str> {
+    match action? {
+        "pay_plan" => Some("billing"),
+        "open_connections" => Some("connections"),
+        "turn_on" | "restart" | "check_again" | "add_fees" => Some("protection"),
+        "open_setup" => Some("wallets"),
+        _ => None,
+    }
+}
+
+/// One Needs-you line from the wallets' readiness (`wallet_reads`), only when a wallet was read
+/// as not ready. Its title is the readiness item's own words, so a failed or unknown read, or an
+/// item without words, adds nothing. An item that blocks trading comes first.
+pub fn readiness(wallets: &[serde_json::Value], now: i64) -> Option<NeedItem> {
+    let mut best: Option<(&serde_json::Value, &serde_json::Value, &str)> = None;
+    for w in wallets {
+        if w["readiness"]["ready"].as_bool() != Some(false) {
+            continue;
+        }
+        let Some(list) = w["readiness"]["items"].as_array() else {
+            continue;
+        };
+        for it in list {
+            let key = it["key"].as_str().unwrap_or_default();
+            if SHOWN_ELSEWHERE.contains(&key) {
+                continue;
+            }
+            let Some(words) = it["words"].as_str().filter(|s| !s.trim().is_empty()) else {
+                continue;
+            };
+            let blocks = it["blocks_trading"].as_bool() == Some(true);
+            let better = match best {
+                None => true,
+                Some((_, b, _)) => blocks && b["blocks_trading"].as_bool() != Some(true),
+            };
+            if better {
+                best = Some((w, it, words));
+            }
+        }
+    }
+    let (w, it, words) = best?;
+    let chain = it["chain"].as_str().or_else(|| w["chain"].as_str());
+    Some(NeedItem {
+        id: "readiness".to_string(),
+        kind: "notice",
+        title: words.to_string(),
+        detail: None,
+        network: chain.map(crate::kit_chain::canonicalize),
+        since: now,
+        review: None,
+        proposal_id: None,
+        reset_safe: None,
+        batch: None,
+        open: readiness_open(it["action"].as_str()),
+        open_safe: w["safe"].as_str().map(str::to_string),
+        technical: w["readiness"]["items"].clone(),
+    })
+}
