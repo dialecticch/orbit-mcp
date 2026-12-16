@@ -237,7 +237,7 @@ pub enum Error {
 
     #[cfg(feature = "write")]
     #[error(
-        "Won't go through yet: your agent is paused, so nothing was sent. Closing or reducing a position can still go through; resume your agent to send this."
+        "Won't go through yet: your agent is paused, so nothing was sent. Closing or reducing an open position can still go through; resume your agent to send this."
     )]
     ExecutionPaused,
 

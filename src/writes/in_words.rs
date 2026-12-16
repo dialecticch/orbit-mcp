@@ -433,7 +433,7 @@ fn verdict(g: Gate) -> &'static str {
         }
         Gate::SetupStep => "Won't go through yet: a setup step is needed first.",
         Gate::Paused => {
-            "Won't go through yet: your agent is paused, so nothing was sent. Closing or reducing a position can still go through; resume your agent to send this."
+            "Won't go through yet: your agent is paused, so nothing was sent. Closing or reducing an open position can still go through; resume your agent to send this."
         }
         Gate::ReadMissed => {
             "Won't go through yet: Orbit couldn't check it right now, so nothing was sent. Try \
@@ -3038,7 +3038,8 @@ mod tests {
     fn paused_lets_an_evidenced_exit_through_as_the_sentence_says() {
         use crate::writes::execute::{authorize_mainnet, pause_binds};
         assert!(
-            verdict(Gate::Paused).contains("Closing or reducing a position can still go through")
+            verdict(Gate::Paused)
+                .contains("Closing or reducing an open position can still go through")
         );
         assert!(authorize_mainnet(true, true, pause_binds(true, true), "m").is_ok());
         assert!(matches!(
