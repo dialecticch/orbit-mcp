@@ -47,7 +47,7 @@ describe('Portfolio by purpose',()=>{
   expect(v.networks.map(n=>n.name)).toContain('Hyperliquid');
   const perps=v.cards[2];
   expect(perps.totalText).toBe('$1.00');
-  expect(perps.lines.map(l=>[l.name,l.value,l.negative])).toEqual([['ETH-PERP · Short','−$55.00',true]]);
+  expect(perps.lines.map(l=>[l.name,l.value,l.negative])).toEqual([['ETH-PERP · Short','-$55.00',true]]);
   for(const l of perps.lines)expect(`${l.name} ${l.sub}`).not.toMatch(/\bhyper\b/);
  });
  it('a network that could not be read is said, never shown as empty',()=>{

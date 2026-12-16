@@ -2466,22 +2466,12 @@ impl Store {
     /// [`Self::put`] through a temporary file and a rename, so a reader sees the old
     /// receipt or the new one, never half of one.
     pub fn put_atomic(&self, receipt: &Receipt) -> crate::Result<()> {
-        use std::io::Write as _;
         let path = self.path(&receipt.chain, receipt.state);
-        let parent = path
-            .parent()
-            .ok_or_else(|| crate::Error::Config("quick-setup receipt has no directory".into()))?;
-        std::fs::create_dir_all(parent)?;
         let body = serde_json::to_string_pretty(receipt)
             .map_err(|e| crate::Error::Config(format!("serialize quick-setup receipt: {e}")))?;
-        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-        staged.write_all(body.as_bytes())?;
-        staged.as_file().sync_all()?;
-        staged.persist(&path).map_err(|e| e.error)?;
-        // The rename itself lives in the folder: sync it too, so a receipt written right after a send
-        // survives a power loss rather than reading as absent.
-        #[cfg(unix)]
-        std::fs::File::open(parent)?.sync_all()?;
+        // Also syncs the folder, so a receipt written right after a send survives a power loss
+        // rather than reading as absent.
+        crate::atomic_file::write_atomic(&path, body.as_bytes())?;
         Ok(())
     }
 
@@ -2713,6 +2703,40 @@ mod tests {
         assert!(QuickSetupInputs::for_cli_resume(&store, "base", vec![A], 1).is_err());
         std::fs::write(store.path("base", QuickSetupState::CollectInputs), "broken").unwrap();
         assert!(QuickSetupInputs::for_cli_resume(&store, "base", vec![A], 1).is_err());
+    }
+
+    /// A write cut off half-way (a crash, a power loss) leaves only a stray temporary file: the
+    /// receipt already on disk still reads whole, and the next write replaces it whole.
+    #[test]
+    fn a_receipt_write_cut_off_half_way_never_replaces_the_old_receipt() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        let old = receipt(QuickSetupState::CollectInputs, None);
+        store.put(&old).unwrap();
+        let path = store.path("base", QuickSetupState::CollectInputs);
+        let parent = path.parent().unwrap();
+
+        let next = receipt(QuickSetupState::CollectInputs, Some(A));
+        let body = serde_json::to_string_pretty(&next).unwrap();
+        let mut cut = tempfile::NamedTempFile::new_in(parent).unwrap();
+        cut.write_all(&body.as_bytes()[..body.len() / 2]).unwrap();
+        let (_, stray) = cut.keep().unwrap();
+
+        assert_eq!(
+            store.get("base", QuickSetupState::CollectInputs).unwrap(),
+            Some(old),
+            "a half-written receipt must never be read in place of the whole one"
+        );
+        store.put(&next).unwrap();
+        assert_eq!(
+            store.get("base", QuickSetupState::CollectInputs).unwrap(),
+            Some(next)
+        );
+        assert!(
+            stray.exists(),
+            "the stray file is left alone, not read as the receipt"
+        );
     }
 
     fn receipt(state: QuickSetupState, actual: Option<alloy::primitives::Address>) -> Receipt {

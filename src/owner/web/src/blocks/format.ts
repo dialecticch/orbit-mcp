@@ -1,7 +1,7 @@
 /** Dollars with a real minus sign. Small amounts keep cents. */
 export function usd(v:number,cents?:boolean):string {
  const c=cents??Math.abs(v)<10;
- return `${v<0?'−':''}$${Math.abs(v).toLocaleString('en-US',{minimumFractionDigits:c?2:0,maximumFractionDigits:c?2:0})}`;
+ return `${v<0?'-':''}$${Math.abs(v).toLocaleString('en-US',{minimumFractionDigits:c?2:0,maximumFractionDigits:c?2:0})}`;
 }
 /** Whole percent; something there but under 1% says so. Same rule as console/ui/Donut shareText. */
 export function share(v:number,total:number):string {

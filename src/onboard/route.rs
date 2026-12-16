@@ -170,12 +170,9 @@ impl Store {
 
     fn write(&self, declaration: &Declaration) -> crate::Result<()> {
         let path = self.path(&declaration.target);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let body = serde_json::to_string_pretty(declaration)
             .map_err(|e| crate::Error::Config(format!("serialize route declaration: {e}")))?;
-        std::fs::write(&path, body)?;
+        crate::atomic_file::write_atomic(&path, body.as_bytes())?;
         Ok(())
     }
 

@@ -141,11 +141,8 @@ pub fn record_broadcast(store: &Store, chain: &str, rec: Option<&BroadcastRecord
     let path = store.last_broadcast_path(chain);
     match rec {
         Some(rec) => {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
             if let Ok(body) = serde_json::to_string_pretty(rec) {
-                let _ = std::fs::write(path, body);
+                let _ = crate::atomic_file::write_atomic(&path, body.as_bytes());
             }
         }
         None => {
@@ -162,11 +159,8 @@ pub fn read_broadcast(store: &Store, chain: &str) -> Option<BroadcastRecord> {
 /// Write the log. Failures are swallowed on purpose (best-effort, see the module doc).
 pub fn record(store: &Store, rec: &LastRun) {
     let path = store.last_run_path(&rec.chain);
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     if let Ok(body) = serde_json::to_string_pretty(rec) {
-        let _ = std::fs::write(path, body);
+        let _ = crate::atomic_file::write_atomic(&path, body.as_bytes());
     }
 }
 

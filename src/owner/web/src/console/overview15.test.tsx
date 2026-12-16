@@ -249,7 +249,7 @@ describe('Portfolio',()=>{
  });
  it('one line per asset, with where it is, the loan with its two sides',()=>{
   const html=renderToStaticMarkup(<PortfolioSummaryView summary={portfolioSummary(two())} sub="Everything across your 2 Safes."/>);
-  for(const t of ['Total value','$78.24','What you hold','Holdings','Largest holding','By type','By network','Asset','Protocol','Position','Network','Value','Share','Leveraged ETH','Collateral $40 · Borrowed −$21','In your wallet','In 2 places'])expect(html).toContain(t);
+  for(const t of ['Total value','$78.24','What you hold','Holdings','Largest holding','By type','By network','Asset','Protocol','Position','Network','Value','Share','Leveraged ETH','Collateral $40 · Borrowed -$21','In your wallet','In 2 places'])expect(html).toContain(t);
   // USDC on two networks is one line that opens to each place.
   expect(html.match(/<b>USDC<\/b>/g)?.length).toBe(1);
   expect(html).not.toContain('class="b-key"');
@@ -287,7 +287,7 @@ describe('Portfolio',()=>{
   const trading=sum.groups.find(g=>g.kind==='trading')!;
   expect(trading.rows[0].name).toBe('Hyperliquid account');expect(trading.rows[0].network).toBe('Hyperliquid');
   const html=renderToStaticMarkup(<PortfolioSummaryView summary={sum} sub="x"/>);
-  expect(html).toContain('Hyperliquid account');expect(html).toContain('ETH · Short · Loss −$55.00');
+  expect(html).toContain('Hyperliquid account');expect(html).toContain('ETH · Short · Loss -$55.00');
  });
 });
 

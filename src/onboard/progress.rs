@@ -129,10 +129,7 @@ impl<'a> Publisher<'a> {
             by: ProcessStamp::for_this_process(),
         };
         let path = self.store.running_path(&self.chain);
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if std::fs::write(&path, m.encode()).is_ok() {
+        if crate::atomic_file::write_atomic(&path, m.encode().as_bytes()).is_ok() {
             self.published = true;
         }
     }
@@ -207,6 +204,29 @@ mod tests {
             "the marker outlived the publisher — every early return and panic in the runner \
              would leave one behind"
         );
+    }
+
+    /// The marker is written whole, through a temporary file, and no temporary file is left behind.
+    #[test]
+    fn a_published_step_leaves_only_the_marker_in_the_folder() {
+        let (_d, s) = store();
+        let mut p = Publisher::new(&s, "base");
+        p.begin(QuickSetupState::CollectInputs);
+        p.begin(QuickSetupState::SafeDeployed);
+        let marker = s.running_path("base");
+        let names: Vec<_> = std::fs::read_dir(marker.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(
+            names,
+            vec![marker],
+            "a temporary file was left beside the marker"
+        );
+        match read(&s, "base") {
+            Running::Live(m) => assert_eq!(m.state, QuickSetupState::SafeDeployed),
+            other => panic!("the second step must replace the first whole: {other:?}"),
+        }
     }
 
     /// A marker whose writer is gone must not read as running.
