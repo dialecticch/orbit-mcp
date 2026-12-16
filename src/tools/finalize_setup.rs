@@ -3304,6 +3304,20 @@ impl Service {
         crate::onboard::batch_show::digest(&b.preimage).map_err(err)
     }
 
+    /// The reviewed change Orbit may still send for this Safe: the current one,
+    /// never one that is already active or was replaced by a later plan. `None`
+    /// when there is no such change (nothing to send).
+    pub(crate) fn open_reviewed_digest(&self, machine: &str) -> Option<B256> {
+        let digest = self.current_reviewed_digest(machine).ok()?;
+        let state = self.settings().state_dir();
+        let b: Binding =
+            serde_json::from_slice(&std::fs::read(binding_path(&state, machine)).ok()?).ok()?;
+        (!b.finalized
+            && crate::onboard::batch_show::digest(&b.preimage).ok()? == digest
+            && read_superseded(&state, machine, digest).is_none())
+        .then_some(digest)
+    }
+
     /// Initial proposals may reuse only a successfully generated artifact.
     /// Keep legacy/general digest checking separate: its callers include
     /// established-root transactions with no initial setup binding.

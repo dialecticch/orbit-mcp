@@ -204,3 +204,56 @@ mod e2e {
     use super::*;
     include!("queue_route_e2e_tests.rs");
 }
+
+/// After a proposal-key approval, only the change in progress is sent or
+/// offered: a change that is already active, or that a later plan replaced,
+/// is never sent, handed over or named as the next step.
+#[tokio::test]
+async fn a_stale_setup_change_is_never_sent_or_offered_after_approval() {
+    for stale in ["active", "replaced"] {
+        let dir = temporary();
+        let (svc, _) = waiting_root_update(dir.path()).await;
+        let state = svc.settings().state_dir();
+        crate::onboard::setup_plan::record(
+            &state,
+            "hyperevm",
+            &crate::onboard::setup_plan::SetupPlan {
+                package_ids: vec!["dialectic/starter-kit".into()],
+                proposal_transport: crate::onboard::setup_plan::ProposalTransport::SafeService,
+            },
+        )
+        .unwrap();
+        assert!(svc.open_reviewed_digest("demo").is_some(), "{stale}");
+        let path = binding_path(&state, "demo");
+        if stale == "active" {
+            let mut b: Binding = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            b.finalized = true;
+            crate::perms::write_private(&path, &serde_json::to_vec(&b).unwrap()).unwrap();
+        } else {
+            let module = svc.settings().machines["demo"].module;
+            let marked =
+                mark_reviews_superseded(&state, "demo", module, Address::with_last_byte(0x77))
+                    .unwrap();
+            assert!(!marked.is_empty(), "{stale}");
+        }
+        assert!(svc.open_reviewed_digest("demo").is_none(), "{stale}");
+        assert!(svc.propose_after_registration("demo").await.is_null(), "{stale}");
+        for refused in [true, false] {
+            let v = svc.registration_fallback("demo", refused);
+            assert!(v["reviewed_batch"].is_null(), "{stale}: {v}");
+            assert!(v["tx_builder_json"].is_null(), "{stale}: {v}");
+        }
+    }
+}
+
+#[test]
+fn the_next_step_names_the_reviewed_change_only_when_it_is_current() {
+    use crate::tools::queue_route::registered_next;
+    for on_export in [true, false] {
+        assert!(registered_next(on_export, true).contains("propose_reviewed_batch"));
+        let next = registered_next(on_export, false);
+        assert!(!next.contains("propose_reviewed_batch"), "{next}");
+        assert!(!next.contains("safe_tx_hash"), "{next}");
+        assert!(next.contains("run_quick_setup"), "{next}");
+    }
+}
