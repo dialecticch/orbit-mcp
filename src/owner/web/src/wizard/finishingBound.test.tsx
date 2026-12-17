@@ -13,7 +13,7 @@ describe('the finishing list ends',()=>{
  it('a failed read keeps the card until a read lands, so the list does not flip back between retries',()=>{
   expect(s).toContain('if(!readFailing.current){setPlanFailed(false);setError(null);}');
   expect(s).toContain('readFailing.current=true;setError(');
-  expect(s).toContain('if(readFailing.current){readFailing.current=false;setPlanFailed(false);setError(null);}');
+  expect(s).toContain('if(readFailing.current){setPlanFailed(false);setError(null);readFailing.current=false;}');
  });
  it('after FINISHING_LONG_MS the list gives way to the card with Check again',()=>{
   expect(FINISHING_LONG_MS).toBe(10*60*1000);

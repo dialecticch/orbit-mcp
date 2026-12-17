@@ -39,3 +39,19 @@ it('a busy plan read during the wait keeps Finishing until the limit, then the c
  await step(60_000);
  expect(text()).not.toContain('Finishing your setup.');
 });
+// A read that lands between busy ones must not count as a failed enable: Finishing holds until the limit, then the card stays.
+it('an occasional plan read that lands during the wait keeps Finishing until the limit, then the card stays',async()=>{
+ vi.useFakeTimers({toFake:['setTimeout','clearTimeout','setInterval','clearInterval','Date']});
+ vi.stubGlobal('sessionStorage',{getItem:()=>null,setItem:()=>{},removeItem:()=>{}});
+ let n=0;
+ const plan=vi.fn(async()=>{n++;if(n>1&&n%5!==0)throw new Error('Another protection operation is running; check its saved status');return confirmed;});
+ const recheck=vi.fn();
+ await act(async()=>{view=create(<SetupFunding context={{chain:'base',chainId:8453,destination:scope}} identity={{safe:scope.safe,expected_safe:scope.address,expected_chain_id:8453,safe_tx_hash:'0x'+'4'.repeat(64)}} live={{recheck} as unknown as LiveSetupContext} protection={{plan,enable:vi.fn()} as never} token="" onIdentity={()=>{}} navigate={()=>{}} onAddChain={()=>{}}/>);});
+ await step(10);
+ const seen:string[]=[];
+ const total=FINISHING_LONG_MS+120_000;
+ for(let t=0;t<total;t+=1000){await step(1000);const s=text().includes('Finishing your setup.')?'F':text().includes('hasn’t reported yet')?'C':'?';if(seen[seen.length-1]?.[0]!==s)seen.push(s+'@'+t);}
+ expect(seen).toEqual(['F@0',`C@${FINISHING_LONG_MS-1000}`]);
+ expect(text()).toContain('Protection is running but hasn’t reported yet.');
+ expect(buttons()).toContain('Check again');
+});
