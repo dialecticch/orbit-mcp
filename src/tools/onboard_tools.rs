@@ -6631,35 +6631,49 @@ impl Service {
                 .map_err(|e| McpError::internal_error(crate::redact::scrub(&e), None))?;
             let env = crate::watchdog_runtime::watchdog_env(&guardian_signer, std::env::vars_os());
             #[cfg(unix)]
-            let pid = crate::watchdog_runtime::spawn_in_own_session(command, env, output).map_err(
-                |e| {
+            let spawned = crate::watchdog_runtime::spawn_in_own_session(command, env, output)
+                .map_err(|e| {
                     McpError::internal_error(
                         crate::redact::scrub(&format!("Watchdog startup failed: {e}")),
                         None,
                     )
-                },
-            )?;
+                })?;
             #[cfg(not(unix))]
-            let pid: u32 = {
+            let spawned: crate::watchdog_runtime::Spawned = {
                 let _ = (command, env, output);
                 return Err(McpError::invalid_params(
                     "This host cannot start a supported user watchdog process.",
                     None,
                 ));
             };
+            let pid = spawned.pid;
             let expected_digest = crate::watchdog_runtime::digest(&config);
-            for _ in 0..20 {
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                if let Some(cycle) = crate::watchdog_runtime::load(&state)
-                    && cycle.pid == pid
-                    && cycle.config_digest == expected_digest
-                    && cycle.matches(&scope, chrono::Utc::now().timestamp())
-                {
+            match first_report(&spawned, FIRST_REPORT_POLLS, || {
+                crate::watchdog_runtime::load(&state).filter(|cycle| {
+                    cycle.pid == pid
+                        && cycle.config_digest == expected_digest
+                        && cycle.matches(&scope, chrono::Utc::now().timestamp())
+                })
+            })
+            .await
+            {
+                FirstReport::Reported(cycle) => {
                     revalidate_scope()?;
                     return Ok(CallToolResult::success(vec![Content::text(json_pretty(
                         &serde_json::json!({"status":"healthy","scope":scope,"cycle":cycle,"config":path,"runtime":"user_process","restart_on_host_reboot":false,"next":"get_onboarding_status for available capabilities"}),
                     ))]));
                 }
+                // It stopped before its first report: a failed start now, not a wait that can't end.
+                FirstReport::Exited(status) => {
+                    return Err(McpError::internal_error(
+                        crate::redact::scrub(&format!(
+                            "The watchdog stopped right after it started ({status}). Read the watchdog log at {}, fix the cause, then call prepare_watchdog again.",
+                            log.display()
+                        )),
+                        None,
+                    ));
+                }
+                FirstReport::NotYet => {}
             }
             Ok(CallToolResult::success(vec![Content::text(json_pretty(
                 &serde_json::json!({"status":"starting_or_blocked","pid":pid,"config":path,"log":log,"runtime":"user_process","restart_on_host_reboot":false,"completion_confirmed":false,"next":"Read get_onboarding_status and the watchdog log. A spawned process is not a verified healthy cycle; do not claim completion or launch another copy."}),
@@ -6693,6 +6707,93 @@ pub(crate) fn guardian_needs_gas_answer(
         "gas_health": health,
         "next": "Show the owner protection_plan (its plain figures) and, once they approve, call enable_guardian_protection with its revision; then prepare_watchdog again. Nothing was started or sent.",
     })
+}
+
+/// How many half-second polls `prepare_watchdog` waits for a new watchdog's first report.
+#[cfg(feature = "write")]
+const FIRST_REPORT_POLLS: u32 = 20;
+
+/// What a newly started watchdog did while `prepare_watchdog` waited for it.
+#[cfg(feature = "write")]
+#[derive(Debug)]
+enum FirstReport<T> {
+    /// It reported a cycle for this start.
+    Reported(T),
+    /// It stopped before reporting.
+    Exited(std::process::ExitStatus),
+    /// Still running, no report yet.
+    NotYet,
+}
+
+/// Polls every half second, up to `polls` times, for the started watchdog's first report
+/// (`reported`). A watchdog that has already stopped ends the wait at once.
+#[cfg(feature = "write")]
+async fn first_report<T>(
+    spawned: &crate::watchdog_runtime::Spawned,
+    polls: u32,
+    reported: impl Fn() -> Option<T>,
+) -> FirstReport<T> {
+    for _ in 0..polls {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        if let Some(cycle) = reported() {
+            return FirstReport::Reported(cycle);
+        }
+        if let Some(status) = spawned.exited() {
+            return FirstReport::Exited(status);
+        }
+    }
+    FirstReport::NotYet
+}
+
+#[cfg(all(test, feature = "write", unix))]
+mod first_report_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn log(dir: &tempfile::TempDir) -> std::fs::File {
+        std::fs::File::create(dir.path().join("watchdog.log")).unwrap()
+    }
+
+    /// A watchdog that starts and exits at once is a failed start within one poll, not ten seconds
+    /// of waiting (and then minutes of "not reported yet" on the page).
+    #[tokio::test]
+    async fn a_watchdog_that_exits_at_once_fails_the_start_straight_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut stub = std::process::Command::new("/bin/sh");
+        stub.arg("-c").arg("exit 3");
+        let spawned =
+            crate::watchdog_runtime::spawn_in_own_session(stub, vec![], log(&dir)).unwrap();
+        let started = Instant::now();
+        let outcome = first_report(&spawned, FIRST_REPORT_POLLS, || None::<()>).await;
+        assert!(
+            matches!(outcome, FirstReport::Exited(status) if status.code() == Some(3)),
+            "{outcome:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A watchdog that is still running is still waited for, and its report ends the wait.
+    #[tokio::test]
+    async fn a_running_watchdog_is_waited_for_and_its_report_ends_the_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut stub = std::process::Command::new("/bin/sh");
+        stub.arg("-c").arg("sleep 30");
+        let spawned =
+            crate::watchdog_runtime::spawn_in_own_session(stub, vec![], log(&dir)).unwrap();
+        let waiting = first_report(&spawned, 2, || None::<()>).await;
+        let reported = first_report(&spawned, 2, || Some(())).await;
+        // SAFETY: stops only the stub this test started.
+        unsafe { libc::kill(spawned.pid as libc::pid_t, libc::SIGKILL) };
+        assert!(matches!(waiting, FirstReport::NotYet), "{waiting:?}");
+        assert!(
+            matches!(reported, FirstReport::Reported(())),
+            "{reported:?}"
+        );
+    }
 }
 
 /// What the start gate decided.

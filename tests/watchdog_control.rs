@@ -326,7 +326,9 @@ fn spawn_fixture(state: &Path) -> u32 {
         .append(true)
         .open(state.join("fixture.log"))
         .unwrap();
-    runtime::spawn_in_own_session(command, env, log).unwrap()
+    runtime::spawn_in_own_session(command, env, log)
+        .unwrap()
+        .pid
 }
 
 /// Kills the detached processes a test started if it fails partway; they are in no group the test
