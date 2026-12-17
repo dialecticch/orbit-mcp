@@ -532,7 +532,9 @@ fn public(id_: B256, record: &Record, prior: Option<(B256, &str)>) -> Value {
   "gas_price_note":(!r.amount.is_zero()).then(|| writes::operator_native::gas_price_note(r.expires_at)),
   "lastEnable":last.1,"lastEnableRevision":last.0,"completion_confirmed":record.status=="confirmed",
   "next":match record.status.as_str() {"funded"=>Some(AWAITING_CYCLE_NEXT),"confirmed"|"refused"|"prepared"|FUNDED_WATCHDOG_FAILED=>record.next.as_deref(),_=>None},
-  "watchdog_start_failed":record.status==FUNDED_WATCHDOG_FAILED});
+  // Also when the last enable funded the guardian but its watchdog did not start, read from a
+  // fresh plan that has not run yet.
+  "watchdog_start_failed":record.status==FUNDED_WATCHDOG_FAILED||last.1==WATCHDOG_START_FAILED_OUTCOME});
     if let Some(a) = approved_cap {
         value["approvedCapBaseUnits"] = json!(a.to_string());
     }
@@ -1223,6 +1225,9 @@ fn lock(state: &Path) -> Result<crate::file_lock::ExclusiveFileLock> {
 }
 /// Where the last enable outcome is kept for a scope, beside its `latest` pointer (a separate
 /// file). A fresh review that has not run yet reports it, so a plain read never turns "refused" into "none".
+/// The `lastEnable` a plan read reports when the last enable funded the guardian but its watchdog
+/// did not start (the owner page shows its card for it, not a wait).
+const WATCHDOG_START_FAILED_OUTCOME: &str = "watchdog_start_failed";
 fn last_enable_path(ctx: &PipelineCtx, identity: &Identity) -> Result<PathBuf> {
     Ok(key(ctx, identity)?.with_extension("last-enable.json"))
 }
@@ -1237,14 +1242,19 @@ fn load_last_enable(ctx: &PipelineCtx, identity: &Identity) -> Option<(B256, Str
     let bytes = crate::watchdog_config::read(&last_enable_path(ctx, identity).ok()?).ok()?;
     let v: Value = serde_json::from_slice(&bytes).ok()?;
     let outcome = v["outcome"].as_str()?;
-    ["confirmed", "refused", "unknown"]
-        .contains(&outcome)
-        .then(|| {
-            Some((
-                serde_json::from_value(v["revision"].clone()).ok()?,
-                outcome.to_owned(),
-            ))
-        })?
+    [
+        "confirmed",
+        "refused",
+        "unknown",
+        WATCHDOG_START_FAILED_OUTCOME,
+    ]
+    .contains(&outcome)
+    .then(|| {
+        Some((
+            serde_json::from_value(v["revision"].clone()).ok()?,
+            outcome.to_owned(),
+        ))
+    })?
 }
 /// What the answer says is live. `completion_confirmed` is the stored outcome AND the watchdog
 /// confirming this Safe now; `watchdog_now` says why not, in the same words as verify_setup.
@@ -1253,6 +1263,9 @@ fn with_live_state(ctx: &PipelineCtx, identity: &Identity, mut v: Value) -> Valu
     if v["lastEnable"] == "none"
         && let Some((revision, outcome)) = load_last_enable(ctx, identity)
     {
+        if outcome == WATCHDOG_START_FAILED_OUTCOME {
+            v["watchdog_start_failed"] = json!(true);
+        }
         v["lastEnable"] = json!(outcome);
         v["lastEnableRevision"] = json!(revision);
     }
@@ -1415,8 +1428,9 @@ impl Service {
             .map(|(id, r)| {
                 (
                     consent_revision(r).unwrap_or(*id),
-                    if ["funded", FUNDED_WATCHDOG_FAILED, "confirmed"].contains(&r.status.as_str())
-                    {
+                    if r.status == FUNDED_WATCHDOG_FAILED {
+                        WATCHDOG_START_FAILED_OUTCOME
+                    } else if ["funded", "confirmed"].contains(&r.status.as_str()) {
                         "confirmed"
                     } else {
                         "refused"
@@ -1443,6 +1457,7 @@ impl Service {
             "unknown",
             "funded",
             FUNDED_WATCHDOG_FAILED,
+            WATCHDOG_START_FAILED_OUTCOME,
             "confirmed",
         ]
         .iter()
@@ -3943,6 +3958,24 @@ mod protection_recovery_tests {
         let again = f.recover(revision).await.unwrap();
         assert_eq!(again["watchdog_start_failed"], true, "{again}");
         assert_ne!(again["reason"], AWAITING_CYCLE);
+        assert!(f.rpc.lock().unwrap().sends.is_empty(), "nothing sent");
+    }
+
+    /// A plan read after a finalize whose watchdog did not start reports that, on every read: the
+    /// read prepares a fresh plan, which must not hide the failed start behind "confirmed".
+    #[tokio::test]
+    async fn a_plan_read_after_a_failed_watchdog_start_reports_it() {
+        let f = fixture().await;
+        f.rpc.lock().unwrap().guardian_funded = true;
+        let revision = f.seed(&f.record(Source::AlreadyFunded, vec![], "prepared"));
+        let answer = f.recover(revision).await.unwrap();
+        assert_eq!(answer["watchdog_start_failed"], true, "{answer}");
+        for _ in 0..3 {
+            let plan = f.service.protection_plan(f.identity.clone()).await.unwrap();
+            assert_eq!(plan["lastEnable"], "watchdog_start_failed", "{plan}");
+            assert_eq!(plan["watchdog_start_failed"], true, "{plan}");
+            assert_eq!(plan["completion_confirmed"], false, "{plan}");
+        }
         assert!(f.rpc.lock().unwrap().sends.is_empty(), "nothing sent");
     }
 
