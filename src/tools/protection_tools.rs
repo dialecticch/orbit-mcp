@@ -498,7 +498,9 @@ fn public(id_: B256, record: &Record, prior: Option<(B256, &str)>) -> Value {
         id_,
         match record.status.as_str() {
             "running" | "unknown" => "unknown",
-            "confirmed" | "funded" | FUNDED_WATCHDOG_FAILED => "confirmed",
+            "confirmed" | "funded" => "confirmed",
+            // Funded, but the watchdog didn't start: the agent reads this, so never "confirmed".
+            FUNDED_WATCHDOG_FAILED => WATCHDOG_START_FAILED_OUTCOME,
             "refused" => "refused",
             _ => "none",
         },
@@ -4140,6 +4142,9 @@ mod protection_recovery_tests {
         assert_eq!(stored.status, FUNDED_WATCHDOG_FAILED, "{answer}");
         assert_eq!(answer["watchdog_start_failed"], true, "{answer}");
         assert_eq!(answer["reason"], WATCHDOG_START_FAILED);
+        // The agent reads lastEnable: a failed start never reads as "confirmed".
+        assert_eq!(answer["lastEnable"], "watchdog_start_failed", "{answer}");
+        assert_eq!(answer["completion_confirmed"], false, "{answer}");
         let next = answer["next"].as_str().unwrap();
         assert!(next.contains("prepare_watchdog"), "{next}");
         assert!(next.contains("expected_chain_id=1"), "{next}");
@@ -4147,6 +4152,7 @@ mod protection_recovery_tests {
         // Asked again: the start is retried, and the reason is not lost.
         let again = f.recover(revision).await.unwrap();
         assert_eq!(again["watchdog_start_failed"], true, "{again}");
+        assert_eq!(again["lastEnable"], "watchdog_start_failed", "{again}");
         assert_ne!(again["reason"], AWAITING_CYCLE);
         assert!(f.rpc.lock().unwrap().sends.is_empty(), "nothing sent");
     }
@@ -4218,7 +4224,10 @@ mod protection_recovery_tests {
                 "{attempt}: {answer}"
             );
             assert_eq!(answer["reason"], WATCHDOG_NOT_ANSWERING, "{attempt}");
-            assert_eq!(answer["lastEnable"], "confirmed", "{attempt}: {answer}");
+            assert_eq!(
+                answer["lastEnable"], WATCHDOG_START_FAILED_OUTCOME,
+                "{attempt}: {answer}"
+            );
             let next = answer["next"].as_str().unwrap();
             assert!(next.contains("not answering"), "{next}");
             assert!(next.contains("prepare_watchdog"), "{next}");
