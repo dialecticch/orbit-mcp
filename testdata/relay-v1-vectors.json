@@ -1,0 +1,42 @@
+{
+  "K": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "aad_p2o_seq1": "6f726269742d72656c61792d76317c5c6b9d15d04c14f5e5580da696b9cdf47c70326f7c00000001",
+  "aad_p2o_seq2": "6f726269742d72656c61792d76317c5c6b9d15d04c14f5e5580da696b9cdf47c70326f7c00000002",
+  "cases": [
+    {
+      "fragment": "#v=1&kind=message&text=VmFsaWQgdW50aWwgMjAyNi0xMi0xNiAxMjowMCBVVEM&r=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "kind": "message",
+      "plaintext": "{\"v\":1,\"kind\":\"message\",\"request_hash\":\"7f22639bccc8fe81fd933bcc0368ea5c085da8914fa0214921286033ec42fd13\",\"signature\":\"0x00\",\"signer_address\":null}",
+      "request_hash": "7f22639bccc8fe81fd933bcc0368ea5c085da8914fa0214921286033ec42fd13",
+      "sealed_p2o_seq1": "000102030405060708090a0b997a29125e553c8c2b8723c984e8a4a0753d07b41db64f770f7c91df93768408d4e300d33225f2bf926439824f5e341c62d90c2e528fed1e8a9f699db012d850f5c208f6342f57800d3e9c4687a92f653624199359cc5fccd52399f089e8686bbfabda43fd206bf362cdbf24384c8f40a14abda8f08f0ecda9f03375c3b899c8945ee2965de0c3247ac1a16f48369f3bf831056f86d9cc9d2708761bf6c65b53a08912"
+    },
+    {
+      "fragment": "#v=2&kind=delegate&chain=8453&delegate=0x0000000000000000000000000000000000000001&safe=0x0000000000000000000000000000000000000002&r=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "kind": "delegate",
+      "plaintext": "{\"v\":1,\"kind\":\"delegate\",\"request_hash\":\"c9a0545a7a5a4d1b244aa846c1721d10f67fe12c9b735fba32e4466da54fa9d6\",\"signature\":\"0x00\",\"signer_address\":null}",
+      "request_hash": "c9a0545a7a5a4d1b244aa846c1721d10f67fe12c9b735fba32e4466da54fa9d6",
+      "sealed_p2o_seq1": "000102030405060708090a0b997a29125e553c8c2b8723c984e8a4a9752211b21ba70879012c86cb9766920fffd409c1296feaa7876132d14958394b608d0e2355deb11e8ec9649ae2118307f3920ff9637f06d20d609f1580f42766617b1a9458c80d97862199ad8bec6d6ebea9db45fd2563a476c3b1752242864fb44bbabfb79716dfe1b83367cdb6c8d29a57e98170dec6246cd6b76f192ecb20e131140ee4dea206cbebc455435729ead0ca7a6f"
+    },
+    {
+      "fragment": "#kind=message&note=&v=1&text=SGk&r=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "kind": "message",
+      "plaintext": "{\"v\":1,\"kind\":\"message\",\"request_hash\":\"90223f4e712e5be0974065757b7cbe881e2f84414cb807e92f2d3fe036b23032\",\"signature\":\"0x00\",\"signer_address\":null}",
+      "request_hash": "90223f4e712e5be0974065757b7cbe881e2f84414cb807e92f2d3fe036b23032",
+      "sealed_p2o_seq1": "000102030405060708090a0b997a29125e553c8c2b8723c984e8a4a0753d07b41db64f770f7c91df93768408d4e300d33225f2bf9c3239824a0b391b368b5d730188b01fd5cc649eb5458c06f29309ad332b5adb0c639b44dea5226536211a9b5bca0eccd57499ac8cbe3e68e9fe8c43a87469f262cdbf24384c8f40a14abda8f08f0ecda9f03375c3b899c8945ee2965de0c3247ac1a16f48369f3bf83105d3404bfe27ae259836b36cc41bcb6f01"
+    }
+  ],
+  "k_o2p": "812c6de830ee09b3d75f519e87187870b82d16222ca3b6b5afa4d720183e60e8",
+  "k_p2o": "b76f7b2e6cffd92d3bb4a7de3f3c4f237758b01d6586bf5f76046b41f3e1756a",
+  "m": "5c6b9d15d04c14f5e5580da696b9cdf4",
+  "m_header_b64url": "XGudFdBMFPXlWA2mlrnN9A",
+  "nonce": "000102030405060708090a0b",
+  "rd": "ddd6b01c61944fb7834e9e8faf70f907109da2733f2a4b12df72ef6fc9db67e5",
+  "receipt_plaintext": "received",
+  "sealed_o2p_seq1": "000102030405060708090a0b86c76c3ee46c00b17511bd520f56acbdc8e89a802d891e9b",
+  "sha256_rd": "744e57533dabfe31b5acc8377cd685ae8d8cd1781526c6b6b0272e653b2cca4e",
+  "sha256_t_o": "00e988677eecf94c0bb9233371c7c0d6f4db8ebdcdecb7c5ebaa666f17249227",
+  "sha256_w": "34c791cb25852ebc1e9e70c0e10acee28d77556bd7b2d1fd658e51df12f4fb74",
+  "status": "relay protocol v1 section 1, made by scripts/relay-vectors.py from the spec alone",
+  "t_o": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+  "w": "1703fa76ebe23f54d529c799dfe686119a2dd50118dfe033fb8b73b6b226f567"
+}

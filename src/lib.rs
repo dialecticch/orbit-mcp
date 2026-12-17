@@ -140,6 +140,10 @@ pub mod recovery;
 pub mod redact;
 /// Plain owner words for refusals the module makes on chain (spec §8).
 pub mod refusals;
+/// The signature return through the blind relay (relay-protocol-v1 §1):
+/// the vendored client, and Orbit's store and wake-time collection.
+#[cfg(feature = "write")]
+pub mod relay;
 pub mod reliability;
 pub mod residence;
 pub mod rpc_usage;

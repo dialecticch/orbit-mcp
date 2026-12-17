@@ -1,0 +1,32 @@
+//! Orbit's side of the signature return (`sdd/security/relay-protocol-v1.md`,
+//! section 1). `client`, `envelope`, `link`, `transport` and the test `fake`
+//! are vendored from the orbit-relay client crate (relay-protocol-v1 §1.3):
+//! open a mailbox with a pass, build the `&r=` link part, collect and decrypt
+//! answers, write the receipt, delete. They log nothing, touch no files and
+//! read no clock.
+//!
+//! [`returns`] is Orbit's own part: the 0600 store of pending returns in the
+//! state dir, attaching `&r=` to a signing link, and collecting on wake.
+//! An answer collected here is only a candidate: Orbit checks it exactly as
+//! a pasted signature (O4) and uses the first valid one.
+
+pub mod client;
+pub mod envelope;
+/// In-memory relay and curator for tests. Not in release builds.
+#[cfg(test)]
+pub mod fake;
+pub mod link;
+pub mod returns;
+pub mod transport;
+
+pub use client::{
+    Answer, Client, Collected, Error, PassCache, PassGrant, PendingReturn, Receipt, open_answer,
+};
+pub use transport::{HttpRequest, HttpResponse, Method, Transport};
+
+#[cfg(test)]
+mod tests {
+    mod flow;
+    mod hardening;
+    mod vectors;
+}
