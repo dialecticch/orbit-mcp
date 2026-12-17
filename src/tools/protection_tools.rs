@@ -532,7 +532,8 @@ fn public(id_: B256, record: &Record, prior: Option<(B256, &str)>) -> Value {
   "gas_price_note":(!r.amount.is_zero()).then(|| writes::operator_native::gas_price_note(r.expires_at)),
   "lastEnable":last.1,"lastEnableRevision":last.0,"completion_confirmed":record.status=="confirmed",
   "next":match record.status.as_str() {"funded"=>Some(AWAITING_CYCLE_NEXT),"confirmed"|"refused"|"prepared"|FUNDED_WATCHDOG_FAILED=>record.next.as_deref(),_=>None},
-  "watchdog_start_failed":record.status==FUNDED_WATCHDOG_FAILED});
+  "watchdog_start_failed":record.status==FUNDED_WATCHDOG_FAILED,
+  "watchdog_not_answering":record.status==FUNDED_WATCHDOG_FAILED&&record.message.as_deref()==Some(WATCHDOG_NOT_ANSWERING)});
     if let Some(a) = approved_cap {
         value["approvedCapBaseUnits"] = json!(a.to_string());
     }
@@ -2222,12 +2223,13 @@ impl Service {
         }
         let result = match self.start_watchdog(identity).await {
             Ok(result) => result,
-            Err(reason) => {
+            Err(failure) => {
                 // The funding is done; only the watchdog didn't start. Kept as its own state with the start
                 // error, never as the "wait a minute" of a watchdog that runs.
-                watchdog_failed(record, identity, &reason);
+                let words = failure.owner_words();
+                watchdog_failed(record, identity, &failure);
                 save(&ctx.settings.state_dir(), revision, record)?;
-                return Err(WATCHDOG_START_FAILED.into());
+                return Err(words.into());
             }
         };
         let body: Value = result
@@ -2277,8 +2279,8 @@ impl Service {
                     record.status = "funded".into();
                     record.next = None;
                 }
-                Err(reason) => {
-                    watchdog_failed(record, &identity, &reason);
+                Err(failure) => {
+                    watchdog_failed(record, &identity, &failure);
                     return save(&ctx.settings.state_dir(), revision, record);
                 }
             }
@@ -2312,28 +2314,98 @@ impl Service {
 }
 
 impl Service {
-    /// Starts (or reuses) the watchdog for this Safe; the start error in plain text when it didn't.
-    async fn start_watchdog(&self, identity: &Identity) -> Result<rmcp::model::CallToolResult> {
-        self.prepare_watchdog(rmcp::handler::server::wrapper::Parameters(
-            super::PrepareWatchdogArgs {
-                machine: Some(identity.safe.clone()),
-                expected_safe: Some(identity.expected_safe),
-                expected_chain_id: Some(identity.expected_chain_id),
-            },
-        ))
-        .await
-        .map_err(|e| crate::redact::scrub(&e.message))
+    /// Starts (or reuses) the watchdog for this Safe, waiting at most [`WATCHDOG_START_WITHIN`]: a
+    /// watchdog that stops answering (stopped, hung) ends as [`WatchdogStart::NotAnswering`] instead
+    /// of holding enable open. Only local work runs here; nothing is sent, so a retry is safe.
+    async fn start_watchdog(
+        &self,
+        identity: &Identity,
+    ) -> std::result::Result<rmcp::model::CallToolResult, WatchdogStart> {
+        #[cfg(test)]
+        let hang = HANG_WATCHDOG_START.with(|hang| hang.get());
+        let service = self.clone();
+        let args = super::PrepareWatchdogArgs {
+            machine: Some(identity.safe.clone()),
+            expected_safe: Some(identity.expected_safe),
+            expected_chain_id: Some(identity.expected_chain_id),
+        };
+        // Its own task, so the limit still fires on another worker if the start blocks its thread.
+        let mut start = tokio::spawn(async move {
+            #[cfg(test)]
+            if hang {
+                std::future::pending::<()>().await;
+            }
+            service
+                .prepare_watchdog(rmcp::handler::server::wrapper::Parameters(args))
+                .await
+                .map_err(|e| crate::redact::scrub(&e.message))
+        });
+        match tokio::time::timeout(WATCHDOG_START_WITHIN, &mut start).await {
+            Ok(Ok(started)) => started.map_err(WatchdogStart::Failed),
+            Ok(Err(join)) => Err(WatchdogStart::Failed(format!(
+                "The watchdog start stopped unexpectedly ({join})."
+            ))),
+            Err(_) => {
+                start.abort();
+                Err(WatchdogStart::NotAnswering)
+            }
+        }
+    }
+}
+
+/// How long enable waits for the watchdog to start. Above the longest bounded wait inside the start
+/// (gas reads, the extension and startup polls), so it only cuts a watchdog that stopped answering.
+#[cfg(not(test))]
+const WATCHDOG_START_WITHIN: std::time::Duration = std::time::Duration::from_secs(90);
+#[cfg(test)]
+const WATCHDOG_START_WITHIN: std::time::Duration = std::time::Duration::from_millis(200);
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook: the watchdog start never answers, like a stopped (SIGSTOP) watchdog.
+    static HANG_WATCHDOG_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Why the watchdog did not start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WatchdogStart {
+    /// The start answered with an error, in plain text.
+    Failed(String),
+    /// The start gave no answer within [`WATCHDOG_START_WITHIN`].
+    NotAnswering,
+}
+
+impl WatchdogStart {
+    /// The owner's words for it.
+    fn owner_words(&self) -> &'static str {
+        match self {
+            Self::Failed(_) => WATCHDOG_START_FAILED,
+            Self::NotAnswering => WATCHDOG_NOT_ANSWERING,
+        }
+    }
+    /// The reason, for the agent's step.
+    fn reason(&self) -> String {
+        match self {
+            Self::Failed(reason) => reason.clone(),
+            Self::NotAnswering => format!(
+                "The watchdog is not answering (no answer within {} s); it may be stopped or hung, so restart it.",
+                WATCHDOG_START_WITHIN.as_secs()
+            ),
+        }
     }
 }
 
 /// A funded review whose watchdog didn't start: the owner's words, and the agent's step with the
 /// start error and this Safe's identity.
-fn watchdog_failed(record: &mut Record, identity: &Identity, reason: &str) {
+fn watchdog_failed(record: &mut Record, identity: &Identity, failure: &WatchdogStart) {
     record.status = FUNDED_WATCHDOG_FAILED.into();
-    record.message = Some(WATCHDOG_START_FAILED.into());
+    record.message = Some(failure.owner_words().into());
     record.next = Some(format!(
-        "The watchdog did not start: {reason} Fix that, then call prepare_watchdog with safe={}, expected_safe={}, expected_chain_id={} (or enable_guardian_protection again with this revision, which starts it). Nothing is sent again.",
-        identity.safe, identity.expected_safe, identity.expected_chain_id
+        "The watchdog did not start: {} Fix that, then call prepare_watchdog with safe={}, expected_safe={}, expected_chain_id={} (or enable_guardian_protection again with this revision, which starts it). Nothing is sent again.",
+        failure.reason(),
+        identity.safe,
+        identity.expected_safe,
+        identity.expected_chain_id
     ));
 }
 
@@ -2393,6 +2465,10 @@ const FUNDED_WATCHDOG_FAILED: &str = "funded_watchdog_failed";
 
 /// The owner's words for it: plain, no technical reason (that is in `next`, for the agent).
 const WATCHDOG_START_FAILED: &str = "Your guardian has its gas, but protection couldn't start on this computer yet. Nothing was sent again.";
+
+/// The owner's words when the watchdog gave no answer in time (a distinct, typed reason from a start
+/// that answered with an error).
+pub(crate) const WATCHDOG_NOT_ANSWERING: &str = "Your guardian has its gas, but the watchdog on this computer is not answering, so protection couldn't start yet. Nothing was sent again.";
 
 /// The agent's step while a funded review waits for its first fresh cycle.
 const AWAITING_CYCLE_NEXT: &str = "Call enable_guardian_protection again with this same revision in a minute; it only reads, and confirms once the watchdog reports a fresh check. If it is still not confirmed, read get_protection_plan and call enable_guardian_protection with the revision it shows.";
@@ -3943,6 +4019,106 @@ mod protection_recovery_tests {
         let again = f.recover(revision).await.unwrap();
         assert_eq!(again["watchdog_start_failed"], true, "{again}");
         assert_ne!(again["reason"], AWAITING_CYCLE);
+        assert!(f.rpc.lock().unwrap().sends.is_empty(), "nothing sent");
+    }
+
+    /// Sets the hook that makes the watchdog start never answer, cleared on drop.
+    struct HungWatchdog;
+    impl HungWatchdog {
+        fn new() -> Self {
+            HANG_WATCHDOG_START.with(|hang| hang.set(true));
+            Self
+        }
+    }
+    impl Drop for HungWatchdog {
+        fn drop(&mut self) {
+            HANG_WATCHDOG_START.with(|hang| hang.set(false));
+        }
+    }
+
+    /// A watchdog that stops answering (as under SIGSTOP) no longer holds enable open: past the limit
+    /// enable returns the typed "not answering" state, and asking again while it still hangs gives
+    /// the same answer without sending the funding again.
+    #[tokio::test]
+    async fn a_watchdog_that_never_answers_times_out_and_a_retry_sends_nothing_again() {
+        let f = fixture().await;
+        let quote = writes::guardian_funding::prepare(&f.ctx, &f.identity)
+            .await
+            .unwrap();
+        let plan_id: B256 = serde_json::from_value(quote["plan_id"].clone()).unwrap();
+        let sent = writes::guardian_funding::execute(f.ctx.clone(), plan_id, &f.identity, || true)
+            .await
+            .unwrap();
+        let hash: B256 = serde_json::from_value(sent["transaction_hash"].clone()).unwrap();
+        let revision = f.seed(&f.record(Source::OperatorNative { plan_id }, vec![], "unknown"));
+        assert_eq!(f.recover(revision).await.unwrap()["lastEnable"], "pending");
+        {
+            let mut rpc = f.rpc.lock().unwrap();
+            assert_eq!(rpc.sends.len(), 1);
+            rpc.guardian_funded = true;
+            let guardian = rpc.guardian;
+            rpc.receipts
+                .insert(hash, receipt(hash, f.ctx.operator.unwrap(), guardian));
+        }
+        // Funded; now the start timed out once (the state a hung start leaves), and the watchdog
+        // still does not answer when enable is asked again.
+        assert_eq!(
+            f.recover(revision).await.unwrap()["lastEnable"],
+            "confirmed"
+        );
+        let (_, mut stored) = latest(&f.ctx, &f.identity).unwrap().unwrap();
+        assert_eq!(stored.status, "funded");
+        watchdog_failed(&mut stored, &f.identity, &WatchdogStart::NotAnswering);
+        save(f.dir.path(), revision, &stored).unwrap();
+        let _hung = HungWatchdog::new();
+        let bound = WATCHDOG_START_WITHIN * 20;
+        for attempt in 0..2 {
+            let answer = tokio::time::timeout(bound, f.recover(revision))
+                .await
+                .expect("enable must not wait on a watchdog that never answers")
+                .unwrap();
+            let (_, stored) = latest(&f.ctx, &f.identity).unwrap().unwrap();
+            assert_eq!(stored.status, FUNDED_WATCHDOG_FAILED, "{attempt}: {answer}");
+            assert_eq!(answer["watchdog_start_failed"], true, "{attempt}: {answer}");
+            assert_eq!(
+                answer["watchdog_not_answering"], true,
+                "{attempt}: {answer}"
+            );
+            assert_eq!(answer["reason"], WATCHDOG_NOT_ANSWERING, "{attempt}");
+            assert_eq!(answer["lastEnable"], "confirmed", "{attempt}: {answer}");
+            let next = answer["next"].as_str().unwrap();
+            assert!(next.contains("not answering"), "{next}");
+            assert!(next.contains("prepare_watchdog"), "{next}");
+            assert_eq!(f.rpc.lock().unwrap().sends.len(), 1, "never sent twice");
+        }
+    }
+
+    /// The same limit holds on the first enable of an already funded guardian, which sends nothing.
+    #[tokio::test]
+    async fn a_hung_watchdog_on_first_enable_times_out_without_sending() {
+        let f = fixture().await;
+        f.rpc.lock().unwrap().guardian_funded = true;
+        let revision = f.seed(&f.record(Source::AlreadyFunded, vec![], "prepared"));
+        let _hung = HungWatchdog::new();
+        let answer = tokio::time::timeout(WATCHDOG_START_WITHIN * 20, f.recover(revision))
+            .await
+            .expect("enable must not wait on a watchdog that never answers")
+            .unwrap();
+        assert_eq!(answer["watchdog_not_answering"], true, "{answer}");
+        assert_eq!(answer["reason"], WATCHDOG_NOT_ANSWERING, "{answer}");
+        let (_, stored) = latest(&f.ctx, &f.identity).unwrap().unwrap();
+        assert_eq!(stored.status, FUNDED_WATCHDOG_FAILED);
+        // Asked again while it still hangs: the same typed answer, again within the limit.
+        let again = tokio::time::timeout(WATCHDOG_START_WITHIN * 20, f.recover(revision))
+            .await
+            .expect("a retry must not wait on it either")
+            .unwrap();
+        assert_eq!(again["watchdog_not_answering"], true, "{again}");
+        drop(_hung);
+        // Answering again (here with a start error): the plain failed state, not "not answering".
+        let after = f.recover(revision).await.unwrap();
+        assert_eq!(after["watchdog_not_answering"], false, "{after}");
+        assert_eq!(after["reason"], WATCHDOG_START_FAILED, "{after}");
         assert!(f.rpc.lock().unwrap().sends.is_empty(), "nothing sent");
     }
 
