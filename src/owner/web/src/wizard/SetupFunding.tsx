@@ -57,6 +57,14 @@ function boundedPlan(read:Promise<GuardianFundingPlan>):Promise<GuardianFundingP
  let timer:ReturnType<typeof setTimeout>|undefined;
  return Promise.race([read,new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error('The funding plan read timed out.')),PLAN_READ_MS);})]).finally(()=>clearTimeout(timer));
 }
+/** How long the page waits on Orbit's answer to Enable. Orbit can wait on a watchdog that runs but doesn't answer; past this the
+ *  saved pending marker holds the request (nothing is sent twice), the page reads again and Check again works again. */
+export const ENABLE_WAIT_MS=60_000;
+/** An Enable request whose answer the page stops waiting for after ENABLE_WAIT_MS; a late failure is ignored, the reads reconcile it. */
+function enableWithin(send:Promise<unknown>):Promise<unknown>{
+ let timer:ReturnType<typeof setTimeout>|undefined;
+ return Promise.race([send,new Promise<void>(resolve=>{timer=setTimeout(resolve,ENABLE_WAIT_MS);})]).finally(()=>clearTimeout(timer));
+}
 interface Read {status:OnboardingStatus;review:ReviewedBatchStatus;funding:SafeFundingRead;protection:ProtectionRead|null}
 /** Orbit's plain figure (rounded up, with the unit); the exact base units only when it gives none. */
 export function planFigure(plan:GuardianFundingPlan,key:'amount'|'estimatedFee'|'operatorReserve'|'shortfall'):string{
@@ -195,7 +203,7 @@ export function useGuardianEnable({context,protection,onSent}:{context:SetupCont
  const enable=async(plan:GuardianFundingPlan|null,setPlan:(plan:GuardianFundingPlan|null)=>void,byOwner=false,resend=false)=>{
   if(!scope||!plan||!protection||!plan.available||(pending&&!resend))return;const ticket=operation.begin();if(!ticket)return;setBusy(true);setError(null);setRefusal(null);
   try{
-   const fresh=await protection.plan(context);if(!operation.valid(ticket))return;
+   const fresh=await boundedPlan(protection.plan(context));if(!operation.valid(ticket))return;
    if(!guardianPlanMatches(fresh,scope)){setPlan(null);throw new Error('The current funding plan is invalid or belongs to another wallet.');}
    const resending=resend&&fresh.lastEnable==='pending'&&!!fresh.transactionHash&&fresh.revision===plan.revision;
    if(!resending&&(fresh.lastEnable==='pending'||fresh.lastEnable==='unknown')){setPending(true);setPlan(fresh);throw new Error('The previous request must be reconciled before enabling again.');}
@@ -204,7 +212,7 @@ export function useGuardianEnable({context,protection,onSent}:{context:SetupCont
    sessionStorage.setItem(pendingKey,JSON.stringify({revision:fresh.revision}));setPending(true);
    // Only the owner's own click is an attempt the page reports as failed; the automatic request isn't.
    if(byOwner)setAttemptedHere(true);
-   await protection.enable(context,fresh);if(!operation.valid(ticket))return;onSent();
+   await enableWithin(protection.enable(context,fresh));if(!operation.valid(ticket))return;onSent();
   }catch(e){
    if(!operation.valid(ticket))return;
    // A typed refusal happened before anything was sent: no pending marker, Orbit's words (or a plain line).
