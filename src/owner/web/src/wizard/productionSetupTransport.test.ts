@@ -112,3 +112,14 @@ it('a protection refusal keeps its status, so the page reads it as Orbit refusin
  expect((error as {status?:number}).status).toBe(409);
  expect(refusalOf(error,'mainnet')).toEqual({line:words,waiting:false});
 });
+// #209: Try again on a funded plan whose watchdog didn't start asks Orbit once to start it, with the same revision.
+// It refuses a plan without the flag, so it can never stand in for Enable.
+it('startAgain sends one enable with the same revision, only for a watchdog that did not start',async()=>{
+ const plan={scope:dest,revision:'r7',available:false,lastEnable:'confirmed',watchdog_start_failed:true,reason:'ready',route:'already_funded',sourceAddress:dest.address,guardianAddress:dest.address,nativeSymbol:'ETH',amountBaseUnits:'1',operatorBalanceBaseUnits:'1',operatorReserveBaseUnits:'1',estimatedFeeBaseUnits:'1'} as GuardianFundingPlan;
+ const request=vi.fn().mockResolvedValue(answer({...plan,watchdog_start_failed:false})),{protection}=createSetupTransports('test',request);
+ await expect(protection.startAgain!(context,{...plan,watchdog_start_failed:false})).rejects.toThrow('Refresh');
+ expect(request).not.toHaveBeenCalled();
+ await protection.startAgain!(context,plan);
+ expect(request).toHaveBeenCalledTimes(1);expect(request.mock.calls[0][0]).toBe('/api/console/enable_guardian_protection');
+ expect(JSON.parse(request.mock.calls[0][1].body)).toMatchObject({revision:'r7'});
+});

@@ -86,10 +86,16 @@ export interface GuardianFundingPlan {
  operatorBalanceBaseUnits:string|null;operatorReserveBaseUnits:string;estimatedFeeBaseUnits:string;
  conversion?:{asset:string;amount:string}|null;
  operatorFunding?:{address:string;shortfallBaseUnits:string};
+ /** The protection wallet was funded but its watchdog didn’t start. Nothing is waiting: the page stops
+  *  "Finishing your setup." and offers one Try again. */
+ watchdog_start_failed?:boolean;
 }
 export interface SetupProtectionTransport {
  plan:(context:SetupContext)=>Promise<GuardianFundingPlan>;
  enable:(context:SetupContext,plan:GuardianFundingPlan)=>Promise<void>;
+ /** Start the watchdog again for a plan whose funding went through but whose watchdog didn’t start
+  *  (`watchdog_start_failed`). Same revision; Orbit signs and sends nothing, it only starts the watchdog once. */
+ startAgain?:(context:SetupContext,plan:GuardianFundingPlan)=>Promise<void>;
  /** Actual source USDC and supported route read, with backend validity deadline. It is not permission to transfer. */
  bridgeEligibility?:(source:SafeScope,destination:SafeScope)=>Promise<{source:SafeScope;destination:SafeScope;canonicalUsdc:boolean;balanceRaw:string;decimals:number;routeAvailable:boolean;expiresAt:string}>;
 }

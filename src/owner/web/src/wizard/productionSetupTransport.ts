@@ -137,6 +137,12 @@ export function createSetupTransports(token:string,request:typeof fetch=fetch):{
    const value=await tool('enable_guardian_protection',{...identity(scope),revision:plan.revision});
    if(!guardianPlanMatches(value,scope)||value.revision!==plan.revision)throw new Error('Protection request outcome is unverified. Check the saved request.');
   },
+  startAgain:async(context,plan)=>{
+   const scope=destination(context);
+   if(!guardianPlanMatches(plan,scope)||!plan.watchdog_start_failed)throw new Error('Refresh and review current protection.');
+   const value=await tool('enable_guardian_protection',{...identity(scope),revision:plan.revision});
+   if(!guardianPlanMatches(value,scope))throw new Error('Protection request outcome is unverified. Check the saved request.');
+  },
   bridgeEligibility:async(source,dest)=>{
    const value=await tool('get_setup_bridge_eligibility',{...sourceIdentity(source),...identity(dest)});
    if(!value||!sameScope(value.source,source)||!sameScope(value.destination,dest)||typeof value.routeAvailable!=='boolean'||typeof value.canonicalUsdc!=='boolean'||value.decimals!==6||!/^\d+$/.test(value.balanceRaw)||!Number.isFinite(Date.parse(value.expiresAt)))throw new Error('The source balance and bridge route could not be verified.');return value;
