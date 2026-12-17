@@ -1422,6 +1422,10 @@ async fn route_exposure_is_declared_and_enforced() {
                 .post(&url)
                 .header("content-type", "application/json")
                 .body("{}"),
+            "DELETE" => client
+                .delete(&url)
+                .header("content-type", "application/json")
+                .body("{}"),
             m => panic!("unhandled method {m} in ROUTES"),
         };
         let r = req.send().await.unwrap();
@@ -2811,6 +2815,10 @@ async fn the_guard_covers_every_route_in_the_table() {
             "GET" => client.get(&url),
             "POST" => client
                 .post(&url)
+                .header("content-type", "application/json")
+                .body("{}"),
+            "DELETE" => client
+                .delete(&url)
                 .header("content-type", "application/json")
                 .body("{}"),
             m => panic!("unhandled method {m} in ROUTES"),
