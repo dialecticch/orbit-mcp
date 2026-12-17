@@ -198,7 +198,11 @@ fn store(
         && record.status == "prepared"
         && chrono::Utc::now().timestamp() <= record.review.expires_at
         && same_quote(&record.review, &review)
-        && serde_json::to_value(&record.consent).ok() == serde_json::to_value(&consent).ok()
+        && [
+            serde_json::to_value(&record.consent).ok(),
+            serde_json::to_value(standing_consent(&record)).ok(),
+        ]
+        .contains(&serde_json::to_value(&consent).ok())
     {
         return Ok((current, record));
     }
@@ -218,6 +222,16 @@ fn store(
     )?;
     prune_expired(&ctx.settings.state_dir(), chrono::Utc::now().timestamp());
     Ok((revision, record))
+}
+/// The consent a prepared record stands under. One saved without an anchor stands under its own
+/// unapproved review: the same consent a refresh of it carries, so a refresh in a later second
+/// is still that same plan.
+fn standing_consent(record: &Record) -> Consent {
+    record.consent.clone().unwrap_or(Consent {
+        original: record.review.clone(),
+        approved: false,
+        approved_by: None,
+    })
 }
 /// Two quotes are the same plan when only their timing differs. An agent-wallet transfer's own
 /// plan id carries its issue time too, so it is compared through the review's amounts, fees and gas.
@@ -4286,6 +4300,25 @@ mod protection_recovery_tests {
         assert_eq!(first["revision"], again["revision"]);
         assert_eq!(first["revision"], third["revision"]);
         assert_eq!(first["route"], "already_funded");
+        assert_eq!(plan_files(&f), 1);
+    }
+
+    /// The same quote asked again in a later second carries the first plan's own consent; it is
+    /// still that plan, so the repeated poll above can't depend on the clock.
+    #[tokio::test]
+    async fn the_same_quote_a_second_later_writes_no_new_plan() {
+        let f = fixture().await;
+        f.rpc.lock().unwrap().root = B256::ZERO;
+        f.rpc.lock().unwrap().guardian_funded = true;
+        f.service.protection_plan(f.identity.clone()).await.unwrap();
+        let (revision, record) = latest(&f.ctx, &f.identity).unwrap().unwrap();
+        assert!(record.consent.is_none());
+        let mut later = record.review.clone();
+        later.issued_at += 1;
+        later.expires_at += 1;
+        let anchor = carried_anchor(&f.ctx, &f.identity, &record);
+        let (same, _) = store(&f.ctx, &f.identity, later, anchor).unwrap();
+        assert_eq!(same, revision);
         assert_eq!(plan_files(&f), 1);
     }
 
