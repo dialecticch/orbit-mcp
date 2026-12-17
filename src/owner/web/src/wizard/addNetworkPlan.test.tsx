@@ -91,7 +91,9 @@ it('an already approved plan covering the network needs no second approval',asyn
 it('a short agent wallet offers funding gas from another address, with no Orbit-wallet button yet',async()=>{
  const fetchMock=vi.fn(async()=>new Response('{}'));vi.stubGlobal('fetch',fetchMock);
  await mount(async()=>{throw refusal({code:'source_reserve_short',retry:false});});
- expect(text()).toContain('Your agent’s wallet on Base is short on network fees for this. Choose where they come from.');
+ // The screen names the network the next screen asks fees for (the one being added), never Base.
+ expect(text()).toContain('Your agent’s HyperEVM wallet is short on network fees.');
+ expect(text()).not.toContain('wallet on Base');
  expect(button('Fund gas from Orbit wallet')).toBeUndefined();
  await act(async()=>{button('Send them from another wallet')!.props.onClick();});
  await act(async()=>{await new Promise(r=>setTimeout(r,0));});
