@@ -435,3 +435,86 @@ fn a_failed_save_leaves_no_partial_copy() {
         .collect();
     assert!(left.is_empty(), "left behind: {left:?}");
 }
+
+fn answer(seq: u32, sig: &str) -> Answer {
+    Answer {
+        seq,
+        kind: "message".into(),
+        signature: sig.into(),
+        signer_address: None,
+    }
+}
+
+#[tokio::test]
+async fn kept_answers_are_unique_by_seq_and_capped() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeRelay::new(START);
+    let s = setup(&fake);
+    attached(&fake, &s, dir.path(), "ref-1").await;
+    let mut r = row(dir.path(), "ref-1").unwrap();
+    keep(&mut r, &[answer(2, "0x02"), answer(1, "0x01")]);
+    keep(&mut r, &[answer(2, "0xdup"), answer(3, "0x03")]);
+    let seqs: Vec<_> = r.answers.iter().map(|k| k.seq).collect();
+    assert_eq!(seqs, [1, 2, 3], "sorted, a repeated seq kept once");
+    assert_eq!(r.answers[1].signature, "0x02", "the first copy stays");
+    let many: Vec<_> = (4..=9).map(|n| answer(n, "0x09")).collect();
+    keep(&mut r, &many);
+    assert_eq!(r.answers.len(), MAX_ANSWERS as usize);
+}
+
+#[tokio::test]
+async fn a_refused_answer_is_dropped_and_the_next_one_is_offered() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeRelay::new(START);
+    let s = setup(&fake);
+    let full = attached(&fake, &s, dir.path(), "proposal:p1/s1").await;
+    for (seq, sig) in [(1, "0x0bad"), (2, "0x900d")] {
+        let body = answer_for(dir.path(), "proposal:p1/s1", sig);
+        assert_eq!(fake.page_answer(fragment(&full), seq, &body), 201);
+    }
+    collect(&s, dir.path(), fake.now()).await.unwrap();
+    assert_eq!(
+        waiting(dir.path(), "proposal:").unwrap(),
+        ["proposal:p1/s1"]
+    );
+    assert!(waiting(dir.path(), "chat:").unwrap().is_empty());
+    let first = returned(dir.path(), "proposal:p1/s1").unwrap().unwrap();
+    assert_eq!(first.signature, "0x0bad");
+    drop_answer(dir.path(), "proposal:p1/s1", first.seq).unwrap();
+    let next = returned(dir.path(), "proposal:p1/s1").unwrap().unwrap();
+    assert_eq!(next.signature, "0x900d");
+    drop_answer(dir.path(), "proposal:p1/s1", next.seq).unwrap();
+    assert!(waiting(dir.path(), "proposal:").unwrap().is_empty());
+    // Unknown references and seqs change nothing.
+    drop_answer(dir.path(), "proposal:none/x", 1).unwrap();
+}
+
+#[tokio::test]
+async fn latest_reports_sent_then_received_for_a_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeRelay::new(START);
+    let s = setup(&fake);
+    assert_eq!(latest(dir.path(), "proposal:p1/").unwrap(), None);
+    let full = attached(&fake, &s, dir.path(), "proposal:p1/s1").await;
+    let Some((reference, Status::Sent { .. })) = latest(dir.path(), "proposal:p1/").unwrap() else {
+        panic!("sent expected");
+    };
+    assert_eq!(reference, "proposal:p1/s1");
+    assert_eq!(latest(dir.path(), "proposal:p2/").unwrap(), None);
+    let body = answer_for(dir.path(), "proposal:p1/s1", "0xabcd");
+    fake.page_answer(fragment(&full), 1, &body);
+    collect(&s, dir.path(), fake.now()).await.unwrap();
+    settle(
+        &s,
+        dir.path(),
+        "proposal:p1/s1",
+        &Receipt::Received,
+        fake.now(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        latest(dir.path(), "proposal:p1/").unwrap(),
+        Some((_, Status::Received { .. }))
+    ));
+}

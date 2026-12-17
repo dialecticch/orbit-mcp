@@ -428,3 +428,42 @@ fn sign_return_is_sent_only_when_known() {
         serde_json::json!({"state": "received", "at_unix": 42})
     );
 }
+
+#[tokio::test]
+async fn a_proposal_shows_its_page_return_from_the_store() {
+    use crate::relay::client::Client;
+    use crate::relay::fake::FakeRelay;
+    use crate::relay::returns::{Setup, attach};
+    let dir = tempfile::tempdir().unwrap();
+    let base = crate::owner::needs_sources::stuck("base-safe", "base", 1);
+    let item = with_sign_return(base.clone(), "p1", dir.path());
+    assert!(item.sign_return.is_none(), "no return asked: nothing shown");
+
+    let fake = FakeRelay::new(1_800_000_000);
+    let setup = Setup::new(
+        Client::new(fake.clone(), "https://relay.test", "https://curator.test").unwrap(),
+        "dlk_test_only",
+    );
+    let link = "https://orbit.test/sign#v=1&kind=message&text=VGhpcyBpcyBhIHRlc3QgbWVzc2FnZSwgbG9uZ2VyIHRoYW4gMzIgYnl0ZXM";
+    let full = attach(
+        Some(&setup),
+        dir.path(),
+        "proposal:p1/s1",
+        link,
+        fake.now() + 3600,
+        fake.now(),
+    )
+    .await;
+    assert_ne!(full, link);
+    let item = with_sign_return(base.clone(), "p1", dir.path());
+    assert_eq!(
+        item.sign_return.map(|r| r.state),
+        Some(SignReturnState::Sent)
+    );
+    // Another proposal's return is not this one's.
+    assert!(
+        with_sign_return(base, "p10", dir.path())
+            .sign_return
+            .is_none()
+    );
+}

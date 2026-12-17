@@ -6,11 +6,20 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use std::path::Path;
+
+use rmcp::model::ErrorCode;
+
 use super::Service;
+use super::write_tools::{SubmitMandateSignatureArgs, mandate_reference_parts};
 use crate::packages::catalog::FEED_CURATOR;
+use crate::relay::client::Receipt;
 use crate::relay::returns::{self, Setup};
 use crate::relay::transport::RelayHttp;
 
+/// The page's receipt when no signature that came back for a mandate show
+/// activated it. The agent's next look at the proposal says why.
+pub(super) const MANDATE_REFUSED: &str = "mandate_not_activated";
 /// At most one background collect per this many seconds.
 const WAKE_EVERY_SECS: u64 = 30;
 /// A background collect gives up after this long; the next wake retries.
@@ -69,10 +78,61 @@ impl Service {
         let Some(setup) = self.relay_setup() else {
             return;
         };
+        let service = self.clone();
         tokio::spawn(async move {
             let _ =
                 tokio::time::timeout(WAKE_BUDGET, returns::collect(&setup, &state_dir, now)).await;
+            service.apply_returned(&setup, &state_dir).await;
         });
+    }
+
+    /// Apply what came back for steps that are safe to apply without the
+    /// agent: a mandate proposal's signature runs the same activation the
+    /// owner page's approve runs. Every other signed step stays with the
+    /// agent's next confirm, which checks the kept answer as a paste.
+    pub(super) async fn apply_returned(&self, setup: &Setup<RelayHttp>, state_dir: &Path) {
+        let Ok(refs) = returns::waiting(state_dir, "proposal:") else {
+            return;
+        };
+        for reference in refs {
+            let receipt = self.apply_mandate_return(state_dir, &reference).await;
+            if let Some(receipt) = receipt {
+                let _ = tokio::time::timeout(
+                    INLINE_BUDGET,
+                    returns::settle(setup, state_dir, &reference, &receipt, unix_now()),
+                )
+                .await;
+            }
+        }
+    }
+
+    /// Check the kept answers for one mandate show, oldest first. The
+    /// receipt to send, or `None` to keep the answer for a later wake (the
+    /// store could not be read now).
+    pub(super) async fn apply_mandate_return(
+        &self,
+        state_dir: &Path,
+        reference: &str,
+    ) -> Option<Receipt> {
+        let (_, presentation_id) = mandate_reference_parts(reference)?;
+        loop {
+            let back = returns::returned(state_dir, reference).ok()??;
+            let args = SubmitMandateSignatureArgs {
+                presentation_id: presentation_id.to_string(),
+                signature: back.signature.clone(),
+                signer_address: back.signer_address.clone(),
+            };
+            match self.mandate_signature_answer(&args, false).await {
+                Ok(_) => return Some(Receipt::Received),
+                Err(e) if e.code != ErrorCode::INVALID_PARAMS => return None,
+                Err(_) => {
+                    let _ = returns::drop_answer(state_dir, reference, back.seq);
+                    if !matches!(returns::returned(state_dir, reference), Ok(Some(_))) {
+                        return Some(Receipt::Refused(MANDATE_REFUSED.to_string()));
+                    }
+                }
+            }
+        }
     }
 
     /// Collect now, within a short budget (the owner said they answered on
@@ -90,5 +150,28 @@ impl Service {
             returns::collect(&setup, &state_dir, unix_now()),
         )
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::write_tools::{mandate_reference, mandate_return_expiry};
+    use super::*;
+
+    #[test]
+    fn a_mandate_reference_names_the_proposal_and_the_show() {
+        let r = mandate_reference("p-1", "s-2");
+        assert_eq!(r, "proposal:p-1/s-2");
+        assert_eq!(mandate_reference_parts(&r), Some(("p-1", "s-2")));
+        assert_eq!(mandate_reference_parts("chat:x/y"), None);
+        assert_eq!(mandate_reference_parts("proposal:nope"), None);
+    }
+
+    #[test]
+    fn a_mandate_return_never_outlives_the_relay_limit() {
+        let now = 1_800_000_000;
+        let max = crate::relay::client::MAX_LIFETIME_S;
+        assert!(mandate_return_expiry(now) <= now + max);
+        assert!(mandate_return_expiry(now) > now);
     }
 }

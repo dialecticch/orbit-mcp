@@ -2048,3 +2048,93 @@ async fn connections_that_dont_fit_are_not_shown_and_bound_as_such() {
     combined.connections.truncate(shown.len());
     assert_ne!(combined.binding()["connections"], binding["connections"]);
 }
+
+/// Show the limits, then put `sigs` in the page return for that show, as a
+/// wake's collect leaves them. The reference the answers are kept under.
+async fn limits_answered_on_the_page(svc: &Service, sigs: &[&str]) -> (String, String) {
+    use crate::relay::client::Client;
+    use crate::relay::fake::FakeRelay;
+    use crate::relay::returns;
+    use crate::tools::write_tools::{PresentMandateForSigningArgs, mandate_reference};
+    use rmcp::handler::server::wrapper::Parameters;
+    let asked = svc.present_setup_approval(CHAT).await.unwrap();
+    let proposal_id = asked["proposal_id"].as_str().unwrap().to_string();
+    let shown = crate::tools::owner_chat_steps_tests::body(
+        &svc.present_mandate_for_signing(Parameters(PresentMandateForSigningArgs {
+            decline: None,
+            proposal_id: Some(proposal_id.clone()),
+        }))
+        .await
+        .unwrap(),
+    );
+    let text = shown["message_to_sign"].as_str().unwrap().to_string();
+    let reference = mandate_reference(&proposal_id, shown["presentation_id"].as_str().unwrap());
+    let state = svc.settings().state_dir();
+    let fake = FakeRelay::new(1_800_000_000);
+    let s = returns::Setup::new(
+        Client::new(fake.clone(), "https://relay.test", "https://curator.test").unwrap(),
+        "dlk_test_only",
+    );
+    let link = "https://orbit.test/sign#v=1&kind=message&text=VGhpcyBpcyBhIHRlc3QgbWVzc2FnZSwgbG9uZ2VyIHRoYW4gMzIgYnl0ZXM";
+    let full = returns::attach(
+        Some(&s),
+        &state,
+        &reference,
+        link,
+        fake.now() + 3600,
+        fake.now(),
+    )
+    .await;
+    let frag = &full[full.find('#').unwrap()..];
+    for (i, sig) in sigs.iter().enumerate() {
+        let sig = if *sig == "owner" {
+            sign(&owner(), &text).await
+        } else {
+            sign(&stranger(), &text).await
+        };
+        let body = returns::page_answer_body(&state, &reference, &sig);
+        assert_eq!(fake.page_answer(frag, i as u32 + 1, &body), 201);
+    }
+    returns::collect(&s, &state, fake.now()).await.unwrap();
+    (reference, text)
+}
+
+/// A limits signature that came back on the page activates them at the next
+/// wake, without the agent; a refused one ahead of it does not stop it.
+#[tokio::test]
+async fn a_limits_signature_from_the_page_is_applied_at_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    let (svc, _) = setup(dir.path()).await;
+    let (reference, _) = limits_answered_on_the_page(&svc, &["stranger", "owner"]).await;
+    let state = svc.settings().state_dir();
+    assert_eq!(
+        crate::relay::returns::waiting(&state, "proposal:").unwrap(),
+        std::slice::from_ref(&reference)
+    );
+    let receipt = svc.apply_mandate_return(&state, &reference).await;
+    assert_eq!(receipt, Some(crate::relay::client::Receipt::Received));
+    assert!(limits_active(&svc));
+}
+
+/// Only refused signatures came back: nothing is activated, the answers are
+/// dropped and the page hears why.
+#[tokio::test]
+async fn a_refused_limits_signature_from_the_page_is_reported_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (svc, _) = setup(dir.path()).await;
+    let (reference, _) = limits_answered_on_the_page(&svc, &["stranger"]).await;
+    let state = svc.settings().state_dir();
+    let receipt = svc.apply_mandate_return(&state, &reference).await;
+    assert_eq!(
+        receipt,
+        Some(crate::relay::client::Receipt::Refused(
+            crate::tools::relay_wake::MANDATE_REFUSED.into()
+        ))
+    );
+    assert!(!limits_active(&svc));
+    assert!(
+        crate::relay::returns::waiting(&state, "proposal:")
+            .unwrap()
+            .is_empty()
+    );
+}

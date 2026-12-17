@@ -411,24 +411,39 @@ impl Service {
             return Err(SIGNATURE_REQUIRED);
         }
         self.relay_collect_now().await;
-        let Ok(Some(back)) = crate::relay::returns::returned(&state, reference) else {
+        let Ok(Some(mut back)) = crate::relay::returns::returned(&state, reference) else {
             return Err(SIGNATURE_NOT_BACK);
         };
-        let pasted = OwnerAnswer {
-            confirm: Some(reference),
-            signature: Some(&back.signature),
-            signer_address: back.signer_address.as_deref(),
-        };
-        let outcome = self.redeem_pasted(ask, &pasted).await;
-        let receipt = match &outcome {
-            Ok(_) => Some(crate::relay::client::Receipt::Received),
-            // Could not check it now: keep the answer for the next try.
-            Err(r)
-                if r.code == OWNERS_UNREADABLE.code || r.code == chat_confirm::UNREADABLE.code =>
-            {
-                None
+        // Answers are checked oldest first; a refused one is dropped and the
+        // next is checked, so an answer written first by someone else does
+        // not end the return before the owner's own is looked at.
+        let (outcome, receipt) = loop {
+            let pasted = OwnerAnswer {
+                confirm: Some(reference),
+                signature: Some(&back.signature),
+                signer_address: back.signer_address.as_deref(),
+            };
+            let outcome = self.redeem_pasted(ask, &pasted).await;
+            match &outcome {
+                Ok(_) => break (outcome, Some(crate::relay::client::Receipt::Received)),
+                // Could not check it now: keep the answer for the next try.
+                Err(r)
+                    if r.code == OWNERS_UNREADABLE.code
+                        || r.code == chat_confirm::UNREADABLE.code =>
+                {
+                    break (outcome, None);
+                }
+                Err(r) => {
+                    let _ = crate::relay::returns::drop_answer(&state, reference, back.seq);
+                    match crate::relay::returns::returned(&state, reference) {
+                        Ok(Some(next)) => back = next,
+                        _ => {
+                            let code = r.code.to_owned();
+                            break (outcome, Some(crate::relay::client::Receipt::Refused(code)));
+                        }
+                    }
+                }
             }
-            Err(r) => Some(crate::relay::client::Receipt::Refused(r.code.to_owned())),
         };
         if let Some(receipt) = receipt {
             match self.relay_setup() {

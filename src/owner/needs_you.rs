@@ -316,6 +316,29 @@ fn relayed(mut item: NeedItem, c: &PendingConfirmation, state: &std::path::Path)
     item
 }
 
+/// A proposal's signature item with where the page's return stands: the
+/// newest show of the proposal (`proposal:{id}/{presentation}`) that went
+/// out with a return. No return, no field; the page then says nothing.
+pub fn with_sign_return(
+    mut item: NeedItem,
+    proposal_id: &str,
+    state: &std::path::Path,
+) -> NeedItem {
+    use crate::relay::returns::{Status, latest};
+    item.sign_return = match latest(state, &format!("proposal:{proposal_id}/")) {
+        Ok(Some((_, Status::Sent { at }))) => Some(SignReturn {
+            state: SignReturnState::Sent,
+            at_unix: i64::try_from(at).unwrap_or(i64::MAX),
+        }),
+        Ok(Some((_, Status::Received { at }))) => Some(SignReturn {
+            state: SignReturnState::Received,
+            at_unix: i64::try_from(at).unwrap_or(i64::MAX),
+        }),
+        _ => None,
+    };
+    item
+}
+
 /// One review in the owner's words.
 pub fn review_item(c: &PendingConfirmation, chain: &str, look: &dyn Lookup) -> NeedItem {
     let summary: Value = serde_json::from_str(&c.summary_json).unwrap_or_default();
@@ -467,7 +490,11 @@ pub fn collect(
         .filter(|c| c.target != "dev")
         .map(|c| relayed(review_item(c, &chain(&c.machine), look), c, state))
         .collect();
-    items.extend(proposals.iter().map(proposal_item));
+    items.extend(
+        proposals
+            .iter()
+            .map(|p| with_sign_return(proposal_item(p), &p.id, state)),
+    );
     for machine in chains.keys() {
         let trip = store
             .lock()

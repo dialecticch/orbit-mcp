@@ -170,6 +170,24 @@ pub struct PresentMandateForSigningArgs {
     pub decline: Option<bool>,
 }
 
+/// The staged chat reference of one mandate show: `proposal:{id}` is the
+/// needs_you item; the presentation names the show the signature answers.
+pub(crate) fn mandate_reference(proposal_id: &str, presentation_id: &str) -> String {
+    format!("proposal:{proposal_id}/{presentation_id}")
+}
+
+/// The presentation a mandate reference names, and its proposal.
+pub(crate) fn mandate_reference_parts(reference: &str) -> Option<(&str, &str)> {
+    reference.strip_prefix("proposal:")?.rsplit_once('/')
+}
+
+/// When the page's return for a mandate show lapses: with the show, capped
+/// at the relay's longest mailbox.
+pub(crate) fn mandate_return_expiry(now: u64) -> u64 {
+    let show = crate::onboard::headless::MANDATE_PRESENTATION_TTL.as_secs();
+    now + show.min(crate::relay::client::MAX_LIFETIME_S)
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SubmitMandateSignatureArgs {
@@ -4040,7 +4058,28 @@ impl Service {
         );
         let wizard = crate::onboard::surface::load(&self.settings().state_dir())
             == Some(crate::onboard::surface::Surface::Wizard);
-        let signing_link = crate::signing_page::message_link(&message);
+        // When a mailbox opens, the page can send the signature straight
+        // back and it is applied at the next wake; otherwise the owner pastes.
+        let plain = crate::signing_page::message_link(&message);
+        let signing_link = match self.relay_setup() {
+            Some(setup) => {
+                let now = super::relay_wake::unix_now();
+                tokio::time::timeout(
+                    super::relay_wake::ATTACH_BUDGET,
+                    crate::relay::returns::attach(
+                        Some(&setup),
+                        &self.settings().state_dir(),
+                        &mandate_reference(&proposal.id, &presentation_id),
+                        &plain,
+                        mandate_return_expiry(now),
+                        now,
+                    ),
+                )
+                .await
+                .unwrap_or(plain.clone())
+            }
+            None => plain,
+        };
         let primary_action = if wizard {
             wizard_mandate_action()
         } else {
@@ -4095,6 +4134,20 @@ impl Service {
         &self,
         Parameters(args): Parameters<SubmitMandateSignatureArgs>,
     ) -> Result<CallToolResult, McpError> {
+        let answer = self.mandate_signature_answer(&args, true).await?;
+        Ok(CallToolResult::success(vec![Content::text(
+            serde_json::to_string(&answer).unwrap_or_default(),
+        )]))
+    }
+
+    /// Check one mandate signature and activate, pasted in chat (`by_paste`)
+    /// or sent back by the signing page and applied at wake. Refusals are
+    /// `invalid_params`; a store that cannot be read is `internal_error`.
+    pub(crate) async fn mandate_signature_answer(
+        &self,
+        args: &SubmitMandateSignatureArgs,
+        by_paste: bool,
+    ) -> Result<serde_json::Value, McpError> {
         use crate::onboard::headless::{PasteRefusal, Subject};
         // 1. The show-moment this paste answers: the remembered digest and preimage,
         // never anything recomputed at paste time.
@@ -4126,9 +4179,7 @@ impl Service {
                 // A retry of a show that already activated its mandate says so, instead of only
                 // "consumed".
                 if let Some(answer) = self.already_active_answer(&args.presentation_id).await {
-                    return Ok(CallToolResult::success(vec![Content::text(
-                        serde_json::to_string(&answer).unwrap_or_default(),
-                    )]));
+                    return Ok(answer);
                 }
                 return Err(McpError::invalid_params(
                     format!(
@@ -4244,6 +4295,13 @@ impl Service {
                     });
                 }
                 let _ = self.presentations().consume(&args.presentation_id);
+                if by_paste {
+                    // Answered by paste: the page's return for this show ends.
+                    let _ = crate::relay::returns::forget(
+                        &settings.state_dir(),
+                        &mandate_reference(proposal_id, &args.presentation_id),
+                    );
+                }
                 let active_version = ctx.mandates.active_global().map(|d| d.mandate.version);
                 let next = self.setup_next_after_mandate(&v["safes"]).await;
                 let mut answer = mandate_activated_answer(v, active_version, next);
@@ -4251,9 +4309,7 @@ impl Service {
                 if let Some(signed) = self.chat_renewal_revision(&proposal) {
                     super::vat_checkout_tools::back_to_the_purchase(&mut answer, &signed);
                 }
-                Ok(CallToolResult::success(vec![Content::text(
-                    serde_json::to_string(&answer).unwrap_or_default(),
-                )]))
+                Ok(answer)
             }
             Err(crate::owner::G1ActivationRefusal::Forbidden(v))
             | Err(crate::owner::G1ActivationRefusal::Unprocessable(v)) => Err(

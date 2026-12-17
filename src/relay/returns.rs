@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::client::MAX_ANSWERS;
 use super::{Answer, Client, Error, PassCache, PendingReturn, Receipt, Transport};
 
 pub const FILE: &str = "relay-returns.json";
@@ -202,6 +203,19 @@ fn update_row(
     })
 }
 
+/// Add newly read answers to a row: only seqs past its cursor, each seq
+/// once, and never more than a mailbox can hold.
+fn keep(row: &mut Row, answers: &[Answer]) {
+    let from = row.pending.after;
+    for a in answers {
+        if a.seq > from && !row.answers.iter().any(|k| k.seq == a.seq) {
+            row.answers.push(Kept::from(a));
+        }
+    }
+    row.answers.sort_by_key(|k| k.seq);
+    row.answers.truncate(MAX_ANSWERS as usize);
+}
+
 /// Split `https://…/sign#v=…` into the page and the fragment with its `#`.
 fn split_link(link: &str) -> Option<(&str, &str)> {
     let at = link.find('#')?;
@@ -326,7 +340,7 @@ pub async fn collect<T: Transport>(
                     // moving past them never loses them.
                     update_row(state_dir, &reference, |mut r| {
                         if r.pending.after < after {
-                            r.answers.extend(got.answers.iter().map(Kept::from));
+                            keep(&mut r, &got.answers);
                         }
                         r.pending.after = r.pending.after.max(after);
                         Some(r)
@@ -400,6 +414,50 @@ pub fn returned(state_dir: &Path, reference: &str) -> std::io::Result<Option<Ans
         .map(Answer::from))
 }
 
+/// Drop one kept answer (refused when checked), so the next one, if any,
+/// is checked in its turn. Junk written first cannot end the return before
+/// the owner's own answer is looked at.
+pub fn drop_answer(state_dir: &Path, reference: &str, seq: u32) -> std::io::Result<()> {
+    update_row(state_dir, reference, |mut r| {
+        r.answers.retain(|k| k.seq != seq);
+        Some(r)
+    })
+}
+
+/// The newest return whose reference starts with `prefix`, and where it
+/// stands: one question asked several times (a proposal shown again) has
+/// one row per showing.
+pub fn latest(state_dir: &Path, prefix: &str) -> std::io::Result<Option<(String, Status)>> {
+    let store = locked(state_dir, || read(state_dir))?;
+    Ok(store
+        .returns
+        .iter()
+        .filter(|r| r.reference.starts_with(prefix))
+        .max_by_key(|r| r.sent_at)
+        .map(|r| {
+            let status = match r.pending.receipt_at {
+                Some(at) => Status::Received { at },
+                None => Status::Sent { at: r.sent_at },
+            };
+            (r.reference.clone(), status)
+        }))
+}
+
+/// References starting with `prefix` that hold answers not yet settled.
+pub fn waiting(state_dir: &Path, prefix: &str) -> std::io::Result<Vec<String>> {
+    let store = locked(state_dir, || read(state_dir))?;
+    Ok(store
+        .returns
+        .into_iter()
+        .filter(|r| {
+            r.reference.starts_with(prefix)
+                && r.pending.receipt_at.is_none()
+                && !r.answers.is_empty()
+        })
+        .map(|r| r.reference)
+        .collect())
+}
+
 /// Whether any return is open: a wake with none skips the relay.
 pub fn any_open(state_dir: &Path) -> bool {
     path(state_dir).exists()
@@ -415,3 +473,20 @@ pub fn forget(state_dir: &Path, reference: &str) -> std::io::Result<()> {
 #[cfg(test)]
 #[path = "returns_tests.rs"]
 mod tests;
+
+/// What the sign page would write back for `reference`'s request, signed
+/// `signature`: for tests that drive a return through the fake relay.
+#[cfg(test)]
+pub fn page_answer_body(state_dir: &Path, reference: &str, signature: &str) -> Vec<u8> {
+    let row = read(state_dir)
+        .unwrap()
+        .returns
+        .into_iter()
+        .find(|r| r.reference == reference)
+        .unwrap();
+    format!(
+        r#"{{"v":1,"kind":"{}","request_hash":"{}","signature":"{signature}","signer_address":null}}"#,
+        row.pending.kind, row.pending.request_hash
+    )
+    .into_bytes()
+}
