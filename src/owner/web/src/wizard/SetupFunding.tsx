@@ -193,7 +193,7 @@ export function useGuardianEnable({context,protection,onSent}:{context:SetupCont
  /** Fold a freshly read plan's reconciled request state into the guard. */
  const reconcile=(current:GuardianFundingPlan)=>{
   setPending(old=>old||current.lastEnable==='pending'||current.lastEnable==='unknown');
-  if(current.lastEnable==='confirmed'||current.lastEnable==='refused'||current.lastEnable==='none'){
+  if(current.lastEnable==='confirmed'||current.lastEnable==='watchdog_start_failed'||current.lastEnable==='refused'||current.lastEnable==='none'){
    try{const saved=sessionStorage.getItem(pendingKey);if(!saved||JSON.parse(saved).revision===current.lastEnableRevision){sessionStorage.removeItem(pendingKey);setPending(false);}}
    catch{/* An unreadable marker stays pending. */}
   }

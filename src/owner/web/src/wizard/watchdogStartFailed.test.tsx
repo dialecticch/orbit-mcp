@@ -79,3 +79,14 @@ it('a Try again that fails stays quiet and shows the card again',async()=>{
  expect(text()).not.toContain('boom');
  expect(button(START_FAILED_RETRY)!.props.disabled).toBe(false);
 });
+
+it('the tab that sent the enable clears its pending marker on lastEnable watchdog_start_failed and shows the card',async()=>{
+ // Security recheck of orbit-mcp 8668435: plan reads now report lastEnable 'watchdog_start_failed'. The sending tab
+ // must not keep pending and show "Turning on protection." in place of the card.
+ store.set('orbit:setup-enable:base-safe:8453:'+scope.address,JSON.stringify({revision:'r1'}));
+ const reported={...failed,lastEnable:'watchdog_start_failed',lastEnableRevision:'r1'} as GuardianFundingPlan;
+ await mount({plan:vi.fn(async()=>reported),enable:vi.fn(async()=>{}),startAgain:vi.fn(async()=>{})});
+ expect(text()).toContain(START_FAILED_TITLE);
+ expect(text()).not.toContain('Turning on protection');
+ expect(store.has('orbit:setup-enable:base-safe:8453:'+scope.address)).toBe(false);
+});
