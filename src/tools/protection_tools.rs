@@ -2452,28 +2452,46 @@ pub(crate) const WATCHDOG_START_WITHIN: std::time::Duration = std::time::Duratio
 #[cfg(test)]
 pub(crate) const WATCHDOG_START_WITHIN: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// Test hook: the state dirs whose watchdog start never answers, like a stopped (SIGSTOP)
+/// watchdog. A shared list, not a thread_local, so the hang is seen on any worker thread of a
+/// multi-thread runtime; keyed by state dir, so tests running side by side never hang each other.
+/// Read at the top of prepare_watchdog, so every caller of the start sees the hang.
 #[cfg(test)]
-thread_local! {
-    /// Test hook: the watchdog start never answers, like a stopped (SIGSTOP) watchdog. Read at the
-    /// top of prepare_watchdog, so every caller of the start sees the hang.
-    pub(crate) static HANG_WATCHDOG_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+static HUNG_WATCHDOG_STATES: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Test hook: whether the watchdog start for this state dir must never answer.
+#[cfg(test)]
+pub(crate) fn watchdog_start_hangs_for_test(state_dir: &std::path::Path) -> bool {
+    HUNG_WATCHDOG_STATES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|hung| hung == state_dir)
 }
 
-/// Test guard: while held, the watchdog start never answers; cleared on drop. For tests outside
-/// this file (the console's Start).
+/// Test guard: while held, the watchdog start for this state dir never answers; cleared on drop.
 #[cfg(test)]
-pub(crate) struct HungWatchdogForTest;
+pub(crate) struct HungWatchdogForTest(std::path::PathBuf);
 #[cfg(test)]
 impl HungWatchdogForTest {
-    pub(crate) fn new() -> Self {
-        HANG_WATCHDOG_START.with(|hang| hang.set(true));
-        Self
+    pub(crate) fn new(state_dir: std::path::PathBuf) -> Self {
+        HUNG_WATCHDOG_STATES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(state_dir.clone());
+        Self(state_dir)
     }
 }
 #[cfg(test)]
 impl Drop for HungWatchdogForTest {
     fn drop(&mut self) {
-        HANG_WATCHDOG_START.with(|hang| hang.set(false));
+        let mut hung = HUNG_WATCHDOG_STATES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(at) = hung.iter().position(|dir| *dir == self.0) {
+            hung.remove(at);
+        }
     }
 }
 
@@ -4151,20 +4169,6 @@ mod protection_recovery_tests {
         assert!(f.rpc.lock().unwrap().sends.is_empty(), "nothing sent");
     }
 
-    /// Sets the hook that makes the watchdog start never answer, cleared on drop.
-    struct HungWatchdog;
-    impl HungWatchdog {
-        fn new() -> Self {
-            HANG_WATCHDOG_START.with(|hang| hang.set(true));
-            Self
-        }
-    }
-    impl Drop for HungWatchdog {
-        fn drop(&mut self) {
-            HANG_WATCHDOG_START.with(|hang| hang.set(false));
-        }
-    }
-
     /// A watchdog that stops answering (as under SIGSTOP) no longer holds enable open: past the limit
     /// enable returns the typed "not answering" state, and asking again while it still hangs gives
     /// the same answer without sending the funding again.
@@ -4199,7 +4203,7 @@ mod protection_recovery_tests {
         assert_eq!(stored.status, "funded");
         watchdog_failed(&mut stored, &f.identity, &WatchdogStart::NotAnswering);
         save(f.dir.path(), revision, &stored).unwrap();
-        let _hung = HungWatchdog::new();
+        let _hung = HungWatchdogForTest::new(f.service.state_dir());
         let bound = WATCHDOG_START_WITHIN * 20;
         for attempt in 0..2 {
             let answer = tokio::time::timeout(bound, f.recover(revision))
@@ -4228,7 +4232,7 @@ mod protection_recovery_tests {
         let f = fixture().await;
         f.rpc.lock().unwrap().guardian_funded = true;
         let revision = f.seed(&f.record(Source::AlreadyFunded, vec![], "prepared"));
-        let _hung = HungWatchdog::new();
+        let _hung = HungWatchdogForTest::new(f.service.state_dir());
         let answer = tokio::time::timeout(WATCHDOG_START_WITHIN * 20, f.recover(revision))
             .await
             .expect("enable must not wait on a watchdog that never answers")
@@ -4429,7 +4433,7 @@ mod bounded_start_callers_tests {
     async fn restart_answers_not_answering_when_the_new_watchdog_does_not() {
         let dir = tempfile::tempdir().unwrap();
         let service = crate::tools::tests::offline_service(dir.path()).await;
-        let _hang = HungWatchdogForTest::new();
+        let _hang = HungWatchdogForTest::new(service.state_dir());
         let identity = Identity {
             safe: "demo".into(),
             expected_safe: alloy::primitives::Address::repeat_byte(1),
@@ -4450,7 +4454,7 @@ mod bounded_start_callers_tests {
     async fn fund_guardian_with_gas_already_there_answers_not_answering() {
         let dir = tempfile::tempdir().unwrap();
         let service = crate::tools::tests::offline_service(dir.path()).await;
-        let _hang = HungWatchdogForTest::new();
+        let _hang = HungWatchdogForTest::new(service.state_dir());
         let answer = within(service.prepare_watchdog_or_not_answering(args()))
             .await
             .expect("a normal answer");
@@ -4459,13 +4463,28 @@ mod bounded_start_callers_tests {
         assert_eq!(value["next_action"]["args"]["safe"], "demo", "{value}");
     }
 
+    /// The hang hook reaches the start on any worker thread: under a multi-thread runtime the
+    /// bounded start still sees the hang and answers not_answering.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hung_start_is_seen_under_a_multi_thread_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = crate::tools::tests::offline_service(dir.path()).await;
+        let _hang = HungWatchdogForTest::new(service.state_dir());
+        let answer = within(service.prepare_watchdog_or_not_answering(args()))
+            .await
+            .expect("a normal answer");
+        let value = text_json(&answer);
+        assert_eq!(value["status"], "not_answering", "{value}");
+        assert_eq!(value["watchdog_not_answering"], true, "{value}");
+    }
+
     /// fund_guardian after a top-up: the watchdog part says not_answering, so the answer that
     /// carries the top-up's outcome is still given.
     #[tokio::test]
     async fn fund_guardian_after_a_top_up_keeps_its_answer() {
         let dir = tempfile::tempdir().unwrap();
         let service = crate::tools::tests::offline_service(dir.path()).await;
-        let _hang = HungWatchdogForTest::new();
+        let _hang = HungWatchdogForTest::new(service.state_dir());
         let value = within(service.watchdog_after_funding(args())).await;
         assert_eq!(value["status"], "not_answering", "{value}");
         assert_eq!(value["watchdog_not_answering"], true, "{value}");
@@ -4477,7 +4496,7 @@ mod bounded_start_callers_tests {
     async fn scoped_setup_run_keeps_its_answer() {
         let dir = tempfile::tempdir().unwrap();
         let service = crate::tools::tests::offline_service(dir.path()).await;
-        let _hang = HungWatchdogForTest::new();
+        let _hang = HungWatchdogForTest::new(service.state_dir());
         let value = within(service.scoped_run_protection(args())).await;
         assert_eq!(value["status"], "not_answering", "{value}");
         assert_eq!(value["next_action"]["tool"], "prepare_watchdog", "{value}");
