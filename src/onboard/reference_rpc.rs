@@ -1595,7 +1595,7 @@ async fn confirm_block_hash(
     };
     match tokio::join!(block_hash(configured, h), theirs) {
         (None, _) => Err(format!(
-            "{CANNOT_CONFIRM_FACTS}: your network connection did not return the block"
+            "{CANNOT_CONFIRM_FACTS}: the network's read service did not return the block; try again shortly"
         )),
         (Some(a), Some(b)) if a == b => Ok((reference, b)),
         (Some(_), Some(_)) => Err(different_block()),
@@ -1628,8 +1628,11 @@ pub async fn pin_to_reference(
     let Some((_, head)) = first_reference_head(chain).await else {
         // No reference answered: pinned at the configured connection's own newest block (number and
         // hash), unconfirmed.
-        let mine =
-            || format!("{CANNOT_CONFIRM_FACTS}: your network connection did not return the block");
+        let mine = || {
+            format!(
+                "{CANNOT_CONFIRM_FACTS}: the network's read service did not return the block; try again shortly"
+            )
+        };
         let block = bounded(|| async {
             configured
                 .get_block_by_number(alloy::eips::BlockNumberOrTag::Latest)
@@ -1771,7 +1774,7 @@ pub async fn settings_unchanged_at_head(
 ) -> Result<(), SettingCheck> {
     let Some(latest) = head(connection).await else {
         return Err(SettingCheck::Unconfirmed(format!(
-            "{CANNOT_CONFIRM_FACTS}: your network connection did not answer for the newest block"
+            "{CANNOT_CONFIRM_FACTS}: the network's read service did not answer for the newest block; try again shortly"
         )));
     };
     if latest <= h {
@@ -1787,7 +1790,7 @@ pub async fn settings_unchanged_at_head(
             }
             Ok(None) | Err(NoAnswer) => {
                 return Err(SettingCheck::Unconfirmed(format!(
-                    "{CANNOT_CONFIRM_FACTS}: your network connection did not answer for {what}"
+                    "{CANNOT_CONFIRM_FACTS}: the network's read service did not answer for {what}; try again shortly"
                 )));
             }
         }
@@ -2121,11 +2124,13 @@ async fn read_configured(
     use crate::chain::module::{IMakinaXModule, ISafe};
     let Some(hash) = block_hash(configured, h).await else {
         return Err(format!(
-            "{CANNOT_CONFIRM_FACTS}: your network connection did not return the block"
+            "{CANNOT_CONFIRM_FACTS}: the network's read service did not return the block; try again shortly"
         ));
     };
     let unanswered = |what: &str| {
-        format!("{CANNOT_CONFIRM_FACTS}: your network connection did not answer for {what}")
+        format!(
+            "{CANNOT_CONFIRM_FACTS}: the network's read service did not answer for {what}; try again shortly"
+        )
     };
     let first = head_reads(probe);
     let pairs: Vec<(Address, Vec<u8>)> = first.iter().map(|(_, t, d)| (*t, d.clone())).collect();
@@ -2224,7 +2229,7 @@ fn compare(
         (None, None) => Ok(None),
         (Some(a), Some(b)) if a == b => Ok(Some(b.clone())),
         (None, Some(_)) => Err(Check::Refused(format!(
-            "{CANNOT_CONFIRM_FACTS}: your network connection did not answer for {what}"
+            "{CANNOT_CONFIRM_FACTS}: the network's read service did not answer for {what}; try again shortly"
         ))),
         (Some(_), Some(_)) => Err(contradiction(
             format!("{what} differs from Orbit's reference connection"),
@@ -2444,7 +2449,9 @@ async fn configured_unchanged_since(
     h: u64,
 ) -> Result<(), String> {
     let unanswered = |what: &str| {
-        format!("{CANNOT_CONFIRM_FACTS}: your network connection did not answer for {what}")
+        format!(
+            "{CANNOT_CONFIRM_FACTS}: the network's read service did not answer for {what}; try again shortly"
+        )
     };
     let Some(latest) = head(configured).await else {
         return Err(unanswered("the newest block"));
@@ -2540,7 +2547,7 @@ pub async fn action_check(
     .await
     .map_err(|_| {
         FactsRefusal::Refused(format!(
-            "{CANNOT_CONFIRM_FACTS}: your network connection did not answer in time"
+            "{CANNOT_CONFIRM_FACTS}: the network's read service did not answer in time; try again shortly"
         ))
     })?
     .map_err(FactsRefusal::Refused)?;
