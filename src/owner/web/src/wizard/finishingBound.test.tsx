@@ -7,7 +7,8 @@ describe('the finishing list ends',()=>{
  const s=fs.readFileSync(new URL('./SetupFunding.tsx',import.meta.url),'utf8');
  it('a failed enable is remembered for its plan revision across re-reads',()=>{
   expect(s).toContain('failedRevision.current=plan.revision');
-  expect(s).toMatch(/const autoRunning=!error&&!enableFailedHere&&!finishingLong&&/);
+  expect(s).toContain('if(error&&plan?.revision&&!readFailing.current)failedRevision.current=plan.revision;');
+  expect(s).toMatch(/const autoRunning=\(!error\|\|reportWait\)&&!enableFailedHere&&!finishingLong&&/);
  });
  it('a failed read keeps the card until a read lands, so the list does not flip back between retries',()=>{
   expect(s).toContain('if(!readFailing.current){setPlanFailed(false);setError(null);}');

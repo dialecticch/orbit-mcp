@@ -279,12 +279,14 @@ export function SetupProtection({context,live,protection,navigate}:{context:Setu
  // A wait for gas re-checks by itself, then the request is tried again.
  useEffect(()=>{if(!refusal?.waiting)return;const t=setTimeout(()=>{guard.setRefusal(null);recheck();},WAITING_GAS_RECHECK_MS);return()=>clearTimeout(t);},[refusal]); // eslint-disable-line react-hooks/exhaustive-deps
  const status=live.status?.protection?.status;
- useEffect(()=>{setFundDirectly(false);},[key]);
+ // Another wallet starts with no plan. A failed re-read for the same wallet keeps the last plan (as setup does):
+ // while Orbit waits on the watchdog it answers "busy", and that is not a new answer.
+ useEffect(()=>{setFundDirectly(false);setPlan(null);},[key]);
  useEffect(()=>{
   if(!scope||!protection)return;planRound(retries.current,`${key}:${refresh}:${status}`);let alive=true,retry:ReturnType<typeof setTimeout>|undefined;setLoading(true);setPlanFailed(false);
   boundedPlan(protection.plan(context)).then(current=>{
    if(!alive)return;if(!guardianPlanMatches(current,scope))throw new Error('The funding plan belongs to another wallet.');setPlan(current);guard.reconcile(current);
-  }).catch(()=>{if(alive){setPlan(null);setPlanFailed(true);retry=retryPlan(retries.current,setPlanRetry);}}).finally(()=>{if(alive)setLoading(false);});
+  }).catch(()=>{if(alive){setPlanFailed(true);retry=retryPlan(retries.current,setPlanRetry);}}).finally(()=>{if(alive)setLoading(false);});
   return()=>{alive=false;clearTimeout(retry);};
  },[key,refresh,protection,status,planRetry]);
  const enable=()=>guard.enable(plan,setPlan);
@@ -298,12 +300,7 @@ export function SetupProtection({context,live,protection,navigate}:{context:Setu
  const awaitingReport=status==='watchdog_unverified'&&(plan?.lastEnable==='confirmed'||plan?.lastEnable==='pending');
  // The answer "turned on, not reported yet" after this page's request is the same wait as setup's, even when the
  // request itself came back unconfirmed. A watchdog that didn't start is not a wait: the card with Try again shows at once.
- // A plan read that fails during the wait (Orbit answers "busy" while it waits on the watchdog) is not a new answer:
- // the wait already seen for this wallet holds until a plan lands or the status moves on.
- const [awaitSeen,setAwaitSeen]=useState(false);
- useEffect(()=>{setAwaitSeen(false);},[key]);
- useEffect(()=>{if(awaitingReport)setAwaitSeen(true);else if(plan||status!=='watchdog_unverified')setAwaitSeen(false);},[awaitingReport,plan,status]);
- const unverifiedWait=status==='watchdog_unverified'&&(sentByUs||awaitingReport||(awaitSeen&&!plan));
+ const unverifiedWait=status==='watchdog_unverified'&&(sentByUs||awaitingReport);
  const stuck=usePendingStuck(plan);
  const startFailed=plan?.watchdog_start_failed===true;
  const {starting,startAgain}=useStartAgain({context,protection,plan,recheck});
@@ -386,7 +383,8 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
  // re-claims "finishing" for a revision that failed here. And the list is bounded: after FINISHING_LONG_MS the protection
  // card (Check again) shows instead. A changed plan revision or another wallet starts over.
  const failedRevision=useRef<string|null>(null);
- if(error&&plan?.revision)failedRevision.current=plan.revision;
+ // A failed read is not a failed enable: only the enable's own error marks the revision.
+ if(error&&plan?.revision&&!readFailing.current)failedRevision.current=plan.revision;
  const enableFailedHere=!!plan?.revision&&failedRevision.current===plan.revision;
  const [finishingLong,setFinishingLong]=useState(false);
  useEffect(()=>{setFinishingLong(false);},[key,plan?.revision]);
@@ -395,8 +393,10 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
  // A watchdog that didn't start is not finishing: no list, no 4 s re-checks, the card with Try again instead.
  const startFailed=plan?.watchdog_start_failed===true;
  const {starting,startAgain}=useStartAgain({context,protection,plan,recheck});
- const autoRunning=!error&&!enableFailedHere&&!finishingLong&&!operatorShort&&!stuck&&!startFailed&&!refusal?.changed&&protectionStatus!=='unsupported_host'&&plan?.lastEnable!=='refused'
-  &&((plan?.lastEnable==='pending'&&!!plan.transactionHash)||autoEligible||planRunning||holding||bySetup||awaitingReport||(sentByUs&&(busy||pending||protectionStatus==='watchdog_unverified'||plan?.lastEnable==='pending'||plan?.lastEnable==='confirmed'))||(!plan&&!planFailed&&(loading||!read)));
+ // While Orbit waits on the watchdog it answers a plan read with "busy"; a failed re-read keeps that wait (still bounded).
+ const reportWait=awaitingReport&&(!error||readFailing.current);
+ const autoRunning=(!error||reportWait)&&!enableFailedHere&&!finishingLong&&!operatorShort&&!stuck&&!startFailed&&!refusal?.changed&&protectionStatus!=='unsupported_host'&&plan?.lastEnable!=='refused'
+  &&(reportWait||(plan?.lastEnable==='pending'&&!!plan.transactionHash)||autoEligible||planRunning||holding||bySetup||awaitingReport||(sentByUs&&(busy||pending||protectionStatus==='watchdog_unverified'||plan?.lastEnable==='pending'||plan?.lastEnable==='confirmed'))||(!plan&&!planFailed&&(loading||!read)));
  // After finishing, "Fund your Orbit wallet." waits for money by itself (or "I'll add funds later"), then Done.
  const fundLaterKey=`orbit:setup-fund-later:${key}`;
  const [fundLater,setFundLater]=useState(()=>{try{return sessionStorage.getItem(fundLaterKey)==='yes';}catch{return false;}});
@@ -415,7 +415,7 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
  },[waitingForFunds,key,fundsCheck,fundsRecheckMs(read?.status)]); // eslint-disable-line react-hooks/exhaustive-deps
  useEffect(()=>{if(!autoRunning||ready)return;const t=setTimeout(()=>setFinishingLong(true),FINISHING_LONG_MS);return()=>clearTimeout(t);},[autoRunning,ready,key]);
  // While protection turns on, check again by itself every few seconds until the watchdog reports healthy.
- useEffect(()=>{if(ready||!autoRunning||(!sentByUs&&!bySetup&&!awaitingReport)||!!error)return;const t=setInterval(()=>recheck(),PROTECTION_RECHECK_MS);return()=>clearInterval(t);},[ready,autoRunning,sentByUs,bySetup,error,awaitingReport]); // eslint-disable-line react-hooks/exhaustive-deps
+ useEffect(()=>{if(ready||!autoRunning||(!sentByUs&&!bySetup&&!awaitingReport)||(!!error&&!reportWait))return;const t=setInterval(()=>recheck(),PROTECTION_RECHECK_MS);return()=>clearInterval(t);},[ready,autoRunning,sentByUs,bySetup,error,awaitingReport,reportWait]); // eslint-disable-line react-hooks/exhaustive-deps
  if(!scope||!identity)return <SetupReview context={context} live={live} identity={identity} onIdentity={onIdentity} transport={transport} onVerified={recheck} finishingNext quietUntilKnown/>;
  if(read&&!exactExecution(read.review,identity,scope)||read&&!read.review.local_root_active)return <SetupReview context={context} live={live} identity={identity} onIdentity={onIdentity} transport={transport} onVerified={recheck} finishingNext/>;
  if(read?.status.recovery_backup&&backupHoldsSetup(read.status.recovery_backup))return <RecoveryBackup onSaved={recheck}/>;
