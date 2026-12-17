@@ -7086,6 +7086,9 @@ mod manage_measurement_tests {
         /// A matured redeem-queue claim: the Safe's claim ticket (an NFT of
         /// the paying contract) is burned and that contract pays the Safe.
         RedeemClaim,
+        /// The same burned ticket and payout, but the claim never CALLs the
+        /// queue that issued the ticket (it only STATICCALLs it).
+        RedeemClaimUncalled,
         /// The deposit pays in [`PRICED`], which the call does not declare:
         /// a flow that must be priced.
         PaysPriced,
@@ -7712,6 +7715,15 @@ mod manage_measurement_tests {
                     word[12..].copy_from_slice(Address::repeat_byte(0xee).as_slice());
                     mgmt.commands = vec![B256::from(word)];
                 }
+                if s.vault == Vault::RedeemClaimUncalled {
+                    // Only a read of the queue: a STATICCALL is not a call.
+                    let mut word = [0u8; 32];
+                    word[..4].copy_from_slice(&[0x66, 0x16, 0x03, 0xe0]);
+                    word[4] = 0x02;
+                    word[5..12].fill(0xff);
+                    word[12..].copy_from_slice(Address::repeat_byte(0xee).as_slice());
+                    mgmt.commands = vec![B256::from(word)];
+                }
                 // As in Orbit's instructions, the currency deposited or
                 // withdrawn is an affected token (the module checks it on
                 // chain), unless it is the declared position itself.
@@ -7799,9 +7811,12 @@ mod manage_measurement_tests {
                 },
                 nft_out: matches!(
                     s.vault,
-                    Vault::NftOut | Vault::DeclaredNft | Vault::RedeemClaim
+                    Vault::NftOut
+                        | Vault::DeclaredNft
+                        | Vault::RedeemClaim
+                        | Vault::RedeemClaimUncalled
                 ),
-                nft_burn: s.vault == Vault::RedeemClaim,
+                nft_burn: matches!(s.vault, Vault::RedeemClaim | Vault::RedeemClaimUncalled),
                 share_token: if s.vault == Vault::PricedShares {
                     PRICED
                 } else {
@@ -7818,6 +7833,7 @@ mod manage_measurement_tests {
                         | Vault::ZeroPriced
                         | Vault::DeclaredNft
                         | Vault::RedeemClaim
+                        | Vault::RedeemClaimUncalled
                         | Vault::Debt
                 ) {
                     0
@@ -9486,6 +9502,25 @@ mod manage_measurement_tests {
             assert_ne!(o.kind, "unvalued");
             assert_eq!(o.realized_loss_raw, U256::ZERO);
         }
+    }
+
+    /// orbit-mcp#206: the same burned ticket and payout, but the claim never
+    /// CALLs the queue (only reads it). The queue is not the call's issuer, so
+    /// the ticket is not valued by the payout: the action is unvalued, never a
+    /// zero loss.
+    #[tokio::test]
+    async fn a_redeem_claim_that_never_calls_the_queue_is_unvalued() {
+        let claim = Step {
+            vault: Vault::RedeemClaimUncalled,
+            ..step(0, -SIZE, 0)
+        };
+        let h = harness(&[claim], true, None).await;
+        let (result, saved) = h.poll().await;
+        let error = result.expect_err("not vouched").to_string();
+        assert!(error.contains("could not be valued"), "{error}");
+        assert_eq!(saved.observations.len(), 1);
+        assert_eq!(saved.observations[0].kind, "unvalued");
+        assert_eq!(saved.cursor_block, h.head());
     }
 
     /// An NFT out of the Safe is left out only when the executed call declares
