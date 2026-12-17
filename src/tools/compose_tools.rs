@@ -2768,10 +2768,7 @@ impl Service {
             return Err(McpError::invalid_params(
                 changed_positions_refusal(&changed, &existing_doc.positions),
                 // Typed, so checkout can show each change and ask.
-                Some(changed_positions_data(
-                    &changed,
-                    &existing_doc.positions,
-                )),
+                Some(changed_positions_data(&changed, &existing_doc.positions)),
             ));
         }
 
