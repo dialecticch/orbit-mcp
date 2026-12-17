@@ -68,7 +68,7 @@ export interface SafeFundingRead {
 /** View model supplied by the planner; revision and exact amounts remain opaque backend facts. */
 export interface GuardianFundingPlan {
  scope:SafeScope;revision:string;available:boolean;reason:string;
- lastEnable?:'none'|'pending'|'unknown'|'confirmed'|'refused';
+ lastEnable?:'none'|'pending'|'unknown'|'confirmed'|'watchdog_start_failed'|'refused';
  /** Exact plan revision whose durable enable request the planner reconciled. */
  lastEnableRevision?:string;
  /** The transfer that pays the guardian's fees, once sent while `lastEnable` is pending. */
@@ -88,10 +88,16 @@ export interface GuardianFundingPlan {
  operatorFunding?:{address:string;shortfallBaseUnits:string};
  /** Unix seconds after which Orbit no longer sends this plan; a re-read gives the current one. */
  expires_at?:number;
+ /** The protection wallet was funded but its watchdog didn’t start. Nothing is waiting: the page stops
+  *  "Finishing your setup." and offers one Try again. */
+ watchdog_start_failed?:boolean;
 }
 export interface SetupProtectionTransport {
  plan:(context:SetupContext)=>Promise<GuardianFundingPlan>;
  enable:(context:SetupContext,plan:GuardianFundingPlan)=>Promise<void>;
+ /** Start the watchdog again for a plan whose funding went through but whose watchdog didn’t start
+  *  (`watchdog_start_failed`). Same revision; Orbit signs and sends nothing, it only starts the watchdog once. */
+ startAgain?:(context:SetupContext,plan:GuardianFundingPlan)=>Promise<void>;
  /** Actual source USDC and supported route read, with backend validity deadline. It is not permission to transfer. */
  bridgeEligibility?:(source:SafeScope,destination:SafeScope)=>Promise<{source:SafeScope;destination:SafeScope;canonicalUsdc:boolean;balanceRaw:string;decimals:number;routeAvailable:boolean;expiresAt:string}>;
 }
