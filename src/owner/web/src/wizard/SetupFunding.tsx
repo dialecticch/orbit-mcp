@@ -331,6 +331,8 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
  // A read that failed stays failed until one lands: the card and Check again hold steady through the retries, and
  // "Finishing your setup." does not come back between them.
  const readFailing=useRef(false);
+ // What the last plan said about the enable, for this network. A new transaction clears the plan, not this.
+ const lastEnableFor=useRef<{key:string;lastEnable:GuardianFundingPlan['lastEnable']}|null>(null);
  const lastFunding=useRef<{key:string;at:number;value:SafeFundingRead}|null>(null);
  const [fundDirectly,setFundDirectly]=useState(false);const [read,setRead]=useState<Read|null>(null),[plan,setPlan]=useState<GuardianFundingPlan|null>(null),[refresh,setRefresh]=useState(0),[loading,setLoading]=useState(false),[prompt,setPrompt]=useState<string|null>(null),[planFailed,setPlanFailed]=useState(false),[planRetry,setPlanRetry]=useState(0);const retries=useRef({round:'',done:0});
  const recheck=()=>{setRefresh(v=>v+1);live.recheck();};
@@ -348,7 +350,7 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
    const [status,review,funding,guard]=await Promise.all([readSetupStatus(scope.chain,token,controller.signal,scope),getReviewedBatchStatus(identity),kept?Promise.resolve(kept):readSafeFunding(scope),readProtection(scope).catch(()=>null)]);
    if(!kept)lastFunding.current={key,at:Date.now(),value:funding};
    if(!alive)return;setRead({status,review,funding,protection:guard});
-   if(protection){const current=await boundedPlan(protection.plan(context));if(!alive)return;if(!guardianPlanMatches(current,scope))throw new Error('The funding plan belongs to another scope or has incomplete amounts.');setPlan(current);enableGuard.reconcile(current);}
+   if(protection){const current=await boundedPlan(protection.plan(context));if(!alive)return;if(!guardianPlanMatches(current,scope))throw new Error('The funding plan belongs to another scope or has incomplete amounts.');setPlan(current);lastEnableFor.current={key,lastEnable:current.lastEnable};enableGuard.reconcile(current);}
    // The ref turns last: a render between these updates still sees the read failing, never an enable error.
    if(readFailing.current){setPlanFailed(false);setError(null);readFailing.current=false;}
   })().catch(e=>{if(alive){readFailing.current=true;setError((e as Error).message);setPlanFailed(true);retry=retryPlan(retries.current,setPlanRetry);}}).finally(()=>{clearTimeout(deadline);if(alive)setLoading(false);});
@@ -379,7 +381,9 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
  const {bySetup,autoEligible,sentByUs,planPays,planRunning,planPhase,planStop,holding,checkPlanAgain}=useProtectionAuto({plan,key,protectionStatus,pending,busy,loading,error,enable,recheck});
  // Waiting for the watchdog's first healthy cycle is the normal running state, not a card of its own.
  // Once protection was turned on, a watchdog that hasn't reported yet is still finishing.
- const awaitingReport=protectionStatus==='watchdog_unverified'&&(plan?.lastEnable==='confirmed'||plan?.lastEnable==='pending');
+ // Until the next plan lands after a new transaction, the last one on this network still counts.
+ const lastEnable=plan?plan.lastEnable:lastEnableFor.current?.key===key?lastEnableFor.current.lastEnable:undefined;
+ const awaitingReport=protectionStatus==='watchdog_unverified'&&(lastEnable==='confirmed'||lastEnable==='pending');
  // A failed enable is remembered for its plan revision, since every re-read clears the error; the list never
  // re-claims "finishing" for a revision that failed here. And the list is bounded: after FINISHING_LONG_MS the protection
  // card (Check again) shows instead. A changed plan revision or another wallet starts over.
