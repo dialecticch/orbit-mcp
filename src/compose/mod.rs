@@ -2808,8 +2808,9 @@ fn label_is_display_only(body: &str) -> bool {
     })
 }
 
-/// The hint composition appends to each changed position: names
-/// `compose_root`'s parameter. Paths that take another parameter strip it.
+/// The hint `compose_root`'s refusal appends to each changed position: names
+/// its parameter. Paths that take another parameter strip it. Never part of
+/// [`PreservationOutcome::changed`], which accepted answers show as is.
 pub(crate) const CHANGED_HINT: &str = " — likely cause: integrations-ref drift or config drift; pass accept_changed_existing=true ONLY for a deliberate migration";
 
 #[derive(Debug, Default, serde::Serialize)]
@@ -2875,8 +2876,7 @@ pub fn preservation_proof(
         if diffs.is_empty() {
             out.unchanged.push(pid.clone());
         } else {
-            out.changed
-                .push((pid.clone(), format!("{}{CHANGED_HINT}", diffs.join("; "))));
+            out.changed.push((pid.clone(), diffs.join("; ")));
         }
     }
     out
@@ -3657,8 +3657,10 @@ mod merge_tests {
             "{:?}",
             out.changed
         );
+        // What differs only: an accepted answer shows this text, so it must
+        // not tell the agent to pass a parameter.
         assert!(
-            out.changed[0].1.contains("accept_changed_existing"),
+            !out.changed[0].1.contains("accept_changed_existing"),
             "{:?}",
             out.changed
         );

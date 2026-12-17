@@ -243,6 +243,38 @@ fn drop_false_guardian_note(
         .retain(|n| !n.starts_with("guardian_authorized: guardian_address not configured"));
     plan.dropped.retain(|d| d.label != "guardian_authorized");
 }
+/// The changed positions as `compose_root`'s refusal states them: each with the
+/// hint that names its `accept_changed_existing` parameter. Only a refusal gets
+/// the hint; an accepted answer shows what differs and nothing more.
+fn with_changed_hint(changed: &[(String, String)]) -> Vec<(String, String)> {
+    changed
+        .iter()
+        .map(|(id, what)| (id.clone(), format!("{what}{}", crate::compose::CHANGED_HINT)))
+        .collect()
+}
+
+#[cfg(test)]
+mod changed_hint_tests {
+    use super::*;
+
+    /// The refusal names the parameter, and checkout's rewrite still finds the
+    /// hint to strip, so its own refusal keeps naming confirm_changed_positions.
+    #[test]
+    fn the_hint_is_added_for_the_refusal_and_strips_back_to_what_differs() {
+        let changed = vec![("1100".to_string(), "`a`: commands differ".to_string())];
+        let refused = with_changed_hint(&changed);
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].0, "1100");
+        assert!(refused[0].1.contains("accept_changed_existing=true"), "{refused:?}");
+        assert_eq!(
+            refused[0].1.strip_suffix(crate::compose::CHANGED_HINT),
+            Some("`a`: commands differ")
+        );
+        // The input, which accepted answers print, is left as it was.
+        assert!(!changed[0].1.contains("accept_changed_existing"));
+    }
+}
+
 /// A removal is applied or refused, never ignored. A position an installed package
 /// still provides is added back by the merge, and an id the composition does not hold
 /// is reported.
@@ -2749,11 +2781,12 @@ impl Service {
                 super::checkout_package_change::changes_confirmed(draft, &proof.changed)
             });
         if !proof.changed.is_empty() && !accept_changed {
+            let changed = with_changed_hint(&proof.changed);
             return Err(McpError::invalid_params(
-                changed_positions_refusal(&proof.changed, &existing_doc.positions),
+                changed_positions_refusal(&changed, &existing_doc.positions),
                 // Typed, so checkout can show each change and ask.
                 Some(changed_positions_data(
-                    &proof.changed,
+                    &changed,
                     &existing_doc.positions,
                 )),
             ));
