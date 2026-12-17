@@ -251,7 +251,7 @@ export function useGuardianEnable({context,protection,onSent}:{context:SetupCont
     // The plan shown had expired: Orbit's fresh one for the same figures goes ahead in the same click. Other figures are
     // shown for the owner to approve with one plain line and no error, since nothing failed or was sent.
     const heldExpired=guardianPlanExpired(plan);
-    if(!(heldExpired&&fresh.available&&sameApprovedFigures(plan,fresh))){setPlan(fresh);setUpdated(true);return;}
+    if(!(heldExpired&&fresh.available&&sameApprovedFigures(plan,fresh))){setPlan(fresh);setUpdated(fresh.available);return;}
     setPlan(fresh);
    }
    // No durable marker, no send: a lost response must be reconcilable after a reload.

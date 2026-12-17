@@ -94,6 +94,14 @@ it('an unexpired plan that changed asks for review with one plain line, no error
  expect(text()).toContain('Approve and turn on protection');
 });
 
+it('a fresh plan that cannot be approved gets no updated-plan line',async()=>{
+ const held={...base,expires_at:sec()+300};const fresh={...base,revision:'r2',available:false,amountBaseUnits:'2000',expires_at:sec()+900};
+ const {enable}=await render([held,fresh]);
+ await approve();
+ expect(enable).not.toHaveBeenCalled();
+ expect(text()).not.toContain(UPDATED);
+});
+
 it('already-funded plans show no zero reserve or fee lines, and a changed plan shows one message',()=>{
  const props={busy:false,pending:false,onEnable:()=>{},onCheck:()=>{}};
  const funded=renderToStaticMarkup(<GuardianPlanView {...props} plan={{...base,route:'already_funded',amountBaseUnits:'0',operatorReserveBaseUnits:'0',estimatedFeeBaseUnits:'0'}}/>);
