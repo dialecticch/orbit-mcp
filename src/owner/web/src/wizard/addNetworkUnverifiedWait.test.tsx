@@ -65,3 +65,23 @@ it('a watchdog that didn’t start is an error right away, never the wait',async
  expect(text()).toContain(START_FAILED_TITLE);
  expect(buttons()).toContain('Try again');
 });
+
+it('a busy plan read during the wait keeps Finishing until the limit, then the card with Check again',async()=>{
+ const confirmed={...funded,available:false,lastEnable:'confirmed'} as GuardianFundingPlan;
+ let busy=false;
+ const plan=vi.fn(async()=>{if(busy)throw new Error('Another protection operation is running; check its saved status');return confirmed;});
+ await mount({plan,enable:vi.fn(async()=>{})});
+ expect(text()).toContain('Finishing your setup.');
+ // Orbit answers "busy" while it waits on the watchdog: every re-read fails, the wait holds.
+ busy=true;
+ for(let i=0;i<10;i++){await act(async()=>{vi.advanceTimersByTime(PROTECTION_RECHECK_MS);});await flush();
+  expect(text()).toContain('Finishing your setup.');expect(text()).not.toContain('hasn’t reported yet');}
+ expect(plan.mock.calls.length).toBeGreaterThan(5);
+ await pastLimit();
+ expect(text()).not.toContain('Finishing your setup.');
+ expect(text()).toContain('Protection is running but hasn’t reported yet.');
+ expect(buttons()).toContain('Check again');
+ // A later failed read does not bring Finishing back.
+ await act(async()=>{vi.advanceTimersByTime(60_000);});await flush();
+ expect(text()).not.toContain('Finishing your setup.');
+});
