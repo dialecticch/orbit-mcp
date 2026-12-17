@@ -325,14 +325,15 @@ export function SetupProtection({context,live,protection,navigate}:{context:Setu
 }
 /** How long "Finishing your setup." may stand before the protection card with Check again takes over (a page wait). */
 export const FINISHING_LONG_MS=10*60*1000;
+// What the last plan said about the enable, per network. A new transaction clears the plan, not this, and the page
+// above may mount this screen again while Orbit is busy: the wait must not turn into the card because of either.
+const lastEnableByKey=new Map<string,GuardianFundingPlan['lastEnable']>();
 export function SetupFunding({context,identity,live,transport,protection,token,onIdentity,navigate,onAddChain}:{context:SetupContext;identity:ReviewedBatchIdentity|null;live:LiveSetupContext;transport?:ScopedSetupTransport;protection?:SetupProtectionTransport;token:string;onIdentity:(identity:ReviewedBatchIdentity)=>void;navigate:Navigate;onAddChain:(scope:SafeScope,returnTo:'manage_networks'|'onboarding_completion')=>void}) {
  const scope=context.destination,key=scope?`${scope.safe}:${scope.chainId}:${scope.address}`:'';
  const lastReadKey=useRef<string|null>(null);
  // A read that failed stays failed until one lands: the card and Check again hold steady through the retries, and
  // "Finishing your setup." does not come back between them.
  const readFailing=useRef(false);
- // What the last plan said about the enable, for this network. A new transaction clears the plan, not this.
- const lastEnableFor=useRef<{key:string;lastEnable:GuardianFundingPlan['lastEnable']}|null>(null);
  const lastFunding=useRef<{key:string;at:number;value:SafeFundingRead}|null>(null);
  const [fundDirectly,setFundDirectly]=useState(false);const [read,setRead]=useState<Read|null>(null),[plan,setPlan]=useState<GuardianFundingPlan|null>(null),[refresh,setRefresh]=useState(0),[loading,setLoading]=useState(false),[prompt,setPrompt]=useState<string|null>(null),[planFailed,setPlanFailed]=useState(false),[planRetry,setPlanRetry]=useState(0);const retries=useRef({round:'',done:0});
  const recheck=()=>{setRefresh(v=>v+1);live.recheck();};
@@ -350,7 +351,7 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
    const [status,review,funding,guard]=await Promise.all([readSetupStatus(scope.chain,token,controller.signal,scope),getReviewedBatchStatus(identity),kept?Promise.resolve(kept):readSafeFunding(scope),readProtection(scope).catch(()=>null)]);
    if(!kept)lastFunding.current={key,at:Date.now(),value:funding};
    if(!alive)return;setRead({status,review,funding,protection:guard});
-   if(protection){const current=await boundedPlan(protection.plan(context));if(!alive)return;if(!guardianPlanMatches(current,scope))throw new Error('The funding plan belongs to another scope or has incomplete amounts.');setPlan(current);lastEnableFor.current={key,lastEnable:current.lastEnable};enableGuard.reconcile(current);}
+   if(protection){const current=await boundedPlan(protection.plan(context));if(!alive)return;if(!guardianPlanMatches(current,scope))throw new Error('The funding plan belongs to another scope or has incomplete amounts.');setPlan(current);lastEnableByKey.set(key,current.lastEnable);enableGuard.reconcile(current);}
    // The ref turns last: a render between these updates still sees the read failing, never an enable error.
    if(readFailing.current){setPlanFailed(false);setError(null);readFailing.current=false;}
   })().catch(e=>{if(alive){readFailing.current=true;setError((e as Error).message);setPlanFailed(true);retry=retryPlan(retries.current,setPlanRetry);}}).finally(()=>{clearTimeout(deadline);if(alive)setLoading(false);});
@@ -382,7 +383,7 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
  // Waiting for the watchdog's first healthy cycle is the normal running state, not a card of its own.
  // Once protection was turned on, a watchdog that hasn't reported yet is still finishing.
  // Until the next plan lands after a new transaction, the last one on this network still counts.
- const lastEnable=plan?plan.lastEnable:lastEnableFor.current?.key===key?lastEnableFor.current.lastEnable:undefined;
+ const lastEnable=plan?plan.lastEnable:lastEnableByKey.get(key);
  const awaitingReport=protectionStatus==='watchdog_unverified'&&(lastEnable==='confirmed'||lastEnable==='pending');
  // A failed enable is remembered for its plan revision, since every re-read clears the error; the list never
  // re-claims "finishing" for a revision that failed here. And the list is bounded: after FINISHING_LONG_MS the protection

@@ -75,3 +75,24 @@ it('a changed transaction on the same network with a busy read keeps Finishing u
  expect(text()).toContain('Protection is running but hasn’t reported yet.');
  expect(buttons()).toContain('Check again');
 });
+// The page above mounts this screen again when the approval lands (seen in a real browser): the new mount starts with no
+// plan, and a busy read must still keep the wait, not bring the card at once.
+it('a new mount after the transaction lands with a busy read keeps the wait until the limit',async()=>{
+ vi.useFakeTimers({toFake:['setTimeout','clearTimeout','setInterval','clearInterval','Date']});
+ vi.stubGlobal('sessionStorage',{getItem:()=>null,setItem:()=>{},removeItem:()=>{}});
+ let busy=false;
+ const plan=vi.fn(async()=>{if(busy)throw new Error('Another protection operation is running; check its saved status');return confirmed;});
+ const recheck=vi.fn();
+ const page=(hash:string)=><SetupFunding context={{chain:'base',chainId:8453,destination:scope}} identity={{safe:scope.safe,expected_safe:scope.address,expected_chain_id:8453,safe_tx_hash:hash}} live={{recheck} as unknown as LiveSetupContext} protection={{plan,enable:vi.fn()} as never} token="" onIdentity={()=>{}} navigate={()=>{}} onAddChain={()=>{}}/>;
+ await act(async()=>{view=create(page('0x'+'6'.repeat(64)));});
+ await step(10);
+ expect(text()).toContain('Finishing your setup.');
+ busy=true;
+ await act(async()=>view!.unmount());
+ await act(async()=>{view=create(page('0x'+'7'.repeat(64)));});
+ for(let i=0;i<10;i++){await step(PROTECTION_RECHECK_MS);
+  expect(text()).toContain('Finishing your setup.');expect(text()).not.toContain('hasn’t reported yet');}
+ await step(FINISHING_LONG_MS);
+ expect(text()).toContain('Protection is running but hasn’t reported yet.');
+ expect(buttons()).toContain('Check again');
+});
