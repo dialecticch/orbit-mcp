@@ -9,6 +9,7 @@ import { useState } from "react";
 import { createRoot } from "react-dom/client";
 
 import { RailView, SetupSitting } from "./wizard/Wizard";
+import { AddNetworkPhases } from "./wizard/Stepper";
 import { GatherForm } from "./wizard/GatherForm";
 
 import { SetupPanel } from "./console/SetupPanel";
@@ -120,8 +121,8 @@ function Preview() {
       <header className="quiet-top"><strong className="orbit-wordmark">ORBIT</strong><span>{view.startsWith("Add chain") ? `Add a chain · ${addNetwork==="hyperevm"?"HyperEVM":"Ethereum"}` : view === "Network" ? "Setup" : network === "mainnet" ? "Ethereum mainnet" : network === "hyperevm" ? "HyperEVM" : network}</span></header>
       {view === "Add chain · Network" ? <InitialNetworkChoice networks={networks.filter(n=>n.chain!=="base")} adding selected={addNetwork} busy={false} onSelect={setAddNetwork} onContinue={()=>setView("Add chain · Settings")}/>
         : view === "Add chain · Settings" ? <GatherForm key={addNetwork} chain={addNetwork} paymentModes={["operator_pays"]} presets={{unavailable:"Sample only"}} inherited={{owners:["0x4444444444444444444444444444444444444444"],threshold:1,provenance:"Using the approval keys from your Base wallet."}} onSubmit={async()=>setView("Add chain · Protection")}/>
-        : view === "Add chain · Protection" ? <SetupSitting rail={state} phase="Protect"><GuardianPlanView plan={samplePlan(addedScope,"sample-add",addNetwork==="hyperevm"?"HYPE":"ETH")} busy={false} pending={false} onEnable={()=>setView("Add chain · Complete")} onCheck={noop}/></SetupSitting>
-        : view === "Add chain · Complete" ? <SetupSitting rail={state} phase="Setup complete"><SetupCompletion scope={addedScope} source={scope} prompt={`Transfer 10 USDC from Base to ${addNetwork==="hyperevm"?"HyperEVM":"Ethereum"}.`} navigate={noop} onAddChain={noop} protectionOn/></SetupSitting>
+        : view === "Add chain · Protection" ? <AddNetworkPhases.Provider value><SetupSitting rail={state} phase="Protect"><GuardianPlanView plan={samplePlan(addedScope,"sample-add",addNetwork==="hyperevm"?"HYPE":"ETH")} busy={false} pending={false} onEnable={()=>setView("Add chain · Complete")} onCheck={noop}/></SetupSitting></AddNetworkPhases.Provider>
+        : view === "Add chain · Complete" ? <AddNetworkPhases.Provider value><SetupSitting rail={state} phase="Setup complete"><SetupCompletion scope={addedScope} source={scope} prompt={`Transfer 10 USDC from Base to ${addNetwork==="hyperevm"?"HyperEVM":"Ethereum"}.`} navigate={noop} onAddChain={noop} protectionOn/></SetupSitting></AddNetworkPhases.Provider>
         : view === "Network" ? <InitialNetworkChoice networks={networks} selected={network} busy={false} onSelect={setNetwork} onContinue={()=>setView("Connection")} />
         : view === "Package access" ? <SetupSitting rail={state} phase="Prepare"><SetupCredential context={context} live={live}/></SetupSitting>
         : view === "Gas top-up" ? <SetupSitting rail={state} phase="Packages"><GasTopUp chain="base" status={gas} onChanged={setGas}/></SetupSitting>
