@@ -79,6 +79,64 @@ pub fn manage_call_is_exact(calldata: &[u8]) -> Option<bool> {
     )
 }
 
+/// The contracts an exact, matched `managePosition` call's management instruction calls: the
+/// targets of its weiroll `CALL` and `VALUECALL` commands, the only commands that can pay the Safe
+/// from the target itself. Empty unless the calldata is one exact `managePosition` call whose
+/// accounting is [`ManageAccounting::Matched`], and empty when a command cannot be decoded.
+///
+/// A claim ticket is valued by its issuer's payout only when the ticket's own contract is one of
+/// these ([`safe_transfer_tokens`]). The management instruction's commands are part of its leaf,
+/// which the module checks against the signed root, so the operator cannot add a target. Anything
+/// else (a batch, an inexact or unmatched call, any other entry point) gets no issuers and stays
+/// fail-closed.
+pub fn redemption_issuers(calldata: &[u8]) -> Vec<Address> {
+    if manage_call_is_exact(calldata) != Some(true)
+        || !matches!(
+            manage_accounting(calldata),
+            Some(ManageAccounting::Matched(_))
+        )
+    {
+        return Vec::new();
+    }
+    let Ok(call) = IMakinaXModule::managePositionCall::abi_decode(calldata) else {
+        return Vec::new();
+    };
+    weiroll_call_targets(&call.mgmt.commands).unwrap_or_default()
+}
+
+/// The `CALL` and `VALUECALL` targets of weiroll `commands`, as the module's weiroll VM reads them:
+/// each command word is selector (bytes 0..4), flags (byte 4), six input indices, output (byte 11)
+/// and target (the low 20 bytes). The flags' low two bits are the call type (1 call, 2 static call,
+/// 3 call with value; 0 is refused by the VM); flag `0x40` marks an extended command, whose indices
+/// fill the NEXT word, which is skipped and never read as a command. `None` (fail closed) for a
+/// call type the VM refuses or an extended command with no indices word after it.
+fn weiroll_call_targets(commands: &[alloy::primitives::B256]) -> Option<Vec<Address>> {
+    const CALL_TYPE: u8 = 0x03;
+    const CALL: u8 = 0x01;
+    const STATICCALL: u8 = 0x02;
+    const VALUECALL: u8 = 0x03;
+    const EXTENDED: u8 = 0x40;
+    let mut targets = Vec::new();
+    let mut words = commands.iter();
+    while let Some(word) = words.next() {
+        let flags = word[4];
+        match flags & CALL_TYPE {
+            CALL | VALUECALL => {
+                let target = Address::from_slice(&word[12..]);
+                if !targets.contains(&target) {
+                    targets.push(target);
+                }
+            }
+            STATICCALL => {}
+            _ => return None,
+        }
+        if flags & EXTENDED != 0 {
+            words.next()?;
+        }
+    }
+    Some(targets)
+}
+
 /// The tokens whose Safe balance a `managePosition` call may move: the
 /// management and accounting instructions' `affectedTokens`. Position tokens
 /// (vault shares, receipt tokens) are not among them — their value is the
@@ -439,11 +497,14 @@ pub fn flow_exempt_tokens(calldata: &[u8]) -> Vec<Address> {
 /// This is how an async redeem queue (a Makina redeem queue's `claimAssets`, for one) settles a
 /// matured request: the ticket is the claim on exactly those assets, and the position's value
 /// before the claim already carries the pending redemption, so its drop against the payout is the
-/// loss. A ticket sent anywhere but the zero address, a burn with no payout from the ticket
+/// loss. The ticket's contract must also be one of `issuers`: a contract the executed call's own
+/// management instruction calls ([`redemption_issuers`]). A ticket sent anywhere but the zero
+/// address, a ticket contract the call does not call, a burn with no payout from the ticket
 /// contract, or a payout from any other contract stays amount-less and is refused as before.
 pub fn safe_transfer_tokens(
     logs: &[alloy::rpc::types::Log],
     safe: Address,
+    issuers: &[Address],
 ) -> (Vec<Address>, Vec<Address>) {
     use crate::chain::module::IERC20;
     use alloy::sol_types::SolEvent as _;
@@ -473,7 +534,7 @@ pub fn safe_transfer_tokens(
                 fungible.push(token);
             }
         } else if topics.get(1) == Some(&safe_word) && !no_amount_out.contains(&token) {
-            if redeemed_by_issuer(logs, log, safe_word) {
+            if redeemed_by_issuer(logs, log, safe_word, issuers) {
                 continue;
             }
             no_amount_out.push(token);
@@ -484,12 +545,13 @@ pub fn safe_transfer_tokens(
 
 /// Whether `ticket` is an ERC-721 burn from the Safe (`Transfer(safe, 0, id)`) paid for in the same
 /// receipt by the ticket's own contract: a nonzero ERC-20 `Transfer` from that contract to the
-/// Safe, at least one for every ticket of that contract the Safe burns in the receipt. See
-/// [`safe_transfer_tokens`].
+/// Safe, at least one for every ticket of that contract the Safe burns in the receipt, and the
+/// contract one of `issuers`. See [`safe_transfer_tokens`].
 fn redeemed_by_issuer(
     logs: &[alloy::rpc::types::Log],
     ticket: &alloy::rpc::types::Log,
     safe_word: alloy::primitives::B256,
+    issuers: &[Address],
 ) -> bool {
     use crate::chain::module::IERC20;
     use alloy::sol_types::SolEvent as _;
@@ -501,6 +563,9 @@ fn redeemed_by_issuer(
         return false;
     }
     let contract = ticket.address();
+    if !issuers.contains(&contract) {
+        return false;
+    }
     let issuer = contract.into_word();
     let is_safe_burn = |log: &alloy::rpc::types::Log| {
         let t = log.topics();
@@ -529,13 +594,14 @@ fn redeemed_by_issuer(
 /// The first token that left `safe` in a transfer with no amount that can be priced (see
 /// [`safe_transfer_tokens`]) and is not one of `exempt`. Both loss checks refuse to value such a
 /// transaction unless it is a declared, non-affected position token of the executed (or rooted)
-/// instruction, an LP-position NFT for example.
+/// instruction, an LP-position NFT for example. `issuers` as in [`safe_transfer_tokens`].
 pub fn unpriceable_outflow(
     logs: &[alloy::rpc::types::Log],
     safe: Address,
     exempt: &[Address],
+    issuers: &[Address],
 ) -> Option<Address> {
-    safe_transfer_tokens(logs, safe)
+    safe_transfer_tokens(logs, safe, issuers)
         .1
         .into_iter()
         .find(|token| !exempt.contains(token))
@@ -1120,7 +1186,9 @@ pub fn cap_percent(increase_bps: U256, decrease_bps: U256) -> String {
 /// The receipt-only part of the loss check for an action the module checked on chain: both caps
 /// readable and below 100%; no amount-less outflow that is not exempt; every other token that left
 /// the Safe and is neither affected (the module checked it) nor exempt is priced now and counted.
-/// Native coin cannot be seen here (no transfer log, no past block).
+/// Native coin cannot be seen here (no transfer log, no past block). `issuers` as in
+/// [`safe_transfer_tokens`]: empty unless the action is one exact, matched `managePosition` call.
+#[allow(clippy::too_many_arguments)]
 pub async fn check_receipt_on_chain<P: Provider<Ethereum>>(
     provider: &P,
     module: Address,
@@ -1130,6 +1198,7 @@ pub async fn check_receipt_on_chain<P: Provider<Ethereum>>(
     logs: &[alloy::rpc::types::Log],
     affected: &[Address],
     exempt: &[Address],
+    issuers: &[Address],
 ) -> std::result::Result<CheckedOnChain, NotCheckedOnChain> {
     let m = IMakinaXModule::new(module, provider);
     let unread = |e: alloy::contract::Error| {
@@ -1151,12 +1220,12 @@ pub async fn check_receipt_on_chain<P: Provider<Ethereum>>(
             decrease_bps,
         });
     }
-    if let Some(token) = unpriceable_outflow(logs, safe, exempt) {
+    if let Some(token) = unpriceable_outflow(logs, safe, exempt, issuers) {
         return Err(NotCheckedOnChain::Cannot(format!(
             "{token} left the Safe without an amount that can be priced"
         )));
     }
-    let (tokens, _) = safe_transfer_tokens(logs, safe);
+    let (tokens, _) = safe_transfer_tokens(logs, safe, issuers);
     let mut outside_loss = U256::ZERO;
     for (token, received, sent) in safe_token_flows(logs, safe, &tokens) {
         if affected.contains(&token) || exempt.contains(&token) || sent <= received {
@@ -1791,7 +1860,8 @@ mod tests {
     }
 
     /// A ticket the Safe burns is valued by what its own contract pays the Safe in the same
-    /// transaction; every other amount-less outflow is still refused.
+    /// transaction, when that contract is a call target of the managed instruction; every other
+    /// amount-less outflow is still refused.
     #[test]
     fn a_burned_ticket_paid_out_by_its_issuer_is_valued_by_the_payout() {
         let safe = Address::repeat_byte(0x5a);
@@ -1802,8 +1872,17 @@ mod tests {
         let paid = transfer(stock, queue, safe, 1_009);
 
         let claim = [burn.clone(), paid.clone()];
-        assert_eq!(unpriceable_outflow(&claim, safe, &[]), None);
-        assert_eq!(safe_transfer_tokens(&claim, safe), (vec![stock], vec![]));
+        assert_eq!(unpriceable_outflow(&claim, safe, &[], &[queue]), None);
+        assert_eq!(
+            safe_transfer_tokens(&claim, safe, &[queue]),
+            (vec![stock], vec![])
+        );
+        // The same claim when the ticket's contract is not a call target: refused.
+        assert_eq!(unpriceable_outflow(&claim, safe, &[], &[]), Some(queue));
+        assert_eq!(
+            unpriceable_outflow(&claim, safe, &[], &[elsewhere]),
+            Some(queue)
+        );
 
         // No payout, a zero payout, or a payout from another contract: refused as before.
         for logs in [
@@ -1813,14 +1892,14 @@ mod tests {
             vec![burn.clone(), transfer(stock, queue, elsewhere, 1_009)],
         ] {
             assert_eq!(
-                unpriceable_outflow(&logs, safe, &[]),
+                unpriceable_outflow(&logs, safe, &[], &[queue]),
                 Some(queue),
                 "{logs:?}"
             );
         }
         // The ticket sent anywhere but the zero address is not a redemption.
         let sent = [ticket(queue, safe, elsewhere, 7), paid.clone()];
-        assert_eq!(unpriceable_outflow(&sent, safe, &[]), Some(queue));
+        assert_eq!(unpriceable_outflow(&sent, safe, &[], &[queue]), Some(queue));
     }
 
     /// One payout covers one burn: two tickets of the same contract burned against a single
@@ -1839,21 +1918,24 @@ mod tests {
             two_burns[1].clone(),
             transfer(stock, queue, safe, 1_009),
         ];
-        assert_eq!(unpriceable_outflow(&one_paid, safe, &[]), Some(queue));
+        assert_eq!(
+            unpriceable_outflow(&one_paid, safe, &[], &[queue]),
+            Some(queue)
+        );
         let two_paid = [
             two_burns[0].clone(),
             two_burns[1].clone(),
             transfer(stock, queue, safe, 1_009),
             transfer(stock, queue, safe, 2_018),
         ];
-        assert_eq!(unpriceable_outflow(&two_paid, safe, &[]), None);
+        assert_eq!(unpriceable_outflow(&two_paid, safe, &[], &[queue]), None);
     }
 
     /// orbit-mcp#206: an early exit from a position whose NFT the valuation does not count (a
     /// vault that burns the Safe's receipt NFT and refunds part of the deposit) must not be
-    /// valued by that refund; it stays unpriceable, as any amount-less outflow.
+    /// valued by that refund; it stays unpriceable, as any amount-less outflow. The vault is not a
+    /// call target of a matched claim instruction, so its burn is never a redemption.
     #[test]
-    #[ignore = "orbit-mcp#206: needs the rule for which burned tickets the valuation counts"]
     fn a_partial_refund_for_an_uncounted_position_nft_is_not_valued_by_the_refund() {
         let safe = Address::repeat_byte(0x5a);
         let vault = Address::repeat_byte(0x3d);
@@ -1863,7 +1945,7 @@ mod tests {
             ticket(vault, safe, Address::ZERO, 1),
             transfer(usdc, vault, safe, 600),
         ];
-        assert_eq!(unpriceable_outflow(&logs, safe, &[]), Some(vault));
+        assert_eq!(unpriceable_outflow(&logs, safe, &[], &[]), Some(vault));
     }
 
     /// orbit-mcp#201: three matured redeem-queue claims (representative amounts, at about 1.008,
@@ -1883,8 +1965,12 @@ mod tests {
             let stock = Address::repeat_byte(byte ^ 0x80);
             let paid = transfer(stock, queue, safe, assets);
             let logs = [ticket(queue, safe, Address::ZERO, n as u64 + 1), paid];
-            assert_eq!(unpriceable_outflow(&logs, safe, &[]), None, "claim {n}");
-            let (tokens, refused) = safe_transfer_tokens(&logs, safe);
+            assert_eq!(
+                unpriceable_outflow(&logs, safe, &[], &[queue]),
+                None,
+                "claim {n}"
+            );
+            let (tokens, refused) = safe_transfer_tokens(&logs, safe, &[queue]);
             assert!(refused.is_empty(), "claim {n}");
             let flows = safe_token_flows(&logs, safe, &tokens);
             assert_eq!(
@@ -1896,5 +1982,187 @@ mod tests {
             // so the claim's drop in position value is covered by the inflow.
             assert!(assets >= shares, "claim {n}");
         }
+    }
+
+    /// The inner claim entry a redeem queue exposes (`claimAssets`).
+    const CLAIM: [u8; 4] = [0x66, 0x16, 0x03, 0xe0];
+
+    /// A weiroll command word: selector, flags, unused indices and output, then the target.
+    fn command(selector: [u8; 4], flags: u8, target: Address) -> B256 {
+        let mut word = [0xffu8; 32];
+        word[..4].copy_from_slice(&selector);
+        word[4] = flags;
+        word[12..].copy_from_slice(target.as_slice());
+        B256::from(word)
+    }
+
+    /// An exact `managePosition` call whose matched management instruction runs `commands`.
+    fn claim_call(commands: Vec<B256>) -> Vec<u8> {
+        let mut mgmt = instruction(0);
+        mgmt.commands = commands;
+        encode(mgmt, instruction(1))
+    }
+
+    /// orbit-mcp#206: only `CALL` and `VALUECALL` targets of an exact, matched call are issuers;
+    /// a target the instruction only reads (`STATICCALL`) is not, and neither is a duplicate twice.
+    #[test]
+    fn issuers_are_the_call_and_valuecall_targets_of_the_management_instruction() {
+        let queue = Address::repeat_byte(0x2c);
+        let other = Address::repeat_byte(0x2d);
+        let oracle = Address::repeat_byte(0x2e);
+        let calldata = claim_call(vec![
+            command(CLAIM, 0x01, queue),
+            command(CLAIM, 0x03, other),
+            command(CLAIM, 0x02, oracle),
+            command(CLAIM, 0x81, queue),
+        ]);
+        assert_eq!(redemption_issuers(&calldata), vec![queue, other]);
+    }
+
+    /// A ticket whose contract the instruction only static-calls is refused.
+    #[test]
+    fn a_ticket_only_static_called_is_not_an_issuer_and_its_burn_is_refused() {
+        let safe = Address::repeat_byte(0x5a);
+        let queue = Address::repeat_byte(0x2c);
+        let stock = Address::repeat_byte(0xb2);
+        let issuers = redemption_issuers(&claim_call(vec![command(CLAIM, 0x02, queue)]));
+        assert!(issuers.is_empty(), "{issuers:?}");
+        let logs = [
+            ticket(queue, safe, Address::ZERO, 7),
+            transfer(stock, queue, safe, 1_009),
+        ];
+        assert_eq!(unpriceable_outflow(&logs, safe, &[], &issuers), Some(queue));
+    }
+
+    /// An extended command's indices word is skipped, never read as a command: a word whose low
+    /// 20 bytes are the ticket's contract does not make it a target. An extended command with no
+    /// indices word after it fails closed.
+    #[test]
+    fn an_extended_commands_indices_word_never_yields_a_target() {
+        let safe = Address::repeat_byte(0x5a);
+        let queue = Address::repeat_byte(0x2c);
+        let router = Address::repeat_byte(0x3e);
+        let stock = Address::repeat_byte(0xb2);
+        // Read as a command, this indices word would be a CALL to the queue.
+        let indices = command(CLAIM, 0x01, queue);
+        let issuers = redemption_issuers(&claim_call(vec![command(CLAIM, 0x41, router), indices]));
+        assert_eq!(issuers, vec![router]);
+        let logs = [
+            ticket(queue, safe, Address::ZERO, 7),
+            transfer(stock, queue, safe, 1_009),
+        ];
+        assert_eq!(unpriceable_outflow(&logs, safe, &[], &issuers), Some(queue));
+        // Extended on the last word: no indices to skip, nothing trusted.
+        assert!(
+            redemption_issuers(&claim_call(vec![
+                command(CLAIM, 0x01, queue),
+                command(CLAIM, 0x41, queue),
+            ]))
+            .is_empty()
+        );
+    }
+
+    /// A command type the module's VM refuses (delegatecall) fails the whole decode closed.
+    #[test]
+    fn a_command_the_vm_refuses_gives_no_issuers() {
+        let queue = Address::repeat_byte(0x2c);
+        assert!(
+            redemption_issuers(&claim_call(vec![
+                command(CLAIM, 0x01, queue),
+                command(CLAIM, 0x00, queue),
+            ]))
+            .is_empty()
+        );
+    }
+
+    /// No issuers from a call that is not one exact, matched `managePosition`: no accounting, a
+    /// mismatched accounting, trailing bytes, or another entry point.
+    #[test]
+    fn an_inexact_or_unmatched_call_gives_no_issuers() {
+        let queue = Address::repeat_byte(0x2c);
+        let mut mgmt = instruction(0);
+        mgmt.commands = vec![command(CLAIM, 0x01, queue)];
+        let mut other = instruction(1);
+        other.positionId = U256::from(8u64);
+        let mut trailing = claim_call(vec![command(CLAIM, 0x01, queue)]);
+        trailing.push(0);
+        for calldata in [
+            encode(mgmt.clone(), instruction(0)),
+            encode(mgmt.clone(), other),
+            trailing,
+            vec![0u8; 4],
+        ] {
+            assert!(redemption_issuers(&calldata).is_empty());
+        }
+        assert_eq!(
+            redemption_issuers(&claim_call(vec![command(CLAIM, 0x01, queue)])),
+            vec![queue]
+        );
+    }
+
+    /// Two `managePosition` instructions in one transaction (a batch, or two calls back to back):
+    /// the ticket's contract, a target of only one of them, is never an issuer for the other, so
+    /// the whole transaction gets no issuers and the burn is refused.
+    #[test]
+    fn a_ticket_targeted_by_another_instruction_of_a_batch_is_refused() {
+        use alloy::sol_types::SolValue as _;
+        let safe = Address::repeat_byte(0x5a);
+        let queue = Address::repeat_byte(0x2c);
+        let router = Address::repeat_byte(0x3e);
+        let stock = Address::repeat_byte(0xb2);
+        let mut claim = instruction(0);
+        claim.commands = vec![command(CLAIM, 0x01, queue)];
+        let mut swap = instruction(0);
+        swap.positionId = U256::from(9u64);
+        swap.commands = vec![command([0x12, 0x34, 0x56, 0x78], 0x01, router)];
+        let mut swap_acct = instruction(1);
+        swap_acct.positionId = U256::from(9u64);
+
+        let signature = IMakinaXModule::managePositionCall::SIGNATURE;
+        let args = &signature["managePosition(".len()..signature.len() - 1];
+        let tuple = &args[..(args.len() - 1) / 2];
+        let selector =
+            alloy::primitives::keccak256(format!("managePositionBatch({tuple}[],{tuple}[])"));
+        let mut batch = selector[..4].to_vec();
+        batch.extend(
+            (
+                vec![swap.clone(), claim.clone()],
+                vec![swap_acct.clone(), instruction(1)],
+            )
+                .abi_encode_params(),
+        );
+        let mut back_to_back = encode(swap, swap_acct);
+        back_to_back.extend(encode(claim, instruction(1)));
+
+        let logs = [
+            ticket(queue, safe, Address::ZERO, 7),
+            transfer(stock, queue, safe, 1_009),
+        ];
+        for calldata in [batch, back_to_back] {
+            let issuers = redemption_issuers(&calldata);
+            assert!(issuers.is_empty(), "{issuers:?}");
+            assert_eq!(unpriceable_outflow(&logs, safe, &[], &issuers), Some(queue));
+        }
+    }
+
+    /// End to end: the claim's own calldata makes the queue an issuer, so its burned ticket is
+    /// valued by the payout; the same receipt under a call that does not target the queue is not.
+    #[test]
+    fn a_claim_targeting_the_ticket_contract_is_valued_and_one_that_does_not_is_refused() {
+        let safe = Address::repeat_byte(0x5a);
+        let queue = Address::repeat_byte(0x2c);
+        let router = Address::repeat_byte(0x3e);
+        let stock = Address::repeat_byte(0xb2);
+        let logs = [
+            ticket(queue, safe, Address::ZERO, 7),
+            transfer(stock, queue, safe, 1_009),
+        ];
+        let target = redemption_issuers(&claim_call(vec![command(CLAIM, 0x01, queue)]));
+        assert_eq!(unpriceable_outflow(&logs, safe, &[], &target), None);
+        let not_target = redemption_issuers(&claim_call(vec![command(CLAIM, 0x01, router)]));
+        assert_eq!(
+            unpriceable_outflow(&logs, safe, &[], &not_target),
+            Some(queue)
+        );
     }
 }

@@ -747,6 +747,7 @@ async fn checked_on_chain<P: alloy::providers::Provider<alloy::network::Ethereum
         receipt.inner.logs(),
         &affected,
         &exempt,
+        &executed_issuers(calldata),
     )
     .await
     .map_err(|why| {
@@ -957,6 +958,7 @@ async fn measure_manage(
         cfg.safe,
         &tokens,
         &exempt,
+        &executed_issuers(&calldata),
         |token, amount| {
             crate::chain::position_value::price_flow(
                 provider,
@@ -1164,6 +1166,12 @@ fn executed_exempt(calldata: &[u8]) -> Vec<alloy::primitives::Address> {
     exempt_position_tokens(calldata, Proven::Executed)
 }
 
+/// The contracts whose burned claim tickets the executed call may redeem: its management
+/// instruction's call targets, only when it is one exact, matched `managePosition` call.
+fn executed_issuers(calldata: &[u8]) -> Vec<alloy::primitives::Address> {
+    crate::chain::position_value::redemption_issuers(calldata)
+}
+
 /// The Safe's flows in the executed transaction, counted the way the
 /// watchdog counts them: every ERC-20 `Transfer` to or from the Safe in the
 /// receipt, of any token, netted per token and priced. A flow is left out
@@ -1174,12 +1182,16 @@ fn executed_exempt(calldata: &[u8]) -> Vec<alloy::primitives::Address> {
 /// that cannot be priced is never zero: a declared (affected) token is a
 /// retried hold; anything else, or a transfer out of the Safe
 /// with no amount (an NFT) that is not so left out, is a hold only a
-/// re-measurement or the owner lifts. Returns the netted flows and the count.
+/// re-measurement or the owner lifts. A burned claim ticket is valued by its payout only when its
+/// contract is one of `issuers` (see
+/// [`redemption_issuers`](crate::chain::position_value::redemption_issuers)). Returns the netted
+/// flows and the count.
 async fn count_safe_flows<F, Fut>(
     logs: &[alloy::rpc::types::Log],
     safe: alloy::primitives::Address,
     affected: &[alloy::primitives::Address],
     exempt: &[alloy::primitives::Address],
+    issuers: &[alloy::primitives::Address],
     price: F,
     use_inflow: bool,
 ) -> std::result::Result<(Vec<(alloy::primitives::Address, U256, U256)>, CountedFlows), Unmeasurable>
@@ -1190,12 +1202,12 @@ where
     use crate::chain::position_value::{
         count_flows, safe_token_flows, safe_transfer_tokens, unpriceable_outflow,
     };
-    if let Some(token) = unpriceable_outflow(logs, safe, exempt) {
+    if let Some(token) = unpriceable_outflow(logs, safe, exempt, issuers) {
         return Err(Unmeasurable::uncounted_drop(format!(
             "token {token} left the Safe without an amount that can be priced"
         )));
     }
-    let (tokens, _) = safe_transfer_tokens(logs, safe);
+    let (tokens, _) = safe_transfer_tokens(logs, safe, issuers);
     let flows = safe_token_flows(logs, safe, &tokens);
     let counted = count_flows(&flows, exempt, use_inflow, price)
         .await
@@ -1898,6 +1910,7 @@ mod tests {
             SAFE,
             &[AFF],
             &[POS, SHARE],
+            &[],
             priced(&[SHARE], &[]),
             true,
         )
@@ -1936,9 +1949,10 @@ mod tests {
             transfer_log(POS, SAFE, alloy::primitives::Address::ZERO, 100),
             transfer_log(AFF, POOL, SAFE, 100),
         ];
-        let (_, counted) = count_safe_flows(&logs, SAFE, &[AFF], &[POS], priced(&[], &[]), true)
-            .await
-            .expect("counted");
+        let (_, counted) =
+            count_safe_flows(&logs, SAFE, &[AFF], &[POS], &[], priced(&[], &[]), true)
+                .await
+                .expect("counted");
         assert_eq!(counted.left_out, vec![POS]);
         assert_eq!(
             (counted.outflow, counted.inflow),
@@ -1972,6 +1986,7 @@ mod tests {
             SAFE,
             &[AFF],
             &exempt,
+            &[],
             priced(&[], &[]),
             true,
         )
@@ -2069,6 +2084,7 @@ mod tests {
             SAFE,
             &[],
             &rooted_exempt_tokens(&call(&mgmt, &forged), lib.root()),
+            &[],
             priced(&[], &[]),
             true,
         )
@@ -2118,9 +2134,10 @@ mod tests {
             transfer_log(a_usdc, SAFE, alloy::primitives::Address::ZERO, 1_000),
             transfer_log(usdc, POOL, SAFE, 1_000),
         ];
-        let (_, counted) = count_safe_flows(&logs, SAFE, &[usdc], &exempt, priced(&[], &[]), true)
-            .await
-            .unwrap();
+        let (_, counted) =
+            count_safe_flows(&logs, SAFE, &[usdc], &exempt, &[], priced(&[], &[]), true)
+                .await
+                .unwrap();
         let (loss, _, _) = manage_loss_counting(
             U256::from(5_000),
             U256::from(4_000),
@@ -2144,21 +2161,22 @@ mod tests {
             transfer_log(AFF, SAFE, POOL, 100),
             transfer_log(UND, POOL, SAFE, 5),
         ];
-        let (_, counted) = count_safe_flows(&logs, SAFE, &[AFF], &[], priced(&[UND], &[]), false)
-            .await
-            .expect("a deposit is valued");
+        let (_, counted) =
+            count_safe_flows(&logs, SAFE, &[AFF], &[], &[], priced(&[UND], &[]), false)
+                .await
+                .expect("a deposit is valued");
         assert_eq!(
             (counted.outflow, counted.inflow),
             (U256::from(100), U256::ZERO)
         );
-        let why = count_safe_flows(&logs, SAFE, &[AFF], &[], priced(&[UND], &[]), true)
+        let why = count_safe_flows(&logs, SAFE, &[AFF], &[], &[], priced(&[UND], &[]), true)
             .await
             .expect_err("held");
         assert!(why.remeasure_only, "{why:?}");
         // An unpriceable OUTFLOW blocks a deposit.
         let out = [transfer_log(UND, SAFE, POOL, 5)];
         assert!(
-            count_safe_flows(&out, SAFE, &[AFF], &[], priced(&[UND], &[]), false)
+            count_safe_flows(&out, SAFE, &[AFF], &[], &[], priced(&[UND], &[]), false)
                 .await
                 .is_err()
         );
@@ -2189,14 +2207,22 @@ mod tests {
             "TransferSingle(address,address,address,uint256,uint256)",
             "TransferBatch(address,address,address,uint256[],uint256[])",
         ] {
-            let why = count_safe_flows(&[log(sig)], SAFE, &[AFF], &[], priced(&[], &[]), true)
+            let why = count_safe_flows(&[log(sig)], SAFE, &[AFF], &[], &[], priced(&[], &[]), true)
                 .await
                 .expect_err("held");
             assert!(why.remeasure_only, "{sig}: {why:?}");
             assert!(
-                count_safe_flows(&[log(sig)], SAFE, &[AFF], &[NFT], priced(&[], &[]), true)
-                    .await
-                    .is_ok(),
+                count_safe_flows(
+                    &[log(sig)],
+                    SAFE,
+                    &[AFF],
+                    &[NFT],
+                    &[],
+                    priced(&[], &[]),
+                    true
+                )
+                .await
+                .is_ok(),
                 "{sig}"
             );
         }
@@ -2207,11 +2233,11 @@ mod tests {
     async fn an_unpriceable_flow_is_a_hold_never_zero() {
         let out = |t| [transfer_log(t, SAFE, POOL, 10)];
         // Declared (affected), no price: retried.
-        let why = count_safe_flows(&out(AFF), SAFE, &[AFF], &[], priced(&[AFF], &[]), true)
+        let why = count_safe_flows(&out(AFF), SAFE, &[AFF], &[], &[], priced(&[AFF], &[]), true)
             .await
             .expect_err("held");
         assert!(!why.owner_reset_only && !why.remeasure_only, "{why:?}");
-        let why = count_safe_flows(&out(AFF), SAFE, &[AFF], &[], priced(&[], &[AFF]), true)
+        let why = count_safe_flows(&out(AFF), SAFE, &[AFF], &[], &[], priced(&[], &[AFF]), true)
             .await
             .expect_err("held");
         assert!(!why.remeasure_only, "{why:?}");
@@ -2220,9 +2246,10 @@ mod tests {
         for (none, other) in [(&[UND][..], &[][..]), (&[][..], &[UND][..])] {
             let none: &'static [_] = if none.is_empty() { &[] } else { &[UND] };
             let other: &'static [_] = if other.is_empty() { &[] } else { &[UND] };
-            let why = count_safe_flows(&out(UND), SAFE, &[AFF], &[], priced(none, other), true)
-                .await
-                .expect_err("held");
+            let why =
+                count_safe_flows(&out(UND), SAFE, &[AFF], &[], &[], priced(none, other), true)
+                    .await
+                    .expect_err("held");
             assert!(why.remeasure_only && !why.owner_reset_only, "{why:?}");
         }
         // A declared, unaffected position token is never priced at all.
@@ -2232,6 +2259,7 @@ mod tests {
                 SAFE,
                 &[AFF],
                 &[SHARE],
+                &[],
                 priced(&[], &[SHARE]),
                 true
             )
@@ -2241,11 +2269,11 @@ mod tests {
         // An NFT out: left out only when it is such a position token.
         let nft_out = [nft_log(NFT, SAFE, POOL)];
         assert!(
-            count_safe_flows(&nft_out, SAFE, &[AFF], &[NFT], priced(&[], &[]), true)
+            count_safe_flows(&nft_out, SAFE, &[AFF], &[NFT], &[], priced(&[], &[]), true)
                 .await
                 .is_ok()
         );
-        let why = count_safe_flows(&nft_out, SAFE, &[AFF], &[], priced(&[], &[]), true)
+        let why = count_safe_flows(&nft_out, SAFE, &[AFF], &[], &[], priced(&[], &[]), true)
             .await
             .expect_err("held");
         assert!(why.remeasure_only, "{why:?}");
@@ -2254,6 +2282,7 @@ mod tests {
             count_safe_flows(
                 &[nft_log(NFT, POOL, SAFE)],
                 SAFE,
+                &[],
                 &[],
                 &[],
                 priced(&[], &[]),
@@ -2285,14 +2314,15 @@ mod tests {
             "../../tests/fixtures/real/vault/deposit_receipt.json"
         ));
         let safe = addr("0x49719d256a5ea16bfa579ea16e95bea9fa41a452");
-        let (_, counted) = count_safe_flows(&deposit, safe, &[usdc], &[sdai], one_to_one, true)
-            .await
-            .unwrap();
+        let (_, counted) =
+            count_safe_flows(&deposit, safe, &[usdc], &[sdai], &[], one_to_one, true)
+                .await
+                .unwrap();
         assert_eq!(counted.outflow, U256::from(50_000_000u64));
         assert_eq!(counted.inflow, U256::ZERO, "the shares are not counted");
         assert_eq!(counted.left_out, vec![sdai]);
         // Not declared: the shares are an ordinary (priced) flow.
-        let (_, counted) = count_safe_flows(&deposit, safe, &[usdc], &[], one_to_one, true)
+        let (_, counted) = count_safe_flows(&deposit, safe, &[usdc], &[], &[], one_to_one, true)
             .await
             .unwrap();
         assert!(!counted.inflow.is_zero());
@@ -2300,9 +2330,10 @@ mod tests {
             "../../tests/fixtures/real/vault/withdraw_receipt.json"
         ));
         let safe = addr("0x006d0e0d006109f0020f3050000a713780b7b000");
-        let (_, counted) = count_safe_flows(&withdraw, safe, &[dai], &[sdai], one_to_one, true)
-            .await
-            .unwrap();
+        let (_, counted) =
+            count_safe_flows(&withdraw, safe, &[dai], &[sdai], &[], one_to_one, true)
+                .await
+                .unwrap();
         // The DAI that came in and went straight out again nets per token.
         assert_eq!(counted.inflow, U256::from(287_911_588_356u64));
         assert_eq!(counted.outflow, U256::ZERO);
@@ -3516,9 +3547,10 @@ mod tests {
         // The repay's one flow: USDC out of the Safe (priced 1:1, scaled).
         let logs = [transfer_log(AFF, SAFE, POOL, paid)];
         let use_inflow = crate::chain::position_value::manage_uses_inflow(prev, new, true);
-        let (_, counted) = count_safe_flows(&logs, SAFE, &[AFF], &[], priced(&[], &[]), use_inflow)
-            .await
-            .expect("counted");
+        let (_, counted) =
+            count_safe_flows(&logs, SAFE, &[AFF], &[], &[], priced(&[], &[]), use_inflow)
+                .await
+                .expect("counted");
         let outflow = counted.outflow * e12;
         assert_eq!(outflow, U256::from(paid) * e12);
         let bps = U256::from(100u64);
@@ -3582,9 +3614,10 @@ mod tests {
             "a borrow sets what came in against the new debt"
         );
         let logs = [transfer_log(AFF, POOL, SAFE, 500)];
-        let (_, counted) = count_safe_flows(&logs, SAFE, &[AFF], &[], priced(&[], &[]), use_inflow)
-            .await
-            .expect("counted");
+        let (_, counted) =
+            count_safe_flows(&logs, SAFE, &[AFF], &[], &[], priced(&[], &[]), use_inflow)
+                .await
+                .expect("counted");
         assert_eq!(counted.inflow, U256::from(500u64));
         let bps = U256::from(50u64);
         let (loss, _, kind) = manage_loss_counting(
@@ -3636,7 +3669,7 @@ mod tests {
         ));
         // Only dust left the Safe; nothing came in.
         let logs = [transfer_log(AFF, SAFE, POOL, 1)];
-        let (_, counted) = count_safe_flows(&logs, SAFE, &[AFF], &[], priced(&[], &[]), true)
+        let (_, counted) = count_safe_flows(&logs, SAFE, &[AFF], &[], &[], priced(&[], &[]), true)
             .await
             .expect("counted");
         let bps = U256::from(50u64);
