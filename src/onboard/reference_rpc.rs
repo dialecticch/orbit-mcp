@@ -1595,7 +1595,7 @@ async fn confirm_block_hash(
     };
     match tokio::join!(block_hash(configured, h), theirs) {
         (None, _) => Err(format!(
-            "{CANNOT_CONFIRM_FACTS}: the network's read service did not return the block; try again shortly"
+            "{CANNOT_CONFIRM_FACTS}: the connection Orbit uses for this network did not return the block; try again shortly, and if it keeps happening, check that network's connection"
         )),
         (Some(a), Some(b)) if a == b => Ok((reference, b)),
         (Some(_), Some(_)) => Err(different_block()),
@@ -1630,7 +1630,7 @@ pub async fn pin_to_reference(
         // hash), unconfirmed.
         let mine = || {
             format!(
-                "{CANNOT_CONFIRM_FACTS}: the network's read service did not return the block; try again shortly"
+                "{CANNOT_CONFIRM_FACTS}: the connection Orbit uses for this network did not return the block; try again shortly, and if it keeps happening, check that network's connection"
             )
         };
         let block = bounded(|| async {
@@ -1774,7 +1774,7 @@ pub async fn settings_unchanged_at_head(
 ) -> Result<(), SettingCheck> {
     let Some(latest) = head(connection).await else {
         return Err(SettingCheck::Unconfirmed(format!(
-            "{CANNOT_CONFIRM_FACTS}: the network's read service did not answer for the newest block; try again shortly"
+            "{CANNOT_CONFIRM_FACTS}: the connection Orbit uses for this network did not answer for the newest block; try again shortly, and if it keeps happening, check that network's connection"
         )));
     };
     if latest <= h {
@@ -1790,7 +1790,7 @@ pub async fn settings_unchanged_at_head(
             }
             Ok(None) | Err(NoAnswer) => {
                 return Err(SettingCheck::Unconfirmed(format!(
-                    "{CANNOT_CONFIRM_FACTS}: the network's read service did not answer for {what}; try again shortly"
+                    "{CANNOT_CONFIRM_FACTS}: the connection Orbit uses for this network did not answer for {what}; try again shortly, and if it keeps happening, check that network's connection"
                 )));
             }
         }
@@ -2124,12 +2124,12 @@ async fn read_configured(
     use crate::chain::module::{IMakinaXModule, ISafe};
     let Some(hash) = block_hash(configured, h).await else {
         return Err(format!(
-            "{CANNOT_CONFIRM_FACTS}: the network's read service did not return the block; try again shortly"
+            "{CANNOT_CONFIRM_FACTS}: the connection Orbit uses for this network did not return the block; try again shortly, and if it keeps happening, check that network's connection"
         ));
     };
     let unanswered = |what: &str| {
         format!(
-            "{CANNOT_CONFIRM_FACTS}: the network's read service did not answer for {what}; try again shortly"
+            "{CANNOT_CONFIRM_FACTS}: the connection Orbit uses for this network did not answer for {what}; try again shortly, and if it keeps happening, check that network's connection"
         )
     };
     let first = head_reads(probe);
@@ -2229,7 +2229,7 @@ fn compare(
         (None, None) => Ok(None),
         (Some(a), Some(b)) if a == b => Ok(Some(b.clone())),
         (None, Some(_)) => Err(Check::Refused(format!(
-            "{CANNOT_CONFIRM_FACTS}: the network's read service did not answer for {what}; try again shortly"
+            "{CANNOT_CONFIRM_FACTS}: the connection Orbit uses for this network did not answer for {what}; try again shortly, and if it keeps happening, check that network's connection"
         ))),
         (Some(_), Some(_)) => Err(contradiction(
             format!("{what} differs from Orbit's reference connection"),
@@ -2450,7 +2450,7 @@ async fn configured_unchanged_since(
 ) -> Result<(), String> {
     let unanswered = |what: &str| {
         format!(
-            "{CANNOT_CONFIRM_FACTS}: the network's read service did not answer for {what}; try again shortly"
+            "{CANNOT_CONFIRM_FACTS}: the connection Orbit uses for this network did not answer for {what}; try again shortly, and if it keeps happening, check that network's connection"
         )
     };
     let Some(latest) = head(configured).await else {
@@ -2547,7 +2547,7 @@ pub async fn action_check(
     .await
     .map_err(|_| {
         FactsRefusal::Refused(format!(
-            "{CANNOT_CONFIRM_FACTS}: the network's read service did not answer in time; try again shortly"
+            "{CANNOT_CONFIRM_FACTS}: the connection Orbit uses for this network did not answer in time; try again shortly, and if it keeps happening, check that network's connection"
         ))
     })?
     .map_err(FactsRefusal::Refused)?;

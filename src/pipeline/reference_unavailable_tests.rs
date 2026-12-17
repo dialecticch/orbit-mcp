@@ -193,7 +193,7 @@ fn readiness_and_words_name_the_network_not_the_limits() {
     }
     assert!(!UNAVAILABLE_NEXT.contains("connection from"));
     // An outage never blames the user's connection (#149).
-    assert!(UNAVAILABLE_NEXT.contains("read service didn't answer"));
+    assert!(UNAVAILABLE_NEXT.contains("couldn't reach this network"));
     assert!(!UNAVAILABLE_NEXT.contains("your network connection"));
 }
 
@@ -273,7 +273,7 @@ fn a_missed_reading_is_retryable_and_never_the_limits() {
 
     let gap = crate::pipeline::core_perp::ExposureGap::new(
         crate::pipeline::core_perp::Gap::QuoteUnpriced,
-        "the network's read service did not answer for the margin token's decimals",
+        "the connection Orbit uses for this network did not answer for the margin token's decimals",
     );
     let err = crate::pipeline::core_perp::quote_refusal(&gap, "US dollars");
     let data = crate::tools::write_tools::map_exec_error_payload(err)

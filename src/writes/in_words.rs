@@ -424,7 +424,7 @@ fn verdict(g: Gate) -> &'static str {
         Gate::LimitsDeny => "Won't go through: your limits don't allow it.",
         Gate::LimitsUnchecked => "Won't go through: Orbit couldn't check it against your limits.",
         Gate::NetworkUnchecked => {
-            "Won't go through yet: the network's read service didn't answer, so nothing was \
+            "Won't go through yet: Orbit couldn't reach this network just now, so nothing was \
              sent. Try again shortly."
         }
         Gate::NetworkMismatch => {
