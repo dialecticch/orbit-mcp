@@ -249,7 +249,12 @@ fn drop_false_guardian_note(
 fn with_changed_hint(changed: &[(String, String)]) -> Vec<(String, String)> {
     changed
         .iter()
-        .map(|(id, what)| (id.clone(), format!("{what}{}", crate::compose::CHANGED_HINT)))
+        .map(|(id, what)| {
+            (
+                id.clone(),
+                format!("{what}{}", crate::compose::CHANGED_HINT),
+            )
+        })
         .collect()
 }
 
@@ -265,7 +270,10 @@ mod changed_hint_tests {
         let refused = with_changed_hint(&changed);
         assert_eq!(refused.len(), 1);
         assert_eq!(refused[0].0, "1100");
-        assert!(refused[0].1.contains("accept_changed_existing=true"), "{refused:?}");
+        assert!(
+            refused[0].1.contains("accept_changed_existing=true"),
+            "{refused:?}"
+        );
         assert_eq!(
             refused[0].1.strip_suffix(crate::compose::CHANGED_HINT),
             Some("`a`: commands differ")
