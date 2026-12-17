@@ -84,9 +84,15 @@ mod tests {
         // Whitespace-insensitive: rustfmt owns the layout.
         assert_eq!(
             prod.matches("tokio::time::timeout(").count(),
-            2,
-            "simulate_action AND execute_action must both be bounded — an unbounded one is \
-             where the next multi-minute no-return hides"
+            3,
+            "three bounded calls: simulate_action AND execute_action (each by the evaluation \
+             deadline) and present_mandate_for_signing's relay attach (by ATTACH_BUDGET) — an \
+             unbounded one is where the next multi-minute no-return hides"
+        );
+        assert_eq!(
+            prod.matches("super::relay_wake::ATTACH_BUDGET,").count(),
+            1,
+            "the third bounded call is the relay attach and only that"
         );
         // The deadline starts BEFORE the inline refresh, so
         // the whole call is bounded; the evaluation gets what is left.
