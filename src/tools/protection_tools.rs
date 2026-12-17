@@ -498,7 +498,9 @@ fn public(id_: B256, record: &Record, prior: Option<(B256, &str)>) -> Value {
         id_,
         match record.status.as_str() {
             "running" | "unknown" => "unknown",
-            "confirmed" | "funded" | FUNDED_WATCHDOG_FAILED => "confirmed",
+            "confirmed" | "funded" => "confirmed",
+            // Funded, but the watchdog didn't start: the agent reads this, so never "confirmed".
+            FUNDED_WATCHDOG_FAILED => "watchdog_start_failed",
             "refused" => "refused",
             _ => "none",
         },
@@ -1446,6 +1448,7 @@ impl Service {
             "unknown",
             "funded",
             FUNDED_WATCHDOG_FAILED,
+            "watchdog_start_failed",
             "confirmed",
         ]
         .iter()
@@ -3921,6 +3924,9 @@ mod protection_recovery_tests {
         assert_eq!(stored.status, FUNDED_WATCHDOG_FAILED, "{answer}");
         assert_eq!(answer["watchdog_start_failed"], true, "{answer}");
         assert_eq!(answer["reason"], WATCHDOG_START_FAILED);
+        // The agent reads lastEnable: a failed start never reads as "confirmed".
+        assert_eq!(answer["lastEnable"], "watchdog_start_failed", "{answer}");
+        assert_eq!(answer["completion_confirmed"], false, "{answer}");
         let next = answer["next"].as_str().unwrap();
         assert!(next.contains("prepare_watchdog"), "{next}");
         assert!(next.contains("expected_chain_id=1"), "{next}");
@@ -3928,12 +3934,14 @@ mod protection_recovery_tests {
         // Asked again: the start is retried, and the reason is not lost.
         let again = f.recover(revision).await.unwrap();
         assert_eq!(again["watchdog_start_failed"], true, "{again}");
+        assert_eq!(again["lastEnable"], "watchdog_start_failed", "{again}");
         assert_ne!(again["reason"], AWAITING_CYCLE);
         // Read: the failed start stays the plan shown, never a new review over it.
         let (before, _) = latest(&f.ctx, &f.identity).unwrap().unwrap();
         let files = plan_files(&f);
         let read = f.service.protection_plan(f.identity.clone()).await.unwrap();
         assert_eq!(read["watchdog_start_failed"], true, "{read}");
+        assert_eq!(read["lastEnable"], "watchdog_start_failed", "{read}");
         assert_eq!(read["revision"], json!(revision), "{read}");
         let (latest_revision, stored) = latest(&f.ctx, &f.identity).unwrap().unwrap();
         assert_eq!(

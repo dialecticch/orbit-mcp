@@ -68,7 +68,7 @@ export interface SafeFundingRead {
 /** View model supplied by the planner; revision and exact amounts remain opaque backend facts. */
 export interface GuardianFundingPlan {
  scope:SafeScope;revision:string;available:boolean;reason:string;
- lastEnable?:'none'|'pending'|'unknown'|'confirmed'|'refused';
+ lastEnable?:'none'|'pending'|'unknown'|'confirmed'|'watchdog_start_failed'|'refused';
  /** Exact plan revision whose durable enable request the planner reconciled. */
  lastEnableRevision?:string;
  /** The transfer that pays the guardian's fees, once sent while `lastEnable` is pending. */
