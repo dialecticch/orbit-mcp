@@ -1194,7 +1194,7 @@ async fn checked_on_chain<P: Provider<alloy::network::Ethereum>>(
     use alloy::consensus::Transaction as _;
     use orbit_mcp::chain::position_value::{
         ManageAccounting, NotCheckedOnChain as N, check_receipt_on_chain, flow_exempt_tokens,
-        manage_accounting, manage_affected_tokens, manage_call_is_exact,
+        manage_accounting, manage_affected_tokens, manage_call_is_exact, redemption_issuers,
     };
     let receipt = provider
         .get_transaction_receipt(hash)
@@ -1213,13 +1213,14 @@ async fn checked_on_chain<P: Provider<alloy::network::Ethereum>>(
     let direct = tx.to() == Some(m.module)
         && manage_call_is_exact(input) == Some(true)
         && matches!(manage_accounting(input), Some(ManageAccounting::Matched(a)) if a.positionId == position);
-    let (affected, exempt) = if direct {
+    let (affected, exempt, issuers) = if direct {
         (
             manage_affected_tokens(input).unwrap_or_default(),
             flow_exempt_tokens(input),
+            redemption_issuers(input),
         )
     } else {
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), Vec::new())
     };
     check_receipt_on_chain(
         provider,
@@ -1230,6 +1231,7 @@ async fn checked_on_chain<P: Provider<alloy::network::Ethereum>>(
         receipt.inner.logs(),
         &affected,
         &exempt,
+        &issuers,
     )
     .await
 }
@@ -2910,7 +2912,7 @@ async fn observe_logs<P: Provider<alloy::network::Ethereum>>(
                 }
             };
             match before {
-                Before::Exact(value_prev, position_tokens, is_debt) => {
+                Before::Exact(value_prev, position_tokens, is_debt, issuers) => {
                     st.position_debt.insert(pid.clone(), is_debt);
                     match estimate_manage_priced(
                         provider,
@@ -2918,6 +2920,7 @@ async fn observe_logs<P: Provider<alloy::network::Ethereum>>(
                         st,
                         &tx,
                         &position_tokens,
+                        &issuers,
                         observed_at,
                         block_number,
                         Valuing::Exact {
@@ -3159,7 +3162,7 @@ async fn remeasure<P: Provider<alloy::network::Ethereum>>(
                     // unhealthy and, past the bound, alerts the owner on every poll
                     // (see poll_all).
                     Err(_) => Ok(false),
-                    Ok(Before::Exact(value_prev, position_tokens, is_debt)) => {
+                    Ok(Before::Exact(value_prev, position_tokens, is_debt, issuers)) => {
                         st.position_debt.insert(p.position_id.to_string(), is_debt);
                         match estimate_manage_priced(
                             provider,
@@ -3167,6 +3170,7 @@ async fn remeasure<P: Provider<alloy::network::Ethereum>>(
                             st,
                             &tx,
                             &position_tokens,
+                            &issuers,
                             now,
                             p.block,
                             Valuing::Exact {
@@ -3299,13 +3303,15 @@ async fn record_conservative<P: Provider<alloy::network::Ethereum>>(
     // way Orbit sends it); a position a verified instruction showed to be a
     // debt counts the other way round, else the asset sign (see `seen_move`).
     // Anomalous: not sent the way Orbit sends it, no flow is left out.
-    // Fallback: the executed call's own exemption (`exempt`).
+    // Fallback: the executed call's own exemption (`exempt`). Neither values a
+    // burned claim ticket by its payout (no issuers): that stays fail-closed.
     let (mut obs, late) = match estimate_manage_priced(
         provider,
         m,
         st,
         tx,
         exempt,
+        &[],
         observed_at,
         block,
         valuing,
@@ -3440,8 +3446,9 @@ fn open_unmeasured(st: &MachineState, now: i64, window_s: i64, bound_ms: i64) ->
 enum Before {
     /// The module's own value at the end of the block before the transaction,
     /// or the same block's earlier event value; with the position tokens the
-    /// call declares and its debt flag.
-    Exact(U256, Vec<Address>, bool),
+    /// call declares, its debt flag and the contracts whose burned claim tickets
+    /// it may redeem (`redemption_issuers`).
+    Exact(U256, Vec<Address>, bool, Vec<Address>),
     /// A transaction Orbit never sends; checked against the last value seen.
     Anomalous(String),
     /// The node answered that it can't serve that state (yet). It waits; the
@@ -3466,7 +3473,7 @@ async fn read_before<P: Provider<alloy::network::Ethereum>>(
 ) -> eyre::Result<Before> {
     use alloy::consensus::Transaction as _;
     use orbit_mcp::chain::position_value::{
-        ManageAccounting, manage_accounting, position_value_at,
+        ManageAccounting, manage_accounting, position_value_at, redemption_issuers,
     };
     let anomalous = |reason: String| Ok(Before::Anomalous(reason));
     // A node that doesn't know the transaction yet, or knows it without a
@@ -3528,6 +3535,7 @@ async fn read_before<P: Provider<alloy::network::Ethereum>>(
                 value,
                 flow_exempt_tokens(tx.input()),
                 acct.isDebt,
+                redemption_issuers(tx.input()),
             ));
         }
         return Ok(Before::Unreadable(
@@ -3554,11 +3562,12 @@ async fn read_before<P: Provider<alloy::network::Ethereum>>(
         Err(e) => return node_answer(e, "isOperator", at),
     }
     let position_tokens = flow_exempt_tokens(tx.input());
+    let issuers = redemption_issuers(tx.input());
     if let Some(value) = earlier {
-        return Ok(Before::Exact(value, position_tokens, acct.isDebt));
+        return Ok(Before::Exact(value, position_tokens, acct.isDebt, issuers));
     }
     match position_value_at(provider, module, operator, &acct, at).await {
-        Ok(value) => Ok(Before::Exact(value, position_tokens, acct.isDebt)),
+        Ok(value) => Ok(Before::Exact(value, position_tokens, acct.isDebt, issuers)),
         Err(e) => node_answer(e, "accountForPosition", at),
     }
 }
@@ -3746,6 +3755,7 @@ async fn estimate_manage<P: Provider<alloy::network::Ethereum>>(
         st,
         tx,
         position_tokens,
+        &[],
         now,
         block,
         Valuing::Exact {
@@ -3784,6 +3794,7 @@ async fn estimate_manage_priced<P: Provider<alloy::network::Ethereum>>(
     st: &MachineState,
     tx: &str,
     position_tokens: &[Address],
+    issuers: &[Address],
     now: i64,
     block: u64,
     valuing: Valuing<'_>,
@@ -3809,12 +3820,12 @@ async fn estimate_manage_priced<P: Provider<alloy::network::Ethereum>>(
         return Err(Unvalued::Cannot("the transaction reverted".into()));
     }
     let logs = receipt.inner.logs();
-    if let Some(token) = unpriceable_outflow(logs, m.safe, position_tokens) {
+    if let Some(token) = unpriceable_outflow(logs, m.safe, position_tokens, issuers) {
         return Err(Unvalued::Cannot(format!(
             "{token} left the Safe without an amount that can be priced"
         )));
     }
-    let (tokens, _) = safe_transfer_tokens(logs, m.safe);
+    let (tokens, _) = safe_transfer_tokens(logs, m.safe, issuers);
     let flows = safe_token_flows(logs, m.safe, &tokens);
     // Only what the formula uses is priced (inflows only on a reduction, or a
     // debt's rise), at the transaction's own block.
@@ -7691,6 +7702,16 @@ mod manage_measurement_tests {
                 if s.vault == Vault::DeclaredNft {
                     acct.positionTokens = vec![NFT];
                 }
+                if s.vault == Vault::RedeemClaim {
+                    // The claim CALLs the queue that issued the ticket
+                    // (claimAssets), so the queue is the call's issuer.
+                    let mut word = [0u8; 32];
+                    word[..4].copy_from_slice(&[0x66, 0x16, 0x03, 0xe0]);
+                    word[4] = 0x01;
+                    word[5..12].fill(0xff);
+                    word[12..].copy_from_slice(Address::repeat_byte(0xee).as_slice());
+                    mgmt.commands = vec![B256::from(word)];
+                }
                 // As in Orbit's instructions, the currency deposited or
                 // withdrawn is an affected token (the module checks it on
                 // chain), unless it is the declared position itself.
@@ -10348,6 +10369,7 @@ mod manage_measurement_tests {
                     &st,
                     r.tx_hash,
                     &shares,
+                    &[],
                     1_700_000_000,
                     block_of(r.json),
                     Valuing::Exact { prev, new, is_debt },
@@ -10400,6 +10422,7 @@ mod manage_measurement_tests {
                     &st,
                     r.tx_hash,
                     &shares,
+                    &[],
                     1_700_000_000,
                     block_of(r.json),
                     Valuing::Exact {

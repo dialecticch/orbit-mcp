@@ -304,22 +304,31 @@ fn package_harness_matured_claims_are_valued_by_their_payout() {
     // Paid out, 18 decimals: 0.6636, 0.3141, 0.1808.
     let payouts = [6_636 * e14, 3_141 * e14, 1_808 * e14];
     let mut logs = Vec::new();
+    // The claim's management instruction calls each queue (and the stray one below).
+    let stray = Address::repeat_byte(0x24);
+    let mut issuers = vec![stray];
     for (n, paid) in payouts.iter().enumerate() {
         let queue = Address::repeat_byte(0x21 + n as u8);
+        issuers.push(queue);
         logs.push(ticket(queue, safe, n as u64 + 1));
         logs.push(transfer(stock, queue, safe, *paid));
     }
-    assert_eq!(unpriceable_outflow(&logs, safe, &[]), None);
-    let (tokens, refused) = safe_transfer_tokens(&logs, safe);
+    assert_eq!(unpriceable_outflow(&logs, safe, &[], &issuers), None);
+    // Without the queues as call targets, the first ticket is refused.
+    assert_eq!(
+        unpriceable_outflow(&logs, safe, &[], &[]),
+        Some(Address::repeat_byte(0x21))
+    );
+    let (tokens, refused) = safe_transfer_tokens(&logs, safe, &issuers);
     assert!(refused.is_empty());
     let total: u128 = payouts.iter().sum();
     assert_eq!(
         safe_token_flows(&logs, safe, &tokens),
         vec![(stock, U256::from(total), U256::ZERO)]
     );
-    // A fourth ticket paid by a contract other than its queue stays refused.
-    let stray = Address::repeat_byte(0x24);
+    // A fourth ticket paid by a contract other than its queue stays refused,
+    // even though the call targets the queue.
     logs.push(ticket(stray, safe, 4));
     logs.push(transfer(stock, Address::repeat_byte(0x99), safe, 1));
-    assert_eq!(unpriceable_outflow(&logs, safe, &[]), Some(stray));
+    assert_eq!(unpriceable_outflow(&logs, safe, &[], &issuers), Some(stray));
 }
