@@ -2,7 +2,7 @@
 // quiet line under it. Then what needs the owner, the total with a week's line, and recent activity, each read and failed
 // on its own. A failed read never blanks a part: it shows the last known value with its time, a plain sentence and
 // Try again. The page changes nothing except through the Needs-you actions.
-import {useCallback,useRef,useState,type ReactNode} from 'react';
+import {useCallback,useEffect,useRef,useState,type ReactNode} from 'react';
 import type {AgentRunState,HomeSummary,NeedItem,OnboardingStatus,TimelineEntry} from '../api';
 import {NetworkIcon,Sparkline,usd} from '../blocks';
 import type {SafeScope} from './ownerNavigation';
@@ -209,7 +209,12 @@ export function HomeView(props:HomeViewProps) {
 /** Overview's reads, lifted so the shell's bell and the page share one Needs-you list. */
 export interface OverviewReads {summary:Read<HomeSummary>;statuses:Read<(OnboardingStatus|null)[]>}
 export function useOverviewReads(scopes:SafeScope[],noSafes:boolean):OverviewReads {
- return {summary:useHomeSummary(!noSafes),statuses:useSetupStatuses(scopes)};
+ const summary=useHomeSummary(!noSafes),statuses=useSetupStatuses(scopes);
+ // Each later summary read (the 30 s poll, Try again, coming back) reads each Safe's setup status too, so a
+ // protection row ("needs network fees") clears or appears without a reload. Not the first: both were just read.
+ const first=useRef(true),{retry}=statuses;
+ useEffect(()=>{if(summary.at==null)return;if(first.current){first.current=false;return;}retry();},[summary.at,retry]);
+ return {summary,statuses};
 }
 /** The Needs-you items only the page can see (setup, a permissions update,
  * protection), and the Safe still being set up. While setup is unfinished,

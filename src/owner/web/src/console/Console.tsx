@@ -150,10 +150,10 @@ function ControlledConsole({route,navigate,safes,scopes,safesError=null,onboardi
  // another page never leaves a "change waiting" behind (a kept answer is used only while nothing was written).
  useRereadOnReturn(section,overview.summary.retry);
  // Coming back to Overview also reads the plan (a due plan renewed elsewhere leaves Needs you) and each
- // Safe's setup status (a backup confirmed in Settings leaves it). Not on first arrival: both were just read, and a
+ // Safe's setup status, through the summary re-read (a backup confirmed in Settings leaves it). Not on first arrival: both were just read, and a
  // second billing read at once would only meet the curator's short cooldown.
  const sawHome=useRef(false);
- useEffect(()=>{if(section!=='home')return;if(!sawHome.current){sawHome.current=true;return;}planRead.retry();overview.statuses.retry();},[section]); // eslint-disable-line react-hooks/exhaustive-deps
+ useEffect(()=>{if(section!=="home")return;if(!sawHome.current){sawHome.current=true;return;}planRead.retry();},[section]); // eslint-disable-line react-hooks/exhaustive-deps
  const openItem=(target:SidebarItem)=>navigate(sidebarRoute(target,scope));
  const onNeed=(action:NeedsYouAction)=>{
   // A signature waiting for the owner is a step of the Changes-to-approve tray.
