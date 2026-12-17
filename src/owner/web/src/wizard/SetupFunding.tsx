@@ -191,7 +191,7 @@ export function GuardianPlanView({plan,busy,pending,onEnable,onCheck,onResend,on
   const unknownReason=protectionStatus==='unknown'?protectionReason?.trim()||null:null;
   return <section className="wz-stop" data-stop="watchdog-plan" data-protection-status={protectionStatus}><h2 className="wz-h">{unknownReason??(unverified?'Protection is running but hasn’t reported yet.':protectionStatus==='unknown'?'Your protection wallet’s balance couldn’t be read.':'Protection can’t run on this computer.')}</h2>
    {!unknownReason&&<p className="wz-lede" role="status">{unverified?'Give it a minute, then check again. Nothing is started twice.':protectionStatus==='unknown'?'Check again in a moment.':'Run Orbit on macOS or Linux to enable the watchdog. Everything else is set up.'}</p>}
-   {protectionStatus==='unsupported_host'?<button className="wz-primary" onClick={onOpenConsole}>Open console</button>:<button className="wz-primary" disabled={busy} onClick={onCheck}>Check again</button>}
+   {protectionStatus==='unsupported_host'?<button className="wz-primary" onClick={onOpenConsole}>Open console</button>:<button className="wz-primary" disabled={busy&&!unverified} onClick={onCheck}>Check again</button>}
 
   </section>;
  }
@@ -305,7 +305,7 @@ export function SetupProtection({context,live,protection,navigate}:{context:Setu
  // finishing list while it works, and says plainly when the plan can't pay.
  const {bySetup,autoEligible,sentByUs,planPays,planRunning,planPhase,planStop,holding,checkPlanAgain}=useProtectionAuto({plan,key,protectionStatus:status,pending,busy,loading,error,enable,recheck});
  // Once turned on, a watchdog that hasn't reported yet is still finishing.
- const awaitingReport=status==='watchdog_unverified'&&(plan?.lastEnable==='confirmed'||plan?.lastEnable==='pending');
+ const awaitingReport=status==='watchdog_unverified'&&(pending||plan?.lastEnable==='confirmed'||plan?.lastEnable==='pending');
  // The answer "turned on, not reported yet" after this page's request is the same wait as setup's, even when the
  // request itself came back unconfirmed. A watchdog that didn't start is not a wait: the card with Try again shows at once.
  const unverifiedWait=status==='watchdog_unverified'&&(sentByUs||awaitingReport);
@@ -398,7 +398,8 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
  // Once protection was turned on, a watchdog that hasn't reported yet is still finishing.
  // Until the next plan lands after a new transaction, the last one on this network still counts.
  const lastEnable=plan?plan.lastEnable:lastEnableByKey.get(key);
- const awaitingReport=protectionStatus==='watchdog_unverified'&&(lastEnable==='confirmed'||lastEnable==='pending');
+ // The page's own saved request counts too: a new mount reads it before the plan says confirmed.
+ const awaitingReport=protectionStatus==='watchdog_unverified'&&(pending||lastEnable==='confirmed'||lastEnable==='pending');
  // A failed enable is remembered for its plan revision, since every re-read clears the error; the list never
  // re-claims "finishing" for a revision that failed here. And the list is bounded: after FINISHING_LONG_MS the protection
  // card (Check again) shows instead. A changed plan revision or another wallet starts over.
@@ -499,8 +500,11 @@ function useProtectionAuto({plan,key,protectionStatus,pending,busy,loading,error
  const bySetup=!!plan&&plan.already_approved_by==='setup_approval'&&plan.outside_setup_approval!==true&&protectionStatus!=='unsupported_host';
  useEffect(()=>{
   if(!plan||!autoEligible||pending||busy||loading||autoSent.current===plan.revision)return;
+  // Once protection was turned on, a watchdog that hasn't reported yet is waited for, never turned on again: the plan
+  // revision moves on every read while it waits, and each new revision would otherwise send another request.
+  if(plan.lastEnable==='confirmed'||(autoSent.current!==null&&protectionStatus==='watchdog_unverified'))return;
   autoSent.current=plan.revision;void enable();
- },[plan?.revision,autoEligible,pending,busy,loading]); // eslint-disable-line react-hooks/exhaustive-deps
+ },[plan?.revision,plan?.lastEnable,autoEligible,pending,busy,loading,protectionStatus]); // eslint-disable-line react-hooks/exhaustive-deps
  // The approved spending plan pays the guardian. The page runs the plan, then
  // reads again: a funded guardian reads "nothing_to_send" and the guard above turns protection on. Enable is never sent
  // while the plan still pays. Orbit answers 200 even when nothing was paid, so the guardian line is
