@@ -17,6 +17,12 @@ pub(crate) const SIGNATURE_REQUIRED: Refused = Refused {
     code: "owner_signature_required",
     message: "This step needs the owner's signature from their own wallet, not only a reply in chat. Nothing was changed. Ask again for the signing link to give them.",
 };
+/// The question went out with a signing page that sends the answer back, and
+/// no answer has come back yet.
+const SIGNATURE_NOT_BACK: Refused = Refused {
+    code: "owner_signature_not_back_yet",
+    message: "The owner's approval hasn't come back from the signing page yet. Nothing was changed. Ask them to finish on the page, or to paste the signature here.",
+};
 const SIGNATURE_UNREADABLE: Refused = Refused {
     code: "owner_signature_unreadable",
     message: "That signature couldn't be read. Nothing was changed. Ask the owner to copy the whole signature again.",
@@ -292,6 +298,26 @@ impl Service {
     ) -> Result<CallToolResult, Refused> {
         let (named, message, staged) = self.stage_owner_signature(ask).await?;
         let link = crate::signing_page::message_link(&message);
+        // When a mailbox opens, the page can send the answer straight back;
+        // otherwise (passes off, relay down, slow) the owner pastes as before.
+        let plain = link.clone();
+        let link = match self.relay_setup() {
+            Some(setup) => tokio::time::timeout(
+                super::relay_wake::ATTACH_BUDGET,
+                crate::relay::returns::attach(
+                    Some(&setup),
+                    &self.settings().state_dir(),
+                    &staged.reference,
+                    &link,
+                    u64::try_from(staged.expires_at).unwrap_or(0),
+                    u64::try_from(now()).unwrap_or(0),
+                ),
+            )
+            .await
+            .unwrap_or(plain.clone()),
+            None => plain.clone(),
+        };
+        let page_returns = link != plain;
         Ok(CallToolResult::success(vec![Content::text(
             json!({
                 "status": "needs_owner_signature",
@@ -309,10 +335,17 @@ impl Service {
                 "confirm": staged.reference,
                 "expires_at": staged.expires_at,
                 "valid_for_s": chat_confirm::TTL_S,
-                "next": format!(
-                    "Relay tell_the_user with signing_link complete, then wait. Only when the owner pastes a signature back, call {} with confirm set to this reference and signature set to what they pasted (signer_address only for a contract wallet). If they say no, do nothing: nothing was changed.",
-                    ask.call_again
-                ),
+                "next": if page_returns {
+                    format!(
+                        "Relay tell_the_user with signing_link complete, then wait. When the owner says they approved on the page, call {0} with confirm set to this reference only. If they paste a signature instead, call {0} with confirm set to this reference and signature set to what they pasted (signer_address only for a contract wallet). If they say no, do nothing: nothing was changed.",
+                        ask.call_again
+                    )
+                } else {
+                    format!(
+                        "Relay tell_the_user with signing_link complete, then wait. Only when the owner pastes a signature back, call {} with confirm set to this reference and signature set to what they pasted (signer_address only for a contract wallet). If they say no, do nothing: nothing was changed.",
+                        ask.call_again
+                    )
+                },
             })
             .to_string(),
         )]))
@@ -353,7 +386,76 @@ impl Service {
     /// step, then the question is used up. Returns the signer. A bad
     /// signature leaves the question standing; a used, expired or changed
     /// one (the Safe list included) is refused.
+    ///
+    /// The reference alone redeems only an answer the signing page sent back
+    /// through the relay, and that answer is checked exactly as a paste.
     pub(crate) async fn redeem_owner_signature(
+        &self,
+        ask: &OwnerSignedStep,
+        answer: &OwnerAnswer<'_>,
+    ) -> Result<alloy::primitives::Address, Refused> {
+        let state = self.settings().state_dir();
+        let Some(reference) = answer.confirm else {
+            return Err(SIGNATURE_REQUIRED);
+        };
+        if answer.signature.is_some() {
+            let signer = self.redeem_pasted(ask, answer).await?;
+            // Answered by paste: the page's mailbox is not needed any more.
+            let _ = crate::relay::returns::forget(&state, reference);
+            return Ok(signer);
+        }
+        if !matches!(
+            crate::relay::returns::status(&state, reference),
+            Ok(Some(_))
+        ) {
+            return Err(SIGNATURE_REQUIRED);
+        }
+        self.relay_collect_now().await;
+        let Ok(Some(back)) = crate::relay::returns::returned(&state, reference) else {
+            return Err(SIGNATURE_NOT_BACK);
+        };
+        let pasted = OwnerAnswer {
+            confirm: Some(reference),
+            signature: Some(&back.signature),
+            signer_address: back.signer_address.as_deref(),
+        };
+        let outcome = self.redeem_pasted(ask, &pasted).await;
+        let receipt = match &outcome {
+            Ok(_) => Some(crate::relay::client::Receipt::Received),
+            // Could not check it now: keep the answer for the next try.
+            Err(r)
+                if r.code == OWNERS_UNREADABLE.code || r.code == chat_confirm::UNREADABLE.code =>
+            {
+                None
+            }
+            Err(r) => Some(crate::relay::client::Receipt::Refused(r.code.to_owned())),
+        };
+        if let Some(receipt) = receipt {
+            match self.relay_setup() {
+                Some(setup) => {
+                    let _ = tokio::time::timeout(
+                        super::relay_wake::INLINE_BUDGET,
+                        crate::relay::returns::settle(
+                            &setup,
+                            &state,
+                            reference,
+                            &receipt,
+                            super::relay_wake::unix_now(),
+                        ),
+                    )
+                    .await;
+                }
+                None => {
+                    let _ = crate::relay::returns::forget(&state, reference);
+                }
+            }
+        }
+        outcome
+    }
+
+    /// Check a signature for the staged question, pasted or sent back by the
+    /// signing page alike.
+    async fn redeem_pasted(
         &self,
         ask: &OwnerSignedStep,
         answer: &OwnerAnswer<'_>,

@@ -373,3 +373,65 @@ async fn one_pass_serves_several_links() {
     assert_eq!(fake.passes_issued(), 1);
     assert_eq!(read(dir.path()).unwrap().returns.len(), 3);
 }
+
+#[tokio::test]
+async fn a_collected_answer_is_kept_until_it_is_settled() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeRelay::new(START);
+    let s = setup(&fake);
+    assert!(!any_open(dir.path()));
+    let full = attached(&fake, &s, dir.path(), "ref-1").await;
+    assert!(any_open(dir.path()));
+    let frag = fragment(&full).to_string();
+    assert_eq!(returned(dir.path(), "ref-1").unwrap(), None);
+
+    let body = answer_for(dir.path(), "ref-1", "0xabcd");
+    assert_eq!(fake.page_answer(&frag, 1, &body), 201);
+    collect(&s, dir.path(), fake.now()).await.unwrap();
+    // Kept in the same write that moved the cursor on, so a crash between
+    // collect and the check loses nothing.
+    let kept = returned(dir.path(), "ref-1").unwrap().unwrap();
+    assert_eq!(kept.signature, "0xabcd");
+    assert_eq!(row(dir.path(), "ref-1").unwrap().pending.after, 1);
+    // A second collect does not add it twice.
+    collect(&s, dir.path(), fake.now()).await.unwrap();
+    assert_eq!(row(dir.path(), "ref-1").unwrap().answers.len(), 1);
+
+    settle(&s, dir.path(), "ref-1", &Receipt::Received, fake.now())
+        .await
+        .unwrap();
+    assert_eq!(returned(dir.path(), "ref-1").unwrap(), None);
+    assert!(row(dir.path(), "ref-1").unwrap().answers.is_empty());
+}
+
+#[tokio::test]
+async fn settling_with_the_relay_down_still_drops_the_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeRelay::new(START);
+    let s = setup(&fake);
+    let full = attached(&fake, &s, dir.path(), "ref-1").await;
+    let body = answer_for(dir.path(), "ref-1", "0xabcd");
+    fake.page_answer(fragment(&full), 1, &body);
+    collect(&s, dir.path(), fake.now()).await.unwrap();
+    fake.set_off(true);
+    settle(&s, dir.path(), "ref-1", &Receipt::Received, fake.now())
+        .await
+        .unwrap();
+    // Decided here: never offered for a second check.
+    assert_eq!(returned(dir.path(), "ref-1").unwrap(), None);
+}
+
+#[test]
+fn a_failed_save_leaves_no_partial_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    // The store's own path is a non-empty directory: the rename fails.
+    std::fs::create_dir(path(dir.path())).unwrap();
+    std::fs::write(path(dir.path()).join("x"), b"x").unwrap();
+    assert!(write(dir.path(), &Store::default()).is_err());
+    let left: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect();
+    assert!(left.is_empty(), "left behind: {left:?}");
+}

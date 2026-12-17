@@ -19,6 +19,9 @@ mod guardian_location_tests;
 pub(crate) mod hl_owner_steps;
 #[cfg(feature = "write")]
 mod owner_chat_steps;
+/// The signature return: relay setup per curator key, and wake-time collect.
+#[cfg(feature = "write")]
+mod relay_wake;
 /// DIA-3418: the owner page's signed steps (the same verifier as chat's class-A steps).
 #[cfg(feature = "write")]
 pub(crate) use owner_chat_steps::page as owner_page_steps;
@@ -220,6 +223,13 @@ struct SignerState {
     operator_address: Option<Address>,
 }
 
+/// The relay setup for one curator key fingerprint (`None`: paste only).
+#[cfg(feature = "write")]
+type RelaySlot = (
+    Option<String>,
+    Option<Arc<crate::relay::returns::Setup<crate::relay::transport::RelayHttp>>>,
+);
+
 struct Inner {
     // Hot-swappable state. Consumers snapshot-clone at function entry; guards are never held across `.await`.
     // The poller and owner endpoint share these handles.
@@ -243,6 +253,13 @@ struct Inner {
     /// Forgotten when the key is held or a later request is not refused.
     #[cfg(feature = "write")]
     key_refusals: std::sync::Mutex<std::collections::HashMap<Address, serde_json::Value>>,
+    /// The signature-return relay setup, built on first use and kept per
+    /// curator key (by fingerprint); `None` inside means paste only.
+    #[cfg(feature = "write")]
+    relay: std::sync::Mutex<Option<RelaySlot>>,
+    /// When the last wake-time relay collect started (unix seconds).
+    #[cfg(feature = "write")]
+    relay_wake_at: std::sync::atomic::AtomicU64,
     /// Provenance: machine -> position -> governing packages. Shared with the pipeline's
     /// severity/staleness sources; rebuilt on refresh and on package install/remove.
     provenance: crate::feed::SharedProvenance,
@@ -1396,6 +1413,8 @@ impl Service {
                 credentials,
                 #[cfg(feature = "write")]
                 key_refusals: Default::default(),
+                relay: Default::default(),
+                relay_wake_at: Default::default(),
                 provenance,
                 feed_pollers,
                 feed_poller_deaths: Mutex::new(Default::default()),
@@ -1440,6 +1459,10 @@ impl Service {
             credentials,
             #[cfg(feature = "write")]
             key_refusals: Default::default(),
+            #[cfg(feature = "write")]
+            relay: Default::default(),
+            #[cfg(feature = "write")]
+            relay_wake_at: Default::default(),
             provenance,
             feed_pollers,
             feed_poller_deaths: Mutex::new(Default::default()),
@@ -5087,6 +5110,9 @@ impl ServerHandler for Service {
     ) -> Result<CallToolResult, McpError> {
         // A call the parser can't read is answered with every gap at once, through the one Safe identity boundary.
         let known = self.tool_router.get(&request.name).is_some();
+        // Every call is a wake: pick up signature returns in the background.
+        #[cfg(feature = "write")]
+        self.relay_wake();
         // What the wire carries is compact (and a finished setup's status is short unless `detail`); console and internal calls aren't.
         let (tool, args) = (request.name.to_string(), request.arguments.clone());
         compact_result::on_wire(

@@ -57,6 +57,43 @@ struct Row {
     reference: String,
     pending: PendingReturn,
     sent_at: u64,
+    /// Answers collected at a wake and not yet checked, oldest first. Kept
+    /// here so an answer read before Orbit could check it is not lost.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    answers: Vec<Kept>,
+}
+
+/// A collected answer as the store keeps it (not yet verified).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Kept {
+    seq: u32,
+    kind: String,
+    signature: String,
+    #[serde(default)]
+    signer_address: Option<String>,
+}
+
+impl From<&Answer> for Kept {
+    fn from(a: &Answer) -> Self {
+        Self {
+            seq: a.seq,
+            kind: a.kind.clone(),
+            signature: a.signature.clone(),
+            signer_address: a.signer_address.clone(),
+        }
+    }
+}
+
+impl From<Kept> for Answer {
+    fn from(k: Kept) -> Self {
+        Self {
+            seq: k.seq,
+            kind: k.kind,
+            signature: k.signature,
+            signer_address: k.signer_address,
+        }
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -130,11 +167,19 @@ fn write(state_dir: &Path, store: &Store) -> std::io::Result<()> {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut f = opts.open(&tmp)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
+        let written = opts.open(&tmp).and_then(|mut f| {
+            f.write_all(&bytes)?;
+            f.sync_all()
+        });
+        if let Err(e) = written {
+            // The partial copy holds the link keys: never leave it behind.
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
     }
-    std::fs::rename(tmp, target)
+    std::fs::rename(&tmp, target).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// Change the row for `reference` (or drop it when `f` returns `None`).
@@ -202,6 +247,7 @@ async fn try_attach<T: Transport>(
         reference: reference.to_string(),
         pending,
         sent_at: now,
+        answers: Vec::new(),
     };
     // A store that can't be written means no return: the mailbox lapses on
     // its own at expiry, and the owner pastes.
@@ -276,7 +322,12 @@ pub async fn collect<T: Transport>(
                 if got.gone {
                     update_row(state_dir, &reference, |_| None)?;
                 } else {
+                    // The answers are kept with the cursor in one write, so
+                    // moving past them never loses them.
                     update_row(state_dir, &reference, |mut r| {
+                        if r.pending.after < after {
+                            r.answers.extend(got.answers.iter().map(Kept::from));
+                        }
                         r.pending.after = r.pending.after.max(after);
                         Some(r)
                     })?;
@@ -321,14 +372,38 @@ pub async fn settle<T: Transport>(
             let at = row.pending.receipt_at;
             update_row(state_dir, reference, |mut r| {
                 r.pending.receipt_at = at;
+                r.answers.clear();
                 Some(r)
             })
         }
         Err(Error::Expired) => update_row(state_dir, reference, |_| None),
         // Relay down: the page falls back to "paste it in chat" and the row
-        // lapses at expiry.
-        Err(_) => Ok(()),
+        // lapses at expiry. The answer was decided here, so it is not
+        // offered again.
+        Err(_) => update_row(state_dir, reference, |mut r| {
+            r.answers.clear();
+            Some(r)
+        }),
     }
+}
+
+/// The oldest kept answer for `reference` that is not yet settled, for
+/// Orbit to check exactly as a pasted signature. Nothing is removed: a
+/// [`settle`] or [`forget`] ends the return.
+pub fn returned(state_dir: &Path, reference: &str) -> std::io::Result<Option<Answer>> {
+    let store = locked(state_dir, || read(state_dir))?;
+    Ok(store
+        .returns
+        .into_iter()
+        .find(|r| r.reference == reference && r.pending.receipt_at.is_none())
+        .and_then(|r| r.answers.into_iter().next())
+        .map(Answer::from))
+}
+
+/// Whether any return is open: a wake with none skips the relay.
+pub fn any_open(state_dir: &Path) -> bool {
+    path(state_dir).exists()
+        && locked(state_dir, || read(state_dir)).is_ok_and(|s| !s.returns.is_empty())
 }
 
 /// Forget the return for `reference` (the question was answered by paste,

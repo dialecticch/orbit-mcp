@@ -31,6 +31,10 @@ pub fn is_git_hosted_catalog(url: &str) -> bool {
 /// Live Dialectic feed host, the origin the published manifests declare.
 pub const DIALECTIC_FEED_ENDPOINT: &str = "https://feed.dialectic.com";
 
+/// The production signature-return relay (relay-protocol-v1 §1). It holds
+/// only sealed answers; Orbit checks each one exactly as a pasted signature.
+pub const DIALECTIC_RELAY_ENDPOINT: &str = "https://relay.orbit.dialectic.com";
+
 /// The default package catalog, which `init` and `onboard` write: the
 /// Dialectic feed's catalog, `{feed}/v1/catalog`. It is read with the minted
 /// access key (see [`needs_feed_key`]); `tests/catalog_default.rs` fetches it.

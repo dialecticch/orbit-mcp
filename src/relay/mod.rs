@@ -9,6 +9,15 @@
 //! state dir, attaching `&r=` to a signing link, and collecting on wake.
 //! An answer collected here is only a candidate: Orbit checks it exactly as
 //! a pasted signature (O4) and uses the first valid one.
+//!
+//! [`orbit`] picks the relay and the curator key for passes. Passes are
+//! minted on demand; when minting fails (passes off, key refused, no
+//! network) the link goes out without `&r=` and the owner pastes.
+//!
+//! Provenance: the vendored files are copied from the orbit-relay client
+//! at commit ba225f4 (module paths and `Nonce::from` aside). The shared
+//! vectors in `relay/tests/vectors.rs` catch drift; there is no automatic sync,
+//! and the relay team says when the client changes.
 
 pub mod client;
 pub mod envelope;
@@ -16,6 +25,7 @@ pub mod envelope;
 #[cfg(test)]
 pub mod fake;
 pub mod link;
+pub mod orbit;
 pub mod returns;
 pub mod transport;
 
