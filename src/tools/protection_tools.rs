@@ -3936,7 +3936,10 @@ mod protection_recovery_tests {
         assert_eq!(read["watchdog_start_failed"], true, "{read}");
         assert_eq!(read["revision"], json!(revision), "{read}");
         let (latest_revision, stored) = latest(&f.ctx, &f.identity).unwrap().unwrap();
-        assert_eq!((latest_revision, stored.status.as_str()), (before, FUNDED_WATCHDOG_FAILED));
+        assert_eq!(
+            (latest_revision, stored.status.as_str()),
+            (before, FUNDED_WATCHDOG_FAILED)
+        );
         assert_eq!(plan_files(&f), files, "no new review stored");
         assert!(f.rpc.lock().unwrap().sends.is_empty(), "nothing sent");
     }
