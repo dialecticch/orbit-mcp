@@ -446,7 +446,9 @@ function useProtectionAuto({plan,key,protectionStatus,pending,busy,loading,error
  // needs no consent, so an earlier refusal (waiting for that gas) never holds it back; a request in flight still does.
  const nothingToSend=!!plan&&plan.route==='already_funded'&&plan.already_approved_by==='nothing_to_send';
  const inFlight=!!plan&&(plan.lastEnable==='pending'||plan.lastEnable==='unknown');
- const autoEligible=autoRoute&&protectionStatus!=='unsupported_host'&&!error&&(nothingToSend?!inFlight:!priorRequest&&!refusedEnable(plan));
+ // After a failed watchdog start only the owner's Try again starts it again: each failed start writes a new revision,
+ // and re-sending on every revision would start the watchdog over and over with no click.
+ const autoEligible=autoRoute&&protectionStatus!=='unsupported_host'&&!error&&plan.lastEnable!=='watchdog_start_failed'&&plan.watchdog_start_failed!==true&&(nothingToSend?!inFlight:!priorRequest&&!refusedEnable(plan));
  // The owner's setup approval covers protection; Orbit turns it on itself, so the page sends nothing
  // and shows it turning on. Fees that moved past that approval bring the explicit step back.
  const bySetup=!!plan&&plan.already_approved_by==='setup_approval'&&plan.outside_setup_approval!==true&&protectionStatus!=='unsupported_host';

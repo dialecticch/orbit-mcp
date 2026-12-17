@@ -3,6 +3,7 @@ import {renderToStaticMarkup} from 'react-dom/server';
 import {afterEach,beforeEach,expect,it,vi} from 'vitest';
 import type {LiveSetupContext,GuardianFundingPlan} from './setupIntegration';
 import {getReviewedBatchStatus,consoleCall} from '../api';
+import {readSetupStatus} from './useSetupStatus';
 vi.mock('../api',()=>({getReviewedBatchStatus:vi.fn(async()=>({local_root_active:true})),consoleCall:vi.fn(async()=>({})),refusalData:(e:{body?:{data?:unknown}}|null)=>(e?.body?.data as object|undefined)??null}));
 vi.mock('./useSetupStatus',()=>({readSetupStatus:vi.fn(async()=>({protection:{status:'watchdog_unverified'}}))}));
 vi.mock('./setupIntegration',()=>({exactExecution:()=>true}));
@@ -90,4 +91,21 @@ it('the tab that sent the enable clears its pending marker on lastEnable watchdo
  expect(text()).toContain(START_FAILED_TITLE);
  expect(text()).not.toContain('Turning on protection');
  expect(store.has('orbit:setup-enable:base-safe:8453:'+scope.address)).toBe(false);
+});
+
+it('an automatic enable that answers watchdog_start_failed is not sent again when the revision changes',async()=>{
+ // Browser run on orbit-mcp 8668435: each failed start writes a new revision, and the page sent Enable again on every
+ // new revision (5 watchdog starts, no click). After a failed start only Try again may start it again.
+ const ready={...failed,available:true,lastEnable:'none',watchdog_start_failed:false,revision:'r0',amountBaseUnits:'0',operatorBalanceBaseUnits:'5000'} as unknown as GuardianFundingPlan;
+ // Orbit reports the watchdog as not running yet (not "unverified"), as in the browser run.
+ vi.mocked(readSetupStatus).mockImplementation(async()=>({protection:{status:'needs_watchdog'}}) as never);
+ let sent=0;
+ const plan=vi.fn(async()=>(sent===0?ready:{...ready,revision:`r${sent}`,lastEnable:'watchdog_start_failed',lastEnableRevision:`r${sent-1}`,watchdog_start_failed:true}) as GuardianFundingPlan);
+ const enable=vi.fn(async()=>{sent++;});
+ const startAgain=vi.fn(async()=>{});
+ await mount({plan,enable,startAgain});
+ for(let i=0;i<4;i++)await flush();
+ expect(enable).toHaveBeenCalledOnce();
+ expect(text()).toContain(START_FAILED_TITLE);
+ expect(startAgain).not.toHaveBeenCalled();
 });
