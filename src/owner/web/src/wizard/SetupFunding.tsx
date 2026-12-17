@@ -114,7 +114,7 @@ export function usePendingStuck(plan:GuardianFundingPlan|null):boolean{
 }
 /** The protection wallet was funded but its watchdog didn’t start: plain words, one Try again. */
 export const START_FAILED_TITLE='Setup is done, but protection didn’t start.';
-export const START_FAILED_LINE='Nothing was sent. Try again to start it.';
+export const START_FAILED_LINE='Try again to start it.';
 export const START_FAILED_RETRY='Try again';
 /** One Try again for a watchdog that didn’t start: asks Orbit once to start it (same revision, nothing signed or sent),
  *  then reads again. A second click while one is on its way does nothing; a failure leaves the card as it is. */

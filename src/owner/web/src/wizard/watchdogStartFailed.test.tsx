@@ -35,6 +35,9 @@ it('shows plain words and one Try again, before any status card',()=>{
  expect(html).toContain(START_FAILED_TITLE);
  expect(html).toContain(START_FAILED_LINE);
  expect(html).toContain(`>${START_FAILED_RETRY}</button>`);
+ // Settled wording: "Nothing was sent." after "Setup is done" could read as the funding not being sent.
+ expect([START_FAILED_TITLE,START_FAILED_LINE,START_FAILED_RETRY]).toEqual(['Setup is done, but protection didn’t start.','Try again to start it.','Try again']);
+ expect(html).not.toContain('Nothing was sent');
  expect(html).toContain('data-enable="start-failed"');
  expect(html.match(/<button/g)).toHaveLength(1);
  expect(html).not.toMatch(/watchdog_|guardian|revision/i);

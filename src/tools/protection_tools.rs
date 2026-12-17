@@ -1369,6 +1369,15 @@ impl Service {
             if record.status == "running" || record.status == "unknown" {
                 return Ok(public(*revision, record, None));
             }
+            // A watchdog that didn't start keeps its own state on a read, so the owner page and the
+            // agent see it, until a retry starts it (enable with the same revision) or it reports
+            // healthy another way. A new review here would hide it behind a "confirmed" enable.
+            if record.status == FUNDED_WATCHDOG_FAILED
+                && crate::watchdog_settings::overview(&ctx.settings, &identity)
+                    .map_or(true, |o| o["healthy"] != true)
+            {
+                return Ok(public(*revision, record, None));
+            }
             let quote_fresh = match &record.review.source {
                 Source::SafePermission {
                     conversion: Some(c),
@@ -3920,6 +3929,15 @@ mod protection_recovery_tests {
         let again = f.recover(revision).await.unwrap();
         assert_eq!(again["watchdog_start_failed"], true, "{again}");
         assert_ne!(again["reason"], AWAITING_CYCLE);
+        // Read: the failed start stays the plan shown, never a new review over it.
+        let (before, _) = latest(&f.ctx, &f.identity).unwrap().unwrap();
+        let files = plan_files(&f);
+        let read = f.service.protection_plan(f.identity.clone()).await.unwrap();
+        assert_eq!(read["watchdog_start_failed"], true, "{read}");
+        assert_eq!(read["revision"], json!(revision), "{read}");
+        let (latest_revision, stored) = latest(&f.ctx, &f.identity).unwrap().unwrap();
+        assert_eq!((latest_revision, stored.status.as_str()), (before, FUNDED_WATCHDOG_FAILED));
+        assert_eq!(plan_files(&f), files, "no new review stored");
         assert!(f.rpc.lock().unwrap().sends.is_empty(), "nothing sent");
     }
 
