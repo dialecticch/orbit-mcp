@@ -77,16 +77,21 @@ it('F2: an expired plan with new figures shows them quietly for the next Approve
  expect(text()).not.toContain('funding plan changed');
  expect(text()).not.toContain('did not complete');
  expect(text()).toContain('Approve and turn on protection');
+ expect(text()).toContain('The amounts changed, so this is an updated plan. Check it before you approve.');
  await approve();
  expect(enable).toHaveBeenCalledTimes(1);
+ expect(text()).not.toContain('The amounts changed');
 });
 
-it('an unexpired plan that changed still asks for review, as before',async()=>{
+const UPDATED='The amounts changed, so this is an updated plan. Check it before you approve.';
+it('an unexpired plan that changed asks for review with one plain line, no error',async()=>{
  const held={...base,expires_at:sec()+300};const fresh={...base,revision:'r2',amountBaseUnits:'2000',expires_at:sec()+900};
  const {enable}=await render([held,fresh]);
  await approve();
  expect(enable).not.toHaveBeenCalled();
- expect(text()).toContain('That step did not complete');
+ expect(text()).not.toContain('did not complete');
+ expect(text().split(UPDATED).length-1).toBe(1);
+ expect(text()).toContain('Approve and turn on protection');
 });
 
 it('already-funded plans show no zero reserve or fee lines, and a changed plan shows one message',()=>{
