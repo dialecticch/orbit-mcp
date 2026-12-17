@@ -125,6 +125,9 @@ impl Service {
             match self.mandate_signature_answer(&args, false).await {
                 Ok(_) => return Some(Receipt::Received),
                 Err(e) if e.code != ErrorCode::INVALID_PARAMS => return None,
+                // A read or store that failed now says nothing about the
+                // signature: keep the answer for the next wake.
+                Err(e) if is_transient_refusal(&e.message) => return None,
                 Err(_) => {
                     let _ = returns::drop_answer(state_dir, reference, back.seq);
                     if !matches!(returns::returned(state_dir, reference), Ok(Some(_))) {
@@ -153,6 +156,31 @@ impl Service {
     }
 }
 
+/// Activation refusals that come from a read or a write failing at this
+/// moment (an RPC blip, a busy store), not from the signature or the
+/// document: the same answer can still activate at a later wake.
+const TRANSIENT_REFUSALS: &[&str] = &[
+    "owners_unreadable",
+    "pending_state_unavailable",
+    "activation_recovery_required",
+    "confirmation_unreadable",
+];
+
+/// Whether an activation refusal is one to retry, not one to drop the
+/// owner's answer for. The activation flow words its refusals as JSON with
+/// an `error` code; plain-text refusals (a stale, consumed or changed show,
+/// a wrong subject) are final.
+fn is_transient_refusal(message: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(message) else {
+        return false;
+    };
+    if v["retryable"] == serde_json::Value::Bool(true) {
+        return true;
+    }
+    let code = v["error"].as_str().unwrap_or_default();
+    TRANSIENT_REFUSALS.contains(&code) || code.starts_with("provider:")
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::write_tools::{mandate_reference, mandate_return_expiry};
@@ -165,6 +193,29 @@ mod tests {
         assert_eq!(mandate_reference_parts(&r), Some(("p-1", "s-2")));
         assert_eq!(mandate_reference_parts("chat:x/y"), None);
         assert_eq!(mandate_reference_parts("proposal:nope"), None);
+    }
+
+    #[test]
+    fn a_failed_read_keeps_the_answer_and_a_bad_signature_drops_it() {
+        for kept in [
+            r#"{"approved":false,"error":"owners_unreadable","retryable":true}"#,
+            r#"{"approved":false,"error":"provider: connection reset"}"#,
+            r#"{"approved":false,"error":"pending_state_unavailable"}"#,
+            r#"{"approved":false,"error":"activation_recovery_required","explanation":"x"}"#,
+            r#"{"approved":false,"error":"confirmation_unreadable"}"#,
+        ] {
+            assert!(is_transient_refusal(kept), "{kept}");
+        }
+        for dropped in [
+            r#"{"approved":false,"error":"owner_signature_invalid"}"#,
+            r#"{"approved":false,"error":"connections_changed"}"#,
+            r#"{"approved":false,"error":"activation_refused"}"#,
+            "the document changed since presentation `s-1` was shown",
+            "presentation `s-1` was already used",
+            "",
+        ] {
+            assert!(!is_transient_refusal(dropped), "{dropped}");
+        }
     }
 
     #[test]
