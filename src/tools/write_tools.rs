@@ -2769,11 +2769,11 @@ impl Service {
         let health = self.gas_health(&machine, Some(&format!("{root:?}"))).await;
         if health["guardian"]["sufficient"] == true {
             return self
-                .prepare_watchdog(Parameters(super::PrepareWatchdogArgs {
+                .prepare_watchdog_or_not_answering(super::PrepareWatchdogArgs {
                     machine: Some(machine),
                     expected_safe: Some(cfg.safe),
                     expected_chain_id: crate::chain::chain_id_for(&cfg.chain),
-                }))
+                })
                 .await;
         }
         if health["guardian"]["sufficient"] != false {
@@ -2944,18 +2944,18 @@ impl Service {
             ));
         }
         let watchdog = self
-            .prepare_watchdog(Parameters(super::PrepareWatchdogArgs {
+            .watchdog_after_funding(super::PrepareWatchdogArgs {
                 machine: Some(machine.clone()),
                 expected_safe: Some(cfg.safe),
                 expected_chain_id: crate::chain::chain_id_for(&cfg.chain),
-            }))
+            })
             .await;
         Ok(CallToolResult::success(vec![Content::text(
             serde_json::to_string(&serde_json::json!({
                 "safe":machine,"safe_source":machine_source,"guardian":guardian.to_checksum(None),
                 "token":"native","amount_raw":amount.to_string(),"native_balance":balance.map(|b|b.to_string()),
                 "action":action_name,"outcome":outcome,
-                "watchdog": match watchdog { Ok(v) => v.content.iter().find_map(|c|c.as_text().and_then(|t|serde_json::from_str::<serde_json::Value>(&t.text).ok())).unwrap_or_default(), Err(e) => serde_json::json!({"status":"blocked","reason":e.message}) },
+                "watchdog": watchdog,
                 "next":"Check get_onboarding_status for verified watchdog health and available capabilities.",
             })).unwrap_or_default(),
         )]))
@@ -5285,26 +5285,13 @@ impl Service {
                                 .as_bool(),
                         )
                     {
-                        let identity = serde_json::json!({"safe":machine,"expected_safe":cfg.safe,
-                            "expected_chain_id":crate::chain::chain_id_for(&cfg.chain)});
-                        value["protection"] = match self
-                            .prepare_watchdog(Parameters(super::PrepareWatchdogArgs {
+                        value["protection"] = self
+                            .scoped_run_protection(super::PrepareWatchdogArgs {
                                 machine: Some(machine.clone()),
                                 expected_safe: Some(cfg.safe),
                                 expected_chain_id: crate::chain::chain_id_for(&cfg.chain),
-                            }))
-                            .await
-                        {
-                            Ok(r) => r
-                                .content
-                                .iter()
-                                .find_map(|c| {
-                                    c.as_text().and_then(|t| serde_json::from_str(&t.text).ok())
-                                })
-                                .unwrap_or_else(|| serde_json::json!({"status":"unknown"})),
-                            Err(e) => serde_json::json!({"status":"blocked","reason":e.message,
-                                "next_action":{"tool":"prepare_watchdog","args":identity}}),
-                        };
+                            })
+                            .await;
                         let healthy = value["protection"]["status"] == "healthy"
                             || value["protection"]["watchdog"]["status"] == "healthy";
                         value["protection_ready"] = healthy.into();

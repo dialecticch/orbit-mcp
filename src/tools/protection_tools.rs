@@ -2321,49 +2321,145 @@ impl Service {
         &self,
         identity: &Identity,
     ) -> std::result::Result<rmcp::model::CallToolResult, WatchdogStart> {
-        #[cfg(test)]
-        let hang = HANG_WATCHDOG_START.with(|hang| hang.get());
-        let service = self.clone();
         let args = super::PrepareWatchdogArgs {
             machine: Some(identity.safe.clone()),
             expected_safe: Some(identity.expected_safe),
             expected_chain_id: Some(identity.expected_chain_id),
         };
+        match self.prepare_watchdog_within(args).await {
+            Some(started) => {
+                started.map_err(|e| WatchdogStart::Failed(crate::redact::scrub(&e.message)))
+            }
+            None => Err(WatchdogStart::NotAnswering),
+        }
+    }
+
+    /// prepare_watchdog, waiting at most [`WATCHDOG_START_WITHIN`]. `None` is a start that gave no
+    /// answer in time (stopped or hung watchdog); its task is aborted. Every caller of the start goes
+    /// through here, so none of them can be held open by a watchdog that stopped answering.
+    pub(crate) async fn prepare_watchdog_within(
+        &self,
+        args: super::PrepareWatchdogArgs,
+    ) -> Option<std::result::Result<rmcp::model::CallToolResult, rmcp::ErrorData>> {
+        let service = self.clone();
         // Its own task, so the limit still fires on another worker if the start blocks its thread.
         let mut start = tokio::spawn(async move {
-            #[cfg(test)]
-            if hang {
-                std::future::pending::<()>().await;
-            }
             service
                 .prepare_watchdog(rmcp::handler::server::wrapper::Parameters(args))
                 .await
-                .map_err(|e| crate::redact::scrub(&e.message))
         });
         match tokio::time::timeout(WATCHDOG_START_WITHIN, &mut start).await {
-            Ok(Ok(started)) => started.map_err(WatchdogStart::Failed),
-            Ok(Err(join)) => Err(WatchdogStart::Failed(format!(
-                "The watchdog start stopped unexpectedly ({join})."
+            Ok(Ok(started)) => Some(started),
+            Ok(Err(join)) => Some(Err(rmcp::ErrorData::internal_error(
+                format!("The watchdog start stopped unexpectedly ({join})."),
+                None,
             ))),
             Err(_) => {
                 start.abort();
-                Err(WatchdogStart::NotAnswering)
+                None
             }
         }
     }
+
+    /// prepare_watchdog for callers that hand its answer on: bounded like
+    /// [`Self::prepare_watchdog_within`], and a start that gives no answer in time is a normal
+    /// answer ([`watchdog_not_answering`]), never an error that drops what the caller already did.
+    pub(crate) async fn prepare_watchdog_or_not_answering(
+        &self,
+        args: super::PrepareWatchdogArgs,
+    ) -> std::result::Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+        let identity = serde_json::json!({
+            "safe": args.machine,
+            "expected_safe": args.expected_safe,
+            "expected_chain_id": args.expected_chain_id,
+        });
+        match self.prepare_watchdog_within(args).await {
+            Some(started) => started,
+            None => Ok(rmcp::model::CallToolResult::success(vec![
+                rmcp::model::Content::text(watchdog_not_answering(identity).to_string()),
+            ])),
+        }
+    }
+}
+
+impl Service {
+    /// The watchdog start after a guardian top-up, as the `watchdog` part of fund_guardian's
+    /// answer. Bounded, so the top-up's answer (its transaction outcome) is always given.
+    pub(crate) async fn watchdog_after_funding(
+        &self,
+        args: super::PrepareWatchdogArgs,
+    ) -> serde_json::Value {
+        match self.prepare_watchdog_or_not_answering(args).await {
+            Ok(v) => first_json(&v).unwrap_or_default(),
+            Err(e) => serde_json::json!({"status":"blocked","reason":e.message}),
+        }
+    }
+
+    /// The watchdog start a scoped setup run makes when the guardian already has its gas, as the
+    /// run's `protection` part. Bounded, so the setup run's answer is always given.
+    pub(crate) async fn scoped_run_protection(
+        &self,
+        args: super::PrepareWatchdogArgs,
+    ) -> serde_json::Value {
+        let identity = serde_json::json!({"safe":args.machine,"expected_safe":args.expected_safe,
+            "expected_chain_id":args.expected_chain_id});
+        match self.prepare_watchdog_or_not_answering(args).await {
+            Ok(r) => first_json(&r).unwrap_or_else(|| serde_json::json!({"status":"unknown"})),
+            Err(e) => serde_json::json!({"status":"blocked","reason":e.message,
+                "next_action":{"tool":"prepare_watchdog","args":identity}}),
+        }
+    }
+}
+
+/// The first text part of a tool answer that parses as JSON.
+fn first_json(result: &rmcp::model::CallToolResult) -> Option<serde_json::Value> {
+    result
+        .content
+        .iter()
+        .find_map(|c| c.as_text().and_then(|t| serde_json::from_str(&t.text).ok()))
+}
+
+/// The answer for a watchdog start that gave no answer within [`WATCHDOG_START_WITHIN`]: the
+/// start can be asked again with the same arguments, and nothing was sent by it.
+pub(crate) fn watchdog_not_answering(identity: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "status": "not_answering",
+        "watchdog_not_answering": true,
+        "reason": WatchdogStart::NotAnswering.reason(),
+        "next_action": {"tool": "prepare_watchdog", "args": identity},
+    })
 }
 
 /// How long enable waits for the watchdog to start. Above the longest bounded wait inside the start
 /// (gas reads, the extension and startup polls), so it only cuts a watchdog that stopped answering.
 #[cfg(not(test))]
-const WATCHDOG_START_WITHIN: std::time::Duration = std::time::Duration::from_secs(90);
+pub(crate) const WATCHDOG_START_WITHIN: std::time::Duration = std::time::Duration::from_secs(90);
 #[cfg(test)]
-const WATCHDOG_START_WITHIN: std::time::Duration = std::time::Duration::from_millis(200);
+pub(crate) const WATCHDOG_START_WITHIN: std::time::Duration = std::time::Duration::from_millis(200);
 
 #[cfg(test)]
 thread_local! {
-    /// Test hook: the watchdog start never answers, like a stopped (SIGSTOP) watchdog.
-    static HANG_WATCHDOG_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test hook: the watchdog start never answers, like a stopped (SIGSTOP) watchdog. Read at the
+    /// top of prepare_watchdog, so every caller of the start sees the hang.
+    pub(crate) static HANG_WATCHDOG_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test guard: while held, the watchdog start never answers; cleared on drop. For tests outside
+/// this file (the console's Start).
+#[cfg(test)]
+pub(crate) struct HungWatchdogForTest;
+#[cfg(test)]
+impl HungWatchdogForTest {
+    pub(crate) fn new() -> Self {
+        HANG_WATCHDOG_START.with(|hang| hang.set(true));
+        Self
+    }
+}
+#[cfg(test)]
+impl Drop for HungWatchdogForTest {
+    fn drop(&mut self) {
+        HANG_WATCHDOG_START.with(|hang| hang.set(false));
+    }
 }
 
 /// Why the watchdog did not start.
@@ -4266,5 +4362,92 @@ mod after_setup_retry_tests {
         );
         assert_eq!(tries.get(), 1);
         assert_eq!(AFTER_SETUP_RETRY_PAUSES.len(), 3);
+    }
+}
+
+/// Every caller of the watchdog start is bounded: with a start that never answers (stopped or hung
+/// watchdog) each answers within the limit, normally, and keeps what it already did. Each test
+/// hangs (fails on the outer limit) if its caller goes back to the unbounded start.
+#[cfg(test)]
+mod bounded_start_callers_tests {
+    use super::*;
+
+    fn args() -> super::super::PrepareWatchdogArgs {
+        super::super::PrepareWatchdogArgs {
+            machine: Some("demo".into()),
+            expected_safe: Some(alloy::primitives::Address::repeat_byte(1)),
+            expected_chain_id: Some(1),
+        }
+    }
+
+    fn text_json(result: &rmcp::model::CallToolResult) -> serde_json::Value {
+        first_json(result).expect("a JSON answer")
+    }
+
+    async fn within<F: std::future::Future>(f: F) -> F::Output {
+        tokio::time::timeout(WATCHDOG_START_WITHIN * 20, f)
+            .await
+            .expect("the caller must answer within the limit")
+    }
+
+    /// restart_watchdog's start after the old process stopped: not_answering, completion not
+    /// confirmed, the identity kept; the send lock it holds is let go at the limit.
+    #[tokio::test]
+    async fn restart_answers_not_answering_when_the_new_watchdog_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = crate::tools::tests::offline_service(dir.path()).await;
+        let _hang = HungWatchdogForTest::new();
+        let identity = Identity {
+            safe: "demo".into(),
+            expected_safe: alloy::primitives::Address::repeat_byte(1),
+            expected_chain_id: 1,
+        };
+        let answer = within(service.start_after_restart(&identity))
+            .await
+            .expect("a normal answer");
+        let value = text_json(&answer);
+        assert_eq!(value["status"], "not_answering", "{value}");
+        assert_eq!(value["completion_confirmed"], false, "{value}");
+        assert_eq!(value["identity"]["safe"], "demo", "{value}");
+        assert_eq!(value["next_action"]["tool"], "prepare_watchdog", "{value}");
+    }
+
+    /// fund_guardian with the guardian's gas already sufficient (nothing sent): not_answering.
+    #[tokio::test]
+    async fn fund_guardian_with_gas_already_there_answers_not_answering() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = crate::tools::tests::offline_service(dir.path()).await;
+        let _hang = HungWatchdogForTest::new();
+        let answer = within(service.prepare_watchdog_or_not_answering(args()))
+            .await
+            .expect("a normal answer");
+        let value = text_json(&answer);
+        assert_eq!(value["status"], "not_answering", "{value}");
+        assert_eq!(value["next_action"]["args"]["safe"], "demo", "{value}");
+    }
+
+    /// fund_guardian after a top-up: the watchdog part says not_answering, so the answer that
+    /// carries the top-up's outcome is still given.
+    #[tokio::test]
+    async fn fund_guardian_after_a_top_up_keeps_its_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = crate::tools::tests::offline_service(dir.path()).await;
+        let _hang = HungWatchdogForTest::new();
+        let value = within(service.watchdog_after_funding(args())).await;
+        assert_eq!(value["status"], "not_answering", "{value}");
+        assert_eq!(value["watchdog_not_answering"], true, "{value}");
+    }
+
+    /// A scoped setup run: its protection part says not_answering with the step to start it, and
+    /// the run's answer is still given.
+    #[tokio::test]
+    async fn scoped_setup_run_keeps_its_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = crate::tools::tests::offline_service(dir.path()).await;
+        let _hang = HungWatchdogForTest::new();
+        let value = within(service.scoped_run_protection(args())).await;
+        assert_eq!(value["status"], "not_answering", "{value}");
+        assert_eq!(value["next_action"]["tool"], "prepare_watchdog", "{value}");
+        assert_ne!(value["status"], "healthy");
     }
 }

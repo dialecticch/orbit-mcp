@@ -6039,6 +6039,10 @@ mod portfolio_budget_tests;
 pub(crate) mod portfolio_deadline_tests;
 #[cfg(test)]
 pub(crate) use bucket_last as bucket_last_for_tests;
+#[cfg(all(test, feature = "write"))]
+pub(crate) use protection_tools::{
+    HungWatchdogForTest, WATCHDOG_START_WITHIN as WATCHDOG_START_WITHIN_FOR_TEST,
+};
 #[cfg(test)]
 pub(crate) use read_tools::history_notes as history_notes_for_tests;
 #[cfg(all(test, feature = "write"))]
