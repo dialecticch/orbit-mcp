@@ -398,8 +398,10 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
  // Once protection was turned on, a watchdog that hasn't reported yet is still finishing.
  // Until the next plan lands after a new transaction, the last one on this network still counts.
  const lastEnable=plan?plan.lastEnable:lastEnableByKey.get(key);
- // The page's own saved request counts too: a new mount reads it before the plan says confirmed.
- const awaitingReport=protectionStatus==='watchdog_unverified'&&(pending||lastEnable==='confirmed'||lastEnable==='pending');
+ // The page's own saved request counts too: a new mount reads it before the plan says confirmed. So does a Finishing
+ // wait already showing for this network (a setup-funded guardian never says confirmed): a new mount whose first read is
+ // busy keeps that wait, still bounded by FINISHING_LONG_MS from when it first showed.
+ const awaitingReport=protectionStatus==='watchdog_unverified'&&(pending||lastEnable==='confirmed'||lastEnable==='pending'||finishingSinceByKey.has(key));
  // A failed enable is remembered for its plan revision, since every re-read clears the error; the list never
  // re-claims "finishing" for a revision that failed here. And the list is bounded: after FINISHING_LONG_MS the protection
  // card (Check again) shows instead. A changed plan revision or another wallet starts over.
