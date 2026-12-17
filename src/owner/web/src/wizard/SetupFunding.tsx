@@ -349,7 +349,8 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
    if(!kept)lastFunding.current={key,at:Date.now(),value:funding};
    if(!alive)return;setRead({status,review,funding,protection:guard});
    if(protection){const current=await boundedPlan(protection.plan(context));if(!alive)return;if(!guardianPlanMatches(current,scope))throw new Error('The funding plan belongs to another scope or has incomplete amounts.');setPlan(current);enableGuard.reconcile(current);}
-   if(readFailing.current){readFailing.current=false;setPlanFailed(false);setError(null);}
+   // The ref turns last: a render between these updates still sees the read failing, never an enable error.
+   if(readFailing.current){setPlanFailed(false);setError(null);readFailing.current=false;}
   })().catch(e=>{if(alive){readFailing.current=true;setError((e as Error).message);setPlanFailed(true);retry=retryPlan(retries.current,setPlanRetry);}}).finally(()=>{clearTimeout(deadline);if(alive)setLoading(false);});
   return()=>{alive=false;controller.abort();clearTimeout(deadline);clearTimeout(retry);};
  },[key,identity?.safe_tx_hash,refresh,token,protection,planRetry]);
