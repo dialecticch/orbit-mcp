@@ -10,6 +10,10 @@ RC30 and then resumed at RC36; rc.31 through rc.35 are described in the release
 notes on their own tags, not here. Read an absence as "look at the tag", never
 as "nothing changed".
 
+## 0.1.17 (2026-12-17)
+
+- The stable release. Everything under the 0.1.17-rc.2 and rc.1 headings below ships in 0.1.17; read them as one release. The release notes on the v0.1.17 tag describe it for people. No agent-facing changes after rc.2.
+
 ## 0.1.17-rc.2 (2026-12-16)
 
 - When paused, simulate and `execute_action` say: "Won't go through yet: your agent is paused, so nothing was sent. Closing or reducing an open position can still go through; resume your agent to send this." A close or reduce that Orbit can tell lowers a position still goes through; everything else is held. The error is still `execution_paused` with `retry: false`.
