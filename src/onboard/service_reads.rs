@@ -377,6 +377,11 @@ pub(crate) fn forget_cached_reads_for(origin: &str) {
     if let Ok(mut reads) = READS.lock() {
         reads.retain(|key, _| !key.starts_with(origin));
     }
+    // A monthly-quota stop is also process state: a loopback port reused by a
+    // later test must not inherit an earlier test's exhausted quota.
+    if let Ok(mut stops) = MONTHLY.lock() {
+        stops.retain(|key, _| !key.starts_with(origin));
+    }
 }
 
 /// A write makes the reads about it stale: drop every cached answer whose URL
