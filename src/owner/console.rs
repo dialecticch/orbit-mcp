@@ -485,7 +485,9 @@ fn dispatch(
             tool(input, move |a| service.restart_watchdog(Parameters(a)))
         }
         ConsoleAction::PrepareWatchdog => {
-            tool(input, move |a| service.prepare_watchdog(Parameters(a)))
+            // Bounded: a watchdog that stopped answering ends as a not_answering answer the page
+            // shows, instead of holding the request open.
+            tool(input, move |a| service.prepare_watchdog_or_not_answering(a))
         }
         ConsoleAction::SimulateReviewedSetup => tool(input, move |a| {
             service.simulate_reviewed_setup(Parameters(a))
@@ -728,6 +730,27 @@ mod tests {
                 message: "tool said no".into()
             }
         );
+    }
+
+    /// A watchdog start that never answers (stopped or hung watchdog) no longer holds the page's
+    /// Start request open: past the limit it answers not_answering, as a normal answer.
+    #[tokio::test]
+    async fn prepare_watchdog_from_the_page_answers_when_the_watchdog_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = crate::tools::tests::offline_service(dir.path()).await;
+        let _hang = crate::tools::HungWatchdogForTest::new();
+        let input = serde_json::json!({"safe":"demo","expected_chain_id":1});
+        let outcome = tokio::time::timeout(
+            crate::tools::WATCHDOG_START_WITHIN_FOR_TEST * 20,
+            dispatch(&service, ConsoleAction::PrepareWatchdog, input),
+        )
+        .await
+        .expect("the page's Start must answer within the limit");
+        let ConsoleOutcome::Ok(value) = outcome else {
+            panic!("a normal answer, not {outcome:?}");
+        };
+        assert_eq!(value["status"], "not_answering", "{value}");
+        assert_eq!(value["next_action"]["tool"], "prepare_watchdog", "{value}");
     }
 
     #[test]

@@ -6445,6 +6445,10 @@ impl Service {
         &self,
         Parameters(args): Parameters<PrepareWatchdogArgs>,
     ) -> Result<CallToolResult, McpError> {
+        #[cfg(all(test, feature = "write"))]
+        if super::protection_tools::HANG_WATCHDOG_START.with(|hang| hang.get()) {
+            std::future::pending::<()>().await;
+        }
         #[cfg(not(feature = "write"))]
         {
             let _ = args;

@@ -630,12 +630,36 @@ impl Service {
                 }),
             ))]));
         }
-        self.prepare_watchdog(Parameters(super::PrepareWatchdogArgs {
-            machine: Some(args.identity.safe),
-            expected_safe: Some(args.identity.expected_safe),
-            expected_chain_id: Some(args.identity.expected_chain_id),
-        }))
-        .await
+        self.start_after_restart(&args.identity).await
+    }
+    /// The start at the end of a restart, after the old process stopped. Bounded: a start that gives
+    /// no answer in time answers not_answering with completion_confirmed false, instead of holding
+    /// the restart (and the send lock it holds) open.
+    pub(crate) async fn start_after_restart(
+        &self,
+        identity: &crate::watchdog_settings::Identity,
+    ) -> Result<CallToolResult, McpError> {
+        let args = super::PrepareWatchdogArgs {
+            machine: Some(identity.safe.clone()),
+            expected_safe: Some(identity.expected_safe),
+            expected_chain_id: Some(identity.expected_chain_id),
+        };
+        match self.prepare_watchdog_within(args).await {
+            Some(started) => started,
+            None => {
+                let mut value =
+                    super::protection_tools::watchdog_not_answering(serde_json::json!({
+                        "safe": identity.safe,
+                        "expected_safe": identity.expected_safe,
+                        "expected_chain_id": identity.expected_chain_id,
+                    }));
+                value["completion_confirmed"] = serde_json::json!(false);
+                value["identity"] = serde_json::json!(identity);
+                Ok(CallToolResult::success(vec![Content::text(json_pretty(
+                    &value,
+                ))]))
+            }
+        }
     }
     #[tool(
         description = "LOCAL CONFIG WRITE. Apply an explicitly reviewed revision of effective watchdog poll/strike/absolute-loss settings to the exact Safe's process. Applies to all covered Safes, preserves covered Safes, keys, RPCs and observations, and requires a fresh matching cycle before claiming protection. Does not change signed mandate or on-chain controls, fund or start any daemon. Name the Safe with safe; expected_safe and expected_chain_id are optional checks. Tightening is a plain step. A change that protects less (loss limit raised or removed, slower checks, higher bleed threshold, more strikes, smaller window multiple) answers status needs_owner_signature with signing_link: paste it in chat complete and, when the owner pastes a signature back, call again with the same edit plus confirm and signature."
