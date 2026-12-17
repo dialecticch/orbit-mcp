@@ -183,6 +183,9 @@ it('puts the Orbit wallet amount on the button, and that one click confirms it a
  await settle();
  expect(vi.mocked(consoleCall).mock.calls).toContainEqual(['get_add_network_gas_check',{chain:'hyperevm'},{fresh:true}]);
  expect(text()).toContain('Your Orbit wallet can send 0.0008 ETH for it, swapping a little USDC first.');
+ // The Orbit-wallet top-up refills the Base agent wallet, so this screen names Base, not the network being added.
+ expect(text()).toContain('Your agent’s Base wallet is short on network fees.');
+ expect(text()).not.toContain('Your agent’s HyperEVM wallet is short');
  const pay=button('Send 0.0008 ETH from Orbit wallet');expect(pay).toBeDefined();expect(pay!.props.disabled).toBeFalsy();
  await act(async()=>{pay!.props.onClick();});await settle();
  expect(confirms(fetchMock)).toHaveLength(1);

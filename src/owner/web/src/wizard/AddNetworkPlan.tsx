@@ -80,8 +80,8 @@ export function AddNetworkPlan({chain,sourceAddress,onContinue}:{chain:string;so
   <div className="wz-actions"><button className="wz-primary" disabled>{`Add ${name}`}</button></div>
  </div>;
  if(read.kind==='short')return <div className="setup-add-plan" data-add-plan="short">
-  {/* Names the network the next screen asks network fees for: the one being added. */}
-  <p className="wz-small">{read.why??`Your agent’s ${name} wallet is short on network fees.`}</p>
+  {/* Names the wallet the next screen tops up: the Orbit-wallet top-up refills the Base agent wallet, the other path asks for fees on the network being added. */}
+  <p className="wz-small">{read.why??`Your agent’s ${read.orbitWallet?FEE_NETWORK:name} wallet is short on network fees.`}</p>
   {/* This click is the owner's go-ahead, so it says what follows. */}
   <p className="wz-small wz-muted">{`Orbit starts adding ${name} as soon as they arrive.`}</p>
   {read.orbitWallet
