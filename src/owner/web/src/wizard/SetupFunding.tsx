@@ -281,6 +281,12 @@ export const FINISHING_LONG_MS=10*60*1000;
 // What the last plan said about the enable, per network. A new transaction clears the plan, not this, and the page
 // above may mount this screen again while Orbit is busy: the wait must not turn into the card because of either.
 const lastEnableByKey=new Map<string,GuardianFundingPlan['lastEnable']>();
+// When "Finishing your setup." first showed, per network, and for which plan revision: a new mount measures the
+// FINISHING_LONG_MS wait from there instead of starting it over. Ready or a changed revision clears it.
+const finishingSinceByKey=new Map<string,{since:number;revision?:string}>();
+/** Tests only: forget every network's Finishing start. */
+export const resetFinishingWaits=()=>finishingSinceByKey.clear();
+const finishedLong=(key:string)=>{const s=finishingSinceByKey.get(key);return !!s&&Date.now()-s.since>=FINISHING_LONG_MS;};
 export function SetupFunding({context,identity,live,transport,protection,token,onIdentity,navigate,onAddChain}:{context:SetupContext;identity:ReviewedBatchIdentity|null;live:LiveSetupContext;transport?:ScopedSetupTransport;protection?:SetupProtectionTransport;token:string;onIdentity:(identity:ReviewedBatchIdentity)=>void;navigate:Navigate;onAddChain:(scope:SafeScope,returnTo:'manage_networks'|'onboarding_completion')=>void}) {
  const scope=context.destination,key=scope?`${scope.safe}:${scope.chainId}:${scope.address}`:'';
  const lastReadKey=useRef<string|null>(null);
@@ -339,8 +345,9 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
  // A failed read is not a failed enable: only the enable's own error marks the revision.
  if(error&&plan?.revision&&!readFailing.current)failedRevision.current=plan.revision;
  const enableFailedHere=!!plan?.revision&&failedRevision.current===plan.revision;
- const [finishingLong,setFinishingLong]=useState(false);
- useEffect(()=>{setFinishingLong(false);},[key,plan?.revision]);
+ const [finishingLong,setFinishingLong]=useState(()=>finishedLong(key));
+ useEffect(()=>{setFinishingLong(finishedLong(key));},[key]);
+ useEffect(()=>{const r=plan?.revision,s=finishingSinceByKey.get(key);if(!r||!s)return;if(!s.revision){s.revision=r;return;}if(s.revision!==r){finishingSinceByKey.delete(key);setFinishingLong(false);}},[key,plan?.revision]);
  // A transfer on its way keeps the list only for a while; then the card shows it, with Check again.
  const stuck=usePendingStuck(plan);
  // A watchdog that didn't start is not finishing: no list, no 4 s re-checks, the card with Try again instead.
@@ -366,7 +373,11 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
   if(typeof document!=='undefined')document.addEventListener('visibilitychange',back);
   poll();const t=setInterval(poll,fundsRecheckMs(read?.status));return()=>{alive=false;clearInterval(t);if(typeof document!=='undefined')document.removeEventListener('visibilitychange',back);};
  },[waitingForFunds,key,fundsCheck,fundsRecheckMs(read?.status)]); // eslint-disable-line react-hooks/exhaustive-deps
- useEffect(()=>{if(!autoRunning||ready)return;const t=setTimeout(()=>setFinishingLong(true),FINISHING_LONG_MS);return()=>clearTimeout(t);},[autoRunning,ready,key]);
+ useEffect(()=>{
+  if(ready){finishingSinceByKey.delete(key);return;}if(!autoRunning)return;
+  let s=finishingSinceByKey.get(key);if(!s){s={since:Date.now(),revision:plan?.revision};finishingSinceByKey.set(key,s);}
+  const t=setTimeout(()=>setFinishingLong(true),Math.max(0,s.since+FINISHING_LONG_MS-Date.now()));return()=>clearTimeout(t);
+ },[autoRunning,ready,key]); // eslint-disable-line react-hooks/exhaustive-deps
  // While protection turns on, check again by itself every few seconds until the watchdog reports healthy.
  useEffect(()=>{if(ready||!autoRunning||(!sentByUs&&!bySetup&&!awaitingReport)||(!!error&&!reportWait))return;const t=setInterval(()=>recheck(),PROTECTION_RECHECK_MS);return()=>clearInterval(t);},[ready,autoRunning,sentByUs,bySetup,error,awaitingReport,reportWait]); // eslint-disable-line react-hooks/exhaustive-deps
  if(!scope||!identity)return <SetupReview context={context} live={live} identity={identity} onIdentity={onIdentity} transport={transport} onVerified={recheck} finishingNext quietUntilKnown/>;
