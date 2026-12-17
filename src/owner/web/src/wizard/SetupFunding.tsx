@@ -244,12 +244,15 @@ export function SetupProtection({context,live,protection,navigate}:{context:Setu
  const status=live.status?.protection?.status;
  // Another wallet starts with no plan. A failed re-read for the same wallet keeps the last plan (as setup does):
  // while Orbit waits on the watchdog it answers "busy", and that is not a new answer.
- useEffect(()=>{setFundDirectly(false);setPlan(null);},[key]);
+ // Until the first plan read for this wallet answers (either way), "turned on, not reported yet" is the same wait as
+ // setup's, not the card: what the plan says decides after that.
+ const [firstRead,setFirstRead]=useState(false);
+ useEffect(()=>{setFundDirectly(false);setPlan(null);setFirstRead(false);},[key]);
  useEffect(()=>{
   if(!scope||!protection)return;planRound(retries.current,`${key}:${refresh}:${status}`);let alive=true,retry:ReturnType<typeof setTimeout>|undefined;setLoading(true);setPlanFailed(false);
   boundedPlan(protection.plan(context)).then(current=>{
-   if(!alive)return;if(!guardianPlanMatches(current,scope))throw new Error('The funding plan belongs to another wallet.');setPlan(current);guard.reconcile(current);
-  }).catch(()=>{if(alive){setPlanFailed(true);retry=retryPlan(retries.current,setPlanRetry);}}).finally(()=>{if(alive)setLoading(false);});
+   if(!alive)return;if(!guardianPlanMatches(current,scope))throw new Error('The funding plan belongs to another wallet.');setPlan(current);setFirstRead(true);guard.reconcile(current);
+  }).catch(()=>{if(alive){setFirstRead(true);setPlanFailed(true);retry=retryPlan(retries.current,setPlanRetry);}}).finally(()=>{if(alive)setLoading(false);});
   return()=>{alive=false;clearTimeout(retry);};
  },[key,refresh,protection,status,planRetry]);
  const enable=()=>guard.enable(plan,setPlan);
@@ -266,13 +269,14 @@ export function SetupProtection({context,live,protection,navigate}:{context:Setu
  const startFailed=plan?.watchdog_start_failed===true;
  const {starting,startAgain}=useStartAgain({context,protection,plan,recheck});
  // The same limit as setup: after FINISHING_LONG_MS the protection card (Check again) shows instead. A changed plan
- // revision or another wallet starts over; a failed read (no plan for a moment) does not.
+ // revision or another wallet starts over; a failed read (no plan for a moment) does not. Before the first plan read
+ // answers, this page holds the same wait (no card, no Enable without a plan), within the same limit.
  const [finishingLong,setFinishingLong]=useState(false);
  const lastRevision=useRef<string|undefined>(undefined);
  useEffect(()=>{setFinishingLong(false);lastRevision.current=undefined;},[key]);
  useEffect(()=>{const r=plan?.revision;if(r&&r!==lastRevision.current){if(lastRevision.current)setFinishingLong(false);lastRevision.current=r;}},[plan?.revision]);
  const finishing=!!protection&&!finishingLong&&!stuck&&!startFailed&&!refusal?.changed&&status!=='unsupported_host'
-  &&(unverifiedWait||(!error&&((plan?.lastEnable==='pending'&&!!plan.transactionHash)||autoEligible||planRunning||holding||bySetup)));
+  &&(unverifiedWait||(!error&&((status==='watchdog_unverified'&&!!scope&&!plan&&!firstRead)||(plan?.lastEnable==='pending'&&!!plan.transactionHash)||autoEligible||planRunning||holding||bySetup)));
  useEffect(()=>{if(!finishing)return;const t=setTimeout(()=>setFinishingLong(true),FINISHING_LONG_MS);return()=>clearTimeout(t);},[finishing,key]);
  // While protection turns on, check again by itself every few seconds, as setup does.
  useEffect(()=>{if(!finishing||(!sentByUs&&!bySetup&&!unverifiedWait))return;const t=setInterval(()=>recheck(),PROTECTION_RECHECK_MS);return()=>clearInterval(t);},[finishing,sentByUs,bySetup,unverifiedWait]); // eslint-disable-line react-hooks/exhaustive-deps
