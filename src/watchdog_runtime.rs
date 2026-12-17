@@ -619,7 +619,7 @@ pub fn spawn_in_own_session(
     mut command: std::process::Command,
     env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     log: std::fs::File,
-) -> std::io::Result<u32> {
+) -> std::io::Result<Spawned> {
     use std::os::unix::process::CommandExt;
     let out = log.try_clone()?;
     command
@@ -641,10 +641,28 @@ pub fn spawn_in_own_session(
     }
     let mut child = command.spawn()?;
     let pid = child.id();
+    let exit = std::sync::Arc::new(std::sync::OnceLock::new());
+    let seen = exit.clone();
     std::thread::spawn(move || {
-        let _ = child.wait();
+        if let Ok(status) = child.wait() {
+            let _ = seen.set(status);
+        }
     });
-    Ok(pid)
+    Ok(Spawned { pid, exit })
+}
+
+/// A watchdog started by [`spawn_in_own_session`]: its pid, and its exit once the reaper thread has
+/// seen it. The reaper owns the child, so this is the only way to learn that it already stopped.
+pub struct Spawned {
+    pub pid: u32,
+    exit: std::sync::Arc<std::sync::OnceLock<std::process::ExitStatus>>,
+}
+
+impl Spawned {
+    /// How the process ended, if it already has; never waits.
+    pub fn exited(&self) -> Option<std::process::ExitStatus> {
+        self.exit.get().copied()
+    }
 }
 
 /// The refusal when a running watchdog holds the runtime lock.
@@ -685,11 +703,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log_path = dir.path().join("env.log");
         let log = std::fs::File::create(&log_path).unwrap();
-        let pid =
+        let spawned =
             spawn_in_own_session(std::process::Command::new("/usr/bin/env"), env, log).unwrap();
         let started = std::time::Instant::now();
-        // SAFETY: signal 0 only checks whether the child still runs.
-        while unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
+        while spawned.exited().is_none() {
             assert!(started.elapsed() < std::time::Duration::from_secs(10));
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
