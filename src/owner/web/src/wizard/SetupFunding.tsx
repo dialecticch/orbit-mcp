@@ -251,14 +251,21 @@ export function SetupProtection({context,live,protection,navigate}:{context:Setu
  const awaitingReport=status==='watchdog_unverified'&&(plan?.lastEnable==='confirmed'||plan?.lastEnable==='pending');
  // The answer "turned on, not reported yet" after this page's request is the same wait as setup's, even when the
  // request itself came back unconfirmed. A watchdog that didn't start is not a wait: the card with Try again shows at once.
- const unverifiedWait=status==='watchdog_unverified'&&(sentByUs||awaitingReport);
+ // A plan read that fails during the wait (Orbit answers "busy" while it waits on the watchdog) is not a new answer:
+ // the wait already seen for this wallet holds until a plan lands or the status moves on.
+ const [awaitSeen,setAwaitSeen]=useState(false);
+ useEffect(()=>{setAwaitSeen(false);},[key]);
+ useEffect(()=>{if(awaitingReport)setAwaitSeen(true);else if(plan||status!=='watchdog_unverified')setAwaitSeen(false);},[awaitingReport,plan,status]);
+ const unverifiedWait=status==='watchdog_unverified'&&(sentByUs||awaitingReport||(awaitSeen&&!plan));
  const stuck=usePendingStuck(plan);
  const startFailed=plan?.watchdog_start_failed===true;
  const {starting,startAgain}=useStartAgain({context,protection,plan,recheck});
  // The same limit as setup: after FINISHING_LONG_MS the protection card (Check again) shows instead. A changed plan
- // revision or another wallet starts over.
+ // revision or another wallet starts over; a failed read (no plan for a moment) does not.
  const [finishingLong,setFinishingLong]=useState(false);
- useEffect(()=>{setFinishingLong(false);},[key,plan?.revision]);
+ const lastRevision=useRef<string|undefined>(undefined);
+ useEffect(()=>{setFinishingLong(false);lastRevision.current=undefined;},[key]);
+ useEffect(()=>{const r=plan?.revision;if(r&&r!==lastRevision.current){if(lastRevision.current)setFinishingLong(false);lastRevision.current=r;}},[plan?.revision]);
  const finishing=!!protection&&!finishingLong&&!stuck&&!startFailed&&!refusal?.changed&&status!=='unsupported_host'
   &&(unverifiedWait||(!error&&((plan?.lastEnable==='pending'&&!!plan.transactionHash)||autoEligible||planRunning||holding||bySetup)));
  useEffect(()=>{if(!finishing)return;const t=setTimeout(()=>setFinishingLong(true),FINISHING_LONG_MS);return()=>clearTimeout(t);},[finishing,key]);
