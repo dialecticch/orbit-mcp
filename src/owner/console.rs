@@ -738,7 +738,7 @@ mod tests {
     async fn prepare_watchdog_from_the_page_answers_when_the_watchdog_does_not() {
         let dir = tempfile::tempdir().unwrap();
         let service = crate::tools::tests::offline_service(dir.path()).await;
-        let _hang = crate::tools::HungWatchdogForTest::new();
+        let _hang = crate::tools::HungWatchdogForTest::new(service.state_dir());
         let input = serde_json::json!({"safe":"demo","expected_chain_id":1});
         let outcome = tokio::time::timeout(
             crate::tools::WATCHDOG_START_WITHIN_FOR_TEST * 20,
