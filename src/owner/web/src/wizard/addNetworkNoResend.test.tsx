@@ -1,0 +1,56 @@
+import {act,create,type ReactTestRenderer} from 'react-test-renderer';
+import {afterEach,beforeEach,expect,it,vi} from 'vitest';
+import type {LiveSetupContext,GuardianFundingPlan} from './setupIntegration';
+// Adding a network, seen in a real browser: while the watchdog hasn't reported, Orbit answered each Enable after about
+// 30 s and every plan read had a new revision, so the page sent Enable again after each answer and Check again stayed
+// disabled. Once protection was turned on, the page waits and reads; it never turns it on again by itself.
+vi.mock('../api',()=>({getReviewedBatchStatus:vi.fn(async()=>({local_root_active:true})),consoleCall:vi.fn(async()=>({})),refusalData:()=>null}));
+vi.mock('./useSetupStatus',()=>({readSetupStatus:vi.fn(async()=>({protection:{ready:false,status:'watchdog_unverified',chain:'base'}}))}));
+vi.mock('./setupIntegration',()=>({exactExecution:()=>true}));
+vi.mock('./setupReads',()=>({readSafeFunding:async()=>({balances:[]}),readProtection:async()=>({}),guardianPlanMatches:()=>true,setupReady:()=>false,initialPrompts:[],bridgePrompt:()=>null}));
+vi.mock('./SetupReview',()=>({SetupReview:()=>null}));
+vi.mock('./RecoveryBackup',()=>({RecoveryBackup:()=>null}));
+const {SetupFunding,GuardianPlanView,PROTECTION_RECHECK_MS,resetFinishingWaits}=await import('./SetupFunding');
+let view:ReactTestRenderer|undefined;
+const store=new Map<string,string>();
+beforeEach(()=>{store.clear();vi.useFakeTimers({toFake:['setTimeout','clearTimeout','setInterval','clearInterval','Date']});
+ vi.stubGlobal('sessionStorage',{getItem:(k:string)=>store.get(k)??null,setItem:(k:string,v:string)=>{store.set(k,v);},removeItem:(k:string)=>{store.delete(k);}});});
+afterEach(async()=>{await act(async()=>view?.unmount());view=undefined;resetFinishingWaits();vi.unstubAllGlobals();vi.useRealTimers();});
+const scope={safe:'base-safe',chain:'base',chainId:8453,address:'0x'+'1'.repeat(40)};
+const key=`${scope.safe}:${scope.chainId}:${scope.address}`;
+const base={scope,revision:'r1',available:true,lastEnable:'none',route:'already_funded',already_approved_by:'nothing_to_send',sourceAddress:'0x'+'2'.repeat(40),guardianAddress:'0x'+'3'.repeat(40),nativeSymbol:'ETH',amountBaseUnits:'0',operatorBalanceBaseUnits:'5000',operatorReserveBaseUnits:'100',estimatedFeeBaseUnits:'10',reason:'ready'} as unknown as GuardianFundingPlan;
+const step=async(ms:number)=>{await act(async()=>{await vi.advanceTimersByTimeAsync(ms);for(let j=0;j<8;j++)await Promise.resolve();});};
+const text=()=>JSON.stringify(view!.toJSON());
+const mount=async(protection:unknown)=>{
+ await act(async()=>{view=create(<SetupFunding context={{chain:'base',chainId:8453,destination:scope}} identity={{safe:scope.safe,expected_safe:scope.address,expected_chain_id:8453,safe_tx_hash:'0x'+'4'.repeat(64)}} live={{recheck:vi.fn()} as unknown as LiveSetupContext} protection={protection as never} token="" onIdentity={()=>{}} navigate={()=>{}} onAddChain={()=>{}}/>);});
+ await step(10);
+};
+
+it('an Enable answered slowly while the watchdog hasn’t reported is sent once, though the plan revision keeps moving',async()=>{
+ let reads=0,sent=false;
+ // Once the request is answered, every read is a new revision, as Orbit gave while the watchdog hadn't reported.
+ const plan=vi.fn(async()=>(sent?{...base,revision:`r${++reads+1}`,lastEnable:'confirmed',lastEnableRevision:'r1'}:base) as GuardianFundingPlan);
+ const enable=vi.fn(()=>new Promise<void>(done=>{setTimeout(()=>{sent=true;done();},30_000);}));
+ await mount({plan,enable});
+ expect(enable).toHaveBeenCalledTimes(1);
+ for(let t=0;t<180_000;t+=PROTECTION_RECHECK_MS)await step(PROTECTION_RECHECK_MS);
+ expect(enable).toHaveBeenCalledTimes(1);
+ expect(text()).toContain('Finishing your setup.');
+});
+
+it('a new mount with this page’s saved request keeps Finishing while the watchdog hasn’t reported',async()=>{
+ store.set(`orbit:setup-enable:${key}`,JSON.stringify({revision:'r0'}));
+ const enable=vi.fn(async()=>{});
+ await mount({plan:vi.fn(async()=>base),enable});
+ for(let i=0;i<5;i++)await step(PROTECTION_RECHECK_MS);
+ expect(text()).toContain('Finishing your setup.');
+ expect(text()).not.toContain('hasn’t reported yet');
+ expect(enable).not.toHaveBeenCalled();
+});
+
+it('Check again on the “hasn’t reported yet” card is a read: a request still in flight doesn’t disable it',()=>{
+ view=create(<GuardianPlanView plan={{...base,lastEnable:'confirmed'} as GuardianFundingPlan} busy pending={false} protectionStatus="watchdog_unverified" onEnable={()=>{}} onCheck={()=>{}}/>);
+ const check=view.root.findAllByType('button').find(b=>b.children.join('')==='Check again');
+ expect(check).toBeDefined();
+ expect(check!.props.disabled).toBeFalsy();
+});
