@@ -54,3 +54,19 @@ it('Check again on the “hasn’t reported yet” card is a read: a request sti
  expect(check).toBeDefined();
  expect(check!.props.disabled).toBeFalsy();
 });
+
+it('a second network added in the same page session turns protection on by itself, once',async()=>{
+ const second={safe:'eth-safe',chain:'ethereum',chainId:1,address:'0x'+'5'.repeat(40)};
+ let current:typeof scope=scope;
+ // Both plans read the same revision, so only the scope tells the two requests apart.
+ const plan=vi.fn(async()=>({...base,scope:current}) as GuardianFundingPlan);
+ const enable=vi.fn(async()=>{});
+ await mount({plan,enable});
+ expect(enable).toHaveBeenCalledTimes(1);
+ current=second;
+ await act(async()=>{view!.update(<SetupFunding context={{chain:'ethereum',chainId:1,destination:second}} identity={{safe:second.safe,expected_safe:second.address,expected_chain_id:1,safe_tx_hash:'0x'+'4'.repeat(64)}} live={{recheck:vi.fn()} as unknown as LiveSetupContext} protection={{plan,enable} as never} token="" onIdentity={()=>{}} navigate={()=>{}} onAddChain={()=>{}}/>);});
+ await step(10);
+ for(let i=0;i<10;i++)await step(PROTECTION_RECHECK_MS);
+ expect(enable).toHaveBeenCalledTimes(2);
+ expect(enable.mock.calls[1]).not.toEqual(enable.mock.calls[0]);
+});

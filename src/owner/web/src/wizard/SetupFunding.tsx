@@ -486,6 +486,9 @@ function useProtectionAuto({plan,key,protectionStatus,pending,busy,loading,error
  const autoRoute=!!plan&&plan.available&&(plan.already_approved_by==='setup_permission'||plan.already_approved_by==='nothing_to_send')
   &&(plan.route==='safe_permission'||plan.route==='already_funded');
  const autoSent=useRef<string|null>(null);
+ // One request per wallet and network: a second network added in the same page session starts afresh and turns on by itself.
+ const autoKey=useRef(key);
+ if(autoKey.current!==key){autoKey.current=key;autoSent.current=null;}
  const sentByUs=!!plan&&autoSent.current!==null;
  const priorRequest=!!plan&&(plan.lastEnable==='pending'||plan.lastEnable==='unknown'||plan.lastEnable==='refused');
  // Gas that arrived through the spending plan (already_funded + nothing_to_send) sends nothing and
@@ -504,7 +507,7 @@ function useProtectionAuto({plan,key,protectionStatus,pending,busy,loading,error
   // revision moves on every read while it waits, and each new revision would otherwise send another request.
   if(plan.lastEnable==='confirmed'||(autoSent.current!==null&&protectionStatus==='watchdog_unverified'))return;
   autoSent.current=plan.revision;void enable();
- },[plan?.revision,plan?.lastEnable,autoEligible,pending,busy,loading,protectionStatus]); // eslint-disable-line react-hooks/exhaustive-deps
+ },[key,plan?.revision,plan?.lastEnable,autoEligible,pending,busy,loading,protectionStatus]); // eslint-disable-line react-hooks/exhaustive-deps
  // The approved spending plan pays the guardian. The page runs the plan, then
  // reads again: a funded guardian reads "nothing_to_send" and the guard above turns protection on. Enable is never sent
  // while the plan still pays. Orbit answers 200 even when nothing was paid, so the guardian line is
