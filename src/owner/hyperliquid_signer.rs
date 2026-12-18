@@ -71,10 +71,9 @@ pub const REMOVAL_SUPERSEDED: &str = "The removal prepared earlier can't be used
 /// The owner declined Orbit's signer, the permissions no longer carry it, and Hyperliquid still
 /// lists it.
 pub const DECLINED_STILL_LISTED: &str = "You chose Hyperliquid without Orbit's signer, but Hyperliquid still lists it on your Hyperliquid account. Orbit has stopped using it. One approval removes it there.";
-/// PROPOSED WORDS (product decides): the owner chose "without Orbit's signer" while Orbit's key
-/// was already registered on their Hyperliquid account. Orbit keeps using it; one approval
-/// removes it.
-pub const DECLINED_STILL_REGISTERED: &str = "You chose Hyperliquid without Orbit's signer, but Orbit's signer was already registered on your Hyperliquid account, so Orbit keeps using it for the stop-loss and take-profit orders it sets. One approval removes it there.";
+/// The owner chose "without Orbit's signer" while Orbit's key was already registered on their
+/// Hyperliquid account. Orbit keeps using it; one approval removes it.
+pub const DECLINED_STILL_REGISTERED: &str = "You chose Hyperliquid without Orbit's signer. Orbit's signer was already registered on your Hyperliquid account, so it stays there and Orbit keeps using it for stop-loss and take-profit orders. One approval removes it.";
 /// A decline while a sent step isn't listed yet.
 pub const STILL_BEING_ADDED: &str = "Orbit's signer is still being added at Hyperliquid, so this change can't be prepared yet. Try again in a minute.";
 /// The owner chose the package without Orbit's signer.
