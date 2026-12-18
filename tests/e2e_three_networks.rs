@@ -1435,7 +1435,9 @@ mod beta {
                 "markPx": px, "midPx": px, "impactPxs": [px, px], "dayBaseVlm": "10.0"}),
             );
         }
-        serde_json::json!([{"universe": universe}, ctxs])
+        // As Hyperliquid's `meta` answers: the dex's margin token is named by its spot index
+        // (0 is USDC). Orbit refuses a market list without it.
+        serde_json::json!([{"universe": universe, "collateralToken": 0}, ctxs])
     }
 
     #[tokio::test(flavor = "multi_thread")]
