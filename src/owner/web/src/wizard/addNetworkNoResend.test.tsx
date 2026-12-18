@@ -97,3 +97,16 @@ it('a stopped watchdog whose restart doesn’t show yet is not sent again, thoug
  for(let t=0;t<180_000;t+=PROTECTION_RECHECK_MS)await step(PROTECTION_RECHECK_MS);
  expect(enable).toHaveBeenCalledTimes(1);
 });
+
+it('after a confirmed enable, nothing is sent by itself unless the watchdog stopped',async()=>{
+ const {readSetupStatus}=await import('./useSetupStatus');
+ for(const status of ['healthy','needs_funding','unknown']){
+  vi.mocked(readSetupStatus).mockImplementation(async()=>({protection:{ready:false,status,chain:'base'}}) as never);
+  const plan=vi.fn(async()=>({...base,revision:'r1',lastEnable:'confirmed',lastEnableRevision:'r0'}) as GuardianFundingPlan);
+  const enable=vi.fn(async()=>{});
+  await mount({plan,enable});
+  for(let i=0;i<5;i++)await step(PROTECTION_RECHECK_MS);
+  expect(enable,status).not.toHaveBeenCalled();
+  await act(async()=>view?.unmount());view=undefined;resetFinishingWaits();
+ }
+});
