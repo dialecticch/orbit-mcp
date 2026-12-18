@@ -67,3 +67,24 @@ it.each([
  expect(labels.includes('Copy guardian keystore')).toBe(guardian);
  expect(labels.includes('Copy guardian passphrase')).toBe(guardian);
 });
+// The reconnect after the wallet is created can put the screen back while a download is still being prepared.
+it('comes back ready to confirm when it is put back during a download',async()=>{
+ let finish:(value:Response)=>void=()=>{};
+ const bundle={format:'makinax-recovery-v1',keys:[{role:'operator',address:'0x'+'1'.repeat(40),keystore:{a:1},passphrase:'p'}]};
+ const download={ok:true,status:200,headers:{get:()=>'id1'},text:async()=>JSON.stringify(bundle)} as unknown as Response;
+ const request=vi.fn((url:string)=>url==='/api/recovery/download'?new Promise<Response>(resolve=>{finish=resolve;}):url==='/api/recovery/acknowledge'?Promise.resolve(response({saved_by_user:true})):Promise.resolve(response({can_acknowledge:true,saved_by_user:false,delivery_revision:null})));
+ vi.stubGlobal('fetch',request);
+ vi.stubGlobal('document',{createElement:()=>({click(){},remove(){}}),body:{appendChild(){}}});
+ vi.stubGlobal('URL',Object.assign(function(){} as unknown as typeof URL,{createObjectURL:()=>'blob:x',revokeObjectURL(){}}));
+ const saved=vi.fn();
+ await act(async()=>{view=create(<RecoveryBackup onSaved={saved}/>);});
+ const start=view!.root.findAllByType('button').find(button=>button.children.includes('Download backup'))!;
+ await act(async()=>{void start.props.onClick();});
+ await act(async()=>{view!.unmount();view=create(<RecoveryBackup onSaved={saved}/>);});
+ await act(async()=>{finish(download);for(let i=0;i<10;i++)await Promise.resolve();});
+ expect(acknowledgement()).toBeDefined();
+ await act(async()=>acknowledgement()!.props.onClick());
+ const sent=request.mock.calls.find(([url])=>url==='/api/recovery/acknowledge')!;
+ expect(JSON.parse((sent as unknown as [string,{body:string}])[1].body)).toMatchObject({download_id:'id1'});
+ expect(saved).toHaveBeenCalledOnce();
+});
