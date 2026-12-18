@@ -707,7 +707,7 @@ pub fn stop_cause(
 pub const NOT_REGISTERED_SENTENCE: &str = "Orbit's Hyperliquid signer is no longer registered for this Safe at Hyperliquid, so Orbit can't act there. Nothing was sent.";
 
 /// What to do about it.
-pub const REGISTER_AGAIN_NEXT: &str = "prepare_hyperliquid_signer registers Orbit's wallet again in one owner-approved Safe transaction; after that, set_hyperliquid_agent_stopped with stopped false, signed by the owner, lets it act.";
+pub const REGISTER_AGAIN_NEXT: &str = "prepare_hyperliquid_signer registers Orbit's wallet again in one owner-approved Safe transaction. If Orbit stopped because its key was removed, that re-add lifts the stop by itself once executed, with no further signature, provided it comes soon after the removal and no orders alert is open. If get_hyperliquid_signer_status still shows Orbit stopped after that, set_hyperliquid_agent_stopped with stopped false, signed by the owner, lets it act.";
 
 pub const SIGNER_STOPPED_SUMMARY: &str = "Orbit has stopped using its Hyperliquid key here, so it makes no changes until you let it act again with your wallet.";
 pub const OPERATOR_READY_SUMMARY: &str =
