@@ -458,6 +458,16 @@ impl LocalStop {
         self.engage_with(STOPPED)
     }
 
+    /// When the stop was last engaged (its file's modification time), in unix seconds.
+    pub fn since_unix(&self) -> Option<i64> {
+        let modified = std::fs::metadata(&self.path).ok()?.modified().ok()?;
+        let secs = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        i64::try_from(secs).ok()
+    }
+
     /// The stop an executed removal of Orbit's key engages. The file names that removal, so a
     /// later re-add of Orbit's key can tell this stop apart from any other (issue 199). Every
     /// other stop, and any later engage, writes the plain cause and is never lifted that way.
@@ -707,9 +717,11 @@ pub fn stop_cause(
 pub const NOT_REGISTERED_SENTENCE: &str = "Orbit's Hyperliquid signer is no longer registered for this Safe at Hyperliquid, so Orbit can't act there. Nothing was sent.";
 
 /// What to do about it.
-pub const REGISTER_AGAIN_NEXT: &str = "prepare_hyperliquid_signer registers Orbit's wallet again in one owner-approved Safe transaction; after that, set_hyperliquid_agent_stopped with stopped false, signed by the owner, lets it act.";
+pub const REGISTER_AGAIN_NEXT: &str = "prepare_hyperliquid_signer registers Orbit's wallet again in one owner-approved Safe transaction. If Orbit stopped because its key was removed, that re-add lifts the stop by itself once executed, with no further signature, provided it comes soon after the removal and no orders alert is open. If get_hyperliquid_signer_status still shows Orbit stopped after that, set_hyperliquid_agent_stopped with stopped false, signed by the owner, lets it act.";
 
-pub const SIGNER_STOPPED_SUMMARY: &str = "Orbit has stopped using its Hyperliquid key here, so it makes no changes until you let it act again with your wallet.";
+pub const SIGNER_STOPPED_SUMMARY: &str = "Orbit has stopped using its Hyperliquid key for this wallet. Until you let it use the key again with your wallet, it won't change leverage or margin, and won't place or cancel stop-loss and take-profit orders. Orders your agent sends through your wallet are not held back; your limits still apply to them, but a position opened now has no stop-loss from Orbit until then.";
+/// [`SIGNER_STOPPED_SUMMARY`] after its first sentence: for a place whose title already says it.
+pub const SIGNER_STOPPED_DETAIL: &str = "Until you let it use the key again with your wallet, it won't change leverage or margin, and won't place or cancel stop-loss and take-profit orders. Orders your agent sends through your wallet are not held back; your limits still apply to them, but a position opened now has no stop-loss from Orbit until then.";
 pub const OPERATOR_READY_SUMMARY: &str =
     "Orbit can apply Hyperliquid account changes for you; nothing more to register.";
 

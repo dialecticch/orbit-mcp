@@ -2,7 +2,7 @@
 // setup status (a permissions update to approve, setup to finish). Reviews are approved or rejected here, in plain
 // words; the record is behind "details".
 import {useState} from 'react';
-import {decideReview,resetLossLimit,type NeedItem} from '../api';
+import {decideReview,resetLossLimit,hyperliquidNoticeSeen,hyperliquidResume,hyperliquidSelfTrading,type NeedItem} from '../api';
 import {chainName} from './ChainIcon';
 import {ReadableDetails} from './ReadableDetails';
 import {reviewTiming} from './timelineModel';
@@ -43,6 +43,40 @@ export function ResetAction({safe,onDone,...look}:{safe:string;onDone:()=>void}&
  return <><button type="button" className={cls(look,true)} disabled={busy} onClick={()=>{setBusy(true);setError(null);Promise.resolve().then(()=>resetLossLimit(safe)).then(onDone,e=>setError(refusalLine(e,RESET_FAILED))).finally(()=>setBusy(false));}}>{busy?'Restarting…':'Restart now'}</button>{error&&<Fail look={look} text={error}/>}</>;
 }
 
+/** Orbit's Hyperliquid key on the first screen (owner, 18 Dec): the alert and the notice carry the same answers as the
+ *  wallet's Hyperliquid settings, with the same calls and the same wallet confirmation, so nobody has to find them there.
+ *  A stopped key without an alert keeps only its Open button: one click can't tell which kind of stop it is. */
+export const HL_ORDERS='hyperliquid-orders:',HL_NOTICE='hyperliquid-notice:',HL_STOPPED='hyperliquid-stopped:';
+export const HL_SELF_TRADING_LINE='Choose this if you trade this account yourself. Orbit then keeps using its key and shows such orders as a notice instead of stopping.';
+export const HL_WRONG_KEY='That confirmation didn’t come from one of this wallet’s approval keys. Nothing changed. Switch to an approval key in your wallet app, then try again.';
+export const HL_FAILED='Nothing changed. Orbit couldn’t do that just now. Try again.';
+/** A cancelled wallet confirmation shows nothing new; a signature from another wallet says so; anything else the fixed line. */
+export function hyperliquidRefusal(e:unknown):string|null {
+ const code=(e as {body?:{code?:unknown}}|null)?.body?.code;
+ if(code==='owner_signature_required')return null;
+ return code==='owner_signature_invalid'?HL_WRONG_KEY:HL_FAILED;
+}
+export function hyperliquidKind(item:NeedItem):'orders'|'notice'|'stopped'|null {
+ return item.id.startsWith(HL_ORDERS)?'orders':item.id.startsWith(HL_NOTICE)?'notice':item.id.startsWith(HL_STOPPED)?'stopped':null;
+}
+export function HyperliquidActions({item,onDone,...look}:{item:NeedItem;onDone:()=>void}&Look) {
+ const [busy,setBusy]=useState<string|null>(null),[said,setSaid]=useState<string|null>(null),[error,setError]=useState<string|null>(null);
+ const kind=hyperliquidKind(item),safe=item.open_safe;
+ if(!safe||(kind!=='orders'&&kind!=='notice'))return null;
+ const run=(which:string,call:()=>Promise<{sentence:string}>)=>{setBusy(which);setError(null);Promise.resolve().then(call).then(r=>{setSaid(r.sentence);onDone();},e=>setError(hyperliquidRefusal(e))).finally(()=>setBusy(null));};
+ return <><div className={look.v15?'v-need-actions':'op-need-actions'} data-hl-actions={kind}>
+  {kind==='orders'&&<>
+   <button type="button" className={cls(look,true)} disabled={!!busy} onClick={()=>run('placed',()=>hyperliquidResume(safe))}>I placed these</button>
+   <Sep look={look}/>
+   <button type="button" className={cls(look)} disabled={!!busy} onClick={()=>run('self',()=>hyperliquidSelfTrading(safe,true))}>I also trade this account myself</button>
+  </>}
+  {kind==='notice'&&<button type="button" className={cls(look,true)} disabled={!!busy} onClick={()=>run('seen',()=>hyperliquidNoticeSeen(safe))}>Got it</button>}
+ </div>
+ {kind==='orders'&&!said&&<p className={look.v15?'v-need-note':'op-need-detail'}>{HL_SELF_TRADING_LINE}</p>}
+ {said&&<p role="status" className={look.v15?'v-need-note':'op-need-detail'}>{said}</p>}
+ {error&&<Fail look={look} text={error}/>}</>;
+}
+
 /** A change for the owner's Safe app: the file to import, and the app itself. */
 export function BatchActions({batch,...look}:{batch:NonNullable<NeedItem['batch']>}&Look) {
  const download=()=>{const url=URL.createObjectURL(new Blob([JSON.stringify(batch.tx_builder_json,null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download=batch.file_name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
@@ -78,6 +112,7 @@ function ServerNeed({item,onOpenProposal,onOpenPage,onChanged}:{item:NeedItem;on
    {item.batch&&<BatchActions batch={item.batch}/>}
    {item.kind==='signature'&&item.proposal_id&&<button type="button" className="op-link" onClick={()=>onOpenProposal(item.proposal_id!)}>Review and sign</button>}
    {item.kind==='notice'&&item.reset_safe&&<ResetAction safe={item.reset_safe} onDone={onChanged}/>}
+   <HyperliquidActions item={item} onDone={onChanged}/>
    {openTarget(item)&&<button type="button" className="op-link" onClick={()=>onOpenPage({kind:'open',to:openTarget(item)!,safe:item.open_safe??null})}>{OPEN_LABELS[openTarget(item)!]}</button>}
   </div>
  </li>;

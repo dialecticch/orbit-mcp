@@ -617,7 +617,7 @@ async fn a_setting_answered_on_one_side_only_is_could_not_confirm() {
     let Err(FactsRefusal::Refused(why)) = check(configured, vec![honest()]).await else {
         panic!("a one-sided answer must refuse");
     };
-    assert!(why.contains("did not answer"), "{why}");
+    assert!(why.contains("did not give a usable answer"), "{why}");
     assert!(!why.contains("changed"), "{why}");
 }
 
