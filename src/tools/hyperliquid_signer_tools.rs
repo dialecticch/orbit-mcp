@@ -483,6 +483,26 @@ pub(crate) fn declined_still_listed(
     declined && operator_listed && !live_step
 }
 
+/// Whether one of Orbit's wallets Hyperliquid lists now was first seen at or after the owner's
+/// "without Orbit's signer" choice was saved. Only such a key stops Orbit's use of its signer: a
+/// key that was already registered when the owner declined keeps working, with the status naming
+/// the removal. Anything Orbit can't place before the decline counts as after (fail closed): a
+/// decline without its time, a wallet with no first-seen record.
+pub(crate) fn listed_since_decline(
+    seen: &route::Seen,
+    listed_orbit: &[Address],
+    declined_at_ms: Option<u64>,
+) -> bool {
+    let Some(at) = declined_at_ms else {
+        return true;
+    };
+    listed_orbit.iter().any(|a| {
+        seen.agents
+            .get(a)
+            .is_none_or(|s| s.first_seen_ms == 0 || s.first_seen_ms >= at)
+    })
+}
+
 /// Was an execution recorded for this removal (at or after it was prepared)?
 pub(super) fn removal_seen_executed(
     state: &std::path::Path,
@@ -1156,11 +1176,13 @@ impl Service {
         // Declined, dropped from the permissions, still listed.
         let declined_still_listed =
             declined_still_listed(declined, operator_listed, self.live_signer_step(safe));
-        // An executed removal, or a declined signer still listed, stops
-        // Orbit's use of its signer, whether or not a write path has
-        // recorded the stop yet.
+        // An executed removal, or a declined signer first listed after the decline, stops
+        // Orbit's use of its signer, whether or not a write path has recorded the stop yet. A key
+        // that was already registered when the owner declined only gets the removal offer.
+        let declined_new_key = declined_still_listed
+            && self.declined_key_listed_since(safe, cfg.safe, operator.into_iter().collect());
         let stopped = removal_executed
-            || declined_still_listed
+            || declined_new_key
             || crate::hl_agent::LocalStop::for_safe(&state_dir, cfg.safe).engaged();
         // How long Orbit's key still works, and a replacement under way. Said only from a list that
         // was read.
@@ -1305,7 +1327,12 @@ impl Service {
             .to_owned();
         }
         if declined_still_listed && body["removal"].is_null() {
-            summary = route::DECLINED_STILL_LISTED.to_owned();
+            summary = if declined_new_key {
+                route::DECLINED_STILL_LISTED
+            } else {
+                route::DECLINED_STILL_REGISTERED
+            }
+            .to_owned();
             body["next"] = json!("prepare_hyperliquid_signer_removal");
         } else if removal.is_none()
             && (state == "not_registered"
@@ -1574,12 +1601,20 @@ impl Service {
         // Safety net: the owner declined Orbit's signer, the permissions no longer carry the
         // step, and Hyperliquid lists one of Orbit's wallets anyway. Orbit stops using it; the
         // status offers the removal.
+        // Only a key first listed after the decline: one that was already registered when the
+        // owner declined keeps working, and the status offers its removal.
         if self.signer_declined(cfg)
             && !self.live_signer_step(machine)
             && let Ok((agents, _)) = crate::reads::hypercore::extra_agents(cfg.safe).await
-            && agents.iter().any(|a| orbit.contains(&a.address))
         {
-            let _ = crate::hl_agent::LocalStop::for_safe(&state_dir, cfg.safe).engage();
+            let listed: Vec<Address> = agents
+                .iter()
+                .map(|a| a.address)
+                .filter(|a| orbit.contains(a))
+                .collect();
+            if !listed.is_empty() && self.declined_key_listed_since(machine, cfg.safe, listed) {
+                let _ = crate::hl_agent::LocalStop::for_safe(&state_dir, cfg.safe).engage();
+            }
         }
         // A step naming a key Hyperliquid already lists has nothing left to do.
         // Any of the Safe's keys: the step names the one that worked when it was composed, also
@@ -1980,18 +2015,38 @@ impl Service {
         &self,
         machine: &str,
         cfg: &crate::settings::MachineConfig,
-        operator_listed: bool,
+        listed_operator: Option<Address>,
     ) -> bool {
         crate::hl_agent::LocalStop::for_safe(&self.settings().state_dir(), cfg.safe).engaged()
             || self
                 .signer_removal_state(machine, cfg)
                 .await
                 .is_some_and(|(s, _)| s == "executed")
-            || declined_still_listed(
+            || (declined_still_listed(
                 self.signer_declined(cfg),
-                operator_listed,
+                listed_operator.is_some(),
                 self.live_signer_step(machine),
-            )
+            ) && self.declined_key_listed_since(
+                machine,
+                cfg.safe,
+                listed_operator.into_iter().collect(),
+            ))
+    }
+
+    /// [`listed_since_decline`] on this Safe's records: what Orbit first saw when, and when the
+    /// owner's decline was saved.
+    pub(crate) fn declined_key_listed_since(
+        &self,
+        machine: &str,
+        safe: Address,
+        listed: Vec<Address>,
+    ) -> bool {
+        let state = self.settings().state_dir();
+        let declined_at_ms = crate::perp_markets::load(&state, safe)
+            .ok()
+            .flatten()
+            .and_then(|d| d.first_declined_at_ms.or(d.declined_at_ms));
+        listed_since_decline(&route::load_seen(&state, machine), &listed, declined_at_ms)
     }
 
     /// A perps edit that declines Orbit's signer while the live root carries the step is a
@@ -3097,3 +3152,7 @@ mod acceptance_gap_a {
         assert_eq!(summary, crate::hl_agent::SIGNER_EXPIRED_SUMMARY);
     }
 }
+
+#[cfg(test)]
+#[path = "declined_signer_tests.rs"]
+mod declined_signer_tests;

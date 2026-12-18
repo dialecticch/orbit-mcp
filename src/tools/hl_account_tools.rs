@@ -735,9 +735,9 @@ impl Service {
                     .hl_identity(cfg, Some(&registered.agents))
                     .map(|i| i.address);
                 // The same stop rule the signer status uses (reads only).
-                let operator_listed =
-                    operator.is_some_and(|op| registered.agents.iter().any(|a| a.address == op));
-                let stopped = self.signer_use_stopped(safe, cfg, operator_listed).await;
+                let listed_operator =
+                    operator.filter(|op| registered.agents.iter().any(|a| a.address == *op));
+                let stopped = self.signer_use_stopped(safe, cfg, listed_operator).await;
                 let view = crate::hl_agent::signer_view(
                     &registered.agents,
                     &registered.owners,

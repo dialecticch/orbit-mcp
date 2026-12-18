@@ -749,6 +749,12 @@ pub struct Draft {
     /// already signed) never clears the choice, even when executed later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declined_at_ms: Option<u64>,
+    /// When "without Orbit's signer" was first saved, kept across later saves while the choice
+    /// stands. Not part of the revision. Only the safety net that stops a key Hyperliquid lists
+    /// after the decline reads it, so saving the choice again never moves that line past a key
+    /// that appeared in between. Absent (an older draft): `declined_at_ms` stands in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_declined_at_ms: Option<u64>,
     /// The agent skipped the list after the owner chose "without Orbit's signer": the choice
     /// stays. Only the owner's own skip (the page's Cancel changes) behaves as before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -864,6 +870,16 @@ pub fn save_at_root(
         markets.push(snapshot.resolve(r)?);
     }
     markets.sort_by_key(|m| m.market.asset_id);
+    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    // A decline saved again keeps the time it was first saved.
+    let first_declined_at_ms = without_signer.then(|| {
+        load(state, safe)
+            .ok()
+            .flatten()
+            .filter(|p| p.without_signer)
+            .and_then(|p| p.first_declined_at_ms.or(p.declined_at_ms))
+            .map_or(now_ms, |earlier| earlier.min(now_ms))
+    });
     let mut d = Draft {
         chain_id: 999,
         safe,
@@ -878,7 +894,8 @@ pub fn save_at_root(
         // Every save starts the decline afresh; the caller stamps the Safe's nonce
         // (`stamp_decline`).
         declined_at_nonce: None,
-        declined_at_ms: without_signer.then(|| chrono::Utc::now().timestamp_millis().max(0) as u64),
+        declined_at_ms: without_signer.then_some(now_ms),
+        first_declined_at_ms,
         decline_kept: false,
         skipped_by_agent: false,
     };
@@ -1244,6 +1261,7 @@ pub fn skip(state: &Path, safe: Address, package_hash: String, by_owner: bool) -
         without_signer: false,
         declined_at_nonce: None,
         declined_at_ms: None,
+        first_declined_at_ms: None,
         decline_kept: false,
         skipped_by_agent: false,
     });
@@ -1811,6 +1829,7 @@ mod tests {
             without_signer: false,
             declined_at_nonce: None,
             declined_at_ms: None,
+            first_declined_at_ms: None,
             decline_kept: false,
             skipped_by_agent: false,
         };
@@ -1867,6 +1886,7 @@ mod tests {
             without_signer: true,
             declined_at_nonce: Some(at_ms),
             declined_at_ms: Some(1_000),
+            first_declined_at_ms: None,
             decline_kept: false,
             skipped_by_agent: false,
         };
