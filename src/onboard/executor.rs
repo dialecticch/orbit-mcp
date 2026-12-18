@@ -841,23 +841,47 @@ async fn await_broadcast<E: std::fmt::Display>(
     // configured endpoint (or the same one a moment later) can answer it. A receipt found
     // this way only replaces the wait: the deployment is still recorded only by the same
     // `chain_says` read on the run's reader that a first-time receipt leads to.
+    match tokio::time::timeout(
+        RECEIPT_REREAD_BUDGET,
+        reread_receipt(&same, hash, receipt_rpcs),
+    )
+    .await
+    {
+        Ok(Some(found)) => found,
+        _ => Broadcast::Unconfirmed { hash, detail },
+    }
+}
+
+/// Reads the run's own receipt again: the same endpoint first, then every configured one,
+/// for a few rounds. Each read is bounded, because an endpoint that accepts the connection
+/// and never answers must not hold the setup run. Errors are dropped, never surfaced: a
+/// configured URL can carry a key.
+async fn reread_receipt(
+    same: &alloy::providers::RootProvider,
+    hash: alloy::primitives::TxHash,
+    receipt_rpcs: &[String],
+) -> Option<Broadcast> {
     for round in 0..RECEIPT_REREAD_ROUNDS {
         if round > 0 {
             tokio::time::sleep(RECEIPT_REREAD_GAP).await;
         }
-        if let Ok(Some(r)) = same.get_transaction_receipt(hash).await {
-            return receipt_outcome(&r);
+        if let Ok(Ok(Some(r))) =
+            tokio::time::timeout(RECEIPT_REREAD_READ, same.get_transaction_receipt(hash)).await
+        {
+            return Some(receipt_outcome(&r));
         }
         for url in receipt_rpcs {
             let Ok(parsed) = url.parse() else { continue };
             let other = alloy::providers::ProviderBuilder::new()
                 .connect_client(crate::chain::pacing::client(parsed));
-            if let Ok(Some(r)) = other.get_transaction_receipt(hash).await {
-                return receipt_outcome(&r);
+            if let Ok(Ok(Some(r))) =
+                tokio::time::timeout(RECEIPT_REREAD_READ, other.get_transaction_receipt(hash)).await
+            {
+                return Some(receipt_outcome(&r));
             }
         }
     }
-    Broadcast::Unconfirmed { hash, detail }
+    None
 }
 
 /// How many times a failed or refused receipt wait is read again, across the same endpoint
@@ -865,6 +889,10 @@ async fn await_broadcast<E: std::fmt::Display>(
 const RECEIPT_REREAD_ROUNDS: usize = 3;
 /// The pause between those rounds.
 const RECEIPT_REREAD_GAP: std::time::Duration = std::time::Duration::from_secs(3);
+/// The longest one re-read may take.
+const RECEIPT_REREAD_READ: std::time::Duration = std::time::Duration::from_secs(4);
+/// The longest all re-reads together may add before the send is reported as unknown.
+const RECEIPT_REREAD_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
 
 fn receipt_outcome(receipt: &alloy::rpc::types::TransactionReceipt) -> Broadcast {
     if receipt.status() {
@@ -1692,6 +1720,42 @@ mod tests {
         assert!(
             matches!(outcome, Broadcast::Confirmed { .. }),
             "a receipt another configured endpoint has must be read there: {outcome:?}"
+        );
+    }
+
+    /// #241 (Security F1): an endpoint that accepts the connection and never answers
+    /// must not hold the setup run; the re-reads give up within their budget.
+    #[tokio::test(start_paused = true)]
+    async fn receipt_re_reads_end_when_an_endpoint_never_answers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent = format!("http://{}", listener.local_addr().unwrap());
+        crate::chain::pacing::forget(&silent);
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let same = alloy::providers::RootProvider::new(crate::chain::pacing::client(
+            silent.parse().unwrap(),
+        ));
+        let started = tokio::time::Instant::now();
+        let found = reread_receipt(
+            &same,
+            alloy::primitives::TxHash::repeat_byte(0x24),
+            &[silent.clone(), silent],
+        )
+        .await;
+        assert!(
+            found.is_none(),
+            "nothing answered, so nothing was found: {found:?}"
+        );
+        let rounds = RECEIPT_REREAD_ROUNDS as u32;
+        let bound = RECEIPT_REREAD_READ * 3 * rounds + RECEIPT_REREAD_GAP * (rounds - 1);
+        assert!(
+            started.elapsed() <= bound,
+            "each re-read must be bounded: took {:?}, bound {bound:?}",
+            started.elapsed()
         );
     }
 

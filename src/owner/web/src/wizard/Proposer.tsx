@@ -67,7 +67,7 @@ export function Proposer({ stage, safe, operator, readyToContinue=false, owners=
       {busy && <p className="wz-small">Safe’s service allows more requests with a free API key. Get one at <SafeKeyLink/>, then add it here.</p>}
       {actions}
     </> : (needsOwner || unknown) && verdict === "unknown" ? <>
-      <p className="wz-lede" role="status">Orbit couldn’t check who controls your wallet yet. Check again to read it now.</p>
+      <p className="wz-lede" role="status">Orbit couldn’t confirm this yet. Check again in a moment.</p>
       {onRecheck && <button className="wz-primary" onClick={onRecheck}>Check again</button>}
     </> : needsOwner ? <>
       <p className="wz-lede">Approve Orbit’s proposal key once with your approval key. After that, changes wait in the queue of your wallet, a Safe smart wallet that you control.<br />The key can only suggest changes; you still approve them. It can never sign, approve or execute anything. If the queue can’t be used, you get the file instead.</p>

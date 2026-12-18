@@ -61,7 +61,7 @@ it("shows no owner action when the owners could not be read", () => {
     expect(html).not.toContain("Check proposer status");
     expect(html).not.toContain("<button");
     const withRecheck = renderToStaticMarkup(<Proposer stage={unknown} safe={safe} operator={operator} owners={owners} onRecheck={() => {}}/>);
-    expect(withRecheck).toContain("Check again to read it now");
+    expect(withRecheck).toContain("Orbit couldn’t confirm this yet. Check again in a moment.");
     expect(withRecheck.match(/<button[^>]*>([^<]*)<\/button>/g)?.map(b => b.replace(/<[^>]+>/g, ""))).toEqual(["Check again"]);
   }
 });
