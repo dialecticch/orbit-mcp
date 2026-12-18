@@ -4481,7 +4481,7 @@ async fn onboarding_rail(
             });
         }
     };
-    let identity = match crate::onboard::setup_scope::validate(
+    let identity = match crate::onboard::setup_scope::validate_for_read(
         &service.pipeline().settings,
         chain,
         scope.as_ref(),
@@ -4549,9 +4549,13 @@ async fn onboarding_rail(
         let _ = module_live;
         crate::onboard::first_swap::none_because_this_build_cannot_probe()
     };
-    if crate::onboard::setup_scope::validate(&service.pipeline().settings, chain, scope.as_ref())
-        .as_ref()
-        .ok()
+    if crate::onboard::setup_scope::validate_for_read(
+        &service.pipeline().settings,
+        chain,
+        scope.as_ref(),
+    )
+    .as_ref()
+    .ok()
         != Some(&identity)
     {
         return rail_response(Envelope::CouldNotObserve {
@@ -4610,7 +4614,7 @@ async fn onboarding_last_run(
                 .into_response();
         }
     };
-    let identity = match crate::onboard::setup_scope::validate(
+    let identity = match crate::onboard::setup_scope::validate_for_read(
         &service.pipeline().settings,
         chain,
         scope.as_ref(),
