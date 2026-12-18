@@ -103,7 +103,7 @@ function ServerNeed({item,onOpenProposal,onOpenPage,onChanged}:{item:NeedItem;on
    <strong>{item.title}{network&&<span className="op-tag">{network}</span>}</strong>
    {item.detail&&<span className="op-need-detail">{item.detail}</span>}
    {timing&&<span className="op-need-detail">{timing}</span>}
-   {item.kind==='signature'&&item.sign_return&&<span className="op-need-detail" data-sign-return={item.sign_return.state}>{item.sign_return.state==='received'?'Signature received':'Sent to your paired browser'}</span>}
+   {item.kind==='signature'&&item.sign_return&&<span className="op-need-detail" data-sign-return={item.sign_return.state}>{item.sign_return.state==='received'?'Signature received':'Waiting for your signature. It reaches Orbit by itself once you sign.'}</span>}
    {hasDetails(item.technical)&&<span className="op-need-detail"><button type="button" className="op-details-toggle" aria-expanded={open} onClick={()=>setOpen(o=>!o)}>details</button></span>}
    {open&&<div className="op-tl-details"><ReadableDetails value={item.technical}/></div>}
   </div>

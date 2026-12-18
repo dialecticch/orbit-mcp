@@ -89,9 +89,9 @@ it('About Orbit: version on the row, Get help inside',async()=>{
 it('no technical words',async()=>{
  await show();const m=text().replace(/"[a-zA-Z-]+":/g,'').match(/[^"]{0,40}(owner|guardian|endpoint|RPC|module)[^"]{0,40}/i);expect(m?.[0]).toBeUndefined();
 });
-it('paired browsers: none says so; each one can be unpaired; a failed read offers Try again',async()=>{
+it('paired browsers: hidden when there are none or the read fails; each one can be unpaired',async()=>{
  await show();
- expect(text()).toContain('Paired browsers');expect(row('pb-none')).toBeTruthy();
+ expect(text()).not.toContain('Paired browsers');expect(text()).not.toContain('No browser is paired');
  const P={id:'p1',owner:K[0],created_unix:1_700_000_000,expires_unix:1_800_000_000,last_used_unix:null,expired:false};
  vi.mocked(getPortalPairings).mockResolvedValue({pairings:[P,{...P,id:'p2',expired:true}]});
  vi.mocked(endPortalPairing).mockResolvedValue({ended:true});
@@ -104,5 +104,5 @@ it('paired browsers: none says so; each one can be unpaired; a failed read offer
  expect(endPortalPairing).toHaveBeenCalledWith('p1');expect(vi.mocked(getPortalPairings).mock.calls.length).toBeGreaterThan(calls);
  vi.mocked(getPortalPairings).mockRejectedValue(new Error('down'));
  await show();
- expect(row('pb-unread')).toBeTruthy();
+ expect(text()).not.toContain('Paired browsers');
 });
