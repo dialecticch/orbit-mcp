@@ -122,7 +122,7 @@ pub fn existing_chain_next(chain: &str) -> String {
         return crate::kit_chain::explicit_setup_next(chain);
     }
     format!(
-        "{chain} supports connecting an existing Safe with an enabled Makina X module. Configure this network's connection with record_rpc_profile if needed, then use configure_safe with the user's existing Safe. New-Safe deployment is unavailable on this network; credentials and packages require separate verification."
+        "{chain} supports connecting an existing Safe with an enabled Makina X module. Configure this network's connection with record_rpc_profile if needed, then use configure_safe with the user's existing Safe, after telling the owner that in this version the owner's Orbit page doesn't open for a Safe that wasn't set up with this installation of Orbit, so the owner can't see it, pause it or change its settings from the page. New-Safe deployment is unavailable on this network; credentials and packages require separate verification."
     )
 }
 
