@@ -506,7 +506,7 @@ pub fn hl_key_stopped(
     state: &std::path::Path,
     wallets: &[(String, alloy::primitives::Address, String)],
 ) -> Vec<NeedItem> {
-    use crate::hl_agent::{LocalStop, SIGNER_STOPPED_SUMMARY};
+    use crate::hl_agent::{LocalStop, SIGNER_STOPPED_DETAIL};
     let alerted: std::collections::BTreeSet<_> = crate::hl_monitor::open_alerts(state)
         .into_iter()
         .filter(|(_, w)| !w.foreign.is_empty())
@@ -528,9 +528,9 @@ pub fn hl_key_stopped(
             None => "unknown",
         };
         let detail = if stop_kind == "removal" {
-            format!("{SIGNER_STOPPED_SUMMARY} {HL_KEY_REMOVED_LINE}")
+            format!("{SIGNER_STOPPED_DETAIL} {HL_KEY_REMOVED_LINE}")
         } else {
-            SIGNER_STOPPED_SUMMARY.to_string()
+            SIGNER_STOPPED_DETAIL.to_string()
         };
         let mut need = item(
             format!("{HL_STOPPED_PREFIX}{safe:#x}"),

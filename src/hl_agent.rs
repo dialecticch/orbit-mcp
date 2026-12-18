@@ -719,7 +719,9 @@ pub const NOT_REGISTERED_SENTENCE: &str = "Orbit's Hyperliquid signer is no long
 /// What to do about it.
 pub const REGISTER_AGAIN_NEXT: &str = "prepare_hyperliquid_signer registers Orbit's wallet again in one owner-approved Safe transaction. If Orbit stopped because its key was removed, that re-add lifts the stop by itself once executed, with no further signature, provided it comes soon after the removal and no orders alert is open. If get_hyperliquid_signer_status still shows Orbit stopped after that, set_hyperliquid_agent_stopped with stopped false, signed by the owner, lets it act.";
 
-pub const SIGNER_STOPPED_SUMMARY: &str = "Orbit has stopped using its Hyperliquid key here, so it makes no changes until you let it act again with your wallet.";
+pub const SIGNER_STOPPED_SUMMARY: &str = "Orbit has stopped using its Hyperliquid key for this wallet. Until you let it use the key again with your wallet, it won't change leverage or margin, and won't place or cancel stop-loss and take-profit orders. Orders your agent sends through your wallet are not held back; your limits still apply to them.";
+/// [`SIGNER_STOPPED_SUMMARY`] after its first sentence: for a place whose title already says it.
+pub const SIGNER_STOPPED_DETAIL: &str = "Until you let it use the key again with your wallet, it won't change leverage or margin, and won't place or cancel stop-loss and take-profit orders. Orders your agent sends through your wallet are not held back; your limits still apply to them.";
 pub const OPERATOR_READY_SUMMARY: &str =
     "Orbit can apply Hyperliquid account changes for you; nothing more to register.";
 

@@ -310,7 +310,7 @@ fn a_stopped_key_with_no_alert_is_one_notice_opening_hyperliquid_settings() {
     assert_eq!(it.title, HL_KEY_STOPPED_TITLE);
     assert_eq!(
         it.detail.as_deref(),
-        Some(crate::hl_agent::SIGNER_STOPPED_SUMMARY)
+        Some(crate::hl_agent::SIGNER_STOPPED_DETAIL)
     );
     assert_eq!(it.open, Some("hyperliquid"));
     assert_eq!(it.open_safe.as_deref(), Some("hyperevm-safe"));
@@ -318,6 +318,9 @@ fn a_stopped_key_with_no_alert_is_one_notice_opening_hyperliquid_settings() {
     assert!(it.since > 0);
     assert_eq!(it.technical["stop"], "stopped");
     assert!(plain(&it.title) && plain(it.detail.as_deref().unwrap()));
+    // The title is said once: the detail starts after the summary's first sentence.
+    assert!(crate::hl_agent::SIGNER_STOPPED_SUMMARY.starts_with(&format!("{} ", it.title)));
+    assert!(crate::hl_agent::SIGNER_STOPPED_SUMMARY.ends_with(it.detail.as_deref().unwrap()));
     assert!(it.proposal_id.is_none() && it.batch.is_none() && it.reset_safe.is_none());
 }
 
@@ -336,7 +339,7 @@ fn a_stop_after_the_key_was_removed_says_to_register_it_again() {
         Some(
             format!(
                 "{} {HL_KEY_REMOVED_LINE}",
-                crate::hl_agent::SIGNER_STOPPED_SUMMARY
+                crate::hl_agent::SIGNER_STOPPED_DETAIL
             )
             .as_str()
         )
