@@ -460,6 +460,7 @@ where
         Some(predicted),
         &chain,
     )
+    .map(|r| with_deploy_block(r, &broadcast))
     .map_err(|why| {
         failure(
             QuickSetupState::SafeDeployed,
@@ -470,6 +471,19 @@ where
         )
         .with_nonce(nonce)
     })
+}
+
+/// The block the Safe was created at, from its own creation receipt (#256). The
+/// module step copies it, and the Safe is recorded with it, so the activity scan
+/// starts there and no endpoint is asked to search old blocks for it. A
+/// confirmation without a block number records nothing: never a guessed block.
+fn with_deploy_block(mut receipt: Receipt, broadcast: &Broadcast) -> Receipt {
+    if let Broadcast::Confirmed { block: Some(block) } = broadcast {
+        receipt
+            .detail
+            .insert("deploy_block".to_string(), block.to_string());
+    }
+    receipt
 }
 
 /// The receipt detail an upgraded install's handed-over Safe carries.
@@ -1757,6 +1771,43 @@ mod tests {
             "each re-read must be bounded: took {:?}, bound {bound:?}",
             started.elapsed()
         );
+    }
+
+    // ── The Safe's creation block (#256) ─────────────────────────────────────
+
+    fn safe_receipt_for(p: Address) -> Receipt {
+        receipt_if_confirmed(
+            QuickSetupState::SafeDeployed,
+            "base",
+            Some(p),
+            &ChainSays::Present(p),
+        )
+        .unwrap()
+    }
+
+    /// A Safe created by this run keeps the block its creation mined at, the
+    /// floor its activity scan starts from.
+    #[test]
+    fn a_created_safe_records_the_block_it_was_created_at() {
+        let r = with_deploy_block(
+            safe_receipt_for(P),
+            &Broadcast::Confirmed { block: Some(7) },
+        );
+        assert_eq!(r.detail.get("deploy_block").map(String::as_str), Some("7"));
+        assert_eq!(r.actual, Some(P));
+    }
+
+    /// No block number, or no confirmed send: nothing is recorded, never a guess.
+    #[test]
+    fn a_safe_without_a_mined_block_records_no_deploy_block() {
+        for broadcast in [
+            Broadcast::Confirmed { block: None },
+            Broadcast::SendFailed("transport".into()),
+            Broadcast::Reverted("0x01".into()),
+        ] {
+            let r = with_deploy_block(safe_receipt_for(P), &broadcast);
+            assert!(r.detail.get("deploy_block").is_none(), "{broadcast:?}");
+        }
     }
 
     // ── Re-reading a confirmed send while the endpoint lags ─────────────────
