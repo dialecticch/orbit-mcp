@@ -9896,7 +9896,7 @@ fn refuse_second_wallet_on_network(
         .get(chain, crate::onboard::quick_setup::QuickSetupState::SafeDeployed)
         .map_err(|_| {
             McpError::invalid_params(
-                "Orbit couldn't read its setup records for this network, so it didn't connect this wallet. Nothing was changed.",
+                "Orbit couldn't read its setup records for this network, so it stopped here. Nothing was changed.",
                 Some(serde_json::json!({"code": "setup_records_unreadable"})),
             )
         })?
