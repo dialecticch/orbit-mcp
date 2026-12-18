@@ -1798,6 +1798,50 @@ pub async fn settings_unchanged_at_head(
     Ok(())
 }
 
+/// [`settings_unchanged_at_head`] for HyperCore settings, read over every configured endpoint
+/// (issue 264). The head is the configured connection's, as there; each setting is read at that
+/// block on the primary and then on each configured endpoint until one answers, so an endpoint
+/// that can't run a HyperCore read at an explicit block is passed over. An answer that differs is
+/// still [`SettingCheck::Changed`], and no answer anywhere is still
+/// [`SettingCheck::Unconfirmed`]: nothing is relaxed.
+pub async fn settings_unchanged_at_head_on(
+    ep: &crate::reads::pinned_call::PinnedEndpoints<'_>,
+    h: u64,
+    settings: &[(&str, Address, Vec<u8>, Bytes)],
+) -> Result<(), SettingCheck> {
+    let Some(latest) = head(ep.primary).await else {
+        return Err(SettingCheck::Unconfirmed(format!(
+            "{CANNOT_CONFIRM_FACTS}: the connection Orbit uses for this network did not answer for the newest block; try again shortly, and if it keeps happening, check that network's connection"
+        )));
+    };
+    if latest <= h {
+        return Ok(());
+    }
+    for (what, to, data, at_h) in settings {
+        match crate::reads::pinned_call::call_at_any_endpoint(
+            ep,
+            *to,
+            Bytes::from(data.clone()),
+            latest,
+        )
+        .await
+        {
+            Ok(now) if &now == at_h => {}
+            Ok(_) => {
+                return Err(SettingCheck::Changed(format!(
+                    "{CANNOT_CONFIRM_FACTS}: {what} changed while Orbit was checking this action"
+                )));
+            }
+            Err(_) => {
+                return Err(SettingCheck::Unconfirmed(format!(
+                    "{CANNOT_CONFIRM_FACTS}: the connection Orbit uses for this network did not give a usable answer for {what}; try again shortly, and if it keeps happening, check that network's connection"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 // ── A fork source already behind when the simulation started ────────────
 //
 // Nothing here is process-wide or grows. Each
@@ -4734,6 +4778,10 @@ mod tests;
 #[cfg(test)]
 #[path = "reference_rotation_tests.rs"]
 mod rotation_tests;
+
+#[cfg(test)]
+#[path = "reference_pinned_settings_tests.rs"]
+mod pinned_settings_tests;
 
 #[cfg(test)]
 #[path = "reference_configured_busy_tests.rs"]
