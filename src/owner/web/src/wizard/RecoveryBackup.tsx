@@ -34,6 +34,8 @@ export function backupScreenHeld(shown: boolean, recovery: { required: boolean; 
  *  never key material. The backup screen can be taken down and put back (a moment of "could not be read", the reconnect
  *  after the wallet is created); it comes back with "I've saved it", not at its first state. */
 let deliveredId: string | null = null;
+/** Screens shown now; a download that finishes after its screen was put back tells the screen that replaced it. */
+const deliveredListeners = new Set<() => void>();
 /** How long to wait before reading Orbit's backup status again after a failed read; then the screen says it. */
 const STATUS_RETRY_MS = [3_000, 6_000, 12_000];
 
@@ -45,6 +47,7 @@ const STATUS_RETRY_MS = [3_000, 6_000, 12_000];
 export function RecoveryBackup({ onSaved, afterCreate = false, onLater, settings = false }: { onSaved?: () => void; afterCreate?: boolean; /** Put the backup off; only when it doesn't hold setup up. */ onLater?: () => void; settings?: boolean }) {
   const delivery = useRef<RecoveryDelivery | null>(null);
   const [delivered, setDelivered] = useState(() => deliveredId !== null);
+  useEffect(() => { const listener = () => setDelivered(true); deliveredListeners.add(listener); return () => { deliveredListeners.delete(listener); }; }, []);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -88,7 +91,7 @@ export function RecoveryBackup({ onSaved, afterCreate = false, onLater, settings
   };
   const run = async (action: () => Promise<void>) => {
     setBusy(true); setError(null); setMessage(null);
-    try { await action(); if (delivery.current) deliveredId = delivery.current.id; setDelivered(true); }
+    try { await action(); if (delivery.current) deliveredId = delivery.current.id; setDelivered(true); deliveredListeners.forEach(listener => listener()); }
     catch (e) { setError((e as Error).message); }
     finally { setBusy(false); }
   };
