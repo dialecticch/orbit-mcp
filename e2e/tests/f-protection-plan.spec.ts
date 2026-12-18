@@ -22,18 +22,21 @@ test('protection outside the setup approval is turned on from its own screen', a
   await owner.choosePackages();
   await owner.limits('1000', 'Cautious');
   await owner.signSetupApproval();
+  // Fees move once the setup batch is sent: 4x what the fork quotes, past the ceiling (twice the gas price when
+  // approved). Armed on the send, so the batch itself goes out at the approved fees and the protection step after
+  // it meets the raised ones, however quickly Orbit gets there.
+  relay.set({ feeFactor: 4, feeAfterSend: true });
   await owner.approveBatch();
-
-  // Fees move after the approval: 4x what the fork quotes, past the ceiling (twice the gas price when approved).
-  relay.set({ feeFactor: 4 });
   const shown = await owner.protectionPlan();
-  expect(shown).toMatch(/Network fees moved since you approved your setup/);
-  expect(shown).toMatch(/Nothing was sent\./);
+  expect(shown).toMatch(/Turn on protection\./);
+  expect(shown).toMatch(/will be sent from your agent.s wallet/);
+  expect(shown).toMatch(/Approve and turn on protection/);
   expect(await setupDoneByOrbit(world, 'base'), 'protection is not on before the owner turns it on').toBe(false);
 
   relay.clear();
   await owner.turnOnProtection();
   await eventually('Orbit to turn protection on after the owner pressed', async () => (await setupDoneByOrbit(world, 'base')) || null, 600_000);
-  await owner.ready();
+  // With protection on, the page moves on: to the ready screen, or first to funding the empty Orbit wallet.
+  expect(await owner.readyOrFundLater(600_000), 'the page reaches the ready screen after protection is on').toBe(true);
   knownFaults(owner.faults);
 });

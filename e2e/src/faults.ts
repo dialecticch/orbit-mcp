@@ -16,14 +16,18 @@ import type { Socket } from 'node:net';
  * - `feeFactor`: when above 1, the network's fee answers (`eth_gasPrice`,
  *   `eth_maxPriorityFeePerGas`, `eth_feeHistory` base fees) are multiplied by
  *   it, as when fees rise between two steps. Nothing else changes: blocks,
- *   balances and sends still come from the fork.
+ *   balances and sends still come from the fork. Fee calls inside a mixed
+ *   JSON-RPC batch are raised too; the batch's other answers are left alone;
+ * - `feeAfterSend`: with `feeFactor`, holds the raise back until Orbit's next
+ *   `eth_sendRawTransaction` has passed, so one send (the setup batch) is
+ *   priced at the fork's fees and every step after it sees the raised ones.
  *
  * The draw is a seeded PRNG, so a run with the same seed and the same request
  * order injects the same faults. `methods` and `injected` record what Orbit
  * asked and what was refused, for the test to assert on.
  */
 export interface RpcCall { method: string; params: unknown[] }
-export interface FaultSettings { rate429: number; rateDrop: number; only?: string[]; match?: (call: RpcCall) => boolean; feeFactor?: number }
+export interface FaultSettings { rate429: number; rateDrop: number; only?: string[]; match?: (call: RpcCall) => boolean; feeFactor?: number; feeAfterSend?: boolean }
 
 const FEE_METHODS = ['eth_gasPrice', 'eth_maxPriorityFeePerGas', 'eth_feeHistory'];
 
@@ -31,7 +35,7 @@ const times = (hex: unknown, k: bigint) => typeof hex === 'string' && /^0x[0-9a-
 
 /** One answer with its fee figures multiplied by `k` (the shape each fee method returns). */
 function raiseFees(answer: { result?: unknown } | null, method: string, k: bigint) {
-  if (!answer || answer.result == null) return answer;
+  if (!answer || answer.result == null || !FEE_METHODS.includes(method)) return answer;
   if (method === 'eth_feeHistory') {
     const h = answer.result as { baseFeePerGas?: unknown[] };
     if (Array.isArray(h.baseFeePerGas)) h.baseFeePerGas = h.baseFeePerGas.map(b => times(b, k));
@@ -66,6 +70,7 @@ export async function rpcRelay(target: string, seed = Number(process.env.ORBIT_E
   const methods: string[] = [];
   const injected: RpcRelay['injected'] = [];
   const faults: FaultSettings = { rate429: 0, rateDrop: 0 };
+  let sent = false; // a send passed since `feeAfterSend` was armed
   const sockets = new Set<Socket>();
   const server: Server = createServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -92,7 +97,9 @@ export async function rpcRelay(target: string, seed = Number(process.env.ORBIT_E
         res.end(msg);
         return;
       }
-      const factor = faults.feeFactor && faults.feeFactor > 1 && calls.length > 0 && calls.every(c => FEE_METHODS.includes(c.method)) ? BigInt(Math.round(faults.feeFactor)) : 0n;
+      const armed = !faults.feeAfterSend || sent;
+      if (faults.feeAfterSend && names.includes('eth_sendRawTransaction')) sent = true;
+      const factor = armed && faults.feeFactor && faults.feeFactor > 1 && calls.some(c => FEE_METHODS.includes(c.method)) ? BigInt(Math.round(faults.feeFactor)) : 0n;
       const up = httpRequest(
         { hostname: t.hostname, port: t.port, path: t.pathname + t.search, method: 'POST', headers: { 'content-type': 'application/json', 'content-length': body.length } },
         r => {
@@ -125,8 +132,8 @@ export async function rpcRelay(target: string, seed = Number(process.env.ORBIT_E
     faults,
     methods,
     injected,
-    set(f) { Object.assign(faults, f); },
-    clear() { faults.rate429 = 0; faults.rateDrop = 0; delete faults.only; delete faults.match; delete faults.feeFactor; },
+    set(f) { if (f.feeAfterSend) sent = false; Object.assign(faults, f); },
+    clear() { faults.rate429 = 0; faults.rateDrop = 0; delete faults.only; delete faults.match; delete faults.feeFactor; delete faults.feeAfterSend; sent = false; },
     close: () => new Promise<void>(r => { for (const s of sockets) s.destroy(); server.close(() => r()); }),
   };
 }

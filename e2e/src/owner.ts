@@ -197,7 +197,16 @@ export class Owner {
    */
   async protectionPlan(timeout = 600_000) {
     const screen = this.page.locator('section[data-stop="watchdog-plan"]');
-    await expect(screen.getByRole('heading', { name: 'Turn on protection.' })).toBeVisible({ timeout });
+    const heading = screen.getByRole('heading', { name: 'Turn on protection.' });
+    // Higher fees can leave the agent's wallet short of protection's own fees: the page first asks the owner to
+    // add to it. That stop is expected product behaviour; the harness stands in for the owner's send on the fork.
+    const topUp = this.page.locator('section[data-stop="fund"]').filter({ has: this.page.getByRole('heading', { name: 'Add to your agent’s wallet' }) });
+    await expect(heading.or(topUp.getByRole('heading'))).toBeVisible({ timeout });
+    if (!(await heading.isVisible())) {
+      await this.gasArrives('base');
+      await topUp.getByRole('button', { name: 'Check balance' }).click();
+    }
+    await expect(heading).toBeVisible({ timeout });
     return (await screen.innerText()).trim();
   }
 
