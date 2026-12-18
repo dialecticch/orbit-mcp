@@ -7,7 +7,7 @@ import {useConnectModal} from '@rainbow-me/rainbowkit';
 import {consoleCall} from '../api';
 
 interface Presented {presentation_id:string;digest:string}
-export interface SubmitAnswer {stage:'collected'|'executed';have?:number;need?:number;status_ok?:boolean}
+export interface SubmitAnswer {stage:'collected'|'executed'|'sent';have?:number;need?:number;status_ok?:boolean;tx_hash?:string;confirmed?:boolean}
 
 /** A wallet's own "the user said no", by its standard code or error name. */
 function declined(e:unknown):boolean{
@@ -18,8 +18,15 @@ function declined(e:unknown):boolean{
 /** Step 2 of the one "Approve with your wallet" button. */
 export const STEP_TWO='Step 2 of 2: approve your setup in your wallet.';
 
+/** Orbit sent the approved setup and no network answer has confirmed it yet. Never "try again": a second
+ *  signature would only race the one already out. The review checks by itself and moves on once it lands. */
+export const SENT_UNCONFIRMED='Your setup was sent. Orbit is still confirming it; this page moves on by itself.';
+/** Orbit was asked to send and its answer didn't come back. It may have gone out, so never "nothing was sent". */
+export const SUBMIT_UNKNOWN='Orbit couldn’t confirm your approval yet. If it went through, this page moves on by itself; if not, try again.';
+
 /** The plain sentence for what Orbit answered after a signature. */
 export function approvalWords(a:SubmitAnswer):{done:boolean;sentence:string} {
+ if(a.stage==='sent')return {done:false,sentence:SENT_UNCONFIRMED};
  if(a.stage==='executed')return a.status_ok===false
   ?{done:false,sentence:'Your setup was sent but didn’t go through. Nothing changed in your wallet; try again.'}
   :{done:true,sentence:'Approved. Your agent sent your setup and paid for it.'};
@@ -67,15 +74,19 @@ export function WalletApproveSetup({safe,chainId,onDone,before,expectedSafeTxHas
  const [sent,setSent]=useState(false);
  // "Sign with the next wallet" only once a signature was collected and more are needed; otherwise "Try again".
  const [nextWallet,setNextWallet]=useState(false),[failed,setFailed]=useState(false);
+ // Sent and not yet confirmed: no button to sign again; the review moves on once it lands.
+ const [confirming,setConfirming]=useState(false);
+ // Whether Orbit was asked to send in this sitting: after that, an error never means "nothing was sent".
+ const submitted=useRef(false);
  // A different reviewed transaction never reuses an earlier presentation ("Sign with the next wallet").
- useEffect(()=>{setPresented(null);setNextWallet(false);setFailed(false);},[expectedSafeTxHash]);
+ useEffect(()=>{setPresented(null);setNextWallet(false);setFailed(false);setConfirming(false);},[expectedSafeTxHash]);
  const started=useRef(false);
  useEffect(()=>{if(!autoStart||started.current)return;started.current=true;void approve(true);},[autoStart]); // eslint-disable-line react-hooks/exhaustive-deps
  const approve=async(secondStep=false)=>{
   if(!isConnected){openConnectModal?.();return;}
   const known=(owners??[]).filter(o=>/^0x[0-9a-fA-F]{40}$/.test(o));
   if(address&&known.length&&!known.some(o=>o.toLowerCase()===address.toLowerCase())){setLine(notOwnerWords(known));setFailed(true);return;}
-  setBusy(true);setLine(null);setSent(false);setFailed(false);
+  setBusy(true);setLine(null);setSent(false);setFailed(false);submitted.current=false;
   try{
    await acknowledge?.();
    if(before){setLine('Step 1 of 2: sign your agent’s limits in your wallet.');if(!await before.run()){setLine(null);return;}setLine(STEP_TWO);}
@@ -90,19 +101,21 @@ export function WalletApproveSetup({safe,chainId,onDone,before,expectedSafeTxHas
    const signature=await signMessageAsync({message:{raw:p.digest as `0x${string}`}});
    // The wallet signed; say so at once while Orbit sends and confirms it.
    setSent(true);setLine('Approved. Finishing your setup…');
+   submitted.current=true;
    const answer=await consoleCall<SubmitAnswer>('submit_batch_signature',{presentation_id:p.presentation_id,signature});
    const words=approvalWords(answer);
    setLine(words.sentence);
    if(words.done){setPresented(null);onDone();}
+   else if(answer.stage==='sent'){setPresented(null);setConfirming(true);}
    else if(answer.stage==='executed'){setPresented(null);setFailed(true);}
    else setNextWallet(Math.max((answer.need??0)-(answer.have??0),0)>0);
   }catch(e){
    setFailed(true);setSent(false);
-   setLine(declined(e)?'You declined in your wallet. Nothing was sent.':notOwnerRefusal(e)?notOwnerWords(owners):'Your approval couldn’t be sent. Nothing was sent; try again.');
+   setLine(notOwnerRefusal(e)?notOwnerWords(owners):submitted.current?SUBMIT_UNKNOWN:declined(e)?'You declined in your wallet. Nothing was sent.':'Your approval couldn’t be sent. Nothing was sent; try again.');
   }finally{setBusy(false);}
  };
  return <div className="setup-wallet-approve" data-approve="wallet">
-  <button className="wz-primary wz-wallet" disabled={busy} onClick={()=>void approve()}>{busy?(sent?'Finishing…':'Waiting for your wallet…'):nextWallet&&!failed?'Sign with the next wallet':failed?'Try again':'Approve with your wallet'}</button>
+  <button className="wz-primary wz-wallet" disabled={busy||confirming} onClick={()=>void approve()}>{confirming?'Confirming…':busy?(sent?'Finishing…':'Waiting for your wallet…'):nextWallet&&!failed?'Sign with the next wallet':failed?'Try again':'Approve with your wallet'}</button>
   <p className="wz-small wz-muted">Your agent sends it and pays the network fee, so it costs you nothing.</p>
   {presented&&!failed&&<p className="wz-small setup-wallet-code" data-digest={presented.digest}>Check that your wallet shows this same code: <code data-full-code>{groupedCode(presented.digest)}</code></p>}
   {line&&<p className="wz-small" role="status">{line}</p>}

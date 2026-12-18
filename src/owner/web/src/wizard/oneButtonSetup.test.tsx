@@ -4,7 +4,7 @@
 import {act,create,type ReactTestRenderer} from 'react-test-renderer';
 import {afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
 import {SetupReview,STEP_ONE,STEP_TWO_PREPARING,resetStepTwoOwed} from './SetupReview';
-import {WalletApproveSetup,STEP_TWO} from './WalletApproveSetup';
+import {WalletApproveSetup,STEP_TWO,SENT_UNCONFIRMED,SUBMIT_UNKNOWN} from './WalletApproveSetup';
 import {approve,consoleCall,consoleCallRaw,getPending,getProposal,type Proposal} from '../api';
 import type {LiveSetupContext,ScopedSetupTransport} from './setupIntegration';
 
@@ -135,6 +135,29 @@ describe('step 2 of 2: the setup, without another click',()=>{
   await click('Try again');
   expect(batchSigns()).toBe(2);
   expect(limitsSigns()).toBe(0);
+ });
+
+ it('a sent setup no endpoint has confirmed yet never offers to sign again (#248)',async()=>{
+  vi.mocked(consoleCall).mockImplementation(async(action:string)=>action==='present_batch_for_signing'?{presentation_id:'p1',digest}:{stage:'sent',confirmed:false,tx_hash:'0x'+'48'.repeat(32)});
+  wallet.sign.mockResolvedValue('0x'+'11'.repeat(65));
+  const done=vi.fn();
+  await act(async()=>{view=create(<WalletApproveSetup autoStart safe="base-safe" chainId={8453} onDone={done} expectedSafeTxHash={digest}/>);});
+  await flush();
+  expect(words()).toContain(SENT_UNCONFIRMED);
+  expect(words()).not.toContain('Nothing was sent');
+  expect(labels()).not.toContain('Try again');
+  expect(view!.root.findAllByType('button').every(b=>b.props.disabled)).toBe(true);
+  expect(done).not.toHaveBeenCalled();
+  expect(batchSigns()).toBe(1);
+ });
+
+ it('an error after Orbit was asked to send never says nothing was sent (#248)',async()=>{
+  vi.mocked(consoleCall).mockImplementation(async(action:string)=>{if(action==='present_batch_for_signing')return {presentation_id:'p1',digest};throw new Error('network');});
+  wallet.sign.mockResolvedValue('0x'+'11'.repeat(65));
+  await act(async()=>{view=create(<WalletApproveSetup autoStart safe="base-safe" chainId={8453} onDone={()=>{}} expectedSafeTxHash={digest}/>);});
+  await flush();
+  expect(words()).toContain(SUBMIT_UNKNOWN);
+  expect(words()).not.toContain('Nothing was sent');
  });
 
  it('without the one-button start it waits for a click, as before (a reload with the limits signed)',async()=>{
