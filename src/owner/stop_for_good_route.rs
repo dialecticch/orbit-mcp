@@ -557,7 +557,9 @@ async fn role_candidates(
     // its start, or longer than the tail cap, it is refused: never a short list.
     if let Some((from, at)) = switch {
         let from = from.ok_or("history needs a rebuild")?;
-        let to = at.unwrap_or(head).min(head);
+        // Up to the checkpoint too: a sync still on the old config can have written one past the
+        // switch, and roles set on the new module in between are in no stored row and no tail.
+        let to = at.unwrap_or(head).max(checkpoint).min(head);
         if to >= from {
             if (to - from) / chunk >= MAX_TAIL_CHUNKS {
                 return Err("history needs a rebuild".into());
