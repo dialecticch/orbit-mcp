@@ -458,6 +458,16 @@ impl LocalStop {
         self.engage_with(STOPPED)
     }
 
+    /// When the stop was last engaged (its file's modification time), in unix seconds.
+    pub fn since_unix(&self) -> Option<i64> {
+        let modified = std::fs::metadata(&self.path).ok()?.modified().ok()?;
+        let secs = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        i64::try_from(secs).ok()
+    }
+
     /// The stop an executed removal of Orbit's key engages. The file names that removal, so a
     /// later re-add of Orbit's key can tell this stop apart from any other (issue 199). Every
     /// other stop, and any later engage, writes the plain cause and is never lifted that way.
