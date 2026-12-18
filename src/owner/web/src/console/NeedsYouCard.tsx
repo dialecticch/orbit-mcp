@@ -8,7 +8,7 @@ import {NetworkIcon} from '../blocks/tokenIcons';
 import {ReadableDetails} from './ReadableDetails';
 import {reviewTiming} from './timelineModel';
 import type {NeedsYouAction,NeedsYouItem} from './homeModel';
-import {BatchActions,OPEN_LABELS,ResetAction,ReviewActions,hasDetails,openTarget} from './NeedsYouList';
+import {BatchActions,HyperliquidActions,OPEN_LABELS,ResetAction,ReviewActions,hasDetails,hyperliquidKind,openTarget} from './NeedsYouList';
 
 /** The network a task is on, with its mark, unless the title already names it. */
 function OnNetwork({title,network}:{title:string;network?:string|null}) {
@@ -21,6 +21,8 @@ function ServerTask({item,primary,onPage,onChanged}:{item:NeedItem;primary:boole
  const [open,setOpen]=useState(false);
  const timing=reviewTiming(item),target=openTarget(item);
  const look={v15:true,primary};
+ // An alert or notice that carries its own answers keeps Open as the quiet way to everything else.
+ const answersHere=hyperliquidKind(item)==='orders'||hyperliquidKind(item)==='notice';
  return <li className="v-need" data-need={item.id} data-kind={item.kind}>
   <div className="v-need-what">
    <h3>{item.title}</h3>
@@ -35,7 +37,8 @@ function ServerTask({item,primary,onPage,onChanged}:{item:NeedItem;primary:boole
    {item.batch&&<BatchActions batch={item.batch} {...look}/>}
    {item.kind==='signature'&&item.proposal_id&&<button type="button" className={primary?'v-btn primary':'v-btn'} onClick={()=>onPage({kind:'proposal',id:item.proposal_id!})}>Review and sign</button>}
    {item.kind==='notice'&&item.reset_safe&&<ResetAction safe={item.reset_safe} onDone={onChanged} {...look}/>}
-   {target&&<button type="button" className={primary?'v-btn primary':'v-btn'} onClick={()=>onPage({kind:'open',to:target,safe:item.open_safe??null})}>{OPEN_LABELS[target]}</button>}
+   <HyperliquidActions item={item} onDone={onChanged} {...look}/>
+   {target&&<button type="button" className={primary&&!answersHere?'v-btn primary':'v-btn'} onClick={()=>onPage({kind:'open',to:target,safe:item.open_safe??null})}>{OPEN_LABELS[target]}</button>}
   </div>
  </li>;
 }
