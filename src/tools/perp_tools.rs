@@ -499,7 +499,7 @@ impl Service {
         ))]))
     }
     #[tool(
-        description = "WRITE local draft only. For safe, save the COMPLETE desired Hyperliquid markets list using exact MarketRef identities returned by search_perp_markets and baseline_root from the verified active.root used to construct the list. A changed root refuses the save; refresh and review all active markets again. Fresh metadata validates native namespace, status, precision and USDC action fit. Empty list proposes removal of all market permissions while preserving cash actions. Show the complete list and the leverage sentence (markets set no leverage; only the mandate limits it) to the user, then compose with the returned revision; the user approves the list when they sign the batch. with_signer (default true, the saved choice when omitted) keeps Orbit's signer so it can set stop-loss and take-profit orders; false leaves it out and those orders are unavailable. Show signer_choice to the user. Saving does not grant root authority."
+        description = "WRITE local draft only. For safe, save the COMPLETE desired Hyperliquid markets list using exact MarketRef identities returned by search_perp_markets and baseline_root from the verified active.root used to construct the list. A changed root refuses the save; refresh and review all active markets again. Fresh metadata validates native namespace, status, precision and USDC action fit. Empty list proposes removal of all market permissions while preserving cash actions. Show the complete list and the leverage sentence (markets set no leverage; only the mandate limits it) to the user, then compose with the returned revision; the user approves the list when they sign the batch. with_signer (default true, the saved choice when omitted) keeps Orbit's signer so it can set stop-loss and take-profit orders; false leaves it out and those orders are unavailable; if Orbit's signer is already registered on the Hyperliquid account, false does not remove it and Orbit keeps using it: the reply then carries signer_still_registered and signer_next (its removal). Show signer_choice to the user. Saving does not grant root authority."
     )]
     pub(crate) async fn save_perp_markets(
         &self,
@@ -553,13 +553,48 @@ impl Service {
             crate::perp_markets::stamp_decline(&state, safe, &draft.revision, nonce)
                 .map_err(error)?;
         }
+        // "Without Orbit's signer" saved while Hyperliquid lists Orbit's key: the key stays
+        // registered and Orbit keeps using it; the reply says so and offers the removal.
+        #[cfg(feature = "write")]
+        let still_registered: Option<&str> = if draft.without_signer
+            && let Ok((machine, _)) = self.resolve_machine(Some(args.safe.clone()))
+            && let Ok(cfg) = self.machine_cfg(&args.safe)
+        {
+            let orbit = self.orbit_hl_wallets(&cfg);
+            match crate::reads::hypercore::extra_agents(cfg.safe).await {
+                Ok((agents, _)) => {
+                    let listed: Vec<alloy::primitives::Address> = agents
+                        .iter()
+                        .map(|a| a.address)
+                        .filter(|a| orbit.contains(a))
+                        .collect();
+                    (!listed.is_empty()).then(|| {
+                        if self.declined_key_listed_since(&machine, cfg.safe, listed) {
+                            crate::owner::hyperliquid_signer::DECLINED_STILL_LISTED
+                        } else {
+                            crate::owner::hyperliquid_signer::DECLINED_STILL_REGISTERED
+                        }
+                    })
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        #[cfg(not(feature = "write"))]
+        let still_registered: Option<&str> = None;
+        let mut reply = json!({"revision":draft.revision,"draft":draft,"owner_execution_required":true,
+                "next":format!("Call compose_root with perp_market_revision=\"{}\", add_packages only {} and keep_existing:true; the owner approves the list when they sign the batch.", draft.revision, package_id),
+                "leverage":self.perp_leverage_sentence(Some(&args.safe)),
+                "signer_choice": if draft.without_signer { crate::perp_markets::WITHOUT_SIGNER_CHOICE } else { crate::perp_markets::WITH_SIGNER_CHOICE }});
+        if let Some(sentence) = still_registered {
+            reply["signer_still_registered"] = json!(sentence);
+            reply["signer_next"] = json!("prepare_hyperliquid_signer_removal");
+        }
         Ok(CallToolResult::success(vec![Content::text(json_pretty(
             // The revision compose_root's perp_market_revision takes. A compose that names
             // no package never binds a changed list, so the hint names the installed perps package.
-            &json!({"revision":draft.revision,"draft":draft,"owner_execution_required":true,
-                "next":format!("Call compose_root with perp_market_revision=\"{}\", add_packages only {} and keep_existing:true; the owner approves the list when they sign the batch.", draft.revision, package_id),
-                "leverage":self.perp_leverage_sentence(Some(&args.safe)),
-                "signer_choice": if draft.without_signer { crate::perp_markets::WITHOUT_SIGNER_CHOICE } else { crate::perp_markets::WITH_SIGNER_CHOICE }}),
+            &reply,
         ))]))
     }
     #[tool(
