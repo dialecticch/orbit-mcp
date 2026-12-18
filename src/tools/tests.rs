@@ -11735,6 +11735,99 @@ mod configure_and_inputs {
         assert!(!dir.path().join("config.toml").exists());
     }
 
+    /// One wallet per network: a new Safe on a network whose setup records belong to another configured
+    /// Safe is refused before anything is written. Adopting a Safe on a network without such records, and
+    /// setting the module of a placeholder block, still work.
+    #[tokio::test]
+    async fn configure_safe_refuses_a_second_wallet_where_another_holds_the_setup() {
+        use crate::onboard::quick_setup as qs;
+        let dir = tempfile::tempdir().unwrap();
+        let svc = offline_service(dir.path()).await;
+        let demo = svc.machine_cfg("demo").unwrap();
+        let add = |chain: &str, rpc: Option<&str>, safe: &str| {
+            svc.configure_safe(Parameters(ConfigureSafeArgs {
+                safe: safe.into(),
+                chains: Some(vec![ConfigureSafeChain {
+                    chain: chain.into(),
+                    rpc: rpc.map(str::to_string),
+                    module: None,
+                }]),
+                apply_config: Some(false),
+            }))
+        };
+        // Without setup records, a second Safe on the network is adopted as before.
+        let before = call(add("mainnet", None, SAFE).await).await;
+        assert!(before.is_ok(), "{before:?}");
+        // The demo Safe's quick setup holds the network.
+        let store = qs::Store::new(svc.settings().state_dir().join("quick-setup"));
+        let mut held = qs::module_in_owner_batch_receipt("mainnet", demo.safe, None);
+        held.state = qs::QuickSetupState::SafeDeployed;
+        store.put(&held).unwrap();
+        assert_eq!(
+            store
+                .get("mainnet", qs::QuickSetupState::SafeDeployed)
+                .unwrap()
+                .and_then(|r| r.actual),
+            Some(demo.safe),
+            "the fixture's record names the demo Safe"
+        );
+        let e = call(add("mainnet", None, SAFE).await).await.unwrap_err();
+        assert_eq!(e.data.unwrap()["code"], "one_wallet_per_network");
+        assert_eq!(e.message, qs::NETWORK_ALREADY_HAS_A_WALLET);
+        assert!(!dir.path().join("config.toml").exists(), "nothing written");
+        // Another network, where no other Safe holds the records: adopted as before.
+        let other = call(add("base", Some("https://base.example"), SAFE).await).await;
+        assert!(other.is_ok(), "{other:?}");
+        // The Safe that holds the records is never refused by this rule (same address: the existing
+        // already-configured answer).
+        let same = call(add("mainnet", None, &demo.safe.to_checksum(None)).await)
+            .await
+            .unwrap_err();
+        assert_ne!(
+            same.data.as_ref().map(|d| d["code"].clone()),
+            Some(serde_json::json!("one_wallet_per_network")),
+            "{same:?}"
+        );
+        assert!(same.message.contains("[safes.demo]"), "{}", same.message);
+    }
+
+    /// The module-placeholder path (setting the module of an already configured Safe) is not this rule:
+    /// it never answers one_wallet_per_network, even while that Safe holds the network's setup records.
+    #[tokio::test]
+    async fn configure_safe_placeholder_path_is_not_the_one_wallet_rule() {
+        use crate::onboard::quick_setup as qs;
+        let dir = tempfile::tempdir().unwrap();
+        let svc = offline_service_with(dir.path(), |s| {
+            s.machines.get_mut("demo").unwrap().module = alloy::primitives::Address::ZERO;
+        })
+        .await;
+        let demo = svc.machine_cfg("demo").unwrap();
+        let store = qs::Store::new(svc.settings().state_dir().join("quick-setup"));
+        let mut held = qs::module_in_owner_batch_receipt("mainnet", demo.safe, None);
+        held.state = qs::QuickSetupState::SafeDeployed;
+        store.put(&held).unwrap();
+        let r = call(
+            svc.configure_safe(Parameters(ConfigureSafeArgs {
+                safe: demo.safe.to_checksum(None),
+                chains: Some(vec![ConfigureSafeChain {
+                    chain: "mainnet".into(),
+                    rpc: None,
+                    module: None,
+                }]),
+                apply_config: Some(false),
+            }))
+            .await,
+        )
+        .await;
+        if let Err(e) = &r {
+            assert_ne!(
+                e.data.as_ref().map(|d| d["code"].clone()),
+                Some(serde_json::json!("one_wallet_per_network")),
+                "{e:?}"
+            );
+        }
+    }
+
     /// `rpc` passes the rule record_rpc_profile applies: https, or plain http only to a node on
     /// this device. Anything else is refused in the same words, before the address is asked
     /// anything, without repeating it, and nothing is written.

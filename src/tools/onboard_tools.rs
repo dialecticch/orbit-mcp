@@ -4886,6 +4886,36 @@ impl Service {
                 None,
             ));
         }
+        // One wallet per network: a NEW Safe on a network whose setup records belong to another configured
+        // Safe is refused here, before anything is written or installed. Orbit could not finish its setup
+        // (the records are kept per network) nor record the permissions an owner batch would give it.
+        if placeholder_module.is_empty() {
+            let store =
+                crate::onboard::quick_setup::Store::new(settings.state_dir().join("quick-setup"));
+            for p in &picks {
+                let holder = store
+                    .get(&p.chain, crate::onboard::quick_setup::QuickSetupState::SafeDeployed)
+                    .map_err(|_| {
+                        McpError::invalid_params(
+                            "Orbit couldn't read its setup records for this network, so it didn't connect this wallet. Nothing was changed.",
+                            Some(serde_json::json!({"code": "setup_records_unreadable"})),
+                        )
+                    })?
+                    .and_then(|r| r.actual);
+                if let Some(holder) = holder
+                    && holder != safe
+                    && settings
+                        .machines
+                        .values()
+                        .any(|m| m.chain == p.chain && m.safe == holder)
+                {
+                    return Err(McpError::invalid_params(
+                        crate::onboard::quick_setup::NETWORK_ALREADY_HAS_A_WALLET,
+                        Some(serde_json::json!({"code": "one_wallet_per_network"})),
+                    ));
+                }
+            }
+        }
         if !placeholder_module.is_empty() {
             // SET THE MODULE on the existing block(s): identify per chain, write only the `module =` line, reload.
             let mut reports: Vec<serde_json::Value> = Vec::new();
