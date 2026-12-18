@@ -259,6 +259,49 @@ pub(crate) fn forget_module_history(store: &IndexerStore, machine: &str) -> Resu
     Ok(())
 }
 
+/// `runtime_flags` key for the last module switch of `machine` (PR 164 R1): the module it moved
+/// to and the newest block when it did. Survives `reset_index` like the deploy cache.
+pub(crate) fn module_switch_key(machine: &str) -> String {
+    format!("module_switch:{machine}")
+}
+
+/// Record that `machine` moved to `module` when the network's newest block was `at` (`None`:
+/// unknown, so a reader uses its own head). Written by the migration, never by a sync.
+pub(crate) fn record_module_switch(
+    store: &IndexerStore,
+    machine: &str,
+    module: Address,
+    at: Option<u64>,
+) -> Result<()> {
+    let value = serde_json::json!({"module": format!("{module:#x}"), "at": at});
+    store.set_flag(&module_switch_key(machine), &value.to_string())
+}
+
+/// The last recorded module switch of `machine`: the module it moved to and the block, if known.
+/// `Err` when a record is there but can't be read (a reader must not take that as "no switch").
+pub fn module_switch(
+    store: &IndexerStore,
+    machine: &str,
+) -> std::result::Result<Option<(Address, Option<u64>)>, &'static str> {
+    const UNREADABLE: &str = "module switch record unreadable";
+    let Some(raw) = store
+        .get_flag(&module_switch_key(machine))
+        .map_err(|_| UNREADABLE)?
+    else {
+        return Ok(None);
+    };
+    let v: serde_json::Value = serde_json::from_str(&raw).map_err(|_| UNREADABLE)?;
+    let module = v["module"]
+        .as_str()
+        .and_then(|m| m.parse::<Address>().ok())
+        .ok_or(UNREADABLE)?;
+    let at = match &v["at"] {
+        serde_json::Value::Null => None,
+        n => Some(n.as_u64().ok_or(UNREADABLE)?),
+    };
+    Ok(Some((module, at)))
+}
+
 /// The creation block several sources agreed on for `module`.
 pub fn agreed_deploy_block(store: &IndexerStore, machine: &str, module: Address) -> Option<u64> {
     store
