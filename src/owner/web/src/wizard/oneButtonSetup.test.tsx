@@ -3,7 +3,7 @@
 // or a refusal at step 1 sends nothing, and the next click starts at step 1 again; limits already signed skip step 1.
 import {act,create,type ReactTestRenderer} from 'react-test-renderer';
 import {afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
-import {SetupReview,STEP_ONE,STEP_TWO_PREPARING} from './SetupReview';
+import {SetupReview,STEP_ONE,STEP_TWO_PREPARING,resetStepTwoOwed} from './SetupReview';
 import {WalletApproveSetup,STEP_TWO} from './WalletApproveSetup';
 import {approve,consoleCall,consoleCallRaw,getPending,getProposal,type Proposal} from '../api';
 import type {LiveSetupContext,ScopedSetupTransport} from './setupIntegration';
@@ -18,7 +18,7 @@ const digest='0x'+'ab'.repeat(32);
 let view:ReactTestRenderer|undefined;
 let clicks=0;
 beforeEach(()=>{
- clicks=0;
+ clicks=0;resetStepTwoOwed();
  const m=new Map<string,string>();
  const store={getItem:(k:string)=>m.get(k)??null,setItem:(k:string,v:string)=>{m.set(k,v);},removeItem:(k:string)=>{m.delete(k);}};
  vi.stubGlobal('sessionStorage',store);vi.stubGlobal('localStorage',store);
@@ -176,4 +176,30 @@ it('the review hands step 2 to the wallet approval it mounts',async()=>{
  expect(review).toContain('<WalletApproveSetup key={currentId.safe_tx_hash} autoStart={secondStep}');
  // The separate "Sign your limits" button is gone from the limits-first screen (the Safe-app route keeps its own).
  expect(review.match(/>Sign your limits</g)?.length??0).toBe(1);
+});
+
+// Issue 234: a recheck can swap the review out and back in while Orbit prepares the setup. Step 2 must survive that.
+describe('step 2 after the review is mounted again',()=>{
+ const remount=async()=>{
+  const props=view!.root.findByType(SetupReview).props;
+  await act(async()=>{view!.unmount();});
+  await act(async()=>{view=create(<SetupReview {...(props as React.ComponentProps<typeof SetupReview>)}/>);});
+  for(let i=0;i<4;i++)await flush();
+ };
+ it('still says step 2 comes next once the limits are signed',async()=>{
+  wallet.sign.mockResolvedValue('0xsig');
+  await firstSetupLimitsFirst();
+  vi.mocked(approve).mockImplementation(async()=>{vi.mocked(consoleCallRaw).mockImplementation(()=>new Promise(()=>{}));return {approved:true,outcome:'activated'} as never;});
+  await click('Approve with your wallet');
+  expect(words()).toContain(STEP_TWO_PREPARING);
+  await remount();
+  expect(words()).toContain(STEP_TWO_PREPARING);
+  expect(limitsSigns()).toBe(1);
+ });
+ it('does not claim step 2 when the limits were never signed',async()=>{
+  await firstSetupLimitsFirst();
+  await remount();
+  expect(words()).not.toContain(STEP_TWO_PREPARING);
+  expect(words()).toContain('Sign your limits first.');
+ });
 });

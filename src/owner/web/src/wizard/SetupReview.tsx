@@ -36,6 +36,10 @@ import {generateSetupArtifact,validateSetupArtifact} from './setupReads';
 import {SetupApprovalOne} from './SetupApprovalOne';
 import {Glyph} from '../components/Glyph';
 const freshArtifacts=new Map<string,SetupArtifact>();
+// Step 2 owed after the limits were signed. Kept outside the component: a recheck can unmount the review (issue 234),
+// and the wallet must still be asked for step 2 without another click once it is back.
+const stepTwoOwed=new Set<string>();
+export const resetStepTwoOwed=()=>stepTwoOwed.clear();
 const artifactKey=(id:ReviewedBatchIdentity)=>`${id.safe}:${id.expected_chain_id}:${id.expected_safe.toLowerCase()}:${id.safe_tx_hash.toLowerCase()}`;
 /** Said when Sign your limits is pressed with no wallet connected. */
 export const LIMITS_CONNECT_FIRST='Connect the wallet that owns your Orbit wallet, then press Sign again. Nothing was signed.';
@@ -176,12 +180,14 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  // The first automatic preparation run starts once per setup, whichever path asks first: preparing that finds the
  // packages not installed, or Orbit's read that shows them installing. Two guards started it twice, 20 ms apart.
  const autoRunFor=useRef<string|null>(null);
- const [limitsFirst,setLimitsFirst]=useState(!!live.limitsFirst);
  // One button for both signatures: the limits (step 1) were just signed from "Approve with your wallet", so once the setup
  // is prepared the wallet is asked for step 2 without another click. A reload starts at step 2 by itself (limits active).
- const [secondStep,setSecondStep]=useState(false);
+ const stepKey=scope?`${scope.safe}:${scope.chainId}:${scope.address}`:context.chain;
+ const [secondStep,setSecondStep]=useState(()=>stepTwoOwed.has(stepKey));
+ // Limits already signed here: a stale "limits first" read must not send the user back to step 1.
+ const [limitsFirst,setLimitsFirst]=useState(()=>!!live.limitsFirst&&!stepTwoOwed.has(stepKey));
  const [stepLine,setStepLine]=useState<string|null>(null);
- useEffect(()=>{if(live.limitsFirst)setLimitsFirst(true);},[live.limitsFirst]);
+ useEffect(()=>{if(live.limitsFirst&&!stepTwoOwed.has(stepKey))setLimitsFirst(true);},[live.limitsFirst,stepKey]);
  // Orbit has no default wait, so an unchosen one is asked before anything is prepared,
  // not only when generating refuses. Saved here, it counts as chosen until Orbit's next read says so.
  const [waitSaved,setWaitSaved]=useState(false);
@@ -438,7 +444,7 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
   setStepLine(STEP_ONE);
   const ok=await signLimits();
   if(!ok){setStepLine(null);return;}
-  setStepLine(null);setSecondStep(true);setLimitsFirst(false);void prepare();
+  setStepLine(null);stepTwoOwed.add(stepKey);setSecondStep(true);setLimitsFirst(false);void prepare();
  };
  const limitsOwed=!!limits&&!limitsDone;
  // The same check the signer applies (scope, rows, rows error), so nothing signable-looking fails on click.
@@ -520,7 +526,7 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
   {currentId&&<div className="setup-owner-actions">{performed?<>{status?.local_root_active?<p role="status">Your setup is active.</p>:error?<button className="wz-primary" disabled={busy||!transport} onClick={()=>void finalize()}>{busy?'Finishing…':'Finish'}</button>:<p role="status">{busy?'Finishing…':'Activating your setup.'}</p>}</>:executed?<><p>Check the current setup in the console. Do not sign or execute this historical batch again.</p><button className="wz-ghost" disabled={busy} onClick={()=>void check()}>{busy?'Checking current state…':'Check current state'}</button></>:<>
     {/* The same gates as every other approve action — a ready
         artifact, complete requirements, a known route, nothing in flight. */}
-    {walletApprove&&!limitsBlock&&<WalletApproveSetup key={currentId.safe_tx_hash} autoStart={secondStep} owners={live.status?.predicted_safe?.owners??null} acknowledge={ackProtection} expectedSafeTxHash={currentId.safe_tx_hash} before={limitsOwed?{run:signLimits}:undefined} safe={scope.safe} chainId={context.chainId} onDone={()=>{live.recheck();void check();}}/>}
+    {walletApprove&&!limitsBlock&&<WalletApproveSetup key={currentId.safe_tx_hash} autoStart={secondStep} owners={live.status?.predicted_safe?.owners??null} acknowledge={ackProtection} expectedSafeTxHash={currentId.safe_tx_hash} before={limitsOwed?{run:signLimits}:undefined} safe={scope.safe} chainId={context.chainId} onDone={()=>{stepTwoOwed.delete(stepKey);live.recheck();void check();}}/>}
     {unreadAgain&&<>{plainSummary&&<p className="wz-small" role="alert">{OMISSION_COPY.chain_did_not_answer}</p>}<button className="wz-primary" disabled={busy} onClick={()=>void prepareAgain()}>Prepare again</button></>}
     {!signing&&!dead&&!unreadAgain&&(!routeKnown?(routeLate?<><p role="status">We couldn’t confirm how you approve.</p><button className="wz-primary" onClick={()=>live.recheck()}>Check again</button><button className="wz-ghost" disabled={busy} onClick={()=>setOwnerExport(true)}>Download for your Safe app instead</button></>:<p className="wz-small" role="status">Checking how you approve…</p>):exportMode?<><p>Download the transaction, then import it under New transaction <Glyph c="→"/> Transaction Builder in your Safe app.</p>{exportMode&&scope&&!downloaded&&status?.owner_exported!==true&&(context.chainId===1||context.chainId===8453)&&<div className="setup-proposer-offer"><p className="wz-small">Rather not import files? Approve Orbit’s proposal key once with your approval key. After that, changes wait in the queue of your wallet, a Safe smart wallet that you control, for you to approve; the file stays available if the queue can’t be used.</p><ProposerApprove safe={scope.safe} safeAddress={scope.address} chain={context.chain} chainId={context.chainId} label="Approve once with your approval key" className="wz-ghost" onDone={async()=>{try{await consoleCall('use_safe_service_for_setup',{chain:context.chain,safe:scope.safe,expected_safe:scope.address,expected_chain_id:context.chainId});setOwnerExport(false);}catch{/* not confirmed yet: the file route stays */}live.recheck();}}/></div>}<button className="wz-primary" disabled={busy||!artifact||missingRequirements} onClick={()=>void download()}>Download for your Safe app</button></>:(()=>{const safeRoutes=<>{proposerApproved||!scope?<button className={walletApprove?"wz-ghost":"wz-primary"} disabled={busy||pending||!artifact||!attemptReady||live.registrationUnknown||missingRequirements} onClick={()=>void propose()}>Send to your Safe app instead</button>
       // The proposal key isn't approved at first setup; choosing the Safe app asks for it once here, and Orbit then
@@ -553,7 +559,7 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  // While limits are owed, Orbit is asked first whether the spending plan and the limits can be
  // approved with one signature. Yes: one screen, then setup continues as after signing the limits. No (two_signatures,
  // or any other refusal): the steps below, unchanged.
- const combinedOwed=!limitsDone&&!executed&&!performed&&(limitsFirst?!currentId:limitsPendingFlag);
+ const combinedOwed=!secondStep&&!limitsDone&&!executed&&!performed&&(limitsFirst?!currentId:limitsPendingFlag);
  const combinedDone=()=>{setLimitsDone(true);setLimitsLine(null);live.recheck();if(limitsFirst&&!currentId){setLimitsFirst(false);void prepare();}};
  // Limits active, the plan not: Orbit's sentence stays on the review so the owner knows the plan is next.
  return combinedOwed?<SetupApprovalOne key={scope?`${scope.safe}:${scope.chainId}`:context.chain} onApproved={combinedDone} onPartial={r=>{combinedDone();setLimitsLine(r.owner_sentence);}} fallback={restView}/>:restView;
