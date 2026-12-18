@@ -410,6 +410,19 @@ pub async fn pinned_call(
     pinned_call_passes(ep, to, input, block, true).await
 }
 
+/// One read at `block` on the primary, then every configured endpoint, with no reference
+/// confirmation and no second pass: for a caller that compares the answer itself (issue 264: a
+/// node that refuses a HyperCore read at an explicit block number with "out of gas" is passed over
+/// for the next one, never taken as the answer).
+pub async fn call_at_any_endpoint(
+    ep: &PinnedEndpoints<'_>,
+    to: Address,
+    input: Bytes,
+    block: u64,
+) -> Result<Bytes, PinnedReadError> {
+    pinned_call_unconfirmed(ep, to, input, block, None).await
+}
+
 /// [`pinned_call`] without the second pass, for a caller that has its own fallback for a node that
 /// cannot serve the pinned read (the portfolio's token metadata falls back to `latest`).
 pub async fn pinned_call_single_pass(

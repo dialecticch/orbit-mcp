@@ -4397,13 +4397,13 @@ pub(crate) fn readiness(
     let Some(p) = policy else {
         return says(
             false,
-            "Policy gave no answer, so nothing will be sent. Simulate again.",
+            "Policy gave no answer. Simulate again; Orbit checks your limits again before anything is sent.",
         );
     };
     if p.get("error").is_some() {
         return says(
             false,
-            "Your limits could not be checked, so nothing will be sent. See `policy.explanation`.",
+            "Your limits could not be checked; see `policy.explanation`. Orbit checks them again before anything is sent.",
         );
     }
     // The same missing checks execute_action's preflight gate refuses on, whatever the verdict: name the step to do first.

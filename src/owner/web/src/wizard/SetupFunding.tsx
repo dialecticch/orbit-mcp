@@ -109,7 +109,9 @@ export function planFigure(plan:GuardianFundingPlan,key:'amount'|'estimatedFee'|
 }
 /** What the Orbit-wallet funding screen is doing while it waits, in plain words. The screen moves on
  *  in the same moment a balance check sees the money. */
-export function fundsWaitLine(lastSeen:string|null):string{
+export function fundsWaitLine(lastSeen:string|null,unreadable=false):string{
+ // Orbit couldn't read the balance: that says nothing about the money, so never "waiting for your money" then (#248).
+ if(unreadable)return lastSeen?`Orbit can’t check your balance right now. This page moves on by itself once it can (last try ${lastSeen}).`:'Orbit can’t check your balance right now. This page moves on by itself once it can.';
  return lastSeen?`Waiting for your money. This page moves on by itself as soon as Orbit sees it (last check ${lastSeen}).`:'Waiting for your money. This page moves on by itself as soon as Orbit sees it.';
 }
 export function SetupCompletion({scope,source,prompt,navigate,backupOpen=false,onSaveBackup,backupSaved=false,protectionOn=false}:{scope:SafeScope;source?:SafeScope;prompt:string|null;navigate:Navigate;
@@ -429,13 +431,13 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
  // After finishing, "Fund your Orbit wallet." waits for money by itself (or "I'll add funds later"), then Done.
  const fundLaterKey=`orbit:setup-fund-later:${key}`;
  const [fundLater,setFundLater]=useState(()=>{try{return sessionStorage.getItem(fundLaterKey)==='yes';}catch{return false;}});
- const [fundsCheck,setFundsCheck]=useState(0),[freshFunding,setFreshFunding]=useState<SafeFundingRead|null>(null),[fundsSeenAt,setFundsSeenAt]=useState<string|null>(null);
+ const [fundsCheck,setFundsCheck]=useState(0),[freshFunding,setFreshFunding]=useState<SafeFundingRead|null>(null),[fundsSeenAt,setFundsSeenAt]=useState<string|null>(null),[fundsReadFailed,setFundsReadFailed]=useState(false);
  const funding=freshFunding??read?.funding??null;
  const walletFunded=!!funding&&Array.isArray(funding.balances)&&funding.balances.some(b=>/^\d+$/.test(b.raw)&&BigInt(b.raw)>0n);
  const waitingForFunds=ready&&!walletFunded&&!fundLater;
  useEffect(()=>{
   if(!waitingForFunds||!scope)return;let alive=true;
-  const poll=()=>{if(typeof document!=='undefined'&&document.hidden)return;void readSafeFunding(scope).then(f=>{if(alive){setFreshFunding(f);setFundsSeenAt(new Date().toLocaleTimeString());}}).catch(()=>{});};
+  const poll=()=>{if(typeof document!=='undefined'&&document.hidden)return;void readSafeFunding(scope).then(f=>{if(alive){setFreshFunding(f);setFundsReadFailed(false);setFundsSeenAt(new Date().toLocaleTimeString());}}).catch(()=>{if(alive){setFundsReadFailed(true);setFundsSeenAt(new Date().toLocaleTimeString());}});};
   // Coming back to this tab (after sending from a wallet app or an exchange) checks at once, so
   // the money is seen without waiting out a whole check interval. One read per return; the pace itself is unchanged.
   const back=()=>{if(typeof document!=='undefined'&&!document.hidden)poll();};
@@ -462,7 +464,7 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
  if(!ready&&autoRunning&&(activeSeen.current||!read))return <FinishingList activated protection="active"/>;
  // Adding a network funds the new wallet the same way as first setup, before its done screen.
  if(ready&&!walletFunded&&!fundLater)return <FundingDestination title={context.source?`Fund your Orbit wallet on ${fundingChainName(scope.chain).replace(/ mainnet$/,'')}.`:"Fund your Orbit wallet."} description={fundingWords(scope.chain).description} note={fundingWords(scope.chain).note} address={scope.address} chain={scope.chain} label="Orbit wallet"
-  status={<>{fundsWaitLine(fundsSeenAt)} <button type="button" className="wz-text-link" onClick={()=>setFundsCheck(n=>n+1)}>Check now</button></>}>
+  status={<>{fundsWaitLine(fundsSeenAt,fundsReadFailed||funding?.available===false)} <button type="button" className="wz-text-link" onClick={()=>setFundsCheck(n=>n+1)}>Check now</button></>}>
   {safeHomeUrl(scope.chain,scope.address)&&<p className="wz-small"><a className="wz-text-link" href={safeHomeUrl(scope.chain,scope.address)!} target="_blank" rel="noopener noreferrer">Check this address in the Safe app</a></p>}
   <p className="wz-small"><button type="button" className="wz-text-link" onClick={()=>{setFundLater(true);try{sessionStorage.setItem(fundLaterKey,'yes');}catch{/* this visit only */}}}>I’ll add funds later</button></p>
  </FundingDestination>;

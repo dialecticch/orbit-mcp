@@ -92,6 +92,7 @@ async fn needs(
     items.extend(needs_sources::stuck_from_store(ctx));
     #[cfg(feature = "write")]
     items.extend(needs_sources::perp_stops_from_state(ctx));
+    items.extend(needs_sources::hl_key_stopped_from_ctx(ctx));
     items.extend(needs_sources::connections_from_settings(ctx, now));
     items.extend(needs_sources::wallets_live(ctx, now).await);
     items.extend(needs_sources::earlier_addresses_live(ctx, now).await);

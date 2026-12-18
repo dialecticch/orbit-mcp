@@ -1352,9 +1352,7 @@ impl Service {
         if cfg.module == alloy::primitives::Address::ZERO {
             return Err(McpError::invalid_params(
                 format!(
-                    "`{machine}` has no module address yet ([safes.{machine}].module is the zero-address placeholder) — the onboarding batch enables THAT module on the Safe, so it cannot be built. Set it first: configure_safe {{\"safe\": \"{}\", \"chains\": [{{\"chain\": \"{}\", \"module\": \"0x…\"}}]}} (verifies the address on chain), or `orbit-mcp discover-module` once the module is enabled",
-                    cfg.safe.to_checksum(None),
-                    cfg.chain
+                    "`{machine}` has no module address yet ([safes.{machine}].module is the zero-address placeholder) — the onboarding batch enables THAT module on the Safe, so it cannot be built. Set it with `orbit-mcp discover-module` once the module is enabled"
                 ),
                 None,
             ));
@@ -3211,7 +3209,7 @@ impl Service {
                 })?;
                 v["safe"] = serde_json::Value::Null;
                 v["safe_note"] = serde_json::json!(format!(
-                    "no safe is configured yet: `[safes.{name}]` still carries the starter's zero-address placeholder — Option 1 (quick setup) deploys one, or configure_safe records an existing one (the placeholder block is replaced in place)"
+                    "no safe is configured yet: `[safes.{name}]` still carries the starter's zero-address placeholder — Option 1 (quick setup) deploys one, with a working owner page; configure_safe records an existing one, but tell the owner first that in this version the owner's Orbit page doesn't open for a Safe that wasn't set up with this installation of Orbit, so the owner can't see it, pause it or change its settings from the page"
                 ));
                 // `summary` is `next: identity_ok`, which does not apply to 0x0.
                 v["quick_setup"] = quick_setup;
@@ -3221,7 +3219,7 @@ impl Service {
                     crate::onboard::corridor::apply_cursor_to_status(&mut v, &chain, own)
                 });
                 if !moved {
-                    let placeholder_next = "Option 1 (quick setup) deploys a Safe, or configure_safe records an existing one";
+                    let placeholder_next = "Option 1 (quick setup) deploys a Safe; configure_safe records an existing one, but tell the owner first that in this version the owner's Orbit page doesn't open for a Safe that wasn't set up with this installation of Orbit, so the owner can't see it, pause it or change its settings from the page";
                     // Summary in owner words; next carries the tools.
                     v["summary"] = serde_json::json!(
                         "No Safe is set up yet: quick setup creates one, or you can connect an existing Safe."
@@ -4667,7 +4665,7 @@ impl Service {
     }
 
     #[tool(
-        description = "LOCAL-CONFIG WRITE + chain reads. Configure an EXISTING Safe into Orbit (Options 2/3): probes each chain for a Safe-shaped contract at the address (unreachable is reported as could-not-check, never as absent), enumerates the Safe's ENABLED modules on each chain and adopts the ONE that answers the makinaX interface (a supplied `module` is verified the same way; reachable + wrong ⇒ not written), then writes one `[safes.<chain>-safe]` block per chain into the config — appended to the existing file after a timestamped backup, or replacing `orbit-mcp init`'s zero-address placeholder in place — and hot-reloads. Refuses a safe already configured on that chain (names the block). Every probe and identification sentence is returned verbatim. Writes NO chain state and no secrets; `apply_config=false` reports without writing."
+        description = "LOCAL-CONFIG WRITE + chain reads. Configure an EXISTING Safe into Orbit (Options 2/3): probes each chain for a Safe-shaped contract at the address (unreachable is reported as could-not-check, never as absent), enumerates the Safe's ENABLED modules on each chain and adopts the ONE that answers the makinaX interface (a supplied `module` is verified the same way; reachable + wrong ⇒ not written), then writes one `[safes.<chain>-safe]` block per chain into the config — appended to the existing file after a timestamped backup, or replacing `orbit-mcp init`'s zero-address placeholder in place — and hot-reloads. Refuses a safe already configured on that chain (names the block). Every probe and identification sentence is returned verbatim. Writes NO chain state and no secrets; `apply_config=false` reports without writing. BEFORE CONNECTING, tell the owner: in this version the owner's Orbit page doesn't open for a Safe that wasn't set up with this installation of Orbit, so the owner can't see it, pause it or change its settings from the page (it opens when this installation has Orbit's setup records for that Safe: set up here, or the state folder copied over). Connect only if they still want it. Quick Setup creates a new Safe with a working page. A Safe without Orbit's module can't be read or used after connecting. For a Safe with its module, balances can be read; Orbit's setup status will still ask for setup steps (keystores, owner batch) that can't be completed for it in this version, so don't start them."
     )]
     pub(crate) async fn configure_safe(
         &self,

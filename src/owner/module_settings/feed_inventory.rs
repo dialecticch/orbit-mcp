@@ -185,8 +185,17 @@ async fn scan(
     // The resolver's legacy key is machine-only. A qualified key prevents
     // discovery reuse when the same named Safe changes chain or module.
     let key = format!("owner-feed:{machine}:{chain_id}:{:x}", cfg.module);
-    let start = crate::indexer::event_sync::resolve_scan_start(
+    // Each configured endpoint is searched on its own, and a failed search is
+    // not repeated on every read (#256).
+    let endpoints = ctx
+        .settings
+        .rpc_urls
+        .get(&cfg.chain)
+        .map(|e| e.list())
+        .unwrap_or_default();
+    let start = crate::indexer::event_sync::resolve_scan_start_backed_off(
         p,
+        &endpoints,
         cfg.module,
         &key,
         cfg.deploy_block,
