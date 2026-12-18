@@ -89,7 +89,7 @@ fn a_triggered_stop_fill_closes_the_placing_row_and_adds_its_own_row() {
     assert_eq!(
         row.reason.as_deref(),
         Some(
-            "Your stop-loss on BTC was triggered and filled: 0.01 at an average 61250, realised -18.75 USDC before 0.275625 USDC fees."
+            "Your stop-loss on BTC was triggered and filled: 0.01 at an average price of 61250. Profit or loss on this close: -18.75 USDC, before 0.275625 USDC in fees."
         )
     );
     assert_eq!(d["detail"]["realised_pnl_usdc"], "-18.75");
@@ -143,10 +143,11 @@ fn a_partly_filled_order_stays_open_and_adds_up_its_fills() {
     );
     let (row, _) = op(&store, "hl-protective-fill-7").unwrap();
     assert_eq!(row.reason_code.as_deref(), Some("partly_filled"));
-    assert!(
-        row.reason
-            .unwrap()
-            .ends_with("The rest of the order stays open.")
+    assert_eq!(
+        row.reason.as_deref(),
+        Some(
+            "Your take-profit on BTC was triggered and partly filled: 0.01 at an average price of 62000. Profit or loss so far: +5 USDC, before 0.1 USDC in fees. The rest of the order stays open."
+        )
     );
     // The rest fills a minute later; the first fill is no longer in the window read.
     run(
@@ -163,10 +164,11 @@ fn a_partly_filled_order_stays_open_and_adds_up_its_fills() {
     assert_eq!(d["detail"]["average_price"], "62075");
     assert_eq!(d["detail"]["realised_pnl_usdc"], "20.5");
     assert_eq!(d["detail"]["fees_usdc"], "0.4");
-    assert!(
-        row.reason
-            .unwrap()
-            .starts_with("Your take-profit on BTC was triggered and filled: 0.04")
+    assert_eq!(
+        row.reason.as_deref(),
+        Some(
+            "Your take-profit on BTC was triggered and filled: 0.04 at an average price of 62075. Profit or loss on this close: +20.5 USDC, before 0.4 USDC in fees."
+        )
     );
 }
 
@@ -231,7 +233,7 @@ fn filled_before_the_window_says_so_without_numbers() {
     assert_eq!(
         row.reason.as_deref(),
         Some(
-            "Your stop-loss on BTC was triggered and filled at Hyperliquid. Orbit couldn't read the fill's price and size."
+            "Your stop-loss on BTC was triggered and filled at Hyperliquid. Orbit couldn't read the price and size of the fill."
         )
     );
 }
