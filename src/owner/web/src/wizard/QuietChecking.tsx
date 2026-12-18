@@ -1,6 +1,7 @@
 // A quiet "Checking your setup…" never lasts minutes with nothing to do. After QUIET_CHECK_MS it says what is pending in
 // plain words: the spending plan's gas still on its way to this network (in Orbit's own words for that line), or else that
-// Orbit is slow to answer. Either way it keeps checking by itself and offers Check now.
+// Orbit is slow to answer. It only reads the saved plan (existing_only): a check while setup is
+// being prepared must never make a plan the owner then has to approve. Either way it keeps checking by itself and offers Check now.
 import {useEffect,useState} from 'react';
 import {consoleCall} from '../api';
 import {fundingChainName} from './FundingDestination';
@@ -19,7 +20,7 @@ export function QuietChecking({chain,onCheck}:{chain:string;onCheck?:()=>void}){
  useEffect(()=>{const t=setTimeout(()=>setLate(true),QUIET_CHECK_MS);return()=>clearTimeout(t);},[]);
  useEffect(()=>{
   if(!late)return;let alive=true;
-  void consoleCall<PlanRead>('get_funding_plan',{}).then(p=>{if(alive)setGas(pendingGasWords(p,chain));},()=>{if(alive)setGas(null);});
+  void consoleCall<PlanRead>('get_funding_plan',{existing_only:true}).then(p=>{if(alive)setGas(pendingGasWords(p,chain));},()=>{if(alive)setGas(null);});
   const t=setTimeout(()=>{onCheck?.();setTick(n=>n+1);},QUIET_CHECK_MS);
   return()=>{alive=false;clearTimeout(t);};
  },[late,tick,chain]); // eslint-disable-line react-hooks/exhaustive-deps
