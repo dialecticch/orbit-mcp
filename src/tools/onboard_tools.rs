@@ -1342,6 +1342,11 @@ impl Service {
         #[cfg(feature = "write")]
         let _selection_guard = pipeline.send_lock.lock().await;
         let (machine, machine_source) = self.resolve_machine(args.machine)?;
+        // One wallet per network: the setup records on this network belong to another configured Safe, so a batch
+        // for this one could never be finished or recorded. Refused before anything is built or offered to sign.
+        if let Ok(one) = self.machine_cfg(&machine) {
+            refuse_second_wallet_on_network(&self.settings(), &one.chain, one.safe)?;
+        }
         // Limits that name this Safe come first.
         #[cfg(feature = "write")]
         self.refuse_setup_before_limits_cover(&machine)?;
@@ -4890,30 +4895,8 @@ impl Service {
         // Safe is refused here, before anything is written or installed. Orbit could not finish its setup
         // (the records are kept per network) nor record the permissions an owner batch would give it.
         if placeholder_module.is_empty() {
-            let store =
-                crate::onboard::quick_setup::Store::new(settings.state_dir().join("quick-setup"));
             for p in &picks {
-                let holder = store
-                    .get(&p.chain, crate::onboard::quick_setup::QuickSetupState::SafeDeployed)
-                    .map_err(|_| {
-                        McpError::invalid_params(
-                            "Orbit couldn't read its setup records for this network, so it didn't connect this wallet. Nothing was changed.",
-                            Some(serde_json::json!({"code": "setup_records_unreadable"})),
-                        )
-                    })?
-                    .and_then(|r| r.actual);
-                if let Some(holder) = holder
-                    && holder != safe
-                    && settings
-                        .machines
-                        .values()
-                        .any(|m| m.chain == p.chain && m.safe == holder)
-                {
-                    return Err(McpError::invalid_params(
-                        crate::onboard::quick_setup::NETWORK_ALREADY_HAS_A_WALLET,
-                        Some(serde_json::json!({"code": "one_wallet_per_network"})),
-                    ));
-                }
+                refuse_second_wallet_on_network(&settings, &p.chain, safe)?;
             }
         }
         if !placeholder_module.is_empty() {
@@ -9898,4 +9881,37 @@ fn an_unavailable_setup_check_says_retry() {
     assert_eq!(data["code"], "module_creation_unverified");
     assert_eq!(data["retry"], true);
     assert!(e.message.contains("try again"));
+}
+
+/// One wallet per network (`quick_setup::NETWORK_ALREADY_HAS_A_WALLET`): refuses `safe` on `chain` when the
+/// network's setup records name another Safe that is configured on it. Orbit keeps those records per network, so
+/// it could neither finish this Safe's setup nor record what an owner batch would give it.
+fn refuse_second_wallet_on_network(
+    settings: &crate::settings::Settings,
+    chain: &str,
+    safe: alloy::primitives::Address,
+) -> Result<(), McpError> {
+    let store = crate::onboard::quick_setup::Store::new(settings.state_dir().join("quick-setup"));
+    let holder = store
+        .get(chain, crate::onboard::quick_setup::QuickSetupState::SafeDeployed)
+        .map_err(|_| {
+            McpError::invalid_params(
+                "Orbit couldn't read its setup records for this network, so it didn't connect this wallet. Nothing was changed.",
+                Some(serde_json::json!({"code": "setup_records_unreadable"})),
+            )
+        })?
+        .and_then(|r| r.actual);
+    if let Some(holder) = holder
+        && holder != safe
+        && settings
+            .machines
+            .values()
+            .any(|m| m.chain == chain && m.safe == holder)
+    {
+        return Err(McpError::invalid_params(
+            crate::onboard::quick_setup::NETWORK_ALREADY_HAS_A_WALLET,
+            Some(serde_json::json!({"code": "one_wallet_per_network"})),
+        ));
+    }
+    Ok(())
 }

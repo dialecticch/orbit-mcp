@@ -11791,6 +11791,47 @@ mod configure_and_inputs {
         assert!(same.message.contains("[safes.demo]"), "{}", same.message);
     }
 
+    /// The setup batch for a Safe on a network whose setup records another configured Safe holds is refused
+    /// before anything is built, so no signable batch is offered that Orbit would refuse later. The Safe that
+    /// holds the records is not refused by this rule.
+    #[tokio::test]
+    async fn the_setup_batch_refuses_a_second_wallet_where_another_holds_the_setup() {
+        use crate::onboard::quick_setup as qs;
+        let dir = tempfile::tempdir().unwrap();
+        let svc = offline_service_with(dir.path(), |s| {
+            let mut c = s.machines["demo"].clone();
+            c.safe = SAFE.parse().unwrap();
+            s.machines.insert("second".into(), c);
+        })
+        .await;
+        let demo = svc.machine_cfg("demo").unwrap();
+        let batch = |machine: &str| {
+            svc.generate_onboarding_batch(Parameters(GenerateOnboardingBatchArgs {
+                machine: Some(machine.into()),
+                accept_suspect_routes: None,
+                bridge_loss_cap_bps: None,
+            }))
+        };
+        let code = |r: Result<CallToolResult, McpError>| {
+            r.err().and_then(|e| e.data).map(|d| d["code"].clone())
+        };
+        let rule = Some(serde_json::json!("one_wallet_per_network"));
+        // Without setup records, this rule refuses nothing.
+        assert_ne!(code(batch("second").await), rule);
+        let store = qs::Store::new(svc.settings().state_dir().join("quick-setup"));
+        let mut held = qs::module_in_owner_batch_receipt("mainnet", demo.safe, None);
+        held.state = qs::QuickSetupState::SafeDeployed;
+        store.put(&held).unwrap();
+        let e = batch("second").await.unwrap_err();
+        assert_eq!(e.data.unwrap()["code"], "one_wallet_per_network");
+        assert_eq!(e.message, qs::NETWORK_ALREADY_HAS_A_WALLET);
+        assert_ne!(
+            code(batch("demo").await),
+            rule,
+            "the Safe holding the records"
+        );
+    }
+
     /// The module-placeholder path (setting the module of an already configured Safe) is not this rule:
     /// it never answers one_wallet_per_network, even while that Safe holds the network's setup records.
     #[tokio::test]
