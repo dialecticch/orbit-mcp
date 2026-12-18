@@ -295,6 +295,21 @@ where
         )
         .await;
         let _ = MANDATE_WAIT.try_with(|r| apply_mandate_wait(&mut verdicts, r));
+        // Reading the chain can adopt a Safe already at its address (a deploy whose
+        // receipt could not be read), so the module step of this same call finds it.
+        if safe.is_none()
+            && let Ok(Some(r)) = store.get(req.chain_name, QuickSetupState::SafeDeployed)
+        {
+            safe = r.actual;
+        }
+        if module.is_none()
+            && let Ok(Some(r)) = store.get(req.chain_name, QuickSetupState::ModuleDeployed)
+        {
+            module = r.actual;
+            if deploy_block.is_none() {
+                deploy_block = r.detail.get("deploy_block").and_then(|s| s.parse().ok());
+            }
+        }
 
         // The furthest state reached according to the evidence, not the furthest this invocation performed.
         reached = super::quick_setup::reached(&verdicts).0;

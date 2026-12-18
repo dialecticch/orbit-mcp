@@ -170,7 +170,7 @@ function Screen({
     return <Working stage={st} stages={stages} chain={chain} justDone={justDone} lede={workingLede} running={setupRunning} owners={owners} received={received} />;
   }
   if (st.id === "proposer_set" && !["failed", "contradicted"].includes(st.status.kind)) {
-    return <Proposer stage={st} safe={safe} operator={operator} owners={proposerOwners} />;
+    return <Proposer stage={st} safe={safe} operator={operator} owners={proposerOwners} onRecheck={onAdvance} />;
   }
   if (screen === "route") return <GatherForm chain={chain} requiresSetupPlan={requiresSetupPlan} paymentModes={requiresSetupPlan ? [] : paymentModes} presets={presets} onSubmit={onSubmitInputs} onExisting={onConfigure ? () => onConfigure("existing") : undefined} />;
   if (screen === "fund") {
@@ -410,6 +410,12 @@ export function packagesStillToPrepare(active: Stage | undefined, prereq: BatchP
  *  wallet or the file, neither of which needs the key. The key is asked once, at the first later Safe-app change (or
  *  here, only if the owner picks "Send to your Safe app instead"). A proposer Orbit runs by itself keeps running; a
  *  wallet Orbit still has to record keeps its screen (its Resume lives there). */
+/** The stage the page shows (a cursor on a skipped step shows the next one), so the setup route and the screen never disagree. */
+export function routeStage(rail: WizardState | null | undefined): Stage | undefined {
+  if (!rail) return undefined;
+  const i = shownIndex(rail);
+  return i >= 0 ? rail.stages[i] : undefined;
+}
 export function proposerScreen(active: Stage | undefined | null, o: { walletNotRecorded: boolean; runFault?: unknown }): 'proposer' | 'approve' | 'auto' | 'other' | null {
   if (active?.id !== 'proposer_set') return null;
   if (o.walletNotRecorded) return 'proposer';
@@ -1283,7 +1289,7 @@ export function LiveWizard({
   // service fault from an earlier attempt, or a proposer stage Orbit hasn't moved past yet, never brings this screen
   // back. Only a wallet Orbit still has to record keeps it (its Resume lives here).
   const ownerExportRoute=approvalRoute==='owner_export';
-  const proposerStep=proposerScreen(active,{walletNotRecorded,runFault});
+  const proposerStep=proposerScreen(routeStage(rail)??active,{walletNotRecorded,runFault});
   const proposerNeedsOwner=proposerStep==='proposer'||(proposerStep==='other'&&!ownerExportRoute);
   const ownerExportPastProposer=proposerStep==='approve'||(ownerExportRoute&&(proposerStep==='auto'||proposerStep==='other'));
   // The proposal-key step shows once it has held a second; passing by (add-network), it never flashes.
