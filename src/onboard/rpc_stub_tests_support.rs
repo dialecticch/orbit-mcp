@@ -32,6 +32,8 @@ pub struct StubState {
     pub owners_from: Option<(u64, Vec<Address>)>,
     /// From this block on (and at `latest`), this address has contract code.
     pub code_from: Option<(Address, u64)>,
+    /// These addresses have contract code at every block.
+    pub code_also: Vec<Address>,
     /// Answer blocks and heads, but every `eth_call` and `eth_getCode` with HTTP 429.
     pub reads_busy: bool,
     /// Count of getOwners calls answered.
@@ -80,6 +82,10 @@ pub struct StubState {
     pub logs_requests: usize,
     /// Every `eth_call` asked, as (to, calldata), in order (inside a Multicall3 batch too).
     pub call_log: Vec<(Address, Vec<u8>)>,
+    /// Transaction sends asked (raw or unsigned); every one is refused.
+    pub sends: usize,
+    /// Answer `eth_gasPrice` with this (wei); `None` keeps it an RPC error.
+    pub gas_price: Option<u128>,
 }
 
 /// A receipt for `hash` mined in `block`, with `status` and ERC-20
@@ -370,7 +376,7 @@ pub async fn serve(stub: Stub) -> String {
                             .unwrap_or_default()
                             .parse()
                             .unwrap_or_default();
-                        if st.fake_contract == Some(a) {
+                        if st.fake_contract == Some(a) || st.code_also.contains(&a) {
                             return ok(serde_json::json!("0x6080604052"));
                         }
                         let at = req["params"][1]
@@ -383,6 +389,9 @@ pub async fn serve(stub: Stub) -> String {
                             return ok(serde_json::json!("0x6080604052"));
                         }
                         ok(serde_json::json!("0x"))
+                    }
+                    "eth_gasPrice" if st.gas_price.is_some() => {
+                        ok(serde_json::json!(format!("{:#x}", st.gas_price.unwrap())))
                     }
                     "eth_getBalance" => ok(serde_json::json!(format!("{:#x}", st.eth_balance))),
                     "eth_getLogs" => {
@@ -455,6 +464,12 @@ pub async fn serve(stub: Stub) -> String {
                                 .into_response(),
                             },
                         }
+                    }
+                    "eth_sendRawTransaction"
+                    | "eth_sendTransaction"
+                    | "eth_sendRawTransactionSync" => {
+                        st.sends += 1;
+                        fail()
                     }
                     _ => fail(),
                 }

@@ -1754,3 +1754,128 @@ mod mandate_wait_run_tests {
         assert_eq!(done[0].1, StepVerdict::Done);
     }
 }
+
+#[cfg(all(test, feature = "write"))]
+mod safe_on_chain_without_receipt_tests {
+    use super::*;
+    use crate::chain::module_factory::{BASE_MODULE_FACTORY, IModuleFactory, IModuleImplementationRegistry};
+    use crate::onboard::rpc_stub_tests_support as rpc;
+    use alloy::primitives::address;
+    use alloy::sol_types::{SolCall as _, SolValue as _};
+
+    const OWNER: Address = address!("0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e");
+    const REGISTRY: Address = address!("d91567000000000000000000000000000000d915");
+    const IMPL: Address = address!("9A9438E0000000000000000000000000000000B5");
+
+    /// #252: the deploy's receipt was never written (the send's answer was lost), but the
+    /// chain shows the Safe at the predicted address. One run adopts it, goes on to the
+    /// module step with the Safe known, and sends nothing.
+    #[tokio::test]
+    async fn a_safe_on_chain_without_its_receipt_is_adopted_and_nothing_is_sent() {
+        crate::chain::module_factory::use_makina_sources_on_this_thread();
+        let code: alloy::primitives::Bytes =
+            include_str!("../../tests/fixtures/safe_proxy_creation_code_1_4_1.hex")
+                .trim()
+                .parse()
+                .unwrap();
+        let proposer = alloy::signers::local::PrivateKeySigner::random();
+        let operator = proposer.address();
+        let safe = crate::onboard::deploy::SafeSeed::new(vec![OWNER], 1, operator)
+            .unwrap()
+            .predict_pinned(&code)
+            .unwrap();
+        let module = crate::chain::module_factory::predict_module_address(
+            IMPL,
+            crate::chain::module_factory::free_deployment_salt(
+                safe,
+                crate::onboard::deploy::QUICK_SETUP_MODULE_SALT,
+            ),
+            BASE_MODULE_FACTORY,
+        );
+        let stub = rpc::state(100, 0x11);
+        {
+            let mut st = stub.lock().unwrap();
+            st.chain_id = 8453;
+            st.eth_balance = alloy::primitives::U256::from(10u128.pow(18));
+            st.gas_price = Some(1_000_000_000);
+            st.calls.insert(
+                (
+                    crate::onboard::deploy::SAFE_PROXY_FACTORY,
+                    alloy::primitives::keccak256("proxyCreationCode()")[..4].to_vec(),
+                ),
+                code.abi_encode(),
+            );
+            st.calls.insert(
+                (BASE_MODULE_FACTORY, IModuleFactory::registryCall::new(()).abi_encode()),
+                REGISTRY.abi_encode(),
+            );
+            st.calls.insert(
+                (
+                    REGISTRY,
+                    IModuleImplementationRegistry::moduleImplementationCall::new(()).abi_encode(),
+                ),
+                IMPL.abi_encode(),
+            );
+            st.calls.insert(
+                (
+                    BASE_MODULE_FACTORY,
+                    IModuleFactory::isMakinaXModuleCall::new((module,)).abi_encode(),
+                ),
+                true.abi_encode(),
+            );
+            st.code_also.push(safe);
+        }
+        let url = rpc::serve(stub.clone()).await;
+        let reader = crate::chain::provider_from_endpoints(&[url], "configured").unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("quick-setup"));
+        let inputs = QuickSetupInputs::d3_only(vec![OWNER], 1);
+        store
+            .put(&Receipt {
+                state: QuickSetupState::CollectInputs,
+                chain: "base".into(),
+                predicted: None,
+                actual: None,
+                detail: Default::default(),
+                expected_owners: None,
+                inputs: Some(inputs.clone()),
+            })
+            .unwrap();
+        assert!(store.get("base", QuickSetupState::SafeDeployed).unwrap().is_none());
+        let req = RunRequest {
+            chain_id: 8453,
+            chain_name: "base",
+            receipt_rpcs: Vec::new(),
+            operator,
+            inputs,
+            proposer: Box::new(proposer),
+            mandate: None,
+            mandate_need: crate::onboard::corridor::MandateNeed::None,
+            configured_safe: None,
+        };
+        let report =
+            run_quick_setup(&reader, &reader, &reqwest::Client::new(), &store, &req).await;
+        let shown = format!("{:?} / {:?}", report.stopped, report.lines);
+
+        // The Safe is adopted from the chain: predicted = actual.
+        let adopted = store
+            .get("base", QuickSetupState::SafeDeployed)
+            .unwrap()
+            .expect(&shown);
+        assert_eq!((adopted.predicted, adopted.actual), (Some(safe), Some(safe)), "{shown}");
+        assert_eq!(report.safe, Some(safe), "{shown}");
+        // The same call reaches the module step with the Safe known.
+        let module_step = store
+            .get("base", QuickSetupState::ModuleDeployed)
+            .unwrap()
+            .expect(&shown);
+        assert_eq!(module_step.actual, Some(module), "{shown}");
+        assert!(
+            !report.lines.iter().chain(report.stopped.iter()).any(|l| l.contains("no confirmed Safe yet")),
+            "{shown}"
+        );
+        // Nothing was sent: no deploy, nothing else.
+        assert_eq!(stub.lock().unwrap().sends, 0, "{shown}");
+    }
+}
