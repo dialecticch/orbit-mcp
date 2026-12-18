@@ -241,7 +241,11 @@ pub fn validate_detailed(
         if scope.expected_destination_safe != Some(cfg.safe) {
             return Err("Destination Safe identity changed".into());
         }
-        if deployed != Some(cfg.safe) {
+        // Receipts of another Safe on this chain mean the config was pointed elsewhere under a
+        // setup in progress: refused, so one Safe's progress is never carried to another. A Safe
+        // the owner connected ("I already have a Safe wallet") has no receipts at all; that is
+        // not a mismatch.
+        if deployed.is_some_and(|d| d != cfg.safe) {
             return Err("Chain-keyed setup receipts do not belong to this Safe; existing state was preserved".into());
         }
         if module.is_some_and(|m| !cfg.module.is_zero() && m != cfg.module) {
@@ -1201,10 +1205,10 @@ mod tests {
         let mut settings = svc.pipeline().settings.clone();
         assert!(validate(&settings, "mainnet", None).is_err());
         let scope = for_configured(&settings, "mainnet", "demo").unwrap();
-        assert!(
-            validate(&settings, "mainnet", Some(&scope)).is_err(),
-            "unbound receipts cannot migrate to this Safe"
-        );
+        // A configured Safe with no setup receipts on its chain (one the owner connected) is a
+        // valid destination; receipts of another Safe still never migrate to it (below, and
+        // `a_connected_safe_without_setup_receipts_validates`).
+        assert!(validate(&settings, "mainnet", Some(&scope)).is_ok());
         deployed(&settings, "demo");
         assert!(validate(&settings, "mainnet", Some(&scope)).is_ok());
         let cfg = settings.machines["demo"].clone();
