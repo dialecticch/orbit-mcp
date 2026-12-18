@@ -637,6 +637,11 @@ fn dispatch(
         ConsoleAction::CheckUnusedWallets => {
             tool(input, move |a| service.check_unused_wallets(Parameters(a)))
         }
+        // `{"existing_only": true}` is the page's waiting screen: it reads the saved plan and
+        // never makes one. Any other input is the tool's own call.
+        ConsoleAction::GetFundingPlan if input.get("existing_only") == Some(&Value::Bool(true)) => {
+            Box::pin(async move { unwrap_result(service.get_funding_plan_existing()) })
+        }
         ConsoleAction::GetFundingPlan => {
             tool(input, move |a| service.get_funding_plan(Parameters(a)))
         }

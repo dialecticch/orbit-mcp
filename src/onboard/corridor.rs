@@ -835,6 +835,41 @@ mod tests {
         );
     }
 
+    /// #256: a new setup's Safe is recorded with the block from its own creation
+    /// receipt, with no provider asked, so the activity scan never has to search
+    /// old blocks for it.
+    #[tokio::test]
+    async fn a_new_setup_records_its_safes_creation_block() {
+        let module: Address = "0x000000000000000000000000000000000000dEaD"
+            .parse()
+            .unwrap();
+        let block = deploy_block_to_record(
+            Some(7),
+            false,
+            None,
+            &[],
+            module,
+            RECORD_DEPLOY_BLOCK_BUDGET,
+        )
+        .await;
+        assert_eq!(block, Some(7), "taken from the receipt, no provider needed");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, crate::host_ops::starter_config()).unwrap();
+        let safe: Address = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+            .parse()
+            .unwrap();
+        let existing = ExistingMachine::from_settings(
+            &crate::settings::Settings::load_from(&path).expect("starter loads"),
+        );
+        let out =
+            record_deployed_safe(&path, "base", safe, module, &existing, 1_700_000_000, block)
+                .expect("write");
+        let s = crate::settings::Settings::load_from(&path).expect("loads");
+        assert_eq!(s.machines[out.machine()].deploy_block, Some(7));
+    }
+
     #[test]
     fn cursor_from_quick_setup_prefers_next_state() {
         let v = serde_json::json!({
