@@ -1758,7 +1758,9 @@ mod mandate_wait_run_tests {
 #[cfg(all(test, feature = "write"))]
 mod safe_on_chain_without_receipt_tests {
     use super::*;
-    use crate::chain::module_factory::{BASE_MODULE_FACTORY, IModuleFactory, IModuleImplementationRegistry};
+    use crate::chain::module_factory::{
+        BASE_MODULE_FACTORY, IModuleFactory, IModuleImplementationRegistry,
+    };
     use crate::onboard::rpc_stub_tests_support as rpc;
     use alloy::primitives::address;
     use alloy::sol_types::{SolCall as _, SolValue as _};
@@ -1806,7 +1808,10 @@ mod safe_on_chain_without_receipt_tests {
                 code.abi_encode(),
             );
             st.calls.insert(
-                (BASE_MODULE_FACTORY, IModuleFactory::registryCall::new(()).abi_encode()),
+                (
+                    BASE_MODULE_FACTORY,
+                    IModuleFactory::registryCall::new(()).abi_encode(),
+                ),
                 REGISTRY.abi_encode(),
             );
             st.calls.insert(
@@ -1842,7 +1847,12 @@ mod safe_on_chain_without_receipt_tests {
                 inputs: Some(inputs.clone()),
             })
             .unwrap();
-        assert!(store.get("base", QuickSetupState::SafeDeployed).unwrap().is_none());
+        assert!(
+            store
+                .get("base", QuickSetupState::SafeDeployed)
+                .unwrap()
+                .is_none()
+        );
         let req = RunRequest {
             chain_id: 8453,
             chain_name: "base",
@@ -1854,8 +1864,7 @@ mod safe_on_chain_without_receipt_tests {
             mandate_need: crate::onboard::corridor::MandateNeed::None,
             configured_safe: None,
         };
-        let report =
-            run_quick_setup(&reader, &reader, &reqwest::Client::new(), &store, &req).await;
+        let report = run_quick_setup(&reader, &reader, &reqwest::Client::new(), &store, &req).await;
         let shown = format!("{:?} / {:?}", report.stopped, report.lines);
 
         // The Safe is adopted from the chain: predicted = actual.
@@ -1863,7 +1872,11 @@ mod safe_on_chain_without_receipt_tests {
             .get("base", QuickSetupState::SafeDeployed)
             .unwrap()
             .expect(&shown);
-        assert_eq!((adopted.predicted, adopted.actual), (Some(safe), Some(safe)), "{shown}");
+        assert_eq!(
+            (adopted.predicted, adopted.actual),
+            (Some(safe), Some(safe)),
+            "{shown}"
+        );
         assert_eq!(report.safe, Some(safe), "{shown}");
         // The same call reaches the module step with the Safe known.
         let module_step = store
@@ -1872,7 +1885,11 @@ mod safe_on_chain_without_receipt_tests {
             .expect(&shown);
         assert_eq!(module_step.actual, Some(module), "{shown}");
         assert!(
-            !report.lines.iter().chain(report.stopped.iter()).any(|l| l.contains("no confirmed Safe yet")),
+            !report
+                .lines
+                .iter()
+                .chain(report.stopped.iter())
+                .any(|l| l.contains("no confirmed Safe yet")),
             "{shown}"
         );
         // Nothing was sent: no deploy, nothing else.
