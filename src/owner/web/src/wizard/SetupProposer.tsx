@@ -32,8 +32,9 @@ export function SetupProposer({context,live,transport}:{context:SetupContext;liv
   &&validAddress(predicted)&&validAddress(actual)&&predicted.toLowerCase()===actual.toLowerCase()
   &&scope?.chain===context.chain&&scope.chain_id===context.chainId&&validAddress(scope.address)&&scope.address.toLowerCase()===actual.toLowerCase()
   &&step('module_deployed')?.verdict==='not_done'&&qs.next.kind==='run'&&qs.next.state==='module_deployed';
+ const canGo=continueStopped&&!canRegister?(live.canRun||!!live.canContinueModule):live.canRun;
  const resume=async()=>{
-  if((!needsRecording&&(!(canRegister||continueStopped)||!live.canRun))||live.running||live.awaitingConfirmation||live.runError)return;
+  if((!needsRecording&&(!(canRegister||continueStopped)||!canGo))||live.running||live.awaitingConfirmation||live.runError)return;
   const ticket=operation.begin();if(!ticket)return;setBusy(true);setError(null);
   try{await live.run();}
   catch(e){if(operation.valid(ticket))setError((e as Error).message);}
@@ -69,7 +70,7 @@ export function SetupProposer({context,live,transport}:{context:SetupContext;liv
   {needsRecording&&<p className="wz-small">Your wallet and module are deployed. Resume to finish saving this setup; they will not be deployed again.</p>}
   {needsRecording&&!serviceDown&&<button className="wz-primary" disabled={busy||live.running||live.awaitingConfirmation||!!live.runError} onClick={()=>void resume()}>{live.running?'Resuming…':'Resume setup'}</button>}
   {canRegister&&!needsRecording&&!serviceDown&&!live.stopped&&<button className="wz-primary" disabled={busy||!live.canRun||live.running||live.awaitingConfirmation||!!live.runError} onClick={()=>void resume()}>Continue setup</button>}
-  {continueStopped&&!serviceDown&&!live.stopped&&<button className="wz-primary" disabled={busy||!live.canRun||live.running||live.awaitingConfirmation||!!live.runError} onClick={()=>void resume()}>Continue setup</button>}
+  {continueStopped&&!serviceDown&&!live.stopped&&<button className="wz-primary" disabled={busy||!canGo||live.running||live.awaitingConfirmation||!!live.runError} onClick={()=>void resume()}>Continue setup</button>}
   {live.awaitingConfirmation&&<p className="wz-small" role="status">A setup request is still unconfirmed. Check its status before continuing.</p>}
   {error&&<Trouble sentence="That step did not complete. Nothing was sent twice."/>}
   {/* The page checks by itself; the file route is a quiet alternative, not a second big button. */}

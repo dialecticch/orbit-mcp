@@ -794,6 +794,10 @@ export function LiveWizard({
   const canRun = canStartSetup(active, { registrationUnknown: !!registrationUnknown, recoveryPending,
     railAvailable: env?.outcome === "rail", needsPackagePreparation: !!needsPackagePreparation,
     awaitingConfirmation, requestFailed: !!runError });
+  // The last run stopped right after the wallet step: the rail shows the module step as skipped (it is created in the
+  // owner's approval), so canRun stays false. Only the stopped-run Continue may run it again; never an automatic run.
+  const canContinueModule = env?.outcome === "rail" && !recoveryPending && !awaitingConfirmation && !runError &&
+    active?.id === "module_deployed" && active.authority === "auto" && ["pending", "skipped"].includes(active.status.kind);
   const revokeCorridor = () => { if (!corridorKey) return; try { localStorage.removeItem(corridorKey); } catch { /* no consent stored */ } };
   // One setup run at a time: a double click (or a click racing the automatic run) never sends twice.
   const runInFlight = useRef(false);
@@ -1096,7 +1100,7 @@ export function LiveWizard({
     safeKey:approvalRoute==='safe_service'&&!rail?.complete&&!batchPrerequisites?.execution_confirmed&&(runFault==='rate_limited'||runFault==='monthly_quota'),
   };
   useEffect(()=>{integration?.onUtilities?.(utilities);},[utilities.rpc,utilities.safeKey,integration?.onUtilities]); // eslint-disable-line react-hooks/exhaustive-deps
-  const live:LiveSetupContext={limitsFirst:limitsSignedAlone(active,batchPrerequisites),paidAccessWait:paidWait,status:setupStatus.data,rail,readiness:batchPrerequisites,running,canRun,registrationUnknown:!!registrationUnknown,awaitingConfirmation,runError,stopped:!!shownStop&&!awaitingConfirmation,preparationError,preparationCause,preparationRetry,runFault,reviewedGas,reviewedAllowlist,run:runFromUser,runAuto:run,askMarkets,recheck,checkRequestStatus,backToPackages,retryCarryOver:()=>{carryOverTries.current=0;carryOverAsked.current=null;setCarryOverTick(n=>n+1);}};
+  const live:LiveSetupContext={limitsFirst:limitsSignedAlone(active,batchPrerequisites),paidAccessWait:paidWait,status:setupStatus.data,rail,readiness:batchPrerequisites,running,canRun,canContinueModule,registrationUnknown:!!registrationUnknown,awaitingConfirmation,runError,stopped:!!shownStop&&!awaitingConfirmation,preparationError,preparationCause,preparationRetry,runFault,reviewedGas,reviewedAllowlist,run:runFromUser,runAuto:run,askMarkets,recheck,checkRequestStatus,backToPackages,retryCarryOver:()=>{carryOverTries.current=0;carryOverAsked.current=null;setCarryOverTick(n=>n+1);}};
   // With a last good answer the screen stays (its own reads say quietly that they're checking again).
   if (rail && ((setupStatus.error && !setupStatus.data) || recovery?.error)) return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail}>
     <Trouble stop="setup-status-error" headline="Setup status could not be read."

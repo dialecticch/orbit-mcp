@@ -215,9 +215,10 @@ it('hides its own Continue setup while a stop card is shown',async()=>{
 
 // #252: the last run stopped after the wallet step (receipt predicted = actual, module not done). Continue setup runs the
 // same setup once; the wallet is known, so the owner-check heading never shows. Uncertain evidence keeps it hidden.
-it.each(['stopped','module-unknown','receipt-mismatch','not-stopped','unconfirmed'] as const)('offers Continue setup after a stop past the wallet step only on evidence: %s',async variant=>{
+// The rail shows the module step as skipped there, so canRun is false; only canContinueModule enables the button.
+it.each(['stopped','module-unknown','receipt-mismatch','not-stopped','unconfirmed','no-gate'] as const)('offers Continue setup after a stop past the wallet step only on evidence: %s',async variant=>{
  const addr='0x'+'4'.repeat(40);
- let finish!:()=>void;const state=live();state.run=vi.fn(()=>new Promise<void>(r=>{finish=r;}));state.canRun=true;state.awaitingConfirmation=variant==='unconfirmed';
+ let finish!:()=>void;const state=live();state.run=vi.fn(()=>new Promise<void>(r=>{finish=r;}));state.canRun=false;state.canContinueModule=variant!=='no-gate';state.awaitingConfirmation=variant==='unconfirmed';
  state.rail={...state.rail!,current_stage_id:'module_deployed',safe:null,setupScope:{chain:'base',chain_id:8453,safe:'base-safe',address:addr,module:null,source_safe:null,source_address:null,source_chain_id:null},stages:[
   {id:'safe_deployed',label:'Safe',authority:'auto',status:{kind:'done'}},
   {id:'module_deployed',label:'Module',authority:'auto',status:{kind:'skipped',why:'It is created in the setup you approve.'}},
@@ -229,7 +230,7 @@ it.each(['stopped','module-unknown','receipt-mismatch','not-stopped','unconfirme
   {state:'module_deployed',irreversible:true,verdict:variant==='module-unknown'?'unknown':'not_done',detail:'no receipt, and nothing on chain'}]}}} as never;
  await act(async()=>{view=create(<SetupProposer context={{chain:'base',chainId:8453}} live={state}/>);});
  const text=JSON.stringify(view!.toJSON()),button=view!.root.findAllByType('button').find(b=>b.children.includes('Continue setup'));
- if(variant!=='stopped'){expect(button?.props.disabled??true).toBe(true);if(variant!=='unconfirmed')expect(text).not.toContain('The next step needs your go-ahead');return;}
+ if(variant!=='stopped'){expect(button?.props.disabled??true).toBe(true);if(variant!=='unconfirmed'&&variant!=='no-gate')expect(text).not.toContain('The next step needs your go-ahead');return;}
  expect(text).not.toContain('Could not verify who controls your wallet');
  expect(text).toContain('The next step needs your go-ahead. Continue setup when you’re ready.');
  // A second press while the run is in flight sends nothing more.

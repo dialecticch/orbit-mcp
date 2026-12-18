@@ -104,6 +104,8 @@ export interface SetupProtectionTransport {
 export interface LiveSetupContext {
  status:OnboardingStatus|null;rail:WizardState|null;readiness:BatchPrerequisites|null;
  running:boolean;canRun:boolean;registrationUnknown:boolean;
+ /** The rail is at the module step after a stopped run; only Continue setup on the proposer screen uses it, never an automatic run. */
+ canContinueModule?:boolean;
  awaitingConfirmation:boolean;runError:string|null;preparationError:string|null;
  /** A stop card is shown above this screen; its Try again is the one way on. */
  stopped?:boolean;
