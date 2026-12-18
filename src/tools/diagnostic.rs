@@ -181,8 +181,13 @@ fn fix_steps(access_code_first: bool, terms_with_code: bool) -> Vec<String> {
     steps.push(init);
     let mut handover = "Then call the get_onboarding_status tool here, not the steps init \
                         prints, and follow its next: it guides the rest of setup. Do not ask \
-                        for a Safe address: Orbit sets one up if the user has none, and \
-                        configure_safe adopts one they already have."
+                        for a Safe address: Orbit sets one up if the user has none. If they \
+                        already have one, tell them first that in this version their Orbit \
+                        page doesn't open for a Safe that wasn't set up with this installation of Orbit, so \
+                        they can't see it, pause it or change its settings from the page; \
+                        connect it with configure_safe only if they still want it. Quick \
+                        Setup creates a new Safe with a working page. Anyone already stuck on \
+                        a blank page contacts Dialectic."
         .to_string();
     // init's own printout names owner-serve; the owner page opens from
     // this chat. The read-only build has no owner page.
@@ -729,8 +734,9 @@ mod tests {
              record_rpc_profile (private/paid recommended; public is fragile), then \
              record_quick_setup_inputs and run_quick_setup. After ownership transfer, add the \
              proposer on Safe Settings — never start owner-serve in chat. If they already have \
-             a Safe, `orbit-mcp onboard` / configure_safe adopts it AFTER this surface \
-             question, not first."
+             a Safe, `orbit-mcp onboard` / configure_safe connects it AFTER this surface \
+             question, not first, and only once the owner knows that in this version their \
+             Orbit page doesn't open for a Safe that wasn't set up with this installation of Orbit."
                 .to_string(),
             crate::onboarding::CREDENTIAL_NEXT.to_string(),
         ];
