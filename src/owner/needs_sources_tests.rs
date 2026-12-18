@@ -284,3 +284,111 @@ fn readiness_actions_open_the_right_place() {
     assert_eq!(readiness_open(Some("choose_markets")), None);
     assert_eq!(readiness_open(None), None);
 }
+
+// ── Orbit's Hyperliquid key stopped with no open alert ─────────────────────
+
+fn hl_wallets(
+    safe: alloy::primitives::Address,
+) -> Vec<(String, alloy::primitives::Address, String)> {
+    vec![("hyperevm-safe".to_string(), safe, "hyperevm".to_string())]
+}
+
+/// A stop Orbit or the owner engaged with no alert open: one notice that opens the wallet's
+/// Hyperliquid settings, in plain words, with no resume of its own.
+#[test]
+fn a_stopped_key_with_no_alert_is_one_notice_opening_hyperliquid_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let safe = alloy::primitives::Address::repeat_byte(4);
+    crate::hl_agent::LocalStop::for_safe(dir.path(), safe)
+        .engage()
+        .unwrap();
+    let items = hl_key_stopped(dir.path(), &hl_wallets(safe));
+    assert_eq!(items.len(), 1, "{items:?}");
+    let it = &items[0];
+    assert_eq!(it.id, format!("{HL_STOPPED_PREFIX}{safe:#x}"));
+    assert_eq!(it.kind, "notice");
+    assert_eq!(it.title, HL_KEY_STOPPED_TITLE);
+    assert_eq!(
+        it.detail.as_deref(),
+        Some(crate::hl_agent::SIGNER_STOPPED_DETAIL)
+    );
+    assert_eq!(it.open, Some("hyperliquid"));
+    assert_eq!(it.open_safe.as_deref(), Some("hyperevm-safe"));
+    assert_eq!(it.network.as_deref(), Some("hyperevm"));
+    assert!(it.since > 0);
+    assert_eq!(it.technical["stop"], "stopped");
+    assert!(plain(&it.title) && plain(it.detail.as_deref().unwrap()));
+    // The title is said once: the detail starts after the summary's first sentence.
+    assert_eq!(
+        crate::hl_agent::SIGNER_STOPPED_SUMMARY,
+        format!("{}. {}", it.title, it.detail.as_deref().unwrap())
+    );
+    assert!(it.proposal_id.is_none() && it.batch.is_none() && it.reset_safe.is_none());
+}
+
+/// A stop from an executed removal of Orbit's key says to register it again.
+#[test]
+fn a_stop_after_the_key_was_removed_says_to_register_it_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let safe = alloy::primitives::Address::repeat_byte(5);
+    crate::hl_agent::LocalStop::for_safe(dir.path(), safe)
+        .engage_for_removal(7)
+        .unwrap();
+    let items = hl_key_stopped(dir.path(), &hl_wallets(safe));
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(
+        items[0].detail.as_deref(),
+        Some(
+            format!(
+                "{} {HL_KEY_REMOVED_LINE}",
+                crate::hl_agent::SIGNER_STOPPED_DETAIL
+            )
+            .as_str()
+        )
+    );
+    assert_eq!(items[0].technical["stop"], "removal");
+}
+
+/// An open alert about orders Orbit didn't send already says the key is stopped: no second
+/// item. A "noticed" notice (the owner also trades) does not stand in for it.
+#[test]
+fn an_open_orders_alert_is_the_only_item_for_its_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let safe = alloy::primitives::Address::repeat_byte(6);
+    crate::hl_agent::LocalStop::for_safe(dir.path(), safe)
+        .engage()
+        .unwrap();
+    let row = crate::hl_monitor::Foreign {
+        kind: "fill".into(),
+        coin: "ETH".into(),
+        oid: Some(1),
+        tid: Some(1),
+        side: None,
+        size: None,
+        price: None,
+        time_ms: 1,
+    };
+    let noticed_only = crate::hl_monitor::Watch {
+        machine: "hyperevm-safe".into(),
+        noticed: vec![row.clone()],
+        ..Default::default()
+    };
+    crate::hl_monitor::save(dir.path(), safe, &noticed_only).unwrap();
+    assert_eq!(hl_key_stopped(dir.path(), &hl_wallets(safe)).len(), 1);
+    let alert = crate::hl_monitor::Watch {
+        machine: "hyperevm-safe".into(),
+        foreign: vec![row],
+        stopped_by_alert: true,
+        ..Default::default()
+    };
+    crate::hl_monitor::save(dir.path(), safe, &alert).unwrap();
+    assert!(hl_key_stopped(dir.path(), &hl_wallets(safe)).is_empty());
+}
+
+/// No stop, no item.
+#[test]
+fn a_key_in_use_raises_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let safe = alloy::primitives::Address::repeat_byte(7);
+    assert!(hl_key_stopped(dir.path(), &hl_wallets(safe)).is_empty());
+}

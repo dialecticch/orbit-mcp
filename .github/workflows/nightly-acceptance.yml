@@ -25,8 +25,13 @@ name: nightly-acceptance
 # Every job runs in the `nightly` environment, which holds the secrets and
 # variables these jobs read. The jobs stay on x86 runners: the pinned Base
 # Anvil (scripts/stage-base-anvil.sh) is staged for x86_64 Linux.
-# Started by hand only.
+# Runs every night on main (the schedule always runs on the default branch),
+# and by hand. A hand-started run on any other ref fails at the gate below:
+# the fork jobs need the nightly environment, which releases its secrets to main
+# only, so such a run would skip every test and still look green.
 on:
+  schedule:
+    - cron: "30 2 * * *"
   workflow_dispatch: {}
 
 permissions:
@@ -39,19 +44,21 @@ permissions:
 # without having tested anything (tests/support/e2e_accounts.rs).
 jobs:
   # The `nightly` environment releases its secrets to main only, so on any
-  # other ref the fork jobs below are skipped and this job says why.
+  # other ref the fork jobs below are skipped and this job fails, so the run
+  # can't look green without having tested anything.
   secrets-gate:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Say which ref the fork jobs run on
+      - name: Refuse a run that would test nothing
         env:
           REF_NAME: ${{ github.ref_name }}
         run: |
           if [ "$GITHUB_REF" = "refs/heads/main" ]; then
             echo "On main: the fork jobs run in the nightly environment."
           else
-            echo "::notice::Fork jobs skipped on $REF_NAME: the nightly environment releases its secrets to main only."
+            echo "::error::Nothing was tested on $REF_NAME: the fork jobs need the nightly environment, which releases its secrets to main only. Run this workflow on main."
+            exit 1
           fi
 
   fork-lane:
