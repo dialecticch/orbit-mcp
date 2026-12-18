@@ -21,8 +21,19 @@ export function SetupProposer({context,live,transport}:{context:SetupContext;liv
  const needsRecording=!validAddress(live.readiness?.safe_address)&&validAddress(deployed)&&walletCreated(live.rail?.stages);
  const canRegister=stage.status.kind==='pending'&&stage.authority==='auto'&&live.rail?.current_stage_id==='proposer_set'
   &&validAddress(deployed)&&validAddress(safe)&&safe.toLowerCase()===deployed.toLowerCase()&&validAddress(live.rail?.operator);
+ // The last run stopped after the wallet step: the Safe's receipt shows predicted = actual for this setup's own address,
+ // the module step reads not done (never unknown) and the driver's next step is that module step. Only then may Continue
+ // setup start the same run again; while the wallet deploy is uncertain the Create screen's Check again stays instead.
+ const qs=live.status?.quick_setup?.[context.chain];
+ const step=(id:string)=>qs?.steps.find(s=>s.state===id);
+ const safeReceipt=step('safe_deployed')?.receipt;
+ const predicted=typeof safeReceipt?.predicted==='string'?safeReceipt.predicted:null,actual=typeof safeReceipt?.actual==='string'?safeReceipt.actual:null;
+ const continueStopped=!needsRecording&&!canRegister&&!!qs?.stopped_because&&step('safe_deployed')?.verdict==='done'
+  &&validAddress(predicted)&&validAddress(actual)&&predicted.toLowerCase()===actual.toLowerCase()
+  &&scope?.chain===context.chain&&scope.chain_id===context.chainId&&validAddress(scope.address)&&scope.address.toLowerCase()===actual.toLowerCase()
+  &&step('module_deployed')?.verdict==='not_done'&&qs.next.kind==='run'&&qs.next.state==='module_deployed';
  const resume=async()=>{
-  if((!needsRecording&&(!canRegister||!live.canRun))||live.running||live.awaitingConfirmation||live.runError)return;
+  if((!needsRecording&&(!(canRegister||continueStopped)||!live.canRun))||live.running||live.awaitingConfirmation||live.runError)return;
   const ticket=operation.begin();if(!ticket)return;setBusy(true);setError(null);
   try{await live.run();}
   catch(e){if(operation.valid(ticket))setError((e as Error).message);}
@@ -51,13 +62,14 @@ export function SetupProposer({context,live,transport}:{context:SetupContext;liv
   {busyService&&!needsRecording&&<SafeKeyRecovery scopeKey={key} onSaved={()=>retryService()}/>}
   <button className="wz-ghost" disabled={busy||live.running} onClick={()=>void retryService()}>Try the service again</button>
  </>:null;
- return <><Proposer stage={stage} safe={safe} operator={live.rail?.operator??null} readyToContinue={canRegister&&!needsRecording&&!serviceDown} owners={handoff?{operatorIsOwner:handoff.operator_is_owner??null,humanOwnerCount:handoff.human_owner_count??null}:null} ownersLoading={!live.status} exportOffered={exportPrimary} runFault={serviceFault(stage.status)?null:live.runFault??null} actions={serviceActions} onRecheck={()=>void live.checkRequestStatus()}
+ return <><Proposer stage={stage} safe={safe} operator={live.rail?.operator??null} readyToContinue={canRegister&&!needsRecording&&!serviceDown} stoppedContinue={continueStopped&&!serviceDown} owners={handoff?{operatorIsOwner:handoff.operator_is_owner??null,humanOwnerCount:handoff.human_owner_count??null}:null} ownersLoading={!live.status} exportOffered={exportPrimary} runFault={serviceFault(stage.status)?null:live.runFault??null} actions={serviceActions} onRecheck={()=>void live.checkRequestStatus()}
  approve={context.destination?.safe?<ProposerApprove safe={context.destination.safe} safeAddress={context.destination.address} chain={context.chain} chainId={context.chainId} owners={live.status?.predicted_safe?.owners??null} onOutcome={outcome=>{if(registrationFellBack(outcome))void exportBatch();}} onDone={()=>live.checkRequestStatus()}/>:null}/>
   {(live.preparationError===PREPARATION_COPY.save_safe||live.preparationError===PREPARATION_COPY.activate_safe)&&<Trouble sentence={live.preparationError}/>}
   {live.runError&&<Trouble sentence="Setup stopped before finishing. Check the current status before continuing."/>}
   {needsRecording&&<p className="wz-small">Your wallet and module are deployed. Resume to finish saving this setup; they will not be deployed again.</p>}
   {needsRecording&&!serviceDown&&<button className="wz-primary" disabled={busy||live.running||live.awaitingConfirmation||!!live.runError} onClick={()=>void resume()}>{live.running?'Resuming…':'Resume setup'}</button>}
   {canRegister&&!needsRecording&&!serviceDown&&!live.stopped&&<button className="wz-primary" disabled={busy||!live.canRun||live.running||live.awaitingConfirmation||!!live.runError} onClick={()=>void resume()}>Continue setup</button>}
+  {continueStopped&&!serviceDown&&!live.stopped&&<button className="wz-primary" disabled={busy||!live.canRun||live.running||live.awaitingConfirmation||!!live.runError} onClick={()=>void resume()}>Continue setup</button>}
   {live.awaitingConfirmation&&<p className="wz-small" role="status">A setup request is still unconfirmed. Check its status before continuing.</p>}
   {error&&<Trouble sentence="That step did not complete. Nothing was sent twice."/>}
   {/* The page checks by itself; the file route is a quiet alternative, not a second big button. */}

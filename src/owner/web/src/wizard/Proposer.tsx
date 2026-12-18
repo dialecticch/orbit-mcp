@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { Address } from "./Address";
 import { SafeKeyLink } from "./SafeKeyRecovery";
+import { GO_AHEAD } from "./Working";
 import { serviceCatchingUp, serviceFault, type ServiceFault, type Stage } from "./types";
 
 /** Live owner facts from the status; the wallet approval or proposer address appears only when a human owner is verified. */
@@ -11,8 +12,10 @@ export function ownerVerdict(owners: OwnerFacts | null | undefined): "human" | "
   return "unknown";
 }
 
-export function Proposer({ stage, safe, operator, readyToContinue=false, owners=null, ownersLoading=false, exportOffered=false, runFault=null, actions=null, approve=null, onRecheck=null }: {
-  stage: Stage; safe: string | null; operator: string | null; readyToContinue?:boolean; owners?: OwnerFacts | null;
+export function Proposer({ stage, safe, operator, readyToContinue=false, stoppedContinue=false, owners=null, ownersLoading=false, exportOffered=false, runFault=null, actions=null, approve=null, onRecheck=null }: {
+  stage: Stage; safe: string | null; operator: string | null; readyToContinue?:boolean;
+  /** The last run stopped after the wallet step with the wallet known; the caller renders Continue setup. */
+  stoppedContinue?: boolean; owners?: OwnerFacts | null;
   /** The owner facts are still being read; not yet a failure. */
   ownersLoading?: boolean;
   /** The caller renders "Continue with owner export" as the primary action; the sentence names it only then. */
@@ -38,7 +41,7 @@ export function Proposer({ stage, safe, operator, readyToContinue=false, owners=
   const verdict = ownerVerdict(owners);
   const catchingUp = !serviceDown && serviceCatchingUp(stage.status);
   const reading = !serviceDown && (needsOwner || unknown) && verdict === "unknown" && ownersLoading;
-  const heading = readyToContinue ? "Connect your agent to your wallet."
+  const heading = readyToContinue || stoppedContinue ? "Connect your agent to your wallet."
     : catchingUp ? "Waiting for Safe’s service"
     : reading ? "Checking proposer access"
     : (needsOwner || unknown) && verdict === "operator" && !serviceDown ? "Checking proposer access"
@@ -51,6 +54,8 @@ export function Proposer({ stage, safe, operator, readyToContinue=false, owners=
     {readyToContinue ? <>
       {/* What it means for the owner; the two addresses are in the agent's details, not here. */}
       <p className="wz-lede">Your agent can then suggest changes to your wallet. Nothing happens until you approve it.</p>
+    </> : stoppedContinue ? <>
+      <p className="wz-lede">{GO_AHEAD}</p>
     </> : catchingUp ? <>
       <div className="wz-activity" data-running="true" aria-hidden="true"><i /></div>
       <p className="wz-lede" role="status">Waiting for Safe’s service to see your new wallet. This usually takes a minute.</p>

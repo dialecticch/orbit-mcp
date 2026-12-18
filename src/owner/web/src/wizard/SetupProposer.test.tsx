@@ -212,3 +212,27 @@ it('hides its own Continue setup while a stop card is shown',async()=>{
  await act(async()=>{view!.update(<SetupProposer context={context} live={{...base,stopped:true}}/>);});
  expect(labels()).not.toContain('Continue setup');
 });
+
+// #252: the last run stopped after the wallet step (receipt predicted = actual, module not done). Continue setup runs the
+// same setup once; the wallet is known, so the owner-check heading never shows. Uncertain evidence keeps it hidden.
+it.each(['stopped','module-unknown','receipt-mismatch','not-stopped','unconfirmed'] as const)('offers Continue setup after a stop past the wallet step only on evidence: %s',async variant=>{
+ const addr='0x'+'4'.repeat(40);
+ let finish!:()=>void;const state=live();state.run=vi.fn(()=>new Promise<void>(r=>{finish=r;}));state.canRun=true;state.awaitingConfirmation=variant==='unconfirmed';
+ state.rail={...state.rail!,current_stage_id:'module_deployed',safe:null,setupScope:{chain:'base',chain_id:8453,safe:'base-safe',address:addr,module:null,source_safe:null,source_address:null,source_chain_id:null},stages:[
+  {id:'safe_deployed',label:'Safe',authority:'auto',status:{kind:'done'}},
+  {id:'module_deployed',label:'Module',authority:'auto',status:{kind:'skipped',why:'It is created in the setup you approve.'}},
+  {id:'proposer_set',label:'Register proposer',authority:'auto',status:{kind:'waiting',actor:'user',on:'The new owner must add the agent as proposer.'}}]} as never;
+ state.readiness={handoff:{state:'confirmed',operator_is_owner:null,human_owner_count:null}} as never;
+ state.status={quick_setup:{base:{chain:'base',reached:'safe_deployed',stopped_because:variant==='not-stopped'?undefined:'module_deployed is not done: no receipt, and nothing on chain',
+  next:{kind:'run',state:'module_deployed',actor:'you',next_action:'run'},steps:[
+  {state:'safe_deployed',irreversible:true,verdict:'done',receipt:{chain:'base',state:'safe_deployed',predicted:addr,actual:variant==='receipt-mismatch'?'0x'+'7'.repeat(40):addr.toUpperCase().replace('0X','0x')}},
+  {state:'module_deployed',irreversible:true,verdict:variant==='module-unknown'?'unknown':'not_done',detail:'no receipt, and nothing on chain'}]}}} as never;
+ await act(async()=>{view=create(<SetupProposer context={{chain:'base',chainId:8453}} live={state}/>);});
+ const text=JSON.stringify(view!.toJSON()),button=view!.root.findAllByType('button').find(b=>b.children.includes('Continue setup'));
+ if(variant!=='stopped'){expect(button?.props.disabled??true).toBe(true);if(variant!=='unconfirmed')expect(text).not.toContain('The next step needs your go-ahead');return;}
+ expect(text).not.toContain('Could not verify who controls your wallet');
+ expect(text).toContain('The next step needs your go-ahead. Continue setup when you’re ready.');
+ // A second press while the run is in flight sends nothing more.
+ await act(async()=>{button!.props.onClick();button!.props.onClick();});
+ expect(state.run).toHaveBeenCalledOnce();await act(async()=>finish());
+});
