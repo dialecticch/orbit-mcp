@@ -214,3 +214,12 @@ it("still asks for a connection on a setup-plan network Orbit has none for", asy
   await act(async () => { button("Continue")!.props.onClick(); });
   expect(text()).toContain("Connect to your network.");
 });
+
+// The page mounts the form without onExisting (existingSafeOptionHidden.test.tsx): the start screen then has no
+// existing-wallet link.
+it("offers no existing-wallet link when the page gives no onExisting", async () => {
+  await act(async () => { view = create(form({ onSubmit: vi.fn() })); });
+  expect(text()).toContain("Set up your Orbit wallet.");
+  expect(button("I already have a Safe wallet")).toBeUndefined();
+  expect(text()).not.toContain("Connect an existing wallet");
+});
