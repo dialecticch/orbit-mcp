@@ -157,6 +157,8 @@ describe('step 2 of 2: the setup, without another click',()=>{
   await act(async()=>{view=create(<WalletApproveSetup autoStart safe="base-safe" chainId={8453} onDone={()=>{}} expectedSafeTxHash={digest}/>);});
   await flush();
   expect(words()).toContain(SUBMIT_UNKNOWN);
+  // The uncertain case keeps a way to retry; it never claims nothing was sent.
+  expect(labels()).toContain('Try again');
   expect(words()).not.toContain('Nothing was sent');
  });
 

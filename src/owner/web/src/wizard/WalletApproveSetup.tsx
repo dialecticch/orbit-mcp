@@ -22,7 +22,7 @@ export const STEP_TWO='Step 2 of 2: approve your setup in your wallet.';
  *  signature would only race the one already out. The review checks by itself and moves on once it lands. */
 export const SENT_UNCONFIRMED='Your setup was sent. Orbit is still confirming it; this page moves on by itself.';
 /** Orbit was asked to send and its answer didn't come back. It may have gone out, so never "nothing was sent". */
-export const SUBMIT_UNKNOWN='Orbit couldn’t confirm your approval yet. If it went through, this page moves on by itself; if not, try again.';
+export const SUBMIT_UNKNOWN='Orbit couldn’t confirm your approval yet. If it went through, this page moves on by itself. If nothing changes in a minute, try again.';
 
 /** The plain sentence for what Orbit answered after a signature. */
 export function approvalWords(a:SubmitAnswer):{done:boolean;sentence:string} {
