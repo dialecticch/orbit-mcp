@@ -319,8 +319,10 @@ fn a_stopped_key_with_no_alert_is_one_notice_opening_hyperliquid_settings() {
     assert_eq!(it.technical["stop"], "stopped");
     assert!(plain(&it.title) && plain(it.detail.as_deref().unwrap()));
     // The title is said once: the detail starts after the summary's first sentence.
-    assert!(crate::hl_agent::SIGNER_STOPPED_SUMMARY.starts_with(&format!("{} ", it.title)));
-    assert!(crate::hl_agent::SIGNER_STOPPED_SUMMARY.ends_with(it.detail.as_deref().unwrap()));
+    assert_eq!(
+        crate::hl_agent::SIGNER_STOPPED_SUMMARY,
+        format!("{}. {}", it.title, it.detail.as_deref().unwrap())
+    );
     assert!(it.proposal_id.is_none() && it.batch.is_none() && it.reset_safe.is_none());
 }
 
