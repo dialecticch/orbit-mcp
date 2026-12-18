@@ -192,6 +192,28 @@ pub fn validate_detailed(
     chain: &str,
     scope: Option<&Scope>,
 ) -> Result<Identity, ScopeError> {
+    validate_with(settings, chain, scope, false)
+}
+
+/// [`validate`] for the owner page's READ paths (the onboarding rail and the last run): a
+/// configured Safe the owner connected, with no setup receipts on its chain, is shown, not
+/// refused, so the page loads. Receipts of another Safe still refuse. Every write path keeps
+/// [`validate`], which refuses that Safe: a run there would deploy a new Safe from recorded
+/// inputs, not adopt the connected one.
+pub fn validate_for_read(
+    settings: &Settings,
+    chain: &str,
+    scope: Option<&Scope>,
+) -> Result<Identity, String> {
+    validate_with(settings, chain, scope, true).map_err(|e| e.message)
+}
+
+fn validate_with(
+    settings: &Settings,
+    chain: &str,
+    scope: Option<&Scope>,
+    read_only: bool,
+) -> Result<Identity, ScopeError> {
     let network = crate::kit_chain::network_by_key(chain).ok_or("Unknown setup chain")?;
     let configured: Vec<_> = settings
         .machines
@@ -241,11 +263,10 @@ pub fn validate_detailed(
         if scope.expected_destination_safe != Some(cfg.safe) {
             return Err("Destination Safe identity changed".into());
         }
-        // Receipts of another Safe on this chain mean the config was pointed elsewhere under a
-        // setup in progress: refused, so one Safe's progress is never carried to another. A Safe
-        // the owner connected ("I already have a Safe wallet") has no receipts at all; that is
-        // not a mismatch.
-        if deployed.is_some_and(|d| d != cfg.safe) {
+        // Receipts of another Safe never carry over. No receipts at all is a Safe the owner
+        // connected: shown on a read, refused for any setup action.
+        let unreceipted_read = read_only && deployed.is_none();
+        if deployed != Some(cfg.safe) && !unreceipted_read {
             return Err("Chain-keyed setup receipts do not belong to this Safe; existing state was preserved".into());
         }
         if module.is_some_and(|m| !cfg.module.is_zero() && m != cfg.module) {
@@ -1205,10 +1226,10 @@ mod tests {
         let mut settings = svc.pipeline().settings.clone();
         assert!(validate(&settings, "mainnet", None).is_err());
         let scope = for_configured(&settings, "mainnet", "demo").unwrap();
-        // A configured Safe with no setup receipts on its chain (one the owner connected) is a
-        // valid destination; receipts of another Safe still never migrate to it (below, and
-        // `a_connected_safe_without_setup_receipts_validates`).
-        assert!(validate(&settings, "mainnet", Some(&scope)).is_ok());
+        assert!(
+            validate(&settings, "mainnet", Some(&scope)).is_err(),
+            "unbound receipts cannot migrate to this Safe"
+        );
         deployed(&settings, "demo");
         assert!(validate(&settings, "mainnet", Some(&scope)).is_ok());
         let cfg = settings.machines["demo"].clone();
