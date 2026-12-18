@@ -41,3 +41,25 @@ it('words the wait plainly, with and without a first check',()=>{
  expect(fundsWaitLine(null)).toBe('Waiting for your money. This page moves on by itself as soon as Orbit sees it.');
  expect(fundsWaitLine('11:24 PM')).toBe('Waiting for your money. This page moves on by itself as soon as Orbit sees it (last check 11:24 PM).');
 });
+
+it('never says it waits for money when Orbit cannot read the balance (#248)',async()=>{
+ vi.stubGlobal('sessionStorage',{getItem:()=>null,setItem:()=>{},removeItem:()=>{}});
+ vi.stubGlobal('document',{hidden:false,addEventListener:()=>{},removeEventListener:()=>{}});
+ const protection={plan:vi.fn(async()=>({})) as unknown as ()=>Promise<GuardianFundingPlan>,enable:vi.fn()};
+ // Orbit answers, but without a complete balance reading (an RPC that can't serve it): the case seen on a fork.
+ for(const unread of [()=>funds.mockResolvedValue({available:false,balances:[]} as never)]){
+  unread();
+  await act(async()=>{view=create(<SetupFunding context={{chain:'base',chainId:8453,destination:scope}} identity={{safe:scope.safe,expected_safe:scope.address,expected_chain_id:8453,safe_tx_hash:'0x'+'4'.repeat(64)}} live={{recheck:()=>{}} as LiveSetupContext} protection={protection as never} token="" onIdentity={()=>{}} navigate={()=>{}} onAddChain={()=>{}}/>);});
+  await settle();
+  const text=JSON.stringify(view!.toJSON());
+  expect(text).toContain('Orbit can’t check your balance right now. This page moves on by itself once it can');
+  expect(text).not.toContain('Waiting for your money');
+  await act(async()=>view?.unmount());view=undefined;
+ }
+ funds.mockReset();funds.mockResolvedValue({balances:[]});
+});
+
+it('words an unreadable balance plainly',()=>{
+ expect(fundsWaitLine(null,true)).toBe('Orbit can’t check your balance right now. This page moves on by itself once it can.');
+ expect(fundsWaitLine('5:22 PM',true)).toBe('Orbit can’t check your balance right now. This page moves on by itself once it can (last try 5:22 PM).');
+});

@@ -844,7 +844,7 @@ async fn spot_check_at(
                 // has a value, at the same block: a difference.
                 (Side::Reverted, Some(_)) => {
                     return SpotOutcome::Diverged(format!(
-                        "{UNCONFIRMED}: it did not answer for {what}"
+                        "{UNCONFIRMED}: it did not give a usable answer for {what}"
                     ));
                 }
                 (Side::Got(a), Some(b)) if a != b => {
@@ -1790,7 +1790,7 @@ pub async fn settings_unchanged_at_head(
             }
             Ok(None) | Err(NoAnswer) => {
                 return Err(SettingCheck::Unconfirmed(format!(
-                    "{CANNOT_CONFIRM_FACTS}: the connection Orbit uses for this network did not answer for {what}; try again shortly, and if it keeps happening, check that network's connection"
+                    "{CANNOT_CONFIRM_FACTS}: the connection Orbit uses for this network did not give a usable answer for {what}; try again shortly, and if it keeps happening, check that network's connection"
                 )));
             }
         }
@@ -2129,7 +2129,7 @@ async fn read_configured(
     };
     let unanswered = |what: &str| {
         format!(
-            "{CANNOT_CONFIRM_FACTS}: the connection Orbit uses for this network did not answer for {what}; try again shortly, and if it keeps happening, check that network's connection"
+            "{CANNOT_CONFIRM_FACTS}: the connection Orbit uses for this network did not give a usable answer for {what}; try again shortly, and if it keeps happening, check that network's connection"
         )
     };
     let first = head_reads(probe);
@@ -2229,7 +2229,7 @@ fn compare(
         (None, None) => Ok(None),
         (Some(a), Some(b)) if a == b => Ok(Some(b.clone())),
         (None, Some(_)) => Err(Check::Refused(format!(
-            "{CANNOT_CONFIRM_FACTS}: the connection Orbit uses for this network did not answer for {what}; try again shortly, and if it keeps happening, check that network's connection"
+            "{CANNOT_CONFIRM_FACTS}: the connection Orbit uses for this network did not give a usable answer for {what}; try again shortly, and if it keeps happening, check that network's connection"
         ))),
         (Some(_), Some(_)) => Err(contradiction(
             format!("{what} differs from Orbit's reference connection"),
@@ -2450,7 +2450,7 @@ async fn configured_unchanged_since(
 ) -> Result<(), String> {
     let unanswered = |what: &str| {
         format!(
-            "{CANNOT_CONFIRM_FACTS}: the connection Orbit uses for this network did not answer for {what}; try again shortly, and if it keeps happening, check that network's connection"
+            "{CANNOT_CONFIRM_FACTS}: the connection Orbit uses for this network did not give a usable answer for {what}; try again shortly, and if it keeps happening, check that network's connection"
         )
     };
     let Some(latest) = head(configured).await else {

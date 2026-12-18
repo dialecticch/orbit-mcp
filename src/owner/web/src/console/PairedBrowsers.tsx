@@ -1,4 +1,6 @@
-// Settings › Connections: browsers paired to receive signature requests, each with a way to end it.
+// Settings › Connections: browsers paired with this Orbit, each with a way to end it.
+// Nothing in this version creates a pairing, so the section shows only when one exists
+// (a failed read or an empty list shows nothing rather than a promise or a to-do).
 import {useState} from 'react';
 import {endPortalPairing,type PortalPairing} from '../api';
 import {Do,Row,RowGroup} from './ui';
@@ -16,12 +18,8 @@ function Pairing({p,rowProps,onEnded}:{p:PortalPairing;rowProps:RowProps;onEnded
  </Row>;
 }
 
-/** One row: none, one, or a group of paired browsers. A failed read says so and offers Try again. */
-export function PairedBrowsers({pairings,failed,rowProps,onChanged}:{pairings:PortalPairing[]|null;failed:boolean;rowProps:RowProps;onChanged:()=>void}) {
- if(!pairings){
-  if(!failed)return null;
-  return <Row {...rowProps('pb-unread')} label="Paired browsers" value="Couldn’t check" mark="todo"><Do><button type="button" className="v-btn" onClick={onChanged}>Try again</button></Do></Row>;
- }
- if(!pairings.length)return <Row {...rowProps('pb-none')} label="Paired browsers" value="None"><p>No browser is paired. A paired browser can receive signature requests from your agent.</p></Row>;
+/** One row or a group of paired browsers; nothing when there are none or they couldn't be read. */
+export function PairedBrowsers({pairings,rowProps,onChanged}:{pairings:PortalPairing[]|null;failed:boolean;rowProps:RowProps;onChanged:()=>void}) {
+ if(!pairings?.length)return null;
  return <RowGroup id="g-paired" label="Paired browsers" value={`${pairings.length} paired`}>{pairings.map(p=><Pairing key={p.id} p={p} rowProps={rowProps} onEnded={onChanged}/>)}</RowGroup>;
 }
