@@ -4,7 +4,7 @@
 import {act,create,type ReactTestRenderer} from 'react-test-renderer';
 import {afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
 import {SetupReview,STEP_ONE,STEP_TWO_PREPARING,resetStepTwoOwed} from './SetupReview';
-import {WalletApproveSetup,STEP_TWO,SENT_UNCONFIRMED,SUBMIT_UNKNOWN} from './WalletApproveSetup';
+import {WalletApproveSetup,STEP_TWO,SENT_UNCONFIRMED,SUBMIT_UNKNOWN,SENT_CONFIRM_MAX_MS} from './WalletApproveSetup';
 import {approve,consoleCall,consoleCallRaw,getPending,getProposal,type Proposal} from '../api';
 import type {LiveSetupContext,ScopedSetupTransport} from './setupIntegration';
 
@@ -149,6 +149,26 @@ describe('step 2 of 2: the setup, without another click',()=>{
   expect(view!.root.findAllByType('button').every(b=>b.props.disabled)).toBe(true);
   expect(done).not.toHaveBeenCalled();
   expect(batchSigns()).toBe(1);
+ });
+
+ it('a send still unconfirmed after the bound offers Try again with the uncertain sentence, and never sends by itself (#248)',async()=>{
+  vi.useFakeTimers({toFake:['setTimeout','clearTimeout']});
+  try{
+   vi.mocked(consoleCall).mockImplementation(async(action:string)=>action==='present_batch_for_signing'?{presentation_id:'p1',digest}:{stage:'sent',confirmed:false,tx_hash:'0x'+'48'.repeat(32)});
+   wallet.sign.mockResolvedValue('0x'+'11'.repeat(65));
+   await act(async()=>{view=create(<WalletApproveSetup autoStart safe="base-safe" chainId={8453} onDone={()=>{}} expectedSafeTxHash={digest}/>);});
+   await flush();
+   expect(words()).toContain(SENT_UNCONFIRMED);
+   const sends=vi.mocked(consoleCall).mock.calls.filter(c=>c[0]==='submit_batch_signature').length;
+   await act(async()=>{vi.advanceTimersByTime(SENT_CONFIRM_MAX_MS-1);});
+   expect(labels()).not.toContain('Try again');
+   await act(async()=>{vi.advanceTimersByTime(1);});
+   expect(words()).toContain(SUBMIT_UNKNOWN);
+   expect(words()).not.toContain('Nothing was sent');
+   expect(labels()).toContain('Try again');
+   expect(vi.mocked(consoleCall).mock.calls.filter(c=>c[0]==='submit_batch_signature').length).toBe(sends);
+   expect(batchSigns()).toBe(1);
+  }finally{vi.useRealTimers();}
  });
 
  it('an error after Orbit was asked to send never says nothing was sent (#248)',async()=>{

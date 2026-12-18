@@ -21,6 +21,11 @@ export const STEP_TWO='Step 2 of 2: approve your setup in your wallet.';
 /** Orbit sent the approved setup and no network answer has confirmed it yet. Never "try again": a second
  *  signature would only race the one already out. The review checks by itself and moves on once it lands. */
 export const SENT_UNCONFIRMED='Your setup was sent. Orbit is still confirming it; this page moves on by itself.';
+/** How long "sent, still confirming" holds before the page offers a retry: eight of the review's own 15 s checks.
+ *  Orbit has already waited up to about 140 s for a receipt before it answered "sent". A broadcast that was dropped
+ *  never lands, so the owner isn't left on a screen with no way on; a retry is safe (the Safe nonce binds the
+ *  transaction, so at most one runs). A landing one moves the review on before this ends. */
+export const SENT_CONFIRM_MAX_MS=120_000;
 /** Orbit was asked to send and its answer didn't come back. It may have gone out, so never "nothing was sent". */
 export const SUBMIT_UNKNOWN='Orbit couldn’t confirm your approval yet. If it went through, this page moves on by itself. If nothing changes in a minute, try again.';
 
@@ -80,6 +85,8 @@ export function WalletApproveSetup({safe,chainId,onDone,before,expectedSafeTxHas
  const submitted=useRef(false);
  // A different reviewed transaction never reuses an earlier presentation ("Sign with the next wallet").
  useEffect(()=>{setPresented(null);setNextWallet(false);setFailed(false);setConfirming(false);},[expectedSafeTxHash]);
+ // Still nothing after the bound: the uncertain sentence, with Try again.
+ useEffect(()=>{if(!confirming)return;const t=setTimeout(()=>{setConfirming(false);setFailed(true);setLine(SUBMIT_UNKNOWN);},SENT_CONFIRM_MAX_MS);return()=>clearTimeout(t);},[confirming]);
  const started=useRef(false);
  useEffect(()=>{if(!autoStart||started.current)return;started.current=true;void approve(true);},[autoStart]); // eslint-disable-line react-hooks/exhaustive-deps
  const approve=async(secondStep=false)=>{
