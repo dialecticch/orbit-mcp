@@ -71,7 +71,7 @@ pub fn sim_unverified(sim: &str) -> Option<serde_json::Value> {
             "dev_rpc_urls is set for this chain, so live-chain simulations are refused. Remove it for live operation, then retry simulate_reviewed_setup.",
             false,
         )
-    } else if sim.contains("did not answer") {
+    } else if sim.contains("did not answer") || sim.contains("did not give a usable answer") {
         (
             "network_unreachable",
             "Orbit couldn't reach this network just now. Check again in a few minutes.",
@@ -168,6 +168,10 @@ mod tests {
             ),
             (
                 "NOT verified (simulation unavailable: fork endpoint: the network for `base` did not answer, so nothing was simulated)",
+                "network_unreachable",
+            ),
+            (
+                "NOT verified (simulation unavailable: Orbit can't confirm this action's facts: the connection Orbit uses for this network did not give a usable answer for the module's permissions root; try again shortly)",
                 "network_unreachable",
             ),
             (

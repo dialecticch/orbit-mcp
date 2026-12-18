@@ -510,7 +510,7 @@ async fn a_configured_connection_that_fails_a_call_the_reference_answered_pauses
         panic!("a call the reference answered and the connection refused must pause");
     };
     assert!(
-        what.contains("did not answer") && what.contains("price"),
+        what.contains("did not give a usable answer") && what.contains("price"),
         "{what}"
     );
 }
@@ -855,7 +855,7 @@ async fn a_setting_is_checked_again_at_the_reference_head() {
         panic!("no answer must refuse as unconfirmed");
     };
     assert!(
-        why.contains("did not answer for the module's lockdown mode"),
+        why.contains("did not give a usable answer for the module's lockdown mode"),
         "{why}"
     );
     // A connection that is busy for every request at the head: the same.

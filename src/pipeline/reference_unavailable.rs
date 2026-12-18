@@ -36,12 +36,12 @@ pub(crate) const UNCONFIRMED_NOTE: &str = "Orbit's own check connections didn't 
      everything again when you do. To have it double-checked first, try again in a few minutes.";
 
 /// `next` when the references could not be reached. `in_words` reads it.
-pub(crate) const UNAVAILABLE_NEXT: &str = "Orbit couldn't reach this network just now, so \
-     nothing will be sent. Try again shortly.";
+pub(crate) const UNAVAILABLE_NEXT: &str = "Orbit couldn't reach this network just now. Try \
+     again shortly; Orbit checks again before anything is sent.";
 
 /// `next` when the connection and a reference differ. `in_words` reads it.
 pub(crate) const MISMATCH_NEXT: &str = "Orbit couldn't confirm what your network connection \
-     reports, so nothing will be sent. See `policy.remediation`.";
+     reports; see `policy.remediation`. Orbit checks again before anything is sent.";
 
 /// The confirmed facts, or the configured connection's own answers with why
 /// they are unconfirmed. A difference refuses (`facts.reference`).
@@ -120,7 +120,8 @@ pub(crate) fn deny_next(policy: &serde_json::Value) -> Option<&'static str> {
 /// `next` when a reading the limits check needs didn't come back. Not the
 /// user's limits; trying again usually works. `in_words` reads it.
 pub(crate) const READ_MISS_NEXT: &str = "Orbit couldn't check this against your limits right \
-     now because a reading didn't come back, so nothing will be sent. Try again in a minute.";
+     now because a reading didn't come back. Try again in a minute; Orbit checks your limits \
+     again before anything is sent.";
 
 /// The refusal rules that mean "a reading didn't come back", not "the limits say
 /// no". Retrying can change the answer.
