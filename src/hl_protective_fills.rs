@@ -174,19 +174,29 @@ fn coin_of(market: &str) -> &str {
     market.strip_suffix("-PERP").unwrap_or(market)
 }
 
+/// A profit or loss as people read it: always signed, "+" for a gain.
+fn signed(pnl: &str) -> String {
+    if pnl.starts_with('-') || fixed(pnl) == Some(0) {
+        pnl.to_string()
+    } else {
+        format!("+{pnl}")
+    }
+}
+
 /// The sentence for a filled or partly filled order. Agent- and owner-read.
 pub fn fill_sentence(kind: &str, market: &str, t: &Totals, partly: bool) -> String {
     let what = order_words(kind);
     let coin = coin_of(market);
+    let pnl = signed(&t.realised);
     if partly {
         format!(
-            "Your {what} on {coin} was triggered and partly filled: {} at an average {}, realised {} USDC before {} USDC fees. The rest of the order stays open.",
-            t.size, t.price, t.realised, t.fees
+            "Your {what} on {coin} was triggered and partly filled: {} at an average price of {}. Profit or loss so far: {pnl} USDC, before {} USDC in fees. The rest of the order stays open.",
+            t.size, t.price, t.fees
         )
     } else {
         format!(
-            "Your {what} on {coin} was triggered and filled: {} at an average {}, realised {} USDC before {} USDC fees.",
-            t.size, t.price, t.realised, t.fees
+            "Your {what} on {coin} was triggered and filled: {} at an average price of {}. Profit or loss on this close: {pnl} USDC, before {} USDC in fees.",
+            t.size, t.price, t.fees
         )
     }
 }
@@ -194,7 +204,7 @@ pub fn fill_sentence(kind: &str, market: &str, t: &Totals, partly: bool) -> Stri
 /// Filled, but the fills fell before what Orbit read. Agent- and owner-read.
 pub fn filled_unread_sentence(kind: &str, market: &str) -> String {
     format!(
-        "Your {} on {} was triggered and filled at Hyperliquid. Orbit couldn't read the fill's price and size.",
+        "Your {} on {} was triggered and filled at Hyperliquid. Orbit couldn't read the price and size of the fill.",
         order_words(kind),
         coin_of(market)
     )
@@ -361,9 +371,10 @@ pub fn record(store: &Mutex<IndexerStore>, placed: &Placed, outcome: &Outcome, n
         return;
     }
     detail["trigger_outcome"] = outcome_json;
+    // The placing row keeps its time: the Activity timeline shows the placement when it happened,
+    // and the fill row above is the event at the fill's time.
     row.reason = Some(sentence);
     row.detail_json = detail.to_string();
-    row.updated_unix = now;
     let _ = guard.record_operation(&row);
 }
 
