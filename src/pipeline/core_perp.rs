@@ -428,8 +428,10 @@ pub(crate) async fn verify_quote(
     // These are settings, so they must still stand at the configured connection's head (live
     // orders only).
     if crate::reads::pinned_call::confirming_now() {
-        crate::onboard::reference_rpc::settings_unchanged_at_head(
-            provider,
+        // Over every configured endpoint: the margin token's decimals are a HyperCore read, which
+        // some endpoints refuse at an explicit block (issue 264).
+        crate::onboard::reference_rpc::settings_unchanged_at_head_on(
+            pinned,
             block,
             &[
                 (
