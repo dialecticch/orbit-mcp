@@ -1760,6 +1760,7 @@ pub async fn run_quick_setup_cli(argv: &[String]) -> i32 {
     let req = RunRequest {
         chain_id,
         chain_name: &chain,
+        receipt_rpcs: vec![rpc.clone()],
         operator,
         inputs,
         proposer,

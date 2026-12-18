@@ -11,7 +11,7 @@ export function ownerVerdict(owners: OwnerFacts | null | undefined): "human" | "
   return "unknown";
 }
 
-export function Proposer({ stage, safe, operator, readyToContinue=false, owners=null, ownersLoading=false, exportOffered=false, runFault=null, actions=null, approve=null }: {
+export function Proposer({ stage, safe, operator, readyToContinue=false, owners=null, ownersLoading=false, exportOffered=false, runFault=null, actions=null, approve=null, onRecheck=null }: {
   stage: Stage; safe: string | null; operator: string | null; readyToContinue?:boolean; owners?: OwnerFacts | null;
   /** The owner facts are still being read; not yet a failure. */
   ownersLoading?: boolean;
@@ -23,6 +23,8 @@ export function Proposer({ stage, safe, operator, readyToContinue=false, owners=
   actions?: ReactNode;
   /** The wallet approval control, rendered when an owner must act. */
   approve?: ReactNode;
+  /** Reads the owners again when they could not be read. A read only: it never sends, signs or registers anything. */
+  onRecheck?: (() => void) | null;
 }) {
   const needsOwner = stage.status.kind === "waiting" && stage.status.actor === "user";
   const unknown = stage.status.kind === "could_not_observe";
@@ -65,7 +67,8 @@ export function Proposer({ stage, safe, operator, readyToContinue=false, owners=
       {busy && <p className="wz-small">Safe’s service allows more requests with a free API key. Get one at <SafeKeyLink/>, then add it here.</p>}
       {actions}
     </> : (needsOwner || unknown) && verdict === "unknown" ? <>
-      <p className="wz-lede" role="status">Orbit couldn’t check who controls the wallet, so no action is shown. Check proposer status to read them again.</p>
+      <p className="wz-lede" role="status">Orbit couldn’t check who controls your wallet yet. Check again to read it now.</p>
+      {onRecheck && <button className="wz-primary" onClick={onRecheck}>Check again</button>}
     </> : needsOwner ? <>
       <p className="wz-lede">Approve Orbit’s proposal key once with your approval key. After that, changes wait in the queue of your wallet, a Safe smart wallet that you control.<br />The key can only suggest changes; you still approve them. It can never sign, approve or execute anything. If the queue can’t be used, you get the file instead.</p>
       <div className="wz-proposer-safe"><Address value={safe} label="Wallet" /></div>

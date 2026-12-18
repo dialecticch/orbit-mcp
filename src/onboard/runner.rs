@@ -116,6 +116,9 @@ impl RunReport {
 pub struct RunRequest<'a> {
     pub chain_id: u64,
     pub chain_name: &'a str,
+    /// Every configured RPC for this chain. A receipt read the run's own endpoint fails or
+    /// refuses is read again on these before the send is reported as unknown.
+    pub receipt_rpcs: Vec<String>,
     pub operator: Address,
     pub inputs: QuickSetupInputs,
     /// The operator's key as a HASH signer, for `PROPOSER_SET`.
@@ -586,7 +589,9 @@ where
                     return Err(StopKind::Failed);
                 }
             };
-            match perform_safe_deployment(signer, reader, req.chain_name, &seed).await {
+            match perform_safe_deployment(signer, reader, req.chain_name, &seed, &req.receipt_rpcs)
+                .await
+            {
                 Ok(r) => {
                     crate::onboard::last_run::record_broadcast(store, req.chain_name, None);
                     lines.push(format!(
@@ -841,6 +846,7 @@ mod completion_tests {
         let req = RunRequest {
             chain_id: 8453,
             chain_name: "base",
+            receipt_rpcs: Vec::new(),
             operator: proposer.address(),
             inputs: QuickSetupInputs::d3_only(vec![SAFE], 1),
             proposer: Box::new(proposer),
@@ -911,6 +917,7 @@ mod completion_tests {
         let req = RunRequest {
             chain_id: 8453,
             chain_name: "base",
+            receipt_rpcs: Vec::new(),
             operator: proposer.address(),
             inputs: QuickSetupInputs::d3_only(vec![SAFE], 1),
             proposer: Box::new(proposer),
@@ -954,6 +961,7 @@ mod completion_tests {
             let req = RunRequest {
                 chain_id: 8453,
                 chain_name: "base",
+                receipt_rpcs: Vec::new(),
                 operator: proposer.address(),
                 inputs: QuickSetupInputs::d3_only(vec![SAFE], 1),
                 proposer: Box::new(proposer),
@@ -1268,6 +1276,7 @@ mod default_path_wiring_tests {
         let req = RunRequest {
             chain_id: 8453,
             chain_name: "base",
+            receipt_rpcs: Vec::new(),
             operator: proposer.address(),
             inputs: QuickSetupInputs::d3_only(vec![SAFE], 1),
             proposer: Box::new(proposer),
@@ -1407,6 +1416,7 @@ mod provider_default_tests {
         RunRequest {
             chain_id,
             chain_name,
+            receipt_rpcs: Vec::new(),
             operator: proposer.address(),
             inputs: QuickSetupInputs::d3_only(vec![SAFE], 1),
             proposer: Box::new(proposer),

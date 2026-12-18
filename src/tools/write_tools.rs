@@ -5493,6 +5493,7 @@ impl Service {
         let req = RunRequest {
             chain_id,
             chain_name: &args.chain,
+            receipt_rpcs: rpcs.clone(),
             operator,
             inputs: inputs.clone(),
             proposer,

@@ -145,6 +145,19 @@ it.each([['an Orbit-side gap','Proposer was never evaluated','kit',undefined],['
  expect(view!.root.findAllByType('button').filter(b=>b.props.className==='wz-primary')).toHaveLength(0);
 });
 
+it('owners that could not be read offer one way out: Check again, which only reads',async()=>{
+ const state=live();state.readiness={handoff:null} as unknown as LiveSetupContext['readiness'];(state as {status:unknown}).status={};
+ state.rail={...state.rail!,stages:[{id:'proposer_set',label:'Register proposer',authority:'auto',status:{kind:'could_not_observe',why:'Proposer was never evaluated',actor:'kit'}}]};
+ const run=vi.fn();(state as {run:unknown}).run=run;
+ const selectTransport=vi.fn(),transport={selectTransport} as unknown as ScopedSetupTransport;
+ await act(async()=>{view=create(<SetupProposer context={context} live={state} transport={transport}/>);});
+ expect(JSON.stringify(view!.toJSON())).toContain('Could not verify who controls your wallet');
+ const buttons=view!.root.findAllByType('button').filter(b=>b.props.className==='wz-primary');
+ expect(buttons.map(b=>b.children.join(''))).toEqual(['Check again']);
+ await act(async()=>buttons[0]!.props.onClick());
+ expect(state.checkRequestStatus).toHaveBeenCalledTimes(1);expect(run).not.toHaveBeenCalled();expect(selectTransport).not.toHaveBeenCalled();
+});
+
 // The set-proposer path stops the run instead of marking the stage. The report's typed stop code puts the same calm card up,
 // without the run's own sentence; the stage may still read pending.
 it('a run stopped by a busy Safe service lands on the calm card with owner export as the one primary',async()=>{

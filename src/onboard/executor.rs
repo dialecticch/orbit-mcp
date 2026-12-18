@@ -325,6 +325,8 @@ pub async fn perform_safe_deployment<P>(
     // The owner's wallets and threshold are the Safe's owners from creation; the
     // agent key (`seed.operator`) sends and pays, and is never an owner.
     seed: &crate::onboard::deploy::SafeSeed,
+    // Every configured RPC, for re-reading a receipt the send's own endpoint will not give.
+    receipt_rpcs: &[String],
 ) -> Result<Receipt, StepFailure>
 where
     P: alloy::providers::Provider + Clone,
@@ -417,6 +419,7 @@ where
             predicted,
             initializer,
             salt_nonce,
+            receipt_rpcs,
         )
         .await;
     }
@@ -427,7 +430,7 @@ where
     // transaction can later be proven dropped.
     // transaction can later be proven dropped.
     let nonce = reader.get_transaction_count(operator).pending().await.ok();
-    let broadcast = await_broadcast(call.send().await).await;
+    let broadcast = await_broadcast(call.send().await, receipt_rpcs).await;
 
     let first = crate::onboard::quick_setup::chain_says(
         reader,
@@ -486,6 +489,7 @@ async fn perform_earlier_release_safe<P>(
     predicted: Address,
     initializer: Vec<u8>,
     salt_nonce: alloy::primitives::U256,
+    receipt_rpcs: &[String],
 ) -> Result<Receipt, StepFailure>
 where
     P: alloy::providers::Provider + Clone,
@@ -511,7 +515,7 @@ where
         let call =
             factory.createProxyWithNonce(deploy::SAFE_L2_SINGLETON, initializer.into(), salt_nonce);
         let nonce = reader.get_transaction_count(operator).pending().await.ok();
-        let broadcast = await_broadcast(call.send().await).await;
+        let broadcast = await_broadcast(call.send().await, receipt_rpcs).await;
         let first = read_code().await;
         created = confirm_after_broadcast(
             &broadcast,
@@ -565,7 +569,7 @@ where
             deploy::prevalidated_signature(operator).into(),
         );
         let nonce = reader.get_transaction_count(operator).pending().await.ok();
-        let broadcast = await_broadcast(call.send().await).await;
+        let broadcast = await_broadcast(call.send().await, receipt_rpcs).await;
         // The handover changes the owners and threshold: no cached Safe details survive it.
         super::service_reads::forget_safe_details(predicted);
         let exact = |c: &ChainSays| match c {
@@ -819,26 +823,56 @@ fn failure(
 /// reads "not there yet" as "it did not happen".
 async fn await_broadcast<E: std::fmt::Display>(
     sent: Result<alloy::providers::PendingTransactionBuilder<alloy::network::Ethereum>, E>,
+    receipt_rpcs: &[String],
 ) -> Broadcast {
     let pending = match sent {
         Ok(p) => p,
         Err(e) => return Broadcast::SendFailed(e.to_string()),
     };
     let hash = *pending.tx_hash();
+    let same = pending.provider().clone();
     let window = wait_window("ORBIT_CONFIRMATION_WAIT_S", CONFIRMATION_WAIT_S);
-    match tokio::time::timeout(window, pending.get_receipt()).await {
-        Ok(Ok(receipt)) if receipt.status() => Broadcast::Confirmed {
+    let detail = match tokio::time::timeout(window, pending.get_receipt()).await {
+        Ok(Ok(receipt)) => return receipt_outcome(&receipt),
+        Ok(Err(e)) => format!("{hash:?} — the receipt read failed: {e}"),
+        Err(_) => format!("{hash:?} — no receipt within {}s", window.as_secs()),
+    };
+    // One endpoint failing or refusing the receipt read is not "unknown" while another
+    // configured endpoint (or the same one a moment later) can answer it. A receipt found
+    // this way only replaces the wait: the deployment is still recorded only by the same
+    // `chain_says` read on the run's reader that a first-time receipt leads to.
+    for round in 0..RECEIPT_REREAD_ROUNDS {
+        if round > 0 {
+            tokio::time::sleep(RECEIPT_REREAD_GAP).await;
+        }
+        if let Ok(Some(r)) = same.get_transaction_receipt(hash).await {
+            return receipt_outcome(&r);
+        }
+        for url in receipt_rpcs {
+            let Ok(parsed) = url.parse() else { continue };
+            let other = alloy::providers::ProviderBuilder::new()
+                .connect_client(crate::chain::pacing::client(parsed));
+            if let Ok(Some(r)) = other.get_transaction_receipt(hash).await {
+                return receipt_outcome(&r);
+            }
+        }
+    }
+    Broadcast::Unconfirmed { hash, detail }
+}
+
+/// How many times a failed or refused receipt wait is read again, across the same endpoint
+/// and every configured one, before the send is reported as unknown.
+const RECEIPT_REREAD_ROUNDS: usize = 3;
+/// The pause between those rounds.
+const RECEIPT_REREAD_GAP: std::time::Duration = std::time::Duration::from_secs(3);
+
+fn receipt_outcome(receipt: &alloy::rpc::types::TransactionReceipt) -> Broadcast {
+    if receipt.status() {
+        Broadcast::Confirmed {
             block: receipt.block_number,
-        },
-        Ok(Ok(receipt)) => Broadcast::Reverted(format!("{:?}", receipt.transaction_hash)),
-        Ok(Err(e)) => Broadcast::Unconfirmed {
-            hash,
-            detail: format!("{hash:?} — the receipt read failed: {e}"),
-        },
-        Err(_) => Broadcast::Unconfirmed {
-            hash,
-            detail: format!("{hash:?} — no receipt within {}s", window.as_secs()),
-        },
+        }
+    } else {
+        Broadcast::Reverted(format!("{:?}", receipt.transaction_hash))
     }
 }
 
@@ -1162,7 +1196,7 @@ mod tests {
             Address::ZERO,
         )
         .unwrap();
-        let error = perform_safe_deployment(&provider, &provider, "base", &seed)
+        let error = perform_safe_deployment(&provider, &provider, "base", &seed, &[])
             .await
             .unwrap_err();
         assert!(
@@ -1582,7 +1616,7 @@ mod tests {
                     .expect("evm_mine");
             })
         };
-        let outcome = await_broadcast(Ok::<_, String>(pending)).await;
+        let outcome = await_broadcast(Ok::<_, String>(pending), &[]).await;
         miner.await.expect("the mining task");
         assert!(
             matches!(outcome, Broadcast::Confirmed { .. }),
@@ -1593,7 +1627,7 @@ mod tests {
         unsafe { std::env::set_var("ORBIT_CONFIRMATION_WAIT_S", "5") };
         let pending = provider.send_transaction(transfer()).await.expect("send");
         let started = std::time::Instant::now();
-        let outcome = await_broadcast(Ok::<_, String>(pending)).await;
+        let outcome = await_broadcast(Ok::<_, String>(pending), &[]).await;
         let elapsed = started.elapsed();
         unsafe { std::env::remove_var("ORBIT_CONFIRMATION_WAIT_S") };
 
@@ -1604,6 +1638,60 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_secs(30),
             "the wait is not bounded — a user sitting in front of onboarding waited {elapsed:?}"
+        );
+    }
+
+    /// #241: the endpoint the send went out through refuses the receipt read (HTTP 403,
+    /// as a public endpoint did intermittently), while another configured endpoint has
+    /// the receipt. The run must read it there, not stop on "not confirmed".
+    #[tokio::test]
+    #[ignore = "spawns a local anvil"]
+    async fn a_refused_receipt_read_is_read_again_on_the_other_configured_endpoints() {
+        use alloy::providers::{Provider, ProviderBuilder};
+
+        let anvil = alloy::node_bindings::Anvil::new()
+            .try_spawn()
+            .expect("anvil spawn (foundry installed?)");
+        let from = anvil.addresses()[0];
+        let answering = ProviderBuilder::new()
+            .connect_http(anvil.endpoint().parse().expect("endpoint"))
+            .erased();
+        let tx = alloy::rpc::types::TransactionRequest::default()
+            .from(from)
+            .to(OTHER)
+            .value(alloy::primitives::U256::from(1u64));
+        let hash = *answering
+            .send_transaction(tx)
+            .await
+            .expect("send")
+            .tx_hash();
+
+        // The endpoint the send went out through: every request refused with a 403.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let refusing = format!("http://{}", listener.local_addr().unwrap());
+        crate::chain::pacing::forget(&refusing);
+        let app = axum::Router::new().fallback(axum::routing::any(|| async {
+            (
+                axum::http::StatusCode::FORBIDDEN,
+                "archive requests need a token",
+            )
+        }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let sent_through = ProviderBuilder::new()
+            .connect_client(crate::chain::pacing::client(refusing.parse().unwrap()))
+            .erased();
+        let pending =
+            alloy::providers::PendingTransactionBuilder::new(sent_through.root().clone(), hash);
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            await_broadcast(Ok::<_, String>(pending), &[refusing, anvil.endpoint()]),
+        )
+        .await
+        .expect("the wait must end");
+        assert!(
+            matches!(outcome, Broadcast::Confirmed { .. }),
+            "a receipt another configured endpoint has must be read there: {outcome:?}"
         );
     }
 

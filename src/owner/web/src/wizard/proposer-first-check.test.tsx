@@ -57,5 +57,11 @@ it("shows no owner action when the owners could not be read", () => {
     expect(html).not.toContain("monthly API quota is exhausted");
     expect(html).not.toContain('href=');
     expect(html).not.toContain("Proposer address");
+    // The way out names only what is on the page: no "Check proposer status" button exists.
+    expect(html).not.toContain("Check proposer status");
+    expect(html).not.toContain("<button");
+    const withRecheck = renderToStaticMarkup(<Proposer stage={unknown} safe={safe} operator={operator} owners={owners} onRecheck={() => {}}/>);
+    expect(withRecheck).toContain("Check again to read it now");
+    expect(withRecheck.match(/<button[^>]*>([^<]*)<\/button>/g)?.map(b => b.replace(/<[^>]+>/g, ""))).toEqual(["Check again"]);
   }
 });
