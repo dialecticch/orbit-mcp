@@ -514,7 +514,10 @@ function useProtectionAuto({plan,key,protectionStatus,pending,busy,loading,error
   if(!plan||!autoEligible||pending||busy||loading||autoSent.current===plan.revision)return;
   // Once protection was turned on, a watchdog that hasn't reported yet is waited for, never turned on again: the plan
   // revision moves on every read while it waits, and each new revision would otherwise send another request.
-  if(plan.lastEnable==='confirmed'||(autoSent.current!==null&&protectionStatus==='watchdog_unverified'))return;
+  // A watchdog that stopped after an earlier enable (a reboot, a crash) is started again: one request from this page,
+  // then the same wait.
+  if(protectionStatus==='watchdog_unverified'&&(plan.lastEnable==='confirmed'||autoSent.current!==null))return;
+  if(plan.lastEnable==='confirmed'&&autoSent.current!==null)return;
   autoSent.current=plan.revision;void enable();
  },[key,plan?.revision,plan?.lastEnable,autoEligible,pending,busy,loading,protectionStatus]); // eslint-disable-line react-hooks/exhaustive-deps
  // The approved spending plan pays the guardian. The page runs the plan, then
