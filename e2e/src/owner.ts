@@ -191,6 +191,33 @@ export class Owner {
     await expect.poll(signed, { message: 'the wallet approved the setup batch', timeout: both ? 600_000 : 120_000 }).toBeGreaterThan(before + (both ? 1 : 0));
   }
 
+  /**
+   * The “Turn on protection.” screen, shown when Orbit could not turn protection on under the setup approval (for
+   * example because network fees moved past what the owner approved). Returns the screen's text once it is shown.
+   */
+  async protectionPlan(timeout = 600_000) {
+    const screen = this.page.locator('section[data-stop="watchdog-plan"]');
+    const heading = screen.getByRole('heading', { name: 'Turn on protection.' });
+    // Higher fees can leave the agent's wallet short of protection's own fees: the page first asks the owner to
+    // add to it. That stop is expected product behaviour; the harness stands in for the owner's send on the fork.
+    const topUp = this.page.locator('section[data-stop="fund"]').filter({ has: this.page.getByRole('heading', { name: 'Add to your agent’s wallet' }) });
+    await expect(heading.or(topUp.getByRole('heading'))).toBeVisible({ timeout });
+    if (!(await heading.isVisible())) {
+      await this.gasArrives('base');
+      await topUp.getByRole('button', { name: 'Check balance' }).click();
+    }
+    await expect(heading).toBeVisible({ timeout });
+    return (await screen.innerText()).trim();
+  }
+
+  /** The owner presses the screen's own button (“Turn on protection”, or “Approve and turn on protection” when the wallet is asked). */
+  async turnOnProtection() {
+    const screen = this.page.locator('section[data-stop="watchdog-plan"]');
+    const press = screen.getByRole('button', { name: /^(Approve and turn on protection|Turn on protection)$/ });
+    await expect(press).toBeEnabled({ timeout: 120_000 });
+    await press.click();
+  }
+
   readyHeading() {
     return this.page.getByRole('heading', { name: /^(Your Orbit is ready\.|Your agent is ready|Setup steps complete\.)$/ });
   }

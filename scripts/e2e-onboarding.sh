@@ -21,13 +21,13 @@ e2e="$repo/e2e"
 cache="$e2e/.cache"
 mkdir -p "$cache"
 
-case "$(uname -s)/$(uname -m)" in
-  Darwin/arm64) triple=aarch64-apple-darwin ;;
-  Linux/x86_64) triple=x86_64-unknown-linux-gnu ;;
-  *) echo "e2e-onboarding: the pinned Base Anvil is staged for macOS arm64 and Linux x86_64 only" >&2; exit 2 ;;
-esac
-
 if [ -z "${ORBIT_E2E_BASE_ANVIL:-}" ]; then
+  # Staging needs a native target; a supplied ORBIT_E2E_BASE_ANVIL skips it.
+  case "$(uname -s)/$(uname -m)" in
+    Darwin/arm64) triple=aarch64-apple-darwin ;;
+    Linux/x86_64) triple=x86_64-unknown-linux-gnu ;;
+    *) echo "e2e-onboarding: the pinned Base Anvil is staged for macOS arm64 and Linux x86_64 only; set ORBIT_E2E_BASE_ANVIL" >&2; exit 2 ;;
+  esac
   anvil="$cache/base/share/base-anvil/orbit-base-anvil"
   [ -x "$anvil" ] || "$repo/scripts/stage-base-anvil.sh" "$cache/base" "$triple"
   export ORBIT_E2E_BASE_ANVIL="$anvil"

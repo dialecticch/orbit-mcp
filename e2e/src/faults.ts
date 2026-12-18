@@ -12,14 +12,36 @@ import type { Socket } from 'node:net';
  * - `only`: when set, faults hit only these methods (e.g. `eth_call`);
  * - `match`: when set, faults hit only requests with a call it accepts (a
  *   method and its params, e.g. one contract read), so a test can fail one
- *   step of Orbit's work and leave the rest of the connection alone.
+ *   step of Orbit's work and leave the rest of the connection alone;
+ * - `feeFactor`: when above 1, the network's fee answers (`eth_gasPrice`,
+ *   `eth_maxPriorityFeePerGas`, `eth_feeHistory` base fees) are multiplied by
+ *   it, as when fees rise between two steps. Nothing else changes: blocks,
+ *   balances and sends still come from the fork. Fee calls inside a mixed
+ *   JSON-RPC batch are raised too; the batch's other answers are left alone;
+ * - `feeAfterSend`: with `feeFactor`, holds the raise back until Orbit's next
+ *   `eth_sendRawTransaction` has passed, so one send (the setup batch) is
+ *   priced at the fork's fees and every step after it sees the raised ones.
  *
  * The draw is a seeded PRNG, so a run with the same seed and the same request
  * order injects the same faults. `methods` and `injected` record what Orbit
  * asked and what was refused, for the test to assert on.
  */
 export interface RpcCall { method: string; params: unknown[] }
-export interface FaultSettings { rate429: number; rateDrop: number; only?: string[]; match?: (call: RpcCall) => boolean }
+export interface FaultSettings { rate429: number; rateDrop: number; only?: string[]; match?: (call: RpcCall) => boolean; feeFactor?: number; feeAfterSend?: boolean }
+
+const FEE_METHODS = ['eth_gasPrice', 'eth_maxPriorityFeePerGas', 'eth_feeHistory'];
+
+const times = (hex: unknown, k: bigint) => typeof hex === 'string' && /^0x[0-9a-f]+$/i.test(hex) ? `0x${(BigInt(hex) * k).toString(16)}` : hex;
+
+/** One answer with its fee figures multiplied by `k` (the shape each fee method returns). */
+function raiseFees(answer: { result?: unknown } | null, method: string, k: bigint) {
+  if (!answer || answer.result == null || !FEE_METHODS.includes(method)) return answer;
+  if (method === 'eth_feeHistory') {
+    const h = answer.result as { baseFeePerGas?: unknown[] };
+    if (Array.isArray(h.baseFeePerGas)) h.baseFeePerGas = h.baseFeePerGas.map(b => times(b, k));
+  } else answer.result = times(answer.result, k);
+  return answer;
+}
 
 export interface RpcRelay {
   url: string;
@@ -48,6 +70,7 @@ export async function rpcRelay(target: string, seed = Number(process.env.ORBIT_E
   const methods: string[] = [];
   const injected: RpcRelay['injected'] = [];
   const faults: FaultSettings = { rate429: 0, rateDrop: 0 };
+  let sent = false; // a send passed since `feeAfterSend` was armed
   const sockets = new Set<Socket>();
   const server: Server = createServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -74,9 +97,27 @@ export async function rpcRelay(target: string, seed = Number(process.env.ORBIT_E
         res.end(msg);
         return;
       }
+      const armed = !faults.feeAfterSend || sent;
+      if (faults.feeAfterSend && names.includes('eth_sendRawTransaction')) sent = true;
+      const factor = armed && faults.feeFactor && faults.feeFactor > 1 && calls.some(c => FEE_METHODS.includes(c.method)) ? BigInt(Math.round(faults.feeFactor)) : 0n;
       const up = httpRequest(
         { hostname: t.hostname, port: t.port, path: t.pathname + t.search, method: 'POST', headers: { 'content-type': 'application/json', 'content-length': body.length } },
-        r => { res.writeHead(r.statusCode ?? 502, r.headers); r.pipe(res); },
+        r => {
+          if (!factor) { res.writeHead(r.statusCode ?? 502, r.headers); r.pipe(res); return; }
+          const parts: Buffer[] = [];
+          r.on('data', c => parts.push(c));
+          r.on('end', () => {
+            let out = Buffer.concat(parts);
+            try {
+              const j = JSON.parse(out.toString('utf8'));
+              const raised = Array.isArray(j) ? j.map((a, i) => raiseFees(a, calls[i]?.method ?? '', factor)) : raiseFees(j, calls[0].method, factor);
+              out = Buffer.from(JSON.stringify(raised));
+            } catch { /* not JSON: passed on as it came */ }
+            const { 'content-length': _len, 'transfer-encoding': _te, ...headers } = r.headers;
+            res.writeHead(r.statusCode ?? 502, { ...headers, 'content-length': out.length });
+            res.end(out);
+          });
+        },
       );
       up.on('error', () => { try { res.writeHead(502); res.end(); } catch { req.socket.destroy(); } });
       up.end(body);
@@ -91,8 +132,8 @@ export async function rpcRelay(target: string, seed = Number(process.env.ORBIT_E
     faults,
     methods,
     injected,
-    set(f) { Object.assign(faults, f); },
-    clear() { faults.rate429 = 0; faults.rateDrop = 0; delete faults.only; delete faults.match; },
+    set(f) { if (f.feeAfterSend) sent = false; Object.assign(faults, f); },
+    clear() { faults.rate429 = 0; faults.rateDrop = 0; delete faults.only; delete faults.match; delete faults.feeFactor; delete faults.feeAfterSend; sent = false; },
     close: () => new Promise<void>(r => { for (const s of sockets) s.destroy(); server.close(() => r()); }),
   };
 }
