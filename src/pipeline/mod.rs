@@ -5507,6 +5507,11 @@ async fn execute_with_policy_inner(
         result.status = headline.to_owned();
         persist_core_transfer(ctx, &result);
     }
+    // The order block goes into the ledger too: the order check (`hl_monitor`) and the order-slot
+    // check read what Orbit sent from the stored row, never from this reply.
+    if result.core_order.is_some() {
+        persist_core_order(&ctx.indexer.lock().unwrap(), &result);
+    }
     timings.phase("accounting_refresh");
     result.timings = Some(timings.json());
     Ok(ExecOutcome::Executed(result))
@@ -5524,6 +5529,22 @@ fn persist_core_transfer(ctx: &PipelineCtx, result: &ExecutionResult) {
     };
     stored["status"] = serde_json::json!(result.status);
     stored["core_transfer"] = serde_json::json!(result.core_transfer);
+    if let Ok(text) = serde_json::to_string(&stored) {
+        let _ = indexer.set_execution_result_json(&result.idempotency_key, &text);
+    }
+}
+
+/// Write the Core order block (what Orbit sent: client id, market, side, size, limit price) into
+/// the stored result. The row is written before the block is known; without it the order check
+/// can't tell Orbit's own orders from someone else's. Best effort.
+pub(crate) fn persist_core_order(indexer: &IndexerStore, result: &ExecutionResult) {
+    let Ok(Some(row)) = indexer.get_execution(&result.idempotency_key) else {
+        return;
+    };
+    let Ok(mut stored) = serde_json::from_str::<serde_json::Value>(&row.result_json) else {
+        return;
+    };
+    stored["core_order"] = serde_json::json!(result.core_order);
     if let Ok(text) = serde_json::to_string(&stored) {
         let _ = indexer.set_execution_result_json(&result.idempotency_key, &text);
     }
@@ -14487,3 +14508,7 @@ mod no_market_data_warning_tests;
 #[cfg(test)]
 #[path = "future_size_tests.rs"]
 mod future_size_tests;
+
+#[cfg(all(test, feature = "write"))]
+#[path = "core_order_ledger_tests.rs"]
+mod core_order_ledger_tests;
