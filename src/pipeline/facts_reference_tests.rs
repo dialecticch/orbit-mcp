@@ -527,7 +527,7 @@ async fn a_missing_owner_code_answer_refuses_only_on_the_configured_side() {
     let Err(Error::PolicyDenied { explanation, .. }) = check(&ctx, "clean").await else {
         panic!("a configured side withholding code must refuse");
     };
-    assert!(explanation.contains("did not answer"), "{explanation}");
+    assert!(explanation.contains("did not give a usable answer"), "{explanation}");
 }
 
 /// A configured connection behind the simulation's block (a reference's head) is refused with its
