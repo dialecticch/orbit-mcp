@@ -1853,7 +1853,7 @@ mod tests {
             Broadcast::Reverted("0x01".into()),
         ] {
             let r = with_deploy_block(safe_receipt_for(P), &broadcast);
-            assert!(r.detail.get("deploy_block").is_none(), "{broadcast:?}");
+            assert!(!r.detail.contains_key("deploy_block"), "{broadcast:?}");
         }
     }
 
