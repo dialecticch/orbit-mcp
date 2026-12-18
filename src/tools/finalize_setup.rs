@@ -2479,6 +2479,14 @@ fn review_outcome_unknown(why: &str) -> McpError {
         Some(serde_json::json!({"code": "review_outcome_unknown", "retry": true})),
     )
 }
+/// A chain read for a review's status that didn't come back (issue 248): the outcome is unknown,
+/// never a failed step, so the owner page keeps its "couldn't confirm yet" state and reads again.
+/// Nothing about the batch is concluded from it.
+fn status_read_unknown(what: &str, e: impl std::fmt::Display) -> McpError {
+    review_outcome_unknown(&format!(
+        "Orbit couldn't read {what} from the network just now. Read this review again in a moment. ({e})"
+    ))
+}
 /// The remedy text for a stale head: makinax's own `RecentHeadError::Behind` renders a neutral
 /// "change the configured endpoint", and this owner page has a specific place for that.
 fn recent_head_err(e: makinax::ext::chain::RecentHeadError) -> McpError {
@@ -3417,7 +3425,10 @@ impl Service {
         }
         let providers = self.providers();
         let provider = providers.get(&cfg.chain).map_err(err)?;
-        let actual_chain = provider.get_chain_id().await.map_err(err)?;
+        let actual_chain = provider
+            .get_chain_id()
+            .await
+            .map_err(|e| status_read_unknown("the network's chain id", e))?;
         validate_identity(
             &b,
             &args.safe,
@@ -3434,7 +3445,8 @@ impl Service {
             &b.preimage,
             b.from_block,
         )
-        .await?;
+        .await
+        .map_err(|e| status_read_unknown("the Safe's nonce", e.message))?;
         if let Some(why) = observed.why() {
             return Err(review_outcome_unknown(why));
         }
@@ -3449,18 +3461,22 @@ impl Service {
             .url_for_mode(&cfg.chain, crate::chain::ProviderMode::Mainnet)
             .map(crate::chain::endpoint_is_local)
             .unwrap_or(false);
-        let at = crate::chain::recent_head(provider, local_chain)
-            .await
-            .map_err(recent_head_err)?;
+        let at = match crate::chain::recent_head(provider, local_chain).await {
+            Ok(at) => at,
+            Err(e @ makinax::ext::chain::RecentHeadError::Behind { .. }) => {
+                return Err(recent_head_err(e));
+            }
+            Err(e) => return Err(status_read_unknown("the newest block", e)),
+        };
         let root = crate::instructions::verify::root_at(&provider, cfg.module, Some(at))
             .await
-            .map_err(err)?;
+            .map_err(|e| status_read_unknown("the module's permissions", e))?;
         let enabled = crate::chain::module::ISafe::new(cfg.safe, provider)
             .isModuleEnabled(cfg.module)
             .block(at.into())
             .call()
             .await
-            .map_err(err)?;
+            .map_err(|e| status_read_unknown("whether the module is enabled", e))?;
         let operator = cfg
             .read_operator(self.signer_operator())
             .ok_or_else(|| err("Operator identity unavailable"))?;
@@ -3474,10 +3490,13 @@ impl Service {
             at,
             batch_left_module_uncreated(&observed),
         )
-        .await?;
+        .await
+        .map_err(|e| status_read_unknown("the operator's role", e.message))?;
         let nonce_state = nonce_state(
             &observed,
-            safe_nonce_at(provider, b.preimage.safe, Some(at)).await?,
+            safe_nonce_at(provider, b.preimage.safe, Some(at))
+                .await
+                .map_err(|e| status_read_unknown("the Safe's nonce", e.message))?,
             b.preimage.nonce,
         );
         let current = self.machine_cfg(&args.safe)?;
@@ -4990,6 +5009,55 @@ mod tests {
         assert_eq!(unsaved["reviewed_by_orbit"], false, "{unsaved}");
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert!(!dir.path().join("watchdog-runtime").exists());
+    }
+
+    /// Issue 248 (rc.3 row d): a chain read for a saved review's status that doesn't come back is
+    /// "outcome unknown, read again", never a plain error the owner page shows as a failed step.
+    #[tokio::test]
+    async fn a_status_read_the_network_did_not_answer_is_outcome_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        // The fixture's network is a closed port: every chain read fails.
+        let svc = crate::tools::tests::offline_service(dir.path()).await;
+        let settings = svc.settings();
+        let cfg = settings.machines["demo"].clone();
+        let chain_id = crate::chain::chain_id_for(&cfg.chain).unwrap();
+        let calibers = settings.state_dir().join("calibers");
+        std::fs::create_dir_all(&calibers).unwrap();
+        let rootfile = calibers.join("demo-1.rootfile.toml");
+        std::fs::write(&rootfile, b"# reviewed").unwrap();
+        let mut b = binding();
+        b.machine = "demo".into();
+        b.chain = cfg.chain.clone();
+        b.chain_id = chain_id;
+        b.safe = cfg.safe;
+        b.module = cfg.module;
+        b.rootfile = rootfile.canonicalize().unwrap();
+        b.file_hash = keccak256(std::fs::read(&rootfile).unwrap());
+        b.preimage.safe = cfg.safe;
+        b.preimage.chain_id = chain_id;
+        let digest = crate::onboard::batch_show::digest(&b.preimage).unwrap();
+        crate::perms::write_private(
+            &binding_path(&settings.state_dir(), "demo"),
+            &serde_json::to_vec(&b).unwrap(),
+        )
+        .unwrap();
+        let e = svc
+            .reviewed_batch_status(ReviewedBatchStatusArgs {
+                safe: "demo".into(),
+                expected_safe: cfg.safe,
+                expected_chain_id: chain_id,
+                safe_tx_hash: digest,
+            })
+            .await
+            .unwrap_err();
+        let data = e.data.clone().unwrap_or_default();
+        assert_eq!(data["code"], "review_outcome_unknown", "{}", e.message);
+        assert_eq!(data["retry"], true);
+        assert!(
+            e.message.contains("Read this review again"),
+            "{}",
+            e.message
+        );
     }
 
     /// After the module re-plan, the review built for the old
