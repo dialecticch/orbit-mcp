@@ -451,6 +451,54 @@ pub async fn resolve_scan_start_with_endpoints(
     })
 }
 
+/// Seconds a failed search for where a Safe's history starts is not repeated
+/// for the same key by [`resolve_scan_start_backed_off`] (#256).
+pub const DEPLOY_SEARCH_BACKOFF_S: i64 = 300;
+
+fn deploy_search_failed_key(key: &str) -> String {
+    format!("deploy_search_failed:{key}")
+}
+
+/// [`resolve_scan_start_with_endpoints`] for a caller that asks on every read,
+/// such as the owner page (#256). A search that failed is not asked again for
+/// [`DEPLOY_SEARCH_BACKOFF_S`], so page polls never become a stream of old-block
+/// reads an endpoint refuses. A pinned or cached block is answered at once and
+/// is never held back.
+pub async fn resolve_scan_start_backed_off(
+    provider: &RootProvider,
+    endpoints: &[String],
+    module: Address,
+    key: &str,
+    pinned: Option<u64>,
+    store: &Mutex<IndexerStore>,
+) -> Result<ScanStart> {
+    let now = chrono::Utc::now().timestamp();
+    let held = {
+        let g = store.lock().unwrap();
+        pinned.filter(|b| *b > 0).is_none()
+            && cached_deploy_block(&g, key).is_none()
+            && g.get_flag(&deploy_search_failed_key(key))?
+                .and_then(|v| v.parse::<i64>().ok())
+                .is_some_and(|t| now.saturating_sub(t) < DEPLOY_SEARCH_BACKOFF_S)
+    };
+    if held {
+        return Err(Error::Rpc(
+            "the search for where this Safe's history starts failed a moment ago; it is asked again shortly"
+                .into(),
+        ));
+    }
+    let found =
+        resolve_scan_start_with_endpoints(provider, endpoints, module, key, pinned, store).await;
+    {
+        let g = store.lock().unwrap();
+        match &found {
+            Ok(_) => g.clear_flag(&deploy_search_failed_key(key))?,
+            Err(_) => g.set_flag(&deploy_search_failed_key(key), &now.to_string())?,
+        }
+    }
+    found
+}
+
 /// The first block a sync reads, never below the module's
 /// deploy block when that block is a known fact.
 ///
@@ -1140,6 +1188,44 @@ mod tests {
         .expect("the cache short-circuits discovery");
         assert_eq!(start.block, 48_979_569);
         assert_eq!(start.source, StartSource::Cached);
+    }
+
+    /// #256: a page that asks on every read does not repeat a failed search for
+    /// where the Safe's history starts. The second ask makes no request at all,
+    /// and a pinned block is still answered at once.
+    #[tokio::test]
+    async fn a_failed_search_is_not_repeated_on_the_next_read() {
+        use alloy::{
+            primitives::{Bytes, U64},
+            transports::mock::Asserter,
+        };
+        let (_d, store) = temp_store();
+        let mock = Asserter::new();
+        mock.push_success(&U64::from(100));
+        mock.push_success(&Bytes::from_static(&[0x60, 0]));
+        mock.push_failure_msg("Archive requests require a personal token");
+        let provider = ProviderBuilder::new()
+            .connect_mocked_client(mock.clone())
+            .erased();
+        let module = Address::repeat_byte(3);
+        let first =
+            resolve_scan_start_backed_off(&provider, &[], module, "feed:demo", None, &store)
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(first.contains("get_code_at(50)"), "{first}");
+        let again =
+            resolve_scan_start_backed_off(&provider, &[], module, "feed:demo", None, &store)
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(again.contains("failed a moment ago"), "{again}");
+        assert!(mock.read_q().is_empty(), "the second ask made no request");
+        let pinned =
+            resolve_scan_start_backed_off(&provider, &[], module, "feed:demo", Some(42), &store)
+                .await
+                .expect("a pinned block is never held back");
+        assert_eq!(pinned.block, 42);
     }
 
     #[tokio::test]

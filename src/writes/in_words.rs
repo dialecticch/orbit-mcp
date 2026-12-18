@@ -2097,7 +2097,7 @@ mod tests {
                 true,
                 Some(false),
                 Some(
-                    "Your limits could not be checked, so nothing will be sent. See `policy.explanation`."
+                    "Your limits could not be checked; see `policy.explanation`. Orbit checks them again before anything is sent."
                 )
             ),
             Gate::LimitsUnchecked
