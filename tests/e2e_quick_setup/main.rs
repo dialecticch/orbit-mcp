@@ -57,7 +57,7 @@ where
     let seed = orbit_mcp::onboard::deploy::SafeSeed::new(signers.to_vec(), threshold, operator)
         .expect("a valid owner set");
     let receipt =
-        orbit_mcp::onboard::executor::perform_safe_deployment(signed, reader, chain, &seed)
+        orbit_mcp::onboard::executor::perform_safe_deployment(signed, reader, chain, &seed, &[])
             .await
             .expect("the Safe deployment was not confirmed");
     let safe = receipt.actual.expect("a confirmed Safe address");

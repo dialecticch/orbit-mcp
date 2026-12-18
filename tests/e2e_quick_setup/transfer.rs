@@ -71,7 +71,7 @@ async fn the_chain_reader_and_the_verdict_agree_with_the_chain() {
         StepVerdict::NotDone(_)
     ));
 
-    let receipt = perform_safe_deployment(&provider, &provider, "base", &seed)
+    let receipt = perform_safe_deployment(&provider, &provider, "base", &seed, &[])
         .await
         .expect("the Safe deployment was not confirmed");
     let safe = receipt.actual.expect("a confirmed Safe address");

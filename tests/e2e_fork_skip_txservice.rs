@@ -150,7 +150,7 @@ async fn skip_tx_service_and_create_the_safe_owned_by_the_wallets_on_anvil() {
     );
 
     let seed = SafeSeed::new(signers.clone(), 1, operator).expect("a valid owner set");
-    let receipt = perform_safe_deployment(&signed, &reader, "base", &seed)
+    let receipt = perform_safe_deployment(&signed, &reader, "base", &seed, &[])
         .await
         .expect("safe");
     let safe = receipt.actual.expect("safe addr");

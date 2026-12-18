@@ -75,12 +75,17 @@ async fn safe_handed_over(
 
     // Created owned by the user's wallets, as production does.
     let seed = SafeSeed::new(signers.to_vec(), 1, operator).expect("a valid owner set");
-    let safe =
-        orbit_mcp::onboard::executor::perform_safe_deployment(&provider, &provider, "base", &seed)
-            .await
-            .expect("deploy")
-            .actual
-            .expect("address");
+    let safe = orbit_mcp::onboard::executor::perform_safe_deployment(
+        &provider,
+        &provider,
+        "base",
+        &seed,
+        &[],
+    )
+    .await
+    .expect("deploy")
+    .actual
+    .expect("address");
 
     // Precondition: the Safe is the users'. Without this the refusal below
     // could pass for another reason.

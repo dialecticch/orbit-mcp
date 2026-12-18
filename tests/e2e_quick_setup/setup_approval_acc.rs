@@ -583,6 +583,7 @@ async fn created_elsewhere() {
         &base_reader,
         "base",
         &seed,
+        &[],
     )
     .await
     .expect("Base Safe deployed");
@@ -630,6 +631,7 @@ async fn created_elsewhere() {
         &hyper_reader,
         "hyperevm",
         &elsewhere,
+        &[],
     )
     .await
     .expect("HyperEVM Safe deployed with the new wallets");
@@ -1166,6 +1168,7 @@ async fn downgrade() {
         &reader,
         "base",
         &seed,
+        &[],
     )
     .await
     .expect("Base Safe deployed");

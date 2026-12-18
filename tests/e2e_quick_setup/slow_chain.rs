@@ -230,7 +230,7 @@ async fn the_broadcast_sites_confirm_on_a_chain_that_does_not_mine_instantly() {
     let safe = predicted_safe(&reader, &seed).await;
     let mut results: Vec<(&str, Result<Receipt, String>)> = Vec::new();
     plant_module_permission(&signed, false).await;
-    let refused = perform_safe_deployment(&signed, &reader, "base", &seed)
+    let refused = perform_safe_deployment(&signed, &reader, "base", &seed, &[])
         .await
         .unwrap_err();
     assert!(
@@ -244,7 +244,7 @@ async fn the_broadcast_sites_confirm_on_a_chain_that_does_not_mine_instantly() {
 
     results.push((
         "safe_deployed",
-        perform_safe_deployment(&signed, &reader, "base", &seed)
+        perform_safe_deployment(&signed, &reader, "base", &seed, &[])
             .await
             .map_err(|e| e.message),
     ));

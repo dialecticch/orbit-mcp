@@ -5442,6 +5442,17 @@ impl Service {
                 ));
             }
         };
+        // The run's own endpoint is re-read first anyway; list only the others.
+        let receipt_rpcs: Vec<String> = rpcs
+            .iter()
+            .filter(|r| {
+                r.parse::<alloy::transports::http::reqwest::Url>()
+                    .ok()
+                    .as_ref()
+                    != Some(&url)
+            })
+            .cloned()
+            .collect();
         let signed = alloy::providers::ProviderBuilder::new()
             .with_simple_nonce_management()
             .wallet(wallet)
@@ -5493,7 +5504,7 @@ impl Service {
         let req = RunRequest {
             chain_id,
             chain_name: &args.chain,
-            receipt_rpcs: rpcs.clone(),
+            receipt_rpcs,
             operator,
             inputs: inputs.clone(),
             proposer,

@@ -199,7 +199,7 @@ async fn walk(stranger_created_it_first: bool) {
         NextAction::Run(QuickSetupState::SafeDeployed)
     );
     let before = reader.get_block_number().await.unwrap();
-    let done = perform_safe_deployment(&signed, &reader, "mainnet", &seed)
+    let done = perform_safe_deployment(&signed, &reader, "mainnet", &seed, &[])
         .await
         .expect("the Safe was created and handed over");
     assert_eq!(done.actual, Some(base_safe), "deployed at the same address");

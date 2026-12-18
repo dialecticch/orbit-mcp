@@ -94,10 +94,15 @@ async fn deploy_safe(
     operator: Address,
 ) -> Address {
     let seed = orbit_mcp::onboard::deploy::SafeSeed::new(vec![owner], 1, operator).unwrap();
-    let receipt =
-        orbit_mcp::onboard::executor::perform_safe_deployment(agent_signed, reader, "base", &seed)
-            .await
-            .unwrap_or_else(|e| panic!("Safe deployment refused: {}", e.message));
+    let receipt = orbit_mcp::onboard::executor::perform_safe_deployment(
+        agent_signed,
+        reader,
+        "base",
+        &seed,
+        &[],
+    )
+    .await
+    .unwrap_or_else(|e| panic!("Safe deployment refused: {}", e.message));
     store.put(&receipt).unwrap();
     receipt.actual.expect("a Safe")
 }
@@ -203,6 +208,7 @@ async fn the_orbit_provider_switch_on_a_base_fork() {
         &reader,
         "base",
         &seed,
+        &[],
     )
     .await
     .expect_err("no Safe may be created while the provider has no role");

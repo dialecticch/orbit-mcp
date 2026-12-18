@@ -152,7 +152,7 @@ async fn the_executor_creates_a_safe_owned_by_the_owners_wallets() {
         .expect("a verdict for the step about to run");
     may_perform(QuickSetupState::SafeDeployed, &fresh).expect("permitted");
 
-    let receipt = perform_safe_deployment(&signed, &reader, chain_name, &seed)
+    let receipt = perform_safe_deployment(&signed, &reader, chain_name, &seed, &[])
         .await
         .expect("the Safe deployment was not confirmed");
     let safe = receipt.actual.expect("a confirmed Safe address");
@@ -559,6 +559,7 @@ async fn a_run_whose_signers_differ_from_the_recorded_ones_refuses() {
         &store,
         &RunRequest {
             chain_id: 8453,
+            receipt_rpcs: Vec::new(),
             chain_name: "base",
             operator,
             inputs: QuickSetupInputs {
@@ -594,6 +595,7 @@ async fn a_run_whose_signers_differ_from_the_recorded_ones_refuses() {
         &store,
         &RunRequest {
             chain_id: 8453,
+            receipt_rpcs: Vec::new(),
             chain_name: "base",
             operator,
             inputs: QuickSetupInputs {

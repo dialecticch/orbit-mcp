@@ -135,7 +135,7 @@ async fn setup_approval_predicted_safe_checks_on_a_base_fork() {
 
     // Created through the pinned factory, unmodified: still the owner's.
     let receipt =
-        orbit_mcp::onboard::executor::perform_safe_deployment(&signed, &reader, "base", &seed)
+        orbit_mcp::onboard::executor::perform_safe_deployment(&signed, &reader, "base", &seed, &[])
             .await
             .expect("deployed");
     assert_eq!(
@@ -386,7 +386,7 @@ async fn setup_approval_first_setup_on_the_owner_page_on_a_base_fork() {
         .connect_http(anvil.endpoint().parse().unwrap())
         .erased();
     let receipt =
-        orbit_mcp::onboard::executor::perform_safe_deployment(&signed, &reader, "base", &seed)
+        orbit_mcp::onboard::executor::perform_safe_deployment(&signed, &reader, "base", &seed, &[])
             .await
             .expect("deployed");
     assert_eq!(receipt.actual, Some(predicted));
@@ -629,6 +629,7 @@ async fn two_networks_base_then_hyperevm() {
         &base_reader,
         "base",
         &seed,
+        &[],
     )
     .await
     .expect("Base Safe deployed");
@@ -679,6 +680,7 @@ async fn two_networks_base_then_hyperevm() {
         &hyper_reader,
         "hyperevm",
         &seed,
+        &[],
     )
     .await
     .expect("HyperEVM Safe deployed");

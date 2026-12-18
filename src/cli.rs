@@ -1760,7 +1760,8 @@ pub async fn run_quick_setup_cli(argv: &[String]) -> i32 {
     let req = RunRequest {
         chain_id,
         chain_name: &chain,
-        receipt_rpcs: vec![rpc.clone()],
+        // The one endpoint is the run's own, which the re-read covers already.
+        receipt_rpcs: Vec::new(),
         operator,
         inputs,
         proposer,
