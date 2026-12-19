@@ -1255,6 +1255,16 @@ fn save_last_enable(ctx: &PipelineCtx, identity: &Identity, last: (B256, &str)) 
             .map_err(|_| "Protection history invalid")?,
     )
 }
+/// A watchdog that started and reported healthy ends a failed start: the last outcome becomes
+/// "confirmed" (same revision), so `watchdog_start_failed` doesn't outlive the failure. Any other
+/// outcome is left as it is. Best effort: the plan's live read says the same either way.
+pub(crate) fn clear_failed_start(ctx: &PipelineCtx, identity: &Identity) {
+    if let Some((revision, outcome)) = load_last_enable(ctx, identity)
+        && outcome == WATCHDOG_START_FAILED_OUTCOME
+    {
+        let _ = save_last_enable(ctx, identity, (revision, "confirmed"));
+    }
+}
 fn load_last_enable(ctx: &PipelineCtx, identity: &Identity) -> Option<(B256, String)> {
     let bytes = crate::watchdog_config::read(&last_enable_path(ctx, identity).ok()?).ok()?;
     let v: Value = serde_json::from_slice(&bytes).ok()?;
@@ -1313,6 +1323,10 @@ fn with_live_state(ctx: &PipelineCtx, identity: &Identity, mut v: Value) -> Valu
         .is_ok_and(|o| o["healthy"] == true);
     if v["completion_confirmed"] == true && !healthy_now {
         v["completion_confirmed"] = json!(false);
+    }
+    // A failed start is history once the watchdog runs healthy: the flag says what is true now.
+    if healthy_now {
+        v["watchdog_start_failed"] = json!(false);
     }
     v["watchdog_now"] = match now {
         Some(c) => json!({"status": c.status, "detail": c.detail, "fix": c.fix}),
@@ -4187,6 +4201,60 @@ mod protection_recovery_tests {
             assert_eq!(plan["completion_confirmed"], false, "{plan}");
         }
         assert!(f.rpc.lock().unwrap().sends.is_empty(), "nothing sent");
+    }
+
+    /// S1: after a failed start, once the watchdog runs healthy the plan no longer says the start
+    /// failed (the live state decides), and a healthy start clears the stored outcome, so the state
+    /// heals without an enable and nothing is sent.
+    #[tokio::test]
+    async fn a_healthy_watchdog_ends_the_failed_start_flag() {
+        let f = fixture().await;
+        f.rpc.lock().unwrap().guardian_funded = true;
+        let revision = f.seed(&f.record(Source::AlreadyFunded, vec![], "prepared"));
+        let answer = f.recover(revision).await.unwrap();
+        assert_eq!(answer["watchdog_start_failed"], true, "{answer}");
+        let settings = f.ctx.settings.clone();
+        let cfg = &settings.machines["demo"];
+        let toml = crate::onboard::working_kit::render_watchdog_toml(
+            &settings.rpc_urls,
+            &[("demo".into(), cfg.chain.clone(), cfg.module, cfg.safe)],
+            &f.dir.path().join("guardian.json"),
+        )
+        .into_bytes();
+        crate::watchdog_config::save(
+            &crate::watchdog_runtime::directory(f.dir.path()).join("watchdog.toml"),
+            &toml,
+        )
+        .unwrap();
+        let scope = crate::watchdog_settings::scope(&settings, &f.identity).unwrap();
+        crate::watchdog_runtime::record(
+            f.dir.path(),
+            &crate::watchdog_runtime::digest(&toml),
+            vec![scope],
+            None,
+        )
+        .unwrap();
+        let plan = f.service.protection_plan(f.identity.clone()).await.unwrap();
+        assert_eq!(plan["watchdog_start_failed"], false, "{plan}");
+        // prepare_watchdog's healthy start: the stored outcome becomes confirmed.
+        clear_failed_start(&f.ctx, &f.identity);
+        assert_eq!(
+            load_last_enable(&f.ctx, &f.identity).map(|l| l.1),
+            Some("confirmed".to_string())
+        );
+        assert!(f.rpc.lock().unwrap().sends.is_empty(), "nothing sent");
+    }
+
+    /// Clearing a failed start never rewrites another outcome.
+    #[tokio::test]
+    async fn clearing_a_failed_start_leaves_other_outcomes_alone() {
+        let f = fixture().await;
+        save_last_enable(&f.ctx, &f.identity, (B256::repeat_byte(7), "refused")).unwrap();
+        clear_failed_start(&f.ctx, &f.identity);
+        assert_eq!(
+            load_last_enable(&f.ctx, &f.identity),
+            Some((B256::repeat_byte(7), "refused".to_string()))
+        );
     }
 
     /// A watchdog that stops answering (as under SIGSTOP) no longer holds enable open: past the limit
