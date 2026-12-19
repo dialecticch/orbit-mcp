@@ -744,7 +744,14 @@ pub fn open_orders_list(
         placed: &dyn Fn(Address, Option<u64>) -> &'static str,
     ) {
         let Some(o) = &row.order else {
-            out.push(json!({"safe": safe, "readable": false, "words": row.words, "placed_by_orbit": "cant_tell"}));
+            // Who placed it is answered from the order id alone: an unreadable row of Orbit's (or
+            // one the owner answered for) says so. No id read: can't tell.
+            let by = row
+                .unreadable_oid
+                .map_or("cant_tell", |oid| placed(address, Some(oid)));
+            out.push(
+                json!({"safe": safe, "readable": false, "words": row.words, "placed_by_orbit": by}),
+            );
             return;
         };
         let trigger = match (o.is_trigger, o.trigger_kind) {
@@ -2964,6 +2971,35 @@ mod spec1_tests {
         assert_eq!(stops.len(), 1, "{stops:?}");
         assert_eq!(stops[0]["coin"], "ETH");
         stops[0]["stop"].clone()
+    }
+
+    /// A row Orbit can't put into words (here a trigger with no readable direction) still answers
+    /// "who placed it" from its order id: Orbit's own stop says yes. Only a row with no id is
+    /// can't tell.
+    #[test]
+    fn an_unreadable_order_still_says_who_placed_it_from_its_id() {
+        let now = 1_000_000_000;
+        let odd = |oid: Value| {
+            json!({"coin": "ETH", "side": "A", "limitPx": "3300", "sz": "1.5", "oid": oid,
+               "isTrigger": true, "triggerPx": "3300", "triggerCondition": "N/A",
+               "orderType": "Stop Market", "isPositionTpsl": false, "reduceOnly": true,
+               "children": []})
+        };
+        let account = with_orders(now, json!([odd(json!(8)), odd(json!(10))]));
+        let placed = |_: Address, oid: Option<u64>| match oid {
+            Some(8) => "yes",
+            Some(_) => "owner_confirmed",
+            None => "cant_tell",
+        };
+        let list = open_orders_list(&[scope(vec![account], vec![])], &placed);
+        assert_eq!(list.len(), 2, "{list:?}");
+        assert_eq!(list[0]["readable"], false);
+        assert_eq!(list[0]["placed_by_orbit"], "yes");
+        assert_eq!(list[1]["placed_by_orbit"], "owner_confirmed");
+        assert!(
+            list[0].get("oid").is_none(),
+            "no facts invented for an unreadable row"
+        );
     }
 
     #[test]

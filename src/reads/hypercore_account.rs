@@ -261,6 +261,10 @@ pub struct OpenOrder {
     /// Present only when `order` is absent: why.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issue: Option<&'static str>,
+    /// Only when `order` is absent: the order id, if the row itself was read. Who placed an order
+    /// is answered from its id alone, so an unreadable row of Orbit's still says so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreadable_oid: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -1057,6 +1061,15 @@ fn unreadable_order(issue_code: &'static str) -> OpenOrder {
         words: UNREADABLE_WORDS.to_owned(),
         order: None,
         issue: Some(issue_code),
+        unreadable_oid: None,
+    }
+}
+
+/// A row read with its order id but not shown in words: the id is kept for "who placed it".
+fn unreadable_with_oid(issue_code: &'static str, oid: Option<u64>) -> OpenOrder {
+    OpenOrder {
+        unreadable_oid: oid,
+        ..unreadable_order(issue_code)
     }
 }
 
@@ -1074,17 +1087,17 @@ fn render_order(order: &RestingOrder, spot_meta: Option<&Value>) -> OpenOrder {
     // Display-only requirements beyond the shared parse: a readable side and a trigger with a known
     // direction; otherwise the row is shown unreadable.
     let Some(side) = order.side else {
-        return unreadable_order("order_side_unreadable");
+        return unreadable_with_oid("order_side_unreadable", order.oid);
     };
     if order
         .trigger
         .as_ref()
         .is_some_and(|t| t.direction.is_none())
     {
-        return unreadable_order("order_trigger_condition_unreadable");
+        return unreadable_with_oid("order_trigger_condition_unreadable", order.oid);
     }
     let Some((display_name, quote)) = market_label(&order.market, spot_meta) else {
-        return unreadable_order("order_quote_token_unresolved");
+        return unreadable_with_oid("order_quote_token_unresolved", order.oid);
     };
     let size_text = sized_for_display(&order.market, &order.size, spot_meta);
     let children: Vec<OpenOrder> = order
@@ -1113,6 +1126,7 @@ fn render_order(order: &RestingOrder, spot_meta: Option<&Value>) -> OpenOrder {
             children,
         }),
         issue: None,
+        unreadable_oid: None,
     }
 }
 
