@@ -143,15 +143,25 @@ export function protectionNeeds(scopes:SafeScope[],statuses:(OnboardingStatus|nu
  * exactly those two statuses. Anything else, another wallet or another fact, shows as before.
  */
 export const READINESS_COVERED_BY:Record<string,string>={backup_unsaved:'backup:',protection_off:'protection:',protection_needs_restart:'protection:'};
-export function readinessKey(item:{title?:string|null;technical?:unknown}):string|null {
+/** The readiness entry the line shows: the one whose words are its title. */
+function readinessEntry(item:{title?:string|null;technical?:unknown}):{key:string;chain:unknown}|null {
  if(!Array.isArray(item.technical))return null;
- const hit=(item.technical as {key?:unknown;words?:unknown}[]).find(e=>e&&typeof e.words==='string'&&e.words===item.title);
- return typeof hit?.key==='string'?hit.key:null;
+ const hit=(item.technical as {key?:unknown;words?:unknown;chain?:unknown}[]).find(e=>e&&typeof e.words==='string'&&e.words===item.title);
+ return typeof hit?.key==='string'?{key:hit.key,chain:hit.chain}:null;
 }
-export function withoutCoveredReadiness<T extends {id:string;title?:string|null;open_safe?:string|null;technical?:unknown}>(server:T[],page:readonly {id:string}[]):T[] {
+export function readinessKey(item:{title?:string|null;technical?:unknown}):string|null {return readinessEntry(item)?.key??null;}
+/** Facts that hold per network. The page's `protection:<safe>` id carries no network, and one Safe address can be on
+ *  several networks: the line is dropped only when the page item is for the line's own network (its scope's chain). A
+ *  backup is per agent wallet, so its item covers the line on any network. */
+const PER_NETWORK=new Set(['protection_off','protection_needs_restart']);
+const itemChain=(p:{action?:unknown}):unknown=>(p.action as {to?:{scope?:{chain?:unknown}}}|undefined)?.to?.scope?.chain;
+export function withoutCoveredReadiness<T extends {id:string;title?:string|null;open_safe?:string|null;technical?:unknown}>(server:T[],page:readonly {id:string;action?:unknown}[]):T[] {
  return server.filter(item=>{
   if(item.id!=='readiness'||!item.open_safe)return true;
-  const key=readinessKey(item),prefix=key?READINESS_COVERED_BY[key]:undefined;
-  return !(prefix&&page.some(p=>p.id===`${prefix}${item.open_safe}`));
+  const entry=readinessEntry(item),prefix=entry?READINESS_COVERED_BY[entry.key]:undefined;
+  if(!entry||!prefix)return true;
+  const perNetwork=PER_NETWORK.has(entry.key);
+  if(perNetwork&&typeof entry.chain!=='string')return true;
+  return !page.some(p=>p.id===`${prefix}${item.open_safe}`&&(!perNetwork||itemChain(p)===entry.chain));
  });
 }

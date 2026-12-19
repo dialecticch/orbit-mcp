@@ -18,10 +18,12 @@ const FEES='Your guardian needs a little gas before protection can start.';
 const STOPPED='Protection stopped, for example after this computer restarted, and isn\'t watching this Safe. It doesn\'t start again by itself. Start it again here.';
 const NOT_RUNNING='The check that watches your wallet isn\'t running.';
 
-const readiness=(key:string,words:string,safe='base-safe',others:{key:string;words:string|null}[]=[]):NeedItem=>({
- id:'readiness',kind:'notice',title:words,detail:null,network:'base',since:0,open:key.startsWith('protection')?'protection':null,open_safe:safe,
- technical:[...others.map(o=>({...o,chain:'base',action:null,blocks_trading:false})),{key,chain:'base',words,action:null,blocks_trading:false}],
+const readiness=(key:string,words:string,safe='base-safe',others:{key:string;words:string|null}[]=[],chain='base'):NeedItem=>({
+ id:'readiness',kind:'notice',title:words,detail:null,network:chain,since:0,open:key.startsWith('protection')?'protection':null,open_safe:safe,
+ technical:[...others.map(o=>({...o,chain,action:null,blocks_trading:false})),{key,chain,words,action:null,blocks_trading:false}],
 } as unknown as NeedItem);
+/** The page's protection item as pageNeeds builds it: no network in the id, the network in its scope. */
+const prot=(chain:string,safe='base-safe')=>({id:`protection:${safe}`,action:{label:'Open protection',to:{kind:'open',to:'protection',scope:{safe,chain}}}});
 const ids=(items:{id:string}[])=>items.map(i=>i.id);
 
 describe('Needs you: the readiness line is dropped only when the same wallet’s page item names the same fact',()=>{
@@ -30,29 +32,45 @@ describe('Needs you: the readiness line is dropped only when the same wallet’s
  });
  it('protection needs network fees (protection_off): only the page item stays',()=>{
   expect(readinessKey(readiness('protection_off',FEES))).toBe('protection_off');
-  expect(ids(withoutCoveredReadiness([readiness('protection_off',FEES)],[{id:'protection:base-safe'}]))).toEqual([]);
+  expect(ids(withoutCoveredReadiness([readiness('protection_off',FEES)],[prot('base')]))).toEqual([]);
  });
  it('protection not running, stopped watchdog (protection_needs_restart): only the page item stays',()=>{
-  expect(ids(withoutCoveredReadiness([readiness('protection_needs_restart',STOPPED)],[{id:'protection:base-safe'}]))).toEqual([]);
+  expect(ids(withoutCoveredReadiness([readiness('protection_needs_restart',STOPPED)],[prot('base')]))).toEqual([]);
  });
  it('protection not running, watchdog never started (protection_off): only the page item stays',()=>{
-  expect(ids(withoutCoveredReadiness([readiness('protection_off',NOT_RUNNING)],[{id:'protection:base-safe'}]))).toEqual([]);
+  expect(ids(withoutCoveredReadiness([readiness('protection_off',NOT_RUNNING)],[prot('base')]))).toEqual([]);
  });
  it('a readiness line with no page item (markets not chosen) still shows',()=>{
   const markets=readiness('markets_not_chosen','Choose the markets your agent may trade.');
-  expect(ids(withoutCoveredReadiness([markets],[{id:'backup:base-safe'},{id:'protection:base-safe'}]))).toEqual(['readiness']);
+  expect(ids(withoutCoveredReadiness([markets],[{id:'backup:base-safe'},prot('base')]))).toEqual(['readiness']);
  });
  it('another wallet’s page item does not hide it',()=>{
   expect(ids(withoutCoveredReadiness([readiness('backup_unsaved',BACKUP,'eth-safe')],[{id:'backup:base-safe'}]))).toEqual(['readiness']);
  });
  it('another fact’s page item for the same wallet does not hide it',()=>{
-  expect(ids(withoutCoveredReadiness([readiness('backup_unsaved',BACKUP)],[{id:'protection:base-safe'}]))).toEqual(['readiness']);
+  expect(ids(withoutCoveredReadiness([readiness('backup_unsaved',BACKUP)],[prot('base')]))).toEqual(['readiness']);
   expect(ids(withoutCoveredReadiness([readiness('protection_off',FEES)],[{id:'backup:base-safe'},{id:'root:base-safe'}]))).toEqual(['readiness']);
  });
  it('the fact is the entry whose words are the title, not the first entry',()=>{
   const line=readiness('setup_unfinished','Finish your setup.','base-safe',[{key:'backup_unsaved',words:BACKUP}]);
   expect(readinessKey(line)).toBe('setup_unfinished');
   expect(ids(withoutCoveredReadiness([line],[{id:'backup:base-safe'}]))).toEqual(['readiness']);
+ });
+ // Security C1, 19 Dec: one Safe on two networks. The page's protection id has no network, so the network is compared.
+ it('protection off on network B with the page item only for network A: the line for B stays',()=>{
+  for(const key of ['protection_off','protection_needs_restart'])
+   expect(ids(withoutCoveredReadiness([readiness(key,FEES,'base-safe',[],'mainnet')],[prot('base')])),key).toEqual(['readiness']);
+ });
+ it('protection off on network B with the page item for B: the line is dropped',()=>{
+  expect(ids(withoutCoveredReadiness([readiness('protection_off',FEES,'base-safe',[],'mainnet')],[prot('base'),prot('mainnet')]))).toEqual([]);
+ });
+ it('a protection line with no network, or a page item with none, is kept',()=>{
+  const noChain={...readiness('protection_off',FEES),technical:[{key:'protection_off',chain:null,words:FEES,action:null,blocks_trading:false}]} as unknown as NeedItem;
+  expect(ids(withoutCoveredReadiness([noChain],[prot('base')]))).toEqual(['readiness']);
+  expect(ids(withoutCoveredReadiness([readiness('protection_off',FEES)],[{id:'protection:base-safe'}]))).toEqual(['readiness']);
+ });
+ it('a backup (one per agent wallet) is covered by its item on any network',()=>{
+  expect(ids(withoutCoveredReadiness([readiness('backup_unsaved',BACKUP,'base-safe',[],'mainnet')],[{id:'backup:base-safe'}]))).toEqual([]);
  });
  it('a line whose fact can’t be read, and every other server item, show as before',()=>{
   const odd={...readiness('backup_unsaved',BACKUP),technical:null} as unknown as NeedItem;
