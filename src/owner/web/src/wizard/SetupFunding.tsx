@@ -312,7 +312,7 @@ export function SetupProtection({context,live,protection,navigate}:{context:Setu
  const stale=useGuardianPlanFresh({plan,active:!!protection&&status!=='healthy'&&!busy&&!loading,read:readPlan});
  // The same automatic protection as the setup page (shared hook); the settings-only page waits on the
  // finishing list while it works, and says plainly when the plan can't pay.
- const {bySetup,autoActive,sentByUs,planPays,planRunning,planPhase,planStop,holding,checkPlanAgain}=useProtectionAuto({plan,key,protectionStatus:status,pending,busy,loading,error,enable,recheck});
+ const {bySetup,autoActive,sentByUs,planPays,planRunning,planPhase,planStop,holding,checkPlanAgain}=useProtectionAuto({plan,key,protectionStatus:status,pending,busy,loading,error,enable,recheck,afterSetup:true});
  // Once turned on, a watchdog that hasn't reported yet is still finishing.
  const awaitingReport=status==='watchdog_unverified'&&(pending||plan?.lastEnable==='confirmed'||plan?.lastEnable==='pending');
  // The answer "turned on, not reported yet" after this page's request is the same wait as setup's, even when the
@@ -403,7 +403,10 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
  // revision. Anything else keeps the explicit screen.
  const protectionStatus=read?.status.protection?.status;
  const activeSeen=useRef(false);
- const {bySetup,autoActive,sentByUs,planPays,planRunning,planPhase,planStop,holding,checkPlanAgain}=useProtectionAuto({plan,key,protectionStatus,pending,busy,loading,error,enable,recheck});
+ // Setup was seen ready on this page for this wallet: from then on a short protection wallet is a fees card, not Finishing.
+ const readySeen=useRef<string|null>(null);
+ if(ready)readySeen.current=key;
+ const {bySetup,autoActive,sentByUs,planPays,planRunning,planPhase,planStop,holding,checkPlanAgain}=useProtectionAuto({plan,key,protectionStatus,pending,busy,loading,error,enable,recheck,afterSetup:readySeen.current===key});
  // Waiting for the watchdog's first healthy cycle is the normal running state, not a card of its own.
  // Once protection was turned on, a watchdog that hasn't reported yet is still finishing.
  // Until the next plan lands after a new transaction, the last one on this network still counts.
@@ -491,8 +494,9 @@ export function fundingWords(chain:string):{description:string;note:string}{
 /** Protection that turns on by itself shared by the setup page and the settings-only
  *  add-network page: the guard enables when the setup already pays the guardian or it has gas; the
  *  approved spending plan is run when it pays the guardian; nothing is ever sent from the operator wallet by itself. */
-function useProtectionAuto({plan,key,protectionStatus,pending,busy,loading,error,enable,recheck}:{plan:GuardianFundingPlan|null;key:string;
- protectionStatus?:string;pending:boolean;busy:boolean;loading:boolean;error:string|null;enable:()=>Promise<unknown>|void;recheck:()=>void}){
+function useProtectionAuto({plan,key,protectionStatus,pending,busy,loading,error,enable,recheck,afterSetup}:{plan:GuardianFundingPlan|null;key:string;
+ protectionStatus?:string;pending:boolean;busy:boolean;loading:boolean;error:string|null;enable:()=>Promise<unknown>|void;recheck:()=>void;
+ /** First setup was seen complete: only then does a confirmed enable hold the automatic step back. */afterSetup:boolean}){
  // The server's own field decides and the route must agree (defence in depth): never from the operator wallet; null, absent or
  // "spending_plan" keep the explicit screen.
  const autoRoute=!!plan&&plan.available&&(plan.already_approved_by==='setup_permission'||plan.already_approved_by==='nothing_to_send')
@@ -576,7 +580,9 @@ function useProtectionAuto({plan,key,protectionStatus,pending,busy,loading,error
  },[holding,loading,plan?.revision]); // eslint-disable-line react-hooks/exhaustive-deps
  // What the guard above holds back on its own (after a confirmed enable, anything but a stopped watchdog): the page
  // never says it is turning protection on while it sends nothing, so the card shows at once instead.
- const autoHeld=!!plan&&plan.lastEnable==='confirmed'&&protectionStatus!=='needs_watchdog';
+ // During first setup the enable that setup itself confirmed is not "earlier": a protection status that hasn't caught up with
+ // the guardian's funding yet (needs_funding for a few seconds) keeps Finishing, as before the follow-up, not a fees card.
+ const autoHeld=afterSetup&&!!plan&&plan.lastEnable==='confirmed'&&protectionStatus!=='needs_watchdog';
  const autoActive=autoEligible&&(sentByUs||!autoHeld);
  return {bySetup,autoEligible,autoActive,sentByUs,planPays,planRunning,planPhase,planStop,holding,checkPlanAgain};
 }

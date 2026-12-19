@@ -7,13 +7,14 @@ import type {LiveSetupContext,GuardianFundingPlan} from './setupIntegration';
 vi.mock('../api',()=>({getReviewedBatchStatus:vi.fn(async()=>({local_root_active:true})),consoleCall:vi.fn(async()=>({})),refusalData:()=>null}));
 vi.mock('./useSetupStatus',()=>({readSetupStatus:vi.fn(async()=>({protection:{ready:false,status:'watchdog_unverified',chain:'base'}}))}));
 vi.mock('./setupIntegration',()=>({exactExecution:()=>true}));
-vi.mock('./setupReads',()=>({readSafeFunding:async()=>({balances:[]}),readProtection:async()=>({}),guardianPlanMatches:()=>true,setupReady:()=>false,initialPrompts:[],bridgePrompt:()=>null}));
+const flags=vi.hoisted(()=>({ready:false}));
+vi.mock('./setupReads',()=>({readSafeFunding:async()=>({balances:[]}),readProtection:async()=>({}),guardianPlanMatches:()=>true,setupReady:()=>flags.ready,initialPrompts:[],bridgePrompt:()=>null}));
 vi.mock('./SetupReview',()=>({SetupReview:()=>null}));
 vi.mock('./RecoveryBackup',()=>({RecoveryBackup:()=>null}));
 const {SetupFunding,GuardianPlanView,PROTECTION_RECHECK_MS,resetFinishingWaits}=await import('./SetupFunding');
 let view:ReactTestRenderer|undefined;
 const store=new Map<string,string>();
-beforeEach(()=>{store.clear();vi.useFakeTimers({toFake:['setTimeout','clearTimeout','setInterval','clearInterval','Date']});
+beforeEach(()=>{store.clear();flags.ready=false;vi.useFakeTimers({toFake:['setTimeout','clearTimeout','setInterval','clearInterval','Date']});
  vi.stubGlobal('sessionStorage',{getItem:(k:string)=>store.get(k)??null,setItem:(k:string,v:string)=>{store.set(k,v);},removeItem:(k:string)=>{store.delete(k);}});});
 afterEach(async()=>{await act(async()=>view?.unmount());view=undefined;resetFinishingWaits();vi.unstubAllGlobals();vi.useRealTimers();});
 const scope={safe:'base-safe',chain:'base',chainId:8453,address:'0x'+'1'.repeat(40)};
@@ -115,11 +116,32 @@ it('after a confirmed enable, nothing is sent by itself unless the watchdog stop
 // fees or an unread balance shows its card at once (no "Finishing your setup." wait), and nothing is sent by itself.
 const shortOfFees={...base,route:'safe_permission',already_approved_by:'setup_permission',amountBaseUnits:'1000',lastEnable:'confirmed',lastEnableRevision:'r0'} as unknown as GuardianFundingPlan;
 
-it('after a confirmed enable, a protection wallet short of fees shows its card at once: Add fees, nothing sent',async()=>{
+// Row c (receipts refused on one RPC): right after setup's own enable confirmed, the protection status still read
+// needs_funding for ~19 s. During first setup that is Finishing, never the fees card, and nothing is sent.
+it('during first setup, a confirmed enable with a status still reading needs_funding keeps Finishing: no fees card, nothing sent',async()=>{
  const {readSetupStatus}=await import('./useSetupStatus');
  vi.mocked(readSetupStatus).mockImplementation(async()=>({protection:{ready:false,status:'needs_funding',chain:'base'}}) as never);
  const enable=vi.fn(async()=>{});
  await mount({plan:vi.fn(async()=>shortOfFees),enable});
+ for(let i=0;i<4;i++)await step(PROTECTION_RECHECK_MS);
+ expect(text()).toContain('Finishing your setup.');
+ expect(text()).not.toContain('Your protection wallet needs fees.');
+ expect(enable).not.toHaveBeenCalled();
+});
+
+/** The setup page after setup was seen ready once: the follow-up behaves as on 1c3251c. */
+const mountAfterSetup=async(protection:unknown)=>{
+ flags.ready=true;
+ await mount(protection);
+ flags.ready=false;
+ await step(60_000);
+};
+
+it('after setup, a protection wallet short of fees shows its card at once: Add fees, nothing sent',async()=>{
+ const {readSetupStatus}=await import('./useSetupStatus');
+ vi.mocked(readSetupStatus).mockImplementation(async()=>({protection:{ready:false,status:'needs_funding',chain:'base'}}) as never);
+ const enable=vi.fn(async()=>{});
+ await mountAfterSetup({plan:vi.fn(async()=>shortOfFees),enable});
  await step(PROTECTION_RECHECK_MS);
  expect(text()).not.toContain('Finishing your setup.');
  expect(text()).toContain('Your protection wallet needs fees.');
@@ -132,11 +154,11 @@ it('after a confirmed enable, a protection wallet short of fees shows its card a
  expect(enable).toHaveBeenCalledTimes(1);
 });
 
-it('after a confirmed enable, an unread protection balance shows its Check again card at once, nothing sent',async()=>{
+it('after setup, an unread protection balance shows its Check again card at once, nothing sent',async()=>{
  const {readSetupStatus}=await import('./useSetupStatus');
  vi.mocked(readSetupStatus).mockImplementation(async()=>({protection:{ready:false,status:'unknown',chain:'base'}}) as never);
  const enable=vi.fn(async()=>{});
- await mount({plan:vi.fn(async()=>shortOfFees),enable});
+ await mountAfterSetup({plan:vi.fn(async()=>shortOfFees),enable});
  await step(PROTECTION_RECHECK_MS);
  expect(text()).not.toContain('Finishing your setup.');
  expect(text()).toContain('Check again');
