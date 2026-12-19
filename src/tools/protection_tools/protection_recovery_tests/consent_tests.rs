@@ -776,8 +776,21 @@ async fn a_need_that_falls_just_before_the_send_goes_through_in_the_same_press()
     assert!(tx.value() < review.amount, "the smaller amount");
     assert!(tx.value() > U256::ZERO);
     // Still the owner's approval: the refreshed record names the approved revision.
-    let (_, latest) = latest(&f.ctx, &f.identity).unwrap().unwrap();
+    let (sent_id, latest) = latest(&f.ctx, &f.identity).unwrap().unwrap();
     assert_eq!(consent_revision(&latest).unwrap(), approved);
+    // The record whose send refused (neither the approved original nor the refreshed one that
+    // sent) was never saved back as an unsent plan another enable could run.
+    let state = f.ctx.settings.state_dir();
+    let refused: Vec<_> = std::fs::read_dir(dir(&state))
+        .unwrap()
+        .filter_map(|e| {
+            let name = e.unwrap().file_name().into_string().ok()?;
+            name.strip_suffix(".json")?.parse::<B256>().ok()
+        })
+        .filter(|id| *id != approved && *id != sent_id)
+        .collect();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(load(&state, refused[0]).unwrap().status, "unknown");
 }
 
 /// When the guardian needs more than reviewed at the send, nothing changes: the press refuses
