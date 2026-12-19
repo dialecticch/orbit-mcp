@@ -1117,7 +1117,10 @@ async fn run() -> eyre::Result<()> {
             std::process::exit(2);
         }
         let stop = orbit_mcp::hl_agent::LocalStop::for_safe(&settings.state_dir(), cfg.safe);
-        match stop.engage() {
+        match stop.engage().and_then(|()| {
+            // C1: a stop made on purpose stays after "I placed these".
+            orbit_mcp::hl_monitor::note_deliberate_stop(&settings.state_dir(), cfg.safe)
+        }) {
             Ok(()) => {
                 println!(
                     "Stopped. Orbit refuses every Hyperliquid account change for `{safe}` from now on, and has read that back to be sure.\n\n\
