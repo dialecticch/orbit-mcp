@@ -53,6 +53,37 @@ fn protection_status_says_it_stopped_and_offers_to_start_it() {
     assert!(!WATCHDOG_STOPPED.contains("pid") && !WATCHDOG_STOPPED.contains("prepare_"));
 }
 
+/// S2: a stopped watchdog is said even when the protection wallet's balance can't be read, so the
+/// last good "on" never stands in for it; with the watchdog running, a failed read stays unknown.
+#[test]
+fn a_failed_balance_read_never_hides_a_stopped_watchdog() {
+    let facts = |live: bool, stopped: bool| ProtectionFacts {
+        guardian_sufficient: None,
+        healthy: false,
+        watchdog_live: live,
+        watchdog_covers_scope: live,
+        watchdog_extension_saved: false,
+        host_supported: true,
+        watchdog_stopped: stopped,
+        watchdog_read_unanswered: None,
+    };
+    let v = protection_verdict(facts(false, true));
+    assert_eq!(v.status, "needs_watchdog");
+    assert_eq!(v.reason, WATCHDOG_STOPPED);
+    // And the page shows it, not the saved "on".
+    let entry = crate::owner::protection_status::entry(
+        "hl",
+        &serde_json::json!({"status": v.status, "reason": v.reason}),
+        false,
+        100,
+    );
+    let saved = serde_json::json!({"safe": "hl", "state": "on", "read": {"observed_at": 90}});
+    let shown = crate::owner::protection_status::with_last_good(entry, Some(&saved), 100);
+    assert_eq!(shown["state"], "needs_restart", "{shown}");
+    assert_eq!(protection_verdict(facts(true, false)).status, "unknown");
+    assert_eq!(protection_verdict(facts(false, false)).status, "unknown");
+}
+
 #[test]
 fn health_and_portfolio_carry_it() {
     const SETUP: &str = include_str!("setup_tools.rs");
