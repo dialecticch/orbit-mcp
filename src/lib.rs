@@ -83,6 +83,8 @@ pub mod hl_key;
 pub mod hl_key_life;
 /// DIA-3417: Hyperliquid orders and fills Orbit did not send.
 pub mod hl_monitor;
+#[cfg(feature = "write")]
+pub mod hl_protective_fills;
 pub mod host_ops;
 pub mod indexer;
 /// Minting a curator credential at install time, and reporting what happened.

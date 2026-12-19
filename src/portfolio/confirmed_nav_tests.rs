@@ -222,7 +222,7 @@ async fn a_one_sided_position_value_read_is_refused() {
         .calls
         .remove(&(MODULE, batch_data()));
     let why = confirm(withheld.clone(), honest()).await.unwrap_err();
-    assert!(why.contains("did not answer"), "{why}");
+    assert!(why.contains("did not give a usable answer"), "{why}");
     // A reference that answers "fails" where the connection has a value
     // is a difference, never an outage.
     let why = confirm(honest(), withheld).await.unwrap_err();
