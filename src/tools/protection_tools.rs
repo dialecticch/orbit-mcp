@@ -1349,6 +1349,8 @@ impl Service {
         v["already_approved_by"] = json!(by);
         if let Some(by) = by {
             v["next"] = json!(preapproved_next(by));
+        } else if let Some(next) = ask_first_next(&v) {
+            v["next"] = json!(next);
         }
         Ok(v)
     }
@@ -2650,6 +2652,22 @@ fn step_expires_at(r: &Review, call: &CallSpec) -> i64 {
         _ => r.steps_expire_at.unwrap_or(r.expires_at),
     }
 }
+
+/// The agent's step for a plan ready to enable that nothing the owner approved covers: ask first.
+/// A plan that already says what to do (a refresh, a wait) keeps its own `next`.
+fn ask_first_next(v: &Value) -> Option<String> {
+    if v["available"] != true || !v["next"].is_null() {
+        return None;
+    }
+    let conversion = v["conversion"]["input_asset"]
+        .as_str()
+        .map(|token| format!("This top-up first converts some of the wallet's {token} to wrapped ETH, which the setup's approval doesn't cover. "))
+        .unwrap_or_default();
+    Some(format!("{conversion}{ASK_FIRST_NEXT}"))
+}
+
+/// The agent's step when nothing the owner approved covers the plan.
+pub(crate) const ASK_FIRST_NEXT: &str = "What the owner approved doesn't cover this plan, so ask first: show the owner its plain figures and, once they approve, call enable_guardian_protection with this revision. Nothing has been sent.";
 
 /// The rule over the plan's route, apart from where it is read.
 fn preapproval(

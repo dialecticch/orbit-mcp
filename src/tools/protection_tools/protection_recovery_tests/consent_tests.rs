@@ -843,3 +843,20 @@ fn the_top_up_after_a_slow_swap_keeps_the_reviews_own_expiry() {
     r.steps_expire_at = None;
     assert_eq!(step_expires_at(&r, &top_up), 1_060);
 }
+
+/// C7P (a): a plan ready to enable that nothing the owner approved covers tells the agent to ask
+/// first, naming the token a conversion really uses; a plan with its own next keeps it.
+#[test]
+fn a_plan_the_owner_hasnt_approved_tells_the_agent_to_ask_first() {
+    let plain = serde_json::json!({"available": true, "next": null, "conversion": null});
+    assert_eq!(ask_first_next(&plain).as_deref(), Some(ASK_FIRST_NEXT));
+    let converting = serde_json::json!({"available": true, "next": null,
+        "conversion": {"asset": "WETH", "input_asset": "USDC"}});
+    let next = ask_first_next(&converting).unwrap();
+    assert!(next.starts_with("This top-up first converts some of the wallet's USDC to wrapped ETH, which the setup's approval doesn't cover. "), "{next}");
+    assert!(next.ends_with(ASK_FIRST_NEXT));
+    let waiting = serde_json::json!({"available": true, "next": "Read get_protection_plan again."});
+    assert_eq!(ask_first_next(&waiting), None, "its own next stays");
+    let unavailable = serde_json::json!({"available": false, "next": null});
+    assert_eq!(ask_first_next(&unavailable), None);
+}
