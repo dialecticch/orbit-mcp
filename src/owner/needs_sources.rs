@@ -593,6 +593,7 @@ pub fn perp_stops_from_state(ctx: &PipelineCtx) -> Vec<NeedItem> {
                 ("waiting", "stopped") => {
                     "A stop-loss given with a perp order is waiting: Orbit has stopped using its Hyperliquid key for this Safe."
                 }
+                ("in_review", _) => continue,
                 _ => continue,
             };
             let since = i64::try_from(intent.created_at_ms / 1000).unwrap_or(0);
@@ -604,6 +605,22 @@ pub fn perp_stops_from_state(ctx: &PipelineCtx) -> Vec<NeedItem> {
                 "hyperliquid",
                 Some(machine.clone()),
                 since,
+            ));
+        }
+        // Stop-losses that ended without a stop on the book, for a week after.
+        let week_ago = crate::reads::hypercore::now().saturating_sub(7 * 24 * 60 * 60 * 1000);
+        for gone in crate::tools::perp_stops::not_placed(&state, cfg.safe) {
+            if gone.ended_at_ms < week_ago {
+                continue;
+            }
+            out.push(item(
+                format!("perp-stop-not-placed:{}", gone.intent_id),
+                "A stop-loss given with a perp order wasn't placed".into(),
+                &crate::tools::perp_stops::not_placed_sentence(&gone.coin, &gone.reason),
+                Some(crate::kit_chain::canonicalize(&cfg.chain)),
+                "hyperliquid",
+                Some(machine.clone()),
+                i64::try_from(gone.ended_at_ms / 1000).unwrap_or(0),
             ));
         }
     }
