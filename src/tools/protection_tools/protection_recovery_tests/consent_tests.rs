@@ -901,7 +901,7 @@ fn a_plan_held_by_the_hourly_limit_says_when_and_the_true_status() {
         let mut v = serde_json::json!({"route": "safe_permission", "available": true,
             "already_approved_by": "setup_permission", "plain": {"amount": "0.00025 ETH"},
             "next": "call enable now"});
-        hold_for_hourly_limit(&mut v, at, 2, watching);
+        hold_for_hourly_limit(&mut v, at, 2, 1, watching);
         assert_eq!(v["already_approved_by"], serde_json::Value::Null);
         assert_eq!(v["safe_top_up_possible_at"], at);
         assert_eq!(
@@ -919,4 +919,25 @@ fn a_plan_held_by_the_hourly_limit_says_when_and_the_true_status() {
         );
         assert!(!next.contains("now"), "{next}");
     }
+}
+
+/// Security N1 on 307: a limit below what the top-up needs never frees, so no time is named; the
+/// facts that would let it go are, and the owner's page isn't (a press meets the same limit).
+#[test]
+fn a_limit_below_the_need_names_no_time_and_no_way_round_it() {
+    let mut v = serde_json::json!({"route": "safe_permission", "available": true,
+        "already_approved_by": "setup_permission", "plain": {}, "next": "call enable now"});
+    hold_for_hourly_limit(&mut v, i64::MAX, 1, 2, false);
+    assert_eq!(v["already_approved_by"], serde_json::Value::Null);
+    assert!(v.get("safe_top_up_possible_at").is_none());
+    assert_eq!(
+        v["plain"]["hourly_limit"],
+        "Your agent's limit of 1 action an hour is too low for this top-up, which needs 2 (a conversion and the top-up). Protection is off."
+    );
+    let next = v["next"].as_str().unwrap();
+    assert_eq!(
+        next,
+        "The Safe top-up needs 2 actions in one hour, more than the agent's hourly limit allows. Show the owner the plan's plain figures. It can go through when the wallet holds wrapped ETH, so no conversion is needed, or when the hourly limit allows 2 actions."
+    );
+    assert!(!next.contains("page") && !next.contains("raise"), "{next}");
 }

@@ -1363,7 +1363,7 @@ impl Service {
                 crate::pipeline::hourly_room(&ctx, &identity.safe, need, now)
             {
                 let watching = self.protection_watching(&identity);
-                hold_for_hourly_limit(&mut v, at, limit, watching);
+                hold_for_hourly_limit(&mut v, at, limit, need, watching);
             }
         }
         Ok(v)
@@ -2706,12 +2706,24 @@ pub(crate) const ASK_FIRST_NEXT: &str = "What the owner approved doesn't cover t
 /// The plan when its Safe top-up doesn't fit the agent's hourly action limit until `at`: nothing
 /// is preapproved for now (the page sends nothing by itself), the plain line says when and what is
 /// true meanwhile, and next says not to enable before then.
-fn hold_for_hourly_limit(v: &mut Value, at: i64, limit: u64, watching: bool) {
+fn hold_for_hourly_limit(v: &mut Value, at: i64, limit: u64, need: u64, watching: bool) {
+    let status = crate::tools::onboard_tools::needs_gas_status_sentence(watching);
+    v["already_approved_by"] = Value::Null;
+    // A limit below what the top-up needs never frees: say so, with the facts that would let it go.
+    // A press on the owner's page goes through the same policy gate, so it isn't named as a way out.
+    if at == i64::MAX {
+        let actions = if limit == 1 { "action" } else { "actions" };
+        v["plain"]["hourly_limit"] = json!(format!(
+            "Your agent's limit of {limit} {actions} an hour is too low for this top-up, which needs {need} (a conversion and the top-up). {status}"
+        ));
+        v["next"] = json!(format!(
+            "The Safe top-up needs {need} actions in one hour, more than the agent's hourly limit allows. Show the owner the plan's plain figures. It can go through when the wallet holds wrapped ETH, so no conversion is needed, or when the hourly limit allows {need} actions."
+        ));
+        return;
+    }
     let when = chrono::DateTime::from_timestamp(at, 0)
         .map(|t| t.format("%H:%M").to_string())
         .unwrap_or_else(|| "a later hour".into());
-    let status = crate::tools::onboard_tools::needs_gas_status_sentence(watching);
-    v["already_approved_by"] = Value::Null;
     v["safe_top_up_possible_at"] = json!(at);
     v["plain"]["hourly_limit"] = json!(format!(
         "Your wallet can top up the protection wallet again at {when} UTC: your agent's limit of {limit} actions an hour is used up until then. {status}"
