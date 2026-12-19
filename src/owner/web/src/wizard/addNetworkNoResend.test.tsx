@@ -110,3 +110,52 @@ it('after a confirmed enable, nothing is sent by itself unless the watchdog stop
   await act(async()=>view?.unmount());view=undefined;resetFinishingWaits();
  }
 });
+
+// The page never says it is turning protection on while it sends nothing: after a confirmed enable, a guardian short of
+// fees or an unread balance shows its card at once (no "Finishing your setup." wait), and nothing is sent by itself.
+const shortOfFees={...base,route:'safe_permission',already_approved_by:'setup_permission',amountBaseUnits:'1000',lastEnable:'confirmed',lastEnableRevision:'r0'} as unknown as GuardianFundingPlan;
+
+it('after a confirmed enable, a protection wallet short of fees shows its card at once: Add fees, nothing sent',async()=>{
+ const {readSetupStatus}=await import('./useSetupStatus');
+ vi.mocked(readSetupStatus).mockImplementation(async()=>({protection:{ready:false,status:'needs_funding',chain:'base'}}) as never);
+ const enable=vi.fn(async()=>{});
+ await mount({plan:vi.fn(async()=>shortOfFees),enable});
+ await step(PROTECTION_RECHECK_MS);
+ expect(text()).not.toContain('Finishing your setup.');
+ expect(text()).toContain('Your protection wallet needs fees.');
+ const add=view!.root.findAllByType('button').find(b=>b.children.join('')==='Add fees');
+ expect(add).toBeDefined();
+ expect(text()).toContain('Check again');
+ expect(enable).not.toHaveBeenCalled();
+ await act(async()=>{add!.props.onClick();});
+ await step(10);
+ expect(enable).toHaveBeenCalledTimes(1);
+});
+
+it('after a confirmed enable, an unread protection balance shows its Check again card at once, nothing sent',async()=>{
+ const {readSetupStatus}=await import('./useSetupStatus');
+ vi.mocked(readSetupStatus).mockImplementation(async()=>({protection:{ready:false,status:'unknown',chain:'base'}}) as never);
+ const enable=vi.fn(async()=>{});
+ await mount({plan:vi.fn(async()=>shortOfFees),enable});
+ await step(PROTECTION_RECHECK_MS);
+ expect(text()).not.toContain('Finishing your setup.');
+ expect(text()).toContain('Check again');
+ expect(enable).not.toHaveBeenCalled();
+});
+
+it('first setup keeps its words: Turn on protection, not the fees card',()=>{
+ view=create(<GuardianPlanView plan={{...shortOfFees,lastEnable:'none'} as GuardianFundingPlan} busy={false} pending={false} protectionStatus="needs_funding" onEnable={()=>{}} onCheck={()=>{}}/>);
+ expect(text()).toContain('Turn on protection.');
+ expect(text()).toContain('Approve and turn on protection');
+ expect(text()).not.toContain('Add fees');
+});
+
+it('adding a network: after a confirmed enable, a protection wallet short of fees shows the card at once, nothing sent',async()=>{
+ const {SetupProtection}=await import('./SetupFunding');
+ const enable=vi.fn(async()=>{});
+ await act(async()=>{view=create(<SetupProtection context={{chain:'base',chainId:8453,destination:scope}} live={{status:{protection:{ready:false,status:'needs_funding',chain:'base'}},recheck:vi.fn()} as unknown as LiveSetupContext} protection={{plan:vi.fn(async()=>shortOfFees),enable} as never} navigate={()=>{}}/>);});
+ await step(PROTECTION_RECHECK_MS);
+ expect(text()).not.toContain('Finishing your setup.');
+ expect(text()).toContain('Your protection wallet needs fees.');
+ expect(enable).not.toHaveBeenCalled();
+});
