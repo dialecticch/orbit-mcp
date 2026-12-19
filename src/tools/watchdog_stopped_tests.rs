@@ -84,6 +84,31 @@ fn a_failed_balance_read_never_hides_a_stopped_watchdog() {
     assert_eq!(protection_verdict(facts(false, false)).status, "unknown");
 }
 
+/// A record that doesn't name its process is never "stopped" where the owner or agent reads:
+/// no stopped note (and so no protection_restart), and health says it can't tell.
+#[tokio::test]
+async fn a_record_without_its_process_start_is_never_said_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = super::tests::offline_service(dir.path()).await;
+    let state = svc.settings().state_dir();
+    crate::watchdog_runtime::record(&state, "d", vec![], None).unwrap();
+    for entry in std::fs::read_dir(crate::watchdog_runtime::directory(&state)).unwrap() {
+        let path = entry.unwrap().path();
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        v["pid"] = 4_000_000.into();
+        v["process_start"] = serde_json::Value::Null;
+        std::fs::write(&path, v.to_string()).unwrap();
+    }
+    assert_eq!(svc.protection_stopped_note(), None);
+    const SETUP: &str = include_str!("setup_tools.rs");
+    assert!(SETUP.contains("\"status\": \"cant_tell\""));
+}
+
 #[test]
 fn health_and_portfolio_carry_it() {
     const SETUP: &str = include_str!("setup_tools.rs");

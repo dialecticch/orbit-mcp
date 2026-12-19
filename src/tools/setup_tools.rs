@@ -20,6 +20,9 @@ use crate::chain::Providers;
 use super::mandate_check_verdict;
 use super::{HealthCheckResp, MachineHealth, Service, SignerHealth, VerifySetupArgs, json_pretty};
 
+/// Health's line when the watchdog's record can't say whether it still runs.
+pub(crate) const WATCHDOG_CANT_TELL: &str = "Orbit can't tell whether protection is running: the watchdog's record doesn't say which process it was.";
+
 /// Ruling on concern 2: `recheck_network_pause`'s arguments.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1046,16 +1049,26 @@ impl Service {
         blocking.extend(self.config_blocking_entries());
         // A watchdog that ran here and stopped (a restart, a restore) is said
         // plainly, with how to start it again.
-        if let Some(c) = crate::watchdog_runtime::load(&settings.state_dir())
-            && !c.live()
-        {
-            blocking.push(serde_json::json!({
-                "what": "watchdog",
-                "status": "stopped",
-                "last_cycle_unix": c.observed_unix,
-                "consequence": "Protection isn't running, so actions aren't watched for loss and nothing can pause a Safe in an emergency. It doesn't start again by itself after this computer restarts.",
-                "remedy": "call prepare_watchdog for each Safe; it starts the watchdog again",
-            }));
+        // A record that doesn't name its process (an older watchdog's, or a start the system
+        // wouldn't give) can't say it stopped: that is said as can't tell, never as stopped.
+        if let Some(c) = crate::watchdog_runtime::load(&settings.state_dir()) {
+            if c.stopped() {
+                blocking.push(serde_json::json!({
+                    "what": "watchdog",
+                    "status": "stopped",
+                    "last_cycle_unix": c.observed_unix,
+                    "consequence": "Protection isn't running, so actions aren't watched for loss and nothing can pause a Safe in an emergency. It doesn't start again by itself after this computer restarts.",
+                    "remedy": "call prepare_watchdog for each Safe; it starts the watchdog again",
+                }));
+            } else if !c.live() {
+                blocking.push(serde_json::json!({
+                    "what": "watchdog",
+                    "status": "cant_tell",
+                    "last_cycle_unix": c.observed_unix,
+                    "consequence": WATCHDOG_CANT_TELL,
+                    "remedy": "call prepare_watchdog for each Safe; it starts the watchdog if it isn't running and never starts a second one",
+                }));
+            }
         }
         // A paused network is said, with the failed read.
         blocking.extend(network_pause_report(&settings));
