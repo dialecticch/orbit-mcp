@@ -10,6 +10,20 @@ RC30 and then resumed at RC36; rc.31 through rc.35 are described in the release
 notes on their own tags, not here. Read an absence as "look at the tag", never
 as "nothing changed".
 
+## 0.1.18 (2026-12-19)
+
+- The stable release. It ships what v0.1.18-rc.1, rc.2 and rc.4 carried (rc.3 was never tagged); the release notes on those tags and on v0.1.18 describe it for people. Agent-facing changes since rc.2:
+- A reading that didn't come back, or an answer Orbit couldn't use, is said as such ("did not give a usable answer"), and simulate's facts say the check is made again before anything is sent.
+- When Orbit has stopped using its Hyperliquid key for a wallet, the notice says what the stop holds back (leverage and margin changes, stop-loss and take-profit orders) and what it doesn't (orders the agent sends through the wallet), and that a position opened meanwhile has no stop-loss from Orbit until the key is allowed again.
+- When a chain read it needs didn't come back, the setup review status refuses with `code: review_outcome_unknown` and `retry: true` instead of reporting a failed step. Read it again; the setup itself wasn't refused.
+- After upgrading, the watchdog keeps running on the version it started with; `health_check` says when it is older, and `restart_watchdog` (with `get_watchdog_settings`' call_args, after the user's OK) moves it to this version. Where a service (systemd/launchd) runs the watchdog, `restart_watchdog` saves the refresh and the service's own restart applies it.
+- Before connecting a Safe that wasn't set up with this installation, `configure_safe` tells the agent to say first that the owner's page won't open for it in this version.
+- On the owner page, opening the protection step starts a stopped watchdog again, without a signature; a watchdog that is running is never restarted from the page.
+- On the owner page, when the protection wallet runs short after protection is on, the protection step shows "Your protection wallet needs fees." at once, also when the owner opens it later from Overview; one press of Add fees tops it up from the Safe, and nothing is sent by itself. During first setup, while the status catches up with setup's own top-up, the page keeps "Finishing your setup." instead.
+- A stop-loss given with a perp order whose order waits on a review is kept through the review: the time Orbit waits for the order's fill is counted from when the review sends the order (from the mined send), not from when the agent asked, and a review that ends without sending, or never settles, ends the stop with a notice instead of dropping it silently.
+- A stop-loss given with a perp order is no longer ended by one position read that lags the fill; Orbit reads again a few seconds later and places it.
+- HyperCore orders sent through your Safe before 0.1.18 are recognised again after the upgrade; Orbit reads them back from their mined transactions. An alert raised before the upgrade, or an old order whose transaction cannot be read back, still needs one signed confirmation.
+
 ## 0.1.17-rc.2 (2026-12-16)
 
 - When paused, simulate and `execute_action` say: "Won't go through yet: your agent is paused, so nothing was sent. Closing or reducing an open position can still go through; resume your agent to send this." A close or reduce that Orbit can tell lowers a position still goes through; everything else is held. The error is still `execution_paused` with `retry: false`.
@@ -49,6 +63,12 @@ as "nothing changed".
 - A read that went unanswered (a rate limit, a dropped connection, a node error) is asked once more before Orbit refuses, within the same time bound. A revert is never asked again, and nothing that sends is retried.
 - An owner wallet with an EIP-7702 delegation whose signature is wrapped (a smart wallet) is now accepted when the wallet itself confirms the signature on two connections.
 - The owner page shows the last payment and the next one on Billing, the last renewal payment that wasn't taken, whether a newer Orbit release exists, and the token behind each price feed. `owner-serve` always opens the full owner page; when limits wait, the link to sign them is printed after it.
+
+## 0.1.16 (2026-12-16)
+
+- The stable release. Everything under the 0.1.16-rc.3, rc.2 and rc.1 headings below ships in 0.1.16; read them as one release. The release notes on the v0.1.16 tag describe it for people. Two changes after rc.3:
+- For agents: `install_package` refuses with `code: older_than_installed` (with `installed_version` and `offered_version`) when the catalog offers an older version than the one installed on the Safe, and changes nothing. Pass `allow_older_version: true` only to go back on purpose.
+- For agents: a `positions_changed` refusal on the draft path no longer suggests `accept_changed_existing`, which that path does not take. Its `confirm_with` names `confirm_changed_positions` and the position ids to pass.
 
 ## 0.1.16-rc.3 (2026-12-15)
 
