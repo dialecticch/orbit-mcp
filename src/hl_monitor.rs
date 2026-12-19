@@ -843,10 +843,21 @@ fn answer(w: &mut Watch, rows: Vec<Foreign>) {
     if let Some(latest) = rows.iter().map(|f| f.time_ms).max() {
         w.since_ms = w.since_ms.max(latest.saturating_add(1));
     }
+    // Kept after the start moved past them: judging never reaches them again (`since_ms`), but
+    // "who placed it" still answers "owner_confirmed" for them while their orders are open. Each
+    // check keeps only the rows still open on the book ([`keep_answered`]), so this can't grow.
     w.answered.extend(rows);
+}
+
+/// The answered rows worth keeping after a check that read the book: rows without a readable time
+/// (judging skips them by this record), rows the start hasn't passed, and rows whose order is
+/// still open. A filled or cancelled order needs no answer: it is never listed again.
+#[cfg(feature = "write")]
+fn keep_answered(w: &mut Watch, open_oids: &BTreeSet<u64>) {
     let since = w.since_ms;
-    // A row before the start is never judged again; one without a readable time stays answered.
-    w.answered.retain(|f| f.time_ms == 0 || f.time_ms >= since);
+    w.answered.retain(|f| {
+        f.time_ms == 0 || f.time_ms >= since || f.oid.is_some_and(|o| open_oids.contains(&o))
+    });
 }
 
 /// The owner answered "I placed these" (signed, bound to exactly these rows): the alert is cleared,
@@ -1297,6 +1308,10 @@ where
     now.claimed
         .retain(|_, c| c.at_ms.saturating_add(CLAIM_KEPT_MS) >= now_ms);
     now.unresolved_sends = unresolved;
+    // The start didn't move while this check read (above), so its book is current for every
+    // answered row with a time.
+    let open_oids: BTreeSet<u64> = orders.iter().filter_map(|o| o["oid"].as_u64()).collect();
+    keep_answered(&mut now, &open_oids);
     // A check that ran: the waits and the failing reads start over.
     now.placing_waits = 0;
     now.cant_check_since_ms = 0;
@@ -1670,6 +1685,47 @@ mod tests {
             price: None,
             time_ms: 2000 + oid,
         }
+    }
+
+    /// "I placed these": the answered rows stay for "who placed it" (owner_confirmed) while their
+    /// orders are open, though judging never reaches them again; a check drops those no longer on
+    /// the book, so the record can't grow.
+    #[test]
+    fn answered_orders_read_owner_confirmed_while_open_and_are_dropped_once_gone() {
+        let d = tempfile::tempdir().unwrap();
+        let safe = Address::repeat_byte(3);
+        let stop = crate::hl_agent::LocalStop::for_safe(d.path(), safe);
+        let mut w = Watch {
+            since_ms: 1,
+            ..Watch::default()
+        };
+        record_found(
+            &mut w,
+            vec![row("open_order", 5), row("open_order", 6)],
+            false,
+            &stop,
+        );
+        acknowledge(d.path(), safe, &mut w).unwrap();
+        let after = load_watch(d.path(), safe).unwrap();
+        assert_eq!(
+            after.since_ms,
+            2006 + 1,
+            "judging starts past them, as before"
+        );
+        assert_eq!(placed_by(None, Some(&after), Some(5)), "owner_confirmed");
+        assert_eq!(placed_by(None, Some(&after), Some(6)), "owner_confirmed");
+        // A check whose book still shows 6: 5 (filled or cancelled) is dropped.
+        let mut kept = after.clone();
+        keep_answered(&mut kept, &BTreeSet::from([6]));
+        assert_eq!(placed_by(None, Some(&kept), Some(5)), "cant_tell");
+        assert_eq!(placed_by(None, Some(&kept), Some(6)), "owner_confirmed");
+        // A row without a readable time stays: judging skips it by this record.
+        let mut untimed = row("open_order", 7);
+        untimed.time_ms = 0;
+        kept.answered.push(untimed);
+        keep_answered(&mut kept, &BTreeSet::new());
+        assert_eq!(kept.answered.len(), 1);
+        assert_eq!(kept.answered[0].oid, Some(7));
     }
 
     /// Default (Q7 a): a finding stops Orbit's key and stays until the owner answers; the answer

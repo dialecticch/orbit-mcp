@@ -536,7 +536,7 @@ impl Service {
     }
 
     #[tool(
-        description = "READ. One compact portfolio document per safe: NAV in accounting currency, idle Safe balances, position values (accountForPositionBatch), guardrail state (lockdown/pause/suspend, loss-bps, root match), data age, warnings, and `exposure_groups` — per (protocol, chain) deployment gross_credit / gross_debt / net / net_floored, where debt counts NEGATIVE (so supply 10 + borrow 5 + re-supply 5 nets to 10, not 15). Read on demand: the last reading is served while it is younger than the usage cadence (`[mcp] poll_interval_s`, default 60s, or the usage mode), and read again on chain otherwise; `as_of` and `data_age_seconds` say when it was read. Pass fresh=true to force an immediate on-chain re-read. After a swap, pass tokens=[input,output] as 0x addresses (a swap quote's input.token and output.token; symbols are refused here) so both are balanceOf'd (registered_in=discovered). safe=\"*\" returns {safes:[...], global:{...}} where `global` sums NAV across safes and gives per-protocol CROSS-CHAIN exposure (each chain floored at 0 first, never netted across chains). Exposure numbers are REPORTING ONLY — no cap binds on them yet. nav.amount (single answer, each safes[] entry and global) is the portfolio value to quote: on a HyperEVM Safe it includes Hyperliquid perp account equity and the spot we can price; nav.partial and value_note say when part of it is missing or estimated; nav.evm_amount is the EVM-only figure. hyperliquid_open_orders lists each open Hyperliquid order; placed_by_orbit says whether Orbit placed it: yes, no, owner_confirmed (the owner accepted it after an alert; it may be Orbit's or the owner's) or cant_tell."
+        description = "READ. One compact portfolio document per safe: NAV in accounting currency, idle Safe balances, position values (accountForPositionBatch), guardrail state (lockdown/pause/suspend, loss-bps, root match), data age, warnings, and `exposure_groups` — per (protocol, chain) deployment gross_credit / gross_debt / net / net_floored, where debt counts NEGATIVE (so supply 10 + borrow 5 + re-supply 5 nets to 10, not 15). Read on demand: the last reading is served while it is younger than the usage cadence (`[mcp] poll_interval_s`, default 60s, or the usage mode), and read again on chain otherwise; `as_of` and `data_age_seconds` say when it was read. Pass fresh=true to force an immediate on-chain re-read. After a swap, pass tokens=[input,output] as 0x addresses (a swap quote's input.token and output.token; symbols are refused here) so both are balanceOf'd (registered_in=discovered). safe=\"*\" returns {safes:[...], global:{...}} where `global` sums NAV across safes and gives per-protocol CROSS-CHAIN exposure (each chain floored at 0 first, never netted across chains). Exposure numbers are REPORTING ONLY — no cap binds on them yet. nav.amount (single answer, each safes[] entry and global) is the portfolio value to quote: on a HyperEVM Safe it includes Hyperliquid perp account equity and the spot we can price; nav.partial and value_note say when part of it is missing or estimated; nav.evm_amount is the EVM-only figure. hyperliquid_open_orders lists each open Hyperliquid order; placed_by_orbit says whether Orbit placed it: yes, no, owner_confirmed (the owner accepted it after an alert; it may be Orbit's or the owner's) or cant_tell. get_portfolio lists in waiting_stop_losses every stop-loss given with an order that is not on Hyperliquid yet, with its state; before going back to an older version this list should be empty."
     )]
     pub(crate) async fn get_portfolio(
         &self,
@@ -859,6 +859,10 @@ impl Service {
             if !orders.is_empty() {
                 global["hyperliquid_open_orders"] = serde_json::json!(orders);
             }
+            let waiting = self.waiting_stop_losses(&core_accounts);
+            if !waiting.is_empty() {
+                global["waiting_stop_losses"] = serde_json::json!(waiting);
+            }
             // Name what didn't answer in time; the totals leave it out.
             // `error` carries the code in front ("-32603: ..."), so the
             // sentence is matched at its end.
@@ -954,6 +958,10 @@ impl Service {
             let orders = self.hyperliquid_open_orders(&core_accounts);
             if !orders.is_empty() {
                 encoded["hyperliquid_open_orders"] = serde_json::json!(orders);
+            }
+            let waiting = self.waiting_stop_losses(&core_accounts);
+            if !waiting.is_empty() {
+                encoded["waiting_stop_losses"] = serde_json::json!(waiting);
             }
             summary.extend(
                 tokio::time::timeout(left(), self.foreign_wallet_caption_for(&cfg))
@@ -4651,5 +4659,28 @@ impl Service {
             })
         };
         crate::reads::hypercore::open_orders_list(core_accounts, &placed)
+    }
+
+    /// Each stop-loss not on Hyperliquid yet (in review, waiting for its fill, held by a stopped
+    /// key, or not placed), from Orbit's own intent files: no read.
+    fn waiting_stop_losses(
+        &self,
+        core_accounts: &[crate::reads::hypercore::ManagedCore],
+    ) -> Vec<serde_json::Value> {
+        #[cfg(feature = "write")]
+        {
+            let state = self.settings().state_dir();
+            let mut seen = std::collections::BTreeSet::new();
+            core_accounts
+                .iter()
+                .filter(|c| seen.insert(c.safe_address))
+                .flat_map(|c| super::perp_stops::waiting_stops(&state, &c.safe, c.safe_address))
+                .collect()
+        }
+        #[cfg(not(feature = "write"))]
+        {
+            let _ = core_accounts;
+            vec![]
+        }
     }
 }
