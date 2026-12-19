@@ -479,7 +479,7 @@ async fn role_candidates(
     .map(|t| format!("{t:?}"))
     .collect();
     // Never hold the store across an await.
-    let (checkpoint, rows) = {
+    let (checkpoint, rows, switch) = {
         let store = history
             .lock()
             .map_err(|_| "history unavailable".to_string())?;
@@ -489,7 +489,25 @@ async fn role_candidates(
         let rows = store
             .role_events(name, &legacy_topics)
             .map_err(|e| format!("history: {e}"))?;
-        (cp, rows)
+        // PR 164 R1: after a module switch, a sync still running on the old config can write a
+        // checkpoint past the switch, so the stored history may miss roles granted on the new
+        // module before it. Its window is read again below, directly from the chain.
+        let switch = crate::indexer::event_sync::module_switch(&store, name)
+            .map_err(|_| "history needs a rebuild".to_string())?
+            .filter(|(m, _)| *m == module)
+            .map(|(_, at)| {
+                // The earlier of what is known: the machine's cache may still be the old
+                // module's (a stale sync), which only widens the window.
+                let from = [
+                    crate::indexer::event_sync::agreed_deploy_block(&store, name, module),
+                    crate::indexer::event_sync::cached_deploy_block(&store, name),
+                ]
+                .into_iter()
+                .flatten()
+                .min();
+                (from, at)
+            });
+        (cp, rows, switch)
     };
     let checkpoint = checkpoint.ok_or("history not synced yet")?;
     let mut found = std::collections::BTreeSet::new();
@@ -534,6 +552,35 @@ async fn role_candidates(
         .await
         .map_err(|e| format!("head: {e}"))?;
     let chunk = chunk.max(1);
+    // The switch window: from where the new module was created to the block at the switch (or the
+    // head, when that wasn't known), read from the chain whatever the checkpoint says. Without
+    // its start, or longer than the tail cap, it is refused: never a short list.
+    if let Some((from, at)) = switch {
+        let from = from.ok_or("history needs a rebuild")?;
+        // Up to the checkpoint too: a sync still on the old config can have written one past the
+        // switch, and roles set on the new module in between are in no stored row and no tail.
+        let to = at.unwrap_or(head).max(checkpoint).min(head);
+        if to >= from {
+            if (to - from) / chunk >= MAX_TAIL_CHUNKS {
+                return Err("history needs a rebuild".into());
+            }
+            let mut at = from;
+            while at <= to {
+                let end = at.saturating_add(chunk - 1).min(to);
+                let filter = Filter::new()
+                    .address(module)
+                    .event_signature(topics.to_vec())
+                    .from_block(at)
+                    .to_block(end);
+                let logs = provider
+                    .get_logs(&filter)
+                    .await
+                    .map_err(|e| format!("role events: {e}"))?;
+                found.extend(logs.iter().filter_map(named_address));
+                at = end.saturating_add(1);
+            }
+        }
+    }
     let from = checkpoint.saturating_add(1);
     if head >= from {
         if (head - from) / chunk >= MAX_TAIL_CHUNKS {

@@ -4639,13 +4639,17 @@ impl Service {
             ));
         };
         let settings = self.settings();
-        let url = settings
-            .rpc_urls
-            .get(&chain)
-            .map(|e| e.list().into_iter().next().unwrap_or_default())
-            .ok_or_else(|| {
-                McpError::invalid_params(format!("chain `{chain}` lost its rpc"), None)
-            })?;
+        let rpcs: Vec<String> =
+            settings
+                .rpc_urls
+                .get(&chain)
+                .map(|e| e.list())
+                .ok_or_else(|| {
+                    McpError::invalid_params(format!("chain `{chain}` lost its rpc"), None)
+                })?;
+        let url = rpcs.first().cloned().unwrap_or_default();
+        // The sending endpoint is re-read first anyway; the others answer when it cannot.
+        let receipt_rpcs: Vec<String> = rpcs.iter().skip(1).cloned().collect();
         use alloy::providers::Provider as _;
         let parsed: alloy::transports::http::reqwest::Url = url.parse().map_err(|e| {
             McpError::internal_error(crate::redact::scrub(&format!("rpc url: {e}")), None)
@@ -4678,14 +4682,27 @@ impl Service {
                     None,
                 )
             })?;
-            pending.get_receipt().await.map_err(|e| {
-                McpError::internal_error(
-                    crate::redact::scrub(&format!("execTransaction receipt: {e}")),
-                    None,
-                )
-            })?
+            crate::onboard::executor::bounded_receipt(pending, &receipt_rpcs).await
         };
+        // Sent either way: the signatures are spent, so the presentation is too.
         let _ = self.presentations().consume(&args.presentation_id);
+        let receipt = match receipt {
+            Ok(receipt) => receipt,
+            // Sent and not yet confirmed is not a failure: no endpoint answered the
+            // receipt in time. Re-signing would only race the transaction already out.
+            Err((hash, _detail)) => {
+                return Ok(CallToolResult::success(vec![Content::text(
+                    serde_json::to_string(&serde_json::json!({
+                        "stage": "sent",
+                        "tx_hash": format!("{hash:?}"),
+                        "confirmed": false,
+                        "signers": collected.iter().map(|(a, _)| a.to_checksum(None)).collect::<Vec<_>>(),
+                        "next": "the approval was broadcast and no endpoint has confirmed it yet — do not ask the owner to sign again; read the Safe or the transaction hash to see it land",
+                    }))
+                    .unwrap_or_default(),
+                )]));
+            }
+        };
         Ok(CallToolResult::success(vec![Content::text(
             serde_json::to_string(&serde_json::json!({
                 "stage": "executed",

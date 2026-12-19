@@ -364,6 +364,9 @@ mod old_module {
     const LEGACY_GU: Address = address!("00000000000000000000000000000000000000d4");
     const TAIL_GU: Address = address!("00000000000000000000000000000000000000e5");
     const LEGACY_BLOCK: u64 = 49_000_000;
+    /// A guardian added on a new module after the switch block (Security F1).
+    const MID_GU: Address = address!("00000000000000000000000000000000000000f6");
+    const MID_BLOCK: u64 = HEAD - 5 * CHUNK;
 
     fn word(a: Address) -> String {
         format!("{:?}", B256::left_padding_from(a.as_slice()))
@@ -416,6 +419,9 @@ mod old_module {
                                 let mut out = vec![];
                                 if (from..=to).contains(&LEGACY_BLOCK) {
                                     out.push(log(added, LEGACY_GU, LEGACY_BLOCK));
+                                }
+                                if (from..=to).contains(&MID_BLOCK) {
+                                    out.push(log(added, MID_GU, MID_BLOCK));
                                 }
                                 if (from..=to).contains(&HEAD) {
                                     out.push(log(added, TAIL_GU, HEAD));
@@ -573,5 +579,126 @@ mod old_module {
         server.abort();
         assert_eq!(err, "history needs a rebuild");
         assert!(ranges.lock().unwrap().is_empty());
+    }
+
+    /// PR 164 R1: a role granted on the new module between its creation and the switch is found
+    /// even when the stored history (synced past it on the old config) doesn't hold it.
+    fn switched(at: Option<u64>, to: Address, deployed: Option<u64>) -> Mutex<IndexerStore> {
+        let (dir, history) = store();
+        std::mem::forget(dir);
+        {
+            let s = history.lock().unwrap();
+            s.set_checkpoint("m", HEAD).unwrap();
+            crate::indexer::event_sync::record_module_switch(&s, "m", to, at).unwrap();
+            if let Some(b) = deployed {
+                s.set_flag(
+                    &crate::indexer::event_sync::deploy_cache_key("m"),
+                    &b.to_string(),
+                )
+                .unwrap();
+            }
+        }
+        history
+    }
+
+    #[tokio::test]
+    async fn a_role_set_on_the_new_module_before_the_switch_is_read_from_the_chain() {
+        let history = switched(Some(HEAD - 4 * CHUNK), MODULE, Some(HEAD - 8 * CHUNK));
+        history
+            .lock()
+            .unwrap()
+            .set_checkpoint("m", HEAD - 3 * CHUNK)
+            .unwrap();
+        let (provider, ranges, server) = rpc().await;
+        let found = role_candidates(&history, &provider, "m", MODULE, CHUNK)
+            .await
+            .unwrap();
+        server.abort();
+        assert!(found.contains(&MID_GU), "{found:?}");
+        let ranges = ranges.lock().unwrap().clone();
+        assert!(ranges.iter().any(|(f, t)| (*f..=*t).contains(&MID_BLOCK)));
+        assert!(
+            ranges.iter().all(|(f, t)| t - f < CHUNK),
+            "chunked: {ranges:?}"
+        );
+    }
+
+    /// Security F1: the old-config sync wrote a checkpoint past the switch; a role set on the new
+    /// module between the switch and that checkpoint is still listed.
+    #[tokio::test]
+    async fn a_role_set_after_the_switch_but_before_a_stale_checkpoint_is_listed() {
+        let history = switched(Some(HEAD - 6 * CHUNK), MODULE, Some(HEAD - 8 * CHUNK));
+        history
+            .lock()
+            .unwrap()
+            .set_checkpoint("m", HEAD - 4 * CHUNK)
+            .unwrap();
+        let (provider, _, server) = rpc().await;
+        let found = role_candidates(&history, &provider, "m", MODULE, CHUNK)
+            .await
+            .unwrap();
+        server.abort();
+        assert!(found.contains(&MID_GU), "{found:?}");
+    }
+
+    #[tokio::test]
+    async fn a_switch_to_another_module_is_not_read() {
+        let other = address!("5AfE00000000000000000000000000000000b002");
+        let history = switched(
+            Some(LEGACY_BLOCK + CHUNK),
+            other,
+            Some(LEGACY_BLOCK - CHUNK),
+        );
+        let (provider, ranges, server) = rpc().await;
+        let found = role_candidates(&history, &provider, "m", MODULE, CHUNK)
+            .await
+            .unwrap();
+        server.abort();
+        assert!(!found.contains(&LEGACY_GU));
+        assert!(
+            !ranges
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(f, t)| (*f..=*t).contains(&LEGACY_BLOCK))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_switch_window_unknown_or_too_long_asks_for_a_rebuild() {
+        for (at, deployed) in [
+            (Some(LEGACY_BLOCK), None),
+            (None, Some(DEPLOY_BLOCK)),
+            (
+                Some(LEGACY_BLOCK + MAX_TAIL_CHUNKS * CHUNK),
+                Some(LEGACY_BLOCK),
+            ),
+        ] {
+            let history = switched(at, MODULE, deployed);
+            let (provider, ranges, server) = rpc().await;
+            let err = role_candidates(&history, &provider, "m", MODULE, CHUNK)
+                .await
+                .unwrap_err();
+            server.abort();
+            assert_eq!(err, "history needs a rebuild", "{at:?} {deployed:?}");
+            assert!(ranges.lock().unwrap().is_empty());
+        }
+        // A record that can't be read is not "no switch".
+        let (_dir, history) = store();
+        {
+            let s = history.lock().unwrap();
+            s.set_checkpoint("m", HEAD).unwrap();
+            s.set_flag(
+                &crate::indexer::event_sync::module_switch_key("m"),
+                "garbled",
+            )
+            .unwrap();
+        }
+        let (provider, _, server) = rpc().await;
+        let err = role_candidates(&history, &provider, "m", MODULE, CHUNK)
+            .await
+            .unwrap_err();
+        server.abort();
+        assert_eq!(err, "history needs a rebuild");
     }
 }

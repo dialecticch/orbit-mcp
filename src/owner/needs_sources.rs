@@ -488,6 +488,83 @@ pub fn readiness(wallets: &[serde_json::Value], now: i64) -> Option<NeedItem> {
     })
 }
 
+/// The title of the notice for Orbit's Hyperliquid key stopped with no open alert.
+pub const HL_KEY_STOPPED_TITLE: &str =
+    "Orbit has stopped using its Hyperliquid key for this wallet";
+/// The line added when the stop came from an executed removal of Orbit's key.
+pub const HL_KEY_REMOVED_LINE: &str =
+    "Its key was removed at Hyperliquid; register it again to let Orbit act.";
+/// The id of that notice: this prefix and the Safe.
+pub const HL_STOPPED_PREFIX: &str = "hyperliquid-stopped:";
+
+/// Orbit's Hyperliquid key is stopped for a HyperEVM wallet and no open alert about orders
+/// Orbit didn't send says so: one notice per wallet, opening its Hyperliquid settings, where
+/// resuming or removing the key happens with its own checks. Nothing is offered here, since the
+/// stop's cause can't tell a safe resume from one that would use a key the owner declined or
+/// that Hyperliquid no longer lists. Local files only, no Hyperliquid read.
+pub fn hl_key_stopped(
+    state: &std::path::Path,
+    wallets: &[(String, alloy::primitives::Address, String)],
+) -> Vec<NeedItem> {
+    use crate::hl_agent::{LocalStop, SIGNER_STOPPED_DETAIL};
+    let alerted: std::collections::BTreeSet<_> = crate::hl_monitor::open_alerts(state)
+        .into_iter()
+        .filter(|(_, w)| !w.foreign.is_empty())
+        .map(|(safe, _)| safe)
+        .collect();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = vec![];
+    for (machine, safe, chain) in wallets {
+        if alerted.contains(safe) || !seen.insert(*safe) {
+            continue;
+        }
+        let stop = LocalStop::for_safe(state, *safe);
+        if !stop.engaged() {
+            continue;
+        }
+        let stop_kind = match stop.cause() {
+            Some(c) if c.starts_with("removal:") => "removal",
+            Some(_) => "stopped",
+            None => "unknown",
+        };
+        let detail = if stop_kind == "removal" {
+            format!("{SIGNER_STOPPED_DETAIL} {HL_KEY_REMOVED_LINE}")
+        } else {
+            SIGNER_STOPPED_DETAIL.to_string()
+        };
+        let mut need = item(
+            format!("{HL_STOPPED_PREFIX}{safe:#x}"),
+            HL_KEY_STOPPED_TITLE.into(),
+            &detail,
+            Some(chain.clone()),
+            "hyperliquid",
+            Some(machine.clone()),
+            stop.since_unix().unwrap_or(0),
+        );
+        need.technical = json!({"safe": format!("{safe:#x}"), "stop": stop_kind});
+        out.push(need);
+    }
+    out
+}
+
+/// [`hl_key_stopped`] for the configured HyperEVM wallets.
+pub fn hl_key_stopped_from_ctx(ctx: &PipelineCtx) -> Vec<NeedItem> {
+    let wallets: Vec<_> = ctx
+        .settings
+        .machines
+        .iter()
+        .filter(|(_, cfg)| crate::chain::chain_id_for(&cfg.chain) == Some(999))
+        .map(|(machine, cfg)| {
+            (
+                machine.clone(),
+                cfg.safe,
+                crate::kit_chain::canonicalize(&cfg.chain),
+            )
+        })
+        .collect();
+    hl_key_stopped(&ctx.settings.state_dir(), &wallets)
+}
+
 /// A stop-loss given with a perp order that Orbit didn't place, or that waits on the owner's stop
 /// switch: one item per order, from the local records only.
 #[cfg(feature = "write")]
@@ -516,6 +593,7 @@ pub fn perp_stops_from_state(ctx: &PipelineCtx) -> Vec<NeedItem> {
                 ("waiting", "stopped") => {
                     "A stop-loss given with a perp order is waiting: Orbit has stopped using its Hyperliquid key for this Safe."
                 }
+                ("in_review", _) => continue,
                 _ => continue,
             };
             let since = i64::try_from(intent.created_at_ms / 1000).unwrap_or(0);
@@ -527,6 +605,22 @@ pub fn perp_stops_from_state(ctx: &PipelineCtx) -> Vec<NeedItem> {
                 "hyperliquid",
                 Some(machine.clone()),
                 since,
+            ));
+        }
+        // Stop-losses that ended without a stop on the book, for a week after.
+        let week_ago = crate::reads::hypercore::now().saturating_sub(7 * 24 * 60 * 60 * 1000);
+        for gone in crate::tools::perp_stops::not_placed(&state, cfg.safe) {
+            if gone.ended_at_ms < week_ago {
+                continue;
+            }
+            out.push(item(
+                format!("perp-stop-not-placed:{}", gone.intent_id),
+                format!("Your {} stop-loss wasn't placed", gone.coin),
+                &crate::tools::perp_stops::not_placed_sentence(&gone.coin, &gone.reason),
+                Some(crate::kit_chain::canonicalize(&cfg.chain)),
+                "hyperliquid",
+                Some(machine.clone()),
+                i64::try_from(gone.ended_at_ms / 1000).unwrap_or(0),
             ));
         }
     }
