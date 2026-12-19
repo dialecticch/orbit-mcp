@@ -116,12 +116,19 @@ fn merged(previous: Option<&Value>, new: &[&Value]) -> Vec<Value> {
         .flatten()
         .chain(new.iter().copied())
     {
-        if let Some(tid) = f["tid"].as_u64() {
-            by_tid.entry(tid).or_insert_with(|| {
-                json!({"tid": tid, "px": f["px"], "sz": f["sz"], "closedPnl": f["closedPnl"],
-                       "fee": f["fee"], "feeToken": f["feeToken"], "time": f["time"], "coin": f["coin"]})
-            });
-        }
+        // Only values Orbit parsed are kept (agent-readable): exact decimals, a short plain token name.
+        let parsed = |k: &str| f[k].as_str().and_then(fixed).map(text);
+        let (Some(tid), Some(px), Some(sz)) = (f["tid"].as_u64(), parsed("px"), parsed("sz"))
+        else {
+            continue;
+        };
+        let token = f["feeToken"].as_str().filter(|t| {
+            !t.is_empty() && t.len() <= 12 && t.bytes().all(|b| b.is_ascii_alphanumeric())
+        });
+        by_tid.entry(tid).or_insert_with(|| {
+            json!({"tid": tid, "px": px, "sz": sz, "closedPnl": parsed("closedPnl"),
+                   "fee": parsed("fee"), "feeToken": token, "time": f["time"].as_u64()})
+        });
     }
     by_tid.into_values().collect()
 }
@@ -133,18 +140,25 @@ pub struct Totals {
     pub price: String,
     pub realised: String,
     pub fees: String,
+    /// The token Hyperliquid named for the fees, when every fill names the same plain one.
+    pub fee_token: Option<String>,
     pub last_ms: u64,
 }
 
 pub fn totals(fills: &[Value]) -> Option<Totals> {
     let (mut sz, mut notional, mut pnl, mut fee, mut last) = (0i128, 0i128, 0i128, 0i128, 0u64);
+    let tokens: BTreeSet<Option<&str>> = fills.iter().map(|f| f["feeToken"].as_str()).collect();
+    let fee_token = match tokens.into_iter().collect::<Vec<_>>().as_slice() {
+        [Some(t)] => Some((*t).to_string()),
+        _ => None,
+    };
     for f in fills {
         let s = fixed(f["sz"].as_str()?)?;
         let p = fixed(f["px"].as_str()?)?;
-        sz += s;
-        notional += s.checked_mul(p)? / 10i128.pow(SCALE);
-        pnl += f["closedPnl"].as_str().and_then(fixed).unwrap_or(0);
-        fee += f["fee"].as_str().and_then(fixed).unwrap_or(0);
+        sz = sz.checked_add(s)?;
+        notional = notional.checked_add(s.checked_mul(p)? / 10i128.pow(SCALE))?;
+        pnl = pnl.checked_add(f["closedPnl"].as_str().and_then(fixed).unwrap_or(0))?;
+        fee = fee.checked_add(f["fee"].as_str().and_then(fixed).unwrap_or(0))?;
         last = last.max(f["time"].as_u64().unwrap_or(0));
     }
     if sz == 0 {
@@ -158,6 +172,7 @@ pub fn totals(fills: &[Value]) -> Option<Totals> {
         price: text(avg),
         realised: text(pnl),
         fees: text(fee),
+        fee_token,
         last_ms: last,
     })
 }
@@ -188,15 +203,21 @@ pub fn fill_sentence(kind: &str, market: &str, t: &Totals, partly: bool) -> Stri
     let what = order_words(kind);
     let coin = coin_of(market);
     let pnl = signed(&t.realised);
+    // The fee clause names the token Hyperliquid reported, and is left out when it named none (or several).
+    let fees = t
+        .fee_token
+        .as_deref()
+        .map(|token| format!(", before {} {token} in fees", t.fees))
+        .unwrap_or_default();
     if partly {
         format!(
-            "Your {what} on {coin} was triggered and partly filled: {} at an average price of {}. Profit or loss so far: {pnl} USDC, before {} USDC in fees. The rest of the order stays open.",
-            t.size, t.price, t.fees
+            "Your {what} on {coin} was triggered and partly filled: {} at an average price of {}. Profit or loss so far: {pnl} USDC{fees}. The rest of the order stays open.",
+            t.size, t.price
         )
     } else {
         format!(
-            "Your {what} on {coin} was triggered and filled: {} at an average price of {}. Profit or loss on this close: {pnl} USDC, before {} USDC in fees.",
-            t.size, t.price, t.fees
+            "Your {what} on {coin} was triggered and filled: {} at an average price of {}. Profit or loss on this close: {pnl} USDC{fees}.",
+            t.size, t.price
         )
     }
 }
@@ -214,6 +235,18 @@ pub fn filled_unread_sentence(kind: &str, market: &str) -> String {
 pub fn no_longer_open_sentence(kind: &str, market: &str) -> String {
     format!(
         "Your {} on {} is no longer open at Hyperliquid. It ended without filling.",
+        order_words(kind),
+        coin_of(market)
+    )
+}
+
+/// Hyperliquid's own status for an order cancelled because its position was liquidated.
+pub const LIQUIDATED_CANCELED: &str = "liquidatedCanceled";
+
+/// Cancelled at the exchange because the position was liquidated. Agent- and owner-read.
+pub fn liquidated_sentence(kind: &str, market: &str) -> String {
+    format!(
+        "Your {} on {} was cancelled at Hyperliquid when the position was liquidated.",
         order_words(kind),
         coin_of(market)
     )
@@ -286,7 +319,11 @@ pub fn from_status(answer: &Value) -> Option<Outcome> {
     match s {
         "filled" => Some(Outcome::FilledUnread),
         "open" | "triggered" => None,
-        s if s.ends_with("anceled") || s.ends_with("ejected") || s == "rejected" => {
+        s if s.ends_with("anceled")
+            || s.ends_with("ejected")
+            || s == "rejected"
+            || s == "scheduledCancel" =>
+        {
             Some(Outcome::NoLongerOpen {
                 venue_status: s.to_string(),
             })
@@ -352,9 +389,13 @@ pub fn record(store: &Mutex<IndexerStore>, placed: &Placed, outcome: &Outcome, n
             "filled",
             filled_unread_sentence(&placed.kind, &placed.market),
         ),
-        Outcome::NoLongerOpen { .. } => (
+        Outcome::NoLongerOpen { venue_status } => (
             "no_longer_open",
-            no_longer_open_sentence(&placed.kind, &placed.market),
+            if venue_status == LIQUIDATED_CANCELED {
+                liquidated_sentence(&placed.kind, &placed.market)
+            } else {
+                no_longer_open_sentence(&placed.kind, &placed.market)
+            },
         ),
     };
     let mut outcome_json = json!({"state": state, "sentence": sentence});

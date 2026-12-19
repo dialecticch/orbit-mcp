@@ -323,3 +323,108 @@ fn decimals_add_up_exactly() {
     assert_eq!(fixed("1e5"), None);
     assert_eq!(fixed("-"), None);
 }
+
+#[test]
+fn only_parsed_fill_values_are_kept() {
+    let mut odd = fill(1, 7, "0.01", "61250.0", "-1", "0.1", 5);
+    odd["coin"] = json!("BTC<script>");
+    odd["feeToken"] = json!("USDC with words");
+    odd["closedPnl"] = json!("lots");
+    let kept = merged(None, &[&odd, &fill(1, 8, "1e3", "1", "0", "0", 6)]);
+    assert_eq!(kept.len(), 1, "a fill whose size doesn't parse is dropped");
+    assert_eq!(
+        kept[0],
+        json!({"tid": 7, "px": "61250", "sz": "0.01", "closedPnl": null, "fee": "0.1", "feeToken": null, "time": 5})
+    );
+}
+
+#[test]
+fn sums_that_would_overflow_give_no_totals() {
+    let big = "9".repeat(20);
+    let f = |tid| json!({"tid": tid, "px": big, "sz": big, "time": 1});
+    assert_eq!(totals(&[f(1), f(2)]), None);
+}
+
+#[test]
+fn the_fee_clause_names_the_reported_token_or_is_left_out() {
+    let (_d, store) = temp_store();
+    placing(&store, "hl-protect-1-0-sl", 21, "sl", T0);
+    let mut f = fill(21, 1, "0.01", "61250", "12", "0.2", 1_000);
+    f["feeToken"] = json!("HYPE");
+    run(&store, &[21], json!([f.clone()]), &[], NOW, json!({}));
+    assert_eq!(
+        op(&store, "hl-protective-fill-21")
+            .unwrap()
+            .0
+            .reason
+            .as_deref(),
+        Some(
+            "Your stop-loss on BTC was triggered and filled: 0.01 at an average price of 61250. Profit or loss on this close: +12 USDC, before 0.2 HYPE in fees."
+        )
+    );
+    placing(&store, "hl-protect-2-0-sl", 22, "sl", T0);
+    let mut g = fill(22, 2, "0.01", "61250", "12", "0.2", 1_000);
+    g.as_object_mut().unwrap().remove("feeToken");
+    run(&store, &[22], json!([g]), &[], NOW, json!({}));
+    assert_eq!(
+        op(&store, "hl-protective-fill-22")
+            .unwrap()
+            .0
+            .reason
+            .as_deref(),
+        Some(
+            "Your stop-loss on BTC was triggered and filled: 0.01 at an average price of 61250. Profit or loss on this close: +12 USDC."
+        )
+    );
+}
+
+#[test]
+fn a_stop_cancelled_by_liquidation_says_so() {
+    let (_d, store) = temp_store();
+    placing(&store, "hl-protect-1-0-sl", 31, "sl", T0);
+    let answer = json!({"status": "order", "order": {"order": {"oid": 31}, "status": "liquidatedCanceled", "statusTimestamp": 1}});
+    run(&store, &[31], json!([]), &[], NOW, answer);
+    let (row, d) = op(&store, "hl-protect-1-0-sl").unwrap();
+    assert_eq!(d["trigger_outcome"]["venue_status"], "liquidatedCanceled");
+    assert_eq!(
+        row.reason.as_deref(),
+        Some(
+            "Your stop-loss on BTC was cancelled at Hyperliquid when the position was liquidated."
+        )
+    );
+}
+
+#[test]
+fn which_order_status_says_what() {
+    for s in [
+        "canceled",
+        "marginCanceled",
+        "reduceOnlyCanceled",
+        "siblingFilledCanceled",
+        "delistedCanceled",
+        "selfTradeCanceled",
+        "openInterestCapCanceled",
+        "vaultWithdrawalCanceled",
+        "scheduledCancel",
+        "rejected",
+        "tickRejected",
+        "perpMarginRejected",
+        "liquidatedCanceled",
+    ] {
+        assert!(
+            matches!(
+                from_status(&json!({"order": {"status": s}})),
+                Some(Outcome::NoLongerOpen { .. })
+            ),
+            "{s}"
+        );
+    }
+    assert_eq!(
+        from_status(&json!({"order": {"status": "filled"}})),
+        Some(Outcome::FilledUnread)
+    );
+    for s in ["open", "triggered", "somethingNew"] {
+        assert_eq!(from_status(&json!({"order": {"status": s}})), None, "{s}");
+    }
+    assert_eq!(from_status(&json!({"status": "unknownOid"})), None);
+}
