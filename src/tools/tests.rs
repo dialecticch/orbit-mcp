@@ -6658,6 +6658,89 @@ default_context = true
         assert_eq!(v["ready"], false, "{v}");
     }
 
+    /// #75: between an executed root update and finalize_root_update, the Safe runs the update's
+    /// root while Orbit still has the previous rootfile loaded. verify_setup names
+    /// finalize_root_update as the next step and never advises rotating back to the old root.
+    #[tokio::test]
+    async fn verify_setup_before_finalize_names_finalize_and_never_rotates_back() {
+        const UPDATE_ROOT: &str =
+            "0x3d8a82f7add3827c5f05f038804020d1bedcc6e322ad0ee34a2bc34259eaf3e7";
+        let dir = tempfile::tempdir().unwrap();
+        let (rpc_url, rpc_task) = live_root_rpc(UPDATE_ROOT).await;
+        let seeded = packages_service(dir.path()).await;
+        seeded
+            .install_package(Parameters(InstallPackageArgs {
+                machine: Some("demo".into()),
+                package_id: "dialectic/starter-kit".into(),
+                api_key: None,
+                accept_issues: None,
+                deep_audit: None,
+                allow_older_version: None,
+            }))
+            .await
+            .expect("starter-kit installs");
+        let mut settings = seeded.settings();
+        settings
+            .rpc_urls
+            .insert("mainnet".into(), crate::settings::Endpoints::One(rpc_url));
+        let cfg = settings.machines["demo"].clone();
+        // The binding a reviewed root update leaves while it waits for finalize: its root (now
+        // on chain), the previous rootfile it replaces, not finalized.
+        let state = settings.state_dir();
+        let path = crate::onboard::zero_root_update::binding_path(&state, "demo");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "machine": "demo", "chain": cfg.chain, "safe": cfg.safe, "module": cfg.module,
+                "root": UPDATE_ROOT,
+                "previous": {"source": "previous", "root": format!("{:?}", alloy::primitives::B256::repeat_byte(0x11)),
+                    "file_hash": format!("{:?}", alloy::primitives::B256::ZERO)},
+                "finalized": false,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let svc = Service::new(settings).await.unwrap();
+        let v = text_of(
+            &svc.verify_setup(Parameters(VerifySetupArgs {
+                machine: Some("demo".into()),
+            }))
+            .await
+            .unwrap(),
+        );
+        rpc_task.abort();
+        let root = v["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["requirement"] == "root_matches")
+            .unwrap_or_else(|| panic!("root_matches reported: {v}"))
+            .clone();
+        assert_eq!(root["status"], "missing", "{root}");
+        let all = v.to_string();
+        assert!(
+            !all.contains("setAllowedInstrRoot"),
+            "never advises rotating back: {v}"
+        );
+        assert!(
+            root.to_string().contains("finalize_root_update"),
+            "the root check names finalize: {root}"
+        );
+        let first = v["instructions"][0].as_str().unwrap_or_default();
+        assert!(
+            first.contains("finalize_root_update"),
+            "finalize is the first step: {v}"
+        );
+        assert!(
+            v["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("Do not rotate the root back")),
+            "{v}"
+        );
+        assert_eq!(v["ready"], false, "{v}");
+    }
+
     /// Declared requirements join verify_setup, and a dead RPC leaves every one of them `unverified`, never `missing`, never fix-bearing. Both packages' declarations appear.
     #[tokio::test]
     async fn verify_setup_includes_declared_checks_offline() {
