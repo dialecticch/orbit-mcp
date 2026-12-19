@@ -850,7 +850,7 @@ pub fn spawn(
                             }
                         };
                         // Before this Safe's first check: give orders an earlier version sent their
-                        // order block, so the check knows them (background; bounded; local writes only).
+                        // order block, so the check knows them (in this watch task; bounded; local writes only).
                         // Until nothing is left past the per-start cap or time budget (next cycle).
                         if !backfilled.contains(&safe) {
                             let since =

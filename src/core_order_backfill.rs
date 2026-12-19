@@ -6,8 +6,9 @@
 //! rebuilt here from what was mined: the transaction's CoreWriter `RawAction` log holds exactly the
 //! bytes the Safe sent (client id, market, side, size and price in wire form).
 //!
-//! It runs in the background watch, before a Safe's order check, so it never delays startup or a
-//! tool answer. One pass reads at most [`MAX_RECEIPTS_PER_START`] receipts and stops after
+//! It runs in the Hyperliquid watch task, before a Safe's order check: it never delays startup or a
+//! tool answer, and it can delay that Safe's first check after a start by up to [`BUDGET`]. A row
+//! stored without a block number takes the receipt's (still the receipt of the row's own hash). One pass reads at most [`MAX_RECEIPTS_PER_START`] receipts and stops after
 //! [`BUDGET`]; what is left is read at the watch's next cycle (a minute later), and once nothing is
 //! left it doesn't run again in this process. A receipt that can't be read is tried again at the
 //! next start, at most [`MAX_ATTEMPTS`] times in all. In the ledger it writes nothing but the
@@ -89,11 +90,16 @@ fn save_marker(state: &Path, safe: Address, marker: &Marker) {
 
 /// The order block for a mined send: the same block a new send stores, built from the receipt's
 /// CoreWriter logs. `None` unless they hold exactly one complete order from this Safe (the rule a
-/// new send follows).
+/// new send follows). An order without a client id (cloid 0) gets none either: Orbit's own orders
+/// always carry one, and a claim on cloid 0 could match an order the owner placed by hand.
 pub fn block_from_logs(logs: &[Log], safe: Address) -> Option<Value> {
     let evidence = crate::writes::corewriter::capture(logs, safe);
     let block = crate::pipeline::core_perp::enqueued_block(Some(&evidence), safe);
-    block.get("order").is_some().then_some(block)
+    let zero = format!("{:#034x}", 0u128);
+    block["order"]["cloid"]
+        .as_str()
+        .is_some_and(|c| c != zero)
+        .then_some(block)
 }
 
 /// Rows that may need the block: succeeded, have a transaction, and have no order block yet.

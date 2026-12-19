@@ -110,6 +110,8 @@ fn a_limit_and_an_ioc_order_get_the_block_a_new_send_stores() {
         assert_eq!(block["order"]["sz_wire"], "10000000");
         assert_eq!(block["order"]["limit_px_wire"], "300000000000");
     }
+    // An order without a client id is never claimed.
+    assert!(block_from_logs(&[log_for(safe(), action(&order(2, 0)))], safe()).is_none());
     // Another account's order is never this Safe's.
     let other = log_for(Address::repeat_byte(2), action(&order(2, 1)));
     assert!(block_from_logs(&[other], safe()).is_none());
