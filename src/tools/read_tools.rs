@@ -166,7 +166,7 @@ impl Service {
     /// sentence that says so and how to start it again.
     pub(crate) fn protection_stopped_note(&self) -> Option<&'static str> {
         crate::watchdog_runtime::load(&self.settings().state_dir())
-            .filter(|c| !c.live())
+            .filter(crate::watchdog_runtime::Cycle::stopped)
             .map(|_| PROTECTION_STOPPED_NOTE)
     }
 }
