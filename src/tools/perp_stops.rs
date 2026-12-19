@@ -148,7 +148,30 @@ pub(crate) struct Intent {
     /// For a send whose outcome its review couldn't settle: the entry may still arrive until then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arrive_by_ms: Option<u64>,
+    /// When a position read first found no position for this entry. One read never ends the stop:
+    /// it ends only if a read at least [`NO_POSITION_RECHECK_MS`] later still finds none. Any read
+    /// that finds the position clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_position_seen_ms: Option<u64>,
 }
+
+/// How long after a first "no position" read a second one must also find none before the stop is
+/// ended as not placed: a position read that lags the fill must not leave the position unguarded.
+pub(crate) const NO_POSITION_RECHECK_MS: u64 = 3_000;
+
+/// A read found no position: the stop ends only on a second such read at least
+/// [`NO_POSITION_RECHECK_MS`] after the first; until then it waits.
+fn no_position(intent: &Intent, now_ms: u64) -> Step {
+    match intent.no_position_seen_ms {
+        Some(first) if now_ms.saturating_sub(first) >= NO_POSITION_RECHECK_MS => {
+            Step::Stale("no_position")
+        }
+        _ => Step::Waiting(POSITION_NOT_SEEN),
+    }
+}
+
+/// The waiting reason after one read found no position.
+pub(crate) const POSITION_NOT_SEEN: &str = "position_not_seen";
 
 fn waiting() -> String {
     "waiting".into()
@@ -264,6 +287,7 @@ pub(crate) fn confirm(
         review_id: None,
         sent_at_ms: None,
         arrive_by_ms: None,
+        no_position_seen_ms: None,
     };
     save_intent(state, &intent)?;
     let _ = std::fs::remove_file(pending);
@@ -315,6 +339,7 @@ pub(crate) fn intents(state: &Path, safe: Address) -> Vec<Intent> {
                     review_id: None,
                     sent_at_ms: None,
                     arrive_by_ms: None,
+                    no_position_seen_ms: None,
                 })
         })
         .collect();
@@ -869,7 +894,7 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
             // size (larger after a later fill, smaller after a partial close).
             let (signed, _) = match venue.position_with_entry(&preview.coin).await {
                 Ok(Some(p)) => p,
-                Ok(None) => return Step::Stale("no_position"),
+                Ok(None) => return no_position(intent, now),
                 Err(_) => return Step::Waiting("busy"),
             };
             let Ok(position) =
@@ -921,7 +946,7 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
     // THE ONLY SOURCE OF SIDE AND SIZE, read now.
     let (signed, entry_px) = match venue.position_with_entry(&preview.coin).await {
         Ok(Some(p)) => p,
-        Ok(None) => return Step::Stale("no_position"),
+        Ok(None) => return no_position(intent, now),
         Err(_) => return Step::Waiting("busy"),
     };
     let Ok(position) =
@@ -1053,7 +1078,18 @@ fn ours(book: &[OpenRow], cloid: u128) -> Option<&OpenRow> {
 /// What a pass result does to the intent's record, and the refusal shape for a preview.
 /// Returns false when the record could not be written; the caller then reports
 /// the stop as unconfirmed, so a lost write never hides a stop that needs the user.
-pub(crate) fn settle(state: &Path, intent: &Intent, step: &Step) -> bool {
+pub(crate) fn settle(state: &Path, intent: &Intent, step: &Step, now_ms: u64) -> bool {
+    // The first "no position" read is remembered; any other outcome forgets it.
+    let mut intent_now = intent.clone();
+    intent_now.no_position_seen_ms = match step {
+        Step::Waiting(why) if *why == POSITION_NOT_SEEN => {
+            Some(intent.no_position_seen_ms.unwrap_or(now_ms))
+        }
+        _ => None,
+    };
+    let marked = intent_now != *intent;
+    let base = intent;
+    let intent = &intent_now;
     let next = match step {
         Step::Dropped => {
             close_intent(state, intent);
@@ -1069,7 +1105,7 @@ pub(crate) fn settle(state: &Path, intent: &Intent, step: &Step) -> bool {
             next.reason = None;
             next.stop_oid = Some(*oid);
             next.generation = *generation;
-            if next == *intent {
+            if next == *base && !marked {
                 return true;
             }
             next
@@ -1086,7 +1122,7 @@ pub(crate) fn settle(state: &Path, intent: &Intent, step: &Step) -> bool {
                 next.state = waiting();
             }
             next.reason = Some((*why).into());
-            if next == *intent {
+            if next == *base && !marked {
                 return true;
             }
             next
@@ -1290,7 +1326,7 @@ impl super::Service {
                     done.push((intent, step));
                     continue;
                 }
-                let step = if settle(&state, &intent, &step) {
+                let step = if settle(&state, &intent, &step, now_fn()) {
                     step
                 } else {
                     Step::Unconfirmed
