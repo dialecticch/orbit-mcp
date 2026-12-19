@@ -1,9 +1,10 @@
 //! The stop given with a perp order, placed after the fill, against the fake exchange.
 use super::*;
 use crate::tools::perp_stops::{
-    EntryStatus, Intent, Step, StopAsk, StopPreview, check_at_preview, checked_preview, confirm,
-    forget_pending, intents, pass_one, percent_bps, save_pending, settle, stop_cloid,
-    stop_cloid_gen, trigger_from_percent,
+    EntryStatus, Intent, ReviewNext, Step, StopAsk, StopPreview, check_at_preview, checked_preview,
+    confirm, end_without_stop, forget_pending, intents, not_placed, not_placed_sentence, pass_one,
+    percent_bps, review_next, save_pending, settle, step_json, stop_cloid, stop_cloid_gen,
+    trigger_from_percent,
 };
 use alloy::primitives::B256;
 
@@ -47,6 +48,8 @@ fn intent_for(p: &StopPreview) -> Intent {
         reason: None,
         generation: 0,
         stop_oid: None,
+        review_id: None,
+        sent_at_ms: None,
     }
 }
 
@@ -681,4 +684,133 @@ async fn an_old_stop_whose_cancel_failed_is_swept_after_the_record_moves_on() {
     let book = venue.book.lock().unwrap();
     assert_eq!(book.len(), 1, "{book:?}");
     assert_eq!(book[0].oid, new);
+}
+
+async fn run_intent(venue: &Fake, p: &StopPreview, i: &Intent) -> Step {
+    let auth = authority(declared(Some(500)), &open_gates);
+    let (_d, nonces) = nonces();
+    pass_one(venue, &auth, i, Some(p), &key(), &nonces).await
+}
+
+#[test]
+fn a_review_is_read_for_the_stop_by_its_own_status() {
+    let now = 1_000;
+    assert_eq!(
+        review_next(Some("pending"), now + 60, now),
+        ReviewNext::Waiting
+    );
+    assert_eq!(
+        review_next(Some("pending"), now - 1, now),
+        ReviewNext::Ended("review_expired")
+    );
+    for sent in ["executing", "executed", "broadcast_pending", "unresolved"] {
+        assert_eq!(review_next(Some(sent), 0, now), ReviewNext::Sent, "{sent}");
+    }
+    for (s, why) in [
+        ("objected", "review_rejected"),
+        ("rejected", "review_rejected"),
+        ("expired", "review_expired"),
+        ("failed", "review_not_sent"),
+        ("dropped", "review_not_sent"),
+    ] {
+        assert_eq!(review_next(Some(s), 0, now), ReviewNext::Ended(why), "{s}");
+    }
+    assert_eq!(
+        review_next(Some("something_new"), 0, now),
+        ReviewNext::Waiting
+    );
+    assert_eq!(
+        review_next(None, 0, now),
+        ReviewNext::Ended("review_missing")
+    );
+}
+
+#[tokio::test]
+async fn an_entry_approved_after_a_long_review_gets_its_stop_from_the_moment_it_was_sent() {
+    // Intent written ten minutes ago; the review sent the entry a moment ago, and it filled.
+    let p = preview_of(price("38"), NOW - 10 * 60_000);
+    let mut i = intent_for(&p);
+    i.sent_at_ms = Some(NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    assert!(matches!(
+        run_intent(&venue, &p, &i).await,
+        Step::Placed { .. }
+    ));
+    // Not seen yet, shortly after the send: it waits.
+    let venue = Fake::long("2.5", "45");
+    assert_eq!(
+        run_intent(&venue, &p, &i).await,
+        Step::Waiting("entry_not_seen_yet")
+    );
+}
+
+#[tokio::test]
+async fn a_send_slower_than_a_minute_still_gets_its_stop_when_it_arrives() {
+    // A stalled send has no send moment: the wider bound applies, not the minute.
+    let p = preview_of(price("38"), NOW - 3 * 60_000);
+    let i = intent_for(&p);
+    let venue = Fake::long("2.5", "45");
+    assert_eq!(
+        run_intent(&venue, &p, &i).await,
+        Step::Waiting("entry_not_seen_yet")
+    );
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    assert!(matches!(
+        run_intent(&venue, &p, &i).await,
+        Step::Placed { .. }
+    ));
+    // A known send more than a minute ago that Hyperliquid never saw: it never arrived.
+    let mut sent = intent_for(&p);
+    sent.sent_at_ms = Some(NOW - 2 * 60_000);
+    let venue = Fake::long("2.5", "45");
+    assert_eq!(run_intent(&venue, &p, &sent).await, Step::Dropped);
+}
+
+#[test]
+fn a_stop_that_ends_without_being_placed_is_recorded_and_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let p = preview_of(price("38"), NOW - 10 * 60_000);
+    let intent = intent_for(&p);
+    crate::tools::perp_stops::save_intent(state, &intent).unwrap();
+    for (why, words) in [
+        (
+            "review_rejected",
+            "the order was not approved, so it was never sent.",
+        ),
+        (
+            "entry_not_filled",
+            "If you hold a position from it, add a stop-loss.",
+        ),
+    ] {
+        let mut i = intent.clone();
+        i.intent_id = format!("{}-{why}", intent.intent_id);
+        crate::tools::perp_stops::save_intent(state, &i).unwrap();
+        let rec = end_without_stop(state, &i, "HYPE", why, NOW).unwrap();
+        assert_eq!(rec.reason, why);
+        assert!(not_placed_sentence("HYPE", why).ends_with(words), "{why}");
+        assert!(
+            not_placed_sentence("HYPE", why)
+                .starts_with("Orbit didn't place the stop-loss given with your HYPE order")
+        );
+        assert!(
+            intents(state, safe())
+                .iter()
+                .all(|x| x.intent_id != i.intent_id),
+            "closed"
+        );
+    }
+    assert_eq!(not_placed(state, safe()).len(), 2);
+}
+
+#[test]
+fn an_order_held_for_review_tells_the_agent_what_happens_to_its_stop() {
+    let v = step_json(Some(&Step::Waiting("in_review")), "id-1");
+    assert_eq!(v["state"], "in_review");
+    assert!(
+        v["sentence"]
+            .as_str()
+            .unwrap()
+            .contains("Orbit places it after the order is sent and fills")
+    );
 }
