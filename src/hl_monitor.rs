@@ -413,9 +413,10 @@ pub struct ModuleSend {
 
 /// Whether Orbit placed an open order, from what Orbit already recorded for this Safe (its
 /// stop-loss/take-profit registry and the order check's own record); no read. `"no"` for an order
-/// the check found not Orbit's (an open alert or notice, or one the owner answered "I placed
-/// these" for); `"yes"` for one of Orbit's stop-loss/take-profit orders or an order one of Orbit's
-/// sends placed; `"cant_tell"` otherwise (not judged yet, no order id, no record).
+/// the check found not Orbit's and still shows (an open alert or notice); `"yes"` for one of
+/// Orbit's stop-loss/take-profit orders or an order one of Orbit's sends placed;
+/// `"owner_confirmed"` for one the owner answered "I placed these" for; `"cant_tell"` otherwise
+/// (not judged yet, no order id, no record).
 pub fn placed_by(
     protective: Option<&BTreeSet<u64>>,
     watch: Option<&Watch>,
@@ -428,7 +429,6 @@ pub fn placed_by(
         && w.foreign
             .iter()
             .chain(&w.noticed)
-            .chain(&w.answered)
             .any(|f| f.oid == Some(oid))
     {
         return "no";
@@ -437,6 +437,11 @@ pub fn placed_by(
         || watch.is_some_and(|w| w.claimed.contains_key(&oid))
     {
         return "yes";
+    }
+    // The owner said "I placed these": under 0.1.16 that answer was also given for Orbit's own
+    // orders, so it is never read as "Orbit didn't place it".
+    if watch.is_some_and(|w| w.answered.iter().any(|f| f.oid == Some(oid))) {
+        return "owner_confirmed";
     }
     "cant_tell"
 }

@@ -3030,6 +3030,18 @@ mod spec1_tests {
         assert_eq!(placed_by(Some(&registry), Some(&w), Some(7)), "yes");
         assert_eq!(placed_by(Some(&registry), Some(&w), Some(9)), "no");
         assert_eq!(placed_by(Some(&registry), Some(&w), Some(10)), "cant_tell");
+        // "I placed these" is never read as "not Orbit's": under 0.1.16 it covered Orbit's own too.
+        let mut answered = w.foreign[0].clone();
+        answered.oid = Some(11);
+        w.answered.push(answered.clone());
+        assert_eq!(
+            placed_by(Some(&registry), Some(&w), Some(11)),
+            "owner_confirmed"
+        );
+        // Orbit's own record wins over the owner's answer.
+        answered.oid = Some(7);
+        w.answered.push(answered);
+        assert_eq!(placed_by(Some(&registry), Some(&w), Some(7)), "yes");
         assert_eq!(placed_by(None, None, Some(8)), "cant_tell");
         assert_eq!(placed_by(Some(&registry), Some(&w), None), "cant_tell");
     }
