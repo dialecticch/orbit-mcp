@@ -314,7 +314,54 @@ pub(crate) fn save_intent(state: &Path, intent: &Intent) -> std::io::Result<()> 
 pub(crate) fn close_intent(state: &Path, intent: &Intent) {
     let _ = std::fs::remove_file(intent_path(state, intent.safe, &intent.intent_id));
     let _ = std::fs::remove_file(confirmed_path(state, intent.safe, &intent.preview_id));
+    // A closed intent is never run again, so its lock file goes with it.
+    let _ = std::fs::remove_file(intent_lock_path(state, intent.safe, &intent.intent_id));
 }
+
+fn intent_lock_path(state: &Path, safe: Address, intent_id: &str) -> PathBuf {
+    let safe_id = intent_id.replace(['/', '\\', '.'], "_");
+    dir(state, safe)
+        .join("intents")
+        .join(format!("{safe_id}.lock"))
+}
+
+/// One pass per intent at a time, across processes (execute's confirming pass and the acting
+/// process's round): an exclusive `flock` on a file next to the intent. The kernel releases it
+/// when its holder exits, so a crashed pass never blocks the intent.
+pub(crate) enum IntentLock {
+    Held(#[allow(dead_code)] crate::file_lock::ExclusiveFileLock),
+    /// Another pass holds it: this pass leaves the intent to that one.
+    Busy,
+    /// The lock file couldn't be opened or locked: the pass goes on without it, as before the
+    /// lock, rather than leave the stop unplaced.
+    Unavailable,
+}
+
+pub(crate) fn lock_intent(state: &Path, safe: Address, intent_id: &str) -> IntentLock {
+    let path = intent_lock_path(state, safe, intent_id);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path);
+    match file.map(crate::file_lock::ExclusiveFileLock::try_lock) {
+        Ok(Ok(Some(lock))) => IntentLock::Held(lock),
+        Ok(Ok(None)) => IntentLock::Busy,
+        _ => IntentLock::Unavailable,
+    }
+}
+
+/// The intent as recorded now: a pass that waited for the lock reads what the other pass wrote.
+pub(crate) fn intent_now(state: &Path, safe: Address, intent_id: &str) -> Option<Intent> {
+    std::fs::read(intent_path(state, safe, intent_id))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Intent>(&b).ok())
+        .filter(|i| i.safe == safe)
+}
+
+/// The waiting reason when another pass is working on the intent.
+pub(crate) const IN_PROGRESS: &str = "in_progress";
 
 /// Every intent recorded for this Safe. A file that can't be read is listed as refused with
 /// its file name as the id, never skipped.
@@ -1317,10 +1364,15 @@ impl super::Service {
             return vec![];
         };
         let mut done = vec![];
+        tracing::debug!(only = ?only, "perp stop pass for a Safe: start");
         let local = match self.protective_local(machine, cfg.safe, 999).await {
             Ok(Ok(l)) => l,
             _ => return done,
         };
+        tracing::debug!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "perp stop pass for a Safe: signer and registration read"
+        );
         let (declared, coverage) = self.protective_declared(&local.machine);
         let owner_stop_slippage_bps =
             super::protective_orders::owner_stop_slippage(&state, local.cfg.safe)
@@ -1354,6 +1406,32 @@ impl super::Service {
             }
             let mut settled_all = true;
             for mut intent in open {
+                // One pass per intent at a time; the record is read again under the lock, so a
+                // pass never acts on what another pass has already done.
+                let _held = match lock_intent(&state, local.cfg.safe, &intent.intent_id) {
+                    IntentLock::Busy => {
+                        // Seen in the log only: the record stays the holder's to write.
+                        tracing::debug!(intent_id = %intent.intent_id, elapsed_ms = started.elapsed().as_millis() as u64, "perp stop intent lock busy (another pass holds it); skipped");
+                        settled_all = false;
+                        done.push((intent, Step::Waiting(IN_PROGRESS)));
+                        continue;
+                    }
+                    held => held,
+                };
+                match intent_now(&state, local.cfg.safe, &intent.intent_id) {
+                    Some(now)
+                        if now.state == "waiting"
+                            || now.state == "guarding"
+                            || now.state == "in_review" =>
+                    {
+                        intent = now;
+                    }
+                    // Closed or ended by the other pass meanwhile: nothing left to do here.
+                    _ => {
+                        tracing::debug!(intent_id = %intent.intent_id, "perp stop intent ended by another pass; skipped");
+                        continue;
+                    }
+                }
                 let preview = checked_preview(&state, &intent);
                 let coin = preview.as_ref().map(|p| p.coin.clone()).unwrap_or_default();
                 // An entry held for review is not judged by the arrival clock: it waits for the

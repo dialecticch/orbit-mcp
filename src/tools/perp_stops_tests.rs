@@ -7,6 +7,7 @@ use crate::tools::perp_stops::{
     save_pending, settle, step_json, stop_cloid, stop_cloid_gen, trigger_from_percent,
 };
 use crate::tools::perp_stops::{CrossedAt, average_after_add, crossed_after_add, crossed_refusal};
+use crate::tools::perp_stops::{IntentLock, intent_now, lock_intent, save_intent};
 use alloy::primitives::B256;
 
 const ENTRY_CLOID: &str = "0x00000000000000434c4f494400000090";
@@ -1165,4 +1166,99 @@ fn a_percent_stop_past_the_limit_price_of_a_resting_add_is_refused_at_the_previe
         )
         .is_none()
     );
+}
+
+/// Two passes on one waiting intent (execute's confirming pass and the background round): the one
+/// that takes the intent's lock places the stop; the other is refused the lock while it is held,
+/// then reads the record again under the lock, finds the stop by its client id and sends nothing.
+#[tokio::test]
+async fn two_passes_on_one_waiting_intent_send_the_stop_once() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    let waiting = intent_for(&p);
+    save_intent(state, &waiting).unwrap();
+    // Both passes listed the intent while it waited.
+    let (seen_by_a, seen_by_b) = (waiting.clone(), waiting.clone());
+    let a = lock_intent(state, safe(), &seen_by_a.intent_id);
+    assert!(matches!(a, IntentLock::Held(_)));
+    assert!(
+        matches!(
+            lock_intent(state, safe(), &seen_by_b.intent_id),
+            IntentLock::Busy
+        ),
+        "the second pass leaves the intent while the first holds it"
+    );
+    let a_now = intent_now(state, safe(), &seen_by_a.intent_id).unwrap();
+    let placed = run_intent(&venue, &p, &a_now).await;
+    assert!(matches!(placed, Step::Placed { .. }), "{placed:?}");
+    assert!(settle(state, &a_now, &placed, NOW));
+    drop(a);
+    // The second pass, next round: the lock is free, and the record it reads is the first one's.
+    let b = lock_intent(state, safe(), &seen_by_b.intent_id);
+    assert!(matches!(b, IntentLock::Held(_)));
+    let b_now = intent_now(state, safe(), &seen_by_b.intent_id).unwrap();
+    assert_eq!(b_now.state, "guarding");
+    let again = run_intent(&venue, &p, &b_now).await;
+    assert!(matches!(again, Step::Placed { .. }), "{again:?}");
+    assert_eq!(venue.orders_sent(), 1, "one send for the two passes");
+}
+
+/// A pass that dies holding the lock never blocks the intent: the kernel releases a `flock` when its
+/// holder exits, and a lock file left behind with no holder is taken at once.
+#[cfg(unix)]
+#[test]
+fn a_lock_left_by_a_dead_process_does_not_block_the_intent() {
+    use std::io::BufRead as _;
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let p = preview_of(price("38"), NOW - 1_000);
+    let i = intent_for(&p);
+    save_intent(state, &i).unwrap();
+    // Take the lock once, so its file exists, and let it go.
+    drop(lock_intent(state, safe(), &i.intent_id));
+    let lock_file = walk(state)
+        .into_iter()
+        .find(|e| e.extension().is_some_and(|x| x == "lock"))
+        .expect("the lock file next to the intent");
+    // Another process holds it, as a pass in the other process would.
+    let mut child = std::process::Command::new("perl")
+        .arg("-e")
+        .arg(r#"use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die; $| = 1; print "held\n"; sleep 60;"#)
+        .arg(&lock_file)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line.trim(), "held");
+    assert!(matches!(
+        lock_intent(state, safe(), &i.intent_id),
+        IntentLock::Busy
+    ));
+    // It dies without unlocking: the intent is free again, the file still there.
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(lock_file.exists());
+    assert!(matches!(
+        lock_intent(state, safe(), &i.intent_id),
+        IntentLock::Held(_)
+    ));
+}
+
+#[cfg(unix)]
+fn walk(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = vec![];
+    for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(walk(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
 }
