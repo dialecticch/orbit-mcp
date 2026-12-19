@@ -93,7 +93,72 @@ struct Record {
     /// review, not yet approved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     consent: Option<Consent>,
+    /// Sent with nobody pressing: the agent's enable, or the owner page's automatic step. Its Safe
+    /// top-up is counted under [`AUTO_TOP_UP_EVERY_S`] and shows as automatic in activity.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    automatic: bool,
 }
+
+tokio::task_local! {
+    /// Set by the owner page's console route for an enable the owner pressed. Never reachable
+    /// from the agent's tools, so an agent's enable is always counted as automatic.
+    pub(crate) static OWNER_PRESS: bool;
+}
+
+fn owner_press() -> bool {
+    OWNER_PRESS.try_with(|pressed| *pressed).unwrap_or(false)
+}
+
+/// At most one automatic Safe top-up of the protection wallet per Safe and network in this many
+/// seconds. ORBIT'S OWN SAFEGUARD, not a protocol rule: on networks whose Gas Top Up permission
+/// declares no wait (Base), nothing else bounds top-ups sent with nobody asked. A limit on what
+/// leaves the owner's wallet unattended is the owner's decision: this value awaits the owner's
+/// confirmation (0.1.19 release questions). An owner's press is never counted or held.
+pub(crate) const AUTO_TOP_UP_EVERY_S: i64 = 24 * 60 * 60;
+
+fn auto_top_ups_path(state: &Path) -> std::path::PathBuf {
+    state.join("protection-auto-top-ups.json")
+}
+
+fn auto_top_up_key(identity: &Identity) -> String {
+    format!(
+        "{:#x}:{}",
+        identity.expected_safe, identity.expected_chain_id
+    )
+}
+
+/// When the last automatic top-up of this Safe and network was sent, if it is still within
+/// [`AUTO_TOP_UP_EVERY_S`] of `now`.
+pub(crate) fn auto_top_up_held(state: &Path, identity: &Identity, now: i64) -> Option<i64> {
+    let saved: std::collections::BTreeMap<String, i64> = std::fs::read(auto_top_ups_path(state))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    saved
+        .get(&auto_top_up_key(identity))
+        .copied()
+        .filter(|at| now.saturating_sub(*at) < AUTO_TOP_UP_EVERY_S)
+}
+
+/// Record an automatic top-up before anything is sent, so a crash can't let a second one through.
+fn mark_auto_top_up(state: &Path, identity: &Identity, now: i64) -> Result<()> {
+    let path = auto_top_ups_path(state);
+    let mut saved: std::collections::BTreeMap<String, i64> = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    // Entries past the window are no longer needed.
+    saved.retain(|_, at| now.saturating_sub(*at) < AUTO_TOP_UP_EVERY_S);
+    saved.insert(auto_top_up_key(identity), now);
+    let bytes = serde_json::to_vec(&saved).map_err(|_| "Automatic top-up record unavailable")?;
+    crate::atomic_file::write_atomic(&path, &bytes)
+        .map_err(|_| "Automatic top-up record unavailable".into())
+}
+
+use crate::owner::activity_feed::AUTOMATIC_INITIATOR;
+
+/// Enable's refusal when Orbit's own once-a-day safeguard holds an automatic top-up.
+pub(crate) const AUTO_TOP_UP_HELD: &str = "Orbit already topped up the protection wallet automatically in the last 24 hours. As its own safeguard, it doesn't do that more than once in 24 hours, so this top-up needs the owner's approval. Nothing was sent.";
 /// Mirrors the credential flow's consent anchor (`credential_tools::Consent`): the original
 /// review shown fixes the caps, so refreshes never compound them.
 #[derive(Clone, Serialize, Deserialize)]
@@ -213,6 +278,7 @@ fn store(
     }
     let revision = id(&review)?;
     let record = Record {
+        automatic: false,
         review,
         status: "prepared".into(),
         message: None,
@@ -1356,6 +1422,14 @@ impl Service {
         // limit. When they don't fit this hour, the plan says when they do instead of "now"; the
         // wallet that pays doesn't change, and the policy gate still refuses at send if the count
         // moved meanwhile.
+        // Orbit's once-a-day safeguard: within 24 h of an automatic top-up, the next one from the
+        // Safe needs the owner's approval, so nothing preapproves it and no page sends it by itself.
+        if v["route"] == "safe_permission" && v["available"] == true {
+            let now = chrono::Utc::now().timestamp();
+            if let Some(at) = auto_top_up_held(&ctx.settings.state_dir(), &identity, now) {
+                hold_for_auto_top_up(&mut v, at);
+            }
+        }
         if v["route"] == "safe_permission" && v["available"] == true {
             let need = if v["conversion"].is_null() { 1 } else { 2 };
             let now = chrono::Utc::now().timestamp();
@@ -1648,6 +1722,19 @@ impl Service {
         }
         if !record.review.shortfall.is_zero() {
             return Err(AGENT_NEEDS_GAS.into());
+        }
+        // Orbit's once-a-day safeguard on top-ups sent from the Safe with nobody pressing (the
+        // agent's enable, or the page's automatic step). Counted before anything is sent.
+        let from_safe = matches!(record.review.source, Source::SafePermission { .. })
+            && !nothing_to_send
+            && !record.review.amount.is_zero();
+        if from_safe && !owner_press() {
+            let now = chrono::Utc::now().timestamp();
+            if auto_top_up_held(&state, &args.identity, now).is_some() {
+                return Err(AUTO_TOP_UP_HELD.into());
+            }
+            mark_auto_top_up(&state, &args.identity, now)?;
+            record.automatic = true;
         }
         // The setup approval covers this one enable; record its use before anything is sent.
         if let Some(digest) = setup {
@@ -2323,7 +2410,12 @@ impl Service {
                     let core = ExecuteArgsCore {
                         sim_receipt: sim.sim_receipt.id,
                         idempotency_key: operation.clone(),
-                        initiator: "owner".into(),
+                        // Shown in activity: a top-up nobody pressed for reads as automatic.
+                        initiator: if record.automatic {
+                            AUTOMATIC_INITIATOR.into()
+                        } else {
+                            "owner".into()
+                        },
                         target: ExecTarget::Mainnet,
                     };
                     record.status = "unknown".into();
@@ -2702,6 +2794,24 @@ fn ask_first_next(v: &Value) -> Option<String> {
 
 /// The agent's step when nothing the owner approved covers the plan.
 pub(crate) const ASK_FIRST_NEXT: &str = "What the owner approved doesn't cover this plan, so ask first: show the owner its plain figures and, once they approve, call enable_guardian_protection with this revision. Nothing has been sent.";
+
+/// The plan within 24 h of an automatic top-up (sent at `at`): the owner is asked, and the plain
+/// line says why, as Orbit's own safeguard.
+fn hold_for_auto_top_up(v: &mut Value, at: i64) {
+    let when = chrono::DateTime::from_timestamp(at, 0)
+        .map(|t| t.format("%H:%M").to_string())
+        .unwrap_or_else(|| "earlier".into());
+    v["already_approved_by"] = Value::Null;
+    v["automatic_top_up_at"] = json!(at);
+    v["plain"]["automatic_top_up_held"] = json!(format!(
+        "Orbit topped up the protection wallet automatically at {when} UTC. As its own safeguard, it doesn't do that more than once in 24 hours, so this top-up needs the owner's approval."
+    ));
+    v["held_note"] = json!(AUTO_TOP_UP_CARD_SENTENCE);
+    v["next"] = json!(ASK_FIRST_NEXT);
+}
+
+/// The owner page's sentence above the fees card while the safeguard holds.
+pub(crate) const AUTO_TOP_UP_CARD_SENTENCE: &str = "Orbit already topped up your protection wallet automatically in the last 24 hours. As its own safeguard, Orbit doesn't do that more than once a day, so this one needs your approval.";
 
 /// The plan when its Safe top-up doesn't fit the agent's hourly action limit until `at`: nothing
 /// is preapproved for now (the page sends nothing by itself), the plain line says when and what is
@@ -3569,6 +3679,7 @@ mod protection_recovery_tests {
         fn record(&self, source: Source, steps: Vec<Step>, status: &str) -> Record {
             let now = chrono::Utc::now().timestamp();
             Record {
+                automatic: false,
                 review: Review {
                     identity: self.identity.clone(),
                     module: self.ctx.cfg("demo").unwrap().module,
@@ -3941,6 +4052,68 @@ mod protection_recovery_tests {
         assert!(e.contains("get_protection_plan"), "{e}");
         assert!(e.contains("revision it shows"), "{e}");
         assert!(f.rpc.lock().unwrap().sends.is_empty());
+    }
+
+    /// Orbit's once-a-day safeguard: within 24 h of an automatic Safe top-up, an enable nobody
+    /// pressed (the agent's, or the page's automatic step) is refused before anything is sent and
+    /// the plan asks the owner; the owner's own press is never held.
+    #[tokio::test]
+    async fn an_automatic_top_up_within_a_day_of_the_last_is_held_but_the_owners_press_is_not() {
+        let f = fixture().await;
+        let state = f.ctx.settings.state_dir();
+        let now = chrono::Utc::now().timestamp();
+        mark_auto_top_up(&state, &f.identity, now - 3_600).unwrap();
+        assert_eq!(
+            auto_top_up_held(&state, &f.identity, now),
+            Some(now - 3_600)
+        );
+        let revision = f.seed(&f.record(f.source(), vec![f.step(0x11)], "prepared"));
+        let args = || EnableArgs {
+            identity: f.identity.clone(),
+            revision,
+        };
+        let held = f.service.enable_protection(args()).await;
+        assert_eq!(held.unwrap_err(), AUTO_TOP_UP_HELD);
+        assert!(f.rpc.lock().unwrap().sends.is_empty(), "nothing sent");
+        let pressed = OWNER_PRESS
+            .scope(true, f.service.enable_protection(args()))
+            .await;
+        assert_ne!(pressed.err().as_deref(), Some(AUTO_TOP_UP_HELD));
+    }
+
+    #[test]
+    fn the_automatic_top_up_record_holds_for_24_hours_per_safe_and_network() {
+        let d = tempfile::tempdir().unwrap();
+        let id = |chain: u64| Identity {
+            safe: "demo".into(),
+            expected_safe: Address::repeat_byte(1),
+            expected_chain_id: chain,
+        };
+        assert_eq!(auto_top_up_held(d.path(), &id(8453), 1_000), None);
+        mark_auto_top_up(d.path(), &id(8453), 1_000).unwrap();
+        assert_eq!(
+            auto_top_up_held(d.path(), &id(8453), 1_000 + AUTO_TOP_UP_EVERY_S - 1),
+            Some(1_000)
+        );
+        assert_eq!(
+            auto_top_up_held(d.path(), &id(8453), 1_000 + AUTO_TOP_UP_EVERY_S),
+            None,
+            "a day later: free"
+        );
+        assert_eq!(
+            auto_top_up_held(d.path(), &id(1), 1_000),
+            None,
+            "another network: its own"
+        );
+        let mut v = serde_json::json!({"already_approved_by": "setup_permission", "plain": {}, "next": "call enable now"});
+        hold_for_auto_top_up(&mut v, 1_797_670_800);
+        assert_eq!(v["already_approved_by"], Value::Null);
+        assert_eq!(v["held_note"], AUTO_TOP_UP_CARD_SENTENCE);
+        assert_eq!(v["next"], ASK_FIRST_NEXT);
+        assert_eq!(
+            v["plain"]["automatic_top_up_held"],
+            "Orbit topped up the protection wallet automatically at 09:00 UTC. As its own safeguard, it doesn't do that more than once in 24 hours, so this top-up needs the owner's approval."
+        );
     }
 
     #[tokio::test]

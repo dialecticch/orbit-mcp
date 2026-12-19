@@ -221,7 +221,7 @@ export function GuardianPlanView({plan,busy,pending,onEnable,onCheck,onResend,on
  // Turned on before and now short of fees (whether or not the watchdog still runs): the step is adding fees, and the
  // same click starts protection again if it stopped.
  const feesOnly=plan.lastEnable==='confirmed'&&protectionStatus==='needs_funding';
- return <section className="wz-stop" data-stop="watchdog-plan" {...(refusedBefore?{'data-enable':'refused'}:{})}{...(feesOnly?{'data-enable':'fees'}:{})}><h2 className="wz-h">{feesOnly?'Your protection wallet needs fees.':'Turn on protection.'}</h2>{said?.changed&&<p className="wz-small" role="status">{said.line}</p>}{updated&&!said?.changed&&<p className="wz-small" role="status">The amounts changed, so this is an updated plan. Check it before you approve.</p>}{refusedBefore&&attemptedHere&&!said?.changed&&<p className="wz-small" role="status">Protection wasn’t turned on last time. Nothing was sent.</p>}<p className="wz-lede">{refusedBefore&&!attemptedHere?'Your protection wallet needs a little for network fees to keep protecting your wallet.':'Your protection wallet watches your Orbit wallet and needs a little for network fees.'} {planSentence}</p>{plan.route==='already_funded'?null:<><p className="quiet-gas">{planFigure(plan,'amount')}</p><Address label={plan.route==='operator_native'?'From your agent’s wallet':'From your wallet'} value={plan.sourceAddress}/></>}<Address label="Protection wallet" value={plan.guardianAddress}/>{plan.conversion&&<p className="wz-small">First, {plan.conversion.amount} {plan.conversion.asset} is converted for network fees.</p>}<button className="wz-primary" disabled={busy||!plan.available} onClick={onEnable}>{feesOnly?(busy?'Adding fees…':'Add fees'):busy?'Turning on protection…':sends?'Approve and turn on protection':'Turn on protection'}</button><UtilityButton icon="refresh" disabled={busy} onClick={onCheck}>Check again</UtilityButton><dl className="wz-decision-summary"><div><dt>Network</dt><dd>{fundingChainName(plan.scope.chain)}</dd></div>{sends&&<><div><dt>Kept in your agent’s wallet</dt><dd>{planFigure(plan,'operatorReserve')}</dd></div><div><dt>Estimated network fee</dt><dd>{planFigure(plan,'estimatedFee')}</dd></div></>}</dl></section>;
+ return <section className="wz-stop" data-stop="watchdog-plan" {...(refusedBefore?{'data-enable':'refused'}:{})}{...(feesOnly?{'data-enable':'fees'}:{})}><h2 className="wz-h">{feesOnly?'Your protection wallet needs fees.':'Turn on protection.'}</h2>{feesOnly&&plan.held_note&&<p className="wz-small" role="status">{plan.held_note}</p>}{said?.changed&&<p className="wz-small" role="status">{said.line}</p>}{updated&&!said?.changed&&<p className="wz-small" role="status">The amounts changed, so this is an updated plan. Check it before you approve.</p>}{refusedBefore&&attemptedHere&&!said?.changed&&<p className="wz-small" role="status">Protection wasn’t turned on last time. Nothing was sent.</p>}<p className="wz-lede">{refusedBefore&&!attemptedHere?'Your protection wallet needs a little for network fees to keep protecting your wallet.':'Your protection wallet watches your Orbit wallet and needs a little for network fees.'} {planSentence}</p>{plan.route==='already_funded'?null:<><p className="quiet-gas">{planFigure(plan,'amount')}</p><Address label={plan.route==='operator_native'?'From your agent’s wallet':'From your wallet'} value={plan.sourceAddress}/></>}<Address label="Protection wallet" value={plan.guardianAddress}/>{plan.conversion&&<p className="wz-small">First, {plan.conversion.amount} {plan.conversion.asset} is converted for network fees.</p>}<button className="wz-primary" disabled={busy||!plan.available} onClick={onEnable}>{feesOnly?(busy?'Adding fees…':'Add fees'):busy?'Turning on protection…':sends?'Approve and turn on protection':'Turn on protection'}</button><UtilityButton icon="refresh" disabled={busy} onClick={onCheck}>Check again</UtilityButton><dl className="wz-decision-summary"><div><dt>Network</dt><dd>{fundingChainName(plan.scope.chain)}</dd></div>{sends&&<><div><dt>Kept in your agent’s wallet</dt><dd>{planFigure(plan,'operatorReserve')}</dd></div><div><dt>Estimated network fee</dt><dd>{planFigure(plan,'estimatedFee')}</dd></div></>}</dl></section>;
 }
 /**
  * The one double-Enable guard for every protection step. A request's
@@ -263,7 +263,7 @@ export function useGuardianEnable({context,protection,onSent}:{context:SetupCont
    sessionStorage.setItem(pendingKey,JSON.stringify({revision:fresh.revision}));setPending(true);
    // Only the owner's own click is an attempt the page reports as failed; the automatic request isn't.
    if(byOwner)setAttemptedHere(true);
-   await enableWithin(protection.enable(context,fresh));if(!operation.valid(ticket))return;onSent();
+   await enableWithin(protection.enable(context,fresh,!byOwner&&!resend));if(!operation.valid(ticket))return;onSent();
   }catch(e){
    if(!operation.valid(ticket))return;
    // A typed refusal happened before anything was sent: no pending marker, Orbit's words (or a plain line).
@@ -312,7 +312,7 @@ export function SetupProtection({context,live,protection,navigate}:{context:Setu
  const stale=useGuardianPlanFresh({plan,active:!!protection&&status!=='healthy'&&!busy&&!loading,read:readPlan});
  // The same automatic protection as the setup page (shared hook); the settings-only page waits on the
  // finishing list while it works, and says plainly when the plan can't pay.
- const {bySetup,autoActive,sentByUs,planPays,planRunning,planPhase,planStop,holding,checkPlanAgain}=useProtectionAuto({plan,key,protectionStatus:status,pending,busy,loading,error,enable,recheck});
+ const {bySetup,autoActive,sentByUs,planPays,planRunning,planPhase,planStop,holding,checkPlanAgain}=useProtectionAuto({plan,key,protectionStatus:status,pending,busy,loading,error,enable,recheck,afterSetup:true});
  // Once turned on, a watchdog that hasn't reported yet is still finishing.
  const awaitingReport=status==='watchdog_unverified'&&(pending||plan?.lastEnable==='confirmed'||plan?.lastEnable==='pending');
  // The answer "turned on, not reported yet" after this page's request is the same wait as setup's, even when the
@@ -403,7 +403,10 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
  // revision. Anything else keeps the explicit screen.
  const protectionStatus=read?.status.protection?.status;
  const activeSeen=useRef(false);
- const {bySetup,autoActive,sentByUs,planPays,planRunning,planPhase,planStop,holding,checkPlanAgain}=useProtectionAuto({plan,key,protectionStatus,pending,busy,loading,error,enable,recheck});
+ // Setup was seen ready on this page for this wallet: from then on a short protection wallet is a fees card, not Finishing.
+ const readySeen=useRef<string|null>(null);
+ if(ready)readySeen.current=key;
+ const {bySetup,autoActive,sentByUs,topUpUncured,planPays,planRunning,planPhase,planStop,holding,checkPlanAgain}=useProtectionAuto({plan,key,protectionStatus,pending,busy,loading,error,enable,recheck,afterSetup:readySeen.current===key});
  // Waiting for the watchdog's first healthy cycle is the normal running state, not a card of its own.
  // Once protection was turned on, a watchdog that hasn't reported yet is still finishing.
  // Until the next plan lands after a new transaction, the last one on this network still counts.
@@ -430,7 +433,7 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
  // While Orbit waits on the watchdog it answers a plan read with "busy"; a failed re-read keeps that wait (still bounded).
  const reportWait=awaitingReport&&(!error||readFailing.current);
  const autoRunning=(!error||reportWait)&&!enableFailedHere&&!finishingLong&&!operatorShort&&!stuck&&!startFailed&&!refusal?.changed&&protectionStatus!=='unsupported_host'&&plan?.lastEnable!=='refused'
-  &&(reportWait||(plan?.lastEnable==='pending'&&!!plan.transactionHash)||autoActive||planRunning||holding||bySetup||awaitingReport||(sentByUs&&(busy||pending||protectionStatus==='watchdog_unverified'||plan?.lastEnable==='pending'||plan?.lastEnable==='confirmed'))||(!plan&&!planFailed&&(loading||!read)));
+  &&(reportWait||(plan?.lastEnable==='pending'&&!!plan.transactionHash)||autoActive||planRunning||holding||bySetup||awaitingReport||(sentByUs&&!topUpUncured&&(busy||pending||protectionStatus==='watchdog_unverified'||plan?.lastEnable==='pending'||plan?.lastEnable==='confirmed'))||(!plan&&!planFailed&&(loading||!read)));
  // After finishing, "Fund your Orbit wallet." waits for money by itself (or "I'll add funds later"), then Done.
  const fundLaterKey=`orbit:setup-fund-later:${key}`;
  const [fundLater,setFundLater]=useState(()=>{try{return sessionStorage.getItem(fundLaterKey)==='yes';}catch{return false;}});
@@ -491,8 +494,20 @@ export function fundingWords(chain:string):{description:string;note:string}{
 /** Protection that turns on by itself shared by the setup page and the settings-only
  *  add-network page: the guard enables when the setup already pays the guardian or it has gas; the
  *  approved spending plan is run when it pays the guardian; nothing is ever sent from the operator wallet by itself. */
-function useProtectionAuto({plan,key,protectionStatus,pending,busy,loading,error,enable,recheck}:{plan:GuardianFundingPlan|null;key:string;
- protectionStatus?:string;pending:boolean;busy:boolean;loading:boolean;error:string|null;enable:()=>Promise<unknown>|void;recheck:()=>void}){
+/** How long a short protection wallet may still read short after this page's one automatic top-up was confirmed before
+ * the fees card shows (the status catches up with the transfer within seconds; a top-up that didn't cure it needs the owner). */
+export const TOP_UP_SETTLE_MS=60*1000;
+// One automatic top-up per shortage, per wallet and network: when it was sent. Kept in localStorage so a reload or a second
+// tab of this browser counts it; cleared once that wallet and network read healthy, so a later, separate shortage gets its own.
+const topUpKey=(key:string)=>`orbit:protection-auto-top-up:${key}`;
+const topUpSentAt=(key:string):number|null=>{try{const v=Number(localStorage.getItem(topUpKey(key)));return Number.isFinite(v)&&v>0?v:null;}catch{return null;}};
+const markTopUp=(key:string)=>{try{localStorage.setItem(topUpKey(key),String(Date.now()));}catch{/* this page still sends only once (autoSent) */}};
+const clearTopUp=(key:string)=>{try{localStorage.removeItem(topUpKey(key));}catch{/* nothing to clear */}};
+/** Tests only: forget every network's automatic top-up. */
+export const resetAutoTopUps=()=>{try{for(const k of Object.keys(localStorage))if(k.startsWith('orbit:protection-auto-top-up:'))localStorage.removeItem(k);}catch{/* none */}};
+function useProtectionAuto({plan,key,protectionStatus,pending,busy,loading,error,enable,recheck,afterSetup}:{plan:GuardianFundingPlan|null;key:string;
+ protectionStatus?:string;pending:boolean;busy:boolean;loading:boolean;error:string|null;enable:()=>Promise<unknown>|void;recheck:()=>void;
+ /** First setup was seen complete: only then does a confirmed enable hold the automatic step back. */afterSetup:boolean}){
  // The server's own field decides and the route must agree (defence in depth): never from the operator wallet; null, absent or
  // "spending_plan" keep the explicit screen.
  const autoRoute=!!plan&&plan.available&&(plan.already_approved_by==='setup_permission'||plan.already_approved_by==='nothing_to_send')
@@ -513,6 +528,17 @@ function useProtectionAuto({plan,key,protectionStatus,pending,busy,loading,error
  // The owner's setup approval covers protection; Orbit turns it on itself, so the page sends nothing
  // and shows it turning on. Fees that moved past that approval bring the explicit step back.
  const bySetup=!!plan&&plan.already_approved_by==='setup_approval'&&plan.outside_setup_approval!==true&&protectionStatus!=='unsupported_host';
+ // The shortage episode: protection was on, the protection wallet reads short, past first setup, and the route is the
+ // setup's own Safe top-up with nothing to convert. Never the agent's wallet, a conversion or a spending plan.
+ const shortAfterOn=afterSetup&&!!plan&&plan.lastEnable==='confirmed'&&protectionStatus==='needs_funding';
+ const topUpRoute=!!plan&&plan.available&&plan.route==='safe_permission'&&plan.already_approved_by==='setup_permission';
+ useEffect(()=>{if(protectionStatus==='healthy')clearTopUp(key);},[key,protectionStatus]);
+ const sentAt=topUpSentAt(key);
+ const topUpDue=shortAfterOn&&topUpRoute&&autoEligible&&sentAt===null&&autoSent.current===null;
+ // Sent, confirmed, and still short a minute later (or sent before, in another tab or before a reload): the owner's card.
+ const [,tick]=useState(0);
+ useEffect(()=>{if(sentAt===null||!shortAfterOn)return;const left=sentAt+TOP_UP_SETTLE_MS-Date.now();if(left<=0)return;const t=setTimeout(()=>tick(n=>n+1),left+50);return()=>clearTimeout(t);},[sentAt,shortAfterOn]);
+ const topUpUncured=shortAfterOn&&sentAt!==null&&!pending&&!busy&&(autoSent.current===null||Date.now()-sentAt>=TOP_UP_SETTLE_MS);
  useEffect(()=>{
   if(!plan||!autoEligible||pending||busy||loading||autoSent.current===plan.revision)return;
   // Once protection was turned on, a watchdog that hasn't reported yet is waited for, never turned on again: the plan
@@ -520,9 +546,12 @@ function useProtectionAuto({plan,key,protectionStatus,pending,busy,loading,error
   // Only a watchdog that stopped after an earlier enable (a reboot, a crash; needs_watchdog) is started again: one
   // request from this page, then the same wait. Any other state after a confirmed enable sends nothing by itself.
   if(protectionStatus==='watchdog_unverified'&&(plan.lastEnable==='confirmed'||autoSent.current!==null))return;
+  // A protection wallet that ran short after protection was on: one top-up from the Safe under the setup's own Gas Top Up
+  // permission, as 0.1.16 did, once per shortage (the marker), never once per plan revision. Then the fees card.
+  if(topUpDue){markTopUp(key);autoSent.current=plan.revision;void enable();return;}
   if(plan.lastEnable==='confirmed'&&(autoSent.current!==null||protectionStatus!=='needs_watchdog'))return;
   autoSent.current=plan.revision;void enable();
- },[key,plan?.revision,plan?.lastEnable,autoEligible,pending,busy,loading,protectionStatus]); // eslint-disable-line react-hooks/exhaustive-deps
+ },[key,plan?.revision,plan?.lastEnable,autoEligible,pending,busy,loading,protectionStatus,topUpDue]); // eslint-disable-line react-hooks/exhaustive-deps
  // The approved spending plan pays the guardian. The page runs the plan, then
  // reads again: a funded guardian reads "nothing_to_send" and the guard above turns protection on. Enable is never sent
  // while the plan still pays. Orbit answers 200 even when nothing was paid, so the guardian line is
@@ -576,9 +605,11 @@ function useProtectionAuto({plan,key,protectionStatus,pending,busy,loading,error
  },[holding,loading,plan?.revision]); // eslint-disable-line react-hooks/exhaustive-deps
  // What the guard above holds back on its own (after a confirmed enable, anything but a stopped watchdog): the page
  // never says it is turning protection on while it sends nothing, so the card shows at once instead.
- const autoHeld=!!plan&&plan.lastEnable==='confirmed'&&protectionStatus!=='needs_watchdog';
- const autoActive=autoEligible&&(sentByUs||!autoHeld);
- return {bySetup,autoEligible,autoActive,sentByUs,planPays,planRunning,planPhase,planStop,holding,checkPlanAgain};
+ // During first setup the enable that setup itself confirmed is not "earlier": a protection status that hasn't caught up with
+ // the guardian's funding yet (needs_funding for a few seconds) keeps Finishing, as before the follow-up, not a fees card.
+ const autoHeld=afterSetup&&!!plan&&plan.lastEnable==='confirmed'&&protectionStatus!=='needs_watchdog'&&!topUpDue;
+ const autoActive=autoEligible&&!topUpUncured&&(sentByUs||!autoHeld);
+ return {bySetup,autoEligible,autoActive,sentByUs,topUpUncured,planPays,planRunning,planPhase,planStop,holding,checkPlanAgain};
 }
 
 /** How often, and how many times, the page runs a spending plan whose guardian line is still on its way. */

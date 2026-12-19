@@ -130,6 +130,9 @@ mod plan_move_tools;
 pub(crate) mod proposal_journal;
 #[cfg(feature = "write")]
 mod protection_tools;
+/// The owner page marks its owner's press.
+#[cfg(feature = "write")]
+pub(crate) use protection_tools::OWNER_PRESS;
 #[cfg(feature = "write")]
 mod protective_orders;
 #[cfg(feature = "write")]

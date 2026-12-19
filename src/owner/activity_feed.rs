@@ -66,6 +66,9 @@ fn routine(kind: Option<&str>) -> bool {
     )
 }
 
+/// The initiator recorded for a Safe top-up of the protection wallet that nobody pressed for.
+pub(crate) const AUTOMATIC_INITIATOR: &str = "orbit_automatic";
+
 /// An executed (or attempted) action from `list_executions`.
 pub fn from_execution(x: &Value) -> Entry {
     let a = x.get("activity").cloned().unwrap_or_default();
@@ -86,7 +89,12 @@ pub fn from_execution(x: &Value) -> Entry {
         time: x.get("ts_unix").and_then(Value::as_i64).unwrap_or_default(),
         category,
         kind: kind_of(kind, s(&a, "protocol")),
-        title: title_from_label(kind, s(&a, "label")),
+        // A Safe top-up of the protection wallet nobody pressed for (Orbit's automatic step).
+        title: if s(x, "initiator") == Some(AUTOMATIC_INITIATOR) {
+            "Protection wallet topped up automatically".to_string()
+        } else {
+            title_from_label(kind, s(&a, "label"))
+        },
         line,
         network: s(&a, "chain").map(str::to_string),
         review_id: None,

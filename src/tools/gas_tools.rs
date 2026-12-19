@@ -463,7 +463,7 @@ impl Service {
     }
 
     #[tool(
-        description = "LOCAL REVIEW. Plan exact Safe-scoped guardian protection without signing, sending, approving, or starting a daemon. Prefer a verified active Safe top-up, with a bounded supported wrapped-native shortfall conversion; otherwise display the bounded operator-native fallback. Preserve operator gas reserve. Reconcile prior exact receipts and policy reviews; unresolved sends block another plan. Name the Safe with safe; expected_safe and expected_chain_id are optional checks."
+        description = "LOCAL REVIEW. Plan exact Safe-scoped guardian protection without signing, sending, approving, or starting a daemon. Prefer a verified active Safe top-up, with a bounded supported wrapped-native shortfall conversion; otherwise display the bounded operator-native fallback. Preserve operator gas reserve. Reconcile prior exact receipts and policy reviews; unresolved sends block another plan. Name the Safe with safe; expected_safe and expected_chain_id are optional checks. Within 24 hours of an automatic Safe top-up (one sent with nobody pressing, the agent's own enable included), Orbit's own safeguard drops already_approved_by and the plan asks the owner."
     )]
     pub(crate) async fn get_protection_plan(
         &self,
@@ -475,7 +475,7 @@ impl Service {
         ))]))
     }
     #[tool(
-        description = "SIGNS AND MAY BROADCAST. Enable protection with the exact plan revision get_protection_plan shows. When that plan names already_approved_by (the owner's executed setup or spending plan covers it), follow its next without asking again (under a spending plan, run_funding_plan pays the guardian first and enable then needs no money); otherwise only after the owner's explicit review of this exact plan revision, Safe, source, guardian, amount, conversion and total fee budget. Retains normal signed permissions and policy approval; bounds every funding step and operator reserve. Exact receipt recovery prevents duplicate funding. Starts monitoring only after guardian funding is verified; only a fresh matching daemon cycle establishes completion. Name the Safe with safe; expected_safe and expected_chain_id are optional checks."
+        description = "SIGNS AND MAY BROADCAST. Enable protection with the exact plan revision get_protection_plan shows. When that plan names already_approved_by (the owner's executed setup or spending plan covers it), follow its next without asking again (under a spending plan, run_funding_plan pays the guardian first and enable then needs no money); otherwise only after the owner's explicit review of this exact plan revision, Safe, source, guardian, amount, conversion and total fee budget. Retains normal signed permissions and policy approval; bounds every funding step and operator reserve. Exact receipt recovery prevents duplicate funding. Starts monitoring only after guardian funding is verified; only a fresh matching daemon cycle establishes completion. Name the Safe with safe; expected_safe and expected_chain_id are optional checks. An enable that tops up from the Safe under already_approved_by counts as automatic: Orbit's own safeguard allows one such top-up per Safe and network in 24 hours and refuses another, sending nothing."
     )]
     pub(crate) async fn enable_guardian_protection(
         &self,

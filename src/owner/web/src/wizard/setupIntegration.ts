@@ -67,6 +67,8 @@ export interface SafeFundingRead {
 }
 /** View model supplied by the planner; revision and exact amounts remain opaque backend facts. */
 export interface GuardianFundingPlan {
+ /** Orbit's own once-a-day safeguard on automatic top-ups holds this one: the sentence shown above the fees card. */
+ held_note?:string;
  scope:SafeScope;revision:string;available:boolean;reason:string;
  lastEnable?:'none'|'pending'|'unknown'|'confirmed'|'watchdog_start_failed'|'refused';
  /** Exact plan revision whose durable enable request the planner reconciled. */
@@ -94,7 +96,8 @@ export interface GuardianFundingPlan {
 }
 export interface SetupProtectionTransport {
  plan:(context:SetupContext)=>Promise<GuardianFundingPlan>;
- enable:(context:SetupContext,plan:GuardianFundingPlan)=>Promise<void>;
+ /** `automatic`: the page's own step, nobody pressed (counted under Orbit's once-a-day safeguard). */
+ enable:(context:SetupContext,plan:GuardianFundingPlan,automatic?:boolean)=>Promise<void>;
  /** Start the watchdog again for a plan whose funding went through but whose watchdog didn’t start
   *  (`watchdog_start_failed`). Same revision; Orbit signs and sends nothing, it only starts the watchdog once. */
  startAgain?:(context:SetupContext,plan:GuardianFundingPlan)=>Promise<void>;

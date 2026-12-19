@@ -27,7 +27,7 @@ it('an unfunded guardian on an added network is one Enable click away',async()=>
  expect(text()).not.toContain('Give it a minute');
  expect(buttons()).toContain('Approve and turn on protection');
  await act(async()=>{await view.root.findAllByType('button').find(b=>b.children.includes('Approve and turn on protection'))!.props.onClick();});
- expect(enable).toHaveBeenCalledWith(context,plan);
+ expect(enable).toHaveBeenCalledWith(context,plan,false);
  expect(recheck).toHaveBeenCalled();
 });
 it('a funded guardian whose watchdog does not watch this network yet is extended with one click',async()=>{
