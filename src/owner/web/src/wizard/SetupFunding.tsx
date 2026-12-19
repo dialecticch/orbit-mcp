@@ -403,10 +403,16 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
  // revision. Anything else keeps the explicit screen.
  const protectionStatus=read?.status.protection?.status;
  const activeSeen=useRef(false);
- // Setup was seen ready on this page for this wallet: from then on a short protection wallet is a fees card, not Finishing.
+ // First setup is over for this wallet when setup was seen ready on this page, or when the first plan this page read
+ // already said a confirmed enable: the owner came back later (Overview, Needs you, a reload), so a short protection
+ // wallet is a fees card at once. Only an enable confirmed while this page is open (setup's own) keeps Finishing while
+ // the status catches up.
  const readySeen=useRef<string|null>(null);
  if(ready)readySeen.current=key;
- const {bySetup,autoActive,sentByUs,planPays,planRunning,planPhase,planStop,holding,checkPlanAgain}=useProtectionAuto({plan,key,protectionStatus,pending,busy,loading,error,enable,recheck,afterSetup:readySeen.current===key});
+ const openedConfirmed=useRef<Record<string,boolean>>({});
+ if(plan&&scope&&guardianPlanMatches(plan,scope)&&!(key in openedConfirmed.current))openedConfirmed.current[key]=plan.lastEnable==='confirmed';
+ const afterSetup=readySeen.current===key||openedConfirmed.current[key]===true;
+ const {bySetup,autoActive,sentByUs,planPays,planRunning,planPhase,planStop,holding,checkPlanAgain}=useProtectionAuto({plan,key,protectionStatus,pending,busy,loading,error,enable,recheck,afterSetup});
  // Waiting for the watchdog's first healthy cycle is the normal running state, not a card of its own.
  // Once protection was turned on, a watchdog that hasn't reported yet is still finishing.
  // Until the next plan lands after a new transaction, the last one on this network still counts.

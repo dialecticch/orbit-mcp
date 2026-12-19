@@ -118,11 +118,13 @@ const shortOfFees={...base,route:'safe_permission',already_approved_by:'setup_pe
 
 // Row c (receipts refused on one RPC): right after setup's own enable confirmed, the protection status still read
 // needs_funding for ~19 s. During first setup that is Finishing, never the fees card, and nothing is sent.
+// Setup's own enable is still pending when this page first reads the plan, and confirms while the page is open.
 it('during first setup, a confirmed enable with a status still reading needs_funding keeps Finishing: no fees card, nothing sent',async()=>{
  const {readSetupStatus}=await import('./useSetupStatus');
  vi.mocked(readSetupStatus).mockImplementation(async()=>({protection:{ready:false,status:'needs_funding',chain:'base'}}) as never);
  const enable=vi.fn(async()=>{});
- await mount({plan:vi.fn(async()=>shortOfFees),enable});
+ let reads=0;
+ await mount({plan:vi.fn(async()=>(reads++===0?{...shortOfFees,lastEnable:'pending'}:shortOfFees)),enable});
  for(let i=0;i<4;i++)await step(PROTECTION_RECHECK_MS);
  expect(text()).toContain('Finishing your setup.');
  expect(text()).not.toContain('Your protection wallet needs fees.');
@@ -179,5 +181,21 @@ it('adding a network: after a confirmed enable, a protection wallet short of fee
  await step(PROTECTION_RECHECK_MS);
  expect(text()).not.toContain('Finishing your setup.');
  expect(text()).toContain('Your protection wallet needs fees.');
+ expect(enable).not.toHaveBeenCalled();
+});
+
+// Frontend's real-fee lane cf5q-r2 on f544384: the owner opens protection later from Overview ("Open protection"), a
+// fresh page load. The first plan read already says confirmed, the wallet is short and the Safe pays through the setup's
+// permission: the fees card at once, never "Finishing your setup." for 10 minutes, and nothing sent by itself.
+it('a fresh page load after setup with a confirmed enable and a short protection wallet shows the fees card at once',async()=>{
+ const {readSetupStatus}=await import('./useSetupStatus');
+ vi.mocked(readSetupStatus).mockImplementation(async()=>({protection:{ready:false,status:'needs_funding',chain:'base'}}) as never);
+ const enable=vi.fn(async()=>{});
+ await mount({plan:vi.fn(async()=>shortOfFees),enable});
+ await step(PROTECTION_RECHECK_MS);
+ expect(text()).not.toContain('Finishing your setup.');
+ expect(text()).toContain('Your protection wallet needs fees.');
+ for(let i=0;i<4;i++)await step(PROTECTION_RECHECK_MS);
+ expect(text()).not.toContain('Finishing your setup.');
  expect(enable).not.toHaveBeenCalled();
 });
