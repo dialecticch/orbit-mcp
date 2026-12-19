@@ -1483,3 +1483,116 @@ async fn a_waiting_for_trigger_answer_is_found_on_the_book() {
     assert!(matches!(step, Step::Placed { .. }), "{step:?}");
     assert_eq!(venue.orders_sent(), 1);
 }
+
+// ── #332 N1: the first read of a pass takes only a row that can be the intent's own stop ─────────
+
+/// The intent's own earlier stop, by the current or the next generation's client id.
+fn own_stop(p: &StopPreview, generation: u32, oid: u64, trigger: &str, size: &str) -> OpenRow {
+    let mut r = row(oid, Some(ProtectiveKind::StopLoss), trigger);
+    r.cloid = Some(crate::hl_exchange::cloid_text(stop_cloid_gen(
+        &intent_for(p).intent_id,
+        generation,
+    )));
+    r.size = size.into();
+    r
+}
+
+fn wrong_side(r: &mut OpenRow) {
+    r.is_buy = true;
+}
+fn not_reduce_only(r: &mut OpenRow) {
+    r.reduce_only = false;
+}
+
+/// Current generation: the intent's own stop of the live size is kept, whatever its trigger (an
+/// earlier replacement can have kept a tighter one).
+#[tokio::test]
+async fn the_first_read_keeps_the_intents_own_stop_of_the_live_size_whatever_its_trigger() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    venue
+        .book
+        .lock()
+        .unwrap()
+        .push(own_stop(&p, 0, 3001, "39.0", "2.5"));
+    let step = run_intent(&venue, &p, &intent_for(&p)).await;
+    assert_eq!(
+        step,
+        Step::Placed {
+            oid: 3001,
+            crossed: false,
+            generation: 0
+        }
+    );
+    assert!(venue.submitted().is_empty());
+}
+
+/// Current generation: a row with the intent's id on the wrong side, or not reduce-only, is not
+/// taken as its stop. Nothing is sent next to it and nothing cancels it: it is the order watch's.
+/// A waiting intent keeps waiting; a guarding one reads its stop as gone, as when it fills.
+#[tokio::test]
+async fn the_first_read_leaves_a_row_with_our_current_id_that_cannot_be_ours_to_the_watch() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    for change in [wrong_side as fn(&mut OpenRow), not_reduce_only] {
+        let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+        let mut r = own_stop(&p, 0, 3002, "38.0", "2.5");
+        change(&mut r);
+        venue.book.lock().unwrap().push(r);
+        let step = run_intent(&venue, &p, &intent_for(&p)).await;
+        assert_eq!(step, Step::Waiting(STOP_ID_IN_USE));
+        assert!(venue.submitted().is_empty(), "no send, no cancel");
+        let mut guarding = intent_for(&p);
+        guarding.state = "guarding".into();
+        guarding.stop_oid = Some(3002);
+        assert_eq!(run_intent(&venue, &p, &guarding).await, Step::Dropped);
+        assert!(venue.submitted().is_empty(), "still no send, no cancel");
+    }
+}
+
+/// Next generation: the intent's own replacement is kept, and the stop of the old size it
+/// replaces is cancelled.
+#[tokio::test]
+async fn the_first_read_keeps_the_intents_own_replacement_and_retires_the_old_stop() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    venue.book.lock().unwrap().extend([
+        own_stop(&p, 0, 3003, "38.0", "1.0"),
+        own_stop(&p, 1, 3004, "38.0", "2.5"),
+    ]);
+    let step = run_intent(&venue, &p, &intent_for(&p)).await;
+    assert_eq!(
+        step,
+        Step::Placed {
+            oid: 3004,
+            crossed: false,
+            generation: 1
+        }
+    );
+    let sent = venue.submitted();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["action"]["type"], "cancel");
+    assert_eq!(sent[0]["action"]["cancels"][0]["o"], 3003);
+}
+
+/// Next generation: a row with the next generation's id on the wrong side, or not reduce-only,
+/// is not taken as the replacement and nothing cancels it. The pass places the intent's stop
+/// under its current id, as when there is no replacement.
+#[tokio::test]
+async fn the_first_read_leaves_a_row_with_our_next_id_that_cannot_be_ours_to_the_watch() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    for change in [wrong_side as fn(&mut OpenRow), not_reduce_only] {
+        let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+        let mut r = own_stop(&p, 1, 3005, "38.0", "2.5");
+        change(&mut r);
+        venue.book.lock().unwrap().push(r);
+        let step = run_intent(&venue, &p, &intent_for(&p)).await;
+        assert!(
+            matches!(step, Step::Placed { generation: 0, .. }),
+            "{step:?}"
+        );
+        let sent = venue.submitted();
+        assert_eq!(sent.len(), 1, "one stop, no cancel");
+        assert_eq!(sent[0]["action"]["type"], "order");
+        assert!(venue.book.lock().unwrap().iter().any(|r| r.oid == 3005));
+    }
+}

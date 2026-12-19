@@ -1028,9 +1028,14 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
         )
         .await;
     }
-    if let Some(row) = ours(&book, next) {
+    // Only a row that can be this intent's own stop is taken as one: its client id, on this coin,
+    // on the closing side, a reduce-only stop-loss trigger. Any other row with the id is left to
+    // the order watch. The trigger isn't compared here: a stop resized or re-triggered earlier is
+    // still this intent's own.
+    let close_is_buy = !preview.entry_is_buy;
+    if let Some(row) = ours_own(&book, next, &preview.coin, close_is_buy) {
         let oid = row.oid;
-        if let Some(old) = ours(&book, current) {
+        if let Some(old) = ours_own(&book, current, &preview.coin, close_is_buy) {
             let _ = cancel_rows(
                 venue,
                 auth,
@@ -1048,42 +1053,43 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
             generation: generation.saturating_add(1),
         };
     }
-    let (cloid, place_generation, replaces) = match ours(&book, current) {
-        Some(row) => {
-            // A stop of the live size stays; any other size is replaced by one of the live
-            // size (larger after a later fill, smaller after a partial close).
-            let (signed, _) = match venue.position_with_entry(&preview.coin).await {
-                Ok(Some(p)) => p,
-                Ok(None) => return no_position(intent, now),
-                Err(_) => return Step::Waiting("busy"),
-            };
-            let Ok(position) =
-                PositionToGuard::from_signed_size(preview.asset, &signed, preview.sz_decimals)
-            else {
-                return Step::Waiting("position_unreadable");
-            };
-            if position.is_long() != preview.entry_is_buy {
-                return Step::Stale("position_turned");
-            }
-            let same = WireDecimal::parse(&row.size).map(|s| s.value_cmp(position.size()))
-                == Ok(std::cmp::Ordering::Equal);
-            if same {
-                return Step::Placed {
-                    oid: row.oid,
-                    crossed: false,
-                    generation,
+    let (cloid, place_generation, replaces) =
+        match ours_own(&book, current, &preview.coin, close_is_buy) {
+            Some(row) => {
+                // A stop of the live size stays; any other size is replaced by one of the live
+                // size (larger after a later fill, smaller after a partial close).
+                let (signed, _) = match venue.position_with_entry(&preview.coin).await {
+                    Ok(Some(p)) => p,
+                    Ok(None) => return no_position(intent, now),
+                    Err(_) => return Step::Waiting("busy"),
                 };
+                let Ok(position) =
+                    PositionToGuard::from_signed_size(preview.asset, &signed, preview.sz_decimals)
+                else {
+                    return Step::Waiting("position_unreadable");
+                };
+                if position.is_long() != preview.entry_is_buy {
+                    return Step::Stale("position_turned");
+                }
+                let same = WireDecimal::parse(&row.size).map(|s| s.value_cmp(position.size()))
+                    == Ok(std::cmp::Ordering::Equal);
+                if same {
+                    return Step::Placed {
+                        oid: row.oid,
+                        crossed: false,
+                        generation,
+                    };
+                }
+                (
+                    next,
+                    generation.saturating_add(1),
+                    Some((row.oid, row.trigger_px.clone())),
+                )
             }
-            (
-                next,
-                generation.saturating_add(1),
-                Some((row.oid, row.trigger_px.clone())),
-            )
-        }
-        // A stop placed earlier and gone from the book filled or was cancelled: nothing to add.
-        None if intent.state == "guarding" => return Step::Dropped,
-        None => (current, generation, None),
-    };
+            // A stop placed earlier and gone from the book filled or was cancelled: nothing to add.
+            None if intent.state == "guarding" => return Step::Dropped,
+            None => (current, generation, None),
+        };
     // Local gates: the owner's stop switch and the check for orders Orbit didn't send hold it;
     // the pause doesn't (it is a close).
     if let Err(r) = (auth.gates)() {
@@ -1234,7 +1240,8 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
             generation: place_generation,
         };
     }
-    if ours(&book, cloid).is_some() {
+    let id = cloid_text(cloid);
+    if book.iter().any(|r| r.cloid.as_deref() == Some(id.as_str())) {
         return Step::Waiting(STOP_ID_IN_USE);
     }
     let refused = match venue.submit(&signed_action.body).await {
@@ -1272,6 +1279,25 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
     // A stop that triggered at once may already be gone from the book; the next pass reads the
     // position and the book again before doing anything.
     Step::Unconfirmed
+}
+
+/// A row that can be this intent's earlier stop: the client id, the coin, the closing side, a
+/// reduce-only stop-loss trigger. Size and trigger are judged by the caller.
+fn ours_own<'a>(
+    book: &'a [OpenRow],
+    cloid: u128,
+    coin: &str,
+    close_is_buy: bool,
+) -> Option<&'a OpenRow> {
+    let id = cloid_text(cloid);
+    book.iter().find(|r| {
+        r.cloid.as_deref() == Some(id.as_str())
+            && r.coin == coin
+            && r.reduce_only
+            && r.is_trigger
+            && r.kind == Some(ProtectiveKind::StopLoss)
+            && r.is_buy == close_is_buy
+    })
 }
 
 /// What this pass sends, to tell its own stop from any other row with the same client id.
