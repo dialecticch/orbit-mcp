@@ -225,7 +225,7 @@ function ControlledConsole({route,navigate,safes,scopes,safesError=null,onboardi
  /** Settings rows: today's panel for an item, for the wallet of that row (the one chosen above, or another one). */
  const settingsPanelFor=(it:SettingsItem,sc?:SafeScope):ReactNode=>{
   if(sc&&!(scope&&sameScope(sc,scope))){
-   if(it==='watchdog')return adapters.watchdog?.(sc,id=>navigate(mandateReviewRoute(sc,id,'watchdog')))??null;
+   if(it==='watchdog')return <>{adapters.watchdog?.(sc,id=>navigate(mandateReviewRoute(sc,id,'watchdog')))??null}<ProtectionTopUpLimit scope={sc} onRules={()=>navigate({page:'rules',scope:sc})}/></>;
    if(it==='kit-configuration')return <KitConfigurationPanel safe={sc.safe}/>;
   }
   return <div key={`${scopeKey}:${it}`}>{itemPanel(it)}</div>;

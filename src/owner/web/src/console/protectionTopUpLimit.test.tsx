@@ -2,7 +2,7 @@
 // where it is changed and signed. One read (get_gas_top_up, as Rules); nothing is sent.
 import {act,create,type ReactTestRenderer} from 'react-test-renderer';
 import {afterEach,expect,it,vi} from 'vitest';
-vi.mock('../api',async orig=>({...(await orig<typeof import('../api')>()),consoleCall:vi.fn()}));
+vi.mock('../api',async orig=>({...(await orig<typeof import('../api')>()),consoleCall:vi.fn(),getWatchdogSettings:vi.fn(()=>new Promise(()=>{}))}));
 import {consoleCall} from '../api';
 import {ProtectionTopUpLimit} from './ProtectionTopUpLimit';
 
@@ -34,4 +34,21 @@ it('says Unavailable when the read fails, and still links to Rules',async()=>{
  await act(async()=>{await Promise.resolve();});
  expect(text()).toContain('Unavailable');
  expect(view!.root.findAllByType('button').map(b=>b.children.join(''))).toEqual(['Change in Rules']);
+});
+
+it('shows in Settings → Protection both for the selected wallet and in the All chains view',async()=>{
+ vi.stubGlobal('location',{pathname:'/owner',search:'',hash:'',origin:'http://localhost'});vi.stubGlobal('sessionStorage',{getItem:()=>null,setItem:()=>{},removeItem:()=>{}});
+ vi.mocked(consoleCall).mockImplementation(()=>new Promise(()=>{}));
+ const {Console}=await import('./Console');
+ const safe={name:scope.safe,chain:scope.chain,safe:scope.address,module:'0x'+'3'.repeat(40),default_context:true};
+ const slot=()=> <p>Bound watchdog</p>;
+ const base={navigate:vi.fn(),safes:[safe],scopes:[scope],onAddChain:vi.fn(),onSetup:vi.fn(),onApprovals:vi.fn(),pendingApprovals:<p/>,adapters:{watchdog:slot}};
+ for(const route of [{page:'settings',group:'protection',item:'watchdog',scope},{page:'settings',group:'protection',item:'watchdog'}]){
+  await act(async()=>{view=create(<Console {...(base as unknown as Parameters<typeof Console>[0])} route={route as never}/>);});
+  const t=text();
+  expect(t).toContain('Bound watchdog');
+  expect(t).toContain('Change in Rules');
+  await act(async()=>view!.unmount());view=undefined;
+ }
+ vi.unstubAllGlobals();
 });
