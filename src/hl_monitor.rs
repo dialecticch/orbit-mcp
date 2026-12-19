@@ -411,6 +411,36 @@ pub struct ModuleSend {
     pub at_ms: u64,
 }
 
+/// Whether Orbit placed an open order, from what Orbit already recorded for this Safe (its
+/// stop-loss/take-profit registry and the order check's own record); no read. `"no"` for an order
+/// the check found not Orbit's (an open alert or notice, or one the owner answered "I placed
+/// these" for); `"yes"` for one of Orbit's stop-loss/take-profit orders or an order one of Orbit's
+/// sends placed; `"cant_tell"` otherwise (not judged yet, no order id, no record).
+pub fn placed_by(
+    protective: Option<&BTreeSet<u64>>,
+    watch: Option<&Watch>,
+    oid: Option<u64>,
+) -> &'static str {
+    let Some(oid) = oid else {
+        return "cant_tell";
+    };
+    if let Some(w) = watch
+        && w.foreign
+            .iter()
+            .chain(&w.noticed)
+            .chain(&w.answered)
+            .any(|f| f.oid == Some(oid))
+    {
+        return "no";
+    }
+    if protective.is_some_and(|p| p.contains(&oid))
+        || watch.is_some_and(|w| w.claimed.contains_key(&oid))
+    {
+        return "yes";
+    }
+    "cant_tell"
+}
+
 /// The Core orders in these ledger rows (only sends that succeeded on chain reach Hyperliquid).
 pub fn module_sends(rows: &[crate::indexer::store::ExecutionRow]) -> Vec<ModuleSend> {
     rows.iter()

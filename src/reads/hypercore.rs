@@ -727,6 +727,64 @@ pub fn stop_state(
     }
 }
 
+/// One entry per open Hyperliquid order, from the orders already read (no new read). An attached
+/// stop-loss/take-profit is its own entry with `parent_oid`. `placed` answers "did Orbit place it"
+/// for a Safe and an order id ([`crate::hl_monitor::placed_by`]). A row Orbit couldn't read is
+/// listed as such, never dropped.
+pub fn open_orders_list(
+    scopes: &[ManagedCore],
+    placed: &dyn Fn(Address, Option<u64>) -> &'static str,
+) -> Vec<Value> {
+    fn push(
+        out: &mut Vec<Value>,
+        safe: &str,
+        address: Address,
+        row: &super::hypercore_account::OpenOrder,
+        parent: Option<u64>,
+        placed: &dyn Fn(Address, Option<u64>) -> &'static str,
+    ) {
+        let Some(o) = &row.order else {
+            out.push(json!({"safe": safe, "readable": false, "words": row.words, "placed_by_orbit": "cant_tell"}));
+            return;
+        };
+        let trigger = match (o.is_trigger, o.trigger_kind) {
+            (false, _) => Value::Null,
+            (true, Some(TriggerKind::StopLoss)) => json!("stop_loss"),
+            (true, Some(TriggerKind::TakeProfit)) => json!("take_profit"),
+            (true, None) => json!("other_trigger"),
+        };
+        let mut v = json!({
+            "safe": safe,
+            "readable": true,
+            "coin": o.coin,
+            "side": o.side,
+            "size": o.size,
+            "limit_price": o.limit_price,
+            "trigger": trigger,
+            "trigger_price": o.trigger_price,
+            "reduce_only": o.reduce_only,
+            "oid": o.oid,
+            "placed_by_orbit": placed(address, o.oid),
+        });
+        if let Some(p) = parent {
+            v["parent_oid"] = json!(p);
+        }
+        out.push(v);
+        for child in &o.children {
+            push(out, safe, address, child, o.oid, placed);
+        }
+    }
+    let mut out = vec![];
+    for scope in scopes {
+        for account in &scope.accounts {
+            for row in &account.open_orders.rows {
+                push(&mut out, &scope.safe, scope.safe_address, row, None, placed);
+            }
+        }
+    }
+    out
+}
+
 /// One entry per open perp: its stop state, machine-readable, with the plain label. A perp on a
 /// HIP-3 venue is "can't tell": its orders rest on its own dex, which this read doesn't cover.
 pub fn perp_stops(scopes: &[ManagedCore]) -> Vec<Value> {
@@ -2906,6 +2964,74 @@ mod spec1_tests {
         assert_eq!(stops.len(), 1, "{stops:?}");
         assert_eq!(stops[0]["coin"], "ETH");
         stops[0]["stop"].clone()
+    }
+
+    #[test]
+    fn open_orders_are_listed_one_by_one_with_who_placed_them() {
+        let now = 1_000_000_000;
+        let limit = json!({"coin": "ETH", "side": "A", "limitPx": "3500", "sz": "0.5", "oid": 7,
+            "isTrigger": false, "reduceOnly": false, "orderType": "Limit", "children": []});
+        let account = with_orders(
+            now,
+            json!([
+                limit,
+                eth_stop(8, "1.5", false),
+                json!({"coin": "ETH", "side": "B", "limitPx": "3200", "sz": "0.1", "oid": 9, "isTrigger": false, "reduceOnly": false, "orderType": "Limit", "children": []})
+            ]),
+        );
+        let placed = |_: Address, oid: Option<u64>| match oid {
+            Some(7) | Some(8) => "yes",
+            Some(9) => "no",
+            _ => "cant_tell",
+        };
+        let list = open_orders_list(&[scope(vec![account], vec![])], &placed);
+        assert_eq!(list.len(), 3, "{list:?}");
+        assert_eq!(list[0]["coin"], "ETH");
+        assert_eq!(list[0]["side"], "sell");
+        assert_eq!(list[0]["size"], "0.5");
+        assert_eq!(list[0]["limit_price"], "3500");
+        assert_eq!(list[0]["trigger"], Value::Null);
+        assert_eq!(list[0]["reduce_only"], false);
+        assert_eq!(list[0]["oid"], 7);
+        assert_eq!(list[0]["placed_by_orbit"], "yes");
+        assert_eq!(list[1]["trigger"], "stop_loss");
+        assert_eq!(list[1]["reduce_only"], true);
+        assert_eq!(list[1]["placed_by_orbit"], "yes");
+        assert_eq!(list[2]["placed_by_orbit"], "no");
+        // Orders that couldn't be read: nothing invented.
+        let mut unread = good(now);
+        unread.open_orders = super::super::hypercore_account::open_orders_surface(
+            &unread.account,
+            None,
+            now,
+            60_000,
+            None,
+        );
+        assert!(open_orders_list(&[scope(vec![unread], vec![])], &placed).is_empty());
+    }
+
+    #[test]
+    fn who_placed_an_order_comes_from_orbits_own_records() {
+        use crate::hl_monitor::{Watch, placed_by};
+        let registry: std::collections::BTreeSet<u64> = [8].into();
+        let mut w = Watch::default();
+        w.claimed.insert(7, Default::default());
+        w.foreign.push(crate::hl_monitor::Foreign {
+            kind: "open_order".into(),
+            coin: "ETH".into(),
+            oid: Some(9),
+            tid: None,
+            side: None,
+            size: None,
+            price: None,
+            time_ms: 0,
+        });
+        assert_eq!(placed_by(Some(&registry), Some(&w), Some(8)), "yes");
+        assert_eq!(placed_by(Some(&registry), Some(&w), Some(7)), "yes");
+        assert_eq!(placed_by(Some(&registry), Some(&w), Some(9)), "no");
+        assert_eq!(placed_by(Some(&registry), Some(&w), Some(10)), "cant_tell");
+        assert_eq!(placed_by(None, None, Some(8)), "cant_tell");
+        assert_eq!(placed_by(Some(&registry), Some(&w), None), "cant_tell");
     }
 
     #[test]
