@@ -27,16 +27,16 @@ const ITEM_AREAS:Record<SettingsItem,SettingsArea>={
  'catalog':'rules','package-access':'rules','mandate':'rules','gas-top-ups':'rules','token-transfers':'rules','perp-markets':'rules',
  'pending-changes':'rules','mandate-proposals':'rules',
  'subscription':'billing',
- 'watchdog':'settings','on-chain-limits':'settings','owners-networks':'settings','add-network':'settings','endpoints':'settings',
+ 'watchdog':'settings','on-chain-limits':'settings','owners-networks':'settings','add-network':'settings','endpoints':'settings','hyperliquid':'settings',
  'recovery':'settings','feeds-swappers':'settings','api-key':'settings','kit-configuration':'settings','orbit-version':'settings',
 };
 export function areaOfItem(item:SettingsItem):SettingsArea {return ITEM_AREAS[item];}
 /** Perp markets are Hyperliquid's, on HyperEVM. Whether any added network has them. */
 export function networksHavePerps(scopes:readonly {chainId:number}[]):boolean {return scopes.some(s=>s.chainId===999);}
 /** The Settings groups an area shows, each with only that area's items; empty groups are dropped.
- * `perps: false` (no added network has perps) leaves out Perp markets. */
+ * `perps: false` (no added network has perps) leaves out Perp markets and Hyperliquid. */
 export function groupsForArea(area:SettingsArea,options:{perps?:boolean}={}):readonly {id:SettingsGroup;label:string;sub:string;items:readonly {id:SettingsItem;label:string}[]}[] {
- const shown=(id:SettingsItem)=>ITEM_AREAS[id]===area&&!(options.perps===false&&id==='perp-markets');
+ const shown=(id:SettingsItem)=>ITEM_AREAS[id]===area&&!(options.perps===false&&(id==='perp-markets'||id==='hyperliquid'));
  return SETTINGS_GROUPS.map(g=>({...g,items:g.items.filter(i=>shown(i.id))})).filter(g=>g.items.length>0);
 }
 /** The first item an area opens on when a group is chosen without an item. */

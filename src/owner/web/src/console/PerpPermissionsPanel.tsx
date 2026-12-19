@@ -3,7 +3,6 @@ import { useEffect, useState } from "react";
 import { consoleCall } from "../api";
 import { NativePerpMarkets } from "./NativePerpMarkets";
 import { OwnerPermissionUpdate } from "./OwnerPermissionUpdate";
-import { HyperliquidSigner } from "./HyperliquidSigner";
 import { HyperliquidTransfers } from "./HyperliquidTransfers";
 import { HyperliquidAccountSettings } from "./HyperliquidAccountSettings";
 import { CoreHypeTopUp } from "./CoreHypeTopUp";
@@ -45,7 +44,7 @@ export function PerpActionRows({ status }: { status: PerpStatus | null }) {
   })}<details className="permission-details"><summary>Enabled actions</summary>{status.active.actions.map(a => <div className="permission-row" key={a.name}><span>{a.action.replace(/_/g, " ")}</span><span>{a.label}</span></div>)}{!status.active.actions.length && <p>No enabled actions.</p>}</details></div>;
 
 }
-export function PerpPermissionsPanel({ safe, onPackages, safeAddress, chainId, chainLabel, onPositions }: { safe: string; onPackages: () => void; safeAddress?: string; chainId?: number; chainLabel?: string; onPositions?: () => void }) {
+export function PerpPermissionsPanel({ safe, onPackages, safeAddress, chainId, onPositions, onSigner }: { safe: string; onPackages: () => void; safeAddress?: string; chainId?: number; chainLabel?: string; onPositions?: () => void; /** Assumes Q2: the signer's controls live only in Settings → Hyperliquid. */ onSigner?: () => void }) {
   const [status, setStatus] = useState<PerpStatus | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
   const [review, setReview] = useState(false);
@@ -60,9 +59,9 @@ export function PerpPermissionsPanel({ safe, onPackages, safeAddress, chainId, c
   if (editing && status?.market_binding_supported && status.active.markets) return <section className="manage-permission-panel"><NativePerpMarkets key={`${safe}:${status.active.root}`} safe={safe} active={status.active.markets} baselineRoot={status.active.root!} initializeCash={status.active.actions.length === 0} stepChoice={status.signer_step} enabled={status.can_review} onActivated={refresh}/>{!status.can_review && <button className="wz-ghost" onClick={() => setEditing(false)}>Back</button>}</section>;
   if (topUp && safeAddress && chainId === 999) return <section className="manage-permission-panel" data-console-panel="hl-top-up-view"><CoreHypeTopUp safe={safe} safeAddress={safeAddress} chainId={chainId}/><button type="button" className="wz-ghost" onClick={() => setTopUp(false)}>Back to Perp markets</button></section>;
   return <section className="manage-permission-panel"><h2>Hyperliquid Perps</h2>
-    {safeAddress && chainId === 999 && <HyperliquidSigner safe={safe} safeAddress={safeAddress} chainId={chainId} chainLabel={chainLabel}/>}
+    {safeAddress && chainId === 999 && onSigner && <p><button type="button" className="v-link" data-console-panel="hl-signer-link" onClick={onSigner}>Who signs leverage and margin</button></p>}
     {safeAddress && chainId === 999 && <HyperliquidTransfers safe={safe} safeAddress={safeAddress} chainId={chainId} onTopUp={() => setTopUp(true)}/>}
-    {safeAddress && chainId === 999 && <HyperliquidAccountSettings safe={safe} safeAddress={safeAddress} chainId={chainId} onOpenPositions={onPositions} onRegisterSigner={() => { const el = document.querySelector('[data-console-panel="hl-signer"]'); if (el && "scrollIntoView" in el) (el as HTMLElement).scrollIntoView({ behavior: "smooth", block: "start" }); el?.querySelector<HTMLButtonElement>("button.wz-primary")?.click(); }}/>}
+    {safeAddress && chainId === 999 && <HyperliquidAccountSettings safe={safe} safeAddress={safeAddress} chainId={chainId} onOpenPositions={onPositions} onRegisterSigner={onSigner}/>}
     <p className="permission-caption">Markets your agent may trade.</p><p className="small muted">USDC margin</p>
     {status?.package_installed === false && <><p>Install a package to begin.</p><button onClick={onPackages}>Find perps package</button></>}
     <PerpActionRows status={status} />

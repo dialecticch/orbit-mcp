@@ -2,15 +2,15 @@ import { describe, expect, it } from "vitest";
 import { parseOwnerNavigation, legacySettingsTarget, settingsGroupOf, SETTINGS_GROUPS, initialOwnerSection } from "../ownerNavigation";
 
 const parse = (qs: string) => parseOwnerNavigation(qs);
-const ITEMS = ["catalog","subscription","package-access","mandate","gas-top-ups","token-transfers","perp-markets","watchdog","on-chain-limits","pending-changes","mandate-proposals","owners-networks","add-network","endpoints","recovery","feeds-swappers","api-key","kit-configuration","orbit-version"];
+const ITEMS = ["catalog","subscription","package-access","mandate","gas-top-ups","token-transfers","perp-markets","watchdog","on-chain-limits","pending-changes","mandate-proposals","owners-networks","add-network","endpoints","hyperliquid","recovery","feeds-swappers","api-key","kit-configuration","orbit-version"];
 
 describe("X2 acceptance: legacy routes redirect, nothing dead, every section reachable", () => {
   // The Safe group includes Orbit configuration and Orbit version: a state Orbit can detect it must be able to
   // repair from the product, and choosing a version or going back is the owner's step.
-  it("all 19 Settings items live in exactly one group (reachability) and 5 groups", () => {
+  it("all 20 Settings items live in exactly one group (reachability) and 5 groups", () => {
     const all = SETTINGS_GROUPS.flatMap(g => g.items.map(i => i.id));
     expect(new Set(all)).toEqual(new Set(ITEMS));
-    expect(all.length).toBe(19);
+    expect(all.length).toBe(20);
     expect(SETTINGS_GROUPS.length).toBe(5);
     for (const it of ITEMS) expect(() => settingsGroupOf(it as never)).not.toThrow();
   });

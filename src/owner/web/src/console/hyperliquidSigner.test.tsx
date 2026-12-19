@@ -103,12 +103,14 @@ describe('Spec 2 section states',()=>{
   await click(r,'Back');
   expect(flat(r)).toContain('hl-signer-pick');
  });
- it('sits above the markets list in the Perp markets panel only for a HyperEVM Safe',()=>{
+ // Assumes Q2: the signer's controls live only in Settings → Hyperliquid; the Perp markets panel links there.
+ it('is not in the Perp markets panel; a HyperEVM Safe gets one link to its home above the markets list',()=>{
   call.mockResolvedValue(new Promise(()=>{}));
-  const on=renderToStaticMarkup(<PerpPermissionsPanel safe="hyper" safeAddress={safe} chainId={999} chainLabel="HyperEVM" onPackages={()=>{}}/>);
-  expect(on.indexOf('Hyperliquid signer')).toBeGreaterThan(-1);expect(on.indexOf('Hyperliquid signer')).toBeLessThan(on.indexOf('Markets your agent may trade.'));
-  const off=renderToStaticMarkup(<PerpPermissionsPanel safe="base" safeAddress={safe} chainId={8453} onPackages={()=>{}}/>);
-  expect(off).not.toContain('Hyperliquid signer');
+  const on=renderToStaticMarkup(<PerpPermissionsPanel safe="hyper" safeAddress={safe} chainId={999} chainLabel="HyperEVM" onPackages={()=>{}} onSigner={()=>{}}/>);
+  expect(on).not.toContain('Hyperliquid signer');
+  expect(on.indexOf('Who signs leverage and margin')).toBeGreaterThan(-1);expect(on.indexOf('Who signs leverage and margin')).toBeLessThan(on.indexOf('Markets your agent may trade.'));
+  const off=renderToStaticMarkup(<PerpPermissionsPanel safe="base" safeAddress={safe} chainId={8453} onPackages={()=>{}} onSigner={()=>{}}/>);
+  expect(off).not.toContain('Hyperliquid signer');expect(off).not.toContain('Who signs leverage and margin');
  });
 });
 

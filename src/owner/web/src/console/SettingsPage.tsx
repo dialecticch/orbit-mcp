@@ -65,6 +65,8 @@ function rowOf(item:SettingsItem|undefined,scope:SafeScope|undefined,first:SafeS
  switch(item){
   case 'owners-networks':return at?`w:${at}`:null;
   case 'watchdog':return at?`p:${at}`:null;
+  // Assumes Q2: Settings → Hyperliquid is the signer's only home.
+  case 'hyperliquid':return 'hl-signer';
   case 'recovery':return 'recovery';
   case 'api-key':return 'safekey';
   case 'orbit-version':return 'ver';

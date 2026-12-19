@@ -20,14 +20,14 @@ export type BillingView = 'plans';
 export type RulesTab = 'onchain';
 export type SettingsGroup = 'packages' | 'permissions' | 'protection' | 'approvals' | 'safe';
 export type SettingsItem = 'catalog' | 'subscription' | 'package-access' | 'mandate' | 'gas-top-ups' | 'token-transfers' | 'perp-markets'
-  | 'watchdog' | 'on-chain-limits' | 'pending-changes' | 'mandate-proposals' | 'owners-networks' | 'add-network' | 'endpoints' | 'recovery' | 'feeds-swappers' | 'api-key' | 'kit-configuration' | 'orbit-version';
+  | 'watchdog' | 'on-chain-limits' | 'pending-changes' | 'mandate-proposals' | 'owners-networks' | 'add-network' | 'endpoints' | 'hyperliquid' | 'recovery' | 'feeds-swappers' | 'api-key' | 'kit-configuration' | 'orbit-version';
 /** The five Settings groups in page order, with their items in order; the first item of a group is its default. */
 export const SETTINGS_GROUPS: readonly { id: SettingsGroup; label: string; sub: string; items: readonly { id: SettingsItem; label: string }[] }[] = [
   { id: 'packages', label: 'Packages', sub: 'What your agent can run', items: [{ id: 'catalog', label: 'Catalog and installed' }, { id: 'subscription', label: 'Subscription' }, { id: 'package-access', label: 'Package access' }] },
   { id: 'permissions', label: 'Permissions', sub: 'Limits you have signed', items: [{ id: 'mandate', label: 'Agent mandate' }, { id: 'gas-top-ups', label: 'Fee top-ups' }, { id: 'token-transfers', label: 'Token transfers' }, { id: 'perp-markets', label: 'Perp markets' }] },
   { id: 'protection', label: 'Protection', sub: 'Watching the wallet for you', items: [{ id: 'watchdog', label: 'Watchdog' }, { id: 'on-chain-limits', label: 'On-chain safety limits' }] },
   { id: 'approvals', label: 'Approvals', sub: 'Waiting for you', items: [{ id: 'pending-changes', label: 'Pending changes' }, { id: 'mandate-proposals', label: 'Mandate proposals' }] },
-  { id: 'safe', label: 'Wallet', sub: 'Approval keys, networks, Safe API key', items: [{ id: 'owners-networks', label: 'Approval keys and networks' }, { id: 'add-network', label: 'Add a network' }, { id: 'endpoints', label: 'Connection endpoints' }, { id: 'recovery', label: 'Recovery backup' }, { id: 'feeds-swappers', label: 'Price feeds and swappers' }, { id: 'api-key', label: 'Safe API key' }, { id: 'kit-configuration', label: 'Orbit configuration' }, { id: 'orbit-version', label: 'Orbit version' }] },
+  { id: 'safe', label: 'Wallet', sub: 'Approval keys, networks, Safe API key', items: [{ id: 'owners-networks', label: 'Approval keys and networks' }, { id: 'add-network', label: 'Add a network' }, { id: 'endpoints', label: 'Connection endpoints' }, { id: 'hyperliquid', label: 'Hyperliquid' }, { id: 'recovery', label: 'Recovery backup' }, { id: 'feeds-swappers', label: 'Price feeds and swappers' }, { id: 'api-key', label: 'Safe API key' }, { id: 'kit-configuration', label: 'Orbit configuration' }, { id: 'orbit-version', label: 'Orbit version' }] },
 ];
 export function settingsGroupOf(item: SettingsItem): SettingsGroup { return SETTINGS_GROUPS.find(g => g.items.some(i => i.id === item))!.id; }
 export function defaultSettingsItem(group: SettingsGroup): SettingsItem { return SETTINGS_GROUPS.find(g => g.id === group)!.items[0].id; }

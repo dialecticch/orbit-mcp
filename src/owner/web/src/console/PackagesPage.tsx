@@ -337,7 +337,7 @@ export function PackagesPage({route,scopes,navigate,stage}:{route:OwnerRoute;sco
    missing={!views?(failed?'failed':'loading'):view?undefined:'unknown'} onRetry={()=>setTick(t=>t+1)}
    onBack={()=>navigate(at({}))} onAdd={targets=>view&&void change(view,targets)} onUpdate={targets=>view&&void change(view,targets,true)}
    onRemove={stage&&view?.installedOn.length?()=>void remove(view):undefined}
-   onNeedsPlan={goPlan} onReview={onReview} onPortfolio={()=>navigate({page:'portfolio',...(scope?{scope}:{})})} onHyperliquid={at=>navigate(settingsRoute('perp-markets',at))}
+   onNeedsPlan={goPlan} onReview={onReview} onPortfolio={()=>navigate({page:'portfolio',...(scope?{scope}:{})})} onHyperliquid={at=>navigate(settingsRoute('hyperliquid',at))}
    onLimits={()=>navigate(settingsRoute('on-chain-limits',scope??view?.installedOn[0]??payer))}/>;
  }
  return <PackagesView views={views} failed={failed} onRetry={()=>setTick(t=>t+1)} tab={tab} onTab={setTab} rank={rank} details={details}
