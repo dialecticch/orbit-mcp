@@ -158,11 +158,26 @@ pub(crate) struct Intent {
     /// least [`NO_POSITION_RECHECK_MS`] later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crossed_seen_ms: Option<u64>,
+    /// When a send was last left unconfirmed (no answer, or not read back). Until
+    /// [`UNCONFIRMED_SETTLE_MS`] after it, a pass that doesn't find the stop on the book signs
+    /// nothing new: the first send can still land, and a second one with the same id would be a
+    /// twin. Cleared once a stop is on the book.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconfirmed_ms: Option<u64>,
 }
 
 /// How long after a first "no position" read a second one must also find none before the stop is
 /// ended as not placed: a position read that lags the fill must not leave the position unguarded.
 pub(crate) const NO_POSITION_RECHECK_MS: u64 = 3_000;
+
+/// How long after an unconfirmed send a pass waits before it signs a new stop: longer than the
+/// exchange call's own 8 s timeout, so a send that was still on its way has landed or failed.
+pub(crate) const UNCONFIRMED_SETTLE_MS: u64 = 10_000;
+/// Waiting for an unconfirmed send to show on the book before anything new is signed.
+pub(crate) const UNCONFIRMED_RECHECK: &str = "unconfirmed_recheck";
+/// A row with this stop's client order id is on the book but is not the stop Orbit would send:
+/// nothing is sent and the row is left to the order watch.
+pub(crate) const STOP_ID_IN_USE: &str = "stop_id_in_use";
 
 /// A read found no position: the stop ends only on a second such read at least
 /// [`NO_POSITION_RECHECK_MS`] after the first; until then it waits.
@@ -297,6 +312,7 @@ pub(crate) fn confirm(
         arrive_by_ms: None,
         no_position_seen_ms: None,
         crossed_seen_ms: None,
+        unconfirmed_ms: None,
     };
     save_intent(state, &intent)?;
     let _ = std::fs::remove_file(pending);
@@ -397,6 +413,7 @@ pub(crate) fn intents(state: &Path, safe: Address) -> Vec<Intent> {
                     arrive_by_ms: None,
                     no_position_seen_ms: None,
                     crossed_seen_ms: None,
+                    unconfirmed_ms: None,
                 })
         })
         .collect();
@@ -1162,6 +1179,21 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
         Ok(o) => o.with_cloid(cloid),
         Err(_) => return Step::Refused("no_usable_price"),
     };
+    // After a send that was left unconfirmed, nothing new is signed until it had time to land:
+    // this pass's book read didn't find it, and the read right before a send must not find it
+    // either, at least UNCONFIRMED_SETTLE_MS after that send.
+    if intent
+        .unconfirmed_ms
+        .is_some_and(|at| now.saturating_sub(at) < UNCONFIRMED_SETTLE_MS)
+    {
+        return Step::Waiting(UNCONFIRMED_RECHECK);
+    }
+    let sent = SentStop {
+        coin: preview.coin.clone(),
+        is_buy: order.is_buy(),
+        size: order.size().clone(),
+        trigger: order.trigger_price().clone(),
+    };
     let action = ProtectiveAction::Place {
         orders: vec![order],
         grouping,
@@ -1186,34 +1218,46 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
         Ok(Some(m)) if m.asset == preview.asset => !loss_side(&trigger, &m.mark, long),
         _ => false,
     };
-    match venue.submit(&signed_action.body).await {
-        Ok(o) if o.status == "ok" => {}
+    // Right before the send, the book again. A stop with this client id that is exactly the one
+    // this pass would send (another pass's, or an earlier send that answered late) is adopted,
+    // never sent twice. Any other row with this id is left to the order watch, and nothing is sent.
+    let Ok(book) = venue.open_orders(dex_of_coin(&preview.coin)).await else {
+        return Step::Waiting("busy");
+    };
+    if let Some(row) = ours_matching(&book, cloid, &sent) {
+        let oid = row.oid;
+        tracing::debug!(intent_id = %intent.intent_id, "perp stop already on the book before the send; adopted");
+        retire_replaced(venue, auth, preview, &replaces, signer, nonces).await;
+        return Step::Placed {
+            oid,
+            crossed,
+            generation: place_generation,
+        };
+    }
+    if ours(&book, cloid).is_some() {
+        return Step::Waiting(STOP_ID_IN_USE);
+    }
+    let refused = match venue.submit(&signed_action.body).await {
+        // A top-level "ok" can still carry a refusal for the order itself.
+        Ok(o) if o.status == "ok" => super::protective_orders::order_reason(&o.raw, 0),
         Ok(o) if o.status == "busy" => return Step::Waiting("busy"),
         Ok(o) if o.status == "rejected" => return Step::Waiting("rejected"),
         _ => return Step::Unconfirmed,
+    };
+    if let Some(reason) = &refused {
+        tracing::debug!(intent_id = %intent.intent_id, reason = %reason, "perp stop refused by the exchange");
     }
     for attempt in 0..2 {
         if attempt > 0 {
             venue.settle().await;
         }
         if let Ok(book) = venue.open_orders(dex_of_coin(&preview.coin)).await
-            && let Some(row) = ours(&book, cloid)
+            && let Some(row) = ours_matching(&book, cloid, &sent)
         {
             let oid = row.oid;
             // The stop of the old size goes only once the new one is on the book; if the
             // cancel doesn't land, every later pass sweeps it as an earlier generation.
-            if let Some((old, _)) = &replaces {
-                let _ = cancel_rows(
-                    venue,
-                    auth,
-                    &preview.coin,
-                    preview.asset,
-                    &[*old],
-                    signer,
-                    nonces,
-                )
-                .await;
-            }
+            retire_replaced(venue, auth, preview, &replaces, signer, nonces).await;
             return Step::Placed {
                 oid,
                 crossed,
@@ -1221,9 +1265,62 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
             };
         }
     }
+    if refused.is_some() {
+        // Refused and not on the book: nothing was placed; the next pass tries again.
+        return Step::Waiting("rejected");
+    }
     // A stop that triggered at once may already be gone from the book; the next pass reads the
     // position and the book again before doing anything.
     Step::Unconfirmed
+}
+
+/// What this pass sends, to tell its own stop from any other row with the same client id.
+struct SentStop {
+    coin: String,
+    is_buy: bool,
+    size: WireDecimal,
+    trigger: WireDecimal,
+}
+
+/// The row with this client id that is exactly the stop this pass would send: coin, side, size,
+/// trigger, a reduce-only stop-loss trigger. Only such a row is taken as Orbit's own.
+fn ours_matching<'a>(book: &'a [OpenRow], cloid: u128, sent: &SentStop) -> Option<&'a OpenRow> {
+    let id = cloid_text(cloid);
+    book.iter().find(|r| {
+        r.cloid.as_deref() == Some(id.as_str())
+            && r.coin == sent.coin
+            && r.reduce_only
+            && r.is_trigger
+            && r.kind == Some(ProtectiveKind::StopLoss)
+            && r.is_buy == sent.is_buy
+            && WireDecimal::parse(&r.size).is_ok_and(|z| z.value_cmp(&sent.size).is_eq())
+            && r.trigger_px
+                .as_ref()
+                .is_some_and(|t| t.value_cmp(&sent.trigger).is_eq())
+    })
+}
+
+/// The stop of the old size, once the new one is on the book.
+async fn retire_replaced<V: Venue>(
+    venue: &V,
+    auth: &Authority<'_>,
+    preview: &StopPreview,
+    replaces: &Option<(u64, Option<WireDecimal>)>,
+    signer: &(dyn alloy::signers::Signer + Send + Sync),
+    nonces: &crate::hl_agent::Nonces,
+) {
+    if let Some((old, _)) = replaces {
+        let _ = cancel_rows(
+            venue,
+            auth,
+            &preview.coin,
+            preview.asset,
+            &[*old],
+            signer,
+            nonces,
+        )
+        .await;
+    }
 }
 
 fn ours(book: &[OpenRow], cloid: u128) -> Option<&OpenRow> {
@@ -1248,6 +1345,12 @@ pub(crate) fn settle(state: &Path, intent: &Intent, step: &Step, now_ms: u64) ->
         Step::Waiting(why) if *why == CROSSED_RECHECK => {
             Some(intent.crossed_seen_ms.unwrap_or(now_ms))
         }
+        _ => None,
+    };
+    // The last unconfirmed send is remembered while the stop waits; a stop on the book clears it.
+    intent_now.unconfirmed_ms = match step {
+        Step::Unconfirmed => Some(now_ms),
+        Step::Waiting(_) => intent.unconfirmed_ms,
         _ => None,
     };
     let marked = intent_now != *intent;

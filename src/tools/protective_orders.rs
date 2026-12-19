@@ -821,7 +821,7 @@ impl PlaceOutcome {
 }
 
 /// The exchange's per-order statuses, aligned with the orders sent.
-fn order_reason(raw: &Value, index: usize) -> Option<String> {
+pub(crate) fn order_reason(raw: &Value, index: usize) -> Option<String> {
     raw["response"]["data"]["statuses"]
         .get(index)?
         .get("error")?

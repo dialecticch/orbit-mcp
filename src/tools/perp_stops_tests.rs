@@ -8,6 +8,7 @@ use crate::tools::perp_stops::{
 };
 use crate::tools::perp_stops::{CrossedAt, average_after_add, crossed_after_add, crossed_refusal};
 use crate::tools::perp_stops::{IntentLock, intent_now, lock_intent, save_intent};
+use crate::tools::perp_stops::{STOP_ID_IN_USE, UNCONFIRMED_RECHECK, UNCONFIRMED_SETTLE_MS};
 use alloy::primitives::B256;
 
 const ENTRY_CLOID: &str = "0x00000000000000434c4f494400000090";
@@ -55,6 +56,7 @@ fn intent_for(p: &StopPreview) -> Intent {
         arrive_by_ms: None,
         no_position_seen_ms: None,
         crossed_seen_ms: None,
+        unconfirmed_ms: None,
     }
 }
 
@@ -1261,4 +1263,223 @@ fn walk(root: &std::path::Path) -> Vec<std::path::PathBuf> {
         }
     }
     out
+}
+
+// ── #332: one stop per intent, even when two passes overlap ──────────────────────────────────────
+
+/// The stop this test's pass sends for a 2.5 HYPE long with a stop at 38, as another pass's send
+/// would put it on the book: same client id, side, size and trigger.
+fn their_stop(p: &StopPreview, oid: u64, trigger: &str) -> OpenRow {
+    let mut r = row(oid, Some(ProtectiveKind::StopLoss), trigger);
+    r.cloid = Some(crate::hl_exchange::cloid_text(stop_cloid(
+        &intent_for(p).intent_id,
+    )));
+    r
+}
+
+/// Two passes on one waiting intent under the lock, in either order: the one holding the lock
+/// places the stop; the other is turned away while it is held, then reads the record again and
+/// sends nothing.
+async fn one_send_whichever_pass_holds_the_lock(first: &str) {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    let waiting = intent_for(&p);
+    save_intent(state, &waiting).unwrap();
+    let held = lock_intent(state, safe(), &waiting.intent_id);
+    assert!(
+        matches!(held, IntentLock::Held(_)),
+        "{first} takes the lock"
+    );
+    assert!(
+        matches!(
+            lock_intent(state, safe(), &waiting.intent_id),
+            IntentLock::Busy
+        ),
+        "the other pass is turned away while {first} holds it"
+    );
+    let now = intent_now(state, safe(), &waiting.intent_id).unwrap();
+    let placed = run_intent(&venue, &p, &now).await;
+    assert!(matches!(placed, Step::Placed { .. }), "{placed:?}");
+    assert!(settle(state, &now, &placed, NOW));
+    drop(held);
+    let other = lock_intent(state, safe(), &waiting.intent_id);
+    assert!(matches!(other, IntentLock::Held(_)));
+    let reread = intent_now(state, safe(), &waiting.intent_id).unwrap();
+    assert_eq!(reread.state, "guarding");
+    let again = run_intent(&venue, &p, &reread).await;
+    assert!(matches!(again, Step::Placed { .. }), "{again:?}");
+    assert_eq!(venue.orders_sent(), 1, "{first} sent the only stop");
+}
+
+#[tokio::test]
+async fn the_background_round_holds_the_lock_and_execute_sends_nothing() {
+    one_send_whichever_pass_holds_the_lock("the background round").await;
+}
+
+#[tokio::test]
+async fn execute_holds_the_lock_and_the_background_round_sends_nothing() {
+    one_send_whichever_pass_holds_the_lock("execute's confirming pass").await;
+}
+
+/// Without the lock's help (the lock file couldn't be opened): this pass's first book read is
+/// empty, the other pass's stop lands before this one sends, and the read right before the send
+/// adopts it. One stop, the other pass's oid.
+#[tokio::test]
+async fn a_matching_stop_that_lands_before_the_send_is_adopted_not_sent_again() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    venue
+        .lands_on_read
+        .lock()
+        .unwrap()
+        .push((2, their_stop(&p, 2001, "38.0")));
+    let step = run_intent(&venue, &p, &intent_for(&p)).await;
+    assert_eq!(
+        step,
+        Step::Placed {
+            oid: 2001,
+            crossed: false,
+            generation: 0
+        }
+    );
+    assert_eq!(
+        venue.orders_sent(),
+        0,
+        "nothing sent: the stop was already there"
+    );
+}
+
+/// A row with this stop's client id that is not the stop Orbit would send (another trigger) is
+/// never taken as Orbit's: nothing is sent next to it, and it is left to the order watch.
+#[tokio::test]
+async fn a_row_with_our_id_but_another_trigger_is_not_adopted_and_nothing_is_sent() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    venue
+        .lands_on_read
+        .lock()
+        .unwrap()
+        .push((2, their_stop(&p, 2002, "30.0")));
+    let step = run_intent(&venue, &p, &intent_for(&p)).await;
+    assert_eq!(step, Step::Waiting(STOP_ID_IN_USE));
+    assert_eq!(venue.orders_sent(), 0);
+    // Other size or side: the same.
+    for change in [
+        (|r: &mut OpenRow| r.size = "1.0".into()) as fn(&mut OpenRow),
+        |r: &mut OpenRow| r.is_buy = true,
+    ] {
+        let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+        let mut r = their_stop(&p, 2003, "38.0");
+        change(&mut r);
+        venue.lands_on_read.lock().unwrap().push((2, r));
+        assert_eq!(
+            run_intent(&venue, &p, &intent_for(&p)).await,
+            Step::Waiting(STOP_ID_IN_USE)
+        );
+        assert_eq!(venue.orders_sent(), 0);
+    }
+}
+
+/// A send with no answer (timed out) is remembered. Until UNCONFIRMED_SETTLE_MS after it, a pass
+/// that doesn't find the stop signs nothing new; after it, the stop is sent again once. A first
+/// send that lands late is found and kept, never doubled.
+#[tokio::test]
+async fn after_a_send_with_no_answer_nothing_new_is_signed_until_it_had_time_to_land() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let mut venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    venue.on_submit = Box::new(|_, _| {});
+    *venue.reply.lock().unwrap() = vec![Err("timed out".into())];
+    let first = intent_for(&p);
+    let step = run_intent(&venue, &p, &first).await;
+    assert_eq!(step, Step::Unconfirmed);
+    assert!(settle(state, &first, &step, NOW - 1_000));
+    let kept = intents(state, safe()).remove(0);
+    assert_eq!(kept.unconfirmed_ms, Some(NOW - 1_000));
+    assert_eq!(venue.orders_sent(), 1);
+    // One second later, still not on the book: wait, sign nothing.
+    let soon = run_intent(&venue, &p, &kept).await;
+    assert_eq!(soon, Step::Waiting(UNCONFIRMED_RECHECK));
+    assert!(settle(state, &kept, &soon, NOW));
+    let still = intents(state, safe()).remove(0);
+    assert_eq!(
+        still.unconfirmed_ms,
+        Some(NOW - 1_000),
+        "a wait keeps the send's time"
+    );
+    assert_eq!(
+        venue.orders_sent(),
+        1,
+        "no second signature on the first re-read"
+    );
+    // Past the settle time and still not there (two reads in the pass): sent again, once.
+    let mut later = still.clone();
+    later.unconfirmed_ms = Some(NOW - UNCONFIRMED_SETTLE_MS);
+    venue.on_submit = honest();
+    let resent = run_intent(&venue, &p, &later).await;
+    assert!(matches!(resent, Step::Placed { .. }), "{resent:?}");
+    assert_eq!(venue.orders_sent(), 2);
+    assert!(settle(state, &later, &resent, NOW));
+    assert_eq!(intents(state, safe())[0].unconfirmed_ms, None);
+
+    // The other way: the first send lands late. The next pass finds it and sends nothing.
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    *venue.reply.lock().unwrap() = vec![Err("timed out".into())];
+    let mut venue = venue;
+    venue.on_submit = Box::new(|_, _| {});
+    let unanswered = run_intent(&venue, &p, &intent_for(&p)).await;
+    assert_eq!(unanswered, Step::Unconfirmed);
+    venue
+        .book
+        .lock()
+        .unwrap()
+        .push(their_stop(&p, 2004, "38.0"));
+    let mut next = intent_for(&p);
+    next.unconfirmed_ms = Some(NOW - 1_000);
+    let found = run_intent(&venue, &p, &next).await;
+    assert_eq!(
+        found,
+        Step::Placed {
+            oid: 2004,
+            crossed: false,
+            generation: 0
+        }
+    );
+    assert_eq!(venue.orders_sent(), 1, "the late first send is the stop");
+}
+
+/// A top-level "ok" whose order status is an error placed nothing: the pass says so (rejected)
+/// and leaves the unconfirmed mark alone, so the next pass may try again at once.
+#[tokio::test]
+async fn an_order_refused_inside_an_ok_answer_is_read_as_refused() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let mut venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    venue.on_submit = Box::new(|_, _| {});
+    *venue.reply.lock().unwrap() = vec![Ok(ExchangeOutcome {
+        status: "ok",
+        reason: None,
+        raw: json!({"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Order could not be placed."}]}}}),
+    })];
+    let step = run_intent(&venue, &p, &intent_for(&p)).await;
+    assert_eq!(step, Step::Waiting("rejected"));
+    assert_eq!(venue.orders_sent(), 1);
+}
+
+/// The real answer to an accepted stop is the bare "waitingForTrigger": no oid, no error. The
+/// stop is found on the book by what was sent.
+#[tokio::test]
+async fn a_waiting_for_trigger_answer_is_found_on_the_book() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    *venue.reply.lock().unwrap() = vec![Ok(ExchangeOutcome {
+        status: "ok",
+        reason: None,
+        raw: json!({"status":"ok","response":{"type":"order","data":{"statuses":["waitingForTrigger"]}}}),
+    })];
+    let step = run_intent(&venue, &p, &intent_for(&p)).await;
+    assert!(matches!(step, Step::Placed { .. }), "{step:?}");
+    assert_eq!(venue.orders_sent(), 1);
 }
