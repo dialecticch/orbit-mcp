@@ -1,10 +1,10 @@
 //! The stop given with a perp order, placed after the fill, against the fake exchange.
 use super::*;
 use crate::tools::perp_stops::{
-    EntryStatus, Intent, ReviewNext, Step, StopAsk, StopPreview, check_at_preview, checked_preview,
-    confirm, end_without_stop, forget_pending, intents, not_placed, not_placed_sentence, pass_one,
-    percent_bps, review_next, save_pending, settle, step_json, stop_cloid, stop_cloid_gen,
-    trigger_from_percent,
+    EntryStatus, Intent, ReviewNext, Step, StopAsk, StopPreview, call_hash, check_at_preview,
+    checked_preview, confirm, end_without_stop, forget_pending, intents, not_placed,
+    not_placed_sentence, pass_one, percent_bps, review_next, review_stop_line, save_pending,
+    settle, step_json, stop_cloid, stop_cloid_gen, stop_for_call, trigger_from_percent,
 };
 use alloy::primitives::B256;
 
@@ -899,4 +899,51 @@ fn an_order_held_for_review_tells_the_agent_what_happens_to_its_stop() {
             .unwrap()
             .contains("Orbit keeps its stop-loss and places it after the order is sent and fills")
     );
+}
+
+/// The review finds the stop given with an entry call, before the confirm (pending) and after it
+/// (the intent's confirmed preview), and says it in the preview's words.
+#[test]
+fn the_review_finds_the_stop_given_with_its_order() {
+    let d = tempfile::tempdir().unwrap();
+    let safe = alloy::primitives::Address::repeat_byte(3);
+    let spec = serde_json::json!({"kind":"harvest","action":"hl.place_limit_order.BTC",
+        "params":{"is_buy":true,"limit_px":"81000000000","sz":"10","reduce_only":false,"tif":"3","slot":"0"}});
+    let parsed: crate::writes::CallSpec = serde_json::from_value(spec).unwrap();
+    let call = serde_json::to_value(&parsed).unwrap();
+    let stored = serde_json::to_string(&parsed).unwrap();
+    let preview = StopPreview {
+        safe,
+        chain_id: 999,
+        coin: "BTC".into(),
+        asset: 0,
+        sz_decimals: 5,
+        entry_is_buy: true,
+        entry_cloid: "0x01".into(),
+        entry_tif: "Ioc".into(),
+        entry_call_hash: call_hash(&call),
+        stop_price: None,
+        stop_percent_bps: Some(500),
+        whole_position: false,
+        created_at_ms: 1,
+    };
+    assert!(stop_for_call(d.path(), safe, &stored).is_none());
+    save_pending(d.path(), &call, &preview).unwrap();
+    let found = stop_for_call(d.path(), safe, &stored).unwrap();
+    let line = review_stop_line(&found).unwrap();
+    assert!(
+        line.starts_with("Stop-loss: once this order fills, Orbit places a stop-loss 5"),
+        "{line}"
+    );
+    assert!(line.contains("below your average entry price"), "{line}");
+    assert!(
+        line.contains("Orbit places the stop after your order fills"),
+        "{line}"
+    );
+    // After the confirm the pending file is gone; the intent's preview still answers.
+    confirm(d.path(), safe, &call, 2).unwrap().unwrap();
+    assert!(stop_for_call(d.path(), safe, &stored).is_some());
+    // Another call: nothing.
+    let other = stored.replace("\"10\"", "\"11\"");
+    assert!(stop_for_call(d.path(), safe, &other).is_none());
 }

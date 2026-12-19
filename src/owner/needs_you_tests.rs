@@ -467,3 +467,49 @@ async fn a_proposal_shows_its_page_return_from_the_store() {
             .is_none()
     );
 }
+
+/// A perp order with a stop-loss: the title says market or limit, and the review shows the stop.
+struct Perp;
+impl Lookup for Perp {
+    fn amount(&self, _c: &str, _t: &str, _r: &str) -> Option<String> {
+        None
+    }
+    fn symbol(&self, _c: &str, _t: &str) -> Option<String> {
+        None
+    }
+    fn action(&self, _m: &str, name: &str) -> Option<(String, String)> {
+        (name == "hl.place_limit_order.BTC").then(|| ("place_limit_order".into(), "BTC".into()))
+    }
+    fn perp_stop(&self, _m: &str, _call: &str) -> Option<String> {
+        Some("Stop-loss: once this order fills, Orbit places a stop-loss at $79,450.".into())
+    }
+}
+
+fn perp(tif: &str, is_buy: bool) -> PendingConfirmation {
+    let spec = json!({"kind":"harvest","action":"hl.place_limit_order.BTC",
+        "params":{"is_buy":is_buy,"limit_px":"81000000000","sz":"10","reduce_only":false,"tif":tif,"slot":"0"}});
+    let mut p = call(spec.clone());
+    p.summary_json = json!({"kind":"harvest","action":"hl.place_limit_order.BTC"}).to_string();
+    p
+}
+
+#[test]
+fn a_market_order_is_never_titled_a_limit_order_and_its_stop_is_shown() {
+    let market = review_item(&perp("3", true), "hyperevm", &Perp);
+    assert_eq!(market.title, "Buy BTC · market order");
+    let limit = review_item(&perp("2", false), "hyperevm", &Perp);
+    assert_eq!(limit.title, "Sell BTC · limit order");
+    let lines = review_terms(&perp("3", true), "hyperevm", &Perp).unwrap();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("Stop-loss: once this order fills")),
+        "{lines:?}"
+    );
+    // Without a stop, no stop line.
+    let lines = review_terms(&perp("3", true), "hyperevm", &Fixed).unwrap();
+    assert!(
+        !lines.iter().any(|l| l.starts_with("Stop-loss")),
+        "{lines:?}"
+    );
+}

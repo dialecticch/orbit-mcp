@@ -2979,6 +2979,24 @@ impl Service {
         if let Some(wait) = wait {
             answer["wait"] = wait;
         }
+        // The title the owner's review shows, and a stop-loss given with a perp order: the same
+        // words the owner page uses.
+        #[cfg(feature = "write")]
+        {
+            use crate::owner::needs_you::{CtxLookup, Lookup, review_item};
+            let ctx = self.pipeline();
+            let look = CtxLookup(&ctx);
+            let chain = ctx
+                .settings
+                .machines
+                .get(&pending.machine)
+                .map(|m| m.chain.clone())
+                .unwrap_or_default();
+            answer["title"] = serde_json::json!(review_item(&pending, &chain, &look).title);
+            if let Some(line) = look.perp_stop(&pending.machine, &pending.call_spec_json) {
+                answer["stop_loss"] = serde_json::json!(line);
+            }
+        }
         Ok(CallToolResult::success(vec![Content::text(
             serde_json::to_string(&answer).unwrap_or_default(),
         )]))
