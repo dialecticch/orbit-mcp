@@ -565,6 +565,24 @@ pub fn hl_key_stopped_from_ctx(ctx: &PipelineCtx) -> Vec<NeedItem> {
     hl_key_stopped(&ctx.settings.state_dir(), &wallets)
 }
 
+/// The title every stop-loss item below carries; its text gives only the reason, once.
+pub const PERP_STOP_NEED_TITLE: &str = "A stop-loss given with a perp order isn't in place";
+
+/// The text under [`PERP_STOP_NEED_TITLE`] for a stop in this state, or `None` when it needs
+/// nothing from the owner. Only the reason: the page shows the title with it.
+pub fn perp_stop_need_text(state: &str, reason: &str) -> Option<&'static str> {
+    Some(match (state, reason) {
+        ("stale", _) => "The position was already closed or had turned the other way.",
+        ("refused", "profit_side") => {
+            "After the fill, its price was on the profit side of your average entry price."
+        }
+        ("refused", "no_usable_price") => "Orbit couldn't work out a price Hyperliquid accepts.",
+        ("refused", _) => "Orbit's record of that order doesn't match what was confirmed.",
+        ("waiting", "stopped") => "Orbit has stopped using its Hyperliquid key for this wallet.",
+        _ => return None,
+    })
+}
+
 /// A stop-loss given with a perp order that Orbit didn't place, or that waits on the owner's stop
 /// switch: one item per order, from the local records only.
 #[cfg(feature = "write")]
@@ -577,29 +595,13 @@ pub fn perp_stops_from_state(ctx: &PipelineCtx) -> Vec<NeedItem> {
         }
         for intent in crate::tools::perp_stops::intents(&state, cfg.safe) {
             let reason = intent.reason.as_deref().unwrap_or("");
-            let detail = match (intent.state.as_str(), reason) {
-                ("stale", _) => {
-                    "Orbit didn't place the stop-loss given with a perp order: the position was already closed or had turned the other way."
-                }
-                ("refused", "profit_side") => {
-                    "Orbit didn't place the stop-loss given with a perp order: after the fill, its price was on the profit side of your average entry price."
-                }
-                ("refused", "no_usable_price") => {
-                    "Orbit didn't place the stop-loss given with a perp order: it couldn't work out a price Hyperliquid accepts."
-                }
-                ("refused", _) => {
-                    "Orbit didn't place the stop-loss given with a perp order: its record of that order doesn't match what was confirmed."
-                }
-                ("waiting", "stopped") => {
-                    "A stop-loss given with a perp order is waiting: Orbit has stopped using its Hyperliquid key for this Safe."
-                }
-                ("in_review", _) => continue,
-                _ => continue,
+            let Some(detail) = perp_stop_need_text(intent.state.as_str(), reason) else {
+                continue;
             };
             let since = i64::try_from(intent.created_at_ms / 1000).unwrap_or(0);
             out.push(item(
                 format!("perp-stop:{}", intent.intent_id),
-                "A stop-loss given with a perp order isn't in place".into(),
+                PERP_STOP_NEED_TITLE.into(),
                 detail,
                 Some(crate::kit_chain::canonicalize(&cfg.chain)),
                 "hyperliquid",
