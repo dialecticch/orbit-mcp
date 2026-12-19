@@ -1214,3 +1214,49 @@ fn the_review_finds_the_stop_given_with_its_order() {
     let other = stored.replace("\"10\"", "\"11\"");
     assert!(stop_for_call(d.path(), safe, &other).is_none());
 }
+
+/// A review that sends a perp order wakes the stop watch at once, and the looks that follow come
+/// within seconds, never at the background pace (a minute, five on Low).
+#[tokio::test]
+async fn a_reviewed_send_wakes_the_stop_pass_at_once() {
+    crate::pipeline::reviewed_send_done();
+    tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        crate::pipeline::reviewed_send_waited(),
+    )
+    .await
+    .expect("the wake is there for the stop watch");
+    use crate::tools::perp_stops::stop_pass_wait;
+    let s = |n| std::time::Duration::from_secs(n);
+    assert_eq!(stop_pass_wait(300, None), s(300));
+    assert_eq!(stop_pass_wait(300, Some(0)), s(2));
+    assert_eq!(stop_pass_wait(300, Some(1)), s(5));
+    assert_eq!(stop_pass_wait(300, Some(3)), s(30));
+    assert_eq!(stop_pass_wait(300, Some(4)), s(300), "then the pace again");
+    assert_eq!(
+        stop_pass_wait(1, Some(0)),
+        s(1),
+        "never slower than the pace"
+    );
+}
+
+/// The pass that reads the review as sent also asks for the stop when the fill is there: the
+/// stop is requested in the same pass as the send's fill, not one pass later.
+#[tokio::test]
+async fn the_pass_that_sees_the_reviews_send_and_its_fill_places_the_stop() {
+    let p = preview_of(price("38"), NOW - 10 * 60_000);
+    let now_s = (NOW / 1000) as i64;
+    assert_eq!(
+        review_next(Some("executed"), now_s + 600, now_s),
+        ReviewNext::Sent
+    );
+    // What that pass does on Sent: the send moment is now, then the stop step at once.
+    let mut i = intent_for(&p);
+    i.state = "waiting".into();
+    i.sent_at_ms = Some(NOW);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW));
+    assert!(matches!(
+        run_intent(&venue, &p, &i).await,
+        Step::Placed { .. }
+    ));
+}

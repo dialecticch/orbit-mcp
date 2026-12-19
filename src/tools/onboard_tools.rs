@@ -996,6 +996,53 @@ fn module_landed(store: &crate::onboard::quick_setup::Store, chain: &str) -> boo
             .is_some()
 }
 
+/// Protection stopped and is the one step left: start it again.
+pub(crate) const PROTECTION_RESTART_NEXT: &str = "Protection stopped and isn't watching this wallet. \
+     Call prepare_watchdog with the arguments in protection_restart to start it again. When it \
+     answers with status healthy, tell the user protection is back on. Nothing else needs doing \
+     now.";
+
+/// `next` names prepare_watchdog when a stopped watchdog (`protection_restart`) is the real step:
+/// the one step left on the rail, or while the owner wallets read is only a wait.
+fn protection_restart_next(body: &mut serde_json::Value, protection_is_the_step: bool) {
+    if body["protection_restart"].is_object()
+        && (protection_is_the_step || body["next"] == OWNERS_UNREAD_NEXT)
+    {
+        body["next"] = serde_json::json!(PROTECTION_RESTART_NEXT);
+    }
+}
+
+#[cfg(test)]
+mod protection_restart_next_tests {
+    use super::*;
+
+    #[test]
+    fn a_stopped_watchdog_is_the_next_step_when_nothing_else_is() {
+        let restart = serde_json::json!({"tool": "prepare_watchdog", "args": {"safe": "hl"}});
+        // Owner wallets unread: no more "Nothing needs doing".
+        let mut b = serde_json::json!({"next": OWNERS_UNREAD_NEXT, "protection_restart": restart});
+        protection_restart_next(&mut b, false);
+        assert_eq!(b["next"], PROTECTION_RESTART_NEXT);
+        assert!(PROTECTION_RESTART_NEXT.contains("prepare_watchdog"));
+        assert!(!PROTECTION_RESTART_NEXT.contains("open_owner_wizard"));
+        // The user hears "wallet", and "back on" only after prepare_watchdog's own "healthy".
+        assert!(!PROTECTION_RESTART_NEXT.contains("Safe"));
+        assert!(PROTECTION_RESTART_NEXT.contains("status healthy"));
+        // Only protection left on the rail: never the setup page.
+        let mut b = serde_json::json!({"next": "Call open_owner_wizard: ...", "protection_restart": restart});
+        protection_restart_next(&mut b, true);
+        assert_eq!(b["next"], PROTECTION_RESTART_NEXT);
+        // Other steps still left: the wizard hand-over stays.
+        let mut b = serde_json::json!({"next": "Call open_owner_wizard: ...", "protection_restart": restart});
+        protection_restart_next(&mut b, false);
+        assert_eq!(b["next"], "Call open_owner_wizard: ...");
+        // Protection not stopped: nothing changes.
+        let mut b = serde_json::json!({"next": OWNERS_UNREAD_NEXT});
+        protection_restart_next(&mut b, true);
+        assert_eq!(b["next"], OWNERS_UNREAD_NEXT);
+    }
+}
+
 /// The Safe's owner wallets could not be read.
 const OWNERS_UNREAD_NEXT: &str = "Orbit couldn't confirm the Safe's owner wallets just now. \
      Nothing needs doing: check get_onboarding_status again in a minute. Nothing is sent until \
@@ -3413,6 +3460,9 @@ impl Service {
         .await;
         // `completion` is computed only for a rail about the Safe this status names, on either surface.
         let mut completion_for_this_safe = false;
+        // Only protection is left on this Safe's rail (the wizard hand-over would send the agent
+        // to the setup page for it).
+        let mut protection_is_the_step = false;
         // The rail follows the Safe this status is about.
         let (rail_chain, rail_source) = crate::onboard::linear::rail_focus(
             args.chain.as_deref(),
@@ -3512,10 +3562,10 @@ impl Service {
                                 facts.safe == Some(cfg.safe)
                                     && crate::kit_chain::canonicalize(&cfg.chain) == facts.chain
                             });
-                        same_safe
-                            && crate::onboard::linear::completion_due(
-                                crate::onboard::linear::chat_next(&facts).step,
-                            )
+                        let step = crate::onboard::linear::chat_next(&facts).step;
+                        protection_is_the_step = same_safe
+                            && step == crate::onboard::linear::RailStep::PrepareWatchdog;
+                        same_safe && crate::onboard::linear::completion_due(step)
                     }
                     Err(_) => false,
                 };
@@ -4547,6 +4597,10 @@ impl Service {
                 body["summary"] = serde_json::json!(sentence);
             }
         }
+        // A stopped watchdog is the real step when nothing else is left, or while the owner
+        // wallets read is only a wait: `next` names prepare_watchdog, never "Nothing needs doing"
+        // or the setup page.
+        protection_restart_next(&mut body, protection_is_the_step);
         // The access code comes before everything else.
         crate::access_code::apply_status(&settings, &mut body);
         // The tier the stored access code's perk includes, as the Curator's code check reported it when the
