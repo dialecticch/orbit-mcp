@@ -16,6 +16,7 @@ import {installPackage,type InstallTrouble,type PackageList,type PackageRow} fro
 import {settingsRoute} from './bindingNavigation';
 import {holdRemoval} from './changesHold';
 import {planScope} from './homeReads';
+import {OPEN_LABELS} from './NeedsYouList';
 import {TIER_NAME,browseAction,currentPlanRank,installedVersions,needsPlan,packageExtras,packagePositions,packageView,positionCount,positionValue,positionsWithValue,publisherName,tokenLines,tokensOn,usd,type PackageView,type TokenLine} from './packagesModel';
 import {Card,CardHead,Icon,LetterMark,NetworkLabel,Notice,PageHead,TokenChip,Topic} from './ui';
 import type {TierId} from '../contracts/v015';
@@ -159,6 +160,7 @@ export interface PackageDetailViewProps {
  /** Stage the removal on every network it's installed on. Absent where staging isn't available. */
  onRemove?:()=>void;
  onNeedsPlan:(tier:TierId)=>void;onLimits:()=>void;onReview:(scope:SafeScope)=>void;onPortfolio:()=>void;
+ /** Orbit's signer on a Hyperliquid account: its controls live in Settings → Hyperliquid for that wallet. */ onHyperliquid?:(scope:SafeScope)=>void;
  /** Missing from the catalog, or the catalog couldn't be read. */
  missing?:'unknown'|'failed'|'loading';onRetry?:()=>void;
 }
@@ -224,7 +226,7 @@ export function PackageDetailView(p:PackageDetailViewProps) {
        <td><span className="v-pk-asset"><LetterMark text={x.venue??x.name}/><span>{x.name}{x.venue&&<span className="v-pk-sub">{x.venue}</span>}</span></span></td>
        <td className="v-small"><NetworkLabel chain={x.chainId}/>{!on&&<span className="v-pk-sub">Not added</span>}</td>
        <td className="v-small">{x.actions?.length?x.actions.join(', '):'—'}</td>
-       <td className="r v-num">{value?<button type="button" className="v-link" onClick={p.onPortfolio}>{usd(value)}</button>:<span className="v-muted">{value===0?'Nothing yet':'—'}</span>}</td>
+       <td className="r v-num">{x.instructionKey==='hyperliquid-signer'&&on&&scope&&p.onHyperliquid?<button type="button" className="v-link" onClick={()=>p.onHyperliquid!(scope)}>{OPEN_LABELS.hyperliquid}</button>:value?<button type="button" className="v-link" onClick={p.onPortfolio}>{usd(value)}</button>:<span className="v-muted">{value===0?'Nothing yet':'—'}</span>}</td>
       </tr>;
      })}</tbody>
     </table></div>:<div className="v-card-body"><p className="v-muted">No positions. Your agent can use the tokens below.</p></div>}
@@ -335,7 +337,7 @@ export function PackagesPage({route,scopes,navigate,stage}:{route:OwnerRoute;sco
    missing={!views?(failed?'failed':'loading'):view?undefined:'unknown'} onRetry={()=>setTick(t=>t+1)}
    onBack={()=>navigate(at({}))} onAdd={targets=>view&&void change(view,targets)} onUpdate={targets=>view&&void change(view,targets,true)}
    onRemove={stage&&view?.installedOn.length?()=>void remove(view):undefined}
-   onNeedsPlan={goPlan} onReview={onReview} onPortfolio={()=>navigate({page:'portfolio',...(scope?{scope}:{})})}
+   onNeedsPlan={goPlan} onReview={onReview} onPortfolio={()=>navigate({page:'portfolio',...(scope?{scope}:{})})} onHyperliquid={at=>navigate(settingsRoute('perp-markets',at))}
    onLimits={()=>navigate(settingsRoute('on-chain-limits',scope??view?.installedOn[0]??payer))}/>;
  }
  return <PackagesView views={views} failed={failed} onRetry={()=>setTick(t=>t+1)} tab={tab} onTab={setTab} rank={rank} details={details}

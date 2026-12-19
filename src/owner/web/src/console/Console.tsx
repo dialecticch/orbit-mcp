@@ -1,4 +1,5 @@
 import {openSetupStep,protectionOpensSetup} from './setupDone';
+import {ProtectionTopUpLimit} from './ProtectionTopUpLimit';
 import {Address} from '../wizard/Address';
 import type {Pending} from '../api';
 import {LossCheckHold} from './LossCheckHold';
@@ -206,7 +207,7 @@ function ControlledConsole({route,navigate,safes,scopes,safesError=null,onboardi
    case 'gas-top-ups':return <PermissionsPanel safe={scope.safe} safeAddress={scope.address} chain={scope.chain} onStage={stageAndOpen?intent=>stageAndOpen(scope,intent):undefined} onOpenPending={()=>open('pending-changes')} onPackages={()=>findFeaturePackage('Gas Top Up')}/>;
    case 'token-transfers':return <Erc20PermissionsPanel safe={scope.safe} safeAddress={scope.address} chain={scope.chain} onStage={stageAndOpen?intent=>stageAndOpen(scope,intent):undefined} onOpenPending={()=>open('pending-changes')} onPackages={()=>findFeaturePackage('Token Transfers')}/>;
    case 'perp-markets':return gated('market permissions',()=><PerpPermissionsPanel safe={scope.safe} safeAddress={scope.address} chainId={scope.chainId} chainLabel={chainName(scope.chain)} onPackages={()=>findFeaturePackage('Hyperliquid Perps')} onPositions={()=>navigate({...route,page:'portfolio'},true)}/>);
-   case 'watchdog':return gated('protection checks',()=>adapters.watchdog?.(scope,id=>navigate(mandateReviewRoute(scope,id,'watchdog')))??<p role="status">Watchdog controls are unavailable in this build. Protection status has not been inferred.</p>);
+   case 'watchdog':return gated('protection checks',()=><>{adapters.watchdog?.(scope,id=>navigate(mandateReviewRoute(scope,id,'watchdog')))??<p role="status">Watchdog controls are unavailable in this build. Protection status has not been inferred.</p>}<ProtectionTopUpLimit scope={scope} onRules={()=>navigate({page:'rules',scope})}/></>);
    case 'on-chain-limits':return gated('on-chain limits',()=>adapters.onchain?.(scope)??<p role="status">On-chain controls are unavailable in this build. Price feeds and transfer permissions remain available in their sections.</p>);
    case 'pending-changes':{const update=waitingRootUpdate(setupStatus,scope.safe);return <>{update&&<PendingRootUpdateCard update={update} safe={scope.safe}/>}{adapters.checkout?.(scope)??<p role="status">Pending changes are unavailable in this build.</p>}</>;}
    case 'mandate-proposals':return pendingApprovals;
