@@ -9884,7 +9884,19 @@ mod manage_measurement_tests {
             states.values().all(|st| st.hl.unreadable),
             "each Safe raised its alert"
         );
-        assert!(spent < interval, "the phase took {spent:?}");
+        // What this proves doesn't depend on the runner's speed: an alert sent inside the phase
+        // waits for the stalled host until the webhook's own 10 s bound, so any awaited send
+        // makes the phase take at least WEBHOOK_BOUND. The phase's reads are cut at `interval`
+        // (its deadline); the slack only absorbs a busy runner around that cut, far below the
+        // bound. (The old `< interval` raced the deadline itself: 2.08 s on PR 292's CI.)
+        const WEBHOOK_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+        assert!(
+            include_str!("watchdog.rs").contains(".timeout(std::time::Duration::from_secs(10))"),
+            "the webhook's bound this test leans on"
+        );
+        let slack = std::time::Duration::from_secs(3);
+        assert!(interval + slack < WEBHOOK_BOUND);
+        assert!(spent < interval + slack, "the phase took {spent:?}");
         // The alerts did go out (each reached the stalled host) while the
         // phase had already returned.
         let wait = std::time::Instant::now();
@@ -9894,10 +9906,11 @@ mod manage_measurement_tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
-        // The next on-chain poll starts within one interval of the last.
+        // The next on-chain poll is not held back by the three sends still waiting on the
+        // stalled host: any send awaited there would take the full webhook bound.
         let started = std::time::Instant::now();
         let _ = h.poll().await;
-        assert!(started.elapsed() < interval, "{:?}", started.elapsed());
+        assert!(started.elapsed() < WEBHOOK_BOUND, "{:?}", started.elapsed());
         held.abort();
     }
 
