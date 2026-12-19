@@ -532,6 +532,13 @@ impl Service {
             .unwrap()
             .delete_interface(&machine);
         let refresh = self.apply_refresh().await;
+        // The newest block at the switch, read before the history is cleared: Stop for good reads
+        // the new module's roles up to here directly from the chain, so a sync still running on
+        // the old config can't hide them (PR 164 R1). Unknown: the reader uses its own head.
+        let switch_at = {
+            use alloy::providers::Provider as _;
+            provider.get_block_number().await.ok()
+        };
         // The saved history (checkpoint and synced events) is keyed by machine name and was read
         // from the OLD module. Forget it once the config points at the new one, so the next sync
         // reads the new module from its deploy block and nothing set on it before the switch is
@@ -544,6 +551,18 @@ impl Service {
         {
             warnings.push(crate::redact::scrub(&format!(
                 "could not clear the saved history for {machine}: {e}; run a rebuild before Stop for good"
+            )));
+        }
+        if config_report["applied"] == true
+            && let Err(e) = crate::indexer::event_sync::record_module_switch(
+                &self.inner.indexer.lock().unwrap(),
+                &machine,
+                new_module,
+                switch_at,
+            )
+        {
+            warnings.push(crate::redact::scrub(&format!(
+                "could not record the module switch for {machine}: {e}; run a rebuild before Stop for good"
             )));
         }
         drop(config_write);

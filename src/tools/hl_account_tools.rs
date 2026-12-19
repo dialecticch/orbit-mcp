@@ -960,7 +960,7 @@ struct Preimage {
 #[tool_router(router = hl_account_tool_router, vis = "pub(crate)")]
 impl Service {
     #[tool(
-        description = "READ. The Safe's Hyperliquid account settings: the mandate's perp cap as a separate read-only line, the registered signer wallets (owner wallets Hyperliquid lists as agents), and one row per market with the exchange's current margin setting (cross/isolated and leverage), margin used, whether a position is open and whether agent orders are paused on it (isolated). Pass safe, expected_safe and expected_chain_id."
+        description = "READ. The Safe's Hyperliquid account settings: the mandate's perp cap as a separate read-only line, the registered signer wallets (owner wallets Hyperliquid lists as agents), and one row per market with the exchange's current margin setting (cross/isolated and leverage), margin used and whether a position is open (agent_orders_paused is always false: an isolated market pauses nothing). Pass safe, expected_safe and expected_chain_id."
     )]
     pub(crate) async fn get_hyperliquid_account_settings(
         &self,

@@ -460,6 +460,7 @@ where
         Some(predicted),
         &chain,
     )
+    .map(|r| with_deploy_block(r, &broadcast))
     .map_err(|why| {
         failure(
             QuickSetupState::SafeDeployed,
@@ -470,6 +471,19 @@ where
         )
         .with_nonce(nonce)
     })
+}
+
+/// The block the Safe was created at, from its own creation receipt (#256). The
+/// module step copies it, and the Safe is recorded with it, so the activity scan
+/// starts there and no endpoint is asked to search old blocks for it. A
+/// confirmation without a block number records nothing: never a guessed block.
+fn with_deploy_block(mut receipt: Receipt, broadcast: &Broadcast) -> Receipt {
+    if let Broadcast::Confirmed { block: Some(block) } = broadcast {
+        receipt
+            .detail
+            .insert("deploy_block".to_string(), block.to_string());
+    }
+    receipt
 }
 
 /// The receipt detail an upgraded install's handed-over Safe carries.
@@ -829,11 +843,25 @@ async fn await_broadcast<E: std::fmt::Display>(
         Ok(p) => p,
         Err(e) => return Broadcast::SendFailed(e.to_string()),
     };
+    match bounded_receipt(pending, receipt_rpcs).await {
+        Ok(receipt) => receipt_outcome(&receipt),
+        Err((hash, detail)) => Broadcast::Unconfirmed { hash, detail },
+    }
+}
+
+/// Waits for a sent transaction's receipt, bounded: the endpoint that sent it for the
+/// confirmation window, then a few bounded re-reads of the same endpoint and every other
+/// configured one. `Err` carries the hash and why no receipt was found; the transaction
+/// was sent either way, so a caller must never report it as "not sent".
+pub(crate) async fn bounded_receipt(
+    pending: alloy::providers::PendingTransactionBuilder<alloy::network::Ethereum>,
+    receipt_rpcs: &[String],
+) -> Result<alloy::rpc::types::TransactionReceipt, (alloy::primitives::TxHash, String)> {
     let hash = *pending.tx_hash();
     let same = pending.provider().clone();
     let window = wait_window("ORBIT_CONFIRMATION_WAIT_S", CONFIRMATION_WAIT_S);
     let detail = match tokio::time::timeout(window, pending.get_receipt()).await {
-        Ok(Ok(receipt)) => return receipt_outcome(&receipt),
+        Ok(Ok(receipt)) => return Ok(receipt),
         Ok(Err(e)) => format!("{hash:?} — the receipt read failed: {e}"),
         Err(_) => format!("{hash:?} — no receipt within {}s", window.as_secs()),
     };
@@ -847,8 +875,8 @@ async fn await_broadcast<E: std::fmt::Display>(
     )
     .await
     {
-        Ok(Some(found)) => found,
-        _ => Broadcast::Unconfirmed { hash, detail },
+        Ok(Some(found)) => Ok(found),
+        _ => Err((hash, detail)),
     }
 }
 
@@ -860,7 +888,7 @@ async fn reread_receipt(
     same: &alloy::providers::RootProvider,
     hash: alloy::primitives::TxHash,
     receipt_rpcs: &[String],
-) -> Option<Broadcast> {
+) -> Option<alloy::rpc::types::TransactionReceipt> {
     for round in 0..RECEIPT_REREAD_ROUNDS {
         if round > 0 {
             tokio::time::sleep(RECEIPT_REREAD_GAP).await;
@@ -868,7 +896,7 @@ async fn reread_receipt(
         if let Ok(Ok(Some(r))) =
             tokio::time::timeout(RECEIPT_REREAD_READ, same.get_transaction_receipt(hash)).await
         {
-            return Some(receipt_outcome(&r));
+            return Some(r);
         }
         for url in receipt_rpcs {
             let Ok(parsed) = url.parse() else { continue };
@@ -877,7 +905,7 @@ async fn reread_receipt(
             if let Ok(Ok(Some(r))) =
                 tokio::time::timeout(RECEIPT_REREAD_READ, other.get_transaction_receipt(hash)).await
             {
-                return Some(receipt_outcome(&r));
+                return Some(r);
             }
         }
     }
@@ -1723,6 +1751,39 @@ mod tests {
         );
     }
 
+    /// #248: a sent transaction whose receipt no endpoint gives is handed back with its
+    /// hash, within the wait and the re-read budget, never held forever.
+    #[tokio::test(start_paused = true)]
+    async fn a_bounded_receipt_wait_ends_with_the_hash_when_nothing_answers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent = format!("http://{}", listener.local_addr().unwrap());
+        crate::chain::pacing::forget(&silent);
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let sent_through = alloy::providers::RootProvider::new(crate::chain::pacing::client(
+            silent.parse().unwrap(),
+        ));
+        let hash = alloy::primitives::TxHash::repeat_byte(0x48);
+        let pending = alloy::providers::PendingTransactionBuilder::new(sent_through, hash);
+        let started = tokio::time::Instant::now();
+        let outcome = bounded_receipt(pending, &[silent]).await;
+        let Err((reported, _)) = outcome else {
+            panic!("nothing answered, so no receipt: {outcome:?}");
+        };
+        assert_eq!(reported, hash, "the caller needs the hash it sent");
+        let bound =
+            wait_window("ORBIT_CONFIRMATION_WAIT_S", CONFIRMATION_WAIT_S) + RECEIPT_REREAD_BUDGET;
+        assert!(
+            started.elapsed() <= bound + std::time::Duration::from_secs(1),
+            "the wait must be bounded: took {:?}, bound {bound:?}",
+            started.elapsed()
+        );
+    }
+
     /// #241 (Security F1): an endpoint that accepts the connection and never answers
     /// must not hold the setup run; the re-reads give up within their budget.
     #[tokio::test(start_paused = true)]
@@ -1757,6 +1818,43 @@ mod tests {
             "each re-read must be bounded: took {:?}, bound {bound:?}",
             started.elapsed()
         );
+    }
+
+    // ── The Safe's creation block (#256) ─────────────────────────────────────
+
+    fn safe_receipt_for(p: Address) -> Receipt {
+        receipt_if_confirmed(
+            QuickSetupState::SafeDeployed,
+            "base",
+            Some(p),
+            &ChainSays::Present(p),
+        )
+        .unwrap()
+    }
+
+    /// A Safe created by this run keeps the block its creation mined at, the
+    /// floor its activity scan starts from.
+    #[test]
+    fn a_created_safe_records_the_block_it_was_created_at() {
+        let r = with_deploy_block(
+            safe_receipt_for(P),
+            &Broadcast::Confirmed { block: Some(7) },
+        );
+        assert_eq!(r.detail.get("deploy_block").map(String::as_str), Some("7"));
+        assert_eq!(r.actual, Some(P));
+    }
+
+    /// No block number, or no confirmed send: nothing is recorded, never a guess.
+    #[test]
+    fn a_safe_without_a_mined_block_records_no_deploy_block() {
+        for broadcast in [
+            Broadcast::Confirmed { block: None },
+            Broadcast::SendFailed("transport".into()),
+            Broadcast::Reverted("0x01".into()),
+        ] {
+            let r = with_deploy_block(safe_receipt_for(P), &broadcast);
+            assert!(!r.detail.contains_key("deploy_block"), "{broadcast:?}");
+        }
     }
 
     // ── Re-reading a confirmed send while the endpoint lags ─────────────────

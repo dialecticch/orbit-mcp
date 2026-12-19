@@ -100,7 +100,7 @@ export function setAsideFailedWords(e:unknown,turnedDown:boolean):string{
 }
 /** The reviewed batch's outcome can't be told yet (right after a rejection the blocks are not settled).
  *  That is "not yet", never a failed step: the page waits and reads again by itself. */
-export const OUTCOME_CHECKING='Orbit is checking what happened to your setup in your Safe app. This page updates by itself.';
+export const OUTCOME_CHECKING='Orbit is checking what happened to your setup. This page updates by itself.';
 export function outcomeNotYet(e:unknown):boolean{return refusalData(e)?.code==='review_outcome_unknown';}
 /** The proposal key counts as approved only when its stage says done (or the rail has no such stage).
  *  A skipped stage at first setup means "not asked yet": the Safe-app route asks for it there, once. */

@@ -844,7 +844,7 @@ async fn spot_check_at(
                 // has a value, at the same block: a difference.
                 (Side::Reverted, Some(_)) => {
                     return SpotOutcome::Diverged(format!(
-                        "{UNCONFIRMED}: it did not answer for {what}"
+                        "{UNCONFIRMED}: it did not give a usable answer for {what}"
                     ));
                 }
                 (Side::Got(a), Some(b)) if a != b => {
@@ -1790,7 +1790,51 @@ pub async fn settings_unchanged_at_head(
             }
             Ok(None) | Err(NoAnswer) => {
                 return Err(SettingCheck::Unconfirmed(format!(
-                    "{CANNOT_CONFIRM_FACTS}: the connection Orbit uses for this network did not answer for {what}; try again shortly, and if it keeps happening, check that network's connection"
+                    "{CANNOT_CONFIRM_FACTS}: the connection Orbit uses for this network did not give a usable answer for {what}; try again shortly, and if it keeps happening, check that network's connection"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// [`settings_unchanged_at_head`] for HyperCore settings, read over every configured endpoint
+/// (issue 264). The head is the configured connection's, as there; each setting is read at that
+/// block on the primary and then on each configured endpoint until one answers, so an endpoint
+/// that can't run a HyperCore read at an explicit block is passed over. An answer that differs is
+/// still [`SettingCheck::Changed`], and no answer anywhere is still
+/// [`SettingCheck::Unconfirmed`]: nothing is relaxed.
+pub async fn settings_unchanged_at_head_on(
+    ep: &crate::reads::pinned_call::PinnedEndpoints<'_>,
+    h: u64,
+    settings: &[(&str, Address, Vec<u8>, Bytes)],
+) -> Result<(), SettingCheck> {
+    let Some(latest) = head(ep.primary).await else {
+        return Err(SettingCheck::Unconfirmed(format!(
+            "{CANNOT_CONFIRM_FACTS}: the connection Orbit uses for this network did not answer for the newest block; try again shortly, and if it keeps happening, check that network's connection"
+        )));
+    };
+    if latest <= h {
+        return Ok(());
+    }
+    for (what, to, data, at_h) in settings {
+        match crate::reads::pinned_call::call_at_any_endpoint(
+            ep,
+            *to,
+            Bytes::from(data.clone()),
+            latest,
+        )
+        .await
+        {
+            Ok(now) if &now == at_h => {}
+            Ok(_) => {
+                return Err(SettingCheck::Changed(format!(
+                    "{CANNOT_CONFIRM_FACTS}: {what} changed while Orbit was checking this action"
+                )));
+            }
+            Err(_) => {
+                return Err(SettingCheck::Unconfirmed(format!(
+                    "{CANNOT_CONFIRM_FACTS}: the connection Orbit uses for this network did not give a usable answer for {what}; try again shortly, and if it keeps happening, check that network's connection"
                 )));
             }
         }
@@ -2129,7 +2173,7 @@ async fn read_configured(
     };
     let unanswered = |what: &str| {
         format!(
-            "{CANNOT_CONFIRM_FACTS}: the connection Orbit uses for this network did not answer for {what}; try again shortly, and if it keeps happening, check that network's connection"
+            "{CANNOT_CONFIRM_FACTS}: the connection Orbit uses for this network did not give a usable answer for {what}; try again shortly, and if it keeps happening, check that network's connection"
         )
     };
     let first = head_reads(probe);
@@ -2229,7 +2273,7 @@ fn compare(
         (None, None) => Ok(None),
         (Some(a), Some(b)) if a == b => Ok(Some(b.clone())),
         (None, Some(_)) => Err(Check::Refused(format!(
-            "{CANNOT_CONFIRM_FACTS}: the connection Orbit uses for this network did not answer for {what}; try again shortly, and if it keeps happening, check that network's connection"
+            "{CANNOT_CONFIRM_FACTS}: the connection Orbit uses for this network did not give a usable answer for {what}; try again shortly, and if it keeps happening, check that network's connection"
         ))),
         (Some(_), Some(_)) => Err(contradiction(
             format!("{what} differs from Orbit's reference connection"),
@@ -2450,7 +2494,7 @@ async fn configured_unchanged_since(
 ) -> Result<(), String> {
     let unanswered = |what: &str| {
         format!(
-            "{CANNOT_CONFIRM_FACTS}: the connection Orbit uses for this network did not answer for {what}; try again shortly, and if it keeps happening, check that network's connection"
+            "{CANNOT_CONFIRM_FACTS}: the connection Orbit uses for this network did not give a usable answer for {what}; try again shortly, and if it keeps happening, check that network's connection"
         )
     };
     let Some(latest) = head(configured).await else {
@@ -4734,6 +4778,10 @@ mod tests;
 #[cfg(test)]
 #[path = "reference_rotation_tests.rs"]
 mod rotation_tests;
+
+#[cfg(test)]
+#[path = "reference_pinned_settings_tests.rs"]
+mod pinned_settings_tests;
 
 #[cfg(test)]
 #[path = "reference_configured_busy_tests.rs"]

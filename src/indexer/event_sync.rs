@@ -259,6 +259,49 @@ pub(crate) fn forget_module_history(store: &IndexerStore, machine: &str) -> Resu
     Ok(())
 }
 
+/// `runtime_flags` key for the last module switch of `machine` (PR 164 R1): the module it moved
+/// to and the newest block when it did. Survives `reset_index` like the deploy cache.
+pub(crate) fn module_switch_key(machine: &str) -> String {
+    format!("module_switch:{machine}")
+}
+
+/// Record that `machine` moved to `module` when the network's newest block was `at` (`None`:
+/// unknown, so a reader uses its own head). Written by the migration, never by a sync.
+pub(crate) fn record_module_switch(
+    store: &IndexerStore,
+    machine: &str,
+    module: Address,
+    at: Option<u64>,
+) -> Result<()> {
+    let value = serde_json::json!({"module": format!("{module:#x}"), "at": at});
+    store.set_flag(&module_switch_key(machine), &value.to_string())
+}
+
+/// The last recorded module switch of `machine`: the module it moved to and the block, if known.
+/// `Err` when a record is there but can't be read (a reader must not take that as "no switch").
+pub fn module_switch(
+    store: &IndexerStore,
+    machine: &str,
+) -> std::result::Result<Option<(Address, Option<u64>)>, &'static str> {
+    const UNREADABLE: &str = "module switch record unreadable";
+    let Some(raw) = store
+        .get_flag(&module_switch_key(machine))
+        .map_err(|_| UNREADABLE)?
+    else {
+        return Ok(None);
+    };
+    let v: serde_json::Value = serde_json::from_str(&raw).map_err(|_| UNREADABLE)?;
+    let module = v["module"]
+        .as_str()
+        .and_then(|m| m.parse::<Address>().ok())
+        .ok_or(UNREADABLE)?;
+    let at = match &v["at"] {
+        serde_json::Value::Null => None,
+        n => Some(n.as_u64().ok_or(UNREADABLE)?),
+    };
+    Ok(Some((module, at)))
+}
+
 /// The creation block several sources agreed on for `module`.
 pub fn agreed_deploy_block(store: &IndexerStore, machine: &str, module: Address) -> Option<u64> {
     store
@@ -449,6 +492,54 @@ pub async fn resolve_scan_start_with_endpoints(
         block,
         source: StartSource::Discovered,
     })
+}
+
+/// Seconds a failed search for where a Safe's history starts is not repeated
+/// for the same key by [`resolve_scan_start_backed_off`] (#256).
+pub const DEPLOY_SEARCH_BACKOFF_S: i64 = 300;
+
+fn deploy_search_failed_key(key: &str) -> String {
+    format!("deploy_search_failed:{key}")
+}
+
+/// [`resolve_scan_start_with_endpoints`] for a caller that asks on every read,
+/// such as the owner page (#256). A search that failed is not asked again for
+/// [`DEPLOY_SEARCH_BACKOFF_S`], so page polls never become a stream of old-block
+/// reads an endpoint refuses. A pinned or cached block is answered at once and
+/// is never held back.
+pub async fn resolve_scan_start_backed_off(
+    provider: &RootProvider,
+    endpoints: &[String],
+    module: Address,
+    key: &str,
+    pinned: Option<u64>,
+    store: &Mutex<IndexerStore>,
+) -> Result<ScanStart> {
+    let now = chrono::Utc::now().timestamp();
+    let held = {
+        let g = store.lock().unwrap();
+        pinned.filter(|b| *b > 0).is_none()
+            && cached_deploy_block(&g, key).is_none()
+            && g.get_flag(&deploy_search_failed_key(key))?
+                .and_then(|v| v.parse::<i64>().ok())
+                .is_some_and(|t| now.saturating_sub(t) < DEPLOY_SEARCH_BACKOFF_S)
+    };
+    if held {
+        return Err(Error::Rpc(
+            "the search for where this Safe's history starts failed a moment ago; it is asked again shortly"
+                .into(),
+        ));
+    }
+    let found =
+        resolve_scan_start_with_endpoints(provider, endpoints, module, key, pinned, store).await;
+    {
+        let g = store.lock().unwrap();
+        match &found {
+            Ok(_) => g.clear_flag(&deploy_search_failed_key(key))?,
+            Err(_) => g.set_flag(&deploy_search_failed_key(key), &now.to_string())?,
+        }
+    }
+    found
 }
 
 /// The first block a sync reads, never below the module's
@@ -1140,6 +1231,44 @@ mod tests {
         .expect("the cache short-circuits discovery");
         assert_eq!(start.block, 48_979_569);
         assert_eq!(start.source, StartSource::Cached);
+    }
+
+    /// #256: a page that asks on every read does not repeat a failed search for
+    /// where the Safe's history starts. The second ask makes no request at all,
+    /// and a pinned block is still answered at once.
+    #[tokio::test]
+    async fn a_failed_search_is_not_repeated_on_the_next_read() {
+        use alloy::{
+            primitives::{Bytes, U64},
+            transports::mock::Asserter,
+        };
+        let (_d, store) = temp_store();
+        let mock = Asserter::new();
+        mock.push_success(&U64::from(100));
+        mock.push_success(&Bytes::from_static(&[0x60, 0]));
+        mock.push_failure_msg("Archive requests require a personal token");
+        let provider = ProviderBuilder::new()
+            .connect_mocked_client(mock.clone())
+            .erased();
+        let module = Address::repeat_byte(3);
+        let first =
+            resolve_scan_start_backed_off(&provider, &[], module, "feed:demo", None, &store)
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(first.contains("get_code_at(50)"), "{first}");
+        let again =
+            resolve_scan_start_backed_off(&provider, &[], module, "feed:demo", None, &store)
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(again.contains("failed a moment ago"), "{again}");
+        assert!(mock.read_q().is_empty(), "the second ask made no request");
+        let pinned =
+            resolve_scan_start_backed_off(&provider, &[], module, "feed:demo", Some(42), &store)
+                .await
+                .expect("a pinned block is never held back");
+        assert_eq!(pinned.block, 42);
     }
 
     #[tokio::test]
