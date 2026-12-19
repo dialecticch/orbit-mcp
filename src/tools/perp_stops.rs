@@ -368,6 +368,41 @@ pub(crate) fn checked_preview(state: &Path, intent: &Intent) -> Option<StopPrevi
         .then_some(preview)
 }
 
+/// The stop given with this entry call, before or after the confirm: the pending preview, else the
+/// confirmed preview of an intent for the same call. `call_spec_json` is the stored call.
+pub(crate) fn stop_for_call(
+    state: &Path,
+    safe: Address,
+    call_spec_json: &str,
+) -> Option<StopPreview> {
+    let spec: crate::writes::CallSpec = serde_json::from_str(call_spec_json).ok()?;
+    let call = serde_json::to_value(&spec).ok()?;
+    let hash = call_hash(&call);
+    if let Ok(bytes) = std::fs::read(pending_path(state, safe, hash))
+        && let Ok(p) = serde_json::from_slice::<StopPreview>(&bytes)
+        && p.safe == safe
+        && p.entry_call_hash == hash
+    {
+        return Some(p);
+    }
+    intents(state, safe)
+        .iter()
+        .filter_map(|i| checked_preview(state, i))
+        .find(|p| p.entry_call_hash == hash)
+}
+
+/// The review's line about the stop given with an order: the same words the preview said.
+pub(crate) fn review_stop_line(p: &StopPreview) -> Option<String> {
+    let ask = p.ask()?;
+    Some(preview_words(
+        &ask,
+        p.entry_is_buy,
+        p.whole_position,
+        &p.coin,
+        true,
+    ))
+}
+
 // ── the stop's price ────────────────────────────────────────────────────────
 
 /// The trigger for a percentage from the average entry, rounded onto the price grid toward the
