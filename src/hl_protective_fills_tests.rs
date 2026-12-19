@@ -428,3 +428,10 @@ fn which_order_status_says_what() {
     }
     assert_eq!(from_status(&json!({"status": "unknownOid"})), None);
 }
+
+#[test]
+fn a_status_that_is_not_a_plain_name_is_not_read() {
+    for s in ["canceled <b>", "x".repeat(41).as_str(), "re jected", ""] {
+        assert_eq!(from_status(&json!({"order": {"status": s}})), None, "{s}");
+    }
+}
