@@ -10,6 +10,7 @@ use super::*;
 use crate::hl_monitor::{Ours, Watch, apply_claims, classify, module_sends, resolve_sends};
 use crate::pipeline::core_perp::{CoreLimitOrder, enqueued_block};
 use crate::writes::corewriter::CoreWriterEvidence;
+use alloy::primitives::B256;
 use alloy::sol_types::SolValue;
 use serde_json::{Value, json};
 
@@ -38,7 +39,10 @@ fn send(store: &IndexerStore, key: &str, order: CoreLimitOrder, block: u64, pers
         idempotency_key: key.into(),
         duplicate: false,
         status: "success".into(),
-        tx_hash: Some("0xabc".into()),
+        tx_hash: Some(format!(
+            "{:#x}",
+            B256::left_padding_from(&block.to_be_bytes())
+        )),
         gas_used: Some(1),
         block: Some(block),
         decoded_events: vec![],
@@ -321,4 +325,86 @@ async fn a_fill_orbit_did_not_send_is_still_foreign() {
     let found = check(&store, &mut w, &orders, &fills, 1_030_000).await;
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].oid, Some(99));
+}
+
+/// After an upgrade from 0.1.16: the rows have no order block, the backfill restores it from each
+/// send's mined CoreWriter log, and the check then knows the resting order and its later fill as
+/// Orbit's own.
+#[tokio::test]
+async fn after_the_upgrade_the_backfill_makes_old_sends_orbits_own_again() {
+    use crate::writes::corewriter::{CORE_WRITER, RawAction};
+    use alloy::sol_types::SolEvent;
+    let (dir, store) = store();
+    normal_sends(&store, false);
+    let mut close = order(0, false, 4_000_000_000_000, 621_000, true, 3);
+    close.cloid = cloid(0, 1);
+    let sent = [
+        (
+            1_000u64,
+            order(0, true, 4_400_000_000_000, 621_000, false, 3),
+        ),
+        (
+            1_010,
+            order(GOLD, false, 363_700_000_000, 2_750_000, false, 2),
+        ),
+        (1_020, close),
+    ];
+    let store = std::sync::Mutex::new(store);
+    let fetch = |h: B256| {
+        let found = sent
+            .iter()
+            .find(|(b, _)| B256::left_padding_from(&b.to_be_bytes()) == h);
+        let mined = found.map(|(b, o)| {
+            let mut data = vec![1u8, 0, 0, 1];
+            data.extend(o.abi_encode());
+            let log = alloy::rpc::types::Log {
+                inner: alloy::primitives::Log {
+                    address: CORE_WRITER,
+                    data: RawAction {
+                        user: safe(),
+                        data: data.into(),
+                    }
+                    .encode_log_data(),
+                },
+                ..Default::default()
+            };
+            crate::core_order_backfill::Mined {
+                success: true,
+                block: Some(*b),
+                logs: vec![log],
+            }
+        });
+        async move { mined }
+    };
+    let out = crate::core_order_backfill::run(
+        dir.path(),
+        &store,
+        MACHINE,
+        safe(),
+        0,
+        crate::core_order_backfill::BUDGET,
+        fetch,
+    )
+    .await;
+    assert_eq!(out.filled, 3, "{out:?}");
+    let store = store.into_inner().unwrap();
+    let mut w = watch();
+    let (orders, fills) = first_view();
+    let first = check(&store, &mut w, &orders, &fills, 1_030_000).await;
+    assert!(
+        first.is_empty(),
+        "the resting gold short and the BTC fills: {first:?}"
+    );
+    let (orders, fills) = second_view();
+    let second = check(&store, &mut w, &orders, &fills, 1_700_000).await;
+    assert!(second.is_empty(), "the gold short's later fill: {second:?}");
+    // A fill of an order Orbit didn't send is still foreign after the backfill.
+    let mut fills = fills;
+    fills
+        .as_array_mut()
+        .unwrap()
+        .push(fill("ETH", "B", "1492.9", "0.1", 99, 19, 0, 1_690_000));
+    let third = check(&store, &mut w, &[], &fills, 1_760_000).await;
+    assert_eq!(third.len(), 1, "{third:?}");
+    assert_eq!(third[0].oid, Some(99));
 }

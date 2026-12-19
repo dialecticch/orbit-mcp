@@ -54,6 +54,9 @@ pub mod compose;
 pub mod connections_approved;
 #[cfg(feature = "write")]
 pub mod connections_shown;
+/// Order blocks for HyperCore orders sent before 0.1.18, from their mined receipts.
+#[cfg(feature = "write")]
+pub mod core_order_backfill;
 /// Curator feed credentials, stored beside the curator — the local surface
 /// that keeps a bearer secret out of the agent's transcript.
 pub mod credentials;
