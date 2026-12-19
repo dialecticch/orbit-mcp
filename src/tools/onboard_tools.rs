@@ -6582,13 +6582,12 @@ impl Service {
                             &health,
                             // Still watching: a live watchdog whose cycle covers this Safe.
                             crate::watchdog_runtime::load(&settings.state_dir()).is_some_and(|c| {
-                                c.live()
-                                    && c.scopes.contains(&crate::watchdog_runtime::Scope {
-                                        chain_id: scope.chain_id,
-                                        safe: cfg.safe,
-                                        module: cfg.module,
-                                        guardian,
-                                    })
+                                c.watching(&crate::watchdog_runtime::Scope {
+                                    chain_id: scope.chain_id,
+                                    safe: cfg.safe,
+                                    module: cfg.module,
+                                    guardian,
+                                })
                             }),
                         ),
                     ))]));

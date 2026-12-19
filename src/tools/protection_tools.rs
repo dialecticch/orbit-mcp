@@ -1352,7 +1352,41 @@ impl Service {
         } else if let Some(next) = ask_first_next(&v) {
             v["next"] = json!(next);
         }
+        // C7P (b): the Safe top-up and its conversion are agent actions under the mandate's hourly
+        // limit. When they don't fit this hour, the plan says when they do instead of "now"; the
+        // wallet that pays doesn't change, and the policy gate still refuses at send if the count
+        // moved meanwhile.
+        if v["route"] == "safe_permission" && v["available"] == true {
+            let need = if v["conversion"].is_null() { 1 } else { 2 };
+            let now = chrono::Utc::now().timestamp();
+            if let Ok(Some((at, limit))) =
+                crate::pipeline::hourly_room(&ctx, &identity.safe, need, now)
+            {
+                let watching = self.protection_watching(&identity);
+                hold_for_hourly_limit(&mut v, at, limit, watching);
+            }
+        }
         Ok(v)
+    }
+
+    /// Whether a live watchdog still watches this Safe (its cycle covers this scope).
+    fn protection_watching(&self, identity: &Identity) -> bool {
+        let settings = self.settings();
+        let Ok(cfg) = self.machine_cfg(&identity.safe) else {
+            return false;
+        };
+        let Some(guardian) = crate::settings::guardian_address_for(&cfg, &settings.state_dir())
+        else {
+            return false;
+        };
+        crate::watchdog_runtime::load(&settings.state_dir()).is_some_and(|c| {
+            c.watching(&crate::watchdog_runtime::Scope {
+                chain_id: identity.expected_chain_id,
+                safe: cfg.safe,
+                module: cfg.module,
+                guardian: guardian.address,
+            })
+        })
     }
 
     /// What the owner already approved that covers this protection plan, or `None` (then the owner
@@ -2668,6 +2702,24 @@ fn ask_first_next(v: &Value) -> Option<String> {
 
 /// The agent's step when nothing the owner approved covers the plan.
 pub(crate) const ASK_FIRST_NEXT: &str = "What the owner approved doesn't cover this plan, so ask first: show the owner its plain figures and, once they approve, call enable_guardian_protection with this revision. Nothing has been sent.";
+
+/// The plan when its Safe top-up doesn't fit the agent's hourly action limit until `at`: nothing
+/// is preapproved for now (the page sends nothing by itself), the plain line says when and what is
+/// true meanwhile, and next says not to enable before then.
+fn hold_for_hourly_limit(v: &mut Value, at: i64, limit: u64, watching: bool) {
+    let when = chrono::DateTime::from_timestamp(at, 0)
+        .map(|t| t.format("%H:%M").to_string())
+        .unwrap_or_else(|| "a later hour".into());
+    let status = crate::tools::onboard_tools::needs_gas_status_sentence(watching);
+    v["already_approved_by"] = Value::Null;
+    v["safe_top_up_possible_at"] = json!(at);
+    v["plain"]["hourly_limit"] = json!(format!(
+        "Your wallet can top up the protection wallet again at {when} UTC: your agent's limit of {limit} actions an hour is used up until then. {status}"
+    ));
+    v["next"] = json!(format!(
+        "The Safe top-up doesn't fit the agent's hourly action limit until {when} UTC (safe_top_up_possible_at). Don't call enable before then; read get_protection_plan again at that time."
+    ));
+}
 
 /// The rule over the plan's route, apart from where it is read.
 fn preapproval(

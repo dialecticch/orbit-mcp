@@ -489,6 +489,10 @@ impl Cycle {
     pub fn stopped(&self) -> bool {
         self.process_start.is_some() && !self.live()
     }
+    /// A live watchdog whose cycle covers `scope`: protection is still watching that Safe.
+    pub fn watching(&self, scope: &Scope) -> bool {
+        self.live() && self.scopes.contains(scope)
+    }
     pub fn live(&self) -> bool {
         // A completion claim requires process identity, unlike legacy liveness.
         self.process_start.is_some()
