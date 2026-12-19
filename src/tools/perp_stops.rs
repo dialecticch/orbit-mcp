@@ -2278,7 +2278,7 @@ impl super::Service {
 pub(crate) fn placed_after_fill_line(coin: &str, crossed: bool) -> String {
     if crossed {
         format!(
-            "Stop-loss on {coin} placed after the fill. The price was already past it, so it went off at once and closed the position."
+            "Stop-loss on {coin} placed after the fill. The price was already past it, so it went off at once."
         )
     } else {
         format!("Stop-loss on {coin} placed after the fill")
