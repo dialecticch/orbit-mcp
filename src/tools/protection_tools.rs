@@ -1625,9 +1625,24 @@ impl Service {
         record.status = "running".into();
         save(&state, current, &record)?;
         let service = self.clone();
+        let identity = args.identity.clone();
         let task = tokio::spawn(async move {
             let _guard = guard;
-            let result = service.run_protection(&ctx, current, &mut record).await;
+            let mut result = service.run_protection(&ctx, current, &mut record).await;
+            // The guardian's need fell between the refresh above and the send: the send refuses
+            // before signing anything, so nothing was sent. The approval covers up to what it
+            // reviewed, so the smaller transfer is refreshed under it and sent in this same press;
+            // once only, and never when the refresh needs a new approval.
+            if result
+                .as_ref()
+                .is_err_and(|m| m == writes::guardian_funding::NEEDS_LESS)
+                && let Ok(Some((next_id, mut next))) = service
+                    .resend_smaller(&ctx, &identity, current, &record)
+                    .await
+            {
+                result = service.run_protection(&ctx, next_id, &mut next).await;
+                (current, record) = (next_id, next);
+            }
             if let Err(message) = result {
                 record.message = Some(message);
                 if service
@@ -1696,6 +1711,45 @@ impl Service {
             next.next = Some(new_approval_next(gap));
         }
         Ok(Some((id_, next)))
+    }
+    /// After the send refused because the guardian now needs less than reviewed (nothing signed),
+    /// the fresh, smaller review under the same approval, marked running and saved; `None` when
+    /// the refresh needs its own approval or doesn't change the plan. Caller holds enable.lock.
+    async fn resend_smaller(
+        &self,
+        ctx: &PipelineCtx,
+        identity: &Identity,
+        current: B256,
+        record: &Record,
+    ) -> Result<Option<(B256, Record)>> {
+        let approved = record.consent.clone();
+        let revision = consent_revision(record)?;
+        // Nothing was sent, so the review is the prepared one again and its consent carries. Only
+        // this in-memory copy says so: the saved record keeps its status, so no reader sees a
+        // prepared plan meanwhile, and enable.lock (held by the caller across processes) keeps a
+        // second enable out until this press ends (Security N1 on 49e3ba7).
+        let mut prepared = record.clone();
+        prepared.status = "prepared".into();
+        let refreshed = self.refresh_within_consent(ctx, identity, &prepared).await;
+        let usable = match refreshed {
+            Ok(Some((next_id, next)))
+                if next_id != current
+                    && next.consent.is_some()
+                    && consent_revision(&next).is_ok_and(|r| r == revision)
+                    && next.review.shortfall.is_zero() =>
+            {
+                Some((next_id, next))
+            }
+            _ => None,
+        };
+        let Some((next_id, mut next)) = usable else {
+            // The refusal stands as it was.
+            return Ok(None);
+        };
+        next.consent = approved;
+        next.status = "running".into();
+        save(&ctx.settings.state_dir(), next_id, &next)?;
+        Ok(Some((next_id, next)))
     }
     /// Builds a fresh review that may stay under `anchor`'s consent. Only an agent-wallet consent
     /// can carry to a sending refresh, so only its reviewed gas ceiling and fee budget are kept, and
@@ -3245,6 +3299,10 @@ mod protection_recovery_tests {
         module_enabled: bool,
         /// Added to the gas price after every read of it.
         gas_price_step: u128,
+        /// Reads of the guardian's balance so far, and a balance it holds from the given read
+        /// on (counted from 1): the guardian's need changes between two reads.
+        guardian_reads: usize,
+        guardian_balance_from_read: Option<(usize, U256)>,
         /// The agent wallet's transaction count.
         nonce: u64,
         /// A receipt that appears right after the next nonce read (mined between two reads).
@@ -3276,6 +3334,14 @@ mod protection_recovery_tests {
             }
             "eth_getBalance" => {
                 let who: Address = request["params"][0].as_str().unwrap().parse().unwrap();
+                if who == state.guardian {
+                    state.guardian_reads += 1;
+                    if let Some((from, balance)) = state.guardian_balance_from_read
+                        && state.guardian_reads >= from
+                    {
+                        state.guardian_balance = Some(balance);
+                    }
+                }
                 json!(format!(
                     "0x{:x}",
                     if let Some(balance) = state.guardian_balance.filter(|_| who == state.guardian)
@@ -3565,6 +3631,8 @@ mod protection_recovery_tests {
             l1_fee: U256::ZERO,
             module_enabled: true,
             gas_price_step: 0,
+            guardian_reads: 0,
+            guardian_balance_from_read: None,
             nonce: 7,
             receipt_after_count: None,
             receipts_fail_after_count: false,

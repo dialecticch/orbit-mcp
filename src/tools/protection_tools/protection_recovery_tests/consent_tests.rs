@@ -722,3 +722,89 @@ async fn an_unreadable_gas_price_keeps_the_approved_cap() {
     assert!(f.recover(approved).await.is_err());
     assert!(f.rpc.lock().unwrap().sends.is_empty());
 }
+
+/// The guardian's need falls between enable's last check and the send itself (Frontend's
+/// "Add fees" after a ten-minute wait, 19 Dec). The send refuses before signing, the smaller
+/// transfer is refreshed under the same approval and sent in the same press: one transfer, of
+/// the smaller amount, and never a second press.
+#[tokio::test]
+async fn a_need_that_falls_just_before_the_send_goes_through_in_the_same_press() {
+    // How many guardian-balance reads a plain enable makes before it signs; the last is the
+    // send's own check.
+    let probe = fixture().await;
+    probe.rpc.lock().unwrap().root = B256::ZERO;
+    let approved = fresh_plan(&probe).await;
+    let review = latest_review(&probe);
+    let operator_reserve = crate::setup::gas_floor_wei(crate::setup::GasRole::Operator, GWEI);
+    let tight = review.amount + review.fee + operator_reserve - U256::from(1u64);
+    {
+        let mut rpc = probe.rpc.lock().unwrap();
+        rpc.operator_balance = Some(tight);
+        rpc.revert_sends = true;
+        rpc.guardian_reads = 0;
+    }
+    probe.recover(approved).await.unwrap();
+    let (reads, plain_sends) = {
+        let rpc = probe.rpc.lock().unwrap();
+        (rpc.guardian_reads, rpc.sends.len())
+    };
+    assert_eq!(plain_sends, 1);
+
+    let f = fixture().await;
+    f.rpc.lock().unwrap().root = B256::ZERO;
+    let approved = fresh_plan(&f).await;
+    let review = latest_review(&f);
+    // The guardian gains a little from the send's own check on, so it needs less than reviewed,
+    // and the agent wallet can't pay the reviewed amount with its reserve at the ceiling.
+    let gained = U256::from(1_000u64);
+    {
+        let mut rpc = f.rpc.lock().unwrap();
+        rpc.operator_balance = Some(tight);
+        rpc.revert_sends = true;
+        rpc.guardian_reads = 0;
+        rpc.guardian_balance_from_read = Some((reads, gained));
+    }
+    let answer = f.recover(approved).await.unwrap();
+    let sends = f.rpc.lock().unwrap().sends.clone();
+    assert_eq!(sends.len(), 1, "one press, one transfer: {answer}");
+    assert!(
+        !answer.to_string().contains("needs less than reviewed"),
+        "{answer}"
+    );
+    use alloy::eips::Decodable2718 as _;
+    let tx = alloy::consensus::TxEnvelope::decode_2718(&mut sends[0].as_ref()).unwrap();
+    assert!(tx.value() < review.amount, "the smaller amount");
+    assert!(tx.value() > U256::ZERO);
+    // Still the owner's approval: the refreshed record names the approved revision.
+    let (sent_id, latest) = latest(&f.ctx, &f.identity).unwrap().unwrap();
+    assert_eq!(consent_revision(&latest).unwrap(), approved);
+    // The record whose send refused (neither the approved original nor the refreshed one that
+    // sent) was never saved back as an unsent plan another enable could run.
+    let state = f.ctx.settings.state_dir();
+    let refused: Vec<_> = std::fs::read_dir(dir(&state))
+        .unwrap()
+        .filter_map(|e| {
+            let name = e.unwrap().file_name().into_string().ok()?;
+            name.strip_suffix(".json")?.parse::<B256>().ok()
+        })
+        .filter(|id| *id != approved && *id != sent_id)
+        .collect();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(load(&state, refused[0]).unwrap().status, "unknown");
+}
+
+/// When the guardian needs more than reviewed at the send, nothing changes: the press refuses
+/// as before and nothing is sent.
+#[tokio::test]
+async fn a_need_that_rises_just_before_the_send_still_refuses() {
+    let f = fixture().await;
+    f.rpc.lock().unwrap().root = B256::ZERO;
+    let approved = fresh_plan(&f).await;
+    {
+        let mut rpc = f.rpc.lock().unwrap();
+        rpc.revert_sends = true;
+        rpc.gas_price = 3 * GWEI;
+    }
+    let answer = f.recover(approved).await.unwrap();
+    assert!(f.rpc.lock().unwrap().sends.is_empty(), "{answer}");
+}
