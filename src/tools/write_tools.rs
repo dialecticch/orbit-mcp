@@ -7153,6 +7153,10 @@ mod network_paused_data_tests {
                 "{next}"
             );
             assert!(next.contains("signature"), "{next}");
+            assert!(
+                next.starts_with("Tell the user which limit stopped this"),
+                "an execute error can follow a step that already went: {next}"
+            );
             assert!(!data.to_string().contains("token"), "{data}");
         }
         let e = super::map_exec_error_payload(crate::Error::PolicyDenied {
@@ -8791,16 +8795,31 @@ pub(crate) fn rule_page_open_answer(
 
 /// A refusal by a limit the owner can change names that limit's Rules row, says where it is in
 /// words, and offers `open_owner_wizard` with its key. Opening the page changes nothing.
-pub(crate) fn with_rule_place(v: &mut serde_json::Value, p: crate::owner::plain_words::RulePlace) {
+///
+/// `nothing_sent` only where the code guarantees it for that refusal: it is returned before any
+/// transaction or exchange request of the call leaves. Elsewhere the line says nothing about it.
+pub(crate) fn with_rule_place(
+    v: &mut serde_json::Value,
+    p: crate::owner::plain_words::RulePlace,
+    nothing_sent: bool,
+) {
     v["rule_key"] = serde_json::json!(p.key);
     v["rule_label"] = serde_json::json!(p.label);
     v["change_in"] = serde_json::json!(crate::owner::plain_words::place_words(p));
-    v["next"] = serde_json::json!(rule_place_next(p));
+    v["next"] = serde_json::json!(rule_place_next(p, nothing_sent));
 }
 
-pub(crate) fn rule_place_next(p: crate::owner::plain_words::RulePlace) -> String {
+pub(crate) fn rule_place_next(
+    p: crate::owner::plain_words::RulePlace,
+    nothing_sent: bool,
+) -> String {
     format!(
-        "Nothing was sent. Tell the user which limit stopped this and where it is: change_in. If they want to change it, call open_owner_wizard with rule \"{}\"; it opens that rule on the computer where Orbit runs. When opened is false, change_in is enough. Only the owner changes a limit, on that page, with their signature.",
+        "{}Tell the user which limit stopped this and where it is: change_in. If they want to change it, call open_owner_wizard with rule \"{}\"; it opens that rule on the computer where Orbit runs. When opened is false, change_in is enough. Only the owner changes a limit, on that page, with their signature.",
+        if nothing_sent {
+            "Nothing was sent. "
+        } else {
+            ""
+        },
         p.key
     )
 }
@@ -8884,9 +8903,11 @@ pub(crate) fn map_exec_error_payload(e: crate::Error) -> McpError {
                 "rule": rule,
                 "remediation": remediation,
             });
-            // A limit the owner can change: its row on the Rules page, and the way there.
+            // A limit the owner can change: its row on the Rules page, and the way there. This
+            // error also ends multi-step calls where an earlier step may have gone, so the line
+            // doesn't say nothing was sent.
             if let Some(p) = crate::owner::plain_words::rule_place(rule) {
-                with_rule_place(&mut v, p);
+                with_rule_place(&mut v, p, false);
             }
             Some(v)
         }

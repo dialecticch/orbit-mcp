@@ -784,3 +784,42 @@ fn a_market_refusal_names_the_perp_markets_row() {
     let other = super::refusal_json(&super::refuse("no_position", "x"));
     assert!(other.get("rule_key").is_none(), "{other}");
 }
+
+/// #336: "Nothing was sent." on the market refusal holds because every perp refusal answer is
+/// built inside prepare_perp_order, and prepare_perp_order sends nothing: no exchange call, no
+/// transaction, no signature leaves it.
+#[test]
+fn the_market_refusal_comes_only_from_a_prepare_that_sends_nothing() {
+    let src = include_str!("perp_order.rs");
+    let code = src.split("#[cfg(test)]").next().unwrap();
+    let start = code
+        .find("pub(crate) async fn prepare_perp_order(")
+        .unwrap();
+    let body = &code[start..];
+    let body = &body[..body[1..]
+        .find("\n    #[tool(")
+        .map_or(body.len(), |i| i + 1)];
+    assert_eq!(
+        code.matches("refusal_json(").count(),
+        body.matches("refusal_json(").count() + 1,
+        "every refusal answer is built in prepare_perp_order (plus the fn itself)"
+    );
+    for sends in [
+        "submit",
+        "post_exchange",
+        "exchange(",
+        "broadcast",
+        "send_raw",
+        "sign_l1",
+        ".execute_action(",
+    ] {
+        assert!(!body.contains(sends), "prepare_perp_order must not {sends}");
+    }
+    let v = super::refusal_json(&super::refuse("market_not_covered", "x"));
+    assert!(
+        v["next"]
+            .as_str()
+            .unwrap()
+            .starts_with("Nothing was sent. Tell the user")
+    );
+}
