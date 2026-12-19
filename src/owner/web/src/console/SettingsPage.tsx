@@ -1,6 +1,6 @@
 // Settings: one page of topics; each row is one line with its state and opens in place.
 // Rows hold today's panels where there is no new form yet; a closed row reads nothing beyond its line.
-import {useEffect,useMemo,useState,type ReactNode} from 'react';
+import {Fragment,useEffect,useMemo,useState,type ReactNode} from 'react';
 import {getOrbitVersion,getPortalPairings,getRpcSettings,getSafeServiceSettings,getSafeSettings,getWatchdogSettings,type RpcSettingsOverview,type SafeServiceSettings,type SafeSettings} from '../api';
 import {NetworkIcon} from '../blocks/tokenIcons';
 import {chainName} from './ChainIcon';
@@ -13,6 +13,7 @@ import {useSetupStatuses} from './homeReads';
 import {HyperliquidAccountSettings} from './HyperliquidAccountSettings';
 import {HyperliquidSigner} from './HyperliquidSigner';
 import {HyperliquidTransfers} from './HyperliquidTransfers';
+import {shellSafes} from './OwnerShell';
 import type {SafeScope,SettingsItem} from './ownerNavigation';
 import {humanQuantity} from './portfolioModel';
 import {formatUnits} from 'viem';
@@ -60,13 +61,13 @@ function useWalletSettings(scopes:readonly SafeScope[],tick:number):Record<strin
 const PROTECTION:Record<ProtectionState|'loading',{v:string;mark?:RowMark}>={on:{v:'Watching',mark:'ok'},restart:{v:'Needs a restart',mark:'todo'},off:{v:'Off',mark:'todo'},unverified:{v:'Couldn’t check',mark:'todo'},loading:{v:'Checking…'}};
 
 /** The row a link to an old Settings item opens. */
-function rowOf(item:SettingsItem|undefined,scope:SafeScope|undefined,first:SafeScope|undefined):string|null {
+function rowOf(item:SettingsItem|undefined,scope:SafeScope|undefined,first:SafeScope|undefined,firstHl?:SafeScope):string|null {
  const at=(scope??first)?.safe;
  switch(item){
   case 'owners-networks':return at?`w:${at}`:null;
   case 'watchdog':return at?`p:${at}`:null;
   // Assumes Q2: Settings → Hyperliquid is the signer's only home.
-  case 'hyperliquid':return 'hl-signer';
+  case 'hyperliquid':{const hl=scope?.chainId===999?scope:firstHl;return hl?`hl-signer:${hl.safe}`:null;}
   case 'recovery':return 'recovery';
   case 'api-key':return 'safekey';
   case 'orbit-version':return 'ver';
@@ -86,10 +87,10 @@ export interface SettingsPageProps {
 }
 export function SettingsPage({item,scope,safes,scopes,panelFor,actions,note,onAddNetwork,onRules,onContinueSetup}:SettingsPageProps) {
  const shown=useMemo(()=>scope?scopes.filter(s=>s.safe===scope.safe):[...scopes],[scope,scopes]);
- const [open,setOpen]=useState<string|null>(()=>rowOf(item,scope,shown[0]));
- useEffect(()=>{const r=rowOf(item,scope,shown[0]);if(r)setOpen(r);},[item,scope?.safe]); // eslint-disable-line react-hooks/exhaustive-deps
+ const [open,setOpen]=useState<string|null>(()=>rowOf(item,scope,shown[0],shown.find(sc=>sc.chainId===999)));
+ useEffect(()=>{const r=rowOf(item,scope,shown[0],shown.find(sc=>sc.chainId===999));if(r)setOpen(r);},[item,scope?.safe]); // eslint-disable-line react-hooks/exhaustive-deps
  const toggle=(id:string)=>setOpen(o=>o===id?null:id);
- const [tick,setTick]=useState(0),[protectionRead,setProtectionRead]=useState(0),[hlTopUp,setHlTopUp]=useState(false);
+ const [tick,setTick]=useState(0),[protectionRead,setProtectionRead]=useState(0),[hlTopUp,setHlTopUp]=useState<string|null>(null);
  const statuses=useSetupStatuses([...shown]);
  const protection=useProtection(shown,protectionRead);
  const wallets=useWalletSettings(shown,tick);
@@ -144,14 +145,18 @@ export function SettingsPage({item,scope,safes,scopes,panelFor,actions,note,onAd
   {legacy(<GuardianPlace machine={guarded[0].sc.safe} kept={guarded[0].s.guardian_kept} move={guarded[0].s.guardian_move} onDone={()=>setTick(t=>t+1)}/>)}
  </Row>;
 
- // Hyperliquid
- const hl=shown.find(sc=>sc.chainId===999);
- const hyperliquid=hl&&<Topic id="t-hl" title="Hyperliquid" note="Your account there belongs to your HyperEVM wallet.">
-  <Row {...rowProps('hl-signer')} label="Who signs leverage and margin">{legacy(<HyperliquidSigner safe={hl.safe} safeAddress={hl.address} chainId={hl.chainId} chainLabel={name(hl)}/>)}</Row>
-  <Row {...rowProps('hl-lev')} label="Leverage and margin">{legacy(<HyperliquidAccountSettings safe={hl.safe} safeAddress={hl.address} chainId={hl.chainId} onRegisterSigner={()=>setOpen('hl-signer')}/>)}</Row>
-  <Row {...rowProps('hl-hype')} label="HYPE for Hyperliquid fees">{legacy(hlTopUp?<><CoreHypeTopUp safe={hl.safe} safeAddress={hl.address} chainId={hl.chainId}/><Do><button type="button" className="v-btn" onClick={()=>setHlTopUp(false)}>Back</button></Do></>
-   :<HyperliquidTransfers safe={hl.safe} safeAddress={hl.address} chainId={hl.chainId} onTopUp={()=>setHlTopUp(true)}/>)}</Row>
- </Topic>;
+ // Hyperliquid: one part per HyperEVM wallet, each acting on its own wallet (Q2: the signer's only home).
+ // With more than one, each is named as the wallet switcher names it.
+ const hls=shown.filter(sc=>sc.chainId===999);
+ const hlName=(sc:SafeScope)=>shellSafes(safes,scopes).find(x=>x.scope.safe===sc.safe)?.label??name(sc);
+ const hlRows=(hl:SafeScope)=><>
+  <Row {...rowProps(`hl-signer:${hl.safe}`)} label="Who signs leverage and margin">{legacy(<HyperliquidSigner safe={hl.safe} safeAddress={hl.address} chainId={hl.chainId} chainLabel={name(hl)}/>)}</Row>
+  <Row {...rowProps(`hl-lev:${hl.safe}`)} label="Leverage and margin">{legacy(<HyperliquidAccountSettings safe={hl.safe} safeAddress={hl.address} chainId={hl.chainId} onRegisterSigner={()=>setOpen(`hl-signer:${hl.safe}`)}/>)}</Row>
+  <Row {...rowProps(`hl-hype:${hl.safe}`)} label="HYPE for Hyperliquid fees">{legacy(hlTopUp===hl.safe?<><CoreHypeTopUp safe={hl.safe} safeAddress={hl.address} chainId={hl.chainId}/><Do><button type="button" className="v-btn" onClick={()=>setHlTopUp(null)}>Back</button></Do></>
+   :<HyperliquidTransfers safe={hl.safe} safeAddress={hl.address} chainId={hl.chainId} onTopUp={()=>setHlTopUp(hl.safe)}/>)}</Row>
+ </>;
+ const hyperliquid=hls.length===1?<Topic id="t-hl" title="Hyperliquid" note="Your account there belongs to your HyperEVM wallet.">{hlRows(hls[0])}</Topic>
+  :hls.length>1?<>{hls.map(hl=><Fragment key={hl.safe}><Topic id={`t-hl-${hl.safe}`} title={`Hyperliquid · ${hlName(hl)}`} note="Your account there belongs to your HyperEVM wallet.">{hlRows(hl)}</Topic></Fragment>)}</>:null;
 
  // Recovery
  const backups=shown.map(sc=>status(sc)?.recovery_backup).filter(Boolean);

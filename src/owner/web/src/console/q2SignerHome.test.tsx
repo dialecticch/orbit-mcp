@@ -17,7 +17,7 @@ describe('Q2: one home for the Hyperliquid signer',()=>{
   expect(items(false)).not.toContain('hyperliquid');
  });
  it('the item opens the signer row',()=>{
-  expect(src('SettingsPage.tsx')).toMatch(/case 'hyperliquid':return 'hl-signer';/);
+  expect(src('SettingsPage.tsx')).toMatch(/case 'hyperliquid':\{const hl=scope\?\.chainId===999\?scope:firstHl;return hl\?`hl-signer:\$\{hl\.safe\}`:null;\}/);
  });
  it('the stopped-key notice, the Packages row and the Perp markets panel all open Settings → Hyperliquid',()=>{
   const consoleSrc=src('Console.tsx');
