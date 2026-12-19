@@ -4247,10 +4247,41 @@ async fn owner_launch(
         [(
             axum::http::header::LOCATION,
             // The fragment, never a query string: a fragment never reaches a server, a log or a Referer.
-            format!("/#token={}", state.token.trim()),
+            format!(
+                "{}#token={}",
+                launch_landing(q.get("rule").map(String::as_str)),
+                state.token.trim()
+            ),
         )],
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod launch_landing_tests {
+    /// A launch on a known limit lands on Rules with that row; anything else lands on the page.
+    #[test]
+    fn a_launch_lands_on_the_rule_only_for_a_known_key() {
+        assert_eq!(
+            super::launch_landing(Some("caps.per_tx")),
+            "/?nav_v=1&nav_page=rules&nav_rule=caps.per_tx"
+        );
+        assert_eq!(
+            super::launch_landing(Some("perp-markets")),
+            "/?nav_v=1&nav_page=rules&nav_rule=perp-markets"
+        );
+        assert_eq!(super::launch_landing(Some("x\"><script>")), "/");
+        assert_eq!(super::launch_landing(None), "/");
+    }
+}
+
+/// Where a launch lands: Rules on one row for a key the page opens on, else the page itself. Any
+/// other `rule` is dropped, never echoed.
+fn launch_landing(rule: Option<&str>) -> String {
+    match rule.and_then(crate::owner::plain_words::place_by_key) {
+        Some(p) => format!("/?nav_v=1&nav_page=rules&nav_rule={}", p.key),
+        None => "/".into(),
+    }
 }
 
 /// Unauthenticated liveness signal for an external uptime monitor. Returns 200 with per-service

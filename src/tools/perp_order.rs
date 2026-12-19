@@ -1129,7 +1129,12 @@ fn output(value: Value) -> Result<CallToolResult, McpError> {
 }
 
 fn refusal_json(r: &Refusal) -> Value {
-    json!({"ready": false, "state": r.state, "in_words": r.sentence, "sent": false})
+    let mut v = json!({"ready": false, "state": r.state, "in_words": r.sentence, "sent": false});
+    // The markets a Safe can trade are the owner's limit: name its row and the way there.
+    if r.state == "market_not_covered" {
+        super::write_tools::with_rule_place(&mut v, crate::owner::plain_words::PERP_MARKETS);
+    }
+    v
 }
 
 #[tool_router(router = perp_order_tool_router, vis = "pub(crate)")]

@@ -5,7 +5,7 @@
 // existing editor inside the row. Signing itself stays in the existing review screens.
 import {useEffect,useState,type ReactNode} from 'react';
 import {getRecipients,type LayerAdd,type PlanLayout,type Proposal,type Recipients} from '../api';
-import type {SafeScope,SettingsItem} from './ownerNavigation';
+import type {RuleRouteKey,SafeScope,SettingsItem} from './ownerNavigation';
 import type {ManagedSafe} from './Console';
 import {HomeSection} from './HomeParts';
 import {usePlanLayout} from './homeReads';
@@ -100,6 +100,8 @@ function Unread({read,scope,onRetry}:{read:NetworkReads[keyof NetworkReads];scop
 export interface RulesPageProps {
  /** 'onchain': a link led to a wallet's own limits; the page starts there. */
  focus?:'onchain';
+ /** A refusal named this limit: its row opens (and starts editing), shown even if it would sit under "Show more". Opening it changes nothing. */
+ focusRule?:RuleRouteKey;
  /** The wallet chosen in the top bar; none means all of them. */
  scope?:SafeScope;scopes:readonly SafeScope[];safes:readonly ManagedSafe[];
  /** The wallet whose plan and recipient names the page reads (the chosen one, else Base). */
@@ -112,7 +114,12 @@ export interface RulesPageProps {
  panelFor?:(item:SettingsItem,scope:SafeScope)=>ReactNode;
  onMove?:(adds:LayerAdd[])=>Promise<string|null>;
 }
-export function RulesPage({focus,scope,scopes,safes,home,pendingProposal,onOpenProposal,onProposed,onStaged,stage,panelFor,onMove}:RulesPageProps) {
+/** The row a limit's route opens: agent rules by key; the two transfer caps and Perp markets sit in a wallet's own part. */
+export function ruleRouteRow(key:RuleRouteKey):{row:string;part:'all'|'net';perps:boolean} {
+ if(key==='perp-markets')return {row:'n:markets',part:'net',perps:true};
+ return {row:`a:${key}`,part:(TRANSFER_KEYS as readonly string[]).includes(key)?'net':'all',perps:false};
+}
+export function RulesPage({focus,focusRule,scope,scopes,safes,home,pendingProposal,onOpenProposal,onProposed,onStaged,stage,panelFor,onMove}:RulesPageProps) {
  const [open,setOpen]=useState<string|null>(null),[editing,setEditing]=useState(false),[more,setMore]=useState({all:false,net:false});
  const [picked,setPicked]=useState<string|null>(null);
  const agent=useAgentRules({editing,basedOn:pendingProposal?.id??null});
@@ -127,6 +134,12 @@ export function RulesPage({focus,scope,scopes,safes,home,pendingProposal,onOpenP
  const [recipientRead,setRecipientRead]=useState<Recipients|null>(null);
  useEffect(()=>{const safe=net?.safe;if(!safe)return;let live=true;getRecipients(safe).then(v=>{if(live&&v.safe===safe)setRecipientRead(v);},()=>{});return()=>{live=false;};},[net?.safe]);
  useEffect(()=>{if(focus==='onchain')document.getElementById('rules-net')?.scrollIntoView?.({block:'start'});},[focus]);
+ // A route to one limit: open its row, show its part in full, and on Perp markets pick a wallet that trades perps.
+ const target=focusRule?ruleRouteRow(focusRule):null;
+ useEffect(()=>{if(!target)return;setOpen(target.row);if(target.row.startsWith('a:'))setEditing(true);setMore(m=>({...m,[target.part]:true}));
+  if(target.perps&&!scope){const hl=scopes.find(s=>networksHavePerps([s]));if(hl)setPicked(hl.safe);}},[focusRule]); // eslint-disable-line react-hooks/exhaustive-deps
+ const [scrolled,setScrolled]=useState<string|null>(null);
+ useEffect(()=>{if(!target||scrolled===target.row||typeof document==='undefined')return;const el=document.querySelector(`[data-row="${target.row}"]`);if(el){el.scrollIntoView?.({block:'center'});setScrolled(target.row);}});
  // Opening an agent rule starts editing: with a proposal from your agent waiting, the rules are then read from it.
  const toggle:Toggle=id=>{setOpen(o=>o===id?null:id);if(id.startsWith('a:'))setEditing(true);};
 

@@ -761,3 +761,26 @@ async fn only_the_pinned_reviewed_package_earns_the_funding_words() {
         e(reviewed_perps_action(&call, [&other], &pinned, &lib)).contains("(its name isn't shown)")
     );
 }
+
+/// #336: a market the Safe can't trade names the Perp markets row and the way there.
+#[test]
+fn a_market_refusal_names_the_perp_markets_row() {
+    let v = super::refusal_json(&super::refuse(
+        "market_not_covered",
+        "This Safe can trade BTC on Hyperliquid; name one of them. Nothing was prepared.",
+    ));
+    assert_eq!(v["state"], "market_not_covered");
+    assert_eq!(v["sent"], false);
+    assert_eq!(v["rule_key"], "perp-markets");
+    assert_eq!(v["rule_label"], "Perp markets");
+    assert_eq!(v["change_in"], "Rules on the owner page, Perp markets");
+    assert!(
+        v["next"]
+            .as_str()
+            .unwrap()
+            .contains("open_owner_wizard with rule \"perp-markets\"")
+    );
+    // Any other refusal is unchanged.
+    let other = super::refusal_json(&super::refuse("no_position", "x"));
+    assert!(other.get("rule_key").is_none(), "{other}");
+}
