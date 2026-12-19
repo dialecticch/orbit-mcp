@@ -430,6 +430,10 @@ pub struct LocalStop {
 /// The cause every stop but a removal's records.
 const STOPPED: &[u8] = b"stopped";
 
+/// C1: the cause a stop made on purpose records (the stop tool, `orbit hyperliquid stop`). Kept by
+/// any later plain engage, so "I placed these" never lifts it, whichever process wrote last.
+const DELIBERATE: &str = "deliberate";
+
 /// The cause an executed removal records: the removal it came from.
 pub fn removal_cause(removal_created_at_ms: u64) -> String {
     format!("removal:{removal_created_at_ms}")
@@ -455,7 +459,17 @@ impl LocalStop {
     }
 
     pub fn engage(&self) -> Result<(), String> {
-        self.engage_with(STOPPED)
+        self.engage_with_unless(STOPPED, |current| current == Some(DELIBERATE))
+    }
+
+    /// C1: a stop made on purpose. Only the owner's resume lifts it; answering an alert never does.
+    pub fn engage_deliberate(&self) -> Result<(), String> {
+        self.engage_with(DELIBERATE.as_bytes())
+    }
+
+    /// The stop is on and was made on purpose ([`Self::engage_deliberate`]).
+    pub fn is_deliberate(&self) -> bool {
+        self.cause().as_deref() == Some(DELIBERATE)
     }
 
     /// When the stop was last engaged (its file's modification time), in unix seconds.
