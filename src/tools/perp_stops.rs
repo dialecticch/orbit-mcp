@@ -1364,10 +1364,15 @@ impl super::Service {
             return vec![];
         };
         let mut done = vec![];
+        tracing::debug!(only = ?only, "perp stop pass for a Safe: start");
         let local = match self.protective_local(machine, cfg.safe, 999).await {
             Ok(Ok(l)) => l,
             _ => return done,
         };
+        tracing::debug!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "perp stop pass for a Safe: signer and registration read"
+        );
         let (declared, coverage) = self.protective_declared(&local.machine);
         let owner_stop_slippage_bps =
             super::protective_orders::owner_stop_slippage(&state, local.cfg.safe)
@@ -1405,6 +1410,8 @@ impl super::Service {
                 // pass never acts on what another pass has already done.
                 let _held = match lock_intent(&state, local.cfg.safe, &intent.intent_id) {
                     IntentLock::Busy => {
+                        // Seen in the log only: the record stays the holder's to write.
+                        tracing::debug!(intent_id = %intent.intent_id, elapsed_ms = started.elapsed().as_millis() as u64, "perp stop intent lock busy (another pass holds it); skipped");
                         settled_all = false;
                         done.push((intent, Step::Waiting(IN_PROGRESS)));
                         continue;
@@ -1420,7 +1427,10 @@ impl super::Service {
                         intent = now;
                     }
                     // Closed or ended by the other pass meanwhile: nothing left to do here.
-                    _ => continue,
+                    _ => {
+                        tracing::debug!(intent_id = %intent.intent_id, "perp stop intent ended by another pass; skipped");
+                        continue;
+                    }
                 }
                 let preview = checked_preview(&state, &intent);
                 let coin = preview.as_ref().map(|p| p.coin.clone()).unwrap_or_default();
