@@ -855,6 +855,10 @@ impl Service {
             if !perp_stops.is_empty() {
                 global["perp_stops"] = serde_json::json!(perp_stops);
             }
+            let orders = self.hyperliquid_open_orders(&core_accounts);
+            if !orders.is_empty() {
+                global["hyperliquid_open_orders"] = serde_json::json!(orders);
+            }
             // Name what didn't answer in time; the totals leave it out.
             // `error` carries the code in front ("-32603: ..."), so the
             // sentence is matched at its end.
@@ -946,6 +950,10 @@ impl Service {
             let perp_stops = crate::reads::hypercore::perp_stops(&core_accounts);
             if !perp_stops.is_empty() {
                 encoded["perp_stops"] = serde_json::json!(perp_stops);
+            }
+            let orders = self.hyperliquid_open_orders(&core_accounts);
+            if !orders.is_empty() {
+                encoded["hyperliquid_open_orders"] = serde_json::json!(orders);
             }
             summary.extend(
                 tokio::time::timeout(left(), self.foreign_wallet_caption_for(&cfg))
@@ -4601,3 +4609,29 @@ pub(crate) fn listed_amount_unit(action: &str) -> Option<&'static str> {
 #[cfg(test)]
 #[path = "pending_module_tests.rs"]
 mod pending_module_tests;
+
+impl Service {
+    /// Each open Hyperliquid order, from the orders already read, with whether Orbit placed it
+    /// (local records only: no read).
+    fn hyperliquid_open_orders(
+        &self,
+        core_accounts: &[crate::reads::hypercore::ManagedCore],
+    ) -> Vec<serde_json::Value> {
+        let state = self.settings().state_dir();
+        let mut records = std::collections::BTreeMap::new();
+        for c in core_accounts {
+            records.entry(c.safe_address).or_insert_with(|| {
+                (
+                    crate::hl_monitor::protective_oids(&state, c.safe_address).ok(),
+                    crate::hl_monitor::load_watch(&state, c.safe_address),
+                )
+            });
+        }
+        let placed = |safe: alloy::primitives::Address, oid: Option<u64>| {
+            records.get(&safe).map_or("cant_tell", |(p, w)| {
+                crate::hl_monitor::placed_by(p.as_ref(), w.as_ref(), oid)
+            })
+        };
+        crate::reads::hypercore::open_orders_list(core_accounts, &placed)
+    }
+}
