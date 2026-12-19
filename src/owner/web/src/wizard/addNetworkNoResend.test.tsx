@@ -70,3 +70,92 @@ it('a second network added in the same page session turns protection on by itsel
  expect(enable).toHaveBeenCalledTimes(2);
  expect(enable.mock.calls[1]).not.toEqual(enable.mock.calls[0]);
 });
+
+it('a watchdog that stopped after protection was turned on is started again: one Enable, then the wait',async()=>{
+ const {readSetupStatus}=await import('./useSetupStatus');
+ // Stopped (a reboot): Orbit reads protection as needing its watchdog, and the plan keeps the earlier confirmed enable.
+ let started=false;
+ vi.mocked(readSetupStatus).mockImplementation(async()=>({protection:{ready:false,status:started?'watchdog_unverified':'needs_watchdog',chain:'base'}}) as never);
+ // The plan holds still until the request is sent; afterwards every read is a new revision.
+ let reads=0;
+ const plan=vi.fn(async()=>({...base,revision:started?`r${++reads+1}`:'r1',lastEnable:'confirmed',lastEnableRevision:'r0'}) as GuardianFundingPlan);
+ const enable=vi.fn(async()=>{started=true;});
+ await mount({plan,enable});
+ expect(enable).toHaveBeenCalledTimes(1);
+ expect(text()).toContain('Finishing your setup.');
+ for(let t=0;t<180_000;t+=PROTECTION_RECHECK_MS)await step(PROTECTION_RECHECK_MS);
+ expect(enable).toHaveBeenCalledTimes(1);
+});
+
+it('a stopped watchdog whose restart doesn’t show yet is not sent again, though the plan revision keeps moving',async()=>{
+ const {readSetupStatus}=await import('./useSetupStatus');
+ vi.mocked(readSetupStatus).mockImplementation(async()=>({protection:{ready:false,status:'needs_watchdog',chain:'base'}}) as never);
+ let reads=0,sent=false;
+ const plan=vi.fn(async()=>({...base,revision:sent?`r${++reads+1}`:'r1',lastEnable:'confirmed',lastEnableRevision:'r0'}) as GuardianFundingPlan);
+ const enable=vi.fn(async()=>{sent=true;});
+ await mount({plan,enable});
+ for(let t=0;t<180_000;t+=PROTECTION_RECHECK_MS)await step(PROTECTION_RECHECK_MS);
+ expect(enable).toHaveBeenCalledTimes(1);
+});
+
+it('after a confirmed enable, nothing is sent by itself unless the watchdog stopped',async()=>{
+ const {readSetupStatus}=await import('./useSetupStatus');
+ for(const status of ['healthy','needs_funding','unknown']){
+  vi.mocked(readSetupStatus).mockImplementation(async()=>({protection:{ready:false,status,chain:'base'}}) as never);
+  const plan=vi.fn(async()=>({...base,revision:'r1',lastEnable:'confirmed',lastEnableRevision:'r0'}) as GuardianFundingPlan);
+  const enable=vi.fn(async()=>{});
+  await mount({plan,enable});
+  for(let i=0;i<5;i++)await step(PROTECTION_RECHECK_MS);
+  expect(enable,status).not.toHaveBeenCalled();
+  await act(async()=>view?.unmount());view=undefined;resetFinishingWaits();
+ }
+});
+
+// The page never says it is turning protection on while it sends nothing: after a confirmed enable, a guardian short of
+// fees or an unread balance shows its card at once (no "Finishing your setup." wait), and nothing is sent by itself.
+const shortOfFees={...base,route:'safe_permission',already_approved_by:'setup_permission',amountBaseUnits:'1000',lastEnable:'confirmed',lastEnableRevision:'r0'} as unknown as GuardianFundingPlan;
+
+it('after a confirmed enable, a protection wallet short of fees shows its card at once: Add fees, nothing sent',async()=>{
+ const {readSetupStatus}=await import('./useSetupStatus');
+ vi.mocked(readSetupStatus).mockImplementation(async()=>({protection:{ready:false,status:'needs_funding',chain:'base'}}) as never);
+ const enable=vi.fn(async()=>{});
+ await mount({plan:vi.fn(async()=>shortOfFees),enable});
+ await step(PROTECTION_RECHECK_MS);
+ expect(text()).not.toContain('Finishing your setup.');
+ expect(text()).toContain('Your protection wallet needs fees.');
+ const add=view!.root.findAllByType('button').find(b=>b.children.join('')==='Add fees');
+ expect(add).toBeDefined();
+ expect(text()).toContain('Check again');
+ expect(enable).not.toHaveBeenCalled();
+ await act(async()=>{add!.props.onClick();});
+ await step(10);
+ expect(enable).toHaveBeenCalledTimes(1);
+});
+
+it('after a confirmed enable, an unread protection balance shows its Check again card at once, nothing sent',async()=>{
+ const {readSetupStatus}=await import('./useSetupStatus');
+ vi.mocked(readSetupStatus).mockImplementation(async()=>({protection:{ready:false,status:'unknown',chain:'base'}}) as never);
+ const enable=vi.fn(async()=>{});
+ await mount({plan:vi.fn(async()=>shortOfFees),enable});
+ await step(PROTECTION_RECHECK_MS);
+ expect(text()).not.toContain('Finishing your setup.');
+ expect(text()).toContain('Check again');
+ expect(enable).not.toHaveBeenCalled();
+});
+
+it('first setup keeps its words: Turn on protection, not the fees card',()=>{
+ view=create(<GuardianPlanView plan={{...shortOfFees,lastEnable:'none'} as GuardianFundingPlan} busy={false} pending={false} protectionStatus="needs_funding" onEnable={()=>{}} onCheck={()=>{}}/>);
+ expect(text()).toContain('Turn on protection.');
+ expect(text()).toContain('Approve and turn on protection');
+ expect(text()).not.toContain('Add fees');
+});
+
+it('adding a network: after a confirmed enable, a protection wallet short of fees shows the card at once, nothing sent',async()=>{
+ const {SetupProtection}=await import('./SetupFunding');
+ const enable=vi.fn(async()=>{});
+ await act(async()=>{view=create(<SetupProtection context={{chain:'base',chainId:8453,destination:scope}} live={{status:{protection:{ready:false,status:'needs_funding',chain:'base'}},recheck:vi.fn()} as unknown as LiveSetupContext} protection={{plan:vi.fn(async()=>shortOfFees),enable} as never} navigate={()=>{}}/>);});
+ await step(PROTECTION_RECHECK_MS);
+ expect(text()).not.toContain('Finishing your setup.');
+ expect(text()).toContain('Your protection wallet needs fees.');
+ expect(enable).not.toHaveBeenCalled();
+});

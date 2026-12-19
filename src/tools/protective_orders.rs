@@ -1357,6 +1357,7 @@ pub(crate) fn recorded_status(state: &str) -> (&'static str, Option<&'static str
     match state {
         "placed" | "cancelled" => (status::EXECUTED, None),
         "unconfirmed" => (status::PENDING, Some("protective_order_not_read_back")),
+        "stop_not_placed" => (status::PRECONDITION_MISSING, Some("stop_not_placed")),
         "not_in_place" => (status::PRECONDITION_MISSING, Some("not_in_place")),
         "still_resting" => (status::PRECONDITION_MISSING, Some("still_resting")),
         "busy" => (status::PRECONDITION_MISSING, Some("busy")),

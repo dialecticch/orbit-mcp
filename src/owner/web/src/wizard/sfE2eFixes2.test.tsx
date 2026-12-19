@@ -60,7 +60,7 @@ describe('G1 (run 11): after a rejection in the Safe app',()=>{
    await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={artifact.identity} live={live} transport={transport} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
    expect(text(view)).not.toContain('That step did not complete');
    expect(buttons(view).map(label)).not.toContain('Recover reviewed transaction');
-   expect(text(view)).toContain('Orbit is checking what happened to your setup in your Safe app. This page updates by itself.');
+   expect(text(view)).toContain('Orbit is checking what happened to your setup. This page updates by itself.');
   }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
  });
 });
