@@ -565,6 +565,20 @@ pub fn hl_key_stopped_from_ctx(ctx: &PipelineCtx) -> Vec<NeedItem> {
     hl_key_stopped(&ctx.settings.state_dir(), &wallets)
 }
 
+/// Whether the orders alert or the stopped-key notice is showing for this wallet: both already
+/// say its positions have no stop-loss from Orbit, so a stop blocked by another order isn't said a
+/// second time (#332).
+#[cfg(feature = "write")]
+pub(crate) fn stop_blocked_said_already(
+    state: &std::path::Path,
+    safe: alloy::primitives::Address,
+) -> bool {
+    crate::hl_monitor::open_alerts(state)
+        .into_iter()
+        .any(|(s, w)| s == safe && !w.foreign.is_empty())
+        || crate::hl_agent::LocalStop::for_safe(state, safe).engaged()
+}
+
 /// A stop-loss given with a perp order that Orbit didn't place, or that waits on the owner's stop
 /// switch: one item per order, from the local records only.
 #[cfg(feature = "write")]
@@ -575,8 +589,12 @@ pub fn perp_stops_from_state(ctx: &PipelineCtx) -> Vec<NeedItem> {
         if crate::chain::chain_id_for(&cfg.chain) != Some(999) {
             continue;
         }
+        // The orders alert and the stopped-key notice already say this wallet's positions have no
+        // stop from Orbit: a stop blocked by another order isn't said twice (#332).
+        let said_already = stop_blocked_said_already(&state, cfg.safe);
         for intent in crate::tools::perp_stops::intents(&state, cfg.safe) {
             let reason = intent.reason.as_deref().unwrap_or("");
+            let blocked: String;
             let detail = match (intent.state.as_str(), reason) {
                 ("stale", _) => {
                     "Orbit didn't place the stop-loss given with a perp order: the position was already closed or had turned the other way."
@@ -589,6 +607,13 @@ pub fn perp_stops_from_state(ctx: &PipelineCtx) -> Vec<NeedItem> {
                 }
                 ("refused", _) => {
                     "Orbit didn't place the stop-loss given with a perp order: its record of that order doesn't match what was confirmed."
+                }
+                ("waiting", crate::tools::perp_stops::STOP_ID_IN_USE) => {
+                    if said_already {
+                        continue;
+                    }
+                    blocked = crate::tools::perp_stops::stop_id_in_use_sentence(&state, &intent);
+                    blocked.as_str()
                 }
                 ("waiting", "stopped") => {
                     "A stop-loss given with a perp order is waiting: Orbit has stopped using its Hyperliquid key for this Safe."

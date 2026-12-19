@@ -7,7 +7,7 @@ use crate::tools::perp_stops::{
     save_pending, settle, step_json, stop_cloid, stop_cloid_gen, trigger_from_percent,
 };
 use crate::tools::perp_stops::{CrossedAt, average_after_add, crossed_after_add, crossed_refusal};
-use crate::tools::perp_stops::{IntentLock, intent_now, lock_intent, save_intent};
+use crate::tools::perp_stops::{IntentLock, PassHooks, intent_now, lock_intent, save_intent};
 use crate::tools::perp_stops::{STOP_ID_IN_USE, UNCONFIRMED_RECHECK, UNCONFIRMED_SETTLE_MS};
 use alloy::primitives::B256;
 
@@ -39,6 +39,11 @@ fn price(p: &str) -> StopAsk {
     StopAsk::Price(WireDecimal::parse(p).unwrap())
 }
 
+/// A send record that is always saved (the tests read the intent they pass in).
+fn keep_record(_: &Intent) -> bool {
+    true
+}
+
 fn intent_for(p: &StopPreview) -> Intent {
     Intent {
         intent_id: format!("{}-abc", p.created_at_ms),
@@ -57,6 +62,9 @@ fn intent_for(p: &StopPreview) -> Intent {
         no_position_seen_ms: None,
         crossed_seen_ms: None,
         unconfirmed_ms: None,
+        sends: None,
+        step_overs: 0,
+        blocked_by: None,
     }
 }
 
@@ -85,7 +93,16 @@ async fn run(
 ) -> Step {
     let auth = authority(declared(Some(500)), gates);
     let (_d, nonces) = nonces();
-    pass_one(venue, &auth, &intent_for(p), Some(p), &key(), &nonces).await
+    pass_one(
+        venue,
+        &auth,
+        &intent_for(p),
+        Some(p),
+        &key(),
+        &nonces,
+        &mut PassHooks::new(&keep_record),
+    )
+    .await
 }
 
 fn only_orders(venue: &Fake) -> Vec<Value> {
@@ -327,7 +344,16 @@ async fn a_preview_that_doesnt_match_places_nothing() {
     let auth = authority(declared(None), &open_gates);
     let (_d, n) = nonces();
     assert_eq!(
-        pass_one(&venue, &auth, &intent_for(&p), None, &key(), &n).await,
+        pass_one(
+            &venue,
+            &auth,
+            &intent_for(&p),
+            None,
+            &key(),
+            &n,
+            &mut PassHooks::new(&keep_record)
+        )
+        .await,
         Step::Refused("preview_mismatch")
     );
     assert!(venue.submitted().is_empty());
@@ -379,8 +405,15 @@ fn a_tampered_record_is_never_used() {
             "preview_id",
             "reason",
             "safe",
+            // What it signs is saved before each signing, to know its own stop later (#332).
+            "sends",
             "state"
         ]
+    );
+    assert_eq!(
+        on_disk["sends"],
+        json!([]),
+        "a new intent starts with no sends"
     );
     assert_eq!(checked_preview(state, &intent), Some(p.clone()));
     // The stop price changed in the confirmed preview: refused.
@@ -534,7 +567,16 @@ async fn run_guarding_seen(
     i.generation = generation;
     let auth = authority(declared(Some(500)), &open_gates);
     let (_d, nonces) = nonces();
-    pass_one(venue, &auth, &i, Some(p), &key(), &nonces).await
+    pass_one(
+        venue,
+        &auth,
+        &i,
+        Some(p),
+        &key(),
+        &nonces,
+        &mut PassHooks::new(&keep_record),
+    )
+    .await
 }
 
 async fn placed_first(venue: &Fake, p: &StopPreview) -> u64 {
@@ -710,7 +752,16 @@ async fn an_old_stop_whose_cancel_failed_is_swept_after_the_record_moves_on() {
 async fn run_intent(venue: &Fake, p: &StopPreview, i: &Intent) -> Step {
     let auth = authority(declared(Some(500)), &open_gates);
     let (_d, nonces) = nonces();
-    pass_one(venue, &auth, i, Some(p), &key(), &nonces).await
+    pass_one(
+        venue,
+        &auth,
+        i,
+        Some(p),
+        &key(),
+        &nonces,
+        &mut PassHooks::new(&keep_record),
+    )
+    .await
 }
 
 #[test]
@@ -1595,4 +1646,399 @@ async fn the_first_read_leaves_a_row_with_our_next_id_that_cannot_be_ours_to_the
         assert_eq!(sent[0]["action"]["type"], "order");
         assert!(venue.book.lock().unwrap().iter().any(|r| r.oid == 3005));
     }
+}
+
+// #332 F1/F2: what an intent signs is recorded before the signing; only a recorded row is its own.
+
+/// An intent saved by 0.1.19, which records what it signs.
+fn recording(p: &StopPreview) -> Intent {
+    let mut i = intent_for(p);
+    i.sends = Some(vec![]);
+    i
+}
+
+/// This intent's stop id of generation `g` on a row.
+fn on_id(mut r: OpenRow, p: &StopPreview, g: u32) -> OpenRow {
+    r.cloid = Some(crate::hl_exchange::cloid_text(stop_cloid_gen(
+        &intent_for(p).intent_id,
+        g,
+    )));
+    r
+}
+
+fn cancels_sent(v: &Fake) -> usize {
+    v.submitted()
+        .iter()
+        .filter(|b| b["action"]["type"] != "order")
+        .count()
+}
+
+/// One pass with the given record writer: the step, whether it held the order watch's wait, and
+/// the order it names as blocking its stop.
+async fn pass_with(
+    venue: &Fake,
+    p: &StopPreview,
+    i: &Intent,
+    record: &(dyn Fn(&Intent) -> bool + Send + Sync),
+) -> (Step, bool, Option<crate::hl_monitor::Foreign>) {
+    let auth = authority(declared(Some(500)), &open_gates);
+    let (_d, nonces) = nonces();
+    let mut hooks = PassHooks::new(record);
+    let step = pass_one(venue, &auth, i, Some(p), &key(), &nonces, &mut hooks).await;
+    (step, hooks.placing.is_some(), hooks.blocked_by)
+}
+
+/// F1 (fork row N2): a row with the stop's id but another trigger lands right before the send. The
+/// pass sends nothing and names it; the next pass, with the row on the book from its first read,
+/// never takes it as Orbit's stop (it was never signed by this intent): it places Orbit's stop
+/// under the next id, and leaves the other row alone.
+#[tokio::test]
+async fn a_row_with_our_id_and_another_trigger_is_never_taken_as_ours_on_a_later_pass() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    venue
+        .lands_on_read
+        .lock()
+        .unwrap()
+        .push((2, their_stop(&p, 2002, "30.0")));
+    let i = recording(&p);
+    let (step, placing, blocked) = pass_with(&venue, &p, &i, &keep_record).await;
+    assert_eq!(step, Step::Waiting(STOP_ID_IN_USE));
+    assert!(!placing, "nothing sent: the watch isn't held");
+    assert_eq!(blocked.and_then(|f| f.oid), Some(2002));
+    assert_eq!(venue.orders_sent(), 0);
+    // The next pass: the row is there from the first read.
+    let (step, placing, _) = pass_with(&venue, &p, &i, &keep_record).await;
+    assert!(
+        matches!(step, Step::Placed { generation: 1, oid, .. } if oid != 2002),
+        "{step:?}"
+    );
+    assert!(placing, "a send holds the watch until its id is recorded");
+    assert_eq!(venue.orders_sent(), 1);
+    assert_eq!(cancels_sent(&venue), 0, "the other order is left alone");
+    let sent = &venue.submitted()[0];
+    assert_eq!(
+        sent["action"]["orders"][0]["c"],
+        crate::hl_exchange::cloid_text(stop_cloid_gen(&i.intent_id, 1)),
+        "under the next id"
+    );
+}
+
+/// F1: a send that answered late is still Orbit's: a row matching what the intent recorded
+/// signing for that id is adopted, nothing is sent again.
+#[tokio::test]
+async fn a_late_row_of_a_recorded_send_is_adopted() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    venue
+        .book
+        .lock()
+        .unwrap()
+        .push(their_stop(&p, 2001, "38.0"));
+    let mut i = recording(&p);
+    i.sends = Some(vec![crate::tools::perp_stops::SentRecord {
+        generation: 0,
+        coin: "HYPE".into(),
+        is_buy: false,
+        size: "2.5".into(),
+        trigger: "38".into(),
+    }]);
+    let (step, placing, _) = pass_with(&venue, &p, &i, &keep_record).await;
+    assert_eq!(
+        step,
+        Step::Placed {
+            oid: 2001,
+            crossed: false,
+            generation: 0
+        }
+    );
+    assert!(!placing);
+    assert_eq!(venue.orders_sent(), 0);
+}
+
+/// C1: an intent saved before 0.1.19 (no records) keeps the earlier rule and never steps over a
+/// row with its id: it waits, and names the row for Needs you.
+#[tokio::test]
+async fn an_intent_from_before_the_records_never_steps_over() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    let mut r = their_stop(&p, 2004, "38.0");
+    r.is_buy = true;
+    venue.book.lock().unwrap().push(r);
+    let (step, _, blocked) = pass_with(&venue, &p, &intent_for(&p), &keep_record).await;
+    assert_eq!(step, Step::Waiting(STOP_ID_IN_USE));
+    assert_eq!(blocked.and_then(|f| f.oid), Some(2004));
+    assert_eq!(venue.orders_sent(), 0);
+}
+
+/// F1: the sweep of earlier generations cancels only rows this intent recorded signing; a row
+/// with an old id that Orbit never signed is never cancelled.
+#[tokio::test]
+async fn the_sweep_cancels_only_rows_this_intent_recorded() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let record = |g: u32, trigger: &str| crate::tools::perp_stops::SentRecord {
+        generation: g,
+        coin: "HYPE".into(),
+        is_buy: false,
+        size: "2.5".into(),
+        trigger: trigger.into(),
+    };
+    for (old_recorded, cancels) in [(false, 0), (true, 1)] {
+        let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+        venue.book.lock().unwrap().extend([
+            on_id(their_stop(&p, 3000, "30.0"), &p, 0),
+            on_id(their_stop(&p, 3001, "38.0"), &p, 1),
+        ]);
+        let mut i = recording(&p);
+        i.state = "guarding".into();
+        i.generation = 1;
+        i.stop_oid = Some(3001);
+        let mut sends = vec![record(1, "38")];
+        if old_recorded {
+            sends.push(record(0, "30"));
+        }
+        i.sends = Some(sends);
+        let (step, _, _) = pass_with(&venue, &p, &i, &keep_record).await;
+        assert_eq!(
+            step,
+            Step::Placed {
+                oid: 3001,
+                crossed: false,
+                generation: 1
+            }
+        );
+        assert_eq!(
+            cancels_sent(&venue),
+            cancels,
+            "old row recorded: {old_recorded}"
+        );
+        assert_eq!(venue.orders_sent(), 0);
+    }
+}
+
+/// F2: at most STEP_OVERS_MAX ids are stepped over; then the stop waits and names the order in
+/// its way, and nothing is sent.
+#[tokio::test]
+async fn stepping_over_stops_after_two_ids() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    for (done_before, steps) in [(1, true), (2, false)] {
+        let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+        venue
+            .book
+            .lock()
+            .unwrap()
+            .push(their_stop(&p, 2005, "30.0"));
+        let mut i = recording(&p);
+        i.step_overs = done_before;
+        let (step, _, blocked) = pass_with(&venue, &p, &i, &keep_record).await;
+        if steps {
+            assert!(
+                matches!(step, Step::Placed { generation: 1, .. }),
+                "{step:?}"
+            );
+            assert_eq!(venue.orders_sent(), 1);
+        } else {
+            assert_eq!(step, Step::Waiting(STOP_ID_IN_USE));
+            assert_eq!(blocked.and_then(|f| f.oid), Some(2005));
+            assert_eq!(venue.orders_sent(), 0);
+        }
+    }
+}
+
+/// C4: what is signed is saved first; a record that can't be saved sends nothing. A step-over is
+/// counted in the same write.
+#[tokio::test]
+async fn a_send_whose_record_cannot_be_saved_is_not_sent() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    let refuse = |_: &Intent| false;
+    let (step, placing, _) = pass_with(&venue, &p, &recording(&p), &refuse).await;
+    assert_eq!(step, Step::Waiting("record_unwritable"));
+    assert!(!placing);
+    assert_eq!(venue.orders_sent(), 0);
+
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    venue
+        .book
+        .lock()
+        .unwrap()
+        .push(their_stop(&p, 2006, "30.0"));
+    let saved: std::sync::Mutex<Vec<Intent>> = std::sync::Mutex::new(vec![]);
+    let keep = |i: &Intent| {
+        saved.lock().unwrap().push(i.clone());
+        true
+    };
+    pass_with(&venue, &p, &recording(&p), &keep).await;
+    let saved = saved.lock().unwrap();
+    assert_eq!(saved.len(), 1, "saved once, before the one send");
+    assert_eq!(saved[0].step_overs, 1);
+    let rec = &saved[0].sends.as_ref().unwrap()[0];
+    assert_eq!((rec.generation, rec.trigger.as_str()), (1, "38"));
+}
+
+/// Needs you for a stop another order blocks: the order named as the orders alert names it, or
+/// left out when it can't be read in full; never a placeholder.
+#[test]
+fn a_blocked_stop_names_the_order_in_its_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = preview_of(price("38"), NOW - 1_000);
+    let mut i = intent_for(&p);
+    let mut f = crate::hl_monitor::Foreign {
+        kind: "open_order".into(),
+        coin: "HYPE".into(),
+        oid: Some(9),
+        tid: None,
+        side: Some("A".into()),
+        size: Some("2.5".into()),
+        price: Some("30".into()),
+        time_ms: 1_766_000_000_000,
+    };
+    i.blocked_by = Some(f.clone());
+    let s = crate::tools::perp_stops::stop_id_in_use_sentence(dir.path(), &i);
+    assert!(s.contains("is in its way: HYPE sell 2.5 at 30, "), "{s}");
+    assert!(s.ends_with(
+        "This position has no stop-loss from Orbit until that order is gone. Check your open orders on Hyperliquid."
+    ));
+    f.price = None;
+    i.blocked_by = Some(f);
+    let s = crate::tools::perp_stops::stop_id_in_use_sentence(dir.path(), &i);
+    assert!(s.contains("account is in its way. This position"), "{s}");
+    assert!(!s.contains('?'), "{s}");
+    i.blocked_by = None;
+    assert_eq!(
+        crate::tools::perp_stops::stop_id_in_use_sentence(dir.path(), &i),
+        s
+    );
+}
+
+/// No double notice: while the orders alert or the stopped-key notice shows for the wallet, the
+/// blocked-stop item doesn't.
+#[test]
+fn a_blocked_stop_is_not_said_twice() {
+    use crate::owner::needs_sources::stop_blocked_said_already;
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let safe = alloy::primitives::Address::repeat_byte(4);
+    assert!(!stop_blocked_said_already(state, safe));
+    crate::hl_monitor::save_watch_for_tests(
+        state,
+        safe,
+        &crate::hl_monitor::Watch {
+            foreign: vec![crate::hl_monitor::Foreign {
+                kind: "open_order".into(),
+                coin: "HYPE".into(),
+                oid: Some(9),
+                tid: None,
+                side: Some("A".into()),
+                size: Some("2.5".into()),
+                price: Some("30".into()),
+                time_ms: 1,
+            }],
+            ..Default::default()
+        },
+    );
+    assert!(stop_blocked_said_already(state, safe), "the orders alert");
+    let other = alloy::primitives::Address::repeat_byte(5);
+    assert!(!stop_blocked_said_already(state, other));
+    crate::hl_agent::LocalStop::for_safe(state, other)
+        .engage()
+        .unwrap();
+    assert!(stop_blocked_said_already(state, other), "the stopped key");
+}
+
+/// C3'a: while a send is unconfirmed, the background pass comes back just past the settle time
+/// at every pace, so its late row is adopted (order id recorded) before the order watch's third
+/// check; at Low pace (a pass every 300 s) too.
+#[test]
+fn an_unconfirmed_send_brings_the_pass_back_before_the_watch_judges() {
+    use crate::tools::perp_stops::next_pass_in_s;
+    use crate::watchdog_hyperliquid::READ_EVERY_S;
+    let p = preview_of(price("38"), NOW - 1_000);
+    let mut i = intent_for(&p);
+    assert_eq!(next_pass_in_s(300, [&i]), 300);
+    i.unconfirmed_ms = Some(NOW);
+    let wait = next_pass_in_s(300, [&i]);
+    assert!(wait * 1_000 > UNCONFIRMED_SETTLE_MS, "{wait}");
+    assert!(
+        i64::try_from(wait).unwrap() < 2 * READ_EVERY_S,
+        "adopted before the third check: {wait}"
+    );
+    assert_eq!(next_pass_in_s(5, [&i]), 5, "never slower than the pace");
+}
+
+fn key_stopped() -> Result<(), Refusal> {
+    Err(Refusal {
+        state: "stopped",
+        sentence: "stopped".into(),
+        next: None,
+    })
+}
+
+/// F2 (fork row N4a): the other order appears, and the pass places Orbit's stop under the next
+/// id before the order watch stops Orbit's key; after the key is stopped, later passes keep that
+/// stop: it stays on the book and is never cancelled. The reverse order: with the key stopped
+/// first, the stop waits on "stopped", nothing is sent, and no blocking order is named (the
+/// stopped-key notice says it; the blocked-stop item doesn't show).
+#[tokio::test]
+async fn a_stop_placed_past_another_order_stays_after_the_key_is_stopped() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    let mut wrong_side = their_stop(&p, 2007, "38.0");
+    wrong_side.is_buy = true;
+    venue.book.lock().unwrap().push(wrong_side.clone());
+    let saved: std::sync::Mutex<Option<Intent>> = std::sync::Mutex::new(None);
+    let keep = |i: &Intent| {
+        *saved.lock().unwrap() = Some(i.clone());
+        true
+    };
+    let (step, _, _) = pass_with(&venue, &p, &recording(&p), &keep).await;
+    let Step::Placed {
+        oid, generation: 1, ..
+    } = step
+    else {
+        panic!("{step:?}")
+    };
+    // What settle writes, then the watch stops the key: later passes keep the stop.
+    let mut i = saved.lock().unwrap().clone().unwrap();
+    i.state = "guarding".into();
+    i.generation = 1;
+    i.stop_oid = Some(oid);
+    let auth = authority(declared(Some(500)), &key_stopped);
+    let (_d, nonces) = nonces();
+    for _ in 0..2 {
+        let mut hooks = PassHooks::new(&keep_record);
+        let again = pass_one(&venue, &auth, &i, Some(&p), &key(), &nonces, &mut hooks).await;
+        assert_eq!(
+            again,
+            Step::Placed {
+                oid,
+                crossed: false,
+                generation: 1
+            }
+        );
+    }
+    assert_eq!(
+        cancels_sent(&venue),
+        0,
+        "Orbit's stop and the other order both stay"
+    );
+    assert!(venue.book.lock().unwrap().iter().any(|r| r.oid == oid));
+
+    // Key stopped first.
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    venue.book.lock().unwrap().push(wrong_side);
+    let mut hooks = PassHooks::new(&keep_record);
+    let step = pass_one(
+        &venue,
+        &auth,
+        &recording(&p),
+        Some(&p),
+        &key(),
+        &nonces,
+        &mut hooks,
+    )
+    .await;
+    assert_eq!(step, Step::Waiting("stopped"));
+    assert!(hooks.blocked_by.is_none());
+    assert!(venue.submitted().is_empty());
 }

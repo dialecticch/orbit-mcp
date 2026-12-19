@@ -164,7 +164,36 @@ pub(crate) struct Intent {
     /// twin. Cleared once a stop is on the book.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unconfirmed_ms: Option<u64>,
+    /// What this intent signed for each stop id, written before each signing (#332). Only a row
+    /// that matches one of these is taken as this intent's own stop, and only such a row is ever
+    /// cancelled as an earlier one. `None`: an intent saved before 0.1.19, which keeps the earlier
+    /// rule and never steps over another row's id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sends: Option<Vec<SentRecord>>,
+    /// How many stop ids this intent stepped over because another order held them (#332): at most
+    /// [`STEP_OVERS_MAX`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub step_overs: u32,
+    /// The order that holds this stop's id while the stop waits on `stop_id_in_use` (#332): Needs
+    /// you names it the way the orders alert does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<crate::hl_monitor::Foreign>,
 }
+
+/// One stop this intent signed, saved before the signing (#332).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SentRecord {
+    pub generation: u32,
+    pub coin: String,
+    pub is_buy: bool,
+    pub size: String,
+    pub trigger: String,
+}
+
+/// The send records kept per intent: the newest ones.
+pub(crate) const SENT_RECORDS_KEPT: usize = 8;
+/// How many stop ids an intent steps over before it waits and asks the owner (#332).
+pub(crate) const STEP_OVERS_MAX: u32 = 2;
 
 /// How long after a first "no position" read a second one must also find none before the stop is
 /// ended as not placed: a position read that lags the fill must not leave the position unguarded.
@@ -313,6 +342,9 @@ pub(crate) fn confirm(
         no_position_seen_ms: None,
         crossed_seen_ms: None,
         unconfirmed_ms: None,
+        sends: Some(vec![]),
+        step_overs: 0,
+        blocked_by: None,
     };
     save_intent(state, &intent)?;
     let _ = std::fs::remove_file(pending);
@@ -414,6 +446,9 @@ pub(crate) fn intents(state: &Path, safe: Address) -> Vec<Intent> {
                     no_position_seen_ms: None,
                     crossed_seen_ms: None,
                     unconfirmed_ms: None,
+                    sends: None,
+                    step_overs: 0,
+                    blocked_by: None,
                 })
         })
         .collect();
@@ -966,6 +1001,7 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
     preview: Option<&StopPreview>,
     signer: &(dyn alloy::signers::Signer + Send + Sync),
     nonces: &crate::hl_agent::Nonces,
+    hooks: &mut PassHooks<'_>,
 ) -> Step {
     // The records first: the preview must be the confirmed one, by hash.
     let Some(preview) = preview else {
@@ -1005,16 +1041,22 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
     // replacement of a new size gets the next generation's id, so a pass that stopped between
     // placing the new stop and cancelling the old one finds both and finishes the swap.
     let generation = intent.generation;
-    let current = stop_cloid_gen(&intent.intent_id, generation);
     let next = stop_cloid_gen(&intent.intent_id, generation.saturating_add(1));
     let book = match venue.open_orders(dex_of_coin(&preview.coin)).await {
         Ok(b) => b,
         Err(_) => return Step::Waiting("busy"),
     };
+    let close_is_buy = !preview.entry_is_buy;
     // Stops of earlier generations whose cancel didn't land: the record has moved past them, so
-    // nothing else looks for them. Each pass sweeps them until they are gone from the book.
+    // nothing else looks for them. Each pass sweeps them until they are gone from the book. Only a
+    // row this intent recorded sending is cancelled (#332): a row with an old id that Orbit never
+    // signed is never Orbit's to cancel.
     let stale: Vec<u64> = (0..generation)
-        .filter_map(|g| ours(&book, stop_cloid_gen(&intent.intent_id, g)).map(|r| r.oid))
+        .filter_map(|g| match intent.sends {
+            None => ours(&book, stop_cloid_gen(&intent.intent_id, g)),
+            Some(_) => ours_recorded(&book, intent, g, &preview.coin, close_is_buy),
+        })
+        .map(|r| r.oid)
         .collect();
     if !stale.is_empty() {
         let _ = cancel_rows(
@@ -1028,14 +1070,19 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
         )
         .await;
     }
-    // Only a row that can be this intent's own stop is taken as one: its client id, on this coin,
-    // on the closing side, a reduce-only stop-loss trigger. Any other row with the id is left to
-    // the order watch. The trigger isn't compared here: a stop resized or re-triggered earlier is
-    // still this intent's own.
-    let close_is_buy = !preview.entry_is_buy;
-    if let Some(row) = ours_own(&book, next, &preview.coin, close_is_buy) {
+    // Only a row that is this intent's own stop is taken as one: its client id, on this coin, on
+    // the closing side, a reduce-only stop-loss trigger, at a trigger this intent recorded
+    // signing for that id (#332). Any other row with the id is left to the order watch. The size
+    // is judged below: a stop of another size is replaced by one of the live size.
+    if let Some(row) = ours_recorded(
+        &book,
+        intent,
+        generation.saturating_add(1),
+        &preview.coin,
+        close_is_buy,
+    ) {
         let oid = row.oid;
-        if let Some(old) = ours_own(&book, current, &preview.coin, close_is_buy) {
+        if let Some(old) = ours_recorded(&book, intent, generation, &preview.coin, close_is_buy) {
             let _ = cancel_rows(
                 venue,
                 auth,
@@ -1054,7 +1101,7 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
         };
     }
     let (cloid, place_generation, replaces) =
-        match ours_own(&book, current, &preview.coin, close_is_buy) {
+        match ours_recorded(&book, intent, generation, &preview.coin, close_is_buy) {
             Some(row) => {
                 // A stop of the live size stays; any other size is replaced by one of the live
                 // size (larger after a later fill, smaller after a partial close).
@@ -1088,7 +1135,25 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
             }
             // A stop placed earlier and gone from the book filled or was cancelled: nothing to add.
             None if intent.state == "guarding" => return Step::Dropped,
-            None => (current, generation, None),
+            // The id held by another order (#332): an intent with send records places its stop
+            // under the next id, so the position is covered, at most STEP_OVERS_MAX ids in all.
+            // The other order is left alone, for the order watch. An intent saved before 0.1.19
+            // never steps: it waits, and Needs you says so.
+            None => {
+                let mut g = generation;
+                while let Some(row) = held_by_another(&book, intent, g, &preview.coin, close_is_buy)
+                {
+                    let next_g = g.saturating_add(1);
+                    if intent.sends.is_none()
+                        || intent.step_overs + new_step_overs(intent, next_g) > STEP_OVERS_MAX
+                    {
+                        hooks.blocked_by = Some(blocking_row(row));
+                        return Step::Waiting(STOP_ID_IN_USE);
+                    }
+                    g = next_g;
+                }
+                (stop_cloid_gen(&intent.intent_id, g), g, None)
+            }
         };
     // Local gates: the owner's stop switch and the check for orders Orbit didn't send hold it;
     // the pause doesn't (it is a close).
@@ -1200,6 +1265,31 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
         size: order.size().clone(),
         trigger: order.trigger_price().clone(),
     };
+    // What is about to be signed is saved first (#332): a row with this id is later taken as
+    // Orbit's only if it matches a saved send. Not saved: nothing is signed.
+    if let Some(sends) = &intent.sends {
+        let record = SentRecord {
+            generation: place_generation,
+            coin: sent.coin.clone(),
+            is_buy: sent.is_buy,
+            size: sent.size.as_str().to_owned(),
+            trigger: sent.trigger.as_str().to_owned(),
+        };
+        if !sends.contains(&record) {
+            let mut saved = intent.clone();
+            if replaces.is_none() {
+                saved.step_overs = intent.step_overs + new_step_overs(intent, place_generation);
+            }
+            let mut list = sends.clone();
+            list.push(record);
+            let extra = list.len().saturating_sub(SENT_RECORDS_KEPT);
+            list.drain(..extra);
+            saved.sends = Some(list);
+            if !(hooks.record)(&saved) {
+                return Step::Waiting("record_unwritable");
+            }
+        }
+    }
     let action = ProtectiveAction::Place {
         orders: vec![order],
         grouping,
@@ -1241,9 +1331,16 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
         };
     }
     let id = cloid_text(cloid);
-    if book.iter().any(|r| r.cloid.as_deref() == Some(id.as_str())) {
+    if let Some(row) = book
+        .iter()
+        .find(|r| r.cloid.as_deref() == Some(id.as_str()))
+    {
+        hooks.blocked_by = Some(blocking_row(row));
         return Step::Waiting(STOP_ID_IN_USE);
     }
+    // From the send until the caller records the order id, the order watch waits (it never waits
+    // on a pass that only reads).
+    hooks.placing = Some(crate::hl_monitor::placing());
     let refused = match venue.submit(&signed_action.body).await {
         // A top-level "ok" can still carry a refusal for the order itself.
         Ok(o) if o.status == "ok" => super::protective_orders::order_reason(&o.raw, 0),
@@ -1298,6 +1395,152 @@ fn ours_own<'a>(
             && r.kind == Some(ProtectiveKind::StopLoss)
             && r.is_buy == close_is_buy
     })
+}
+
+/// How long after an unconfirmed send the order watch still counts it as a send in progress
+/// (#332): a pass adopts the late row well within it; an older one never holds the watch.
+pub(crate) const UNCONFIRMED_WATCH_MS: u64 = 120_000;
+
+/// Whether an intent of this Safe has an unconfirmed send younger than [`UNCONFIRMED_WATCH_MS`]
+/// (#332): the order watch waits for it as for a send in progress, within its usual bound. Read
+/// from the intent files, so it holds across passes and a restart.
+pub(crate) fn unconfirmed_send_recent(state: &Path, safe: Address, now_ms: u64) -> bool {
+    intents(state, safe).iter().any(|i| {
+        i.unconfirmed_ms
+            .is_some_and(|at| now_ms.saturating_sub(at) < UNCONFIRMED_WATCH_MS)
+    })
+}
+
+/// Seconds until the next background pass: the background interval, but no more than just past
+/// [`UNCONFIRMED_SETTLE_MS`] while a send is unconfirmed (#332), so its late row is adopted, and
+/// its order id recorded, before the order watch stops waiting for it, at every pace.
+pub(crate) fn next_pass_in_s<'a>(
+    interval_s: u64,
+    intents: impl IntoIterator<Item = &'a Intent>,
+) -> u64 {
+    let unconfirmed = intents.into_iter().any(|i| i.unconfirmed_ms.is_some());
+    if unconfirmed {
+        interval_s.min(UNCONFIRMED_SETTLE_MS.div_ceil(1_000) + 1)
+    } else {
+        interval_s
+    }
+}
+
+/// Needs you, for a stop whose id another order holds (#332). The order is named the way the
+/// orders alert names one (market, side, size, price, time); one that can't be read in full is
+/// left out of the sentence, never shown as a placeholder.
+pub(crate) fn stop_id_in_use_sentence(state: &Path, intent: &Intent) -> String {
+    let coin = checked_preview(state, intent).map_or_else(|| "perp".to_string(), |p| p.coin);
+    let order = intent
+        .blocked_by
+        .as_ref()
+        .filter(|f| f.side.is_some() && f.size.is_some() && f.price.is_some() && f.time_ms != 0)
+        .and_then(crate::hl_monitor::Foreign::line)
+        .map(|l| format!(": {l}"))
+        .unwrap_or_default();
+    format!(
+        "Orbit couldn't place the stop-loss for your {coin} position, because another order on your Hyperliquid account is in its way{order}. This position has no stop-loss from Orbit until that order is gone. Check your open orders on Hyperliquid."
+    )
+}
+
+/// What a pass hands its caller besides its step (#332).
+pub(crate) struct PassHooks<'a> {
+    /// Saves the intent with a new send record, before anything is signed. `false`: not saved,
+    /// and nothing is sent.
+    pub record: &'a (dyn Fn(&Intent) -> bool + Send + Sync),
+    /// Held from the send until the caller has recorded the order id, so the order watch waits
+    /// for it. Taken only when something is sent.
+    pub placing: Option<crate::hl_monitor::Placing>,
+    /// The order holding this stop's id, when the pass waits on `stop_id_in_use`.
+    pub blocked_by: Option<crate::hl_monitor::Foreign>,
+}
+
+impl<'a> PassHooks<'a> {
+    pub(crate) fn new(record: &'a (dyn Fn(&Intent) -> bool + Send + Sync)) -> Self {
+        Self {
+            record,
+            placing: None,
+            blocked_by: None,
+        }
+    }
+}
+
+/// The row with this generation's id that this intent recorded sending (#332): [`ours_own`], at a
+/// trigger the intent signed for that id. An intent saved before 0.1.19 has no records and keeps
+/// the earlier rule.
+fn ours_recorded<'a>(
+    book: &'a [OpenRow],
+    intent: &Intent,
+    generation: u32,
+    coin: &str,
+    close_is_buy: bool,
+) -> Option<&'a OpenRow> {
+    let row = ours_own(
+        book,
+        stop_cloid_gen(&intent.intent_id, generation),
+        coin,
+        close_is_buy,
+    )?;
+    let Some(sends) = &intent.sends else {
+        return Some(row);
+    };
+    sends
+        .iter()
+        .any(|s| {
+            s.generation == generation
+                && s.coin == coin
+                && s.is_buy == close_is_buy
+                && row
+                    .trigger_px
+                    .as_ref()
+                    .zip(WireDecimal::parse(&s.trigger).ok())
+                    .is_some_and(|(t, r)| t.value_cmp(&r).is_eq())
+        })
+        .then_some(row)
+}
+
+/// A row with this generation's id that is not this intent's own (#332).
+fn held_by_another<'a>(
+    book: &'a [OpenRow],
+    intent: &Intent,
+    generation: u32,
+    coin: &str,
+    close_is_buy: bool,
+) -> Option<&'a OpenRow> {
+    if ours_recorded(book, intent, generation, coin, close_is_buy).is_some() {
+        return None;
+    }
+    let id = cloid_text(stop_cloid_gen(&intent.intent_id, generation));
+    book.iter()
+        .find(|r| r.cloid.as_deref() == Some(id.as_str()))
+}
+
+/// The ids a placement under `to_generation` steps over that no earlier send of this intent
+/// stepped over already (#332).
+fn new_step_overs(intent: &Intent, to_generation: u32) -> u32 {
+    let reached = intent
+        .sends
+        .iter()
+        .flatten()
+        .map(|s| s.generation)
+        .filter(|g| *g > intent.generation)
+        .max()
+        .unwrap_or(intent.generation);
+    to_generation.saturating_sub(reached.max(intent.generation))
+}
+
+/// The order holding a stop's id, as the order watch writes an order.
+fn blocking_row(row: &OpenRow) -> crate::hl_monitor::Foreign {
+    crate::hl_monitor::Foreign {
+        kind: "open_order".into(),
+        coin: row.coin.clone(),
+        oid: Some(row.oid),
+        tid: None,
+        side: Some(if row.is_buy { "B" } else { "A" }.into()),
+        size: Some(row.size.clone()),
+        price: row.trigger_px.as_ref().map(|t| t.as_str().to_owned()),
+        time_ms: row.placed_ms.unwrap_or(0),
+    }
 }
 
 /// What this pass sends, to tell its own stop from any other row with the same client id.
@@ -1377,6 +1620,11 @@ pub(crate) fn settle(state: &Path, intent: &Intent, step: &Step, now_ms: u64) ->
     intent_now.unconfirmed_ms = match step {
         Step::Unconfirmed => Some(now_ms),
         Step::Waiting(_) => intent.unconfirmed_ms,
+        _ => None,
+    };
+    // The order holding the stop's id is kept only while the stop waits on it (#332).
+    intent_now.blocked_by = match step {
+        Step::Waiting(why) if *why == STOP_ID_IN_USE => intent.blocked_by.clone(),
         _ => None,
     };
     let marked = intent_now != *intent;
@@ -1601,8 +1849,19 @@ impl super::Service {
                         }
                     }
                 }
-                // From the send until the order id is recorded, the monitor doesn't judge.
-                let _placing = crate::hl_monitor::placing();
+                // The send records the pass saves (#332) become this intent's, so the settle
+                // below never writes over them.
+                let recorded: std::sync::Mutex<Option<Intent>> = std::sync::Mutex::new(None);
+                let record = |i: &Intent| {
+                    let saved = save_intent(&state, i).is_ok();
+                    if saved {
+                        *recorded.lock().unwrap_or_else(|e| e.into_inner()) = Some(i.clone());
+                    }
+                    saved
+                };
+                // The pass holds the order watch's wait only from a send until its order id is
+                // recorded below.
+                let mut hooks = PassHooks::new(&record);
                 let step = pass_one(
                     &venue,
                     &auth,
@@ -1610,8 +1869,14 @@ impl super::Service {
                     preview.as_ref(),
                     local.signer.as_ref(),
                     &nonces,
+                    &mut hooks,
                 )
                 .await;
+                if let Some(saved) = recorded.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    intent.sends = saved.sends;
+                    intent.step_overs = saved.step_overs;
+                }
+                intent.blocked_by = hooks.blocked_by.take();
                 if let (Step::Placed { oid, .. }, Some(p)) = (&step, &preview) {
                     // Recorded for the monitor, so it is never taken for an order Orbit didn't send.
                     if intent.stop_oid != Some(*oid) {
@@ -1834,6 +2099,8 @@ impl super::Service {
                     settings.mcp.poll_interval_s,
                     mode,
                 );
+                let waiting = waiting_intents(&settings.state_dir(), &settings);
+                let wait = next_pass_in_s(wait, waiting.iter().map(|(_, i)| i));
                 tokio::time::sleep(std::time::Duration::from_secs(wait.max(1))).await;
             }
         });

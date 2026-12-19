@@ -325,6 +325,12 @@ pub const RECORD_UNREADABLE: &str = "Orbit can't read its record of the check fo
 /// What the owner does about it.
 pub const RECORD_UNREADABLE_REMEDY: &str = "The owner lets Orbit use its key again with their wallet: on the owner page (Let Orbit use it again), or here with set_hyperliquid_agent_stopped stopped false and their signature. The check then starts over from that moment.";
 
+/// The watch record as a test writes it.
+#[cfg(test)]
+pub(crate) fn save_watch_for_tests(state: &Path, safe: Address, w: &Watch) {
+    save_watch(state, safe, w).unwrap();
+}
+
 fn save_watch(state: &Path, safe: Address, w: &Watch) -> Result<(), String> {
     std::fs::create_dir_all(dir(state)).map_err(|e| e.to_string())?;
     crate::perms::write_private(
@@ -1045,6 +1051,22 @@ async fn asset_coin(
     })
 }
 
+/// Whether this check waits for a send in progress: one now (`placing_now`), or an unconfirmed
+/// send of a stop-loss pass whose row can still land before its order id is recorded (#332). Only
+/// WHEN the watch judges changes; what it trusts (an order id in Orbit's registry) doesn't, and
+/// the wait stays bounded by [`HOLD_CHECKS`].
+#[cfg(feature = "write")]
+fn waits_for_a_send(
+    state: &Path,
+    safe: Address,
+    now_ms: u64,
+    placing_now: bool,
+) -> Result<bool, &'static str> {
+    let sending =
+        placing_now || crate::tools::perp_stops::unconfirmed_send_recent(state, safe, now_ms);
+    Ok(sending && placing_wait(state, safe)?)
+}
+
 /// [`wait_for_placing`] on the saved record, under [`lock`].
 #[cfg(feature = "write")]
 fn placing_wait(state: &Path, safe: Address) -> Result<bool, &'static str> {
@@ -1106,7 +1128,7 @@ where
     };
     let started = w.since_ms;
     let marker = placing_marker();
-    if marker.0 > 0 && placing_wait(state, safe)? {
+    if waits_for_a_send(state, safe, now_ms, marker.0 > 0)? {
         return Ok(Checked::Waiting);
     }
     let agents = crate::reads::hypercore::extra_agents(safe)
@@ -2191,5 +2213,56 @@ mod tests {
         .await;
         assert!(claims.is_empty());
         assert!(unresolved_note(2).contains("2 of its own"));
+    }
+
+    /// #332 (C3'): an unconfirmed stop-loss send holds the watch as a send in progress, with no
+    /// pass running and across a restart (it is read from the intent file), for at most
+    /// HOLD_CHECKS checks in a row; then a check judges. A send the pass settled (its row adopted,
+    /// its order id recorded) or one older than two minutes never holds it.
+    #[cfg(feature = "write")]
+    #[test]
+    fn an_unconfirmed_stop_send_holds_the_watch_within_its_bound() {
+        use crate::tools::perp_stops::{Intent, UNCONFIRMED_WATCH_MS, save_intent};
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let safe = Address::repeat_byte(7);
+        let now = 10_000_000;
+        save_watch(state, safe, &Watch::default()).unwrap();
+        let intent = |unconfirmed: Option<u64>| -> Intent {
+            let mut i: Intent = serde_json::from_value(json!({
+                "intent_id": "1-a", "confirm_hash": alloy::primitives::B256::ZERO,
+                "preview_id": "p", "entry_cloid": "0x01", "safe": safe, "created_at_ms": 1
+            }))
+            .unwrap();
+            i.unconfirmed_ms = unconfirmed;
+            i
+        };
+        let judged = |state: &Path| {
+            let mut w = read_watch(state, safe).unwrap().unwrap();
+            w.placing_waits = 0;
+            save_watch(state, safe, &w).unwrap();
+        };
+        assert!(
+            !waits_for_a_send(state, safe, now, false).unwrap(),
+            "nothing in progress"
+        );
+        // A late row can still land: the next checks wait, the third judges.
+        save_intent(state, &intent(Some(now - 5_000))).unwrap();
+        assert!(waits_for_a_send(state, safe, now, false).unwrap());
+        assert!(waits_for_a_send(state, safe, now + 60_000, false).unwrap());
+        assert!(
+            !waits_for_a_send(state, safe, now + 120_000, false).unwrap(),
+            "an unconfirmed send that never resolves: the third check judges"
+        );
+        // Adopted and recorded: the settle cleared it; nothing holds the next check.
+        judged(state);
+        save_intent(state, &intent(None)).unwrap();
+        assert!(!waits_for_a_send(state, safe, now, false).unwrap());
+        // Older than two minutes: never holds the watch.
+        judged(state);
+        save_intent(state, &intent(Some(now - UNCONFIRMED_WATCH_MS))).unwrap();
+        assert!(!waits_for_a_send(state, safe, now, false).unwrap());
+        // A send right now still holds it, as before.
+        assert!(waits_for_a_send(state, safe, now, true).unwrap());
     }
 }
