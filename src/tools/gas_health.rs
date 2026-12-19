@@ -901,7 +901,9 @@ impl Service {
             watchdog_covers_scope: covers,
             watchdog_extension_saved: extension_saved,
             host_supported: cfg!(unix),
-            watchdog_stopped: cycle.as_ref().is_some_and(|c| !c.live()),
+            watchdog_stopped: cycle
+                .as_ref()
+                .is_some_and(crate::watchdog_runtime::Cycle::stopped),
             watchdog_read_unanswered: guardian
                 .zip(crate::chain::chain_id_for(&cfg.chain))
                 .and_then(|(guardian, chain_id)| {

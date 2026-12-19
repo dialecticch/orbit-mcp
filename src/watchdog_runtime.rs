@@ -483,6 +483,12 @@ impl Cycle {
     pub fn unmeasured_for(&self, scope: &Scope) -> Option<&ScopeUnmeasured> {
         self.unmeasured.as_ref()?.iter().find(|u| u.scope == *scope)
     }
+    /// The process this record names has ended: only a record that carries its process start can
+    /// say so. One without (an older watchdog's, or a start the system wouldn't give) is unknown,
+    /// never "stopped".
+    pub fn stopped(&self) -> bool {
+        self.process_start.is_some() && !self.live()
+    }
     pub fn live(&self) -> bool {
         // A completion claim requires process identity, unlike legacy liveness.
         self.process_start.is_some()
@@ -1028,6 +1034,15 @@ mod tests {
             process_start: None,
             ..cycle.clone()
         };
+        // Review N1 (PR 297): no process start is never read as stopped; a named start whose
+        // process is gone is.
+        assert!(!no_process.stopped() && !no_process.live());
+        let gone = Cycle {
+            pid: 4_000_000,
+            process_start: Some("not-this-process".into()),
+            ..cycle.clone()
+        };
+        assert!(gone.stopped());
         for missing in [
             check(Some(&wrong_safe), Some(&cycle), now),
             check(Some(&wrong_chain), Some(&cycle), now),
