@@ -36,7 +36,7 @@ const later=(lastEnable:'refused'|'confirmed',w:Wallet='base-safe',extra:Record<
  lastEnable,lastEnableRevision:'r0',plain:{amount:'0.00025 ETH',estimatedFee:'0.00002 ETH'},...extra}) as unknown as GuardianFundingPlan;
 const step=async(ms:number)=>{await act(async()=>{await vi.advanceTimersByTimeAsync(ms);for(let j=0;j<8;j++)await Promise.resolve();});};
 const text=()=>JSON.stringify(view!.toJSON());
-const status=async(s:'needs_funding'|'needs_watchdog'|'watchdog_unverified',chain='base')=>{
+const status=async(s:'needs_funding'|'needs_watchdog'|'watchdog_unverified'|'unknown',chain='base')=>{
  const {readSetupStatus}=await import('./useSetupStatus');
  vi.mocked(readSetupStatus).mockImplementation(async()=>({protection:{ready:false,status:s,chain}}) as never);
 };
@@ -128,6 +128,20 @@ it('an added network (mainnet-safe) later visit after a confirmed enable shows t
  expect(text()).not.toContain('Finishing your setup.');
  await cycles();
  expect(text()).toContain('Your protection wallet needs fees.');
+ expect(enable).not.toHaveBeenCalled();
+});
+
+// The fresh-load twin of addNetworkNoResend's "after setup, an unread protection balance shows its Check again card at
+// once": that test sees setup ready on the same page first (mountAfterSetup); a real later visit never has.
+it('a later visit with an unread protection balance shows its Check again card at once and sends nothing',async()=>{
+ await status('unknown');
+ const enable=vi.fn(async()=>{});
+ await mount({plan:vi.fn(async()=>later('confirmed')),enable});
+ expect(text()).not.toContain('Finishing your setup.');
+ expect(text()).toContain('Check again');
+ await cycles();
+ expect(text()).not.toContain('Finishing your setup.');
+ expect(text()).toContain('Check again');
  expect(enable).not.toHaveBeenCalled();
 });
 
