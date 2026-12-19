@@ -326,7 +326,7 @@ pub const RECORD_UNREADABLE: &str = "Orbit can't read its record of the check fo
 pub const RECORD_UNREADABLE_REMEDY: &str = "The owner lets Orbit use its key again with their wallet: on the owner page (Let Orbit use it again), or here with set_hyperliquid_agent_stopped stopped false and their signature. The check then starts over from that moment.";
 
 /// The watch record as a test writes it.
-#[cfg(test)]
+#[cfg(all(test, feature = "write"))]
 pub(crate) fn save_watch_for_tests(state: &Path, safe: Address, w: &Watch) {
     save_watch(state, safe, w).unwrap();
 }

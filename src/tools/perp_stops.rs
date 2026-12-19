@@ -1413,12 +1413,17 @@ pub(crate) fn unconfirmed_send_recent(state: &Path, safe: Address, now_ms: u64) 
 
 /// Seconds until the next background pass: the background interval, but no more than just past
 /// [`UNCONFIRMED_SETTLE_MS`] while a send is unconfirmed (#332), so its late row is adopted, and
-/// its order id recorded, before the order watch stops waiting for it, at every pace.
+/// its order id recorded, before the order watch stops waiting for it, at every pace. Only for as
+/// long as the watch waits for it ([`UNCONFIRMED_WATCH_MS`]): an older mark keeps the pace.
 pub(crate) fn next_pass_in_s<'a>(
     interval_s: u64,
     intents: impl IntoIterator<Item = &'a Intent>,
+    now_ms: u64,
 ) -> u64 {
-    let unconfirmed = intents.into_iter().any(|i| i.unconfirmed_ms.is_some());
+    let unconfirmed = intents.into_iter().any(|i| {
+        i.unconfirmed_ms
+            .is_some_and(|at| now_ms.saturating_sub(at) < UNCONFIRMED_WATCH_MS)
+    });
     if unconfirmed {
         interval_s.min(UNCONFIRMED_SETTLE_MS.div_ceil(1_000) + 1)
     } else {
@@ -2100,7 +2105,11 @@ impl super::Service {
                     mode,
                 );
                 let waiting = waiting_intents(&settings.state_dir(), &settings);
-                let wait = next_pass_in_s(wait, waiting.iter().map(|(_, i)| i));
+                let wait = next_pass_in_s(
+                    wait,
+                    waiting.iter().map(|(_, i)| i),
+                    crate::reads::hypercore::now(),
+                );
                 tokio::time::sleep(std::time::Duration::from_secs(wait.max(1))).await;
             }
         });

@@ -1955,15 +1955,22 @@ fn an_unconfirmed_send_brings_the_pass_back_before_the_watch_judges() {
     use crate::watchdog_hyperliquid::READ_EVERY_S;
     let p = preview_of(price("38"), NOW - 1_000);
     let mut i = intent_for(&p);
-    assert_eq!(next_pass_in_s(300, [&i]), 300);
+    assert_eq!(next_pass_in_s(300, [&i], NOW), 300);
     i.unconfirmed_ms = Some(NOW);
-    let wait = next_pass_in_s(300, [&i]);
+    let wait = next_pass_in_s(300, [&i], NOW + 1_000);
     assert!(wait * 1_000 > UNCONFIRMED_SETTLE_MS, "{wait}");
     assert!(
         i64::try_from(wait).unwrap() < 2 * READ_EVERY_S,
         "adopted before the third check: {wait}"
     );
-    assert_eq!(next_pass_in_s(5, [&i]), 5, "never slower than the pace");
+    assert_eq!(
+        next_pass_in_s(5, [&i], NOW),
+        5,
+        "never slower than the pace"
+    );
+    // A mark as old as the watch's wait: the pass keeps its pace again (Security N1).
+    let old = NOW + crate::tools::perp_stops::UNCONFIRMED_WATCH_MS;
+    assert_eq!(next_pass_in_s(300, [&i], old), 300);
 }
 
 fn key_stopped() -> Result<(), Refusal> {
