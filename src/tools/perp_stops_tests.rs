@@ -50,6 +50,7 @@ fn intent_for(p: &StopPreview) -> Intent {
         stop_oid: None,
         review_id: None,
         sent_at_ms: None,
+        arrive_by_ms: None,
     }
 }
 
@@ -694,18 +695,26 @@ async fn run_intent(venue: &Fake, p: &StopPreview, i: &Intent) -> Step {
 
 #[test]
 fn a_review_is_read_for_the_stop_by_its_own_status() {
-    let now = 1_000;
-    assert_eq!(
-        review_next(Some("pending"), now + 60, now),
-        ReviewNext::Waiting
-    );
+    let now = 1_000_000;
+    let exp = now + 60;
+    assert_eq!(review_next(Some("pending"), exp, now), ReviewNext::Waiting);
     assert_eq!(
         review_next(Some("pending"), now - 1, now),
         ReviewNext::Ended("review_expired")
     );
-    for sent in ["executing", "executed", "broadcast_pending", "unresolved"] {
-        assert_eq!(review_next(Some(sent), 0, now), ReviewNext::Sent, "{sent}");
+    // Claimed or broadcast is not sent yet: the clock waits (Security F1).
+    for not_yet in ["executing", "broadcast_pending"] {
+        assert_eq!(
+            review_next(Some(not_yet), exp, now),
+            ReviewNext::Waiting,
+            "{not_yet}"
+        );
     }
+    assert_eq!(review_next(Some("executed"), exp, now), ReviewNext::Sent);
+    assert_eq!(
+        review_next(Some("unresolved"), exp, now),
+        ReviewNext::SentUnknown
+    );
     for (s, why) in [
         ("objected", "review_rejected"),
         ("rejected", "review_rejected"),
@@ -713,16 +722,93 @@ fn a_review_is_read_for_the_stop_by_its_own_status() {
         ("failed", "review_not_sent"),
         ("dropped", "review_not_sent"),
     ] {
-        assert_eq!(review_next(Some(s), 0, now), ReviewNext::Ended(why), "{s}");
+        assert_eq!(
+            review_next(Some(s), exp, now),
+            ReviewNext::Ended(why),
+            "{s}"
+        );
     }
     assert_eq!(
-        review_next(Some("something_new"), 0, now),
+        review_next(None, exp, now),
+        ReviewNext::Ended("review_missing")
+    );
+}
+
+#[test]
+fn a_review_that_never_settles_ends_at_the_backstop_with_a_notice() {
+    // Security F2: an unknown status, or one stuck sending, waits, then ends; never without end.
+    let exp = 1_000_000;
+    for s in ["something_new", "executing", "broadcast_pending"] {
+        assert_eq!(
+            review_next(Some(s), exp, exp + 60),
+            ReviewNext::Waiting,
+            "{s}"
+        );
+        assert_eq!(
+            review_next(
+                Some(s),
+                exp,
+                exp + crate::tools::perp_stops::REVIEW_BACKSTOP_S + 1
+            ),
+            ReviewNext::Ended("review_unknown"),
+            "{s}"
+        );
+    }
+    let p = preview_of(price("38"), NOW);
+    let i = intent_for(&p);
+    assert_eq!(
+        crate::tools::perp_stops::review_unreadable(&i, NOW + 60_000),
         ReviewNext::Waiting
     );
     assert_eq!(
-        review_next(None, 0, now),
-        ReviewNext::Ended("review_missing")
+        crate::tools::perp_stops::review_unreadable(
+            &i,
+            NOW + crate::tools::perp_stops::REVIEW_UNREADABLE_MAX_MS + 1
+        ),
+        ReviewNext::Ended("review_unknown")
     );
+    assert!(
+        not_placed_sentence("HYPE", "review_unknown")
+            .contains("couldn't tell whether its review sent the order")
+    );
+}
+
+#[tokio::test]
+async fn a_review_still_sending_after_a_minute_then_executed_gets_its_stop() {
+    // Claimed ten minutes after the intent, sending for over a minute, then executed: the clock
+    // starts at "executed", so the fill a moment later gets its stop.
+    let p = preview_of(price("38"), NOW - 10 * 60_000);
+    let claimed = 1_000_000;
+    assert_eq!(
+        review_next(Some("executing"), claimed + 600, claimed + 90),
+        ReviewNext::Waiting
+    );
+    assert_eq!(
+        review_next(Some("executed"), claimed + 600, claimed + 120),
+        ReviewNext::Sent
+    );
+    let mut i = intent_for(&p);
+    i.sent_at_ms = Some(NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    assert!(matches!(
+        run_intent(&venue, &p, &i).await,
+        Step::Placed { .. }
+    ));
+}
+
+#[tokio::test]
+async fn an_unsettled_review_send_may_still_arrive_until_its_own_bound() {
+    // Intent an hour old; the review couldn't settle the send: counted from now, not the intent.
+    let p = preview_of(price("38"), NOW - 60 * 60_000);
+    let mut i = intent_for(&p);
+    i.arrive_by_ms = Some(NOW + 4 * 60_000);
+    let venue = Fake::long("2.5", "45");
+    assert_eq!(
+        run_intent(&venue, &p, &i).await,
+        Step::Waiting("entry_not_seen_yet")
+    );
+    i.arrive_by_ms = Some(NOW - 1);
+    assert_eq!(run_intent(&venue, &p, &i).await, Step::Dropped);
 }
 
 #[tokio::test]
@@ -776,11 +862,11 @@ fn a_stop_that_ends_without_being_placed_is_recorded_and_said() {
     for (why, words) in [
         (
             "review_rejected",
-            "the order was not approved, so it was never sent.",
+            "because the order wasn't approved and was never sent.",
         ),
         (
             "entry_not_filled",
-            "If you hold a position from it, add a stop-loss.",
+            "If a position came from it, that position has no stop-loss from this order.",
         ),
     ] {
         let mut i = intent.clone();
@@ -791,7 +877,7 @@ fn a_stop_that_ends_without_being_placed_is_recorded_and_said() {
         assert!(not_placed_sentence("HYPE", why).ends_with(words), "{why}");
         assert!(
             not_placed_sentence("HYPE", why)
-                .starts_with("Orbit didn't place the stop-loss given with your HYPE order")
+                .starts_with("Orbit didn't place the stop-loss for your HYPE order, because")
         );
         assert!(
             intents(state, safe())
@@ -811,6 +897,6 @@ fn an_order_held_for_review_tells_the_agent_what_happens_to_its_stop() {
         v["sentence"]
             .as_str()
             .unwrap()
-            .contains("Orbit places it after the order is sent and fills")
+            .contains("Orbit keeps its stop-loss and places it after the order is sent and fills")
     );
 }
