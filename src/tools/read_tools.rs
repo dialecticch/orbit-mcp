@@ -859,6 +859,10 @@ impl Service {
             if !orders.is_empty() {
                 global["hyperliquid_open_orders"] = serde_json::json!(orders);
             }
+            let waiting = self.waiting_stop_losses(&core_accounts);
+            if !waiting.is_empty() {
+                global["waiting_stop_losses"] = serde_json::json!(waiting);
+            }
             // Name what didn't answer in time; the totals leave it out.
             // `error` carries the code in front ("-32603: ..."), so the
             // sentence is matched at its end.
@@ -954,6 +958,10 @@ impl Service {
             let orders = self.hyperliquid_open_orders(&core_accounts);
             if !orders.is_empty() {
                 encoded["hyperliquid_open_orders"] = serde_json::json!(orders);
+            }
+            let waiting = self.waiting_stop_losses(&core_accounts);
+            if !waiting.is_empty() {
+                encoded["waiting_stop_losses"] = serde_json::json!(waiting);
             }
             summary.extend(
                 tokio::time::timeout(left(), self.foreign_wallet_caption_for(&cfg))
@@ -4651,5 +4659,28 @@ impl Service {
             })
         };
         crate::reads::hypercore::open_orders_list(core_accounts, &placed)
+    }
+
+    /// Each stop-loss not on Hyperliquid yet (in review, waiting for its fill, held by a stopped
+    /// key, or not placed), from Orbit's own intent files: no read.
+    fn waiting_stop_losses(
+        &self,
+        core_accounts: &[crate::reads::hypercore::ManagedCore],
+    ) -> Vec<serde_json::Value> {
+        #[cfg(feature = "write")]
+        {
+            let state = self.settings().state_dir();
+            let mut seen = std::collections::BTreeSet::new();
+            core_accounts
+                .iter()
+                .filter(|c| seen.insert(c.safe_address))
+                .flat_map(|c| super::perp_stops::waiting_stops(&state, &c.safe, c.safe_address))
+                .collect()
+        }
+        #[cfg(not(feature = "write"))]
+        {
+            let _ = core_accounts;
+            vec![]
+        }
     }
 }

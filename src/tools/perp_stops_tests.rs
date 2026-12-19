@@ -993,3 +993,60 @@ async fn the_pass_that_sees_the_reviews_send_and_its_fill_places_the_stop() {
         Step::Placed { .. }
     ));
 }
+
+/// W2: every stop-loss not yet on Hyperliquid is listed from its intent file, with its plain state:
+/// in review, waiting for its fill, held by a stopped key, or not placed; a stop on the book isn't.
+#[test]
+fn every_stop_not_yet_on_hyperliquid_is_listed_with_its_plain_state() {
+    use crate::tools::perp_stops::{waiting_state, waiting_stops};
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let p = preview_of(price("38"), NOW);
+    let safe = p.safe;
+    let call = serde_json::json!({"kind": "harvest", "action": "a", "params": {}});
+    let mut p = p;
+    p.entry_call_hash = call_hash(&call);
+    save_pending(state, &call, &p).unwrap();
+    let mut intent = confirm(state, safe, &call, NOW).unwrap().unwrap();
+    // Waiting for its fill.
+    let rows = waiting_stops(state, "hl", safe);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["safe"], "hl");
+    assert_eq!(rows[0]["state"], "waiting_for_fill");
+    assert_eq!(rows[0]["coin"], p.coin.as_str());
+    assert_eq!(rows[0]["stop_price"], "38");
+    assert_eq!(rows[0]["stop_percent"], serde_json::Value::Null);
+    assert_eq!(rows[0]["order"]["client_order_id"], p.entry_cloid.as_str());
+    assert_eq!(rows[0]["readable"], true);
+    // In review (W2's case).
+    intent.state = "in_review".into();
+    crate::tools::perp_stops::save_intent(state, &intent).unwrap();
+    assert_eq!(waiting_stops(state, "hl", safe)[0]["state"], "in_review");
+    // Waiting, with Orbit's key stopped.
+    intent.state = "waiting".into();
+    crate::tools::perp_stops::save_intent(state, &intent).unwrap();
+    crate::hl_agent::LocalStop::for_safe(state, safe)
+        .engage()
+        .unwrap();
+    assert_eq!(
+        waiting_stops(state, "hl", safe)[0]["state"],
+        "waiting_key_stopped"
+    );
+    crate::hl_agent::LocalStop::for_safe(state, safe)
+        .release()
+        .unwrap();
+    // On the book: not listed.
+    intent.state = "guarding".into();
+    intent.stop_oid = Some(9);
+    crate::tools::perp_stops::save_intent(state, &intent).unwrap();
+    assert!(waiting_stops(state, "hl", safe).is_empty());
+    // The other plain states.
+    let mut i = intent.clone();
+    i.state = "waiting".into();
+    i.reason = Some("position_unreadable".into());
+    assert_eq!(waiting_state(&i, false), Some("waiting"));
+    i.state = "refused".into();
+    assert_eq!(waiting_state(&i, false), Some("refused"));
+    i.state = "stale".into();
+    assert_eq!(waiting_state(&i, true), Some("stale"));
+}
