@@ -107,6 +107,13 @@ async fn a_record_without_its_process_start_is_never_said_stopped() {
     assert_eq!(svc.protection_stopped_note(), None);
     const SETUP: &str = include_str!("setup_tools.rs");
     assert!(SETUP.contains("\"status\": \"cant_tell\""));
+    // A watchdog started again (prepare_watchdog's process writes its record the same way)
+    // carries its process start, so can't-tell doesn't stick: the record is live, not stopped.
+    crate::watchdog_runtime::record(&state, "d", vec![], None).unwrap();
+    let c = crate::watchdog_runtime::load(&state).unwrap();
+    assert!(c.process_start.is_some(), "a new record names its process");
+    assert!(c.live() && !c.stopped());
+    assert_eq!(svc.protection_stopped_note(), None);
 }
 
 #[test]
