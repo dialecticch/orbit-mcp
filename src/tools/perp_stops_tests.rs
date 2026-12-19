@@ -2585,12 +2585,10 @@ fn a_stop_placed_past_the_price_in_the_background_says_it_went_off_at_once() {
         placed_after_fill_line("BTC", false),
         "Stop-loss on BTC placed after the fill"
     );
-    let line = placed_after_fill_line("BTC", true);
-    assert!(
-        line.starts_with("Stop-loss on BTC placed after the fill. "),
-        "{line}"
+    assert_eq!(
+        placed_after_fill_line("BTC", true),
+        "Stop-loss on BTC placed after the fill. The price was already past it, so it went off at once."
     );
-    assert!(line.contains("went off at once"), "{line}");
 }
 
 /// Sub-case 5 (X6b): a price stop today's price is already past is refused at the preview with
