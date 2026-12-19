@@ -801,13 +801,13 @@ pub(crate) fn not_placed_sentence(coin: &str, reason: &str) -> String {
             "Orbit didn't place the stop-loss for your {coin} order, because the position had turned the other way when Orbit came to place it."
         ),
         "profit_side" => format!(
-            "Orbit didn't place the stop-loss for your {coin} order, because after the fill its price was on the profit side of your average entry price."
+            "Orbit didn't place the stop-loss for your {coin} order, because after the fill the stop price was on the profit side of your average entry price; a stop-loss has to sit on the loss side."
         ),
         "no_usable_price" => format!(
             "Orbit didn't place the stop-loss for your {coin} order, because it couldn't work out a price Hyperliquid accepts."
         ),
         "preview_mismatch" | "entry_mismatch" | "refused" => format!(
-            "Orbit didn't place the stop-loss for your {coin} order, because its record of the order doesn't match what was confirmed."
+            "Orbit didn't place the stop-loss for your {coin} order, because Orbit's record of the order doesn't match what was confirmed."
         ),
         "review_expired" | "review_not_sent" | "review_missing" => format!(
             "Orbit didn't place the stop-loss for your {coin} order, because its review ended and the order was never sent."
