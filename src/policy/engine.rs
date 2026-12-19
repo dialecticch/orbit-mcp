@@ -2405,6 +2405,70 @@ denied_position_ids = ["9"]
         );
     }
 
+    /// The default care level a new owner signs (Cautious, preselected in setup): explicit approval
+    /// above 5% of the amount entered. For $1,000 that is $50, so a $75 order is held for the
+    /// owner, and a $40 one is not.
+    #[test]
+    fn the_cautious_rail_holds_an_order_above_five_percent_for_explicit_approval() {
+        let t = crate::presets::table(crate::presets::RiskTier::Cautious);
+        assert_eq!(t.review_mode, "explicit_approval");
+        assert_eq!(t.review_per_tx_bps, 500, "5% of the amount entered");
+        let cautious = parse_mandate(
+            r#"
+[mandate]
+version = 7
+machine = "m"
+[caps]
+per_tx = "500"
+daily_deployment = "2000"
+max_position_concentration_pct = 25
+[cadence]
+max_actions_per_hour = 4
+max_actions_per_day = 12
+[review]
+mode = "explicit_approval"
+above_per_tx = "50"
+above_daily = "100"
+"#,
+        )
+        .unwrap();
+        let counters = zero_counters();
+        let held = f(75);
+        let r = evaluate(
+            &cautious,
+            &facts(&held, Some(75)),
+            &counters,
+            StalenessTier::None,
+            Severity::Normal,
+            "OPEN",
+        );
+        assert!(
+            matches!(
+                r.verdict,
+                Verdict::NeedsReview {
+                    mode: crate::policy::mandate::ReviewMode::ExplicitApproval,
+                    ..
+                }
+            ),
+            "{:?}",
+            r.verdict
+        );
+        let small = f(40);
+        let r = evaluate(
+            &cautious,
+            &facts(&small, Some(40)),
+            &counters,
+            StalenessTier::None,
+            Severity::Normal,
+            "OPEN",
+        );
+        assert!(
+            !matches!(r.verdict, Verdict::NeedsReview { .. }),
+            "{:?}",
+            r.verdict
+        );
+    }
+
     /// A harvest-typed egress leaf whose manifest declares `increase` is an increase,
     /// the same arm ManagePosition takes: caps.per_tx denies it, and under the cap
     /// the review threshold pauses it.

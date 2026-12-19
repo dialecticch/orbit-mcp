@@ -900,3 +900,251 @@ fn an_order_held_for_review_tells_the_agent_what_happens_to_its_stop() {
             .contains("Orbit keeps its stop-loss and places it after the order is sent and fills")
     );
 }
+
+// ── the Service's own wiring: execute's answer, the review store, the pass, the records ─────────
+// These drive `Service::stop_after_entry` and `Service::pass_intents` against a real offline
+// Service (its indexer's pending-confirmations store, its state folder, its operation rows) and
+// the scripted exchange. The prologue of `perp_stop_pass_for` (protective_local,
+// protective_declared, the gate) is not driven here: the authority is the test's own.
+
+mod service {
+    use super::*;
+    use crate::tools::perp_stops::IN_REVIEW_SENTENCE;
+
+    const REVIEW: &str = "review-1";
+
+    /// A Service, and the intent execute's confirm wrote for a stop given with a HYPE entry.
+    async fn service_with_intent(
+        dir: &std::path::Path,
+        p: &StopPreview,
+    ) -> (crate::tools::Service, Intent) {
+        let svc = crate::tools::tests::offline_service(dir).await;
+        let state = svc.settings().state_dir();
+        let call = json!({"entry": p.entry_cloid});
+        // The preview names the exact call it was made for.
+        let mut p = p.clone();
+        p.entry_call_hash = crate::tools::perp_stops::call_hash(&call);
+        crate::tools::perp_stops::save_pending(&state, &call, &p).unwrap();
+        let intent = crate::tools::perp_stops::confirm(&state, p.safe, &call, p.created_at_ms)
+            .unwrap()
+            .expect("the confirm writes the intent");
+        (svc, intent)
+    }
+
+    /// The review the policy opened for the entry, as the store holds it.
+    fn review(svc: &crate::tools::Service, mode: &str, status: &str) {
+        let now = chrono::Utc::now().timestamp();
+        let store = svc.inner.indexer.lock().unwrap();
+        if store.get_pending(REVIEW).unwrap().is_none() {
+            store
+                .insert_pending(&crate::indexer::PendingConfirmation {
+                    id: REVIEW.into(),
+                    machine: "demo".into(),
+                    call_spec_json: "{}".into(),
+                    summary_json: "{}".into(),
+                    sim_json: "{}".into(),
+                    reason: "notional exceeds the review threshold".into(),
+                    initiator: "agent".into(),
+                    created_unix: now,
+                    expires_unix: now + 7_200,
+                    status: "pending".into(),
+                    result_json: None,
+                    mode: mode.into(),
+                    resolve_after: (mode == "veto_window").then_some(now + 3_600),
+                    target: "mainnet".into(),
+                })
+                .unwrap();
+        }
+        store.set_pending_status(REVIEW, status, None).unwrap();
+    }
+
+    /// Execute's answer for an entry the policy held: the stop waits in review.
+    async fn held(svc: &crate::tools::Service, intent: &Intent) {
+        let state = svc.settings().state_dir();
+        let answer = svc
+            .stop_after_entry(
+                "demo",
+                &state,
+                intent,
+                &json!({"status": "pending_confirmation", "pending_id": REVIEW}),
+            )
+            .await;
+        assert_eq!(answer["state"], "in_review", "{answer}");
+        assert_eq!(answer["sentence"], IN_REVIEW_SENTENCE);
+        let saved = intents(&state, safe());
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].state, "in_review");
+        assert_eq!(saved[0].review_id.as_deref(), Some(REVIEW));
+    }
+
+    /// One pass of the Service over the Safe's intents.
+    async fn pass(svc: &crate::tools::Service, venue: &Fake) -> Vec<(Intent, Step)> {
+        let auth = authority(declared(Some(500)), &open_gates);
+        let (_d, nonces) = nonces();
+        svc.pass_intents(
+            "demo",
+            "hyperevm",
+            safe(),
+            &auth,
+            venue,
+            &key(),
+            &nonces,
+            None,
+            (
+                std::time::Instant::now(),
+                std::time::Duration::from_millis(1),
+            ),
+        )
+        .await
+    }
+
+    fn filled() -> Fake {
+        venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW + 1_000))
+    }
+
+    fn operation(
+        svc: &crate::tools::Service,
+        intent: &Intent,
+    ) -> crate::indexer::store::OperationRow {
+        svc.inner
+            .indexer
+            .lock()
+            .unwrap()
+            .get_operation(&format!("hl-perp-stop-{}", intent.intent_id))
+            .unwrap()
+            .expect("an operation row for the stop")
+    }
+
+    #[tokio::test]
+    async fn a_review_held_then_approved_late_gets_its_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = preview_of(price("38"), NOW);
+        let (svc, intent) = service_with_intent(dir.path(), &p).await;
+        held(&svc, &intent).await;
+        review(&svc, "veto_window", "pending");
+
+        // Waiting for the owner, long past the arrival clock: nothing sent, nothing dropped.
+        let venue = filled();
+        let steps = pass(&svc, &venue).await;
+        assert!(
+            matches!(steps.as_slice(), [(_, Step::Waiting("in_review"))]),
+            "{steps:?}"
+        );
+        assert!(venue.submitted().is_empty());
+        assert_eq!(
+            intents(&svc.settings().state_dir(), safe())[0].state,
+            "in_review"
+        );
+
+        // The review sends it; the entry fills: one reduce-only stop.
+        review(&svc, "veto_window", "executed");
+        let steps = pass(&svc, &venue).await;
+        assert!(
+            matches!(steps.as_slice(), [(_, Step::Placed { .. })]),
+            "{steps:?}"
+        );
+        let sent = only_orders(&venue);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["orders"][0]["t"]["trigger"]["tpsl"], "sl");
+        assert_eq!(sent[0]["orders"][0]["r"], true);
+        assert_eq!(
+            operation(&svc, &intent).reason.as_deref(),
+            Some("Stop-loss on HYPE placed after the fill")
+        );
+        assert!(not_placed(&svc.settings().state_dir(), safe()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rejected_review_places_nothing_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = preview_of(price("38"), NOW);
+        let (svc, intent) = service_with_intent(dir.path(), &p).await;
+        held(&svc, &intent).await;
+        review(&svc, "explicit_approval", "rejected");
+
+        let venue = filled();
+        let steps = pass(&svc, &venue).await;
+        assert!(
+            matches!(steps.as_slice(), [(_, Step::Dropped)]),
+            "{steps:?}"
+        );
+        assert!(venue.submitted().is_empty(), "nothing goes to the exchange");
+        let state = svc.settings().state_dir();
+        assert!(intents(&state, safe()).is_empty(), "the intent is closed");
+        let gone = not_placed(&state, safe());
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].reason, "review_rejected");
+        assert_eq!(gone[0].coin, "HYPE");
+        let row = operation(&svc, &intent);
+        assert_eq!(row.reason_code.as_deref(), Some("stop_not_placed"));
+        assert_eq!(
+            row.reason.as_deref(),
+            Some(not_placed_sentence("HYPE", "review_rejected").as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_review_send_that_takes_longer_than_a_minute_still_gets_its_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        // The intent is from long ago: a clock from the intent would have dropped it.
+        let p = preview_of(price("38"), NOW);
+        let (svc, intent) = service_with_intent(dir.path(), &p).await;
+        held(&svc, &intent).await;
+        review(&svc, "veto_window", "executing");
+
+        let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW + 1_000));
+        // Still sending: it waits, whatever the time since the intent.
+        let steps = pass(&svc, &venue).await;
+        assert!(
+            matches!(steps.as_slice(), [(_, Step::Waiting("in_review"))]),
+            "{steps:?}"
+        );
+        assert!(venue.submitted().is_empty());
+        let steps = pass(&svc, &venue).await;
+        assert!(
+            matches!(steps.as_slice(), [(_, Step::Waiting("in_review"))]),
+            "{steps:?}"
+        );
+
+        // Mined at last: the stop follows the fill.
+        review(&svc, "veto_window", "executed");
+        let steps = pass(&svc, &venue).await;
+        assert!(
+            matches!(steps.as_slice(), [(_, Step::Placed { .. })]),
+            "{steps:?}"
+        );
+        assert_eq!(only_orders(&venue).len(), 1);
+        assert!(not_placed(&svc.settings().state_dir(), safe()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cautious_order_above_the_rail_waits_for_approval_then_gets_its_stop() {
+        // Cautious (the setup default) holds this order for explicit approval: see
+        // policy::engine::the_cautious_rail_holds_an_order_above_five_percent_for_explicit_approval.
+        let dir = tempfile::tempdir().unwrap();
+        let p = preview_of(StopAsk::Percent(500), NOW);
+        let (svc, intent) = service_with_intent(dir.path(), &p).await;
+        held(&svc, &intent).await;
+        review(&svc, "explicit_approval", "pending");
+
+        let venue = filled();
+        let steps = pass(&svc, &venue).await;
+        assert!(
+            matches!(steps.as_slice(), [(_, Step::Waiting("in_review"))]),
+            "{steps:?}"
+        );
+        assert!(venue.submitted().is_empty());
+
+        // The owner approves by signature; the approval runs the order.
+        review(&svc, "explicit_approval", "executed");
+        let steps = pass(&svc, &venue).await;
+        assert!(
+            matches!(steps.as_slice(), [(_, Step::Placed { .. })]),
+            "{steps:?}"
+        );
+        let sent = only_orders(&venue);
+        assert_eq!(sent.len(), 1);
+        // 5% under the average entry of 40.
+        assert_eq!(sent[0]["orders"][0]["t"]["trigger"]["triggerPx"], "38");
+    }
+}

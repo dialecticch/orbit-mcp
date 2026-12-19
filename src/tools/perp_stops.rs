@@ -1164,10 +1164,9 @@ impl super::Service {
         let Ok(cfg) = self.machine_cfg(machine) else {
             return vec![];
         };
-        let mut done = vec![];
         let local = match self.protective_local(machine, cfg.safe, 999).await {
             Ok(Ok(l)) => l,
-            _ => return done,
+            _ => return vec![],
         };
         let (declared, coverage) = self.protective_declared(&local.machine);
         let owner_stop_slippage_bps =
@@ -1191,8 +1190,41 @@ impl super::Service {
             safe: local.cfg.safe,
         };
         let nonces = crate::hl_agent::Nonces::for_agent(&state, local.operator);
+        self.pass_intents(
+            &local.machine,
+            &local.cfg.chain,
+            local.cfg.safe,
+            &auth,
+            &venue,
+            local.signer.as_ref(),
+            &nonces,
+            only,
+            (started, budget),
+        )
+        .await
+    }
+
+    /// The pass over a Safe's waiting intents, given the venue and the authority the prologue of
+    /// [`Self::perp_stop_pass_for`] reads. Production calls it with [`HttpVenue`]; the
+    /// Service-level tests call it with the scripted exchange. Nothing here reads the venue or
+    /// the authority from anywhere else.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn pass_intents<V: super::protective_orders::Venue + FillReads>(
+        &self,
+        machine: &str,
+        chain: &str,
+        safe: Address,
+        auth: &Authority<'_>,
+        venue: &V,
+        signer: &(dyn alloy::signers::Signer + Send + Sync),
+        nonces: &crate::hl_agent::Nonces,
+        only: Option<&str>,
+        (started, budget): (std::time::Instant, std::time::Duration),
+    ) -> Vec<(Intent, Step)> {
+        let state = self.settings().state_dir();
+        let mut done = vec![];
         loop {
-            let open: Vec<Intent> = intents(&state, local.cfg.safe)
+            let open: Vec<Intent> = intents(&state, safe)
                 .into_iter()
                 .filter(|i| i.state == "waiting" || i.state == "guarding" || i.state == "in_review")
                 .filter(|i| only.is_none_or(|o| o == i.intent_id))
@@ -1214,14 +1246,7 @@ impl super::Service {
                             continue;
                         }
                         ReviewNext::Ended(why) => {
-                            self.stop_not_placed(
-                                &local.machine,
-                                &local.cfg.chain,
-                                &state,
-                                &intent,
-                                &coin,
-                                why,
-                            );
+                            self.stop_not_placed(machine, chain, &state, &intent, &coin, why);
                             done.push((intent, Step::Dropped));
                             continue;
                         }
@@ -1244,20 +1269,12 @@ impl super::Service {
                 }
                 // From the send until the order id is recorded, the monitor doesn't judge.
                 let _placing = crate::hl_monitor::placing();
-                let step = pass_one(
-                    &venue,
-                    &auth,
-                    &intent,
-                    preview.as_ref(),
-                    local.signer.as_ref(),
-                    &nonces,
-                )
-                .await;
+                let step = pass_one(venue, auth, &intent, preview.as_ref(), signer, nonces).await;
                 if let (Step::Placed { oid, .. }, Some(p)) = (&step, &preview) {
                     // Recorded for the monitor, so it is never taken for an order Orbit didn't send.
                     if intent.stop_oid != Some(*oid) {
                         let _ = super::protective_orders::registry_add(
-                            &self.placed_registry(local.cfg.safe),
+                            &self.placed_registry(safe),
                             p.asset,
                             &[*oid],
                             crate::reads::hypercore::now(),
@@ -1268,8 +1285,8 @@ impl super::Service {
                     (&step, &preview, intent.state == "guarding")
                 {
                     self.record_protective(
-                        &local.machine,
-                        &local.cfg.chain,
+                        machine,
+                        chain,
                         format!("hl-perp-stop-{}", intent.intent_id),
                         "placed",
                         &format!("Stop-loss on {} placed after the fill", p.coin),
@@ -1280,8 +1297,8 @@ impl super::Service {
                 // silent: the record (activity and Needs you), then the intent closes.
                 if step == Step::Dropped && intent.state != "guarding" {
                     self.stop_not_placed(
-                        &local.machine,
-                        &local.cfg.chain,
+                        machine,
+                        chain,
                         &state,
                         &intent,
                         &coin,
