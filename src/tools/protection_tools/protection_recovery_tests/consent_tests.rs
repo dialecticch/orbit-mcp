@@ -860,3 +860,63 @@ fn a_plan_the_owner_hasnt_approved_tells_the_agent_to_ask_first() {
     let unavailable = serde_json::json!({"available": false, "next": null});
     assert_eq!(ask_first_next(&unavailable), None);
 }
+
+/// C7P (b): when the Safe top-up (1 action, 2 with a conversion) doesn't fit the hourly limit,
+/// the plan says when it does: an hour after enough of the oldest counted actions.
+#[test]
+fn the_hourly_limit_frees_an_hour_after_enough_of_the_oldest_actions() {
+    use crate::pipeline::free_from;
+    assert_eq!(free_from(&[], 2, 2), None, "nothing counted: both fit");
+    assert_eq!(free_from(&[100], 2, 1), None);
+    assert_eq!(
+        free_from(&[100, 200], 2, 1),
+        Some(100 + 3_600),
+        "the oldest leaves first"
+    );
+    assert_eq!(
+        free_from(&[100, 200], 2, 2),
+        Some(200 + 3_600),
+        "a conversion needs both gone"
+    );
+    assert_eq!(free_from(&[100], 2, 2), Some(100 + 3_600));
+    assert_eq!(
+        free_from(&[], 1, 2),
+        Some(i64::MAX),
+        "never fits under this limit"
+    );
+}
+
+/// C7P (b): the held plan never says "now": no preapproval (the page sends nothing by itself), the
+/// time it can go, and the true status sentence for each watchdog state.
+#[test]
+fn a_plan_held_by_the_hourly_limit_says_when_and_the_true_status() {
+    let at = 1_797_670_800; // 09:00 UTC
+    for (watching, status) in [
+        (false, "Protection is off."),
+        (
+            true,
+            "Protection is still on, but its wallet can't pay for an emergency pause.",
+        ),
+    ] {
+        let mut v = serde_json::json!({"route": "safe_permission", "available": true,
+            "already_approved_by": "setup_permission", "plain": {"amount": "0.00025 ETH"},
+            "next": "call enable now"});
+        hold_for_hourly_limit(&mut v, at, 2, watching);
+        assert_eq!(v["already_approved_by"], serde_json::Value::Null);
+        assert_eq!(v["safe_top_up_possible_at"], at);
+        assert_eq!(
+            v["plain"]["hourly_limit"],
+            format!(
+                "Your wallet can top up the protection wallet again at 09:00 UTC: your agent's limit of 2 actions an hour is used up until then. {status}"
+            )
+        );
+        let next = v["next"].as_str().unwrap();
+        assert!(
+            next.starts_with(
+                "The Safe top-up doesn't fit the agent's hourly action limit until 09:00 UTC"
+            ),
+            "{next}"
+        );
+        assert!(!next.contains("now"), "{next}");
+    }
+}
