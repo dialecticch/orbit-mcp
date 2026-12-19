@@ -853,8 +853,10 @@ fn answer(w: &mut Watch, rows: Vec<Foreign>) {
 /// those rows are no longer judged, and the stop the alert engaged is lifted. A stop the owner set
 /// themselves stays. Anything after those rows is judged at the next check.
 pub fn acknowledge(state: &Path, safe: Address, w: &mut Watch) -> Result<(), String> {
-    if w.stopped_by_alert {
-        crate::hl_agent::LocalStop::for_safe(state, safe).release()?;
+    let stop = crate::hl_agent::LocalStop::for_safe(state, safe);
+    // C1: a stop made on purpose stays, whatever the record says.
+    if w.stopped_by_alert && !stop.is_deliberate() {
+        stop.release()?;
     }
     let rows = std::mem::take(&mut w.foreign);
     answer(w, rows);
@@ -905,6 +907,19 @@ pub fn open_alerts(state: &Path) -> Vec<(Address, Watch)> {
 pub mod words {
     pub const ALERT_TITLE: &str = "Orders on your Hyperliquid account that Orbit didn't send";
     pub const ALERT_DETAIL: &str = "Orbit has stopped using its Hyperliquid key for this wallet. If you placed them, confirm it and Orbit uses its key again. If you didn't, ask your agent to remove Orbit's key from your Hyperliquid account.";
+    /// C1: the alert's detail when someone stopped the key on purpose (it stays stopped after
+    /// "I placed these"), so the owner reads it before they sign.
+    pub const ALERT_DETAIL_KEY_STAYS_STOPPED: &str = "Orbit has stopped using its Hyperliquid key for this wallet. If you placed them, confirm it. Orbit's key stays stopped because you stopped it. If you didn't, ask your agent to remove Orbit's key from your Hyperliquid account.";
+
+    /// The alert's detail for this record: [`ALERT_DETAIL_KEY_STAYS_STOPPED`] when the stop is on
+    /// and isn't the alert's own, else [`ALERT_DETAIL`].
+    pub fn alert_detail(w: &super::Watch, stop: &crate::hl_agent::LocalStop) -> &'static str {
+        if stop.engaged() && (!w.stopped_by_alert || stop.is_deliberate()) {
+            ALERT_DETAIL_KEY_STAYS_STOPPED
+        } else {
+            ALERT_DETAIL
+        }
+    }
     pub const NOTICE_DETAIL: &str =
         "You said you also trade this account yourself, so Orbit kept using its key.";
     pub const SELF_TRADING_ON: &str = "You also trade this Hyperliquid account yourself. Orders Orbit didn't send show as a notice, and Orbit keeps using its key.";
@@ -1794,6 +1809,7 @@ mod tests {
         for text in [
             words::ALERT_TITLE,
             words::ALERT_DETAIL,
+            words::ALERT_DETAIL_KEY_STAYS_STOPPED,
             words::NOTICE_DETAIL,
             words::SELF_TRADING_ON,
             words::SELF_TRADING_OFF,

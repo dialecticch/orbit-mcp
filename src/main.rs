@@ -1117,7 +1117,7 @@ async fn run() -> eyre::Result<()> {
             std::process::exit(2);
         }
         let stop = orbit_mcp::hl_agent::LocalStop::for_safe(&settings.state_dir(), cfg.safe);
-        match stop.engage().and_then(|()| {
+        match stop.engage_deliberate().and_then(|()| {
             // C1: a stop made on purpose stays after "I placed these".
             orbit_mcp::hl_monitor::note_deliberate_stop(&settings.state_dir(), cfg.safe)
         }) {

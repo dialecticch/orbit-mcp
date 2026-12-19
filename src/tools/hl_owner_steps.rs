@@ -71,7 +71,9 @@ impl ResumeFacts {
             })
             .unwrap_or_default();
         let stopped = crate::hl_agent::LocalStop::for_safe(state, safe).engaged() || unreadable;
-        let key_stays_stopped = alert.is_some() && stopped && !alert_stop;
+        let key_stays_stopped = alert.is_some()
+            && stopped
+            && (!alert_stop || crate::hl_agent::LocalStop::for_safe(state, safe).is_deliberate());
         Self {
             safe,
             alert,
@@ -375,7 +377,10 @@ impl Service {
         Ok(json!({
             "alert": (!w.foreign.is_empty()).then(|| json!({
                 "title": crate::hl_monitor::words::ALERT_TITLE,
-                "detail": crate::hl_monitor::words::ALERT_DETAIL,
+                "detail": crate::hl_monitor::words::alert_detail(
+                    &w,
+                    &crate::hl_agent::LocalStop::for_safe(&state, safe),
+                ),
                 "count": w.foreign.len(),
                 "orders": w.foreign.iter().map(crate::hl_monitor::Foreign::line_or_unreadable).collect::<Vec<_>>(),
             })),
@@ -449,10 +454,16 @@ mod tests {
         let stop = crate::hl_agent::LocalStop::for_safe(d.path(), safe);
         raise_alert(d.path(), safe);
         assert!(stop.engaged());
-        stop.engage().unwrap();
+        stop.engage_deliberate().unwrap();
         crate::hl_monitor::note_deliberate_stop(d.path(), safe).unwrap();
         let facts = ResumeFacts::read(d.path(), safe);
         assert!(facts.key_stays_stopped);
+        // The alert says so before the owner signs.
+        let w = crate::hl_monitor::load_watch(d.path(), safe).unwrap();
+        assert_eq!(
+            crate::hl_monitor::words::alert_detail(&w, &stop),
+            crate::hl_monitor::words::ALERT_DETAIL_KEY_STAYS_STOPPED
+        );
         let ask = resume_ask("hl", &facts).unwrap();
         assert_eq!(ask.step, Step::HyperliquidOrdersAck);
         assert!(
@@ -481,6 +492,33 @@ mod tests {
         assert!(!stop.engaged());
     }
 
+    /// Review N1: a deliberate stop whose record update was lost (another process saved the watch
+    /// with the alert's flag still set) still stays: the stop itself says it was deliberate, and a
+    /// later plain engage keeps that.
+    #[test]
+    fn a_deliberate_stop_stays_even_when_the_record_missed_it() {
+        let d = tempfile::tempdir().unwrap();
+        let safe = Address::repeat_byte(9);
+        let stop = crate::hl_agent::LocalStop::for_safe(d.path(), safe);
+        raise_alert(d.path(), safe);
+        stop.engage_deliberate().unwrap();
+        stop.engage().unwrap();
+        assert!(stop.is_deliberate());
+        let w = crate::hl_monitor::load_watch(d.path(), safe).unwrap();
+        assert!(w.stopped_by_alert, "the record missed the deliberate stop");
+        assert_eq!(
+            crate::hl_monitor::words::alert_detail(&w, &stop),
+            crate::hl_monitor::words::ALERT_DETAIL_KEY_STAYS_STOPPED
+        );
+        let facts = ResumeFacts::read(d.path(), safe);
+        assert!(facts.key_stays_stopped);
+        assert_eq!(
+            apply_resume(d.path(), safe, "hl", &facts),
+            Ok(done::NOTED_KEY_STAYS_STOPPED)
+        );
+        assert!(stop.engaged());
+    }
+
     /// C1: with only the alert's own stop, "I placed these" resumes as before.
     #[test]
     fn i_placed_these_lifts_the_alerts_own_stop() {
@@ -490,6 +528,11 @@ mod tests {
         raise_alert(d.path(), safe);
         let facts = ResumeFacts::read(d.path(), safe);
         assert!(!facts.key_stays_stopped);
+        let w = crate::hl_monitor::load_watch(d.path(), safe).unwrap();
+        assert_eq!(
+            crate::hl_monitor::words::alert_detail(&w, &stop),
+            crate::hl_monitor::words::ALERT_DETAIL
+        );
         let ask = resume_ask("hl", &facts).unwrap();
         assert!(
             ask.sentence
@@ -510,7 +553,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let safe = Address::repeat_byte(8);
         let stop = crate::hl_agent::LocalStop::for_safe(d.path(), safe);
-        stop.engage().unwrap();
+        stop.engage_deliberate().unwrap();
         crate::hl_monitor::note_deliberate_stop(d.path(), safe).unwrap();
         let facts = ResumeFacts::read(d.path(), safe);
         assert!(!facts.key_stays_stopped);

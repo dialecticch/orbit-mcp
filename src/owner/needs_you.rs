@@ -568,7 +568,10 @@ pub fn hyperliquid_items(
                 id: format!("{HL_ORDERS_PREFIX}{safe:#x}"),
                 kind: "notice",
                 title: words::ALERT_TITLE.into(),
-                detail: Some(words::ALERT_DETAIL.into()),
+                detail: Some(
+                    words::alert_detail(&w, &crate::hl_agent::LocalStop::for_safe(state, safe))
+                        .into(),
+                ),
                 network: chains.get(&w.machine).cloned(),
                 since,
                 review: None,
