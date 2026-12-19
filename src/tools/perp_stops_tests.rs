@@ -2587,7 +2587,7 @@ fn a_stop_placed_past_the_price_in_the_background_says_it_went_off_at_once() {
     );
     assert_eq!(
         placed_after_fill_line("BTC", true),
-        "Stop-loss on BTC placed after the fill. The price was already past it, so it went off at once."
+        "Stop-loss on BTC placed after the fill. The price was already past it, so it has most likely gone off already."
     );
 }
 
