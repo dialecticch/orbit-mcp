@@ -1314,6 +1314,9 @@ impl Service {
         let stop = crate::hl_agent::LocalStop::for_safe(&self.settings().state_dir(), cfg.safe);
         if args.stopped {
             stop.engage().map_err(err)?;
+            // C1: a stop made on purpose stays after "I placed these".
+            crate::hl_monitor::note_deliberate_stop(&self.settings().state_dir(), cfg.safe)
+                .map_err(err)?;
         } else {
             // DIA-3544: only the owner lets Orbit use its key again.
             let facts =

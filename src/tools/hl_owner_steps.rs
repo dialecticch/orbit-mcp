@@ -48,6 +48,9 @@ pub(crate) struct ResumeFacts {
     pub orders: Vec<String>,
     /// Review LOW 11: the check's record can't be read; the owner's answer starts it over.
     pub unreadable: bool,
+    /// C1: the stop is on and isn't the alert's own (someone stopped the key before or after the
+    /// alert): answering the alert clears it and the key stays stopped.
+    pub key_stays_stopped: bool,
 }
 
 impl ResumeFacts {
@@ -55,6 +58,7 @@ impl ResumeFacts {
         let read = crate::hl_monitor::read_watch(state, safe);
         let unreadable = read.is_err();
         let w = read.ok().flatten().filter(|w| !w.foreign.is_empty());
+        let alert_stop = w.as_ref().is_some_and(|w| w.stopped_by_alert);
         let alert = w
             .as_ref()
             .map(|w| (crate::hl_monitor::alert_digest(w), w.foreign.len()));
@@ -67,12 +71,14 @@ impl ResumeFacts {
             })
             .unwrap_or_default();
         let stopped = crate::hl_agent::LocalStop::for_safe(state, safe).engaged() || unreadable;
+        let key_stays_stopped = alert.is_some() && stopped && !alert_stop;
         Self {
             safe,
             alert,
             stopped,
             orders,
             unreadable,
+            key_stays_stopped,
         }
     }
 
@@ -86,6 +92,9 @@ impl ResumeFacts {
         if self.unreadable {
             v["record_unreadable"] = json!(true);
         }
+        if self.key_stays_stopped {
+            v["key_stays_stopped"] = json!(true);
+        }
         v
     }
 
@@ -98,6 +107,7 @@ impl ResumeFacts {
             "count",
             "stopped",
             "record_unreadable",
+            "key_stays_stopped",
         ]
         .iter()
         .all(|k| signed.get(*k) == now.get(*k))
@@ -110,7 +120,7 @@ pub(crate) fn resume_ask(machine: &str, facts: &ResumeFacts) -> Option<OwnerSign
     let (step, sentence) = match facts.alert {
         Some((_, n)) => (
             Step::HyperliquidOrdersAck,
-            orders_ack_text(machine, n, &facts.orders),
+            orders_ack_text(machine, n, &facts.orders, !facts.key_stays_stopped),
         ),
         None if facts.unreadable => (
             Step::HyperliquidResume,
@@ -144,15 +154,20 @@ pub(crate) fn self_trading_ask(machine: &str, safe: Address) -> OwnerSignedStep 
 }
 
 /// The signed texts (owner rule: at most 6 lines; the Safe is the owner's "wallet").
-pub(crate) fn orders_ack_sentence(machine: &str, count: usize) -> String {
+/// `resumes`: the answer lets Orbit use its key again (C1: only then does the text say so).
+pub(crate) fn orders_ack_sentence(machine: &str, count: usize, resumes: bool) -> String {
     let what = if count == 1 {
         "the order".to_string()
     } else {
         format!("the {count} orders")
     };
-    format!(
-        "I placed {what} on the Hyperliquid account of {machine} that Orbit didn't send. Orbit may use its Hyperliquid key for this wallet again."
-    )
+    let placed =
+        format!("I placed {what} on the Hyperliquid account of {machine} that Orbit didn't send.");
+    if resumes {
+        format!("{placed} Orbit may use its Hyperliquid key for this wallet again.")
+    } else {
+        placed
+    }
 }
 
 /// The most lines the "I placed these" text holds (owner rule).
@@ -161,9 +176,14 @@ pub(crate) const ORDERS_ACK_LINES: usize = 8;
 /// M3: the "I placed these" text: the sentence, then the orders one per line. When they don't fit
 /// in [`ORDERS_ACK_LINES`], the last line says how many more the page shows. The signed digest
 /// binds the full list.
-pub(crate) fn orders_ack_text(machine: &str, count: usize, orders: &[String]) -> String {
+pub(crate) fn orders_ack_text(
+    machine: &str,
+    count: usize,
+    orders: &[String],
+    resumes: bool,
+) -> String {
     let room = ORDERS_ACK_LINES - 1;
-    let mut lines = vec![orders_ack_sentence(machine, count)];
+    let mut lines = vec![orders_ack_sentence(machine, count, resumes)];
     if orders.len() <= room {
         lines.extend(orders.iter().cloned());
     } else {
@@ -181,7 +201,7 @@ pub(crate) fn orders_ack_text(machine: &str, count: usize, orders: &[String]) ->
         .unwrap_or_else(|| {
             format!(
                 "{}\nAll {count} are listed on your page. Orbit won't check these orders again.",
-                orders_ack_sentence("this wallet", count)
+                orders_ack_sentence("this wallet", count, resumes)
             )
         })
 }
@@ -203,6 +223,8 @@ pub(crate) fn self_trading_sentence(machine: &str) -> String {
 /// The owner's words after each answer.
 pub(crate) mod done {
     pub(crate) const RESUMED: &str = "Done. Orbit uses its Hyperliquid key for this wallet again.";
+    /// C1: "I placed these" after someone stopped the key on purpose.
+    pub(crate) const NOTED_KEY_STAYS_STOPPED: &str = "Done. The orders are noted as yours. Orbit's key stays stopped because you stopped it; let Orbit use it again in Settings, under Who signs leverage and margin.";
     pub(crate) const NOTHING_STOPPED: &str =
         "Orbit already uses its Hyperliquid key for this wallet. Nothing was changed.";
     pub(crate) const NOTICE_SEEN: &str = "Got it.";
@@ -255,33 +277,50 @@ impl Service {
         if !facts.matches(signed) {
             return Err(refused::CHANGED);
         }
+        apply_resume(&state, safe, machine, &facts)
+    }
+}
+
+/// The owner's signed answer, once it matches `facts` (under [`crate::hl_monitor::lock`]): the
+/// alert is answered, and the stop is lifted unless it isn't the alert's own (C1).
+pub(crate) fn apply_resume(
+    state: &std::path::Path,
+    safe: Address,
+    machine: &str,
+    facts: &ResumeFacts,
+) -> Result<&'static str, Refused> {
+    {
         if facts.alert.is_some()
-            && let Some(mut w) = crate::hl_monitor::load_watch(&state, safe)
+            && let Some(mut w) = crate::hl_monitor::load_watch(state, safe)
         {
-            crate::hl_monitor::acknowledge(&state, safe, &mut w)
-                .map_err(|_| refused::UNWRITABLE)?;
+            crate::hl_monitor::acknowledge(state, safe, &mut w).map_err(|_| refused::UNWRITABLE)?;
+        }
+        if facts.key_stays_stopped {
+            return Ok(done::NOTED_KEY_STAYS_STOPPED);
         }
         if facts.unreadable {
             let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default();
-            crate::hl_monitor::start_over(&state, safe, machine, now_ms)
+            crate::hl_monitor::start_over(state, safe, machine, now_ms)
                 .map_err(|_| refused::UNWRITABLE)?;
         }
         // An earlier removal that ran is over too: its file would go on stopping the signer the
         // owner wants back. What it removed stays recorded. Before the stop itself, so a failure
         // leaves Orbit stopped and the owner can try again.
         use crate::owner::hyperliquid_signer as route;
-        if let Some(removal) = route::load_removal(&state, machine)
+        if let Some(removal) = route::load_removal(state, machine)
             && removal.safe == safe
-            && super::hyperliquid_signer_tools::removal_seen_executed(&state, machine, &removal)
+            && super::hyperliquid_signer_tools::removal_seen_executed(state, machine, &removal)
         {
-            route::discard_removal(&state, machine).map_err(|_| refused::UNWRITABLE)?;
+            route::discard_removal(state, machine).map_err(|_| refused::UNWRITABLE)?;
         }
-        crate::hl_agent::LocalStop::for_safe(&state, safe)
+        crate::hl_agent::LocalStop::for_safe(state, safe)
             .release()
             .map_err(|_| refused::UNWRITABLE)?;
         Ok(done::RESUMED)
     }
+}
 
+impl Service {
     /// Turn "I also trade this account myself" on (`signed`: the facts the owner signed; `by`: who,
     /// when known) or off (no signature: it protects more).
     pub(crate) fn hl_self_trading_apply(
@@ -379,7 +418,109 @@ mod tests {
                 })
                 .unwrap_or_default(),
             unreadable: false,
+            key_stays_stopped: false,
         }
+    }
+
+    /// An alert raised by the check on `safe` (it engages the stop when it wasn't on).
+    fn raise_alert(state: &std::path::Path, safe: Address) {
+        let stop = crate::hl_agent::LocalStop::for_safe(state, safe);
+        let mut w = crate::hl_monitor::Watch::default();
+        let row = crate::hl_monitor::Foreign {
+            kind: "open_order".into(),
+            coin: "BTC".into(),
+            oid: Some(5),
+            tid: None,
+            side: Some("buy".into()),
+            size: Some("0.1".into()),
+            price: Some("1".into()),
+            time_ms: 2000,
+        };
+        crate::hl_monitor::record_found(&mut w, vec![row], false, &stop);
+        crate::hl_monitor::save(state, safe, &w).unwrap();
+    }
+
+    /// C1: the check stops the key, then the owner stops it on purpose, then answers "I placed
+    /// these": the alert clears, the key stays stopped, and the signed text never says it resumes.
+    #[test]
+    fn i_placed_these_after_a_deliberate_stop_keeps_the_key_stopped() {
+        let d = tempfile::tempdir().unwrap();
+        let safe = Address::repeat_byte(4);
+        let stop = crate::hl_agent::LocalStop::for_safe(d.path(), safe);
+        raise_alert(d.path(), safe);
+        assert!(stop.engaged());
+        stop.engage().unwrap();
+        crate::hl_monitor::note_deliberate_stop(d.path(), safe).unwrap();
+        let facts = ResumeFacts::read(d.path(), safe);
+        assert!(facts.key_stays_stopped);
+        let ask = resume_ask("hl", &facts).unwrap();
+        assert_eq!(ask.step, Step::HyperliquidOrdersAck);
+        assert!(
+            !ask.sentence.contains("may use its Hyperliquid key"),
+            "{}",
+            ask.sentence
+        );
+        assert_eq!(ask.facts["key_stays_stopped"], true);
+        assert_eq!(
+            apply_resume(d.path(), safe, "hl", &facts),
+            Ok(done::NOTED_KEY_STAYS_STOPPED)
+        );
+        assert!(stop.engaged(), "the deliberate stop stays");
+        assert!(
+            crate::hl_monitor::open_alerts(d.path()).is_empty(),
+            "the alert is answered"
+        );
+        // Afterwards the plain resume is what is asked, and it lifts the stop.
+        let facts = ResumeFacts::read(d.path(), safe);
+        let ask = resume_ask("hl", &facts).unwrap();
+        assert_eq!(ask.step, Step::HyperliquidResume);
+        assert_eq!(
+            apply_resume(d.path(), safe, "hl", &facts),
+            Ok(done::RESUMED)
+        );
+        assert!(!stop.engaged());
+    }
+
+    /// C1: with only the alert's own stop, "I placed these" resumes as before.
+    #[test]
+    fn i_placed_these_lifts_the_alerts_own_stop() {
+        let d = tempfile::tempdir().unwrap();
+        let safe = Address::repeat_byte(5);
+        let stop = crate::hl_agent::LocalStop::for_safe(d.path(), safe);
+        raise_alert(d.path(), safe);
+        let facts = ResumeFacts::read(d.path(), safe);
+        assert!(!facts.key_stays_stopped);
+        let ask = resume_ask("hl", &facts).unwrap();
+        assert!(
+            ask.sentence
+                .contains("Orbit may use its Hyperliquid key for this wallet again.")
+        );
+        assert!(ask.facts.get("key_stays_stopped").is_none());
+        assert_eq!(
+            apply_resume(d.path(), safe, "hl", &facts),
+            Ok(done::RESUMED)
+        );
+        assert!(!stop.engaged());
+        assert!(crate::hl_monitor::open_alerts(d.path()).is_empty());
+    }
+
+    /// C1: a deliberate stop with no alert is unchanged: the plain resume lifts it.
+    #[test]
+    fn a_deliberate_stop_without_an_alert_resumes_as_before() {
+        let d = tempfile::tempdir().unwrap();
+        let safe = Address::repeat_byte(8);
+        let stop = crate::hl_agent::LocalStop::for_safe(d.path(), safe);
+        stop.engage().unwrap();
+        crate::hl_monitor::note_deliberate_stop(d.path(), safe).unwrap();
+        let facts = ResumeFacts::read(d.path(), safe);
+        assert!(!facts.key_stays_stopped);
+        let ask = resume_ask("hl", &facts).unwrap();
+        assert_eq!(ask.step, Step::HyperliquidResume);
+        assert_eq!(
+            apply_resume(d.path(), safe, "hl", &facts),
+            Ok(done::RESUMED)
+        );
+        assert!(!stop.engaged());
     }
 
     /// M3: the signed text lists the orders within the line cap; past it, the last line says how
@@ -451,14 +592,14 @@ mod tests {
         assert!(rows[2].len() < 110, "{}", rows[2]);
         assert_eq!(rows[3], crate::hl_monitor::UNREADABLE_ROW);
         // Review R6: when the text can't be shown line by line, it says plainly where they are.
-        let fallback = orders_ack_text("hl\u{202E}", 2, &rows[..2]);
+        let fallback = orders_ack_text("hl\u{202E}", 2, &rows[..2], true);
         assert!(
             fallback
                 .ends_with("All 2 are listed on your page. Orbit won't check these orders again."),
             "{fallback}"
         );
         assert!(!fallback.contains('\u{202E}'));
-        let text = orders_ack_text("hl", rows.len(), &rows);
+        let text = orders_ack_text("hl", rows.len(), &rows, true);
         assert_eq!(text.lines().count(), 1 + rows.len(), "{text}");
         assert!(!text.contains('\u{202E}'));
     }
@@ -522,8 +663,9 @@ mod tests {
     #[test]
     fn signed_sentences_are_short_and_say_wallet_not_safe() {
         for s in [
-            orders_ack_sentence("hl", 1),
-            orders_ack_sentence("hl", 3),
+            orders_ack_sentence("hl", 1, true),
+            orders_ack_sentence("hl", 1, false),
+            orders_ack_sentence("hl", 3, true),
             resume_sentence("hl"),
             self_trading_sentence("hl"),
         ] {

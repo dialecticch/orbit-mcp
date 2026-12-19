@@ -863,6 +863,19 @@ pub fn acknowledge(state: &Path, safe: Address, w: &mut Watch) -> Result<(), Str
     save_watch(state, safe, w)
 }
 
+/// Someone stopped Orbit's key on purpose (the stop tool or `orbit hyperliquid stop`): the stop is
+/// no longer the alert's own, so answering the alert never lifts it (C1). Takes [`lock`].
+pub fn note_deliberate_stop(state: &Path, safe: Address) -> Result<(), String> {
+    let _l = lock();
+    match load_watch(state, safe) {
+        Some(mut w) if w.stopped_by_alert => {
+            w.stopped_by_alert = false;
+            save_watch(state, safe, &w)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The owner dismissed the notice (one click): its rows are no longer judged. Never touches an
 /// open alert.
 pub fn dismiss_notice(state: &Path, safe: Address, w: &mut Watch) -> Result<(), String> {
