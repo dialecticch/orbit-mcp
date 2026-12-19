@@ -273,7 +273,7 @@ fn a_missed_reading_is_retryable_and_never_the_limits() {
 
     let gap = crate::pipeline::core_perp::ExposureGap::new(
         crate::pipeline::core_perp::Gap::QuoteUnpriced,
-        "the connection Orbit uses for this network did not answer for the margin token's decimals",
+        "the connection Orbit uses for this network did not give a usable answer for the margin token's decimals",
     );
     let err = crate::pipeline::core_perp::quote_refusal(&gap, "US dollars");
     let data = crate::tools::write_tools::map_exec_error_payload(err)

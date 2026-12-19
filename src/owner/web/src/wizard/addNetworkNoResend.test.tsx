@@ -70,3 +70,43 @@ it('a second network added in the same page session turns protection on by itsel
  expect(enable).toHaveBeenCalledTimes(2);
  expect(enable.mock.calls[1]).not.toEqual(enable.mock.calls[0]);
 });
+
+it('a watchdog that stopped after protection was turned on is started again: one Enable, then the wait',async()=>{
+ const {readSetupStatus}=await import('./useSetupStatus');
+ // Stopped (a reboot): Orbit reads protection as needing its watchdog, and the plan keeps the earlier confirmed enable.
+ let started=false;
+ vi.mocked(readSetupStatus).mockImplementation(async()=>({protection:{ready:false,status:started?'watchdog_unverified':'needs_watchdog',chain:'base'}}) as never);
+ // The plan holds still until the request is sent; afterwards every read is a new revision.
+ let reads=0;
+ const plan=vi.fn(async()=>({...base,revision:started?`r${++reads+1}`:'r1',lastEnable:'confirmed',lastEnableRevision:'r0'}) as GuardianFundingPlan);
+ const enable=vi.fn(async()=>{started=true;});
+ await mount({plan,enable});
+ expect(enable).toHaveBeenCalledTimes(1);
+ expect(text()).toContain('Finishing your setup.');
+ for(let t=0;t<180_000;t+=PROTECTION_RECHECK_MS)await step(PROTECTION_RECHECK_MS);
+ expect(enable).toHaveBeenCalledTimes(1);
+});
+
+it('a stopped watchdog whose restart doesn’t show yet is not sent again, though the plan revision keeps moving',async()=>{
+ const {readSetupStatus}=await import('./useSetupStatus');
+ vi.mocked(readSetupStatus).mockImplementation(async()=>({protection:{ready:false,status:'needs_watchdog',chain:'base'}}) as never);
+ let reads=0,sent=false;
+ const plan=vi.fn(async()=>({...base,revision:sent?`r${++reads+1}`:'r1',lastEnable:'confirmed',lastEnableRevision:'r0'}) as GuardianFundingPlan);
+ const enable=vi.fn(async()=>{sent=true;});
+ await mount({plan,enable});
+ for(let t=0;t<180_000;t+=PROTECTION_RECHECK_MS)await step(PROTECTION_RECHECK_MS);
+ expect(enable).toHaveBeenCalledTimes(1);
+});
+
+it('after a confirmed enable, nothing is sent by itself unless the watchdog stopped',async()=>{
+ const {readSetupStatus}=await import('./useSetupStatus');
+ for(const status of ['healthy','needs_funding','unknown']){
+  vi.mocked(readSetupStatus).mockImplementation(async()=>({protection:{ready:false,status,chain:'base'}}) as never);
+  const plan=vi.fn(async()=>({...base,revision:'r1',lastEnable:'confirmed',lastEnableRevision:'r0'}) as GuardianFundingPlan);
+  const enable=vi.fn(async()=>{});
+  await mount({plan,enable});
+  for(let i=0;i<5;i++)await step(PROTECTION_RECHECK_MS);
+  expect(enable,status).not.toHaveBeenCalled();
+  await act(async()=>view?.unmount());view=undefined;resetFinishingWaits();
+ }
+});
