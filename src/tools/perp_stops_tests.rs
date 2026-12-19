@@ -1334,3 +1334,78 @@ fn every_stop_not_yet_on_hyperliquid_is_listed_with_its_plain_state() {
     i.state = "stale".into();
     assert_eq!(waiting_state(&i, true), Some("stale"));
 }
+
+/// R-B: a stop-loss that can't be placed (stale or refused) ends as not placed: one activity line,
+/// a Needs-you notice for a week, the record kept 30 days, and never an item that stays for good.
+/// Records an earlier release left stale or refused end on the next pass, even when Orbit can't
+/// act on Hyperliquid here (no connection, no signer). An unreadable record is left as it is.
+#[tokio::test]
+async fn a_stop_that_cannot_be_placed_ends_with_a_week_long_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = crate::tools::tests::offline_service_with(dir.path(), |s| {
+        s.machines.get_mut("demo").unwrap().chain = "hyperevm".into();
+    })
+    .await;
+    let state = svc.settings().state_dir();
+    let safe = svc.settings().machines["demo"].safe;
+    let p = preview_of(price("38"), NOW - 10 * 60_000);
+    let mut left = Vec::new();
+    for (n, (st, why)) in [
+        ("stale", "position_turned"),
+        ("refused", "profit_side"),
+        ("refused", "intent_unreadable"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut i = intent_for(&p);
+        i.safe = safe;
+        i.intent_id = format!("{}-{n}", i.intent_id);
+        i.state = st.into();
+        i.reason = Some(why.into());
+        crate::tools::perp_stops::save_intent(&state, &i).unwrap();
+        left.push(i);
+    }
+    let done = svc
+        .perp_stop_pass_for("demo", None, std::time::Duration::from_secs(1))
+        .await;
+    assert_eq!(done.len(), 2, "the two readable ones end: {done:?}");
+    let still: Vec<_> = intents(&state, safe);
+    assert_eq!(still.len(), 1);
+    assert_eq!(still[0].reason.as_deref(), Some("intent_unreadable"));
+    let ended = not_placed(&state, safe);
+    let mut reasons: Vec<_> = ended.iter().map(|n| n.reason.as_str()).collect();
+    reasons.sort_unstable();
+    assert_eq!(reasons, ["position_turned", "profit_side"]);
+    // Needs you: a week-long notice for each, the old permanent item only for the unreadable one.
+    let items = crate::owner::needs_sources::perp_stops_from_state(&svc.pipeline());
+    let ids: Vec<_> = items.iter().map(|i| i.id.clone()).collect();
+    for i in &left[..2] {
+        assert!(
+            ids.contains(&format!("perp-stop-not-placed:{}", i.intent_id)),
+            "{ids:?}"
+        );
+        assert!(
+            !ids.contains(&format!("perp-stop:{}", i.intent_id)),
+            "{ids:?}"
+        );
+    }
+    assert!(
+        ids.contains(&format!("perp-stop:{}", left[2].intent_id)),
+        "{ids:?}"
+    );
+    // Each reason has its own sentence, never the "didn't fill" default.
+    for why in [
+        "no_position",
+        "position_turned",
+        "profit_side",
+        "no_usable_price",
+        "preview_mismatch",
+        "entry_mismatch",
+    ] {
+        let words = not_placed_sentence("HYPE", why);
+        assert!(words.starts_with("Orbit didn't place the stop-loss for your HYPE order, because"));
+        assert!(!words.contains("didn't fill"), "{why}: {words}");
+    }
+    assert!(not_placed_sentence("perp", "position_turned").contains("your perp order"));
+}

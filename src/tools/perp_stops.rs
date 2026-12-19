@@ -915,6 +915,21 @@ pub(crate) fn not_placed_sentence(coin: &str, reason: &str) -> String {
         "review_unknown" => format!(
             "Orbit didn't place the stop-loss for your {coin} order, because Orbit couldn't tell whether its review sent the order. If a position came from it, that position has no stop-loss from this order."
         ),
+        "no_position" | "stale" => format!(
+            "Orbit didn't place the stop-loss for your {coin} order, because the position was already closed when Orbit came to place it."
+        ),
+        "position_turned" => format!(
+            "Orbit didn't place the stop-loss for your {coin} order, because the position had turned the other way when Orbit came to place it."
+        ),
+        "profit_side" => format!(
+            "Orbit didn't place the stop-loss for your {coin} order, because after the fill its price was on the profit side of your average entry price."
+        ),
+        "no_usable_price" => format!(
+            "Orbit didn't place the stop-loss for your {coin} order, because it couldn't work out a price Hyperliquid accepts."
+        ),
+        "preview_mismatch" | "entry_mismatch" | "refused" => format!(
+            "Orbit didn't place the stop-loss for your {coin} order, because its record of the order doesn't match what was confirmed."
+        ),
         "review_expired" | "review_not_sent" | "review_missing" => format!(
             "Orbit didn't place the stop-loss for your {coin} order, because its review ended and the order was never sent."
         ),
@@ -1318,6 +1333,19 @@ pub(crate) fn preview_refusal(state: &'static str, sentence: String) -> Refusal 
 /// acting Orbit's pass is the backup. A wait bound, not a policy number.
 pub(crate) const CONFIRM_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// An intent a stop pass works on: one that waits, guards or waits on a review, and one an earlier
+/// release left as stale or refused, which the pass ends as not placed. An unreadable record is
+/// left as it is (Needs you keeps saying so).
+pub(crate) fn passes_over(i: &Intent) -> bool {
+    matches!(i.state.as_str(), "waiting" | "guarding" | "in_review")
+        || (matches!(i.state.as_str(), "stale" | "refused") && !ended_as_is(i))
+}
+
+/// A record the pass never ends: one it couldn't read.
+fn ended_as_is(i: &Intent) -> bool {
+    i.reason.as_deref() == Some("intent_unreadable")
+}
+
 /// The waiting intents of every HyperEVM Safe this Orbit knows.
 pub(crate) fn waiting_intents(
     state: &Path,
@@ -1330,7 +1358,7 @@ pub(crate) fn waiting_intents(
         .flat_map(|(m, c)| {
             intents(state, c.safe)
                 .into_iter()
-                .filter(|i| i.state == "waiting" || i.state == "guarding" || i.state == "in_review")
+                .filter(|i| passes_over(i))
                 .map(move |i| (m.clone(), i))
         })
         .collect()
@@ -1352,6 +1380,23 @@ impl super::Service {
             return vec![];
         };
         let mut done = vec![];
+        // Left stale or refused by an earlier release: ends as not placed now, so Needs you shows it
+        // for a week instead of for good. Local files only, so it runs even when Orbit can't act on
+        // Hyperliquid here (its key stopped, no signer).
+        for intent in intents(&state, cfg.safe).into_iter().filter(|i| {
+            matches!(i.state.as_str(), "stale" | "refused")
+                && !ended_as_is(i)
+                && only.is_none_or(|o| o == i.intent_id)
+        }) {
+            // Without its confirmed preview the coin isn't known: "your perp order".
+            let coin = checked_preview(&state, &intent).map_or_else(|| "perp".into(), |p| p.coin);
+            let why = intent
+                .reason
+                .clone()
+                .unwrap_or_else(|| intent.state.clone());
+            self.stop_not_placed(machine, &cfg.chain, &state, &intent, &coin, &why);
+            done.push((intent, Step::Dropped));
+        }
         let local = match self.protective_local(machine, cfg.safe, 999).await {
             Ok(Ok(l)) => l,
             _ => return done,
@@ -1381,7 +1426,7 @@ impl super::Service {
         loop {
             let open: Vec<Intent> = intents(&state, local.cfg.safe)
                 .into_iter()
-                .filter(|i| i.state == "waiting" || i.state == "guarding" || i.state == "in_review")
+                .filter(|i| matches!(i.state.as_str(), "waiting" | "guarding" | "in_review"))
                 .filter(|i| only.is_none_or(|o| o == i.intent_id))
                 .collect();
             if open.is_empty() {
@@ -1465,6 +1510,23 @@ impl super::Service {
                 }
                 // A stop-loss the owner asked for that ends without a stop on the book is said, never
                 // silent: the record (activity and Needs you), then the intent closes.
+                // A stop that can't be placed (the position closed or turned, its price is on the
+                // profit side, no price Hyperliquid accepts, a record that doesn't match) ends the
+                // same way: said once, shown for a week, never left in Needs you for good.
+                if let (Step::Stale(why) | Step::Refused(why), false) =
+                    (&step, intent.state == "guarding")
+                {
+                    self.stop_not_placed(
+                        &local.machine,
+                        &local.cfg.chain,
+                        &state,
+                        &intent,
+                        &coin,
+                        why,
+                    );
+                    done.push((intent, step));
+                    continue;
+                }
                 if step == Step::Dropped && intent.state != "guarding" {
                     self.stop_not_placed(
                         &local.machine,
