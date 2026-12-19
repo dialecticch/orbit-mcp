@@ -801,6 +801,8 @@ pub fn spawn(
             let signer = signer.clone();
             let providers = providers.clone();
             async move {
+                // Safes whose orders sent before 0.1.18 were looked up this run (once per start).
+                let mut backfilled = std::collections::HashSet::new();
                 loop {
                     let (state, safes) = {
                         let s = settings.read().unwrap();
@@ -847,6 +849,45 @@ pub fn spawn(
                                 block.header.timestamp.checked_mul(1000)
                             }
                         };
+                        // Before this Safe's first check: give orders an earlier version sent their
+                        // order block, so the check knows them (background; bounded; local writes only).
+                        // Until nothing is left past the per-start cap or time budget (next cycle).
+                        if !backfilled.contains(&safe) {
+                            let since =
+                                crate::hl_monitor::load_watch(&state, safe).map_or(i64::MAX, |w| {
+                                    i64::try_from(w.since_ms.min(w.fills_from_ms) / 1000)
+                                        .unwrap_or(i64::MAX)
+                                        - crate::tools::perp_order::CORE_PROCESSING_DELAY_S
+                                });
+                            let provider = provider.clone();
+                            let out = crate::core_order_backfill::run(
+                                &state,
+                                &store,
+                                &machine,
+                                safe,
+                                since,
+                                crate::core_order_backfill::BUDGET,
+                                |hash| {
+                                    let provider = provider.clone();
+                                    async move {
+                                        use alloy::providers::Provider;
+                                        let r = provider?
+                                            .get_transaction_receipt(hash)
+                                            .await
+                                            .ok()??;
+                                        Some(crate::core_order_backfill::Mined {
+                                            success: r.status(),
+                                            block: r.block_number,
+                                            logs: r.inner.logs().to_vec(),
+                                        })
+                                    }
+                                },
+                            )
+                            .await;
+                            if out.left == 0 {
+                                backfilled.insert(safe);
+                            }
+                        }
                         match crate::hl_monitor::check(
                             &state, &store, &machine, safe, &keys, operator, now_ms, block_ms,
                         )
