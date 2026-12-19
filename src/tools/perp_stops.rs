@@ -1556,10 +1556,17 @@ pub(crate) fn waiting_stops(state: &Path, machine: &str, safe: Address) -> Vec<V
         .into_iter()
         .filter_map(|i| {
             let plain = waiting_state(&i, key_stopped)?;
+            // A placement Hyperliquid turned down, or one whose answer didn't confirm it, is tried
+            // again: never read as a review's outcome.
+            let reason = i.reason.as_deref().map(|r| match r {
+                "rejected" => "placement_rejected_retrying",
+                "unconfirmed" => "placement_unconfirmed_checking",
+                other => other,
+            });
             let mut row = serde_json::json!({
                 "safe": machine,
                 "state": plain,
-                "reason": i.reason,
+                "reason": reason,
                 "since_ms": i.created_at_ms,
                 "intent_id": i.intent_id,
             });
