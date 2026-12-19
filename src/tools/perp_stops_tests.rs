@@ -1307,6 +1307,23 @@ fn every_stop_not_yet_on_hyperliquid_is_listed_with_its_plain_state() {
     intent.stop_oid = Some(9);
     crate::tools::perp_stops::save_intent(state, &intent).unwrap();
     assert!(waiting_stops(state, "hl", safe).is_empty());
+    // A placement Hyperliquid turned down is retried: still waiting, never read as a review's no.
+    intent.state = "waiting".into();
+    intent.stop_oid = None;
+    intent.reason = Some("rejected".into());
+    crate::tools::perp_stops::save_intent(state, &intent).unwrap();
+    let row = &waiting_stops(state, "hl", safe)[0];
+    assert_eq!(row["state"], "waiting");
+    assert_eq!(row["reason"], "placement_rejected_retrying");
+    intent.reason = Some("unconfirmed".into());
+    crate::tools::perp_stops::save_intent(state, &intent).unwrap();
+    assert_eq!(
+        waiting_stops(state, "hl", safe)[0]["reason"],
+        "placement_unconfirmed_checking"
+    );
+    intent.state = "guarding".into();
+    intent.stop_oid = Some(9);
+    crate::tools::perp_stops::save_intent(state, &intent).unwrap();
     // The other plain states.
     let mut i = intent.clone();
     i.state = "waiting".into();
