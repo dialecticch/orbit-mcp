@@ -1681,6 +1681,62 @@ impl super::Service {
     }
 }
 
+/// The plain state of a stop-loss not yet on Hyperliquid, from its intent file and the local stop
+/// on Orbit's key (`key_stopped`): `in_review` (its order waits on a review), `waiting_for_fill`,
+/// `waiting_key_stopped` (Orbit's Hyperliquid key is stopped), `waiting` (another wait: `reason`
+/// says which), `refused` or `stale` (it won't be placed). `None` for a stop on the book.
+pub(crate) fn waiting_state(intent: &Intent, key_stopped: bool) -> Option<&'static str> {
+    match intent.state.as_str() {
+        "guarding" => None,
+        "in_review" => Some("in_review"),
+        "refused" => Some("refused"),
+        "stale" => Some("stale"),
+        _ if key_stopped => Some("waiting_key_stopped"),
+        _ => match intent.reason.as_deref() {
+            None | Some("entry_not_seen_yet" | "entry_open") => Some("waiting_for_fill"),
+            Some(_) => Some("waiting"),
+        },
+    }
+}
+
+/// One row per stop-loss of this Safe that isn't on Hyperliquid yet, from the intent files only (no
+/// read): the wallet's name, the coin, the stop as given, its plain state, and the order it goes
+/// with. A record that can't be read is listed as such, never dropped.
+pub(crate) fn waiting_stops(state: &Path, machine: &str, safe: Address) -> Vec<Value> {
+    let key_stopped = crate::hl_agent::LocalStop::for_safe(state, safe).engaged();
+    intents(state, safe)
+        .into_iter()
+        .filter_map(|i| {
+            let plain = waiting_state(&i, key_stopped)?;
+            let mut row = serde_json::json!({
+                "safe": machine,
+                "state": plain,
+                "reason": i.reason,
+                "since_ms": i.created_at_ms,
+                "intent_id": i.intent_id,
+            });
+            match checked_preview(state, &i) {
+                Some(p) => {
+                    row["readable"] = true.into();
+                    row["coin"] = p.coin.clone().into();
+                    row["stop_price"] = serde_json::json!(p.stop_price);
+                    row["stop_percent"] = serde_json::json!(
+                        p.stop_percent_bps.map(super::protective_orders::percent)
+                    );
+                    row["whole_position"] = p.whole_position.into();
+                    row["order"] = serde_json::json!({
+                        "side": if p.entry_is_buy { "buy" } else { "sell" },
+                        "client_order_id": p.entry_cloid,
+                        "time_in_force": p.entry_tif,
+                    });
+                }
+                None => row["readable"] = false.into(),
+            }
+            Some(row)
+        })
+        .collect()
+}
+
 /// The passes after a review sent an order: seconds after the wake, until its fill is seen.
 pub(crate) const AFTER_REVIEW_SEND_S: [u64; 4] = [2, 5, 15, 30];
 
