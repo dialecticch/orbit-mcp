@@ -997,9 +997,10 @@ fn module_landed(store: &crate::onboard::quick_setup::Store, chain: &str) -> boo
 }
 
 /// Protection stopped and is the one step left: start it again.
-pub(crate) const PROTECTION_RESTART_NEXT: &str = "Protection stopped and isn't watching this Safe. \
-     Call prepare_watchdog with the arguments in protection_restart to start it again, then tell \
-     the user protection is back on. Nothing else needs doing now.";
+pub(crate) const PROTECTION_RESTART_NEXT: &str = "Protection stopped and isn't watching this wallet. \
+     Call prepare_watchdog with the arguments in protection_restart to start it again. When it \
+     answers with status healthy, tell the user protection is back on. Nothing else needs doing \
+     now.";
 
 /// `next` names prepare_watchdog when a stopped watchdog (`protection_restart`) is the real step:
 /// the one step left on the rail, or while the owner wallets read is only a wait.
@@ -1024,6 +1025,9 @@ mod protection_restart_next_tests {
         assert_eq!(b["next"], PROTECTION_RESTART_NEXT);
         assert!(PROTECTION_RESTART_NEXT.contains("prepare_watchdog"));
         assert!(!PROTECTION_RESTART_NEXT.contains("open_owner_wizard"));
+        // The user hears "wallet", and "back on" only after prepare_watchdog's own "healthy".
+        assert!(!PROTECTION_RESTART_NEXT.contains("Safe"));
+        assert!(PROTECTION_RESTART_NEXT.contains("status healthy"));
         // Only protection left on the rail: never the setup page.
         let mut b = serde_json::json!({"next": "Call open_owner_wizard: ...", "protection_restart": restart});
         protection_restart_next(&mut b, true);
