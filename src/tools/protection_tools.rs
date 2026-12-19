@@ -1637,7 +1637,7 @@ impl Service {
                 .as_ref()
                 .is_err_and(|m| m == writes::guardian_funding::NEEDS_LESS)
                 && let Ok(Some((next_id, mut next))) = service
-                    .resend_smaller(&ctx, &identity, current, &mut record)
+                    .resend_smaller(&ctx, &identity, current, &record)
                     .await
             {
                 result = service.run_protection(&ctx, next_id, &mut next).await;
@@ -1720,14 +1720,17 @@ impl Service {
         ctx: &PipelineCtx,
         identity: &Identity,
         current: B256,
-        record: &mut Record,
+        record: &Record,
     ) -> Result<Option<(B256, Record)>> {
         let approved = record.consent.clone();
         let revision = consent_revision(record)?;
-        let was = std::mem::replace(&mut record.status, "prepared".into());
-        // Nothing was sent: the record is the prepared review again, so its consent carries.
-        save(&ctx.settings.state_dir(), current, record)?;
-        let refreshed = self.refresh_within_consent(ctx, identity, record).await;
+        // Nothing was sent, so the review is the prepared one again and its consent carries. Only
+        // this in-memory copy says so: the saved record keeps its status, so no reader sees a
+        // prepared plan meanwhile, and enable.lock (held by the caller across processes) keeps a
+        // second enable out until this press ends (Security N1 on 49e3ba7).
+        let mut prepared = record.clone();
+        prepared.status = "prepared".into();
+        let refreshed = self.refresh_within_consent(ctx, identity, &prepared).await;
         let usable = match refreshed {
             Ok(Some((next_id, next)))
                 if next_id != current
@@ -1741,8 +1744,6 @@ impl Service {
         };
         let Some((next_id, mut next)) = usable else {
             // The refusal stands as it was.
-            record.status = was;
-            save(&ctx.settings.state_dir(), current, record)?;
             return Ok(None);
         };
         next.consent = approved;
