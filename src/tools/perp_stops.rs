@@ -426,9 +426,18 @@ pub(crate) fn average_after_add(
     WireDecimal::parse(&decimal_text(avg, SCALE)).ok()
 }
 
+/// What a percentage stop from the estimated new average entry is already past.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CrossedAt {
+    /// Today's price: placed after the fill it would close the whole position at once.
+    Mark(WireDecimal),
+    /// The order's own limit price: the whole position would close as soon as the order fills.
+    Limit(WireDecimal),
+}
+
 /// A percentage stop on a position the order adds to, whose trigger from the estimated new average
-/// entry is already past the mark: placed after the fill it would close the whole position at
-/// once. Returns that trigger, for the refusal.
+/// entry is already past the mark, or past the order's own limit price for a limit order. Returns
+/// that trigger and what it is past, for the refusal.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn crossed_after_add(
     bps: u32,
@@ -438,24 +447,42 @@ pub(crate) fn crossed_after_add(
     order_size: &WireDecimal,
     order_px: &WireDecimal,
     mark: &WireDecimal,
+    limit: Option<&WireDecimal>,
     sz_decimals: u32,
-) -> Option<WireDecimal> {
+) -> Option<CrossedAt> {
     let held = WireDecimal::parse(held_signed.trim_start_matches('-')).ok()?;
     let avg = average_after_add(&held, held_entry, order_size, order_px)?;
     let trigger = trigger_from_percent(&avg, bps, is_buy, sz_decimals)?;
-    (!loss_side(&trigger, mark, is_buy)).then_some(trigger)
+    if !loss_side(&trigger, mark, is_buy) {
+        return Some(CrossedAt::Mark(trigger));
+    }
+    match limit {
+        Some(l) if !loss_side(&trigger, l, is_buy) => Some(CrossedAt::Limit(trigger)),
+        _ => None,
+    }
 }
 
-/// The refusal for [`crossed_after_add`]: the standalone stop tool's words.
-pub(crate) fn crossed_refusal(coin: &str, mark: &WireDecimal, trigger: &WireDecimal) -> Refusal {
-    preview_refusal(
-        "already_crossed",
-        format!(
+/// The refusal for [`crossed_after_add`]: the standalone stop tool's words for the mark, and the
+/// same shape for the order's own limit price. One code for both.
+pub(crate) fn crossed_refusal(
+    coin: &str,
+    mark: &WireDecimal,
+    limit: Option<&WireDecimal>,
+    at: &CrossedAt,
+) -> Refusal {
+    let sentence = match (at, limit) {
+        (CrossedAt::Limit(trigger), Some(l)) => format!(
+            "Your order would fill at {} or better, so a stop-loss at {} would close your position as soon as it fills. Nothing was prepared; give the stop as a price instead.",
+            l.dollars(),
+            trigger.dollars()
+        ),
+        (CrossedAt::Mark(trigger) | CrossedAt::Limit(trigger), _) => format!(
             "{coin} is at {} now, so a stop-loss at {} would close your position right away. Nothing was prepared; if you want out now, use close instead.",
             mark.dollars(),
             trigger.dollars()
         ),
-    )
+    };
+    preview_refusal("already_crossed", sentence)
 }
 
 /// The stop asked with an order, read and checked at the preview. `Ok(None)`: none asked.

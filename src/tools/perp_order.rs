@@ -1376,6 +1376,10 @@ impl Service {
                     Ok(w) => w,
                     Err(r) => return as_refusal(r),
                 };
+                // A limit order fills at its own price or better: the stop is checked against it
+                // as well as against today's price.
+                let limit_px =
+                    matches!(ask.order_type, OrderType::Limit).then(|| reference.clone());
                 // A percentage stop on a position this order adds to is taken from the new
                 // average entry: when that stop is already past the price, placing it after the
                 // fill would close the whole position at once. Refused here, before anything is
@@ -1383,7 +1387,7 @@ impl Service {
                 if let (super::perp_stops::StopAsk::Percent(bps), true, Some((signed, entry))) =
                     (&stop, whole, held.as_ref())
                     && let Ok(order_size) = WireDecimal::parse(&prepared.size)
-                    && let Some(trigger) = super::perp_stops::crossed_after_add(
+                    && let Some(at) = super::perp_stops::crossed_after_add(
                         *bps,
                         prepared.is_buy,
                         signed,
@@ -1391,13 +1395,15 @@ impl Service {
                         &order_size,
                         &reference,
                         &facts.mark,
+                        limit_px.as_ref(),
                         facts.sz_decimals,
                     )
                 {
                     return as_refusal(super::perp_stops::crossed_refusal(
                         &coin,
                         &facts.mark,
-                        &trigger,
+                        limit_px.as_ref(),
+                        &at,
                     ));
                 }
                 let (stop_price, stop_percent_bps) = match &stop {

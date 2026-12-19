@@ -6,7 +6,7 @@ use crate::tools::perp_stops::{
     forget_pending, intents, not_placed, not_placed_sentence, pass_one, percent_bps, review_next,
     save_pending, settle, step_json, stop_cloid, stop_cloid_gen, trigger_from_percent,
 };
-use crate::tools::perp_stops::{average_after_add, crossed_after_add, crossed_refusal};
+use crate::tools::perp_stops::{CrossedAt, average_after_add, crossed_after_add, crossed_refusal};
 use alloy::primitives::B256;
 
 const ENTRY_CLOID: &str = "0x00000000000000434c4f494400000090";
@@ -982,10 +982,23 @@ fn a_percent_stop_already_past_the_price_after_averaging_down_is_refused_at_the_
         average_after_add(&d("1"), &d("100"), &d("1"), &d("80")).map(|a| a.value_cmp(&d("90"))),
         Some(std::cmp::Ordering::Equal)
     );
-    let trigger = crossed_after_add(500, true, "1", &d("100"), &d("1"), &d("80"), &d("80"), 2)
-        .expect("crossed");
+    let at = crossed_after_add(
+        500,
+        true,
+        "1",
+        &d("100"),
+        &d("1"),
+        &d("80"),
+        &d("80"),
+        None,
+        2,
+    )
+    .expect("crossed");
+    let CrossedAt::Mark(trigger) = &at else {
+        panic!("{at:?}")
+    };
     assert_eq!(trigger.value_cmp(&d("85.5")), std::cmp::Ordering::Equal);
-    let r = crossed_refusal("HYPE", &d("80"), &trigger);
+    let r = crossed_refusal("HYPE", &d("80"), None, &at);
     assert_eq!(r.state, "already_crossed");
     assert!(
         r.sentence.contains("would close your position right away"),
@@ -1007,12 +1020,26 @@ fn a_percent_stop_already_past_the_price_after_averaging_down_is_refused_at_the_
             &d("1"),
             &d("120"),
             &d("120"),
+            None,
             2
         )
         .is_some()
     );
     // Adding near the entry leaves the stop below the price: not refused.
-    assert!(crossed_after_add(500, true, "1", &d("100"), &d("1"), &d("98"), &d("98"), 2).is_none());
+    assert!(
+        crossed_after_add(
+            500,
+            true,
+            "1",
+            &d("100"),
+            &d("1"),
+            &d("98"),
+            &d("98"),
+            None,
+            2
+        )
+        .is_none()
+    );
 }
 
 /// After the fill, a percentage stop that a read puts past the price waits for a second read
@@ -1066,4 +1093,76 @@ async fn a_second_read_sends_the_crossed_stop_and_a_fresh_read_places_it_normall
     );
     assert!(settle(state, &seen, &placed, NOW + 1_000));
     assert_eq!(intents(state, safe())[0].crossed_seen_ms, None);
+}
+
+/// A resting limit that averages down: 1 held at 100, the price 92, a limit buy of 1 at 80 with a
+/// 5% stop. The average after the fill is 90, the stop 85.5: above the fill price, so the whole
+/// position would close as soon as the order fills. Refused at the preview, in the limit's words;
+/// a short the same the other way; a limit near the entry is not refused.
+#[test]
+fn a_percent_stop_past_the_limit_price_of_a_resting_add_is_refused_at_the_preview() {
+    let at = crossed_after_add(
+        500,
+        true,
+        "1",
+        &d("100"),
+        &d("1"),
+        &d("80"),
+        &d("92"),
+        Some(&d("80")),
+        2,
+    )
+    .expect("crossed at the limit");
+    let CrossedAt::Limit(trigger) = &at else {
+        panic!("{at:?}")
+    };
+    assert_eq!(trigger.value_cmp(&d("85.5")), std::cmp::Ordering::Equal);
+    let r = crossed_refusal("HYPE", &d("92"), Some(&d("80")), &at);
+    assert_eq!(r.state, "already_crossed");
+    assert!(
+        r.sentence.starts_with("Your order would fill at $80"),
+        "{}",
+        r.sentence
+    );
+    assert!(
+        r.sentence
+            .contains("would close your position as soon as it fills"),
+        "{}",
+        r.sentence
+    );
+    assert!(
+        r.sentence.contains("give the stop as a price instead"),
+        "{}",
+        r.sentence
+    );
+    // Short: -1 held at 100, the price 108, a limit sell of 1 at 120: average 110, stop 115.5.
+    assert!(matches!(
+        crossed_after_add(
+            500,
+            false,
+            "-1",
+            &d("100"),
+            &d("1"),
+            &d("120"),
+            &d("108"),
+            Some(&d("120")),
+            2
+        ),
+        Some(CrossedAt::Limit(_))
+    ));
+    // A limit near the entry: 1 at 100, the price 99, a limit buy of 1 at 98: stop 94.05.
+    assert!(
+        crossed_after_add(
+            500,
+            true,
+            "1",
+            &d("100"),
+            &d("1"),
+            &d("98"),
+            &d("99"),
+            Some(&d("98")),
+            2
+        )
+        .is_none()
+    );
 }
