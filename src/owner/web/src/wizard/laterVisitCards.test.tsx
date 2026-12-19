@@ -45,6 +45,7 @@ const mount=async(protection:unknown,w:Wallet='base-safe')=>{const scope=wallets
  await step(10);
 };
 const button=(label:string)=>view!.root.findAll(n=>n.type==='button'&&JSON.stringify(n.children).includes(label))[0];
+const funded={route:'already_funded',already_approved_by:'nothing_to_send',amountBaseUnits:'0'};
 const cycles=async(n=4)=>{for(let i=0;i<n;i++)await step(page.PROTECTION_RECHECK_MS);};
 
 // The order of these two is deliberate: "refused" runs first, so a leak of the last-enable memory would show
@@ -90,9 +91,21 @@ it('a later visit with a short protection wallet after a confirmed enable: one p
  expect(enable).toHaveBeenCalledTimes(1);
 });
 
+it('after a press of Add fees on a later visit, the page never says "Finishing your setup."',async()=>{
+ await status('needs_funding');
+ // Seen on a real-fee lane: after the press Orbit confirms at once, and for a few seconds the watchdog hasn't reported.
+ const enable=vi.fn(async()=>{await status('watchdog_unverified');});
+ await mount({plan:vi.fn(async()=>enable.mock.calls.length?later('confirmed','base-safe',{...funded,revision:'r2'}):later('confirmed')),enable});
+ await cycles(1);
+ await act(async()=>{button('Add fees')!.props.onClick();});
+ for(let i=0;i<6;i++){await step(1_000);expect(text()).not.toContain('Finishing your setup.');}
+ await cycles(3);
+ expect(text()).not.toContain('Finishing your setup.');
+ expect(enable).toHaveBeenCalledTimes(1);
+});
+
 // A watchdog that stopped after an earlier enable (needs_watchdog, wallet funded) is started again by the page itself,
 // once; one that runs but hasn't reported (watchdog_unverified) is waited for and never sent to again.
-const funded={route:'already_funded',already_approved_by:'nothing_to_send',amountBaseUnits:'0'};
 it('a later visit with a stopped watchdog (needs_watchdog) after a confirmed enable starts it once by itself, never twice',async()=>{
  await status('needs_watchdog');
  const enable=vi.fn(async()=>{});
@@ -110,8 +123,8 @@ it('a later visit with an unreported watchdog (watchdog_unverified) after a conf
  expect(enable).not.toHaveBeenCalled();
  expect(text()).toContain('Protection is running but hasn’t reported yet.');
 });
-// Should fail today (issue 321, comment on later visits): on a later visit the wait for the watchdog says
-// "Finishing your setup." although setup finished long ago. Marked as failing until the words change.
+// Still failing (issue 321, later visits): on a fresh load the page cannot tell a later visit from the wait right after
+// its own enable (both open on a confirmed enable with the watchdog not yet reported). Needs a server signal (issue 320).
 for(const s of ['needs_watchdog','watchdog_unverified'] as const){
  it.fails(`a later visit with status ${s} does not say "Finishing your setup." (fails today: issue 321)`,async()=>{
   await status(s);
@@ -145,9 +158,23 @@ it('a later visit with an unread protection balance shows its Check again card a
  expect(enable).not.toHaveBeenCalled();
 });
 
-// Should fail today: during each plan re-read the button reads "Adding fees…", greyed, while nothing is sent
-// (SetupFunding busy={busy||loading||starting}). Seen on a real-fee lane too. Marked as failing until the label changes.
-it.fails('a plan re-read while the fees card is shown does not label the button as sending (fails today)',async()=>{
+// Issue 329, seen after a reload near the end of setup: a failed plan read, then its retry still in flight, showed
+// "That step did not complete. Nothing was sent twice." above "couldn't be read", though nothing had been attempted.
+it('a failed plan read whose retry is still in flight never says a step did not complete',async()=>{
+ await status('needs_funding');
+ const enable=vi.fn(async()=>{});
+ let reads=0;
+ const plan=vi.fn(()=>{reads++;return reads===1?Promise.reject(new Error('connection reset')):new Promise<GuardianFundingPlan>(()=>{});});
+ await mount({plan,enable});
+ for(let i=0;i<20;i++){await step(1_000);
+  expect(text()).not.toContain('That step did not complete.');
+  if(reads>=2)expect(text()).not.toContain('couldn’t be read');}
+ expect(reads).toBeGreaterThanOrEqual(2);
+ expect(enable).not.toHaveBeenCalled();
+});
+
+// Issue 319: during a plan re-read the button stays greyed but keeps its label; "Adding fees…" only while a request is sent.
+it('a plan re-read while the fees card is shown does not label the button as sending',async()=>{
  await status('needs_funding');
  const enable=vi.fn(async()=>{});
  let release:()=>void=()=>{};
