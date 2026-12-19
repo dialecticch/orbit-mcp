@@ -313,6 +313,27 @@ pub(super) fn unwrap_result(r: Result<CallToolResult, rmcp::ErrorData>) -> Conso
 pub async fn console_dispatch(
     service: &Service,
     action: ConsoleAction,
+    mut input: Value,
+) -> ConsoleOutcome {
+    // Turning protection on from the owner page: a press is the owner's, never counted under
+    // Orbit's once-a-day safeguard on automatic top-ups; the page's own automatic step says
+    // `automatic: true` and is counted like the agent's enable. The field is the page's only.
+    #[cfg(feature = "write")]
+    if action == ConsoleAction::EnableGuardianProtection {
+        let automatic = input
+            .as_object_mut()
+            .and_then(|o| o.remove("automatic"))
+            .is_some_and(|a| a == Value::Bool(true));
+        return crate::tools::OWNER_PRESS
+            .scope(!automatic, console_call_for(service, action, input))
+            .await;
+    }
+    console_call_for(service, action, input).await
+}
+
+async fn console_call_for(
+    service: &Service,
+    action: ConsoleAction,
     input: Value,
 ) -> ConsoleOutcome {
     crate::tools::identity_compat::console_call(

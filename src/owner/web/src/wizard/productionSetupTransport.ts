@@ -131,10 +131,10 @@ export function createSetupTransports(token:string,request:typeof fetch=fetch):{
    const scope=destination(context),value=await tool('get_protection_plan',identity(scope)) as GuardianFundingPlan;
    if(!guardianPlanMatches(value,scope))throw new Error('Protection review does not match this wallet.');return value;
   },
-  enable:async(context,plan)=>{
+  enable:async(context,plan,automatic)=>{
    const scope=destination(context);
    if(!guardianPlanMatches(plan,scope)||!plan.available)throw new Error('Refresh and review current protection funding.');
-   const value=await tool('enable_guardian_protection',{...identity(scope),revision:plan.revision});
+   const value=await tool('enable_guardian_protection',{...identity(scope),revision:plan.revision,...(automatic?{automatic:true}:{})});
    if(!guardianPlanMatches(value,scope)||value.revision!==plan.revision)throw new Error('Protection request outcome is unverified. Check the saved request.');
   },
   startAgain:async(context,plan)=>{

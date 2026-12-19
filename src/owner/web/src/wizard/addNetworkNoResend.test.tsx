@@ -279,3 +279,33 @@ it('adding a network (the protection settings page): one top-up by itself on the
  expect(enable).toHaveBeenCalledTimes(1);
  expect(text()).toContain('Your protection wallet needs fees.');
 });
+
+// Orbit's once-a-day safeguard: the page's own step says it is automatic; the owner's press never does.
+it('the automatic top-up is sent as automatic; the owner’s Add fees press is not',async()=>{
+ await shortStatus(()=>'needs_funding');
+ const a=answered();
+ const enable=vi.fn(async()=>{a.mark();});
+ await mountAfterSetup({plan:a.plan,enable});
+ expect(enable).toHaveBeenCalledTimes(1);
+ expect((enable.mock.calls[0] as unknown[])[2]).toBe(true);
+ for(let i=0;i<3;i++)await step(PROTECTION_RECHECK_MS);
+ await step(TOP_UP_SETTLE_MS);
+ const add=view!.root.findAllByType('button').find(b=>b.children.join('')==='Add fees');
+ expect(add).toBeDefined();
+ await act(async()=>{add!.props.onClick();});
+ await step(10);
+ expect(enable).toHaveBeenCalledTimes(2);
+ expect((enable.mock.calls[1] as unknown[])[2]).toBe(false);
+});
+
+it('while the safeguard holds, the fees card says why and nothing is sent by itself',async()=>{
+ await shortStatus(()=>'needs_funding');
+ const note='Orbit already topped up your protection wallet automatically in the last 24 hours. As its own safeguard, Orbit doesn’t do that more than once a day, so this one needs your approval.';
+ const held={...shortOfFees,already_approved_by:null,held_note:note} as unknown as GuardianFundingPlan;
+ const enable=vi.fn(async()=>{});
+ await mountAfterSetup({plan:vi.fn(async()=>held),enable});
+ for(let i=0;i<3;i++)await step(PROTECTION_RECHECK_MS);
+ expect(enable).not.toHaveBeenCalled();
+ expect(text()).toContain('Your protection wallet needs fees.');
+ expect(text()).toContain(note);
+});
