@@ -615,7 +615,7 @@ pub fn perp_stops_from_state(ctx: &PipelineCtx) -> Vec<NeedItem> {
             }
             out.push(item(
                 format!("perp-stop-not-placed:{}", gone.intent_id),
-                "A stop-loss given with a perp order wasn't placed".into(),
+                format!("Your {} stop-loss wasn't placed", gone.coin),
                 &crate::tools::perp_stops::not_placed_sentence(&gone.coin, &gone.reason),
                 Some(crate::kit_chain::canonicalize(&cfg.chain)),
                 "hyperliquid",

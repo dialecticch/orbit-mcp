@@ -145,6 +145,9 @@ pub(crate) struct Intent {
     /// When the entry was sent (or seen sent by its review): the arrival clock starts here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_at_ms: Option<u64>,
+    /// For a send whose outcome its review couldn't settle: the entry may still arrive until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrive_by_ms: Option<u64>,
 }
 
 fn waiting() -> String {
@@ -260,6 +263,7 @@ pub(crate) fn confirm(
         stop_oid: None,
         review_id: None,
         sent_at_ms: None,
+        arrive_by_ms: None,
     };
     save_intent(state, &intent)?;
     let _ = std::fs::remove_file(pending);
@@ -310,6 +314,7 @@ pub(crate) fn intents(state: &Path, safe: Address) -> Vec<Intent> {
                     stop_oid: None,
                     review_id: None,
                     sent_at_ms: None,
+                    arrive_by_ms: None,
                 })
         })
         .collect();
@@ -625,11 +630,12 @@ pub(crate) const UNKNOWN_SEND_MAX_MS: u64 = 5 * 60 * 1000;
 /// CoreWriter processing delay from the send never arrived. With no known send moment, the wider
 /// bound above applies from the intent.
 fn never_arrived(intent: &Intent, now_ms: u64) -> bool {
-    match intent.sent_at_ms {
-        Some(sent) => {
+    match (intent.sent_at_ms, intent.arrive_by_ms) {
+        (Some(sent), _) => {
             now_ms.saturating_sub(sent) > (super::perp_order::CORE_PROCESSING_DELAY_S as u64) * 1000
         }
-        None => now_ms.saturating_sub(intent.created_at_ms) > UNKNOWN_SEND_MAX_MS,
+        (None, Some(by)) => now_ms > by,
+        (None, None) => now_ms.saturating_sub(intent.created_at_ms) > UNKNOWN_SEND_MAX_MS,
     }
 }
 
@@ -638,23 +644,48 @@ fn never_arrived(intent: &Intent, now_ms: u64) -> bool {
 pub(crate) enum ReviewNext {
     /// Still waiting for the window or the owner.
     Waiting,
-    /// The review sent the entry (or is sending it): the stop follows its fill from now.
+    /// The review sent the entry and it was mined: the stop follows its fill from now.
     Sent,
+    /// The review sent the entry but couldn't settle the outcome: the entry may still arrive, for
+    /// the unknown-send bound counted from now.
+    SentUnknown,
     /// The review ended without sending the entry: no stop, and Orbit says why.
     Ended(&'static str),
 }
 
 /// A review status (the pending-confirmations store's own words) read for the stop.
+/// How long past a review's expiry a status that never settles (still sending, or one this code
+/// doesn't know) is waited on before the stop ends with a notice: never a wait without end.
+pub(crate) const REVIEW_BACKSTOP_S: i64 = 24 * 60 * 60;
+
+/// How long an unreadable review store is waited on, from the intent: past the longest review
+/// (its expiry) plus the backstop.
+pub(crate) const REVIEW_UNREADABLE_MAX_MS: u64 = 8 * 24 * 60 * 60 * 1000;
+
 pub(crate) fn review_next(status: Option<&str>, expires_unix: i64, now_unix: i64) -> ReviewNext {
+    let past_backstop = now_unix > expires_unix.saturating_add(REVIEW_BACKSTOP_S);
     match status {
         Some("pending") if now_unix <= expires_unix => ReviewNext::Waiting,
         Some("pending") | Some("expired") => ReviewNext::Ended("review_expired"),
-        Some("executing" | "executed" | "broadcast_pending" | "unresolved") => ReviewNext::Sent,
+        // Claimed or broadcast, not mined yet: the send isn't done, so the arrival clock waits.
+        Some("executing" | "broadcast_pending") if !past_backstop => ReviewNext::Waiting,
+        Some("executed") => ReviewNext::Sent,
+        Some("unresolved") => ReviewNext::SentUnknown,
         Some("objected" | "rejected") => ReviewNext::Ended("review_rejected"),
         Some("failed" | "dropped") => ReviewNext::Ended("review_not_sent"),
-        // A status this code doesn't know: wait, never guess the entry's fate.
-        Some(_) => ReviewNext::Waiting,
+        // A status this code doesn't know: wait, never guess, but not without end.
+        Some(_) if !past_backstop => ReviewNext::Waiting,
+        Some(_) => ReviewNext::Ended("review_unknown"),
         None => ReviewNext::Ended("review_missing"),
+    }
+}
+
+/// The review store didn't answer: wait, until the backstop from the intent.
+pub(crate) fn review_unreadable(intent: &Intent, now_ms: u64) -> ReviewNext {
+    if now_ms.saturating_sub(intent.created_at_ms) > REVIEW_UNREADABLE_MAX_MS {
+        ReviewNext::Ended("review_unknown")
+    } else {
+        ReviewNext::Waiting
     }
 }
 
@@ -693,8 +724,17 @@ pub(crate) fn end_without_stop(
         &serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?,
     )?;
     close_intent(state, intent);
+    // Records past what Needs you shows (a week) are kept a while longer, then go.
+    for old in not_placed(state, intent.safe) {
+        if now_ms.saturating_sub(old.ended_at_ms) > NOT_PLACED_KEEP_MS {
+            let _ = std::fs::remove_file(not_placed_path(state, intent.safe, &old.intent_id));
+        }
+    }
     Ok(record)
 }
+
+/// How long a not-placed record is kept.
+pub(crate) const NOT_PLACED_KEEP_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 /// Stop-losses not placed for this Safe, newest first.
 pub(crate) fn not_placed(state: &Path, safe: Address) -> Vec<NotPlaced> {
@@ -714,19 +754,22 @@ pub(crate) fn not_placed(state: &Path, safe: Address) -> Vec<NotPlaced> {
 pub(crate) fn not_placed_sentence(coin: &str, reason: &str) -> String {
     match reason {
         "review_rejected" => format!(
-            "Orbit didn't place the stop-loss given with your {coin} order: the order was not approved, so it was never sent."
+            "Orbit didn't place the stop-loss for your {coin} order, because the order wasn't approved and was never sent."
+        ),
+        "review_unknown" => format!(
+            "Orbit didn't place the stop-loss for your {coin} order, because Orbit couldn't tell whether its review sent the order. If a position came from it, that position has no stop-loss from this order."
         ),
         "review_expired" | "review_not_sent" | "review_missing" => format!(
-            "Orbit didn't place the stop-loss given with your {coin} order: its review ended without sending the order."
+            "Orbit didn't place the stop-loss for your {coin} order, because its review ended and the order was never sent."
         ),
         _ => format!(
-            "Orbit didn't place the stop-loss given with your {coin} order: the order didn't fill, or Hyperliquid never received it. If you hold a position from it, add a stop-loss."
+            "Orbit didn't place the stop-loss for your {coin} order, because the order didn't fill or never reached Hyperliquid. If a position came from it, that position has no stop-loss from this order."
         ),
     }
 }
 
 /// What the confirming call says about the stop-loss when its order went to review.
-pub(crate) const IN_REVIEW_SENTENCE: &str = "This order waits for review. Its stop-loss is kept: Orbit places it after the order is sent and fills. If the review ends without sending the order, Orbit says so here and in Needs you.";
+pub(crate) const IN_REVIEW_SENTENCE: &str = "This order waits for review. Orbit keeps its stop-loss and places it after the order is sent and fills. If the review ends without sending the order, Orbit says so in the activity feed and in Needs you.";
 
 /// One pass for one intent: read the entry, read the position, and add the stop or bring it to
 /// the position's size.
@@ -1182,10 +1225,15 @@ impl super::Service {
                             done.push((intent, Step::Dropped));
                             continue;
                         }
-                        ReviewNext::Sent => {
+                        next @ (ReviewNext::Sent | ReviewNext::SentUnknown) => {
+                            let now = crate::reads::hypercore::now();
                             intent.state = waiting();
                             intent.review_id = None;
-                            intent.sent_at_ms = Some(crate::reads::hypercore::now());
+                            if next == ReviewNext::Sent {
+                                intent.sent_at_ms = Some(now);
+                            } else {
+                                intent.arrive_by_ms = Some(now + UNKNOWN_SEND_MAX_MS);
+                            }
                             if save_intent(&state, &intent).is_err() {
                                 settled_all = false;
                                 done.push((intent, Step::Unconfirmed));
@@ -1338,8 +1386,8 @@ impl super::Service {
                 chrono::Utc::now().timestamp(),
             ),
             Ok(None) => review_next(None, 0, 0),
-            // The store didn't answer: wait, never guess.
-            Err(_) => ReviewNext::Waiting,
+            // The store didn't answer: wait, never guess, until the backstop.
+            Err(_) => review_unreadable(intent, crate::reads::hypercore::now()),
         }
     }
 
