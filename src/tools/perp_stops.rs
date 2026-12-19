@@ -153,6 +153,11 @@ pub(crate) struct Intent {
     /// that finds the position clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_position_seen_ms: Option<u64>,
+    /// When a read first put a percentage stop's trigger already past the price. A first read
+    /// after the fill can still show the old average entry; the stop is sent only on a read at
+    /// least [`NO_POSITION_RECHECK_MS`] later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crossed_seen_ms: Option<u64>,
 }
 
 /// How long after a first "no position" read a second one must also find none before the stop is
@@ -169,6 +174,9 @@ fn no_position(intent: &Intent, now_ms: u64) -> Step {
         _ => Step::Waiting(POSITION_NOT_SEEN),
     }
 }
+
+/// The waiting reason after one read put a percentage stop already past the price.
+pub(crate) const CROSSED_RECHECK: &str = "crossed_recheck";
 
 /// The waiting reason after one read found no position.
 pub(crate) const POSITION_NOT_SEEN: &str = "position_not_seen";
@@ -288,6 +296,7 @@ pub(crate) fn confirm(
         sent_at_ms: None,
         arrive_by_ms: None,
         no_position_seen_ms: None,
+        crossed_seen_ms: None,
     };
     save_intent(state, &intent)?;
     let _ = std::fs::remove_file(pending);
@@ -340,6 +349,7 @@ pub(crate) fn intents(state: &Path, safe: Address) -> Vec<Intent> {
                     sent_at_ms: None,
                     arrive_by_ms: None,
                     no_position_seen_ms: None,
+                    crossed_seen_ms: None,
                 })
         })
         .collect();
@@ -388,6 +398,65 @@ pub(crate) fn loss_side(trigger: &WireDecimal, reference: &WireDecimal, long: bo
 }
 
 // ── at the preview ──────────────────────────────────────────────────────────
+
+/// The average entry after an order adds `order_size` at `order_px` to a position of `held`
+/// (unsigned) at `held_entry`: an estimate at the preview, from its own numbers.
+pub(crate) fn average_after_add(
+    held: &WireDecimal,
+    held_entry: &WireDecimal,
+    order_size: &WireDecimal,
+    order_px: &WireDecimal,
+) -> Option<WireDecimal> {
+    const SCALE: u32 = 8;
+    let ((hm, hs), (om, os)) = (held.parts(), order_size.parts());
+    let ((em, es), (pm, ps)) = (held_entry.parts(), order_px.parts());
+    // Sizes on one scale, prices on one scale.
+    let ss = hs.max(os);
+    let ps_ = es.max(ps);
+    let hm = hm.checked_mul(10u128.checked_pow(ss - hs)?)?;
+    let om = om.checked_mul(10u128.checked_pow(ss - os)?)?;
+    let em = em.checked_mul(10u128.checked_pow(ps_ - es)?)?;
+    let pm = pm.checked_mul(10u128.checked_pow(ps_ - ps)?)?;
+    let num = hm.checked_mul(em)?.checked_add(om.checked_mul(pm)?)?;
+    let den = hm.checked_add(om)?;
+    if den == 0 || ps_ > SCALE {
+        return None;
+    }
+    let avg = num.checked_mul(10u128.checked_pow(SCALE - ps_)?)? / den;
+    WireDecimal::parse(&decimal_text(avg, SCALE)).ok()
+}
+
+/// A percentage stop on a position the order adds to, whose trigger from the estimated new average
+/// entry is already past the mark: placed after the fill it would close the whole position at
+/// once. Returns that trigger, for the refusal.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn crossed_after_add(
+    bps: u32,
+    is_buy: bool,
+    held_signed: &str,
+    held_entry: &WireDecimal,
+    order_size: &WireDecimal,
+    order_px: &WireDecimal,
+    mark: &WireDecimal,
+    sz_decimals: u32,
+) -> Option<WireDecimal> {
+    let held = WireDecimal::parse(held_signed.trim_start_matches('-')).ok()?;
+    let avg = average_after_add(&held, held_entry, order_size, order_px)?;
+    let trigger = trigger_from_percent(&avg, bps, is_buy, sz_decimals)?;
+    (!loss_side(&trigger, mark, is_buy)).then_some(trigger)
+}
+
+/// The refusal for [`crossed_after_add`]: the standalone stop tool's words.
+pub(crate) fn crossed_refusal(coin: &str, mark: &WireDecimal, trigger: &WireDecimal) -> Refusal {
+    preview_refusal(
+        "already_crossed",
+        format!(
+            "{coin} is at {} now, so a stop-loss at {} would close your position right away. Nothing was prepared; if you want out now, use close instead.",
+            mark.dollars(),
+            trigger.dollars()
+        ),
+    )
+}
 
 /// The stop asked with an order, read and checked at the preview. `Ok(None)`: none asked.
 pub(crate) fn read_ask(
@@ -958,6 +1027,7 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
     if long != preview.entry_is_buy {
         return Step::Stale("position_turned");
     }
+    let percent = matches!(ask, StopAsk::Percent(_));
     let trigger = match ask {
         StopAsk::Price(p) => p,
         StopAsk::Percent(bps) => {
@@ -985,6 +1055,19 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
         }
         _ => trigger,
     };
+    // A percentage stop already past the price is sent only on a second read: the first read
+    // after the fill can still show the old average entry (and size). A second read that still
+    // puts it past the price sends it, and it fires at once, as before.
+    if percent
+        && intent
+            .crossed_seen_ms
+            .is_none_or(|first| now.saturating_sub(first) < NO_POSITION_RECHECK_MS)
+        && let Ok(Some(m)) = venue.market(&preview.coin).await
+        && m.asset == preview.asset
+        && !loss_side(&trigger, &m.mark, long)
+    {
+        return Step::Waiting(CROSSED_RECHECK);
+    }
     let slippage = stop_slippage(
         None,
         auth.owner_stop_slippage_bps
@@ -1084,6 +1167,12 @@ pub(crate) fn settle(state: &Path, intent: &Intent, step: &Step, now_ms: u64) ->
     intent_now.no_position_seen_ms = match step {
         Step::Waiting(why) if *why == POSITION_NOT_SEEN => {
             Some(intent.no_position_seen_ms.unwrap_or(now_ms))
+        }
+        _ => None,
+    };
+    intent_now.crossed_seen_ms = match step {
+        Step::Waiting(why) if *why == CROSSED_RECHECK => {
+            Some(intent.crossed_seen_ms.unwrap_or(now_ms))
         }
         _ => None,
     };

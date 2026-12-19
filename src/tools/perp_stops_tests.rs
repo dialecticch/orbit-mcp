@@ -1,11 +1,12 @@
 //! The stop given with a perp order, placed after the fill, against the fake exchange.
 use super::*;
 use crate::tools::perp_stops::{
-    EntryStatus, Intent, NO_POSITION_RECHECK_MS, POSITION_NOT_SEEN, ReviewNext, Step, StopAsk,
-    StopPreview, check_at_preview, checked_preview, confirm, end_without_stop, forget_pending,
-    intents, not_placed, not_placed_sentence, pass_one, percent_bps, review_next, save_pending,
-    settle, step_json, stop_cloid, stop_cloid_gen, trigger_from_percent,
+    CROSSED_RECHECK, EntryStatus, Intent, NO_POSITION_RECHECK_MS, POSITION_NOT_SEEN, ReviewNext,
+    Step, StopAsk, StopPreview, check_at_preview, checked_preview, confirm, end_without_stop,
+    forget_pending, intents, not_placed, not_placed_sentence, pass_one, percent_bps, review_next,
+    save_pending, settle, step_json, stop_cloid, stop_cloid_gen, trigger_from_percent,
 };
+use crate::tools::perp_stops::{average_after_add, crossed_after_add, crossed_refusal};
 use alloy::primitives::B256;
 
 const ENTRY_CLOID: &str = "0x00000000000000434c4f494400000090";
@@ -52,6 +53,7 @@ fn intent_for(p: &StopPreview) -> Intent {
         sent_at_ms: None,
         arrive_by_ms: None,
         no_position_seen_ms: None,
+        crossed_seen_ms: None,
     }
 }
 
@@ -965,4 +967,103 @@ async fn a_really_closed_position_still_ends_the_stop_on_the_second_read() {
     i.no_position_seen_ms = Some(NOW - NO_POSITION_RECHECK_MS);
     assert_eq!(run_intent(&venue, &p, &i).await, Step::Stale("no_position"));
     assert!(venue.submitted().is_empty(), "nothing sent either way");
+}
+
+fn d(t: &str) -> WireDecimal {
+    WireDecimal::parse(t).unwrap()
+}
+
+/// Averaging down past the stop: 1 held at 100, 1 more bought at 80, a 5% stop. The new average
+/// entry is 90, so the stop would be at 85.5, above the price of 80: placed after the fill it
+/// would close the whole position at once. The preview refuses it, in the stop tool's words.
+#[test]
+fn a_percent_stop_already_past_the_price_after_averaging_down_is_refused_at_the_preview() {
+    assert_eq!(
+        average_after_add(&d("1"), &d("100"), &d("1"), &d("80")).map(|a| a.value_cmp(&d("90"))),
+        Some(std::cmp::Ordering::Equal)
+    );
+    let trigger = crossed_after_add(500, true, "1", &d("100"), &d("1"), &d("80"), &d("80"), 2)
+        .expect("crossed");
+    assert_eq!(trigger.value_cmp(&d("85.5")), std::cmp::Ordering::Equal);
+    let r = crossed_refusal("HYPE", &d("80"), &trigger);
+    assert_eq!(r.state, "already_crossed");
+    assert!(
+        r.sentence.contains("would close your position right away"),
+        "{}",
+        r.sentence
+    );
+    assert!(
+        r.sentence.contains("Nothing was prepared"),
+        "{}",
+        r.sentence
+    );
+    // A short, the same the other way: -1 at 100, 1 more sold at 120: average 110, stop 115.5.
+    assert!(
+        crossed_after_add(
+            500,
+            false,
+            "-1",
+            &d("100"),
+            &d("1"),
+            &d("120"),
+            &d("120"),
+            2
+        )
+        .is_some()
+    );
+    // Adding near the entry leaves the stop below the price: not refused.
+    assert!(crossed_after_add(500, true, "1", &d("100"), &d("1"), &d("98"), &d("98"), 2).is_none());
+}
+
+/// After the fill, a percentage stop that a read puts past the price waits for a second read
+/// (the first can still show the old average entry); nothing is sent on the first.
+#[tokio::test]
+async fn a_crossed_percent_stop_waits_for_a_second_read_before_it_is_sent() {
+    let p = preview_of(StopAsk::Percent(500), NOW - 1_000);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    // Entry 40, 5%: stop at 38; the price is 37.
+    let venue = venue_with("2.5", "37", entry("filled", "0.0", "2.5", NOW - 500));
+    let first = intent_for(&p);
+    let step = run_intent(&venue, &p, &first).await;
+    assert_eq!(step, Step::Waiting(CROSSED_RECHECK));
+    assert!(venue.submitted().is_empty());
+    assert!(settle(state, &first, &step, NOW));
+    let kept = intents(state, safe()).remove(0);
+    assert_eq!(kept.crossed_seen_ms, Some(NOW));
+    // Too soon: still waiting, the first time kept.
+    let soon = run_intent(&venue, &p, &kept).await;
+    assert_eq!(soon, Step::Waiting(CROSSED_RECHECK));
+    assert!(settle(state, &kept, &soon, NOW + 1_000));
+    assert_eq!(intents(state, safe())[0].crossed_seen_ms, Some(NOW));
+    assert!(venue.submitted().is_empty());
+}
+
+/// A second read that still puts it past the price sends it, as before (it fires at once); a read
+/// that reflects the fill and puts it below the price places it at once and forgets the mark.
+#[tokio::test]
+async fn a_second_read_sends_the_crossed_stop_and_a_fresh_read_places_it_normally() {
+    let p = preview_of(StopAsk::Percent(500), NOW - 1_000);
+    let venue = venue_with("2.5", "37", entry("filled", "0.0", "2.5", NOW - 500));
+    let mut later = intent_for(&p);
+    later.crossed_seen_ms = Some(NOW - NO_POSITION_RECHECK_MS);
+    let sent = run_intent(&venue, &p, &later).await;
+    assert!(
+        matches!(sent, Step::Placed { crossed: true, .. }),
+        "{sent:?}"
+    );
+    // The read caught up with a lower average entry: stop at 34.2 below the price of 37.
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let venue = venue_with("2.5", "37", entry("filled", "0.0", "2.5", NOW - 500));
+    *venue.entry_px.lock().unwrap() = "36".into();
+    let mut seen = intent_for(&p);
+    seen.crossed_seen_ms = Some(NOW);
+    let placed = run_intent(&venue, &p, &seen).await;
+    assert!(
+        matches!(placed, Step::Placed { crossed: false, .. }),
+        "{placed:?}"
+    );
+    assert!(settle(state, &seen, &placed, NOW + 1_000));
+    assert_eq!(intents(state, safe())[0].crossed_seen_ms, None);
 }

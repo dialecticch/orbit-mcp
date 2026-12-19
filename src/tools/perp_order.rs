@@ -1337,20 +1337,26 @@ impl Service {
         match stop_ask {
             None => super::perp_stops::forget_pending(&state_dir, cfg.safe, &call_key),
             Some(stop) => {
-                let existing = match position.clone() {
-                    Some(p) => Some(p),
-                    None => match (HttpVenue { safe: cfg.safe }).position(&coin).await {
-                        Ok(p) => p,
-                        Err(_) => {
-                            return output(refusal_json(&refuse(
-                                "position_unreadable",
-                                format!(
-                                    "Hyperliquid's answer about your {coin} position couldn't be read, so Orbit prepared nothing. Try again in a minute."
-                                ),
-                            )));
-                        }
-                    },
+                // The position and its average entry, from one read: the entry is for the
+                // percentage check below.
+                use super::perp_stops::FillReads as _;
+                let held = match (HttpVenue { safe: cfg.safe })
+                    .position_with_entry(&coin)
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(_) => {
+                        return output(refusal_json(&refuse(
+                            "position_unreadable",
+                            format!(
+                                "Hyperliquid's answer about your {coin} position couldn't be read, so Orbit prepared nothing. Try again in a minute."
+                            ),
+                        )));
+                    }
                 };
+                let existing = position
+                    .clone()
+                    .or_else(|| held.as_ref().map(|(s, _)| s.clone()));
                 let reference = match ask.order_type {
                     OrderType::Market => facts.mark.clone(),
                     OrderType::Limit => match WireDecimal::parse(&prepared.limit_price) {
@@ -1370,6 +1376,30 @@ impl Service {
                     Ok(w) => w,
                     Err(r) => return as_refusal(r),
                 };
+                // A percentage stop on a position this order adds to is taken from the new
+                // average entry: when that stop is already past the price, placing it after the
+                // fill would close the whole position at once. Refused here, before anything is
+                // sent. (A price that moves past it between now and the fill still fires it.)
+                if let (super::perp_stops::StopAsk::Percent(bps), true, Some((signed, entry))) =
+                    (&stop, whole, held.as_ref())
+                    && let Ok(order_size) = WireDecimal::parse(&prepared.size)
+                    && let Some(trigger) = super::perp_stops::crossed_after_add(
+                        *bps,
+                        prepared.is_buy,
+                        signed,
+                        entry,
+                        &order_size,
+                        &reference,
+                        &facts.mark,
+                        facts.sz_decimals,
+                    )
+                {
+                    return as_refusal(super::perp_stops::crossed_refusal(
+                        &coin,
+                        &facts.mark,
+                        &trigger,
+                    ));
+                }
                 let (stop_price, stop_percent_bps) = match &stop {
                     super::perp_stops::StopAsk::Price(p) => (Some(p.as_str().to_owned()), None),
                     super::perp_stops::StopAsk::Percent(b) => (None, Some(*b)),
