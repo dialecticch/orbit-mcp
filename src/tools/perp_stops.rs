@@ -1206,7 +1206,7 @@ pub(crate) fn waiting_intents(
         .flat_map(|(m, c)| {
             intents(state, c.safe)
                 .into_iter()
-                .filter(|i| passes_over(i))
+                .filter(passes_over)
                 .map(move |i| (m.clone(), i))
         })
         .collect()
