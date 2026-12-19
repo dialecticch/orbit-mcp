@@ -1212,8 +1212,7 @@ mod tests {
         reply: Value,
         status: u16,
     ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let host = format!("http://{}", listener.local_addr().unwrap());
+        let (listener, host) = service_reads::loopback_service().await;
         let writes = Arc::new(AtomicUsize::new(0));
         let handler = {
             let writes = writes.clone();
@@ -1863,8 +1862,7 @@ mod tests {
         }
     }
     async fn scripted(script: Script) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let host = format!("http://{}", listener.local_addr().unwrap());
+        let (listener, host) = service_reads::loopback_service().await;
         let posts = Arc::new(AtomicUsize::new(0));
         let after = Arc::new(AtomicUsize::new(0));
         let handler = {

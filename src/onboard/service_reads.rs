@@ -541,6 +541,23 @@ async fn get_with_identity(identity: &RequestIdentity, url: &str) -> Result<Answ
 }
 
 /// How long an ordinary successful answer is reused.
+/// Test-only: a loopback listener for a stand-in Safe service, with nothing cached for its
+/// origin. The OS can hand a test a port an earlier test just used, and the read cache and the
+/// monthly-quota stops are process-wide and keyed by URL: without this, a new server could be
+/// answered by the earlier one's cached reply (#326).
+#[cfg(all(test, feature = "write"))]
+pub(crate) async fn loopback_service() -> (tokio::net::TcpListener, String) {
+    loopback_service_at("127.0.0.1:0").await
+}
+
+#[cfg(all(test, feature = "write"))]
+async fn loopback_service_at(addr: &str) -> (tokio::net::TcpListener, String) {
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    forget_cached_reads_for(&host);
+    (listener, host)
+}
+
 const ANSWER_HOLD: Duration = Duration::from_secs(10);
 
 async fn read_with_identity(
@@ -640,6 +657,49 @@ async fn post_with_identity<T: serde::Serialize + ?Sized>(
 mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    /// A stand-in service answering every request with `status`.
+    #[cfg(feature = "write")]
+    fn serve(listener: tokio::net::TcpListener, status: u16) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let app = axum::Router::new().fallback(move || async move {
+                (axum::http::StatusCode::from_u16(status).unwrap(), "{}")
+            });
+            axum::serve(listener, app).await.unwrap()
+        })
+    }
+
+    /// #326: a test server on a port an earlier test used starts with nothing cached for it.
+    /// Without the reset, the earlier server's cached failure answers the new one.
+    #[cfg(feature = "write")]
+    #[tokio::test]
+    async fn a_reused_loopback_port_never_answers_from_the_earlier_servers_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Client::for_state(dir.path());
+        let (first, host) = loopback_service().await;
+        let addr = host.trim_start_matches("http://").to_owned();
+        let url = format!("{host}/api/v1/safes/x/");
+        let earlier = serve(first, 500);
+        assert_eq!(get(&client, &url).await.unwrap().status, 500);
+        earlier.abort();
+        let _ = earlier.await;
+        // The same port again, now answering 200: a bare rebind still reads the cached 500.
+        let bare = tokio::net::TcpListener::bind(&addr).await.unwrap();
+        let task = serve(bare, 200);
+        assert_eq!(
+            get(&client, &url).await.unwrap().status,
+            500,
+            "the cache outlives the server"
+        );
+        task.abort();
+        let _ = task.await;
+        // Through the helper: a fresh origin, the real answer.
+        let (again, same) = loopback_service_at(&addr).await;
+        assert_eq!(same, host);
+        let task = serve(again, 200);
+        assert_eq!(get(&client, &url).await.unwrap().status, 200);
+        task.abort();
+    }
 
     /// A Safe the service has not indexed yet is a wait with its own code, not one of the four outages.
     #[test]
