@@ -6576,7 +6576,21 @@ impl Service {
                         .await
                         .ok();
                     return Ok(CallToolResult::success(vec![Content::text(json_pretty(
-                        &guardian_needs_gas_answer(&cfg.chain, plan, &health),
+                        &guardian_needs_gas_answer(
+                            &cfg.chain,
+                            plan,
+                            &health,
+                            // Still watching: a live watchdog whose cycle covers this Safe.
+                            crate::watchdog_runtime::load(&settings.state_dir()).is_some_and(|c| {
+                                c.live()
+                                    && c.scopes.contains(&crate::watchdog_runtime::Scope {
+                                        chain_id: scope.chain_id,
+                                        safe: cfg.safe,
+                                        module: cfg.module,
+                                        guardian,
+                                    })
+                            }),
+                        ),
                     ))]));
                 }
                 return Err(McpError::invalid_params(
@@ -6754,8 +6768,25 @@ pub(crate) fn guardian_needs_gas_answer(
     chain: &str,
     plan: Option<serde_json::Value>,
     health: &serde_json::Value,
+    watching: bool,
 ) -> serde_json::Value {
     let network = crate::kit_chain::display_name(chain);
+    // C7P (c): what the owner's setup already approved is never asked again. Nothing moves until
+    // enable is called (by the agent, following next, or from the owner's page), so the words say so.
+    let preapproved = plan
+        .as_ref()
+        .filter(|p| p["already_approved_by"].is_string());
+    if let Some(p) = preapproved {
+        let status = needs_gas_status_sentence(watching);
+        let amount = p["plain"]["amount"].as_str().unwrap_or("the top-up");
+        return serde_json::json!({
+            "status": "needs_gas",
+            "owner_words": format!("Your protection wallet on {network} is out of network fees. {status} Your setup already approved this top-up of {amount} from your wallet; it is sent as soon as your agent or your Orbit page asks for it."),
+            "protection_plan": plan,
+            "gas_health": health,
+            "next": NEEDS_GAS_PREAPPROVED_NEXT,
+        });
+    }
     let owner_words = match plan.as_ref().and_then(|p| p["plain"]["amount"].as_str()) {
         Some(amount) => format!(
             "Your protection wallet on {network} needs network fees to keep protecting your wallet: {amount}. Approve the top-up to turn protection back on."
@@ -6772,6 +6803,21 @@ pub(crate) fn guardian_needs_gas_answer(
         "next": "Show the owner protection_plan (its plain figures) and, once they approve, call enable_guardian_protection with its revision; then prepare_watchdog again. Nothing was started or sent.",
     })
 }
+
+/// The true state of protection while its wallet is short: a watchdog still running for this Safe
+/// watches, but can't pay for an emergency pause; otherwise protection is off.
+#[cfg(feature = "write")]
+pub(crate) fn needs_gas_status_sentence(watching: bool) -> &'static str {
+    if watching {
+        "Protection is still on, but its wallet can't pay for an emergency pause."
+    } else {
+        "Protection is off."
+    }
+}
+
+/// `prepare_watchdog`'s step when the owner's setup already covers the guardian's top-up.
+#[cfg(feature = "write")]
+pub(crate) const NEEDS_GAS_PREAPPROVED_NEXT: &str = "The owner's setup already covers this top-up (see protection_plan.already_approved_by): call enable_guardian_protection with protection_plan's revision now, without asking; then call prepare_watchdog again. Nothing was started or sent.";
 
 /// How many half-second polls `prepare_watchdog` waits for a new watchdog's first report.
 #[cfg(feature = "write")]
@@ -7424,7 +7470,7 @@ mod guardian_needs_gas_tests {
     #[test]
     fn a_guardian_out_of_gas_offers_its_top_up() {
         let plan = serde_json::json!({"revision": "0x01", "plain": {"amount": "0.000751 ETH"}});
-        let v = super::guardian_needs_gas_answer("base", Some(plan), &serde_json::json!({}));
+        let v = super::guardian_needs_gas_answer("base", Some(plan), &serde_json::json!({}), false);
         assert_eq!(v["status"], "needs_gas");
         let words = v["owner_words"].as_str().unwrap();
         assert!(
@@ -7436,12 +7482,63 @@ mod guardian_needs_gas_tests {
             "{words}"
         );
         assert_eq!(v["protection_plan"]["revision"], "0x01");
-        let none = super::guardian_needs_gas_answer("base", None, &serde_json::json!({}));
+        let none = super::guardian_needs_gas_answer("base", None, &serde_json::json!({}), false);
         assert!(
             none["owner_words"]
                 .as_str()
                 .unwrap()
                 .contains("needs network fees")
+        );
+    }
+}
+
+#[cfg(all(test, feature = "write"))]
+mod needs_gas_preapproved_tests {
+    /// C7P (c): what the setup already approved is not asked again, and the status sentence is
+    /// the true one: off when nothing watches, still on (but unable to pay for a pause) when the
+    /// watchdog runs.
+    #[test]
+    fn an_approved_top_up_is_not_asked_again_and_says_the_true_status() {
+        let plan = serde_json::json!({"revision": "0x01", "already_approved_by": "setup_permission",
+            "plain": {"amount": "0.00025 ETH"}});
+        for (watching, status) in [
+            (false, "Protection is off."),
+            (
+                true,
+                "Protection is still on, but its wallet can't pay for an emergency pause.",
+            ),
+        ] {
+            assert_eq!(super::needs_gas_status_sentence(watching), status);
+            let v = super::guardian_needs_gas_answer(
+                "base",
+                Some(plan.clone()),
+                &serde_json::json!({}),
+                watching,
+            );
+            let words = v["owner_words"].as_str().unwrap();
+            assert_eq!(
+                words,
+                format!(
+                    "Your protection wallet on Base is out of network fees. {status} Your setup already approved this top-up of 0.00025 ETH from your wallet; it is sent as soon as your agent or your Orbit page asks for it."
+                )
+            );
+            assert!(!words.contains("Approve"), "{words}");
+            assert_eq!(v["next"], super::NEEDS_GAS_PREAPPROVED_NEXT);
+        }
+        // Not covered: the owner is asked, as before.
+        let asked = super::guardian_needs_gas_answer(
+            "base",
+            Some(
+                serde_json::json!({"revision": "0x01", "already_approved_by": null, "plain": {"amount": "0.00025 ETH"}}),
+            ),
+            &serde_json::json!({}),
+            false,
+        );
+        assert!(
+            asked["owner_words"]
+                .as_str()
+                .unwrap()
+                .contains("Approve the top-up")
         );
     }
 }
