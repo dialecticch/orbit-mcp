@@ -72,6 +72,11 @@ struct Review {
     /// above the approved review's (shown as `approvedCapBaseUnits` when they differ).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     amount_cap: Option<U256>,
+    /// The review's own expiry, for its steps other than the conversion swap. `expires_at` is cut to
+    /// the swap quote's short life so the plan isn't offered past it; the swap step is held to that,
+    /// and the top-up after it is not: a slow swap receipt must not leave the guardian unfunded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    steps_expire_at: Option<i64>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1824,6 +1829,7 @@ impl Service {
             expires_at: now + 300,
             reason: "Guardian gas is sufficient. Enable monitoring for this exact Safe.".into(),
             amount_cap: None,
+            steps_expire_at: None,
         };
         if !observed.amount_raw.is_zero() {
             let root = crate::instructions::verify::fetch_onchain_root(provider, observed.module)
@@ -1917,6 +1923,7 @@ impl Service {
                     review.amount = *amount;
                     let mut calls = vec![];
                     if let Some(c) = conversion {
+                        review.steps_expire_at = Some(review.expires_at);
                         review.expires_at = review.expires_at.min(c.expires_at);
                         calls.push(c.call.clone());
                     }
@@ -2243,7 +2250,10 @@ impl Service {
                             .try_fold(r.reserve, |a, s| a.checked_add(s.fee))
                             .ok_or("Protection reserve exceeds uint256")?,
                         issued_at: r.issued_at,
-                        expires_at: r.expires_at,
+                        // The swap is held to its quote's life (with its min_out and the quote check
+                        // below); every other step to the review's own expiry, with the same root
+                        // re-check above and the same gas ceiling.
+                        expires_at: step_expires_at(&r, &step.call),
                     };
                     writes::protection_budget::register(&ctx.settings.state_dir(), &budget)?;
                     if let CallSpec::Swap {
@@ -2631,6 +2641,16 @@ fn confirmed_words() -> String {
     )
 }
 
+/// When one step of a reviewed plan stops being sendable. The conversion swap is held to its quote's
+/// life (`expires_at` was cut to it); every other step, the top-up after the swap included, to the
+/// review's own expiry. A swap whose receipt came slowly must not leave the guardian unfunded.
+fn step_expires_at(r: &Review, call: &CallSpec) -> i64 {
+    match call {
+        CallSpec::Swap { .. } => r.expires_at,
+        _ => r.steps_expire_at.unwrap_or(r.expires_at),
+    }
+}
+
 /// The rule over the plan's route, apart from where it is read.
 fn preapproval(
     route: &str,
@@ -2824,6 +2844,7 @@ mod protection_recovery_tests {
             expires_at: i64::MAX,
             reason: "r".into(),
             amount_cap: None,
+            steps_expire_at: None,
         }
     }
 
@@ -3486,6 +3507,7 @@ mod protection_recovery_tests {
                     expires_at: now + 300,
                     reason: "reviewed fixture".into(),
                     amount_cap: None,
+                    steps_expire_at: None,
                 },
                 status: status.into(),
                 message: None,

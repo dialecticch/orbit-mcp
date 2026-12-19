@@ -99,6 +99,7 @@ fn the_consent_holds_only_within_every_disclosed_limit() {
         expires_at: 2,
         reason: String::new(),
         amount_cap: Some(U256::from(amount * 2)),
+        steps_expire_at: None,
     };
     let original = review(100, 10, 2, 1);
     assert!(within_consent(&original, &review(200, 10, 2, 2)));
@@ -697,6 +698,7 @@ fn latest_review_stub() -> Review {
         expires_at: 2,
         reason: String::new(),
         amount_cap: None,
+        steps_expire_at: None,
     }
 }
 
@@ -807,4 +809,37 @@ async fn a_need_that_rises_just_before_the_send_still_refuses() {
     }
     let answer = f.recover(approved).await.unwrap();
     assert!(f.rpc.lock().unwrap().sends.is_empty(), "{answer}");
+}
+
+/// C7P row 3c: an enable swapped USDC for WETH, then refused the top-up as "review expired",
+/// because the whole review was cut to the swap quote's life. The swap step stays held to the quote;
+/// the top-up after it keeps the review's own expiry.
+#[test]
+fn the_top_up_after_a_slow_swap_keeps_the_reviews_own_expiry() {
+    let mut r = latest_review_stub();
+    r.issued_at = 1_000;
+    r.steps_expire_at = Some(1_300);
+    r.expires_at = 1_060;
+    let swap = CallSpec::Swap {
+        quote_id: Some("q".into()),
+        order: None,
+    };
+    let top_up = CallSpec::Harvest {
+        action: "gas_top_up".into(),
+        params: Default::default(),
+        swap_orders: vec![],
+    };
+    assert_eq!(
+        step_expires_at(&r, &swap),
+        1_060,
+        "the swap: its quote's life"
+    );
+    assert_eq!(
+        step_expires_at(&r, &top_up),
+        1_300,
+        "the top-up: the review's own"
+    );
+    // A plan without a conversion: one expiry for every step.
+    r.steps_expire_at = None;
+    assert_eq!(step_expires_at(&r, &top_up), 1_060);
 }
