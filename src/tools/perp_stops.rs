@@ -1494,9 +1494,15 @@ impl super::Service {
         };
         let svc = self.clone();
         handle.spawn(async move {
+            // After a review sends an order, the passes that follow come quickly, until its fill
+            // is seen and nothing waits; then the background pace again.
+            let mut follow_up: Option<usize> = None;
             loop {
                 let outcome = svc.perp_stops_once(kind).await;
                 tracing::debug!(outcome, "perp stop pass");
+                if outcome == "nothing_waiting" {
+                    follow_up = None;
+                }
                 let settings = svc.settings();
                 let mode = crate::rpc_usage::effective_mode(
                     &svc.inner
@@ -1510,10 +1516,30 @@ impl super::Service {
                     settings.mcp.poll_interval_s,
                     mode,
                 );
-                tokio::time::sleep(std::time::Duration::from_secs(wait.max(1))).await;
+                let sleep = stop_pass_wait(wait, follow_up);
+                follow_up = follow_up.map(|i| i + 1);
+                tokio::select! {
+                    () = tokio::time::sleep(sleep) => {}
+                    () = crate::pipeline::reviewed_send_waited() => {
+                        follow_up = Some(0);
+                    }
+                }
             }
         });
     }
+}
+
+/// The passes after a review sent an order: seconds after the wake, until its fill is seen.
+pub(crate) const AFTER_REVIEW_SEND_S: [u64; 4] = [2, 5, 15, 30];
+
+/// How long the stop watch sleeps: the background pace (`base_s`), or the next quick look after a
+/// review's send (`follow_up`: how many quick looks came already), never longer than the pace.
+pub(crate) fn stop_pass_wait(base_s: u64, follow_up: Option<usize>) -> std::time::Duration {
+    let base = base_s.max(1);
+    let secs = follow_up
+        .and_then(|i| AFTER_REVIEW_SEND_S.get(i).copied())
+        .map_or(base, |s| s.min(base));
+    std::time::Duration::from_secs(secs)
 }
 
 /// A pass result for an answer: a state code, the order id when placed, the reason otherwise.

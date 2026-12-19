@@ -6425,7 +6425,35 @@ impl ReviewResolution {
     }
 }
 
+/// Woken when a review sends its action, so the stop-loss pass looks at once (a stop given with a
+/// perp order waits on the review's send).
+static REVIEWED_SEND: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// A review sent its action: wake whatever waits on [`reviewed_send_waited`]. A wake with nobody
+/// waiting is kept for the next wait.
+pub fn reviewed_send_done() {
+    REVIEWED_SEND.notify_one();
+}
+
+/// Resolves when a review sent its action (or at once when one did since the last wait).
+pub async fn reviewed_send_waited() {
+    REVIEWED_SEND.notified().await;
+}
+
+/// [`run_confirmed_inner`], then a wake for the stop-loss pass when the review sent its action.
 pub async fn run_confirmed(
+    ctx: &PipelineCtx,
+    pending_id: &str,
+    resolution: &ReviewResolution,
+) -> Result<ExecutionResult> {
+    let result = run_confirmed_inner(ctx, pending_id, resolution).await;
+    if result.is_ok() {
+        reviewed_send_done();
+    }
+    result
+}
+
+async fn run_confirmed_inner(
     ctx: &PipelineCtx,
     pending_id: &str,
     resolution: &ReviewResolution,
