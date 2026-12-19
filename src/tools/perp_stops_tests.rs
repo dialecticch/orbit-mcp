@@ -1895,14 +1895,20 @@ fn a_blocked_stop_names_the_order_in_its_way() {
     };
     i.blocked_by = Some(f.clone());
     let s = crate::tools::perp_stops::stop_id_in_use_sentence(dir.path(), &i);
-    assert!(s.contains("is in its way: HYPE sell 2.5 at 30, "), "{s}");
+    // No confirmed preview in this folder: the coin reads "perp".
+    assert!(
+        s.starts_with(
+            "Another order on your Hyperliquid account is in the way of the stop-loss for your perp position: HYPE sell 2.5 at 30, "
+        ),
+        "{s}"
+    );
     assert!(s.ends_with(
         "This position has no stop-loss from Orbit until that order is gone. Check your open orders on Hyperliquid."
     ));
     f.price = None;
     i.blocked_by = Some(f);
     let s = crate::tools::perp_stops::stop_id_in_use_sentence(dir.path(), &i);
-    assert!(s.contains("account is in its way. This position"), "{s}");
+    assert!(s.contains("for your perp position. This position"), "{s}");
     assert!(!s.contains('?'), "{s}");
     i.blocked_by = None;
     assert_eq!(

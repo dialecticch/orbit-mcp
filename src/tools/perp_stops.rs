@@ -1444,7 +1444,7 @@ pub(crate) fn stop_id_in_use_sentence(state: &Path, intent: &Intent) -> String {
         .map(|l| format!(": {l}"))
         .unwrap_or_default();
     format!(
-        "Orbit couldn't place the stop-loss for your {coin} position, because another order on your Hyperliquid account is in its way{order}. This position has no stop-loss from Orbit until that order is gone. Check your open orders on Hyperliquid."
+        "Another order on your Hyperliquid account is in the way of the stop-loss for your {coin} position{order}. This position has no stop-loss from Orbit until that order is gone. Check your open orders on Hyperliquid."
     )
 }
 
