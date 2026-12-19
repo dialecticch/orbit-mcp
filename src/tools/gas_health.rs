@@ -741,6 +741,10 @@ pub(super) fn protection_verdict(f: ProtectionFacts) -> ProtectionVerdict {
             "Guardian native gas and watchdog cycle verified",
             false,
         )
+    } else if !f.watchdog_live && f.watchdog_stopped {
+        // S2: a stopped watchdog is read locally, so a failed balance read never hides it
+        // behind the last good "on".
+        v("needs_watchdog", WATCHDOG_STOPPED, true)
     } else if f.guardian_sufficient.is_none() {
         v(
             "unknown",
