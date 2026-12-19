@@ -1,10 +1,11 @@
 //! The stop given with a perp order, placed after the fill, against the fake exchange.
 use super::*;
 use crate::tools::perp_stops::{
-    EntryStatus, Intent, ReviewNext, Step, StopAsk, StopPreview, call_hash, check_at_preview,
-    checked_preview, confirm, end_without_stop, forget_pending, intents, not_placed,
-    not_placed_sentence, pass_one, percent_bps, review_next, review_stop_line, save_pending,
-    settle, step_json, stop_cloid, stop_cloid_gen, stop_for_call, trigger_from_percent,
+    EntryStatus, Intent, NO_POSITION_RECHECK_MS, POSITION_NOT_SEEN, ReviewNext, Step, StopAsk,
+    StopPreview, call_hash, check_at_preview, checked_preview, confirm, end_without_stop,
+    forget_pending, intents, not_placed, not_placed_sentence, pass_one, percent_bps, review_next,
+    review_stop_line, save_pending, settle, step_json, stop_cloid, stop_cloid_gen, stop_for_call,
+    trigger_from_percent,
 };
 use alloy::primitives::B256;
 
@@ -51,6 +52,7 @@ fn intent_for(p: &StopPreview) -> Intent {
         review_id: None,
         sent_at_ms: None,
         arrive_by_ms: None,
+        no_position_seen_ms: None,
     }
 }
 
@@ -266,8 +268,10 @@ async fn a_closed_or_turned_position_gets_nothing() {
     let p = preview_of(price("38"), NOW - 1_000);
     let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
     *venue.positions.lock().unwrap() = vec![Ok(None)];
+    let mut seen = intent_for(&p);
+    seen.no_position_seen_ms = Some(NOW - NO_POSITION_RECHECK_MS);
     assert_eq!(
-        run(&venue, &open_gates, &p).await,
+        run_intent(&venue, &p, &seen).await,
         Step::Stale("no_position")
     );
     *venue.positions.lock().unwrap() = vec![Ok(Some("-1".into()))];
@@ -482,7 +486,7 @@ fn a_record_that_cannot_be_written_is_reported_not_dropped() {
     let state = dir.path();
     let intent = intent_for(&preview_of(price("38"), NOW - 1_000));
     // Written normally, the refusal lands on the record.
-    assert!(settle(state, &intent, &Step::Refused("profit_side")));
+    assert!(settle(state, &intent, &Step::Refused("profit_side"), NOW));
     let saved = intents(state, safe());
     assert_eq!(saved.len(), 1);
     assert_eq!(saved[0].state, "refused");
@@ -496,20 +500,31 @@ fn a_record_that_cannot_be_written_is_reported_not_dropped() {
     std::fs::create_dir_all(&stops).unwrap();
     std::fs::write(stops.join("intents"), b"not a folder").unwrap();
     let b = blocked.path();
-    assert!(!settle(b, &intent, &Step::Refused("profit_side")));
-    assert!(!settle(b, &intent, &Step::Stale("entry_gone")));
-    assert!(!settle(b, &intent, &Step::Unconfirmed));
-    assert!(!settle(b, &intent, &Step::Waiting("entry_resting")));
+    assert!(!settle(b, &intent, &Step::Refused("profit_side"), NOW));
+    assert!(!settle(b, &intent, &Step::Stale("entry_gone"), NOW));
+    assert!(!settle(b, &intent, &Step::Unconfirmed, NOW));
+    assert!(!settle(b, &intent, &Step::Waiting("entry_resting"), NOW));
     // Nothing to write: an unchanged wait and a closed stop are fine.
     let mut same = intent.clone();
     same.reason = Some("entry_resting".into());
-    assert!(settle(b, &same, &Step::Waiting("entry_resting")));
-    assert!(settle(b, &intent, &Step::Dropped));
+    assert!(settle(b, &same, &Step::Waiting("entry_resting"), NOW));
+    assert!(settle(b, &intent, &Step::Dropped, NOW));
 }
 
 /// The same pass, for an intent already guarding a stop.
 async fn run_guarding(venue: &Fake, p: &StopPreview, oid: u64, generation: u32) -> Step {
+    run_guarding_seen(venue, p, oid, generation, None).await
+}
+
+async fn run_guarding_seen(
+    venue: &Fake,
+    p: &StopPreview,
+    oid: u64,
+    generation: u32,
+    seen: Option<u64>,
+) -> Step {
     let mut i = intent_for(p);
+    i.no_position_seen_ms = seen;
     i.state = "guarding".into();
     i.stop_oid = Some(oid);
     i.generation = generation;
@@ -581,7 +596,7 @@ async fn a_closed_position_closes_the_record_and_leaves_the_stop_to_the_exchange
     let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
     let old = placed_first(&venue, &p).await;
     *venue.positions.lock().unwrap() = vec![Ok(None)];
-    let step = run_guarding(&venue, &p, old, 0).await;
+    let step = run_guarding_seen(&venue, &p, old, 0, Some(NOW - NO_POSITION_RECHECK_MS)).await;
     assert!(matches!(step, Step::Stale("no_position")), "{step:?}");
     assert_eq!(venue.submitted().len(), 1, "nothing sent on close");
 
@@ -594,14 +609,15 @@ async fn a_closed_position_closes_the_record_and_leaves_the_stop_to_the_exchange
             oid: old,
             crossed: false,
             generation: 0
-        }
+        },
+        NOW
     ));
     let stored = intents(dir.path(), safe());
     assert_eq!(stored.len(), 1);
     let guarding = stored[0].clone();
     assert_eq!(guarding.state, "guarding");
     assert_eq!(guarding.stop_oid, Some(old));
-    assert!(settle(dir.path(), &guarding, &step));
+    assert!(settle(dir.path(), &guarding, &step, NOW));
     assert!(intents(dir.path(), safe()).is_empty(), "the record closes");
 }
 
@@ -1141,4 +1157,55 @@ async fn a_stop_that_cannot_be_placed_ends_with_a_week_long_notice() {
         assert!(!words.contains("didn't fill"), "{why}: {words}");
     }
     assert!(not_placed_sentence("perp", "position_turned").contains("your perp order"));
+}
+
+/// A position read that lags the fill: one "no position" read never ends the stop. The stop waits,
+/// and is placed as soon as a read finds the position; only a second read at least
+/// NO_POSITION_RECHECK_MS later that still finds none ends it as not placed.
+#[tokio::test]
+async fn one_lagging_no_position_read_never_ends_the_stop() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    // First read: none. The stop waits, and the time of that read is kept.
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    *venue.positions.lock().unwrap() = vec![Ok(None)];
+    let first = intent_for(&p);
+    let step = run_intent(&venue, &p, &first).await;
+    assert_eq!(step, Step::Waiting(POSITION_NOT_SEEN));
+    assert!(settle(state, &first, &step, NOW));
+    let kept = intents(state, safe()).remove(0);
+    assert_eq!(kept.state, "waiting");
+    assert_eq!(kept.no_position_seen_ms, Some(NOW));
+    // Still none, but too soon after the first read: it keeps waiting, the first time kept.
+    let soon = run_intent(&venue, &p, &kept).await;
+    assert_eq!(soon, Step::Waiting(POSITION_NOT_SEEN));
+    assert!(settle(state, &kept, &soon, NOW + 1_000));
+    assert_eq!(intents(state, safe())[0].no_position_seen_ms, Some(NOW));
+    assert!(venue.submitted().is_empty());
+    // The lagging read catches up: the position is there, the stop is placed, the mark is gone.
+    *venue.positions.lock().unwrap() = vec![Ok(Some("2.5".into()))];
+    let mut later = kept.clone();
+    later.no_position_seen_ms = Some(NOW - NO_POSITION_RECHECK_MS);
+    let placed = run_intent(&venue, &p, &later).await;
+    assert!(matches!(placed, Step::Placed { .. }), "{placed:?}");
+    assert!(settle(state, &later, &placed, NOW));
+    let guarding = intents(state, safe()).remove(0);
+    assert_eq!(guarding.state, "guarding");
+    assert_eq!(guarding.no_position_seen_ms, None);
+}
+
+#[tokio::test]
+async fn a_really_closed_position_still_ends_the_stop_on_the_second_read() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    *venue.positions.lock().unwrap() = vec![Ok(None)];
+    let mut i = intent_for(&p);
+    assert_eq!(
+        run_intent(&venue, &p, &i).await,
+        Step::Waiting(POSITION_NOT_SEEN)
+    );
+    i.no_position_seen_ms = Some(NOW - NO_POSITION_RECHECK_MS);
+    assert_eq!(run_intent(&venue, &p, &i).await, Step::Stale("no_position"));
+    assert!(venue.submitted().is_empty(), "nothing sent either way");
 }

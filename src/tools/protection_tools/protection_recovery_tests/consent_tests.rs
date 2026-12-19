@@ -99,6 +99,7 @@ fn the_consent_holds_only_within_every_disclosed_limit() {
         expires_at: 2,
         reason: String::new(),
         amount_cap: Some(U256::from(amount * 2)),
+        steps_expire_at: None,
     };
     let original = review(100, 10, 2, 1);
     assert!(within_consent(&original, &review(200, 10, 2, 2)));
@@ -697,6 +698,7 @@ fn latest_review_stub() -> Review {
         expires_at: 2,
         reason: String::new(),
         amount_cap: None,
+        steps_expire_at: None,
     }
 }
 
@@ -807,4 +809,135 @@ async fn a_need_that_rises_just_before_the_send_still_refuses() {
     }
     let answer = f.recover(approved).await.unwrap();
     assert!(f.rpc.lock().unwrap().sends.is_empty(), "{answer}");
+}
+
+/// C7P row 3c: an enable swapped USDC for WETH, then refused the top-up as "review expired",
+/// because the whole review was cut to the swap quote's life. The swap step stays held to the quote;
+/// the top-up after it keeps the review's own expiry.
+#[test]
+fn the_top_up_after_a_slow_swap_keeps_the_reviews_own_expiry() {
+    let mut r = latest_review_stub();
+    r.issued_at = 1_000;
+    r.steps_expire_at = Some(1_300);
+    r.expires_at = 1_060;
+    let swap = CallSpec::Swap {
+        quote_id: Some("q".into()),
+        order: None,
+    };
+    let top_up = CallSpec::Harvest {
+        action: "gas_top_up".into(),
+        params: Default::default(),
+        swap_orders: vec![],
+    };
+    assert_eq!(
+        step_expires_at(&r, &swap),
+        1_060,
+        "the swap: its quote's life"
+    );
+    assert_eq!(
+        step_expires_at(&r, &top_up),
+        1_300,
+        "the top-up: the review's own"
+    );
+    // A plan without a conversion: one expiry for every step.
+    r.steps_expire_at = None;
+    assert_eq!(step_expires_at(&r, &top_up), 1_060);
+}
+
+/// C7P (a): a plan ready to enable that nothing the owner approved covers tells the agent to ask
+/// first, naming the token a conversion really uses; a plan with its own next keeps it.
+#[test]
+fn a_plan_the_owner_hasnt_approved_tells_the_agent_to_ask_first() {
+    let plain = serde_json::json!({"available": true, "next": null, "conversion": null});
+    assert_eq!(ask_first_next(&plain).as_deref(), Some(ASK_FIRST_NEXT));
+    let converting = serde_json::json!({"available": true, "next": null,
+        "conversion": {"asset": "WETH", "input_asset": "USDC"}});
+    let next = ask_first_next(&converting).unwrap();
+    assert!(next.starts_with("This top-up first converts some of the wallet's USDC to wrapped ETH, which the setup's approval doesn't cover. "), "{next}");
+    assert!(next.ends_with(ASK_FIRST_NEXT));
+    let waiting = serde_json::json!({"available": true, "next": "Read get_protection_plan again."});
+    assert_eq!(ask_first_next(&waiting), None, "its own next stays");
+    let unavailable = serde_json::json!({"available": false, "next": null});
+    assert_eq!(ask_first_next(&unavailable), None);
+}
+
+/// C7P (b): when the Safe top-up (1 action, 2 with a conversion) doesn't fit the hourly limit,
+/// the plan says when it does: an hour after enough of the oldest counted actions.
+#[test]
+fn the_hourly_limit_frees_an_hour_after_enough_of_the_oldest_actions() {
+    use crate::pipeline::free_from;
+    assert_eq!(free_from(&[], 2, 2), None, "nothing counted: both fit");
+    assert_eq!(free_from(&[100], 2, 1), None);
+    assert_eq!(
+        free_from(&[100, 200], 2, 1),
+        Some(100 + 3_600),
+        "the oldest leaves first"
+    );
+    assert_eq!(
+        free_from(&[100, 200], 2, 2),
+        Some(200 + 3_600),
+        "a conversion needs both gone"
+    );
+    assert_eq!(free_from(&[100], 2, 2), Some(100 + 3_600));
+    assert_eq!(
+        free_from(&[], 1, 2),
+        Some(i64::MAX),
+        "never fits under this limit"
+    );
+}
+
+/// C7P (b): the held plan never says "now": no preapproval (the page sends nothing by itself), the
+/// time it can go, and the true status sentence for each watchdog state.
+#[test]
+fn a_plan_held_by_the_hourly_limit_says_when_and_the_true_status() {
+    let at = 1_797_670_800; // 09:00 UTC
+    for (watching, status) in [
+        (false, "Protection is off."),
+        (
+            true,
+            "Protection is still on, but its wallet can't pay for an emergency pause.",
+        ),
+    ] {
+        let mut v = serde_json::json!({"route": "safe_permission", "available": true,
+            "already_approved_by": "setup_permission", "plain": {"amount": "0.00025 ETH"},
+            "next": "call enable now"});
+        hold_for_hourly_limit(&mut v, at, 2, 1, watching);
+        assert_eq!(v["already_approved_by"], serde_json::Value::Null);
+        assert_eq!(v["safe_top_up_possible_at"], at);
+        assert_eq!(
+            v["plain"]["hourly_limit"],
+            format!(
+                "Your wallet can top up the protection wallet again at 09:00 UTC: your agent's limit of 2 actions an hour is used up until then. {status}"
+            )
+        );
+        let next = v["next"].as_str().unwrap();
+        assert!(
+            next.starts_with(
+                "The Safe top-up doesn't fit the agent's hourly action limit until 09:00 UTC"
+            ),
+            "{next}"
+        );
+        assert!(!next.contains("now"), "{next}");
+    }
+}
+
+/// Security N1 on 307: a limit below what the top-up needs never frees, so no time is named; the
+/// facts that would let it go are, and the owner's page isn't (a press meets the same limit).
+#[test]
+fn a_limit_below_the_need_names_no_time_and_no_way_round_it() {
+    let mut v = serde_json::json!({"route": "safe_permission", "available": true,
+        "already_approved_by": "setup_permission", "plain": {}, "next": "call enable now"});
+    hold_for_hourly_limit(&mut v, i64::MAX, 1, 2, false);
+    assert_eq!(v["already_approved_by"], serde_json::Value::Null);
+    assert!(v.get("safe_top_up_possible_at").is_none());
+    assert_eq!(
+        v["plain"]["hourly_limit"],
+        "Your agent's limit of 1 action an hour is too low for this top-up, which needs 2 (a conversion and the top-up). Protection is off."
+    );
+    let next = v["next"].as_str().unwrap();
+    assert_eq!(
+        next,
+        "The Safe top-up needs 2 actions in one hour, more than the agent's hourly limit allows. Show the owner the plan's plain figures. It can go through when the wallet holds wrapped ETH, so no conversion is needed, or when the hourly limit allows 2 actions."
+    );
+    assert!(!next.contains("page") && !next.contains("raise"), "{next}");
 }
