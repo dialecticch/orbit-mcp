@@ -536,7 +536,7 @@ impl Service {
     }
 
     #[tool(
-        description = "READ. One compact portfolio document per safe: NAV in accounting currency, idle Safe balances, position values (accountForPositionBatch), guardrail state (lockdown/pause/suspend, loss-bps, root match), data age, warnings, and `exposure_groups` — per (protocol, chain) deployment gross_credit / gross_debt / net / net_floored, where debt counts NEGATIVE (so supply 10 + borrow 5 + re-supply 5 nets to 10, not 15). Read on demand: the last reading is served while it is younger than the usage cadence (`[mcp] poll_interval_s`, default 60s, or the usage mode), and read again on chain otherwise; `as_of` and `data_age_seconds` say when it was read. Pass fresh=true to force an immediate on-chain re-read. After a swap, pass tokens=[input,output] as 0x addresses (a swap quote's input.token and output.token; symbols are refused here) so both are balanceOf'd (registered_in=discovered). safe=\"*\" returns {safes:[...], global:{...}} where `global` sums NAV across safes and gives per-protocol CROSS-CHAIN exposure (each chain floored at 0 first, never netted across chains). Exposure numbers are REPORTING ONLY — no cap binds on them yet. nav.amount (single answer, each safes[] entry and global) is the portfolio value to quote: on a HyperEVM Safe it includes Hyperliquid perp account equity and the spot we can price; nav.partial and value_note say when part of it is missing or estimated; nav.evm_amount is the EVM-only figure."
+        description = "READ. One compact portfolio document per safe: NAV in accounting currency, idle Safe balances, position values (accountForPositionBatch), guardrail state (lockdown/pause/suspend, loss-bps, root match), data age, warnings, and `exposure_groups` — per (protocol, chain) deployment gross_credit / gross_debt / net / net_floored, where debt counts NEGATIVE (so supply 10 + borrow 5 + re-supply 5 nets to 10, not 15). Read on demand: the last reading is served while it is younger than the usage cadence (`[mcp] poll_interval_s`, default 60s, or the usage mode), and read again on chain otherwise; `as_of` and `data_age_seconds` say when it was read. Pass fresh=true to force an immediate on-chain re-read. After a swap, pass tokens=[input,output] as 0x addresses (a swap quote's input.token and output.token; symbols are refused here) so both are balanceOf'd (registered_in=discovered). safe=\"*\" returns {safes:[...], global:{...}} where `global` sums NAV across safes and gives per-protocol CROSS-CHAIN exposure (each chain floored at 0 first, never netted across chains). Exposure numbers are REPORTING ONLY — no cap binds on them yet. nav.amount (single answer, each safes[] entry and global) is the portfolio value to quote: on a HyperEVM Safe it includes Hyperliquid perp account equity and the spot we can price; nav.partial and value_note say when part of it is missing or estimated; nav.evm_amount is the EVM-only figure. hyperliquid_open_orders lists each open Hyperliquid order; placed_by_orbit says whether Orbit placed it: yes, no, owner_confirmed (the owner accepted it after an alert; it may be Orbit's or the owner's) or cant_tell."
     )]
     pub(crate) async fn get_portfolio(
         &self,
@@ -855,6 +855,10 @@ impl Service {
             if !perp_stops.is_empty() {
                 global["perp_stops"] = serde_json::json!(perp_stops);
             }
+            let orders = self.hyperliquid_open_orders(&core_accounts);
+            if !orders.is_empty() {
+                global["hyperliquid_open_orders"] = serde_json::json!(orders);
+            }
             // Name what didn't answer in time; the totals leave it out.
             // `error` carries the code in front ("-32603: ..."), so the
             // sentence is matched at its end.
@@ -946,6 +950,10 @@ impl Service {
             let perp_stops = crate::reads::hypercore::perp_stops(&core_accounts);
             if !perp_stops.is_empty() {
                 encoded["perp_stops"] = serde_json::json!(perp_stops);
+            }
+            let orders = self.hyperliquid_open_orders(&core_accounts);
+            if !orders.is_empty() {
+                encoded["hyperliquid_open_orders"] = serde_json::json!(orders);
             }
             summary.extend(
                 tokio::time::timeout(left(), self.foreign_wallet_caption_for(&cfg))
@@ -2971,6 +2979,24 @@ impl Service {
         if let Some(wait) = wait {
             answer["wait"] = wait;
         }
+        // The title the owner's review shows, and a stop-loss given with a perp order: the same
+        // words the owner page uses.
+        #[cfg(feature = "write")]
+        {
+            use crate::owner::needs_you::{CtxLookup, Lookup, review_item};
+            let ctx = self.pipeline();
+            let look = CtxLookup(&ctx);
+            let chain = ctx
+                .settings
+                .machines
+                .get(&pending.machine)
+                .map(|m| m.chain.clone())
+                .unwrap_or_default();
+            answer["title"] = serde_json::json!(review_item(&pending, &chain, &look).title);
+            if let Some(line) = look.perp_stop(&pending.machine, &pending.call_spec_json) {
+                answer["stop_loss"] = serde_json::json!(line);
+            }
+        }
         Ok(CallToolResult::success(vec![Content::text(
             serde_json::to_string(&answer).unwrap_or_default(),
         )]))
@@ -4601,3 +4627,29 @@ pub(crate) fn listed_amount_unit(action: &str) -> Option<&'static str> {
 #[cfg(test)]
 #[path = "pending_module_tests.rs"]
 mod pending_module_tests;
+
+impl Service {
+    /// Each open Hyperliquid order, from the orders already read, with whether Orbit placed it
+    /// (local records only: no read).
+    fn hyperliquid_open_orders(
+        &self,
+        core_accounts: &[crate::reads::hypercore::ManagedCore],
+    ) -> Vec<serde_json::Value> {
+        let state = self.settings().state_dir();
+        let mut records = std::collections::BTreeMap::new();
+        for c in core_accounts {
+            records.entry(c.safe_address).or_insert_with(|| {
+                (
+                    crate::hl_monitor::protective_oids(&state, c.safe_address).ok(),
+                    crate::hl_monitor::load_watch(&state, c.safe_address),
+                )
+            });
+        }
+        let placed = |safe: alloy::primitives::Address, oid: Option<u64>| {
+            records.get(&safe).map_or("cant_tell", |(p, w)| {
+                crate::hl_monitor::placed_by(p.as_ref(), w.as_ref(), oid)
+            })
+        };
+        crate::reads::hypercore::open_orders_list(core_accounts, &placed)
+    }
+}

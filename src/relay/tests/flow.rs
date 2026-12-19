@@ -1,6 +1,7 @@
 //! The lifecycle against the fake relay, and the protocol's behaviour tests
 //! (1.7) that concern Orbit's side.
 
+use crate::relay::client::Refusal;
 use crate::relay::fake::{FakeRelay, Tamper};
 use crate::relay::{Client, Error, PassCache, PendingReturn, Receipt};
 
@@ -140,6 +141,60 @@ async fn junk_first_then_the_real_answer() {
     let got = c.collect(&mut p, fake.now()).await.unwrap();
     assert_eq!(got.answers.iter().map(|a| a.seq).collect::<Vec<_>>(), [3]);
     assert_eq!(got.rejected, 2);
+    // Each refusal says why, in order.
+    assert_eq!(
+        got.refused,
+        [
+            Refusal {
+                seq: Some(1),
+                reason: "does_not_decrypt"
+            },
+            Refusal {
+                seq: Some(2),
+                reason: "other_request"
+            }
+        ]
+    );
+}
+
+/// Row j1's shape: a proxy that drops the number header. Nothing is accepted, the cursor doesn't
+/// move, and the refusal names the missing number (so the log says why).
+#[tokio::test]
+async fn an_answer_without_its_number_is_refused_and_said() {
+    let fake = FakeRelay::new(START);
+    let (c, mut p, link) = opened(&fake).await;
+    fake.page_answer(&link, 1, &answer(&p, "0x01"));
+    fake.set_tamper(Tamper::DropSeqHeader);
+    let got = c.collect(&mut p, fake.now()).await.unwrap();
+    assert!(got.answers.is_empty());
+    assert_eq!(p.after, 0);
+    assert_eq!(
+        got.refused,
+        [Refusal {
+            seq: None,
+            reason: "no_sequence_number"
+        }]
+    );
+    // With the header back, the same answer is read.
+    fake.set_tamper(Tamper::None);
+    let again = c.collect(&mut p, fake.now()).await.unwrap();
+    assert_eq!(again.answers.len(), 1);
+    assert!(again.refused.is_empty());
+}
+
+/// An answer whose JSON isn't byte-for-byte Orbit's encoding is refused as such.
+#[tokio::test]
+async fn an_answer_in_another_encoding_is_refused_as_not_canonical() {
+    let fake = FakeRelay::new(START);
+    let (c, mut p, link) = opened(&fake).await;
+    let reordered = format!(
+        r#"{{"kind":"{}","v":1,"request_hash":"{}","signature":"0x01","signer_address":null}}"#,
+        p.kind, p.request_hash
+    );
+    fake.page_answer(&link, 1, reordered.as_bytes());
+    let got = c.collect(&mut p, fake.now()).await.unwrap();
+    assert!(got.answers.is_empty());
+    assert_eq!(got.refused[0].reason, "not_canonical");
 }
 
 #[tokio::test]

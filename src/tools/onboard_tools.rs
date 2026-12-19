@@ -6661,6 +6661,14 @@ impl Service {
             {
                 FirstReport::Reported(cycle) => {
                     revalidate_scope()?;
+                    super::protection_tools::clear_failed_start(
+                        &self.pipeline(),
+                        &crate::watchdog_settings::Identity {
+                            safe: name.clone(),
+                            expected_safe: cfg.safe,
+                            expected_chain_id: scope.chain_id,
+                        },
+                    );
                     return Ok(CallToolResult::success(vec![Content::text(json_pretty(
                         &serde_json::json!({"status":"healthy","scope":scope,"cycle":cycle,"config":path,"runtime":"user_process","restart_on_host_reboot":false,"next":"get_onboarding_status for available capabilities"}),
                     ))]));

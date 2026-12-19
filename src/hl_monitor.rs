@@ -411,6 +411,41 @@ pub struct ModuleSend {
     pub at_ms: u64,
 }
 
+/// Whether Orbit placed an open order, from what Orbit already recorded for this Safe (its
+/// stop-loss/take-profit registry and the order check's own record); no read. `"no"` for an order
+/// the check found not Orbit's and still shows (an open alert or notice); `"yes"` for one of
+/// Orbit's stop-loss/take-profit orders or an order one of Orbit's sends placed;
+/// `"owner_confirmed"` for one the owner answered "I placed these" for; `"cant_tell"` otherwise
+/// (not judged yet, no order id, no record).
+pub fn placed_by(
+    protective: Option<&BTreeSet<u64>>,
+    watch: Option<&Watch>,
+    oid: Option<u64>,
+) -> &'static str {
+    let Some(oid) = oid else {
+        return "cant_tell";
+    };
+    if let Some(w) = watch
+        && w.foreign
+            .iter()
+            .chain(&w.noticed)
+            .any(|f| f.oid == Some(oid))
+    {
+        return "no";
+    }
+    if protective.is_some_and(|p| p.contains(&oid))
+        || watch.is_some_and(|w| w.claimed.contains_key(&oid))
+    {
+        return "yes";
+    }
+    // The owner said "I placed these": under 0.1.16 that answer was also given for Orbit's own
+    // orders, so it is never read as "Orbit didn't place it".
+    if watch.is_some_and(|w| w.answered.iter().any(|f| f.oid == Some(oid))) {
+        return "owner_confirmed";
+    }
+    "cant_tell"
+}
+
 /// The Core orders in these ledger rows (only sends that succeeded on chain reach Hyperliquid).
 pub fn module_sends(rows: &[crate::indexer::store::ExecutionRow]) -> Vec<ModuleSend> {
     rows.iter()
@@ -818,14 +853,29 @@ fn answer(w: &mut Watch, rows: Vec<Foreign>) {
 /// those rows are no longer judged, and the stop the alert engaged is lifted. A stop the owner set
 /// themselves stays. Anything after those rows is judged at the next check.
 pub fn acknowledge(state: &Path, safe: Address, w: &mut Watch) -> Result<(), String> {
-    if w.stopped_by_alert {
-        crate::hl_agent::LocalStop::for_safe(state, safe).release()?;
+    let stop = crate::hl_agent::LocalStop::for_safe(state, safe);
+    // C1: a stop made on purpose stays, whatever the record says.
+    if w.stopped_by_alert && !stop.is_deliberate() {
+        stop.release()?;
     }
     let rows = std::mem::take(&mut w.foreign);
     answer(w, rows);
     w.stopped_by_alert = false;
     w.last_result = "clean".into();
     save_watch(state, safe, w)
+}
+
+/// Someone stopped Orbit's key on purpose (the stop tool or `orbit hyperliquid stop`): the stop is
+/// no longer the alert's own, so answering the alert never lifts it (C1). Takes [`lock`].
+pub fn note_deliberate_stop(state: &Path, safe: Address) -> Result<(), String> {
+    let _l = lock();
+    match load_watch(state, safe) {
+        Some(mut w) if w.stopped_by_alert => {
+            w.stopped_by_alert = false;
+            save_watch(state, safe, &w)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The owner dismissed the notice (one click): its rows are no longer judged. Never touches an
@@ -857,6 +907,19 @@ pub fn open_alerts(state: &Path) -> Vec<(Address, Watch)> {
 pub mod words {
     pub const ALERT_TITLE: &str = "Orders on your Hyperliquid account that Orbit didn't send";
     pub const ALERT_DETAIL: &str = "Orbit has stopped using its Hyperliquid key for this wallet. If you placed them, confirm it and Orbit uses its key again. If you didn't, ask your agent to remove Orbit's key from your Hyperliquid account.";
+    /// C1: the alert's detail when someone stopped the key on purpose (it stays stopped after
+    /// "I placed these"), so the owner reads it before they sign.
+    pub const ALERT_DETAIL_KEY_STAYS_STOPPED: &str = "Orbit has stopped using its Hyperliquid key for this wallet. If you placed them, confirm it. Orbit's key stays stopped because you stopped it. If you didn't, ask your agent to remove Orbit's key from your Hyperliquid account.";
+
+    /// The alert's detail for this record: [`ALERT_DETAIL_KEY_STAYS_STOPPED`] when the stop is on
+    /// and isn't the alert's own, else [`ALERT_DETAIL`].
+    pub fn alert_detail(w: &super::Watch, stop: &crate::hl_agent::LocalStop) -> &'static str {
+        if stop.engaged() && (!w.stopped_by_alert || stop.is_deliberate()) {
+            ALERT_DETAIL_KEY_STAYS_STOPPED
+        } else {
+            ALERT_DETAIL
+        }
+    }
     pub const NOTICE_DETAIL: &str =
         "You said you also trade this account yourself, so Orbit kept using its key.";
     pub const SELF_TRADING_ON: &str = "You also trade this Hyperliquid account yourself. Orders Orbit didn't send show as a notice, and Orbit keeps using its key.";
@@ -1746,6 +1809,7 @@ mod tests {
         for text in [
             words::ALERT_TITLE,
             words::ALERT_DETAIL,
+            words::ALERT_DETAIL_KEY_STAYS_STOPPED,
             words::NOTICE_DETAIL,
             words::SELF_TRADING_ON,
             words::SELF_TRADING_OFF,

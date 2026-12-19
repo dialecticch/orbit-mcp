@@ -125,6 +125,35 @@ pub fn action_title(kind: Option<&str>, action: Option<&str>, token: Option<&str
     }
 }
 
+/// A Hyperliquid perp order's title from its stored call (the package's `place_limit_order`
+/// action): a market order (`tif` 3, fills right away) is never called a limit order.
+pub fn perp_order_title(action: &str, params: &serde_json::Value, coin: &str) -> Option<String> {
+    if action != "place_limit_order" {
+        return None;
+    }
+    let side = match params["is_buy"].as_bool() {
+        Some(true) => "Buy",
+        Some(false) => "Sell",
+        None => return None,
+    };
+    let tif = params["tif"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| params["tif"].as_u64().map(|v| v.to_string()));
+    let how = if tif.as_deref() == Some("3") {
+        "market order"
+    } else {
+        "limit order"
+    };
+    let coin = coin.trim();
+    let coin = if coin.is_empty() || coin.starts_with("0x") || coin.contains('_') {
+        "perp"
+    } else {
+        coin
+    };
+    Some(format!("{side} {coin} · {how}"))
+}
+
 /// The plan an approval's label names ("Subscription — pro" → "Pro").
 fn plan_of(token: &str) -> Option<&'static str> {
     let t = token.to_ascii_lowercase();
