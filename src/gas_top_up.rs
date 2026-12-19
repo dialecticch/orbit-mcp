@@ -1708,4 +1708,31 @@ mod tests {
         assert!(apply_confirmed(&mut positions, "eth", OP, GUARD, c).is_err());
         assert!(apply_confirmed(&mut positions, "base", GUARD, OP, c).is_err());
     }
+
+    /// The protection plan takes the Safe's Gas Top Up only when its fixed amount covers the
+    /// protection wallet's reserve at today's price (`protection_tools::protection_plan`:
+    /// `amount >= reserve_shortfall`, the reserve being `gas_floor_wei(Guardian, price)`). On Base
+    /// that holds at real fees and fails at anvil's default 1 gwei minimum tip, which is why no
+    /// fork test with default fees ever takes the Safe route. Pinned so a change to the reserve or
+    /// to the setup's amount can't silently take the Safe route away from real Base.
+    #[test]
+    fn base_top_up_covers_an_empty_protection_wallet_at_real_fees_but_not_at_anvils_tip() {
+        use crate::setup::{GasRole, gas_floor_wei};
+        let d = defaults("base").unwrap();
+        let (_, guardian) = amounts("base", &d).unwrap();
+        let amount: alloy::primitives::U256 = guardian.parse().unwrap();
+        let covers = |price_wei: u128| amount >= gas_floor_wei(GasRole::Guardian, price_wei);
+        // Real Base: a few hundredths of a gwei.
+        assert!(covers(10_000_000), "0.01 gwei: the Safe pays");
+        assert!(covers(50_000_000), "0.05 gwei: the Safe pays");
+        // An anvil fork with its default minimum tip (1 gwei) on top of Base's base fee.
+        assert!(
+            !covers(1_000_000_000),
+            "1 gwei: only the agent's wallet can pay"
+        );
+        // The exact threshold: amount / (pause gas x reserve multiple).
+        let threshold = 250_000_000_000_000u128 / (150_000 * 5);
+        assert!(covers(threshold));
+        assert!(!covers(threshold + 1));
+    }
 }
