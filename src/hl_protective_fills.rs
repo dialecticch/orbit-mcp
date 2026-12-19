@@ -315,7 +315,10 @@ pub fn from_reads(
 /// What an `orderStatus` answer says. `None`: still open, triggered and working, unknown, or not
 /// a shape Orbit knows; asked again after [`STATUS_RECHECK_MS`].
 pub fn from_status(answer: &Value) -> Option<Outcome> {
-    let s = answer["order"]["status"].as_str()?;
+    // Only a plain status name is read (and stored, agent-readable); anything else is not a shape Orbit knows.
+    let s = answer["order"]["status"].as_str().filter(|s| {
+        !s.is_empty() && s.len() <= 40 && s.bytes().all(|b| b.is_ascii_alphanumeric())
+    })?;
     match s {
         "filled" => Some(Outcome::FilledUnread),
         "open" | "triggered" => None,
