@@ -480,3 +480,45 @@ async fn an_order_approved_through_a_review_is_orbits_own() {
     let foreign = check(&store, &mut w, &[], &fills, 1_030_000).await;
     assert!(foreign.is_empty(), "{foreign:?}");
 }
+
+/// An approval or a waiting period reads the acting Safe again before the policy recheck when
+/// its reading is old, as the agent's tools do (`ensure_nav_fresh`). Before 0.1.19 it evaluated a
+/// fleet-wide limit on the saved reading, refused `nav_stale_safe` whenever the agent's last read
+/// was over three poll intervals old, and set the review to failed.
+#[test]
+fn an_approved_or_waiting_review_reads_the_safe_again_before_its_recheck() {
+    let approved = bodies_of("run_confirmed");
+    let refresh = approved
+        .find("refresh_acting_reading(ctx")
+        .expect("the approved path refreshes the acting Safe's reading");
+    let resimulation = approved
+        .find("let mut sim = simulate(")
+        .expect("its re-simulation");
+    let recheck = approved
+        .find("let policy = policy_for(")
+        .expect("its recheck");
+    assert!(
+        refresh < resimulation && resimulation < recheck,
+        "read first, then simulate, then the recheck (the tools' order)"
+    );
+}
+
+/// The test the approved path shares with the agent's tools: a reading over three poll intervals
+/// old, or one whose value isn't positive, is read again; a recent one isn't.
+#[test]
+fn an_old_reading_is_read_again_a_recent_one_is_not() {
+    let now = 10_000;
+    assert!(crate::tools::snapshot_needs_refresh(
+        now - 181,
+        now,
+        60,
+        "1000.0"
+    ));
+    assert!(!crate::tools::snapshot_needs_refresh(
+        now - 179,
+        now,
+        60,
+        "1000.0"
+    ));
+    assert!(crate::tools::snapshot_needs_refresh(now - 10, now, 60, "0"));
+}

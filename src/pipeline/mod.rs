@@ -6273,6 +6273,43 @@ fn confirmed_core(pending_id: &str, sim_receipt: String, target: ExecTarget) -> 
 /// Terminal by construction, never `pending`: nothing was broadcast, so no reconcile pass could
 /// ever resolve it.
 #[cfg(feature = "write")]
+/// The acting Safe's saved reading, read again when it is old by the test the agent's tools use
+/// (`tools::snapshot_needs_refresh`: older than three poll intervals or NAV not positive, or a
+/// transfer landed since; none saved counts as old). One read (`owner::first_reading`), waited
+/// on as long as the tool path waits; a read still running then goes on in the background.
+async fn refresh_acting_reading(ctx: &PipelineCtx, machine: &str, chain: &str) {
+    if !acting_reading_is_old(ctx, machine, chain, chrono::Utc::now().timestamp()) {
+        return;
+    }
+    // The tool path's bound (`ensure_nav_fresh`), so both paths wait the same before a recheck.
+    let _ = crate::owner::first_reading::wait(
+        crate::owner::first_reading::start(ctx, &[machine.to_owned()]),
+        std::time::Duration::from_secs(crate::portfolio::poller::MACHINE_POLL_TIMEOUT_S),
+    )
+    .await;
+}
+
+/// Whether [`refresh_acting_reading`] reads the Safe again.
+pub(crate) fn acting_reading_is_old(
+    ctx: &PipelineCtx,
+    machine: &str,
+    chain: &str,
+    now: i64,
+) -> bool {
+    let latest = { ctx.indexer.lock().unwrap().latest_snapshot(machine) };
+    match latest {
+        Ok(Some(row)) => {
+            crate::tools::snapshot_needs_refresh(
+                row.ts_unix,
+                now,
+                ctx.settings.mcp.poll_interval_s,
+                &row.nav,
+            ) || crate::portfolio::transfer_landed_since(&ctx.indexer, machine, chain, row.ts_unix)
+        }
+        _ => true,
+    }
+}
+
 fn record_review_exit(
     ctx: &PipelineCtx,
     machine: &str,
@@ -6685,6 +6722,11 @@ async fn run_confirmed_inner(
         .operator
         .ok_or_else(|| Error::Config("operator address unknown".into()))?;
 
+    // An approval or a waiting period usually comes minutes or hours after the agent's last read:
+    // the acting Safe's reading is read again here when it is old, as the agent's own tools do
+    // before an evaluation (`ensure_nav_fresh`, then simulate), so a fleet-wide limit isn't refused on an old
+    // reading. Bounded; a read that fails leaves the saved one, and the limit then refuses as before.
+    refresh_acting_reading(ctx, &machine, &cfg.chain).await;
     // Fresh sim + fresh receipt (the queued one may be long stale). Same flow-evidence backend
     // order as execute_with_policy.
     let mut sim = simulate(
