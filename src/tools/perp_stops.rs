@@ -434,6 +434,20 @@ pub(crate) async fn record_sent(state: &Path, intent: &Intent, now_ms: u64) -> I
     }
 }
 
+/// The order slots (client ids) every open stop-loss intent holds (waiting, in review or
+/// guarding): a later order never takes one, so an intent never mistakes that order for its entry.
+pub(crate) fn held_entry_slots(state: &Path, safe: Address) -> Vec<u128> {
+    intents(state, safe)
+        .into_iter()
+        .filter(|i| i.state == "waiting" || i.state == "in_review" || i.state == "guarding")
+        .filter_map(|i| {
+            i.entry_cloid
+                .strip_prefix("0x")
+                .and_then(|h| u128::from_str_radix(h, 16).ok())
+        })
+        .collect()
+}
+
 pub(crate) fn close_intent(state: &Path, intent: &Intent) {
     let _ = std::fs::remove_file(intent_path(state, intent.safe, &intent.intent_id));
     let _ = std::fs::remove_file(confirmed_path(state, intent.safe, &intent.preview_id));

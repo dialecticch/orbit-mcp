@@ -2360,3 +2360,25 @@ fn every_intent_write_outside_the_runner_is_locked_on_a_fresh_read() {
         }
     }
 }
+
+/// An open intent's order slot is never chosen for another order (Security): waiting, in review
+/// and guarding intents hold their entry's client id; a closed one frees it.
+#[test]
+fn an_open_intents_slot_is_held() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let mut i = intent_for(&p);
+    let slot = u128::from_str_radix(p.entry_cloid.trim_start_matches("0x"), 16).unwrap();
+    for st in ["waiting", "in_review", "guarding"] {
+        i.state = st.into();
+        save_intent(state, &i).unwrap();
+        assert_eq!(
+            crate::tools::perp_stops::held_entry_slots(state, safe()),
+            vec![slot],
+            "{st}"
+        );
+    }
+    crate::tools::perp_stops::close_intent(state, &i);
+    assert!(crate::tools::perp_stops::held_entry_slots(state, safe()).is_empty());
+}
