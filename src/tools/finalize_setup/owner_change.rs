@@ -573,6 +573,7 @@ mod tests {
                 simulation: "fixture".into(),
                 replaces: None,
                 after_decline: false,
+                resumes_line: false,
             },
         )
         .unwrap();
@@ -715,6 +716,7 @@ mod tests {
                 simulation: "fixture".into(),
                 replaces: None,
                 after_decline: false,
+                resumes_line: false,
             },
         )
         .unwrap();
@@ -794,6 +796,7 @@ mod tests {
                 simulation: "fixture".into(),
                 replaces: None,
                 after_decline: false,
+                resumes_line: false,
             },
         )
         .unwrap();

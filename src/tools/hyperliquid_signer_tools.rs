@@ -156,12 +156,25 @@ fn short(address: Address) -> String {
     format!("{}…{}", &text[..6], &text[text.len() - 4..])
 }
 
-fn batch_view(a: &route::Artifact) -> Value {
+/// Issue 199 Y1: what a re-add batch also does when executing it lifts a removal's stop. Shown on
+/// the approve page and in the batch description, only then ([`readd_would_lift`]).
+pub(crate) const READD_RESUMES_LINE: &str =
+    "Approving this also lets Orbit use its Hyperliquid key for this wallet again.";
+
+fn batch_view(a: &route::Artifact, lifts_stop: bool) -> Value {
+    let mut items: Vec<String> = a
+        .signers
+        .iter()
+        .map(|s| format!("Register {} as Hyperliquid signer for this Safe", s.name))
+        .collect();
+    if lifts_stop && a.resumes_line {
+        items.push(READD_RESUMES_LINE.into());
+    }
     json!({
         "safe_tx_hash": a.safe_tx_hash,
         "nonce": a.preimage.nonce,
         "signers": a.signers,
-        "items": a.signers.iter().map(|s| format!("Register {} as Hyperliquid signer for this Safe", s.name)).collect::<Vec<_>>(),
+        "items": items,
         "calls": crate::onboard::batch_show::render(&a.preimage),
         "tx_builder_json": a.tx_builder_json,
         "simulation": a.simulation,
@@ -444,6 +457,11 @@ pub(crate) fn registration_lifts_decline(
 /// resume lifts it. Placeholder value for the prototype: the owner sets it.
 pub(crate) const READD_LIFT_MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
+/// Issue 199 gate: whether an executed re-add may lift a removal's stop at all. `false` turns the
+/// lift off, and with it the line saying so (both go through [`readd_lifts_stop`]); then only the
+/// owner's own resume lifts the stop (option C). The owner decides.
+pub(crate) const READD_LIFTS_STOP: bool = true;
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn readd_lifts_stop(
     cause: Option<&str>,
@@ -455,6 +473,36 @@ pub(crate) fn readd_lifts_stop(
     record_readable: bool,
     now_ms: u64,
 ) -> bool {
+    readd_lifts_stop_gated(
+        READD_LIFTS_STOP,
+        cause,
+        removal,
+        readd,
+        safe,
+        orbit,
+        alert_open,
+        record_readable,
+        now_ms,
+    )
+}
+
+/// [`readd_lifts_stop`] with the gate given; `false` never lifts.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn readd_lifts_stop_gated(
+    gate: bool,
+    cause: Option<&str>,
+    removal: &route::Removal,
+    readd: &route::Artifact,
+    safe: Address,
+    orbit: &[Address],
+    alert_open: bool,
+    record_readable: bool,
+    now_ms: u64,
+) -> bool {
+    // Only a batch whose signed description said it also lets Orbit use its key again (F1).
+    if !gate || !readd.resumes_line {
+        return false;
+    }
     let recent = now_ms.saturating_sub(removal.created_at_ms) <= READD_LIFT_MAX_AGE_MS;
     let removal_stop =
         cause == Some(crate::hl_agent::removal_cause(removal.created_at_ms).as_str());
@@ -501,6 +549,79 @@ pub(crate) fn listed_since_decline(
             .get(a)
             .is_none_or(|s| s.first_seen_ms == 0 || s.first_seen_ms >= at)
     })
+}
+
+/// The batch's Transaction Builder file again with another description. The calls are the same, so
+/// the transaction the owners sign is the same; that is checked, never assumed.
+fn described_again(
+    a: &route::Artifact,
+    calls: &[crate::owner_tx::ValueCall],
+    id: &str,
+    description: &str,
+) -> Result<String, String> {
+    let (batch, _) = crate::owner_tx::build_value_batch(
+        id,
+        description,
+        a.chain_id,
+        a.safe,
+        a.created_at_ms,
+        calls,
+    )
+    .map_err(|e| e.to_string())?;
+    let preimage = crate::owner::core_hype_top_up::preimage_from_batch(
+        a.safe,
+        a.chain_id,
+        a.preimage.nonce,
+        &batch,
+    )?;
+    if crate::onboard::batch_show::digest(&preimage)? != a.safe_tx_hash {
+        return Err("the batch changed while adding its description; nothing was prepared".into());
+    }
+    serde_json::to_string(&batch).map_err(|e| e.to_string())
+}
+
+/// Issue 199, the cheap pass for one re-add batch: the stop still carries the cause of an executed
+/// removal, and [`readd_lifts_stop`] holds with no orders alert assumed. Both the lift and the Y1
+/// line start here, so the line never shows without the lift, nor the reverse. Returns the stop's
+/// cause and the removal.
+pub(crate) fn readd_would_lift(
+    state: &std::path::Path,
+    machine: &str,
+    safe: Address,
+    readd: &route::Artifact,
+    orbit: &[Address],
+    now_ms: u64,
+) -> Option<(String, route::Removal)> {
+    readd_would_lift_gated(READD_LIFTS_STOP, state, machine, safe, readd, orbit, now_ms)
+}
+
+/// [`readd_would_lift`] with the gate given.
+pub(crate) fn readd_would_lift_gated(
+    gate: bool,
+    state: &std::path::Path,
+    machine: &str,
+    safe: Address,
+    readd: &route::Artifact,
+    orbit: &[Address],
+    now_ms: u64,
+) -> Option<(String, route::Removal)> {
+    let cause = crate::hl_agent::LocalStop::for_safe(state, safe).cause()?;
+    let removal = route::load_removal(state, machine)?;
+    if !removal_seen_executed(state, machine, &removal) {
+        return None;
+    }
+    readd_lifts_stop_gated(
+        gate,
+        Some(&cause),
+        &removal,
+        readd,
+        safe,
+        orbit,
+        false,
+        true,
+        now_ms,
+    )
+    .then_some((cause, removal))
 }
 
 /// Was an execution recorded for this removal (at or after it was prepared)?
@@ -1015,6 +1136,7 @@ impl Service {
             simulation,
             replaces: None,
             after_decline: self.signer_declined(cfg),
+            resumes_line: false,
         };
         Ok(artifact)
     }
@@ -1100,7 +1222,16 @@ impl Service {
             } else {
                 self.signer_observe(cfg, latest).await?
             };
-            body["batch"] = batch_view(latest);
+            let lifts = readd_would_lift(
+                &state_dir,
+                safe,
+                cfg.safe,
+                latest,
+                &self.orbit_hl_wallets(cfg),
+                crate::reads::hypercore::now(),
+            )
+            .is_some();
+            body["batch"] = batch_view(latest, lifts);
             body["batch_status"] = json!(status);
             body["execution"] = execution;
             observed = Some((status, at));
@@ -1706,29 +1837,14 @@ impl Service {
     ) {
         let state = self.settings().state_dir();
         let stop = crate::hl_agent::LocalStop::for_safe(&state, cfg.safe);
-        let Some(cause) = stop.cause() else {
-            return;
-        };
-        let Some(removal) = route::load_removal(&state, machine) else {
-            return;
-        };
-        if !removal_seen_executed(&state, machine, &removal) {
-            return;
-        }
         for artifact in route::load_all(&state, machine) {
-            // Cheap pass first; the orders facts are read under the lock below.
-            if !readd_lifts_stop(
-                Some(&cause),
-                &removal,
-                &artifact,
-                cfg.safe,
-                orbit,
-                false,
-                true,
-                now_ms,
-            ) {
+            // Cheap pass first, the same one the Y1 line comes from; the orders facts are read
+            // under the lock below.
+            let Some((cause, removal)) =
+                readd_would_lift(&state, machine, cfg.safe, &artifact, orbit, now_ms)
+            else {
                 continue;
-            }
+            };
             let Ok((state_name, _, _)) = self.signer_observe(cfg, &artifact).await else {
                 continue;
             };
@@ -1759,6 +1875,12 @@ impl Service {
                     at_ms = now_ms,
                     "the Safe re-added Orbit's Hyperliquid key after removing it; stop lifted"
                 );
+                // Y4: the owner sees it in Activity.
+                if let Err(e) =
+                    crate::hl_agent::record_readd_lift(&state, cfg.safe, &cfg.chain, now_ms)
+                {
+                    tracing::warn!(error = %e, "could not record the lifted stop for Activity");
+                }
             }
             return;
         }
@@ -2433,6 +2555,32 @@ impl Service {
                 "Register Hyperliquid signer wallets for the Safe",
             )
             .await?;
+        // Issue 199 Y1: a re-add whose execution lifts the removal's stop says so in its batch
+        // description too, from the same check as the lift itself.
+        // Judged as the batch will be once it says so: the same check the lift makes.
+        let said = route::Artifact {
+            resumes_line: true,
+            ..artifact.clone()
+        };
+        if readd_would_lift(
+            &state,
+            &args.safe,
+            cfg.safe,
+            &said,
+            &self.orbit_hl_wallets(&cfg),
+            artifact.created_at_ms,
+        )
+        .is_some()
+        {
+            artifact.tx_builder_json = described_again(
+                &artifact,
+                &calls,
+                "makina-hyperliquid-signer",
+                &format!("Register Hyperliquid signer wallets for the Safe. {READD_RESUMES_LINE}"),
+            )
+            .map_err(err)?;
+            artifact.resumes_line = true;
+        }
         // Whether a name left behind is the main key's (its own sentence) or only the older
         // separate key's.
         let main = cfg.read_operator(self.signer_operator());
@@ -2726,6 +2874,7 @@ mod tests {
             simulation: "test".into(),
             replaces: None,
             after_decline: false,
+            resumes_line: false,
         }
     }
 
@@ -2927,6 +3076,7 @@ mod acceptance_gap_a {
             created_at_ms: 1,
             simulation: "test".into(),
             after_decline: false,
+            resumes_line: false,
             replaces: None,
         }
     }

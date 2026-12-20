@@ -470,6 +470,28 @@ fn lower_first(s: &str) -> String {
         .unwrap_or_default()
 }
 
+/// The lifts an executed re-add made (issue 199 Y4), as activity lines.
+pub fn readd_lifts(rows: &[Value]) -> Vec<Entry> {
+    rows.iter()
+        .filter_map(|r| {
+            let at_ms = r["at_ms"].as_u64()?;
+            let safe = s(r, "safe")?;
+            Some(Entry {
+                id: format!("hl-readd-lift:{safe}:{at_ms}"),
+                time: i64::try_from(at_ms / 1000).ok()?,
+                category: "info",
+                kind: "wallet_change",
+                title: crate::hl_agent::READD_LIFT_ACTIVITY.into(),
+                line: "Info".into(),
+                network: s(r, "chain").map(str::to_owned),
+                review_id: None,
+                dismiss_id: None,
+                technical: Value::Null,
+            })
+        })
+        .collect()
+}
+
 /// The whole timeline, newest first. An operation that is also an
 /// execution appears once (the execution carries the outcome).
 pub fn timeline(
