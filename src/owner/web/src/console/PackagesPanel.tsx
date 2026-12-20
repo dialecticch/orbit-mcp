@@ -6,7 +6,7 @@ import {chainName} from './ChainIcon';
 import {packageGroups} from './packageGroups';
 import {ScopedOperation} from './scopedOperation';
 import { useEffect, useRef, useState } from "react";
-import { consoleCall, type BillingStatus } from "../api";
+import { consoleCall, refusalData, type BillingStatus } from "../api";
 import { presentQuote } from "./subscriptionPayment";
 
 import { packageAccess, type PendingInstall } from './packageAccess';
@@ -229,7 +229,8 @@ export async function installPackage({p,safe,chainId,onSubscribe,onStagePackage,
 }
 /** The headline and next step for a failed install, from the typed code first. */
 export function installTrouble(e:unknown,p:Pick<PackageRow,'access_min_tier'>,installedNotStaged=false):InstallTrouble {
-      const typed=(e as Error&{data?:{code?:string}}).data?.code;
+      // consoleCall puts the server's answer on e.body, the page's own plan check on e.data: read both.
+      const typed=refusalData(e)?.code;
       const raw=(e as Error).message;
       const sentence=/audit refused/i.test(raw)?'Ask your agent to review the package’s safety findings before continuing.':typed==='credential_setup_required'?'A one-time credential unlocks package data. It’s set up on Base.':typed==='chain_retired'?raw:typed==='plan_unreadable'?'Refresh Subscription, then try again.':typed==='plan_required'?`Review a plan on your Subscription page, then come back here.`:/belongs to another (Safe|wallet)/.test(raw)?'Choose that wallet in Manage, or subscribe with this one.':/unavailable|could not|unknown/i.test(raw)?'Nothing was charged. Refresh and try again.':'Nothing was installed. Try again in a moment.';
       const headline=/audit refused/i.test(raw)?'Package safety check did not pass.':typed==='credential_setup_required'?'Package access isn’t set up for this wallet.':typed==='chain_retired'?'Not available on this network.':typed==='plan_unreadable'?'Your plan couldn’t be checked.':typed==='plan_required'?`Needs the ${(p.access_min_tier||'basic').replace(/^./,c=>c.toUpperCase())} plan.`:/belongs to another (Safe|wallet)/.test(raw)?'This subscription belongs to another wallet.':/unavailable|could not|unknown/i.test(raw)?'Your plan couldn’t be checked.':'The package could not be installed.';
