@@ -714,6 +714,10 @@ mod key_gone {
             "listed"
         );
         assert!(!replacement_in_flight(None, &seen, made + 1));
+        // Dated ahead of the clock: not in flight.
+        let mut seen_none = route::Seen::default();
+        seen_none.agents.clear();
+        assert!(!replacement_in_flight(Some(&step), &seen_none, made - 1));
         // With no replacement in flight, the expired key reaches Needs you after two reads.
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();

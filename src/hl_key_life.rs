@@ -410,7 +410,12 @@ pub fn replacement_in_flight(
     now_ms: u64,
 ) -> bool {
     latest
-        .filter(|a| now_ms < a.created_at_ms.saturating_add(REPLACEMENT_QUIET_MS))
+        // A step dated ahead of this clock (a clock stepped back, a hand-edited file) never
+        // stretches the bound.
+        .filter(|a| {
+            a.created_at_ms <= now_ms
+                && now_ms < a.created_at_ms.saturating_add(REPLACEMENT_QUIET_MS)
+        })
         .and_then(|a| a.replaces.as_ref())
         .is_some_and(|r| !seen.agents.contains_key(&r.key))
 }
