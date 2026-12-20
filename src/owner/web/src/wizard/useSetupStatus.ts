@@ -24,7 +24,9 @@ export async function readSetupStatus(chain: string, token: string, signal: Abor
 
 export interface StatusRead { data: OnboardingStatus | null; error: string | null; checking: boolean;
   /** The answer keeps a fact Orbit could not determine this time from the last read; the page says it is checking. */
-  held?: boolean }
+  held?: boolean;
+  /** When the read behind `data` began (ms); only a read that answered sets it, so a failed one never counts as new facts. */
+  startedAt?: number }
 
 /**
  * Poll after each response. A read that failed, or that kept a fact Orbit could not determine, makes the next automatic read
@@ -40,6 +42,7 @@ export function statusPoller(read: (signal: AbortSignal) => Promise<OnboardingSt
   const tick = async () => {
     clearTimeout(timer);
     inFlight = true;
+    const startedAt = Date.now();
     emit({ ...last, checking: true });
     const c = controller = new AbortController();
     // Completion includes bounded chain and watchdog verification after the
@@ -48,11 +51,11 @@ export function statusPoller(read: (signal: AbortSignal) => Promise<OnboardingSt
     try {
       const { status: data, held } = holdUnreadFacts(last.data, await read(c.signal));
       failures = held ? failures + 1 : 0;
-      if (alive) emit(held ? { data, error: null, checking: false, held } : { data, error: null, checking: false });
+      if (alive) emit(held ? { data, error: null, checking: false, held, startedAt } : { data, error: null, checking: false, startedAt });
     } catch (error) {
       failures++;
       // The last good answer stays; the error rides beside it.
-      if (alive) emit({ data: last.data, ...(last.held ? { held: true } : {}), checking: false, error: c.signal.aborted
+      if (alive) emit({ data: last.data, ...(last.held ? { held: true } : {}), ...(last.startedAt ? { startedAt: last.startedAt } : {}), checking: false, error: c.signal.aborted
         ? "Setup status did not answer within 30 seconds. Check Orbit’s network connection and try again."
         : (error as Error).message });
     } finally {
