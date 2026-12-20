@@ -45,6 +45,7 @@ import type {Navigate} from './ownerNavigationHost';
 import type {OwnerShellAdapters} from './ownerShellAdapters';
 import {mandateReviewRoute,settingsRoute} from './bindingNavigation';
 import './portfolio.css';
+import {UpdateInFlight,updateInFlightFor} from './updateInFlight';
 import {PendingRootUpdateCard,waitingRootUpdate} from './PendingRootUpdate';
 import {OrbitVersionPanel} from './OrbitVersionPanel';
 import {ChangesChip,ChangesPage,CHANGES_ROUTE,usePendingTotal} from './ChangesPage';
@@ -209,7 +210,7 @@ function ControlledConsole({route,navigate,safes,scopes,safesError=null,onboardi
    case 'perp-markets':return gated('market permissions',()=><PerpPermissionsPanel safe={scope.safe} safeAddress={scope.address} chainId={scope.chainId} chainLabel={chainName(scope.chain)} onPackages={()=>findFeaturePackage('Hyperliquid Perps')} onPositions={()=>navigate({...route,page:'portfolio'},true)}/>);
    case 'watchdog':return gated('protection checks',()=><>{adapters.watchdog?.(scope,id=>navigate(mandateReviewRoute(scope,id,'watchdog')))??<p role="status">Watchdog controls are unavailable in this build. Protection status has not been inferred.</p>}<ProtectionTopUpLimit scope={scope} onRules={()=>navigate({page:'rules',scope})}/></>);
    case 'on-chain-limits':return gated('on-chain limits',()=>adapters.onchain?.(scope)??<p role="status">On-chain controls are unavailable in this build. Price feeds and transfer permissions remain available in their sections.</p>);
-   case 'pending-changes':{const update=waitingRootUpdate(setupStatus,scope.safe);return <>{update&&<PendingRootUpdateCard update={update} safe={scope.safe}/>}{adapters.checkout?.(scope)??<p role="status">Pending changes are unavailable in this build.</p>}</>;}
+   case 'pending-changes':{const update=waitingRootUpdate(setupStatus,scope.safe);return <>{update&&<PendingRootUpdateCard update={update} safe={scope.safe}/>}<UpdateInFlight.Provider value={updateInFlightFor(setupStatus,scope.safe)}>{adapters.checkout?.(scope)??<p role="status">Pending changes are unavailable in this build.</p>}</UpdateInFlight.Provider></>;}
    case 'mandate-proposals':return pendingApprovals;
    case 'owners-networks':return <section data-console-panel="settings"><SafeSettingsPanel key={safe??'none'} safe={safe} onApiKey={()=>open('api-key')}/><section aria-label="Connected networks"><h3>Networks</h3>{safesError?<p role="status">Your networks could not be read just now, so this list may be incomplete. Nothing has changed on your wallets.</p>:!safes.length&&<p>No networks are configured yet.</p>}{safes.map(s=><div key={s.name} className="console-context"><ChainIcon chain={s.chain}/><strong>{chainName(s.chain)}</strong><span>{s.display_name||s.name}</span><Address value={s.safe} label="Wallet" chain={s.chain}/></div>)}</section></section>;
    case 'add-network':return <section data-console-panel="add-network"><h3>Add a network</h3><p>Set up this wallet on another network. Your approval keys, settings and packages carry over where the network allows it.</p><div className="actions"><button className="primary" onClick={()=>onAddChain(scope,'manage_networks')}>Add a network</button></div></section>;
