@@ -1462,6 +1462,12 @@ mod acceptance_gap_a_exchange {
         unsafe { std::env::remove_var("ORBIT_HYPERLIQUID_INFO_URL") };
         assert!(!crate::reads::hypercore::info_url().contains("hyperliquid"));
         assert!(!crate::pipeline::core_perp::info_endpoint_for_tests().contains("hyperliquid"));
+        // The wording reads (market names, quote token) too.
+        assert!(
+            !crate::writes::in_words::info_read()
+                .0
+                .contains("hyperliquid")
+        );
         if let Some(v) = saved {
             unsafe { std::env::set_var("ORBIT_HYPERLIQUID_EXCHANGE_URL", v) };
         }

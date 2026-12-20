@@ -14,6 +14,8 @@ fn routes() -> crate::packages::gas_routes::RelayRoutes {
     .unwrap()
 }
 
+// Release behaviour: a test build (acceptance-fixtures) has no public default.
+#[cfg(not(feature = "acceptance-fixtures"))]
 #[tokio::test]
 async fn a_chosen_network_without_a_connection_is_read_through_the_default() {
     let dir = tempfile::tempdir().unwrap();
@@ -68,6 +70,8 @@ async fn the_gas_figure_and_the_plan_cover_the_chosen_networks() {
     assert_eq!(svc.funding_ask_later_networks(&routes()), vec!["hyperevm"]);
 }
 
+// Release behaviour: a test build (acceptance-fixtures) has no public default.
+#[cfg(not(feature = "acceptance-fixtures"))]
 #[tokio::test]
 async fn only_chosen_networks_without_a_connection_get_the_default() {
     let dir = tempfile::tempdir().unwrap();
@@ -129,8 +133,16 @@ async fn a_fixture_build_prices_a_chosen_network_on_its_fork_never_the_real_one(
     assert_eq!(release[0], ("hyperevm".to_string(), public));
     // The production entry point takes the override only in a fixture build;
     // a plain test build has none.
+    #[cfg(not(feature = "acceptance-fixtures"))]
     assert_eq!(
         default_connections(&settings, &chosen),
         default_connections_with(&settings, &chosen, |_| None)
     );
+    // A fixture build without the override never falls back to the public default.
+    #[cfg(feature = "acceptance-fixtures")]
+    if crate::acceptance_fixtures::reference_override("hyperevm") == Some(vec![])
+        && crate::acceptance_fixtures::reference_override("arbitrum") == Some(vec![])
+    {
+        assert!(default_connections(&settings, &chosen).is_empty());
+    }
 }

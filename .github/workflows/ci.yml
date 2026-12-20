@@ -112,7 +112,7 @@ jobs:
       # A test build never reaches real billing or the real feed: its own pins run in that build.
       - run: |
           TF="$(./scripts/test-features.sh)"
-          cargo test --lib --features "$TF,acceptance-fixtures" -- settings::fixtures_billing_tests a_test_build_never_reaches_hyperliquid
+          cargo test --lib --features "$TF,acceptance-fixtures" -- settings::fixtures_billing_tests a_test_build_never_reaches_hyperliquid acceptance_fixtures:: chosen_networks
       - run: cargo clippy --all-targets --no-default-features --workspace -- -D warnings
 
   test-readonly:

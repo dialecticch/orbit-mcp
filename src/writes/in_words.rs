@@ -1616,20 +1616,31 @@ pub fn meta_dex_name(dexs: Option<&serde_json::Value>, dex: u32) -> Option<Strin
 /// The quote (margin) token of a perp market's dex, the default dex or a
 /// HIP-3 dex, read from Hyperliquid's market metadata. None when any read
 /// fails; the words then say "in the market's margin token", never a guess.
+/// Hyperliquid's Info address for the wording reads, and whether only https is allowed. A test
+/// build (acceptance-fixtures) reads the loopback stand-in (`reads::hypercore::info_url`), never
+/// Hyperliquid; a release build is unchanged.
+pub(crate) fn info_read() -> (String, bool) {
+    #[cfg(feature = "acceptance-fixtures")]
+    return (crate::reads::hypercore::info_url(), false);
+    #[cfg(not(feature = "acceptance-fixtures"))]
+    ("https://api.hyperliquid.xyz/info".to_owned(), true)
+}
+
 pub(crate) async fn read_quote(asset: u32) -> Option<String> {
-    const INFO: &str = "https://api.hyperliquid.xyz/info";
+    let (info, https_only) = info_read();
     let dex = crate::packages::dex_of_asset(asset)?;
     let client = reqwest::Client::builder()
         .timeout(READ_DEADLINE)
         .redirect(reqwest::redirect::Policy::none())
-        .https_only(true)
+        .https_only(https_only)
         .build()
         .ok()?;
     let ask = |body: serde_json::Value| {
         let client = client.clone();
+        let info = info.clone();
         async move {
             client
-                .post(INFO)
+                .post(&info)
                 .json(&body)
                 .send()
                 .await
@@ -1660,14 +1671,15 @@ async fn read_venue(dex: u32, declared: &std::collections::BTreeSet<u32>) -> Opt
     if dex == 0 || !declared.contains(&dex) {
         return None;
     }
+    let (info, https_only) = info_read();
     let client = reqwest::Client::builder()
         .timeout(READ_DEADLINE)
         .redirect(reqwest::redirect::Policy::none())
-        .https_only(true)
+        .https_only(https_only)
         .build()
         .ok()?;
     let dexs = client
-        .post("https://api.hyperliquid.xyz/info")
+        .post(&info)
         .json(&serde_json::json!({"type": "perpDexs"}))
         .send()
         .await
@@ -1683,19 +1695,20 @@ async fn read_venue(dex: u32, declared: &std::collections::BTreeSet<u32>) -> Opt
 /// [`hip3_market_name`] from Hyperliquid's Info lists, read now. None when the dex is not
 /// declared or any read fails; never guessed.
 async fn read_hip3_name(asset: u32, declared: &std::collections::BTreeSet<u32>) -> Option<String> {
-    const INFO: &str = "https://api.hyperliquid.xyz/info";
+    let (info, https_only) = info_read();
     let dex = crate::packages::dex_of_asset(asset).filter(|d| *d != 0 && declared.contains(d))?;
     let client = reqwest::Client::builder()
         .timeout(READ_DEADLINE)
         .redirect(reqwest::redirect::Policy::none())
-        .https_only(true)
+        .https_only(https_only)
         .build()
         .ok()?;
     let ask = |body: serde_json::Value| {
         let client = client.clone();
+        let info = info.clone();
         async move {
             client
-                .post(INFO)
+                .post(&info)
                 .json(&body)
                 .send()
                 .await
