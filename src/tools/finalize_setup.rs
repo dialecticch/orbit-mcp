@@ -111,6 +111,12 @@ struct OwnerSentence {
     sentence: String,
 }
 
+/// Every sentence a waiting update may carry: the removal's two.
+const OWNER_SENTENCES: [&str; 2] = [
+    crate::owner::hyperliquid_signer::REMOVAL_PREPARED,
+    crate::owner::hyperliquid_signer::REMOVAL_PREPARED_STEP_ONLY,
+];
+
 /// Save the sentence for the reviewed batch `digest`, only beside its saved artifact. `sentence` is
 /// one of Orbit's own fixed sentences (`'static`): never text an agent supplies.
 pub(crate) fn save_owner_sentence(
@@ -119,6 +125,9 @@ pub(crate) fn save_owner_sentence(
     digest: B256,
     sentence: &'static str,
 ) -> Result<(), String> {
+    if !OWNER_SENTENCES.contains(&sentence) {
+        return Err("not one of Orbit's update sentences".into());
+    }
     if !std::fs::symlink_metadata(artifact_path(state, machine, digest)).is_ok_and(|m| m.is_file())
     {
         return Err("no saved review for this batch".into());
@@ -141,7 +150,10 @@ pub(crate) fn owner_sentence_for(state: &Path, machine: &str, digest: B256) -> O
         return None;
     }
     let record: OwnerSentence = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    (record.safe_tx_hash == digest && !record.sentence.is_empty()).then_some(record.sentence)
+    // Only a sentence Orbit can write: a hand-edited or future-format file never puts other text
+    // on the signing card.
+    (record.safe_tx_hash == digest && OWNER_SENTENCES.contains(&record.sentence.as_str()))
+        .then_some(record.sentence)
 }
 
 /// A reviewed setup batch the module re-plan replaced. Its `enableModule` names the old planned

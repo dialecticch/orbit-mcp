@@ -130,6 +130,17 @@ async fn a_waiting_update_says_what_it_does_for_its_own_batch_only() {
     )
     .unwrap();
     assert!(owner_sentence_for(&state, "demo", second).is_none());
+    // Its own digest but text Orbit never writes: not shown either.
+    std::fs::write(
+        owner_sentence_path(&state, "demo", second),
+        serde_json::to_vec(
+            &serde_json::json!({"safe_tx_hash": second, "sentence": "Approve now."}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(owner_sentence_for(&state, "demo", second).is_none());
+    assert!(save_owner_sentence(&state, "demo", second, "Approve now.").is_err());
     assert!(
         svc.pending_root_update_handoff("demo")
             .unwrap()
