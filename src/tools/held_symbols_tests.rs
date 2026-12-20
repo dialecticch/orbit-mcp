@@ -1,7 +1,9 @@
 //! Only tokens with trusted provenance can be named by symbol: a held token
 //! counts when registered (never `discovered`) and has a symbol; a package's
 //! priced assets count. Discovered tokens are shown by address only.
-use super::{DISCOVERED_BY_ADDRESS, TokenChoice, pick_token, trusted_named_tokens};
+use super::{
+    DISCOVERED_BY_ADDRESS, TokenChoice, names_read_twice, pick_token, trusted_named_tokens,
+};
 use alloy::primitives::Address;
 
 const USDC: &str = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
@@ -138,4 +140,105 @@ fn a_listed_alias_answers_only_for_its_pinned_address() {
     assert!(e.contains("more than one"), "{e}");
     // The same alias on a choice without the pin answers nothing.
     assert!(pick_token("USDT0", "HyperEVM", &[choice(HELD, "USD-X")]).is_err());
+}
+
+/// The choices as `token_choices` builds them from the names it could read.
+fn from_names(
+    tokens: &[Address],
+    names: &std::collections::BTreeMap<Address, String>,
+) -> Vec<TokenChoice> {
+    tokens
+        .iter()
+        .map(|t| TokenChoice {
+            address: *t,
+            symbol: names.get(t).cloned(),
+            lookalike: false,
+            aliases: &[],
+        })
+        .collect()
+}
+
+/// A reader that leaves `fails[t]` reads of token `t` unanswered, then answers with its symbol,
+/// and records every token it was asked for.
+fn reader(
+    symbols: &[(Address, &'static str)],
+    fails: &[(Address, usize)],
+) -> (
+    impl Fn(Vec<Address>) -> std::future::Ready<std::collections::BTreeMap<Address, String>> + use<>,
+    std::sync::Arc<std::sync::Mutex<Vec<Address>>>,
+) {
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let left: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<Address, usize>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(fails.iter().copied().collect()));
+    let symbols: std::collections::BTreeMap<Address, &'static str> =
+        symbols.iter().copied().collect();
+    let log = asked.clone();
+    let read = move |some: Vec<Address>| {
+        let mut out = std::collections::BTreeMap::new();
+        for t in some {
+            log.lock().unwrap().push(t);
+            let mut left = left.lock().unwrap();
+            let n = left.entry(t).or_default();
+            if *n > 0 {
+                *n -= 1;
+            } else if let Some(s) = symbols.get(&t) {
+                out.insert(t, (*s).to_string());
+            }
+        }
+        std::future::ready(out)
+    };
+    (read, asked)
+}
+
+/// #249: a token name that fails once is read once more, and only that one; "USDC" then
+/// resolves to its address as when every name answered the first time.
+#[tokio::test(start_paused = true)]
+async fn a_name_read_that_fails_once_is_read_again_and_the_symbol_resolves() {
+    let tokens = [a(USDC), a(NVDA)];
+    let (read, asked) = reader(&[(a(USDC), "USDC"), (a(NVDA), "NVDAon")], &[(a(NVDA), 1)]);
+    let names = names_read_twice(&tokens, read).await;
+    assert_eq!(names.len(), 2);
+    assert_eq!(
+        *asked.lock().unwrap(),
+        vec![a(USDC), a(NVDA), a(NVDA)],
+        "only the failed name is read again, once"
+    );
+    assert_eq!(
+        pick_token("USDC", "Base", &from_names(&tokens, &names)).unwrap(),
+        a(USDC)
+    );
+}
+
+/// #249: a name that fails on both reads stays unread, and the lookup refuses with the same
+/// words as before, which already point to the token's address.
+#[tokio::test(start_paused = true)]
+async fn a_name_read_that_fails_twice_refuses_as_before() {
+    let tokens = [a(USDC), a(NVDA)];
+    let (read, asked) = reader(&[(a(USDC), "USDC"), (a(NVDA), "NVDAon")], &[(a(NVDA), 5)]);
+    let names = names_read_twice(&tokens, read).await;
+    assert_eq!(
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| **t == a(NVDA))
+            .count(),
+        2,
+        "one retry only"
+    );
+    let e = pick_token("USDC", "Base", &from_names(&tokens, &names)).unwrap_err();
+    assert_eq!(
+        e,
+        "Orbit couldn't read the name of every token this Safe uses on Base just now, so it \
+         can't be sure which token `USDC` is. Use the token's address instead."
+    );
+}
+
+/// Every name read the first time: nothing is read again.
+#[tokio::test(start_paused = true)]
+async fn names_that_answer_are_not_read_again() {
+    let tokens = [a(USDC), a(NVDA)];
+    let (read, asked) = reader(&[(a(USDC), "USDC"), (a(NVDA), "NVDAon")], &[]);
+    assert_eq!(names_read_twice(&tokens, read).await.len(), 2);
+    assert_eq!(asked.lock().unwrap().len(), 2);
 }
