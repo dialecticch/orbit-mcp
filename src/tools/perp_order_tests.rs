@@ -855,3 +855,22 @@ fn the_market_refusal_comes_only_from_a_prepare_that_sends_nothing() {
             .starts_with("Nothing was sent. Tell the user")
     );
 }
+
+/// A stop given while Orbit's key is stopped carries the stopped notice's own detail in the
+/// prepare answer; with no stop asked, nothing is added; with the key in use, no note.
+#[cfg(feature = "write")]
+#[test]
+fn a_stop_prepared_while_the_key_is_stopped_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let safe = alloy::primitives::Address::repeat_byte(0x52);
+    let stop = serde_json::json!({"preview_id": "p"});
+    assert!(super::key_note(dir.path(), "m", safe, stop.clone())["key_note"].is_null());
+    crate::hl_agent::LocalStop::for_safe(dir.path(), safe)
+        .engage()
+        .unwrap();
+    assert_eq!(
+        super::key_note(dir.path(), "m", safe, stop)["key_note"],
+        crate::hl_agent::SIGNER_STOPPED_DETAIL
+    );
+    assert!(super::key_note(dir.path(), "m", safe, serde_json::Value::Null).is_null());
+}

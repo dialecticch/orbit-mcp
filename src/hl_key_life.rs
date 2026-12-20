@@ -288,6 +288,207 @@ impl KeyLife {
     }
 }
 
+/// Reads that must agree before the owner is told a key is gone (no longer listed, or expired), and
+/// the least time between two of them: a node behind the one that took a registration can answer
+/// without it for up to a minute (the order watch's young-row hold uses the same minute).
+pub const GONE_READS: u32 = 2;
+pub const GONE_READ_GAP_MS: u64 = 60 * 1000;
+
+/// What the order watch's reads say about Orbit's key being gone, counted. One file per Safe.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Gone {
+    /// `no_longer_listed` | `expired` ([`KeyLife::code`]).
+    pub state: String,
+    pub key: Address,
+    /// The first read that said so.
+    pub since_ms: u64,
+    /// The last read that was counted: a read within [`GONE_READ_GAP_MS`] of it isn't.
+    pub last_counted_ms: u64,
+    pub reads: u32,
+}
+
+pub fn gone_path(state_dir: &std::path::Path, safe: Address) -> std::path::PathBuf {
+    state_dir
+        .join("hyperliquid")
+        .join(format!("key-gone-{safe:#x}.json"))
+}
+
+pub fn load_gone(state_dir: &std::path::Path, safe: Address) -> Option<Gone> {
+    serde_json::from_slice(&std::fs::read(gone_path(state_dir, safe)).ok()?).ok()
+}
+
+/// The count after one read. `life`: what the read says about the key told about. `quiet`: the
+/// owner stopped, removed or declined Orbit's key, or a replacement is under way; a gone key isn't
+/// counted then, so the count starts over once that ends (a re-added key gets its minute).
+pub fn note_read(
+    prev: Option<Gone>,
+    life: Option<(Address, KeyLife)>,
+    quiet: bool,
+    now_ms: u64,
+) -> Option<Gone> {
+    let (key, life) = life?;
+    if quiet || !matches!(life, KeyLife::NoLongerListed | KeyLife::Expired) {
+        return None;
+    }
+    match prev {
+        Some(mut g) if g.state == life.code() && g.key == key => {
+            if now_ms >= g.last_counted_ms.saturating_add(GONE_READ_GAP_MS) {
+                g.reads = g.reads.saturating_add(1);
+                g.last_counted_ms = now_ms;
+            }
+            Some(g)
+        }
+        _ => Some(Gone {
+            state: life.code().into(),
+            key,
+            since_ms: now_ms,
+            last_counted_ms: now_ms,
+            reads: 1,
+        }),
+    }
+}
+
+/// Record one read ([`note_read`]). Nothing to count removes the file.
+pub fn record_read(
+    state_dir: &std::path::Path,
+    safe: Address,
+    life: Option<(Address, KeyLife)>,
+    quiet: bool,
+    now_ms: u64,
+) -> Result<(), String> {
+    let path = gone_path(state_dir, safe);
+    match note_read(load_gone(state_dir, safe), life, quiet, now_ms) {
+        None => match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        },
+        Some(g) => {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            }
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, serde_json::to_vec(&g).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+            std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// What the counted reads agree on, once there are enough of them.
+pub fn gone_life(g: &Gone) -> Option<KeyLife> {
+    if g.reads < GONE_READS {
+        return None;
+    }
+    match g.state.as_str() {
+        "no_longer_listed" => Some(KeyLife::NoLongerListed),
+        "expired" => Some(KeyLife::Expired),
+        _ => None,
+    }
+}
+
+/// How long a replacement just made keeps the gone-key notice back: the status tool's own wait for
+/// a replacement (`WAITING_LONG_MS`). Steps never expire, so a replacement left unapproved, or
+/// executed and never listed, would otherwise keep a wallet without a working key silent for good;
+/// after this the count runs and the notice comes back (its button opens the settings where the
+/// prepared replacement is).
+pub const REPLACEMENT_QUIET_MS: u64 = 10 * 60 * 1000;
+
+/// Where the status tool leaves the key's note out, from local records only: the owner stopped or
+/// removed Orbit's key (its own notice says so), declined it, or a batch replacing it was made less
+/// than [`REPLACEMENT_QUIET_MS`] ago and its new key isn't listed yet.
+#[cfg(feature = "write")]
+pub fn note_quiet(state_dir: &std::path::Path, machine: &str, safe: Address) -> bool {
+    note_quiet_at(state_dir, machine, safe, crate::reads::hypercore::now())
+}
+
+/// The latest permissions step replaces Orbit's key, was made less than [`REPLACEMENT_QUIET_MS`]
+/// ago, and its new key isn't listed yet.
+#[cfg(feature = "write")]
+pub fn replacement_in_flight(
+    latest: Option<&crate::owner::hyperliquid_signer::Artifact>,
+    seen: &crate::owner::hyperliquid_signer::Seen,
+    now_ms: u64,
+) -> bool {
+    latest
+        // A step dated ahead of this clock (a clock stepped back, a hand-edited file) never
+        // stretches the bound.
+        .filter(|a| {
+            a.created_at_ms <= now_ms
+                && now_ms < a.created_at_ms.saturating_add(REPLACEMENT_QUIET_MS)
+        })
+        .and_then(|a| a.replaces.as_ref())
+        .is_some_and(|r| !seen.agents.contains_key(&r.key))
+}
+
+/// [`note_quiet`] at `now_ms`.
+#[cfg(feature = "write")]
+pub fn note_quiet_at(
+    state_dir: &std::path::Path,
+    machine: &str,
+    safe: Address,
+    now_ms: u64,
+) -> bool {
+    use crate::owner::hyperliquid_signer as route;
+    crate::hl_agent::LocalStop::for_safe(state_dir, safe).engaged()
+        || crate::perp_markets::load(state_dir, safe)
+            .ok()
+            .flatten()
+            .is_some_and(|d| crate::perp_markets::declined(&d))
+        || replacement_in_flight(
+            route::load_all(state_dir, machine).first(),
+            &route::load_seen(state_dir, machine),
+            now_ms,
+        )
+}
+
+/// A removal of `key` was prepared for this Safe (Orbit's own, after the owner declined its
+/// signer). Once the key is gone, that removal is what the owner is told, also before the agent
+/// finalizes it and the stop is recorded; never "no longer lists", which would read as a surprise.
+#[cfg(feature = "write")]
+pub fn removal_prepared(
+    state_dir: &std::path::Path,
+    machine: &str,
+    safe: Address,
+    key: Address,
+) -> bool {
+    crate::owner::hyperliquid_signer::load_removal(state_dir, machine)
+        .is_some_and(|r| r.safe == safe && r.operator == key)
+}
+
+/// Whether the order watch counts nothing for a gone `key`: [`note_quiet`], except that a decline
+/// with a prepared removal of that key is still counted (the removal is said instead).
+#[cfg(feature = "write")]
+pub fn count_quiet(
+    state_dir: &std::path::Path,
+    machine: &str,
+    safe: Address,
+    key: Option<Address>,
+) -> bool {
+    if crate::hl_agent::LocalStop::for_safe(state_dir, safe).engaged() {
+        return true;
+    }
+    if key.is_some_and(|k| removal_prepared(state_dir, machine, safe, k)) {
+        return false;
+    }
+    note_quiet(state_dir, machine, safe)
+}
+
+/// The note for a stop given with an order while Orbit's key is gone, from the counted reads: the
+/// stopped notice's own detail after Orbit's prepared removal, else the status tool's note where it
+/// would say it.
+#[cfg(feature = "write")]
+pub fn gone_note(state_dir: &std::path::Path, machine: &str, safe: Address) -> Option<String> {
+    let gone = load_gone(state_dir, safe)?;
+    if removal_prepared(state_dir, machine, safe, gone.key) && gone.reads >= GONE_READS {
+        return Some(crate::hl_agent::SIGNER_STOPPED_DETAIL.to_owned());
+    }
+    let life = gone_life(&gone)?;
+    if note_quiet(state_dir, machine, safe) {
+        return None;
+    }
+    life.agent_line()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

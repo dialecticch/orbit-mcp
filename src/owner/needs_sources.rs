@@ -547,10 +547,90 @@ pub fn hl_key_stopped(
     out
 }
 
-/// [`hl_key_stopped`] for the configured HyperEVM wallets.
-pub fn hl_key_stopped_from_ctx(ctx: &PipelineCtx) -> Vec<NeedItem> {
-    let wallets: Vec<_> = ctx
-        .settings
+/// The id prefix of the notice that Orbit's Hyperliquid key is gone (no longer listed, or expired).
+pub const HL_KEY_GONE_PREFIX: &str = "hyperliquid-key-gone:";
+
+/// Hyperliquid no longer lists Orbit's key for a HyperEVM wallet, or it expired, and the order
+/// watch's reads agree on it ([`crate::hl_key_life::gone_life`]: two reads a minute apart, counted
+/// only while nothing below holds). One notice per wallet, in the owner notice's own words, opening
+/// its Hyperliquid settings, where the key is replaced. Not shown where the status tool leaves the
+/// note out ([`crate::hl_key_life::note_quiet`]), nor beside the orders alert, which already says
+/// the wallet's positions have no stop from Orbit. Stop-losses waiting on the key get no item of
+/// their own. Local files only.
+#[cfg(feature = "write")]
+pub fn hl_key_gone(
+    state: &std::path::Path,
+    wallets: &[(String, alloy::primitives::Address, String)],
+) -> Vec<NeedItem> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = vec![];
+    for (machine, safe, chain) in wallets {
+        if !seen.insert(*safe) {
+            continue;
+        }
+        let Some(gone) = crate::hl_key_life::load_gone(state, *safe) else {
+            continue;
+        };
+        // The stopped-key notice (a recorded stop) and the orders alert already say it.
+        if crate::hl_agent::LocalStop::for_safe(state, *safe).engaged()
+            || crate::hl_monitor::load_watch(state, *safe).is_some_and(|w| !w.foreign.is_empty())
+        {
+            continue;
+        }
+        // Orbit's own removal, executed before the agent finalized it: the same notice as after
+        // finalize, under the same id, so it is one notice throughout. Nothing is recorded here.
+        if crate::hl_key_life::removal_prepared(state, machine, *safe, gone.key)
+            && gone.reads >= crate::hl_key_life::GONE_READS
+        {
+            let mut need = item(
+                format!("{HL_STOPPED_PREFIX}{safe:#x}"),
+                HL_KEY_STOPPED_TITLE.into(),
+                &format!(
+                    "{} {HL_KEY_REMOVED_LINE}",
+                    crate::hl_agent::SIGNER_STOPPED_DETAIL
+                ),
+                Some(chain.clone()),
+                "hyperliquid",
+                Some(machine.clone()),
+                i64::try_from(gone.since_ms / 1000).unwrap_or(0),
+            );
+            need.technical = json!({"safe": format!("{safe:#x}"), "stop": "removal"});
+            out.push(need);
+            continue;
+        }
+        let Some(life) = crate::hl_key_life::gone_life(&gone) else {
+            continue;
+        };
+        if crate::hl_key_life::note_quiet(state, machine, *safe) {
+            continue;
+        }
+        let Some(notice) = life.owner_notice() else {
+            continue;
+        };
+        let mut need = item(
+            format!("{HL_KEY_GONE_PREFIX}{safe:#x}"),
+            notice.title.unwrap_or_default(),
+            &notice.text,
+            Some(chain.clone()),
+            "hyperliquid",
+            Some(machine.clone()),
+            i64::try_from(gone.since_ms / 1000).unwrap_or(0),
+        );
+        need.technical = json!({"safe": format!("{safe:#x}"), "key_life": life.code()});
+        out.push(need);
+    }
+    out
+}
+
+/// [`hl_key_gone`] for the configured HyperEVM wallets.
+#[cfg(feature = "write")]
+pub fn hl_key_gone_from_ctx(ctx: &PipelineCtx) -> Vec<NeedItem> {
+    hl_key_gone(&ctx.settings.state_dir(), &hl_wallets_of(ctx))
+}
+
+/// The configured HyperEVM wallets: (name, Safe, chain).
+fn hl_wallets_of(ctx: &PipelineCtx) -> Vec<(String, alloy::primitives::Address, String)> {
+    ctx.settings
         .machines
         .iter()
         .filter(|(_, cfg)| crate::chain::chain_id_for(&cfg.chain) == Some(999))
@@ -561,8 +641,12 @@ pub fn hl_key_stopped_from_ctx(ctx: &PipelineCtx) -> Vec<NeedItem> {
                 crate::kit_chain::canonicalize(&cfg.chain),
             )
         })
-        .collect();
-    hl_key_stopped(&ctx.settings.state_dir(), &wallets)
+        .collect()
+}
+
+/// [`hl_key_stopped`] for the configured HyperEVM wallets.
+pub fn hl_key_stopped_from_ctx(ctx: &PipelineCtx) -> Vec<NeedItem> {
+    hl_key_stopped(&ctx.settings.state_dir(), &hl_wallets_of(ctx))
 }
 
 /// Whether the orders alert or the stopped-key notice is showing for this wallet: both already

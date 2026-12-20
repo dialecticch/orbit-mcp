@@ -444,3 +444,285 @@ fn a_stop_loss_item_says_its_title_once() {
         assert_eq!(perp_stop_need_text(state, reason), None, "{state}");
     }
 }
+
+#[cfg(feature = "write")]
+mod key_gone {
+    use super::super::{HL_KEY_GONE_PREFIX, HL_STOPPED_PREFIX, hl_key_gone};
+    use super::hl_wallets;
+    use crate::hl_key_life::{
+        GONE_READ_GAP_MS, KeyLife, gone_life, gone_note, load_gone, note_read, record_read,
+    };
+    use alloy::primitives::Address;
+
+    const T0: u64 = 1_800_000_000_000;
+
+    fn safe() -> Address {
+        Address::repeat_byte(0x51)
+    }
+    fn key() -> Address {
+        Address::repeat_byte(0x4b)
+    }
+    fn read(dir: &std::path::Path, life: KeyLife, quiet: bool, at: u64) {
+        record_read(dir, safe(), Some((key(), life)), quiet, at).unwrap();
+    }
+
+    /// Shown after the second read a minute after the first, never after one, nor after two in
+    /// the same minute; in the owner notice's own words, opening the wallet's Hyperliquid settings.
+    #[test]
+    fn a_gone_key_shows_after_the_second_read_a_minute_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        read(d, KeyLife::NoLongerListed, false, T0);
+        assert!(hl_key_gone(d, &hl_wallets(safe())).is_empty(), "one read");
+        read(d, KeyLife::NoLongerListed, false, T0 + GONE_READ_GAP_MS - 1);
+        assert!(
+            hl_key_gone(d, &hl_wallets(safe())).is_empty(),
+            "same minute"
+        );
+        assert_eq!(gone_note(d, "hyperevm-safe", safe()), None);
+        read(d, KeyLife::NoLongerListed, false, T0 + GONE_READ_GAP_MS);
+        let items = hl_key_gone(d, &hl_wallets(safe()));
+        assert_eq!(items.len(), 1);
+        let notice = KeyLife::NoLongerListed.owner_notice().unwrap();
+        assert_eq!(items[0].id, format!("{HL_KEY_GONE_PREFIX}{:#x}", safe()));
+        assert_eq!(Some(items[0].title.clone()), notice.title);
+        assert_eq!(items[0].detail.as_deref(), Some(notice.text.as_str()));
+        assert_eq!(items[0].open, Some("hyperliquid"));
+        assert_eq!(items[0].since, i64::try_from(T0 / 1000).unwrap());
+        // The agent's prepare note is the status tool's own line.
+        assert_eq!(
+            gone_note(d, "hyperevm-safe", safe()),
+            KeyLife::NoLongerListed.agent_line()
+        );
+    }
+
+    /// Expired has its own existing notice, shown the same way.
+    #[test]
+    fn an_expired_key_shows_its_own_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        read(d, KeyLife::Expired, false, T0);
+        read(d, KeyLife::Expired, false, T0 + GONE_READ_GAP_MS);
+        let items = hl_key_gone(d, &hl_wallets(safe()));
+        assert_eq!(
+            Some(items[0].title.clone()),
+            KeyLife::Expired.owner_notice().unwrap().title
+        );
+    }
+
+    /// Listed again: the record goes and so does the notice.
+    #[test]
+    fn gone_when_listed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        read(d, KeyLife::NoLongerListed, false, T0);
+        read(d, KeyLife::NoLongerListed, false, T0 + GONE_READ_GAP_MS);
+        assert_eq!(hl_key_gone(d, &hl_wallets(safe())).len(), 1);
+        read(
+            d,
+            KeyLife::Working { until_ms: None },
+            false,
+            T0 + 2 * GONE_READ_GAP_MS,
+        );
+        assert!(load_gone(d, safe()).is_none());
+        assert!(hl_key_gone(d, &hl_wallets(safe())).is_empty());
+    }
+
+    /// While a replacement (or a stop, or a decline) holds, nothing is counted; once it ends the
+    /// count starts over, so a key Orbit's own add just made gets its first minute.
+    #[test]
+    fn nothing_during_a_replacement_and_a_fresh_minute_after_an_add() {
+        let gone = |reads| {
+            Some(crate::hl_key_life::Gone {
+                state: "no_longer_listed".into(),
+                key: key(),
+                since_ms: T0,
+                last_counted_ms: T0,
+                reads,
+            })
+        };
+        let life = Some((key(), KeyLife::NoLongerListed));
+        assert_eq!(note_read(gone(5), life, true, T0 + 1), None, "quiet");
+        let fresh = note_read(None, life, false, T0 + 10).unwrap();
+        assert_eq!(fresh.reads, 1);
+        assert_eq!(gone_life(&fresh), None, "the first minute");
+        // Another key, or another state, starts over too.
+        let other = note_read(
+            gone(5),
+            Some((Address::repeat_byte(9), KeyLife::NoLongerListed)),
+            false,
+            T0 + 1,
+        )
+        .unwrap();
+        assert_eq!(other.reads, 1);
+        assert_eq!(
+            note_read(gone(5), life, false, T0 + GONE_READ_GAP_MS)
+                .unwrap()
+                .reads,
+            6
+        );
+    }
+
+    /// One fact once: not beside the stopped-key notice nor the orders alert.
+    #[test]
+    fn not_beside_the_stopped_notice_or_the_orders_alert() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        read(d, KeyLife::NoLongerListed, false, T0);
+        read(d, KeyLife::NoLongerListed, false, T0 + GONE_READ_GAP_MS);
+        crate::hl_agent::LocalStop::for_safe(d, safe())
+            .engage()
+            .unwrap();
+        assert!(hl_key_gone(d, &hl_wallets(safe())).is_empty());
+        let other = tempfile::tempdir().unwrap();
+        let o = other.path();
+        read(o, KeyLife::NoLongerListed, false, T0);
+        read(o, KeyLife::NoLongerListed, false, T0 + GONE_READ_GAP_MS);
+        crate::hl_monitor::save_watch_for_tests(
+            o,
+            safe(),
+            &crate::hl_monitor::Watch {
+                foreign: vec![crate::hl_monitor::Foreign {
+                    kind: "open_order".into(),
+                    coin: "HYPE".into(),
+                    oid: Some(9),
+                    tid: None,
+                    side: Some("A".into()),
+                    size: Some("2.5".into()),
+                    price: Some("30".into()),
+                    time_ms: 1,
+                }],
+                ..Default::default()
+            },
+        );
+        assert!(hl_key_gone(o, &hl_wallets(safe())).is_empty());
+    }
+
+    /// Orbit's own removal, executed before the agent finalized it: the stopped-key notice with the
+    /// removal line, under its own id, from the first read; never "no longer lists"; nothing
+    /// recorded. After finalize the recorded stop shows the same notice and this one steps aside.
+    #[test]
+    fn an_executed_removal_before_finalize_shows_the_removal_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        crate::owner::hyperliquid_signer::save_removal(
+            d,
+            &crate::owner::hyperliquid_signer::Removal {
+                machine: "hyperevm-safe".into(),
+                safe: safe(),
+                operator: key(),
+                names: vec![],
+                root: None,
+                batch: None,
+                created_at_ms: T0 - 1,
+                agent: None,
+            },
+        )
+        .unwrap();
+        // The decline that started the removal doesn't silence the count.
+        assert!(!crate::hl_key_life::count_quiet(
+            d,
+            "hyperevm-safe",
+            safe(),
+            Some(key())
+        ));
+        read(d, KeyLife::NoLongerListed, false, T0);
+        // One flaky empty list never says "removed".
+        assert!(hl_key_gone(d, &hl_wallets(safe())).is_empty());
+        assert_eq!(gone_note(d, "hyperevm-safe", safe()), None);
+        read(d, KeyLife::NoLongerListed, false, T0 + GONE_READ_GAP_MS);
+        let items = hl_key_gone(d, &hl_wallets(safe()));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, format!("{HL_STOPPED_PREFIX}{:#x}", safe()));
+        assert_eq!(items[0].title, super::super::HL_KEY_STOPPED_TITLE);
+        assert!(
+            items[0]
+                .detail
+                .as_deref()
+                .unwrap()
+                .ends_with(super::super::HL_KEY_REMOVED_LINE)
+        );
+        assert_eq!(items[0].technical["stop"], "removal");
+        assert!(!crate::hl_agent::LocalStop::for_safe(d, safe()).engaged());
+        assert_eq!(
+            gone_note(d, "hyperevm-safe", safe()).as_deref(),
+            Some(crate::hl_agent::SIGNER_STOPPED_DETAIL)
+        );
+        crate::hl_agent::LocalStop::for_safe(d, safe())
+            .engage()
+            .unwrap();
+        assert!(hl_key_gone(d, &hl_wallets(safe())).is_empty());
+    }
+
+    /// A replacement keeps the notice back only while it is plausibly in flight: one made just now
+    /// does; one left longer than the bound (unapproved, or executed and never listed) doesn't, nor
+    /// one whose new key is listed. So a key that really expired reaches Needs you.
+    #[test]
+    fn an_old_abandoned_replacement_never_silences_an_expired_key() {
+        use crate::hl_key_life::{REPLACEMENT_QUIET_MS, replacement_in_flight};
+        use crate::owner::hyperliquid_signer as route;
+        let made = T0;
+        let step = route::Artifact {
+            machine: "hyperevm-safe".into(),
+            chain: "hyperevm".into(),
+            chain_id: 999,
+            safe: safe(),
+            signers: vec![],
+            preimage: crate::onboard::batch_show::BatchPreimage {
+                safe: safe(),
+                chain_id: 999,
+                nonce: 4,
+                calls: vec![],
+                value_route: true,
+            },
+            safe_tx_hash: Default::default(),
+            tx_builder_json: "{}".into(),
+            from_block: 1,
+            created_at_ms: made,
+            simulation: "test".into(),
+            replaces: Some(route::Replaces {
+                key: Address::repeat_byte(0x77),
+                old_listed: true,
+                left: vec![],
+                left_main: false,
+            }),
+            after_decline: false,
+        };
+        let mut seen = route::Seen::default();
+        assert!(replacement_in_flight(Some(&step), &seen, made + 1));
+        assert!(!replacement_in_flight(
+            Some(&step),
+            &seen,
+            made + REPLACEMENT_QUIET_MS
+        ));
+        assert!(!replacement_in_flight(
+            Some(&step),
+            &seen,
+            made + 24 * 60 * 60 * 1000
+        ));
+        seen.agents.insert(
+            Address::repeat_byte(0x77),
+            route::SeenAgent {
+                name: "n".into(),
+                first_seen_ms: made,
+                last_seen_ms: made,
+                valid_until_ms: None,
+            },
+        );
+        assert!(
+            !replacement_in_flight(Some(&step), &seen, made + 1),
+            "listed"
+        );
+        assert!(!replacement_in_flight(None, &seen, made + 1));
+        // Dated ahead of the clock: not in flight.
+        let mut seen_none = route::Seen::default();
+        seen_none.agents.clear();
+        assert!(!replacement_in_flight(Some(&step), &seen_none, made - 1));
+        // With no replacement in flight, the expired key reaches Needs you after two reads.
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        read(d, KeyLife::Expired, false, T0);
+        read(d, KeyLife::Expired, false, T0 + GONE_READ_GAP_MS);
+        assert_eq!(hl_key_gone(d, &hl_wallets(safe())).len(), 1);
+    }
+}
