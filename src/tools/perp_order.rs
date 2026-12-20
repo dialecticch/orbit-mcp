@@ -1097,6 +1097,12 @@ impl Service {
         .await
         .map_err(|_| ())?;
         let mut held = open_cloids(&body)?;
+        // A stop-loss intent still open holds its slot: a later order never takes its id, so the
+        // intent never mistakes that order for its entry.
+        held.extend(super::perp_stops::held_entry_slots(
+            &self.settings().state_dir(),
+            safe,
+        ));
         let ours: Vec<u128> = SLOTS.iter().map(|s| cloid_for(asset, *s)).collect();
         let rows = {
             let guard = self.inner.indexer.lock().map_err(|_| ())?;
