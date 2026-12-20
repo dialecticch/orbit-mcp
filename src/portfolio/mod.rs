@@ -1572,7 +1572,13 @@ pub(crate) async fn refresh_snapshot_with_event_chunk(
                 },
             );
         }
-        Err(e) => note_refresh_failure(machine, refresh_failure_words(e)),
+        Err(e) => {
+            let why = refresh_failure_words(e);
+            // Seen in the log when a later check refuses on a stale total (`nav_stale_safe`): the
+            // Safe by its name and the plain reason, never an address or an endpoint.
+            tracing::warn!(safe = %machine, why = %why, "balance refresh failed; the saved balances stay as they were");
+            note_refresh_failure(machine, why);
+        }
     }
     out
 }
