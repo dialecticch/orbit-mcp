@@ -13,6 +13,18 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, OnceLock};
 const INFO: &str = "https://api.hyperliquid.xyz/info";
+/// A test build's (acceptance-fixtures) Info address without a loopback override: a closed port on
+/// this computer, so a read fails here and never reaches Hyperliquid.
+#[cfg(feature = "acceptance-fixtures")]
+pub const FIXTURES_NO_INFO: &str = "http://127.0.0.1:9/info";
+/// The Info address when no loopback override is set: Hyperliquid's, or in a test build
+/// (acceptance-fixtures) a closed port on this computer.
+pub fn info_default() -> &'static str {
+    #[cfg(feature = "acceptance-fixtures")]
+    return FIXTURES_NO_INFO;
+    #[cfg(not(feature = "acceptance-fixtures"))]
+    INFO
+}
 /// The Info endpoint, or the loopback mock `ORBIT_HYPERLIQUID_INFO_URL` points at; never a third value.
 pub fn info_url() -> String {
     std::env::var("ORBIT_HYPERLIQUID_INFO_URL")
@@ -22,7 +34,7 @@ pub fn info_url() -> String {
                 u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "localhost"))
             })
         })
-        .unwrap_or_else(|| INFO.to_owned())
+        .unwrap_or_else(|| info_default().to_owned())
 }
 /// Serialises every test that points `ORBIT_HYPERLIQUID_INFO_URL` at a loopback mock.
 ///
@@ -3385,14 +3397,14 @@ mod acceptance_extra_agents {
         unsafe {
             std::env::set_var("ORBIT_HYPERLIQUID_INFO_URL", "https://evil.example/info");
         }
-        assert_eq!(info_url(), "https://api.hyperliquid.xyz/info");
+        assert_eq!(info_url(), info_default());
         // Nor one whose name or user part only starts like a loopback address.
         for url in [
             "http://localhost.example.com/info",
             "http://127.0.0.1@evil.example/info",
         ] {
             unsafe { std::env::set_var("ORBIT_HYPERLIQUID_INFO_URL", url) };
-            assert_eq!(info_url(), "https://api.hyperliquid.xyz/info", "{url}");
+            assert_eq!(info_url(), info_default(), "{url}");
         }
 
         // Honour the loopback mock.

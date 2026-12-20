@@ -9,6 +9,7 @@ use std::time::Duration;
 
 pub(crate) const USDC: Address =
     alloy::primitives::address!("b88339cb7199b77e23db6e890353e22632ba630f");
+#[cfg(not(feature = "acceptance-fixtures"))]
 const INFO: &str = "https://api.hyperliquid.xyz/info";
 /// Why a perp increase could not be checked against the value limits. Also what closes, cancels and
 /// unread accounts carry as their "value unknown" reason.
@@ -2184,13 +2185,13 @@ async fn info_body(endpoint: &str, body: Value) -> Result<(Value, u64)> {
 }
 /// `user_fills` against Orbit's own info endpoint.
 pub async fn user_fills_default(account: Address) -> Option<Value> {
-    user_fills(account, INFO).await
+    user_fills(account, &info_endpoint()).await
 }
 
 /// Resolve the recorded cloid to the venue's order id and lifecycle status.
 pub async fn order_status_default(account: Address, cloid: &str) -> Option<Value> {
     info_body(
-        INFO,
+        &info_endpoint(),
         json!({"type":"orderStatus","user":account,"oid":cloid}),
     )
     .await
@@ -2530,8 +2531,18 @@ fn info_endpoint() -> String {
     if let Some(local) = TEST_INFO.lock().unwrap().clone() {
         return local;
     }
+    // A test build (acceptance-fixtures) reads only the loopback stand-in, never Hyperliquid.
+    #[cfg(feature = "acceptance-fixtures")]
+    return crate::reads::hypercore::info_url();
+    #[cfg(not(feature = "acceptance-fixtures"))]
     INFO.to_string()
 }
+/// The Info address the pipeline's own reads use, for pins.
+#[cfg(all(test, feature = "acceptance-fixtures"))]
+pub(crate) fn info_endpoint_for_tests() -> String {
+    info_endpoint()
+}
+
 #[cfg(test)]
 pub(crate) static TEST_INFO: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 /// `TEST_INFO` is process-global: the tests that point it at their own double take turns.
