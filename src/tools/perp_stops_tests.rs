@@ -13,6 +13,9 @@ use crate::tools::perp_stops::{
 };
 use crate::tools::perp_stops::{CrossedAt, average_after_add, crossed_after_add, crossed_refusal};
 use crate::tools::perp_stops::{IntentLock, PassHooks, intent_now, lock_intent, save_intent};
+use crate::tools::perp_stops::{
+    REFUSED_MAX_MS, Refusals, keeps_call_open, note_refusal, placed_answer, refusal_text,
+};
 use crate::tools::perp_stops::{STOP_ID_IN_USE, UNCONFIRMED_RECHECK, UNCONFIRMED_SETTLE_MS};
 use alloy::primitives::B256;
 
@@ -73,6 +76,7 @@ fn intent_for(p: &StopPreview) -> Intent {
         blocked_by: None,
         idempotency_key: None,
         send_unknown_at_ms: None,
+        refused: None,
     }
 }
 
@@ -3256,4 +3260,188 @@ fn a_review_mark_on_an_ended_intent_never_promises_a_stop() {
         (ended["state"].as_str(), ended["reason"].as_str()),
         (Some("not_placed"), Some("market_not_covered"))
     );
+}
+
+/// [`run_intent`] with the hooks kept, to read what the pass noted.
+async fn run_intent_gap(
+    venue: &Fake,
+    p: &StopPreview,
+    i: &Intent,
+    gap_ms: u64,
+) -> (Step, Option<Option<String>>) {
+    let auth = authority(declared(Some(500)), &open_gates);
+    let (_d, nonces) = nonces();
+    let mut hooks = PassHooks::new(&keep_record);
+    hooks.refused_gap_ms = gap_ms;
+    let step = pass_one(venue, &auth, i, Some(p), &key(), &nonces, &mut hooks).await;
+    (step, hooks.refusal.take())
+}
+
+/// A refusal inside an "ok" answer and a top-level "rejected" both note the refusal with
+/// Hyperliquid's words (sanitized), and nothing is sent again while the last refusal is newer than
+/// the gap (the pace): one send per pass, never a burst within a call.
+#[tokio::test]
+async fn a_refused_stop_is_sent_once_a_pass_with_its_words_kept() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let refusing = |raw: ExchangeOutcome| {
+        let mut venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+        venue.on_submit = Box::new(|_, _| {});
+        *venue.reply.lock().unwrap() = vec![Ok(raw)];
+        venue
+    };
+    let inner = refusing(ExchangeOutcome {
+        status: "ok",
+        reason: None,
+        raw: json!({"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Order must have minimum value of $10. <b>"}]}}}),
+    });
+    let (step, refusal) = run_intent_gap(&inner, &p, &intent_for(&p), 58_000).await;
+    assert_eq!(step, Step::Waiting("rejected"));
+    assert_eq!(
+        refusal,
+        Some(Some("Order must have minimum value of $10. b".into()))
+    );
+    assert_eq!(inner.orders_sent(), 1);
+    let top = refusing(ExchangeOutcome {
+        status: "rejected",
+        reason: Some("Too many cumulative requests sent".into()),
+        raw: json!({"status":"err","response":"Too many cumulative requests sent"}),
+    });
+    let (step, refusal) = run_intent_gap(&top, &p, &intent_for(&p), 58_000).await;
+    assert_eq!(step, Step::Waiting("rejected"));
+    assert_eq!(
+        refusal,
+        Some(Some("Too many cumulative requests sent".into()))
+    );
+    // Refused a second ago: the next look within the pass sends nothing.
+    let mut i = intent_for(&p);
+    i.refused = Some(Refusals {
+        first_ms: NOW - 1_000,
+        last_ms: NOW - 1_000,
+        text: None,
+    });
+    let quiet = refusing(ExchangeOutcome {
+        status: "rejected",
+        reason: None,
+        raw: json!({}),
+    });
+    let (step, refusal) = run_intent_gap(&quiet, &p, &i, 58_000).await;
+    assert_eq!((step, refusal), (Step::Waiting("rejected"), None));
+    assert_eq!(quiet.orders_sent(), 0, "no send within the gap");
+    // A pass later: sent again, once.
+    i.refused = Some(Refusals {
+        first_ms: NOW - 60_000,
+        last_ms: NOW - 60_000,
+        text: None,
+    });
+    let (_, refusal) = run_intent_gap(&quiet, &p, &i, 58_000).await;
+    assert_eq!(refusal, Some(None));
+    assert_eq!(quiet.orders_sent(), 1);
+    // A refused step never keeps a call's quick loop going; other waits still do.
+    assert!(!keeps_call_open(&Step::Waiting("rejected")));
+    assert!(keeps_call_open(&Step::Waiting("busy")));
+    assert!(keeps_call_open(&Step::Unconfirmed));
+}
+
+/// At every pace a stop Hyperliquid keeps refusing ends as not placed ("rejected") at the first
+/// pass REFUSED_MAX_MS after the first refusal; an accepted send in between starts it over; a
+/// guarding stop keeps the one on the book.
+#[test]
+fn a_refused_stop_ends_at_the_bound_at_every_pace() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    for pace_s in [20u64, 60, 300] {
+        let mut i = intent_for(&p);
+        let mut t = NOW;
+        let mut passes = 0;
+        let end = loop {
+            passes += 1;
+            let step = note_refusal(&mut i, Some(Some("x".into())), Step::Waiting("rejected"), t);
+            if step != Step::Waiting("rejected") {
+                break (step, t);
+            }
+            t += pace_s * 1_000;
+            assert!(passes < 100, "never ends at {pace_s} s");
+        };
+        assert_eq!(end.0, Step::Stale("rejected"), "{pace_s} s");
+        assert!(end.1 - NOW >= REFUSED_MAX_MS && end.1 - NOW < REFUSED_MAX_MS + pace_s * 1_000);
+        assert_eq!(i.refused.as_ref().unwrap().text.as_deref(), Some("x"));
+    }
+    // An accepted send in between clears it: the bound counts from the next refusal.
+    let mut i = intent_for(&p);
+    note_refusal(&mut i, Some(None), Step::Waiting("rejected"), NOW);
+    note_refusal(&mut i, None, Step::Unconfirmed, NOW + 60_000);
+    assert_eq!(i.refused, None);
+    let later = NOW + REFUSED_MAX_MS + 1;
+    assert_eq!(
+        note_refusal(&mut i, Some(None), Step::Waiting("rejected"), later),
+        Step::Waiting("rejected")
+    );
+    // Another wait (busy) keeps the clock; the words of the last refusal that had words stay.
+    let mut i = intent_for(&p);
+    note_refusal(
+        &mut i,
+        Some(Some("first".into())),
+        Step::Waiting("rejected"),
+        NOW,
+    );
+    note_refusal(&mut i, None, Step::Waiting("busy"), NOW + 1);
+    note_refusal(&mut i, Some(None), Step::Waiting("rejected"), NOW + 2);
+    assert_eq!(
+        i.refused.as_ref().map(|r| (r.first_ms, r.text.clone())),
+        Some((NOW, Some("first".into())))
+    );
+    // Guarding: never ended here.
+    let mut g = intent_for(&p);
+    g.state = "guarding".into();
+    note_refusal(&mut g, Some(None), Step::Waiting("rejected"), NOW);
+    assert_eq!(
+        note_refusal(
+            &mut g,
+            Some(None),
+            Step::Waiting("rejected"),
+            NOW + REFUSED_MAX_MS
+        ),
+        Step::Waiting("rejected")
+    );
+}
+
+/// The ended stop: the sentence (Needs you, activity), the agent's not_placed answer and the
+/// waiting list carry the reason; Hyperliquid's words go to the agent only, sanitized.
+#[test]
+fn a_refused_stop_says_so_and_only_the_agent_gets_hyperliquids_words() {
+    assert_eq!(
+        not_placed_sentence("ETH", "rejected"),
+        "Orbit didn't place the stop-loss for your ETH order, because Hyperliquid refused it."
+    );
+    let p = preview_of(price("38"), NOW - 1_000);
+    let mut i = intent_for(&p);
+    note_refusal(
+        &mut i,
+        Some(Some("Order has invalid price.".into())),
+        Step::Waiting("rejected"),
+        NOW,
+    );
+    let ended = note_refusal(
+        &mut i,
+        Some(None),
+        Step::Waiting("rejected"),
+        NOW + REFUSED_MAX_MS,
+    );
+    let v = placed_answer(&i, &ended);
+    assert_eq!(v["state"], "not_placed");
+    assert_eq!(v["reason"], "rejected");
+    assert_eq!(v["reason_text"], "Order has invalid price.");
+    let w = placed_answer(&i, &Step::Waiting("rejected"));
+    assert_eq!(w["reason_text"], "Order has invalid price.");
+    assert!(
+        placed_answer(&i, &Step::Waiting("busy"))
+            .get("reason_text")
+            .is_none()
+    );
+    // Sanitizing: control and markup characters out, whitespace collapsed, at most 160.
+    assert_eq!(
+        refusal_text("a\u{0}b\n\t<script>`x`</script> [c](d)").as_deref(),
+        Some("ab scriptx/script c(d)")
+    );
+    assert_eq!(refusal_text(&"y".repeat(400)).unwrap().chars().count(), 160);
+    assert_eq!(refusal_text("<>\n"), None);
 }

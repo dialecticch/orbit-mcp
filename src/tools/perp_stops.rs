@@ -189,6 +189,86 @@ pub(crate) struct Intent {
     /// When execute's send came back with an unknown outcome and the intent was kept for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_unknown_at_ms: Option<u64>,
+    /// Hyperliquid refused this stop's placement: since when, the last send, and its words (for
+    /// the agent only). Cleared by a stop on the book or a send that wasn't refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<Refusals>,
+}
+
+/// Placements Hyperliquid refused in a row. At most one send a pass ([`PassHooks::refused_gap_ms`]),
+/// and [`REFUSED_MAX_MS`] after the first refusal the stop ends as not placed ("rejected").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Refusals {
+    pub first_ms: u64,
+    pub last_ms: u64,
+    /// Hyperliquid's words, through [`refusal_text`]. Never shown on the owner page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// How long a stop Hyperliquid keeps refusing is tried: the bound an unknown send already has.
+pub(crate) const REFUSED_MAX_MS: u64 = UNKNOWN_SEND_MAX_MS;
+
+/// A pass's refusal on the intent's record, and the step it ends as. `refusal`: this pass sent
+/// and Hyperliquid refused (its words, if any). A stop on the book or a send that wasn't refused
+/// clears the record. A stop not yet placed that is still refused [`REFUSED_MAX_MS`] after the
+/// first refusal ends as not placed ("rejected"); a guarding stop keeps the one on the book.
+pub(crate) fn note_refusal(
+    intent: &mut Intent,
+    refusal: Option<Option<String>>,
+    step: Step,
+    now_ms: u64,
+) -> Step {
+    if let Some(text) = refusal {
+        let earlier = intent.refused.take();
+        intent.refused = Some(Refusals {
+            first_ms: earlier.as_ref().map_or(now_ms, |r| r.first_ms),
+            last_ms: now_ms,
+            text: text.or_else(|| earlier.and_then(|r| r.text)),
+        });
+    } else if matches!(step, Step::Placed { .. } | Step::Unconfirmed) {
+        intent.refused = None;
+    }
+    match (&step, &intent.refused) {
+        (Step::Waiting("rejected"), Some(r))
+            if intent.state != "guarding"
+                && now_ms.saturating_sub(r.first_ms) >= REFUSED_MAX_MS =>
+        {
+            Step::Stale("rejected")
+        }
+        _ => step,
+    }
+}
+
+/// Whether a step keeps a call's quick loop going. A refused stop is settled for the call: its
+/// next send waits for a later pass.
+pub(crate) fn keeps_call_open(step: &Step) -> bool {
+    matches!(step, Step::Waiting(_) | Step::Unconfirmed) && *step != Step::Waiting("rejected")
+}
+
+/// Hyperliquid's refusal words, safe to hand to an agent: printable characters only (no control
+/// or markup characters), whitespace collapsed, at most 160 characters. None when nothing is left.
+pub(crate) fn refusal_text(raw: &str) -> Option<String> {
+    let kept: String = raw
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '<' | '>' | '&' | '`' | '\\' | '{' | '}' | '[' | ']' | '|' | '*' | '_' | '#'
+                )
+        })
+        .collect();
+    let text: String = kept
+        .split(' ')
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(160)
+        .collect();
+    (!text.is_empty()).then_some(text)
 }
 
 /// One stop this intent signed, saved before the signing (#332).
@@ -387,6 +467,7 @@ pub(crate) fn confirm(
         blocked_by: None,
         idempotency_key: Some(idempotency_key.to_owned()),
         send_unknown_at_ms: None,
+        refused: None,
     };
     save_intent(state, &intent)?;
     let _ = std::fs::remove_file(pending);
@@ -705,6 +786,7 @@ pub(crate) fn intents(state: &Path, safe: Address) -> Vec<Intent> {
                     blocked_by: None,
                     idempotency_key: None,
                     send_unknown_at_ms: None,
+                    refused: None,
                 })
         })
         .collect();
@@ -1300,6 +1382,9 @@ pub(crate) fn not_placed_sentence(coin: &str, reason: &str) -> String {
         "profit_side" => format!(
             "Orbit didn't place the stop-loss for your {coin} order, because after the fill the stop price was on the profit side of your average entry price, and Orbit places a stop-loss only on the loss side."
         ),
+        "rejected" => format!(
+            "Orbit didn't place the stop-loss for your {coin} order, because Hyperliquid refused it."
+        ),
         "no_usable_price" => format!(
             "Orbit didn't place the stop-loss for your {coin} order, because it couldn't work out a price Hyperliquid accepts."
         ),
@@ -1604,6 +1689,15 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
     {
         return Step::Waiting(UNCONFIRMED_RECHECK);
     }
+    // After a refusal, at most one send a pass: a quicker look (the 1-second loop of a call, the
+    // follow-ups after a review's send) signs nothing new.
+    if intent
+        .refused
+        .as_ref()
+        .is_some_and(|r| now.saturating_sub(r.last_ms) < hooks.refused_gap_ms)
+    {
+        return Step::Waiting("rejected");
+    }
     let sent = SentStop {
         coin: preview.coin.clone(),
         is_buy: order.is_buy(),
@@ -1690,7 +1784,10 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
         // A top-level "ok" can still carry a refusal for the order itself.
         Ok(o) if o.status == "ok" => super::protective_orders::order_reason(&o.raw, 0),
         Ok(o) if o.status == "busy" => return Step::Waiting("busy"),
-        Ok(o) if o.status == "rejected" => return Step::Waiting("rejected"),
+        Ok(o) if o.status == "rejected" => {
+            hooks.refusal = Some(o.reason.as_deref().and_then(refusal_text));
+            return Step::Waiting("rejected");
+        }
         _ => return Step::Unconfirmed,
     };
     if let Some(reason) = &refused {
@@ -1714,8 +1811,10 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
             };
         }
     }
-    if refused.is_some() {
-        // Refused and not on the book: nothing was placed; the next pass tries again.
+    if let Some(reason) = &refused {
+        // Refused and not on the book: nothing was placed; a later pass tries again, until
+        // REFUSED_MAX_MS after the first refusal.
+        hooks.refusal = Some(refusal_text(reason));
         return Step::Waiting("rejected");
     }
     // A stop that triggered at once may already be gone from the book; the next pass reads the
@@ -1812,6 +1911,10 @@ pub(crate) struct PassHooks<'a> {
     pub placing: Option<crate::hl_monitor::Placing>,
     /// The order holding this stop's id, when the pass waits on `stop_id_in_use`.
     pub blocked_by: Option<crate::hl_monitor::Foreign>,
+    /// Set when this pass sent the stop and Hyperliquid refused it: its words, if any.
+    pub refusal: Option<Option<String>>,
+    /// After a refusal, no new send for this long: the background pace, so at most one a pass.
+    pub refused_gap_ms: u64,
 }
 
 impl<'a> PassHooks<'a> {
@@ -1820,6 +1923,8 @@ impl<'a> PassHooks<'a> {
             record,
             placing: None,
             blocked_by: None,
+            refusal: None,
+            refused_gap_ms: 0,
         }
     }
 }
@@ -2108,6 +2213,26 @@ impl super::Service {
         budget: std::time::Duration,
     ) -> Vec<(Intent, Step)> {
         let started = std::time::Instant::now();
+        // After a refusal, the next send waits for the background pace (less a little, so the next
+        // background pass sends): at most one send a pass.
+        let refused_gap_ms = {
+            let settings = self.settings();
+            let mode = crate::rpc_usage::effective_mode(
+                &self
+                    .inner
+                    .indexer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                settings.mcp.rpc_usage_mode,
+            );
+            crate::rpc_usage::background_interval_s(
+                settings.mcp.poll_interval_set,
+                settings.mcp.poll_interval_s,
+                mode,
+            )
+            .saturating_mul(1_000)
+            .saturating_sub(2_000)
+        };
         let state = self.settings().state_dir();
         let Ok(cfg) = self.machine_cfg(machine) else {
             return vec![];
@@ -2264,6 +2389,7 @@ impl super::Service {
                 // The pass holds the order watch's wait only from a send until its order id is
                 // recorded below.
                 let mut hooks = PassHooks::new(&record);
+                hooks.refused_gap_ms = refused_gap_ms;
                 // The token the market settles profit and loss in, for the fill sentence: read
                 // (once per dex) before the send, never between a send and its record.
                 if let Some(p) = &preview {
@@ -2284,6 +2410,14 @@ impl super::Service {
                     intent.step_overs = saved.step_overs;
                 }
                 intent.blocked_by = hooks.blocked_by.take();
+                // Refusals in a row (agent-only words); a stop on the book or a send that wasn't
+                // refused clears them. Past REFUSED_MAX_MS from the first, a stop not yet placed
+                // ends as not placed.
+                let refused_before = intent.refused.clone();
+                let step = note_refusal(&mut intent, hooks.refusal.take(), step, now_fn());
+                if intent.refused != refused_before && save_intent(&state, &intent).is_err() {
+                    tracing::warn!(intent_id = %intent.intent_id, "perp stop refusal record not written");
+                }
                 if let (Step::Placed { oid, .. }, Some(p)) = (&step, &preview) {
                     // Recorded for the monitor, so it is never taken for an order Orbit didn't send.
                     if intent.stop_oid != Some(*oid) {
@@ -2361,7 +2495,7 @@ impl super::Service {
                 } else {
                     unsettled(step)
                 };
-                if matches!(step, Step::Waiting(_) | Step::Unconfirmed) {
+                if keeps_call_open(&step) {
                     settled_all = false;
                 }
                 done.push((intent, step));
@@ -2613,6 +2747,11 @@ pub(crate) fn waiting_stops(state: &Path, machine: &str, safe: Address) -> Vec<V
                 "since_ms": i.created_at_ms,
                 "intent_id": i.intent_id,
             });
+            if reason == Some("placement_rejected_retrying")
+                && let Some(text) = i.refused.as_ref().and_then(|r| r.text.clone())
+            {
+                row["reason_text"] = text.into();
+            }
             match checked_preview(state, &i) {
                 Some(p) => {
                     row["readable"] = true.into();
@@ -2676,12 +2815,23 @@ pub(crate) fn placed_size(intent: &Intent, generation: u32) -> Option<String> {
 /// it (`size`, as sent to the venue: Orbit says what it sent, never compared to the position).
 pub(crate) fn placed_answer(intent: &Intent, step: &Step) -> Value {
     let mut v = step_json(Some(step), &intent.intent_id);
+    with_refusal_text(&mut v, intent);
     if let Step::Placed { generation, .. } = step
         && let Some(size) = placed_size(intent, *generation)
     {
         v["size"] = Value::String(size);
     }
     v
+}
+
+/// Hyperliquid's words for a refused stop, beside reason "rejected", for the agent (never the
+/// owner page).
+pub(crate) fn with_refusal_text(v: &mut Value, intent: &Intent) {
+    if v["reason"] == "rejected"
+        && let Some(text) = intent.refused.as_ref().and_then(|r| r.text.clone())
+    {
+        v["reason_text"] = Value::String(text);
+    }
 }
 
 /// The step an answer reports when `settle` could not save it. A wait sent nothing: it stays a
