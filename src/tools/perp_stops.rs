@@ -456,7 +456,11 @@ pub(crate) async fn keep_after_unknown_send(state: &Path, intent: &Intent, now_m
             serde_json::json!({"state": "after_fill", "intent_id": i.intent_id, "sentence": SEND_UNKNOWN_STOP_SENTENCE})
         }
         Ok(Some(i)) if i.state == "guarding" => {
-            serde_json::json!({"state": "placed", "intent_id": i.intent_id})
+            let mut v = serde_json::json!({"state": "placed", "intent_id": i.intent_id});
+            if let Some(size) = placed_size(&i, i.generation) {
+                v["size"] = Value::String(size);
+            }
+            v
         }
         _ => serde_json::json!({"state": "unconfirmed", "intent_id": intent.intent_id}),
     }
@@ -2197,7 +2201,10 @@ impl super::Service {
         let steps = self
             .perp_stop_pass_for(machine, Some(&intent.intent_id), CONFIRM_WAIT)
             .await;
-        step_json(steps.last().map(|(_, s)| s), &intent.intent_id)
+        match steps.last() {
+            Some((i, s)) => placed_answer(i, s),
+            None => step_json(None, &intent.intent_id),
+        }
     }
 
     /// Every Safe's waiting intents, once each, within `budget`.
@@ -2339,6 +2346,29 @@ impl super::Service {
 }
 
 /// A pass result for an answer: a state code, the order id when placed, the reason otherwise.
+/// The size Orbit sent for this intent's stop of `generation`, from its own send record.
+pub(crate) fn placed_size(intent: &Intent, generation: u32) -> Option<String> {
+    intent
+        .sends
+        .as_ref()?
+        .iter()
+        .rev()
+        .find(|s| s.generation == generation)
+        .map(|s| s.size.clone())
+}
+
+/// The stop-loss part of an answer: [`step_json`], and for a placed stop the size Orbit sent for
+/// it (`size`, as sent to the venue: Orbit says what it sent, never compared to the position).
+pub(crate) fn placed_answer(intent: &Intent, step: &Step) -> Value {
+    let mut v = step_json(Some(step), &intent.intent_id);
+    if let Step::Placed { generation, .. } = step
+        && let Some(size) = placed_size(intent, *generation)
+    {
+        v["size"] = Value::String(size);
+    }
+    v
+}
+
 pub(crate) fn step_json(step: Option<&Step>, intent_id: &str) -> Value {
     use serde_json::json;
     match step {

@@ -1127,6 +1127,25 @@ impl Service {
     }
 }
 
+/// A `metaAndAssetCtxs` answer that lists markets: a non-empty universe and the price contexts.
+/// Anything else (an error body, an empty list) is a read that failed, never a market not covered.
+pub(crate) fn market_list_readable(body: &Value) -> bool {
+    body[0]["universe"]
+        .as_array()
+        .is_some_and(|u| !u.is_empty())
+        && body[1].is_array()
+}
+
+/// The market is listed, but its price couldn't be read.
+pub(crate) fn price_unreadable(coin: &str) -> Refusal {
+    refuse(
+        "busy",
+        format!(
+            "Orbit couldn't read {coin}'s price on Hyperliquid just now. Try again in a minute; nothing was prepared."
+        ),
+    )
+}
+
 fn output(value: Value) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::success(vec![Content::text(
         serde_json::to_string_pretty(&value)
@@ -1214,6 +1233,11 @@ impl Service {
                 bodies.insert(d, (body, dex_name.to_owned()));
             }
         }
+        // A market list that failed or came back empty says nothing about what this Safe can trade:
+        // never "not covered" (L5c).
+        if !bodies.values().all(|(b, _)| market_list_readable(b)) {
+            return output(busy());
+        }
         let row_at = |asset: u32| -> Option<&Value> {
             let d = crate::packages::dex_of_asset(asset)?;
             let index = crate::packages::dex_asset_range(d).map(|r| u64::from(asset) - r.start)?;
@@ -1252,6 +1276,10 @@ impl Service {
                         .unwrap_or(u32::MAX);
                 }
                 f
+            }
+            // Listed, but its price is missing (L5d): said as the price, not the list.
+            Err("mark_unavailable") => {
+                return output(refusal_json(&price_unreadable(&coin)));
             }
             _ => return output(busy()),
         };

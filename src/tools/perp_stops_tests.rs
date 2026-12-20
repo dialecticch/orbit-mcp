@@ -2630,3 +2630,24 @@ fn an_open_intents_slot_is_held() {
     crate::tools::perp_stops::close_intent(state, &i);
     assert!(crate::tools::perp_stops::held_entry_slots(state, safe()).is_empty());
 }
+
+/// Packages L1c: a placed stop's answer carries the size Orbit sent (`size`), as sent to the venue;
+/// when the position read lags, that is the lagging size, said as sent and never compared.
+#[tokio::test]
+async fn a_placed_stops_answer_says_the_size_orbit_sent() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    let i = recording(&p);
+    save_intent(state, &i).unwrap();
+    let step = pass_as_the_service_runs_it(state, &venue, &p, &i.intent_id).await;
+    let now = intent_now(state, safe(), &i.intent_id).unwrap();
+    let answer = crate::tools::perp_stops::placed_answer(&now, &step);
+    assert_eq!(answer["state"], "placed");
+    let sent = &venue.submitted()[0]["action"]["orders"][0]["s"];
+    assert_eq!(&answer["size"], sent, "the size sent to the venue");
+    // Not placed: no size.
+    let waiting = crate::tools::perp_stops::placed_answer(&now, &Step::Waiting("entry_open"));
+    assert!(waiting.get("size").is_none());
+}
