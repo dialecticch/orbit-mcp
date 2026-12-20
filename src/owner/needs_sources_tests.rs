@@ -687,6 +687,7 @@ mod key_gone {
                 left_main: false,
             }),
             after_decline: false,
+            resumes_line: false,
         };
         let mut seen = route::Seen::default();
         assert!(replacement_in_flight(Some(&step), &seen, made + 1));
