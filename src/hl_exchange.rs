@@ -43,8 +43,27 @@ pub fn exchange_url() -> String {
 /// The override counts only when its host IS a loopback address (the parsed
 /// host, never a prefix of the text: `http://localhost.example` is not one).
 fn exchange_url_from(over: Option<String>) -> String {
+    exchange_override(over).unwrap_or_else(|| exchange_default().to_owned())
+}
+
+fn exchange_override(over: Option<String>) -> Option<String> {
     over.filter(|u| u.starts_with("http://") && crate::onboard::rpc_choice::is_loopback_rpc(u))
-        .unwrap_or_else(|| EXCHANGE_URL.to_owned())
+}
+
+/// A test build's (acceptance-fixtures) Exchange address without a loopback override: a closed
+/// port on this computer. `submit` refuses before that anyway.
+#[cfg(feature = "acceptance-fixtures")]
+pub const FIXTURES_NO_EXCHANGE: &str = "http://127.0.0.1:9/exchange";
+/// Said when a test build would send a signed action with no loopback Exchange set.
+#[cfg(feature = "acceptance-fixtures")]
+pub const FIXTURES_EXCHANGE_REFUSED: &str = "test build (acceptance-fixtures): no loopback \
+     ORBIT_HYPERLIQUID_EXCHANGE_URL is set, so nothing was sent";
+
+fn exchange_default() -> &'static str {
+    #[cfg(feature = "acceptance-fixtures")]
+    return FIXTURES_NO_EXCHANGE;
+    #[cfg(not(feature = "acceptance-fixtures"))]
+    EXCHANGE_URL
 }
 
 /// A msgpack value with insertion-ordered maps: Hyperliquid hashes the action
@@ -556,6 +575,11 @@ pub fn plain_reason(text: &str) -> Option<String> {
 
 /// POST the signed action. `Err` is a transport failure (unreachable).
 pub async fn submit(body: &Value) -> Result<ExchangeOutcome, String> {
+    // A test build never sends a signed action without its loopback stand-in.
+    #[cfg(feature = "acceptance-fixtures")]
+    if exchange_override(std::env::var("ORBIT_HYPERLIQUID_EXCHANGE_URL").ok()).is_none() {
+        return Err(FIXTURES_EXCHANGE_REFUSED.into());
+    }
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(8))
         .redirect(reqwest::redirect::Policy::none())
@@ -1407,8 +1431,50 @@ mod acceptance_gap_a_exchange {
         );
     }
 
+    /// Release builds: with no loopback override, Hyperliquid's own Exchange and Info.
+    #[cfg(not(feature = "acceptance-fixtures"))]
+    #[test]
+    fn a_release_build_defaults_to_hyperliquid() {
+        assert_eq!(exchange_default(), "https://api.hyperliquid.xyz/exchange");
+        assert_eq!(
+            crate::reads::hypercore::info_default(),
+            "https://api.hyperliquid.xyz/info"
+        );
+    }
+
+    /// Test builds (acceptance-fixtures): never Hyperliquid's hosts. Without a loopback override the
+    /// defaults are a closed port here, and a signed action is refused before anything is sent.
+    #[cfg(feature = "acceptance-fixtures")]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the env lock must cover the whole send
+    async fn a_test_build_never_reaches_hyperliquid() {
+        assert!(!exchange_default().contains("hyperliquid"));
+        assert!(!crate::reads::hypercore::info_default().contains("hyperliquid"));
+        let _env = crate::reads::hypercore::INFO_URL_ENV
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let saved = std::env::var("ORBIT_HYPERLIQUID_EXCHANGE_URL").ok();
+        unsafe { std::env::remove_var("ORBIT_HYPERLIQUID_EXCHANGE_URL") };
+        assert_eq!(
+            submit(&json!({"action": {}})).await.err().as_deref(),
+            Some(FIXTURES_EXCHANGE_REFUSED)
+        );
+        unsafe { std::env::remove_var("ORBIT_HYPERLIQUID_INFO_URL") };
+        assert!(!crate::reads::hypercore::info_url().contains("hyperliquid"));
+        assert!(!crate::pipeline::core_perp::info_endpoint_for_tests().contains("hyperliquid"));
+        // The wording reads (market names, quote token) too.
+        assert!(
+            !crate::writes::in_words::info_read()
+                .0
+                .contains("hyperliquid")
+        );
+        if let Some(v) = saved {
+            unsafe { std::env::set_var("ORBIT_HYPERLIQUID_EXCHANGE_URL", v) };
+        }
+    }
+
     // The exchange URL is honoured only on loopback; a non-loopback host is
-    // ignored and the real endpoint stands.
+    // ignored and the default stands.
     #[test]
     fn exchange_url_is_loopback_only() {
         let saved = std::env::var("ORBIT_HYPERLIQUID_EXCHANGE_URL").ok();
@@ -1418,7 +1484,7 @@ mod acceptance_gap_a_exchange {
                 "https://evil.example/exchange",
             );
         }
-        assert_eq!(exchange_url(), "https://api.hyperliquid.xyz/exchange");
+        assert_eq!(exchange_url(), exchange_default());
         unsafe {
             std::env::set_var("ORBIT_HYPERLIQUID_EXCHANGE_URL", "http://127.0.0.1:8080");
         }
