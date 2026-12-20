@@ -2129,10 +2129,22 @@ async fn info_query_in(
     info_body(endpoint, json!({"type":kind,"user":account,"dex":dex})).await
 }
 
+/// Whether a Core Info read at `endpoint` must use https. A release build always does. A test
+/// build (unit tests, or acceptance-fixtures, the `test_build` flag) may use plain http only for a
+/// loopback stand-in; anything else stays https-only.
+pub(crate) fn info_https_only(endpoint: &str, test_build: bool) -> bool {
+    !(test_build
+        && endpoint.trim().starts_with("http://")
+        && crate::onboard::rpc_choice::is_loopback_rpc(endpoint.trim()))
+}
+
 async fn info_body(endpoint: &str, body: Value) -> Result<(Value, u64)> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(4))
-        .https_only(!cfg!(test) || endpoint.starts_with("https://"))
+        .https_only(info_https_only(
+            endpoint,
+            cfg!(any(test, feature = "acceptance-fixtures")),
+        ))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| bad("Core read client unavailable"))?;
@@ -4490,5 +4502,34 @@ mod r12_exposure {
             Some(n),
             n + 10
         ));
+    }
+}
+
+#[cfg(test)]
+mod info_https_tests {
+    use super::info_https_only;
+
+    /// Both sides pinned without depending on how the test itself was built: a release build
+    /// never reads Core Info over http, a test build reads only a loopback stand-in over http.
+    #[test]
+    fn a_core_info_read_uses_http_only_for_a_loopback_stand_in_in_a_test_build() {
+        for stand_in in [
+            "http://127.0.0.1:18700/info",
+            "http://localhost:9/info",
+            "http://[::1]:9/info",
+        ] {
+            assert!(info_https_only(stand_in, false), "release: {stand_in}");
+            assert!(!info_https_only(stand_in, true), "test build: {stand_in}");
+        }
+        for elsewhere in [
+            "http://api.hyperliquid.xyz/info",
+            "http://10.0.0.5:18703/info",
+            "http://127.0.0.1.evil.example/info",
+        ] {
+            assert!(info_https_only(elsewhere, false), "{elsewhere}");
+            assert!(info_https_only(elsewhere, true), "{elsewhere}");
+        }
+        assert!(info_https_only("https://api.hyperliquid.xyz/info", false));
+        assert!(info_https_only("https://api.hyperliquid.xyz/info", true));
     }
 }
