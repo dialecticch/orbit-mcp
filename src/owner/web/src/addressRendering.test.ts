@@ -41,10 +41,22 @@ export function rawAddressRenders(src: string): string[] {
   });
 }
 
+// Spots the name pattern flags that render no address, each with its reason. Exact file and render.
+const NOT_ADDRESSES: Record<string, string> = {
+  // #367: the server's own sentence for a waiting update. Orbit composes it from the reviewed batch and only ever
+  // sends one of its fixed sentences, none with an address (allowlisted on save and on read, server side).
+  "console/PendingRootUpdate.tsx: <p data-update-sentence>{update.owner_sentence}</p>": "fixed server sentence, no address",
+};
+
 describe("addresses render through the Address component", () => {
   it("renders no raw address anywhere on the owner page", () => {
-    const offenders = sources(root).flatMap(file => rawAddressRenders(readFileSync(file, "utf8")).map(h => `${file.slice(root.length)}: ${h}`));
+    const offenders = sources(root).flatMap(file => rawAddressRenders(readFileSync(file, "utf8")).map(h => `${file.slice(root.length)}: ${h}`))
+      .filter(o => !(o in NOT_ADDRESSES));
     expect(offenders).toEqual([]);
+  });
+  it("keeps every exemption in use", () => {
+    const all = sources(root).flatMap(file => rawAddressRenders(readFileSync(file, "utf8")).map(h => `${file.slice(root.length)}: ${h}`));
+    for (const spot of Object.keys(NOT_ADDRESSES)) expect(all).toContain(spot);
   });
   it("catches the shapes the bench found", () => {
     expect(rawAddressRenders(`<code>{current.safe}</code>`)).toHaveLength(1);
