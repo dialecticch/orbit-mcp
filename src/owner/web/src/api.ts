@@ -308,7 +308,9 @@ export interface BatchPrerequisites {
   /** The owner's reason for the limits step; present only when extra packages were chosen. */
   mandate_why?: string | null;
   /** A reviewed permission update waiting for the owner: its Safe app link and file. */
-  root_update?: { state: 'waiting'; primary_action?: { url?: string | null } | null; tx_builder_json: unknown; reviewed_batch?: unknown }
+  root_update?: { state: 'waiting'; primary_action?: { url?: string | null } | null; tx_builder_json: unknown; reviewed_batch?: unknown;
+    /** The prepare tool's own sentence for this update, bound to its reviewed batch; absent when it gave none (#367). */
+    owner_sentence?: string | null }
     /** A later change the owner executed, which Orbit finishes by itself (not setup). */
     | { state: 'executed' };
   /** Where `machine` came from; only `setup_target` is the Safe being set up. */

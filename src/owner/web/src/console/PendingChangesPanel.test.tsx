@@ -9,6 +9,7 @@ import {
  type CheckoutDraft,type CheckoutReview,type CheckoutReviewState,type CheckoutScope,type CheckoutProposal,type PendingChangesActions,type PendingChangesPanelProps,
 } from './PendingChangesPanel';
 import {ownerProposalReason} from './checkoutHost';
+import {UpdateInFlight} from './updateInFlight';
 const hash=(digit:string)=>`0x${digit.repeat(64)}`;
 /** No error drawer: the only "Technical details" is the signed steps'. */
 const onlySignedSteps=(page:string)=>(page.match(/Technical details/g)??[]).length===(page.match(/class="signed-technical"/g)??[]).length;
@@ -642,6 +643,26 @@ describe('package_in_root and root_changed',()=>{
    expect(v.headline).toBe(headline);
    expect(v.primary).toEqual({label:'Prepare again',action:'prepare'});
    expect(v.sentence).not.toContain(code);
+  }
+ });
+});
+
+// #367: while a permission update the agent prepared waits (or is executed and being finished), the page's earlier
+// checkout is kept out of view only when it is finished; an unfinished checkout always stays.
+describe('#367: a finished checkout beside an agent-prepared update',()=>{
+ const inFlight=(p:PendingChangesPanelProps,on:boolean)=>renderToStaticMarkup(<UpdateInFlight.Provider value={on}><PendingChangesPanel {...p}/></UpdateInFlight.Provider>);
+ it('a finished checkout is not shown while the update is in flight, and shows exactly as before once it is not',()=>{
+  const done=reviewed({reviewState:state(true)});
+  expect(pendingChangesModel(done).complete).toBe(true);
+  expect(inFlight(done,true)).toBe('');
+  expect(inFlight(done,false)).toBe(html(done));
+  expect(inFlight(done,false)).toContain('Your changes are active.');
+ });
+ it('an unfinished checkout is never hidden by an update in flight',()=>{
+  for(const p of [reviewed(),reviewed({reviewState:{...state(true),completion_confirmed:false}}),props()]){
+   expect(pendingChangesModel(p).complete).toBe(false);
+   expect(inFlight(p,true)).toBe(html(p));
+   expect(inFlight(p,true)).not.toBe('');
   }
  });
 });
