@@ -392,3 +392,55 @@ fn a_key_in_use_raises_nothing() {
     let safe = alloy::primitives::Address::repeat_byte(7);
     assert!(hl_key_stopped(dir.path(), &hl_wallets(safe)).is_empty());
 }
+
+/// A stop-loss item says its title once: the text gives only the reason, as a full sentence, and
+/// says "wallet", as the page does. The page shows the title with the text everywhere it shows the
+/// item (the Needs you card and list); the activity feed takes only items with a review.
+#[test]
+fn a_stop_loss_item_says_its_title_once() {
+    use super::{PERP_STOP_NEED_TITLE, perp_stop_need_text};
+    let cases = [
+        (
+            "stale",
+            "no_position",
+            "The position was already closed or had turned the other way.",
+        ),
+        (
+            "refused",
+            "profit_side",
+            "After the fill, its price was on the profit side of your average entry price.",
+        ),
+        (
+            "refused",
+            "no_usable_price",
+            "Orbit couldn't work out a price Hyperliquid accepts.",
+        ),
+        (
+            "refused",
+            "preview_mismatch",
+            "Orbit's record of that order doesn't match what was confirmed.",
+        ),
+        (
+            "waiting",
+            "stopped",
+            "Orbit has stopped using its Hyperliquid key for this wallet.",
+        ),
+    ];
+    for (state, reason, text) in cases {
+        let got = perp_stop_need_text(state, reason).unwrap();
+        assert_eq!(got, text);
+        assert!(!got.contains("stop-loss given with a perp order"), "{got}");
+        assert!(!got.contains("Safe"), "{got}");
+    }
+    assert_eq!(
+        PERP_STOP_NEED_TITLE,
+        "A stop-loss given with a perp order isn't in place"
+    );
+    for (state, reason) in [
+        ("in_review", "in_review"),
+        ("waiting", "entry_open"),
+        ("guarding", ""),
+    ] {
+        assert_eq!(perp_stop_need_text(state, reason), None, "{state}");
+    }
+}
