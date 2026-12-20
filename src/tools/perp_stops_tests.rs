@@ -1267,6 +1267,7 @@ fn the_review_finds_the_stop_given_with_its_order() {
         stop_price: None,
         stop_percent_bps: Some(500),
         whole_position: false,
+        size_before: None,
         created_at_ms: 1,
     };
     assert!(stop_for_call(d.path(), safe, &stored).is_none());
@@ -1283,7 +1284,7 @@ fn the_review_finds_the_stop_given_with_its_order() {
         "{line}"
     );
     // After the confirm the pending file is gone; the intent's preview still answers.
-    confirm(d.path(), safe, &call, 2).unwrap().unwrap();
+    confirm(d.path(), safe, &call, "k1", 2).unwrap().unwrap();
     assert!(stop_for_call(d.path(), safe, &stored).is_some());
     // Another call: nothing.
     let other = stored.replace("\"10\"", "\"11\"");
@@ -1349,7 +1350,7 @@ fn every_stop_not_yet_on_hyperliquid_is_listed_with_its_plain_state() {
     let mut p = p;
     p.entry_call_hash = call_hash(&call);
     save_pending(state, &call, &p).unwrap();
-    let mut intent = confirm(state, safe, &call, NOW).unwrap().unwrap();
+    let mut intent = confirm(state, safe, &call, "k1", NOW).unwrap().unwrap();
     // Waiting for its fill.
     let rows = waiting_stops(state, "hl", safe);
     assert_eq!(rows.len(), 1, "{rows:?}");
