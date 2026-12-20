@@ -2750,7 +2750,7 @@ pub(crate) fn waiting_stops(state: &Path, machine: &str, safe: Address) -> Vec<V
             if reason == Some("placement_rejected_retrying")
                 && let Some(text) = i.refused.as_ref().and_then(|r| r.text.clone())
             {
-                row["reason_text"] = text.into();
+                row["hyperliquid_said"] = text.into();
             }
             match checked_preview(state, &i) {
                 Some(p) => {
@@ -2824,13 +2824,14 @@ pub(crate) fn placed_answer(intent: &Intent, step: &Step) -> Value {
     v
 }
 
-/// Hyperliquid's words for a refused stop, beside reason "rejected", for the agent (never the
+/// Hyperliquid's words for a refused stop (`hyperliquid_said`: whose words, read as data), beside
+/// reason "rejected", for the agent (never the
 /// owner page).
 pub(crate) fn with_refusal_text(v: &mut Value, intent: &Intent) {
     if v["reason"] == "rejected"
         && let Some(text) = intent.refused.as_ref().and_then(|r| r.text.clone())
     {
-        v["reason_text"] = Value::String(text);
+        v["hyperliquid_said"] = Value::String(text);
     }
 }
 
