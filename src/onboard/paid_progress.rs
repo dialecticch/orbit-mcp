@@ -182,13 +182,15 @@ pub fn decide(
         let ended = layers
             .iter()
             .any(|l| matches!(l["state"].as_str(), Some("lapsed" | "expired")));
-        return done(if let Some(g) = granted {
-            Plan::Granted(g)
-        } else if ended {
+        // A layer that ended reads as ended even with a grant beside it (#67): the grant is
+        // carried, never shown as "nothing to pay" over a plan that lapsed.
+        return done(if ended {
             Plan::Ended {
                 paid: None,
-                grant: None,
+                grant: granted,
             }
+        } else if let Some(g) = granted {
+            Plan::Granted(g)
         } else {
             Plan::Free
         });
@@ -2750,6 +2752,24 @@ mod status_line_tests {
             line(&granted, false, None),
             "Your access is provided by the curator; there is nothing to pay."
         );
+        // #67: a lapsed layer with no paid period reported, and a grant beside it: the plan reads
+        // as ended (the grant carried), never "nothing to pay".
+        let lapsed_and_granted = json!({"safe": safe,
+            "layers": [{"tier": "pro", "state": "lapsed", "entitled": false}],
+            "effective_tier": {"id": "pro", "rank": 2, "granted_rank": 2, "paid_rank": null}});
+        assert_eq!(
+            line(&lapsed_and_granted, false, None),
+            "Your paid plan has ended. Renew to get paid access back."
+        );
+        let b = decide(&lapsed_and_granted, safe, false, None, now);
+        assert!(matches!(
+            &b.plan,
+            Plan::Ended {
+                paid: None,
+                grant: Some(_)
+            }
+        ));
+        assert_eq!(b.nothing_to_pay(), None);
         let other = picture(Address::repeat_byte(2), "current", now, ahead, true);
         assert_eq!(
             line(&other, false, None),
