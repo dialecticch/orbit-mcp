@@ -14,7 +14,8 @@ use crate::tools::perp_stops::{
 use crate::tools::perp_stops::{CrossedAt, average_after_add, crossed_after_add, crossed_refusal};
 use crate::tools::perp_stops::{IntentLock, PassHooks, intent_now, lock_intent, save_intent};
 use crate::tools::perp_stops::{
-    REFUSED_MAX_MS, Refusals, keeps_call_open, note_refusal, placed_answer, refusal_text,
+    REFUSED_MAX_MS, Refusals, keeps_call_open, not_placed_detail, note_refusal, placed_answer,
+    refusal_text,
 };
 use crate::tools::perp_stops::{STOP_ID_IN_USE, UNCONFIRMED_RECHECK, UNCONFIRMED_SETTLE_MS};
 use alloy::primitives::B256;
@@ -3444,4 +3445,28 @@ fn a_refused_stop_says_so_and_only_the_agent_gets_hyperliquids_words() {
     );
     assert_eq!(refusal_text(&"y".repeat(400)).unwrap().chars().count(), 160);
     assert_eq!(refusal_text("<>\n"), None);
+}
+
+/// An end in a background pass reaches the agent through the "stop-loss wasn't placed" operation
+/// row (`list_operations`), as every other not-placed outcome does: reason "rejected" and
+/// Hyperliquid's words beside it. Other reasons carry no words.
+#[test]
+fn a_background_end_tells_the_agent_through_the_not_placed_row() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let mut i = intent_for(&p);
+    note_refusal(
+        &mut i,
+        Some(Some("Order has invalid price.".into())),
+        Step::Waiting("rejected"),
+        NOW,
+    );
+    let d = not_placed_detail(&i, "ETH", "rejected");
+    assert_eq!(d["reason"], "rejected");
+    assert_eq!(d["hyperliquid_said"], "Order has invalid price.");
+    assert_eq!(d["market"], "ETH-PERP");
+    assert!(
+        not_placed_detail(&i, "ETH", "no_position")
+            .get("hyperliquid_said")
+            .is_none()
+    );
 }
