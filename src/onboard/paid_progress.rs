@@ -186,7 +186,7 @@ pub fn decide(
         let ended = !ended_layers.is_empty();
         // #67: a plan that ended reads as ended unless the curator's grant gives at least the
         // tier that ended; then the person still has it, and it reads as granted. A lapsed tier
-        // whose rank Orbit doesn't know is never put above a standing grant.
+        // whose rank Orbit doesn't know counts as not covered, as a missing granted_rank does.
         let ended_rank = ended_layers
             .iter()
             .filter_map(|l| l["tier"].as_str().and_then(crate::packages::tier_rank))
@@ -196,7 +196,7 @@ pub fn decide(
                 Some(r) => body["effective_tier"]["granted_rank"]
                     .as_u64()
                     .is_some_and(|g| g >= r as u64),
-                None => true,
+                None => false,
             };
         return done(if ended && !grant_covers {
             Plan::Ended {
@@ -2788,6 +2788,11 @@ mod status_line_tests {
             }
         ));
         assert_eq!(b.nothing_to_pay(), None);
+        // An ended tier Orbit doesn't know: not covered, as a missing granted_rank.
+        assert!(matches!(
+            decide(&lapsed_with("gold", "pro", 2), safe, false, None, now).plan,
+            Plan::Ended { .. }
+        ));
         for (case, covered) in [
             ("equal", lapsed_with("pro", "pro", 2)),
             ("above", lapsed_with("basic", "pro", 2)),
