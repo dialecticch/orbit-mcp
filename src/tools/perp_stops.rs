@@ -2264,6 +2264,11 @@ impl super::Service {
                 // The pass holds the order watch's wait only from a send until its order id is
                 // recorded below.
                 let mut hooks = PassHooks::new(&record);
+                // The token the market settles profit and loss in, for the fill sentence: read
+                // (once per dex) before the send, never between a send and its record.
+                if let Some(p) = &preview {
+                    let _ = crate::writes::in_words::quote_for_coin(&p.coin).await;
+                }
                 let step = pass_one(
                     &venue,
                     &auth,
@@ -2303,8 +2308,8 @@ impl super::Service {
                             *oid,
                         );
                     }
-                    // The token the market settles profit and loss in, for the fill sentence.
-                    let quote = crate::writes::in_words::read_quote(p.asset).await;
+                    // Kept from the read before the send: no network read here.
+                    let quote = crate::writes::in_words::quote_known(&p.coin);
                     self.record_protective(
                         &local.machine,
                         &local.cfg.chain,

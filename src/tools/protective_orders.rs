@@ -2430,6 +2430,12 @@ impl Service {
                 }
             });
         };
+        // The token the market settles profit and loss in, for the fill sentence: read before the
+        // send, never between a send and its record (absent when the read fails).
+        let quote = match coin_of(&req.market) {
+            Some(coin) => crate::writes::in_words::quote_for_coin(&coin).await,
+            None => None,
+        };
         // DIA-3417: from the send until the order ids are recorded, the monitor doesn't judge.
         let _placing = crate::hl_monitor::placing();
         let nonces =
@@ -2470,13 +2476,6 @@ impl Service {
                 crate::reads::hypercore::now(),
             )
             .is_ok();
-        // The token the market settles profit and loss in, read once when something was placed:
-        // the fill sentence names it later, never a guess (absent when the read fails).
-        let quote = if out.legs.iter().any(|l| l.oid.is_some()) {
-            crate::writes::in_words::read_quote(out.preview.asset).await
-        } else {
-            None
-        };
         // One ledger row per leg, each with its own status.
         for leg in &out.legs {
             let state = if out.state == "busy" || out.state == "rejected" {
