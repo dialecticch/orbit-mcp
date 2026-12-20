@@ -1689,17 +1689,19 @@ pub(crate) async fn quote_for_coin(coin: &str) -> Option<String> {
         }
         tried.insert(dex.clone(), std::time::Instant::now());
     }
+    let (info, https_only) = info_read();
     let client = reqwest::Client::builder()
         .timeout(READ_DEADLINE)
         .redirect(reqwest::redirect::Policy::none())
-        .https_only(true)
+        .https_only(https_only)
         .build()
         .ok()?;
     let ask = |body: serde_json::Value| {
         let client = client.clone();
+        let info = info.clone();
         async move {
             client
-                .post("https://api.hyperliquid.xyz/info")
+                .post(&info)
                 .json(&body)
                 .send()
                 .await
