@@ -3492,12 +3492,12 @@ fn a_refused_stop_says_so_and_only_the_agent_gets_hyperliquids_words() {
     let v = placed_answer(&i, &ended);
     assert_eq!(v["state"], "not_placed");
     assert_eq!(v["reason"], "rejected");
-    assert_eq!(v["reason_text"], "Order has invalid price.");
+    assert_eq!(v["hyperliquid_said"], "Order has invalid price.");
     let w = placed_answer(&i, &Step::Waiting("rejected"));
-    assert_eq!(w["reason_text"], "Order has invalid price.");
+    assert_eq!(w["hyperliquid_said"], "Order has invalid price.");
     assert!(
         placed_answer(&i, &Step::Waiting("busy"))
-            .get("reason_text")
+            .get("hyperliquid_said")
             .is_none()
     );
     // Sanitizing: control and markup characters out, whitespace collapsed, at most 160.
