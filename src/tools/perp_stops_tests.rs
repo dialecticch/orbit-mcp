@@ -2882,3 +2882,18 @@ fn a_resting_limit_below_the_mark_is_judged_as_in_0_1_18() {
     assert!(check_at_preview(&below, true, false, &limit, 2, None, "HYPE").is_ok());
     assert!(price_stop_crossed_at_preview(&below, true, &mark, "HYPE").is_none());
 }
+
+/// The fills watch's placing row (#280): the first stop, adopted or under a stepped id, gets the
+/// intent's row; a stop placed in place of another while guarding gets its own, naming the old;
+/// the stop already on record writes nothing.
+#[test]
+fn every_stop_that_comes_to_rest_has_one_placing_row() {
+    use crate::tools::perp_stops::placing_row_for;
+    let mut i = intent_for(&preview_of(price("38"), NOW - 1_000));
+    i.state = "waiting".into();
+    assert_eq!(placing_row_for(&i, 7), Some(None));
+    i.state = "guarding".into();
+    i.stop_oid = Some(7);
+    assert_eq!(placing_row_for(&i, 7), None, "already on record");
+    assert_eq!(placing_row_for(&i, 8), Some(Some(7)), "a replacement");
+}

@@ -1290,6 +1290,9 @@ where
         return Ok(Checked::Waiting);
     }
     ours.oids = protective_oids(state, safe)?;
+    // Issue 280: a copy taken before any claim is added, for recording Orbit's own stop fills after
+    // the judgement below. The judgement itself never sees it.
+    let protective = ours.oids.clone();
     // Orders Orbit's sends placed stay Orbit's, their later fills too (review M4), but only while
     // each is still exactly what its send placed and its fills stay within it (review N1).
     apply_claims(&mut w, &mut ours, &orders, &fills, window_ms, now_ms);
@@ -1347,7 +1350,69 @@ where
         &crate::hl_agent::LocalStop::for_safe(state, safe),
     );
     save_watch(state, safe, &now).map_err(|_| "record_unwritable")?;
+    drop(_l);
+    record_protective_outcomes(
+        store,
+        machine,
+        &protective,
+        &fills,
+        &orders,
+        now_ms,
+        |oid| {
+            crate::watchdog_hyperliquid::info(
+                &http,
+                &endpoint,
+                json!({"type":"orderStatus","user":user,"oid":oid}),
+            )
+        },
+    )
+    .await;
     Ok(result)
+}
+
+#[cfg(feature = "write")]
+/// Issue 280: what became of Orbit's own stop-loss and take-profit orders, from the reads this
+/// check already made, plus at most a few `orderStatus` reads
+/// ([`crate::hl_protective_fills::STATUS_READS_PER_CHECK`]). Runs after the judgement is saved;
+/// nothing here can change it, and a failure only leaves the rows as they were.
+pub async fn record_protective_outcomes<S, SF>(
+    store: &std::sync::Mutex<crate::indexer::store::IndexerStore>,
+    machine: &str,
+    protective: &BTreeSet<u64>,
+    fills: &Value,
+    orders: &[Value],
+    now_ms: u64,
+    order_status: S,
+) where
+    S: Fn(u64) -> SF,
+    SF: std::future::Future<Output = Result<Value, &'static str>>,
+{
+    use crate::hl_protective_fills as pf;
+    if protective.is_empty() {
+        return;
+    }
+    let placed = {
+        let guard = match store.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        pf::placed(&guard, machine, protective)
+    };
+    let (filled, ask) = pf::from_reads(&placed, fills, orders, now_ms);
+    for (p, fills, partly) in filled {
+        pf::record(store, &p, &pf::Outcome::Filled { fills, partly }, now_ms);
+    }
+    for p in ask {
+        match order_status(p.oid)
+            .await
+            .ok()
+            .as_ref()
+            .and_then(pf::from_status)
+        {
+            Some(outcome) => pf::record(store, &p, &outcome, now_ms),
+            None => pf::record_asked(store, &p, now_ms),
+        }
+    }
 }
 
 /// The claims Orbit's recorded sends can make, each from its block's time and its market's name
@@ -2186,6 +2251,27 @@ mod tests {
         let found = classify(&[], &late, &ours, 1_000, 60_000);
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].oid, Some(78), "the unclaimed fill stays foreign");
+    }
+
+    /// Issue 280: a triggered stop-loss fill in the shape Hyperliquid's `userFillsByTime` gives
+    /// (every field it sends, `dir` "Close Long", a realised `closedPnl`) under the stop's own order
+    /// id stays Orbit's; the same fill under an id Orbit never placed is foreign, as before.
+    #[test]
+    fn a_triggered_stop_fill_of_orbits_own_stop_is_never_foreign() {
+        let stop_fill = |oid: u64| {
+            json!([{"coin": "BTC", "px": "61250.0", "sz": "0.01", "side": "A", "time": 5_000,
+                    "startPosition": "0.01", "dir": "Close Long", "closedPnl": "-18.75",
+                    "hash": "0x00", "oid": oid, "crossed": true, "fee": "0.275625", "tid": 41,
+                    "feeToken": "USDC", "twapId": null}])
+        };
+        let mine = Ours {
+            oids: BTreeSet::from([4242]),
+            ..Ours::default()
+        };
+        assert!(classify(&[], &stop_fill(4242), &mine, 1_000, 60_000).is_empty());
+        let found = classify(&[], &stop_fill(4243), &mine, 1_000, 60_000);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].oid, Some(4243));
     }
 
     /// Review R1: Orbit placing an order makes a check wait at most two checks in a row; the next
