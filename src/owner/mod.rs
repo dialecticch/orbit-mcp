@@ -8893,9 +8893,10 @@ mod feed_symbols_tests {
 mod wallet_words_tests {
     #[test]
     fn the_owner_page_sentences_say_wallet() {
+        // Setup approval refusal: the page shows it as the line (wizard/SetupApprovalOne.tsx).
         assert_eq!(
-            super::hyperliquid_signer::CONSENT_SECOND_LINE,
-            "Hyperliquid attributes what it does to your wallet; the signer never holds your wallet's funds."
+            crate::onboard::setup_approval::NO_COMMON_OWNER.message,
+            "This approval needs one approval key that can approve for every wallet it covers, and this signature isn't from one. Nothing was changed."
         );
         assert_eq!(
             super::owner_signed::words::NOT_OWNER,
