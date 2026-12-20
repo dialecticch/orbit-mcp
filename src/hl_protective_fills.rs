@@ -500,8 +500,12 @@ pub fn record(store: &Mutex<IndexerStore>, placed: &Placed, outcome: &Outcome, n
     }
     detail["trigger_outcome"] = outcome_json;
     // The placing row keeps its time: the Activity timeline shows the placement when it happened,
-    // and the fill row above is the event at the fill's time.
-    row.reason = Some(sentence);
+    // and the fill row above is the event at the fill's time. A fill is said once, on its own row:
+    // the placing row keeps its own reason and points at it (`trigger_outcome.fill_operation`).
+    // An end without a fill row is said here, its only place.
+    if !matches!(outcome, Outcome::Filled { .. }) {
+        row.reason = Some(sentence);
+    }
     row.detail_json = detail.to_string();
     let _ = guard.record_operation(&row);
 }

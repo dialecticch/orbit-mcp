@@ -114,7 +114,14 @@ fn a_triggered_stop_fill_closes_the_placing_row_and_adds_its_own_row() {
         pd["trigger_outcome"]["fill_operation"],
         "hl-protective-fill-4242"
     );
-    assert_eq!(placed.reason, row.reason);
+    // Said once: only the fill row carries the sentence; the placing row keeps its own reason.
+    assert_ne!(placed.reason, row.reason);
+    assert_eq!(pd["trigger_outcome"]["sentence"], json!(row.reason));
+    let said = [&row, &placed]
+        .iter()
+        .filter(|r| r.reason == row.reason)
+        .count();
+    assert_eq!(said, 1, "the fill sentence is on one row");
     // Read again next minute: nothing changes, nothing counted twice.
     let key = |r: OperationRow| {
         format!(
@@ -509,11 +516,21 @@ fn a_replaced_stop_that_filled_first_is_said() {
     );
     let (row, d) = op(&store, &first).unwrap();
     assert_eq!(d["trigger_outcome"]["state"], "filled");
-    let said = row.reason.unwrap();
+    assert_eq!(
+        d["trigger_outcome"]["fill_operation"],
+        "hl-protective-fill-10"
+    );
+    // Said once, on the fill row; the stop's own row keeps its reason (never "replaced").
+    let said = op(&store, "hl-protective-fill-10")
+        .unwrap()
+        .0
+        .reason
+        .unwrap();
     assert!(
         said.starts_with("Your stop-loss on BTC was triggered"),
         "{said}"
     );
+    assert_ne!(row.reason.as_deref(), Some(said.as_str()));
     // Told once: the same read again writes nothing new.
     run(
         &store,

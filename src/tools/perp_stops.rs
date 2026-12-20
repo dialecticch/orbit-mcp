@@ -2616,7 +2616,7 @@ impl super::Service {
             format!("hl-perp-stop-{}", intent.intent_id),
             "stop_not_placed",
             &not_placed_sentence(coin, reason),
-            serde_json::json!({"market": format!("{coin}-PERP"), "kind": "sl", "intent_id": intent.intent_id, "reason": reason}),
+            not_placed_detail(intent, coin, reason),
         );
     }
 
@@ -2822,6 +2822,15 @@ pub(crate) fn placed_answer(intent: &Intent, step: &Step) -> Value {
         v["size"] = Value::String(size);
     }
     v
+}
+
+/// The detail of the "stop-loss wasn't placed" operation row, which an agent reads with
+/// `list_operations` (and the owner page as activity, from the row's sentence only). For an end
+/// by Hyperliquid's refusals, its last words go beside reason "rejected" as `hyperliquid_said`.
+pub(crate) fn not_placed_detail(intent: &Intent, coin: &str, reason: &str) -> Value {
+    let mut detail = serde_json::json!({"market": format!("{coin}-PERP"), "kind": "sl", "intent_id": intent.intent_id, "reason": reason});
+    with_refusal_text(&mut detail, intent);
+    detail
 }
 
 /// Hyperliquid's words for a refused stop (`hyperliquid_said`: whose words, read as data), beside
