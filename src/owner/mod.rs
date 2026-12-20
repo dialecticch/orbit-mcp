@@ -1139,7 +1139,9 @@ async fn watchdog_overview(
         else {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error":"An exact watchdog Safe and chain are required"})),
+                Json(
+                    serde_json::json!({"error":"An exact watchdog wallet and chain are required"}),
+                ),
             )
                 .into_response();
         };
@@ -2595,7 +2597,7 @@ pub(crate) async fn limits_currency_of(
         let Some(cfg) = ctx.settings.machines.get(&name) else {
             return (
                 SigningCurrency::Unread,
-                format!("{name}: unavailable (Safe is not configured)"),
+                format!("{name}: unavailable (wallet is not configured)"),
             );
         };
         let usdc: Vec<alloy::primitives::Address> = crate::chain::chain_id_for(&cfg.chain)
@@ -8913,5 +8915,64 @@ mod feed_symbols_tests {
                 (format!("0x{unknown:x}"), None),
             ]
         );
+    }
+}
+
+/// The owner page says "wallet", never "Safe", in these sentences (Product, 20 Dec). Each is
+/// pinned word for word; the inline refusals by their source line.
+#[cfg(test)]
+mod wallet_words_tests {
+    #[test]
+    fn the_owner_page_sentences_say_wallet() {
+        // Setup approval refusal: the page shows it as the line (wizard/SetupApprovalOne.tsx).
+        assert_eq!(
+            crate::onboard::setup_approval::NO_COMMON_OWNER.message,
+            "This approval needs one approval key that can approve for every wallet it covers, and this signature isn't from one. Nothing was changed."
+        );
+        assert_eq!(
+            super::owner_signed::words::NOT_OWNER,
+            "That signature isn't from one of your approval keys, or it was made for a different change. Nothing was changed."
+        );
+        assert_eq!(
+            super::owner_signed::words::NO_COMMON_OWNER,
+            "This change needs one approval key that can approve for every wallet it affects, and no single key can. Nothing was changed."
+        );
+        assert_eq!(
+            super::owner_signed::words::NO_SAFE_HERE,
+            "Orbit can't find your wallet right now, so it can't ask you to confirm this. Nothing was changed."
+        );
+        assert_eq!(
+            crate::tools::subscription_checkout_tools::PACKAGE_REINSTALL_REQUIRED_WORDS,
+            "The subscription package on this wallet is older than the version its publisher offers now. Nothing was charged. Reinstalling the package brings in the current version."
+        );
+        // Inline refusals and notes, each in its own file.
+        for (src, line) in [
+            (
+                include_str!("mod.rs"),
+                "{name}: unavailable (wallet is not configured)",
+            ),
+            (
+                include_str!("mod.rs"),
+                "An exact watchdog wallet and chain are required",
+            ),
+            (
+                include_str!("module_settings/controls.rs"),
+                "On-chain settings or wallet identity changed; refresh the draft before review",
+            ),
+            (
+                include_str!("module_settings/feed_inventory.rs"),
+                "\"Wallet scope unavailable\"",
+            ),
+            (
+                include_str!("module_settings/feed_inventory.rs"),
+                "RPC chain differs from the configured wallet",
+            ),
+            (
+                include_str!("owner_pin_gate.rs"),
+                "Refused(\"Select a configured wallet\"",
+            ),
+        ] {
+            assert!(src.contains(line), "{line}");
+        }
     }
 }

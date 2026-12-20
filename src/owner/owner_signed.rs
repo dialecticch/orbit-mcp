@@ -38,14 +38,14 @@ pub mod words {
     pub const EXPIRED: &str =
         "That confirmation ran out of time or was already used. Nothing was changed. Try again.";
     pub const CHANGED: &str = "Something changed since you were asked, so that signature no longer fits. Nothing was changed. Try again.";
-    pub const NOT_OWNER: &str = "That signature isn't from a wallet that controls your Safe, or it was made for a different change. Nothing was changed.";
-    pub const NO_COMMON_OWNER: &str = "This change needs one wallet that controls every Safe it affects, and no single wallet does. Nothing was changed.";
+    pub const NOT_OWNER: &str = "That signature isn't from one of your approval keys, or it was made for a different change. Nothing was changed.";
+    pub const NO_COMMON_OWNER: &str = "This change needs one approval key that can approve for every wallet it affects, and no single key can. Nothing was changed.";
     pub const UNREADABLE: &str = "That signature couldn't be read. Nothing was changed. Try again.";
     /// The settings changed since the page read them, before any signature was asked.
     pub const CHANGED_BEFORE_ASKING: &str = "Something changed since this page was loaded. Nothing was changed. Reload the page and try again.";
     pub const UNAVAILABLE: &str = "Orbit couldn't check this confirmation right now. Nothing was changed. Try again in a moment.";
     pub const UNKNOWN_ROUTE: &str = "This change can't be confirmed here. Nothing was changed.";
-    pub const NO_SAFE_HERE: &str = "Orbit can't find your Safe right now, so it can't ask your wallet to confirm this. Nothing was changed.";
+    pub const NO_SAFE_HERE: &str = "Orbit can't find your wallet right now, so it can't ask you to confirm this. Nothing was changed.";
     pub const UNREADABLE_REQUEST: &str =
         "This request couldn't be read. Nothing was changed. Reload the page and try again.";
     /// Review LOW 5: the record that a Safe was set up here couldn't be saved.

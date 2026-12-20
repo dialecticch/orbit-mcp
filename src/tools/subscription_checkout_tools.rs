@@ -92,7 +92,7 @@ pub(crate) const PERMISSIONS_UPDATE_REQUIRED_WORDS: &str = "Your Safe's permissi
 pub(crate) const PERMISSIONS_UPDATE_NEXT: &str = "Prepare a permissions update with compose_root; the owner approves it with their Safe, from chat (present_batch_for_signing) or under Pending changes on the owner page. Then prepare the subscription approval again.";
 /// Plain words when the installed subscription package is older than the
 /// version its publisher signed.
-pub(crate) const PACKAGE_REINSTALL_REQUIRED_WORDS: &str = "The subscription package on this Safe is older than the version its publisher offers now. Nothing was charged. Reinstalling the package brings in the current version.";
+pub(crate) const PACKAGE_REINSTALL_REQUIRED_WORDS: &str = "The subscription package on this wallet is older than the version its publisher offers now. Nothing was charged. Reinstalling the package brings in the current version.";
 /// The agent's step for `package_reinstall_required`.
 pub(crate) const PACKAGE_REINSTALL_NEXT: &str = "Install the subscription package again with install_package (package_id dialectic/basic-ops-subscribe) on this Safe to bring in its current signed version, then try again.";
 /// The fix for a plan key that is not tied to the paying Safe.
