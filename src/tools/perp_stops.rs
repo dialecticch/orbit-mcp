@@ -2370,6 +2370,9 @@ pub(crate) fn placed_answer(intent: &Intent, step: &Step) -> Value {
 
 /// The step an answer reports when `settle` could not save it. A wait sent nothing: it stays a
 /// wait, on the record. Anything else may have something of Orbit's on the book: unconfirmed.
+/// This rests on no `Waiting` return following an accepted send (after submit, only "busy", an
+/// HTTP 429, and "rejected", an explicit refusal, wait; `hl_exchange::outcome_of`). If that
+/// ever changes, this must change with it.
 pub(crate) fn unsettled(step: Step) -> Step {
     match step {
         Step::Waiting(_) => Step::Waiting("record_unwritable"),
