@@ -15,6 +15,9 @@ mod gas_wallets_tests;
 pub(crate) mod guardian_location;
 #[cfg(all(test, feature = "write"))]
 mod guardian_location_tests;
+pub(crate) mod health_short;
+#[cfg(test)]
+mod health_short_tests;
 #[cfg(feature = "write")]
 pub(crate) mod hl_owner_steps;
 #[cfg(feature = "write")]
