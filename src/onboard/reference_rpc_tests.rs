@@ -866,6 +866,60 @@ async fn a_setting_is_checked_again_at_the_reference_head() {
     ));
 }
 
+/// A setting read at the head that fails once is asked once more after the short pause, a fresh
+/// read at the same head, and passes when that one answers the same (#149). When the second
+/// read fails too, the check refuses exactly as it did before: "could not confirm", nothing
+/// taken from an earlier read.
+#[tokio::test]
+async fn a_setting_read_that_fails_once_is_asked_once_more_and_never_twice() {
+    use crate::chain::module::IMakinaXModule;
+    use alloy::sol_types::SolValue as _;
+    let root = IMakinaXModule::allowedInstrRootCall {}.abi_encode();
+    let at_h: Bytes = alloy::primitives::B256::repeat_byte(0x11)
+        .abi_encode()
+        .into();
+    let settings = [(
+        "the module's permissions root",
+        MODULE,
+        root.clone(),
+        at_h.clone(),
+    )];
+    let r = endpoint(0x11, vec![OWNER]);
+    r.lock()
+        .unwrap()
+        .calls
+        .insert((MODULE, root.clone()), at_h.to_vec());
+    r.lock().unwrap().head = 105;
+    let p = configured(r.clone()).await;
+
+    // One failed read, then the same answer: the order goes on.
+    r.lock().unwrap().call_error_for = 1;
+    settings_unchanged_at_head(&p, 100, &settings)
+        .await
+        .unwrap();
+    assert_eq!(r.lock().unwrap().call_error_for, 0, "the retry was asked");
+
+    // Two failed reads in a row: refused as before, with the same words.
+    r.lock().unwrap().call_error_for = 2;
+    let Err(SettingCheck::Unconfirmed(why)) = settings_unchanged_at_head(&p, 100, &settings).await
+    else {
+        panic!("a read that fails twice must refuse as unconfirmed");
+    };
+    assert!(
+        why.contains("did not give a usable answer for the module's permissions root"),
+        "{why}"
+    );
+    assert_eq!(r.lock().unwrap().call_error_for, 0, "both reads were asked");
+
+    // Three failures queued: only two are asked (one retry, never more), and it still refuses.
+    r.lock().unwrap().call_error_for = 3;
+    assert!(matches!(
+        settings_unchanged_at_head(&p, 100, &settings).await,
+        Err(SettingCheck::Unconfirmed(_))
+    ));
+    assert_eq!(r.lock().unwrap().call_error_for, 1, "one retry only");
+}
+
 /// Reference B answers first but lags at block 100, while this order's simulation saw A at
 /// 300. A confirms 300 (same hash), so the pin is anchored at 300, not at B's older block. A head
 /// no reference confirms (another hash, or no such block) is dropped: the pin is B's head,
