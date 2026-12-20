@@ -8,6 +8,8 @@ use crate::tools::perp_stops::{
     stop_cloid_gen, stop_for_call, trigger_from_percent,
 };
 use crate::tools::perp_stops::{CrossedAt, average_after_add, crossed_after_add, crossed_refusal};
+use crate::tools::perp_stops::{IntentLock, PassHooks, intent_now, lock_intent, save_intent};
+use crate::tools::perp_stops::{STOP_ID_IN_USE, UNCONFIRMED_RECHECK, UNCONFIRMED_SETTLE_MS};
 use alloy::primitives::B256;
 
 const ENTRY_CLOID: &str = "0x00000000000000434c4f494400000090";
@@ -38,6 +40,11 @@ fn price(p: &str) -> StopAsk {
     StopAsk::Price(WireDecimal::parse(p).unwrap())
 }
 
+/// A send record that is always saved (the tests read the intent they pass in).
+fn keep_record(_: &Intent) -> bool {
+    true
+}
+
 fn intent_for(p: &StopPreview) -> Intent {
     Intent {
         intent_id: format!("{}-abc", p.created_at_ms),
@@ -55,6 +62,10 @@ fn intent_for(p: &StopPreview) -> Intent {
         arrive_by_ms: None,
         no_position_seen_ms: None,
         crossed_seen_ms: None,
+        unconfirmed_ms: None,
+        sends: None,
+        step_overs: 0,
+        blocked_by: None,
     }
 }
 
@@ -83,7 +94,16 @@ async fn run(
 ) -> Step {
     let auth = authority(declared(Some(500)), gates);
     let (_d, nonces) = nonces();
-    pass_one(venue, &auth, &intent_for(p), Some(p), &key(), &nonces).await
+    pass_one(
+        venue,
+        &auth,
+        &intent_for(p),
+        Some(p),
+        &key(),
+        &nonces,
+        &mut PassHooks::new(&keep_record),
+    )
+    .await
 }
 
 fn only_orders(venue: &Fake) -> Vec<Value> {
@@ -325,7 +345,16 @@ async fn a_preview_that_doesnt_match_places_nothing() {
     let auth = authority(declared(None), &open_gates);
     let (_d, n) = nonces();
     assert_eq!(
-        pass_one(&venue, &auth, &intent_for(&p), None, &key(), &n).await,
+        pass_one(
+            &venue,
+            &auth,
+            &intent_for(&p),
+            None,
+            &key(),
+            &n,
+            &mut PassHooks::new(&keep_record)
+        )
+        .await,
         Step::Refused("preview_mismatch")
     );
     assert!(venue.submitted().is_empty());
@@ -377,8 +406,15 @@ fn a_tampered_record_is_never_used() {
             "preview_id",
             "reason",
             "safe",
+            // What it signs is saved before each signing, to know its own stop later (#332).
+            "sends",
             "state"
         ]
+    );
+    assert_eq!(
+        on_disk["sends"],
+        json!([]),
+        "a new intent starts with no sends"
     );
     assert_eq!(checked_preview(state, &intent), Some(p.clone()));
     // The stop price changed in the confirmed preview: refused.
@@ -532,7 +568,16 @@ async fn run_guarding_seen(
     i.generation = generation;
     let auth = authority(declared(Some(500)), &open_gates);
     let (_d, nonces) = nonces();
-    pass_one(venue, &auth, &i, Some(p), &key(), &nonces).await
+    pass_one(
+        venue,
+        &auth,
+        &i,
+        Some(p),
+        &key(),
+        &nonces,
+        &mut PassHooks::new(&keep_record),
+    )
+    .await
 }
 
 async fn placed_first(venue: &Fake, p: &StopPreview) -> u64 {
@@ -708,7 +753,16 @@ async fn an_old_stop_whose_cancel_failed_is_swept_after_the_record_moves_on() {
 async fn run_intent(venue: &Fake, p: &StopPreview, i: &Intent) -> Step {
     let auth = authority(declared(Some(500)), &open_gates);
     let (_d, nonces) = nonces();
-    pass_one(venue, &auth, i, Some(p), &key(), &nonces).await
+    pass_one(
+        venue,
+        &auth,
+        i,
+        Some(p),
+        &key(),
+        &nonces,
+        &mut PassHooks::new(&keep_record),
+    )
+    .await
 }
 
 #[test]
@@ -1420,4 +1474,1144 @@ async fn a_stop_that_cannot_be_placed_ends_with_a_week_long_notice() {
         assert!(!words.contains("didn't fill"), "{why}: {words}");
     }
     assert!(not_placed_sentence("perp", "position_turned").contains("your perp order"));
+}
+
+/// Two passes on one waiting intent (execute's confirming pass and the background round): the one
+/// that takes the intent's lock places the stop; the other is refused the lock while it is held,
+/// then reads the record again under the lock, finds the stop by its client id and sends nothing.
+#[tokio::test]
+async fn two_passes_on_one_waiting_intent_send_the_stop_once() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    let waiting = intent_for(&p);
+    save_intent(state, &waiting).unwrap();
+    // Both passes listed the intent while it waited.
+    let (seen_by_a, seen_by_b) = (waiting.clone(), waiting.clone());
+    let a = lock_intent(state, safe(), &seen_by_a.intent_id);
+    assert!(matches!(a, IntentLock::Held(_)));
+    assert!(
+        matches!(
+            lock_intent(state, safe(), &seen_by_b.intent_id),
+            IntentLock::Busy
+        ),
+        "the second pass leaves the intent while the first holds it"
+    );
+    let a_now = intent_now(state, safe(), &seen_by_a.intent_id).unwrap();
+    let placed = run_intent(&venue, &p, &a_now).await;
+    assert!(matches!(placed, Step::Placed { .. }), "{placed:?}");
+    assert!(settle(state, &a_now, &placed, NOW));
+    drop(a);
+    // The second pass, next round: the lock is free, and the record it reads is the first one's.
+    let b = lock_intent(state, safe(), &seen_by_b.intent_id);
+    assert!(matches!(b, IntentLock::Held(_)));
+    let b_now = intent_now(state, safe(), &seen_by_b.intent_id).unwrap();
+    assert_eq!(b_now.state, "guarding");
+    let again = run_intent(&venue, &p, &b_now).await;
+    assert!(matches!(again, Step::Placed { .. }), "{again:?}");
+    assert_eq!(venue.orders_sent(), 1, "one send for the two passes");
+}
+
+/// A pass that dies holding the lock never blocks the intent: the kernel releases a `flock` when its
+/// holder exits, and a lock file left behind with no holder is taken at once.
+#[cfg(unix)]
+#[test]
+fn a_lock_left_by_a_dead_process_does_not_block_the_intent() {
+    use std::io::BufRead as _;
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let p = preview_of(price("38"), NOW - 1_000);
+    let i = intent_for(&p);
+    save_intent(state, &i).unwrap();
+    // Take the lock once, so its file exists, and let it go.
+    drop(lock_intent(state, safe(), &i.intent_id));
+    let lock_file = walk(state)
+        .into_iter()
+        .find(|e| e.extension().is_some_and(|x| x == "lock"))
+        .expect("the lock file next to the intent");
+    // Another process holds it, as a pass in the other process would.
+    let mut child = std::process::Command::new("perl")
+        .arg("-e")
+        .arg(r#"use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die; $| = 1; print "held\n"; sleep 60;"#)
+        .arg(&lock_file)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line.trim(), "held");
+    assert!(matches!(
+        lock_intent(state, safe(), &i.intent_id),
+        IntentLock::Busy
+    ));
+    // It dies without unlocking: the intent is free again, the file still there.
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(lock_file.exists());
+    assert!(matches!(
+        lock_intent(state, safe(), &i.intent_id),
+        IntentLock::Held(_)
+    ));
+}
+
+#[cfg(unix)]
+fn walk(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = vec![];
+    for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(walk(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
+// ── #332: one stop per intent, even when two passes overlap ──────────────────────────────────────
+
+/// The stop this test's pass sends for a 2.5 HYPE long with a stop at 38, as another pass's send
+/// would put it on the book: same client id, side, size and trigger.
+fn their_stop(p: &StopPreview, oid: u64, trigger: &str) -> OpenRow {
+    let mut r = row(oid, Some(ProtectiveKind::StopLoss), trigger);
+    r.cloid = Some(crate::hl_exchange::cloid_text(stop_cloid(
+        &intent_for(p).intent_id,
+    )));
+    r
+}
+
+/// Two passes on one waiting intent under the lock, in either order: the one holding the lock
+/// places the stop; the other is turned away while it is held, then reads the record again and
+/// sends nothing.
+async fn one_send_whichever_pass_holds_the_lock(first: &str) {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    let waiting = intent_for(&p);
+    save_intent(state, &waiting).unwrap();
+    let held = lock_intent(state, safe(), &waiting.intent_id);
+    assert!(
+        matches!(held, IntentLock::Held(_)),
+        "{first} takes the lock"
+    );
+    assert!(
+        matches!(
+            lock_intent(state, safe(), &waiting.intent_id),
+            IntentLock::Busy
+        ),
+        "the other pass is turned away while {first} holds it"
+    );
+    let now = intent_now(state, safe(), &waiting.intent_id).unwrap();
+    let placed = run_intent(&venue, &p, &now).await;
+    assert!(matches!(placed, Step::Placed { .. }), "{placed:?}");
+    assert!(settle(state, &now, &placed, NOW));
+    drop(held);
+    let other = lock_intent(state, safe(), &waiting.intent_id);
+    assert!(matches!(other, IntentLock::Held(_)));
+    let reread = intent_now(state, safe(), &waiting.intent_id).unwrap();
+    assert_eq!(reread.state, "guarding");
+    let again = run_intent(&venue, &p, &reread).await;
+    assert!(matches!(again, Step::Placed { .. }), "{again:?}");
+    assert_eq!(venue.orders_sent(), 1, "{first} sent the only stop");
+}
+
+#[tokio::test]
+async fn the_background_round_holds_the_lock_and_execute_sends_nothing() {
+    one_send_whichever_pass_holds_the_lock("the background round").await;
+}
+
+#[tokio::test]
+async fn execute_holds_the_lock_and_the_background_round_sends_nothing() {
+    one_send_whichever_pass_holds_the_lock("execute's confirming pass").await;
+}
+
+/// Without the lock's help (the lock file couldn't be opened): this pass's first book read is
+/// empty, the other pass's stop lands before this one sends, and the read right before the send
+/// adopts it. One stop, the other pass's oid.
+#[tokio::test]
+async fn a_matching_stop_that_lands_before_the_send_is_adopted_not_sent_again() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    venue
+        .lands_on_read
+        .lock()
+        .unwrap()
+        .push((2, their_stop(&p, 2001, "38.0")));
+    let step = run_intent(&venue, &p, &intent_for(&p)).await;
+    assert_eq!(
+        step,
+        Step::Placed {
+            oid: 2001,
+            crossed: false,
+            generation: 0
+        }
+    );
+    assert_eq!(
+        venue.orders_sent(),
+        0,
+        "nothing sent: the stop was already there"
+    );
+}
+
+/// A row with this stop's client id that is not the stop Orbit would send (another trigger) is
+/// never taken as Orbit's: nothing is sent next to it, and it is left to the order watch.
+#[tokio::test]
+async fn a_row_with_our_id_but_another_trigger_is_not_adopted_and_nothing_is_sent() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    venue
+        .lands_on_read
+        .lock()
+        .unwrap()
+        .push((2, their_stop(&p, 2002, "30.0")));
+    let step = run_intent(&venue, &p, &intent_for(&p)).await;
+    assert_eq!(step, Step::Waiting(STOP_ID_IN_USE));
+    assert_eq!(venue.orders_sent(), 0);
+    // Other size or side: the same.
+    for change in [
+        (|r: &mut OpenRow| r.size = "1.0".into()) as fn(&mut OpenRow),
+        |r: &mut OpenRow| r.is_buy = true,
+    ] {
+        let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+        let mut r = their_stop(&p, 2003, "38.0");
+        change(&mut r);
+        venue.lands_on_read.lock().unwrap().push((2, r));
+        assert_eq!(
+            run_intent(&venue, &p, &intent_for(&p)).await,
+            Step::Waiting(STOP_ID_IN_USE)
+        );
+        assert_eq!(venue.orders_sent(), 0);
+    }
+}
+
+/// A send with no answer (timed out) is remembered. Until UNCONFIRMED_SETTLE_MS after it, a pass
+/// that doesn't find the stop signs nothing new; after it, the stop is sent again once. A first
+/// send that lands late is found and kept, never doubled.
+#[tokio::test]
+async fn after_a_send_with_no_answer_nothing_new_is_signed_until_it_had_time_to_land() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let mut venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    venue.on_submit = Box::new(|_, _| {});
+    *venue.reply.lock().unwrap() = vec![Err("timed out".into())];
+    let first = intent_for(&p);
+    let step = run_intent(&venue, &p, &first).await;
+    assert_eq!(step, Step::Unconfirmed);
+    assert!(settle(state, &first, &step, NOW - 1_000));
+    let kept = intents(state, safe()).remove(0);
+    assert_eq!(kept.unconfirmed_ms, Some(NOW - 1_000));
+    assert_eq!(venue.orders_sent(), 1);
+    // One second later, still not on the book: wait, sign nothing.
+    let soon = run_intent(&venue, &p, &kept).await;
+    assert_eq!(soon, Step::Waiting(UNCONFIRMED_RECHECK));
+    assert!(settle(state, &kept, &soon, NOW));
+    let still = intents(state, safe()).remove(0);
+    assert_eq!(
+        still.unconfirmed_ms,
+        Some(NOW - 1_000),
+        "a wait keeps the send's time"
+    );
+    assert_eq!(
+        venue.orders_sent(),
+        1,
+        "no second signature on the first re-read"
+    );
+    // Past the settle time and still not there (two reads in the pass): sent again, once.
+    let mut later = still.clone();
+    later.unconfirmed_ms = Some(NOW - UNCONFIRMED_SETTLE_MS);
+    venue.on_submit = honest();
+    let resent = run_intent(&venue, &p, &later).await;
+    assert!(matches!(resent, Step::Placed { .. }), "{resent:?}");
+    assert_eq!(venue.orders_sent(), 2);
+    assert!(settle(state, &later, &resent, NOW));
+    assert_eq!(intents(state, safe())[0].unconfirmed_ms, None);
+
+    // The other way: the first send lands late. The next pass finds it and sends nothing.
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    *venue.reply.lock().unwrap() = vec![Err("timed out".into())];
+    let mut venue = venue;
+    venue.on_submit = Box::new(|_, _| {});
+    let unanswered = run_intent(&venue, &p, &intent_for(&p)).await;
+    assert_eq!(unanswered, Step::Unconfirmed);
+    venue
+        .book
+        .lock()
+        .unwrap()
+        .push(their_stop(&p, 2004, "38.0"));
+    let mut next = intent_for(&p);
+    next.unconfirmed_ms = Some(NOW - 1_000);
+    let found = run_intent(&venue, &p, &next).await;
+    assert_eq!(
+        found,
+        Step::Placed {
+            oid: 2004,
+            crossed: false,
+            generation: 0
+        }
+    );
+    assert_eq!(venue.orders_sent(), 1, "the late first send is the stop");
+}
+
+/// A top-level "ok" whose order status is an error placed nothing: the pass says so (rejected)
+/// and leaves the unconfirmed mark alone, so the next pass may try again at once.
+#[tokio::test]
+async fn an_order_refused_inside_an_ok_answer_is_read_as_refused() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let mut venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    venue.on_submit = Box::new(|_, _| {});
+    *venue.reply.lock().unwrap() = vec![Ok(ExchangeOutcome {
+        status: "ok",
+        reason: None,
+        raw: json!({"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Order could not be placed."}]}}}),
+    })];
+    let step = run_intent(&venue, &p, &intent_for(&p)).await;
+    assert_eq!(step, Step::Waiting("rejected"));
+    assert_eq!(venue.orders_sent(), 1);
+}
+
+/// The real answer to an accepted stop is the bare "waitingForTrigger": no oid, no error. The
+/// stop is found on the book by what was sent.
+#[tokio::test]
+async fn a_waiting_for_trigger_answer_is_found_on_the_book() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    *venue.reply.lock().unwrap() = vec![Ok(ExchangeOutcome {
+        status: "ok",
+        reason: None,
+        raw: json!({"status":"ok","response":{"type":"order","data":{"statuses":["waitingForTrigger"]}}}),
+    })];
+    let step = run_intent(&venue, &p, &intent_for(&p)).await;
+    assert!(matches!(step, Step::Placed { .. }), "{step:?}");
+    assert_eq!(venue.orders_sent(), 1);
+}
+
+// ── #332 N1: the first read of a pass takes only a row that can be the intent's own stop ─────────
+
+/// The intent's own earlier stop, by the current or the next generation's client id.
+fn own_stop(p: &StopPreview, generation: u32, oid: u64, trigger: &str, size: &str) -> OpenRow {
+    let mut r = row(oid, Some(ProtectiveKind::StopLoss), trigger);
+    r.cloid = Some(crate::hl_exchange::cloid_text(stop_cloid_gen(
+        &intent_for(p).intent_id,
+        generation,
+    )));
+    r.size = size.into();
+    r
+}
+
+fn wrong_side(r: &mut OpenRow) {
+    r.is_buy = true;
+}
+fn not_reduce_only(r: &mut OpenRow) {
+    r.reduce_only = false;
+}
+
+/// Current generation: the intent's own stop of the live size is kept, whatever its trigger (an
+/// earlier replacement can have kept a tighter one).
+#[tokio::test]
+async fn the_first_read_keeps_the_intents_own_stop_of_the_live_size_whatever_its_trigger() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    venue
+        .book
+        .lock()
+        .unwrap()
+        .push(own_stop(&p, 0, 3001, "39.0", "2.5"));
+    let step = run_intent(&venue, &p, &intent_for(&p)).await;
+    assert_eq!(
+        step,
+        Step::Placed {
+            oid: 3001,
+            crossed: false,
+            generation: 0
+        }
+    );
+    assert!(venue.submitted().is_empty());
+}
+
+/// Current generation: a row with the intent's id on the wrong side, or not reduce-only, is not
+/// taken as its stop. Nothing is sent next to it and nothing cancels it: it is the order watch's.
+/// A waiting intent keeps waiting; a guarding one reads its stop as gone, as when it fills.
+#[tokio::test]
+async fn the_first_read_leaves_a_row_with_our_current_id_that_cannot_be_ours_to_the_watch() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    for change in [wrong_side as fn(&mut OpenRow), not_reduce_only] {
+        let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+        let mut r = own_stop(&p, 0, 3002, "38.0", "2.5");
+        change(&mut r);
+        venue.book.lock().unwrap().push(r);
+        let step = run_intent(&venue, &p, &intent_for(&p)).await;
+        assert_eq!(step, Step::Waiting(STOP_ID_IN_USE));
+        assert!(venue.submitted().is_empty(), "no send, no cancel");
+        let mut guarding = intent_for(&p);
+        guarding.state = "guarding".into();
+        guarding.stop_oid = Some(3002);
+        assert_eq!(run_intent(&venue, &p, &guarding).await, Step::Dropped);
+        assert!(venue.submitted().is_empty(), "still no send, no cancel");
+    }
+}
+
+/// Next generation: the intent's own replacement is kept, and the stop of the old size it
+/// replaces is cancelled.
+#[tokio::test]
+async fn the_first_read_keeps_the_intents_own_replacement_and_retires_the_old_stop() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    venue.book.lock().unwrap().extend([
+        own_stop(&p, 0, 3003, "38.0", "1.0"),
+        own_stop(&p, 1, 3004, "38.0", "2.5"),
+    ]);
+    let step = run_intent(&venue, &p, &intent_for(&p)).await;
+    assert_eq!(
+        step,
+        Step::Placed {
+            oid: 3004,
+            crossed: false,
+            generation: 1
+        }
+    );
+    let sent = venue.submitted();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["action"]["type"], "cancel");
+    assert_eq!(sent[0]["action"]["cancels"][0]["o"], 3003);
+}
+
+/// Next generation: a row with the next generation's id on the wrong side, or not reduce-only,
+/// is not taken as the replacement and nothing cancels it. The pass places the intent's stop
+/// under its current id, as when there is no replacement.
+#[tokio::test]
+async fn the_first_read_leaves_a_row_with_our_next_id_that_cannot_be_ours_to_the_watch() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    for change in [wrong_side as fn(&mut OpenRow), not_reduce_only] {
+        let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+        let mut r = own_stop(&p, 1, 3005, "38.0", "2.5");
+        change(&mut r);
+        venue.book.lock().unwrap().push(r);
+        let step = run_intent(&venue, &p, &intent_for(&p)).await;
+        assert!(
+            matches!(step, Step::Placed { generation: 0, .. }),
+            "{step:?}"
+        );
+        let sent = venue.submitted();
+        assert_eq!(sent.len(), 1, "one stop, no cancel");
+        assert_eq!(sent[0]["action"]["type"], "order");
+        assert!(venue.book.lock().unwrap().iter().any(|r| r.oid == 3005));
+    }
+}
+
+// #332 F1/F2: what an intent signs is recorded before the signing; only a recorded row is its own.
+
+/// An intent saved by 0.1.19, which records what it signs.
+fn recording(p: &StopPreview) -> Intent {
+    let mut i = intent_for(p);
+    i.sends = Some(vec![]);
+    i
+}
+
+/// This intent's stop id of generation `g` on a row.
+fn on_id(mut r: OpenRow, p: &StopPreview, g: u32) -> OpenRow {
+    r.cloid = Some(crate::hl_exchange::cloid_text(stop_cloid_gen(
+        &intent_for(p).intent_id,
+        g,
+    )));
+    r
+}
+
+fn cancels_sent(v: &Fake) -> usize {
+    v.submitted()
+        .iter()
+        .filter(|b| b["action"]["type"] != "order")
+        .count()
+}
+
+/// One pass with the given record writer: the step, whether it held the order watch's wait, and
+/// the order it names as blocking its stop.
+async fn pass_with(
+    venue: &Fake,
+    p: &StopPreview,
+    i: &Intent,
+    record: &(dyn Fn(&Intent) -> bool + Send + Sync),
+) -> (Step, bool, Option<crate::hl_monitor::Foreign>) {
+    let auth = authority(declared(Some(500)), &open_gates);
+    let (_d, nonces) = nonces();
+    let mut hooks = PassHooks::new(record);
+    let step = pass_one(venue, &auth, i, Some(p), &key(), &nonces, &mut hooks).await;
+    (step, hooks.placing.is_some(), hooks.blocked_by)
+}
+
+/// F1 (fork row N2): a row with the stop's id but another trigger lands right before the send. The
+/// pass sends nothing and names it; the next pass, with the row on the book from its first read,
+/// never takes it as Orbit's stop (it was never signed by this intent): it places Orbit's stop
+/// under the next id, and leaves the other row alone.
+#[tokio::test]
+async fn a_row_with_our_id_and_another_trigger_is_never_taken_as_ours_on_a_later_pass() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    venue
+        .lands_on_read
+        .lock()
+        .unwrap()
+        .push((2, their_stop(&p, 2002, "30.0")));
+    let i = recording(&p);
+    let (step, placing, blocked) = pass_with(&venue, &p, &i, &keep_record).await;
+    assert_eq!(step, Step::Waiting(STOP_ID_IN_USE));
+    assert!(!placing, "nothing sent: the watch isn't held");
+    assert_eq!(blocked.and_then(|f| f.oid), Some(2002));
+    assert_eq!(venue.orders_sent(), 0);
+    // The next pass: the row is there from the first read.
+    let (step, placing, _) = pass_with(&venue, &p, &i, &keep_record).await;
+    assert!(
+        matches!(step, Step::Placed { generation: 1, oid, .. } if oid != 2002),
+        "{step:?}"
+    );
+    assert!(placing, "a send holds the watch until its id is recorded");
+    assert_eq!(venue.orders_sent(), 1);
+    assert_eq!(cancels_sent(&venue), 0, "the other order is left alone");
+    let sent = &venue.submitted()[0];
+    assert_eq!(
+        sent["action"]["orders"][0]["c"],
+        crate::hl_exchange::cloid_text(stop_cloid_gen(&i.intent_id, 1)),
+        "under the next id"
+    );
+}
+
+/// F1: a send that answered late is still Orbit's: a row matching what the intent recorded
+/// signing for that id is adopted, nothing is sent again.
+#[tokio::test]
+async fn a_late_row_of_a_recorded_send_is_adopted() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    venue
+        .book
+        .lock()
+        .unwrap()
+        .push(their_stop(&p, 2001, "38.0"));
+    let mut i = recording(&p);
+    i.sends = Some(vec![crate::tools::perp_stops::SentRecord {
+        generation: 0,
+        coin: "HYPE".into(),
+        is_buy: false,
+        size: "2.5".into(),
+        trigger: "38".into(),
+    }]);
+    let (step, placing, _) = pass_with(&venue, &p, &i, &keep_record).await;
+    assert_eq!(
+        step,
+        Step::Placed {
+            oid: 2001,
+            crossed: false,
+            generation: 0
+        }
+    );
+    assert!(!placing);
+    assert_eq!(venue.orders_sent(), 0);
+}
+
+/// C1: an intent saved before 0.1.19 (no records) keeps the earlier rule and never steps over a
+/// row with its id: it waits, and names the row for Needs you.
+#[tokio::test]
+async fn an_intent_from_before_the_records_never_steps_over() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    let mut r = their_stop(&p, 2004, "38.0");
+    r.is_buy = true;
+    venue.book.lock().unwrap().push(r);
+    let (step, _, blocked) = pass_with(&venue, &p, &intent_for(&p), &keep_record).await;
+    assert_eq!(step, Step::Waiting(STOP_ID_IN_USE));
+    assert_eq!(blocked.and_then(|f| f.oid), Some(2004));
+    assert_eq!(venue.orders_sent(), 0);
+}
+
+/// F1: the sweep of earlier generations cancels only rows this intent recorded signing; a row
+/// with an old id that Orbit never signed is never cancelled.
+#[tokio::test]
+async fn the_sweep_cancels_only_rows_this_intent_recorded() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let record = |g: u32, trigger: &str| crate::tools::perp_stops::SentRecord {
+        generation: g,
+        coin: "HYPE".into(),
+        is_buy: false,
+        size: "2.5".into(),
+        trigger: trigger.into(),
+    };
+    for (old_recorded, cancels) in [(false, 0), (true, 1)] {
+        let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+        venue.book.lock().unwrap().extend([
+            on_id(their_stop(&p, 3000, "30.0"), &p, 0),
+            on_id(their_stop(&p, 3001, "38.0"), &p, 1),
+        ]);
+        let mut i = recording(&p);
+        i.state = "guarding".into();
+        i.generation = 1;
+        i.stop_oid = Some(3001);
+        let mut sends = vec![record(1, "38")];
+        if old_recorded {
+            sends.push(record(0, "30"));
+        }
+        i.sends = Some(sends);
+        let (step, _, _) = pass_with(&venue, &p, &i, &keep_record).await;
+        assert_eq!(
+            step,
+            Step::Placed {
+                oid: 3001,
+                crossed: false,
+                generation: 1
+            }
+        );
+        assert_eq!(
+            cancels_sent(&venue),
+            cancels,
+            "old row recorded: {old_recorded}"
+        );
+        assert_eq!(venue.orders_sent(), 0);
+    }
+}
+
+/// F2: at most STEP_OVERS_MAX ids are stepped over; then the stop waits and names the order in
+/// its way, and nothing is sent.
+#[tokio::test]
+async fn stepping_over_stops_after_two_ids() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    for (done_before, steps) in [(1, true), (2, false)] {
+        let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+        venue
+            .book
+            .lock()
+            .unwrap()
+            .push(their_stop(&p, 2005, "30.0"));
+        let mut i = recording(&p);
+        i.step_overs = done_before;
+        let (step, _, blocked) = pass_with(&venue, &p, &i, &keep_record).await;
+        if steps {
+            assert!(
+                matches!(step, Step::Placed { generation: 1, .. }),
+                "{step:?}"
+            );
+            assert_eq!(venue.orders_sent(), 1);
+        } else {
+            assert_eq!(step, Step::Waiting(STOP_ID_IN_USE));
+            assert_eq!(blocked.and_then(|f| f.oid), Some(2005));
+            assert_eq!(venue.orders_sent(), 0);
+        }
+    }
+}
+
+/// C4: what is signed is saved first; a record that can't be saved sends nothing. A step-over is
+/// counted in the same write.
+#[tokio::test]
+async fn a_send_whose_record_cannot_be_saved_is_not_sent() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    let refuse = |_: &Intent| false;
+    let (step, placing, _) = pass_with(&venue, &p, &recording(&p), &refuse).await;
+    assert_eq!(step, Step::Waiting("record_unwritable"));
+    assert!(!placing);
+    assert_eq!(venue.orders_sent(), 0);
+
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    venue
+        .book
+        .lock()
+        .unwrap()
+        .push(their_stop(&p, 2006, "30.0"));
+    let saved: std::sync::Mutex<Vec<Intent>> = std::sync::Mutex::new(vec![]);
+    let keep = |i: &Intent| {
+        saved.lock().unwrap().push(i.clone());
+        true
+    };
+    pass_with(&venue, &p, &recording(&p), &keep).await;
+    let saved = saved.lock().unwrap();
+    assert_eq!(saved.len(), 1, "saved once, before the one send");
+    assert_eq!(saved[0].step_overs, 1);
+    let rec = &saved[0].sends.as_ref().unwrap()[0];
+    assert_eq!((rec.generation, rec.trigger.as_str()), (1, "38"));
+}
+
+/// Needs you for a stop another order blocks: the order named as the orders alert names it, or
+/// left out when it can't be read in full; never a placeholder.
+#[test]
+fn a_blocked_stop_names_the_order_in_its_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = preview_of(price("38"), NOW - 1_000);
+    let mut i = intent_for(&p);
+    let mut f = crate::hl_monitor::Foreign {
+        kind: "open_order".into(),
+        coin: "HYPE".into(),
+        oid: Some(9),
+        tid: None,
+        side: Some("A".into()),
+        size: Some("2.5".into()),
+        price: Some("30".into()),
+        time_ms: 1_766_000_000_000,
+    };
+    i.blocked_by = Some(f.clone());
+    let s = crate::tools::perp_stops::stop_id_in_use_sentence(dir.path(), &i);
+    // No confirmed preview in this folder: the coin reads "perp".
+    assert!(
+        s.starts_with(
+            "Another order on your Hyperliquid account is in the way of the stop-loss for your perp position: HYPE sell 2.5 at 30, "
+        ),
+        "{s}"
+    );
+    assert!(s.ends_with(
+        "This position has no stop-loss from Orbit until that order is gone. Check your open orders on Hyperliquid."
+    ));
+    f.price = None;
+    i.blocked_by = Some(f);
+    let s = crate::tools::perp_stops::stop_id_in_use_sentence(dir.path(), &i);
+    assert!(s.contains("for your perp position. This position"), "{s}");
+    assert!(!s.contains('?'), "{s}");
+    i.blocked_by = None;
+    assert_eq!(
+        crate::tools::perp_stops::stop_id_in_use_sentence(dir.path(), &i),
+        s
+    );
+}
+
+/// No double notice: while the orders alert or the stopped-key notice shows for the wallet, the
+/// blocked-stop item doesn't.
+#[test]
+fn a_blocked_stop_is_not_said_twice() {
+    use crate::owner::needs_sources::stop_blocked_said_already;
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let safe = alloy::primitives::Address::repeat_byte(4);
+    assert!(!stop_blocked_said_already(state, safe));
+    crate::hl_monitor::save_watch_for_tests(
+        state,
+        safe,
+        &crate::hl_monitor::Watch {
+            foreign: vec![crate::hl_monitor::Foreign {
+                kind: "open_order".into(),
+                coin: "HYPE".into(),
+                oid: Some(9),
+                tid: None,
+                side: Some("A".into()),
+                size: Some("2.5".into()),
+                price: Some("30".into()),
+                time_ms: 1,
+            }],
+            ..Default::default()
+        },
+    );
+    assert!(stop_blocked_said_already(state, safe), "the orders alert");
+    let other = alloy::primitives::Address::repeat_byte(5);
+    assert!(!stop_blocked_said_already(state, other));
+    crate::hl_agent::LocalStop::for_safe(state, other)
+        .engage()
+        .unwrap();
+    assert!(stop_blocked_said_already(state, other), "the stopped key");
+}
+
+/// C3'a: while a send is unconfirmed, the background pass comes back just past the settle time
+/// at every pace, so its late row is adopted (order id recorded) before the order watch's third
+/// check; at Low pace (a pass every 300 s) too.
+#[test]
+fn an_unconfirmed_send_brings_the_pass_back_before_the_watch_judges() {
+    use crate::tools::perp_stops::next_pass_in_s;
+    use crate::watchdog_hyperliquid::READ_EVERY_S;
+    let p = preview_of(price("38"), NOW - 1_000);
+    let mut i = intent_for(&p);
+    assert_eq!(next_pass_in_s(300, [&i], NOW), 300);
+    i.unconfirmed_ms = Some(NOW);
+    let wait = next_pass_in_s(300, [&i], NOW + 1_000);
+    assert!(wait * 1_000 > UNCONFIRMED_SETTLE_MS, "{wait}");
+    assert!(
+        i64::try_from(wait).unwrap() < 2 * READ_EVERY_S,
+        "adopted before the third check: {wait}"
+    );
+    assert_eq!(
+        next_pass_in_s(5, [&i], NOW),
+        5,
+        "never slower than the pace"
+    );
+    // A mark as old as the watch's wait: the pass keeps its pace again (Security N1).
+    let old = NOW + crate::tools::perp_stops::UNCONFIRMED_WATCH_MS;
+    assert_eq!(next_pass_in_s(300, [&i], old), 300);
+}
+
+fn key_stopped() -> Result<(), Refusal> {
+    Err(Refusal {
+        state: "stopped",
+        sentence: "stopped".into(),
+        next: None,
+    })
+}
+
+/// F2 (fork row N4a): the other order appears, and the pass places Orbit's stop under the next
+/// id before the order watch stops Orbit's key; after the key is stopped, later passes keep that
+/// stop: it stays on the book and is never cancelled. The reverse order: with the key stopped
+/// first, the stop waits on "stopped", nothing is sent, and no blocking order is named (the
+/// stopped-key notice says it; the blocked-stop item doesn't show).
+#[tokio::test]
+async fn a_stop_placed_past_another_order_stays_after_the_key_is_stopped() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    let mut wrong_side = their_stop(&p, 2007, "38.0");
+    wrong_side.is_buy = true;
+    venue.book.lock().unwrap().push(wrong_side.clone());
+    let saved: std::sync::Mutex<Option<Intent>> = std::sync::Mutex::new(None);
+    let keep = |i: &Intent| {
+        *saved.lock().unwrap() = Some(i.clone());
+        true
+    };
+    let (step, _, _) = pass_with(&venue, &p, &recording(&p), &keep).await;
+    let Step::Placed {
+        oid, generation: 1, ..
+    } = step
+    else {
+        panic!("{step:?}")
+    };
+    // What settle writes, then the watch stops the key: later passes keep the stop.
+    let mut i = saved.lock().unwrap().clone().unwrap();
+    i.state = "guarding".into();
+    i.generation = 1;
+    i.stop_oid = Some(oid);
+    let auth = authority(declared(Some(500)), &key_stopped);
+    let (_d, nonces) = nonces();
+    for _ in 0..2 {
+        let mut hooks = PassHooks::new(&keep_record);
+        let again = pass_one(&venue, &auth, &i, Some(&p), &key(), &nonces, &mut hooks).await;
+        assert_eq!(
+            again,
+            Step::Placed {
+                oid,
+                crossed: false,
+                generation: 1
+            }
+        );
+    }
+    assert_eq!(
+        cancels_sent(&venue),
+        0,
+        "Orbit's stop and the other order both stay"
+    );
+    assert!(venue.book.lock().unwrap().iter().any(|r| r.oid == oid));
+
+    // Key stopped first.
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    venue.book.lock().unwrap().push(wrong_side);
+    let mut hooks = PassHooks::new(&keep_record);
+    let step = pass_one(
+        &venue,
+        &auth,
+        &recording(&p),
+        Some(&p),
+        &key(),
+        &nonces,
+        &mut hooks,
+    )
+    .await;
+    assert_eq!(step, Step::Waiting("stopped"));
+    assert!(hooks.blocked_by.is_none());
+    assert!(venue.submitted().is_empty());
+}
+
+// ── One Orbit stop when the background pass acts before execute's confirming pass ──────────────
+
+/// One pass as `perp_stop_pass_for` runs it: the intent's lock, the record read again under it,
+/// the send records the pass saved copied back, then `settle`.
+async fn pass_as_the_service_runs_it(
+    state: &std::path::Path,
+    venue: &Fake,
+    p: &StopPreview,
+    id: &str,
+) -> Step {
+    let _held = lock_intent(state, safe(), id);
+    let mut i = intent_now(state, safe(), id).expect("the intent is open");
+    let saved = std::sync::Mutex::new(None::<Intent>);
+    let record = |x: &Intent| {
+        let ok = save_intent(state, x).is_ok();
+        if ok {
+            *saved.lock().unwrap() = Some(x.clone());
+        }
+        ok
+    };
+    let (step, _, _) = pass_with(venue, p, &i, &record).await;
+    if let Some(s) = saved.lock().unwrap().take() {
+        i.sends = s.sends;
+        i.step_overs = s.step_overs;
+    }
+    assert!(settle(state, &i, &step, NOW));
+    step
+}
+
+/// Orbit's stop-loss rows for this intent resting on the book, by any of its ids.
+fn orbit_stops_resting(venue: &Fake, i: &Intent) -> usize {
+    let ids: Vec<String> = (0..=crate::tools::perp_stops::STEP_OVERS_MAX + 1)
+        .map(|g| crate::hl_exchange::cloid_text(stop_cloid_gen(&i.intent_id, g)))
+        .collect();
+    let sent: Vec<String> = venue
+        .submitted()
+        .iter()
+        .filter_map(|b| b["action"]["orders"][0]["c"].as_str().map(str::to_owned))
+        .collect();
+    venue
+        .book
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            r.cloid
+                .as_ref()
+                .is_some_and(|c| ids.contains(c) && (sent.contains(c) || r.oid == 2001))
+        })
+        .count()
+}
+
+/// Packages N1 on ad092b4: a matching row with this stop's id lands before the background pass's
+/// send, which adopts it. Execute's confirming pass then runs under the lock: it must keep that
+/// stop, never send another.
+#[tokio::test]
+async fn an_adopted_stop_is_kept_by_executes_confirming_pass() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    venue
+        .lands_on_read
+        .lock()
+        .unwrap()
+        .push((2, their_stop(&p, 2001, "38.0")));
+    let i = recording(&p);
+    save_intent(state, &i).unwrap();
+    // Execute's copy, from before the send.
+    let executes = i.clone();
+    let first = pass_as_the_service_runs_it(state, &venue, &p, &i.intent_id).await;
+    assert!(matches!(first, Step::Placed { oid: 2001, .. }), "{first:?}");
+    let marked = crate::tools::perp_stops::record_sent(state, &executes, NOW).await;
+    let second = pass_as_the_service_runs_it(state, &venue, &p, &marked.intent_id).await;
+    assert!(
+        matches!(second, Step::Placed { oid: 2001, .. }),
+        "{second:?}"
+    );
+    assert_eq!(venue.orders_sent(), 0, "the adopted stop is the one stop");
+    assert_eq!(
+        intent_now(state, safe(), &i.intent_id).unwrap().step_overs,
+        0
+    );
+}
+
+/// Packages N4a/N4b on ad092b4: another order holds the stop's first id, so the background pass
+/// places the stop under the next id. Execute's confirming pass then runs under the lock: it must
+/// find that stop as this intent's own and send nothing.
+#[tokio::test]
+async fn a_stepped_over_stop_is_kept_by_executes_confirming_pass() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    venue
+        .book
+        .lock()
+        .unwrap()
+        .push(their_stop(&p, 2002, "30.0"));
+    let i = recording(&p);
+    save_intent(state, &i).unwrap();
+    let executes = i.clone();
+    let first = pass_as_the_service_runs_it(state, &venue, &p, &i.intent_id).await;
+    assert!(
+        matches!(first, Step::Placed { generation: 1, .. }),
+        "{first:?}"
+    );
+    assert_eq!(venue.orders_sent(), 1);
+    let marked = crate::tools::perp_stops::record_sent(state, &executes, NOW).await;
+    let second = pass_as_the_service_runs_it(state, &venue, &p, &marked.intent_id).await;
+    assert!(
+        matches!(second, Step::Placed { generation: 1, .. }),
+        "{second:?}"
+    );
+    assert_eq!(venue.orders_sent(), 1, "one send for both passes");
+    assert_eq!(orbit_stops_resting(&venue, &i), 1);
+    assert_eq!(
+        intent_now(state, safe(), &i.intent_id).unwrap().step_overs,
+        1,
+        "never rises while the stop rests"
+    );
+}
+
+/// The invariant, over every order of the background pass, execute's mark and the confirming pass,
+/// with the stop's first id free, matching-and-landing (N1), or held by another order (N4): at most
+/// one resting Orbit stop for the intent, and the step-over count never rises while it rests.
+#[tokio::test]
+async fn any_order_of_passes_and_the_mark_leaves_one_orbit_stop() {
+    #[derive(Clone, Copy, Debug)]
+    enum Book {
+        Free,
+        LandsMatching,
+        HeldByAnother,
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum Order {
+        PassMarkPass,
+        MarkPassPass,
+        PassPassMark,
+        PassMarkPassPass,
+    }
+    for book in [Book::Free, Book::LandsMatching, Book::HeldByAnother] {
+        for order in [
+            Order::PassMarkPass,
+            Order::MarkPassPass,
+            Order::PassPassMark,
+            Order::PassMarkPassPass,
+        ] {
+            let p = preview_of(price("38"), NOW - 1_000);
+            let dir = tempfile::tempdir().unwrap();
+            let state = dir.path();
+            let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+            match book {
+                Book::Free => {}
+                Book::LandsMatching => venue
+                    .lands_on_read
+                    .lock()
+                    .unwrap()
+                    .push((2, their_stop(&p, 2001, "38.0"))),
+                Book::HeldByAnother => venue
+                    .book
+                    .lock()
+                    .unwrap()
+                    .push(their_stop(&p, 2002, "30.0")),
+            }
+            let i = recording(&p);
+            save_intent(state, &i).unwrap();
+            let executes = i.clone();
+            let steps: &[bool] = match order {
+                // true: a pass; false: execute's mark.
+                Order::PassMarkPass => &[true, false, true],
+                Order::MarkPassPass => &[false, true, true],
+                Order::PassPassMark => &[true, true, false],
+                Order::PassMarkPassPass => &[true, false, true, true],
+            };
+            let mut resting_overs = None;
+            for &is_pass in steps {
+                if is_pass {
+                    pass_as_the_service_runs_it(state, &venue, &p, &i.intent_id).await;
+                } else {
+                    crate::tools::perp_stops::record_sent(state, &executes, NOW).await;
+                }
+                assert!(orbit_stops_resting(&venue, &i) <= 1, "{book:?} {order:?}");
+                let overs = intent_now(state, safe(), &i.intent_id).unwrap().step_overs;
+                if orbit_stops_resting(&venue, &i) == 1 {
+                    if let Some(before) = resting_overs {
+                        assert_eq!(
+                            overs, before,
+                            "{book:?} {order:?}: step-overs rose while the stop rested"
+                        );
+                    }
+                    resting_overs = Some(overs);
+                }
+            }
+            assert_eq!(orbit_stops_resting(&venue, &i), 1, "{book:?} {order:?}");
+            let now = intent_now(state, safe(), &i.intent_id).unwrap();
+            assert_eq!(now.state, "guarding", "{book:?} {order:?}");
+            assert_eq!(
+                now.sent_at_ms,
+                if matches!(order, Order::MarkPassPass) {
+                    Some(NOW)
+                } else {
+                    None
+                },
+                "{book:?} {order:?}: the mark never rewrites a guarding record"
+            );
+        }
+    }
+}
+
+/// The mark never brings back an intent a pass closed, and never touches a record that moved on.
+#[tokio::test]
+async fn the_mark_never_rewrites_or_recreates_the_record() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let i = recording(&p);
+    // Closed meanwhile: not written back.
+    let seen = crate::tools::perp_stops::record_sent(state, &i, NOW).await;
+    assert_eq!(seen.sent_at_ms, Some(NOW));
+    assert!(intent_now(state, safe(), &i.intent_id).is_none());
+    // Waiting: only the send time is set.
+    save_intent(state, &i).unwrap();
+    crate::tools::perp_stops::record_sent(state, &i, NOW).await;
+    let mut expected = i.clone();
+    expected.sent_at_ms = Some(NOW);
+    assert_eq!(intent_now(state, safe(), &i.intent_id).unwrap(), expected);
+}
+
+/// Execute's close (reverted, dropped, or a failed execute) never ends an intent a pass already
+/// guards: its stop is on the book and the pass owns it.
+#[tokio::test]
+async fn executes_close_leaves_a_guarding_intent_to_its_pass() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    let i = recording(&p);
+    save_intent(state, &i).unwrap();
+    pass_as_the_service_runs_it(state, &venue, &p, &i.intent_id).await;
+    crate::tools::perp_stops::close_unless_guarding(state, &i).await;
+    assert_eq!(
+        intent_now(state, safe(), &i.intent_id).unwrap().state,
+        "guarding"
+    );
+    // Still waiting: closed.
+    let q = preview_of(price("38"), NOW - 2_000);
+    let j = recording(&q);
+    save_intent(state, &j).unwrap();
+    crate::tools::perp_stops::close_unless_guarding(state, &j).await;
+    assert!(intent_now(state, safe(), &j.intent_id).is_none());
+}
+
+/// Every write of an intent outside the pass runner goes through the locked update on a fresh
+/// read: no `save_intent` or `close_intent` call anywhere else (creation in `confirm` aside).
+#[test]
+fn every_intent_write_outside_the_runner_is_locked_on_a_fresh_read() {
+    // The functions that may write: creation, the locked updates, and the runner's own steps
+    // (all under the intent's lock, on the record read again under it).
+    const ALLOWED: [&str; 7] = [
+        "confirm",
+        "change_intent_now",
+        "close_unless_guarding",
+        "end_without_stop",
+        "settle",
+        "perp_stop_pass_for",
+        "record_sent",
+    ];
+    for file in ["src/tools/perp_stops.rs", "src/tools/write_tools.rs"] {
+        let src = std::fs::read_to_string(file).unwrap();
+        // The whole file: the test modules live in their own files.
+        let body = src.as_str();
+        let mut current = "";
+        let mut seen = 0;
+        for line in body.lines() {
+            let t = line.trim_start();
+            if let Some(rest) = t
+                .strip_prefix("pub(crate) async fn ")
+                .or(t.strip_prefix("pub(crate) fn "))
+                .or(t.strip_prefix("async fn "))
+                .or(t.strip_prefix("fn "))
+                .or(t.strip_prefix("pub async fn "))
+                .or(t.strip_prefix("pub fn "))
+            {
+                current = rest.split(['(', '<']).next().unwrap_or("");
+            }
+            if t.starts_with("//") {
+                continue;
+            }
+            for call in ["save_intent(", "close_intent("] {
+                if t.contains(call) && !t.contains(&format!("fn {call}")) {
+                    seen += 1;
+                    assert!(
+                        ALLOWED.contains(&current),
+                        "{file}: `{call}` in `{current}` writes an intent outside the locked update: {t}"
+                    );
+                }
+            }
+        }
+        if file.ends_with("perp_stops.rs") {
+            assert!(seen >= 8, "the scan finds the runner's own writes ({seen})");
+        }
+    }
 }
