@@ -434,6 +434,21 @@ pub(crate) async fn record_sent(state: &Path, intent: &Intent, now_ms: u64) -> I
     }
 }
 
+/// Whether a placed stop gets a placing row for the fills watch (#280): `Some(None)` for the
+/// intent's first stop, `Some(Some(old))` for a stop placed in place of `old` while guarding, `None`
+/// for the stop already on record (nothing new to write).
+pub(crate) fn placing_row_for(intent: &Intent, oid: u64) -> Option<Option<u64>> {
+    if intent.state != "guarding" {
+        return Some(None);
+    }
+    match intent.stop_oid {
+        Some(old) if old != oid => Some(Some(old)),
+        Some(_) => None,
+        // Guarding without a recorded id: not Orbit's to replace; the first row stands.
+        None => None,
+    }
+}
+
 pub(crate) fn close_intent(state: &Path, intent: &Intent) {
     let _ = std::fs::remove_file(intent_path(state, intent.safe, &intent.intent_id));
     let _ = std::fs::remove_file(confirmed_path(state, intent.safe, &intent.preview_id));
@@ -1968,13 +1983,27 @@ impl super::Service {
                         );
                     }
                 }
-                if let (Step::Placed { oid, .. }, Some(p), false) =
-                    (&step, &preview, intent.state == "guarding")
+                // The placing row the fills watch reads (#280): the first stop's, and one for each
+                // stop placed in place of another, whose old row is marked replaced.
+                if let (Step::Placed { oid, .. }, Some(p)) = (&step, &preview)
+                    && let Some(replacing) = placing_row_for(&intent, *oid)
                 {
+                    if let Some(old) = replacing {
+                        crate::hl_protective_fills::mark_replaced(
+                            &self.inner.indexer,
+                            &intent.intent_id,
+                            old,
+                            *oid,
+                        );
+                    }
                     self.record_protective(
                         &local.machine,
                         &local.cfg.chain,
-                        format!("hl-perp-stop-{}", intent.intent_id),
+                        crate::hl_protective_fills::perp_stop_row_id(
+                            &intent.intent_id,
+                            replacing,
+                            *oid,
+                        ),
                         "placed",
                         &format!("Stop-loss on {} placed after the fill", p.coin),
                         serde_json::json!({"market": format!("{}-PERP", p.coin), "kind": "sl", "oid": oid, "intent_id": intent.intent_id}),

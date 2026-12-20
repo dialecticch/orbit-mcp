@@ -44,6 +44,8 @@ pub struct Placed {
     /// `filled` | `partly_filled` | `no_longer_open`, once known.
     pub outcome: Option<String>,
     pub status_checked_ms: Option<u64>,
+    /// The order Orbit placed in its place (a perp-order stop resized or replaced).
+    pub replaced_by: Option<u64>,
 }
 
 /// The placing rows of `machine` whose order id is one of Orbit's protective ids.
@@ -65,6 +67,7 @@ pub fn placed(store: &IndexerStore, machine: &str, protective: &BTreeSet<u64>) -
                 placed_ms: u64::try_from(r.created_unix).unwrap_or(0) * 1000,
                 outcome: d["trigger_outcome"]["state"].as_str().map(str::to_string),
                 status_checked_ms: d["trigger_outcome"]["status_checked_ms"].as_u64(),
+                replaced_by: d["replaced_by"].as_u64(),
             })
         })
         .collect()
@@ -335,6 +338,44 @@ pub fn from_status(answer: &Value) -> Option<Outcome> {
     }
 }
 
+/// The placing row of a perp-order stop: the intent's first stop keeps the row it always had; a
+/// stop placed in place of another gets a row of its own, by its order id.
+pub fn perp_stop_row_id(intent_id: &str, replacing: Option<u64>, oid: u64) -> String {
+    match replacing {
+        None => format!("hl-perp-stop-{intent_id}"),
+        Some(_) => format!("hl-perp-stop-{intent_id}-{oid}"),
+    }
+}
+
+/// Mark the placing row of `old_oid` (a stop of intent `intent_id`) as replaced by `new_oid`. The row
+/// stays open: whether that order filled is still read as for any other ([`record`]); only a plain
+/// cancel of it, which is Orbit's own, is then recorded without a sentence. The row is found by its
+/// order id, never as the newest row of the intent.
+pub fn mark_replaced(store: &Mutex<IndexerStore>, intent_id: &str, old_oid: u64, new_oid: u64) {
+    let guard = match store.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let Ok(rows) = guard.operations_of_kind(KIND) else {
+        return;
+    };
+    let base = format!("hl-perp-stop-{intent_id}");
+    for mut row in rows {
+        if row.id != base && !row.id.starts_with(&format!("{base}-")) {
+            continue;
+        }
+        let Ok(mut d) = serde_json::from_str::<Value>(&row.detail_json) else {
+            continue;
+        };
+        if d["detail"]["oid"].as_u64() != Some(old_oid) || d.get("replaced_by").is_some() {
+            continue;
+        }
+        d["replaced_by"] = json!(new_oid);
+        row.detail_json = d.to_string();
+        let _ = guard.record_operation(&row);
+    }
+}
+
 /// Write one outcome: the order's fill row (for fills) and the placing row's `trigger_outcome`
 /// and sentence. Idempotent: fills merge by trade id, and the same answer writes the same rows.
 pub fn record(store: &Mutex<IndexerStore>, placed: &Placed, outcome: &Outcome, now_ms: u64) {
@@ -348,6 +389,20 @@ pub fn record(store: &Mutex<IndexerStore>, placed: &Placed, outcome: &Outcome, n
     let now = i64::try_from(now_ms / 1000).unwrap_or(i64::MAX);
     let mut detail: Value = serde_json::from_str(&row.detail_json).unwrap_or_default();
     let fill_id = format!("{FILL_PREFIX}{}", placed.oid);
+    // A stop Orbit replaced, ended by a plain cancel (Orbit's own): recorded as replaced, with no
+    // sentence. A fill of it, or any other end the venue reports, is said as for any order.
+    if let (Some(by), Outcome::NoLongerOpen { venue_status }) = (placed.replaced_by, outcome)
+        && venue_status == "canceled"
+    {
+        let replaced = json!({"state": "replaced", "replaced_by": by,
+                              "venue_status": venue_status, "status_checked_ms": now_ms});
+        if detail["trigger_outcome"] != replaced {
+            detail["trigger_outcome"] = replaced;
+            row.detail_json = detail.to_string();
+            let _ = guard.record_operation(&row);
+        }
+        return;
+    }
     let (state, sentence) = match outcome {
         Outcome::Filled { fills, partly } => {
             let previous = guard.get_operation(&fill_id).ok().flatten();

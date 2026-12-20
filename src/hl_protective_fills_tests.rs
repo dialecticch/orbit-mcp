@@ -435,3 +435,142 @@ fn a_status_that_is_not_a_plain_name_is_not_read() {
         assert_eq!(from_status(&json!({"order": {"status": s}})), None, "{s}");
     }
 }
+
+// ── Perp-order stops (#280 follow-up): one live row per stop, Orbit's own replace not said ──
+
+fn canceled(status: &str) -> Value {
+    json!({"status": "order", "order": {"order": {"oid": 0}, "status": status}})
+}
+
+/// A perp-order stop resized: the old stop's row is marked replaced, the new stop has its own.
+fn replaced_stop(store: &Mutex<IndexerStore>) -> (String, String) {
+    let first = perp_stop_row_id("i1", None, 10);
+    placing(store, &first, 10, "sl", T0);
+    mark_replaced(store, "i1", 10, 11);
+    let second = perp_stop_row_id("i1", Some(10), 11);
+    placing(store, &second, 11, "sl", T0 + 10);
+    (first, second)
+}
+
+#[test]
+fn a_stop_orbit_replaced_and_cancelled_is_not_said() {
+    let (_d, store) = temp_store();
+    let (first, second) = replaced_stop(&store);
+    assert_eq!(first, "hl-perp-stop-i1");
+    assert_eq!(second, "hl-perp-stop-i1-11");
+    let asked = run(
+        &store,
+        &[10, 11],
+        json!([]),
+        &[json!({"oid": 11})],
+        NOW,
+        canceled("canceled"),
+    );
+    assert_eq!(asked, 1, "only the old stop is asked about");
+    let (row, d) = op(&store, &first).unwrap();
+    assert_eq!(d["trigger_outcome"]["state"], "replaced");
+    assert_eq!(d["trigger_outcome"]["replaced_by"], 11);
+    assert_eq!(
+        row.reason.as_deref(),
+        Some("Stop-loss on BTC"),
+        "no sentence"
+    );
+    assert!(op(&store, "hl-protective-fill-10").is_none());
+    // The new stop is untouched and still watched.
+    assert!(op(&store, &second).unwrap().1["trigger_outcome"].is_null());
+}
+
+/// Security C1: the old stop triggered before Orbit's cancel took effect: its fill is said, and
+/// the row reads filled, never replaced.
+#[test]
+fn a_replaced_stop_that_filled_first_is_said() {
+    let (_d, store) = temp_store();
+    let (first, _) = replaced_stop(&store);
+    let fills = json!([fill(10, 1, "0.02", "61000", "-20", "0.5", 1_500_000)]);
+    run(
+        &store,
+        &[10, 11],
+        fills.clone(),
+        &[json!({"oid": 11})],
+        NOW,
+        canceled("canceled"),
+    );
+    let (row, d) = op(&store, &first).unwrap();
+    assert_eq!(d["trigger_outcome"]["state"], "filled");
+    let said = row.reason.unwrap();
+    assert!(
+        said.starts_with("Your stop-loss on BTC was triggered"),
+        "{said}"
+    );
+    // Told once: the same read again writes nothing new.
+    run(
+        &store,
+        &[10, 11],
+        fills,
+        &[json!({"oid": 11})],
+        NOW + 60_000,
+        canceled("canceled"),
+    );
+    let (_, fill_row) = op(&store, "hl-protective-fill-10").unwrap();
+    assert_eq!(fill_row["detail"]["fills"].as_array().unwrap().len(), 1);
+}
+
+/// A replaced stop the venue ended for its own reason (not Orbit's plain cancel) is said as any
+/// other order's end.
+#[test]
+fn a_replaced_stop_ended_by_the_venue_is_said() {
+    let (_d, store) = temp_store();
+    let (first, _) = replaced_stop(&store);
+    run(
+        &store,
+        &[10, 11],
+        json!([]),
+        &[json!({"oid": 11})],
+        NOW,
+        canceled("marginCanceled"),
+    );
+    let (row, d) = op(&store, &first).unwrap();
+    assert_eq!(d["trigger_outcome"]["state"], "no_longer_open");
+    assert_eq!(
+        row.reason.as_deref(),
+        Some(no_longer_open_sentence("sl", "BTC-PERP").as_str())
+    );
+}
+
+/// A perp-order stop the person cancelled (never replaced by Orbit) is said as no longer open,
+/// never as triggered.
+#[test]
+fn a_perp_stop_the_person_cancelled_is_not_reported_as_triggered() {
+    let (_d, store) = temp_store();
+    let first = perp_stop_row_id("i2", None, 20);
+    placing(&store, &first, 20, "sl", T0);
+    run(&store, &[20], json!([]), &[], NOW, canceled("canceled"));
+    let (row, d) = op(&store, &first).unwrap();
+    assert_eq!(d["trigger_outcome"]["state"], "no_longer_open");
+    assert!(!row.reason.unwrap().contains("triggered"));
+}
+
+/// Security C2: the row marked is the one of the stop that was replaced, found by its order id,
+/// never merely the intent's newest row.
+#[test]
+fn the_replaced_mark_lands_on_the_stop_that_was_replaced() {
+    let (_d, store) = temp_store();
+    let (first, second) = replaced_stop(&store);
+    mark_replaced(&store, "i1", 11, 12);
+    assert_eq!(
+        op(&store, &first).unwrap().1["replaced_by"],
+        11,
+        "unchanged"
+    );
+    assert_eq!(op(&store, &second).unwrap().1["replaced_by"], 12);
+    // Another intent's row with the same order id is never touched.
+    placing(&store, "hl-perp-stop-other", 12, "sl", T0);
+    mark_replaced(&store, "i1", 12, 13);
+    assert!(
+        op(&store, "hl-perp-stop-other")
+            .unwrap()
+            .1
+            .get("replaced_by")
+            .is_none()
+    );
+}
