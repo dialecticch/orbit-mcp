@@ -269,11 +269,29 @@ struct Received {
     retry_after: Option<String>,
 }
 
+/// Said when a test build (acceptance-fixtures) would send the Safe service a signed message or a
+/// key with no loopback stand-in.
+pub const FIXTURES_TX_SERVICE_REFUSED: &str = "test build (acceptance-fixtures): no loopback \
+     ORBIT_TX_SERVICE_URL is set, so nothing was sent";
+
+/// Whether this build refuses a Safe service request before sending: only a test build
+/// (acceptance-fixtures), and only a POST (a delegate registration or a proposal: signed messages)
+/// or a request carrying a Safe API key, to anything but loopback. A key-free read is a declared
+/// public read. A normal build refuses nothing here.
+pub(crate) fn fixtures_refuses(url: &str, post: bool, keyed: bool) -> bool {
+    cfg!(feature = "acceptance-fixtures")
+        && (post || keyed)
+        && !crate::onboard::rpc_choice::is_loopback_rpc(url)
+}
+
 async fn send<T: serde::Serialize + ?Sized>(
     identity: &RequestIdentity,
     url: &str,
     body: Option<&T>,
 ) -> Result<Received, String> {
+    if fixtures_refuses(url, body.is_some(), identity.token.is_some()) {
+        return Err(FIXTURES_TX_SERVICE_REFUSED.into());
+    }
     let endpoint = reqwest::Url::parse(url).map_err(|_| "Invalid Safe service URL")?;
     if endpoint.origin().ascii_serialization() != identity.origin
         || !endpoint.username().is_empty()
@@ -1679,5 +1697,60 @@ mod acceptance_e1_classifier {
             Some("monthly_quota")
         );
         assert_ne!(RATE_LIMIT_REASON, MONTHLY_QUOTA_REASON);
+    }
+}
+
+#[cfg(test)]
+mod fixtures_gate_tests {
+    use super::*;
+
+    /// A normal build refuses nothing here (its behaviour is unchanged). A test build
+    /// (acceptance-fixtures) refuses a POST (the delegate registration, a proposal) or a keyed
+    /// request to anything but loopback, before sending; a key-free read is a declared public read.
+    #[test]
+    fn a_test_build_never_sends_the_safe_service_a_signature_or_a_key() {
+        let real = "https://api.safe.global/queue/api/v1/delegates/";
+        let local = "http://127.0.0.1:8899/queue/api/v1/delegates/";
+        let on = cfg!(feature = "acceptance-fixtures");
+        assert_eq!(
+            fixtures_refuses(real, true, false),
+            on,
+            "delegate or proposal POST"
+        );
+        assert_eq!(fixtures_refuses(real, false, true), on, "keyed read");
+        assert!(!fixtures_refuses(real, false, false), "key-free read stays");
+        for (post, keyed) in [(true, false), (false, true), (true, true)] {
+            assert!(!fixtures_refuses(local, post, keyed), "loopback stand-in");
+        }
+        // Look-alikes are not loopback.
+        assert_eq!(
+            fixtures_refuses(
+                "http://127.0.0.1.evil.example/queue/api/v1/delegates/",
+                true,
+                false
+            ),
+            on
+        );
+    }
+
+    /// The refusal happens before any request: a test build's POST to the real service returns
+    /// the plain reason with no connection made.
+    #[cfg(feature = "acceptance-fixtures")]
+    #[tokio::test]
+    async fn a_test_build_post_to_the_real_service_is_refused_before_sending() {
+        let identity = RequestIdentity {
+            origin: "https://api.safe.global".into(),
+            token: None,
+            fingerprint: None,
+        };
+        let e = send(
+            &identity,
+            "https://api.safe.global/queue/api/v1/delegates/",
+            Some(&serde_json::json!({})),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(e, FIXTURES_TX_SERVICE_REFUSED);
     }
 }

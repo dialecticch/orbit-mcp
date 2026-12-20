@@ -234,18 +234,18 @@ pub fn check_endpoint() -> String {
         Ok(url) if crate::onboard::rpc_choice::is_loopback_rpc(&url) => {
             url.trim_end_matches('/').to_string()
         }
-        // A unit test never reaches the live curator unless
-        // it opts in; without a test endpoint it gets an address that
-        // refuses every connection (the discard port on loopback).
-        #[cfg(test)]
+        // A unit test or a test build (acceptance-fixtures) never reaches the live curator unless
+        // it opts in; without a loopback test endpoint it gets an address that refuses every
+        // connection (the discard port on loopback).
+        #[cfg(any(test, feature = "acceptance-fixtures"))]
         _ => TEST_NO_CURATOR.into(),
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "acceptance-fixtures")))]
         _ => crate::packages::catalog::DIALECTIC_FEED_ENDPOINT.into(),
     }
 }
 
-/// Tests only: where the code check goes when a test named no endpoint.
-#[cfg(test)]
+/// Tests and test builds: where the code check goes when no loopback endpoint is named.
+#[cfg(any(test, feature = "acceptance-fixtures"))]
 pub const TEST_NO_CURATOR: &str = "http://127.0.0.1:9";
 
 #[cfg(test)]
@@ -2039,5 +2039,23 @@ mod tests {
         let body = body_of(&seen.recv().unwrap());
         assert_eq!(body["safe"], safe.to_checksum(None));
         assert_eq!(body["residence_ticket"], "rt_FIRST234");
+    }
+}
+
+#[cfg(test)]
+mod fixtures_endpoint_tests {
+    /// A non-loopback ORBIT_TEST_CURATOR_URL is refused, not followed: the check goes to the
+    /// closed local port (in a test build too, since #364's addition).
+    #[test]
+    fn a_remote_test_curator_is_refused_not_followed() {
+        let saved = std::env::var("ORBIT_TEST_CURATOR_URL").ok();
+        // SAFETY: test-only env change, restored below.
+        unsafe { std::env::set_var("ORBIT_TEST_CURATOR_URL", "https://curator.example.org") };
+        let got = super::check_endpoint();
+        match saved {
+            Some(v) => unsafe { std::env::set_var("ORBIT_TEST_CURATOR_URL", v) },
+            None => unsafe { std::env::remove_var("ORBIT_TEST_CURATOR_URL") },
+        }
+        assert_eq!(got, super::TEST_NO_CURATOR);
     }
 }

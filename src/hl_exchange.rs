@@ -1509,7 +1509,9 @@ mod acceptance_gap_a_exchange {
         ] {
             assert_eq!(
                 exchange_url_from(Some(other.into())),
-                EXCHANGE_URL,
+                // The build's own default stands: the real Exchange, or in a test build the
+                // closed local port.
+                exchange_default(),
                 "{other}"
             );
         }
@@ -1521,7 +1523,7 @@ mod acceptance_gap_a_exchange {
         ] {
             assert_eq!(exchange_url_from(Some(local.into())), local);
         }
-        assert_eq!(exchange_url_from(None), EXCHANGE_URL);
+        assert_eq!(exchange_url_from(None), exchange_default());
     }
 
     // The outcome/plain-reason branches the named-outcomes test does not cover.

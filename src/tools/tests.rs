@@ -4655,6 +4655,9 @@ rootfile = "local:{rootfile}"
     /// The shipped default (the feed's catalog) and a git-hosted URL behave
     /// alike: refused without a key, never read anonymously, and read from
     /// the feed with the stored key once one exists.
+    // The normal build's read at the feed; a test build refuses that remap (catalog.rs
+    // `fixtures_remap_tests`).
+    #[cfg(not(feature = "acceptance-fixtures"))]
     #[tokio::test]
     async fn a_git_catalog_is_not_fetched_until_a_key_exists() {
         let dir = tempfile::tempdir().unwrap();

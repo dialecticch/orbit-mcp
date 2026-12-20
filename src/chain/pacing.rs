@@ -730,6 +730,32 @@ impl PacedHttp {
     }
 }
 
+/// Said when a test build (acceptance-fixtures) would send a transaction to a non-loopback RPC.
+pub const FIXTURES_SEND_REFUSED: &str = "test build (acceptance-fixtures): a transaction is sent only \
+     to a loopback RPC, so nothing was sent";
+
+/// Whether this build refuses `req` before sending it to `urls`: only a test build
+/// (acceptance-fixtures), only a packet that sends a transaction (`eth_sendRawTransaction`,
+/// `eth_sendTransaction`), and only when an endpoint is not loopback. Reads always go. A normal
+/// build refuses nothing here.
+pub fn fixtures_refuses_send<'a>(
+    urls: impl IntoIterator<Item = &'a str>,
+    req: &RequestPacket,
+) -> bool {
+    if !cfg!(feature = "acceptance-fixtures") {
+        return false;
+    }
+    let sends = |m: &str| m == "eth_sendRawTransaction" || m == "eth_sendTransaction";
+    let sending = match req {
+        RequestPacket::Single(r) => sends(r.method()),
+        RequestPacket::Batch(rs) => rs.iter().any(|r| sends(r.method())),
+    };
+    sending
+        && urls
+            .into_iter()
+            .any(|u| !crate::onboard::rpc_choice::is_loopback_rpc(u))
+}
+
 impl Service<RequestPacket> for PacedHttp {
     type Response = ResponsePacket;
     type Error = TransportError;
@@ -742,6 +768,9 @@ impl Service<RequestPacket> for PacedHttp {
     fn call(&mut self, req: RequestPacket) -> Self::Future {
         let this = self.clone();
         Box::pin(async move {
+            if fixtures_refuses_send([this.url.as_str()], &req) {
+                return Err(TransportErrorKind::custom_str(FIXTURES_SEND_REFUSED));
+            }
             let buckets = [this.bucket.clone()];
             paced(&buckets, this.policy, req, |r| {
                 Self::post_once(this.client.clone(), this.url.clone(), r)
@@ -757,6 +786,7 @@ impl Service<RequestPacket> for PacedHttp {
 pub struct Paced {
     inner: BoxTransport,
     buckets: Arc<[Arc<Bucket>]>,
+    urls: Arc<[String]>,
 }
 
 impl std::fmt::Debug for Paced {
@@ -772,6 +802,7 @@ impl Paced {
         Self {
             inner,
             buckets: urls.iter().map(|u| bucket(u)).collect(),
+            urls: urls.iter().cloned().collect(),
         }
     }
 }
@@ -788,6 +819,9 @@ impl Service<RequestPacket> for Paced {
     fn call(&mut self, req: RequestPacket) -> Self::Future {
         let this = self.clone();
         Box::pin(async move {
+            if fixtures_refuses_send(this.urls.iter().map(String::as_str), &req) {
+                return Err(TransportErrorKind::custom_str(FIXTURES_SEND_REFUSED));
+            }
             paced(&this.buckets, SHARED, req, |r| {
                 let mut inner = this.inner.clone();
                 async move { (inner.call(r).await, None) }
