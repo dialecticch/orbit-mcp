@@ -384,7 +384,8 @@ impl Service {
                 "count": w.foreign.len(),
                 "orders": w.foreign.iter().map(crate::hl_monitor::Foreign::line_or_unreadable).collect::<Vec<_>>(),
             })),
-            "notice": (!w.noticed.is_empty()).then(|| json!({
+            // #374: the notice waits while the alert stands (the key is still stopped by it).
+            "notice": crate::hl_monitor::notice_shows(&w).then(|| json!({
                 "title": crate::hl_monitor::words::ALERT_TITLE,
                 "detail": crate::hl_monitor::words::NOTICE_DETAIL,
                 "count": w.noticed.len(),

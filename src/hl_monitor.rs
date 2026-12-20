@@ -913,6 +913,13 @@ pub fn save(state: &Path, safe: Address, w: &Watch) -> Result<(), String> {
 }
 
 /// Every Safe with an open alert or notice.
+/// #374: whether the "Orbit kept using its key" notice shows. Not while the earlier orders' alert
+/// stands: that alert keeps Orbit's key stopped until the owner answers it, so it shows alone.
+/// Overview (`needs_you`) and the Hyperliquid panel both ask this.
+pub fn notice_shows(w: &Watch) -> bool {
+    !w.noticed.is_empty() && w.foreign.is_empty()
+}
+
 pub fn open_alerts(state: &Path) -> Vec<(Address, Watch)> {
     watched(state)
         .into_iter()

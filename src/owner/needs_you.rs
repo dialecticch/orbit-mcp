@@ -583,7 +583,9 @@ pub fn hyperliquid_items(
                 technical: technical(&w.foreign),
             });
         }
-        if !w.noticed.is_empty() {
+        // #374: while the earlier orders' alert stands, it is the wallet's only item. Orbit's key
+        // stays stopped until the owner answers it, so "Orbit kept using its key" waits until then.
+        if crate::hl_monitor::notice_shows(&w) {
             out.push(NeedItem {
                 sign_return: None,
                 id: format!("{HL_NOTICE_PREFIX}{safe:#x}"),
@@ -697,3 +699,70 @@ impl Lookup for CtxLookup<'_> {
 #[cfg(test)]
 #[path = "needs_you_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "write"))]
+mod earlier_alert_alone_tests {
+    use crate::hl_monitor::{Foreign, Watch};
+
+    fn order(oid: u64) -> Foreign {
+        Foreign {
+            kind: "open_order".into(),
+            coin: "BTC".into(),
+            oid: Some(oid),
+            tid: None,
+            side: Some("B".into()),
+            size: Some("0.01".into()),
+            price: Some("60000".into()),
+            time_ms: 1_000,
+        }
+    }
+
+    /// #374: an alert for orders seen before "I also trade this account myself" and a notice for
+    /// orders seen after it. While the alert stands, only it shows; once it is answered, the
+    /// notice shows. Same words as before, only the order changes.
+    #[test]
+    fn the_earlier_orders_alert_shows_alone_and_the_notice_follows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let safe = alloy::primitives::Address::repeat_byte(7);
+        let chains =
+            std::collections::BTreeMap::from([("hl-safe".to_string(), "HyperEVM".to_string())]);
+        let mut w = Watch {
+            machine: "hl-safe".into(),
+            foreign: vec![order(1)],
+            noticed: vec![order(2)],
+            ..Default::default()
+        };
+        crate::hl_monitor::save_watch_for_tests(dir.path(), safe, &w);
+        let items = super::hyperliquid_items(dir.path(), &chains);
+        let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [format!("{}{safe:#x}", super::HL_ORDERS_PREFIX)],
+            "{ids:?}"
+        );
+        // The Hyperliquid panel asks the same rule.
+        assert!(!crate::hl_monitor::notice_shows(&w));
+        assert_eq!(
+            items[0].detail.as_deref(),
+            Some(crate::hl_monitor::words::alert_detail(
+                &w,
+                &crate::hl_agent::LocalStop::for_safe(dir.path(), safe)
+            ))
+        );
+
+        // The owner answered the alert ("I placed these"): the notice now shows, in its words.
+        w.foreign.clear();
+        crate::hl_monitor::save_watch_for_tests(dir.path(), safe, &w);
+        let items = super::hyperliquid_items(dir.path(), &chains);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, format!("{}{safe:#x}", super::HL_NOTICE_PREFIX));
+        assert_eq!(
+            items[0].detail.as_deref(),
+            Some(crate::hl_monitor::words::NOTICE_DETAIL)
+        );
+        assert!(crate::hl_monitor::notice_shows(&w));
+        // The panel's source uses the rule, not its own condition.
+        let panel = include_str!("../tools/hl_owner_steps.rs");
+        assert!(panel.contains("\"notice\": crate::hl_monitor::notice_shows(&w)"));
+    }
+}
