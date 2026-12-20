@@ -6797,11 +6797,11 @@ pub async fn run_confirmed(
     // into the result and the stored row, so the Hyperliquid order check claims its fills as
     // Orbit's and the order-slot check sees its id. Without it every approved order read as one
     // Orbit didn't send and stopped Orbit's key.
-    if let Ok(r) = &mut result {
-        if let Some(block) = core_order_block(sim.core_writer.as_ref(), cfg.safe, &r.status) {
-            r.core_order = Some(block);
-            persist_core_order(&exec_ctx.indexer.lock().unwrap(), r);
-        }
+    if let Ok(r) = &mut result
+        && let Some(block) = core_order_block(sim.core_writer.as_ref(), cfg.safe, &r.status)
+    {
+        r.core_order = Some(block);
+        persist_core_order(&exec_ctx.indexer.lock().unwrap(), r);
     }
     // The owner-approved path lands in the operations ledger too: `record_operation_outcome` is
     // otherwise reachable only through `execute_with_policy`, which this path bypasses (policy was
