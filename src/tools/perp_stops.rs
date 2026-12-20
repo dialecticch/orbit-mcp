@@ -84,6 +84,10 @@ pub(crate) struct StopPreview {
     pub stop_percent_bps: Option<u32>,
     /// A position on this coin already existed at the preview: the stop covers all of it.
     pub whole_position: bool,
+    /// The signed position size the preview read, before the order was sent. A first read after
+    /// the fill that still shows exactly this size lags the fill (#328). `None` in older records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_before: Option<String>,
     pub created_at_ms: u64,
 }
 
@@ -224,6 +228,33 @@ pub(crate) const CROSSED_RECHECK: &str = "crossed_recheck";
 
 /// The waiting reason after one read found no position.
 pub(crate) const POSITION_NOT_SEEN: &str = "position_not_seen";
+
+/// The waiting reason after the first stop's read didn't reflect the fill (#328): it still showed
+/// the size from before the order, or the other side. It shares the no-position timer: a read at
+/// least [`NO_POSITION_RECHECK_MS`] later decides, and does what 0.1.18 does if it still lags.
+pub(crate) const FILL_NOT_SEEN: &str = "fill_not_seen";
+
+/// A first post-fill read already waited at least [`NO_POSITION_RECHECK_MS`] for the fill.
+fn waited_for_fill(intent: &Intent, now_ms: u64) -> bool {
+    intent
+        .no_position_seen_ms
+        .is_some_and(|first| now_ms.saturating_sub(first) >= NO_POSITION_RECHECK_MS)
+}
+
+/// Two signed sizes are the same position: same side, same amount.
+fn same_signed_size(a: &str, b: &str) -> bool {
+    let split = |s: &str| {
+        let s = s.trim();
+        match s.strip_prefix('-') {
+            Some(rest) => (true, WireDecimal::parse(rest)),
+            None => (false, WireDecimal::parse(s)),
+        }
+    };
+    match (split(a), split(b)) {
+        ((na, Ok(x)), (nb, Ok(y))) => na == nb && x.value_cmp(&y).is_eq(),
+        _ => false,
+    }
+}
 
 fn waiting() -> String {
     "waiting".into()
@@ -692,6 +723,27 @@ pub(crate) fn crossed_refusal(
         ),
     };
     preview_refusal("already_crossed", sentence)
+}
+
+/// A stop given as a price that today's mark is already past (a long's at or above it, a short's
+/// at or below): placed after the fill it would go off at once (#328, X6b). The percent check's
+/// words and code. `mark` is the preview's own market read, which the preview already needs; a
+/// percent stop is judged by [`crossed_after_add`].
+pub(crate) fn price_stop_crossed_at_preview(
+    ask: &StopAsk,
+    is_buy: bool,
+    mark: &WireDecimal,
+    coin: &str,
+) -> Option<Refusal> {
+    match ask {
+        StopAsk::Price(p) if !loss_side(p, mark, is_buy) => Some(crossed_refusal(
+            coin,
+            mark,
+            None,
+            &CrossedAt::Mark(p.clone()),
+        )),
+        _ => None,
+    }
 }
 
 /// The stop asked with an order, read and checked at the preview. `Ok(None)`: none asked.
@@ -1311,8 +1363,26 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
         return Step::Waiting("position_unreadable");
     };
     let long = position.is_long();
+    // The first stop is taken only from a read that reflects the fill (#328). A read showing the
+    // other side, or exactly the size from before the order, waits for a read at least
+    // NO_POSITION_RECHECK_MS later; if that one still shows it, the pass goes on as 0.1.18 did.
+    // A resize (an earlier stop on the book) takes the read as it is.
+    let first_stop = replaces.is_none();
     if long != preview.entry_is_buy {
+        if first_stop && !waited_for_fill(intent, now) {
+            return Step::Waiting(FILL_NOT_SEEN);
+        }
         return Step::Stale("position_turned");
+    }
+    if first_stop
+        && preview.whole_position
+        && preview
+            .size_before
+            .as_deref()
+            .is_some_and(|before| same_signed_size(before, &signed))
+        && !waited_for_fill(intent, now)
+    {
+        return Step::Waiting(FILL_NOT_SEEN);
     }
     let percent = matches!(ask, StopAsk::Percent(_));
     let trigger = match ask {
@@ -1536,24 +1606,33 @@ pub(crate) fn unconfirmed_send_recent(state: &Path, safe: Address, now_ms: u64) 
     })
 }
 
-/// Seconds until the next background pass: the background interval, but no more than just past
-/// [`UNCONFIRMED_SETTLE_MS`] while a send is unconfirmed (#332), so its late row is adopted, and
-/// its order id recorded, before the order watch stops waiting for it, at every pace. Only for as
-/// long as the watch waits for it ([`UNCONFIRMED_WATCH_MS`]): an older mark keeps the pace.
+/// Seconds until the next background pass: the background interval, but no more than
+/// - the fill-read recheck while a first stop waits for a read that reflects its fill (#328), so
+///   the wait without a stop stays about [`NO_POSITION_RECHECK_MS`], not a whole cycle;
+/// - just past [`UNCONFIRMED_SETTLE_MS`] while a send is unconfirmed (#332), so its late row is
+///   adopted, and its order id recorded, before the order watch stops waiting for it, at every
+///   pace. Only for as long as the watch waits for it ([`UNCONFIRMED_WATCH_MS`]): an older mark
+///   keeps the pace.
 pub(crate) fn next_pass_in_s<'a>(
     interval_s: u64,
     intents: impl IntoIterator<Item = &'a Intent>,
     now_ms: u64,
 ) -> u64 {
-    let unconfirmed = intents.into_iter().any(|i| {
-        i.unconfirmed_ms
-            .is_some_and(|at| now_ms.saturating_sub(at) < UNCONFIRMED_WATCH_MS)
-    });
-    if unconfirmed {
-        interval_s.min(UNCONFIRMED_SETTLE_MS.div_ceil(1_000) + 1)
-    } else {
-        interval_s
+    let (mut fill_wait, mut unconfirmed) = (false, false);
+    for i in intents {
+        fill_wait |= i.reason.as_deref() == Some(FILL_NOT_SEEN);
+        unconfirmed |= i
+            .unconfirmed_ms
+            .is_some_and(|at| now_ms.saturating_sub(at) < UNCONFIRMED_WATCH_MS);
     }
+    let mut wait = interval_s;
+    if fill_wait {
+        wait = wait.min(NO_POSITION_RECHECK_MS.div_ceil(1_000));
+    }
+    if unconfirmed {
+        wait = wait.min(UNCONFIRMED_SETTLE_MS.div_ceil(1_000) + 1);
+    }
+    wait
 }
 
 /// Needs you, for a stop whose id another order holds (#332). The order is named the way the
@@ -1735,7 +1814,7 @@ pub(crate) fn settle(state: &Path, intent: &Intent, step: &Step, now_ms: u64) ->
     // The first "no position" read is remembered; any other outcome forgets it.
     let mut intent_now = intent.clone();
     intent_now.no_position_seen_ms = match step {
-        Step::Waiting(why) if *why == POSITION_NOT_SEEN => {
+        Step::Waiting(why) if *why == POSITION_NOT_SEEN || *why == FILL_NOT_SEEN => {
             Some(intent.no_position_seen_ms.unwrap_or(now_ms))
         }
         _ => None,
@@ -2048,7 +2127,7 @@ impl super::Service {
                         );
                     }
                 }
-                if let (Step::Placed { oid, .. }, Some(p), false) =
+                if let (Step::Placed { oid, crossed, .. }, Some(p), false) =
                     (&step, &preview, intent.state == "guarding")
                 {
                     self.record_protective(
@@ -2056,7 +2135,7 @@ impl super::Service {
                         &local.cfg.chain,
                         format!("hl-perp-stop-{}", intent.intent_id),
                         "placed",
-                        &format!("Stop-loss on {} placed after the fill", p.coin),
+                        &placed_after_fill_line(&p.coin, *crossed),
                         serde_json::json!({"market": format!("{}-PERP", p.coin), "kind": "sl", "oid": oid, "intent_id": intent.intent_id}),
                     );
                 }
@@ -2381,6 +2460,18 @@ pub(crate) fn stop_pass_wait(base_s: u64, follow_up: Option<usize>) -> std::time
         .and_then(|i| AFTER_REVIEW_SEND_S.get(i).copied())
         .map_or(base, |s| s.min(base));
     std::time::Duration::from_secs(secs)
+}
+
+/// The activity line for a stop placed after the fill by a background pass. A stop already past
+/// the price goes off as soon as it is placed; the line says so (#328).
+pub(crate) fn placed_after_fill_line(coin: &str, crossed: bool) -> String {
+    if crossed {
+        format!(
+            "Stop-loss on {coin} placed after the fill. The price was already past it, so it has most likely gone off already."
+        )
+    } else {
+        format!("Stop-loss on {coin} placed after the fill")
+    }
 }
 
 /// A pass result for an answer: a state code, the order id when placed, the reason otherwise.

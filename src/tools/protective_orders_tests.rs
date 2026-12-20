@@ -59,6 +59,9 @@ struct Fake {
     entry: Script<Option<crate::tools::perp_stops::EntryStatus>>,
     /// The position's average entry price.
     entry_px: Mutex<String>,
+    /// Average entry prices for successive position reads, before `entry_px` (a read that lags
+    /// the fill shows the old average first).
+    entry_px_reads: Mutex<Vec<String>>,
 }
 
 fn registered() -> Vec<ExtraAgent> {
@@ -175,6 +178,7 @@ impl Fake {
             lands_on_read: Mutex::new(vec![]),
             entry: Mutex::new(vec![Ok(None)]),
             entry_px: Mutex::new("40".into()),
+            entry_px_reads: Mutex::new(vec![]),
         }
     }
     fn submitted(&self) -> Vec<Value> {
@@ -259,7 +263,13 @@ impl crate::tools::perp_stops::FillReads for Fake {
         &self,
         _coin: &str,
     ) -> Result<Option<(String, WireDecimal)>, &'static str> {
-        let px = WireDecimal::parse(&self.entry_px.lock().unwrap()).unwrap();
+        let first = {
+            let mut reads = self.entry_px_reads.lock().unwrap();
+            (!reads.is_empty()).then(|| reads.remove(0))
+        };
+        let px =
+            WireDecimal::parse(&first.unwrap_or_else(|| self.entry_px.lock().unwrap().clone()))
+                .unwrap();
         next(&self.positions).map(|p| p.map(|s| (s, px)))
     }
 }

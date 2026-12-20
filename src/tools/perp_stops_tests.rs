@@ -1,6 +1,10 @@
 //! The stop given with a perp order, placed after the fill, against the fake exchange.
 use super::*;
 use crate::tools::perp_stops::{
+    CONFIRM_WAIT, FILL_NOT_SEEN, next_pass_in_s, placed_after_fill_line,
+    price_stop_crossed_at_preview,
+};
+use crate::tools::perp_stops::{
     CROSSED_RECHECK, EntryStatus, Intent, NO_POSITION_RECHECK_MS, POSITION_NOT_SEEN, ReviewNext,
     Step, StopAsk, StopPreview, call_hash, check_at_preview, checked_preview, confirm,
     end_without_stop, forget_pending, intents, not_placed, not_placed_sentence, pass_one,
@@ -32,6 +36,7 @@ fn preview_of(stop: StopAsk, created: u64) -> StopPreview {
         stop_price,
         stop_percent_bps,
         whole_position: false,
+        size_before: None,
         created_at_ms: created,
     }
 }
@@ -296,9 +301,15 @@ async fn a_closed_or_turned_position_gets_nothing() {
         run_intent(&venue, &p, &seen).await,
         Step::Stale("no_position")
     );
+    // Turned: one read on the other side waits for a read that reflects the fill (#328); one at
+    // least NO_POSITION_RECHECK_MS later still on the other side ends it, as before.
     *venue.positions.lock().unwrap() = vec![Ok(Some("-1".into()))];
     assert_eq!(
         run(&venue, &open_gates, &p).await,
+        Step::Waiting(FILL_NOT_SEEN)
+    );
+    assert_eq!(
+        run_intent(&venue, &p, &seen).await,
         Step::Stale("position_turned")
     );
     assert!(venue.submitted().is_empty());
@@ -2614,4 +2625,260 @@ fn every_intent_write_outside_the_runner_is_locked_on_a_fresh_read() {
             assert!(seen >= 8, "the scan finds the runner's own writes ({seen})");
         }
     }
+}
+
+// ── #328: the first stop is taken from a read that reflects the fill ─────────────────────────────
+
+/// An add to a long of 1.0: the preview read 1.0, the stop covers the whole position.
+fn adding_preview(stop: StopAsk) -> StopPreview {
+    let mut p = preview_of(stop, NOW - 1_000);
+    p.whole_position = true;
+    p.size_before = Some("1.0".into());
+    p
+}
+
+/// `pass_one` with the clock at `now`.
+async fn run_at(venue: &Fake, p: &StopPreview, i: &Intent, now: u64) -> Step {
+    let clock = move || now;
+    let mut auth = authority(declared(Some(500)), &open_gates);
+    auth.now = &clock;
+    let (_d, nonces) = nonces();
+    pass_one(
+        venue,
+        &auth,
+        i,
+        Some(p),
+        &key(),
+        &nonces,
+        &mut PassHooks::new(&keep_record),
+    )
+    .await
+}
+
+fn placed_size(venue: &Fake) -> String {
+    let sent = only_orders(venue);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    sent[0]["orders"][0]["s"].as_str().unwrap().to_owned()
+}
+
+/// Sub-case 1: a first read still at the size from before the order waits, sends nothing; the
+/// next read, showing the fill, places a stop of the whole new size.
+#[tokio::test]
+async fn a_first_read_at_the_size_before_the_order_waits_and_the_fill_read_places_the_whole_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let p = adding_preview(price("38"));
+    let venue = venue_with("1.0", "45", entry("filled", "0.0", "1.5", NOW - 500));
+    *venue.positions.lock().unwrap() = vec![Ok(Some("1.0".into())), Ok(Some("2.5".into()))];
+    let first = intent_for(&p);
+    let step = run_at(&venue, &p, &first, NOW).await;
+    assert_eq!(step, Step::Waiting(FILL_NOT_SEEN));
+    assert!(venue.submitted().is_empty());
+    assert!(settle(state, &first, &step, NOW));
+    let kept = intents(state, safe()).remove(0);
+    assert_eq!(kept.no_position_seen_ms, Some(NOW));
+    assert_eq!(kept.reason.as_deref(), Some(FILL_NOT_SEEN));
+    // The confirming call's next pass, 1 s later, sees the fill.
+    let step = run_at(&venue, &p, &kept, NOW + 1_000).await;
+    assert!(
+        matches!(step, Step::Placed { crossed: false, .. }),
+        "{step:?}"
+    );
+    assert_eq!(placed_size(&venue), "2.5");
+    assert!(settle(state, &kept, &step, NOW + 1_000));
+    assert_eq!(intents(state, safe())[0].no_position_seen_ms, None);
+}
+
+/// Sub-case 1: a lag that lasts is never worse than 0.1.18: the first read at least
+/// NO_POSITION_RECHECK_MS later places on what it reads, inside the confirming call's own wait.
+#[tokio::test]
+async fn a_lasting_lag_places_on_the_read_as_before_once_the_recheck_time_passed() {
+    let p = adding_preview(price("38"));
+    let venue = venue_with("1.0", "45", entry("filled", "0.0", "1.5", NOW - 500));
+    let mut kept = intent_for(&p);
+    kept.no_position_seen_ms = Some(NOW);
+    kept.reason = Some(FILL_NOT_SEEN.into());
+    assert_eq!(
+        run_at(&venue, &p, &kept, NOW + NO_POSITION_RECHECK_MS - 1).await,
+        Step::Waiting(FILL_NOT_SEEN)
+    );
+    let step = run_at(&venue, &p, &kept, NOW + NO_POSITION_RECHECK_MS).await;
+    assert!(matches!(step, Step::Placed { .. }), "{step:?}");
+    assert_eq!(placed_size(&venue), "1");
+    // The confirming call re-runs the pass every second for CONFIRM_WAIT: the recheck falls
+    // inside it with a second to spare, so an IOC entry's stop is placed in that call.
+    assert!(CONFIRM_WAIT.as_millis() as u64 >= NO_POSITION_RECHECK_MS + 2 * 1_000);
+}
+
+/// Sub-case 1: a normal add whose first read already shows the fill is placed at once, exactly
+/// as before; so is an older record with no size from the preview.
+#[tokio::test]
+async fn a_normal_add_whose_first_read_shows_the_fill_is_placed_at_once() {
+    let p = adding_preview(price("38"));
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "1.5", NOW - 500));
+    let step = run_at(&venue, &p, &intent_for(&p), NOW).await;
+    assert!(
+        matches!(step, Step::Placed { crossed: false, .. }),
+        "{step:?}"
+    );
+    assert_eq!(placed_size(&venue), "2.5");
+    let mut old = adding_preview(price("38"));
+    old.size_before = None;
+    let venue = venue_with("1.0", "45", entry("filled", "0.0", "1.5", NOW - 500));
+    let step = run_at(&venue, &old, &intent_for(&old), NOW).await;
+    assert!(matches!(step, Step::Placed { .. }), "{step:?}");
+    assert_eq!(placed_size(&venue), "1");
+}
+
+/// Sub-case 1 only for a first stop: a resize takes the read as it is, and the stop already on
+/// the book stays until a new one is placed.
+#[tokio::test]
+async fn a_resize_takes_the_read_as_it_is_and_keeps_the_stop_on_the_book() {
+    let p = adding_preview(price("38"));
+    let venue = venue_with("1.0", "45", entry("filled", "0.0", "1.5", NOW - 500));
+    let mut on_book = row(4001, Some(ProtectiveKind::StopLoss), "38");
+    on_book.cloid = Some(crate::hl_exchange::cloid_text(stop_cloid_gen(
+        &intent_for(&p).intent_id,
+        0,
+    )));
+    on_book.size = "1.0".into();
+    venue.book.lock().unwrap().push(on_book);
+    let mut guarding = intent_for(&p);
+    guarding.state = "guarding".into();
+    guarding.stop_oid = Some(4001);
+    let step = run_at(&venue, &p, &guarding, NOW).await;
+    assert_eq!(
+        step,
+        Step::Placed {
+            oid: 4001,
+            crossed: false,
+            generation: 0
+        }
+    );
+    assert!(
+        venue.submitted().is_empty(),
+        "nothing sent, nothing cancelled"
+    );
+    assert!(venue.book.lock().unwrap().iter().any(|r| r.oid == 4001));
+}
+
+/// Sub-case 2: a percent stop is taken from the average entry of the read that shows the fill,
+/// not the older, higher one the lagging read shows: 5% of 36 is 34.2, not 38.
+#[tokio::test]
+async fn a_percent_stop_is_taken_from_the_average_entry_after_the_fill() {
+    let p = adding_preview(StopAsk::Percent(500));
+    let venue = venue_with("1.0", "45", entry("filled", "0.0", "1.5", NOW - 500));
+    *venue.positions.lock().unwrap() = vec![Ok(Some("1.0".into())), Ok(Some("2.5".into()))];
+    *venue.entry_px_reads.lock().unwrap() = vec!["40".into(), "36".into()];
+    let mut i = intent_for(&p);
+    assert_eq!(
+        run_at(&venue, &p, &i, NOW).await,
+        Step::Waiting(FILL_NOT_SEEN)
+    );
+    i.no_position_seen_ms = Some(NOW);
+    let step = run_at(&venue, &p, &i, NOW + 1_000).await;
+    assert!(matches!(step, Step::Placed { .. }), "{step:?}");
+    let sent = only_orders(&venue);
+    assert_eq!(sent[0]["orders"][0]["t"]["trigger"]["triggerPx"], "34.2");
+    assert_eq!(sent[0]["orders"][0]["s"], "2.5");
+}
+
+/// Sub-case 3: one read on the other side waits; the next read on the entry's side places the
+/// stop; a read on the other side at least NO_POSITION_RECHECK_MS later ends it as turned.
+#[tokio::test]
+async fn one_read_on_the_other_side_waits_before_the_stop_is_ended_as_turned() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("-1.0", "45", entry("filled", "0.0", "3.5", NOW - 500));
+    *venue.positions.lock().unwrap() = vec![Ok(Some("-1.0".into())), Ok(Some("2.5".into()))];
+    let mut i = intent_for(&p);
+    assert_eq!(
+        run_at(&venue, &p, &i, NOW).await,
+        Step::Waiting(FILL_NOT_SEEN)
+    );
+    assert!(venue.submitted().is_empty());
+    i.no_position_seen_ms = Some(NOW);
+    let step = run_at(&venue, &p, &i, NOW + 1_000).await;
+    assert!(matches!(step, Step::Placed { .. }), "{step:?}");
+    assert_eq!(placed_size(&venue), "2.5");
+    // Really turned: ended as before, once the recheck time passed.
+    let venue = venue_with("-1.0", "45", entry("filled", "0.0", "3.5", NOW - 500));
+    let mut i = intent_for(&p);
+    i.no_position_seen_ms = Some(NOW);
+    assert_eq!(
+        run_at(&venue, &p, &i, NOW + 1_000).await,
+        Step::Waiting(FILL_NOT_SEEN)
+    );
+    assert_eq!(
+        run_at(&venue, &p, &i, NOW + NO_POSITION_RECHECK_MS).await,
+        Step::Stale("position_turned")
+    );
+    assert!(venue.submitted().is_empty());
+}
+
+/// Sub-cases 1 and 3 off the confirming call: while a first stop waits for its fill read, the
+/// background pass comes back after the recheck time, not after a whole cycle.
+#[test]
+fn the_background_pass_comes_back_after_the_recheck_while_a_fill_read_is_awaited() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let mut waiting = intent_for(&p);
+    waiting.reason = Some(FILL_NOT_SEEN.into());
+    let other = intent_for(&p);
+    assert_eq!(next_pass_in_s(60, [&other], NOW), 60);
+    assert_eq!(next_pass_in_s(300, [&other, &waiting], NOW), 3);
+    assert_eq!(
+        next_pass_in_s(2, [&waiting], NOW),
+        2,
+        "never slower than the interval"
+    );
+    assert_eq!(next_pass_in_s(60, std::iter::empty::<&Intent>(), NOW), 60);
+}
+
+/// Sub-case 4: a background pass that places a stop already past the price says it went off.
+#[test]
+fn a_stop_placed_past_the_price_in_the_background_says_it_went_off_at_once() {
+    assert_eq!(
+        placed_after_fill_line("BTC", false),
+        "Stop-loss on BTC placed after the fill"
+    );
+    assert_eq!(
+        placed_after_fill_line("BTC", true),
+        "Stop-loss on BTC placed after the fill. The price was already past it, so it has most likely gone off already."
+    );
+}
+
+/// Sub-case 5 (X6b): a price stop today's price is already past is refused at the preview with
+/// the percent check's code and words; one on the loss side of the mark is not. A short the
+/// same the other way.
+#[test]
+fn a_price_stop_the_mark_is_already_past_is_refused_at_the_preview() {
+    let mark = WireDecimal::parse("47249").unwrap();
+    let r = price_stop_crossed_at_preview(&price("47446"), true, &mark, "BTC").expect("refused");
+    assert_eq!(r.state, "already_crossed");
+    assert_eq!(
+        r.sentence,
+        "BTC is at $47,249.00 now, so a stop-loss at $47,446.00 would close your position right away. Nothing was prepared; if you want out now, use close instead."
+    );
+    assert!(price_stop_crossed_at_preview(&price("47000"), true, &mark, "BTC").is_none());
+    assert!(price_stop_crossed_at_preview(&price("47000"), false, &mark, "BTC").is_some());
+    assert!(price_stop_crossed_at_preview(&price("47500"), false, &mark, "BTC").is_none());
+    assert!(
+        price_stop_crossed_at_preview(&StopAsk::Percent(500), true, &mark, "BTC").is_none(),
+        "a percent stop is judged by crossed_after_add"
+    );
+}
+
+/// Sub-case 5 leaves 0.1.18's check alone: a resting long limit below the mark with a stop
+/// between the limit and the mark is refused by the limit-price check exactly as before; a stop
+/// below both passes both checks.
+#[test]
+fn a_resting_limit_below_the_mark_is_judged_as_in_0_1_18() {
+    let mark = WireDecimal::parse("100").unwrap();
+    let limit = WireDecimal::parse("95").unwrap();
+    let between = price("97");
+    let r = check_at_preview(&between, true, false, &limit, 2, None, "HYPE").unwrap_err();
+    assert_eq!(r.state, "stop_on_profit_side");
+    assert!(price_stop_crossed_at_preview(&between, true, &mark, "HYPE").is_none());
+    let below = price("90");
+    assert!(check_at_preview(&below, true, false, &limit, 2, None, "HYPE").is_ok());
+    assert!(price_stop_crossed_at_preview(&below, true, &mark, "HYPE").is_none());
 }

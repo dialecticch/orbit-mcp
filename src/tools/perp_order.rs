@@ -1376,6 +1376,17 @@ impl Service {
                     Ok(w) => w,
                     Err(r) => return as_refusal(r),
                 };
+                // A stop given as a price that today's price is already past would go off as soon
+                // as it is placed after the fill: refused here, before anything is sent (#328,
+                // X6b). The same words as a percent stop already past the price.
+                if let Some(r) = super::perp_stops::price_stop_crossed_at_preview(
+                    &stop,
+                    prepared.is_buy,
+                    &facts.mark,
+                    &coin,
+                ) {
+                    return as_refusal(r);
+                }
                 // A limit order fills at its own price or better: the stop is checked against it
                 // as well as against today's price.
                 let limit_px =
@@ -1423,6 +1434,7 @@ impl Service {
                     stop_price: stop_price.clone(),
                     stop_percent_bps,
                     whole_position: whole,
+                    size_before: held.as_ref().map(|(s, _)| s.clone()),
                     created_at_ms: crate::reads::hypercore::now(),
                 };
                 if super::perp_stops::save_pending(&state_dir, &call_key, &preview).is_err() {
