@@ -11943,6 +11943,9 @@ mod configure_and_inputs {
     /// The write: the fixture's config path (no file yet ⇒ the starter
     /// with the real values), then the hot-reload picks the new block up
     /// — from THAT file, not the process-global one.
+    // The reload of a config naming the real feed catalog: a normal build's path. A test build
+    // refuses that config at load (settings::load_unless_fixtures_refuse pins it).
+    #[cfg(not(feature = "acceptance-fixtures"))]
     #[tokio::test]
     async fn configure_safe_writes_this_services_config_and_reloads_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -12054,7 +12057,8 @@ mod configure_and_inputs {
     }
 
     /// After a runtime fleet change (configure_safe wrote a new block and reloaded), the mandate registry governs the new fleet.
-    #[cfg(feature = "write")]
+    // Normal build only, as above: a test build refuses the reloaded config at load.
+    #[cfg(all(feature = "write", not(feature = "acceptance-fixtures")))]
     #[tokio::test]
     async fn a_fleet_change_on_refresh_rebuilds_the_mandate_registry() {
         let dir = tempfile::tempdir().unwrap();
@@ -17295,7 +17299,8 @@ mod cc86_check_now {
 
     /// Billing turned off with an empty address is the flow without a billing service, even on
     /// Dialectic's catalog and before the wallet has a key: no checkout is needed.
-    #[cfg(feature = "write")]
+    // The built-in billing address is a normal build's; a test build has none (settings pins it).
+    #[cfg(all(feature = "write", not(feature = "acceptance-fixtures")))]
     #[tokio::test]
     async fn an_empty_billing_address_means_no_checkout() {
         let dir = tempfile::tempdir().unwrap();

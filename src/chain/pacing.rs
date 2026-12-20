@@ -756,6 +756,13 @@ pub fn fixtures_refuses_send<'a>(
             .any(|u| !crate::onboard::rpc_choice::is_loopback_rpc(u))
 }
 
+/// For a library that takes the URL and sends transactions on its own client (makinax's
+/// Executor): whether this build refuses to hand it `url`. Only a test build (acceptance-fixtures),
+/// only a non-loopback URL.
+pub fn fixtures_refuses_send_to(url: &str) -> bool {
+    cfg!(feature = "acceptance-fixtures") && !crate::onboard::rpc_choice::is_loopback_rpc(url)
+}
+
 impl Service<RequestPacket> for PacedHttp {
     type Response = ResponsePacket;
     type Error = TransportError;

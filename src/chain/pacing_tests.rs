@@ -1086,3 +1086,65 @@ async fn a_test_build_send_to_a_public_rpc_is_refused_before_any_request() {
         .to_string();
     assert!(e.contains(FIXTURES_SEND_REFUSED), "{e}");
 }
+
+/// (h) makinax's Executor sends on its own client: a test build hands it only a loopback RPC
+/// (writes/execute.rs refuses before Executor::new); a normal build hands any (unchanged).
+#[test]
+fn a_test_build_hands_the_module_executor_only_a_loopback_rpc() {
+    let on = cfg!(feature = "acceptance-fixtures");
+    assert_eq!(fixtures_refuses_send_to("https://mainnet.base.org"), on);
+    assert!(!fixtures_refuses_send_to("http://127.0.0.1:8545"));
+    let src = include_str!("../writes/execute.rs");
+    let guard = src
+        .find("fixtures_refuses_send_to(url.as_str())")
+        .expect("the guard");
+    let build = src
+        .find("makinax::ext::Executor::new(")
+        .expect("the executor");
+    assert!(
+        guard < build,
+        "the check comes before the executor is built"
+    );
+}
+
+/// (g) No code a test build (acceptance-fixtures) compiles names Hyperliquid's real hosts: each
+/// literal sits behind a normal-build-only gate (or is the normal-build constant only that branch
+/// returns). A new literal fails here until it is gated.
+#[test]
+fn no_test_build_path_names_hyperliquids_real_hosts() {
+    let allowed: &[(&str, &str)] = &[
+        ("hl_exchange.rs", include_str!("../hl_exchange.rs")),
+        ("perp_markets.rs", include_str!("../perp_markets.rs")),
+        (
+            "pipeline/core_perp.rs",
+            include_str!("../pipeline/core_perp.rs"),
+        ),
+        ("writes/in_words.rs", include_str!("../writes/in_words.rs")),
+        ("reads/hypercore.rs", include_str!("../reads/hypercore.rs")),
+    ];
+    for (name, src) in allowed {
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        for (i, line) in code.lines().enumerate() {
+            if !(line.contains("api.hyperliquid.xyz")
+                || line.contains("api.hyperliquid-testnet.xyz"))
+            {
+                continue;
+            }
+            let before: Vec<&str> = code.lines().take(i).collect();
+            let gate = before.iter().rev().take(3).any(|l| {
+                l.contains("not(feature = \"acceptance-fixtures\")")
+                    || l.contains("not(any(test, feature = \"acceptance-fixtures\"))")
+            });
+            // The Exchange constant itself is ungated; only the normal-build branch returns it.
+            let exchange_const = line.contains("pub const EXCHANGE_URL");
+            assert!(gate || exchange_const, "{name}:{}: {line}", i + 1);
+        }
+    }
+    let exchange = include_str!("../hl_exchange.rs");
+    let default = &exchange[exchange.find("fn exchange_default()").unwrap()..];
+    let default = &default[..default.find("\n}\n").unwrap()];
+    assert!(
+        default.contains("#[cfg(not(feature = \"acceptance-fixtures\"))]\n    EXCHANGE_URL"),
+        "{default}"
+    );
+}

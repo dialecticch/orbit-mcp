@@ -955,6 +955,13 @@ pub async fn execute(
 
     // 5. Sign + broadcast (alloy fillers handle nonce and gas). A send that times out lands in the Err arm as send_unconfirmed instead of hanging the executor while the node may have accepted it.
     // The one module-signing path: makinax's Executor, built with this product's hook, signing through the same wallet-attached provider (same timed transport, same URL).
+    // makinax's Executor sends on its own HTTP client, past the paced transport's check: a test
+    // build (acceptance-fixtures) hands it only a loopback RPC, so nothing leaves for a public one.
+    if crate::chain::pacing::fixtures_refuses_send_to(url.as_str()) {
+        return Err(Error::Config(
+            crate::chain::pacing::FIXTURES_SEND_REFUSED.into(),
+        ));
+    }
     let executor = Arc::new(makinax::ext::Executor::new(
         orbit_hook.clone(),
         wallet.clone(),

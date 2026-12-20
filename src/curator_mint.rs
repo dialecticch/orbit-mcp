@@ -373,6 +373,16 @@ pub async fn signed_body(
     Ok(body)
 }
 
+/// Said when a test build (acceptance-fixtures) would mint a key at a curator that isn't on this
+/// computer.
+pub const FIXTURES_MINT_REFUSED: &str = "test build (acceptance-fixtures): a key is minted only at \
+     a loopback curator (ORBIT_TEST_CURATOR_URL), so nothing was signed or sent";
+
+/// Whether this build refuses to mint at `endpoint`: only a test build, only a non-loopback one.
+pub fn fixtures_refuses_mint(endpoint: &str) -> bool {
+    cfg!(feature = "acceptance-fixtures") && !crate::onboard::rpc_choice::is_loopback_rpc(endpoint)
+}
+
 /// Mint a key: one signed POST, no payment header, the key straight to the
 /// store. No retry inside; a retry is a new call with a fresh `issued_at`.
 pub async fn mint(
@@ -382,6 +392,11 @@ pub async fn mint(
     store: &crate::credentials::CredentialStore,
 ) -> Result<Outcome> {
     let url = register_url(req.endpoint);
+    // A test build (acceptance-fixtures) mints only at a loopback curator: refused before
+    // anything is signed, whatever endpoint the caller resolved.
+    if fixtures_refuses_mint(req.endpoint) {
+        return Err(Error::Config(FIXTURES_MINT_REFUSED.into()));
+    }
     let body = signed_body(req, signer).await?;
     let resp = match http
         .post(&url)
@@ -429,3 +444,49 @@ pub async fn mint(
 #[cfg(test)]
 #[path = "curator_mint_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod fixtures_mint_tests {
+    /// G1: a test build (acceptance-fixtures) mints only at a loopback curator, refused before
+    /// signing; a normal build mints wherever it resolved (unchanged).
+    #[test]
+    fn a_test_build_mints_only_at_a_loopback_curator() {
+        let on = cfg!(feature = "acceptance-fixtures");
+        assert_eq!(
+            super::fixtures_refuses_mint("https://feed.dialectic.com"),
+            on
+        );
+        assert_eq!(
+            super::fixtures_refuses_mint("http://127.0.0.1.evil.example"),
+            on
+        );
+        assert!(!super::fixtures_refuses_mint("http://127.0.0.1:18481"));
+    }
+
+    /// The refusal comes before the signature and the request: the plain reason, nothing sent.
+    #[cfg(feature = "acceptance-fixtures")]
+    #[tokio::test]
+    async fn a_test_build_mint_at_the_real_feed_signs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::credentials::CredentialStore::new(dir.path().to_path_buf());
+        let req = super::MintRequest {
+            endpoint: "https://feed.dialectic.com",
+            curator: "dialectic",
+            safe: alloy::primitives::Address::repeat_byte(1),
+            chain_id: 8453,
+            issued_at: 0,
+            code: None,
+            residence_ticket: None,
+        };
+        let e = super::mint(
+            &reqwest::Client::new(),
+            &req,
+            &alloy::signers::local::PrivateKeySigner::random(),
+            &store,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(e.to_string().contains(super::FIXTURES_MINT_REFUSED), "{e}");
+    }
+}

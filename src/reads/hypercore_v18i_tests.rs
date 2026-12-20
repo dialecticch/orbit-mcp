@@ -201,7 +201,7 @@ async fn read_on(
         safe: "hyperevm-safe".into(),
         safe_address: Address::repeat_byte(2),
         chain_id: 999,
-        source: INFO,
+        source: super::info_default(),
         ownership_basis: "configured",
         accounts: vec![account],
         transfer_observations: vec![],
