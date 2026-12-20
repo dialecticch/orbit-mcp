@@ -980,12 +980,26 @@ pub(crate) fn no_quote_reason(kinds: &std::collections::BTreeSet<&str>) -> &'sta
 #[tool_router(router = write_tool_router, vis = "pub(crate)")]
 impl Service {
     #[tool(
-        description = "LOCAL. Opens the owner setup page (the wizard) in a browser on the computer where Orbit runs (the user may not be at that computer), served by this running Orbit. The authenticated link never enters chat or this answer. Relay `tell_the_user`, then stop and wait while the owner finishes setup in the wizard. When `opened` is false (a remote host, no browser here), offer to continue in chat. If the user says nothing opened, offer chat too."
+        description = "LOCAL. Opens the owner setup page (the wizard) in a browser on the computer where Orbit runs (the user may not be at that computer), served by this running Orbit. The authenticated link never enters chat or this answer. Relay `tell_the_user`, then stop and wait while the owner finishes setup in the wizard. When `opened` is false (a remote host, no browser here), offer to continue in chat. If the user says nothing opened, offer chat too. With `rule` (a refusal's rule_key), it opens the owner page on that limit in Rules instead; relay `tell_the_user`."
     )]
     pub(crate) async fn open_owner_wizard(
         &self,
-        _params: Parameters<super::EmptyArgs>,
+        Parameters(args): Parameters<OpenOwnerPageArgs>,
     ) -> Result<CallToolResult, McpError> {
+        // Only a key the Rules page opens on; anything else is refused before a browser opens.
+        let place = match args.rule.as_deref() {
+            None => None,
+            Some(k) => match crate::owner::plain_words::place_by_key(k) {
+                Some(p) => Some(p),
+                None => {
+                    return Err(McpError::invalid_params(
+                        "rule must be a rule_key from a refusal",
+                        None,
+                    ));
+                }
+            },
+        };
+        let rule = place.map(|p| p.key);
         let settings = self.settings();
         // Never on a remote or headless session; the browser gets a one-time /launch
         // code (never the owner token on a command line); `opened` only when the
@@ -1018,19 +1032,23 @@ impl Service {
                     .map_err(|_| {
                         "the setup page is not being served on this computer".to_string()
                     })?;
-            crate::owner_launch::open_owner_page(
+            crate::owner_launch::open_owner_page_at(
                 &settings.state_dir(),
                 &url,
                 chrono::Utc::now().timestamp(),
-                None,
+                rule,
                 crate::owner_launch::run_launcher,
             )
             .map_err(|_| "no browser could be opened on this computer".to_string())
         })
         .await
         .map_err(|e| McpError::internal_error(crate::redact::scrub(&e.to_string()), None))?;
+        let answer = match place {
+            Some(p) => rule_page_open_answer(opened, p),
+            None => crate::onboard::surface::wizard_open_answer(opened),
+        };
         Ok(CallToolResult::success(vec![Content::text(
-            super::json_pretty(&crate::onboard::surface::wizard_open_answer(opened)),
+            super::json_pretty(&answer),
         )]))
     }
 
@@ -7127,6 +7145,91 @@ mod network_paused_data_tests {
         assert_eq!(data["use_instead"]["tool"], "recheck_network_pause");
     }
 
+    /// #336: a refusal by an amount, a transfer or a pace limit names its Rules row, says where it
+    /// is in words, and offers open_owner_wizard with its key; a refusal that isn't such a limit
+    /// carries none of it.
+    #[test]
+    fn a_limit_refusal_names_its_rule_and_where_to_change_it() {
+        for (rule, key, label) in [
+            (
+                "caps.per_tx",
+                "caps.per_tx",
+                "Most it can put in one action",
+            ),
+            (
+                "caps.per_target",
+                "caps.per_target",
+                "Most per transfer, by wallet",
+            ),
+            (
+                "cadence.hourly",
+                "cadence.max_actions_per_hour",
+                "Actions per hour",
+            ),
+        ] {
+            let e = super::map_exec_error_payload(crate::Error::PolicyDenied {
+                rule: rule.into(),
+                explanation: "over the limit".into(),
+                remediation: None,
+            });
+            let data = e.data.expect("data");
+            assert_eq!(data["code"], "policy_denied");
+            assert_eq!(data["rule"], rule, "the engine's rule is unchanged");
+            assert_eq!(data["rule_key"], key);
+            assert_eq!(data["rule_label"], label);
+            assert_eq!(
+                data["change_in"],
+                format!("Rules on the owner page, {label}")
+            );
+            let next = data["next"].as_str().unwrap();
+            assert!(
+                next.contains(&format!("open_owner_wizard with rule \"{key}\"")),
+                "{next}"
+            );
+            assert!(next.contains("signature"), "{next}");
+            assert!(
+                next.starts_with("Tell the user which limit stopped this"),
+                "an execute error can follow a step that already went: {next}"
+            );
+            assert!(!data.to_string().contains("token"), "{data}");
+        }
+        let e = super::map_exec_error_payload(crate::Error::PolicyDenied {
+            rule: "staleness.l1".into(),
+            explanation: "old prices".into(),
+            remediation: None,
+        });
+        let data = e.data.expect("data");
+        assert!(
+            data.get("rule_key").is_none() && data.get("next").is_none(),
+            "{data}"
+        );
+    }
+
+    /// Opening the page on a limit says where it is either way, and that nothing changes by itself.
+    #[test]
+    fn opening_the_page_on_a_limit_answers_in_words() {
+        let p = crate::owner::plain_words::rule_place("caps.per_tx").unwrap();
+        let ok = super::rule_page_open_answer(Ok(()), p);
+        assert_eq!(ok["opened"], true);
+        assert!(
+            ok["tell_the_user"]
+                .as_str()
+                .unwrap()
+                .contains("Most it can put in one action")
+        );
+        let no = super::rule_page_open_answer(Err("this is a remote session".into()), p);
+        assert_eq!(no["opened"], false);
+        let words = no["tell_the_user"].as_str().unwrap();
+        assert!(
+            words.contains("Rules on the owner page, Most it can put in one action"),
+            "{words}"
+        );
+        assert!(
+            words.contains("nothing changes until you change it there and sign"),
+            "{words}"
+        );
+    }
+
     /// A connection behind the network says so in its own code, and waiting can help.
     #[test]
     fn a_connection_behind_has_its_own_code() {
@@ -8691,6 +8794,70 @@ impl Service {
 /// `pub(crate)` so the guards that constrain a refusal's content can assert the
 /// message and this payload in one test: they are two renderings of the same
 /// remedy.
+/// `open_owner_wizard`'s one optional argument.
+#[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
+pub struct OpenOwnerPageArgs {
+    /// Optional. A rule_key from a refusal by a limit: the owner page opens on that limit in
+    /// Rules. Only a rule_key Orbit gave is accepted.
+    #[serde(default)]
+    pub rule: Option<String>,
+}
+
+/// The answer to opening the owner page on one limit. Opening it changes nothing.
+pub(crate) fn rule_page_open_answer(
+    opened: Result<(), String>,
+    p: crate::owner::plain_words::RulePlace,
+) -> serde_json::Value {
+    let place = crate::owner::plain_words::place_words(p);
+    match opened {
+        Ok(()) => serde_json::json!({
+            "opened": true,
+            "rule_key": p.key,
+            "tell_the_user": format!("I've opened your owner page on the computer where Orbit runs, at Rules, {}. Nothing changes until you change it there and sign.", p.label),
+            "next": "Relay tell_the_user. The limit changes only when the owner changes it on the page and signs.",
+        }),
+        Err(why) => serde_json::json!({
+            "opened": false,
+            "why": why,
+            "rule_key": p.key,
+            "tell_the_user": format!("I can't open your owner page from here. The limit is in {place}; nothing changes until you change it there and sign."),
+            "next": "Relay tell_the_user. Never ask the user to copy a link or run a command.",
+        }),
+    }
+}
+
+/// A refusal by a limit the owner can change names that limit's Rules row, says where it is in
+/// words, and offers `open_owner_wizard` with its key. Opening the page changes nothing.
+///
+/// `nothing_sent` only where the code guarantees it for that refusal: it is returned before any
+/// transaction or exchange request of the call leaves. Elsewhere the line says nothing about it.
+pub(crate) fn with_rule_place(
+    v: &mut serde_json::Value,
+    p: crate::owner::plain_words::RulePlace,
+    nothing_sent: bool,
+) {
+    v["rule_key"] = serde_json::json!(p.key);
+    v["rule_label"] = serde_json::json!(p.label);
+    v["change_in"] = serde_json::json!(crate::owner::plain_words::place_words(p));
+    v["next"] = serde_json::json!(rule_place_next(p, nothing_sent));
+}
+
+pub(crate) fn rule_place_next(
+    p: crate::owner::plain_words::RulePlace,
+    nothing_sent: bool,
+) -> String {
+    format!(
+        "{}Tell the user which limit stopped this and where it is: change_in. If they want to change it, call open_owner_wizard with rule \"{}\"; it opens that rule on the computer where Orbit runs. When opened is false, change_in is enough. Only the owner changes a limit, on that page, with their signature.",
+        if nothing_sent {
+            "Nothing was sent. "
+        } else {
+            ""
+        },
+        p.key
+    )
+}
+
 pub(crate) fn map_exec_error_payload(e: crate::Error) -> McpError {
     let payload = match &e {
         crate::Error::SimulationRequired => {
@@ -8764,11 +8931,20 @@ pub(crate) fn map_exec_error_payload(e: crate::Error) -> McpError {
         }
         crate::Error::PolicyDenied {
             rule, remediation, ..
-        } => Some(serde_json::json!({
-            "code": "policy_denied",
-            "rule": rule,
-            "remediation": remediation,
-        })),
+        } => {
+            let mut v = serde_json::json!({
+                "code": "policy_denied",
+                "rule": rule,
+                "remediation": remediation,
+            });
+            // A limit the owner can change: its row on the Rules page, and the way there. This
+            // error also ends multi-step calls where an earlier step may have gone, so the line
+            // doesn't say nothing was sent.
+            if let Some(p) = crate::owner::plain_words::rule_place(rule) {
+                with_rule_place(&mut v, p, false);
+            }
+            Some(v)
+        }
         crate::Error::CoreTransferRefused {
             reason_code,
             message,

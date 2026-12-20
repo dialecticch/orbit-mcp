@@ -99,7 +99,7 @@ fn only_the_cli_and_the_local_opener_build_the_owner_link() {
         let code = production(&src);
         if rel == opener_file {
             // The one sanctioned use: `open_owner_wizard` waits for the page,
-            // then hands the link to `open_owner_page`, which gives the
+            // then hands the link to `open_owner_page_at`, which gives the
             // browser a one-time code and never returns the link.
             let opener = code
                 .split("pub(crate) async fn open_owner_wizard(")
@@ -107,8 +107,12 @@ fn only_the_cli_and_the_local_opener_build_the_owner_link() {
                 .and_then(|body| body.split("\n    }\n").next())
                 .expect("open_owner_wizard exists");
             assert_eq!(builder_uses(opener), vec!["owner_url_waiting"]);
-            assert!(opener.contains("open_owner_page("));
+            // `open_owner_page_at` is `open_owner_page` with an optional Rules key (#336): only
+            // a known key is added to the launch, never the link, and both answers are built
+            // from whether it opened and, for a rule, the rule's place; never from the link.
+            assert!(opener.contains("open_owner_page_at("));
             assert!(opener.contains("wizard_open_answer(opened)"));
+            assert!(opener.contains("rule_page_open_answer(opened, p)"));
             let elsewhere = code.replacen(opener, "", 1);
             for b in builder_uses(&elsewhere) {
                 offenders.push((rel.clone(), b));

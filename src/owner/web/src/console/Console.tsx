@@ -257,7 +257,7 @@ function ControlledConsole({route,navigate,safes,scopes,safesError=null,onboardi
   <TermsBanner terms={overview.summary.value?.terms} onAccepted={overview.summary.retry}/>
   {route.review&&scope?(adapters.review?.({scope,reference:route.review,route,navigate})??<section role="status"><h2>Saved review</h2><p>This review cannot be reopened in this build. Its reference is preserved; no new transaction was submitted.</p></section>):<>
   {section==='home'&&<HomePage planNeeds={planNeeds} scopes={scopes} scope={scope} reads={overview} names={{rows:safes}} onboardingChain={onboardingChain} setupScreen={setupScreen} noSafes={noSafes} onNeed={onNeed} onOpen={openItem}/>}
-  {section==='rules'&&<RulesPage focus={route.section==='onchain'?'onchain':undefined} panelFor={settingsPanelFor}
+  {section==='rules'&&<RulesPage focus={route.section==='onchain'?'onchain':undefined} focusRule={route.rule} panelFor={settingsPanelFor}
    scope={scope} scopes={scopes} safes={safes} home={scope??planScope(scopes)} pendingProposal={agentProposal(pending?.proposals)}
    onOpenProposal={reviewProposal} onProposed={reviewProposal}
    onStaged={staged=>{if(staged.length)navigate(CHANGES_ROUTE);}}

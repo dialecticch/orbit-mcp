@@ -425,3 +425,27 @@ describe('each recipient’s limits, in the owner’s words (`/api/owner/recipie
   expect(recipientWords({source:'gas_top_up',symbol:'ETH',per_transfer:{amount:'0.01',unit:'native',kind:'enforced'},per_day:null},general,null)).toBe('Network-fee top-ups · up to 0.01 ETH each');
  });
 });
+
+describe('Rules opened on one limit (#336)',()=>{
+ const isOpen=(id:string)=>view!.root.findAll(n=>n.props?.['data-row']===id&&n.props.className==='v-r open').length===1;
+ it('opens a main limit, ready to edit',async()=>{
+  orbit();await show({focusRule:'caps.per_tx'});
+  expect(isOpen('a:caps.per_tx')).toBe(true);
+ });
+ it('shows and opens a limit that sits under Show more',async()=>{
+  orbit();await show({focusRule:'cadence.max_actions_per_hour'});
+  expect(isOpen('a:cadence.max_actions_per_hour')).toBe(true);
+ });
+ it('opens a transfer limit in the wallet part',async()=>{
+  orbit();await show({focusRule:'caps.per_target'});
+  expect(isOpen('a:caps.per_target')).toBe(true);
+ });
+ it('opens Perp markets on the wallet that trades perps',async()=>{
+  orbit();await show({scopes:ALL,focusRule:'perp-markets'});
+  expect(isOpen('n:markets')).toBe(true);
+ });
+ it('opening a limit sends nothing',async()=>{
+  orbit();await show({focusRule:'caps.per_tx'});
+  expect(submits()).toEqual([]);
+ });
+});

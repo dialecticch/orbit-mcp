@@ -274,7 +274,8 @@ pub fn launcher_for(url: &str) -> std::process::Command {
         c
     } else if cfg!(target_os = "windows") {
         let mut c = std::process::Command::new("cmd");
-        c.args(["/c", "start", "", url]);
+        // cmd reads a bare `&` as "run the next command"; a launch URL with a rule has one.
+        c.args(["/c", "start", "", &url.replace('&', "^&")]);
         c
     } else {
         let mut c = std::process::Command::new("xdg-open");
@@ -296,8 +297,33 @@ pub fn open_owner_page(
     if let Some(why) = headless {
         return Err(why.to_string());
     }
+    open_owner_page_at(state_dir, owner_url, now_unix, None, launch)
+}
+
+/// [`open_owner_page`] on one Rules row: `rule` must be a key the Rules page opens on
+/// ([`crate::owner::plain_words::place_by_key`]); anything else is refused before a code is issued
+/// or a browser opens, so no free text reaches the URL.
+pub fn open_owner_page_at(
+    state_dir: &Path,
+    owner_url: &str,
+    now_unix: i64,
+    rule: Option<&str>,
+    launch: impl FnOnce(std::process::Command) -> Result<(), String>,
+) -> Result<(), String> {
+    let rule = match rule {
+        None => None,
+        Some(k) => Some(
+            crate::owner::plain_words::place_by_key(k)
+                .ok_or("that is not a rule the owner page opens on")?
+                .key,
+        ),
+    };
     let code = issue(state_dir, now_unix)?;
-    let url = launch_url(owner_url, &code)?;
+    let mut url = launch_url(owner_url, &code)?;
+    if let Some(k) = rule {
+        url.push_str("&rule=");
+        url.push_str(k);
+    }
     launch(launcher_for(&url))
 }
 
@@ -306,6 +332,37 @@ mod tests {
     use super::*;
 
     const OWNER_URL: &str = "http://localhost:8437/?token=long-lived-owner-token";
+
+    /// A launch on one limit carries only its key, never the token; anything else opens nothing.
+    #[test]
+    fn a_launch_on_a_rule_carries_only_a_known_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut seen = String::new();
+        open_owner_page_at(dir.path(), OWNER_URL, 100, Some("caps.per_tx"), |cmd| {
+            seen = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().to_string())
+                .collect();
+            Ok(())
+        })
+        .unwrap();
+        assert!(seen.contains("/launch?code="), "{seen}");
+        assert!(seen.contains("rule=caps.per_tx"), "{seen}");
+        assert!(!seen.contains("long-lived-owner-token"), "{seen}");
+        for bad in [
+            "caps.per_tx&x=1",
+            "javascript:alert(1)",
+            "",
+            "circuit_breaker",
+        ] {
+            let mut launched = false;
+            let r = open_owner_page_at(dir.path(), OWNER_URL, 100, Some(bad), |_| {
+                launched = true;
+                Ok(())
+            });
+            assert!(r.is_err() && !launched, "{bad}");
+        }
+    }
 
     #[test]
     fn the_launcher_never_carries_the_owner_token() {

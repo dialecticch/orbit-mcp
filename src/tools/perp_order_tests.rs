@@ -793,3 +793,65 @@ fn a_listed_market_without_a_price_says_the_price() {
         "Orbit couldn't read BTC's price on Hyperliquid just now. Try again in a minute; nothing was prepared."
     );
 }
+
+/// #336: a market the Safe can't trade names the Perp markets row and the way there.
+#[test]
+fn a_market_refusal_names_the_perp_markets_row() {
+    let v = super::refusal_json(&super::refuse(
+        "market_not_covered",
+        "This Safe can trade BTC on Hyperliquid; name one of them. Nothing was prepared.",
+    ));
+    assert_eq!(v["state"], "market_not_covered");
+    assert_eq!(v["sent"], false);
+    assert_eq!(v["rule_key"], "perp-markets");
+    assert_eq!(v["rule_label"], "Perp markets");
+    assert_eq!(v["change_in"], "Rules on the owner page, Perp markets");
+    assert!(
+        v["next"]
+            .as_str()
+            .unwrap()
+            .contains("open_owner_wizard with rule \"perp-markets\"")
+    );
+    // Any other refusal is unchanged.
+    let other = super::refusal_json(&super::refuse("no_position", "x"));
+    assert!(other.get("rule_key").is_none(), "{other}");
+}
+
+/// #336: "Nothing was sent." on the market refusal holds because every perp refusal answer is
+/// built inside prepare_perp_order, and prepare_perp_order sends nothing: no exchange call, no
+/// transaction, no signature leaves it.
+#[test]
+fn the_market_refusal_comes_only_from_a_prepare_that_sends_nothing() {
+    let src = include_str!("perp_order.rs");
+    let code = src.split("#[cfg(test)]").next().unwrap();
+    let start = code
+        .find("pub(crate) async fn prepare_perp_order(")
+        .unwrap();
+    let body = &code[start..];
+    let body = &body[..body[1..]
+        .find("\n    #[tool(")
+        .map_or(body.len(), |i| i + 1)];
+    assert_eq!(
+        code.matches("refusal_json(").count(),
+        body.matches("refusal_json(").count() + 1,
+        "every refusal answer is built in prepare_perp_order (plus the fn itself)"
+    );
+    for sends in [
+        "submit",
+        "post_exchange",
+        "exchange(",
+        "broadcast",
+        "send_raw",
+        "sign_l1",
+        ".execute_action(",
+    ] {
+        assert!(!body.contains(sends), "prepare_perp_order must not {sends}");
+    }
+    let v = super::refusal_json(&super::refuse("market_not_covered", "x"));
+    assert!(
+        v["next"]
+            .as_str()
+            .unwrap()
+            .starts_with("Nothing was sent. Tell the user")
+    );
+}

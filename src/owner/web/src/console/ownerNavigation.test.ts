@@ -206,3 +206,17 @@ describe('X2: three pages, five Settings groups, and every rc.29 link still land
   expect(navigated.current).toEqual({kind:'route',route:{page:'settings',group:'protection',item:'on-chain-limits',scope:source}});
  });
 });
+
+describe('a route to one limit (#336)',()=>{
+ it('opens Rules on a known limit and round-trips',()=>{
+  expect(parseOwnerNavigation('?nav_v=1&nav_page=rules&nav_rule=caps.per_tx')).toEqual({kind:'route',route:{page:'rules',rule:'caps.per_tx'}});
+  expect(parseOwnerNavigation('?nav_v=1&nav_page=rules&nav_rule=perp-markets')).toEqual({kind:'route',route:{page:'rules',rule:'perp-markets'}});
+  expect(parsed({page:'rules',rule:'cadence.max_actions_per_day'})).toEqual({kind:'route',route:{page:'rules',rule:'cadence.max_actions_per_day'}});
+ });
+ it('refuses an unknown limit or a limit on another page',()=>{
+  const codes=(r:ReturnType<typeof parseOwnerNavigation>)=>r.kind==='recovery'?r.issues.map(i=>i.code):[];
+  expect(codes(parseOwnerNavigation('?nav_v=1&nav_page=rules&nav_rule=staleness.l1'))).toContain('invalid_rule');
+  expect(codes(parseOwnerNavigation('?nav_v=1&nav_page=rules&nav_rule=%3Cscript%3E'))).toContain('invalid_rule');
+  expect(codes(parseOwnerNavigation('?nav_v=1&nav_page=home&nav_rule=caps.per_tx'))).toContain('invalid_rule');
+ });
+});
