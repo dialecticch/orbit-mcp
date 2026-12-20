@@ -2236,6 +2236,69 @@ fn a_blocked_stop_is_not_said_twice() {
     assert!(stop_blocked_said_already(state, other), "the stopped key");
 }
 
+/// A stop held because Orbit's key is stopped isn't a second item beside the stopped-key notice or
+/// the orders alert; it comes back once neither shows and it still waits for that reason. Every
+/// other item is unaffected.
+#[test]
+fn a_stop_held_by_the_stopped_key_is_not_said_twice() {
+    use crate::owner::needs_sources::{
+        perp_stop_need_text, said_by_wallet_notice, stop_blocked_said_already,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let safe = alloy::primitives::Address::repeat_byte(6);
+    let shown = |state_dir: &std::path::Path, st: &str, reason: &str| {
+        !said_by_wallet_notice(stop_blocked_said_already(state_dir, safe), st, reason)
+            && perp_stop_need_text(st, reason).is_some()
+    };
+    // Neither notice: the waiting stop is its own item.
+    assert!(shown(state, "waiting", "stopped"));
+    // The key stopped: the notice says it; the item is hidden.
+    let stop = crate::hl_agent::LocalStop::for_safe(state, safe);
+    stop.engage().unwrap();
+    assert!(!shown(state, "waiting", "stopped"));
+    // Items that aren't the same fact still show.
+    assert!(shown(state, "stale", "no_position"));
+    assert!(shown(state, "refused", "profit_side"));
+    // The key resumed and no alert: the stop that still waits shows again.
+    let cause = stop.cause().unwrap();
+    assert!(stop.release_if_cause(&cause).unwrap());
+    assert!(!stop_blocked_said_already(state, safe));
+    assert!(shown(state, "waiting", "stopped"));
+    // The orders alert alone hides it too.
+    crate::hl_monitor::save_watch_for_tests(
+        state,
+        safe,
+        &crate::hl_monitor::Watch {
+            foreign: vec![crate::hl_monitor::Foreign {
+                kind: "open_order".into(),
+                coin: "HYPE".into(),
+                oid: Some(9),
+                tid: None,
+                side: Some("A".into()),
+                size: Some("2.5".into()),
+                price: Some("30".into()),
+                time_ms: 1,
+            }],
+            ..Default::default()
+        },
+    );
+    assert!(!shown(state, "waiting", "stopped"));
+    assert!(!shown(
+        state,
+        "waiting",
+        crate::tools::perp_stops::STOP_ID_IN_USE
+    ));
+    // Without a notice, the pure rule hides nothing.
+    for (st, reason) in [
+        ("waiting", "stopped"),
+        ("waiting", crate::tools::perp_stops::STOP_ID_IN_USE),
+        ("stale", ""),
+    ] {
+        assert!(!said_by_wallet_notice(false, st, reason), "{st} {reason}");
+    }
+}
+
 /// C3'a: while a send is unconfirmed, the background pass comes back just past the settle time
 /// at every pace, so its late row is adopted (order id recorded) before the order watch's third
 /// check; at Low pace (a pass every 300 s) too.
