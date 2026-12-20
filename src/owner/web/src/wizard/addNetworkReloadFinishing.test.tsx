@@ -3,7 +3,7 @@ import {afterEach,expect,it,vi} from 'vitest';
 import type {LiveSetupContext,GuardianFundingPlan} from './setupIntegration';
 // The reload twin of addNetworkRemountBusyRead: a real reload starts the JavaScript again, so every module-level store is
 // empty (vi.resetModules) while sessionStorage survives. The 10-minute "Finishing your setup." should keep counting from
-// the first Finishing across a reload. Today the wait's start lives in a module Map, so a reload restarts it (issue 321).
+// the first Finishing across a reload. The wait's start is kept in sessionStorage too (issue 321).
 vi.mock('../api',()=>({getReviewedBatchStatus:vi.fn(async()=>({local_root_active:true})),consoleCall:vi.fn(async()=>({})),refusalData:()=>null}));
 vi.mock('./useSetupStatus',()=>({readSetupStatus:vi.fn(async()=>({protection:{ready:false,status:'watchdog_unverified',chain:'base'}}))}));
 vi.mock('./setupIntegration',()=>({exactExecution:()=>true}));
@@ -20,8 +20,7 @@ const step=async(ms:number)=>{await act(async()=>{await vi.advanceTimersByTimeAs
 const text=()=>JSON.stringify(view!.toJSON());
 /** A fresh page load: new module instances (empty module stores), same sessionStorage. */
 const freshPage=async():Promise<Page>=>{vi.resetModules();return await import('./SetupFunding');};
-// Should fail today (issue 321). Marked as failing until the wait's start survives a reload.
-it.fails('a reload 9 min into a by-setup Finishing wait shows the card at the 10-minute limit, not a new 10-minute wait (fails today: issue 321)',async()=>{
+it('a reload 9 min into a by-setup Finishing wait shows the card at the 10-minute limit, not a new 10-minute wait',async()=>{
  vi.useFakeTimers({toFake:['setTimeout','clearTimeout','setInterval','clearInterval','Date']});
  vi.stubGlobal('sessionStorage',{getItem:(k:string)=>store.get(k)??null,setItem:(k:string,v:string)=>{store.set(k,v);},removeItem:(k:string)=>{store.delete(k);}});
  const plan=vi.fn(async()=>bySetup);

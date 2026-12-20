@@ -26,7 +26,8 @@ it.each(['none','refused'] as const)('a lost enable response stays pending even 
  expect(text).not.toContain('Nothing was sent.');
  expect(text).not.toContain('Fund the protection wallet directly');
  expect(text).toContain('still being confirmed');
- expect(data.size).toBe(1);
+ // One saved request marker (the Finishing wait's start is kept alongside it since issue 321).
+ expect([...data.keys()].filter(k=>!k.startsWith('orbit:finishing-since:'))).toHaveLength(1);
  expect(view.root.findAllByType('button').map(b=>b.children.join(''))).toEqual(['Check again']);
 });
 
