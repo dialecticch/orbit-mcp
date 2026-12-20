@@ -284,6 +284,46 @@ pub(crate) fn pick_token(
 pub(crate) struct Gaps {
     pub missing: Vec<String>,
     pub unknown: Vec<String>,
+    /// For an unknown field that is another id of the same flow: the id this tool takes, and where
+    /// it comes from (#69). Never a rename: the call is still refused.
+    pub wanted_from: Vec<WantedId>,
+}
+
+/// One id this tool takes, named because the call passed a different id of the same flow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WantedId {
+    pub given: String,
+    pub wanted: &'static str,
+    pub tool: &'static str,
+    pub path: &'static str,
+}
+
+/// The ids an agent mixes up, each with the one tool whose answer gives it (#69). An entry is
+/// used only when this tool's schema takes `wanted`, and each tool and path is pinned by a test
+/// on that tool's answer.
+const OTHER_IDS: &[(&str, &[&str], &str, &str)] = &[(
+    "review_id",
+    &["checkout_id", "operation_id"],
+    "prepare_subscription_approval",
+    "review.id",
+)];
+
+fn wanted_from(schema: &Value, unknown: &[String]) -> Vec<WantedId> {
+    let props = deref(schema, schema).get("properties");
+    let mut out = Vec::new();
+    for given in unknown {
+        for (wanted, others, tool, path) in OTHER_IDS {
+            if others.contains(&given.as_str()) && props.and_then(|p| p.get(*wanted)).is_some() {
+                out.push(WantedId {
+                    given: given.clone(),
+                    wanted,
+                    tool,
+                    path,
+                });
+            }
+        }
+    }
+    out
 }
 
 impl Gaps {
@@ -300,6 +340,7 @@ pub(crate) fn gaps(schema: &Value, args: &Value) -> Gaps {
     out.missing.dedup();
     out.unknown.sort();
     out.unknown.dedup();
+    out.wanted_from = wanted_from(schema, &out.unknown);
     out
 }
 
@@ -457,14 +498,31 @@ pub(crate) fn gap_refusal(found: &Gaps) -> rmcp::ErrorData {
             ticked(&found.unknown)
         ));
     }
-    rmcp::ErrorData::invalid_params(
-        parts.join(" "),
-        Some(serde_json::json!({
-            "code": "missing_or_unknown_fields",
-            "missing": found.missing,
-            "unknown": found.unknown,
-        })),
-    )
+    for w in &found.wanted_from {
+        parts.push(format!(
+            "This tool takes `{}`, the id {} returned as `{}`; `{}` is a different id.",
+            w.wanted, w.tool, w.path, w.given
+        ));
+    }
+    let mut data = serde_json::json!({
+        "code": "missing_or_unknown_fields",
+        "missing": found.missing,
+        "unknown": found.unknown,
+    });
+    if !found.wanted_from.is_empty() {
+        data["wanted_from"] = found
+            .wanted_from
+            .iter()
+            .map(|w| {
+                (
+                    w.wanted.to_string(),
+                    Value::String(format!("{}: {}", w.tool, w.path)),
+                )
+            })
+            .collect::<Map<String, Value>>()
+            .into();
+    }
+    rmcp::ErrorData::invalid_params(parts.join(" "), Some(data))
 }
 
 /// What a person types as `amount` is what the words say the Safe moves, at the token's own
@@ -1538,6 +1596,49 @@ mod tests {
 
     fn schema() -> Value {
         serde_json::to_value(rmcp::handler::server::tool::schema_for_type::<Args>()).unwrap()
+    }
+
+    #[test]
+    fn another_id_of_the_flow_names_the_id_this_tool_takes() {
+        let schema = json!({"type": "object", "additionalProperties": false,
+            "properties": {"scope": {"type": "object"}, "review_id": {"type": "string"}},
+            "required": ["scope", "review_id"]});
+        for given in ["checkout_id", "operation_id"] {
+            let found = gaps(&schema, &json!({"scope": {}, given: "0x01"}));
+            let e = gap_refusal(&found);
+            assert_eq!(
+                e.message,
+                format!(
+                    "Nothing was done. This call is missing `review_id`. It doesn't take `{given}`; check the spelling against the tool's fields. This tool takes `review_id`, the id prepare_subscription_approval returned as `review.id`; `{given}` is a different id."
+                )
+            );
+            let data = e.data.unwrap();
+            assert_eq!(
+                data["wanted_from"],
+                json!({"review_id": "prepare_subscription_approval: review.id"})
+            );
+            assert!(data.get("use_instead").is_none());
+        }
+    }
+
+    #[test]
+    fn no_id_hint_where_this_tool_does_not_take_the_id() {
+        // A tool without `review_id`, and a spelling slip, get the refusal as before.
+        let schema = json!({"type": "object", "additionalProperties": false,
+            "properties": {"operation_id": {"type": "string"}}, "required": ["operation_id"]});
+        let found = gaps(&schema, &json!({"operation_id": "x", "review_id": "y"}));
+        assert!(found.wanted_from.is_empty());
+        let e = gap_refusal(&found);
+        assert!(!e.message.contains("different id"));
+        assert!(e.data.unwrap().get("wanted_from").is_none());
+        // safe/scope never get a hint (Product, 20 Dec).
+        let schema = json!({"type": "object", "additionalProperties": false,
+            "properties": {"scope": {"type": "object"}}, "required": ["scope"]});
+        assert!(
+            gaps(&schema, &json!({"safe": "main"}))
+                .wanted_from
+                .is_empty()
+        );
     }
 
     #[test]
