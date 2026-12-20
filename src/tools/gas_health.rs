@@ -741,6 +741,10 @@ pub(super) fn protection_verdict(f: ProtectionFacts) -> ProtectionVerdict {
             "Guardian native gas and watchdog cycle verified",
             false,
         )
+    } else if !f.watchdog_live && f.watchdog_stopped {
+        // S2: a stopped watchdog is read locally, so a failed balance read never hides it
+        // behind the last good "on".
+        v("needs_watchdog", WATCHDOG_STOPPED, true)
     } else if f.guardian_sufficient.is_none() {
         v(
             "unknown",
@@ -897,7 +901,9 @@ impl Service {
             watchdog_covers_scope: covers,
             watchdog_extension_saved: extension_saved,
             host_supported: cfg!(unix),
-            watchdog_stopped: cycle.as_ref().is_some_and(|c| !c.live()),
+            watchdog_stopped: cycle
+                .as_ref()
+                .is_some_and(crate::watchdog_runtime::Cycle::stopped),
             watchdog_read_unanswered: guardian
                 .zip(crate::chain::chain_id_for(&cfg.chain))
                 .and_then(|(guardian, chain_id)| {

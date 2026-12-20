@@ -6425,7 +6425,35 @@ impl ReviewResolution {
     }
 }
 
+/// Woken when a review sends its action, so the stop-loss pass looks at once (a stop given with a
+/// perp order waits on the review's send).
+static REVIEWED_SEND: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// A review sent its action: wake whatever waits on [`reviewed_send_waited`]. A wake with nobody
+/// waiting is kept for the next wait.
+pub fn reviewed_send_done() {
+    REVIEWED_SEND.notify_one();
+}
+
+/// Resolves when a review sent its action (or at once when one did since the last wait).
+pub async fn reviewed_send_waited() {
+    REVIEWED_SEND.notified().await;
+}
+
+/// [`run_confirmed_inner`], then a wake for the stop-loss pass when the review sent its action.
 pub async fn run_confirmed(
+    ctx: &PipelineCtx,
+    pending_id: &str,
+    resolution: &ReviewResolution,
+) -> Result<ExecutionResult> {
+    let result = run_confirmed_inner(ctx, pending_id, resolution).await;
+    if result.is_ok() {
+        reviewed_send_done();
+    }
+    result
+}
+
+async fn run_confirmed_inner(
     ctx: &PipelineCtx,
     pending_id: &str,
     resolution: &ReviewResolution,
@@ -6880,6 +6908,44 @@ pub async fn run_confirmed(
 /// The mode this safe's snapshot last reported, defaulting to the conservative `OPEN` (which
 /// requires review thresholds) when unknown. One expression, so a surface resolves the mode the
 /// same way as the mandate lookup it feeds.
+/// Whether `need` more actions fit the governing mandate's hourly cadence for `machine` now, counted
+/// as the policy gate counts them (same rows, per Safe or fleet-wide as the document means).
+/// `Ok(None)`: they fit, or no mandate limits them. `Ok(Some((t, limit)))`: they fit from unix
+/// time `t`, under a limit of `limit` an hour.
+pub(crate) fn hourly_room(
+    ctx: &PipelineCtx,
+    machine: &str,
+    need: u64,
+    now: i64,
+) -> Result<Option<(i64, u64)>> {
+    let Some((m, _)) = governing_mandate(ctx, machine, &operating_mode_for(ctx, machine)) else {
+        return Ok(None);
+    };
+    let limit = m.cadence.max_actions_per_hour as u64;
+    let fleet_wide = cadence_is_fleet_wide(ctx);
+    let times = ctx
+        .indexer
+        .lock()
+        .unwrap()
+        .execution_times_since((!fleet_wide).then_some(machine), now - 3_600)?;
+    Ok(free_from(&times, limit, need).map(|t| (t, limit)))
+}
+
+/// From the counted actions' times (oldest first), when `need` more fit under `limit` an hour:
+/// `None` now; otherwise when enough of the oldest have left the rolling hour.
+pub(crate) fn free_from(times: &[i64], limit: u64, need: u64) -> Option<i64> {
+    let used = times.len() as u64;
+    if used + need <= limit {
+        return None;
+    }
+    // This many of the oldest must leave the window first.
+    let leave = (used + need).saturating_sub(limit) as usize;
+    times
+        .get(leave.saturating_sub(1))
+        .map(|t| t + 3_600)
+        .or(Some(i64::MAX))
+}
+
 pub fn operating_mode_for(ctx: &PipelineCtx, machine: &str) -> String {
     ctx.indexer
         .lock()

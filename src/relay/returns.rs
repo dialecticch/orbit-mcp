@@ -332,6 +332,16 @@ pub async fn collect<T: Transport>(
         }
         match setup.client.collect(&mut row.pending, now).await {
             Ok(got) => {
+                // Never silent: an answer that came back and was not accepted is said, with why
+                // (codes only; the reference is shortened, nothing of the answer is logged).
+                for r in &got.refused {
+                    tracing::warn!(
+                        reference = %reference.chars().take(8).collect::<String>(),
+                        seq = ?r.seq,
+                        reason = r.reason,
+                        "An answer came back from the signing page and was not accepted"
+                    );
+                }
                 let after = row.pending.after;
                 if got.gone {
                     update_row(state_dir, &reference, |_| None)?;

@@ -72,6 +72,11 @@ struct Review {
     /// above the approved review's (shown as `approvedCapBaseUnits` when they differ).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     amount_cap: Option<U256>,
+    /// The review's own expiry, for its steps other than the conversion swap. `expires_at` is cut to
+    /// the swap quote's short life so the plan isn't offered past it; the swap step is held to that,
+    /// and the top-up after it is not: a slow swap receipt must not leave the guardian unfunded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    steps_expire_at: Option<i64>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1255,6 +1260,16 @@ fn save_last_enable(ctx: &PipelineCtx, identity: &Identity, last: (B256, &str)) 
             .map_err(|_| "Protection history invalid")?,
     )
 }
+/// A watchdog that started and reported healthy ends a failed start: the last outcome becomes
+/// "confirmed" (same revision), so `watchdog_start_failed` doesn't outlive the failure. Any other
+/// outcome is left as it is. Best effort: the plan's live read says the same either way.
+pub(crate) fn clear_failed_start(ctx: &PipelineCtx, identity: &Identity) {
+    if let Some((revision, outcome)) = load_last_enable(ctx, identity)
+        && outcome == WATCHDOG_START_FAILED_OUTCOME
+    {
+        let _ = save_last_enable(ctx, identity, (revision, "confirmed"));
+    }
+}
 fn load_last_enable(ctx: &PipelineCtx, identity: &Identity) -> Option<(B256, String)> {
     let bytes = crate::watchdog_config::read(&last_enable_path(ctx, identity).ok()?).ok()?;
     let v: Value = serde_json::from_slice(&bytes).ok()?;
@@ -1314,6 +1329,10 @@ fn with_live_state(ctx: &PipelineCtx, identity: &Identity, mut v: Value) -> Valu
     if v["completion_confirmed"] == true && !healthy_now {
         v["completion_confirmed"] = json!(false);
     }
+    // A failed start is history once the watchdog runs healthy: the flag says what is true now.
+    if healthy_now {
+        v["watchdog_start_failed"] = json!(false);
+    }
     v["watchdog_now"] = match now {
         Some(c) => json!({"status": c.status, "detail": c.detail, "fix": c.fix}),
         None => Value::Null,
@@ -1330,8 +1349,44 @@ impl Service {
         v["already_approved_by"] = json!(by);
         if let Some(by) = by {
             v["next"] = json!(preapproved_next(by));
+        } else if let Some(next) = ask_first_next(&v) {
+            v["next"] = json!(next);
+        }
+        // C7P (b): the Safe top-up and its conversion are agent actions under the mandate's hourly
+        // limit. When they don't fit this hour, the plan says when they do instead of "now"; the
+        // wallet that pays doesn't change, and the policy gate still refuses at send if the count
+        // moved meanwhile.
+        if v["route"] == "safe_permission" && v["available"] == true {
+            let need = if v["conversion"].is_null() { 1 } else { 2 };
+            let now = chrono::Utc::now().timestamp();
+            if let Ok(Some((at, limit))) =
+                crate::pipeline::hourly_room(&ctx, &identity.safe, need, now)
+            {
+                let watching = self.protection_watching(&identity);
+                hold_for_hourly_limit(&mut v, at, limit, need, watching);
+            }
         }
         Ok(v)
+    }
+
+    /// Whether a live watchdog still watches this Safe (its cycle covers this scope).
+    fn protection_watching(&self, identity: &Identity) -> bool {
+        let settings = self.settings();
+        let Ok(cfg) = self.machine_cfg(&identity.safe) else {
+            return false;
+        };
+        let Some(guardian) = crate::settings::guardian_address_for(&cfg, &settings.state_dir())
+        else {
+            return false;
+        };
+        crate::watchdog_runtime::load(&settings.state_dir()).is_some_and(|c| {
+            c.watching(&crate::watchdog_runtime::Scope {
+                chain_id: identity.expected_chain_id,
+                safe: cfg.safe,
+                module: cfg.module,
+                guardian: guardian.address,
+            })
+        })
     }
 
     /// What the owner already approved that covers this protection plan, or `None` (then the owner
@@ -1611,9 +1666,24 @@ impl Service {
         record.status = "running".into();
         save(&state, current, &record)?;
         let service = self.clone();
+        let identity = args.identity.clone();
         let task = tokio::spawn(async move {
             let _guard = guard;
-            let result = service.run_protection(&ctx, current, &mut record).await;
+            let mut result = service.run_protection(&ctx, current, &mut record).await;
+            // The guardian's need fell between the refresh above and the send: the send refuses
+            // before signing anything, so nothing was sent. The approval covers up to what it
+            // reviewed, so the smaller transfer is refreshed under it and sent in this same press;
+            // once only, and never when the refresh needs a new approval.
+            if result
+                .as_ref()
+                .is_err_and(|m| m == writes::guardian_funding::NEEDS_LESS)
+                && let Ok(Some((next_id, mut next))) = service
+                    .resend_smaller(&ctx, &identity, current, &record)
+                    .await
+            {
+                result = service.run_protection(&ctx, next_id, &mut next).await;
+                (current, record) = (next_id, next);
+            }
             if let Err(message) = result {
                 record.message = Some(message);
                 if service
@@ -1682,6 +1752,45 @@ impl Service {
             next.next = Some(new_approval_next(gap));
         }
         Ok(Some((id_, next)))
+    }
+    /// After the send refused because the guardian now needs less than reviewed (nothing signed),
+    /// the fresh, smaller review under the same approval, marked running and saved; `None` when
+    /// the refresh needs its own approval or doesn't change the plan. Caller holds enable.lock.
+    async fn resend_smaller(
+        &self,
+        ctx: &PipelineCtx,
+        identity: &Identity,
+        current: B256,
+        record: &Record,
+    ) -> Result<Option<(B256, Record)>> {
+        let approved = record.consent.clone();
+        let revision = consent_revision(record)?;
+        // Nothing was sent, so the review is the prepared one again and its consent carries. Only
+        // this in-memory copy says so: the saved record keeps its status, so no reader sees a
+        // prepared plan meanwhile, and enable.lock (held by the caller across processes) keeps a
+        // second enable out until this press ends (Security N1 on 49e3ba7).
+        let mut prepared = record.clone();
+        prepared.status = "prepared".into();
+        let refreshed = self.refresh_within_consent(ctx, identity, &prepared).await;
+        let usable = match refreshed {
+            Ok(Some((next_id, next)))
+                if next_id != current
+                    && next.consent.is_some()
+                    && consent_revision(&next).is_ok_and(|r| r == revision)
+                    && next.review.shortfall.is_zero() =>
+            {
+                Some((next_id, next))
+            }
+            _ => None,
+        };
+        let Some((next_id, mut next)) = usable else {
+            // The refusal stands as it was.
+            return Ok(None);
+        };
+        next.consent = approved;
+        next.status = "running".into();
+        save(&ctx.settings.state_dir(), next_id, &next)?;
+        Ok(Some((next_id, next)))
     }
     /// Builds a fresh review that may stay under `anchor`'s consent. Only an agent-wallet consent
     /// can carry to a sending refresh, so only its reviewed gas ceiling and fee budget are kept, and
@@ -1756,6 +1865,7 @@ impl Service {
             expires_at: now + 300,
             reason: "Guardian gas is sufficient. Enable monitoring for this exact Safe.".into(),
             amount_cap: None,
+            steps_expire_at: None,
         };
         if !observed.amount_raw.is_zero() {
             let root = crate::instructions::verify::fetch_onchain_root(provider, observed.module)
@@ -1849,6 +1959,7 @@ impl Service {
                     review.amount = *amount;
                     let mut calls = vec![];
                     if let Some(c) = conversion {
+                        review.steps_expire_at = Some(review.expires_at);
                         review.expires_at = review.expires_at.min(c.expires_at);
                         calls.push(c.call.clone());
                     }
@@ -2175,7 +2286,10 @@ impl Service {
                             .try_fold(r.reserve, |a, s| a.checked_add(s.fee))
                             .ok_or("Protection reserve exceeds uint256")?,
                         issued_at: r.issued_at,
-                        expires_at: r.expires_at,
+                        // The swap is held to its quote's life (with its min_out and the quote check
+                        // below); every other step to the review's own expiry, with the same root
+                        // re-check above and the same gas ceiling.
+                        expires_at: step_expires_at(&r, &step.call),
                     };
                     writes::protection_budget::register(&ctx.settings.state_dir(), &budget)?;
                     if let CallSpec::Swap {
@@ -2563,6 +2677,62 @@ fn confirmed_words() -> String {
     )
 }
 
+/// When one step of a reviewed plan stops being sendable. The conversion swap is held to its quote's
+/// life (`expires_at` was cut to it); every other step, the top-up after the swap included, to the
+/// review's own expiry. A swap whose receipt came slowly must not leave the guardian unfunded.
+fn step_expires_at(r: &Review, call: &CallSpec) -> i64 {
+    match call {
+        CallSpec::Swap { .. } => r.expires_at,
+        _ => r.steps_expire_at.unwrap_or(r.expires_at),
+    }
+}
+
+/// The agent's step for a plan ready to enable that nothing the owner approved covers: ask first.
+/// A plan that already says what to do (a refresh, a wait) keeps its own `next`.
+fn ask_first_next(v: &Value) -> Option<String> {
+    if v["available"] != true || !v["next"].is_null() {
+        return None;
+    }
+    let conversion = v["conversion"]["input_asset"]
+        .as_str()
+        .map(|token| format!("This top-up first converts some of the wallet's {token} to wrapped ETH, which the setup's approval doesn't cover. "))
+        .unwrap_or_default();
+    Some(format!("{conversion}{ASK_FIRST_NEXT}"))
+}
+
+/// The agent's step when nothing the owner approved covers the plan.
+pub(crate) const ASK_FIRST_NEXT: &str = "What the owner approved doesn't cover this plan, so ask first: show the owner its plain figures and, once they approve, call enable_guardian_protection with this revision. Nothing has been sent.";
+
+/// The plan when its Safe top-up doesn't fit the agent's hourly action limit until `at`: nothing
+/// is preapproved for now (the page sends nothing by itself), the plain line says when and what is
+/// true meanwhile, and next says not to enable before then.
+fn hold_for_hourly_limit(v: &mut Value, at: i64, limit: u64, need: u64, watching: bool) {
+    let status = crate::tools::onboard_tools::needs_gas_status_sentence(watching);
+    v["already_approved_by"] = Value::Null;
+    // A limit below what the top-up needs never frees: say so, with the facts that would let it go.
+    // A press on the owner's page goes through the same policy gate, so it isn't named as a way out.
+    if at == i64::MAX {
+        let actions = if limit == 1 { "action" } else { "actions" };
+        v["plain"]["hourly_limit"] = json!(format!(
+            "Your agent's limit of {limit} {actions} an hour is too low for this top-up, which needs {need} (a conversion and the top-up). {status}"
+        ));
+        v["next"] = json!(format!(
+            "The Safe top-up needs {need} actions in one hour, more than the agent's hourly limit allows. Show the owner the plan's plain figures. It can go through when the wallet holds wrapped ETH, so no conversion is needed, or when the hourly limit allows {need} actions."
+        ));
+        return;
+    }
+    let when = chrono::DateTime::from_timestamp(at, 0)
+        .map(|t| t.format("%H:%M").to_string())
+        .unwrap_or_else(|| "a later hour".into());
+    v["safe_top_up_possible_at"] = json!(at);
+    v["plain"]["hourly_limit"] = json!(format!(
+        "Your wallet can top up the protection wallet again at {when} UTC: your agent's limit of {limit} actions an hour is used up until then. {status}"
+    ));
+    v["next"] = json!(format!(
+        "The Safe top-up doesn't fit the agent's hourly action limit until {when} UTC (safe_top_up_possible_at). Don't call enable before then; read get_protection_plan again at that time."
+    ));
+}
+
 /// The rule over the plan's route, apart from where it is read.
 fn preapproval(
     route: &str,
@@ -2756,6 +2926,7 @@ mod protection_recovery_tests {
             expires_at: i64::MAX,
             reason: "r".into(),
             amount_cap: None,
+            steps_expire_at: None,
         }
     }
 
@@ -3231,6 +3402,10 @@ mod protection_recovery_tests {
         module_enabled: bool,
         /// Added to the gas price after every read of it.
         gas_price_step: u128,
+        /// Reads of the guardian's balance so far, and a balance it holds from the given read
+        /// on (counted from 1): the guardian's need changes between two reads.
+        guardian_reads: usize,
+        guardian_balance_from_read: Option<(usize, U256)>,
         /// The agent wallet's transaction count.
         nonce: u64,
         /// A receipt that appears right after the next nonce read (mined between two reads).
@@ -3262,6 +3437,14 @@ mod protection_recovery_tests {
             }
             "eth_getBalance" => {
                 let who: Address = request["params"][0].as_str().unwrap().parse().unwrap();
+                if who == state.guardian {
+                    state.guardian_reads += 1;
+                    if let Some((from, balance)) = state.guardian_balance_from_read
+                        && state.guardian_reads >= from
+                    {
+                        state.guardian_balance = Some(balance);
+                    }
+                }
                 json!(format!(
                     "0x{:x}",
                     if let Some(balance) = state.guardian_balance.filter(|_| who == state.guardian)
@@ -3406,6 +3589,7 @@ mod protection_recovery_tests {
                     expires_at: now + 300,
                     reason: "reviewed fixture".into(),
                     amount_cap: None,
+                    steps_expire_at: None,
                 },
                 status: status.into(),
                 message: None,
@@ -3551,6 +3735,8 @@ mod protection_recovery_tests {
             l1_fee: U256::ZERO,
             module_enabled: true,
             gas_price_step: 0,
+            guardian_reads: 0,
+            guardian_balance_from_read: None,
             nonce: 7,
             receipt_after_count: None,
             receipts_fail_after_count: false,
@@ -4187,6 +4373,60 @@ mod protection_recovery_tests {
             assert_eq!(plan["completion_confirmed"], false, "{plan}");
         }
         assert!(f.rpc.lock().unwrap().sends.is_empty(), "nothing sent");
+    }
+
+    /// S1: after a failed start, once the watchdog runs healthy the plan no longer says the start
+    /// failed (the live state decides), and a healthy start clears the stored outcome, so the state
+    /// heals without an enable and nothing is sent.
+    #[tokio::test]
+    async fn a_healthy_watchdog_ends_the_failed_start_flag() {
+        let f = fixture().await;
+        f.rpc.lock().unwrap().guardian_funded = true;
+        let revision = f.seed(&f.record(Source::AlreadyFunded, vec![], "prepared"));
+        let answer = f.recover(revision).await.unwrap();
+        assert_eq!(answer["watchdog_start_failed"], true, "{answer}");
+        let settings = f.ctx.settings.clone();
+        let cfg = &settings.machines["demo"];
+        let toml = crate::onboard::working_kit::render_watchdog_toml(
+            &settings.rpc_urls,
+            &[("demo".into(), cfg.chain.clone(), cfg.module, cfg.safe)],
+            &f.dir.path().join("guardian.json"),
+        )
+        .into_bytes();
+        crate::watchdog_config::save(
+            &crate::watchdog_runtime::directory(f.dir.path()).join("watchdog.toml"),
+            &toml,
+        )
+        .unwrap();
+        let scope = crate::watchdog_settings::scope(&settings, &f.identity).unwrap();
+        crate::watchdog_runtime::record(
+            f.dir.path(),
+            &crate::watchdog_runtime::digest(&toml),
+            vec![scope],
+            None,
+        )
+        .unwrap();
+        let plan = f.service.protection_plan(f.identity.clone()).await.unwrap();
+        assert_eq!(plan["watchdog_start_failed"], false, "{plan}");
+        // prepare_watchdog's healthy start: the stored outcome becomes confirmed.
+        clear_failed_start(&f.ctx, &f.identity);
+        assert_eq!(
+            load_last_enable(&f.ctx, &f.identity).map(|l| l.1),
+            Some("confirmed".to_string())
+        );
+        assert!(f.rpc.lock().unwrap().sends.is_empty(), "nothing sent");
+    }
+
+    /// Clearing a failed start never rewrites another outcome.
+    #[tokio::test]
+    async fn clearing_a_failed_start_leaves_other_outcomes_alone() {
+        let f = fixture().await;
+        save_last_enable(&f.ctx, &f.identity, (B256::repeat_byte(7), "refused")).unwrap();
+        clear_failed_start(&f.ctx, &f.identity);
+        assert_eq!(
+            load_last_enable(&f.ctx, &f.identity),
+            Some((B256::repeat_byte(7), "refused".to_string()))
+        );
     }
 
     /// A watchdog that stops answering (as under SIGSTOP) no longer holds enable open: past the limit

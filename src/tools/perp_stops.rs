@@ -368,6 +368,41 @@ pub(crate) fn checked_preview(state: &Path, intent: &Intent) -> Option<StopPrevi
         .then_some(preview)
 }
 
+/// The stop given with this entry call, before or after the confirm: the pending preview, else the
+/// confirmed preview of an intent for the same call. `call_spec_json` is the stored call.
+pub(crate) fn stop_for_call(
+    state: &Path,
+    safe: Address,
+    call_spec_json: &str,
+) -> Option<StopPreview> {
+    let spec: crate::writes::CallSpec = serde_json::from_str(call_spec_json).ok()?;
+    let call = serde_json::to_value(&spec).ok()?;
+    let hash = call_hash(&call);
+    if let Ok(bytes) = std::fs::read(pending_path(state, safe, hash))
+        && let Ok(p) = serde_json::from_slice::<StopPreview>(&bytes)
+        && p.safe == safe
+        && p.entry_call_hash == hash
+    {
+        return Some(p);
+    }
+    intents(state, safe)
+        .iter()
+        .filter_map(|i| checked_preview(state, i))
+        .find(|p| p.entry_call_hash == hash)
+}
+
+/// The review's line about the stop given with an order: the same words the preview said.
+pub(crate) fn review_stop_line(p: &StopPreview) -> Option<String> {
+    let ask = p.ask()?;
+    Some(preview_words(
+        &ask,
+        p.entry_is_buy,
+        p.whole_position,
+        &p.coin,
+        true,
+    ))
+}
+
 // ── the stop's price ────────────────────────────────────────────────────────
 
 /// The trigger for a percentage from the average entry, rounded onto the price grid toward the
@@ -880,6 +915,21 @@ pub(crate) fn not_placed_sentence(coin: &str, reason: &str) -> String {
         "review_unknown" => format!(
             "Orbit didn't place the stop-loss for your {coin} order, because Orbit couldn't tell whether its review sent the order. If a position came from it, that position has no stop-loss from this order."
         ),
+        "no_position" | "stale" => format!(
+            "Orbit didn't place the stop-loss for your {coin} order, because the position was already closed when Orbit came to place it."
+        ),
+        "position_turned" => format!(
+            "Orbit didn't place the stop-loss for your {coin} order, because the position had turned the other way when Orbit came to place it."
+        ),
+        "profit_side" => format!(
+            "Orbit didn't place the stop-loss for your {coin} order, because after the fill the stop price was on the profit side of your average entry price; a stop-loss has to sit on the loss side."
+        ),
+        "no_usable_price" => format!(
+            "Orbit didn't place the stop-loss for your {coin} order, because it couldn't work out a price Hyperliquid accepts."
+        ),
+        "preview_mismatch" | "entry_mismatch" | "refused" => format!(
+            "Orbit didn't place the stop-loss for your {coin} order, because Orbit's record of the order doesn't match what was confirmed."
+        ),
         "review_expired" | "review_not_sent" | "review_missing" => format!(
             "Orbit didn't place the stop-loss for your {coin} order, because its review ended and the order was never sent."
         ),
@@ -1283,6 +1333,19 @@ pub(crate) fn preview_refusal(state: &'static str, sentence: String) -> Refusal 
 /// acting Orbit's pass is the backup. A wait bound, not a policy number.
 pub(crate) const CONFIRM_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// An intent a stop pass works on: one that waits, guards or waits on a review, and one an earlier
+/// release left as stale or refused, which the pass ends as not placed. An unreadable record is
+/// left as it is (Needs you keeps saying so).
+pub(crate) fn passes_over(i: &Intent) -> bool {
+    matches!(i.state.as_str(), "waiting" | "guarding" | "in_review")
+        || (matches!(i.state.as_str(), "stale" | "refused") && !ended_as_is(i))
+}
+
+/// A record the pass never ends: one it couldn't read.
+fn ended_as_is(i: &Intent) -> bool {
+    i.reason.as_deref() == Some("intent_unreadable")
+}
+
 /// The waiting intents of every HyperEVM Safe this Orbit knows.
 pub(crate) fn waiting_intents(
     state: &Path,
@@ -1295,7 +1358,7 @@ pub(crate) fn waiting_intents(
         .flat_map(|(m, c)| {
             intents(state, c.safe)
                 .into_iter()
-                .filter(|i| i.state == "waiting" || i.state == "guarding" || i.state == "in_review")
+                .filter(passes_over)
                 .map(move |i| (m.clone(), i))
         })
         .collect()
@@ -1317,6 +1380,23 @@ impl super::Service {
             return vec![];
         };
         let mut done = vec![];
+        // Left stale or refused by an earlier release: ends as not placed now, so Needs you shows it
+        // for a week instead of for good. Local files only, so it runs even when Orbit can't act on
+        // Hyperliquid here (its key stopped, no signer).
+        for intent in intents(&state, cfg.safe).into_iter().filter(|i| {
+            matches!(i.state.as_str(), "stale" | "refused")
+                && !ended_as_is(i)
+                && only.is_none_or(|o| o == i.intent_id)
+        }) {
+            // Without its confirmed preview the coin isn't known: "your perp order".
+            let coin = checked_preview(&state, &intent).map_or_else(|| "perp".into(), |p| p.coin);
+            let why = intent
+                .reason
+                .clone()
+                .unwrap_or_else(|| intent.state.clone());
+            self.stop_not_placed(machine, &cfg.chain, &state, &intent, &coin, &why);
+            done.push((intent, Step::Dropped));
+        }
         let local = match self.protective_local(machine, cfg.safe, 999).await {
             Ok(Ok(l)) => l,
             _ => return done,
@@ -1346,7 +1426,7 @@ impl super::Service {
         loop {
             let open: Vec<Intent> = intents(&state, local.cfg.safe)
                 .into_iter()
-                .filter(|i| i.state == "waiting" || i.state == "guarding" || i.state == "in_review")
+                .filter(|i| matches!(i.state.as_str(), "waiting" | "guarding" | "in_review"))
                 .filter(|i| only.is_none_or(|o| o == i.intent_id))
                 .collect();
             if open.is_empty() {
@@ -1430,6 +1510,23 @@ impl super::Service {
                 }
                 // A stop-loss the owner asked for that ends without a stop on the book is said, never
                 // silent: the record (activity and Needs you), then the intent closes.
+                // A stop that can't be placed (the position closed or turned, its price is on the
+                // profit side, no price Hyperliquid accepts, a record that doesn't match) ends the
+                // same way: said once, shown for a week, never left in Needs you for good.
+                if let (Step::Stale(why) | Step::Refused(why), false) =
+                    (&step, intent.state == "guarding")
+                {
+                    self.stop_not_placed(
+                        &local.machine,
+                        &local.cfg.chain,
+                        &state,
+                        &intent,
+                        &coin,
+                        why,
+                    );
+                    done.push((intent, step));
+                    continue;
+                }
                 if step == Step::Dropped && intent.state != "guarding" {
                     self.stop_not_placed(
                         &local.machine,
@@ -1611,9 +1708,15 @@ impl super::Service {
         };
         let svc = self.clone();
         handle.spawn(async move {
+            // After a review sends an order, the passes that follow come quickly, until its fill
+            // is seen and nothing waits; then the background pace again.
+            let mut follow_up: Option<usize> = None;
             loop {
                 let outcome = svc.perp_stops_once(kind).await;
                 tracing::debug!(outcome, "perp stop pass");
+                if outcome == "nothing_waiting" {
+                    follow_up = None;
+                }
                 let settings = svc.settings();
                 let mode = crate::rpc_usage::effective_mode(
                     &svc.inner
@@ -1627,10 +1730,96 @@ impl super::Service {
                     settings.mcp.poll_interval_s,
                     mode,
                 );
-                tokio::time::sleep(std::time::Duration::from_secs(wait.max(1))).await;
+                let sleep = stop_pass_wait(wait, follow_up);
+                follow_up = follow_up.map(|i| i + 1);
+                tokio::select! {
+                    () = tokio::time::sleep(sleep) => {}
+                    () = crate::pipeline::reviewed_send_waited() => {
+                        follow_up = Some(0);
+                    }
+                }
             }
         });
     }
+}
+
+/// The plain state of a stop-loss not yet on Hyperliquid, from its intent file and the local stop
+/// on Orbit's key (`key_stopped`): `in_review` (its order waits on a review), `waiting_for_fill`,
+/// `waiting_key_stopped` (Orbit's Hyperliquid key is stopped), `waiting` (another wait: `reason`
+/// says which), `refused` or `stale` (it won't be placed). `None` for a stop on the book.
+pub(crate) fn waiting_state(intent: &Intent, key_stopped: bool) -> Option<&'static str> {
+    match intent.state.as_str() {
+        "guarding" => None,
+        "in_review" => Some("in_review"),
+        "refused" => Some("refused"),
+        "stale" => Some("stale"),
+        _ if key_stopped => Some("waiting_key_stopped"),
+        _ => match intent.reason.as_deref() {
+            // `fill_not_seen`: the order filled, but Hyperliquid's read doesn't show it yet (#328).
+            None | Some("entry_not_seen_yet" | "entry_open" | "fill_not_seen") => {
+                Some("waiting_for_fill")
+            }
+            Some(_) => Some("waiting"),
+        },
+    }
+}
+
+/// One row per stop-loss of this Safe that isn't on Hyperliquid yet, from the intent files only (no
+/// read): the wallet's name, the coin, the stop as given, its plain state, and the order it goes
+/// with. A record that can't be read is listed as such, never dropped.
+pub(crate) fn waiting_stops(state: &Path, machine: &str, safe: Address) -> Vec<Value> {
+    let key_stopped = crate::hl_agent::LocalStop::for_safe(state, safe).engaged();
+    intents(state, safe)
+        .into_iter()
+        .filter_map(|i| {
+            let plain = waiting_state(&i, key_stopped)?;
+            // A placement Hyperliquid turned down, or one whose answer didn't confirm it, is tried
+            // again: never read as a review's outcome.
+            let reason = i.reason.as_deref().map(|r| match r {
+                "rejected" => "placement_rejected_retrying",
+                "unconfirmed" => "placement_unconfirmed_checking",
+                other => other,
+            });
+            let mut row = serde_json::json!({
+                "safe": machine,
+                "state": plain,
+                "reason": reason,
+                "since_ms": i.created_at_ms,
+                "intent_id": i.intent_id,
+            });
+            match checked_preview(state, &i) {
+                Some(p) => {
+                    row["readable"] = true.into();
+                    row["coin"] = p.coin.clone().into();
+                    row["stop_price"] = serde_json::json!(p.stop_price);
+                    row["stop_percent"] = serde_json::json!(
+                        p.stop_percent_bps.map(super::protective_orders::percent)
+                    );
+                    row["whole_position"] = p.whole_position.into();
+                    row["order"] = serde_json::json!({
+                        "side": if p.entry_is_buy { "buy" } else { "sell" },
+                        "client_order_id": p.entry_cloid,
+                        "time_in_force": p.entry_tif,
+                    });
+                }
+                None => row["readable"] = false.into(),
+            }
+            Some(row)
+        })
+        .collect()
+}
+
+/// The passes after a review sent an order: seconds after the wake, until its fill is seen.
+pub(crate) const AFTER_REVIEW_SEND_S: [u64; 4] = [2, 5, 15, 30];
+
+/// How long the stop watch sleeps: the background pace (`base_s`), or the next quick look after a
+/// review's send (`follow_up`: how many quick looks came already), never longer than the pace.
+pub(crate) fn stop_pass_wait(base_s: u64, follow_up: Option<usize>) -> std::time::Duration {
+    let base = base_s.max(1);
+    let secs = follow_up
+        .and_then(|i| AFTER_REVIEW_SEND_S.get(i).copied())
+        .map_or(base, |s| s.min(base));
+    std::time::Duration::from_secs(secs)
 }
 
 /// A pass result for an answer: a state code, the order id when placed, the reason otherwise.

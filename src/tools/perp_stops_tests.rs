@@ -2,9 +2,10 @@
 use super::*;
 use crate::tools::perp_stops::{
     CROSSED_RECHECK, EntryStatus, Intent, NO_POSITION_RECHECK_MS, POSITION_NOT_SEEN, ReviewNext,
-    Step, StopAsk, StopPreview, check_at_preview, checked_preview, confirm, end_without_stop,
-    forget_pending, intents, not_placed, not_placed_sentence, pass_one, percent_bps, review_next,
-    save_pending, settle, step_json, stop_cloid, stop_cloid_gen, trigger_from_percent,
+    Step, StopAsk, StopPreview, call_hash, check_at_preview, checked_preview, confirm,
+    end_without_stop, forget_pending, intents, not_placed, not_placed_sentence, pass_one,
+    percent_bps, review_next, review_stop_line, save_pending, settle, step_json, stop_cloid,
+    stop_cloid_gen, stop_for_call, trigger_from_percent,
 };
 use crate::tools::perp_stops::{CrossedAt, average_after_add, crossed_after_add, crossed_refusal};
 use alloy::primitives::B256;
@@ -1165,4 +1166,258 @@ fn a_percent_stop_past_the_limit_price_of_a_resting_add_is_refused_at_the_previe
         )
         .is_none()
     );
+}
+
+/// The review finds the stop given with an entry call, before the confirm (pending) and after it
+/// (the intent's confirmed preview), and says it in the preview's words.
+#[test]
+fn the_review_finds_the_stop_given_with_its_order() {
+    let d = tempfile::tempdir().unwrap();
+    let safe = alloy::primitives::Address::repeat_byte(3);
+    let spec = serde_json::json!({"kind":"harvest","action":"hl.place_limit_order.BTC",
+        "params":{"is_buy":true,"limit_px":"81000000000","sz":"10","reduce_only":false,"tif":"3","slot":"0"}});
+    let parsed: crate::writes::CallSpec = serde_json::from_value(spec).unwrap();
+    let call = serde_json::to_value(&parsed).unwrap();
+    let stored = serde_json::to_string(&parsed).unwrap();
+    let preview = StopPreview {
+        safe,
+        chain_id: 999,
+        coin: "BTC".into(),
+        asset: 0,
+        sz_decimals: 5,
+        entry_is_buy: true,
+        entry_cloid: "0x01".into(),
+        entry_tif: "Ioc".into(),
+        entry_call_hash: call_hash(&call),
+        stop_price: None,
+        stop_percent_bps: Some(500),
+        whole_position: false,
+        created_at_ms: 1,
+    };
+    assert!(stop_for_call(d.path(), safe, &stored).is_none());
+    save_pending(d.path(), &call, &preview).unwrap();
+    let found = stop_for_call(d.path(), safe, &stored).unwrap();
+    let line = review_stop_line(&found).unwrap();
+    assert!(
+        line.starts_with("Stop-loss: once this order fills, Orbit places a stop-loss 5"),
+        "{line}"
+    );
+    assert!(line.contains("below your average entry price"), "{line}");
+    assert!(
+        line.contains("Orbit places the stop after your order fills"),
+        "{line}"
+    );
+    // After the confirm the pending file is gone; the intent's preview still answers.
+    confirm(d.path(), safe, &call, 2).unwrap().unwrap();
+    assert!(stop_for_call(d.path(), safe, &stored).is_some());
+    // Another call: nothing.
+    let other = stored.replace("\"10\"", "\"11\"");
+    assert!(stop_for_call(d.path(), safe, &other).is_none());
+}
+
+/// A review that sends a perp order wakes the stop watch at once, and the looks that follow come
+/// within seconds, never at the background pace (a minute, five on Low).
+#[tokio::test]
+async fn a_reviewed_send_wakes_the_stop_pass_at_once() {
+    crate::pipeline::reviewed_send_done();
+    tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        crate::pipeline::reviewed_send_waited(),
+    )
+    .await
+    .expect("the wake is there for the stop watch");
+    use crate::tools::perp_stops::stop_pass_wait;
+    let s = |n| std::time::Duration::from_secs(n);
+    assert_eq!(stop_pass_wait(300, None), s(300));
+    assert_eq!(stop_pass_wait(300, Some(0)), s(2));
+    assert_eq!(stop_pass_wait(300, Some(1)), s(5));
+    assert_eq!(stop_pass_wait(300, Some(3)), s(30));
+    assert_eq!(stop_pass_wait(300, Some(4)), s(300), "then the pace again");
+    assert_eq!(
+        stop_pass_wait(1, Some(0)),
+        s(1),
+        "never slower than the pace"
+    );
+}
+
+/// The pass that reads the review as sent also asks for the stop when the fill is there: the
+/// stop is requested in the same pass as the send's fill, not one pass later.
+#[tokio::test]
+async fn the_pass_that_sees_the_reviews_send_and_its_fill_places_the_stop() {
+    let p = preview_of(price("38"), NOW - 10 * 60_000);
+    let now_s = (NOW / 1000) as i64;
+    assert_eq!(
+        review_next(Some("executed"), now_s + 600, now_s),
+        ReviewNext::Sent
+    );
+    // What that pass does on Sent: the send moment is now, then the stop step at once.
+    let mut i = intent_for(&p);
+    i.state = "waiting".into();
+    i.sent_at_ms = Some(NOW);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW));
+    assert!(matches!(
+        run_intent(&venue, &p, &i).await,
+        Step::Placed { .. }
+    ));
+}
+
+/// W2: every stop-loss not yet on Hyperliquid is listed from its intent file, with its plain state:
+/// in review, waiting for its fill, held by a stopped key, or not placed; a stop on the book isn't.
+#[test]
+fn every_stop_not_yet_on_hyperliquid_is_listed_with_its_plain_state() {
+    use crate::tools::perp_stops::{waiting_state, waiting_stops};
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let p = preview_of(price("38"), NOW);
+    let safe = p.safe;
+    let call = serde_json::json!({"kind": "harvest", "action": "a", "params": {}});
+    let mut p = p;
+    p.entry_call_hash = call_hash(&call);
+    save_pending(state, &call, &p).unwrap();
+    let mut intent = confirm(state, safe, &call, NOW).unwrap().unwrap();
+    // Waiting for its fill.
+    let rows = waiting_stops(state, "hl", safe);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["safe"], "hl");
+    assert_eq!(rows[0]["state"], "waiting_for_fill");
+    assert_eq!(rows[0]["coin"], p.coin.as_str());
+    assert_eq!(rows[0]["stop_price"], "38");
+    assert_eq!(rows[0]["stop_percent"], serde_json::Value::Null);
+    assert_eq!(rows[0]["order"]["client_order_id"], p.entry_cloid.as_str());
+    assert_eq!(rows[0]["readable"], true);
+    // Filled, but the read doesn't show the fill yet (#328): still waiting for its fill.
+    intent.reason = Some("fill_not_seen".into());
+    crate::tools::perp_stops::save_intent(state, &intent).unwrap();
+    assert_eq!(
+        waiting_stops(state, "hl", safe)[0]["state"],
+        "waiting_for_fill"
+    );
+    assert_eq!(
+        waiting_stops(state, "hl", safe)[0]["reason"],
+        "fill_not_seen"
+    );
+    intent.reason = None;
+    // In review (W2's case).
+    intent.state = "in_review".into();
+    crate::tools::perp_stops::save_intent(state, &intent).unwrap();
+    assert_eq!(waiting_stops(state, "hl", safe)[0]["state"], "in_review");
+    // Waiting, with Orbit's key stopped.
+    intent.state = "waiting".into();
+    crate::tools::perp_stops::save_intent(state, &intent).unwrap();
+    crate::hl_agent::LocalStop::for_safe(state, safe)
+        .engage()
+        .unwrap();
+    assert_eq!(
+        waiting_stops(state, "hl", safe)[0]["state"],
+        "waiting_key_stopped"
+    );
+    crate::hl_agent::LocalStop::for_safe(state, safe)
+        .release()
+        .unwrap();
+    // On the book: not listed.
+    intent.state = "guarding".into();
+    intent.stop_oid = Some(9);
+    crate::tools::perp_stops::save_intent(state, &intent).unwrap();
+    assert!(waiting_stops(state, "hl", safe).is_empty());
+    // A placement Hyperliquid turned down is retried: still waiting, never read as a review's no.
+    intent.state = "waiting".into();
+    intent.stop_oid = None;
+    intent.reason = Some("rejected".into());
+    crate::tools::perp_stops::save_intent(state, &intent).unwrap();
+    let row = &waiting_stops(state, "hl", safe)[0];
+    assert_eq!(row["state"], "waiting");
+    assert_eq!(row["reason"], "placement_rejected_retrying");
+    intent.reason = Some("unconfirmed".into());
+    crate::tools::perp_stops::save_intent(state, &intent).unwrap();
+    assert_eq!(
+        waiting_stops(state, "hl", safe)[0]["reason"],
+        "placement_unconfirmed_checking"
+    );
+    intent.state = "guarding".into();
+    intent.stop_oid = Some(9);
+    crate::tools::perp_stops::save_intent(state, &intent).unwrap();
+    // The other plain states.
+    let mut i = intent.clone();
+    i.state = "waiting".into();
+    i.reason = Some("position_unreadable".into());
+    assert_eq!(waiting_state(&i, false), Some("waiting"));
+    i.state = "refused".into();
+    assert_eq!(waiting_state(&i, false), Some("refused"));
+    i.state = "stale".into();
+    assert_eq!(waiting_state(&i, true), Some("stale"));
+}
+
+/// R-B: a stop-loss that can't be placed (stale or refused) ends as not placed: one activity line,
+/// a Needs-you notice for a week, the record kept 30 days, and never an item that stays for good.
+/// Records an earlier release left stale or refused end on the next pass, even when Orbit can't
+/// act on Hyperliquid here (no connection, no signer). An unreadable record is left as it is.
+#[tokio::test]
+async fn a_stop_that_cannot_be_placed_ends_with_a_week_long_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = crate::tools::tests::offline_service_with(dir.path(), |s| {
+        s.machines.get_mut("demo").unwrap().chain = "hyperevm".into();
+    })
+    .await;
+    let state = svc.settings().state_dir();
+    let safe = svc.settings().machines["demo"].safe;
+    let p = preview_of(price("38"), NOW - 10 * 60_000);
+    let mut left = Vec::new();
+    for (n, (st, why)) in [
+        ("stale", "position_turned"),
+        ("refused", "profit_side"),
+        ("refused", "intent_unreadable"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut i = intent_for(&p);
+        i.safe = safe;
+        i.intent_id = format!("{}-{n}", i.intent_id);
+        i.state = st.into();
+        i.reason = Some(why.into());
+        crate::tools::perp_stops::save_intent(&state, &i).unwrap();
+        left.push(i);
+    }
+    let done = svc
+        .perp_stop_pass_for("demo", None, std::time::Duration::from_secs(1))
+        .await;
+    assert_eq!(done.len(), 2, "the two readable ones end: {done:?}");
+    let still: Vec<_> = intents(&state, safe);
+    assert_eq!(still.len(), 1);
+    assert_eq!(still[0].reason.as_deref(), Some("intent_unreadable"));
+    let ended = not_placed(&state, safe);
+    let mut reasons: Vec<_> = ended.iter().map(|n| n.reason.as_str()).collect();
+    reasons.sort_unstable();
+    assert_eq!(reasons, ["position_turned", "profit_side"]);
+    // Needs you: a week-long notice for each, the old permanent item only for the unreadable one.
+    let items = crate::owner::needs_sources::perp_stops_from_state(&svc.pipeline());
+    let ids: Vec<_> = items.iter().map(|i| i.id.clone()).collect();
+    for i in &left[..2] {
+        assert!(
+            ids.contains(&format!("perp-stop-not-placed:{}", i.intent_id)),
+            "{ids:?}"
+        );
+        assert!(
+            !ids.contains(&format!("perp-stop:{}", i.intent_id)),
+            "{ids:?}"
+        );
+    }
+    assert!(
+        ids.contains(&format!("perp-stop:{}", left[2].intent_id)),
+        "{ids:?}"
+    );
+    // Each reason has its own sentence, never the "didn't fill" default.
+    for why in [
+        "no_position",
+        "position_turned",
+        "profit_side",
+        "no_usable_price",
+        "preview_mismatch",
+        "entry_mismatch",
+    ] {
+        let words = not_placed_sentence("HYPE", why);
+        assert!(words.starts_with("Orbit didn't place the stop-loss for your HYPE order, because"));
+        assert!(!words.contains("didn't fill"), "{why}: {words}");
+    }
+    assert!(not_placed_sentence("perp", "position_turned").contains("your perp order"));
 }

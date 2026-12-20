@@ -1783,6 +1783,41 @@ impl IndexerStore {
         Ok(n as u64)
     }
 
+    /// When each action counted by [`Self::executions_since`] (or, with no machine, by
+    /// [`Self::executions_since_all`]) last counted, oldest first: an action leaves the rolling
+    /// window an hour after its latest row. Same rows, same deduplication as the counts.
+    pub fn execution_times_since(
+        &self,
+        machine: Option<&str>,
+        since_unix: i64,
+    ) -> Result<Vec<i64>> {
+        let sql = "SELECT MAX(ts) FROM (\
+             SELECT machine AS m, idempotency_key AS r, ts_unix AS ts FROM executions WHERE ts_unix >= ?1 AND (?2 IS NULL OR machine = ?2) \
+             UNION ALL SELECT machine, ref_id, ts_unix FROM policy_reservations WHERE ts_unix >= ?1 AND (?2 IS NULL OR machine = ?2)) \
+             GROUP BY m, r ORDER BY 1";
+        let mut stmt = self.conn.prepare(sql).map_err(|e| {
+            Error::Internal(eyre::eyre!(
+                "{}",
+                crate::redact::scrub(&format!("execution times: {}", e))
+            ))
+        })?;
+        let rows = stmt
+            .query_map(params![since_unix, machine], |row| row.get::<_, i64>(0))
+            .map_err(|e| {
+                Error::Internal(eyre::eyre!(
+                    "{}",
+                    crate::redact::scrub(&format!("execution times: {}", e))
+                ))
+            })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| {
+                Error::Internal(eyre::eyre!(
+                    "{}",
+                    crate::redact::scrub(&format!("execution times: {}", e))
+                ))
+            })
+    }
+
     pub fn executions_since(&self, machine: &str, since_unix: i64) -> Result<u64> {
         let n: i64 = self
             .conn
