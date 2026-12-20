@@ -487,7 +487,11 @@ pub(crate) async fn keep_after_unknown_send(state: &Path, intent: &Intent, now_m
             serde_json::json!({"state": "after_fill", "intent_id": i.intent_id, "sentence": SEND_UNKNOWN_STOP_SENTENCE})
         }
         Ok(Some(i)) if i.state == "guarding" => {
-            serde_json::json!({"state": "placed", "intent_id": i.intent_id})
+            let mut v = serde_json::json!({"state": "placed", "intent_id": i.intent_id});
+            if let Some(size) = placed_size(&i, i.generation) {
+                v["size"] = Value::String(size);
+            }
+            v
         }
         _ => serde_json::json!({"state": "unconfirmed", "intent_id": intent.intent_id}),
     }
@@ -2343,10 +2347,12 @@ impl super::Service {
                     done.push((intent, step));
                     continue;
                 }
+                // A record that couldn't be saved after a step that sent nothing stays a wait on
+                // the record (N9): "unconfirmed" is only for a send that may be out.
                 let step = if settle(&state, &intent, &step, now_fn()) {
                     step
                 } else {
-                    Step::Unconfirmed
+                    unsettled(step)
                 };
                 if matches!(step, Step::Waiting(_) | Step::Unconfirmed) {
                     settled_all = false;
@@ -2387,10 +2393,7 @@ impl super::Service {
                 }
             })
             .await;
-            if !matches!(held, Ok(Some(_))) {
-                return serde_json::json!({"state": "unconfirmed", "intent_id": intent.intent_id});
-            }
-            return serde_json::json!({"state": "in_review", "intent_id": intent.intent_id, "sentence": IN_REVIEW_SENTENCE});
+            return review_mark_answer(held, &intent.intent_id);
         }
         // Sent now: the arrival clock starts here, not at the intent.
         let sent = record_sent(state, intent, crate::reads::hypercore::now()).await;
@@ -2402,7 +2405,10 @@ impl super::Service {
         let steps = self
             .perp_stop_pass_for(machine, Some(&intent.intent_id), CONFIRM_WAIT)
             .await;
-        step_json(steps.last().map(|(_, s)| s), &intent.intent_id)
+        match steps.last() {
+            Some((i, s)) => placed_answer(i, s),
+            None => step_json(None, &intent.intent_id),
+        }
     }
 
     /// Every Safe's waiting intents, once each, within `budget`.
@@ -2648,6 +2654,71 @@ pub(crate) fn placed_after_fill_line(coin: &str, crossed: bool) -> String {
 }
 
 /// A pass result for an answer: a state code, the order id when placed, the reason otherwise.
+/// The size Orbit sent for this intent's stop of `generation`, from its own send record.
+pub(crate) fn placed_size(intent: &Intent, generation: u32) -> Option<String> {
+    intent
+        .sends
+        .as_ref()?
+        .iter()
+        .rev()
+        .find(|s| s.generation == generation)
+        .map(|s| s.size.clone())
+}
+
+/// The stop-loss part of an answer: [`step_json`], and for a placed stop the size Orbit sent for
+/// it (`size`, as sent to the venue: Orbit says what it sent, never compared to the position).
+pub(crate) fn placed_answer(intent: &Intent, step: &Step) -> Value {
+    let mut v = step_json(Some(step), &intent.intent_id);
+    if let Step::Placed { generation, .. } = step
+        && let Some(size) = placed_size(intent, *generation)
+    {
+        v["size"] = Value::String(size);
+    }
+    v
+}
+
+/// The step an answer reports when `settle` could not save it. A wait sent nothing: it stays a
+/// wait, on the record. Anything else may have something of Orbit's on the book: unconfirmed.
+/// This rests on no `Waiting` return following an accepted send (after submit, only "busy", an
+/// HTTP 429, and "rejected", an explicit refusal, wait; `hl_exchange::outcome_of`). If that
+/// ever changes, this must change with it.
+pub(crate) fn unsettled(step: Step) -> Step {
+    match step {
+        Step::Waiting(_) => Step::Waiting("record_unwritable"),
+        _ => Step::Unconfirmed,
+    }
+}
+
+/// Execute's answer once it tried to mark the intent in review. Nothing was sent in any case.
+/// - Marked: in review.
+/// - The record couldn't be written: a wait on the record (N9).
+/// - The intent already ended (another writer closed it, or it ended stale or refused): not
+///   placed, so the agent never expects a stop after the review approves the order. The reason
+///   is the one the intent recorded when it is still there; a closed intent's file is gone, so
+///   its reason is the intent's end state, `stale`.
+pub(crate) fn review_mark_answer(held: Result<Option<Intent>, ()>, intent_id: &str) -> Value {
+    use serde_json::json;
+    match held {
+        Ok(Some(i)) if i.state == "in_review" => {
+            json!({"state": "in_review", "intent_id": intent_id, "sentence": IN_REVIEW_SENTENCE})
+        }
+        Err(()) => step_json(Some(&Step::Waiting("record_unwritable")), intent_id),
+        // Unreachable today (no entry was sent), but the text never denies a stop on the book.
+        Ok(Some(i)) if i.state == "guarding" => {
+            let mut v = json!({"state": "placed", "intent_id": intent_id});
+            if let Some(size) = placed_size(&i, i.generation) {
+                v["size"] = Value::String(size);
+            }
+            v
+        }
+        Ok(Some(i)) => {
+            let reason = i.reason.clone().unwrap_or(i.state);
+            json!({"state": "not_placed", "reason": reason})
+        }
+        Ok(None) => json!({"state": "not_placed", "reason": "stale"}),
+    }
+}
+
 pub(crate) fn step_json(step: Option<&Step>, intent_id: &str) -> Value {
     use serde_json::json;
     match step {

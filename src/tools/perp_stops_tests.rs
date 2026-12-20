@@ -3167,3 +3167,89 @@ fn an_open_intents_slot_is_held() {
     crate::tools::perp_stops::close_intent(state, &i);
     assert!(crate::tools::perp_stops::held_entry_slots(state, safe()).is_empty());
 }
+
+/// Packages L1c: a placed stop's answer carries the size Orbit sent (`size`), as sent to the venue;
+/// when the position read lags, that is the lagging size, said as sent and never compared.
+#[tokio::test]
+async fn a_placed_stops_answer_says_the_size_orbit_sent() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    let i = recording(&p);
+    save_intent(state, &i).unwrap();
+    let step = pass_as_the_service_runs_it(state, &venue, &p, &i.intent_id).await;
+    let now = intent_now(state, safe(), &i.intent_id).unwrap();
+    let answer = crate::tools::perp_stops::placed_answer(&now, &step);
+    assert_eq!(answer["state"], "placed");
+    let sent = &venue.submitted()[0]["action"]["orders"][0]["s"];
+    assert_eq!(&answer["size"], sent, "the size sent to the venue");
+    // Not placed: no size.
+    let waiting = crate::tools::perp_stops::placed_answer(&now, &Step::Waiting("entry_open"));
+    assert!(waiting.get("size").is_none());
+}
+
+/// N9: when the record can't be saved, a step that sent nothing answers as a wait on the record,
+/// never "unconfirmed"; a placed or unknown send stays "unconfirmed" (something may be out).
+#[test]
+fn an_unsaved_wait_never_reads_as_a_send() {
+    use crate::tools::perp_stops::unsettled;
+    for why in [
+        "record_unwritable",
+        "busy",
+        "rejected",
+        "entry_open",
+        STOP_ID_IN_USE,
+    ] {
+        let v = step_json(Some(&unsettled(Step::Waiting(why))), "id-1");
+        assert_eq!(v["state"], "after_fill", "{why}");
+        assert_eq!(v["reason"], "record_unwritable", "{why}");
+    }
+    let placed = Step::Placed {
+        oid: 7,
+        crossed: false,
+        generation: 0,
+    };
+    for s in [placed, Step::Unconfirmed] {
+        assert_eq!(
+            step_json(Some(&unsettled(s)), "id-1")["state"],
+            "unconfirmed"
+        );
+    }
+}
+
+/// N9 case 5: execute's in-review mark. Nothing was sent in any case; an intent that already
+/// ended answers not placed, so no stop is expected after the review approves the order.
+#[test]
+fn a_review_mark_on_an_ended_intent_never_promises_a_stop() {
+    use crate::tools::perp_stops::review_mark_answer;
+    let p = preview_of(price("38"), NOW - 1_000);
+    let mut i = intent_for(&p);
+    i.state = "in_review".into();
+    assert_eq!(
+        review_mark_answer(Ok(Some(i.clone())), "id-1")["state"],
+        "in_review"
+    );
+    let v = review_mark_answer(Err(()), "id-1");
+    assert_eq!(
+        (v["state"].as_str(), v["reason"].as_str()),
+        (Some("after_fill"), Some("record_unwritable"))
+    );
+    let gone = review_mark_answer(Ok(None), "id-1");
+    assert_eq!(
+        (gone["state"].as_str(), gone["reason"].as_str()),
+        (Some("not_placed"), Some("stale"))
+    );
+    i.state = "guarding".into();
+    assert_eq!(
+        review_mark_answer(Ok(Some(i.clone())), "id-1")["state"],
+        "placed"
+    );
+    i.state = "refused".into();
+    i.reason = Some("market_not_covered".into());
+    let ended = review_mark_answer(Ok(Some(i)), "id-1");
+    assert_eq!(
+        (ended["state"].as_str(), ended["reason"].as_str()),
+        (Some("not_placed"), Some("market_not_covered"))
+    );
+}

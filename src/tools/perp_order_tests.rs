@@ -761,3 +761,35 @@ async fn only_the_pinned_reviewed_package_earns_the_funding_words() {
         e(reviewed_perps_action(&call, [&other], &pinned, &lib)).contains("(its name isn't shown)")
     );
 }
+
+/// L5c: a market read that failed (an error body, or an empty list) is never read as "not
+/// covered"; a list that reads is.
+#[test]
+fn a_failed_market_read_is_never_a_market_not_covered() {
+    use crate::tools::perp_order::market_list_readable;
+    assert!(!market_list_readable(&json!({"error": "rate limited"})));
+    assert!(!market_list_readable(&json!(null)));
+    assert!(!market_list_readable(&json!([{"universe": []}, []])));
+    assert!(!market_list_readable(
+        &json!([{"universe": [{"name": "BTC"}]}])
+    ));
+    assert!(market_list_readable(
+        &json!([{"universe": [{"name": "BTC", "szDecimals": 5}]}, [{"markPx": "60000"}]])
+    ));
+}
+
+/// L5d: listed but its price missing: the price sentence (Product's wording), state busy.
+#[test]
+fn a_listed_market_without_a_price_says_the_price() {
+    let body = json!([{"universe": [{"name": "BTC", "szDecimals": 5}]}, [{"markPx": null, "midPx": null, "oraclePx": null}]]);
+    assert_eq!(
+        crate::tools::protective_orders::parse_market(&body, "BTC").err(),
+        Some("mark_unavailable")
+    );
+    let r = crate::tools::perp_order::price_unreadable("BTC");
+    assert_eq!(r.state, "busy");
+    assert_eq!(
+        r.sentence,
+        "Orbit couldn't read BTC's price on Hyperliquid just now. Try again in a minute; nothing was prepared."
+    );
+}
