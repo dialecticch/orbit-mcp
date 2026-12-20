@@ -229,6 +229,23 @@ export function GuardianPlanView({plan,busy,pending,onEnable,onCheck,onResend,on
  * saved marker or an unreadable store counts as pending, and the marker is
  * cleared only when the backend has reconciled that exact revision.
  */
+/** The automatic protection start this browser already sent for a wallet, from any tab or mount: localStorage
+ *  `orbit:protection-auto:<safe>:<chainId>:<address>` = {revision, at}. Written only once Orbit accepted the start, removed
+ *  when the start answers an error or protection reads healthy, and it counts for FINISHING_LONG_MS. Another tab or a new
+ *  mount waits on it instead of starting again (19 Dec: two reloaded tabs sent 4 starts, one tab 2). The owner's own
+ *  buttons never read it. */
+const autoStartKey=(key:string)=>`orbit:protection-auto:${key}`;
+export function readAutoStart(key:string):{revision:string;at:number}|null{
+ try{
+  if(!key||typeof localStorage==='undefined')return null;
+  const r=JSON.parse(localStorage.getItem(autoStartKey(key))??'null') as {revision?:unknown;at?:unknown}|null;
+  if(!r||typeof r.revision!=='string'||typeof r.at!=='number')return null;
+  if(Date.now()-r.at>=FINISHING_LONG_MS){localStorage.removeItem(autoStartKey(key));return null;}
+  return {revision:r.revision,at:r.at};
+ }catch{return null;}
+}
+function writeAutoStart(key:string,revision:string){try{if(key&&typeof localStorage!=='undefined')localStorage.setItem(autoStartKey(key),JSON.stringify({revision,at:Date.now()}));}catch{/* this mount's own guard still holds */}}
+export function clearAutoStart(key:string){try{if(key&&typeof localStorage!=='undefined')localStorage.removeItem(autoStartKey(key));}catch{/* it expires */}}
 export function useGuardianEnable({context,protection,onSent}:{context:SetupContext;protection?:SetupProtectionTransport;onSent:()=>void}) {
  const scope=context.destination,key=scope?`${scope.safe}:${scope.chainId}:${scope.address}`:'';
  const [busy,setBusy]=useState(false),[pending,setPending]=useState(false),[error,setError]=useState<string|null>(null),[refusal,setRefusal]=useState<ProtectionRefusal|null>(null),[attemptedHere,setAttemptedHere]=useState(false),[updated,setUpdated]=useState(false);
@@ -246,7 +263,7 @@ export function useGuardianEnable({context,protection,onSent}:{context:SetupCont
  /** `resend`: the owner's Check again on a transfer that is on its way. Orbit sends it again at today's fee for the same
   *  revision (it never sends a second transfer), so the pending guard lets exactly that through. */
  const enable=async(plan:GuardianFundingPlan|null,setPlan:(plan:GuardianFundingPlan|null)=>void,byOwner=false,resend=false)=>{
-  if(!scope||!plan||!protection||!plan.available||(pending&&!resend))return;const ticket=operation.begin();if(!ticket)return;setBusy(true);setError(null);setRefusal(null);setUpdated(false);
+  if(!scope||!plan||!protection||!plan.available||(pending&&!resend))return;const ticket=operation.begin();if(!ticket)return;let sent=false;setBusy(true);setError(null);setRefusal(null);setUpdated(false);
   try{
    const fresh=await boundedPlan(protection.plan(context));if(!operation.valid(ticket))return;
    if(!guardianPlanMatches(fresh,scope)){setPlan(null);throw new Error('The current funding plan is invalid or belongs to another wallet.');}
@@ -263,8 +280,13 @@ export function useGuardianEnable({context,protection,onSent}:{context:SetupCont
    sessionStorage.setItem(pendingKey,JSON.stringify({revision:fresh.revision}));setPending(true);
    // Only the owner's own click is an attempt the page reports as failed; the automatic request isn't.
    if(byOwner)setAttemptedHere(true);
-   await enableWithin(protection.enable(context,fresh));if(!operation.valid(ticket))return;onSent();
+   sent=true;await enableWithin(protection.enable(context,fresh));
+   // Orbit accepted the automatic start: every tab and mount of this browser waits on it.
+   if(!byOwner)writeAutoStart(key,fresh.revision);
+   if(!operation.valid(ticket))return;onSent();
   }catch(e){
+   // A start that answered an error never makes another tab wait.
+   if(!byOwner&&sent)clearAutoStart(key);
    if(!operation.valid(ticket))return;
    // A typed refusal happened before anything was sent: no pending marker, Orbit's words (or a plain line).
    const said=scope?refusalOf(e,scope.chain):null;
@@ -510,6 +532,8 @@ function useProtectionAuto({plan,key,protectionStatus,pending,busy,loading,error
  const autoSent=useRef<string|null>(null);
  // One request per wallet and network: a second network added in the same page session starts afresh and turns on by itself.
  const autoKey=useRef(key);
+ // Protection on: the next stop starts afresh.
+ useEffect(()=>{if(protectionStatus==='healthy')clearAutoStart(key);},[key,protectionStatus]);
  if(autoKey.current!==key){autoKey.current=key;autoSent.current=null;}
  const sentByUs=!!plan&&autoSent.current!==null;
  const priorRequest=!!plan&&(plan.lastEnable==='pending'||plan.lastEnable==='unknown'||plan.lastEnable==='refused');
@@ -524,13 +548,16 @@ function useProtectionAuto({plan,key,protectionStatus,pending,busy,loading,error
  // and shows it turning on. Fees that moved past that approval bring the explicit step back.
  const bySetup=!!plan&&plan.already_approved_by==='setup_approval'&&plan.outside_setup_approval!==true&&protectionStatus!=='unsupported_host';
  useEffect(()=>{
-  if(!plan||!autoEligible||pending||busy||loading||autoSent.current===plan.revision)return;
+  // A start this browser already sent (another tab, or an earlier mount of this page) counts as this page's own.
+  const elsewhere=readAutoStart(key);
+  if(!plan||!autoEligible||pending||busy||loading||autoSent.current===plan.revision||elsewhere?.revision===plan.revision)return;
+  const sentBefore=autoSent.current!==null||elsewhere!==null;
   // Once protection was turned on, a watchdog that hasn't reported yet is waited for, never turned on again: the plan
   // revision moves on every read while it waits, and each new revision would otherwise send another request.
   // Only a watchdog that stopped after an earlier enable (a reboot, a crash; needs_watchdog) is started again: one
   // request from this page, then the same wait. Any other state after a confirmed enable sends nothing by itself.
-  if(protectionStatus==='watchdog_unverified'&&(plan.lastEnable==='confirmed'||autoSent.current!==null))return;
-  if(plan.lastEnable==='confirmed'&&(autoSent.current!==null||protectionStatus!=='needs_watchdog'))return;
+  if(protectionStatus==='watchdog_unverified'&&(plan.lastEnable==='confirmed'||sentBefore))return;
+  if(plan.lastEnable==='confirmed'&&(sentBefore||protectionStatus!=='needs_watchdog'))return;
   autoSent.current=plan.revision;void enable();
  },[key,plan?.revision,plan?.lastEnable,autoEligible,pending,busy,loading,protectionStatus]); // eslint-disable-line react-hooks/exhaustive-deps
  // The approved spending plan pays the guardian. The page runs the plan, then

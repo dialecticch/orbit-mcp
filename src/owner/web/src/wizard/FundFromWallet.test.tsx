@@ -18,6 +18,7 @@ let box: Map<string, string>;
 beforeEach(() => {
   w.connected = true; w.chainId = 8453; w.connector = "injected"; w.send = vi.fn(async () => HASH); w.switch = vi.fn(async ({ chainId }: { chainId: number }) => ({ id: chainId })); w.open = vi.fn();
   box = new Map(); vi.stubGlobal("sessionStorage", { getItem: (k: string) => box.get(k) ?? null, setItem: (k: string, v: string) => void box.set(k, v), removeItem: (k: string) => void box.delete(k) });
+  vi.stubGlobal("localStorage", { getItem: (k: string) => box.get(k) ?? null, setItem: (k: string, v: string) => void box.set(k, v), removeItem: (k: string) => void box.delete(k) });
 });
 afterEach(async () => { await act(async () => view?.unmount()); view = undefined; vi.unstubAllGlobals(); });
 const text = () => JSON.stringify(view!.toJSON());
