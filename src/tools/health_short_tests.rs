@@ -19,7 +19,11 @@ fn answer(machine: Value, heartbeats: Value, compose: Value) -> Ordered {
 fn fine_machine() -> Value {
     json!({"name": "base", "root_matches": true, "onchain_root": "0x01", "library_root": "0x01",
         "root_state_note": "matches", "gas_status": {"ready": true, "status": "healthy",
-        "operator": {"balance": "1"}, "guardian": {"balance": "1"}}})
+        "operator": fine_role(), "guardian": fine_role(),
+        "active_top_up_permission": {"status": "permission_available"}}})
+}
+fn fine_role() -> Value {
+    json!({"balance": "1", "sufficient": true, "low": false, "reserve_advisory": null, "error": null})
 }
 fn fine_compose() -> Value {
     json!({"in_process_transpiler": true, "assets_present": true, "detail": "ready"})
@@ -63,6 +67,42 @@ fn gas_that_isnt_ready_is_never_cut() {
     let mut a = answer(m.clone(), json!([]), fine_compose());
     shorten(&mut a);
     assert_eq!(get(&a, "machines")[0]["gas_status"], m["gas_status"]);
+}
+
+/// Ready only means the guardian can pay for one pause: a role below its reserve, low, short or
+/// unreadable, or a top-up permission that couldn't be read, keeps the whole gas status.
+#[test]
+fn a_ready_wallet_that_should_top_up_soon_keeps_its_gas() {
+    let cases: Vec<(&str, fn(&mut Value))> = vec![
+        ("guardian below reserve", |g| {
+            g["guardian"]["reserve_advisory"] = json!("below its full reserve")
+        }),
+        ("operator low", |g| g["operator"]["low"] = json!(true)),
+        ("operator short", |g| {
+            g["operator"]["sufficient"] = json!(false)
+        }),
+        ("role error", |g| {
+            g["guardian"]["error"] = json!("read failed")
+        }),
+        ("gas error", |g| {
+            g["error"] = json!("RPC provider unavailable")
+        }),
+        ("permission unknown", |g| {
+            g["active_top_up_permission"]["status"] = json!("unknown")
+        }),
+    ];
+    for (case, change) in cases {
+        let mut m = fine_machine();
+        change(&mut m["gas_status"]);
+        let mut a = answer(m.clone(), json!([]), fine_compose());
+        let cut = shorten(&mut a);
+        assert!(!cut.contains(&"machines.gas_status"), "{case}");
+        assert_eq!(
+            get(&a, "machines")[0]["gas_status"],
+            m["gas_status"],
+            "{case}"
+        );
+    }
 }
 
 #[test]

@@ -68,7 +68,7 @@ pub(crate) fn shorten(answer: &mut Ordered) -> Vec<&'static str> {
                 };
                 for m in machines {
                     // Gas: a ready wallet keeps its verdict; the balances behind it are cut.
-                    if m["gas_status"]["ready"] == Value::Bool(true)
+                    if gas_needs_nothing(&m["gas_status"])
                         && let Some(g) = m["gas_status"].as_object_mut()
                     {
                         g.retain(|k, _| k == "ready" || k == "status");
@@ -110,6 +110,24 @@ pub(crate) fn shorten(answer: &mut Ordered) -> Vec<&'static str> {
         }
     }
     cut
+}
+
+/// A wallet's gas says nothing beyond "ready": ready, no error, each role sufficient, not low, with
+/// no reserve advisory and no error, and its top-up permission read. "Ready" alone only means the
+/// guardian can pay for one pause; a role below its reserve is the "top up soon" signal and is
+/// never cut (Security, PR 363 F1).
+fn gas_needs_nothing(g: &Value) -> bool {
+    let role_fine = |r: &Value| {
+        r["sufficient"] == Value::Bool(true)
+            && r["low"] != Value::Bool(true)
+            && r["reserve_advisory"].is_null()
+            && r["error"].is_null()
+    };
+    g["ready"] == Value::Bool(true)
+        && g["error"].is_null()
+        && role_fine(&g["operator"])
+        && role_fine(&g["guardian"])
+        && g["active_top_up_permission"]["status"] != "unknown"
 }
 
 fn push_once(cut: &mut Vec<&'static str>, what: &'static str) {
