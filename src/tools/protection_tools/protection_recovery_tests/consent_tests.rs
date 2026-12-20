@@ -926,7 +926,8 @@ fn a_plan_held_by_the_hourly_limit_says_when_and_the_true_status() {
 #[test]
 fn a_limit_below_the_need_names_no_time_and_no_way_round_it() {
     let mut v = serde_json::json!({"route": "safe_permission", "available": true,
-        "already_approved_by": "setup_permission", "plain": {}, "next": "call enable now"});
+        "already_approved_by": "setup_permission", "plain": {}, "next": "call enable now",
+        "conversion": {"input_asset": "ETH"}});
     hold_for_hourly_limit(&mut v, i64::MAX, 1, 2, false);
     assert_eq!(v["already_approved_by"], serde_json::Value::Null);
     assert!(v.get("safe_top_up_possible_at").is_none());
@@ -940,4 +941,20 @@ fn a_limit_below_the_need_names_no_time_and_no_way_round_it() {
         "The Safe top-up needs 2 actions in one hour, more than the agent's hourly limit allows. Show the owner the plan's plain figures. It can go through when the wallet holds wrapped ETH, so no conversion is needed, or when the hourly limit allows 2 actions."
     );
     assert!(!next.contains("page") && !next.contains("raise"), "{next}");
+}
+
+/// Product's wording pass (0.1.19): without a conversion in the plan, neither line names one.
+#[test]
+fn a_limit_below_the_need_without_a_conversion_names_none() {
+    let mut v = serde_json::json!({"route": "safe_permission", "available": true,
+        "already_approved_by": "setup_permission", "plain": {}, "next": "call enable now"});
+    hold_for_hourly_limit(&mut v, i64::MAX, 1, 2, false);
+    assert_eq!(
+        v["plain"]["hourly_limit"],
+        "Your agent's limit of 1 action an hour is too low for this top-up, which needs 2. Protection is off."
+    );
+    assert_eq!(
+        v["next"],
+        "The Safe top-up needs 2 actions in one hour, more than the agent's hourly limit allows. Show the owner the plan's plain figures. It can go through when the hourly limit allows 2 actions."
+    );
 }

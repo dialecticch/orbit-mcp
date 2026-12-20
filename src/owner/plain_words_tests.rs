@@ -250,7 +250,7 @@ fn a_limit_refusal_names_its_rules_row() {
     }
     assert_eq!(
         place_words(rule_place("caps.per_tx").unwrap()),
-        "Rules on the owner page, Most it can put in one action"
+        "Rules on your Orbit page, Most it can put in one action"
     );
 }
 

@@ -144,7 +144,7 @@ pub fn rule_place(rule: &str) -> Option<RulePlace> {
 
 /// The place in words, on its own enough when no page can be opened.
 pub fn place_words(p: RulePlace) -> String {
-    format!("Rules on the owner page, {}", p.label)
+    format!("Rules on your Orbit page, {}", p.label)
 }
 
 /// "Stopped by your limits: …" for a refused action.

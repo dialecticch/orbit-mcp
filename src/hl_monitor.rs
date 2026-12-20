@@ -926,7 +926,7 @@ pub mod words {
     pub const ALERT_DETAIL: &str = "Orbit has stopped using its Hyperliquid key for this wallet. If you placed them, confirm it and Orbit uses its key again. If you didn't, ask your agent to remove Orbit's key from your Hyperliquid account.";
     /// C1: the alert's detail when someone stopped the key on purpose (it stays stopped after
     /// "I placed these"), so the owner reads it before they sign.
-    pub const ALERT_DETAIL_KEY_STAYS_STOPPED: &str = "Orbit has stopped using its Hyperliquid key for this wallet. If you placed them, confirm it. Orbit's key stays stopped because you stopped it. If you didn't, ask your agent to remove Orbit's key from your Hyperliquid account.";
+    pub const ALERT_DETAIL_KEY_STAYS_STOPPED: &str = "Orbit has stopped using its Hyperliquid key for this wallet. If you placed them, confirm it; Orbit's key stays stopped, because it was already stopped before this alert. If you didn't, ask your agent to remove Orbit's key from your Hyperliquid account.";
 
     /// The alert's detail for this record: [`ALERT_DETAIL_KEY_STAYS_STOPPED`] when the stop is on
     /// and isn't the alert's own, else [`ALERT_DETAIL`].

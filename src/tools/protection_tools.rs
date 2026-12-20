@@ -2713,11 +2713,23 @@ fn hold_for_hourly_limit(v: &mut Value, at: i64, limit: u64, need: u64, watching
     // A press on the owner's page goes through the same policy gate, so it isn't named as a way out.
     if at == i64::MAX {
         let actions = if limit == 1 { "action" } else { "actions" };
+        // The conversion is named only when the plan has one.
+        let conversion = v["conversion"]["input_asset"].is_string();
+        let parts = if conversion {
+            " (a conversion and the top-up)"
+        } else {
+            ""
+        };
         v["plain"]["hourly_limit"] = json!(format!(
-            "Your agent's limit of {limit} {actions} an hour is too low for this top-up, which needs {need} (a conversion and the top-up). {status}"
+            "Your agent's limit of {limit} {actions} an hour is too low for this top-up, which needs {need}{parts}. {status}"
         ));
+        let unwrapped = if conversion {
+            "when the wallet holds wrapped ETH, so no conversion is needed, or "
+        } else {
+            ""
+        };
         v["next"] = json!(format!(
-            "The Safe top-up needs {need} actions in one hour, more than the agent's hourly limit allows. Show the owner the plan's plain figures. It can go through when the wallet holds wrapped ETH, so no conversion is needed, or when the hourly limit allows {need} actions."
+            "The Safe top-up needs {need} actions in one hour, more than the agent's hourly limit allows. Show the owner the plan's plain figures. It can go through {unwrapped}when the hourly limit allows {need} actions."
         ));
         return;
     }

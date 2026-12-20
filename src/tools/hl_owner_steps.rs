@@ -226,7 +226,7 @@ pub(crate) fn self_trading_sentence(machine: &str) -> String {
 pub(crate) mod done {
     pub(crate) const RESUMED: &str = "Done. Orbit uses its Hyperliquid key for this wallet again.";
     /// C1: "I placed these" after someone stopped the key on purpose.
-    pub(crate) const NOTED_KEY_STAYS_STOPPED: &str = "Done. The orders are noted as yours. Orbit's key stays stopped because you stopped it; let Orbit use it again in Settings, under Who signs leverage and margin.";
+    pub(crate) const NOTED_KEY_STAYS_STOPPED: &str = "Done. The orders are noted as yours. Orbit's key stays stopped, because it was already stopped before this alert; let Orbit use it again in Settings, under Who signs leverage and margin.";
     pub(crate) const NOTHING_STOPPED: &str =
         "Orbit already uses its Hyperliquid key for this wallet. Nothing was changed.";
     pub(crate) const NOTICE_SEEN: &str = "Got it.";
@@ -458,6 +458,18 @@ mod tests {
         crate::hl_monitor::note_deliberate_stop(d.path(), safe).unwrap();
         let facts = ResumeFacts::read(d.path(), safe);
         assert!(facts.key_stays_stopped);
+        // Product's wording pass (0.1.19): Orbit can't know the person made that stop, so neither
+        // line says "you stopped it".
+        for text in [
+            crate::hl_monitor::words::ALERT_DETAIL_KEY_STAYS_STOPPED,
+            done::NOTED_KEY_STAYS_STOPPED,
+        ] {
+            assert!(!text.contains("you stopped it"), "{text}");
+            assert!(
+                text.contains("because it was already stopped before this alert"),
+                "{text}"
+            );
+        }
         // The alert says so before the owner signs.
         let w = crate::hl_monitor::load_watch(d.path(), safe).unwrap();
         assert_eq!(

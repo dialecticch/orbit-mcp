@@ -2180,12 +2180,15 @@ fn a_blocked_stop_names_the_order_in_its_way() {
         "{s}"
     );
     assert!(s.ends_with(
-        "This position has no stop-loss from Orbit until that order is gone. Check your open orders on Hyperliquid."
+        "Orbit doesn't place its stop while that order is open, so this position has no stop-loss from Orbit until it is gone. Check your open orders on Hyperliquid."
     ));
     f.price = None;
     i.blocked_by = Some(f);
     let s = crate::tools::perp_stops::stop_id_in_use_sentence(dir.path(), &i);
-    assert!(s.contains("for your perp position. This position"), "{s}");
+    assert!(
+        s.contains("for your perp position. Orbit doesn't place"),
+        "{s}"
+    );
     assert!(!s.contains('?'), "{s}");
     i.blocked_by = None;
     assert_eq!(

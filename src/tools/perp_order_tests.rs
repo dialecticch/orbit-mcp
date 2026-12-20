@@ -805,7 +805,7 @@ fn a_market_refusal_names_the_perp_markets_row() {
     assert_eq!(v["sent"], false);
     assert_eq!(v["rule_key"], "perp-markets");
     assert_eq!(v["rule_label"], "Perp markets");
-    assert_eq!(v["change_in"], "Rules on the owner page, Perp markets");
+    assert_eq!(v["change_in"], "Rules on your Orbit page, Perp markets");
     assert!(
         v["next"]
             .as_str()

@@ -7179,7 +7179,7 @@ mod network_paused_data_tests {
             assert_eq!(data["rule_label"], label);
             assert_eq!(
                 data["change_in"],
-                format!("Rules on the owner page, {label}")
+                format!("Rules on your Orbit page, {label}")
             );
             let next = data["next"].as_str().unwrap();
             assert!(
@@ -7221,7 +7221,7 @@ mod network_paused_data_tests {
         assert_eq!(no["opened"], false);
         let words = no["tell_the_user"].as_str().unwrap();
         assert!(
-            words.contains("Rules on the owner page, Most it can put in one action"),
+            words.contains("Rules on your Orbit page, Most it can put in one action"),
             "{words}"
         );
         assert!(
@@ -8814,14 +8814,14 @@ pub(crate) fn rule_page_open_answer(
         Ok(()) => serde_json::json!({
             "opened": true,
             "rule_key": p.key,
-            "tell_the_user": format!("I've opened your owner page on the computer where Orbit runs, at Rules, {}. Nothing changes until you change it there and sign.", p.label),
+            "tell_the_user": format!("I've opened your Orbit page on the computer where Orbit runs, at Rules, {}. Nothing changes until you change it there and sign.", p.label),
             "next": "Relay tell_the_user. The limit changes only when the owner changes it on the page and signs.",
         }),
         Err(why) => serde_json::json!({
             "opened": false,
             "why": why,
             "rule_key": p.key,
-            "tell_the_user": format!("I can't open your owner page from here. The limit is in {place}; nothing changes until you change it there and sign."),
+            "tell_the_user": format!("I can't open your Orbit page from here. The limit is in {place}; nothing changes until you change it there and sign."),
             "next": "Relay tell_the_user. Never ask the user to copy a link or run a command.",
         }),
     }

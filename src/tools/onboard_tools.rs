@@ -999,8 +999,7 @@ fn module_landed(store: &crate::onboard::quick_setup::Store, chain: &str) -> boo
 /// Protection stopped and is the one step left: start it again.
 pub(crate) const PROTECTION_RESTART_NEXT: &str = "Protection stopped and isn't watching this wallet. \
      Call prepare_watchdog with the arguments in protection_restart to start it again. When it \
-     answers with status healthy, tell the user protection is back on. Nothing else needs doing \
-     now.";
+     answers with status healthy, tell the user protection is back on.";
 
 /// `next` names prepare_watchdog when a stopped watchdog (`protection_restart`) is the real step:
 /// the one step left on the rail, or while the owner wallets read is only a wait.
@@ -1028,6 +1027,8 @@ mod protection_restart_next_tests {
         // The user hears "wallet", and "back on" only after prepare_watchdog's own "healthy".
         assert!(!PROTECTION_RESTART_NEXT.contains("Safe"));
         assert!(PROTECTION_RESTART_NEXT.contains("status healthy"));
+        // Product's wording pass (0.1.19): no "Nothing else needs doing now".
+        assert!(!PROTECTION_RESTART_NEXT.contains("Nothing else"));
         // Only protection left on the rail: never the setup page.
         let mut b = serde_json::json!({"next": "Call open_owner_wizard: ...", "protection_restart": restart});
         protection_restart_next(&mut b, true);
@@ -6780,7 +6781,7 @@ pub(crate) fn guardian_needs_gas_answer(
         let amount = p["plain"]["amount"].as_str().unwrap_or("the top-up");
         return serde_json::json!({
             "status": "needs_gas",
-            "owner_words": format!("Your protection wallet on {network} is out of network fees. {status} Your setup already approved this top-up of {amount} from your wallet; it is sent as soon as your agent or your Orbit page asks for it."),
+            "owner_words": format!("Your protection wallet on {network} needs network fees. {status} Your setup already approved this top-up of {amount} from your wallet, so your agent or your Orbit page can send it without asking you again."),
             "protection_plan": plan,
             "gas_health": health,
             "next": NEEDS_GAS_PREAPPROVED_NEXT,
@@ -7518,7 +7519,7 @@ mod needs_gas_preapproved_tests {
             assert_eq!(
                 words,
                 format!(
-                    "Your protection wallet on Base is out of network fees. {status} Your setup already approved this top-up of 0.00025 ETH from your wallet; it is sent as soon as your agent or your Orbit page asks for it."
+                    "Your protection wallet on Base needs network fees. {status} Your setup already approved this top-up of 0.00025 ETH from your wallet, so your agent or your Orbit page can send it without asking you again."
                 )
             );
             assert!(!words.contains("Approve"), "{words}");

@@ -1298,7 +1298,7 @@ pub(crate) fn not_placed_sentence(coin: &str, reason: &str) -> String {
             "Orbit didn't place the stop-loss for your {coin} order, because the position had turned the other way when Orbit came to place it."
         ),
         "profit_side" => format!(
-            "Orbit didn't place the stop-loss for your {coin} order, because after the fill the stop price was on the profit side of your average entry price; a stop-loss has to sit on the loss side."
+            "Orbit didn't place the stop-loss for your {coin} order, because after the fill the stop price was on the profit side of your average entry price, and Orbit places a stop-loss only on the loss side."
         ),
         "no_usable_price" => format!(
             "Orbit didn't place the stop-loss for your {coin} order, because it couldn't work out a price Hyperliquid accepts."
@@ -1798,7 +1798,7 @@ pub(crate) fn stop_id_in_use_sentence(state: &Path, intent: &Intent) -> String {
         .map(|l| format!(": {l}"))
         .unwrap_or_default();
     format!(
-        "Another order on your Hyperliquid account is in the way of the stop-loss for your {coin} position{order}. This position has no stop-loss from Orbit until that order is gone. Check your open orders on Hyperliquid."
+        "Another order on your Hyperliquid account is in the way of the stop-loss for your {coin} position{order}. Orbit doesn't place its stop while that order is open, so this position has no stop-loss from Orbit until it is gone. Check your open orders on Hyperliquid."
     )
 }
 
