@@ -216,6 +216,21 @@ pub const BILLING_URL_REFUSED: &str = "[packages] billing_url must be a secure w
      localhost), with no user name or password in it. Correct it, remove the line to use the \
      default, or set it to \"\" to turn billing off.";
 
+/// A test build's (acceptance-fixtures) refusal of a billing address that isn't this computer.
+pub const FIXTURES_BILLING_REFUSED: &str = "[packages] billing_url: this is a test build \
+     (acceptance-fixtures); it only uses a billing service on this computer (127.0.0.1 or \
+     localhost). Set billing_url to the local stub, or to \"\" to turn billing off.";
+/// A test build's (acceptance-fixtures) refusal of Dialectic's real feed as its catalog.
+pub const FIXTURES_CATALOG_REFUSED: &str = "[packages] catalog_url: this is a test build \
+     (acceptance-fixtures); it never reads Dialectic's real feed as its catalog. Set catalog_url \
+     to the local fixture curator.";
+
+/// In a test build (acceptance-fixtures): a billing address on this computer only.
+pub fn fixtures_billing_ok(url: &str) -> bool {
+    crate::key_scope::request_origin(url)
+        .is_some_and(|(_, host, _)| crate::key_scope::is_loopback_host(&host))
+}
+
 /// Whether a billing address may be used: https, or http to a loopback address, without userinfo.
 pub fn billing_url_ok(url: &str) -> bool {
     crate::key_scope::request_origin(url).is_some_and(|(scheme, host, _)| {
@@ -230,6 +245,10 @@ impl PackagesSection {
         match self.billing_url.as_deref().map(str::trim) {
             Some("") => None,
             Some(configured) => Some(configured),
+            // A test build (acceptance-fixtures) never falls back to Dialectic's real billing.
+            #[cfg(feature = "acceptance-fixtures")]
+            None => None,
+            #[cfg(not(feature = "acceptance-fixtures"))]
             None => self
                 .catalog_url
                 .as_deref()
@@ -783,6 +802,26 @@ impl Settings {
             .is_some_and(|u| !billing_url_ok(u))
         {
             return Err(Error::Config(BILLING_URL_REFUSED.into()));
+        }
+        // A test build (acceptance-fixtures) carries test-only trust and fixture keys: it never
+        // talks to a real money service or reads Dialectic's real feed as its catalog.
+        #[cfg(feature = "acceptance-fixtures")]
+        {
+            if self
+                .packages
+                .billing_url()
+                .is_some_and(|u| !fixtures_billing_ok(u))
+            {
+                return Err(Error::Config(FIXTURES_BILLING_REFUSED.into()));
+            }
+            if self
+                .packages
+                .catalog_url
+                .as_deref()
+                .is_some_and(crate::packages::catalog::is_dialectic_feed_catalog)
+            {
+                return Err(Error::Config(FIXTURES_CATALOG_REFUSED.into()));
+            }
         }
 
         #[cfg(not(feature = "write"))]
@@ -2391,7 +2430,9 @@ base = "http://127.0.0.1:1"
     }
 }
 
-#[cfg(test)]
+/// Release behaviour: these load Dialectic's real catalog, which a test build refuses
+/// (see `fixtures_billing_tests`).
+#[cfg(all(test, not(feature = "acceptance-fixtures")))]
 mod billing_url_tests {
     use super::*;
 
@@ -2503,6 +2544,66 @@ rootfile = "local:/tmp/rootfile.toml"
             let e = load(DIALECTIC, Some(bad)).unwrap_err().to_string();
             assert!(e.contains("billing_url"), "env {bad}: {e}");
         }
+    }
+}
+
+/// A test build (acceptance-fixtures) never reaches Dialectic's real billing or reads its real feed
+/// as the catalog (Security, 20 Dec: a browser lane's checkout reached real billing).
+#[cfg(all(test, feature = "acceptance-fixtures"))]
+mod fixtures_billing_tests {
+    use super::*;
+
+    const BASE: &str = r#"
+[rpc_urls]
+base = "http://127.0.0.1:1"
+
+[safes.demo]
+chain = "base"
+safe = "0x0000000000000000000000000000000000000001"
+module = "0x0000000000000000000000000000000000000002"
+rootfile = "local:/tmp/rootfile.toml"
+"#;
+
+    fn load(packages: &str) -> Result<Settings> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, format!("{BASE}\n[packages]\n{packages}\n")).unwrap();
+        Settings::load_with_env(&path, true, Some(config::Map::new()))
+    }
+
+    #[test]
+    fn unset_billing_never_falls_back_to_dialectics() {
+        let s = load(r#"catalog_url = "http://127.0.0.1:8090/v1/catalog""#).unwrap();
+        assert_eq!(s.packages.billing_url(), None);
+        let raw: PackagesSection = serde_json::from_value(
+            serde_json::json!({"catalog_url": "https://feed.dialectic.com/v1/catalog"}),
+        )
+        .unwrap();
+        assert_eq!(raw.billing_url(), None);
+    }
+
+    #[test]
+    fn a_billing_address_off_this_computer_is_refused() {
+        for bad in [
+            "https://billing.dialectic.com",
+            "https://billing.staging.example",
+        ] {
+            let e = load(&format!("billing_url = \"{bad}\""))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("test build"), "{bad}: {e}");
+        }
+        for ok in ["http://127.0.0.1:8081", "http://localhost:8081", ""] {
+            assert!(load(&format!("billing_url = \"{ok}\"")).is_ok(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn dialectics_real_feed_as_catalog_is_refused() {
+        let e = load(r#"catalog_url = "https://feed.dialectic.com/v1/catalog""#)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("real feed"), "{e}");
     }
 }
 
