@@ -169,6 +169,12 @@ export class Owner {
     this.limitsSignedAt = before + 1;
   }
 
+  /** Whether the setup approval (step 2 of 2) starts by itself: the limits were signed from “Approve with your wallet”. */
+  setupStartsBySelf(): boolean { return this.stepTwoBySelf; }
+
+  /** Whether the wallet has signed anything after the limits (the setup's own signature), however fast it came. */
+  signedAfterLimits(): boolean { return this.signatures() > this.limitsSignedAt; }
+
   /**
    * The setup batch, approved from the connected wallet: the owner signs, the agent sends and pays. After the limits were
    * signed from “Approve with your wallet”, the wallet is asked by itself once the setup is prepared (step 2 of 2), so

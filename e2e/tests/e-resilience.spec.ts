@@ -80,17 +80,19 @@ const limitSignatures = (owner: Owner) => owner.wallet.calls.filter(c => c.metho
  * a poll waits, so the presses are made here.)
  */
 async function approveThroughFaults(owner: Owner, page: Page) {
-  const asked = () => owner.wallet.calls.filter(c => /^(personal_sign|eth_signTypedData_v4|eth_sendTransaction)$/.test(c.method)).length;
+  // After limits signed from “Approve with your wallet”, the setup approval (step 2 of 2) starts by itself once Orbit
+  // has prepared it: nothing is pressed for it, only the page's “Try again” when offered. Otherwise the owner presses.
+  const bySelf = owner.setupStartsBySelf();
   const approve = owner.button('Approve with your wallet');
-  await expect(approve).toBeVisible({ timeout: 600_000 });
+  const asked = () => owner.wallet.calls.filter(c => /^(personal_sign|eth_signTypedData_v4|eth_sendTransaction)$/.test(c.method)).length;
   const before = asked();
-  await approve.click();
+  const done = () => bySelf ? owner.signedAfterLimits() : asked() > before;
   const again = page.getByRole('button', { name: 'Try again', exact: true });
   const end = Date.now() + 600_000;
-  while (asked() === before) {
-    if (Date.now() > end) throw new Error('the wallet was never asked to approve the setup');
+  while (!done()) {
+    if (Date.now() > end) throw new Error(bySelf ? 'the wallet was never asked to approve the setup by itself' : 'the wallet was never asked to approve the setup');
     if (await again.first().isVisible().catch(() => false)) await again.first().click().catch(() => {});
-    else if (await approve.isVisible().catch(() => false) && await approve.isEnabled().catch(() => false)) await approve.click().catch(() => {});
+    else if (!bySelf && await approve.isVisible().catch(() => false) && await approve.isEnabled().catch(() => false)) await approve.click().catch(() => {});
     await page.waitForTimeout(3_000);
   }
 }
