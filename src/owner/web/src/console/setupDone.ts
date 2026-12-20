@@ -30,6 +30,19 @@ export function setupUnread(status:OnboardingStatus|null|undefined):boolean {
  const p=status.batch_prerequisites as (SetupFacts|null|undefined);
  return p?.first_setup_complete===null||setupRead(status)==='unread';
 }
+/** A permission update for this network is waiting for the owner or being finished by Orbit (#368). */
+function updateInFlight(status:OnboardingStatus):boolean {
+ const state=status.batch_prerequisites?.root_update?.state;
+ return state==='waiting'||state==='executed';
+}
+/** Protection counts as in place: ready, or a read that failed just now (`unknown`), on this wallet's network.
+ *  While an update is in flight the status carries no protection block; that is read like `unknown` and never
+ *  undoes a finished setup (#368). Without an update, a missing block still means protection isn't set up. */
+function protectionHolds(status:OnboardingStatus,scope:SafeScope):boolean {
+ const pr=status.protection;
+ if(!pr)return updateInFlight(status);
+ return (pr.ready===true||pr.status==='unknown')&&pr.chain===scope.chain;
+}
 /**
  * Setup is finished for this Safe: its own status, protection ready, and the recovery backup saved when one is required.
  * Protection Orbit couldn't check just now (`unknown`, e.g. the network refused a read) doesn't undo a finished setup:
@@ -37,7 +50,7 @@ export function setupUnread(status:OnboardingStatus|null|undefined):boolean {
  */
 export function completedSetupFor(status:OnboardingStatus|null,scope:SafeScope|undefined):boolean {
  const p=status?.batch_prerequisites;
- return !!scope&&status?.safe===scope.safe&&p?.machine===scope.safe&&p.chain===scope.chain&&p.safe_address.toLowerCase()===scope.address.toLowerCase()&&setupRead(status)!=='open'&&(status.protection?.ready===true||status.protection?.status==='unknown')&&status.protection.chain===scope.chain&&!(status.recovery_backup?.required&&!status.recovery_backup.saved_by_user);
+ return !!scope&&status?.safe===scope.safe&&p?.machine===scope.safe&&p.chain===scope.chain&&p.safe_address.toLowerCase()===scope.address.toLowerCase()&&setupRead(status)!=='open'&&protectionHolds(status,scope)&&!(status.recovery_backup?.required&&!status.recovery_backup.saved_by_user);
 }
 
 /** The one step still open for this Safe, or null when nothing is: the setup itself first, then protection,
@@ -49,7 +62,7 @@ export function openSetupStep(status:OnboardingStatus|null,scope:SafeScope|undef
  const read=setupRead(status);
  if(read==='unread')return null;
  if(read==='open')return 'setup';
- if(!(status.protection?.ready===true||status.protection?.status==='unknown'))return 'protection';
+ if(!protectionHolds(status,scope))return 'protection';
  if(status.recovery_backup?.required&&!status.recovery_backup.saved_by_user)return 'backup';
  return null;
 }
