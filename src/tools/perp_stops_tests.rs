@@ -2703,6 +2703,11 @@ fn a_review_mark_on_an_ended_intent_never_promises_a_stop() {
         (gone["state"].as_str(), gone["reason"].as_str()),
         (Some("not_placed"), Some("stale"))
     );
+    i.state = "guarding".into();
+    assert_eq!(
+        review_mark_answer(Ok(Some(i.clone())), "id-1")["state"],
+        "placed"
+    );
     i.state = "refused".into();
     i.reason = Some("market_not_covered".into());
     let ended = review_mark_answer(Ok(Some(i)), "id-1");

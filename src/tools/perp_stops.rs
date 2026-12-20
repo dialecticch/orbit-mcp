@@ -2394,6 +2394,14 @@ pub(crate) fn review_mark_answer(held: Result<Option<Intent>, ()>, intent_id: &s
             json!({"state": "in_review", "intent_id": intent_id, "sentence": IN_REVIEW_SENTENCE})
         }
         Err(()) => step_json(Some(&Step::Waiting("record_unwritable")), intent_id),
+        // Unreachable today (no entry was sent), but the text never denies a stop on the book.
+        Ok(Some(i)) if i.state == "guarding" => {
+            let mut v = json!({"state": "placed", "intent_id": intent_id});
+            if let Some(size) = placed_size(&i, i.generation) {
+                v["size"] = Value::String(size);
+            }
+            v
+        }
         Ok(Some(i)) => {
             let reason = i.reason.clone().unwrap_or(i.state);
             json!({"state": "not_placed", "reason": reason})
