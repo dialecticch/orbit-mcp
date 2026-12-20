@@ -2680,3 +2680,34 @@ fn an_unsaved_wait_never_reads_as_a_send() {
         );
     }
 }
+
+/// N9 case 5: execute's in-review mark. Nothing was sent in any case; an intent that already
+/// ended answers not placed, so no stop is expected after the review approves the order.
+#[test]
+fn a_review_mark_on_an_ended_intent_never_promises_a_stop() {
+    use crate::tools::perp_stops::review_mark_answer;
+    let p = preview_of(price("38"), NOW - 1_000);
+    let mut i = intent_for(&p);
+    i.state = "in_review".into();
+    assert_eq!(
+        review_mark_answer(Ok(Some(i.clone())), "id-1")["state"],
+        "in_review"
+    );
+    let v = review_mark_answer(Err(()), "id-1");
+    assert_eq!(
+        (v["state"].as_str(), v["reason"].as_str()),
+        (Some("after_fill"), Some("record_unwritable"))
+    );
+    let gone = review_mark_answer(Ok(None), "id-1");
+    assert_eq!(
+        (gone["state"].as_str(), gone["reason"].as_str()),
+        (Some("not_placed"), Some("stale"))
+    );
+    i.state = "refused".into();
+    i.reason = Some("market_not_covered".into());
+    let ended = review_mark_answer(Ok(Some(i)), "id-1");
+    assert_eq!(
+        (ended["state"].as_str(), ended["reason"].as_str()),
+        (Some("not_placed"), Some("market_not_covered"))
+    );
+}

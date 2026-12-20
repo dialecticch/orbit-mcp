@@ -2188,17 +2188,7 @@ impl super::Service {
                 }
             })
             .await;
-            match held {
-                Ok(Some(_)) => {}
-                // The entry is held for review and nothing was sent: a wait on the record (N9).
-                Err(()) => {
-                    return step_json(Some(&Step::Waiting("record_unwritable")), &intent.intent_id);
-                }
-                Ok(None) => {
-                    return serde_json::json!({"state": "unconfirmed", "intent_id": intent.intent_id});
-                }
-            }
-            return serde_json::json!({"state": "in_review", "intent_id": intent.intent_id, "sentence": IN_REVIEW_SENTENCE});
+            return review_mark_answer(held, &intent.intent_id);
         }
         // Sent now: the arrival clock starts here, not at the intent.
         let sent = record_sent(state, intent, crate::reads::hypercore::now()).await;
@@ -2384,6 +2374,28 @@ pub(crate) fn unsettled(step: Step) -> Step {
     match step {
         Step::Waiting(_) => Step::Waiting("record_unwritable"),
         _ => Step::Unconfirmed,
+    }
+}
+
+/// Execute's answer once it tried to mark the intent in review. Nothing was sent in any case.
+/// - Marked: in review.
+/// - The record couldn't be written: a wait on the record (N9).
+/// - The intent already ended (another writer closed it, or it ended stale or refused): not
+///   placed, so the agent never expects a stop after the review approves the order. The reason
+///   is the one the intent recorded when it is still there; a closed intent's file is gone, so
+///   its reason is the intent's end state, `stale`.
+pub(crate) fn review_mark_answer(held: Result<Option<Intent>, ()>, intent_id: &str) -> Value {
+    use serde_json::json;
+    match held {
+        Ok(Some(i)) if i.state == "in_review" => {
+            json!({"state": "in_review", "intent_id": intent_id, "sentence": IN_REVIEW_SENTENCE})
+        }
+        Err(()) => step_json(Some(&Step::Waiting("record_unwritable")), intent_id),
+        Ok(Some(i)) => {
+            let reason = i.reason.clone().unwrap_or(i.state);
+            json!({"state": "not_placed", "reason": reason})
+        }
+        Ok(None) => json!({"state": "not_placed", "reason": "stale"}),
     }
 }
 
