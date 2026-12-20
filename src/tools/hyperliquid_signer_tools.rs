@@ -457,6 +457,11 @@ pub(crate) fn registration_lifts_decline(
 /// resume lifts it. Placeholder value for the prototype: the owner sets it.
 pub(crate) const READD_LIFT_MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
+/// Issue 199 gate: whether an executed re-add may lift a removal's stop at all. `false` turns the
+/// lift off, and with it the line saying so (both go through [`readd_lifts_stop`]); then only the
+/// owner's own resume lifts the stop (option C). The owner decides.
+pub(crate) const READD_LIFTS_STOP: bool = true;
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn readd_lifts_stop(
     cause: Option<&str>,
@@ -468,6 +473,35 @@ pub(crate) fn readd_lifts_stop(
     record_readable: bool,
     now_ms: u64,
 ) -> bool {
+    readd_lifts_stop_gated(
+        READD_LIFTS_STOP,
+        cause,
+        removal,
+        readd,
+        safe,
+        orbit,
+        alert_open,
+        record_readable,
+        now_ms,
+    )
+}
+
+/// [`readd_lifts_stop`] with the gate given; `false` never lifts.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn readd_lifts_stop_gated(
+    gate: bool,
+    cause: Option<&str>,
+    removal: &route::Removal,
+    readd: &route::Artifact,
+    safe: Address,
+    orbit: &[Address],
+    alert_open: bool,
+    record_readable: bool,
+    now_ms: u64,
+) -> bool {
+    if !gate {
+        return false;
+    }
     let recent = now_ms.saturating_sub(removal.created_at_ms) <= READD_LIFT_MAX_AGE_MS;
     let removal_stop =
         cause == Some(crate::hl_agent::removal_cause(removal.created_at_ms).as_str());
@@ -557,12 +591,26 @@ pub(crate) fn readd_would_lift(
     orbit: &[Address],
     now_ms: u64,
 ) -> Option<(String, route::Removal)> {
+    readd_would_lift_gated(READD_LIFTS_STOP, state, machine, safe, readd, orbit, now_ms)
+}
+
+/// [`readd_would_lift`] with the gate given.
+pub(crate) fn readd_would_lift_gated(
+    gate: bool,
+    state: &std::path::Path,
+    machine: &str,
+    safe: Address,
+    readd: &route::Artifact,
+    orbit: &[Address],
+    now_ms: u64,
+) -> Option<(String, route::Removal)> {
     let cause = crate::hl_agent::LocalStop::for_safe(state, safe).cause()?;
     let removal = route::load_removal(state, machine)?;
     if !removal_seen_executed(state, machine, &removal) {
         return None;
     }
-    readd_lifts_stop(
+    readd_lifts_stop_gated(
+        gate,
         Some(&cause),
         &removal,
         readd,

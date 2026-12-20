@@ -1226,4 +1226,52 @@ mod readd_lifts_stop_tests {
         }
         assert_eq!(crate::hl_agent::readd_lifts(dir.path()).len(), 50);
     }
+
+    /// The gate (issue 199): off, nothing lifts and no line shows, even where everything else
+    /// holds; on (as shipped in this draft), the same case lifts and shows the line.
+    #[test]
+    fn the_gate_turns_the_lift_and_its_line_off_together() {
+        let dir = tempfile::tempdir().unwrap();
+        removal_stopped(dir.path());
+        let would = |gate| {
+            readd_would_lift_gated(gate, dir.path(), "hyper", SAFE, &readd(), &[ORBIT], NOW)
+                .is_some()
+        };
+        assert!(!would(false));
+        assert!(!readd_lifts_stop_gated(
+            false,
+            Some(&cause()),
+            &removal(),
+            &readd(),
+            SAFE,
+            &[ORBIT],
+            false,
+            true,
+            NOW
+        ));
+        assert!(
+            !items(&batch_view(&readd(), would(false))).contains(&READD_RESUMES_LINE.to_string())
+        );
+        // The draft ships with the gate on, as 0.1.18 lifts: the plain check lifts here too.
+        assert!(would(true));
+        assert!(readd_would_lift(dir.path(), "hyper", SAFE, &readd(), &[ORBIT], NOW).is_some());
+    }
+
+    /// With the gate on, every lift records its Activity line: the record is written in the same
+    /// block that released the stop, and nothing else releases a stop for a re-add.
+    #[test]
+    fn every_lift_records_its_activity_line() {
+        const SRC: &str = include_str!("hyperliquid_signer_tools.rs");
+        let at = SRC.find("async fn lift_stop_after_readd(").unwrap();
+        let body = &SRC[at..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        let released = body.find("stop.release_if_cause(&cause)").unwrap();
+        let recorded = body.find("crate::hl_agent::record_readd_lift(").unwrap();
+        assert!(recorded > released, "recorded after the release");
+        assert_eq!(
+            SRC.matches(".release_if_cause(").count(),
+            1,
+            "one release path"
+        );
+    }
 }
