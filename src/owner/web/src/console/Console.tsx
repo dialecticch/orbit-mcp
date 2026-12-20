@@ -21,7 +21,7 @@ import {wiredRenewal} from './RenewalStep';
 import {PackagesPage} from './PackagesPage';
 import {ActivityPage} from './ActivityPage';
 import {planScope,usePlanStatus,useRereadOnReturn} from './homeReads';
-import {planDueNeeds,planLine,protectionWord} from './homeModel';
+import {planDueNeeds,planLine,planWaitNeeds,protectionWord} from './homeModel';
 import {startPlanApproval} from './planApproval';
 import {AREA_LABELS,AREA_LEDES,areaDefaultItem,areaOfRoute,groupsForArea,networksHavePerps,sidebarRoute,type SidebarItem} from './sidebarModel';
 import type {NeedsYouAction} from './homeModel';
@@ -46,7 +46,7 @@ import {mandateReviewRoute,settingsRoute} from './bindingNavigation';
 import './portfolio.css';
 import {PendingRootUpdateCard,waitingRootUpdate} from './PendingRootUpdate';
 import {OrbitVersionPanel} from './OrbitVersionPanel';
-import {ChangesChip,ChangesPage,CHANGES_ROUTE,usePendingTotal} from './ChangesPage';
+import {ChangesChip,ChangesPage,CHANGES_ROUTE,usePendingTotal,usePlanWaitRead} from './ChangesPage';
 /** Change plan with this plan picked (a paid one), for the wallet in view: where every plan purchase starts. */
 export function planRoute(tier:string,scope?:SafeScope):OwnerRoute {
  return {page:'billing',section:'plans',...(tier==='basic'||tier==='pro'?{planPick:tier}:{}),...(scope?{scope}:{})};
@@ -138,6 +138,7 @@ function ControlledConsole({route,navigate,safes,scopes,safesError=null,onboardi
  const oldPending=section==='settings'&&item==='pending-changes'&&!route.review&&!!scope&&!!setupStatus&&!waitingRootUpdate(setupStatus,scope.safe);
  useEffect(()=>{if(oldPending)navigate(CHANGES_ROUTE,true);},[oldPending]); // eslint-disable-line react-hooks/exhaustive-deps
  const changesTotal=usePendingTotal(pendingCount,`${section}:${route.review?.kind??''}`);
+ const changePlan=usePlanWaitRead(`${section}:${route.review?.kind??''}`);
  /** The header actions Settings has, for the chosen Safe. */
  const setupActions=scope&&waitingRootUpdate(setupStatus,scope.safe)?<button type="button" className="v-btn" onClick={()=>open('pending-changes')}>Review pending change</button>:scope&&openSetupStep(setupStatus,scope)==='backup'?<button type="button" className="v-btn" onClick={()=>open('recovery')}>Save your backup</button>
   :scope&&!completedSetup(setupStatus,scope)&&!setupRetired?<button type="button" className="v-btn" onClick={()=>onSetup(scope)}>{setupStatus?.safe===safe?'Resume setup':'Setup'}</button>:null;
@@ -245,7 +246,9 @@ function ControlledConsole({route,navigate,safes,scopes,safesError=null,onboardi
  const serverNeeds=noSafes?[]:overview.summary.value?.needs_you??null;
  // An unfinished setup is a Needs-you item in the bell, and the badge reads Setting up meanwhile.
  const shellNeeds=overviewPageNeeds(scopes,overview.statuses.value,noSafes,onboardingChain,true);
- const planNeeds=noSafes?[]:planDueNeeds(planRead.value,serverNeeds);
+ const dueNeeds=noSafes?[]:planDueNeeds(planRead.value,serverNeeds);
+ // A chosen plan whose payment waits for the agent (#378); never beside a renewal already listed.
+ const planNeeds=noSafes?dueNeeds:[...dueNeeds,...planWaitNeeds(changePlan,serverNeeds,dueNeeds)];
  const pageState=overviewPageNeeds(scopes,overview.statuses.value,noSafes,onboardingChain);
  const settingUp=!!pageState.setupChain;
  // Same reading as Overview's protection line, for the wallet in view (or all of them).

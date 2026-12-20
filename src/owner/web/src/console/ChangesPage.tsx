@@ -5,6 +5,7 @@
 // Progress lives in the backend (drafts, reviews, proposals), so leaving mid-flow is fine: coming back reads it
 // again, and Needs you says "Finish approving your changes".
 import {useCallback,useEffect,useMemo,useRef,useState,type ReactNode} from 'react';
+import {CopyPrompt} from '../CopyPrompt';
 import {consoleCall,getBillingRead,getProposal,getTimeline,refusalData,rejectProposal,type BillingStatus,type Proposal} from '../api';
 import {getChangePlan,getPendingChanges} from '../contracts/v015Client';
 import type {ChangePlan,PendingChanges,PositionWithValue,ChangedPosition} from '../contracts/v015';
@@ -15,7 +16,7 @@ import {CheckoutHost,checkoutScope,removePackagesNow,stageCheckoutIntent,type Ch
 import {checkoutArgs,checkoutComplete,checkoutDraftMatches,type CheckoutDraft,type CheckoutReview,type CheckoutReviewState} from './PendingChangesPanel';
 import {chainName} from './ChainIcon';
 import {confirmedIntent,dropHeld,heldRemovals,holdRemoval,type HeldRemoval} from './changesHold';
-import {LOCAL_REASONS,OPENABLE_BLOCKS,PAID_UNAVAILABLE_REASON,PLAN_ACTIVATING_REASON,REMOVE_NOW_REASON,confirmedIds,currentStep,draftItemLabel,flowStarted,OUTCOME_WORDS,packageRefusal,pendingFromDrafts,positionValue,proposalOutcome,refusalSentence,safeTimeline,signatureSettledWords,startBlocked,stepTag,stepWhat,trayPlan,traySummary,type ItemOutcome,type PlanGate,type TimelineLine,type TrayItem,type TrayPlan,type TrayStep,confirmFlag} from './changesModel';
+import {LOCAL_REASONS,OPENABLE_BLOCKS,PAID_UNAVAILABLE_REASON,PLAN_ACTIVATING_REASON,PLAN_PAYMENT_PROMPT,PLAN_WAIT_NOTE,REMOVE_NOW_REASON,confirmedIds,currentStep,draftItemLabel,flowStarted,OUTCOME_WORDS,packageRefusal,pendingFromDrafts,positionValue,proposalOutcome,refusalSentence,safeTimeline,signatureSettledWords,startBlocked,stepTag,stepWhat,trayPlan,traySummary,type ItemOutcome,type PlanGate,type TimelineLine,type TrayItem,type TrayPlan,type TrayStep,confirmFlag} from './changesModel';
 import type {OwnerRoute,SafeScope} from './ownerNavigation';
 import {TIER_NAME,TIER_RANK,tierOf} from './packagesModel';
 import {paidAmount,planActivated,reconcilePayment,sameAddress,type PaymentCall} from './subscriptionPayment';
@@ -161,6 +162,16 @@ export async function confirmPlanActive(scope:SafeScope,module:string,call:Payme
 export function ChangesChip({count,onOpen}:{count:number;onOpen:()=>void}) {
  if(!(count>0))return null;
  return <button type="button" className="v-btn v-changes-chip" onClick={onOpen}><span className="v-dot-n" aria-hidden="true">{count}</span><span className="v-sr">{count} </span>{count===1?'Change':'Changes'} to approve</button>;
+}
+/** The change plan, for Overview's plan-wait item (#378): read again on `revision` and, while a plan payment waits, every
+ * TRAY_RECHECK_MS like the tray, so the item goes as soon as the step does. Null when not read. Read only. */
+export function usePlanWaitRead(revision:unknown):ChangePlan|null {
+ const [plan,setPlan]=useState<ChangePlan|null>(null);
+ const waiting=!!plan?.steps?.some(s=>s.kind==='wait'&&s.reason_code===PLAN_ACTIVATING_REASON&&s.state!=='done');
+ useEffect(()=>{let alive=true;const read=()=>getChangePlan().then(r=>{if(alive)setPlan(r.available?r.data:null);},()=>{if(alive)setPlan(null);});
+  void read();const t=waiting?setInterval(()=>void read(),TRAY_RECHECK_MS):null;
+  return()=>{alive=false;if(t)clearInterval(t);};},[revision,waiting]);
+ return plan;
 }
 /** The chip's count: the total from the contents read when it exists, else what the page already counts. */
 export function usePendingTotal(fallback:number,revision:unknown):number {
@@ -567,7 +578,7 @@ export function ChangesPage({scopes,safes,proposals,navigate,wcConfigured=false,
   if(step.kind==='registration')return <RegistrationStep step={step} scope={scopeOf(step.safe)} onDone={reload} onDownload={()=>{if(step.network)setSkipped(s=>new Set(s).add(step.network!));setChosen(null);}}/>;
   if(step.reason===REMOVE_NOW_REASON)return <RemoveNowStep scope={scopeOf(step.safe)} module={moduleOf(step.safe)} onDone={reload}/>;
   if(step.kind==='wait')return <><div className="v-step-status" role="status"><span className="v-spin" aria-hidden="true"/>{LOCAL_REASONS.has(step.reason)?'Orbit is finishing this by itself. There’s nothing for you to do.':'Activating your plan. Your agent is paying and Orbit is waiting for the payment to be collected.'}</div>
-   {step.reason===PLAN_ACTIVATING_REASON&&<p className="v-step-note v-muted v-small">Your agent makes this payment. If your plan isn’t active in a few minutes, tell your agent: “Finish my plan payment.” This page updates by itself.</p>}</>;
+   {step.reason===PLAN_ACTIVATING_REASON&&<><p className="v-step-note v-muted v-small">{PLAN_WAIT_NOTE}</p><div className="setup-prompts" data-plan-prompt><CopyPrompt text={PLAN_PAYMENT_PROMPT}/></div></>}</>;
   const scope=scopeOf(step.safe),module=moduleOf(step.safe);
   if(!scope||!module)return <div className="v-step-body"><Notice tone="error">This wallet isn’t in your list just now. Nothing changed.</Notice></div>;
   return <SafeTxStep step={step} scope={scope} module={module} navigate={navigate} downloadOnly={!!step.network&&skipped.has(step.network)} onDownload={()=>{if(step.network)setSkipped(s=>new Set(s).add(step.network!));}} onDone={()=>{if(step.safe)confirmedSafes.current.add(step.safe);reload();}}/>;

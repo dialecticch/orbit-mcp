@@ -6,6 +6,8 @@ import {globalPortfolioModel,money,partialPortfolio,visibleHoldingGroups,type Gl
 import {waitingRootUpdate} from './PendingRootUpdate';
 import {unpricedCount} from './purposeModel';
 import type {SafeScope} from './ownerNavigation';
+import type {ChangePlan} from '../contracts/v015';
+import {PLAN_ACTIVATING_REASON,PLAN_WAIT_NOTE} from './changesModel';
 
 /** The Portfolio card. `approximate` when some holdings could not be priced. */
 export interface PortfolioHeadline {value:string|null;approximate:boolean;unpriced:number}
@@ -91,6 +93,24 @@ export function planDueNeeds(status:BillingStatus|null,server:readonly {id:strin
  const name=tier==='pro'?'Pro':'Basic';
  const [title,detail]=dueWords(name,plan.next_payment_due).split('. ');
  return [{id:'plan-due',title:title.replace(/\.$/,''),...(detail?{detail}:{}),action:{label:`Renew ${name}`,to:{kind:'renew',tier}}}];
+}
+/**
+ * A plan the owner chose whose payment waits for their agent (#378): one Needs-you item per wallet while the change
+ * plan lists its "Activating your plan" wait step, in the step's own title and note, opening Changes. Read from
+ * get_change_plan, the read the Changes tray makes; nothing is sent. Gone as soon as the step is done or stops being
+ * that wait. Not listed when a renewal is already in Needs you (Orbit's renewal notice, or the page's due plan), so the
+ * plan is never listed twice.
+ */
+export function planWaitNeeds(plan:ChangePlan|null,server:readonly {id:string}[]|null=null,page:readonly {id:string}[]=[]):NeedsYouItem[] {
+ if(!plan||!Array.isArray(plan.steps))return [];
+ if(server?.some(n=>n.id.startsWith('renewal:'))||page.some(n=>n.id==='plan-due'))return [];
+ const out:NeedsYouItem[]=[],seen=new Set<string>();
+ for(const s of plan.steps){
+  if(s.kind!=='wait'||s.reason_code!==PLAN_ACTIVATING_REASON||s.state==='done'||s.state==='blocked')continue;
+  const key=s.safe??s.id;if(seen.has(key))continue;seen.add(key);
+  out.push({id:`plan-wait:${key}`,title:s.title,detail:PLAN_WAIT_NOTE,action:{label:'Open Changes',to:{kind:'open',to:'changes'}}});
+ }
+ return out;
 }
 export interface NeedsYouInput {
  scopes:SafeScope[];

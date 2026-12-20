@@ -118,6 +118,9 @@ export function fallbackPlan(p:PendingChanges,labels:Record<string,string>={},co
 
 /** The "Activating your plan" wait (`activating:<safe>`, the fallback's `activate-plan`). */
 export const PLAN_ACTIVATING_REASON='plan_activating';
+/** The plan wait's note and the sentence the owner pastes to their agent (the wait step and its Overview item). */
+export const PLAN_PAYMENT_PROMPT='Finish my plan payment.';
+export const PLAN_WAIT_NOTE=`Your agent makes this payment. If your plan isn’t active in a few minutes, tell your agent: “${PLAN_PAYMENT_PROMPT}” This page updates by itself.`;
 /** The plan's wait when its payment was refused before anything was collected: blocked, with the plain reason. */
 export const PAID_UNAVAILABLE_REASON='paid_unavailable';
 /** The local steps Orbit runs by itself (`finishing:`, `close:`, `finalize:`). Shown, never an owner action. */
