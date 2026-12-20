@@ -576,6 +576,23 @@ pub fn gather_denominator(
                 conservative,
                 NavBasis::Degraded {
                     excluded: stale.iter().map(|d| d.machine.clone()).collect(),
+                    stale_held: stale
+                        .iter()
+                        .flat_map(|d| {
+                            d.exposure_groups.iter().map(|g| {
+                                crate::policy::global_eval::StaleHeld {
+                                    safe: crate::policy::global_eval::StaleSafe {
+                                        safe: d.machine.clone(),
+                                        chain: d.chain.clone(),
+                                        saved: saved_in_words(&d.as_of),
+                                        why: None,
+                                    },
+                                    protocol: g.protocol.clone(),
+                                    chain: g.chain.clone(),
+                                }
+                            })
+                        })
+                        .collect(),
                 },
             )
         }
@@ -721,7 +738,8 @@ mod gather_tests {
         assert_eq!(
             basis,
             NavBasis::Degraded {
-                excluded: vec!["base_safe".into()]
+                excluded: vec!["base_safe".into()],
+                stale_held: vec![],
             }
         );
         assert_eq!(prov.basis, "global.nav.degraded_excluding:base_safe");

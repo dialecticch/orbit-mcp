@@ -200,6 +200,7 @@ fn a_spot_buy_counts_core_spot_and_its_hype_after_the_order() {
     // with 3 USDC of perp margin in use.
     let (value, position, account) = spot_buy_exposure(
         spot("44.0", "0.1", 1_000_000).as_ref(),
+        Some("0"),
         1_000,
         &buy(),
         2_400_000_000,
@@ -225,7 +226,8 @@ fn an_unreadable_or_stale_core_spot_read_is_unknown_never_zero() {
         // Read more than a minute away from the pinned block.
         spot("44.0", "0.1", 1_061_000),
     ] {
-        let Err(gap) = spot_buy_exposure(read.as_ref(), 1_000, &buy(), 2_400_000_000, 0) else {
+        let Err(gap) = spot_buy_exposure(read.as_ref(), Some("0"), 1_000, &buy(), 2_400_000_000, 0)
+        else {
             panic!("{read:?} accepted");
         };
         assert_eq!(gap.gap, Gap::Unreadable, "{read:?}");
@@ -233,7 +235,7 @@ fn an_unreadable_or_stale_core_spot_read_is_unknown_never_zero() {
     }
     // Counted into the Safe, an unreadable read leaves the total unknown, so
     // a cap that divides by it refuses with the unreadable reason.
-    let gap = spot_buy_exposure(None, 1_000, &buy(), 2_400_000_000, 0).unwrap_err();
+    let gap = spot_buy_exposure(None, Some("0"), 1_000, &buy(), 2_400_000_000, 0).unwrap_err();
     let counted = count_into_safe(
         Some(Err(gap)),
         || Ok::<_, ()>(vec![]),
@@ -243,4 +245,49 @@ fn an_unreadable_or_stale_core_spot_read_is_unknown_never_zero() {
     );
     assert_eq!(counted.nav, None);
     assert_eq!(counted.reason, Some(NAV_REASON));
+}
+
+/// A3: HYPE on its way from HyperEVM to Core is held for the cap: it raises the position and the
+/// account, never the total; an escrow Orbit cannot read refuses.
+#[test]
+fn hype_on_its_way_to_core_counts_toward_the_cap_not_the_total() {
+    let read = spot("44.0", "0.1", 1_000_000);
+    let (value, position, account) = spot_buy_exposure(
+        read.as_ref(),
+        Some("0.4"),
+        1_000,
+        &buy(),
+        2_400_000_000,
+        3_000_000,
+    )
+    .unwrap();
+    assert_eq!(value, U256::from(46_400_000u64), "the total is unchanged");
+    // (0.1 + 0.4 in transit + 0.5) x 25 = 25.
+    assert_eq!(position, U256::from(25_000_000u64));
+    assert_eq!(account, U256::from(28_000_000u64));
+    let gap = spot_buy_exposure(read.as_ref(), None, 1_000, &buy(), 2_400_000_000, 0).unwrap_err();
+    assert_eq!(gap.gap, Gap::Unreadable);
+
+    use crate::reads::hypercore::escrowed_hype_in_transit as escrow;
+    assert_eq!(
+        escrow(&serde_json::json!({"balances": []})).as_deref(),
+        Some("0")
+    );
+    assert_eq!(
+        escrow(
+            &serde_json::json!({"evmEscrows": [{"coin": "HYPE", "token": 150, "total": "0.4"}]})
+        )
+        .as_deref(),
+        Some("0.4")
+    );
+    assert_eq!(
+        escrow(&serde_json::json!({"evmEscrows": [{"coin": "USDC", "token": 0, "total": "3"}]}))
+            .as_deref(),
+        Some("0")
+    );
+    assert_eq!(
+        escrow(&serde_json::json!({"evmEscrows": [{"coin": "HYPE", "token": 150, "total": "-1"}]})),
+        None
+    );
+    assert_eq!(escrow(&serde_json::json!({"evmEscrows": "x"})), None);
 }

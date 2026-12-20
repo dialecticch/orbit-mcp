@@ -1087,6 +1087,15 @@ pub async fn safe_core_hype_units(safe: Address) -> Option<(String, u64)> {
 /// The Safe's Core spot USDC (token 0) and HYPE (token 150) now; a balances list
 /// without a row reads as zero, an unreadable answer as `None`.
 pub async fn safe_core_spot(safe: Address) -> Option<(String, String, u64)> {
+    safe_core_spot_and_escrow(safe).await.map(|(spot, _)| spot)
+}
+
+/// [`safe_core_spot`] plus the HYPE still on its way from HyperEVM to Core (`evmEscrows`, A3),
+/// from the same answer. The escrow is `Some("0")` when the answer has none, `None` when it
+/// carries an escrow list Orbit cannot read.
+pub async fn safe_core_spot_and_escrow(
+    safe: Address,
+) -> Option<((String, String, u64), Option<String>)> {
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(3))
         .redirect(reqwest::redirect::Policy::none())
@@ -1100,7 +1109,29 @@ pub async fn safe_core_spot(safe: Address) -> Option<(String, String, u64)> {
     )
     .await
     .ok()?;
-    let rows = seen.body["balances"].as_array()?;
+    let spot = core_spot_from_body(&seen.body, seen.at)?;
+    Some((spot, escrowed_hype_in_transit(&seen.body)))
+}
+
+/// A3: the HYPE in a spotClearinghouseState answer's `evmEscrows`. No list (or no HYPE row in
+/// it) is zero; a list that is not an array, or a HYPE row whose amount does not read, is `None`.
+pub fn escrowed_hype_in_transit(body: &Value) -> Option<String> {
+    let rows = &body["evmEscrows"];
+    if rows.is_null() {
+        return Some("0".to_owned());
+    }
+    let list = rows.as_array()?;
+    let has_row = list
+        .iter()
+        .any(|row| row["coin"] == "HYPE" && row["token"] == 150);
+    if !has_row {
+        return Some("0".to_owned());
+    }
+    hype_row_total(rows)
+}
+
+fn core_spot_from_body(body: &Value, at: u64) -> Option<(String, String, u64)> {
+    let rows = body["balances"].as_array()?;
     let total = |token: u64, coin: &str| -> Option<String> {
         rows.iter()
             .find(|row| row["token"] == token && row["coin"] == coin)
@@ -1110,7 +1141,7 @@ pub async fn safe_core_spot(safe: Address) -> Option<(String, String, u64)> {
                 !t.is_empty() && t.len() <= 64 && t.bytes().all(|b| b.is_ascii_digit() || b == b'.')
             })
     };
-    Some((total(0, "USDC")?, total(150, "HYPE")?, seen.at))
+    Some((total(0, "USDC")?, total(150, "HYPE")?, at))
 }
 /// Whether this Safe's Core account has ever sent a transfer out (full ledger
 /// history, `startTime` 0). `None` when the ledger could not be read; the caller
