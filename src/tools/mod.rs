@@ -6,6 +6,9 @@ use crate::chain::ProvidersExt as _;
 #[cfg(all(test, feature = "write"))]
 mod approve_review_fork_tests;
 mod bridge_refresh;
+pub(crate) mod health_short;
+#[cfg(test)]
+mod health_short_tests;
 /// The one-tool server that comes up when config cannot be loaded. Present in both build variants.
 pub mod diagnostic;
 pub(crate) mod gas_wallets;

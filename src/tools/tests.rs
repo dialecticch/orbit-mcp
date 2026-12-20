@@ -5402,6 +5402,47 @@ rootfile = "local:{rootfile}"
         );
     }
 
+    /// health_check's short default against `detail: true` on one setup: every top-level field of
+    /// the full answer is in the short one, in the same order (version and build first); the full
+    /// answer has no `left_out`; the short one is never longer.
+    #[tokio::test]
+    async fn health_check_short_by_default_and_whole_with_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = acting_with_usd_yield(dir.path()).await;
+        let text = |r: &CallToolResult| r.content[0].as_text().unwrap().text.clone();
+        let full = text(
+            &svc.health_check(Parameters(crate::tools::HealthCheckArgs {
+                detail: Some(true),
+            }))
+            .await
+            .unwrap(),
+        );
+        let short = text(
+            &svc.health_check(Parameters(crate::tools::HealthCheckArgs::default()))
+                .await
+                .unwrap(),
+        );
+        let keys = |t: &str| -> Vec<String> {
+            serde_json::from_str::<crate::tools::health_short::Ordered>(t)
+                .unwrap()
+                .0
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect()
+        };
+        let (fk, sk) = (keys(&full), keys(&short));
+        assert_eq!(&fk[..2], ["version", "build"]);
+        assert!(!fk.contains(&"left_out".to_string()));
+        let sk_fields: Vec<String> = sk.into_iter().filter(|k| k != "left_out").collect();
+        assert_eq!(fk, sk_fields);
+        assert!(short.len() <= full.len());
+        eprintln!(
+            "health_check bytes: full {} short {}",
+            full.len(),
+            short.len()
+        );
+    }
+
     /// health_check carries a feeds block that names no endpoint.
     #[tokio::test]
     async fn health_check_reports_each_feed_without_an_endpoint() {
