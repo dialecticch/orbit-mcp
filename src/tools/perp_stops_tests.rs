@@ -1285,6 +1285,18 @@ fn every_stop_not_yet_on_hyperliquid_is_listed_with_its_plain_state() {
     assert_eq!(rows[0]["stop_percent"], serde_json::Value::Null);
     assert_eq!(rows[0]["order"]["client_order_id"], p.entry_cloid.as_str());
     assert_eq!(rows[0]["readable"], true);
+    // Filled, but the read doesn't show the fill yet (#328): still waiting for its fill.
+    intent.reason = Some("fill_not_seen".into());
+    crate::tools::perp_stops::save_intent(state, &intent).unwrap();
+    assert_eq!(
+        waiting_stops(state, "hl", safe)[0]["state"],
+        "waiting_for_fill"
+    );
+    assert_eq!(
+        waiting_stops(state, "hl", safe)[0]["reason"],
+        "fill_not_seen"
+    );
+    intent.reason = None;
     // In review (W2's case).
     intent.state = "in_review".into();
     crate::tools::perp_stops::save_intent(state, &intent).unwrap();

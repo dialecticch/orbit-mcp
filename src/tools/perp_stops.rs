@@ -1755,7 +1755,10 @@ pub(crate) fn waiting_state(intent: &Intent, key_stopped: bool) -> Option<&'stat
         "stale" => Some("stale"),
         _ if key_stopped => Some("waiting_key_stopped"),
         _ => match intent.reason.as_deref() {
-            None | Some("entry_not_seen_yet" | "entry_open") => Some("waiting_for_fill"),
+            // `fill_not_seen`: the order filled, but Hyperliquid's read doesn't show it yet (#328).
+            None | Some("entry_not_seen_yet" | "entry_open" | "fill_not_seen") => {
+                Some("waiting_for_fill")
+            }
             Some(_) => Some("waiting"),
         },
     }
