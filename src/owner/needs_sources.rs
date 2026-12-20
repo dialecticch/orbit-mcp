@@ -579,7 +579,9 @@ pub fn hl_key_gone(
         }
         // Orbit's own removal, executed before the agent finalized it: the same notice as after
         // finalize, under the same id, so it is one notice throughout. Nothing is recorded here.
-        if crate::hl_key_life::removal_prepared(state, machine, *safe, gone.key) {
+        if crate::hl_key_life::removal_prepared(state, machine, *safe, gone.key)
+            && gone.reads >= crate::hl_key_life::GONE_READS
+        {
             let mut need = item(
                 format!("{HL_STOPPED_PREFIX}{safe:#x}"),
                 HL_KEY_STOPPED_TITLE.into(),

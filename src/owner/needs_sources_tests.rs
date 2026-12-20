@@ -627,6 +627,10 @@ mod key_gone {
             Some(key())
         ));
         read(d, KeyLife::NoLongerListed, false, T0);
+        // One flaky empty list never says "removed".
+        assert!(hl_key_gone(d, &hl_wallets(safe())).is_empty());
+        assert_eq!(gone_note(d, "hyperevm-safe", safe()), None);
+        read(d, KeyLife::NoLongerListed, false, T0 + GONE_READ_GAP_MS);
         let items = hl_key_gone(d, &hl_wallets(safe()));
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, format!("{HL_STOPPED_PREFIX}{:#x}", safe()));
@@ -648,5 +652,73 @@ mod key_gone {
             .engage()
             .unwrap();
         assert!(hl_key_gone(d, &hl_wallets(safe())).is_empty());
+    }
+
+    /// A replacement keeps the notice back only while it is plausibly in flight: one made just now
+    /// does; one left longer than the bound (unapproved, or executed and never listed) doesn't, nor
+    /// one whose new key is listed. So a key that really expired reaches Needs you.
+    #[test]
+    fn an_old_abandoned_replacement_never_silences_an_expired_key() {
+        use crate::hl_key_life::{REPLACEMENT_QUIET_MS, replacement_in_flight};
+        use crate::owner::hyperliquid_signer as route;
+        let made = T0;
+        let step = route::Artifact {
+            machine: "hyperevm-safe".into(),
+            chain: "hyperevm".into(),
+            chain_id: 999,
+            safe: safe(),
+            signers: vec![],
+            preimage: crate::onboard::batch_show::BatchPreimage {
+                safe: safe(),
+                chain_id: 999,
+                nonce: 4,
+                calls: vec![],
+                value_route: true,
+            },
+            safe_tx_hash: Default::default(),
+            tx_builder_json: "{}".into(),
+            from_block: 1,
+            created_at_ms: made,
+            simulation: "test".into(),
+            replaces: Some(route::Replaces {
+                key: Address::repeat_byte(0x77),
+                old_listed: true,
+                left: vec![],
+                left_main: false,
+            }),
+            after_decline: false,
+        };
+        let mut seen = route::Seen::default();
+        assert!(replacement_in_flight(Some(&step), &seen, made + 1));
+        assert!(!replacement_in_flight(
+            Some(&step),
+            &seen,
+            made + REPLACEMENT_QUIET_MS
+        ));
+        assert!(!replacement_in_flight(
+            Some(&step),
+            &seen,
+            made + 24 * 60 * 60 * 1000
+        ));
+        seen.agents.insert(
+            Address::repeat_byte(0x77),
+            route::SeenAgent {
+                name: "n".into(),
+                first_seen_ms: made,
+                last_seen_ms: made,
+                valid_until_ms: None,
+            },
+        );
+        assert!(
+            !replacement_in_flight(Some(&step), &seen, made + 1),
+            "listed"
+        );
+        assert!(!replacement_in_flight(None, &seen, made + 1));
+        // With no replacement in flight, the expired key reaches Needs you after two reads.
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        read(d, KeyLife::Expired, false, T0);
+        read(d, KeyLife::Expired, false, T0 + GONE_READ_GAP_MS);
+        assert_eq!(hl_key_gone(d, &hl_wallets(safe())).len(), 1);
     }
 }

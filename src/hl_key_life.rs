@@ -386,26 +386,54 @@ pub fn gone_life(g: &Gone) -> Option<KeyLife> {
     }
 }
 
+/// How long a replacement just made keeps the gone-key notice back: the status tool's own wait for
+/// a replacement (`WAITING_LONG_MS`). Steps never expire, so a replacement left unapproved, or
+/// executed and never listed, would otherwise keep a wallet without a working key silent for good;
+/// after this the count runs and the notice comes back (its button opens the settings where the
+/// prepared replacement is).
+pub const REPLACEMENT_QUIET_MS: u64 = 10 * 60 * 1000;
+
 /// Where the status tool leaves the key's note out, from local records only: the owner stopped or
-/// removed Orbit's key (its own notice says so), declined it, or a batch replacing it is the latest
-/// step and its new key isn't listed yet.
+/// removed Orbit's key (its own notice says so), declined it, or a batch replacing it was made less
+/// than [`REPLACEMENT_QUIET_MS`] ago and its new key isn't listed yet.
 #[cfg(feature = "write")]
 pub fn note_quiet(state_dir: &std::path::Path, machine: &str, safe: Address) -> bool {
+    note_quiet_at(state_dir, machine, safe, crate::reads::hypercore::now())
+}
+
+/// The latest permissions step replaces Orbit's key, was made less than [`REPLACEMENT_QUIET_MS`]
+/// ago, and its new key isn't listed yet.
+#[cfg(feature = "write")]
+pub fn replacement_in_flight(
+    latest: Option<&crate::owner::hyperliquid_signer::Artifact>,
+    seen: &crate::owner::hyperliquid_signer::Seen,
+    now_ms: u64,
+) -> bool {
+    latest
+        .filter(|a| now_ms < a.created_at_ms.saturating_add(REPLACEMENT_QUIET_MS))
+        .and_then(|a| a.replaces.as_ref())
+        .is_some_and(|r| !seen.agents.contains_key(&r.key))
+}
+
+/// [`note_quiet`] at `now_ms`.
+#[cfg(feature = "write")]
+pub fn note_quiet_at(
+    state_dir: &std::path::Path,
+    machine: &str,
+    safe: Address,
+    now_ms: u64,
+) -> bool {
     use crate::owner::hyperliquid_signer as route;
     crate::hl_agent::LocalStop::for_safe(state_dir, safe).engaged()
         || crate::perp_markets::load(state_dir, safe)
             .ok()
             .flatten()
             .is_some_and(|d| crate::perp_markets::declined(&d))
-        || route::load_all(state_dir, machine)
-            .into_iter()
-            .next()
-            .and_then(|a| a.replaces)
-            .is_some_and(|r| {
-                !route::load_seen(state_dir, machine)
-                    .agents
-                    .contains_key(&r.key)
-            })
+        || replacement_in_flight(
+            route::load_all(state_dir, machine).first(),
+            &route::load_seen(state_dir, machine),
+            now_ms,
+        )
 }
 
 /// A removal of `key` was prepared for this Safe (Orbit's own, after the owner declined its
@@ -446,7 +474,7 @@ pub fn count_quiet(
 #[cfg(feature = "write")]
 pub fn gone_note(state_dir: &std::path::Path, machine: &str, safe: Address) -> Option<String> {
     let gone = load_gone(state_dir, safe)?;
-    if removal_prepared(state_dir, machine, safe, gone.key) {
+    if removal_prepared(state_dir, machine, safe, gone.key) && gone.reads >= GONE_READS {
         return Some(crate::hl_agent::SIGNER_STOPPED_DETAIL.to_owned());
     }
     let life = gone_life(&gone)?;
