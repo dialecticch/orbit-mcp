@@ -5396,16 +5396,9 @@ async fn execute_with_policy_inner(
     let mut result = result;
     // A HyperCore order that executed on HyperEVM is enqueued on Core, never filled by this
     // receipt. The result says so in its own block.
-    if facts_sim
-        .core_writer
-        .as_ref()
-        .is_some_and(|e| e.complete && !e.actions.is_empty())
-        && result.status == "success"
+    if let Some(block) = core_order_block(facts_sim.core_writer.as_ref(), cfg.safe, &result.status)
     {
-        result.core_order = Some(crate::pipeline::core_perp::enqueued_block(
-            facts_sim.core_writer.as_ref(),
-            cfg.safe,
-        ));
+        result.core_order = Some(block);
     }
     // A withdraw is EVM-confirmed and Core-pending until Core says otherwise; a deposit says what
     // the next withdraw will need. The top-level status is "success" only once HyperCore shows the
@@ -5537,6 +5530,19 @@ fn persist_core_transfer(ctx: &PipelineCtx, result: &ExecutionResult) {
 /// Write the Core order block (what Orbit sent: client id, market, side, size, limit price) into
 /// the stored result. The row is written before the block is known; without it the order check
 /// can't tell Orbit's own orders from someone else's. Best effort.
+/// The order block of a HyperCore order that executed on HyperEVM: enqueued on Core, never filled
+/// by its receipt. Only for a successful send whose CoreWriter actions were read in full. Both
+/// paths that send (`execute_with_policy` and an approved review, `run_confirmed`) record it
+/// (guard: `every_path_that_sends_records_the_core_order`).
+pub(crate) fn core_order_block(
+    core_writer: Option<&crate::writes::corewriter::CoreWriterEvidence>,
+    safe: Address,
+    status: &str,
+) -> Option<serde_json::Value> {
+    (core_writer.is_some_and(|e| e.complete && !e.actions.is_empty()) && status == "success")
+        .then(|| crate::pipeline::core_perp::enqueued_block(core_writer, safe))
+}
+
 pub(crate) fn persist_core_order(indexer: &IndexerStore, result: &ExecutionResult) {
     let Ok(Some(row)) = indexer.get_execution(&result.idempotency_key) else {
         return;
@@ -6787,6 +6793,16 @@ pub async fn run_confirmed(
         None,
     )
     .await;
+    // An approved HyperCore order is recorded like one sent without a review: the order block goes
+    // into the result and the stored row, so the Hyperliquid order check claims its fills as
+    // Orbit's and the order-slot check sees its id. Without it every approved order read as one
+    // Orbit didn't send and stopped Orbit's key.
+    if let Ok(r) = &mut result {
+        if let Some(block) = core_order_block(sim.core_writer.as_ref(), cfg.safe, &r.status) {
+            r.core_order = Some(block);
+            persist_core_order(&exec_ctx.indexer.lock().unwrap(), r);
+        }
+    }
     // The owner-approved path lands in the operations ledger too: `record_operation_outcome` is
     // otherwise reachable only through `execute_with_policy`, which this path bypasses (policy was
     // already evaluated when the review was queued). Without a row, an approved execution that
