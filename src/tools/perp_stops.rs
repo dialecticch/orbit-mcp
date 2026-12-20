@@ -178,6 +178,13 @@ pub(crate) struct Intent {
     /// you names it the way the orders alert does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_by: Option<crate::hl_monitor::Foreign>,
+    /// The entry's idempotency key: a same-key retry finds this intent again, and an intent kept
+    /// after a send with an unknown outcome reads its operation by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    /// When execute's send came back with an unknown outcome and the intent was kept for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_unknown_at_ms: Option<u64>,
 }
 
 /// One stop this intent signed, saved before the signing (#332).
@@ -311,11 +318,13 @@ pub(crate) fn confirm(
     state: &Path,
     safe: Address,
     call: &Value,
+    idempotency_key: &str,
     now_ms: u64,
 ) -> std::io::Result<Option<Intent>> {
     let pending = pending_path(state, safe, call_hash(call));
     let Ok(bytes) = std::fs::read(&pending) else {
-        return Ok(None);
+        // A same-key retry of a send whose outcome is unknown: its intent is still kept.
+        return Ok(kept_for_retry(state, safe, call, idempotency_key));
     };
     let preview: StopPreview = serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
     if preview.safe != safe || preview.entry_call_hash != call_hash(call) {
@@ -345,6 +354,8 @@ pub(crate) fn confirm(
         sends: Some(vec![]),
         step_overs: 0,
         blocked_by: None,
+        idempotency_key: Some(idempotency_key.to_owned()),
+        send_unknown_at_ms: None,
     };
     save_intent(state, &intent)?;
     let _ = std::fs::remove_file(pending);
@@ -359,6 +370,110 @@ pub(crate) fn save_intent(state: &Path, intent: &Intent) -> std::io::Result<()> 
 }
 
 /// Remove an intent and its confirmed preview: its stop is placed, or its entry never filled.
+/// The intent a same-key retry of this exact call resumes: still waiting, under this key, for this
+/// Safe, and its confirmed preview is this call (so the retried send carries the intent's own entry
+/// id). Any other intent is never taken.
+fn kept_for_retry(state: &Path, safe: Address, call: &Value, key: &str) -> Option<Intent> {
+    let hash = call_hash(call);
+    intents(state, safe).into_iter().find(|i| {
+        i.state == "waiting"
+            && i.idempotency_key.as_deref() == Some(key)
+            && std::fs::read(confirmed_path(state, safe, &i.preview_id))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<StopPreview>(&b).ok())
+                .is_some_and(|p| {
+                    p.safe == safe && p.entry_call_hash == hash && p.entry_cloid == i.entry_cloid
+                })
+    })
+}
+
+/// Whether the operation under `key` is proven never to have been sent: no row at all (execute
+/// writes one before any send), or a row with no transaction whose status says nothing went out.
+/// Anything else (an outcome still unknown, a transaction, a send being checked) is not proof.
+///
+/// This rests on execute's ordering: every send writes its probe row (`send_unconfirmed`) under the
+/// key BEFORE it broadcasts (writes/execute.rs, `presend_row`), and the refusal rows below are never
+/// written over such a row. If that ordering ever changes, this list must change with it.
+pub(crate) fn nothing_sent(store: &crate::indexer::store::IndexerStore, key: &str) -> bool {
+    use crate::reliability::status as st;
+    match store.get_operation(key) {
+        Ok(None) => true,
+        Ok(Some(row)) => {
+            row.tx_hash.is_none()
+                && [
+                    st::NEVER_BROADCAST,
+                    st::NOT_EXECUTED_ATTESTED,
+                    st::NOT_ON_CHAIN,
+                    st::CANCELLED,
+                    // A refusal's row (`reliability::classify_failure`): the pipeline writes it
+                    // only over no row, or a row neither in flight nor with a transaction; over
+                    // one that is, it keeps that row and logs an attempt.
+                    st::SIM_FAILED,
+                    st::POLICY_DENIED,
+                    st::PRECONDITION_MISSING,
+                    st::REVIEW_EXPIRED,
+                    st::RPC_UNAVAILABLE,
+                ]
+                .contains(&row.status.as_str())
+        }
+        // The ledger didn't answer: not proof.
+        Err(_) => false,
+    }
+}
+
+/// An intent kept after a send with an unknown outcome whose operation is now proven never sent.
+/// Only such an intent: one confirmed and not yet sent has no operation row either.
+pub(crate) fn proven_not_sent(
+    intent: &Intent,
+    store: &crate::indexer::store::IndexerStore,
+) -> bool {
+    intent.state == "waiting"
+        && intent.send_unknown_at_ms.is_some()
+        && intent.sent_at_ms.is_none()
+        && intent
+            .idempotency_key
+            .as_deref()
+            .is_some_and(|key| nothing_sent(store, key))
+}
+
+/// The stop-loss part of execute's answer when its send came back with an unknown outcome: the
+/// intent is kept (under its lock, on the record read again) and waits for the entry, bounded by
+/// [`UNKNOWN_SEND_MAX_MS`] from now. Only a kept intent gets the sentence.
+pub(crate) const SEND_UNKNOWN_STOP_SENTENCE: &str =
+    "If this order went through, Orbit places its stop-loss once it fills.";
+
+pub(crate) async fn keep_after_unknown_send(state: &Path, intent: &Intent, now_ms: u64) -> Value {
+    let kept = change_intent_now(state, intent, |i| {
+        if i.state == "waiting" && i.sent_at_ms.is_none() {
+            i.send_unknown_at_ms.get_or_insert(now_ms);
+            i.arrive_by_ms
+                .get_or_insert(now_ms.saturating_add(UNKNOWN_SEND_MAX_MS));
+        }
+    })
+    .await;
+    match kept {
+        Ok(Some(i)) if i.state == "waiting" && i.send_unknown_at_ms.is_some() => {
+            serde_json::json!({"state": "after_fill", "intent_id": i.intent_id, "sentence": SEND_UNKNOWN_STOP_SENTENCE})
+        }
+        Ok(Some(i)) if i.state == "guarding" => {
+            serde_json::json!({"state": "placed", "intent_id": i.intent_id})
+        }
+        _ => serde_json::json!({"state": "unconfirmed", "intent_id": intent.intent_id}),
+    }
+}
+
+/// An intent whose entry was proven never sent goes, and its preview goes back to pending, as
+/// before the confirm: a retry of the same call is confirmed with its stop again.
+pub(crate) fn close_not_sent(state: &Path, intent: &Intent) {
+    if let Ok(bytes) = std::fs::read(confirmed_path(state, intent.safe, &intent.preview_id))
+        && let Ok(p) = serde_json::from_slice::<StopPreview>(&bytes)
+        && p.safe == intent.safe
+    {
+        let _ = put_atomic(&pending_path(state, intent.safe, p.entry_call_hash), &bytes);
+    }
+    close_intent(state, intent);
+}
+
 /// How long execute's mark waits for a pass that holds the intent's lock.
 const MARK_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -411,7 +526,7 @@ pub(crate) async fn close_unless_guarding(state: &Path, intent: &Intent) {
     if let Some(now) = intent_now(state, intent.safe, &intent.intent_id)
         && (now.state == "waiting" || now.state == "in_review")
     {
-        close_intent(state, &now);
+        close_not_sent(state, &now);
     }
 }
 
@@ -538,6 +653,8 @@ pub(crate) fn intents(state: &Path, safe: Address) -> Vec<Intent> {
                     sends: None,
                     step_overs: 0,
                     blocked_by: None,
+                    idempotency_key: None,
+                    send_unknown_at_ms: None,
                 })
         })
         .collect();
@@ -1902,6 +2019,19 @@ impl super::Service {
                         tracing::debug!(intent_id = %intent.intent_id, "perp stop intent ended by another pass; skipped");
                         continue;
                     }
+                }
+                // Kept after a send with an unknown outcome: once its operation is proven never
+                // sent, it goes quietly (the agent had execute's error; nothing was promised).
+                let not_sent = {
+                    let guard = match self.inner.indexer.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    proven_not_sent(&intent, &guard)
+                };
+                if not_sent {
+                    close_not_sent(&state, &intent);
+                    continue;
                 }
                 let preview = checked_preview(&state, &intent);
                 let coin = preview.as_ref().map(|p| p.coin.clone()).unwrap_or_default();

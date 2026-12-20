@@ -65,6 +65,8 @@ fn intent_for(p: &StopPreview) -> Intent {
         sends: None,
         step_overs: 0,
         blocked_by: None,
+        idempotency_key: None,
+        send_unknown_at_ms: None,
     }
 }
 
@@ -371,11 +373,18 @@ fn a_tampered_record_is_never_used() {
     save_pending(state, &call, &p).unwrap();
     // Another call finds nothing; this one writes the intent and moves the preview.
     let other = json!({"kind": "manage_position", "mgmt_action": "y"});
-    assert!(confirm(state, safe(), &other, NOW).unwrap().is_none());
-    let intent = confirm(state, safe(), &call, NOW).unwrap().unwrap();
+    assert!(confirm(state, safe(), &other, "k1", NOW).unwrap().is_none());
+    let intent = confirm(state, safe(), &call, "k1", NOW).unwrap().unwrap();
     assert!(
-        confirm(state, safe(), &call, NOW).unwrap().is_none(),
-        "used once"
+        confirm(state, safe(), &call, "k2", NOW).unwrap().is_none(),
+        "used once: another key never takes it"
+    );
+    // The same key (a retry of a send whose outcome is unknown) resumes the same intent; no new one.
+    assert_eq!(
+        confirm(state, safe(), &call, "k1", NOW + 5)
+            .unwrap()
+            .map(|i| i.intent_id),
+        Some(intent.intent_id.clone())
     );
     let on_disk: Value = serde_json::from_slice(
         &std::fs::read(
@@ -401,6 +410,7 @@ fn a_tampered_record_is_never_used() {
             "confirm_hash",
             "created_at_ms",
             "entry_cloid",
+            "idempotency_key",
             "intent_id",
             "preview_id",
             "reason",
@@ -448,7 +458,7 @@ fn a_tampered_record_is_never_used() {
     // A preview of the same call without a stop takes the pending one away.
     save_pending(state, &call, &p).unwrap();
     forget_pending(state, safe(), &call);
-    assert!(confirm(state, safe(), &call, NOW).unwrap().is_none());
+    assert!(confirm(state, safe(), &call, "k3", NOW).unwrap().is_none());
 }
 
 #[test]
@@ -2056,6 +2066,242 @@ async fn a_stop_placed_past_another_order_stays_after_the_key_is_stopped() {
     assert!(venue.submitted().is_empty());
 }
 
+// ── A send whose outcome is unknown keeps its stop-loss (Security case F/G) ─────────────────────
+
+fn ledger() -> (tempfile::TempDir, crate::indexer::store::IndexerStore) {
+    let d = tempfile::tempdir().unwrap();
+    let s = crate::indexer::store::IndexerStore::open(&d.path().join("idx.sqlite3")).unwrap();
+    (d, s)
+}
+
+fn op_row(key: &str, status: &str, tx: Option<&str>) -> crate::indexer::store::OperationRow {
+    crate::indexer::store::OperationRow {
+        id: key.into(),
+        machine: "hl".into(),
+        kind: "core_perp_order".into(),
+        status: status.into(),
+        reason_code: None,
+        reason: None,
+        remediation: None,
+        tx_hash: tx.map(str::to_owned),
+        created_unix: 1,
+        updated_unix: 1,
+        detail_json: "{}".into(),
+    }
+}
+
+/// A confirmed intent for `call` under key `k1`, as execute writes it before the send.
+fn confirmed_for(state: &std::path::Path, p: &StopPreview) -> (Value, Intent) {
+    let call = json!({"kind": "manage_position", "mgmt_action": "x", "mgmt_params": {"slot": "0"}});
+    let mut p = p.clone();
+    p.entry_call_hash = crate::tools::perp_stops::call_hash(&call);
+    save_pending(state, &call, &p).unwrap();
+    let i = confirm(state, safe(), &call, "k1", NOW - 1_000)
+        .unwrap()
+        .unwrap();
+    (call, i)
+}
+
+/// Only the ledger's proof that nothing went out closes the intent: no row, or a row with no
+/// transaction whose status says so. Every outcome still unknown, or any transaction, keeps it.
+#[test]
+fn only_the_ledgers_proof_that_nothing_went_out_closes_the_intent() {
+    use crate::reliability::status as st;
+    let (_d, store) = ledger();
+    assert!(crate::tools::perp_stops::nothing_sent(&store, "none"));
+    for (status, sent) in [
+        (st::NEVER_BROADCAST, false),
+        (st::NOT_EXECUTED_ATTESTED, false),
+        (st::NOT_ON_CHAIN, false),
+        (st::CANCELLED, false),
+        (st::SEND_UNCONFIRMED, true),
+        (st::RECEIPT_UNCONFIRMED, true),
+        (st::MANUAL_CHECK_REQUIRED, true),
+        (st::PENDING, true),
+        (st::EXECUTED, true),
+        (st::EXECUTED_ATTESTED, true),
+        // A refusal's own row: written only where nothing was in flight.
+        (st::SIM_FAILED, false),
+        (st::POLICY_DENIED, false),
+        (st::PRECONDITION_MISSING, false),
+        (st::REVIEW_EXPIRED, false),
+        (st::RPC_UNAVAILABLE, false),
+    ] {
+        store
+            .record_operation(&op_row(status, status, None))
+            .unwrap();
+        assert_eq!(
+            crate::tools::perp_stops::nothing_sent(&store, status),
+            !sent,
+            "{status}"
+        );
+    }
+    // A transaction is never "nothing sent", whatever the status says.
+    store
+        .record_operation(&op_row("tx", st::NEVER_BROADCAST, Some("0x01")))
+        .unwrap();
+    assert!(!crate::tools::perp_stops::nothing_sent(&store, "tx"));
+}
+
+/// Send response lost: the intent is kept (bounded from the error), the answer says so with the
+/// sentence; when the entry arrives the stop is placed once.
+#[tokio::test]
+async fn a_lost_send_response_keeps_the_stop_and_places_it_once_the_entry_fills() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let (_call, i) = confirmed_for(state, &p);
+    let answer = crate::tools::perp_stops::keep_after_unknown_send(state, &i, NOW).await;
+    assert_eq!(
+        answer,
+        json!({"state": "after_fill", "intent_id": i.intent_id,
+               "sentence": "If this order went through, Orbit places its stop-loss once it fills."})
+    );
+    let kept = intent_now(state, safe(), &i.intent_id).unwrap();
+    assert_eq!(kept.send_unknown_at_ms, Some(NOW));
+    assert_eq!(
+        kept.arrive_by_ms,
+        Some(NOW + crate::tools::perp_stops::UNKNOWN_SEND_MAX_MS)
+    );
+    assert_eq!(kept.sent_at_ms, None);
+    // The send did go through: the ledger says so, and the entry fills.
+    let (_d, store) = ledger();
+    store
+        .record_operation(&op_row(
+            "k1",
+            crate::reliability::status::PENDING,
+            Some("0x01"),
+        ))
+        .unwrap();
+    assert!(!crate::tools::perp_stops::proven_not_sent(&kept, &store));
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    let step = pass_as_the_service_runs_it(state, &venue, &p, &i.intent_id).await;
+    assert!(matches!(step, Step::Placed { .. }), "{step:?}");
+    pass_as_the_service_runs_it(state, &venue, &p, &i.intent_id).await;
+    assert_eq!(venue.orders_sent(), 1, "placed once");
+}
+
+/// Keeping it failed (the intent is gone): the answer says "unconfirmed", never the sentence.
+#[tokio::test]
+async fn a_keep_that_could_not_be_written_never_promises_the_stop() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let (_call, i) = confirmed_for(state, &p);
+    crate::tools::perp_stops::close_intent(state, &i);
+    let answer = crate::tools::perp_stops::keep_after_unknown_send(state, &i, NOW).await;
+    assert_eq!(
+        answer,
+        json!({"state": "unconfirmed", "intent_id": i.intent_id})
+    );
+}
+
+/// Send response lost, then the ledger proves it never went out: the intent closes quietly, no
+/// stop, and the preview is pending again so a retry of the same call is confirmed with its stop.
+#[tokio::test]
+async fn a_lost_send_proven_never_sent_closes_quietly_and_a_retry_gets_its_stop() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let (call, i) = confirmed_for(state, &p);
+    let (_d, store) = ledger();
+    // Confirmed, not yet sent: no row, and still never closed by the runner.
+    assert!(!crate::tools::perp_stops::proven_not_sent(&i, &store));
+    crate::tools::perp_stops::keep_after_unknown_send(state, &i, NOW).await;
+    let kept = intent_now(state, safe(), &i.intent_id).unwrap();
+    store
+        .record_operation(&op_row(
+            "k1",
+            crate::reliability::status::SEND_UNCONFIRMED,
+            None,
+        ))
+        .unwrap();
+    assert!(
+        !crate::tools::perp_stops::proven_not_sent(&kept, &store),
+        "still unknown"
+    );
+    store
+        .record_operation(&op_row(
+            "k1",
+            crate::reliability::status::NEVER_BROADCAST,
+            None,
+        ))
+        .unwrap();
+    assert!(crate::tools::perp_stops::proven_not_sent(&kept, &store));
+    crate::tools::perp_stops::close_not_sent(state, &kept);
+    assert!(intent_now(state, safe(), &i.intent_id).is_none());
+    assert!(
+        walk_not_placed(state).is_empty(),
+        "no notice: nothing was promised"
+    );
+    let again = confirm(state, safe(), &call, "k2", NOW + 10).unwrap();
+    assert!(again.is_some_and(|j| j.entry_cloid == i.entry_cloid));
+}
+
+fn walk_not_placed(state: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let d = state
+        .join("perp-stops")
+        .join(format!("{:x}", safe()))
+        .join("not-placed");
+    std::fs::read_dir(d)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .collect()
+}
+
+/// A same-key retry (a replay of the original, or its first real send) resumes the kept intent,
+/// which watches the same entry id the retried call carries; the stop is placed once.
+#[tokio::test]
+async fn a_same_key_retry_resumes_the_kept_intent_and_places_one_stop() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let (call, i) = confirmed_for(state, &p);
+    crate::tools::perp_stops::keep_after_unknown_send(state, &i, NOW).await;
+    let resumed = confirm(state, safe(), &call, "k1", NOW + 30_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.intent_id, i.intent_id);
+    assert_eq!(
+        resumed.entry_cloid, p.entry_cloid,
+        "the retried send carries this id"
+    );
+    // Another key, or another call, never takes it.
+    assert!(confirm(state, safe(), &call, "k2", NOW).unwrap().is_none());
+    let other = json!({"kind": "manage_position", "mgmt_action": "y"});
+    assert!(confirm(state, safe(), &other, "k1", NOW).unwrap().is_none());
+    // The retry's answer: the usual confirming pass, then the background round; one stop.
+    let marked = crate::tools::perp_stops::record_sent(state, &resumed, NOW + 30_000).await;
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    let step = pass_as_the_service_runs_it(state, &venue, &p, &marked.intent_id).await;
+    assert!(matches!(step, Step::Placed { .. }), "{step:?}");
+    pass_as_the_service_runs_it(state, &venue, &p, &i.intent_id).await;
+    assert_eq!(venue.orders_sent(), 1);
+}
+
+/// Bound: the outcome stays unknown, the transaction never mines, the ledger never resolves. The
+/// intent still ends by `never_arrived`, timed from the error: no stop, no waiting row left.
+#[tokio::test]
+async fn a_kept_intent_whose_entry_never_comes_still_ends() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let (_call, i) = confirmed_for(state, &p);
+    let at = NOW - crate::tools::perp_stops::UNKNOWN_SEND_MAX_MS - 1;
+    crate::tools::perp_stops::keep_after_unknown_send(state, &i, at).await;
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    *venue.entry.lock().unwrap() = vec![Ok(None)];
+    let step = pass_as_the_service_runs_it(state, &venue, &p, &i.intent_id).await;
+    assert_eq!(step, Step::Dropped);
+    assert_eq!(venue.orders_sent(), 0);
+    assert!(
+        intent_now(state, safe(), &i.intent_id).is_none(),
+        "no waiting row left"
+    );
+}
+
 // ── One Orbit stop when the background pass acts before execute's confirming pass ──────────────
 
 /// One pass as `perp_stop_pass_for` runs it: the intent's lock, the record read again under it,
@@ -2315,8 +2561,10 @@ async fn executes_close_leaves_a_guarding_intent_to_its_pass() {
 fn every_intent_write_outside_the_runner_is_locked_on_a_fresh_read() {
     // The functions that may write: creation, the locked updates, and the runner's own steps
     // (all under the intent's lock, on the record read again under it).
-    const ALLOWED: [&str; 7] = [
+    const ALLOWED: [&str; 8] = [
         "confirm",
+        // Called only from `close_unless_guarding` and the runner, both under the lock.
+        "close_not_sent",
         "change_intent_now",
         "close_unless_guarding",
         "end_without_stop",

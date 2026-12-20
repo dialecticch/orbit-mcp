@@ -2417,6 +2417,7 @@ impl Service {
                 &state_dir,
                 safe,
                 &call_key,
+                &core.idempotency_key,
                 crate::reads::hypercore::now(),
             )
             .map_err(|_| {
@@ -2428,6 +2429,7 @@ impl Service {
         } else {
             None
         };
+        let idempotency_key = core.idempotency_key.clone();
         let stall = crate::writes::timings::StallMarker::new();
         let outcome = tokio::time::timeout(
             deadline.remaining(),
@@ -2439,9 +2441,30 @@ impl Service {
             // entry's own status.
             stall_refusal("execute_action", &machine, &stall)
         })?;
-        // Nothing was sent: the intent goes, so a later order in the same slot never takes it.
+        // An error: the intent goes only when the ledger proves nothing was sent. Otherwise (the
+        // send's outcome is unknown) it is kept for the entry, as on the timeout path, and the
+        // answer says so.
+        let mut kept_stop = None;
         if let (Some(intent), Err(_)) = (&stop_intent, &outcome) {
-            super::perp_stops::close_unless_guarding(&state_dir, intent).await;
+            let not_sent = {
+                let guard = match self.inner.indexer.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                super::perp_stops::nothing_sent(&guard, &idempotency_key)
+            };
+            if not_sent {
+                super::perp_stops::close_unless_guarding(&state_dir, intent).await;
+            } else {
+                kept_stop = Some(
+                    super::perp_stops::keep_after_unknown_send(
+                        &state_dir,
+                        intent,
+                        crate::reads::hypercore::now(),
+                    )
+                    .await,
+                );
+            }
         }
         // A rewards claim with nothing to claim is an answer.
         if let Some(answer) = nothing_to_claim(&outcome, &call) {
@@ -2451,7 +2474,18 @@ impl Service {
                 machine_source,
             ))]));
         }
-        let outcome = outcome.map_err(|e| self.map_exec_error(&machine, e))?;
+        let outcome = outcome.map_err(|e| {
+            let mut err = self.map_exec_error(&machine, e);
+            if let Some(stop) = kept_stop.take() {
+                let mut data = err.data.take().unwrap_or_else(|| serde_json::json!({}));
+                if !data.is_object() {
+                    data = serde_json::json!({"detail": data});
+                }
+                data["stop_loss"] = stop;
+                err.data = Some(data);
+            }
+            err
+        })?;
         // After any executed action, cancel Orbit's leftover stop-loss/take-profit on
         // markets now flat, in the background.
         let _ = self.spawn_protection_sweep_after_action(&machine, &outcome);
