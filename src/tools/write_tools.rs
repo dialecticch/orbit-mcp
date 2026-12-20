@@ -2441,7 +2441,7 @@ impl Service {
         })?;
         // Nothing was sent: the intent goes, so a later order in the same slot never takes it.
         if let (Some(intent), Err(_)) = (&stop_intent, &outcome) {
-            super::perp_stops::close_intent(&state_dir, intent);
+            super::perp_stops::close_unless_guarding(&state_dir, intent).await;
         }
         // A rewards claim with nothing to claim is an answer.
         if let Some(answer) = nothing_to_claim(&outcome, &call) {

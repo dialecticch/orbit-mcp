@@ -359,6 +359,81 @@ pub(crate) fn save_intent(state: &Path, intent: &Intent) -> std::io::Result<()> 
 }
 
 /// Remove an intent and its confirmed preview: its stop is placed, or its entry never filled.
+/// How long execute's mark waits for a pass that holds the intent's lock.
+const MARK_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A change execute makes to an intent after its send, made on the record as it is now: under the
+/// intent's lock, read again, so a pass that already placed, adopted or stepped over keeps what it
+/// recorded (one record for every pass; two stops on ad092b4 came from a stale copy written over
+/// it). `Ok(None)`: the intent was closed meanwhile, and is never written back. `Err`: the record
+/// couldn't be written, or a pass held the lock longer than [`MARK_LOCK_WAIT`].
+pub(crate) async fn change_intent_now(
+    state: &Path,
+    intent: &Intent,
+    change: impl FnOnce(&mut Intent),
+) -> Result<Option<Intent>, ()> {
+    let started = std::time::Instant::now();
+    let _held = loop {
+        match lock_intent(state, intent.safe, &intent.intent_id) {
+            IntentLock::Busy if started.elapsed() < MARK_LOCK_WAIT => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            IntentLock::Busy => return Err(()),
+            held => break held,
+        }
+    };
+    let Some(mut now) = intent_now(state, intent.safe, &intent.intent_id) else {
+        return Ok(None);
+    };
+    let before = now.clone();
+    change(&mut now);
+    if now != before {
+        save_intent(state, &now).map_err(|_| ())?;
+    }
+    Ok(Some(now))
+}
+
+/// Execute's close of an intent whose entry never reached Hyperliquid (reverted, dropped, or the
+/// execute failed): under the intent's lock, on the record read again, and only while it still
+/// waits or is in review. A guarding intent has a stop on the book, and the pass owns it; a lock
+/// held past [`MARK_LOCK_WAIT`] closes nothing.
+pub(crate) async fn close_unless_guarding(state: &Path, intent: &Intent) {
+    let started = std::time::Instant::now();
+    let _held = loop {
+        match lock_intent(state, intent.safe, &intent.intent_id) {
+            IntentLock::Busy if started.elapsed() < MARK_LOCK_WAIT => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            IntentLock::Busy => return,
+            held => break held,
+        }
+    };
+    if let Some(now) = intent_now(state, intent.safe, &intent.intent_id)
+        && (now.state == "waiting" || now.state == "in_review")
+    {
+        close_intent(state, &now);
+    }
+}
+
+/// Execute's mark that the entry was sent: the arrival clock starts at `now_ms`, on an intent that
+/// still waits and has no send time. Nothing else in the record changes.
+pub(crate) async fn record_sent(state: &Path, intent: &Intent, now_ms: u64) -> Intent {
+    let mark = |i: &mut Intent| {
+        if i.state == "waiting" && i.sent_at_ms.is_none() {
+            i.sent_at_ms = Some(now_ms);
+        }
+    };
+    match change_intent_now(state, intent, mark).await {
+        Ok(Some(now)) => now,
+        // Closed meanwhile, or not marked: the confirming pass reads the record itself.
+        _ => {
+            let mut seen = intent.clone();
+            mark(&mut seen);
+            seen
+        }
+    }
+}
+
 pub(crate) fn close_intent(state: &Path, intent: &Intent) {
     let _ = std::fs::remove_file(intent_path(state, intent.safe, &intent.intent_id));
     let _ = std::fs::remove_file(confirmed_path(state, intent.safe, &intent.preview_id));
@@ -1949,24 +2024,27 @@ impl super::Service {
     ) -> Value {
         // Mined and failed, or never mined: nothing reached Hyperliquid.
         if matches!(executed["status"].as_str(), Some("reverted" | "dropped")) {
-            close_intent(state, intent);
+            close_unless_guarding(state, intent).await;
             return serde_json::json!({"state": "not_sent"});
         }
         // Held for review: the stop waits for the review, not for the arrival clock.
         if executed["status"].as_str() == Some("pending_confirmation") {
-            let mut held = intent.clone();
-            held.state = "in_review".into();
-            held.review_id = executed["pending_id"].as_str().map(str::to_owned);
-            held.reason = Some("in_review".into());
-            if save_intent(state, &held).is_err() {
+            let review_id = executed["pending_id"].as_str().map(str::to_owned);
+            let held = change_intent_now(state, intent, |i| {
+                if i.state == "waiting" {
+                    i.state = "in_review".into();
+                    i.review_id = review_id;
+                    i.reason = Some("in_review".into());
+                }
+            })
+            .await;
+            if !matches!(held, Ok(Some(_))) {
                 return serde_json::json!({"state": "unconfirmed", "intent_id": intent.intent_id});
             }
             return serde_json::json!({"state": "in_review", "intent_id": intent.intent_id, "sentence": IN_REVIEW_SENTENCE});
         }
         // Sent now: the arrival clock starts here, not at the intent.
-        let mut sent = intent.clone();
-        sent.sent_at_ms = Some(crate::reads::hypercore::now());
-        let _ = save_intent(state, &sent);
+        let sent = record_sent(state, intent, crate::reads::hypercore::now()).await;
         let intent = &sent;
         let resting = checked_preview(state, intent).is_some_and(|p| p.entry_tif != "ioc");
         if resting {

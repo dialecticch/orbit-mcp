@@ -2055,3 +2055,308 @@ async fn a_stop_placed_past_another_order_stays_after_the_key_is_stopped() {
     assert!(hooks.blocked_by.is_none());
     assert!(venue.submitted().is_empty());
 }
+
+// ── One Orbit stop when the background pass acts before execute's confirming pass ──────────────
+
+/// One pass as `perp_stop_pass_for` runs it: the intent's lock, the record read again under it,
+/// the send records the pass saved copied back, then `settle`.
+async fn pass_as_the_service_runs_it(
+    state: &std::path::Path,
+    venue: &Fake,
+    p: &StopPreview,
+    id: &str,
+) -> Step {
+    let _held = lock_intent(state, safe(), id);
+    let mut i = intent_now(state, safe(), id).expect("the intent is open");
+    let saved = std::sync::Mutex::new(None::<Intent>);
+    let record = |x: &Intent| {
+        let ok = save_intent(state, x).is_ok();
+        if ok {
+            *saved.lock().unwrap() = Some(x.clone());
+        }
+        ok
+    };
+    let (step, _, _) = pass_with(venue, p, &i, &record).await;
+    if let Some(s) = saved.lock().unwrap().take() {
+        i.sends = s.sends;
+        i.step_overs = s.step_overs;
+    }
+    assert!(settle(state, &i, &step, NOW));
+    step
+}
+
+/// Orbit's stop-loss rows for this intent resting on the book, by any of its ids.
+fn orbit_stops_resting(venue: &Fake, i: &Intent) -> usize {
+    let ids: Vec<String> = (0..=crate::tools::perp_stops::STEP_OVERS_MAX + 1)
+        .map(|g| crate::hl_exchange::cloid_text(stop_cloid_gen(&i.intent_id, g)))
+        .collect();
+    let sent: Vec<String> = venue
+        .submitted()
+        .iter()
+        .filter_map(|b| b["action"]["orders"][0]["c"].as_str().map(str::to_owned))
+        .collect();
+    venue
+        .book
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            r.cloid
+                .as_ref()
+                .is_some_and(|c| ids.contains(c) && (sent.contains(c) || r.oid == 2001))
+        })
+        .count()
+}
+
+/// Packages N1 on ad092b4: a matching row with this stop's id lands before the background pass's
+/// send, which adopts it. Execute's confirming pass then runs under the lock: it must keep that
+/// stop, never send another.
+#[tokio::test]
+async fn an_adopted_stop_is_kept_by_executes_confirming_pass() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    venue
+        .lands_on_read
+        .lock()
+        .unwrap()
+        .push((2, their_stop(&p, 2001, "38.0")));
+    let i = recording(&p);
+    save_intent(state, &i).unwrap();
+    // Execute's copy, from before the send.
+    let executes = i.clone();
+    let first = pass_as_the_service_runs_it(state, &venue, &p, &i.intent_id).await;
+    assert!(matches!(first, Step::Placed { oid: 2001, .. }), "{first:?}");
+    let marked = crate::tools::perp_stops::record_sent(state, &executes, NOW).await;
+    let second = pass_as_the_service_runs_it(state, &venue, &p, &marked.intent_id).await;
+    assert!(
+        matches!(second, Step::Placed { oid: 2001, .. }),
+        "{second:?}"
+    );
+    assert_eq!(venue.orders_sent(), 0, "the adopted stop is the one stop");
+    assert_eq!(
+        intent_now(state, safe(), &i.intent_id).unwrap().step_overs,
+        0
+    );
+}
+
+/// Packages N4a/N4b on ad092b4: another order holds the stop's first id, so the background pass
+/// places the stop under the next id. Execute's confirming pass then runs under the lock: it must
+/// find that stop as this intent's own and send nothing.
+#[tokio::test]
+async fn a_stepped_over_stop_is_kept_by_executes_confirming_pass() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    venue
+        .book
+        .lock()
+        .unwrap()
+        .push(their_stop(&p, 2002, "30.0"));
+    let i = recording(&p);
+    save_intent(state, &i).unwrap();
+    let executes = i.clone();
+    let first = pass_as_the_service_runs_it(state, &venue, &p, &i.intent_id).await;
+    assert!(
+        matches!(first, Step::Placed { generation: 1, .. }),
+        "{first:?}"
+    );
+    assert_eq!(venue.orders_sent(), 1);
+    let marked = crate::tools::perp_stops::record_sent(state, &executes, NOW).await;
+    let second = pass_as_the_service_runs_it(state, &venue, &p, &marked.intent_id).await;
+    assert!(
+        matches!(second, Step::Placed { generation: 1, .. }),
+        "{second:?}"
+    );
+    assert_eq!(venue.orders_sent(), 1, "one send for both passes");
+    assert_eq!(orbit_stops_resting(&venue, &i), 1);
+    assert_eq!(
+        intent_now(state, safe(), &i.intent_id).unwrap().step_overs,
+        1,
+        "never rises while the stop rests"
+    );
+}
+
+/// The invariant, over every order of the background pass, execute's mark and the confirming pass,
+/// with the stop's first id free, matching-and-landing (N1), or held by another order (N4): at most
+/// one resting Orbit stop for the intent, and the step-over count never rises while it rests.
+#[tokio::test]
+async fn any_order_of_passes_and_the_mark_leaves_one_orbit_stop() {
+    #[derive(Clone, Copy, Debug)]
+    enum Book {
+        Free,
+        LandsMatching,
+        HeldByAnother,
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum Order {
+        PassMarkPass,
+        MarkPassPass,
+        PassPassMark,
+        PassMarkPassPass,
+    }
+    for book in [Book::Free, Book::LandsMatching, Book::HeldByAnother] {
+        for order in [
+            Order::PassMarkPass,
+            Order::MarkPassPass,
+            Order::PassPassMark,
+            Order::PassMarkPassPass,
+        ] {
+            let p = preview_of(price("38"), NOW - 1_000);
+            let dir = tempfile::tempdir().unwrap();
+            let state = dir.path();
+            let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+            match book {
+                Book::Free => {}
+                Book::LandsMatching => venue
+                    .lands_on_read
+                    .lock()
+                    .unwrap()
+                    .push((2, their_stop(&p, 2001, "38.0"))),
+                Book::HeldByAnother => venue
+                    .book
+                    .lock()
+                    .unwrap()
+                    .push(their_stop(&p, 2002, "30.0")),
+            }
+            let i = recording(&p);
+            save_intent(state, &i).unwrap();
+            let executes = i.clone();
+            let steps: &[bool] = match order {
+                // true: a pass; false: execute's mark.
+                Order::PassMarkPass => &[true, false, true],
+                Order::MarkPassPass => &[false, true, true],
+                Order::PassPassMark => &[true, true, false],
+                Order::PassMarkPassPass => &[true, false, true, true],
+            };
+            let mut resting_overs = None;
+            for &is_pass in steps {
+                if is_pass {
+                    pass_as_the_service_runs_it(state, &venue, &p, &i.intent_id).await;
+                } else {
+                    crate::tools::perp_stops::record_sent(state, &executes, NOW).await;
+                }
+                assert!(orbit_stops_resting(&venue, &i) <= 1, "{book:?} {order:?}");
+                let overs = intent_now(state, safe(), &i.intent_id).unwrap().step_overs;
+                if orbit_stops_resting(&venue, &i) == 1 {
+                    if let Some(before) = resting_overs {
+                        assert_eq!(
+                            overs, before,
+                            "{book:?} {order:?}: step-overs rose while the stop rested"
+                        );
+                    }
+                    resting_overs = Some(overs);
+                }
+            }
+            assert_eq!(orbit_stops_resting(&venue, &i), 1, "{book:?} {order:?}");
+            let now = intent_now(state, safe(), &i.intent_id).unwrap();
+            assert_eq!(now.state, "guarding", "{book:?} {order:?}");
+            assert_eq!(
+                now.sent_at_ms,
+                if matches!(order, Order::MarkPassPass) {
+                    Some(NOW)
+                } else {
+                    None
+                },
+                "{book:?} {order:?}: the mark never rewrites a guarding record"
+            );
+        }
+    }
+}
+
+/// The mark never brings back an intent a pass closed, and never touches a record that moved on.
+#[tokio::test]
+async fn the_mark_never_rewrites_or_recreates_the_record() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let i = recording(&p);
+    // Closed meanwhile: not written back.
+    let seen = crate::tools::perp_stops::record_sent(state, &i, NOW).await;
+    assert_eq!(seen.sent_at_ms, Some(NOW));
+    assert!(intent_now(state, safe(), &i.intent_id).is_none());
+    // Waiting: only the send time is set.
+    save_intent(state, &i).unwrap();
+    crate::tools::perp_stops::record_sent(state, &i, NOW).await;
+    let mut expected = i.clone();
+    expected.sent_at_ms = Some(NOW);
+    assert_eq!(intent_now(state, safe(), &i.intent_id).unwrap(), expected);
+}
+
+/// Execute's close (reverted, dropped, or a failed execute) never ends an intent a pass already
+/// guards: its stop is on the book and the pass owns it.
+#[tokio::test]
+async fn executes_close_leaves_a_guarding_intent_to_its_pass() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    let i = recording(&p);
+    save_intent(state, &i).unwrap();
+    pass_as_the_service_runs_it(state, &venue, &p, &i.intent_id).await;
+    crate::tools::perp_stops::close_unless_guarding(state, &i).await;
+    assert_eq!(
+        intent_now(state, safe(), &i.intent_id).unwrap().state,
+        "guarding"
+    );
+    // Still waiting: closed.
+    let q = preview_of(price("38"), NOW - 2_000);
+    let j = recording(&q);
+    save_intent(state, &j).unwrap();
+    crate::tools::perp_stops::close_unless_guarding(state, &j).await;
+    assert!(intent_now(state, safe(), &j.intent_id).is_none());
+}
+
+/// Every write of an intent outside the pass runner goes through the locked update on a fresh
+/// read: no `save_intent` or `close_intent` call anywhere else (creation in `confirm` aside).
+#[test]
+fn every_intent_write_outside_the_runner_is_locked_on_a_fresh_read() {
+    // The functions that may write: creation, the locked updates, and the runner's own steps
+    // (all under the intent's lock, on the record read again under it).
+    const ALLOWED: [&str; 7] = [
+        "confirm",
+        "change_intent_now",
+        "close_unless_guarding",
+        "end_without_stop",
+        "settle",
+        "perp_stop_pass_for",
+        "record_sent",
+    ];
+    for file in ["src/tools/perp_stops.rs", "src/tools/write_tools.rs"] {
+        let src = std::fs::read_to_string(file).unwrap();
+        // The whole file: the test modules live in their own files.
+        let body = src.as_str();
+        let mut current = "";
+        let mut seen = 0;
+        for line in body.lines() {
+            let t = line.trim_start();
+            if let Some(rest) = t
+                .strip_prefix("pub(crate) async fn ")
+                .or(t.strip_prefix("pub(crate) fn "))
+                .or(t.strip_prefix("async fn "))
+                .or(t.strip_prefix("fn "))
+                .or(t.strip_prefix("pub async fn "))
+                .or(t.strip_prefix("pub fn "))
+            {
+                current = rest.split(['(', '<']).next().unwrap_or("");
+            }
+            if t.starts_with("//") {
+                continue;
+            }
+            for call in ["save_intent(", "close_intent("] {
+                if t.contains(call) && !t.contains(&format!("fn {call}")) {
+                    seen += 1;
+                    assert!(
+                        ALLOWED.contains(&current),
+                        "{file}: `{call}` in `{current}` writes an intent outside the locked update: {t}"
+                    );
+                }
+            }
+        }
+        if file.ends_with("perp_stops.rs") {
+            assert!(seen >= 8, "the scan finds the runner's own writes ({seen})");
+        }
+    }
+}
