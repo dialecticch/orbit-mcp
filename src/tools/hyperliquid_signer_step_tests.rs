@@ -1097,4 +1097,133 @@ mod readd_lifts_stop_tests {
             NOW
         ));
     }
+
+    /// A state where the stop on `SAFE` carries an executed removal's cause.
+    fn removal_stopped(dir: &std::path::Path) {
+        crate::hl_agent::LocalStop::for_safe(dir, SAFE)
+            .engage_for_removal(REMOVED_AT)
+            .unwrap();
+        route::save_removal(dir, &saved_removal()).unwrap();
+        route::record_removed(dir, "hyper", ORBIT, REMOVED_AT + 1).unwrap();
+    }
+
+    /// A batch whose file and preimage agree, as a saved one must.
+    fn real_batch(nonce: u64, created_at_ms: u64, wallet: Address) -> route::Artifact {
+        let calls = route::route_calls(&[named(wallet)]).unwrap();
+        let (b, _) =
+            crate::owner_tx::build_value_batch("id", "d", 999, SAFE, created_at_ms, &calls)
+                .unwrap();
+        let mut a = batch(nonce, created_at_ms, wallet);
+        a.preimage =
+            crate::owner::core_hype_top_up::preimage_from_batch(SAFE, 999, nonce, &b).unwrap();
+        a.safe_tx_hash = crate::onboard::batch_show::digest(&a.preimage).unwrap();
+        a.tx_builder_json = serde_json::to_string(&b).unwrap();
+        a
+    }
+
+    /// [`removal`] with a batch that can be saved.
+    fn saved_removal() -> route::Removal {
+        route::Removal {
+            batch: Some(real_batch(5, REMOVED_AT, THEIRS)),
+            ..removal()
+        }
+    }
+
+    fn items(view: &Value) -> Vec<String> {
+        serde_json::from_value(view["items"].clone()).unwrap()
+    }
+
+    /// Y1: the re-add says it also lets Orbit use its key again exactly when executing it lifts
+    /// the removal's stop, from the same check as the lift; never for a person's own stop, or
+    /// with no stop at all.
+    #[test]
+    fn the_readd_says_it_resumes_the_key_only_when_it_lifts_the_stop() {
+        assert_eq!(
+            READD_RESUMES_LINE,
+            "Approving this also lets Orbit use its Hyperliquid key for this wallet again."
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let lift = |d: &std::path::Path| {
+            readd_would_lift(d, "hyper", SAFE, &readd(), &[ORBIT], NOW).is_some()
+        };
+        // No stop: no line.
+        assert!(!lift(dir.path()));
+        assert!(
+            !items(&batch_view(&readd(), lift(dir.path())))
+                .contains(&READD_RESUMES_LINE.to_string())
+        );
+        // The executed removal's stop: the line, last, after the registration.
+        removal_stopped(dir.path());
+        assert!(lift(dir.path()));
+        let shown = items(&batch_view(&readd(), lift(dir.path())));
+        assert_eq!(shown.last().map(String::as_str), Some(READD_RESUMES_LINE));
+        assert_eq!(shown.len(), 2);
+        // A person's own stop on top of it (plain cause): no line, no lift.
+        let other = tempfile::tempdir().unwrap();
+        crate::hl_agent::LocalStop::for_safe(other.path(), SAFE)
+            .engage()
+            .unwrap();
+        route::save_removal(other.path(), &saved_removal()).unwrap();
+        route::record_removed(other.path(), "hyper", ORBIT, REMOVED_AT + 1).unwrap();
+        assert!(!lift(other.path()));
+        // A batch registering someone else's wallet: no line either.
+        assert!(
+            readd_would_lift(
+                dir.path(),
+                "hyper",
+                SAFE,
+                &batch(6, REMOVED_AT + 1, THEIRS),
+                &[ORBIT],
+                NOW
+            )
+            .is_none()
+        );
+    }
+
+    /// Y1 in the batch description: the file is rebuilt with the line, and the transaction the
+    /// owners sign stays the same; a batch that would sign something else is refused.
+    #[test]
+    fn the_described_batch_signs_the_same_transaction() {
+        let calls = route::route_calls(&[named(ORBIT)]).unwrap();
+        let (b, _) =
+            crate::owner_tx::build_value_batch("id", "Register", 999, SAFE, NOW, &calls).unwrap();
+        let preimage =
+            crate::owner::core_hype_top_up::preimage_from_batch(SAFE, 999, 6, &b).unwrap();
+        let mut a = readd();
+        a.created_at_ms = NOW;
+        a.safe_tx_hash = crate::onboard::batch_show::digest(&preimage).unwrap();
+        a.preimage = preimage;
+        let json =
+            described_again(&a, &calls, "id", &format!("Register. {READD_RESUMES_LINE}")).unwrap();
+        assert!(json.contains(READD_RESUMES_LINE), "{json}");
+        a.safe_tx_hash = Default::default();
+        assert!(described_again(&a, &calls, "id", "x").is_err());
+    }
+
+    /// Y4: a lift is recorded and shows in Activity with the owner's line, and only the newest 50
+    /// are kept.
+    #[test]
+    fn a_lift_shows_in_activity() {
+        assert_eq!(
+            crate::hl_agent::READD_LIFT_ACTIVITY,
+            "Your wallet added Orbit's Hyperliquid key back, so Orbit uses it again."
+        );
+        let dir = tempfile::tempdir().unwrap();
+        crate::hl_agent::record_readd_lift(dir.path(), SAFE, "hyperevm", 1_700_000_000_000)
+            .unwrap();
+        let entries =
+            crate::owner::activity_feed::readd_lifts(&crate::hl_agent::readd_lifts(dir.path()));
+        let [e] = entries.as_slice() else {
+            panic!("one lift, one line: {entries:?}");
+        };
+        assert_eq!(e.title, crate::hl_agent::READD_LIFT_ACTIVITY);
+        assert_eq!(e.time, 1_700_000_000);
+        assert_eq!(e.category, "info");
+        assert_eq!(e.network.as_deref(), Some("hyperevm"));
+        for n in 0..60 {
+            crate::hl_agent::record_readd_lift(dir.path(), SAFE, "hyperevm", 1_700_000_000_000 + n)
+                .unwrap();
+        }
+        assert_eq!(crate::hl_agent::readd_lifts(dir.path()).len(), 50);
+    }
 }
