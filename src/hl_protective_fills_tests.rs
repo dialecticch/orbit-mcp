@@ -9,6 +9,18 @@ fn temp_store() -> (tempfile::TempDir, Mutex<IndexerStore>) {
 
 /// A placing row as `protect_position` writes it (one leg).
 fn placing(store: &Mutex<IndexerStore>, id: &str, oid: u64, kind: &str, created: i64) {
+    placing_quoted(store, id, oid, kind, created, Some("USDC"));
+}
+
+/// [`placing`] with the settlement token read at placing (`None`: a row from before 0.1.19).
+fn placing_quoted(
+    store: &Mutex<IndexerStore>,
+    id: &str,
+    oid: u64,
+    kind: &str,
+    created: i64,
+    quote: Option<&str>,
+) {
     let row = OperationRow {
         id: id.into(),
         machine: "demo".into(),
@@ -22,7 +34,7 @@ fn placing(store: &Mutex<IndexerStore>, id: &str, oid: u64, kind: &str, created:
         updated_unix: created,
         detail_json: json!({"label": "Stop-loss on BTC",
             "detail": {"market": "BTC-PERP", "kind": kind, "trigger": "61000", "oid": oid,
-                       "response": {"statuses": ["waitingForTrigger"]}},
+                       "response": {"statuses": ["waitingForTrigger"]}, "quote": quote},
             "activity": {"category": "operations", "kind": KIND, "chain": "hyperevm"}})
         .to_string(),
     };
@@ -573,4 +585,41 @@ fn the_replaced_mark_lands_on_the_stop_that_was_replaced() {
             .get("replaced_by")
             .is_none()
     );
+}
+
+/// The profit or loss names the token the market settles in, as read when the order was placed:
+/// USDC on the main dex, the HIP-3 market's own collateral elsewhere, and no token at all for a row
+/// without it (placed before 0.1.19, or the read failed) or with a malformed one: never a guessed
+/// "USDC".
+#[test]
+fn the_profit_or_loss_names_the_markets_own_token_or_none() {
+    let (_d, store) = temp_store();
+    let cases: [(u64, Option<&str>, &str); 4] = [
+        (31, Some("USDC"), "+12 USDC."),
+        (32, Some("USDH"), "+12 USDH."),
+        (33, None, "+12."),
+        (34, Some("US DC!"), "+12."),
+    ];
+    for (oid, quote, end) in cases {
+        placing_quoted(
+            &store,
+            &format!("hl-protect-{oid}-0-sl"),
+            oid,
+            "sl",
+            T0,
+            quote,
+        );
+        let mut f = fill(oid, oid, "0.01", "61250", "12", "0", 1_000);
+        f.as_object_mut().unwrap().remove("feeToken");
+        run(&store, &[oid], json!([f]), &[], NOW, json!({}));
+        let said = op(&store, &format!("hl-protective-fill-{oid}"))
+            .unwrap()
+            .0
+            .reason
+            .unwrap();
+        assert!(
+            said.ends_with(&format!("Profit or loss on this close: {end}")),
+            "{said}"
+        );
+    }
 }

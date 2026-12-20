@@ -2470,6 +2470,13 @@ impl Service {
                 crate::reads::hypercore::now(),
             )
             .is_ok();
+        // The token the market settles profit and loss in, read once when something was placed:
+        // the fill sentence names it later, never a guess (absent when the read fails).
+        let quote = if out.legs.iter().any(|l| l.oid.is_some()) {
+            crate::writes::in_words::read_quote(out.preview.asset).await
+        } else {
+            None
+        };
         // One ledger row per leg, each with its own status.
         for leg in &out.legs {
             let state = if out.state == "busy" || out.state == "rejected" {
@@ -2483,7 +2490,7 @@ impl Service {
                 format!("hl-protect-{}-{}-{}", out.nonce_ms, out.preview.asset, leg.kind.wire()),
                 state,
                 &out.preview.in_words,
-                json!({"market": format!("{}-PERP", out.preview.coin), "kind": leg.kind.wire(), "trigger": leg.trigger, "oid": leg.oid, "reason": leg.reason.as_ref().or(out.reason.as_ref()), "replaced": out.replaced, "replace_left": out.replace_left, "response": out.response, "connection_id": format!("{:#x}", out.connection_id)}),
+                json!({"market": format!("{}-PERP", out.preview.coin), "kind": leg.kind.wire(), "trigger": leg.trigger, "oid": leg.oid, "reason": leg.reason.as_ref().or(out.reason.as_ref()), "replaced": out.replaced, "replace_left": out.replace_left, "response": out.response, "connection_id": format!("{:#x}", out.connection_id), "quote": quote}),
             );
         }
         output(json!({

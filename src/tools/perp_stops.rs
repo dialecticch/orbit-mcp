@@ -2303,6 +2303,8 @@ impl super::Service {
                             *oid,
                         );
                     }
+                    // The token the market settles profit and loss in, for the fill sentence.
+                    let quote = crate::writes::in_words::read_quote(p.asset).await;
                     self.record_protective(
                         &local.machine,
                         &local.cfg.chain,
@@ -2313,7 +2315,7 @@ impl super::Service {
                         ),
                         "placed",
                         &placed_after_fill_line(&p.coin, *crossed),
-                        serde_json::json!({"market": format!("{}-PERP", p.coin), "kind": "sl", "oid": oid, "intent_id": intent.intent_id}),
+                        serde_json::json!({"market": format!("{}-PERP", p.coin), "kind": "sl", "oid": oid, "intent_id": intent.intent_id, "quote": quote}),
                     );
                 }
                 // A stop-loss the owner asked for that ends without a stop on the book is said, never

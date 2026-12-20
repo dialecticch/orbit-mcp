@@ -46,6 +46,9 @@ pub struct Placed {
     pub status_checked_ms: Option<u64>,
     /// The order Orbit placed in its place (a perp-order stop resized or replaced).
     pub replaced_by: Option<u64>,
+    /// The token the market settles profit and loss in, read when the order was placed. `None`
+    /// for a row from before 0.1.19 or a failed read: the sentence then names no token.
+    pub quote: Option<String>,
 }
 
 /// The placing rows of `machine` whose order id is one of Orbit's protective ids.
@@ -68,6 +71,10 @@ pub fn placed(store: &IndexerStore, machine: &str, protective: &BTreeSet<u64>) -
                 outcome: d["trigger_outcome"]["state"].as_str().map(str::to_string),
                 status_checked_ms: d["trigger_outcome"]["status_checked_ms"].as_u64(),
                 replaced_by: d["replaced_by"].as_u64(),
+                quote: d["detail"]["quote"]
+                    .as_str()
+                    .filter(|q| safe_token(q))
+                    .map(str::to_string),
             })
         })
         .collect()
@@ -201,11 +208,27 @@ fn signed(pnl: &str) -> String {
     }
 }
 
-/// The sentence for a filled or partly filled order. Agent- and owner-read.
-pub fn fill_sentence(kind: &str, market: &str, t: &Totals, partly: bool) -> String {
+/// A token name as Hyperliquid's lists give it, safe to put in a sentence.
+fn safe_token(q: &str) -> bool {
+    !q.is_empty() && q.len() <= 16 && q.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// The sentence for a filled or partly filled order. Agent- and owner-read. `quote`: the token the
+/// market settles profit and loss in, as read when the order was placed; without it the amount
+/// stands alone, never with a guessed token.
+pub fn fill_sentence(
+    kind: &str,
+    market: &str,
+    t: &Totals,
+    partly: bool,
+    quote: Option<&str>,
+) -> String {
     let what = order_words(kind);
     let coin = coin_of(market);
-    let pnl = signed(&t.realised);
+    let pnl = match quote {
+        Some(q) => format!("{} {q}", signed(&t.realised)),
+        None => signed(&t.realised),
+    };
     // The fee clause names the token Hyperliquid reported, and is left out when it named none (or several).
     let fees = t
         .fee_token
@@ -214,12 +237,12 @@ pub fn fill_sentence(kind: &str, market: &str, t: &Totals, partly: bool) -> Stri
         .unwrap_or_default();
     if partly {
         format!(
-            "Your {what} on {coin} was triggered and partly filled: {} at an average price of {}. Profit or loss so far: {pnl} USDC{fees}. The rest of the order stays open.",
+            "Your {what} on {coin} was triggered and partly filled: {} at an average price of {}. Profit or loss so far: {pnl}{fees}. The rest of the order stays open.",
             t.size, t.price
         )
     } else {
         format!(
-            "Your {what} on {coin} was triggered and filled: {} at an average price of {}. Profit or loss on this close: {pnl} USDC{fees}.",
+            "Your {what} on {coin} was triggered and filled: {} at an average price of {}. Profit or loss on this close: {pnl}{fees}.",
             t.size, t.price
         )
     }
@@ -414,7 +437,13 @@ pub fn record(store: &Mutex<IndexerStore>, placed: &Placed, outcome: &Outcome, n
             let Some(t) = totals(&all) else {
                 return;
             };
-            let sentence = fill_sentence(&placed.kind, &placed.market, &t, *partly);
+            let sentence = fill_sentence(
+                &placed.kind,
+                &placed.market,
+                &t,
+                *partly,
+                placed.quote.as_deref(),
+            );
             let state = if *partly { "partly_filled" } else { "filled" };
             let created = previous.as_ref().map_or(now, |r| r.created_unix);
             let fill_row = OperationRow {
