@@ -4655,6 +4655,9 @@ rootfile = "local:{rootfile}"
     /// The shipped default (the feed's catalog) and a git-hosted URL behave
     /// alike: refused without a key, never read anonymously, and read from
     /// the feed with the stored key once one exists.
+    // The normal build's read at the feed; a test build refuses that remap (catalog.rs
+    // `fixtures_remap_tests`).
+    #[cfg(not(feature = "acceptance-fixtures"))]
     #[tokio::test]
     async fn a_git_catalog_is_not_fetched_until_a_key_exists() {
         let dir = tempfile::tempdir().unwrap();
@@ -5399,6 +5402,47 @@ rootfile = "local:{rootfile}"
                 .get(&key)
                 .is_some_and(|h| !h.is_finished()),
             "one live poller remains"
+        );
+    }
+
+    /// health_check's short default against `detail: true` on one setup: every top-level field of
+    /// the full answer is in the short one, in the same order (version and build first); the full
+    /// answer has no `left_out`; the short one is never longer.
+    #[tokio::test]
+    async fn health_check_short_by_default_and_whole_with_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = acting_with_usd_yield(dir.path()).await;
+        let text = |r: &CallToolResult| r.content[0].as_text().unwrap().text.clone();
+        let full = text(
+            &svc.health_check(Parameters(crate::tools::HealthCheckArgs {
+                detail: Some(true),
+            }))
+            .await
+            .unwrap(),
+        );
+        let short = text(
+            &svc.health_check(Parameters(crate::tools::HealthCheckArgs::default()))
+                .await
+                .unwrap(),
+        );
+        let keys = |t: &str| -> Vec<String> {
+            serde_json::from_str::<crate::tools::health_short::Ordered>(t)
+                .unwrap()
+                .0
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect()
+        };
+        let (fk, sk) = (keys(&full), keys(&short));
+        assert_eq!(&fk[..2], ["version", "build"]);
+        assert!(!fk.contains(&"left_out".to_string()));
+        let sk_fields: Vec<String> = sk.into_iter().filter(|k| k != "left_out").collect();
+        assert_eq!(fk, sk_fields);
+        assert!(short.len() <= full.len());
+        eprintln!(
+            "health_check bytes: full {} short {}",
+            full.len(),
+            short.len()
         );
     }
 
@@ -6654,6 +6698,89 @@ default_context = true
         assert!(
             root.get("out_of_scope").is_none_or(|o| o.is_null()),
             "a rooted Safe's root is never out of scope: {root}"
+        );
+        assert_eq!(v["ready"], false, "{v}");
+    }
+
+    /// #75: between an executed root update and finalize_root_update, the Safe runs the update's
+    /// root while Orbit still has the previous rootfile loaded. verify_setup names
+    /// finalize_root_update as the next step and never advises rotating back to the old root.
+    #[tokio::test]
+    async fn verify_setup_before_finalize_names_finalize_and_never_rotates_back() {
+        const UPDATE_ROOT: &str =
+            "0x3d8a82f7add3827c5f05f038804020d1bedcc6e322ad0ee34a2bc34259eaf3e7";
+        let dir = tempfile::tempdir().unwrap();
+        let (rpc_url, rpc_task) = live_root_rpc(UPDATE_ROOT).await;
+        let seeded = packages_service(dir.path()).await;
+        seeded
+            .install_package(Parameters(InstallPackageArgs {
+                machine: Some("demo".into()),
+                package_id: "dialectic/starter-kit".into(),
+                api_key: None,
+                accept_issues: None,
+                deep_audit: None,
+                allow_older_version: None,
+            }))
+            .await
+            .expect("starter-kit installs");
+        let mut settings = seeded.settings();
+        settings
+            .rpc_urls
+            .insert("mainnet".into(), crate::settings::Endpoints::One(rpc_url));
+        let cfg = settings.machines["demo"].clone();
+        // The binding a reviewed root update leaves while it waits for finalize: its root (now
+        // on chain), the previous rootfile it replaces, not finalized.
+        let state = settings.state_dir();
+        let path = crate::onboard::zero_root_update::binding_path(&state, "demo");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "machine": "demo", "chain": cfg.chain, "safe": cfg.safe, "module": cfg.module,
+                "root": UPDATE_ROOT,
+                "previous": {"source": "previous", "root": format!("{:?}", alloy::primitives::B256::repeat_byte(0x11)),
+                    "file_hash": format!("{:?}", alloy::primitives::B256::ZERO)},
+                "finalized": false,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let svc = Service::new(settings).await.unwrap();
+        let v = text_of(
+            &svc.verify_setup(Parameters(VerifySetupArgs {
+                machine: Some("demo".into()),
+            }))
+            .await
+            .unwrap(),
+        );
+        rpc_task.abort();
+        let root = v["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["requirement"] == "root_matches")
+            .unwrap_or_else(|| panic!("root_matches reported: {v}"))
+            .clone();
+        assert_eq!(root["status"], "missing", "{root}");
+        let all = v.to_string();
+        assert!(
+            !all.contains("setAllowedInstrRoot"),
+            "never advises rotating back: {v}"
+        );
+        assert!(
+            root.to_string().contains("finalize_root_update"),
+            "the root check names finalize: {root}"
+        );
+        let first = v["instructions"][0].as_str().unwrap_or_default();
+        assert!(
+            first.contains("finalize_root_update"),
+            "finalize is the first step: {v}"
+        );
+        assert!(
+            v["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("Do not rotate the root back")),
+            "{v}"
         );
         assert_eq!(v["ready"], false, "{v}");
     }
@@ -11940,6 +12067,9 @@ mod configure_and_inputs {
     /// The write: the fixture's config path (no file yet ⇒ the starter
     /// with the real values), then the hot-reload picks the new block up
     /// — from THAT file, not the process-global one.
+    // The reload of a config naming the real feed catalog: a normal build's path. A test build
+    // refuses that config at load (settings::load_unless_fixtures_refuse pins it).
+    #[cfg(not(feature = "acceptance-fixtures"))]
     #[tokio::test]
     async fn configure_safe_writes_this_services_config_and_reloads_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -12051,7 +12181,8 @@ mod configure_and_inputs {
     }
 
     /// After a runtime fleet change (configure_safe wrote a new block and reloaded), the mandate registry governs the new fleet.
-    #[cfg(feature = "write")]
+    // Normal build only, as above: a test build refuses the reloaded config at load.
+    #[cfg(all(feature = "write", not(feature = "acceptance-fixtures")))]
     #[tokio::test]
     async fn a_fleet_change_on_refresh_rebuilds_the_mandate_registry() {
         let dir = tempfile::tempdir().unwrap();
@@ -17292,7 +17423,8 @@ mod cc86_check_now {
 
     /// Billing turned off with an empty address is the flow without a billing service, even on
     /// Dialectic's catalog and before the wallet has a key: no checkout is needed.
-    #[cfg(feature = "write")]
+    // The built-in billing address is a normal build's; a test build has none (settings pins it).
+    #[cfg(all(feature = "write", not(feature = "acceptance-fixtures")))]
     #[tokio::test]
     async fn an_empty_billing_address_means_no_checkout() {
         let dir = tempfile::tempdir().unwrap();

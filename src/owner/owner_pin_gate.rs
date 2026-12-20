@@ -267,7 +267,7 @@ pub(crate) async fn confirm_from_owner_page(
 ) -> ConfirmOutcome {
     use ConfirmOutcome::*;
     let Some(at) = locate(ctx, name) else {
-        return Refused("Select a configured Safe".into());
+        return Refused("Select a configured wallet".into());
     };
     let state_dir = ctx.settings.state_dir();
     // An unreadable record is never a dead end here. It is treated

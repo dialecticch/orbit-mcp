@@ -12,7 +12,20 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, OnceLock};
+#[cfg(not(feature = "acceptance-fixtures"))]
 const INFO: &str = "https://api.hyperliquid.xyz/info";
+/// A test build's (acceptance-fixtures) Info address without a loopback override: a closed port on
+/// this computer, so a read fails here and never reaches Hyperliquid.
+#[cfg(feature = "acceptance-fixtures")]
+pub const FIXTURES_NO_INFO: &str = "http://127.0.0.1:9/info";
+/// The Info address when no loopback override is set: Hyperliquid's, or in a test build
+/// (acceptance-fixtures) a closed port on this computer.
+pub fn info_default() -> &'static str {
+    #[cfg(feature = "acceptance-fixtures")]
+    return FIXTURES_NO_INFO;
+    #[cfg(not(feature = "acceptance-fixtures"))]
+    INFO
+}
 /// The Info endpoint, or the loopback mock `ORBIT_HYPERLIQUID_INFO_URL` points at; never a third value.
 pub fn info_url() -> String {
     std::env::var("ORBIT_HYPERLIQUID_INFO_URL")
@@ -22,7 +35,7 @@ pub fn info_url() -> String {
                 u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "localhost"))
             })
         })
-        .unwrap_or_else(|| INFO.to_owned())
+        .unwrap_or_else(|| info_default().to_owned())
 }
 /// Serialises every test that points `ORBIT_HYPERLIQUID_INFO_URL` at a loopback mock.
 ///
@@ -727,6 +740,71 @@ pub fn stop_state(
     }
 }
 
+/// One entry per open Hyperliquid order, from the orders already read (no new read). An attached
+/// stop-loss/take-profit is its own entry with `parent_oid`. `placed` answers "did Orbit place it"
+/// for a Safe and an order id ([`crate::hl_monitor::placed_by`]). A row Orbit couldn't read is
+/// listed as such, never dropped.
+pub fn open_orders_list(
+    scopes: &[ManagedCore],
+    placed: &dyn Fn(Address, Option<u64>) -> &'static str,
+) -> Vec<Value> {
+    fn push(
+        out: &mut Vec<Value>,
+        safe: &str,
+        address: Address,
+        row: &super::hypercore_account::OpenOrder,
+        parent: Option<u64>,
+        placed: &dyn Fn(Address, Option<u64>) -> &'static str,
+    ) {
+        let Some(o) = &row.order else {
+            // Who placed it is answered from the order id alone: an unreadable row of Orbit's (or
+            // one the owner answered for) says so. No id read: can't tell.
+            let by = row
+                .unreadable_oid
+                .map_or("cant_tell", |oid| placed(address, Some(oid)));
+            out.push(
+                json!({"safe": safe, "readable": false, "words": row.words, "placed_by_orbit": by}),
+            );
+            return;
+        };
+        let trigger = match (o.is_trigger, o.trigger_kind) {
+            (false, _) => Value::Null,
+            (true, Some(TriggerKind::StopLoss)) => json!("stop_loss"),
+            (true, Some(TriggerKind::TakeProfit)) => json!("take_profit"),
+            (true, None) => json!("other_trigger"),
+        };
+        let mut v = json!({
+            "safe": safe,
+            "readable": true,
+            "coin": o.coin,
+            "side": o.side,
+            "size": o.size,
+            "limit_price": o.limit_price,
+            "trigger": trigger,
+            "trigger_price": o.trigger_price,
+            "reduce_only": o.reduce_only,
+            "oid": o.oid,
+            "placed_by_orbit": placed(address, o.oid),
+        });
+        if let Some(p) = parent {
+            v["parent_oid"] = json!(p);
+        }
+        out.push(v);
+        for child in &o.children {
+            push(out, safe, address, child, o.oid, placed);
+        }
+    }
+    let mut out = vec![];
+    for scope in scopes {
+        for account in &scope.accounts {
+            for row in &account.open_orders.rows {
+                push(&mut out, &scope.safe, scope.safe_address, row, None, placed);
+            }
+        }
+    }
+    out
+}
+
 /// One entry per open perp: its stop state, machine-readable, with the plain label. A perp on a
 /// HIP-3 venue is "can't tell": its orders rest on its own dex, which this read doesn't cover.
 pub fn perp_stops(scopes: &[ManagedCore]) -> Vec<Value> {
@@ -994,9 +1072,14 @@ pub async fn safe_core_hype_units(safe: Address) -> Option<(String, u64)> {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .ok()?;
-    let seen = query(&http, INFO, "spotClearinghouseState", &format!("{safe:#x}"))
-        .await
-        .ok()?;
+    let seen = query(
+        &http,
+        &info_url(),
+        "spotClearinghouseState",
+        &format!("{safe:#x}"),
+    )
+    .await
+    .ok()?;
     let units = hype_total_units(&seen.body)
         .or_else(|| seen.body["balances"].as_array().map(|_| "0".to_owned()))?;
     Some((units, seen.at))
@@ -1004,15 +1087,51 @@ pub async fn safe_core_hype_units(safe: Address) -> Option<(String, u64)> {
 /// The Safe's Core spot USDC (token 0) and HYPE (token 150) now; a balances list
 /// without a row reads as zero, an unreadable answer as `None`.
 pub async fn safe_core_spot(safe: Address) -> Option<(String, String, u64)> {
+    safe_core_spot_and_escrow(safe).await.map(|(spot, _)| spot)
+}
+
+/// [`safe_core_spot`] plus the HYPE still on its way from HyperEVM to Core (`evmEscrows`, A3),
+/// from the same answer. The escrow is `Some("0")` when the answer has none, `None` when it
+/// carries an escrow list Orbit cannot read.
+pub async fn safe_core_spot_and_escrow(
+    safe: Address,
+) -> Option<((String, String, u64), Option<String>)> {
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(3))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .ok()?;
-    let seen = query(&http, INFO, "spotClearinghouseState", &format!("{safe:#x}"))
-        .await
-        .ok()?;
-    let rows = seen.body["balances"].as_array()?;
+    let seen = query(
+        &http,
+        &info_url(),
+        "spotClearinghouseState",
+        &format!("{safe:#x}"),
+    )
+    .await
+    .ok()?;
+    let spot = core_spot_from_body(&seen.body, seen.at)?;
+    Some((spot, escrowed_hype_in_transit(&seen.body)))
+}
+
+/// A3: the HYPE in a spotClearinghouseState answer's `evmEscrows`. No list (or no HYPE row in
+/// it) is zero; a list that is not an array, or a HYPE row whose amount does not read, is `None`.
+pub fn escrowed_hype_in_transit(body: &Value) -> Option<String> {
+    let rows = &body["evmEscrows"];
+    if rows.is_null() {
+        return Some("0".to_owned());
+    }
+    let list = rows.as_array()?;
+    let has_row = list
+        .iter()
+        .any(|row| row["coin"] == "HYPE" && row["token"] == 150);
+    if !has_row {
+        return Some("0".to_owned());
+    }
+    hype_row_total(rows)
+}
+
+fn core_spot_from_body(body: &Value, at: u64) -> Option<(String, String, u64)> {
+    let rows = body["balances"].as_array()?;
     let total = |token: u64, coin: &str| -> Option<String> {
         rows.iter()
             .find(|row| row["token"] == token && row["coin"] == coin)
@@ -1022,7 +1141,7 @@ pub async fn safe_core_spot(safe: Address) -> Option<(String, String, u64)> {
                 !t.is_empty() && t.len() <= 64 && t.bytes().all(|b| b.is_ascii_digit() || b == b'.')
             })
     };
-    Some((total(0, "USDC")?, total(150, "HYPE")?, seen.at))
+    Some((total(0, "USDC")?, total(150, "HYPE")?, at))
 }
 /// Whether this Safe's Core account has ever sent a transfer out (full ledger
 /// history, `startTime` 0). `None` when the ledger could not be read; the caller
@@ -1888,7 +2007,7 @@ async fn read_at_in(
         safe: name.into(),
         safe_address: safe,
         chain_id: 999,
-        source: INFO,
+        source: info_default(),
         ownership_basis: "configured_safe_corewriter_account_and_verified_subaccount_master",
         accounts: vec![],
         transfer_observations: vec![],
@@ -2533,7 +2652,7 @@ mod spec1_tests {
             safe: "hyper".into(),
             safe_address: Address::repeat_byte(2),
             chain_id: 999,
-            source: INFO,
+            source: info_default(),
             ownership_basis: "configured",
             accounts,
             transfer_observations: vec![],
@@ -2906,6 +3025,115 @@ mod spec1_tests {
         assert_eq!(stops.len(), 1, "{stops:?}");
         assert_eq!(stops[0]["coin"], "ETH");
         stops[0]["stop"].clone()
+    }
+
+    /// A row Orbit can't put into words (here a trigger with no readable direction) still answers
+    /// "who placed it" from its order id: Orbit's own stop says yes. Only a row with no id is
+    /// can't tell.
+    #[test]
+    fn an_unreadable_order_still_says_who_placed_it_from_its_id() {
+        let now = 1_000_000_000;
+        let odd = |oid: Value| {
+            json!({"coin": "ETH", "side": "A", "limitPx": "3300", "sz": "1.5", "oid": oid,
+               "isTrigger": true, "triggerPx": "3300", "triggerCondition": "N/A",
+               "orderType": "Stop Market", "isPositionTpsl": false, "reduceOnly": true,
+               "children": []})
+        };
+        let account = with_orders(now, json!([odd(json!(8)), odd(json!(10))]));
+        let placed = |_: Address, oid: Option<u64>| match oid {
+            Some(8) => "yes",
+            Some(_) => "owner_confirmed",
+            None => "cant_tell",
+        };
+        let list = open_orders_list(&[scope(vec![account], vec![])], &placed);
+        assert_eq!(list.len(), 2, "{list:?}");
+        assert_eq!(list[0]["readable"], false);
+        assert_eq!(list[0]["placed_by_orbit"], "yes");
+        assert_eq!(list[1]["placed_by_orbit"], "owner_confirmed");
+        assert!(
+            list[0].get("oid").is_none(),
+            "no facts invented for an unreadable row"
+        );
+    }
+
+    #[test]
+    fn open_orders_are_listed_one_by_one_with_who_placed_them() {
+        let now = 1_000_000_000;
+        let limit = json!({"coin": "ETH", "side": "A", "limitPx": "3500", "sz": "0.5", "oid": 7,
+            "isTrigger": false, "reduceOnly": false, "orderType": "Limit", "children": []});
+        let account = with_orders(
+            now,
+            json!([
+                limit,
+                eth_stop(8, "1.5", false),
+                json!({"coin": "ETH", "side": "B", "limitPx": "3200", "sz": "0.1", "oid": 9, "isTrigger": false, "reduceOnly": false, "orderType": "Limit", "children": []})
+            ]),
+        );
+        let placed = |_: Address, oid: Option<u64>| match oid {
+            Some(7) | Some(8) => "yes",
+            Some(9) => "no",
+            _ => "cant_tell",
+        };
+        let list = open_orders_list(&[scope(vec![account], vec![])], &placed);
+        assert_eq!(list.len(), 3, "{list:?}");
+        assert_eq!(list[0]["coin"], "ETH");
+        assert_eq!(list[0]["side"], "sell");
+        assert_eq!(list[0]["size"], "0.5");
+        assert_eq!(list[0]["limit_price"], "3500");
+        assert_eq!(list[0]["trigger"], Value::Null);
+        assert_eq!(list[0]["reduce_only"], false);
+        assert_eq!(list[0]["oid"], 7);
+        assert_eq!(list[0]["placed_by_orbit"], "yes");
+        assert_eq!(list[1]["trigger"], "stop_loss");
+        assert_eq!(list[1]["reduce_only"], true);
+        assert_eq!(list[1]["placed_by_orbit"], "yes");
+        assert_eq!(list[2]["placed_by_orbit"], "no");
+        // Orders that couldn't be read: nothing invented.
+        let mut unread = good(now);
+        unread.open_orders = super::super::hypercore_account::open_orders_surface(
+            &unread.account,
+            None,
+            now,
+            60_000,
+            None,
+        );
+        assert!(open_orders_list(&[scope(vec![unread], vec![])], &placed).is_empty());
+    }
+
+    #[test]
+    fn who_placed_an_order_comes_from_orbits_own_records() {
+        use crate::hl_monitor::{Watch, placed_by};
+        let registry: std::collections::BTreeSet<u64> = [8].into();
+        let mut w = Watch::default();
+        w.claimed.insert(7, Default::default());
+        w.foreign.push(crate::hl_monitor::Foreign {
+            kind: "open_order".into(),
+            coin: "ETH".into(),
+            oid: Some(9),
+            tid: None,
+            side: None,
+            size: None,
+            price: None,
+            time_ms: 0,
+        });
+        assert_eq!(placed_by(Some(&registry), Some(&w), Some(8)), "yes");
+        assert_eq!(placed_by(Some(&registry), Some(&w), Some(7)), "yes");
+        assert_eq!(placed_by(Some(&registry), Some(&w), Some(9)), "no");
+        assert_eq!(placed_by(Some(&registry), Some(&w), Some(10)), "cant_tell");
+        // "I placed these" is never read as "not Orbit's": under 0.1.16 it covered Orbit's own too.
+        let mut answered = w.foreign[0].clone();
+        answered.oid = Some(11);
+        w.answered.push(answered.clone());
+        assert_eq!(
+            placed_by(Some(&registry), Some(&w), Some(11)),
+            "owner_confirmed"
+        );
+        // Orbit's own record wins over the owner's answer.
+        answered.oid = Some(7);
+        w.answered.push(answered);
+        assert_eq!(placed_by(Some(&registry), Some(&w), Some(7)), "yes");
+        assert_eq!(placed_by(None, None, Some(8)), "cant_tell");
+        assert_eq!(placed_by(Some(&registry), Some(&w), None), "cant_tell");
     }
 
     #[test]
@@ -3385,14 +3613,14 @@ mod acceptance_extra_agents {
         unsafe {
             std::env::set_var("ORBIT_HYPERLIQUID_INFO_URL", "https://evil.example/info");
         }
-        assert_eq!(info_url(), "https://api.hyperliquid.xyz/info");
+        assert_eq!(info_url(), info_default());
         // Nor one whose name or user part only starts like a loopback address.
         for url in [
             "http://localhost.example.com/info",
             "http://127.0.0.1@evil.example/info",
         ] {
             unsafe { std::env::set_var("ORBIT_HYPERLIQUID_INFO_URL", url) };
-            assert_eq!(info_url(), "https://api.hyperliquid.xyz/info", "{url}");
+            assert_eq!(info_url(), info_default(), "{url}");
         }
 
         // Honour the loopback mock.

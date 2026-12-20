@@ -10,7 +10,7 @@ import type {SidebarItem} from './sidebarModel';
 import type {AgentControl} from './shellContext';
 import {useShell} from './shellContext';
 import {useHomeSummary,useSetupStatuses,type Read,type SetupStatuses} from './homeReads';
-import {pageNeeds,protectionNeeds,protectionWord,type NeedsYouAction,type NeedsYouItem} from './homeModel';
+import {pageNeeds,protectionNeeds,protectionWord,withoutCoveredReadiness,type NeedsYouAction,type NeedsYouItem} from './homeModel';
 import {NeedsYouCard} from './NeedsYouCard';
 import {OnchainSection,useOnchainPause} from './OnchainPause';
 import {NetworkCheckSection,useNetworkCheck} from './NetworkCheck';
@@ -295,7 +295,7 @@ export function HomePage({scopes,scope,onNeed,onOpen,noSafes,onboardingChain=nul
   week={history.value?.points??null}
   staleAt={staleLead}
   activity={{entries:s?entriesFor(s.activity,scope):noSafes?[]:null,failed:summary.failed,retry:summary.retry}}
-  needs={{server:noSafes?[]:s?(s.needs_you??[]):null,page:noSafes?page:[...planNeeds,...page],failed:summary.failed||(!!s&&s.needs_you===null)}}
+  needs={{server:noSafes?[]:s?withoutCoveredReadiness(s.needs_you??[],page):null,page:noSafes?page:[...planNeeds,...page],failed:summary.failed||(!!s&&s.needs_you===null)}}
   agent={agent} protection={line?.state??null}
   onProtection={()=>{const target=offAt??scope??scopes[0];onNeed({kind:'open',to:'protection',...(target?{scope:target}:{})});}}
   onProtectionRetry={()=>{statuses.retry();summary.retry();}}

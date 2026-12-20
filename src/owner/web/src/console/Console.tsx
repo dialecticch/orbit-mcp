@@ -1,4 +1,5 @@
 import {openSetupStep,protectionOpensSetup} from './setupDone';
+import {ProtectionTopUpLimit} from './ProtectionTopUpLimit';
 import {Address} from '../wizard/Address';
 import type {Pending} from '../api';
 import {LossCheckHold} from './LossCheckHold';
@@ -21,7 +22,7 @@ import {wiredRenewal} from './RenewalStep';
 import {PackagesPage} from './PackagesPage';
 import {ActivityPage} from './ActivityPage';
 import {planScope,usePlanStatus,useRereadOnReturn} from './homeReads';
-import {planDueNeeds,planLine,protectionWord} from './homeModel';
+import {planDueNeeds,planLine,protectionWord,withoutCoveredReadiness} from './homeModel';
 import {startPlanApproval} from './planApproval';
 import {AREA_LABELS,AREA_LEDES,areaDefaultItem,areaOfRoute,groupsForArea,networksHavePerps,sidebarRoute,type SidebarItem} from './sidebarModel';
 import type {NeedsYouAction} from './homeModel';
@@ -44,6 +45,7 @@ import type {Navigate} from './ownerNavigationHost';
 import type {OwnerShellAdapters} from './ownerShellAdapters';
 import {mandateReviewRoute,settingsRoute} from './bindingNavigation';
 import './portfolio.css';
+import {UpdateInFlight,updateInFlightFor} from './updateInFlight';
 import {PendingRootUpdateCard,waitingRootUpdate} from './PendingRootUpdate';
 import {OrbitVersionPanel} from './OrbitVersionPanel';
 import {ChangesChip,ChangesPage,CHANGES_ROUTE,usePendingTotal} from './ChangesPage';
@@ -206,9 +208,9 @@ function ControlledConsole({route,navigate,safes,scopes,safesError=null,onboardi
    case 'gas-top-ups':return <PermissionsPanel safe={scope.safe} safeAddress={scope.address} chain={scope.chain} onStage={stageAndOpen?intent=>stageAndOpen(scope,intent):undefined} onOpenPending={()=>open('pending-changes')} onPackages={()=>findFeaturePackage('Gas Top Up')}/>;
    case 'token-transfers':return <Erc20PermissionsPanel safe={scope.safe} safeAddress={scope.address} chain={scope.chain} onStage={stageAndOpen?intent=>stageAndOpen(scope,intent):undefined} onOpenPending={()=>open('pending-changes')} onPackages={()=>findFeaturePackage('Token Transfers')}/>;
    case 'perp-markets':return gated('market permissions',()=><PerpPermissionsPanel safe={scope.safe} safeAddress={scope.address} chainId={scope.chainId} chainLabel={chainName(scope.chain)} onPackages={()=>findFeaturePackage('Hyperliquid Perps')} onPositions={()=>navigate({...route,page:'portfolio'},true)}/>);
-   case 'watchdog':return gated('protection checks',()=>adapters.watchdog?.(scope,id=>navigate(mandateReviewRoute(scope,id,'watchdog')))??<p role="status">Watchdog controls are unavailable in this build. Protection status has not been inferred.</p>);
+   case 'watchdog':return gated('protection checks',()=><>{adapters.watchdog?.(scope,id=>navigate(mandateReviewRoute(scope,id,'watchdog')))??<p role="status">Watchdog controls are unavailable in this build. Protection status has not been inferred.</p>}<ProtectionTopUpLimit scope={scope} onRules={()=>navigate({page:'rules',scope})}/></>);
    case 'on-chain-limits':return gated('on-chain limits',()=>adapters.onchain?.(scope)??<p role="status">On-chain controls are unavailable in this build. Price feeds and transfer permissions remain available in their sections.</p>);
-   case 'pending-changes':{const update=waitingRootUpdate(setupStatus,scope.safe);return <>{update&&<PendingRootUpdateCard update={update} safe={scope.safe}/>}{adapters.checkout?.(scope)??<p role="status">Pending changes are unavailable in this build.</p>}</>;}
+   case 'pending-changes':{const update=waitingRootUpdate(setupStatus,scope.safe);return <>{update&&<PendingRootUpdateCard update={update} safe={scope.safe}/>}<UpdateInFlight.Provider value={updateInFlightFor(setupStatus,scope.safe)}>{adapters.checkout?.(scope)??<p role="status">Pending changes are unavailable in this build.</p>}</UpdateInFlight.Provider></>;}
    case 'mandate-proposals':return pendingApprovals;
    case 'owners-networks':return <section data-console-panel="settings"><SafeSettingsPanel key={safe??'none'} safe={safe} onApiKey={()=>open('api-key')}/><section aria-label="Connected networks"><h3>Networks</h3>{safesError?<p role="status">Your networks could not be read just now, so this list may be incomplete. Nothing has changed on your wallets.</p>:!safes.length&&<p>No networks are configured yet.</p>}{safes.map(s=><div key={s.name} className="console-context"><ChainIcon chain={s.chain}/><strong>{chainName(s.chain)}</strong><span>{s.display_name||s.name}</span><Address value={s.safe} label="Wallet" chain={s.chain}/></div>)}</section></section>;
    case 'add-network':return <section data-console-panel="add-network"><h3>Add a network</h3><p>Set up this wallet on another network. Your approval keys, settings and packages carry over where the network allows it.</p><div className="actions"><button className="primary" onClick={()=>onAddChain(scope,'manage_networks')}>Add a network</button></div></section>;
@@ -224,7 +226,7 @@ function ControlledConsole({route,navigate,safes,scopes,safesError=null,onboardi
  /** Settings rows: today's panel for an item, for the wallet of that row (the one chosen above, or another one). */
  const settingsPanelFor=(it:SettingsItem,sc?:SafeScope):ReactNode=>{
   if(sc&&!(scope&&sameScope(sc,scope))){
-   if(it==='watchdog')return adapters.watchdog?.(sc,id=>navigate(mandateReviewRoute(sc,id,'watchdog')))??null;
+   if(it==='watchdog')return <>{adapters.watchdog?.(sc,id=>navigate(mandateReviewRoute(sc,id,'watchdog')))??null}<ProtectionTopUpLimit scope={sc} onRules={()=>navigate({page:'rules',scope:sc})}/></>;
    if(it==='kit-configuration')return <KitConfigurationPanel safe={sc.safe}/>;
   }
   return <div key={`${scopeKey}:${it}`}>{itemPanel(it)}</div>;
@@ -250,14 +252,14 @@ function ControlledConsole({route,navigate,safes,scopes,safesError=null,onboardi
  const settingUp=!!pageState.setupChain;
  // Same reading as Overview's protection line, for the wallet in view (or all of them).
  const protectionOff=!noSafes&&!!overview.statuses.value&&protectionWord((scope?[scope]:scopes).map(sc=>pageState.rows[scopes.findIndex(x=>x.safe===sc.safe)]??null))==='off';
- const bell=serverNeeds?bellNeeds(serverNeeds,[...planNeeds,...shellNeeds.items],onNeed,()=>navigate({page:'home',...(scope?{scope}:{})})):undefined;
+ const bell=serverNeeds?bellNeeds(withoutCoveredReadiness(serverNeeds,shellNeeds.items),[...planNeeds,...shellNeeds.items],onNeed,()=>navigate({page:'home',...(scope?{scope}:{})})):undefined;
  const scopeLabel=scope?shellSafes(safes,scopes).find(x=>x.scope.safe===scope.safe)?.label:undefined;
  return <OwnerShell route={route} navigate={navigate} waiting={pendingCount} needs={bell} settingUp={settingUp} protectionOff={protectionOff} changesChip={section!=='changes'?<ChangesChip count={changesTotal} onOpen={()=>navigate(CHANGES_ROUTE)}/>:null} plan={plan} defaultScope={planScope(scopes)} safes={shellSafes(safes,scopes)}><div data-console-root className="op-shell">
   <LossCheckHold pending={pending}/>
   <TermsBanner terms={overview.summary.value?.terms} onAccepted={overview.summary.retry}/>
   {route.review&&scope?(adapters.review?.({scope,reference:route.review,route,navigate})??<section role="status"><h2>Saved review</h2><p>This review cannot be reopened in this build. Its reference is preserved; no new transaction was submitted.</p></section>):<>
   {section==='home'&&<HomePage planNeeds={planNeeds} scopes={scopes} scope={scope} reads={overview} names={{rows:safes}} onboardingChain={onboardingChain} setupScreen={setupScreen} noSafes={noSafes} onNeed={onNeed} onOpen={openItem}/>}
-  {section==='rules'&&<RulesPage focus={route.section==='onchain'?'onchain':undefined} panelFor={settingsPanelFor}
+  {section==='rules'&&<RulesPage focus={route.section==='onchain'?'onchain':undefined} focusRule={route.rule} panelFor={settingsPanelFor}
    scope={scope} scopes={scopes} safes={safes} home={scope??planScope(scopes)} pendingProposal={agentProposal(pending?.proposals)}
    onOpenProposal={reviewProposal} onProposed={reviewProposal}
    onStaged={staged=>{if(staged.length)navigate(CHANGES_ROUTE);}}

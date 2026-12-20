@@ -501,7 +501,7 @@ pub const OPERATOR_SIGNATURE: Refused = Refused {
 /// The signer isn't among the owners of every Safe the approval covers.
 pub const NO_COMMON_OWNER: Refused = Refused {
     code: "no_common_owner",
-    message: "This approval needs one wallet that controls every Safe it covers, and this signature isn't from one. Nothing was changed.",
+    message: "This approval needs one approval key that can approve for every wallet it covers, and this signature isn't from one. Nothing was changed.",
 };
 pub const NETWORK_UNREADABLE: Refused = Refused {
     code: "owners_unreadable",

@@ -761,3 +761,116 @@ async fn only_the_pinned_reviewed_package_earns_the_funding_words() {
         e(reviewed_perps_action(&call, [&other], &pinned, &lib)).contains("(its name isn't shown)")
     );
 }
+
+/// L5c: a market read that failed (an error body, or an empty list) is never read as "not
+/// covered"; a list that reads is.
+#[test]
+fn a_failed_market_read_is_never_a_market_not_covered() {
+    use crate::tools::perp_order::market_list_readable;
+    assert!(!market_list_readable(&json!({"error": "rate limited"})));
+    assert!(!market_list_readable(&json!(null)));
+    assert!(!market_list_readable(&json!([{"universe": []}, []])));
+    assert!(!market_list_readable(
+        &json!([{"universe": [{"name": "BTC"}]}])
+    ));
+    assert!(market_list_readable(
+        &json!([{"universe": [{"name": "BTC", "szDecimals": 5}]}, [{"markPx": "60000"}]])
+    ));
+}
+
+/// L5d: listed but its price missing: the price sentence (Product's wording), state busy.
+#[test]
+fn a_listed_market_without_a_price_says_the_price() {
+    let body = json!([{"universe": [{"name": "BTC", "szDecimals": 5}]}, [{"markPx": null, "midPx": null, "oraclePx": null}]]);
+    assert_eq!(
+        crate::tools::protective_orders::parse_market(&body, "BTC").err(),
+        Some("mark_unavailable")
+    );
+    let r = crate::tools::perp_order::price_unreadable("BTC");
+    assert_eq!(r.state, "busy");
+    assert_eq!(
+        r.sentence,
+        "Orbit couldn't read BTC's price on Hyperliquid just now. Try again in a minute; nothing was prepared."
+    );
+}
+
+/// #336: a market the Safe can't trade names the Perp markets row and the way there.
+#[test]
+fn a_market_refusal_names_the_perp_markets_row() {
+    let v = super::refusal_json(&super::refuse(
+        "market_not_covered",
+        "This Safe can trade BTC on Hyperliquid; name one of them. Nothing was prepared.",
+    ));
+    assert_eq!(v["state"], "market_not_covered");
+    assert_eq!(v["sent"], false);
+    assert_eq!(v["rule_key"], "perp-markets");
+    assert_eq!(v["rule_label"], "Perp markets");
+    assert_eq!(v["change_in"], "Rules on your Orbit page, Perp markets");
+    assert!(
+        v["next"]
+            .as_str()
+            .unwrap()
+            .contains("open_owner_wizard with rule \"perp-markets\"")
+    );
+    // Any other refusal is unchanged.
+    let other = super::refusal_json(&super::refuse("no_position", "x"));
+    assert!(other.get("rule_key").is_none(), "{other}");
+}
+
+/// #336: "Nothing was sent." on the market refusal holds because every perp refusal answer is
+/// built inside prepare_perp_order, and prepare_perp_order sends nothing: no exchange call, no
+/// transaction, no signature leaves it.
+#[test]
+fn the_market_refusal_comes_only_from_a_prepare_that_sends_nothing() {
+    let src = include_str!("perp_order.rs");
+    let code = src.split("#[cfg(test)]").next().unwrap();
+    let start = code
+        .find("pub(crate) async fn prepare_perp_order(")
+        .unwrap();
+    let body = &code[start..];
+    let body = &body[..body[1..]
+        .find("\n    #[tool(")
+        .map_or(body.len(), |i| i + 1)];
+    assert_eq!(
+        code.matches("refusal_json(").count(),
+        body.matches("refusal_json(").count() + 1,
+        "every refusal answer is built in prepare_perp_order (plus the fn itself)"
+    );
+    for sends in [
+        "submit",
+        "post_exchange",
+        "exchange(",
+        "broadcast",
+        "send_raw",
+        "sign_l1",
+        ".execute_action(",
+    ] {
+        assert!(!body.contains(sends), "prepare_perp_order must not {sends}");
+    }
+    let v = super::refusal_json(&super::refuse("market_not_covered", "x"));
+    assert!(
+        v["next"]
+            .as_str()
+            .unwrap()
+            .starts_with("Nothing was sent. Tell the user")
+    );
+}
+
+/// A stop given while Orbit's key is stopped carries the stopped notice's own detail in the
+/// prepare answer; with no stop asked, nothing is added; with the key in use, no note.
+#[cfg(feature = "write")]
+#[test]
+fn a_stop_prepared_while_the_key_is_stopped_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let safe = alloy::primitives::Address::repeat_byte(0x52);
+    let stop = serde_json::json!({"preview_id": "p"});
+    assert!(super::key_note(dir.path(), "m", safe, stop.clone())["key_note"].is_null());
+    crate::hl_agent::LocalStop::for_safe(dir.path(), safe)
+        .engage()
+        .unwrap();
+    assert_eq!(
+        super::key_note(dir.path(), "m", safe, stop)["key_note"],
+        crate::hl_agent::SIGNER_STOPPED_DETAIL
+    );
+    assert!(super::key_note(dir.path(), "m", safe, serde_json::Value::Null).is_null());
+}

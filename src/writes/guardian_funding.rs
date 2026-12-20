@@ -368,6 +368,9 @@ fn path(state: &Path, id: B256) -> PathBuf {
     directory(state).join(format!("{id:x}.json"))
 }
 fn save(state: &Path, id: B256, record: &Record) -> Result<()> {
+    if id.is_zero() {
+        return Err(NO_SUCH_PLAN.into());
+    }
     if plan_id(&record.plan)? != id {
         return Err("Guardian funding plan identity changed".into());
     }
@@ -387,8 +390,22 @@ fn persist_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     sync_directory(path.parent().ok_or("Invalid funding record path")?)
 }
 
+/// Said when no plan is saved under the id given: the zero id, or one Orbit never saved (#250).
+pub(crate) const NO_SUCH_PLAN: &str = "No guardian funding plan is saved under this plan_id. Pass the plan_id prepare_operator_guardian_funding returned, or prepare a new plan.";
+
 fn load(state: &Path, id: B256) -> Result<Record> {
-    let bytes = crate::watchdog_config::read(&path(state, id))?;
+    // The zero id is never a plan's: never looked up, never written (#250).
+    if id.is_zero() {
+        return Err(NO_SUCH_PLAN.into());
+    }
+    let file = path(state, id);
+    // A plan never saved is "no such plan", not an unreadable record. An existing record that
+    // can't be read still says so.
+    if matches!(std::fs::symlink_metadata(&file), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Err(NO_SUCH_PLAN.into());
+    }
+    let bytes = crate::watchdog_config::read(&file)?;
     let record: Record = serde_json::from_slice(&bytes)
         .map_err(|_| "Guardian funding record is unavailable or invalid")?;
     if plan_id(&record.plan)? != id {
@@ -1502,6 +1519,27 @@ mod plan_tests;
 mod tests {
     use super::*;
     use alloy::signers::local::PrivateKeySigner;
+
+    /// #250: the zero id is never looked up or written, and an id never saved says "no such
+    /// plan" in plain words, never "unreadable". A record that exists but can't be read still
+    /// says unreadable.
+    #[test]
+    fn a_zero_or_unknown_plan_id_is_no_such_plan_never_an_unreadable_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        std::fs::create_dir_all(directory(state)).unwrap();
+        // A stray zero-named file is ignored, never read.
+        std::fs::write(path(state, B256::ZERO), b"{}").unwrap();
+        assert_eq!(load(state, B256::ZERO).err().as_deref(), Some(NO_SUCH_PLAN));
+        assert_eq!(
+            load(state, B256::repeat_byte(7)).err().as_deref(),
+            Some(NO_SUCH_PLAN)
+        );
+        let unreadable = B256::repeat_byte(8);
+        std::fs::create_dir_all(path(state, unreadable)).unwrap();
+        let e = load(state, unreadable).err().unwrap();
+        assert_ne!(e, NO_SUCH_PLAN);
+    }
     use serde_json::{Value, json};
     use std::sync::{Arc, Mutex};
 

@@ -1616,20 +1616,31 @@ pub fn meta_dex_name(dexs: Option<&serde_json::Value>, dex: u32) -> Option<Strin
 /// The quote (margin) token of a perp market's dex, the default dex or a
 /// HIP-3 dex, read from Hyperliquid's market metadata. None when any read
 /// fails; the words then say "in the market's margin token", never a guess.
+/// Hyperliquid's Info address for the wording reads, and whether only https is allowed. A test
+/// build (acceptance-fixtures) reads the loopback stand-in (`reads::hypercore::info_url`), never
+/// Hyperliquid; a release build is unchanged.
+pub(crate) fn info_read() -> (String, bool) {
+    #[cfg(feature = "acceptance-fixtures")]
+    return (crate::reads::hypercore::info_url(), false);
+    #[cfg(not(feature = "acceptance-fixtures"))]
+    ("https://api.hyperliquid.xyz/info".to_owned(), true)
+}
+
 pub(crate) async fn read_quote(asset: u32) -> Option<String> {
-    const INFO: &str = "https://api.hyperliquid.xyz/info";
+    let (info, https_only) = info_read();
     let dex = crate::packages::dex_of_asset(asset)?;
     let client = reqwest::Client::builder()
         .timeout(READ_DEADLINE)
         .redirect(reqwest::redirect::Policy::none())
-        .https_only(true)
+        .https_only(https_only)
         .build()
         .ok()?;
     let ask = |body: serde_json::Value| {
         let client = client.clone();
+        let info = info.clone();
         async move {
             client
-                .post(INFO)
+                .post(&info)
                 .json(&body)
                 .send()
                 .await
@@ -1654,20 +1665,100 @@ pub(crate) async fn read_quote(asset: u32) -> Option<String> {
     quote_from_meta(&meta?, &spot?)
 }
 
+/// The settlement (collateral) token of the perp dex a coin trades on ("" or "xyz" from
+/// "xyz:TSLA"), read once per dex and kept for the process: a dex's collateral is fixed at its
+/// creation. Read BEFORE a protective send, so no network read sits between a send and its record;
+/// [`quote_known`] gives the kept value afterwards without reading. None when the read fails.
+pub(crate) async fn quote_for_coin(coin: &str) -> Option<String> {
+    let dex = coin.split_once(':').map_or("", |(dex, _)| dex).to_owned();
+    if let Some(q) = quote_known(coin) {
+        return Some(q);
+    }
+    // Test and fixtures builds never reach Hyperliquid: no token, the bare number.
+    if cfg!(any(test, feature = "acceptance-fixtures")) {
+        return None;
+    }
+    // A failed read is not retried for QUOTE_RETRY, so a slow Hyperliquid never delays every
+    // pass's send by the read deadline.
+    {
+        let mut tried = QUOTE_TRIED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if tried.get(&dex).is_some_and(|at| at.elapsed() < QUOTE_RETRY) {
+            return None;
+        }
+        tried.insert(dex.clone(), std::time::Instant::now());
+    }
+    let (info, https_only) = info_read();
+    let client = reqwest::Client::builder()
+        .timeout(READ_DEADLINE)
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(https_only)
+        .build()
+        .ok()?;
+    let ask = |body: serde_json::Value| {
+        let client = client.clone();
+        let info = info.clone();
+        async move {
+            client
+                .post(&info)
+                .json(&body)
+                .send()
+                .await
+                .ok()?
+                .error_for_status()
+                .ok()?
+                .json::<serde_json::Value>()
+                .await
+                .ok()
+        }
+    };
+    let (meta, spot) = tokio::join!(
+        ask(serde_json::json!({"type": "meta", "dex": dex})),
+        ask(serde_json::json!({"type": "spotMeta"})),
+    );
+    let quote = quote_from_meta(&meta?, &spot?)?;
+    QUOTES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(dex, quote.clone());
+    Some(quote)
+}
+
+/// The settlement token [`quote_for_coin`] already read for this coin's dex; never reads.
+pub(crate) fn quote_known(coin: &str) -> Option<String> {
+    let dex = coin.split_once(':').map_or("", |(dex, _)| dex);
+    QUOTES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(dex)
+        .cloned()
+}
+
+const QUOTE_RETRY: std::time::Duration = std::time::Duration::from_secs(600);
+
+static QUOTE_TRIED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::BTreeMap<String, std::time::Instant>>,
+> = std::sync::LazyLock::new(Default::default);
+
+static QUOTES: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeMap<String, String>>> =
+    std::sync::LazyLock::new(Default::default);
+
 /// The `perpDexs` name of a declared HIP-3 dex, read now, if it is safe to show. None for an
 /// undeclared dex or a failed read; never guessed.
 async fn read_venue(dex: u32, declared: &std::collections::BTreeSet<u32>) -> Option<String> {
     if dex == 0 || !declared.contains(&dex) {
         return None;
     }
+    let (info, https_only) = info_read();
     let client = reqwest::Client::builder()
         .timeout(READ_DEADLINE)
         .redirect(reqwest::redirect::Policy::none())
-        .https_only(true)
+        .https_only(https_only)
         .build()
         .ok()?;
     let dexs = client
-        .post("https://api.hyperliquid.xyz/info")
+        .post(&info)
         .json(&serde_json::json!({"type": "perpDexs"}))
         .send()
         .await
@@ -1683,19 +1774,20 @@ async fn read_venue(dex: u32, declared: &std::collections::BTreeSet<u32>) -> Opt
 /// [`hip3_market_name`] from Hyperliquid's Info lists, read now. None when the dex is not
 /// declared or any read fails; never guessed.
 async fn read_hip3_name(asset: u32, declared: &std::collections::BTreeSet<u32>) -> Option<String> {
-    const INFO: &str = "https://api.hyperliquid.xyz/info";
+    let (info, https_only) = info_read();
     let dex = crate::packages::dex_of_asset(asset).filter(|d| *d != 0 && declared.contains(d))?;
     let client = reqwest::Client::builder()
         .timeout(READ_DEADLINE)
         .redirect(reqwest::redirect::Policy::none())
-        .https_only(true)
+        .https_only(https_only)
         .build()
         .ok()?;
     let ask = |body: serde_json::Value| {
         let client = client.clone();
+        let info = info.clone();
         async move {
             client
-                .post(INFO)
+                .post(&info)
                 .json(&body)
                 .send()
                 .await

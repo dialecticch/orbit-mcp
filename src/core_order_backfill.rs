@@ -13,7 +13,9 @@
 //! left it doesn't run again in this process. A receipt that can't be read is tried again at the
 //! next start, at most [`MAX_ATTEMPTS`] times in all. In the ledger it writes nothing but the
 //! `core_order` field of rows that have none; its own progress is kept in
-//! `hyperliquid/core-order-backfill-<safe>.json`.
+//! `hyperliquid/core-order-backfill-v2-<safe>.json`. The v2 name (0.1.19) makes it run once more
+//! after the upgrade: before 0.1.19 an order approved through a review got no block either, and a
+//! Safe whose backfill had finished never read those rows.
 
 use crate::indexer::IndexerStore;
 use crate::indexer::store::ExecutionRow;
@@ -68,7 +70,7 @@ pub struct Outcome {
 fn marker_path(state: &Path, safe: Address) -> PathBuf {
     state
         .join("hyperliquid")
-        .join(format!("core-order-backfill-{safe:x}.json"))
+        .join(format!("core-order-backfill-v2-{safe:x}.json"))
 }
 
 pub fn load_marker(state: &Path, safe: Address) -> Marker {

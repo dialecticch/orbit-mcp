@@ -36,6 +36,117 @@ pub fn rule_words(rule: &str) -> Option<&'static str> {
     Some(words)
 }
 
+/// Where a limit lives on the owner page: the key the Rules page opens on (`nav_rule`) and the
+/// row's label as the page shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RulePlace {
+    pub key: &'static str,
+    pub label: &'static str,
+}
+
+/// The Perp markets row (Rules, the Hyperliquid wallet's own limits).
+pub const PERP_MARKETS: RulePlace = RulePlace {
+    key: "perp-markets",
+    label: "Perp markets",
+};
+
+/// Every place the Rules page opens on, by key; labels as `rulesModel.ts` / `RulesPage.tsx`
+/// show them. The page's own list (`RULE_ROUTE_KEYS`) is kept equal by a test.
+pub const RULE_PLACES: &[RulePlace] = &[
+    RulePlace {
+        key: "caps.per_tx",
+        label: "Most it can put in one action",
+    },
+    RulePlace {
+        key: "caps.daily_deployment",
+        label: "Most it can put in per day",
+    },
+    RulePlace {
+        key: "caps.per_token",
+        label: "Limits for specific tokens",
+    },
+    RulePlace {
+        key: "caps.per_target",
+        label: "Most per transfer, by wallet",
+    },
+    RulePlace {
+        key: "caps.per_target_daily",
+        label: "Most per day, by wallet",
+    },
+    RulePlace {
+        key: "caps.max_perp_leverage",
+        label: "Most leverage when trading",
+    },
+    RulePlace {
+        key: "caps.max_group_leverage",
+        label: "Most borrowing in one protocol",
+    },
+    RulePlace {
+        key: "caps.max_position_concentration_pct",
+        label: "Most in a single position",
+    },
+    RulePlace {
+        key: "caps.max_protocol_concentration_pct",
+        label: "Most in a single protocol",
+    },
+    RulePlace {
+        key: "caps.exit_capacity_pct",
+        label: "Largest position vs. how fast it can exit",
+    },
+    RulePlace {
+        key: "scope.allow_debt_positions",
+        label: "Can borrow",
+    },
+    RulePlace {
+        key: "scope.denied_position_ids",
+        label: "Positions it may never touch",
+    },
+    RulePlace {
+        key: "cadence.max_actions_per_hour",
+        label: "Actions per hour",
+    },
+    RulePlace {
+        key: "cadence.max_actions_per_day",
+        label: "Actions per day",
+    },
+    PERP_MARKETS,
+];
+
+/// A place by its key; `None` for anything else, so no free text reaches a URL.
+pub fn place_by_key(key: &str) -> Option<RulePlace> {
+    RULE_PLACES.iter().copied().find(|p| p.key == key)
+}
+
+/// The Rules row of the limit that refused, by the rule name the policy engine reports. `None`
+/// when no limit the owner can change refused: a reading that couldn't be checked, old prices,
+/// the loss pause, and every rule this table does not know.
+pub fn rule_place(rule: &str) -> Option<RulePlace> {
+    let r = rule.trim().trim_start_matches("global.");
+    let key = match r {
+        "caps.per_tx" => "caps.per_tx",
+        "caps.daily" | "caps.daily_deployment" => "caps.daily_deployment",
+        "caps.per_token" => "caps.per_token",
+        "caps.per_target" | "caps.per_target.unset" => "caps.per_target",
+        "caps.per_target_daily" => "caps.per_target_daily",
+        "caps.max_perp_leverage" => "caps.max_perp_leverage",
+        "caps.max_group_leverage" => "caps.max_group_leverage",
+        "caps.concentration" | "concentration" => "caps.max_position_concentration_pct",
+        "caps.protocol_concentration" => "caps.max_protocol_concentration_pct",
+        "feed.exit_capacity" | "caps.exit_capacity_pct" => "caps.exit_capacity_pct",
+        "scope.allow_debt_positions" => "scope.allow_debt_positions",
+        "scope.denied_position_ids" => "scope.denied_position_ids",
+        "cadence.hourly" | "cadence.max_actions_per_hour" => "cadence.max_actions_per_hour",
+        "cadence.daily" | "cadence.max_actions_per_day" => "cadence.max_actions_per_day",
+        _ => return None,
+    };
+    place_by_key(key)
+}
+
+/// The place in words, on its own enough when no page can be opened.
+pub fn place_words(p: RulePlace) -> String {
+    format!("Rules on your Orbit page, {}", p.label)
+}
+
 /// "Stopped by your limits: …" for a refused action.
 pub fn stopped_line(rule: Option<&str>) -> String {
     match rule.and_then(rule_words) {
@@ -123,6 +234,35 @@ pub fn action_title(kind: Option<&str>, action: Option<&str>, token: Option<&str
         }
         other => capitalize(&other.replace('_', " ")),
     }
+}
+
+/// A Hyperliquid perp order's title from its stored call (the package's `place_limit_order`
+/// action): a market order (`tif` 3, fills right away) is never called a limit order.
+pub fn perp_order_title(action: &str, params: &serde_json::Value, coin: &str) -> Option<String> {
+    if action != "place_limit_order" {
+        return None;
+    }
+    let side = match params["is_buy"].as_bool() {
+        Some(true) => "Buy",
+        Some(false) => "Sell",
+        None => return None,
+    };
+    let tif = params["tif"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| params["tif"].as_u64().map(|v| v.to_string()));
+    let how = if tif.as_deref() == Some("3") {
+        "market order"
+    } else {
+        "limit order"
+    };
+    let coin = coin.trim();
+    let coin = if coin.is_empty() || coin.starts_with("0x") || coin.contains('_') {
+        "perp"
+    } else {
+        coin
+    };
+    Some(format!("{side} {coin} · {how}"))
 }
 
 /// The plan an approval's label names ("Subscription — pro" → "Pro").

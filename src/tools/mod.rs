@@ -15,6 +15,9 @@ mod gas_wallets_tests;
 pub(crate) mod guardian_location;
 #[cfg(all(test, feature = "write"))]
 mod guardian_location_tests;
+pub(crate) mod health_short;
+#[cfg(test)]
+mod health_short_tests;
 #[cfg(feature = "write")]
 pub(crate) mod hl_owner_steps;
 #[cfg(feature = "write")]
@@ -1125,6 +1128,44 @@ mod provider_rebuild_failed_tests {
         assert!(!msg.contains("example.invalid"), "host leaked: {msg}");
         assert!(!msg.contains("://"), "a URL reached the agent: {msg}");
     }
+}
+
+/// The refusal for a `safe` argument that names no configured wallet. A network's key (#251) is
+/// still refused, never resolved to a wallet: the refusal names the wallets on that network, by
+/// the names list_safes shows, and no addresses.
+pub(crate) fn unknown_wallet_refusal<'a>(
+    name: &str,
+    wallets: impl Iterator<Item = (&'a str, &'a str)>,
+) -> McpError {
+    let wallets: Vec<(&str, &str)> = wallets.collect();
+    let choices: Vec<_> = wallets
+        .iter()
+        .map(|(safe, chain)| serde_json::json!({"safe": safe, "chain": chain}))
+        .collect();
+    let on_network: Vec<&str> = wallets
+        .iter()
+        .filter(|(_, chain)| *chain == name)
+        .map(|(safe, _)| *safe)
+        .collect();
+    let is_network = !on_network.is_empty() || crate::chain::chain_id_for(name).is_some();
+    let mut message = format!("unknown machine `{name}`.");
+    let mut data = serde_json::json!({"configured_safes": choices, "scope_resolution": "explicit_safe_name_required"});
+    if is_network {
+        if on_network.is_empty() {
+            message.push_str(&format!(
+                " `{name}` names a network, and no wallet is set up on it."
+            ));
+        } else {
+            message.push_str(&format!(
+                " `{name}` names a network. Your wallets on it: {}.",
+                on_network.join(", ")
+            ));
+        }
+        data["wallets_on_network"] = serde_json::json!(on_network);
+    } else {
+        message.push_str(" Pass a configured Safe name from the choices below.");
+    }
+    McpError::invalid_params(message, Some(data))
 }
 
 impl Service {
@@ -3424,14 +3465,13 @@ impl Service {
     ) -> Result<crate::settings::MachineConfig, McpError> {
         let settings = self.settings();
         settings.machines.get(name).cloned().ok_or_else(|| {
-            let choices: Vec<_> = settings.machines.iter().map(|(safe,cfg)| serde_json::json!({"safe":safe,"chain":cfg.chain})).collect();
-            let same_chain: Vec<_> = settings.machines.iter().filter(|(_,cfg)|cfg.chain==name).map(|(safe,_)|safe.as_str()).collect();
-            let hint = if same_chain.is_empty() {
-                "Pass a configured Safe name from the choices below.".to_string()
-            } else {
-                format!("`{name}` is a chain key here. The safe argument requires a configured Safe name: {}. Select the intended Safe explicitly.",same_chain.join(", "))
-            };
-            McpError::invalid_params(format!("unknown machine `{name}`. {hint}"),Some(serde_json::json!({"configured_safes":choices,"scope_resolution":"explicit_safe_name_required"})))
+            unknown_wallet_refusal(
+                name,
+                settings
+                    .machines
+                    .iter()
+                    .map(|(safe, cfg)| (safe.as_str(), cfg.chain.as_str())),
+            )
         })
     }
 
@@ -6576,4 +6616,54 @@ pub(crate) async fn current_safe_owners<P: alloy::providers::Provider<alloy::net
     .await
     .ok()
     .and_then(Result::ok)
+}
+
+#[cfg(test)]
+mod unknown_wallet_tests {
+    use super::unknown_wallet_refusal;
+    use serde_json::json;
+
+    const WALLETS: [(&str, &str); 3] = [("main", "base"), ("savings", "base"), ("hl", "hyperevm")];
+
+    #[test]
+    fn a_network_with_one_wallet_names_it() {
+        let e = unknown_wallet_refusal("hyperevm", WALLETS.into_iter());
+        assert_eq!(
+            e.message,
+            "unknown machine `hyperevm`. `hyperevm` names a network. Your wallets on it: hl."
+        );
+        assert_eq!(e.data.unwrap()["wallets_on_network"], json!(["hl"]));
+    }
+
+    #[test]
+    fn a_network_with_several_wallets_names_them_all() {
+        let e = unknown_wallet_refusal("base", WALLETS.into_iter());
+        assert_eq!(
+            e.message,
+            "unknown machine `base`. `base` names a network. Your wallets on it: main, savings."
+        );
+        let data = e.data.unwrap();
+        assert_eq!(data["wallets_on_network"], json!(["main", "savings"]));
+        assert!(!data.to_string().contains("0x"), "names only, no addresses");
+    }
+
+    #[test]
+    fn a_network_with_no_wallet_says_so() {
+        let e = unknown_wallet_refusal("mainnet", WALLETS.into_iter());
+        assert_eq!(
+            e.message,
+            "unknown machine `mainnet`. `mainnet` names a network, and no wallet is set up on it."
+        );
+        assert_eq!(e.data.unwrap()["wallets_on_network"], json!([]));
+    }
+
+    #[test]
+    fn a_name_that_is_no_network_is_refused_as_before() {
+        let e = unknown_wallet_refusal("mian", WALLETS.into_iter());
+        assert_eq!(
+            e.message,
+            "unknown machine `mian`. Pass a configured Safe name from the choices below."
+        );
+        assert!(e.data.unwrap().get("wallets_on_network").is_none());
+    }
 }

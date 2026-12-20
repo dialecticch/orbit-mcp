@@ -93,6 +93,8 @@ async fn needs(
     #[cfg(feature = "write")]
     items.extend(needs_sources::perp_stops_from_state(ctx));
     items.extend(needs_sources::hl_key_stopped_from_ctx(ctx));
+    #[cfg(feature = "write")]
+    items.extend(needs_sources::hl_key_gone_from_ctx(ctx));
     items.extend(needs_sources::connections_from_settings(ctx, now));
     items.extend(needs_sources::wallets_live(ctx, now).await);
     items.extend(needs_sources::earlier_addresses_live(ctx, now).await);
@@ -483,6 +485,10 @@ async fn timeline(
         &events,
         reviews,
     );
+    // Orbit's Hyperliquid key used again after the wallet re-added it (issue 199, local).
+    entries.extend(activity_feed::readd_lifts(&crate::hl_agent::readd_lifts(
+        &service.settings().state_dir(),
+    )));
     // Checkouts sent to the Safe app and not finished (local).
     let ctx = service.pipeline();
     let (checkouts, _) =

@@ -98,10 +98,15 @@ pub fn reference_override(chain: &str) -> Option<Vec<String>> {
     // The variable is read in this block alone, compiled only into an
     // `acceptance-fixtures` build: a release binary holds no reader for it
     // (and the release gate checks its bytes for the name).
+    // In a test build the compiled-in public references are never used: a chain the variable
+    // doesn't name (or no variable at all) has no reference, as a non-loopback list already does.
     #[cfg(feature = "acceptance-fixtures")]
     {
         let raw = std::env::var(REFERENCE_OVERRIDE_ENV).ok();
-        parse_reference_override(reference_override_allowed(), raw.as_deref(), chain)
+        Some(
+            parse_reference_override(reference_override_allowed(), raw.as_deref(), chain)
+                .unwrap_or_default(),
+        )
     }
     #[cfg(not(feature = "acceptance-fixtures"))]
     {
@@ -164,6 +169,11 @@ mod tests {
         assert_eq!(parse_reference_override(false, raw, "base"), None);
         if !cfg!(feature = "acceptance-fixtures") {
             assert_eq!(reference_override("base"), None);
+        } else if std::env::var(REFERENCE_OVERRIDE_ENV).is_err() {
+            // A test build never falls back to the compiled-in public references: with no
+            // override, every chain has none.
+            assert_eq!(reference_override("base"), Some(vec![]));
+            assert_eq!(reference_override("hyperevm"), Some(vec![]));
         }
     }
 

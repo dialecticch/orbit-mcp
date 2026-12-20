@@ -319,8 +319,10 @@ lock_pid() {
 # Alive AND an updater: a PID the system reused for something else is stale.
 # `ps` output is read whole before matching: `ps | grep -q` under pipefail
 # fails on SIGPIPE and would make a live updater look stale.
+# A lock holding this run's own PID was left by an earlier process that had the same PID (this
+# run has not written the lock yet): never a live holder, or this run would wait on itself.
 holder_alive() {
-  [ -n "$1" ] && kill -0 "$1" 2>/dev/null || return 1
+  [ -n "$1" ] && [ "$1" != "$$" ] && kill -0 "$1" 2>/dev/null || return 1
   local cmd
   cmd=$(ps -p "$1" -o command= 2>/dev/null || true)
   case "$cmd" in *self-update*) return 0 ;; esac

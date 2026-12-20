@@ -201,3 +201,87 @@ fn approvals_read_as_what_they_allow_and_no_raw_action_name_shows() {
     );
     assert!(!other.contains('_'), "{other}");
 }
+
+/// #336: a refusal by a limit the owner can change names its Rules row; amount, transfer and
+/// pace limits each have one, and a refusal that isn't a limit the owner sets has none.
+#[test]
+fn a_limit_refusal_names_its_rules_row() {
+    use super::{place_words, rule_place};
+    let key = |r: &str| rule_place(r).map(|p| p.key);
+    // amounts
+    assert_eq!(key("caps.per_tx"), Some("caps.per_tx"));
+    assert_eq!(
+        key("global.caps.daily_deployment"),
+        Some("caps.daily_deployment")
+    );
+    assert_eq!(key("caps.per_token"), Some("caps.per_token"));
+    assert_eq!(
+        key("global.caps.concentration"),
+        Some("caps.max_position_concentration_pct")
+    );
+    assert_eq!(
+        key("global.caps.protocol_concentration"),
+        Some("caps.max_protocol_concentration_pct")
+    );
+    assert_eq!(
+        key("global.caps.max_group_leverage"),
+        Some("caps.max_group_leverage")
+    );
+    // transfers
+    assert_eq!(key("caps.per_target"), Some("caps.per_target"));
+    assert_eq!(key("caps.per_target.unset"), Some("caps.per_target"));
+    assert_eq!(key("caps.per_target_daily"), Some("caps.per_target_daily"));
+    // pace
+    assert_eq!(key("cadence.hourly"), Some("cadence.max_actions_per_hour"));
+    assert_eq!(key("cadence.daily"), Some("cadence.max_actions_per_day"));
+    // not a limit the owner can raise: no route
+    for r in [
+        "staleness.l1",
+        "pricing.unpriceable",
+        "caps.per_target_daily.unevaluable",
+        "global.caps.concentration.nav_unverifiable",
+        "circuit_breaker",
+        "exit_only",
+        "core_quote.quote_undeclared",
+        "facts.reference",
+        "caps.daily_deployment.unevaluable",
+    ] {
+        assert_eq!(key(r), None, "{r}");
+    }
+    assert_eq!(
+        place_words(rule_place("caps.per_tx").unwrap()),
+        "Rules on your Orbit page, Most it can put in one action"
+    );
+}
+
+/// The page opens on exactly the keys the server names, and shows each label as named.
+#[test]
+fn the_page_knows_every_rule_place() {
+    let nav = include_str!("web/src/console/ownerNavigation.ts");
+    let model = include_str!("web/src/console/rulesModel.ts");
+    let page_src = include_str!("web/src/console/RulesPage.tsx");
+    let list = nav
+        .split("RULE_ROUTE_KEYS = [")
+        .nth(1)
+        .unwrap()
+        .split(']')
+        .next()
+        .unwrap();
+    let page: Vec<&str> = list
+        .split(',')
+        .map(|k| k.trim().trim_matches('\''))
+        .collect();
+    let ours: Vec<&str> = super::RULE_PLACES.iter().map(|p| p.key).collect();
+    assert_eq!(page, ours);
+    for p in super::RULE_PLACES {
+        let shown = match p.key {
+            "perp-markets" => page_src.contains("title=\"Perp markets\""),
+            "caps.per_target" => page_src.contains("'Most per transfer, by wallet'"),
+            "caps.per_target_daily" => page_src.contains("'Most per day, by wallet'"),
+            k => model.lines().any(|l| {
+                l.contains(&format!("key:'{k}'")) && l.contains(&format!("label:'{}'", p.label))
+            }),
+        };
+        assert!(shown, "{}", p.key);
+    }
+}

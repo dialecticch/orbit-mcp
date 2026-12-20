@@ -6,7 +6,9 @@ use super::Client;
 use super::returns::Setup;
 use super::transport::RelayHttp;
 use crate::credentials::StoredCredential;
-use crate::packages::catalog::{DIALECTIC_RELAY_ENDPOINT, feed_origin};
+#[cfg(any(not(feature = "acceptance-fixtures"), test))]
+use crate::packages::catalog::DIALECTIC_RELAY_ENDPOINT;
+use crate::packages::catalog::feed_origin;
 
 /// The relay base URL: the production relay, or a loopback relay named by
 /// `ORBIT_TEST_RELAY_URL` (staging is reached through a loopback port
@@ -16,17 +18,17 @@ pub fn relay_endpoint() -> String {
         Ok(url) if crate::onboard::rpc_choice::is_loopback_rpc(&url) => {
             url.trim_end_matches('/').to_string()
         }
-        // A unit test never reaches the live relay unless it opts in: it
-        // gets the loopback discard port, which refuses every connection.
-        #[cfg(test)]
+        // A unit test or a test build (acceptance-fixtures) never reaches the live relay unless
+        // it opts in: it gets the loopback discard port, which refuses every connection.
+        #[cfg(any(test, feature = "acceptance-fixtures"))]
         _ => TEST_NO_RELAY.into(),
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "acceptance-fixtures")))]
         _ => DIALECTIC_RELAY_ENDPOINT.into(),
     }
 }
 
-/// Tests only: where the relay is when a test named none.
-#[cfg(test)]
+/// Tests and test builds only: where the relay is when none was named.
+#[cfg(any(test, feature = "acceptance-fixtures"))]
 pub const TEST_NO_RELAY: &str = "http://127.0.0.1:9";
 
 /// The relay setup for this install, or `None` (paste only): no curator

@@ -54,6 +54,11 @@ pub struct ReviewArgs {
     #[schemars(with = "crate::tools::arg_schema::Bytes32")]
     pub review_id: B256,
 }
+/// prepare_subscription_approval's answer. The review's id is `review.id`: the refusal hint for a
+/// call that passed another id names this path (#69), pinned by a test.
+fn prepared_answer(r: &Review, quote_window: Option<Value>) -> Value {
+    json!({"review":r,"operation_id":operation(r.id),"quote_window":quote_window,"collection_performed":false})
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Review {
@@ -92,7 +97,7 @@ pub(crate) const PERMISSIONS_UPDATE_REQUIRED_WORDS: &str = "Your Safe's permissi
 pub(crate) const PERMISSIONS_UPDATE_NEXT: &str = "Prepare a permissions update with compose_root; the owner approves it with their Safe, from chat (present_batch_for_signing) or under Pending changes on the owner page. Then prepare the subscription approval again.";
 /// Plain words when the installed subscription package is older than the
 /// version its publisher signed.
-pub(crate) const PACKAGE_REINSTALL_REQUIRED_WORDS: &str = "The subscription package on this Safe is older than the version its publisher offers now. Nothing was charged. Reinstalling the package brings in the current version.";
+pub(crate) const PACKAGE_REINSTALL_REQUIRED_WORDS: &str = "The subscription package on this wallet is older than the version its publisher offers now. Nothing was charged. Reinstalling the package brings in the current version.";
 /// The agent's step for `package_reinstall_required`.
 pub(crate) const PACKAGE_REINSTALL_NEXT: &str = "Install the subscription package again with install_package (package_id dialectic/basic-ops-subscribe) on this Safe to bring in its current signed version, then try again.";
 /// The fix for a plan key that is not tied to the paying Safe.
@@ -1160,9 +1165,7 @@ impl Service {
         }
         let r = save(&latest.settings.state_dir(), r).map_err(err)?;
         let quote_window = quote_window(&latest.settings.state_dir(), &r);
-        output(
-            json!({"review":r,"operation_id":operation(r.id),"quote_window":quote_window,"collection_performed":false}),
-        )
+        output(prepared_answer(&r, quote_window))
     }
     #[tool(
         description = "READ ONLY. Recover the original subscription approval and exact original operation, receipt and current allowance. Works after review expiry; never resimulates, broadcasts or recollects. quote_window.valid_for_s shows the time left on the price quote. Name the Safe with safe and pass the original review_id; expected_safe, expected_chain_id and expected_module are optional checks."
@@ -1506,6 +1509,33 @@ pub(crate) mod tests {
         (service, r, built)
     }
     /// Seal a fixture the way production seals one, with the producer's digest.
+    /// #69: the refusal hint names `prepare_subscription_approval` and `review.id` for the review
+    /// id; the answer carries it there, and that value is what get/execute take as `review_id`.
+    #[tokio::test]
+    async fn the_prepared_answer_carries_the_review_id_where_the_hint_says() {
+        let dir = temp();
+        let (_service, r, _) = fixture(dir.path()).await;
+        let answer = prepared_answer(&r, None);
+        let hint = crate::tools::inputs::gaps(
+            &serde_json::to_value(schemars::schema_for!(ReviewArgs)).unwrap(),
+            &json!({"scope": r.scope, "checkout_id": r.id}),
+        )
+        .wanted_from;
+        assert_eq!(hint.len(), 1);
+        assert_eq!(hint[0].tool, "prepare_subscription_approval");
+        let path = format!("/{}", hint[0].path.replace('.', "/"));
+        let id = answer
+            .pointer(&path)
+            .cloned()
+            .expect("the answer carries the path");
+        let taken: ReviewArgs =
+            serde_json::from_value(json!({"scope": r.scope, "review_id": id})).unwrap();
+        assert_eq!(taken.review_id, r.id);
+        assert_ne!(
+            answer["operation_id"], answer["review"]["id"],
+            "a different id"
+        );
+    }
     fn seal_plan(p: &mut producer::Plan) {
         p.digest.clear();
         p.digest = producer::digest(p).unwrap();

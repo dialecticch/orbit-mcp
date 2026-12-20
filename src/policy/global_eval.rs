@@ -35,7 +35,12 @@ pub enum NavBasis {
     Conservative,
     /// Siblings excluded because they were unreadable or stale beyond bound:
     /// the tighter denominator.
-    Degraded { excluded: Vec<String> },
+    Degraded {
+        excluded: Vec<String>,
+        /// A1: what each excluded Safe held at its last reading (protocol and chain). Its NAV is
+        /// out of the total, so a capped increase in a protocol it holds cannot be shown to fit.
+        stale_held: Vec<StaleHeld>,
+    },
     /// Siblings excluded as stale, and what is left does not stand for the
     /// total: nothing fresh is left, or the fresh subtotal is at or below
     /// zero. The total is UNKNOWN and the refusal names the Safes.
@@ -50,6 +55,14 @@ pub enum NavBasis {
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnreadSafe {
     pub safe: String,
+    pub chain: String,
+}
+
+/// A1: one deployment group a stale (excluded) Safe held at its last reading.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StaleHeld {
+    pub safe: StaleSafe,
+    pub protocol: String,
     pub chain: String,
 }
 
@@ -71,7 +84,7 @@ impl NavBasis {
     pub fn rule_token(&self) -> String {
         match self {
             NavBasis::Conservative => "global.nav.conservative".into(),
-            NavBasis::Degraded { excluded } => {
+            NavBasis::Degraded { excluded, .. } => {
                 format!("global.nav.degraded_excluding:{}", excluded.join(","))
             }
             NavBasis::Unconfirmed { stale } => format!(
@@ -236,6 +249,71 @@ pub struct Denial {
     pub rule: String,
     pub explanation: String,
     pub remediation: Option<String>,
+}
+
+/// A2: a stored deployment group whose amount does not read refuses the increase, like an
+/// unverifiable one (rule 3): the cap cannot be shown to hold without it.
+fn group_unreadable(rule_prefix: &str, g: &ExposureGroup, pct: u8) -> Denial {
+    deny(
+        &format!("{rule_prefix}.group_unreadable"),
+        format!(
+            "Orbit could not read the saved amount of your {} deployment on {}, so this increase \
+             cannot be shown to fit under your {}% limit. Nothing was sent.",
+            g.protocol, g.chain, pct
+        ),
+        "refresh your portfolio reading (refresh_state), then try again",
+    )
+}
+
+/// A1: the stale Safes whose last reading holds a group that `matches`.
+fn stale_holders<'f>(
+    f: &'f GlobalFacts<'_>,
+    matches: impl Fn(&StaleHeld) -> bool,
+) -> Vec<&'f StaleHeld> {
+    match &f.basis {
+        NavBasis::Degraded { stale_held, .. } => {
+            let mut seen: Vec<&StaleHeld> = Vec::new();
+            for h in stale_held.iter().filter(|h| matches(h)) {
+                if !seen.iter().any(|s| s.safe.safe == h.safe.safe) {
+                    seen.push(h);
+                }
+            }
+            seen
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// A1: a capped increase in what a stale Safe holds. Its old holdings would sit over a total that
+/// leaves it out, so the limit cannot be shown to hold until it is read again.
+pub const STALE_HOLDER: &str = "stale_holder";
+
+fn stale_holder(rule_prefix: &str, cap: &str, what: &str, held: &[&StaleHeld]) -> Denial {
+    let named: Vec<String> = held
+        .iter()
+        .map(|h| {
+            format!(
+                "your Safe `{}` on {} (balances last saved {})",
+                h.safe.safe,
+                crate::kit_chain::display_name(&h.safe.chain),
+                h.safe.saved
+            )
+        })
+        .collect();
+    let names: Vec<String> = held.iter().map(|h| format!("`{}`", h.safe.safe)).collect();
+    deny(
+        &format!("{rule_prefix}.{STALE_HOLDER}"),
+        format!(
+            "The {cap} limit can't be checked right now: {} also held {what} when it was last \
+             read, and its current balances aren't known. Orbit is reading it again. Exits, \
+             repays and deleveraging are not affected.",
+            named.join("; and ")
+        ),
+        &format!(
+            "refresh with get_portfolio with fresh: true (safe {}), then try again",
+            names.join(", ")
+        ),
+    )
 }
 
 fn deny(rule: &str, explanation: String, remediation: &str) -> Denial {
@@ -475,9 +553,25 @@ pub fn position_concentration(
     // Measured at the group net when a debt sibling exists; otherwise the
     // position's own post-action value (== its net).
     let (measured, what) = match group {
+        // A1: the group net is summed over Safes; a stale one's old part sits over a total that
+        // leaves it out. A position measured on its own (no debt sibling) is this Safe's alone.
+        Some(g)
+            if g.gross_debt != "0.00"
+                && !stale_holders(f, |h| h.protocol == g.protocol && h.chain == g.chain)
+                    .is_empty() =>
+        {
+            let held = stale_holders(f, |h| h.protocol == g.protocol && h.chain == g.chain);
+            return Some(stale_holder(
+                "global.caps.concentration",
+                "position concentration",
+                &format!("positions with {} on {}", g.protocol, g.chain),
+                &held,
+            ));
+        }
         Some(g) if g.gross_debt != "0.00" => match Signed::parse_humanized(&g.net, GLOBAL_SCALE) {
             Ok(net) => (net, format!("{}:{} deployment NET", g.protocol, g.chain)),
-            Err(_) => return None,
+            // A2: a stored net that does not read is not a pass.
+            Err(_) => return Some(group_unreadable("global.caps.concentration", g, pct)),
         },
         _ => match f.position_after {
             Some(v) => (v.get(), "post-action position value".to_string()),
@@ -620,11 +714,30 @@ pub fn protocol_concentration(
         ));
     }
 
+    // A1: a stale Safe that held this protocol is in the numerator at an old amount and out of
+    // the total; the aggregate cannot be shown to fit.
+    let held = stale_holders(f, |h| h.protocol == key);
+    if !held.is_empty() {
+        return Some(stale_holder(
+            "global.caps.protocol_concentration",
+            "protocol concentration",
+            &format!("positions with {key}"),
+            &held,
+        ));
+    }
+
     let mut total = Signed::ZERO;
     for g in &mine {
         match Signed::parse_humanized(&g.net_floored, GLOBAL_SCALE) {
             Ok(v) => total = total + v,
-            Err(_) => return None,
+            // A2: a member that does not read understates the aggregate; never a pass.
+            Err(_) => {
+                return Some(group_unreadable(
+                    "global.caps.protocol_concentration",
+                    g,
+                    pct,
+                ));
+            }
         }
     }
     if exceeds(total.abs(), nav.abs(), pct) {
@@ -1562,6 +1675,127 @@ above_daily = "200"
         );
     }
 
+    // ───────────────────── A1/A2: stale holders, unreadable groups ─────────────────────
+
+    fn stale(protocol: &str, chain: &str) -> StaleHeld {
+        StaleHeld {
+            safe: StaleSafe {
+                safe: "base_safe".into(),
+                chain: "base".into(),
+                saved: "20 Dec 2026, 08:00 UTC".into(),
+                why: None,
+            },
+            protocol: protocol.into(),
+            chain: chain.into(),
+        }
+    }
+
+    /// A1: in degraded mode a stale Safe's old holdings would sit over a total that leaves it out.
+    /// A capped increase in a protocol it held refuses; one it did not hold, and any exit, do not.
+    #[test]
+    fn a_stale_sibling_holding_the_protocol_refuses_a_capped_increase() {
+        let groups = group_positions(&[pos(AAVE_USDC_POS, Some("aavev3"), 10.0)], "mainnet", 18);
+        let m = mandate("max_protocol_concentration_pct = 50\n");
+        let mut f = facts(&groups, "mainnet", Some("aavev3"), nav(100.0));
+        f.basis = NavBasis::Degraded {
+            excluded: vec!["base_safe".into()],
+            stale_held: vec![stale("aavev3", "base")],
+        };
+        let d = evaluate_global(&m, &f)
+            .0
+            .expect("a stale holder of aavev3 refuses");
+        assert_eq!(
+            d.rule,
+            format!("global.caps.protocol_concentration.{STALE_HOLDER}")
+        );
+        assert!(d.explanation.contains("`base_safe`"), "{}", d.explanation);
+        assert!(
+            d.explanation
+                .contains("Exits, repays and deleveraging are not affected")
+        );
+
+        // A stale sibling that held something else does not stop normal use.
+        f.basis = NavBasis::Degraded {
+            excluded: vec!["base_safe".into()],
+            stale_held: vec![stale("morpho", "base")],
+        };
+        assert_eq!(evaluate_global(&m, &f).0, None, "10 of 100 fits under 50%");
+
+        // An exit is never blocked.
+        f.basis = NavBasis::Degraded {
+            excluded: vec!["base_safe".into()],
+            stale_held: vec![stale("aavev3", "base")],
+        };
+        f.is_increase = false;
+        assert_eq!(evaluate_global(&m, &f).0, None);
+    }
+
+    /// A1 for position concentration: only the group-NET branch sums Safes, so only there does a
+    /// stale holder of the same protocol on the same chain refuse.
+    #[test]
+    fn a_stale_sibling_in_the_same_net_group_refuses_position_concentration() {
+        let debt = ExposureGroup {
+            protocol: "aavev3".into(),
+            chain: "mainnet".into(),
+            gross_credit: "30.00".into(),
+            gross_debt: "20.00".into(),
+            net: "10.00".into(),
+            net_floored: "10.00".into(),
+            leverage: None,
+            members: 2,
+            unvalued_members: vec![],
+        };
+        let groups = [debt];
+        let m = mandate("max_position_concentration_pct = 50\n");
+        let mut f = facts(&groups, "mainnet", Some("aavev3"), nav(100.0));
+        assert_eq!(evaluate_global(&m, &f).0, None);
+        f.basis = NavBasis::Degraded {
+            excluded: vec!["base_safe".into()],
+            stale_held: vec![stale("aavev3", "mainnet")],
+        };
+        let d = evaluate_global(&m, &f).0.expect("refused");
+        assert_eq!(d.rule, format!("global.caps.concentration.{STALE_HOLDER}"));
+        f.basis = NavBasis::Degraded {
+            excluded: vec!["base_safe".into()],
+            stale_held: vec![stale("aavev3", "base")],
+        };
+        assert_eq!(
+            evaluate_global(&m, &f).0,
+            None,
+            "another chain's group is not this one"
+        );
+    }
+
+    /// A2: a saved group amount that does not read refuses (it used to pass the cap unchecked).
+    #[test]
+    fn a_saved_group_amount_that_does_not_read_refuses() {
+        let bad = |net: &str, debt: &str| ExposureGroup {
+            protocol: "aavev3".into(),
+            chain: "mainnet".into(),
+            gross_credit: "30.00".into(),
+            gross_debt: debt.into(),
+            net: net.into(),
+            net_floored: net.into(),
+            leverage: None,
+            members: 2,
+            unvalued_members: vec![],
+        };
+        let groups = [bad("ten", "0.00")];
+        let m = mandate("max_protocol_concentration_pct = 50\n");
+        let f = facts(&groups, "mainnet", Some("aavev3"), nav(100.0));
+        let d = evaluate_global(&m, &f).0.expect("protocol cap refuses");
+        assert_eq!(
+            d.rule,
+            "global.caps.protocol_concentration.group_unreadable"
+        );
+
+        let groups = [bad("ten", "20.00")];
+        let m = mandate("max_position_concentration_pct = 50\n");
+        let f = facts(&groups, "mainnet", Some("aavev3"), nav(100.0));
+        let d = evaluate_global(&m, &f).0.expect("position cap refuses");
+        assert_eq!(d.rule, "global.caps.concentration.group_unreadable");
+    }
+
     // ───────────────────── degraded denominator ─────────────────────
 
     /// Degraded mode: a stale sibling is EXCLUDED, which shrinks the
@@ -1583,6 +1817,7 @@ above_daily = "200"
         degraded.position_after = GlobalScaled::from_global_humanized("6.00");
         degraded.basis = NavBasis::Degraded {
             excluded: vec!["base_safe".into()],
+            stale_held: vec![],
         };
         let (d, rules) = evaluate_global(&m, &degraded);
         assert!(d.is_some(), "the excluded denominator must bind");

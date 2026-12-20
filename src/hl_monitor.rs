@@ -325,6 +325,12 @@ pub const RECORD_UNREADABLE: &str = "Orbit can't read its record of the check fo
 /// What the owner does about it.
 pub const RECORD_UNREADABLE_REMEDY: &str = "The owner lets Orbit use its key again with their wallet: on the owner page (Let Orbit use it again), or here with set_hyperliquid_agent_stopped stopped false and their signature. The check then starts over from that moment.";
 
+/// The watch record as a test writes it.
+#[cfg(all(test, feature = "write"))]
+pub(crate) fn save_watch_for_tests(state: &Path, safe: Address, w: &Watch) {
+    save_watch(state, safe, w).unwrap();
+}
+
 fn save_watch(state: &Path, safe: Address, w: &Watch) -> Result<(), String> {
     std::fs::create_dir_all(dir(state)).map_err(|e| e.to_string())?;
     crate::perms::write_private(
@@ -409,6 +415,41 @@ pub struct ModuleSend {
     pub block: Option<u64>,
     /// When Orbit recorded it.
     pub at_ms: u64,
+}
+
+/// Whether Orbit placed an open order, from what Orbit already recorded for this Safe (its
+/// stop-loss/take-profit registry and the order check's own record); no read. `"no"` for an order
+/// the check found not Orbit's and still shows (an open alert or notice); `"yes"` for one of
+/// Orbit's stop-loss/take-profit orders or an order one of Orbit's sends placed;
+/// `"owner_confirmed"` for one the owner answered "I placed these" for; `"cant_tell"` otherwise
+/// (not judged yet, no order id, no record).
+pub fn placed_by(
+    protective: Option<&BTreeSet<u64>>,
+    watch: Option<&Watch>,
+    oid: Option<u64>,
+) -> &'static str {
+    let Some(oid) = oid else {
+        return "cant_tell";
+    };
+    if let Some(w) = watch
+        && w.foreign
+            .iter()
+            .chain(&w.noticed)
+            .any(|f| f.oid == Some(oid))
+    {
+        return "no";
+    }
+    if protective.is_some_and(|p| p.contains(&oid))
+        || watch.is_some_and(|w| w.claimed.contains_key(&oid))
+    {
+        return "yes";
+    }
+    // The owner said "I placed these": under 0.1.16 that answer was also given for Orbit's own
+    // orders, so it is never read as "Orbit didn't place it".
+    if watch.is_some_and(|w| w.answered.iter().any(|f| f.oid == Some(oid))) {
+        return "owner_confirmed";
+    }
+    "cant_tell"
 }
 
 /// The Core orders in these ledger rows (only sends that succeeded on chain reach Hyperliquid).
@@ -808,24 +849,50 @@ fn answer(w: &mut Watch, rows: Vec<Foreign>) {
     if let Some(latest) = rows.iter().map(|f| f.time_ms).max() {
         w.since_ms = w.since_ms.max(latest.saturating_add(1));
     }
+    // Kept after the start moved past them: judging never reaches them again (`since_ms`), but
+    // "who placed it" still answers "owner_confirmed" for them while their orders are open. Each
+    // check keeps only the rows still open on the book ([`keep_answered`]), so this can't grow.
     w.answered.extend(rows);
+}
+
+/// The answered rows worth keeping after a check that read the book: rows without a readable time
+/// (judging skips them by this record), rows the start hasn't passed, and rows whose order is
+/// still open. A filled or cancelled order needs no answer: it is never listed again.
+#[cfg(feature = "write")]
+fn keep_answered(w: &mut Watch, open_oids: &BTreeSet<u64>) {
     let since = w.since_ms;
-    // A row before the start is never judged again; one without a readable time stays answered.
-    w.answered.retain(|f| f.time_ms == 0 || f.time_ms >= since);
+    w.answered.retain(|f| {
+        f.time_ms == 0 || f.time_ms >= since || f.oid.is_some_and(|o| open_oids.contains(&o))
+    });
 }
 
 /// The owner answered "I placed these" (signed, bound to exactly these rows): the alert is cleared,
 /// those rows are no longer judged, and the stop the alert engaged is lifted. A stop the owner set
 /// themselves stays. Anything after those rows is judged at the next check.
 pub fn acknowledge(state: &Path, safe: Address, w: &mut Watch) -> Result<(), String> {
-    if w.stopped_by_alert {
-        crate::hl_agent::LocalStop::for_safe(state, safe).release()?;
+    let stop = crate::hl_agent::LocalStop::for_safe(state, safe);
+    // C1: a stop made on purpose stays, whatever the record says.
+    if w.stopped_by_alert && !stop.is_deliberate() {
+        stop.release()?;
     }
     let rows = std::mem::take(&mut w.foreign);
     answer(w, rows);
     w.stopped_by_alert = false;
     w.last_result = "clean".into();
     save_watch(state, safe, w)
+}
+
+/// Someone stopped Orbit's key on purpose (the stop tool or `orbit hyperliquid stop`): the stop is
+/// no longer the alert's own, so answering the alert never lifts it (C1). Takes [`lock`].
+pub fn note_deliberate_stop(state: &Path, safe: Address) -> Result<(), String> {
+    let _l = lock();
+    match load_watch(state, safe) {
+        Some(mut w) if w.stopped_by_alert => {
+            w.stopped_by_alert = false;
+            save_watch(state, safe, &w)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The owner dismissed the notice (one click): its rows are no longer judged. Never touches an
@@ -857,6 +924,19 @@ pub fn open_alerts(state: &Path) -> Vec<(Address, Watch)> {
 pub mod words {
     pub const ALERT_TITLE: &str = "Orders on your Hyperliquid account that Orbit didn't send";
     pub const ALERT_DETAIL: &str = "Orbit has stopped using its Hyperliquid key for this wallet. If you placed them, confirm it and Orbit uses its key again. If you didn't, ask your agent to remove Orbit's key from your Hyperliquid account.";
+    /// C1: the alert's detail when someone stopped the key on purpose (it stays stopped after
+    /// "I placed these"), so the owner reads it before they sign.
+    pub const ALERT_DETAIL_KEY_STAYS_STOPPED: &str = "Orbit has stopped using its Hyperliquid key for this wallet. If you placed them, confirm it; Orbit's key stays stopped, because it was already stopped before this alert. If you didn't, ask your agent to remove Orbit's key from your Hyperliquid account.";
+
+    /// The alert's detail for this record: [`ALERT_DETAIL_KEY_STAYS_STOPPED`] when the stop is on
+    /// and isn't the alert's own, else [`ALERT_DETAIL`].
+    pub fn alert_detail(w: &super::Watch, stop: &crate::hl_agent::LocalStop) -> &'static str {
+        if stop.engaged() && (!w.stopped_by_alert || stop.is_deliberate()) {
+            ALERT_DETAIL_KEY_STAYS_STOPPED
+        } else {
+            ALERT_DETAIL
+        }
+    }
     pub const NOTICE_DETAIL: &str =
         "You said you also trade this account yourself, so Orbit kept using its key.";
     pub const SELF_TRADING_ON: &str = "You also trade this Hyperliquid account yourself. Orders Orbit didn't send show as a notice, and Orbit keeps using its key.";
@@ -1045,6 +1125,22 @@ async fn asset_coin(
     })
 }
 
+/// Whether this check waits for a send in progress: one now (`placing_now`), or an unconfirmed
+/// send of a stop-loss pass whose row can still land before its order id is recorded (#332). Only
+/// WHEN the watch judges changes; what it trusts (an order id in Orbit's registry) doesn't, and
+/// the wait stays bounded by [`HOLD_CHECKS`].
+#[cfg(feature = "write")]
+fn waits_for_a_send(
+    state: &Path,
+    safe: Address,
+    now_ms: u64,
+    placing_now: bool,
+) -> Result<bool, &'static str> {
+    let sending =
+        placing_now || crate::tools::perp_stops::unconfirmed_send_recent(state, safe, now_ms);
+    Ok(sending && placing_wait(state, safe)?)
+}
+
 /// [`wait_for_placing`] on the saved record, under [`lock`].
 #[cfg(feature = "write")]
 fn placing_wait(state: &Path, safe: Address) -> Result<bool, &'static str> {
@@ -1106,7 +1202,7 @@ where
     };
     let started = w.since_ms;
     let marker = placing_marker();
-    if marker.0 > 0 && placing_wait(state, safe)? {
+    if waits_for_a_send(state, safe, now_ms, marker.0 > 0)? {
         return Ok(Checked::Waiting);
     }
     let agents = crate::reads::hypercore::extra_agents(safe)
@@ -1118,6 +1214,26 @@ where
         crate::owner::hyperliquid_signer::observe_agents(state, machine, safe, &agents, now_ms)
     {
         tracing::warn!(%why, "Hyperliquid's list of signers could not be recorded");
+    }
+    // Whether Orbit's key is gone (no longer listed, or expired), counted for the Needs-you notice.
+    {
+        let seen = crate::owner::hyperliquid_signer::load_seen(state, machine);
+        let life = crate::hl_key_life::told_about(&orbit, &agents, &seen).map(|key| {
+            let before = seen.agents.get(&key);
+            let life = crate::hl_key_life::key_life(
+                key,
+                &agents,
+                before.is_some(),
+                before.and_then(|s| s.valid_until_ms),
+                now_ms,
+            );
+            (key, life)
+        });
+        let quiet =
+            crate::hl_key_life::count_quiet(state, machine, safe, life.as_ref().map(|l| l.0));
+        if let Err(why) = crate::hl_key_life::record_read(state, safe, life, quiet, now_ms) {
+            tracing::warn!(%why, "whether Orbit's Hyperliquid key is gone could not be recorded");
+        }
     }
     let operator_is_agent = crate::hl_key::operator_is_agent(operator, &agents);
     if !agents.iter().any(|a| orbit.contains(&a.address)) {
@@ -1194,6 +1310,9 @@ where
         return Ok(Checked::Waiting);
     }
     ours.oids = protective_oids(state, safe)?;
+    // Issue 280: a copy taken before any claim is added, for recording Orbit's own stop fills after
+    // the judgement below. The judgement itself never sees it.
+    let protective = ours.oids.clone();
     // Orders Orbit's sends placed stay Orbit's, their later fills too (review M4), but only while
     // each is still exactly what its send placed and its fills stay within it (review N1).
     apply_claims(&mut w, &mut ours, &orders, &fills, window_ms, now_ms);
@@ -1234,6 +1353,10 @@ where
     now.claimed
         .retain(|_, c| c.at_ms.saturating_add(CLAIM_KEPT_MS) >= now_ms);
     now.unresolved_sends = unresolved;
+    // The start didn't move while this check read (above), so its book is current for every
+    // answered row with a time.
+    let open_oids: BTreeSet<u64> = orders.iter().filter_map(|o| o["oid"].as_u64()).collect();
+    keep_answered(&mut now, &open_oids);
     // A check that ran: the waits and the failing reads start over.
     now.placing_waits = 0;
     now.cant_check_since_ms = 0;
@@ -1247,7 +1370,69 @@ where
         &crate::hl_agent::LocalStop::for_safe(state, safe),
     );
     save_watch(state, safe, &now).map_err(|_| "record_unwritable")?;
+    drop(_l);
+    record_protective_outcomes(
+        store,
+        machine,
+        &protective,
+        &fills,
+        &orders,
+        now_ms,
+        |oid| {
+            crate::watchdog_hyperliquid::info(
+                &http,
+                &endpoint,
+                json!({"type":"orderStatus","user":user,"oid":oid}),
+            )
+        },
+    )
+    .await;
     Ok(result)
+}
+
+#[cfg(feature = "write")]
+/// Issue 280: what became of Orbit's own stop-loss and take-profit orders, from the reads this
+/// check already made, plus at most a few `orderStatus` reads
+/// ([`crate::hl_protective_fills::STATUS_READS_PER_CHECK`]). Runs after the judgement is saved;
+/// nothing here can change it, and a failure only leaves the rows as they were.
+pub async fn record_protective_outcomes<S, SF>(
+    store: &std::sync::Mutex<crate::indexer::store::IndexerStore>,
+    machine: &str,
+    protective: &BTreeSet<u64>,
+    fills: &Value,
+    orders: &[Value],
+    now_ms: u64,
+    order_status: S,
+) where
+    S: Fn(u64) -> SF,
+    SF: std::future::Future<Output = Result<Value, &'static str>>,
+{
+    use crate::hl_protective_fills as pf;
+    if protective.is_empty() {
+        return;
+    }
+    let placed = {
+        let guard = match store.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        pf::placed(&guard, machine, protective)
+    };
+    let (filled, ask) = pf::from_reads(&placed, fills, orders, now_ms);
+    for (p, fills, partly) in filled {
+        pf::record(store, &p, &pf::Outcome::Filled { fills, partly }, now_ms);
+    }
+    for p in ask {
+        match order_status(p.oid)
+            .await
+            .ok()
+            .as_ref()
+            .and_then(pf::from_status)
+        {
+            Some(outcome) => pf::record(store, &p, &outcome, now_ms),
+            None => pf::record_asked(store, &p, now_ms),
+        }
+    }
 }
 
 /// The claims Orbit's recorded sends can make, each from its block's time and its market's name
@@ -1609,6 +1794,47 @@ mod tests {
         }
     }
 
+    /// "I placed these": the answered rows stay for "who placed it" (owner_confirmed) while their
+    /// orders are open, though judging never reaches them again; a check drops those no longer on
+    /// the book, so the record can't grow.
+    #[test]
+    fn answered_orders_read_owner_confirmed_while_open_and_are_dropped_once_gone() {
+        let d = tempfile::tempdir().unwrap();
+        let safe = Address::repeat_byte(3);
+        let stop = crate::hl_agent::LocalStop::for_safe(d.path(), safe);
+        let mut w = Watch {
+            since_ms: 1,
+            ..Watch::default()
+        };
+        record_found(
+            &mut w,
+            vec![row("open_order", 5), row("open_order", 6)],
+            false,
+            &stop,
+        );
+        acknowledge(d.path(), safe, &mut w).unwrap();
+        let after = load_watch(d.path(), safe).unwrap();
+        assert_eq!(
+            after.since_ms,
+            2006 + 1,
+            "judging starts past them, as before"
+        );
+        assert_eq!(placed_by(None, Some(&after), Some(5)), "owner_confirmed");
+        assert_eq!(placed_by(None, Some(&after), Some(6)), "owner_confirmed");
+        // A check whose book still shows 6: 5 (filled or cancelled) is dropped.
+        let mut kept = after.clone();
+        keep_answered(&mut kept, &BTreeSet::from([6]));
+        assert_eq!(placed_by(None, Some(&kept), Some(5)), "cant_tell");
+        assert_eq!(placed_by(None, Some(&kept), Some(6)), "owner_confirmed");
+        // A row without a readable time stays: judging skips it by this record.
+        let mut untimed = row("open_order", 7);
+        untimed.time_ms = 0;
+        kept.answered.push(untimed);
+        keep_answered(&mut kept, &BTreeSet::new());
+        assert_eq!(kept.answered.len(), 1);
+        assert_eq!(kept.answered[0].oid, Some(7));
+    }
+
     /// Default (Q7 a): a finding stops Orbit's key and stays until the owner answers; the answer
     /// lifts only the stop the alert engaged. Seen rows are not counted twice.
     #[test]
@@ -1746,6 +1972,7 @@ mod tests {
         for text in [
             words::ALERT_TITLE,
             words::ALERT_DETAIL,
+            words::ALERT_DETAIL_KEY_STAYS_STOPPED,
             words::NOTICE_DETAIL,
             words::SELF_TRADING_ON,
             words::SELF_TRADING_OFF,
@@ -2046,6 +2273,27 @@ mod tests {
         assert_eq!(found[0].oid, Some(78), "the unclaimed fill stays foreign");
     }
 
+    /// Issue 280: a triggered stop-loss fill in the shape Hyperliquid's `userFillsByTime` gives
+    /// (every field it sends, `dir` "Close Long", a realised `closedPnl`) under the stop's own order
+    /// id stays Orbit's; the same fill under an id Orbit never placed is foreign, as before.
+    #[test]
+    fn a_triggered_stop_fill_of_orbits_own_stop_is_never_foreign() {
+        let stop_fill = |oid: u64| {
+            json!([{"coin": "BTC", "px": "61250.0", "sz": "0.01", "side": "A", "time": 5_000,
+                    "startPosition": "0.01", "dir": "Close Long", "closedPnl": "-18.75",
+                    "hash": "0x00", "oid": oid, "crossed": true, "fee": "0.275625", "tid": 41,
+                    "feeToken": "USDC", "twapId": null}])
+        };
+        let mine = Ours {
+            oids: BTreeSet::from([4242]),
+            ..Ours::default()
+        };
+        assert!(classify(&[], &stop_fill(4242), &mine, 1_000, 60_000).is_empty());
+        let found = classify(&[], &stop_fill(4243), &mine, 1_000, 60_000);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].oid, Some(4243));
+    }
+
     /// Review R1: Orbit placing an order makes a check wait at most two checks in a row; the next
     /// one judges everything as it is, and a check that ran starts the count over.
     #[test]
@@ -2191,5 +2439,56 @@ mod tests {
         .await;
         assert!(claims.is_empty());
         assert!(unresolved_note(2).contains("2 of its own"));
+    }
+
+    /// #332 (C3'): an unconfirmed stop-loss send holds the watch as a send in progress, with no
+    /// pass running and across a restart (it is read from the intent file), for at most
+    /// HOLD_CHECKS checks in a row; then a check judges. A send the pass settled (its row adopted,
+    /// its order id recorded) or one older than two minutes never holds it.
+    #[cfg(feature = "write")]
+    #[test]
+    fn an_unconfirmed_stop_send_holds_the_watch_within_its_bound() {
+        use crate::tools::perp_stops::{Intent, UNCONFIRMED_WATCH_MS, save_intent};
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let safe = Address::repeat_byte(7);
+        let now = 10_000_000;
+        save_watch(state, safe, &Watch::default()).unwrap();
+        let intent = |unconfirmed: Option<u64>| -> Intent {
+            let mut i: Intent = serde_json::from_value(json!({
+                "intent_id": "1-a", "confirm_hash": alloy::primitives::B256::ZERO,
+                "preview_id": "p", "entry_cloid": "0x01", "safe": safe, "created_at_ms": 1
+            }))
+            .unwrap();
+            i.unconfirmed_ms = unconfirmed;
+            i
+        };
+        let judged = |state: &Path| {
+            let mut w = read_watch(state, safe).unwrap().unwrap();
+            w.placing_waits = 0;
+            save_watch(state, safe, &w).unwrap();
+        };
+        assert!(
+            !waits_for_a_send(state, safe, now, false).unwrap(),
+            "nothing in progress"
+        );
+        // A late row can still land: the next checks wait, the third judges.
+        save_intent(state, &intent(Some(now - 5_000))).unwrap();
+        assert!(waits_for_a_send(state, safe, now, false).unwrap());
+        assert!(waits_for_a_send(state, safe, now + 60_000, false).unwrap());
+        assert!(
+            !waits_for_a_send(state, safe, now + 120_000, false).unwrap(),
+            "an unconfirmed send that never resolves: the third check judges"
+        );
+        // Adopted and recorded: the settle cleared it; nothing holds the next check.
+        judged(state);
+        save_intent(state, &intent(None)).unwrap();
+        assert!(!waits_for_a_send(state, safe, now, false).unwrap());
+        // Older than two minutes: never holds the watch.
+        judged(state);
+        save_intent(state, &intent(Some(now - UNCONFIRMED_WATCH_MS))).unwrap();
+        assert!(!waits_for_a_send(state, safe, now, false).unwrap());
+        // A send right now still holds it, as before.
+        assert!(waits_for_a_send(state, safe, now, true).unwrap());
     }
 }

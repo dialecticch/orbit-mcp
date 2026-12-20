@@ -598,6 +598,7 @@ fn the_status_after_a_removal_is_no_longer_listed_and_stopped() {
         simulation: String::new(),
         replaces: None,
         after_decline: false,
+        resumes_line: false,
     };
     let none = listed(&[]);
     let stopped = Standing {
@@ -695,6 +696,7 @@ fn plain_removal(
             created_at_ms: 1,
             simulation: String::new(),
             after_decline: false,
+            resumes_line: false,
             replaces: None,
         }),
         created_at_ms: 1,
@@ -867,6 +869,7 @@ fn only_orbits_own_registration_after_a_decline_can_clear_it() {
         simulation: String::new(),
         replaces: None,
         after_decline: true,
+        resumes_line: false,
     };
     assert!(registration_lifts_decline(&a, safe, &[orbit]));
     assert!(
@@ -947,6 +950,7 @@ mod readd_lifts_stop_tests {
             simulation: String::new(),
             replaces: None,
             after_decline: false,
+            resumes_line: false,
         }
     }
 
@@ -965,8 +969,12 @@ mod readd_lifts_stop_tests {
         }
     }
 
+    /// A re-add whose signed description said it also lets Orbit use its key again.
     fn readd() -> route::Artifact {
-        batch(6, REMOVED_AT + 1, ORBIT)
+        route::Artifact {
+            resumes_line: true,
+            ..batch(6, REMOVED_AT + 1, ORBIT)
+        }
     }
 
     fn cause() -> String {
@@ -1096,5 +1104,220 @@ mod readd_lifts_stop_tests {
             false,
             NOW
         ));
+    }
+
+    /// A state where the stop on `SAFE` carries an executed removal's cause.
+    fn removal_stopped(dir: &std::path::Path) {
+        crate::hl_agent::LocalStop::for_safe(dir, SAFE)
+            .engage_for_removal(REMOVED_AT)
+            .unwrap();
+        route::save_removal(dir, &saved_removal()).unwrap();
+        route::record_removed(dir, "hyper", ORBIT, REMOVED_AT + 1).unwrap();
+    }
+
+    /// A batch whose file and preimage agree, as a saved one must.
+    fn real_batch(nonce: u64, created_at_ms: u64, wallet: Address) -> route::Artifact {
+        let calls = route::route_calls(&[named(wallet)]).unwrap();
+        let (b, _) =
+            crate::owner_tx::build_value_batch("id", "d", 999, SAFE, created_at_ms, &calls)
+                .unwrap();
+        let mut a = batch(nonce, created_at_ms, wallet);
+        a.preimage =
+            crate::owner::core_hype_top_up::preimage_from_batch(SAFE, 999, nonce, &b).unwrap();
+        a.safe_tx_hash = crate::onboard::batch_show::digest(&a.preimage).unwrap();
+        a.tx_builder_json = serde_json::to_string(&b).unwrap();
+        a
+    }
+
+    /// [`removal`] with a batch that can be saved.
+    fn saved_removal() -> route::Removal {
+        route::Removal {
+            batch: Some(real_batch(5, REMOVED_AT, THEIRS)),
+            ..removal()
+        }
+    }
+
+    fn items(view: &Value) -> Vec<String> {
+        serde_json::from_value(view["items"].clone()).unwrap()
+    }
+
+    /// Y1: the re-add says it also lets Orbit use its key again exactly when executing it lifts
+    /// the removal's stop, from the same check as the lift; never for a person's own stop, or
+    /// with no stop at all.
+    #[test]
+    fn the_readd_says_it_resumes_the_key_only_when_it_lifts_the_stop() {
+        assert_eq!(
+            READD_RESUMES_LINE,
+            "Approving this also lets Orbit use its Hyperliquid key for this wallet again."
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let lift = |d: &std::path::Path| {
+            readd_would_lift(d, "hyper", SAFE, &readd(), &[ORBIT], NOW).is_some()
+        };
+        // No stop: no line.
+        assert!(!lift(dir.path()));
+        assert!(
+            !items(&batch_view(&readd(), lift(dir.path())))
+                .contains(&READD_RESUMES_LINE.to_string())
+        );
+        // The executed removal's stop: the line, last, after the registration.
+        removal_stopped(dir.path());
+        assert!(lift(dir.path()));
+        let shown = items(&batch_view(&readd(), lift(dir.path())));
+        assert_eq!(shown.last().map(String::as_str), Some(READD_RESUMES_LINE));
+        assert_eq!(shown.len(), 2);
+        // A person's own stop on top of it (plain cause): no line, no lift.
+        let other = tempfile::tempdir().unwrap();
+        crate::hl_agent::LocalStop::for_safe(other.path(), SAFE)
+            .engage()
+            .unwrap();
+        route::save_removal(other.path(), &saved_removal()).unwrap();
+        route::record_removed(other.path(), "hyper", ORBIT, REMOVED_AT + 1).unwrap();
+        assert!(!lift(other.path()));
+        // A batch registering someone else's wallet: no line either.
+        assert!(
+            readd_would_lift(
+                dir.path(),
+                "hyper",
+                SAFE,
+                &batch(6, REMOVED_AT + 1, THEIRS),
+                &[ORBIT],
+                NOW
+            )
+            .is_none()
+        );
+    }
+
+    /// Y1 in the batch description: the file is rebuilt with the line, and the transaction the
+    /// owners sign stays the same; a batch that would sign something else is refused.
+    #[test]
+    fn the_described_batch_signs_the_same_transaction() {
+        let calls = route::route_calls(&[named(ORBIT)]).unwrap();
+        let (b, _) =
+            crate::owner_tx::build_value_batch("id", "Register", 999, SAFE, NOW, &calls).unwrap();
+        let preimage =
+            crate::owner::core_hype_top_up::preimage_from_batch(SAFE, 999, 6, &b).unwrap();
+        let mut a = readd();
+        a.created_at_ms = NOW;
+        a.safe_tx_hash = crate::onboard::batch_show::digest(&preimage).unwrap();
+        a.preimage = preimage;
+        let json =
+            described_again(&a, &calls, "id", &format!("Register. {READD_RESUMES_LINE}")).unwrap();
+        assert!(json.contains(READD_RESUMES_LINE), "{json}");
+        a.safe_tx_hash = Default::default();
+        assert!(described_again(&a, &calls, "id", "x").is_err());
+    }
+
+    /// Y4: a lift is recorded and shows in Activity with the owner's line, and only the newest 50
+    /// are kept.
+    #[test]
+    fn a_lift_shows_in_activity() {
+        assert_eq!(
+            crate::hl_agent::READD_LIFT_ACTIVITY,
+            "Your wallet added Orbit's Hyperliquid key back, so Orbit uses it again."
+        );
+        let dir = tempfile::tempdir().unwrap();
+        crate::hl_agent::record_readd_lift(dir.path(), SAFE, "hyperevm", 1_700_000_000_000)
+            .unwrap();
+        let entries =
+            crate::owner::activity_feed::readd_lifts(&crate::hl_agent::readd_lifts(dir.path()));
+        let [e] = entries.as_slice() else {
+            panic!("one lift, one line: {entries:?}");
+        };
+        assert_eq!(e.title, crate::hl_agent::READD_LIFT_ACTIVITY);
+        assert_eq!(e.time, 1_700_000_000);
+        assert_eq!(e.category, "info");
+        assert_eq!(e.network.as_deref(), Some("hyperevm"));
+        for n in 0..60 {
+            crate::hl_agent::record_readd_lift(dir.path(), SAFE, "hyperevm", 1_700_000_000_000 + n)
+                .unwrap();
+        }
+        assert_eq!(crate::hl_agent::readd_lifts(dir.path()).len(), 50);
+    }
+
+    /// The gate (issue 199): off, nothing lifts and no line shows, even where everything else
+    /// holds; on (as shipped in this draft), the same case lifts and shows the line.
+    #[test]
+    fn the_gate_turns_the_lift_and_its_line_off_together() {
+        let dir = tempfile::tempdir().unwrap();
+        removal_stopped(dir.path());
+        let would = |gate| {
+            readd_would_lift_gated(gate, dir.path(), "hyper", SAFE, &readd(), &[ORBIT], NOW)
+                .is_some()
+        };
+        assert!(!would(false));
+        assert!(!readd_lifts_stop_gated(
+            false,
+            Some(&cause()),
+            &removal(),
+            &readd(),
+            SAFE,
+            &[ORBIT],
+            false,
+            true,
+            NOW
+        ));
+        assert!(
+            !items(&batch_view(&readd(), would(false))).contains(&READD_RESUMES_LINE.to_string())
+        );
+        // The draft ships with the gate on, as 0.1.18 lifts: the plain check lifts here too.
+        assert!(would(true));
+        assert!(readd_would_lift(dir.path(), "hyper", SAFE, &readd(), &[ORBIT], NOW).is_some());
+    }
+
+    /// With the gate on, every lift records its Activity line: the record is written in the same
+    /// block that released the stop, and nothing else releases a stop for a re-add.
+    #[test]
+    fn every_lift_records_its_activity_line() {
+        const SRC: &str = include_str!("hyperliquid_signer_tools.rs");
+        let at = SRC.find("async fn lift_stop_after_readd(").unwrap();
+        let body = &SRC[at..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        let released = body.find("stop.release_if_cause(&cause)").unwrap();
+        let recorded = body.find("crate::hl_agent::record_readd_lift(").unwrap();
+        assert!(recorded > released, "recorded after the release");
+        assert_eq!(
+            SRC.matches(".release_if_cause(").count(),
+            1,
+            "one release path"
+        );
+    }
+
+    /// F1 (Security): a re-add whose signed batch didn't say it also lets Orbit use its key again
+    /// never lifts, even when every other condition holds at execution; this covers one prepared
+    /// before the removal settled, and one prepared by 0.1.18.
+    #[test]
+    fn a_readd_that_did_not_say_so_never_lifts() {
+        let silent = batch(6, REMOVED_AT + 1, ORBIT);
+        assert!(!silent.resumes_line);
+        assert!(!lifts(Some(&cause()), &removal(), &silent));
+        let dir = tempfile::tempdir().unwrap();
+        removal_stopped(dir.path());
+        assert!(readd_would_lift(dir.path(), "hyper", SAFE, &silent, &[ORBIT], NOW).is_none());
+        assert!(
+            !items(&batch_view(&silent, true)).contains(&READD_RESUMES_LINE.to_string()),
+            "never the line without the flag"
+        );
+        // A 0.1.18 batch file has no such field: it reads as not said.
+        let mut old = serde_json::to_value(readd()).unwrap();
+        old.as_object_mut().unwrap().remove("resumes_line");
+        let old: route::Artifact = serde_json::from_value(old).unwrap();
+        assert!(!old.resumes_line);
+    }
+
+    /// When the stop stays on, the owner is asked for the resume that already exists, not left
+    /// with nothing to do.
+    #[test]
+    fn a_stop_left_on_is_offered_the_owners_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        removal_stopped(dir.path());
+        let facts = crate::tools::hl_owner_steps::ResumeFacts::read(dir.path(), SAFE);
+        let ask = crate::tools::hl_owner_steps::resume_ask("hyper", &facts)
+            .expect("a stopped key asks for the owner's resume");
+        assert_eq!(ask.step, crate::chat_confirm::Step::HyperliquidResume);
+        assert_eq!(
+            ask.sentence,
+            "Let Orbit use its Hyperliquid key for hyper again."
+        );
     }
 }

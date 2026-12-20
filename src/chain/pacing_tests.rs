@@ -1031,3 +1031,120 @@ fn a_fresh_stand_in_does_not_inherit_a_port_cap_another_test_loaded() {
     fresh.on_rate_limited(None);
     assert_eq!(fresh.lock().cap, None);
 }
+
+fn packet(method: &'static str) -> RequestPacket {
+    let req =
+        alloy::rpc::json_rpc::Request::new(method, alloy::rpc::json_rpc::Id::Number(1), ("0x00",));
+    RequestPacket::Single(req.serialize().unwrap())
+}
+
+/// (e) A normal build refuses nothing (unchanged). A test build (acceptance-fixtures) refuses a
+/// transaction send to any non-loopback endpoint (the starter config's public RPCs,
+/// set_network_connection kind=public, safe_config's built-in probe all end here); reads on those
+/// endpoints stay allowed, and a loopback fork takes the send.
+#[test]
+fn a_test_build_sends_transactions_only_to_loopback() {
+    let on = cfg!(feature = "acceptance-fixtures");
+    let public = ["https://mainnet.base.org"];
+    let fork = ["http://127.0.0.1:8545"];
+    for m in ["eth_sendRawTransaction", "eth_sendTransaction"] {
+        assert_eq!(fixtures_refuses_send(public, &packet(m)), on, "{m}");
+        assert!(!fixtures_refuses_send(fork, &packet(m)), "{m} to a fork");
+        // A failover set with any public endpoint.
+        assert_eq!(
+            fixtures_refuses_send(
+                ["http://127.0.0.1:8545", "https://mainnet.base.org"],
+                &packet(m)
+            ),
+            on
+        );
+    }
+    for read in ["eth_call", "eth_getBalance", "eth_chainId"] {
+        assert!(!fixtures_refuses_send(public, &packet(read)), "{read}");
+    }
+    let batch = match (packet("eth_call"), packet("eth_sendRawTransaction")) {
+        (RequestPacket::Single(a), RequestPacket::Single(b)) => RequestPacket::Batch(vec![a, b]),
+        _ => unreachable!(),
+    };
+    assert_eq!(fixtures_refuses_send(public, &batch), on);
+}
+
+/// In a test build the paced client returns the plain reason for a send to a public RPC, before
+/// any request is made (the endpoint here is unroutable: an attempt would fail differently).
+#[cfg(feature = "acceptance-fixtures")]
+#[tokio::test]
+async fn a_test_build_send_to_a_public_rpc_is_refused_before_any_request() {
+    use alloy::providers::{Provider as _, ProviderBuilder};
+    let provider = ProviderBuilder::new()
+        .connect_client(client("https://192.0.2.1/".parse().unwrap()))
+        .erased();
+    let e = provider
+        .send_raw_transaction(&[0x02, 0x00])
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(e.contains(FIXTURES_SEND_REFUSED), "{e}");
+}
+
+/// (h) makinax's Executor sends on its own client: a test build hands it only a loopback RPC
+/// (writes/execute.rs refuses before Executor::new); a normal build hands any (unchanged).
+#[test]
+fn a_test_build_hands_the_module_executor_only_a_loopback_rpc() {
+    let on = cfg!(feature = "acceptance-fixtures");
+    assert_eq!(fixtures_refuses_send_to("https://mainnet.base.org"), on);
+    assert!(!fixtures_refuses_send_to("http://127.0.0.1:8545"));
+    let src = include_str!("../writes/execute.rs");
+    let guard = src
+        .find("fixtures_refuses_send_to(url.as_str())")
+        .expect("the guard");
+    let build = src
+        .find(concat!("makinax::ext::Executor", "::new("))
+        .expect("the executor");
+    assert!(
+        guard < build,
+        "the check comes before the executor is built"
+    );
+}
+
+/// (g) No code a test build (acceptance-fixtures) compiles names Hyperliquid's real hosts: each
+/// literal sits behind a normal-build-only gate (or is the normal-build constant only that branch
+/// returns). A new literal fails here until it is gated.
+#[test]
+fn no_test_build_path_names_hyperliquids_real_hosts() {
+    let allowed: &[(&str, &str)] = &[
+        ("hl_exchange.rs", include_str!("../hl_exchange.rs")),
+        ("perp_markets.rs", include_str!("../perp_markets.rs")),
+        (
+            "pipeline/core_perp.rs",
+            include_str!("../pipeline/core_perp.rs"),
+        ),
+        ("writes/in_words.rs", include_str!("../writes/in_words.rs")),
+        ("reads/hypercore.rs", include_str!("../reads/hypercore.rs")),
+    ];
+    for (name, src) in allowed {
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        for (i, line) in code.lines().enumerate() {
+            if !(line.contains("api.hyperliquid.xyz")
+                || line.contains("api.hyperliquid-testnet.xyz"))
+            {
+                continue;
+            }
+            let before: Vec<&str> = code.lines().take(i).collect();
+            let gate = before.iter().rev().take(3).any(|l| {
+                l.contains("not(feature = \"acceptance-fixtures\")")
+                    || l.contains("not(any(test, feature = \"acceptance-fixtures\"))")
+            });
+            // The Exchange constant itself is ungated; only the normal-build branch returns it.
+            let exchange_const = line.contains("pub const EXCHANGE_URL");
+            assert!(gate || exchange_const, "{name}:{}: {line}", i + 1);
+        }
+    }
+    let exchange = include_str!("../hl_exchange.rs");
+    let default = &exchange[exchange.find("fn exchange_default()").unwrap()..];
+    let default = &default[..default.find("\n}\n").unwrap()];
+    assert!(
+        default.contains("#[cfg(not(feature = \"acceptance-fixtures\"))]\n    EXCHANGE_URL"),
+        "{default}"
+    );
+}

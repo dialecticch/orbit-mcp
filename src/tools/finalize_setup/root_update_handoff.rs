@@ -6,7 +6,7 @@
 
 use super::{
     Binding, ReviewKind, ReviewedBatchStatusArgs, SavedArtifact, artifact_path, binding_path,
-    review_exists_data, validate_saved_artifact,
+    owner_sentence_for, review_exists_data, validate_saved_artifact,
 };
 use crate::tools::Service;
 
@@ -38,12 +38,18 @@ impl Service {
         if data["tx_builder_json"].is_null() {
             return None;
         }
-        Some(serde_json::json!({
+        let mut handoff = serde_json::json!({
             "state": "waiting",
             "reviewed_batch": data["reviewed_batch"],
             "primary_action": data["primary_action"],
             "tx_builder_json": data["tx_builder_json"],
-        }))
+        });
+        // What the update does, in the sentence Orbit composed for this batch when it was
+        // prepared (#367). Absent when there is none.
+        if let Some(sentence) = owner_sentence_for(&state, machine, digest) {
+            handoff["owner_sentence"] = serde_json::json!(sentence);
+        }
+        Some(handoff)
     }
 }
 

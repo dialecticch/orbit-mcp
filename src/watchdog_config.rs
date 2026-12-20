@@ -121,8 +121,17 @@ pub fn parse(bytes: &[u8]) -> Result<WatchdogConfig, String> {
     Ok(config)
 }
 
+/// A test build's (acceptance-fixtures) refusal of a cloud (KMS) guardian signer.
+pub const FIXTURES_KMS_GUARDIAN_REFUSED: &str = "Watchdog guardian: this is a test build \
+     (acceptance-fixtures); it signs with a local guardian key only, never a cloud (KMS) signer";
+
 impl WatchdogConfig {
     pub fn validate(&self) -> Result<(), String> {
+        // A test build (acceptance-fixtures) signs with a local guardian key only: a cloud (KMS)
+        // guardian would use the real managed key.
+        if cfg!(feature = "acceptance-fixtures") && matches!(self.guardian, SignerConfig::Gcp(_)) {
+            return Err(FIXTURES_KMS_GUARDIAN_REFUSED.into());
+        }
         self.circuit_breaker.validate()?;
         if !(1..=60).contains(&self.poll_interval_s) {
             return Err("Watchdog poll interval must be 1–60 seconds".into());
@@ -545,6 +554,25 @@ mod tests {
             "chain":chain,"safe":Address::repeat_byte(byte),"module":Address::repeat_byte(byte+1)
         }))
         .unwrap()
+    }
+    /// G2b: a test build refuses a cloud (KMS) guardian; a normal build doesn't refuse it for
+    /// being a test build, and a local guardian passes in both.
+    #[test]
+    fn a_test_build_refuses_a_kms_guardian() {
+        let (bytes, _) = fixture();
+        let local: WatchdogConfig = toml::from_str(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        local.validate().expect("a local guardian is accepted");
+        let mut kms = local.clone();
+        kms.guardian = toml::from_str::<SignerConfig>(
+            "type = \"gcp\"\nproject_id = \"p\"\nkeyring = \"k\"\nkey_name = \"n\"\n",
+        )
+        .unwrap();
+        let checked = kms.validate();
+        if cfg!(feature = "acceptance-fixtures") {
+            assert_eq!(checked, Err(FIXTURES_KMS_GUARDIAN_REFUSED.to_string()));
+        } else {
+            checked.expect("a normal build keeps a KMS guardian");
+        }
     }
     fn fixture() -> (Vec<u8>, BTreeMap<String, crate::settings::Endpoints>) {
         let rpcs = BTreeMap::from([

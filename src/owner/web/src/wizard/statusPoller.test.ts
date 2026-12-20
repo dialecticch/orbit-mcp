@@ -31,7 +31,7 @@ describe("the setup status poller", () => {
 
     reads[1].resolve(status);
     await vi.advanceTimersByTimeAsync(0);
-    expect(seen[seen.length - 1]).toEqual({ data: status, error: null, checking: false });
+    expect(seen[seen.length - 1]).toEqual({ data: status, error: null, checking: false, startedAt: expect.any(Number) });
     poller.stop();
   });
 

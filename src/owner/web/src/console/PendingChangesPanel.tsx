@@ -1,10 +1,11 @@
+import {UpdateInFlight} from './updateInFlight';
 import {WaitChoice,WAIT_CHOICE_NEEDED} from '../components/WaitChoice';
 import {MarketsChoice,MARKET_LIST_NEEDED,PERPS_PACKAGE} from '../components/MarketsChoice';
 import {Address} from '../wizard/Address';
 import {setupPackageName} from '../wizard/PackageSelection';
 import {SignedSteps,textStep,typedStep} from './SignedSteps';
 import {chainName} from './ChainIcon';
-import {useEffect,useRef,useState,type ReactNode} from 'react';
+import {useContext,useEffect,useRef,useState,type ReactNode} from 'react';
 import {Trouble} from '../wizard/Trouble';
 import {chainKeyForId,safeQueueUrl} from '../wizard/safeApp';
 import {reviewedControlValue} from './OnchainControlsPanel';
@@ -363,6 +364,7 @@ export function PendingChangesPanel(p:PendingChangesPanelProps) {
  return <PendingChangesSession key={key} {...p}/>;
 }
 function PendingChangesSession(p:PendingChangesPanelProps) {
+ const updateInFlight=useContext(UpdateInFlight);
  const [exportMode,setExportMode]=useState(false),[editingMarkets,setEditingMarkets]=useState(false),[acknowledgedRevision,setAcknowledgedRevision]=useState<string|null>(null);
  const acknowledgmentKey=JSON.stringify([p.reviewReference,p.review?.safe_tx_hash,p.draft?.revision,p.draft?.digest]);
  const replacementAcknowledged=acknowledgedRevision===acknowledgmentKey;
@@ -399,6 +401,9 @@ function PendingChangesSession(p:PendingChangesPanelProps) {
  const secondarySafe=review&&url&&primary?.action!=='safe'&&!m.complete&&!m.settling&&<button onClick={()=>window.open(url,'_blank','noopener')}>Open your wallet</button>;
  // The stop and the state it is in, so Acceptance can address this card.
  const reviewState=m.settling?'settling':m.reverted?'reverted':m.superseded?'superseded':m.unreadable?'unknown':m.expired?'expired':m.executed?'executed':review?'live':undefined;
+ // #367: while an agent-prepared update waits or is being finished, a FINISHED earlier checkout is not shown:
+ // its "Done." and what it covered describe that earlier change. An unfinished checkout always stays.
+ if(updateInFlight&&m.complete)return null;
  return <section className="pending-preview-review module-settings" style={{maxHeight:'none',overflow:'visible'}} aria-label="Pending changes" data-stop="pending-changes" data-review={reviewState}>
   {!p.embedded&&<div className="pr-head"><h2>Pending changes{m.draftValid&&!m.hasReference&&<span className="small muted"> · {p.draft!.items.length}</span>}</h2>{p.actions.backToEditing&&<button disabled={m.locked} onClick={p.actions.backToEditing}>Back to editing</button>}</div>}
   <p className="small muted">{p.scope.safe} · {p.chainLabel??chainName(p.scope.expected_chain_id)}</p><Address value={p.scope.expected_safe} label="Wallet" chain={p.scope.expected_chain_id}/>

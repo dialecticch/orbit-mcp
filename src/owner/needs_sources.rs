@@ -547,10 +547,90 @@ pub fn hl_key_stopped(
     out
 }
 
-/// [`hl_key_stopped`] for the configured HyperEVM wallets.
-pub fn hl_key_stopped_from_ctx(ctx: &PipelineCtx) -> Vec<NeedItem> {
-    let wallets: Vec<_> = ctx
-        .settings
+/// The id prefix of the notice that Orbit's Hyperliquid key is gone (no longer listed, or expired).
+pub const HL_KEY_GONE_PREFIX: &str = "hyperliquid-key-gone:";
+
+/// Hyperliquid no longer lists Orbit's key for a HyperEVM wallet, or it expired, and the order
+/// watch's reads agree on it ([`crate::hl_key_life::gone_life`]: two reads a minute apart, counted
+/// only while nothing below holds). One notice per wallet, in the owner notice's own words, opening
+/// its Hyperliquid settings, where the key is replaced. Not shown where the status tool leaves the
+/// note out ([`crate::hl_key_life::note_quiet`]), nor beside the orders alert, which already says
+/// the wallet's positions have no stop from Orbit. Stop-losses waiting on the key get no item of
+/// their own. Local files only.
+#[cfg(feature = "write")]
+pub fn hl_key_gone(
+    state: &std::path::Path,
+    wallets: &[(String, alloy::primitives::Address, String)],
+) -> Vec<NeedItem> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = vec![];
+    for (machine, safe, chain) in wallets {
+        if !seen.insert(*safe) {
+            continue;
+        }
+        let Some(gone) = crate::hl_key_life::load_gone(state, *safe) else {
+            continue;
+        };
+        // The stopped-key notice (a recorded stop) and the orders alert already say it.
+        if crate::hl_agent::LocalStop::for_safe(state, *safe).engaged()
+            || crate::hl_monitor::load_watch(state, *safe).is_some_and(|w| !w.foreign.is_empty())
+        {
+            continue;
+        }
+        // Orbit's own removal, executed before the agent finalized it: the same notice as after
+        // finalize, under the same id, so it is one notice throughout. Nothing is recorded here.
+        if crate::hl_key_life::removal_prepared(state, machine, *safe, gone.key)
+            && gone.reads >= crate::hl_key_life::GONE_READS
+        {
+            let mut need = item(
+                format!("{HL_STOPPED_PREFIX}{safe:#x}"),
+                HL_KEY_STOPPED_TITLE.into(),
+                &format!(
+                    "{} {HL_KEY_REMOVED_LINE}",
+                    crate::hl_agent::SIGNER_STOPPED_DETAIL
+                ),
+                Some(chain.clone()),
+                "hyperliquid",
+                Some(machine.clone()),
+                i64::try_from(gone.since_ms / 1000).unwrap_or(0),
+            );
+            need.technical = json!({"safe": format!("{safe:#x}"), "stop": "removal"});
+            out.push(need);
+            continue;
+        }
+        let Some(life) = crate::hl_key_life::gone_life(&gone) else {
+            continue;
+        };
+        if crate::hl_key_life::note_quiet(state, machine, *safe) {
+            continue;
+        }
+        let Some(notice) = life.owner_notice() else {
+            continue;
+        };
+        let mut need = item(
+            format!("{HL_KEY_GONE_PREFIX}{safe:#x}"),
+            notice.title.unwrap_or_default(),
+            &notice.text,
+            Some(chain.clone()),
+            "hyperliquid",
+            Some(machine.clone()),
+            i64::try_from(gone.since_ms / 1000).unwrap_or(0),
+        );
+        need.technical = json!({"safe": format!("{safe:#x}"), "key_life": life.code()});
+        out.push(need);
+    }
+    out
+}
+
+/// [`hl_key_gone`] for the configured HyperEVM wallets.
+#[cfg(feature = "write")]
+pub fn hl_key_gone_from_ctx(ctx: &PipelineCtx) -> Vec<NeedItem> {
+    hl_key_gone(&ctx.settings.state_dir(), &hl_wallets_of(ctx))
+}
+
+/// The configured HyperEVM wallets: (name, Safe, chain).
+fn hl_wallets_of(ctx: &PipelineCtx) -> Vec<(String, alloy::primitives::Address, String)> {
+    ctx.settings
         .machines
         .iter()
         .filter(|(_, cfg)| crate::chain::chain_id_for(&cfg.chain) == Some(999))
@@ -561,8 +641,54 @@ pub fn hl_key_stopped_from_ctx(ctx: &PipelineCtx) -> Vec<NeedItem> {
                 crate::kit_chain::canonicalize(&cfg.chain),
             )
         })
-        .collect();
-    hl_key_stopped(&ctx.settings.state_dir(), &wallets)
+        .collect()
+}
+
+/// [`hl_key_stopped`] for the configured HyperEVM wallets.
+pub fn hl_key_stopped_from_ctx(ctx: &PipelineCtx) -> Vec<NeedItem> {
+    hl_key_stopped(&ctx.settings.state_dir(), &hl_wallets_of(ctx))
+}
+
+/// Whether the orders alert or the stopped-key notice is showing for this wallet: both already
+/// say its positions have no stop-loss from Orbit, so a stop blocked by another order isn't said a
+/// second time (#332).
+#[cfg(feature = "write")]
+pub(crate) fn stop_blocked_said_already(
+    state: &std::path::Path,
+    safe: alloy::primitives::Address,
+) -> bool {
+    crate::hl_monitor::open_alerts(state)
+        .into_iter()
+        .any(|(s, w)| s == safe && !w.foreign.is_empty())
+        || crate::hl_agent::LocalStop::for_safe(state, safe).engaged()
+}
+
+/// Whether a stop-loss item would only repeat the orders alert or the stopped-key notice showing
+/// for its wallet (`said_already`, [`stop_blocked_said_already`]): a stop blocked by another order
+/// (#332) or held because Orbit's key is stopped. Any other item still shows.
+#[cfg(feature = "write")]
+pub(crate) fn said_by_wallet_notice(said_already: bool, state: &str, reason: &str) -> bool {
+    said_already
+        && state == "waiting"
+        && (reason == crate::tools::perp_stops::STOP_ID_IN_USE || reason == "stopped")
+}
+
+/// The title every stop-loss item below carries; its text gives only the reason, once.
+pub const PERP_STOP_NEED_TITLE: &str = "A stop-loss given with a perp order isn't in place";
+
+/// The text under [`PERP_STOP_NEED_TITLE`] for a stop in this state, or `None` when it needs
+/// nothing from the owner. Only the reason: the page shows the title with it.
+pub fn perp_stop_need_text(state: &str, reason: &str) -> Option<&'static str> {
+    Some(match (state, reason) {
+        ("stale", _) => "The position was already closed or had turned the other way.",
+        ("refused", "profit_side") => {
+            "After the fill, its price was on the profit side of your average entry price."
+        }
+        ("refused", "no_usable_price") => "Orbit couldn't work out a price Hyperliquid accepts.",
+        ("refused", _) => "Orbit's record of that order doesn't match what was confirmed.",
+        ("waiting", "stopped") => "Orbit has stopped using its Hyperliquid key for this wallet.",
+        _ => return None,
+    })
 }
 
 /// A stop-loss given with a perp order that Orbit didn't place, or that waits on the owner's stop
@@ -575,31 +701,31 @@ pub fn perp_stops_from_state(ctx: &PipelineCtx) -> Vec<NeedItem> {
         if crate::chain::chain_id_for(&cfg.chain) != Some(999) {
             continue;
         }
+        // The orders alert and the stopped-key notice already say this wallet's positions have no
+        // stop from Orbit: neither a stop blocked by another order (#332) nor one held because
+        // Orbit's key is stopped is said a second time. It shows again once neither does.
+        let said_already = stop_blocked_said_already(&state, cfg.safe);
         for intent in crate::tools::perp_stops::intents(&state, cfg.safe) {
             let reason = intent.reason.as_deref().unwrap_or("");
-            let detail = match (intent.state.as_str(), reason) {
-                ("stale", _) => {
-                    "Orbit didn't place the stop-loss given with a perp order: the position was already closed or had turned the other way."
-                }
-                ("refused", "profit_side") => {
-                    "Orbit didn't place the stop-loss given with a perp order: after the fill, its price was on the profit side of your average entry price."
-                }
-                ("refused", "no_usable_price") => {
-                    "Orbit didn't place the stop-loss given with a perp order: it couldn't work out a price Hyperliquid accepts."
-                }
-                ("refused", _) => {
-                    "Orbit didn't place the stop-loss given with a perp order: its record of that order doesn't match what was confirmed."
-                }
-                ("waiting", "stopped") => {
-                    "A stop-loss given with a perp order is waiting: Orbit has stopped using its Hyperliquid key for this Safe."
-                }
-                ("in_review", _) => continue,
-                _ => continue,
+            if said_by_wallet_notice(said_already, &intent.state, reason) {
+                continue;
+            }
+            let blocked: String;
+            let detail = if intent.state == "waiting"
+                && reason == crate::tools::perp_stops::STOP_ID_IN_USE
+            {
+                blocked = crate::tools::perp_stops::stop_id_in_use_sentence(&state, &intent);
+                blocked.as_str()
+            } else {
+                let Some(detail) = perp_stop_need_text(intent.state.as_str(), reason) else {
+                    continue;
+                };
+                detail
             };
             let since = i64::try_from(intent.created_at_ms / 1000).unwrap_or(0);
             out.push(item(
                 format!("perp-stop:{}", intent.intent_id),
-                "A stop-loss given with a perp order isn't in place".into(),
+                PERP_STOP_NEED_TITLE.into(),
                 detail,
                 Some(crate::kit_chain::canonicalize(&cfg.chain)),
                 "hyperliquid",

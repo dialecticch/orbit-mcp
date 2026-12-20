@@ -1097,6 +1097,12 @@ impl Service {
         .await
         .map_err(|_| ())?;
         let mut held = open_cloids(&body)?;
+        // A stop-loss intent still open holds its slot: a later order never takes its id, so the
+        // intent never mistakes that order for its entry.
+        held.extend(super::perp_stops::held_entry_slots(
+            &self.settings().state_dir(),
+            safe,
+        ));
         let ours: Vec<u128> = SLOTS.iter().map(|s| cloid_for(asset, *s)).collect();
         let rows = {
             let guard = self.inner.indexer.lock().map_err(|_| ())?;
@@ -1121,6 +1127,25 @@ impl Service {
     }
 }
 
+/// A `metaAndAssetCtxs` answer that lists markets: a non-empty universe and the price contexts.
+/// Anything else (an error body, an empty list) is a read that failed, never a market not covered.
+pub(crate) fn market_list_readable(body: &Value) -> bool {
+    body[0]["universe"]
+        .as_array()
+        .is_some_and(|u| !u.is_empty())
+        && body[1].is_array()
+}
+
+/// The market is listed, but its price couldn't be read.
+pub(crate) fn price_unreadable(coin: &str) -> Refusal {
+    refuse(
+        "busy",
+        format!(
+            "Orbit couldn't read {coin}'s price on Hyperliquid just now. Try again in a minute; nothing was prepared."
+        ),
+    )
+}
+
 fn output(value: Value) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::success(vec![Content::text(
         serde_json::to_string_pretty(&value)
@@ -1129,7 +1154,13 @@ fn output(value: Value) -> Result<CallToolResult, McpError> {
 }
 
 fn refusal_json(r: &Refusal) -> Value {
-    json!({"ready": false, "state": r.state, "in_words": r.sentence, "sent": false})
+    let mut v = json!({"ready": false, "state": r.state, "in_words": r.sentence, "sent": false});
+    // The markets a Safe can trade are the owner's limit: name its row and the way there.
+    if r.state == "market_not_covered" {
+        // Every refusal here comes from prepare_perp_order, which sends nothing (pinned by a test).
+        super::write_tools::with_rule_place(&mut v, crate::owner::plain_words::PERP_MARKETS, true);
+    }
+    v
 }
 
 #[tool_router(router = perp_order_tool_router, vis = "pub(crate)")]
@@ -1208,6 +1239,11 @@ impl Service {
                 bodies.insert(d, (body, dex_name.to_owned()));
             }
         }
+        // A market list that failed or came back empty says nothing about what this Safe can trade:
+        // never "not covered" (L5c).
+        if !bodies.values().all(|(b, _)| market_list_readable(b)) {
+            return output(busy());
+        }
         let row_at = |asset: u32| -> Option<&Value> {
             let d = crate::packages::dex_of_asset(asset)?;
             let index = crate::packages::dex_asset_range(d).map(|r| u64::from(asset) - r.start)?;
@@ -1246,6 +1282,10 @@ impl Service {
                         .unwrap_or(u32::MAX);
                 }
                 f
+            }
+            // Listed, but its price is missing (L5d): said as the price, not the list.
+            Err("mark_unavailable") => {
+                return output(refusal_json(&price_unreadable(&coin)));
             }
             _ => return output(busy()),
         };
@@ -1376,6 +1416,17 @@ impl Service {
                     Ok(w) => w,
                     Err(r) => return as_refusal(r),
                 };
+                // A stop given as a price that today's price is already past would go off as soon
+                // as it is placed after the fill: refused here, before anything is sent (#328,
+                // X6b). The same words as a percent stop already past the price.
+                if let Some(r) = super::perp_stops::price_stop_crossed_at_preview(
+                    &stop,
+                    prepared.is_buy,
+                    &facts.mark,
+                    &coin,
+                ) {
+                    return as_refusal(r);
+                }
                 // A limit order fills at its own price or better: the stop is checked against it
                 // as well as against today's price.
                 let limit_px =
@@ -1423,6 +1474,7 @@ impl Service {
                     stop_price: stop_price.clone(),
                     stop_percent_bps,
                     whole_position: whole,
+                    size_before: held.as_ref().map(|(s, _)| s.clone()),
                     created_at_ms: crate::reads::hypercore::now(),
                 };
                 if super::perp_stops::save_pending(&state_dir, &call_key, &preview).is_err() {
@@ -1465,10 +1517,34 @@ impl Service {
                 "slot": prepared.slot,
                 "cloid": format!("{:#034x}", prepared.cloid),
             },
-            "stop_loss": stop_out,
+            "stop_loss": key_note(&self.settings().state_dir(), &name, cfg.safe, stop_out),
             "next": "show in_words to the user; then call simulate_action with this call unchanged, relay its in_words, and execute_action with the same call. Send this order (or drop it) before preparing another order on the same market; a prepared order reserves nothing.",
         }))
     }
+}
+
+/// A stop given with the order waits while Orbit's Hyperliquid key is stopped, no longer listed or
+/// expired: the prepare answer says so before the order is sent, in the words the owner notice
+/// (stopped) or the status tool (gone) already use. The order itself is the person's to send.
+fn key_note(
+    state_dir: &std::path::Path,
+    machine: &str,
+    safe: alloy::primitives::Address,
+    mut stop: Value,
+) -> Value {
+    if stop.is_null() {
+        return stop;
+    }
+    let note = if crate::hl_agent::LocalStop::for_safe(state_dir, safe).engaged() {
+        // The stopped-key notice's own detail.
+        Some(crate::hl_agent::SIGNER_STOPPED_DETAIL.to_owned())
+    } else {
+        crate::hl_key_life::gone_note(state_dir, machine, safe)
+    };
+    if let Some(note) = note {
+        stop["key_note"] = json!(note);
+    }
+    stop
 }
 
 #[cfg(test)]

@@ -169,7 +169,7 @@ async fn scan(
     block: u64,
     mut tokens: Vec<Address>,
 ) -> Result<Inventory> {
-    let cfg = ctx.cfg(machine).map_err(|_| "Safe scope unavailable")?;
+    let cfg = ctx.cfg(machine).map_err(|_| "Wallet scope unavailable")?;
     let chain_id = crate::chain::chain_id_for(&cfg.chain).ok_or("chain identity unavailable")?;
     let p = ctx
         .providers
@@ -180,7 +180,7 @@ async fn scan(
         .map_err(|_| "chain identity unavailable")?
         != chain_id
     {
-        return Err("RPC chain differs from the configured Safe".into());
+        return Err("RPC chain differs from the configured wallet".into());
     }
     // The resolver's legacy key is machine-only. A qualified key prevents
     // discovery reuse when the same named Safe changes chain or module.

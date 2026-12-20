@@ -118,12 +118,33 @@ pub fn tx_service_host() -> String {
     host_from(std::env::var("ORBIT_TX_SERVICE_URL").ok())
 }
 
-/// Absent or blank means the default; a set value is trimmed of trailing slashes.
+/// Absent or blank means the default; a set value is trimmed of trailing slashes. In a test build
+/// (acceptance-fixtures) only a loopback value is followed: any other is refused, and the default
+/// stands, whose signed or keyed requests `service_reads` then refuses before sending.
 fn host_from(var: Option<String>) -> String {
     match var {
-        Some(v) if !v.trim().is_empty() => v.trim().trim_end_matches('/').to_string(),
+        Some(v)
+            if !v.trim().is_empty()
+                && (!cfg!(feature = "acceptance-fixtures") || is_loopback(v.trim())) =>
+        {
+            v.trim().trim_end_matches('/').to_string()
+        }
         _ => "https://api.safe.global".to_string(),
     }
+}
+
+/// Whether `url`'s host is this computer (`localhost` or a loopback IP). Kept here, not imported,
+/// so this setup code depends only on makinax (tests/import_boundary.rs).
+fn is_loopback(url: &str) -> bool {
+    reqwest::Url::parse(url).ok().is_some_and(|u| {
+        u.host_str().is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        })
+    })
 }
 
 /// The same wait as [`owner_redelegate_instruction`], worded for the owner page.
@@ -409,6 +430,14 @@ mod tests {
     /// process env. One host serves both services.
     #[test]
     fn the_host_override_resolution_rule_and_its_reach() {
+        // A remote override: a normal build follows it (unchanged); a test build refuses it and
+        // keeps the default, whose signed or keyed requests are then refused before sending.
+        let remote = host_from(Some("https://tx.example.org/".into()));
+        if cfg!(feature = "acceptance-fixtures") {
+            assert_eq!(remote, "https://api.safe.global");
+        } else {
+            assert_eq!(remote, "https://tx.example.org");
+        }
         assert_eq!(host_from(None), "https://api.safe.global");
         assert_eq!(host_from(Some("  ".into())), "https://api.safe.global");
         assert_eq!(

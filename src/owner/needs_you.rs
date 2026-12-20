@@ -91,6 +91,10 @@ pub trait Lookup {
     fn dex_move(&self, _machine: &str, _name: &str) -> Option<(String, bool)> {
         None
     }
+    /// The line about a stop-loss given with a perp order (`call_spec_json`: the stored call).
+    fn perp_stop(&self, _machine: &str, _call_spec_json: &str) -> Option<String> {
+        None
+    }
 }
 
 /// The parameter names the instruction templates count in the
@@ -226,6 +230,10 @@ pub fn review_terms(
                 lines.extend(fields("Accounting ", &call["acct_params"], token));
             } else {
                 lines.extend(fields("", &call["params"], token));
+                // A stop given with a perp order is part of what the owner approves.
+                if let Some(line) = look.perp_stop(&c.machine, &c.call_spec_json) {
+                    lines.push(line);
+                }
                 for (i, o) in call["swap_orders"]
                     .as_array()
                     .into_iter()
@@ -362,7 +370,18 @@ pub fn review_item(c: &PendingConfirmation, chain: &str, look: &dyn Lookup) -> N
                 .and_then(|n| look.action(&c.machine, n))
                 .map(|(v, t)| (Some(v), Some(t)))
                 .unwrap_or((name.map(str::to_string), None));
-            plain_words::action_title(Some(kind), verb.as_deref(), token.as_deref())
+            let call: Value = serde_json::from_str(&c.call_spec_json).unwrap_or_default();
+            verb.as_deref()
+                .and_then(|v| {
+                    plain_words::perp_order_title(
+                        v,
+                        &call["params"],
+                        token.as_deref().unwrap_or_default(),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    plain_words::action_title(Some(kind), verb.as_deref(), token.as_deref())
+                })
         }
         other => plain_words::action_title(other, None, None),
     };
@@ -549,7 +568,10 @@ pub fn hyperliquid_items(
                 id: format!("{HL_ORDERS_PREFIX}{safe:#x}"),
                 kind: "notice",
                 title: words::ALERT_TITLE.into(),
-                detail: Some(words::ALERT_DETAIL.into()),
+                detail: Some(
+                    words::alert_detail(&w, &crate::hl_agent::LocalStop::for_safe(state, safe))
+                        .into(),
+                ),
                 network: chains.get(&w.machine).cloned(),
                 since,
                 review: None,
@@ -591,6 +613,12 @@ pub const HL_NOTICE_PREFIX: &str = "hyperliquid-notice:";
 /// Safe's instruction library.
 pub struct CtxLookup<'a>(pub &'a crate::pipeline::PipelineCtx);
 impl Lookup for CtxLookup<'_> {
+    fn perp_stop(&self, machine: &str, call_spec_json: &str) -> Option<String> {
+        let safe = self.0.settings.machines.get(machine)?.safe;
+        let state = self.0.settings.state_dir();
+        let p = crate::tools::perp_stops::stop_for_call(&state, safe, call_spec_json)?;
+        crate::tools::perp_stops::review_stop_line(&p)
+    }
     fn amount(&self, chain: &str, token: &str, raw: &str) -> Option<String> {
         let (symbol, decimals) = self
             .0

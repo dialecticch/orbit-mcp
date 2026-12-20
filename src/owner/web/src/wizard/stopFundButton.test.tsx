@@ -37,6 +37,7 @@ it("never offers the button for a funding block about another wallet or network 
 it("R1 wiring: after a send the button stays held through a new figure, and returns once the balance rises", async () => {
   const box = new Map<string, string>();
   vi.stubGlobal("sessionStorage", { getItem: (k: string) => box.get(k) ?? null, setItem: (k: string, v: string) => void box.set(k, v), removeItem: (k: string) => void box.delete(k) });
+  vi.stubGlobal("localStorage", { getItem: (k: string) => box.get(k) ?? null, setItem: (k: string, v: string) => void box.set(k, v), removeItem: (k: string) => void box.delete(k) });
   let answer: Record<string, unknown> = good;
   vi.mocked(consoleCall).mockImplementation((async () => ({ operator_funding: answer })) as never);
   await act(async () => { view = create(<StopFund address={ADDRESS} chain="base" backup={null} lastSeen={null}/>); });

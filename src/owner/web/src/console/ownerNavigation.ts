@@ -48,6 +48,11 @@ export function legacySettingsTarget(page: string, section: string | null, setti
   const key = [page, section, section === 'settings' ? settings : null].filter(v => v !== null).join('/');
   return LEGACY_ROUTES[key] ?? null;
 }
+/** The limits a refusal can name (the server's `RULE_PLACES` keys, kept equal by a test): an agent rule's key, or the Perp markets row. */
+export const RULE_ROUTE_KEYS = ['caps.per_tx','caps.daily_deployment','caps.per_token','caps.per_target','caps.per_target_daily','caps.max_perp_leverage',
+  'caps.max_group_leverage','caps.max_position_concentration_pct','caps.max_protocol_concentration_pct','caps.exit_capacity_pct','scope.allow_debt_positions',
+  'scope.denied_position_ids','cadence.max_actions_per_hour','cadence.max_actions_per_day','perp-markets'] as const;
+export type RuleRouteKey = typeof RULE_ROUTE_KEYS[number];
 export interface SafeScope { safe: string; chain: string; chainId: number; address: string }
 export interface Destination { chain: string; chainId: number; scope?: SafeScope }
 export interface LocationIntent {
@@ -59,6 +64,8 @@ export interface LocationIntent {
   scope?: SafeScope;
   packageFilter?: 'all' | 'installed' | 'updates' | 'paid';
   packageQuery?: string;
+  /** Rules opens with this limit's row open (a refusal named it). Only a key in RULE_ROUTE_KEYS. */
+  rule?: RuleRouteKey;
 }
 export type ReviewReference = { kind: 'batch'; safeTxHash: string } | { kind: 'proposal' | 'checkout'; id: string };
 export interface OwnerRoute extends LocationIntent {
@@ -85,7 +92,7 @@ const legacyPages = ['manage','policy'];
 const legacySections: Record<string, readonly string[]> = { manage: ['packages','perps','subscriptions','chains','settings'], policy: ['risk','pending','changes','watchdog','onchain','feeds','permissions','erc20'] };
 const filters = ['all','installed','updates','paid'];
 const scopeKeys = ['safe','chain','chain_id','address'];
-const locationKeys = ['page','section','settings','group','item','filter','query',...scopeKeys];
+const locationKeys = ['page','section','settings','group','item','filter','query','rule',...scopeKeys];
 const keys = new Set(['v',...locationKeys,'package','plan','review_kind','review_id','flow','return',
   ...scopeKeys.map(k=>'source_'+k),'destination_chain','destination_chain_id','destination_safe','destination_address',
   ...locationKeys.map(k=>'back_'+k)]);
@@ -144,7 +151,7 @@ export function parseOwnerNavigation(search: string): ParseResult {
     // An old link to the Agent page opens Overview.
     let page = (rawPage === 'agent' ? 'home' : rawPage) as Page;
     let section = read(prefix+'section'), group = read(prefix+'group'), item = read(prefix+'item');
-    const setting = read(prefix+'settings'), filter = read(prefix+'filter'), searchText = read(prefix+'query');
+    const setting = read(prefix+'settings'), filter = read(prefix+'filter'), searchText = read(prefix+'query'), rule = read(prefix+'rule');
     if (legacyPages.includes(rawPage)) {
       // An older link: manage/policy with their sections (and the old settings sub-section) map to a Settings group and item.
       if (section !== null && !legacySections[rawPage].includes(section)) fail('invalid_section',prefix+'section');
@@ -169,8 +176,9 @@ export function parseOwnerNavigation(search: string): ParseResult {
     const onCatalog = page === 'settings' && group === 'packages' && item === 'catalog';
     if (filter !== null && (!onCatalog || !filters.includes(filter))) fail('invalid_filter',prefix+'filter');
     if (searchText !== null && (!onCatalog || searchText.length>160 || /[\u0000-\u001f\u007f\ufffd]/.test(searchText))) fail('invalid_query',prefix+'query');
+    if (rule !== null && (page !== 'rules' || !(RULE_ROUTE_KEYS as readonly string[]).includes(rule))) fail('invalid_rule',prefix+'rule');
     const selected = scope(prefix);
-    return {page,...(section !== null ? {section:section as LocationIntent['section']} : {}),
+    return {page,...(rule !== null ? {rule:rule as RuleRouteKey} : {}),...(section !== null ? {section:section as LocationIntent['section']} : {}),
       ...(group !== null ? {group:group as SettingsGroup} : {}),...(item !== null ? {item:item as SettingsItem} : {}),
       ...(filter !== null ? {packageFilter:filter as LocationIntent['packageFilter']} : {}),...(searchText !== null ? {packageQuery:searchText} : {}),...(selected ? {scope:selected} : {})};
   };
@@ -236,7 +244,7 @@ export function serializeOwnerNavigation(route: OwnerRoute): string {
   const q=new URLSearchParams(); q.set('nav_v','1');
   const put=(key:string,value:string|number|undefined)=>{if(value!==undefined)q.set('nav_'+key,String(value));};
   const writeScope=(prefix:string,s:SafeScope)=>{put(prefix+'safe',s.safe);put(prefix+'chain',s.chain);put(prefix+'chain_id',s.chainId);put(prefix+'address',s.address.toLowerCase());};
-  const writeLocation=(prefix:string,l:LocationIntent)=>{put(prefix+'page',l.page);put(prefix+'section',l.section);put(prefix+'group',l.group);put(prefix+'item',l.item);put(prefix+'filter',l.packageFilter);put(prefix+'query',l.packageQuery);if(l.scope)writeScope(prefix,l.scope);};
+  const writeLocation=(prefix:string,l:LocationIntent)=>{put(prefix+'page',l.page);put(prefix+'section',l.section);put(prefix+'group',l.group);put(prefix+'item',l.item);put(prefix+'filter',l.packageFilter);put(prefix+'query',l.packageQuery);put(prefix+'rule',l.rule);if(l.scope)writeScope(prefix,l.scope);};
   writeLocation('',route); if(route.returnTo)writeLocation('back_',route.returnTo);
   put('package',route.packageId);put('plan',route.planPick);
   if(route.review){put('review_kind',route.review.kind);put('review_id',route.review.kind==='batch'?route.review.safeTxHash.toLowerCase():route.review.id);}

@@ -821,7 +821,7 @@ impl PlaceOutcome {
 }
 
 /// The exchange's per-order statuses, aligned with the orders sent.
-fn order_reason(raw: &Value, index: usize) -> Option<String> {
+pub(crate) fn order_reason(raw: &Value, index: usize) -> Option<String> {
     raw["response"]["data"]["statuses"]
         .get(index)?
         .get("error")?
@@ -2430,6 +2430,12 @@ impl Service {
                 }
             });
         };
+        // The token the market settles profit and loss in, for the fill sentence: read before the
+        // send, never between a send and its record (absent when the read fails).
+        let quote = match coin_of(&req.market) {
+            Some(coin) => crate::writes::in_words::quote_for_coin(&coin).await,
+            None => None,
+        };
         // DIA-3417: from the send until the order ids are recorded, the monitor doesn't judge.
         let _placing = crate::hl_monitor::placing();
         let nonces =
@@ -2483,7 +2489,7 @@ impl Service {
                 format!("hl-protect-{}-{}-{}", out.nonce_ms, out.preview.asset, leg.kind.wire()),
                 state,
                 &out.preview.in_words,
-                json!({"market": format!("{}-PERP", out.preview.coin), "kind": leg.kind.wire(), "trigger": leg.trigger, "oid": leg.oid, "reason": leg.reason.as_ref().or(out.reason.as_ref()), "replaced": out.replaced, "replace_left": out.replace_left, "response": out.response, "connection_id": format!("{:#x}", out.connection_id)}),
+                json!({"market": format!("{}-PERP", out.preview.coin), "kind": leg.kind.wire(), "trigger": leg.trigger, "oid": leg.oid, "reason": leg.reason.as_ref().or(out.reason.as_ref()), "replaced": out.replaced, "replace_left": out.replace_left, "response": out.response, "connection_id": format!("{:#x}", out.connection_id), "quote": quote}),
             );
         }
         output(json!({

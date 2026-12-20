@@ -3739,6 +3739,23 @@ async fn global_gate(
     };
     let (denial, rules) = crate::policy::global_eval::evaluate_global(g1, &facts);
     provenance.other_safes_unconfirmed = other_safes_unconfirmed;
+    // A1: "Orbit is reading it again" makes it so, for the stale Safes run here.
+    if !dev
+        && let crate::policy::global_eval::NavBasis::Degraded { stale_held, .. } = &facts.basis
+        && denial.as_ref().is_some_and(|d| {
+            d.rule
+                .ends_with(&format!(".{}", crate::policy::global_eval::STALE_HOLDER))
+        })
+    {
+        let mut names: Vec<String> = stale_held
+            .iter()
+            .map(|h| h.safe.safe.clone())
+            .filter(|n| ctx.settings.machines.contains_key(n))
+            .collect();
+        names.sort();
+        names.dedup();
+        drop(crate::owner::first_reading::start(ctx, &names));
+    }
     if !dev
         && let Some(u) = &unread
         && denial.as_ref().is_some_and(|d| {
@@ -5396,16 +5413,9 @@ async fn execute_with_policy_inner(
     let mut result = result;
     // A HyperCore order that executed on HyperEVM is enqueued on Core, never filled by this
     // receipt. The result says so in its own block.
-    if facts_sim
-        .core_writer
-        .as_ref()
-        .is_some_and(|e| e.complete && !e.actions.is_empty())
-        && result.status == "success"
+    if let Some(block) = core_order_block(facts_sim.core_writer.as_ref(), cfg.safe, &result.status)
     {
-        result.core_order = Some(crate::pipeline::core_perp::enqueued_block(
-            facts_sim.core_writer.as_ref(),
-            cfg.safe,
-        ));
+        result.core_order = Some(block);
     }
     // A withdraw is EVM-confirmed and Core-pending until Core says otherwise; a deposit says what
     // the next withdraw will need. The top-level status is "success" only once HyperCore shows the
@@ -5537,6 +5547,19 @@ fn persist_core_transfer(ctx: &PipelineCtx, result: &ExecutionResult) {
 /// Write the Core order block (what Orbit sent: client id, market, side, size, limit price) into
 /// the stored result. The row is written before the block is known; without it the order check
 /// can't tell Orbit's own orders from someone else's. Best effort.
+/// The order block of a HyperCore order that executed on HyperEVM: enqueued on Core, never filled
+/// by its receipt. Only for a successful send whose CoreWriter actions were read in full. Both
+/// paths that send (`execute_with_policy` and an approved review, `run_confirmed`) record it
+/// (guard: `every_path_that_sends_records_the_core_order`).
+pub(crate) fn core_order_block(
+    core_writer: Option<&crate::writes::corewriter::CoreWriterEvidence>,
+    safe: Address,
+    status: &str,
+) -> Option<serde_json::Value> {
+    (core_writer.is_some_and(|e| e.complete && !e.actions.is_empty()) && status == "success")
+        .then(|| crate::pipeline::core_perp::enqueued_block(core_writer, safe))
+}
+
 pub(crate) fn persist_core_order(indexer: &IndexerStore, result: &ExecutionResult) {
     let Ok(Some(row)) = indexer.get_execution(&result.idempotency_key) else {
         return;
@@ -6250,6 +6273,43 @@ fn confirmed_core(pending_id: &str, sim_receipt: String, target: ExecTarget) -> 
 /// Terminal by construction, never `pending`: nothing was broadcast, so no reconcile pass could
 /// ever resolve it.
 #[cfg(feature = "write")]
+/// The acting Safe's saved reading, read again when it is old by the test the agent's tools use
+/// (`tools::snapshot_needs_refresh`: older than three poll intervals or NAV not positive, or a
+/// transfer landed since; none saved counts as old). One read (`owner::first_reading`), waited
+/// on as long as the tool path waits; a read still running then goes on in the background.
+async fn refresh_acting_reading(ctx: &PipelineCtx, machine: &str, chain: &str) {
+    if !acting_reading_is_old(ctx, machine, chain, chrono::Utc::now().timestamp()) {
+        return;
+    }
+    // The tool path's bound (`ensure_nav_fresh`), so both paths wait the same before a recheck.
+    let _ = crate::owner::first_reading::wait(
+        crate::owner::first_reading::start(ctx, &[machine.to_owned()]),
+        std::time::Duration::from_secs(crate::portfolio::poller::MACHINE_POLL_TIMEOUT_S),
+    )
+    .await;
+}
+
+/// Whether [`refresh_acting_reading`] reads the Safe again.
+pub(crate) fn acting_reading_is_old(
+    ctx: &PipelineCtx,
+    machine: &str,
+    chain: &str,
+    now: i64,
+) -> bool {
+    let latest = { ctx.indexer.lock().unwrap().latest_snapshot(machine) };
+    match latest {
+        Ok(Some(row)) => {
+            crate::tools::snapshot_needs_refresh(
+                row.ts_unix,
+                now,
+                ctx.settings.mcp.poll_interval_s,
+                &row.nav,
+            ) || crate::portfolio::transfer_landed_since(&ctx.indexer, machine, chain, row.ts_unix)
+        }
+        _ => true,
+    }
+}
+
 fn record_review_exit(
     ctx: &PipelineCtx,
     machine: &str,
@@ -6425,7 +6485,35 @@ impl ReviewResolution {
     }
 }
 
+/// Woken when a review sends its action, so the stop-loss pass looks at once (a stop given with a
+/// perp order waits on the review's send).
+static REVIEWED_SEND: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// A review sent its action: wake whatever waits on [`reviewed_send_waited`]. A wake with nobody
+/// waiting is kept for the next wait.
+pub fn reviewed_send_done() {
+    REVIEWED_SEND.notify_one();
+}
+
+/// Resolves when a review sent its action (or at once when one did since the last wait).
+pub async fn reviewed_send_waited() {
+    REVIEWED_SEND.notified().await;
+}
+
+/// [`run_confirmed_inner`], then a wake for the stop-loss pass when the review sent its action.
 pub async fn run_confirmed(
+    ctx: &PipelineCtx,
+    pending_id: &str,
+    resolution: &ReviewResolution,
+) -> Result<ExecutionResult> {
+    let result = run_confirmed_inner(ctx, pending_id, resolution).await;
+    if result.is_ok() {
+        reviewed_send_done();
+    }
+    result
+}
+
+async fn run_confirmed_inner(
     ctx: &PipelineCtx,
     pending_id: &str,
     resolution: &ReviewResolution,
@@ -6634,6 +6722,11 @@ pub async fn run_confirmed(
         .operator
         .ok_or_else(|| Error::Config("operator address unknown".into()))?;
 
+    // An approval or a waiting period usually comes minutes or hours after the agent's last read:
+    // the acting Safe's reading is read again here when it is old, as the agent's own tools do
+    // before an evaluation (`ensure_nav_fresh`, then simulate), so a fleet-wide limit isn't refused on an old
+    // reading. Bounded; a read that fails leaves the saved one, and the limit then refuses as before.
+    refresh_acting_reading(ctx, &machine, &cfg.chain).await;
     // Fresh sim + fresh receipt (the queued one may be long stale). Same flow-evidence backend
     // order as execute_with_policy.
     let mut sim = simulate(
@@ -6787,6 +6880,16 @@ pub async fn run_confirmed(
         None,
     )
     .await;
+    // An approved HyperCore order is recorded like one sent without a review: the order block goes
+    // into the result and the stored row, so the Hyperliquid order check claims its fills as
+    // Orbit's and the order-slot check sees its id. Without it every approved order read as one
+    // Orbit didn't send and stopped Orbit's key.
+    if let Ok(r) = &mut result
+        && let Some(block) = core_order_block(sim.core_writer.as_ref(), cfg.safe, &r.status)
+    {
+        r.core_order = Some(block);
+        persist_core_order(&exec_ctx.indexer.lock().unwrap(), r);
+    }
     // The owner-approved path lands in the operations ledger too: `record_operation_outcome` is
     // otherwise reachable only through `execute_with_policy`, which this path bypasses (policy was
     // already evaluated when the review was queued). Without a row, an approved execution that
@@ -6880,6 +6983,44 @@ pub async fn run_confirmed(
 /// The mode this safe's snapshot last reported, defaulting to the conservative `OPEN` (which
 /// requires review thresholds) when unknown. One expression, so a surface resolves the mode the
 /// same way as the mandate lookup it feeds.
+/// Whether `need` more actions fit the governing mandate's hourly cadence for `machine` now, counted
+/// as the policy gate counts them (same rows, per Safe or fleet-wide as the document means).
+/// `Ok(None)`: they fit, or no mandate limits them. `Ok(Some((t, limit)))`: they fit from unix
+/// time `t`, under a limit of `limit` an hour.
+pub(crate) fn hourly_room(
+    ctx: &PipelineCtx,
+    machine: &str,
+    need: u64,
+    now: i64,
+) -> Result<Option<(i64, u64)>> {
+    let Some((m, _)) = governing_mandate(ctx, machine, &operating_mode_for(ctx, machine)) else {
+        return Ok(None);
+    };
+    let limit = m.cadence.max_actions_per_hour as u64;
+    let fleet_wide = cadence_is_fleet_wide(ctx);
+    let times = ctx
+        .indexer
+        .lock()
+        .unwrap()
+        .execution_times_since((!fleet_wide).then_some(machine), now - 3_600)?;
+    Ok(free_from(&times, limit, need).map(|t| (t, limit)))
+}
+
+/// From the counted actions' times (oldest first), when `need` more fit under `limit` an hour:
+/// `None` now; otherwise when enough of the oldest have left the rolling hour.
+pub(crate) fn free_from(times: &[i64], limit: u64, need: u64) -> Option<i64> {
+    let used = times.len() as u64;
+    if used + need <= limit {
+        return None;
+    }
+    // This many of the oldest must leave the window first.
+    let leave = (used + need).saturating_sub(limit) as usize;
+    times
+        .get(leave.saturating_sub(1))
+        .map(|t| t + 3_600)
+        .or(Some(i64::MAX))
+}
+
 pub fn operating_mode_for(ctx: &PipelineCtx, machine: &str) -> String {
     ctx.indexer
         .lock()

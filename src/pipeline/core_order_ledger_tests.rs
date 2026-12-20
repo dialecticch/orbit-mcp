@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::hl_monitor::{Ours, Watch, apply_claims, classify, module_sends, resolve_sends};
-use crate::pipeline::core_perp::{CoreLimitOrder, enqueued_block};
+use crate::pipeline::core_perp::CoreLimitOrder;
 use crate::writes::corewriter::CoreWriterEvidence;
 use alloy::primitives::B256;
 use alloy::sol_types::SolValue;
@@ -82,7 +82,8 @@ fn send(store: &IndexerStore, key: &str, order: CoreLimitOrder, block: u64, pers
         dropped_ours: false,
     };
     let mut result = result;
-    result.core_order = Some(enqueued_block(Some(&evidence), safe()));
+    result.core_order = core_order_block(Some(&evidence), safe(), &result.status);
+    assert!(result.core_order.is_some());
     persist_core_order(store, &result);
 }
 
@@ -407,4 +408,117 @@ async fn after_the_upgrade_the_backfill_makes_old_sends_orbits_own_again() {
     let third = check(&store, &mut w, &[], &fills, 1_760_000).await;
     assert_eq!(third.len(), 1, "{third:?}");
     assert_eq!(third[0].oid, Some(99));
+}
+
+/// The bodies of the functions in `pipeline/mod.rs` whose name starts with `name` (the approved
+/// path may be split into an outer and an inner function), from signature to closing brace.
+fn bodies_of(name: &str) -> String {
+    let src = include_str!("mod.rs");
+    let mut out = String::new();
+    for (start, _) in src.match_indices(&format!("fn {name}")) {
+        let end = src[start..].find("\n}\n").expect("its end");
+        out.push_str(&src[start..start + end]);
+    }
+    assert!(!out.is_empty(), "the function is there");
+    out
+}
+
+/// Every path that sends records the order block: without a review (`execute_with_policy`) and
+/// after the owner approved a review (`run_confirmed`). Before 0.1.19 the approved path never did,
+/// and every perp order approved through a review read as one Orbit didn't send, which stopped
+/// Orbit's Hyperliquid key and held the order's stop-loss.
+#[test]
+fn every_path_that_sends_records_the_core_order() {
+    let approved = bodies_of("run_confirmed");
+    assert!(
+        approved.contains("run_execute("),
+        "the approved path sends here"
+    );
+    assert!(
+        approved.contains("core_order_block(sim.core_writer"),
+        "{approved}"
+    );
+    assert!(approved.contains("persist_core_order("));
+    let src = include_str!("mod.rs");
+    let live = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+    // The only callers of `run_execute` outside tests: the direct path (twice) and the approved one.
+    assert_eq!(
+        live.matches("run_execute(").count() - 1,
+        3,
+        "a new path that sends records the block too"
+    );
+    assert_eq!(live.matches("core_order_block(").count() - 1, 2);
+}
+
+/// An order approved through a review (Frontend's lane on 1ba1900: BTC market buy, filled 2 s after
+/// its block): recorded as the approved path now records it, its fill is Orbit's and nothing is
+/// foreign; the order-slot check sees its id.
+#[tokio::test]
+async fn an_order_approved_through_a_review_is_orbits_own() {
+    let (_d, store) = store();
+    send(
+        &store,
+        "pc_approved",
+        order(0, true, 4_700_000_000_000, 100_000, false, 3),
+        1_000,
+        true,
+    );
+    let rows = store.executions(Some(MACHINE), 0, u32::MAX).unwrap();
+    assert_eq!(module_sends(&rows).len(), 1);
+    assert!(crate::tools::perp_order::recorded_cloids(&rows).contains_key(&cloid(0, 0)));
+    let mut w = watch();
+    let fills = json!([fill(
+        "BTC",
+        "B",
+        "46548.0",
+        "0.001",
+        700_002,
+        900_002,
+        cloid(0, 0),
+        1_002_000
+    )]);
+    let foreign = check(&store, &mut w, &[], &fills, 1_030_000).await;
+    assert!(foreign.is_empty(), "{foreign:?}");
+}
+
+/// An approval or a waiting period reads the acting Safe again before the policy recheck when
+/// its reading is old, as the agent's tools do (`ensure_nav_fresh`). Before 0.1.19 it evaluated a
+/// fleet-wide limit on the saved reading, refused `nav_stale_safe` whenever the agent's last read
+/// was over three poll intervals old, and set the review to failed.
+#[test]
+fn an_approved_or_waiting_review_reads_the_safe_again_before_its_recheck() {
+    let approved = bodies_of("run_confirmed");
+    let refresh = approved
+        .find("refresh_acting_reading(ctx")
+        .expect("the approved path refreshes the acting Safe's reading");
+    let resimulation = approved
+        .find("let mut sim = simulate(")
+        .expect("its re-simulation");
+    let recheck = approved
+        .find("let policy = policy_for(")
+        .expect("its recheck");
+    assert!(
+        refresh < resimulation && resimulation < recheck,
+        "read first, then simulate, then the recheck (the tools' order)"
+    );
+}
+
+/// The test the approved path shares with the agent's tools: a reading over three poll intervals
+/// old, or one whose value isn't positive, is read again; a recent one isn't.
+#[test]
+fn an_old_reading_is_read_again_a_recent_one_is_not() {
+    let now = 10_000;
+    assert!(crate::tools::snapshot_needs_refresh(
+        now - 181,
+        now,
+        60,
+        "1000.0"
+    ));
+    assert!(!crate::tools::snapshot_needs_refresh(
+        now - 179,
+        now,
+        60,
+        "1000.0"
+    ));
+    assert!(crate::tools::snapshot_needs_refresh(now - 10, now, 60, "0"));
 }

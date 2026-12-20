@@ -9,6 +9,7 @@ use std::time::Duration;
 
 pub(crate) const USDC: Address =
     alloy::primitives::address!("b88339cb7199b77e23db6e890353e22632ba630f");
+#[cfg(not(feature = "acceptance-fixtures"))]
 const INFO: &str = "https://api.hyperliquid.xyz/info";
 /// Why a perp increase could not be checked against the value limits. Also what closes, cancels and
 /// unread accounts carry as their "value unknown" reason.
@@ -1962,12 +1963,15 @@ async fn spot_buy_risk(
     // it refuses.
     let exposure = async {
         let unread = |d: String| ExposureGap::new(Gap::Unreadable, d);
-        let spot = crate::reads::hypercore::safe_core_spot(at.safe).await;
+        let read = crate::reads::hypercore::safe_core_spot_and_escrow(at.safe).await;
+        let spot = read.as_ref().map(|(spot, _)| spot.clone());
+        let escrow = read.and_then(|(_, escrow)| escrow);
         let margin = crate::reads::hypercore_margin::read_at(pinned, at.safe, 0, number)
             .await
             .map_err(|e| unread(format!("perp margin unreadable: {e}")))?;
         let (value, position, account) = spot_buy_exposure(
             spot.as_ref(),
+            escrow.as_deref(),
             at.timestamp,
             order,
             mid_wire,
@@ -2068,6 +2072,9 @@ pub(crate) struct SpotBuyBlock<'a> {
 /// is `Gap::Unreadable`, never zero.
 pub(crate) fn spot_buy_exposure(
     spot: Option<&(String, String, u64)>,
+    // A3: HYPE on its way from HyperEVM to Core (`evmEscrows`) from the same answer; `None` when
+    // the answer carries an escrow Orbit cannot read.
+    escrow_hype: Option<&str>,
     block_timestamp: u64,
     order: &CoreLimitOrder,
     mid_wire: u64,
@@ -2089,7 +2096,12 @@ pub(crate) fn spot_buy_exposure(
     let scale = U256::from(10_000_000_000u64);
     let value =
         U256::from(usdc) / U256::from(100u64) + U256::from(hype) * U256::from(mid_wire) / scale;
-    let held_after = U256::from(hype) + U256::from(order.sz);
+    let escrow = escrow_hype
+        .and_then(crate::perp_markets::decimal_8)
+        .ok_or_else(|| unread("HYPE on its way to Core unreadable"))?;
+    // A3: HYPE in transit is held for the cap (numerator), and left out of the total (`value`):
+    // it may still show on the EVM side too, and an undercount there only tightens.
+    let held_after = U256::from(hype) + U256::from(escrow) + U256::from(order.sz);
     let px = U256::from(mid_wire.max(order.limitPx));
     let position = ceil_div(held_after * px, scale).map_err(|e| unread(&e.to_string()))?;
     Ok((value, position, position + U256::from(margin_used)))
@@ -2128,10 +2140,22 @@ async fn info_query_in(
     info_body(endpoint, json!({"type":kind,"user":account,"dex":dex})).await
 }
 
+/// Whether a Core Info read at `endpoint` must use https. A release build always does. A test
+/// build (unit tests, or acceptance-fixtures, the `test_build` flag) may use plain http only for a
+/// loopback stand-in; anything else stays https-only.
+pub(crate) fn info_https_only(endpoint: &str, test_build: bool) -> bool {
+    !(test_build
+        && endpoint.trim().starts_with("http://")
+        && crate::onboard::rpc_choice::is_loopback_rpc(endpoint.trim()))
+}
+
 async fn info_body(endpoint: &str, body: Value) -> Result<(Value, u64)> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(4))
-        .https_only(!cfg!(test) || endpoint.starts_with("https://"))
+        .https_only(info_https_only(
+            endpoint,
+            cfg!(any(test, feature = "acceptance-fixtures")),
+        ))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| bad("Core read client unavailable"))?;
@@ -2184,13 +2208,13 @@ async fn info_body(endpoint: &str, body: Value) -> Result<(Value, u64)> {
 }
 /// `user_fills` against Orbit's own info endpoint.
 pub async fn user_fills_default(account: Address) -> Option<Value> {
-    user_fills(account, INFO).await
+    user_fills(account, &info_endpoint()).await
 }
 
 /// Resolve the recorded cloid to the venue's order id and lifecycle status.
 pub async fn order_status_default(account: Address, cloid: &str) -> Option<Value> {
     info_body(
-        INFO,
+        &info_endpoint(),
         json!({"type":"orderStatus","user":account,"oid":cloid}),
     )
     .await
@@ -2530,8 +2554,18 @@ fn info_endpoint() -> String {
     if let Some(local) = TEST_INFO.lock().unwrap().clone() {
         return local;
     }
+    // A test build (acceptance-fixtures) reads only the loopback stand-in, never Hyperliquid.
+    #[cfg(feature = "acceptance-fixtures")]
+    return crate::reads::hypercore::info_url();
+    #[cfg(not(feature = "acceptance-fixtures"))]
     INFO.to_string()
 }
+/// The Info address the pipeline's own reads use, for pins.
+#[cfg(all(test, feature = "acceptance-fixtures"))]
+pub(crate) fn info_endpoint_for_tests() -> String {
+    info_endpoint()
+}
+
 #[cfg(test)]
 pub(crate) static TEST_INFO: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 /// `TEST_INFO` is process-global: the tests that point it at their own double take turns.
@@ -4479,5 +4513,34 @@ mod r12_exposure {
             Some(n),
             n + 10
         ));
+    }
+}
+
+#[cfg(test)]
+mod info_https_tests {
+    use super::info_https_only;
+
+    /// Both sides pinned without depending on how the test itself was built: a release build
+    /// never reads Core Info over http, a test build reads only a loopback stand-in over http.
+    #[test]
+    fn a_core_info_read_uses_http_only_for_a_loopback_stand_in_in_a_test_build() {
+        for stand_in in [
+            "http://127.0.0.1:18700/info",
+            "http://localhost:9/info",
+            "http://[::1]:9/info",
+        ] {
+            assert!(info_https_only(stand_in, false), "release: {stand_in}");
+            assert!(!info_https_only(stand_in, true), "test build: {stand_in}");
+        }
+        for elsewhere in [
+            "http://api.hyperliquid.xyz/info",
+            "http://10.0.0.5:18703/info",
+            "http://127.0.0.1.evil.example/info",
+        ] {
+            assert!(info_https_only(elsewhere, false), "{elsewhere}");
+            assert!(info_https_only(elsewhere, true), "{elsewhere}");
+        }
+        assert!(info_https_only("https://api.hyperliquid.xyz/info", false));
+        assert!(info_https_only("https://api.hyperliquid.xyz/info", true));
     }
 }

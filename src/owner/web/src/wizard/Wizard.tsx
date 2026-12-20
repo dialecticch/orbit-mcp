@@ -32,6 +32,7 @@ import { consoleCall } from "../api";
 import { rememberCarriedLimits, rememberSetupLimits } from "./MandateLimits";
 import { refusalData } from "../api";
 import { SetupProgress, SetupDoneContext } from "./Stepper";
+import { QuietChecking } from "./QuietChecking";
 import { Working, PreparationProgress, NOTHING_TO_CONTINUE, RUNNING_LEDE, goAheadLede, CHECKING_SETUP } from "./Working";
 import { StopFund } from "./StopFund";
 import { PLAN_RUN_EVERY_MS, PLAN_RUN_MAX, PLAN_TOP_UP_PATIENCE_MS, planBusy, planReadFailure, planUnworked, planRunOutcome, planTopUpOpen, planSourceShort, SourceShortFund, type SourceFunding } from "./SetupFunding";
@@ -528,6 +529,8 @@ export function LiveWizard({
   const carryOverAsked = useRef<string | null>(null);
   const carryOverTries = useRef(0);
   const [carryOverTick, setCarryOverTick] = useState(0);
+  // When the carry-over proposal was last sent or answered (issue 361): a status read that began before it is stale.
+  const carryOverAt = useRef(0);
   const carryOverKey = `${chain}:${setupStatus.data?.safe ?? ""}`;
   useEffect(() => {
     const m = batchPrerequisites?.mandate;
@@ -535,7 +538,9 @@ export function LiveWizard({
     const uncovered = m?.uncovered === true || setupStatus.data?.add_chain?.mandate?.uncovered === true;
     if (!uncovered || m?.pending_proposal === true || carryOverAsked.current === carryOverKey) return;
     carryOverAsked.current = carryOverKey;
+    carryOverAt.current = Date.now();
     consoleCall<{ proposal_id?: unknown }>("propose_global_mandate", { carry_over: true })
+      .finally(() => { carryOverAt.current = Date.now(); })
       .then(answer => { if (typeof answer?.proposal_id === "string") { rememberSetupLimits(answer.proposal_id); rememberCarriedLimits(answer.proposal_id); } })
       .catch(e => {
         // Nothing to carry over, or other limits already wait: Approve shows those as they are. Anything
@@ -692,6 +697,9 @@ export function LiveWizard({
     return () => { alive = false; };
   }, [chain, token, lastSeen, running,integration?.key,integration?.readLastRun]);
   const active = rail?.stages.find((s) => s.id === rail.current_stage_id);
+  // Add-network, issue 361: right after the new wallet exists the rail reads limits-next while the status is not yet read for the new scope
+  // or began before the carry-over proposal; hold on the checking screen instead of the first-setup signing card. A failed read shows the error card.
+  const awaitingScopeStatus = !!integration && active?.id === 'mandate_signed' && (!setupStatus.data || (carryOverAt.current > 0 && (setupStatus.startedAt ?? 0) <= carryOverAt.current));
   // Once the setup batch carries the saved gas and token settings (or the limits it waits on are
   // drafted), Orbit's own confirmed draft counts as reviewed, so a reopened link never walks the owner back through them.
   // Approve still shows them ("What this setup allows", with Change).
@@ -1102,7 +1110,7 @@ export function LiveWizard({
   useEffect(()=>{integration?.onUtilities?.(utilities);},[utilities.rpc,utilities.safeKey,integration?.onUtilities]); // eslint-disable-line react-hooks/exhaustive-deps
   const live:LiveSetupContext={limitsFirst:limitsSignedAlone(active,batchPrerequisites),paidAccessWait:paidWait,status:setupStatus.data,rail,readiness:batchPrerequisites,running,canRun,canContinueModule,registrationUnknown:!!registrationUnknown,awaitingConfirmation,runError,stopped:!!shownStop&&!awaitingConfirmation,preparationError,preparationCause,preparationRetry,runFault,reviewedGas,reviewedAllowlist,run:runFromUser,runAuto:run,askMarkets,recheck,checkRequestStatus,backToPackages,retryCarryOver:()=>{carryOverTries.current=0;carryOverAsked.current=null;setCarryOverTick(n=>n+1);}};
   // With a last good answer the screen stays (its own reads say quietly that they're checking again).
-  if (rail && ((setupStatus.error && !setupStatus.data) || recovery?.error)) return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail}>
+  if (rail && ((setupStatus.error && (!setupStatus.data || awaitingScopeStatus)) || recovery?.error)) return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail}>
     <Trouble stop="setup-status-error" headline="Setup status could not be read."
       sentence="Check again in a moment; nothing was changed."
       primary={setupStatus.checking ? {label: "Checking…", disabled: true} : {label: "Check again", onClick: recheck}}/>
@@ -1376,6 +1384,7 @@ export function LiveWizard({
     </section>
   </SetupSitting>;
   if(integration?.gather&&active&&['route','setup'].includes(screenFor(active)))return <>{integration.gather(submitInputs)}</>;
+  if(rail&&awaitingScopeStatus)return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={null} rail={rail} phase="Approve"><QuietChecking chain={chain} onCheck={recheck}/></SetupSitting>;
   return (<StatusSource.Provider value={integration?.scope?undefined:integration?.sourceSafe}>
     <RailView
       key={chain}

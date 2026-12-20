@@ -53,6 +53,69 @@ fn protection_status_says_it_stopped_and_offers_to_start_it() {
     assert!(!WATCHDOG_STOPPED.contains("pid") && !WATCHDOG_STOPPED.contains("prepare_"));
 }
 
+/// S2: a stopped watchdog is said even when the protection wallet's balance can't be read, so the
+/// last good "on" never stands in for it; with the watchdog running, a failed read stays unknown.
+#[test]
+fn a_failed_balance_read_never_hides_a_stopped_watchdog() {
+    let facts = |live: bool, stopped: bool| ProtectionFacts {
+        guardian_sufficient: None,
+        healthy: false,
+        watchdog_live: live,
+        watchdog_covers_scope: live,
+        watchdog_extension_saved: false,
+        host_supported: true,
+        watchdog_stopped: stopped,
+        watchdog_read_unanswered: None,
+    };
+    let v = protection_verdict(facts(false, true));
+    assert_eq!(v.status, "needs_watchdog");
+    assert_eq!(v.reason, WATCHDOG_STOPPED);
+    // And the page shows it, not the saved "on".
+    let entry = crate::owner::protection_status::entry(
+        "hl",
+        &serde_json::json!({"status": v.status, "reason": v.reason}),
+        false,
+        100,
+    );
+    let saved = serde_json::json!({"safe": "hl", "state": "on", "read": {"observed_at": 90}});
+    let shown = crate::owner::protection_status::with_last_good(entry, Some(&saved), 100);
+    assert_eq!(shown["state"], "needs_restart", "{shown}");
+    assert_eq!(protection_verdict(facts(true, false)).status, "unknown");
+    assert_eq!(protection_verdict(facts(false, false)).status, "unknown");
+}
+
+/// A record that doesn't name its process is never "stopped" where the owner or agent reads:
+/// no stopped note (and so no protection_restart), and health says it can't tell.
+#[tokio::test]
+async fn a_record_without_its_process_start_is_never_said_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = super::tests::offline_service(dir.path()).await;
+    let state = svc.settings().state_dir();
+    crate::watchdog_runtime::record(&state, "d", vec![], None).unwrap();
+    for entry in std::fs::read_dir(crate::watchdog_runtime::directory(&state)).unwrap() {
+        let path = entry.unwrap().path();
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        v["pid"] = 4_000_000.into();
+        v["process_start"] = serde_json::Value::Null;
+        std::fs::write(&path, v.to_string()).unwrap();
+    }
+    assert_eq!(svc.protection_stopped_note(), None);
+    const SETUP: &str = include_str!("setup_tools.rs");
+    assert!(SETUP.contains("\"status\": \"cant_tell\""));
+    // A watchdog started again (prepare_watchdog's process writes its record the same way)
+    // carries its process start, so can't-tell doesn't stick: the record is live, not stopped.
+    crate::watchdog_runtime::record(&state, "d", vec![], None).unwrap();
+    let c = crate::watchdog_runtime::load(&state).unwrap();
+    assert!(c.process_start.is_some(), "a new record names its process");
+    assert!(c.live() && !c.stopped());
+    assert_eq!(svc.protection_stopped_note(), None);
+}
+
 #[test]
 fn health_and_portfolio_carry_it() {
     const SETUP: &str = include_str!("setup_tools.rs");

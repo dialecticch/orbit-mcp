@@ -96,6 +96,8 @@ export interface PositionLine {
  positionId:string;
  name:string;
  venue:string|null;
+ /** The position's instruction key: `hyperliquid-signer` is Orbit's signer on a Hyperliquid account. */
+ instructionKey?:string|null;
  /** Plain action names, or null when the package didn't declare them. */
  actions:string[]|null;
 }
@@ -111,7 +113,7 @@ export function packagePositions(detail:unknown):PositionLine[] {
    const p=record(pos),vars=record(p.vars),id=text(p.positionId)??text(p.position_id)??`position-${i}`;
    const found=decl.status==='complete'?rows.find(r=>r.position_id===id):undefined;
    const actions=found&&Array.isArray(found.actions)?[...new Set((found.actions as unknown[]).map(a=>text(record(a).label)??text(record(a).name)).filter((a):a is string=>!!a).map(packageActionLabel))]:null;
-   out.push({chainId,positionId:id,name:text(vars.label)??text(p.label)??id,venue:text(p.protocol)??text(vars.protocol)??null,actions});
+   out.push({chainId,positionId:id,name:text(vars.label)??text(p.label)??id,venue:text(p.protocol)??text(vars.protocol)??null,actions,instructionKey:text(p.instructionKey)??text(p.instruction_key)??null});
   });
  }
  return out;

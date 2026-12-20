@@ -434,6 +434,11 @@ fn a_release_that_describes_itself_installs() {
     assert!(bin.join("orbit-mcp").exists());
 }
 
+/// A PID no process can have: Linux PIDs stay below 2^22 (PID_MAX_LIMIT), macOS's below 99999.
+/// A "dead" PID like 999999 can belong to a live process on a busy runner, even to one of the
+/// updaters a test starts, and then every run waits on it (#257).
+const DEAD_PID: &str = "4194304";
+
 fn print_with_lock(bin: &Path, probe: Option<&Path>) -> Output {
     print_with_lock_on_path(bin, probe, "/usr/bin:/bin")
 }
@@ -503,7 +508,7 @@ fn a_second_run_refuses_while_another_holds_the_lock() {
     assert!(!lock.exists(), "the run releases its lock");
 
     // A holder that is gone.
-    std::fs::write(&lock, "999999").unwrap();
+    std::fs::write(&lock, DEAD_PID).unwrap();
     let out = print_with_lock(&bin, None);
     assert!(out.status.success(), "{}", text(&out));
     assert!(!lock.exists(), "the run releases its lock");
@@ -525,7 +530,7 @@ fn an_earlier_releases_lock_directory_is_read_the_same_way() {
     assert_eq!(out.status.code(), Some(4), "{}", text(&out));
     assert!(lock.is_dir(), "a live earlier updater's lock is left alone");
 
-    std::fs::write(lock.join("pid"), "999999").unwrap();
+    std::fs::write(lock.join("pid"), DEAD_PID).unwrap();
     let out = print_with_lock(&bin, None);
     assert!(out.status.success(), "{}", text(&out));
     let leftovers: Vec<_> = std::fs::read_dir(&bin).unwrap().collect();
@@ -546,10 +551,10 @@ fn simultaneous_runs_over_a_stale_lock_never_overlap() {
         let probe = tmp.path().join("probe");
         std::fs::create_dir_all(&bin).unwrap();
         if round % 2 == 0 {
-            std::fs::write(bin.join(".update.lock"), "999999").unwrap();
+            std::fs::write(bin.join(".update.lock"), DEAD_PID).unwrap();
         } else {
             std::fs::create_dir_all(bin.join(".update.lock")).unwrap();
-            std::fs::write(bin.join(".update.lock/pid"), "999999").unwrap();
+            std::fs::write(bin.join(".update.lock/pid"), DEAD_PID).unwrap();
         }
         std::fs::create_dir_all(&probe).unwrap();
         let runs: Vec<_> = (0..6)
@@ -810,4 +815,42 @@ fn a_newer_version_keeps_the_old_binary_as_the_rollback_copy() {
     let prev = String::from_utf8(std::fs::read(bin.join("orbit-mcp.prev")).unwrap()).unwrap();
     assert!(prev.contains("9.9.8"), "{prev}");
     drop(tmp);
+}
+
+/// #257: a lock holding the run's own PID was left by an earlier process with that PID; the run
+/// takes it over instead of waiting on itself (it would report busy forever).
+#[test]
+fn a_lock_holding_the_runs_own_pid_is_taken_over() {
+    for earlier_directory in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let lock = bin.join(".update.lock");
+        let target = if earlier_directory {
+            std::fs::create_dir_all(&lock).unwrap();
+            lock.join("pid")
+        } else {
+            lock.clone()
+        };
+        // `exec` keeps the PID: the lock holds the updater's own PID before it starts.
+        let out = Command::new("bash")
+            .args([
+                "-c",
+                "echo $$ > \"$ORBIT_TEST_LOCK\"; exec bash \"$0\" --triple \"$1\" --tag v1.0.0",
+            ])
+            .arg(script())
+            .arg(TRIPLE)
+            .env("ORBIT_TEST_LOCK", &target)
+            .env("ORBIT_PRINT_URL", "1")
+            .env("ORBIT_BIN_DIR", &bin)
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+        let leftovers: Vec<_> = std::fs::read_dir(&bin).unwrap().collect();
+        assert!(
+            leftovers.is_empty(),
+            "taken over and released: {leftovers:?}"
+        );
+    }
 }

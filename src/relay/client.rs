@@ -220,8 +220,18 @@ pub struct Collected {
     pub answers: Vec<Answer>,
     /// Messages that didn't open or didn't belong to this request.
     pub rejected: u32,
+    /// Why each of them was not accepted, in order (`seq` is `None` when the relay gave no usable
+    /// number). Codes only, never content.
+    pub refused: Vec<Refusal>,
     /// The relay no longer has the mailbox (closed, expired or restarted).
     pub gone: bool,
+}
+
+/// One answer Orbit didn't accept, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub seq: Option<u32>,
+    pub reason: &'static str,
 }
 
 /// Orbit's receipt to an open page.
@@ -285,22 +295,40 @@ fn valid_address(s: &str) -> bool {
 
 /// Opens and checks one message; `None` if it doesn't belong to `p`.
 pub fn open_answer(p: &PendingReturn, seq: u32, sealed: &[u8]) -> Option<Answer> {
+    check_answer(p, seq, sealed).ok()
+}
+
+/// [`open_answer`], with the reason when an answer is not accepted (a code, never its content).
+pub fn check_answer(p: &PendingReturn, seq: u32, sealed: &[u8]) -> Result<Answer, &'static str> {
     if !(1..=MAX_ANSWERS).contains(&seq) {
-        return None;
+        return Err("sequence_out_of_range");
     }
-    let plain = p.keys().open(Dir::P2o, seq, sealed)?;
-    let a: WireAnswer = serde_json::from_slice(&plain).ok()?;
+    let plain = p
+        .keys()
+        .open(Dir::P2o, seq, sealed)
+        .ok_or("does_not_decrypt")?;
+    let a: WireAnswer = serde_json::from_slice(&plain).map_err(|_| "not_an_answer")?;
     // Keys in the protocol's order, nothing else: the bytes must be exactly
     // what this struct writes.
-    if serde_json::to_vec(&a).ok()? != plain {
-        return None;
+    if serde_json::to_vec(&a).ok().as_deref() != Some(plain.as_slice()) {
+        return Err("not_canonical");
     }
-    let ok = a.v == 1
-        && a.kind == p.kind
-        && a.request_hash == p.request_hash
-        && valid_signature(&a.signature)
-        && a.signer_address.as_deref().is_none_or(valid_address);
-    ok.then_some(Answer {
+    if a.v != 1 {
+        return Err("wrong_version");
+    }
+    if a.kind != p.kind {
+        return Err("wrong_kind");
+    }
+    if a.request_hash != p.request_hash {
+        return Err("other_request");
+    }
+    if !valid_signature(&a.signature) {
+        return Err("bad_signature_format");
+    }
+    if !a.signer_address.as_deref().is_none_or(valid_address) {
+        return Err("bad_signer_address");
+    }
+    Ok(Answer {
         seq,
         kind: a.kind,
         signature: a.signature,
@@ -511,18 +539,26 @@ impl<T: Transport> Client<T> {
                 _ => return Err(refused(&r)),
             }
             // A number must move forward; anything else ends this collect.
-            let Some(seq) = r.header("x-relay-seq").and_then(|s| s.parse::<u32>().ok()) else {
+            let mut refuse = |seq: Option<u32>, reason: &'static str| {
                 out.rejected += 1;
+                out.refused.push(Refusal { seq, reason });
+            };
+            let Some(seq) = r.header("x-relay-seq").and_then(|s| s.parse::<u32>().ok()) else {
+                refuse(None, "no_sequence_number");
                 break;
             };
-            if seq <= p.after || seq > MAX_ANSWERS {
-                out.rejected += 1;
+            if seq <= p.after {
+                refuse(Some(seq), "sequence_not_after_cursor");
+                break;
+            }
+            if seq > MAX_ANSWERS {
+                refuse(Some(seq), "sequence_out_of_range");
                 break;
             }
             p.after = seq;
-            match open_answer(p, seq, &r.body) {
-                Some(a) => out.answers.push(a),
-                None => out.rejected += 1,
+            match check_answer(p, seq, &r.body) {
+                Ok(a) => out.answers.push(a),
+                Err(reason) => refuse(Some(seq), reason),
             }
         }
         Ok(out)

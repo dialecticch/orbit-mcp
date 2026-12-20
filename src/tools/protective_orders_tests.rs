@@ -52,10 +52,16 @@ struct Fake {
     yield_in_submit: bool,
     /// Every dex a book read named, in order.
     dexes_read: Mutex<Vec<String>>,
+    /// Rows that land on the book just before the given (1-based) book read: another pass's send
+    /// arriving between two reads of this one.
+    lands_on_read: Mutex<Vec<(usize, OpenRow)>>,
     /// `orderStatus` answers for an entry, in order (the last repeats).
     entry: Script<Option<crate::tools::perp_stops::EntryStatus>>,
     /// The position's average entry price.
     entry_px: Mutex<String>,
+    /// Average entry prices for successive position reads, before `entry_px` (a read that lags
+    /// the fill shows the old average first).
+    entry_px_reads: Mutex<Vec<String>>,
 }
 
 fn registered() -> Vec<ExtraAgent> {
@@ -169,8 +175,10 @@ impl Fake {
             book_unreadable_after_submit: std::sync::atomic::AtomicBool::new(false),
             yield_in_submit: false,
             dexes_read: Mutex::new(vec![]),
+            lands_on_read: Mutex::new(vec![]),
             entry: Mutex::new(vec![Ok(None)]),
             entry_px: Mutex::new("40".into()),
+            entry_px_reads: Mutex::new(vec![]),
         }
     }
     fn submitted(&self) -> Vec<Value> {
@@ -195,7 +203,18 @@ impl Venue for Fake {
         next(&self.market).map(|m| m.filter(|m| m.coin == coin))
     }
     async fn open_orders(&self, dex: &str) -> Result<Vec<OpenRow>, &'static str> {
-        self.dexes_read.lock().unwrap().push(dex.to_owned());
+        let reads = {
+            let mut d = self.dexes_read.lock().unwrap();
+            d.push(dex.to_owned());
+            d.len()
+        };
+        let landing: Vec<OpenRow> = {
+            let mut l = self.lands_on_read.lock().unwrap();
+            let (now, later): (Vec<_>, Vec<_>) = l.drain(..).partition(|(n, _)| *n == reads);
+            *l = later;
+            now.into_iter().map(|(_, r)| r).collect()
+        };
+        self.book.lock().unwrap().extend(landing);
         if self
             .book_unreadable_after_submit
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -244,7 +263,13 @@ impl crate::tools::perp_stops::FillReads for Fake {
         &self,
         _coin: &str,
     ) -> Result<Option<(String, WireDecimal)>, &'static str> {
-        let px = WireDecimal::parse(&self.entry_px.lock().unwrap()).unwrap();
+        let first = {
+            let mut reads = self.entry_px_reads.lock().unwrap();
+            (!reads.is_empty()).then(|| reads.remove(0))
+        };
+        let px =
+            WireDecimal::parse(&first.unwrap_or_else(|| self.entry_px.lock().unwrap().clone()))
+                .unwrap();
         next(&self.positions).map(|p| p.map(|s| (s, px)))
     }
 }

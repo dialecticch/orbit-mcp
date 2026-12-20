@@ -74,6 +74,9 @@ pub struct StubState {
     /// Every `eth_call` answers this JSON-RPC error (code -32000), as a node without the
     /// state at that block does.
     pub call_error: Option<String>,
+    /// Answer this many `eth_call` with JSON-RPC error -32000 ("header not found"), then serve
+    /// normally: a call that fails once and then answers.
+    pub call_error_for: usize,
     /// Answer this many `eth_getLogs` with -32602 "invalid block range" before answering `[]`.
     pub logs_refuse_for: usize,
     /// Answer every `eth_getLogs` with -32602 "invalid block range".
@@ -403,6 +406,12 @@ pub async fn serve(stub: Stub) -> String {
                             .into_response();
                         }
                         ok(serde_json::json!([]))
+                    }
+                    "eth_call" if st.call_error_for > 0 => {
+                        st.call_error_for -= 1;
+                        Json(serde_json::json!({"jsonrpc":"2.0","id":id.clone(),
+                            "error":{"code":-32000,"message":"header not found"}}))
+                        .into_response()
                     }
                     "eth_call" if st.call_error.is_some() => {
                         let m = st.call_error.clone().unwrap_or_default();

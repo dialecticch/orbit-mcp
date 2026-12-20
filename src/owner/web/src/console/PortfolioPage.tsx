@@ -4,7 +4,7 @@
 // the saved value's time and Try again. Parts whose data Orbit doesn't send yet stay out: the asset types, "Put to work"
 // and "Idle cash" (asset class per token), the line and "since yesterday" (history with Hyperliquid), the fee wallets.
 import {useEffect,useState,type CSSProperties,type ReactNode} from 'react';
-import {consoleCall} from '../api';
+import {consoleCall,refusalData} from '../api';
 import {HoldingsTable,LineChart,NetworkIcon,Ring,TokenIcon} from '../blocks';
 import type {GlobalPortfolioSnapshot} from './portfolioModel';
 import {money} from './portfolioModel';
@@ -121,8 +121,9 @@ export function PortfolioSummaryView({summary:s,sub,doc,asOf,old,stale=[],busy,o
  */
 export const PORTFOLIO_NOT_YET='module_pending_in_owner_batch';
 export function portfolioNotYet(e:unknown):string|null{
- const err=e as {data?:{code?:unknown};message?:unknown}|null;
- return err?.data?.code===PORTFOLIO_NOT_YET&&typeof err.message==='string'&&err.message.trim()?err.message.trim():null;
+ // consoleCall puts the server's answer on e.body: refusalData reads it there.
+ const said=(e as {message?:unknown}|null)?.message;
+ return refusalData(e)?.code===PORTFOLIO_NOT_YET&&typeof said==='string'&&said.trim()?said.trim():null;
 }
 const docOk=(v:unknown):v is GlobalPortfolioSnapshot=>Array.isArray((v as GlobalPortfolioSnapshot|null)?.safes)&&!!(v as GlobalPortfolioSnapshot).global;
 

@@ -427,8 +427,54 @@ pub struct LocalStop {
     path: std::path::PathBuf,
 }
 
+/// Issue 199 Y4: the activity line when an executed re-add lifted a removal's stop. It says only
+/// what Orbit saw: the wallet's own batch, executed.
+pub const READD_LIFT_ACTIVITY: &str =
+    "Your wallet added Orbit's Hyperliquid key back, so Orbit uses it again.";
+
+/// How many lifts the record keeps; the activity page reads them.
+const LIFTS_KEPT: usize = 50;
+
+fn lifts_path(state_dir: &std::path::Path) -> std::path::PathBuf {
+    state_dir.join("hyperliquid").join("readd-lifts.jsonl")
+}
+
+/// Record that an executed re-add lifted the stop on `safe` (issue 199 Y4), so the owner sees it
+/// in Activity. Only the newest [`LIFTS_KEPT`] are kept.
+pub fn record_readd_lift(
+    state_dir: &std::path::Path,
+    safe: Address,
+    chain: &str,
+    at_ms: u64,
+) -> std::io::Result<()> {
+    let path = lifts_path(state_dir);
+    let mut rows = readd_lifts(state_dir);
+    rows.push(serde_json::json!({"safe": format!("{safe:#x}"), "chain": chain, "at_ms": at_ms}));
+    let keep = rows.len().saturating_sub(LIFTS_KEPT);
+    let body: String = rows[keep..].iter().map(|r| format!("{r}\n")).collect();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("jsonl.tmp");
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(tmp, path)
+}
+
+/// The recorded lifts, oldest first; an unreadable line is skipped.
+pub fn readd_lifts(state_dir: &std::path::Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(lifts_path(state_dir))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
 /// The cause every stop but a removal's records.
 const STOPPED: &[u8] = b"stopped";
+
+/// C1: the cause a stop made on purpose records (the stop tool, `orbit hyperliquid stop`). Kept by
+/// any later plain engage, so "I placed these" never lifts it, whichever process wrote last.
+const DELIBERATE: &str = "deliberate";
 
 /// The cause an executed removal records: the removal it came from.
 pub fn removal_cause(removal_created_at_ms: u64) -> String {
@@ -455,7 +501,17 @@ impl LocalStop {
     }
 
     pub fn engage(&self) -> Result<(), String> {
-        self.engage_with(STOPPED)
+        self.engage_with_unless(STOPPED, |current| current == Some(DELIBERATE))
+    }
+
+    /// C1: a stop made on purpose. Only the owner's resume lifts it; answering an alert never does.
+    pub fn engage_deliberate(&self) -> Result<(), String> {
+        self.engage_with(DELIBERATE.as_bytes())
+    }
+
+    /// The stop is on and was made on purpose ([`Self::engage_deliberate`]).
+    pub fn is_deliberate(&self) -> bool {
+        self.cause().as_deref() == Some(DELIBERATE)
     }
 
     /// When the stop was last engaged (its file's modification time), in unix seconds.

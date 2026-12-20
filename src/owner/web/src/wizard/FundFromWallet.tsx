@@ -3,7 +3,7 @@
 // confirms it there. The page's balance check picks up the arrival as it does for any other transfer.
 // "Nothing was sent" only for a cause known to come before the send (a typed rejection, or the wallet staying on another
 // network); a send that returned a hash, or ended unknown, holds the button for the same network, wallet and figure across
-// checks, reloads and navigation until it arrives or the window passes.
+// checks, reloads, navigation and every tab of this browser until it arrives or the window passes.
 import {useContext,useEffect,useRef,useState} from 'react';
 import {WagmiContext,useAccount,useSendTransaction,useSwitchChain} from 'wagmi';
 import {useConnectModal} from '@rainbow-me/rainbowkit';
@@ -29,16 +29,18 @@ interface Sent {value:string;hash:string|null;at:number;/** The agent wallet's b
 const sentKey=(chain:string,to:string)=>`orbit:fund-sent:${chain}:${to.toLowerCase()}`;
 /** A send holds this network and recipient whatever the figure, until the agent wallet's balance goes
  *  up from its value at send time (the transfer arrived) or the window ends. */
+/** Kept in localStorage, which every tab of this browser shares: a second tab (open before the send or opened after it)
+ *  holds the same button (19 Dec: three tabs sent the same figure three times while the first transfer waited). */
 function readSent(chain:string,to:string,balance:string|null|undefined):Sent|null{
  try{
-  if(typeof sessionStorage==='undefined')return null;
-  const s=JSON.parse(sessionStorage.getItem(sentKey(chain,to))??'null') as Sent|null;
-  if(!s||typeof s.at!=='number'||Date.now()-s.at>=FUND_HOLD_MS)return null;
-  if(balance&&/^\d+$/.test(balance)&&s.balance&&/^\d+$/.test(s.balance)&&BigInt(balance)>BigInt(s.balance)){sessionStorage.removeItem(sentKey(chain,to));return null;}
+  if(typeof localStorage==='undefined')return null;
+  const s=JSON.parse(localStorage.getItem(sentKey(chain,to))??'null') as Sent|null;
+  if(!s||typeof s.at!=='number'||Date.now()-s.at>=FUND_HOLD_MS){if(s)localStorage.removeItem(sentKey(chain,to));return null;}
+  if(balance&&/^\d+$/.test(balance)&&s.balance&&/^\d+$/.test(s.balance)&&BigInt(balance)>BigInt(s.balance)){localStorage.removeItem(sentKey(chain,to));return null;}
   return s;
  }catch{return null;}
 }
-function writeSent(chain:string,to:string,sent:Sent){try{if(typeof sessionStorage!=='undefined')sessionStorage.setItem(sentKey(chain,to),JSON.stringify(sent));}catch{/* this mount still holds it */}}
+function writeSent(chain:string,to:string,sent:Sent){try{if(typeof localStorage!=='undefined')localStorage.setItem(sentKey(chain,to),JSON.stringify(sent));}catch{/* this mount still holds it */}}
 
 /** A typed rejection anywhere in the error's cause chain (viem wraps it); never read from message text. */
 const rejected=(e:unknown)=>{let x=e as {code?:unknown;name?:unknown;cause?:unknown}|null;
@@ -77,6 +79,10 @@ function FundButton({chain,chainId,to,value,label,balance,validUntilMs}:{chain:s
  const {openConnectModal}=useConnectModal();
  const [busy,setBusy]=useState(false),[said,setSaid]=useState<Said>(null),[sent,setSent]=useState<Sent|null>(()=>readSent(chain,to,balance));
  useEffect(()=>{setSent(readSent(chain,to,balance));setSaid(null);},[chain,to,value,balance]);
+ // A send from another tab holds this one at once.
+ useEffect(()=>{if(typeof window==='undefined')return;const k=sentKey(chain,to);
+  const on=(e:StorageEvent)=>{if(e.key===null||e.key===k)setSent(readSent(chain,to,balance));};
+  window.addEventListener('storage',on);return()=>window.removeEventListener('storage',on);},[chain,to,balance]);
  const inFlight=useRef(false);
  // A Safe connector would only propose the transfer, so the button isn't offered there.
  if(connector?.id==='safe')return null;
@@ -84,6 +90,8 @@ function FundButton({chain,chainId,to,value,label,balance,validUntilMs}:{chain:s
   return <p className="wz-small" role="status" data-fund-sent="">{sent.hash?<>{WAITING} {url?<a href={url} target="_blank" rel="noopener noreferrer">View the transfer</a>:<code className="wz-mono">{sent.hash}</code>}</>:UNKNOWN}</p>;}
  const send=async()=>{
   if(inFlight.current)return;
+  // Another tab may have sent since this one last looked.
+  const other=readSent(chain,to,balance);if(other){setSent(other);return;}
   if(!isConnected){openConnectModal?.();return;}
   if(typeof validUntilMs==='number'&&Date.now()>=validUntilMs){setSaid('stale');return;}
   inFlight.current=true;setBusy(true);setSaid(null);

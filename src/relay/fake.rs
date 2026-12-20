@@ -29,6 +29,8 @@ pub enum Tamper {
     Reorder,
     /// Ignores `after` and serves answer 1 every time.
     Rewind,
+    /// Serves answers without the `x-relay-seq` header (a proxy that drops it).
+    DropSeqHeader,
 }
 
 struct Mailbox {
@@ -345,7 +347,11 @@ impl FakeRelay {
                         }
                         HttpResponse {
                             status: 200,
-                            headers: vec![("x-relay-seq".into(), seq.to_string())],
+                            headers: if tamper == Tamper::DropSeqHeader {
+                                vec![]
+                            } else {
+                                vec![("x-relay-seq".into(), seq.to_string())]
+                            },
                             body,
                         }
                     }
