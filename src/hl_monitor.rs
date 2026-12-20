@@ -1141,6 +1141,26 @@ where
     {
         tracing::warn!(%why, "Hyperliquid's list of signers could not be recorded");
     }
+    // Whether Orbit's key is gone (no longer listed, or expired), counted for the Needs-you notice.
+    {
+        let seen = crate::owner::hyperliquid_signer::load_seen(state, machine);
+        let life = crate::hl_key_life::told_about(&orbit, &agents, &seen).map(|key| {
+            let before = seen.agents.get(&key);
+            let life = crate::hl_key_life::key_life(
+                key,
+                &agents,
+                before.is_some(),
+                before.and_then(|s| s.valid_until_ms),
+                now_ms,
+            );
+            (key, life)
+        });
+        let quiet =
+            crate::hl_key_life::count_quiet(state, machine, safe, life.as_ref().map(|l| l.0));
+        if let Err(why) = crate::hl_key_life::record_read(state, safe, life, quiet, now_ms) {
+            tracing::warn!(%why, "whether Orbit's Hyperliquid key is gone could not be recorded");
+        }
+    }
     let operator_is_agent = crate::hl_key::operator_is_agent(operator, &agents);
     if !agents.iter().any(|a| orbit.contains(&a.address)) {
         let _l = lock();

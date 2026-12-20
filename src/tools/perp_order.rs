@@ -1499,10 +1499,34 @@ impl Service {
                 "slot": prepared.slot,
                 "cloid": format!("{:#034x}", prepared.cloid),
             },
-            "stop_loss": stop_out,
+            "stop_loss": key_note(&self.settings().state_dir(), &name, cfg.safe, stop_out),
             "next": "show in_words to the user; then call simulate_action with this call unchanged, relay its in_words, and execute_action with the same call. Send this order (or drop it) before preparing another order on the same market; a prepared order reserves nothing.",
         }))
     }
+}
+
+/// A stop given with the order waits while Orbit's Hyperliquid key is stopped, no longer listed or
+/// expired: the prepare answer says so before the order is sent, in the words the owner notice
+/// (stopped) or the status tool (gone) already use. The order itself is the person's to send.
+fn key_note(
+    state_dir: &std::path::Path,
+    machine: &str,
+    safe: alloy::primitives::Address,
+    mut stop: Value,
+) -> Value {
+    if stop.is_null() {
+        return stop;
+    }
+    let note = if crate::hl_agent::LocalStop::for_safe(state_dir, safe).engaged() {
+        // The stopped-key notice's own detail.
+        Some(crate::hl_agent::SIGNER_STOPPED_DETAIL.to_owned())
+    } else {
+        crate::hl_key_life::gone_note(state_dir, machine, safe)
+    };
+    if let Some(note) = note {
+        stop["key_note"] = json!(note);
+    }
+    stop
 }
 
 #[cfg(test)]
