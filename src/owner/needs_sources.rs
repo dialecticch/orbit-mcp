@@ -579,6 +579,16 @@ pub(crate) fn stop_blocked_said_already(
         || crate::hl_agent::LocalStop::for_safe(state, safe).engaged()
 }
 
+/// Whether a stop-loss item would only repeat the orders alert or the stopped-key notice showing
+/// for its wallet (`said_already`, [`stop_blocked_said_already`]): a stop blocked by another order
+/// (#332) or held because Orbit's key is stopped. Any other item still shows.
+#[cfg(feature = "write")]
+pub(crate) fn said_by_wallet_notice(said_already: bool, state: &str, reason: &str) -> bool {
+    said_already
+        && state == "waiting"
+        && (reason == crate::tools::perp_stops::STOP_ID_IN_USE || reason == "stopped")
+}
+
 /// The title every stop-loss item below carries; its text gives only the reason, once.
 pub const PERP_STOP_NEED_TITLE: &str = "A stop-loss given with a perp order isn't in place";
 
@@ -608,17 +618,18 @@ pub fn perp_stops_from_state(ctx: &PipelineCtx) -> Vec<NeedItem> {
             continue;
         }
         // The orders alert and the stopped-key notice already say this wallet's positions have no
-        // stop from Orbit: a stop blocked by another order isn't said twice (#332).
+        // stop from Orbit: neither a stop blocked by another order (#332) nor one held because
+        // Orbit's key is stopped is said a second time. It shows again once neither does.
         let said_already = stop_blocked_said_already(&state, cfg.safe);
         for intent in crate::tools::perp_stops::intents(&state, cfg.safe) {
             let reason = intent.reason.as_deref().unwrap_or("");
+            if said_by_wallet_notice(said_already, &intent.state, reason) {
+                continue;
+            }
             let blocked: String;
             let detail = if intent.state == "waiting"
                 && reason == crate::tools::perp_stops::STOP_ID_IN_USE
             {
-                if said_already {
-                    continue;
-                }
                 blocked = crate::tools::perp_stops::stop_id_in_use_sentence(&state, &intent);
                 blocked.as_str()
             } else {
