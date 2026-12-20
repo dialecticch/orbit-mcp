@@ -16,7 +16,7 @@ export function ProtectionTopUpLimit({scope,onRules}:{scope:SafeScope;onRules:()
  },[scope.chain,scope.safe]);
  return <section className="op-card" aria-label="Fee top-ups to your protection wallet" data-console-panel="protection-top-up">
   <h3>To your protection wallet</h3>
-  <p className="op-caption">Sent each time this wallet is topped up.</p>
+  <p className="op-caption">Sent each time your protection wallet is topped up.</p>
   <p role="status">{value??'Reading…'}</p>
   <button type="button" className="v-link" onClick={onRules}>{CHANGE_IN_RULES}</button>
  </section>;

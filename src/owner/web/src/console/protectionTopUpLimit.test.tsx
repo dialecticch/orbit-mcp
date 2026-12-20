@@ -20,7 +20,7 @@ it('shows the protection wallet’s top-up from the one read, and Change in Rule
  await act(async()=>{await Promise.resolve();});
  expect(vi.mocked(consoleCall).mock.calls).toEqual([['get_gas_top_up',{chain:'base',safe:'base-safe'}]]);
  expect(text()).toContain('To your protection wallet');
- expect(text()).toContain('Sent each time this wallet is topped up.');
+ expect(text()).toContain('Sent each time your protection wallet is topped up.');
  expect(text()).not.toContain('Reading…');
  expect(view!.root.findAllByType('input')).toHaveLength(0);
  await act(async()=>view!.root.findAllByType('button').find(b=>b.children.join('')==='Change in Rules')!.props.onClick());
