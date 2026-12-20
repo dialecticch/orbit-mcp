@@ -952,8 +952,7 @@ mod tests {
             ),
         ] {
             let seen = Arc::new(Mutex::new(Vec::<String>::new()));
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let host = format!("http://{}", listener.local_addr().unwrap());
+            let (listener, host) = crate::onboard::service_reads::loopback_service().await;
             let handler = {
                 let seen = seen.clone();
                 let row = row.clone();
