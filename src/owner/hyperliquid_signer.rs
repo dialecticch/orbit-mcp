@@ -111,8 +111,7 @@ pub fn consent_line(wallet: Address, orbit_wallet: bool) -> String {
         )
     }
 }
-pub const CONSENT_SECOND_LINE: &str =
-    "Hyperliquid attributes what it does to the Safe; the wallet never holds the Safe's funds.";
+pub const CONSENT_SECOND_LINE: &str = "Hyperliquid attributes what it does to your wallet; the signer never holds your wallet's funds.";
 
 /// Letters, digits and dashes, 1 to 16 characters, no leading or trailing
 /// dash. The length is HyperCore's, not ours: see `MAX_NAME_LEN`.

@@ -177,7 +177,9 @@ pub fn money(value: &str, currency: &SigningCurrency) -> String {
             format!("{value} (amount shown when Orbit can read your wallet's currency)")
         }
         SigningCurrency::Mixed => {
-            format!("{value} in each Safe's accounting currency (your Safes use different ones)")
+            format!(
+                "{value} in each wallet's accounting currency (your wallets use different ones)"
+            )
         }
         SigningCurrency::AsRecorded => value.to_string(),
     }
@@ -1421,7 +1423,10 @@ safe = "0x0000000000000000000000000000000000001004"
             assert!(!shown.contains('$'), "{shown}");
             assert!(shown.starts_with("125.00 "), "{shown}");
         }
-        assert!(money("125.00", &mixed).contains("each Safe's accounting currency ("));
+        assert_eq!(
+            money("125.00", &mixed),
+            "125.00 in each wallet's accounting currency (your wallets use different ones)"
+        );
         assert_eq!(
             money("125.00", &unread),
             "125.00 (amount shown when Orbit can read your wallet's currency)"

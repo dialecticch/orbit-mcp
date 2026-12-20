@@ -142,7 +142,7 @@ describe('real SubscriptionApprovalPanel approval boundaries',()=>{
 // An installed subscription package older than its publisher's current version. Orbit's sentence, and a Reinstall
 // that installs the package Orbit names and prepares again; never a "Try again" that can't help.
 describe('a subscription package that needs reinstalling (#347)',()=>{
- const WORDS='The subscription package on this Safe is older than the version its publisher offers now. Nothing was charged. Reinstalling the package brings in the current version.';
+ const WORDS='The subscription package on this wallet is older than the version its publisher offers now. Nothing was charged. Reinstalling the package brings in the current version.';
  const stale=(data:Record<string,unknown>)=>Object.assign(new Error(WORDS),{status:400,body:{error:WORDS,data:{code:'package_reinstall_required',retry:false,message:WORDS,...data}}});
  it('shows Orbit’s sentence; Reinstall installs the named package, then prepares the approval again',async()=>{
   let n=0;

@@ -276,7 +276,7 @@ pub fn require_base(expected: Option<&Snapshot>, current: &Snapshot, edit: &Edit
         || expected.block > current.block
     {
         return Err(
-            "On-chain settings or Safe identity changed; refresh the draft before review".into(),
+            "On-chain settings or wallet identity changed; refresh the draft before review".into(),
         );
     }
     Ok(())

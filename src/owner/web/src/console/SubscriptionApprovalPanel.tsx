@@ -14,7 +14,7 @@ interface Execution {review_id:string;operation_id:string;status:string;tx_hash:
 interface Reply {plan?:Plan;review:Review|null;execution?:Execution;collection_performed?:false}
 /** Why an approval did not go through, in plain words, from its typed cause. */
 /** Orbit's words for a stale installed subscription package (shown when the refusal carries none). */
-export const PACKAGE_REINSTALL_WORDS='The subscription package on this Safe is older than the version its publisher offers now. Nothing was charged. Reinstalling the package brings in the current version.';
+export const PACKAGE_REINSTALL_WORDS='The subscription package on this wallet is older than the version its publisher offers now. Nothing was charged. Reinstalling the package brings in the current version.';
 type ApprovalRefusal={code?:string;cause?:string|null;message?:string;package_id?:string};
 export function approvalRefusalSentence(refusal:ApprovalRefusal|null):string {
  // Orbit's own sentence for a package that needs reinstalling.

@@ -19,7 +19,7 @@ async function press(err:unknown){
 }
 
 it('a signature Orbit refused shows Orbit’s words',async()=>{
- const words='That signature isn’t from a wallet that controls your Safe, or it was made for a different change. Nothing was changed.';
+ const words='That signature isn’t from one of your approval keys, or it was made for a different change. Nothing was changed.';
  expect(await press(refused(403,{code:'owner_signature_invalid',error:words}))).toEqual([words]);
 });
 it('a cancelled confirmation shows nothing new',async()=>{
