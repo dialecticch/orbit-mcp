@@ -2142,10 +2142,12 @@ impl super::Service {
                     done.push((intent, step));
                     continue;
                 }
+                // A record that couldn't be saved after a step that sent nothing stays a wait on
+                // the record (N9): "unconfirmed" is only for a send that may be out.
                 let step = if settle(&state, &intent, &step, now_fn()) {
                     step
                 } else {
-                    Step::Unconfirmed
+                    unsettled(step)
                 };
                 if matches!(step, Step::Waiting(_) | Step::Unconfirmed) {
                     settled_all = false;
@@ -2186,8 +2188,15 @@ impl super::Service {
                 }
             })
             .await;
-            if !matches!(held, Ok(Some(_))) {
-                return serde_json::json!({"state": "unconfirmed", "intent_id": intent.intent_id});
+            match held {
+                Ok(Some(_)) => {}
+                // The entry is held for review and nothing was sent: a wait on the record (N9).
+                Err(()) => {
+                    return step_json(Some(&Step::Waiting("record_unwritable")), &intent.intent_id);
+                }
+                Ok(None) => {
+                    return serde_json::json!({"state": "unconfirmed", "intent_id": intent.intent_id});
+                }
             }
             return serde_json::json!({"state": "in_review", "intent_id": intent.intent_id, "sentence": IN_REVIEW_SENTENCE});
         }
@@ -2367,6 +2376,15 @@ pub(crate) fn placed_answer(intent: &Intent, step: &Step) -> Value {
         v["size"] = Value::String(size);
     }
     v
+}
+
+/// The step an answer reports when `settle` could not save it. A wait sent nothing: it stays a
+/// wait, on the record. Anything else may have something of Orbit's on the book: unconfirmed.
+pub(crate) fn unsettled(step: Step) -> Step {
+    match step {
+        Step::Waiting(_) => Step::Waiting("record_unwritable"),
+        _ => Step::Unconfirmed,
+    }
 }
 
 pub(crate) fn step_json(step: Option<&Step>, intent_id: &str) -> Value {

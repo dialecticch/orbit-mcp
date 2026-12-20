@@ -2651,3 +2651,32 @@ async fn a_placed_stops_answer_says_the_size_orbit_sent() {
     let waiting = crate::tools::perp_stops::placed_answer(&now, &Step::Waiting("entry_open"));
     assert!(waiting.get("size").is_none());
 }
+
+/// N9: when the record can't be saved, a step that sent nothing answers as a wait on the record,
+/// never "unconfirmed"; a placed or unknown send stays "unconfirmed" (something may be out).
+#[test]
+fn an_unsaved_wait_never_reads_as_a_send() {
+    use crate::tools::perp_stops::unsettled;
+    for why in [
+        "record_unwritable",
+        "busy",
+        "rejected",
+        "entry_open",
+        STOP_ID_IN_USE,
+    ] {
+        let v = step_json(Some(&unsettled(Step::Waiting(why))), "id-1");
+        assert_eq!(v["state"], "after_fill", "{why}");
+        assert_eq!(v["reason"], "record_unwritable", "{why}");
+    }
+    let placed = Step::Placed {
+        oid: 7,
+        crossed: false,
+        generation: 0,
+    };
+    for s in [placed, Step::Unconfirmed] {
+        assert_eq!(
+            step_json(Some(&unsettled(s)), "id-1")["state"],
+            "unconfirmed"
+        );
+    }
+}
