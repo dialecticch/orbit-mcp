@@ -1099,7 +1099,7 @@ fn a_test_build_hands_the_module_executor_only_a_loopback_rpc() {
         .find("fixtures_refuses_send_to(url.as_str())")
         .expect("the guard");
     let build = src
-        .find("makinax::ext::Executor::new(")
+        .find(concat!("makinax::ext::Executor", "::new("))
         .expect("the executor");
     assert!(
         guard < build,
