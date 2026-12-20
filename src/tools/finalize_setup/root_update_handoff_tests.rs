@@ -3,6 +3,11 @@ use alloy::primitives::{B256, U256};
 
 /// Write a reviewed root update for `demo`: its binding and the saved review.
 fn save_update(svc: &crate::tools::Service, previous: bool) -> B256 {
+    save_update_at(svc, previous, 4)
+}
+
+/// [`save_update`] with the batch's nonce: another nonce is another batch.
+fn save_update_at(svc: &crate::tools::Service, previous: bool, nonce: u64) -> B256 {
     let cfg = svc.machine_cfg("demo").unwrap();
     let chain_id = crate::chain::chain_id_for(&cfg.chain).unwrap();
     let call = ShownCall {
@@ -23,7 +28,7 @@ fn save_update(svc: &crate::tools::Service, previous: bool) -> B256 {
         preimage: BatchPreimage {
             safe: cfg.safe,
             chain_id,
-            nonce: 4,
+            nonce,
             calls: vec![call.clone()],
             value_route: false,
         },
@@ -77,4 +82,58 @@ async fn a_waiting_update_hands_back_its_link_and_file() {
     assert!(handoff["primary_action"].is_object(), "{handoff}");
     save_update(&svc, false);
     assert!(svc.pending_root_update_handoff("demo").is_none());
+}
+
+/// #367: the waiting update carries the sentence Orbit composed for that batch (the removal's), and
+/// only for it. None without one; a later batch gets none of the earlier one's; a record naming
+/// another batch is never shown; nothing is kept without the batch's saved review.
+#[tokio::test]
+async fn a_waiting_update_says_what_it_does_for_its_own_batch_only() {
+    use super::super::{owner_sentence_for, owner_sentence_path, save_owner_sentence};
+    use crate::owner::hyperliquid_signer::{REMOVAL_PREPARED, REMOVAL_PREPARED_STEP_ONLY};
+    let dir = tempfile::tempdir().unwrap();
+    let svc = crate::tools::tests::offline_service(dir.path()).await;
+    let state = svc.settings().state_dir();
+    // Nothing saved yet: no batch, no sentence.
+    assert!(save_owner_sentence(&state, "demo", B256::repeat_byte(7), REMOVAL_PREPARED).is_err());
+    let first = save_update_at(&svc, true, 4);
+    // A batch without a sentence: the handoff has none.
+    let h = svc.pending_root_update_handoff("demo").unwrap();
+    assert!(h.get("owner_sentence").is_none(), "{h}");
+    // The removal's own sentence, for its own batch.
+    save_owner_sentence(&state, "demo", first, REMOVAL_PREPARED).unwrap();
+    let h = svc.pending_root_update_handoff("demo").unwrap();
+    assert_eq!(h["owner_sentence"], REMOVAL_PREPARED);
+    // A new prepare is a new batch: the earlier sentence doesn't follow it.
+    let second = save_update_at(&svc, true, 5);
+    assert_ne!(first, second);
+    let h = svc.pending_root_update_handoff("demo").unwrap();
+    assert_eq!(
+        h["reviewed_batch"]["safe_tx_hash"],
+        serde_json::json!(second)
+    );
+    assert!(h.get("owner_sentence").is_none(), "{h}");
+    // Its own sentence replaces nothing of the other's.
+    save_owner_sentence(&state, "demo", second, REMOVAL_PREPARED_STEP_ONLY).unwrap();
+    assert_eq!(
+        svc.pending_root_update_handoff("demo").unwrap()["owner_sentence"],
+        REMOVAL_PREPARED_STEP_ONLY
+    );
+    assert_eq!(
+        owner_sentence_for(&state, "demo", first).as_deref(),
+        Some(REMOVAL_PREPARED)
+    );
+    // A record that names another batch is never shown for this one.
+    std::fs::write(
+        owner_sentence_path(&state, "demo", second),
+        serde_json::to_vec(&serde_json::json!({"safe_tx_hash": first, "sentence": "x"})).unwrap(),
+    )
+    .unwrap();
+    assert!(owner_sentence_for(&state, "demo", second).is_none());
+    assert!(
+        svc.pending_root_update_handoff("demo")
+            .unwrap()
+            .get("owner_sentence")
+            .is_none()
+    );
 }

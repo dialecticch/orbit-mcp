@@ -96,6 +96,54 @@ fn artifact_path(state: &Path, machine: &str, digest: B256) -> PathBuf {
         .join(format!("{digest:x}.json"))
 }
 
+/// The owner-read sentence Orbit composed for one reviewed batch (#367), beside that batch's saved
+/// artifact and named by its digest. A saved artifact never changes (a different batch is a
+/// different digest), so the sentence can't show for another batch. Not `.json`: the readers of
+/// this folder take only artifacts.
+fn owner_sentence_path(state: &Path, machine: &str, digest: B256) -> PathBuf {
+    artifact_path(state, machine, digest).with_extension("owner-sentence")
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnerSentence {
+    safe_tx_hash: B256,
+    sentence: String,
+}
+
+/// Save the sentence for the reviewed batch `digest`, only beside its saved artifact. `sentence` is
+/// one of Orbit's own fixed sentences (`'static`): never text an agent supplies.
+pub(crate) fn save_owner_sentence(
+    state: &Path,
+    machine: &str,
+    digest: B256,
+    sentence: &'static str,
+) -> Result<(), String> {
+    if !std::fs::symlink_metadata(artifact_path(state, machine, digest)).is_ok_and(|m| m.is_file())
+    {
+        return Err("no saved review for this batch".into());
+    }
+    let record = OwnerSentence {
+        safe_tx_hash: digest,
+        sentence: sentence.to_owned(),
+    };
+    crate::perms::write_private(
+        &owner_sentence_path(state, machine, digest),
+        &serde_json::to_vec(&record).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// The sentence saved for the reviewed batch `digest`, if any, and only if it names that batch.
+pub(crate) fn owner_sentence_for(state: &Path, machine: &str, digest: B256) -> Option<String> {
+    let path = owner_sentence_path(state, machine, digest);
+    if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let record: OwnerSentence = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    (record.safe_tx_hash == digest && !record.sentence.is_empty()).then_some(record.sentence)
+}
+
 /// A reviewed setup batch the module re-plan replaced. Its `enableModule` names the old planned
 /// address, so it must never be approved; the marker makes every reader say so (and stop treating
 /// it as this Safe's review).

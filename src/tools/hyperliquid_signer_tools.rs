@@ -2815,6 +2815,20 @@ impl Service {
             ));
         };
         self.record_signer_removal(&args.safe, &cfg, operator, names.clone(), root)?;
+        // The page's waiting-update card says what this update does (#367): this sentence, kept
+        // beside the reviewed batch it was composed for.
+        if let Some(digest) = body["reviewed_batch"]["safe_tx_hash"]
+            .as_str()
+            .and_then(|d| d.parse::<alloy::primitives::B256>().ok())
+            && let Err(why) = super::finalize_setup::save_owner_sentence(
+                &state,
+                &args.safe,
+                digest,
+                owner_sentence,
+            )
+        {
+            tracing::warn!(%why, "the removal's sentence could not be kept with its review");
+        }
         body["kind"] = json!("permissions_update");
         body["replaces_names"] = json!(names);
         body["owner_sentence"] = json!(owner_sentence);
