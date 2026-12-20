@@ -1926,6 +1926,8 @@ mod shown_origin_tests {
 
     /// The built-in billing address is shown on an install that uses it; its look-alikes get
     /// nothing.
+    // The built-in billing address is a normal build's; a test build has none.
+    #[cfg(not(feature = "acceptance-fixtures"))]
     #[test]
     fn the_built_in_billing_origin_is_shown() {
         let mut settings: crate::settings::Settings = toml::from_str("").unwrap();

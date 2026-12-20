@@ -220,6 +220,16 @@ pub const BILLING_URL_REFUSED: &str = "[packages] billing_url must be a secure w
 pub const FIXTURES_BILLING_REFUSED: &str = "[packages] billing_url: this is a test build \
      (acceptance-fixtures); it only uses a billing service on this computer (127.0.0.1 or \
      localhost). Set billing_url to the local stub, or to \"\" to turn billing off.";
+/// A test build's (acceptance-fixtures) refusal of a cloud (GCP KMS) signer.
+#[cfg(feature = "acceptance-fixtures")]
+pub const FIXTURES_KMS_REFUSED: &str = "[signer]: this is a test build (acceptance-fixtures); it \
+     signs with a local key only, never a cloud (KMS) signer. Use type = \"private_key\" or \
+     \"keystore\".";
+/// A test build's (acceptance-fixtures) refusal of Tenderly: its API is a real account with no
+/// loopback address.
+#[cfg(feature = "acceptance-fixtures")]
+pub const FIXTURES_TENDERLY_REFUSED: &str = "[tenderly]: this is a test build \
+     (acceptance-fixtures); it simulates on a local fork only. Remove the [tenderly] section.";
 /// A test build's (acceptance-fixtures) refusal of Dialectic's real feed as its catalog.
 pub const FIXTURES_CATALOG_REFUSED: &str = "[packages] catalog_url: this is a test build \
      (acceptance-fixtures); it never reads Dialectic's real feed as its catalog. Set catalog_url \
@@ -821,6 +831,14 @@ impl Settings {
                 .is_some_and(crate::packages::catalog::is_dialectic_feed_catalog)
             {
                 return Err(Error::Config(FIXTURES_CATALOG_REFUSED.into()));
+            }
+            // A cloud signing key signs at a real service, and Tenderly is a real account: a test
+            // build signs with local keys only and simulates on a local fork.
+            if matches!(self.signer, SignerConfig::Gcp(_)) {
+                return Err(Error::Config(FIXTURES_KMS_REFUSED.into()));
+            }
+            if self.tenderly.is_some() {
+                return Err(Error::Config(FIXTURES_TENDERLY_REFUSED.into()));
             }
         }
 
@@ -2613,3 +2631,60 @@ mod module_source_settings_tests;
 #[cfg(test)]
 #[path = "state_dir_presence_tests.rs"]
 mod state_dir_presence_tests;
+
+/// Tests: load a config that names Dialectic's real feed as its catalog (as `init`'s starter
+/// config does). A normal build loads it; a test build (acceptance-fixtures) refuses it at load
+/// with the plain message, and the caller stops there (`None`).
+#[cfg(test)]
+pub(crate) fn load_unless_fixtures_refuse(path: &std::path::Path) -> Option<Settings> {
+    let loaded = Settings::load_from(path);
+    if cfg!(feature = "acceptance-fixtures") {
+        let Err(e) = loaded else {
+            panic!("a test build refuses the real feed catalog at load");
+        };
+        assert!(
+            e.to_string()
+                .contains("it never reads Dialectic's real feed as its catalog"),
+            "{e}"
+        );
+        return None;
+    }
+    Some(loaded.unwrap_or_else(|e| panic!("the config must LOAD: {e}")))
+}
+
+#[cfg(test)]
+mod fixtures_signer_tests {
+    /// G2: a test build (acceptance-fixtures) refuses a cloud (KMS) signer and [tenderly] at load;
+    /// a normal build loads them (unchanged).
+    #[test]
+    fn a_test_build_refuses_a_kms_signer_and_tenderly_at_load() {
+        let base =
+            "[packages]\ncatalog_url = \"http://127.0.0.1:18481/v1/catalog\"\nbilling_url = \"\"\n";
+        let kms = format!(
+            "{base}\n[signer]\ntype = \"gcp\"\nproject_id = \"p\"\nkeyring = \"k\"\nkey_name = \"n\"\n"
+        );
+        let tenderly = format!(
+            "{base}\n[tenderly]\naccount = \"a\"\nproject = \"p\"\napi_key_env = \"TENDERLY_KEY\"\n"
+        );
+        for (what, text) in [("kms", kms), ("tenderly", tenderly)] {
+            let settings: super::Settings = toml::from_str(&text).unwrap();
+            let checked = settings.validate_allowing_no_safes();
+            if cfg!(feature = "acceptance-fixtures") {
+                let e = checked
+                    .err()
+                    .unwrap_or_else(|| panic!("{what}: refused"))
+                    .to_string();
+                assert!(
+                    e.contains("test build (acceptance-fixtures)"),
+                    "{what}: {e}"
+                );
+            } else if let Err(e) = checked {
+                // A normal build never refuses them for being a test build.
+                assert!(
+                    !e.to_string().contains("acceptance-fixtures"),
+                    "{what}: {e}"
+                );
+            }
+        }
+    }
+}

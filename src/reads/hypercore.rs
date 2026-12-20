@@ -12,6 +12,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, OnceLock};
+#[cfg(not(feature = "acceptance-fixtures"))]
 const INFO: &str = "https://api.hyperliquid.xyz/info";
 /// A test build's (acceptance-fixtures) Info address without a loopback override: a closed port on
 /// this computer, so a read fails here and never reaches Hyperliquid.
@@ -1071,9 +1072,14 @@ pub async fn safe_core_hype_units(safe: Address) -> Option<(String, u64)> {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .ok()?;
-    let seen = query(&http, INFO, "spotClearinghouseState", &format!("{safe:#x}"))
-        .await
-        .ok()?;
+    let seen = query(
+        &http,
+        &info_url(),
+        "spotClearinghouseState",
+        &format!("{safe:#x}"),
+    )
+    .await
+    .ok()?;
     let units = hype_total_units(&seen.body)
         .or_else(|| seen.body["balances"].as_array().map(|_| "0".to_owned()))?;
     Some((units, seen.at))
@@ -1086,9 +1092,14 @@ pub async fn safe_core_spot(safe: Address) -> Option<(String, String, u64)> {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .ok()?;
-    let seen = query(&http, INFO, "spotClearinghouseState", &format!("{safe:#x}"))
-        .await
-        .ok()?;
+    let seen = query(
+        &http,
+        &info_url(),
+        "spotClearinghouseState",
+        &format!("{safe:#x}"),
+    )
+    .await
+    .ok()?;
     let rows = seen.body["balances"].as_array()?;
     let total = |token: u64, coin: &str| -> Option<String> {
         rows.iter()
@@ -1965,7 +1976,7 @@ async fn read_at_in(
         safe: name.into(),
         safe_address: safe,
         chain_id: 999,
-        source: INFO,
+        source: info_default(),
         ownership_basis: "configured_safe_corewriter_account_and_verified_subaccount_master",
         accounts: vec![],
         transfer_observations: vec![],
@@ -2610,7 +2621,7 @@ mod spec1_tests {
             safe: "hyper".into(),
             safe_address: Address::repeat_byte(2),
             chain_id: 999,
-            source: INFO,
+            source: info_default(),
             ownership_basis: "configured",
             accounts,
             transfer_observations: vec![],

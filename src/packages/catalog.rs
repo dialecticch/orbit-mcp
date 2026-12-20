@@ -79,12 +79,22 @@ pub fn needs_feed_key(url: &str) -> bool {
     is_git_hosted_catalog(url) || is_dialectic_feed_catalog(url)
 }
 
+/// A test build's (acceptance-fixtures) curator without a loopback `ORBIT_TEST_CURATOR_URL`: a
+/// closed port on this computer.
+#[cfg(feature = "acceptance-fixtures")]
+pub const FIXTURES_NO_CURATOR: &str = "http://127.0.0.1:9";
+
 /// Explicit local test override; a live RPC or remote curator makes it a refusal.
 pub fn local_test_catalog_endpoint(
     override_url: Option<&str>,
     rpc_urls: &[String],
 ) -> std::result::Result<String, String> {
     let Some(endpoint) = override_url else {
+        // A test build (acceptance-fixtures) never mints at, or checks with, the live feed: with
+        // no loopback curator named it gets a port that refuses every connection.
+        #[cfg(feature = "acceptance-fixtures")]
+        return Ok(FIXTURES_NO_CURATOR.into());
+        #[cfg(not(feature = "acceptance-fixtures"))]
         return Ok(DIALECTIC_FEED_ENDPOINT.into());
     };
     if !crate::onboard::rpc_choice::is_loopback_rpc(endpoint)
@@ -104,10 +114,20 @@ mod local_endpoint_tests {
     #[test]
     fn local_payment_override_refuses_live_rpc_or_remote_curator() {
         let local = vec!["http://127.0.0.1:8545".into()];
+        // A normal build mints at and checks with the feed (unchanged); a test build gets a closed
+        // local port.
+        #[cfg(not(feature = "acceptance-fixtures"))]
         assert_eq!(
             local_test_catalog_endpoint(None, &[]).unwrap(),
             DIALECTIC_FEED_ENDPOINT
         );
+        #[cfg(feature = "acceptance-fixtures")]
+        assert_eq!(
+            local_test_catalog_endpoint(None, &[]).unwrap(),
+            FIXTURES_NO_CURATOR
+        );
+        // A non-loopback curator is refused, not followed, in every build.
+        assert!(local_test_catalog_endpoint(Some("https://curator.example.org"), &local).is_err());
         assert_eq!(
             local_test_catalog_endpoint(Some("http://127.0.0.1:18481/"), &local).unwrap(),
             "http://127.0.0.1:18481"
@@ -221,6 +241,12 @@ pub fn catalog_request(
     if needs_feed_key(configured) {
         let key = key?;
         let url = effective_catalog_url(configured, Some(&key_origin));
+        // A test build (acceptance-fixtures) sends a key to a remapped catalog only on loopback.
+        if cfg!(feature = "acceptance-fixtures")
+            && !crate::onboard::rpc_choice::is_loopback_rpc(&url)
+        {
+            return None;
+        }
         return key_may_go_to(&url, &key_origin).then_some((url, Some(key)));
     }
     let bearer = key.filter(|_| key_may_go_to(configured, &key_origin));
@@ -280,7 +306,9 @@ pub fn bearer_unknown_key_hint() -> &'static str {
      do not mint again, do not run `orbit-mcp register-api-key`"
 }
 
-#[cfg(test)]
+// The normal build's remap to the feed. A test build (acceptance-fixtures) sends a key only to
+// loopback instead: `fixtures_remap_tests`.
+#[cfg(all(test, not(feature = "acceptance-fixtures")))]
 mod git_host_tests {
     use super::*;
 
@@ -2416,6 +2444,30 @@ mod tests {
                 assert!(!m.chain_section(8453).unwrap().positions.is_empty());
             }
             other => panic!("the install must stay trusted: {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod fixtures_remap_tests {
+    use super::*;
+
+    /// A git-hosted catalog with a key: a normal build reads it at the key's feed origin
+    /// (unchanged); a test build sends the key only to a loopback origin, and refuses otherwise.
+    #[test]
+    fn a_remapped_catalog_carries_a_key_only_to_loopback_in_a_test_build() {
+        let git = "https://raw.githubusercontent.com/example/catalog/main/catalog.json";
+        let real = catalog_request(git, Some(("dlk_x", Some(DIALECTIC_FEED_ENDPOINT))), None);
+        if cfg!(feature = "acceptance-fixtures") {
+            assert_eq!(real, None);
+        } else {
+            let (url, key) = real.unwrap();
+            assert!(url.starts_with(DIALECTIC_FEED_ENDPOINT), "{url}");
+            assert_eq!(key.as_deref(), Some("dlk_x"));
+        }
+        let local = catalog_request(git, Some(("dlk_x", Some("http://127.0.0.1:7788"))), None);
+        if let Some((url, _)) = &local {
+            assert!(url.starts_with("http://127.0.0.1:7788"), "{url}");
         }
     }
 }

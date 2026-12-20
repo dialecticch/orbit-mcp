@@ -1488,6 +1488,13 @@ pub async fn export(ctx: &PipelineCtx, machine: &str, id: &str) -> Result<Export
             .url()
             .parse()
             .map_err(|_| "Settings simulation endpoint is invalid")?;
+        // A test build (acceptance-fixtures) sends a transaction only to loopback, as every paced
+        // client does; a normal build connects as before.
+        #[cfg(feature = "acceptance-fixtures")]
+        let provider = ProviderBuilder::new()
+            .connect_client(crate::chain::pacing::client(url))
+            .erased();
+        #[cfg(not(feature = "acceptance-fixtures"))]
         let provider = ProviderBuilder::new().connect_http(url).erased();
         let (_, initial) = read_state(
             &provider,
