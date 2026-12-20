@@ -125,13 +125,26 @@ fn host_from(var: Option<String>) -> String {
     match var {
         Some(v)
             if !v.trim().is_empty()
-                && (!cfg!(feature = "acceptance-fixtures")
-                    || crate::onboard::rpc_choice::is_loopback_rpc(v.trim())) =>
+                && (!cfg!(feature = "acceptance-fixtures") || is_loopback(v.trim())) =>
         {
             v.trim().trim_end_matches('/').to_string()
         }
         _ => "https://api.safe.global".to_string(),
     }
+}
+
+/// Whether `url`'s host is this computer (`localhost` or a loopback IP). Kept here, not imported,
+/// so this setup code depends only on makinax (tests/import_boundary.rs).
+fn is_loopback(url: &str) -> bool {
+    reqwest::Url::parse(url).ok().is_some_and(|u| {
+        u.host_str().is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        })
+    })
 }
 
 /// The same wait as [`owner_redelegate_instruction`], worded for the owner page.
