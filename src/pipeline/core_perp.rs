@@ -1962,12 +1962,15 @@ async fn spot_buy_risk(
     // it refuses.
     let exposure = async {
         let unread = |d: String| ExposureGap::new(Gap::Unreadable, d);
-        let spot = crate::reads::hypercore::safe_core_spot(at.safe).await;
+        let read = crate::reads::hypercore::safe_core_spot_and_escrow(at.safe).await;
+        let spot = read.as_ref().map(|(spot, _)| spot.clone());
+        let escrow = read.and_then(|(_, escrow)| escrow);
         let margin = crate::reads::hypercore_margin::read_at(pinned, at.safe, 0, number)
             .await
             .map_err(|e| unread(format!("perp margin unreadable: {e}")))?;
         let (value, position, account) = spot_buy_exposure(
             spot.as_ref(),
+            escrow.as_deref(),
             at.timestamp,
             order,
             mid_wire,
@@ -2068,6 +2071,9 @@ pub(crate) struct SpotBuyBlock<'a> {
 /// is `Gap::Unreadable`, never zero.
 pub(crate) fn spot_buy_exposure(
     spot: Option<&(String, String, u64)>,
+    // A3: HYPE on its way from HyperEVM to Core (`evmEscrows`) from the same answer; `None` when
+    // the answer carries an escrow Orbit cannot read.
+    escrow_hype: Option<&str>,
     block_timestamp: u64,
     order: &CoreLimitOrder,
     mid_wire: u64,
@@ -2089,7 +2095,12 @@ pub(crate) fn spot_buy_exposure(
     let scale = U256::from(10_000_000_000u64);
     let value =
         U256::from(usdc) / U256::from(100u64) + U256::from(hype) * U256::from(mid_wire) / scale;
-    let held_after = U256::from(hype) + U256::from(order.sz);
+    let escrow = escrow_hype
+        .and_then(crate::perp_markets::decimal_8)
+        .ok_or_else(|| unread("HYPE on its way to Core unreadable"))?;
+    // A3: HYPE in transit is held for the cap (numerator), and left out of the total (`value`):
+    // it may still show on the EVM side too, and an undercount there only tightens.
+    let held_after = U256::from(hype) + U256::from(escrow) + U256::from(order.sz);
     let px = U256::from(mid_wire.max(order.limitPx));
     let position = ceil_div(held_after * px, scale).map_err(|e| unread(&e.to_string()))?;
     Ok((value, position, position + U256::from(margin_used)))

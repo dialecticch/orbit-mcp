@@ -3739,6 +3739,23 @@ async fn global_gate(
     };
     let (denial, rules) = crate::policy::global_eval::evaluate_global(g1, &facts);
     provenance.other_safes_unconfirmed = other_safes_unconfirmed;
+    // A1: "Orbit is reading it again" makes it so, for the stale Safes run here.
+    if !dev
+        && let crate::policy::global_eval::NavBasis::Degraded { stale_held, .. } = &facts.basis
+        && denial.as_ref().is_some_and(|d| {
+            d.rule
+                .ends_with(&format!(".{}", crate::policy::global_eval::STALE_HOLDER))
+        })
+    {
+        let mut names: Vec<String> = stale_held
+            .iter()
+            .map(|h| h.safe.safe.clone())
+            .filter(|n| ctx.settings.machines.contains_key(n))
+            .collect();
+        names.sort();
+        names.dedup();
+        drop(crate::owner::first_reading::start(ctx, &names));
+    }
     if !dev
         && let Some(u) = &unread
         && denial.as_ref().is_some_and(|d| {
