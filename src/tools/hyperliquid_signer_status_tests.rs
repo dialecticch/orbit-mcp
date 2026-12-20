@@ -31,6 +31,7 @@ fn artifact(signers: Vec<route::Signer>) -> route::Artifact {
         simulation: "test".into(),
         replaces: None,
         after_decline: false,
+        resumes_line: false,
     }
 }
 

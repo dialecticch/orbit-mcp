@@ -444,6 +444,12 @@ pub struct Artifact {
     /// that choice is cleared.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub after_decline: bool,
+    /// Issue 199: the batch the owners sign says that approving it also lets Orbit use its
+    /// Hyperliquid key again. Only such a batch lifts a removal's stop when it executes; one
+    /// without it (prepared before the removal settled, or by 0.1.18) leaves the stop to the
+    /// owner's resume.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resumes_line: bool,
 }
 
 /// What a batch that replaces Orbit's Hyperliquid key does about the old one.

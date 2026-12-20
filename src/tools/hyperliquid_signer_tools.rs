@@ -167,7 +167,7 @@ fn batch_view(a: &route::Artifact, lifts_stop: bool) -> Value {
         .iter()
         .map(|s| format!("Register {} as Hyperliquid signer for this Safe", s.name))
         .collect();
-    if lifts_stop {
+    if lifts_stop && a.resumes_line {
         items.push(READD_RESUMES_LINE.into());
     }
     json!({
@@ -499,7 +499,8 @@ pub(crate) fn readd_lifts_stop_gated(
     record_readable: bool,
     now_ms: u64,
 ) -> bool {
-    if !gate {
+    // Only a batch whose signed description said it also lets Orbit use its key again (F1).
+    if !gate || !readd.resumes_line {
         return false;
     }
     let recent = now_ms.saturating_sub(removal.created_at_ms) <= READD_LIFT_MAX_AGE_MS;
@@ -1135,6 +1136,7 @@ impl Service {
             simulation,
             replaces: None,
             after_decline: self.signer_declined(cfg),
+            resumes_line: false,
         };
         Ok(artifact)
     }
@@ -2555,11 +2557,16 @@ impl Service {
             .await?;
         // Issue 199 Y1: a re-add whose execution lifts the removal's stop says so in its batch
         // description too, from the same check as the lift itself.
+        // Judged as the batch will be once it says so: the same check the lift makes.
+        let said = route::Artifact {
+            resumes_line: true,
+            ..artifact.clone()
+        };
         if readd_would_lift(
             &state,
             &args.safe,
             cfg.safe,
-            &artifact,
+            &said,
             &self.orbit_hl_wallets(&cfg),
             artifact.created_at_ms,
         )
@@ -2572,6 +2579,7 @@ impl Service {
                 &format!("Register Hyperliquid signer wallets for the Safe. {READD_RESUMES_LINE}"),
             )
             .map_err(err)?;
+            artifact.resumes_line = true;
         }
         // Whether a name left behind is the main key's (its own sentence) or only the older
         // separate key's.
@@ -2866,6 +2874,7 @@ mod tests {
             simulation: "test".into(),
             replaces: None,
             after_decline: false,
+            resumes_line: false,
         }
     }
 
@@ -3067,6 +3076,7 @@ mod acceptance_gap_a {
             created_at_ms: 1,
             simulation: "test".into(),
             after_decline: false,
+            resumes_line: false,
             replaces: None,
         }
     }

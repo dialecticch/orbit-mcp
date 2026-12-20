@@ -598,6 +598,7 @@ fn the_status_after_a_removal_is_no_longer_listed_and_stopped() {
         simulation: String::new(),
         replaces: None,
         after_decline: false,
+        resumes_line: false,
     };
     let none = listed(&[]);
     let stopped = Standing {
@@ -695,6 +696,7 @@ fn plain_removal(
             created_at_ms: 1,
             simulation: String::new(),
             after_decline: false,
+            resumes_line: false,
             replaces: None,
         }),
         created_at_ms: 1,
@@ -867,6 +869,7 @@ fn only_orbits_own_registration_after_a_decline_can_clear_it() {
         simulation: String::new(),
         replaces: None,
         after_decline: true,
+        resumes_line: false,
     };
     assert!(registration_lifts_decline(&a, safe, &[orbit]));
     assert!(
@@ -947,6 +950,7 @@ mod readd_lifts_stop_tests {
             simulation: String::new(),
             replaces: None,
             after_decline: false,
+            resumes_line: false,
         }
     }
 
@@ -965,8 +969,12 @@ mod readd_lifts_stop_tests {
         }
     }
 
+    /// A re-add whose signed description said it also lets Orbit use its key again.
     fn readd() -> route::Artifact {
-        batch(6, REMOVED_AT + 1, ORBIT)
+        route::Artifact {
+            resumes_line: true,
+            ..batch(6, REMOVED_AT + 1, ORBIT)
+        }
     }
 
     fn cause() -> String {
@@ -1272,6 +1280,44 @@ mod readd_lifts_stop_tests {
             SRC.matches(".release_if_cause(").count(),
             1,
             "one release path"
+        );
+    }
+
+    /// F1 (Security): a re-add whose signed batch didn't say it also lets Orbit use its key again
+    /// never lifts, even when every other condition holds at execution; this covers one prepared
+    /// before the removal settled, and one prepared by 0.1.18.
+    #[test]
+    fn a_readd_that_did_not_say_so_never_lifts() {
+        let silent = batch(6, REMOVED_AT + 1, ORBIT);
+        assert!(!silent.resumes_line);
+        assert!(!lifts(Some(&cause()), &removal(), &silent));
+        let dir = tempfile::tempdir().unwrap();
+        removal_stopped(dir.path());
+        assert!(readd_would_lift(dir.path(), "hyper", SAFE, &silent, &[ORBIT], NOW).is_none());
+        assert!(
+            !items(&batch_view(&silent, true)).contains(&READD_RESUMES_LINE.to_string()),
+            "never the line without the flag"
+        );
+        // A 0.1.18 batch file has no such field: it reads as not said.
+        let mut old = serde_json::to_value(readd()).unwrap();
+        old.as_object_mut().unwrap().remove("resumes_line");
+        let old: route::Artifact = serde_json::from_value(old).unwrap();
+        assert!(!old.resumes_line);
+    }
+
+    /// When the stop stays on, the owner is asked for the resume that already exists, not left
+    /// with nothing to do.
+    #[test]
+    fn a_stop_left_on_is_offered_the_owners_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        removal_stopped(dir.path());
+        let facts = crate::tools::hl_owner_steps::ResumeFacts::read(dir.path(), SAFE);
+        let ask = crate::tools::hl_owner_steps::resume_ask("hyper", &facts)
+            .expect("a stopped key asks for the owner's resume");
+        assert_eq!(ask.step, crate::chat_confirm::Step::HyperliquidResume);
+        assert_eq!(
+            ask.sentence,
+            "Let Orbit use its Hyperliquid key for hyper again."
         );
     }
 }
