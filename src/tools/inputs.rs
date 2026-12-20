@@ -198,6 +198,31 @@ pub(crate) fn trusted_named_tokens<'a>(
     (held, priced)
 }
 
+/// The names of `tokens`, read by `read` (#249). The tokens that gave no name are read once more,
+/// and only those, after the short pause the reference reads use
+/// ([`crate::onboard::reference_rpc::READ_RETRY_PAUSE`]); each read is a fresh one with its own
+/// bound, never a kept answer. A token still unnamed after that stays unnamed, so the lookup
+/// refuses exactly as before.
+pub(crate) async fn names_read_twice<N, Fut>(
+    tokens: &[Address],
+    read: impl Fn(Vec<Address>) -> Fut,
+) -> std::collections::BTreeMap<Address, N>
+where
+    Fut: std::future::Future<Output = std::collections::BTreeMap<Address, N>>,
+{
+    let mut names = read(tokens.to_vec()).await;
+    let unread: Vec<Address> = tokens
+        .iter()
+        .copied()
+        .filter(|a| !names.contains_key(a))
+        .collect();
+    if !unread.is_empty() {
+        tokio::time::sleep(crate::onboard::reference_rpc::READ_RETRY_PAUSE).await;
+        names.extend(read(unread).await);
+    }
+    names
+}
+
 /// What a refusal adds about tokens that arrived on their own.
 pub(crate) const DISCOVERED_BY_ADDRESS: &str = "A token that arrived in the Safe without being part of its packages can be used only by its address.";
 
@@ -856,7 +881,8 @@ mod service {
             }
             tokens.extend(held_only.iter().copied());
             tokens.remove(&Address::ZERO);
-            let names = self.token_names(chain, tokens.iter().copied()).await;
+            let listed: Vec<Address> = tokens.iter().copied().collect();
+            let names = names_read_twice(&listed, |some| self.token_names(chain, some)).await;
             tokens
                 .into_iter()
                 .filter(|a| !held_only.contains(a) || names.contains_key(a))
