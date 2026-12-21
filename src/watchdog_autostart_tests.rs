@@ -255,6 +255,16 @@ fn the_answer_says_what_a_restart_does_and_names_the_one_command_only_where_it_h
     );
     assert_eq!(answer_for(false, false, true, false).starts, "manual");
     assert_eq!(answer_for(true, true, true, true).starts, "service");
+    // Said before the first restart too, not only once it runs from the login start.
+    assert_eq!(
+        at_logout(false, false),
+        " From then on it also stops when you log out of this computer."
+    );
+    assert_eq!(
+        at_logout(true, false),
+        " It also stops when you log out of this computer."
+    );
+    assert!(at_logout(false, true).starts_with(" If it started at login, it also stops"));
 }
 
 #[test]
