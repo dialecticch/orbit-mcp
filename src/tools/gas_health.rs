@@ -975,7 +975,7 @@ impl Service {
         let off: Option<String> = None;
         let turned_off = off.is_some();
         let reason = if let Some(off) = off {
-            format!("{off} and isn't watching this Safe. Turn it on again here.")
+            format!("{off}, so nothing is watching this wallet. Turn it on again here.")
         } else if status == "watchdog_stuck" {
             stuck_words(&crate::kit_chain::display_name(&cfg.chain), machine)
         } else {
