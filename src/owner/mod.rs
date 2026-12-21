@@ -8593,6 +8593,10 @@ above_daily = "200"
     }
 }
 
+#[cfg(all(test, feature = "write"))]
+#[path = "existing_safe_read_tests.rs"]
+mod existing_safe_read_tests;
+
 /// The owner writes (pause and resume, on-chain pause, dismiss) need the owner token and the page's
 /// own origin.
 #[cfg(all(test, feature = "write"))]
