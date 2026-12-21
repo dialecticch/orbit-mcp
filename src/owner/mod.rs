@@ -4720,6 +4720,14 @@ async fn onboarding_last_run(
             return (StatusCode::CONFLICT, Json(serde_json::json!({"error":e}))).into_response();
         }
     };
+    // A saved run names no Safe. Without this Safe's own receipts it belongs to another setup.
+    let its_own =
+        crate::onboard::setup_scope::validate(&service.pipeline().settings, chain, scope.as_ref())
+            .is_ok();
+    if !its_own {
+        return Json(serde_json::json!({ "exists": false, "chain": chain,"setup_scope":identity }))
+            .into_response();
+    }
     let path = service.quick_setup_store().last_run_path(chain);
     let last = match std::fs::read(path) {
         Ok(bytes) => match serde_json::from_slice::<crate::onboard::last_run::LastRun>(&bytes) {

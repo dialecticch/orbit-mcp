@@ -64,6 +64,7 @@ fn scope_query() -> std::collections::BTreeMap<String, String> {
     .into()
 }
 
+#[cfg(test)]
 async fn rail_body(svc: &crate::tools::Service) -> (u16, String) {
     let mut h = HeaderMap::new();
     h.insert("authorization", "Bearer t".parse().unwrap());
