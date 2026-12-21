@@ -32,10 +32,135 @@ struct Attempt {
     raw: Bytes,
     hash: B256,
     broadcasts: u8,
+    /// Claims for this message that were mined and reverted; each one cost gas.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    reverts: u8,
+    /// When a node last refused these bytes, so the next try waits [`RESEND_AFTER_S`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused_unix: Option<i64>,
+    /// That refusal was for missing gas.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    refused_for_gas: bool,
 }
+fn is_zero(n: &u8) -> bool {
+    *n == 0
+}
+
+/// Seconds between two tries of a claim the node refused. A refused claim was never mined and cost
+/// nothing, so the tries themselves have no limit.
+const RESEND_AFTER_S: i64 = 120;
+/// Mined claims that reverted before Orbit stops signing new ones; the escalation carries on.
+const MAX_REVERTS: u8 = 3;
+
+/// What became of the claim transaction on this pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// A node accepted it, already holds it, or it is mined.
+    Sent,
+    /// No clear answer: it may or may not be out.
+    Unknown,
+    /// The node refused it; nothing is out.
+    Refused { no_gas: bool },
+}
+#[derive(Debug)]
 pub struct Submission {
     pub hash: String,
-    pub acknowledged: bool,
+    pub delivery: Delivery,
+}
+
+/// What a saved attempt needs now, from the destination chain.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    /// Mined, or in the node's pool: nothing to send.
+    Out,
+    /// Send the same signed bytes again: same nonce, same hash, so at most one is ever mined.
+    Resend,
+    /// These bytes can never deliver the message; a new claim may be signed.
+    Replace { reverted: bool },
+}
+
+/// Reads where a saved attempt stands. Every failed read is an error, never "not there". The caller
+/// holds the send lock.
+async fn reconcile(
+    plain: &crate::chain::RootProvider,
+    attempt: &Attempt,
+    message: &Bytes,
+) -> Result<Next, String> {
+    let unread = |what: &str| format!("could not read {what}; nothing was sent, it is tried again");
+    // The confirmed nonce before the receipt: a claim mined between the two reads shows its receipt.
+    let confirmed = plain
+        .get_transaction_count(attempt.operator)
+        .latest()
+        .await
+        .map_err(|_| unread("the claim wallet's confirmed nonce"))?;
+    let receipt = plain
+        .get_transaction_receipt(attempt.hash)
+        .await
+        .map_err(|_| unread("the claim's receipt"))?;
+    let reverted = match receipt {
+        Some(r) if r.status() => return Ok(Next::Out),
+        Some(_) => true,
+        None => false,
+    };
+    if reverted || confirmed > attempt.nonce {
+        let nonce = super::cctp_claim::nonce_from_message(message)
+            .ok_or("claim message is too short to carry a nonce")?;
+        let used = cctp::IMessageTransmitterV2::new(attempt.transmitter, plain)
+            .usedNonces(nonce)
+            .call()
+            .await
+            .map_err(|_| unread("whether the message was already claimed"))?;
+        return Ok(if used.is_zero() {
+            Next::Replace { reverted }
+        } else {
+            Next::Out
+        });
+    }
+    if plain
+        .get_transaction_by_hash(attempt.hash)
+        .await
+        .map_err(|_| unread("whether the claim is waiting"))?
+        .is_some()
+    {
+        return Ok(Next::Out);
+    }
+    let pending = plain
+        .get_transaction_count(attempt.operator)
+        .pending()
+        .await
+        .map_err(|_| unread("the claim wallet's pending nonce"))?;
+    if pending > attempt.nonce {
+        // Resending could push that other transaction out of the pool.
+        return Err(
+            "another transaction of the claim wallet is waiting in this claim's place; \
+                    the claim waits for it"
+                .into(),
+        );
+    }
+    Ok(Next::Resend)
+}
+
+/// What a node's answer to the broadcast means.
+fn delivery_of(e: &alloy::transports::TransportError) -> Delivery {
+    let Some(answer) = e.as_error_resp() else {
+        return Delivery::Unknown;
+    };
+    let text = answer.message.to_ascii_lowercase();
+    if text.contains("already known") || text.contains("known transaction") {
+        Delivery::Sent
+    } else {
+        Delivery::Refused {
+            no_gas: says_no_gas(&text),
+        }
+    }
+}
+fn says_no_gas(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("insufficient funds")
+}
+fn refused_recently(attempt: &Attempt, now: i64) -> bool {
+    attempt
+        .refused_unix
+        .is_some_and(|at| (0..RESEND_AFTER_S).contains(&(now - at)))
 }
 fn validate(
     attempt: &Attempt,
@@ -198,6 +323,22 @@ impl<'a> Claimer<'a> {
             .map_err(|e| format!("claim endpoint url: {e}"))?;
 
         let transmitter = route.destination.message_transmitter;
+        let journal = self.settings.state_dir().join("cctp-claims").join(format!(
+            "{}-{:x}.json",
+            route.to_chain,
+            keccak256(message)
+        ));
+        // A claim the node just refused waits its turn before any network call.
+        if let Ok(Some(saved)) = saved_attempt(&journal)
+            && refused_recently(&saved, chrono::Utc::now().timestamp())
+        {
+            return Ok(Submission {
+                hash: format!("{:?}", saved.hash),
+                delivery: Delivery::Refused {
+                    no_gas: saved.refused_for_gas,
+                },
+            });
+        }
         let plain = ProviderBuilder::new()
             .connect_client(crate::chain::pacing::client(parsed.clone()))
             .erased();
@@ -226,95 +367,122 @@ impl<'a> Claimer<'a> {
                 .await
                 .map_err(|e| e.to_string())?;
         let operator = self.wallet.default_signer().address();
-        let journal = self.settings.state_dir().join("cctp-claims").join(format!(
-            "{}-{:x}.json",
-            route.to_chain,
-            keccak256(message)
-        ));
-        let attempt = match std::fs::symlink_metadata(&journal) {
-            Ok(_) => serde_json::from_slice::<Attempt>(&crate::watchdog_config::read(&journal)?)
-                .map_err(|_| "Claim journal is unreadable; no replacement send is authorized")?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let nonce = plain
-                    .get_transaction_count(operator)
-                    .pending()
-                    .await
-                    .map_err(|_| "Claim operator nonce unavailable")?;
-                let signing = ProviderBuilder::new()
-                    .wallet(self.wallet.clone())
-                    .connect_client(crate::chain::pacing::client(parsed));
-                let tx = TransactionRequest::default()
-                    .with_from(operator)
-                    .with_chain_id(route.to_chain)
-                    .with_nonce(nonce)
-                    .with_kind(TxKind::Call(transmitter))
-                    .with_value(U256::ZERO)
-                    .with_input(data);
-                let signed = signing
-                    .fill(tx)
-                    .await
-                    .map_err(|_| "Claim could not be signed; nothing broadcast")?;
-                let raw: Bytes = signed
-                    .as_envelope()
-                    .ok_or("Claim signature unavailable")?
-                    .encoded_2718()
-                    .into();
-                Attempt {
-                    chain_id: route.to_chain,
-                    operator,
-                    transmitter,
-                    message_hash: keccak256(message),
-                    nonce,
-                    hash: keccak256(&raw),
-                    raw,
-                    broadcasts: 0,
+        let saved = saved_attempt(&journal)?;
+        let mut reverts = 0;
+        if let Some(saved) = saved {
+            validate(&saved, route.to_chain, operator, transmitter, message)?;
+            let next = if saved.broadcasts == 0 {
+                Next::Resend
+            } else {
+                reconcile(&plain, &saved, message).await?
+            };
+            match next {
+                Next::Out => {
+                    return Ok(Submission {
+                        hash: format!("{:?}", saved.hash),
+                        delivery: Delivery::Sent,
+                    });
+                }
+                Next::Resend => {
+                    return broadcast_attempt(plain, saved, &journal, send_gate).await;
+                }
+                Next::Replace { reverted } => {
+                    reverts = saved.reverts.saturating_add(reverted.into());
+                    if reverts >= MAX_REVERTS {
+                        return Err(format!(
+                            "the claim was mined and refused {MAX_REVERTS} times; Orbit signs no more"
+                        ));
+                    }
                 }
             }
-            Err(_) => {
-                return Err(
-                    "Claim journal cannot be read; no replacement send is authorized".into(),
-                );
+        }
+        // The first claim, or a new one with today's attestation where the saved one can't land.
+        let nonce = plain
+            .get_transaction_count(operator)
+            .pending()
+            .await
+            .map_err(|_| "Claim operator nonce unavailable")?;
+        let signing = ProviderBuilder::new()
+            .wallet(self.wallet.clone())
+            .connect_client(crate::chain::pacing::client(parsed));
+        let tx = TransactionRequest::default()
+            .with_from(operator)
+            .with_chain_id(route.to_chain)
+            .with_nonce(nonce)
+            .with_kind(TxKind::Call(transmitter))
+            .with_value(U256::ZERO)
+            .with_input(data);
+        let signed = signing.fill(tx).await.map_err(|e| {
+            if says_no_gas(&e.to_string()) {
+                super::claim_pass::NO_GAS_CLAIM.to_string()
+            } else {
+                "Claim could not be signed; nothing broadcast".to_string()
             }
+        })?;
+        let raw: Bytes = signed
+            .as_envelope()
+            .ok_or("Claim signature unavailable")?
+            .encoded_2718()
+            .into();
+        let attempt = Attempt {
+            chain_id: route.to_chain,
+            operator,
+            transmitter,
+            message_hash: keccak256(message),
+            nonce,
+            hash: keccak256(&raw),
+            raw,
+            broadcasts: 0,
+            reverts,
+            refused_unix: None,
+            refused_for_gas: false,
         };
         validate(&attempt, route.to_chain, operator, transmitter, message)?;
         broadcast_attempt(plain, attempt, &journal, send_gate).await
     }
 }
 
+/// The saved attempt, `None` when there is none. An unreadable one is an error: no replacement is
+/// signed over a claim that may be out.
+fn saved_attempt(journal: &std::path::Path) -> Result<Option<Attempt>, String> {
+    match std::fs::symlink_metadata(journal) {
+        Ok(_) => serde_json::from_slice(&crate::watchdog_config::read(journal)?)
+            .map(Some)
+            .map_err(|_| "Claim journal is unreadable; no replacement send is authorized".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("Claim journal cannot be read; no replacement send is authorized".into()),
+    }
+}
+
+/// Saves the signed bytes, then sends exactly those.
 async fn broadcast_attempt(
     plain: crate::chain::RootProvider,
     mut attempt: Attempt,
     journal: &std::path::Path,
     send_gate: crate::writes::send_gate::SendGuard,
 ) -> Result<Submission, String> {
-    if attempt.broadcasts > 0 {
-        if let Ok(Some(_)) = plain.get_transaction_receipt(attempt.hash).await {
-            return Ok(Submission {
-                hash: format!("{:?}", attempt.hash),
-                acknowledged: true,
-            });
-        }
-        // Exhaustion preserves the original hash for receipt/mint recovery.
-        // Never choose a new nonce, even after the inflight window expires.
-        if attempt.broadcasts >= 3 {
-            return Ok(Submission {
-                hash: format!("{:?}", attempt.hash),
-                acknowledged: false,
-            });
-        }
-    }
-    attempt.broadcasts += 1;
+    attempt.broadcasts = attempt.broadcasts.saturating_add(1);
+    attempt.refused_unix = None;
+    attempt.refused_for_gas = false;
     persist(journal, &attempt)?; // durable signed bytes BEFORE broadcast
+    let journal = journal.to_path_buf();
     // Cancellation of a poll caller cannot release an ongoing sender's gate.
     tokio::spawn(async move {
         let _guard = send_gate;
-        let acknowledged = plain
-            .send_raw_transaction(&attempt.raw)
-            .await
-            .is_ok_and(|p| *p.tx_hash() == attempt.hash);
+        let delivery = match plain.send_raw_transaction(&attempt.raw).await {
+            Ok(p) if *p.tx_hash() == attempt.hash => Delivery::Sent,
+            Ok(_) => Delivery::Unknown,
+            Err(e) => delivery_of(&e),
+        };
+        if let Delivery::Refused { no_gas } = delivery {
+            attempt.refused_unix = Some(chrono::Utc::now().timestamp());
+            attempt.refused_for_gas = no_gas;
+            // Only the spacing depends on this; the signed bytes are already saved.
+            let _ = persist(&journal, &attempt);
+        }
         Submission {
             hash: format!("{:?}", attempt.hash),
-            acknowledged,
+            delivery,
         }
     })
     .await
@@ -327,83 +495,251 @@ mod tests {
 
     use crate::bridges::cctp;
 
-    #[tokio::test]
-    async fn lost_claim_responses_reuse_durable_signed_bytes_with_a_bounded_retry_count() {
-        use axum::{Json, Router, routing::post};
-        use serde_json::{Value, json};
-        use std::sync::{Arc, Mutex};
-        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
-        let captured = seen.clone();
-        let app = Router::new().route("/", post(move |Json(request): Json<Value>| {
-            let captured = captured.clone();
-            async move {
-                if request["method"] == "eth_sendRawTransaction" {
-                    // Emulate acceptance with a lost acknowledgement. Every
-                    // retry must be identical, even after reopening the journal.
-                    captured.lock().unwrap().push(request["params"][0].as_str().unwrap().into());
-                    Json(json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32000,"message":"response lost after acceptance"}}))
-                } else {
-                    Json(json!({"jsonrpc":"2.0","id":request["id"],"result":null}))
-                }
-            }
-        }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let provider = ProviderBuilder::new()
-            .connect_http(
-                format!("http://{}", listener.local_addr().unwrap())
-                    .parse()
-                    .unwrap(),
-            )
-            .erased();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    /// One JSON-RPC endpoint whose answers a test sets per method; every raw send is recorded.
+    #[derive(Clone, Default)]
+    struct Node {
+        answers: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Value>>>,
+        sent: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    use serde_json::{Value, json};
+    impl Node {
+        /// `Err(message)` answers with a JSON-RPC error.
+        fn on(&self, method: &str, answer: std::result::Result<Value, &str>) {
+            let body = match answer {
+                Ok(v) => json!({"jsonrpc":"2.0","id":0,"result":v}),
+                Err(m) => json!({"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":m}}),
+            };
+            self.answers.lock().unwrap().insert(method.into(), body);
+        }
+        async fn serve(&self) -> crate::chain::RootProvider {
+            use axum::{Json, Router, routing::post};
+            let node = self.clone();
+            let app = Router::new().route(
+                "/",
+                post(move |Json(request): Json<Value>| {
+                    let node = node.clone();
+                    async move {
+                        let mut method = request["method"].as_str().unwrap().to_string();
+                        if method == "eth_getTransactionCount" {
+                            method = format!("{method}:{}", request["params"][1].as_str().unwrap());
+                        }
+                        if method == "eth_sendRawTransaction" {
+                            let raw = request["params"][0].as_str().unwrap();
+                            node.sent.lock().unwrap().push(raw.into());
+                        }
+                        let mut body = node
+                            .answers
+                            .lock()
+                            .unwrap()
+                            .get(&method)
+                            .cloned()
+                            .unwrap_or_else(|| panic!("unexpected {method}"));
+                        body["id"] = request["id"].clone();
+                        Json(body)
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            ProviderBuilder::new()
+                .connect_http(url.parse().unwrap())
+                .erased()
+        }
+        /// The claim (nonce 7) is unknown everywhere and its place is free.
+        fn nothing_known(&self) {
+            self.on("eth_getTransactionCount:latest", Ok(json!("0x7")));
+            self.on("eth_getTransactionCount:pending", Ok(json!("0x7")));
+            self.on("eth_getTransactionReceipt", Ok(Value::Null));
+            self.on("eth_getTransactionByHash", Ok(Value::Null));
+            self.on("eth_call", Ok(json!(format!("{:#066x}", 0))));
+        }
+    }
+    fn message() -> Bytes {
+        Bytes::from(vec![1; 248])
+    }
+    async fn signed_attempt() -> Attempt {
         let wallet = EthereumWallet::from(alloy::signers::local::PrivateKeySigner::random());
         let operator = wallet.default_signer().address();
-        let message = Bytes::from(vec![1; 248]);
         let transmitter = cctp::message_transmitter();
         let tx = TransactionRequest::default()
             .with_chain_id(8453)
             .with_from(operator)
             .with_to(transmitter)
-            .with_input(cctp::claim_calldata(&message, &Bytes::from(vec![2; 65])))
+            .with_input(cctp::claim_calldata(&message(), &Bytes::from(vec![2; 65])))
             .with_nonce(7)
             .with_gas_limit(100_000)
             .with_gas_price(1)
             .with_value(U256::ZERO);
-        let envelope = tx.build(&wallet).await.unwrap();
-        let raw: Bytes = envelope.encoded_2718().into();
-        let mut attempt = Attempt {
+        let raw: Bytes = tx.build(&wallet).await.unwrap().encoded_2718().into();
+        Attempt {
             chain_id: 8453,
             operator,
             transmitter,
-            message_hash: keccak256(&message),
+            message_hash: keccak256(message()),
             nonce: 7,
             hash: keccak256(&raw),
-            raw: raw.clone(),
+            raw,
             broadcasts: 0,
-        };
-        validate(&attempt, 8453, operator, transmitter, &message).unwrap();
-        assert!(validate(&attempt, 1, operator, transmitter, &message).is_err());
+            reverts: 0,
+            refused_unix: None,
+            refused_for_gas: false,
+        }
+    }
+    fn receipt(hash: B256, status: &str) -> Value {
+        json!({"transactionHash":hash,"transactionIndex":"0x0","blockHash":B256::repeat_byte(3),
+            "blockNumber":"0x10","from":Address::repeat_byte(1),"to":Address::repeat_byte(2),
+            "cumulativeGasUsed":"0x1","gasUsed":"0x1","effectiveGasPrice":"0x1","contractAddress":null,
+            "logs":[],"logsBloom":format!("0x{}","0".repeat(512)),"status":status,"type":"0x2"})
+    }
+
+    #[tokio::test]
+    async fn a_refused_claim_is_sent_again_with_the_same_bytes_for_as_long_as_it_takes() {
+        let node = Node::default();
+        node.nothing_known();
+        node.on(
+            "eth_sendRawTransaction",
+            Err("insufficient funds for gas * price + value"),
+        );
+        let provider = node.serve().await;
+        let attempt = signed_attempt().await;
+        let (raw, operator, transmitter) =
+            (attempt.raw.clone(), attempt.operator, attempt.transmitter);
+        validate(&attempt, 8453, operator, transmitter, &message()).unwrap();
+        assert!(validate(&attempt, 1, operator, transmitter, &message()).is_err());
         let dir = tempfile::tempdir().unwrap();
         let journal = dir.path().join("claims/one.json");
-        for index in 0..4 {
-            let guard = crate::writes::send_gate::SendGate::in_state_dir(dir.path())
-                .lock()
-                .await
-                .unwrap();
-            let result = broadcast_attempt(provider.clone(), attempt, &journal, guard)
-                .await
-                .unwrap();
-            assert!(!result.acknowledged);
-            assert_eq!(result.hash, format!("{:?}", keccak256(&raw)));
-            attempt =
-                serde_json::from_slice(&crate::watchdog_config::read(&journal).unwrap()).unwrap();
-            validate(&attempt, 8453, operator, transmitter, &message).unwrap();
-            assert_eq!(attempt.broadcasts, (index + 1).min(3));
+        let gate = crate::writes::send_gate::SendGate::in_state_dir(dir.path());
+        let mut attempt = attempt;
+        for round in 1..=5u8 {
+            let out = broadcast_attempt(
+                provider.clone(),
+                attempt,
+                &journal,
+                gate.lock().await.unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(out.delivery, Delivery::Refused { no_gas: true });
+            // Reopened from disk every time, as after a restart.
+            attempt = saved_attempt(&journal).unwrap().unwrap();
+            validate(&attempt, 8453, operator, transmitter, &message()).unwrap();
+            assert_eq!(attempt.broadcasts, round);
+            let at = attempt.refused_unix.unwrap();
+            assert!(refused_recently(&attempt, at) && refused_recently(&attempt, at + 119));
+            assert!(!refused_recently(&attempt, at + RESEND_AFTER_S));
+            assert_eq!(
+                reconcile(&provider, &attempt, &message()).await.unwrap(),
+                Next::Resend
+            );
         }
-        let requests = seen.lock().unwrap();
-        assert_eq!(requests.len(), 3);
-        assert!(requests.iter().all(|r| r == &format!("{raw}")));
-        server.abort();
+        // Gas arrives.
+        node.on("eth_sendRawTransaction", Ok(json!(attempt.hash)));
+        let out = broadcast_attempt(provider, attempt, &journal, gate.lock().await.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(out.delivery, Delivery::Sent);
+        let saved = saved_attempt(&journal).unwrap().unwrap();
+        assert!(saved.refused_unix.is_none() && !saved.refused_for_gas);
+        let sent = node.sent.lock().unwrap();
+        assert_eq!(sent.len(), 6);
+        assert!(sent.iter().all(|r| *r == format!("{raw}")));
+    }
+
+    #[tokio::test]
+    async fn a_saved_claim_is_replaced_only_when_it_can_never_land() {
+        let node = Node::default();
+        let provider = node.serve().await;
+        let attempt = signed_attempt().await;
+        let next = || reconcile(&provider, &attempt, &message());
+        let latest = "eth_getTransactionCount:latest";
+        let pending = "eth_getTransactionCount:pending";
+
+        // Mined and fine; waiting in the pool.
+        node.nothing_known();
+        node.on(
+            "eth_getTransactionReceipt",
+            Ok(receipt(attempt.hash, "0x1")),
+        );
+        assert_eq!(next().await.unwrap(), Next::Out);
+
+        // Mined and reverted: a new claim, unless someone else's claim already delivered.
+        node.on(
+            "eth_getTransactionReceipt",
+            Ok(receipt(attempt.hash, "0x0")),
+        );
+        assert_eq!(next().await.unwrap(), Next::Replace { reverted: true });
+        node.on("eth_call", Ok(json!(format!("{:#066x}", 1))));
+        assert_eq!(next().await.unwrap(), Next::Out);
+
+        // Its nonce was used by another mined transaction.
+        node.nothing_known();
+        node.on(latest, Ok(json!("0x8")));
+        assert_eq!(next().await.unwrap(), Next::Replace { reverted: false });
+
+        // Another transaction waits in its place: sending could push that one out.
+        node.nothing_known();
+        node.on(pending, Ok(json!("0x8")));
+        assert!(next().await.unwrap_err().contains("waits for it"));
+
+        // A failed read is never "not there".
+        for method in [
+            latest,
+            "eth_getTransactionReceipt",
+            "eth_getTransactionByHash",
+            pending,
+        ] {
+            node.nothing_known();
+            node.on(method, Err("internal error"));
+            assert!(
+                next().await.unwrap_err().contains("could not read"),
+                "{method}"
+            );
+        }
+        node.nothing_known();
+        node.on(latest, Ok(json!("0x8")));
+        node.on("eth_call", Err("internal error"));
+        assert!(next().await.unwrap_err().contains("could not read"));
+        assert!(node.sent.lock().unwrap().is_empty(), "reading never sends");
+    }
+
+    #[test]
+    fn the_nodes_answer_decides_whether_a_claim_is_out() {
+        let answer = |m: &str| {
+            delivery_of(&alloy::transports::TransportError::ErrorResp(
+                serde_json::from_value(json!({"code":-32000,"message":m})).unwrap(),
+            ))
+        };
+        assert_eq!(answer("already known"), Delivery::Sent);
+        assert_eq!(answer("nonce too low"), Delivery::Refused { no_gas: false });
+        assert_eq!(
+            answer("INSUFFICIENT FUNDS for gas"),
+            Delivery::Refused { no_gas: true }
+        );
+        assert_eq!(
+            delivery_of(&alloy::transports::TransportErrorKind::custom_str(
+                "timed out"
+            )),
+            Delivery::Unknown
+        );
+    }
+
+    /// A journal written before these fields existed, given up on after three tries, reads as one
+    /// that may be sent again.
+    #[tokio::test]
+    async fn a_journal_from_an_earlier_version_is_picked_up_again() {
+        let mut old = serde_json::to_value(signed_attempt().await).unwrap();
+        assert!(old.get("reverts").is_none() && old.get("refused_unix").is_none());
+        old["broadcasts"] = json!(3);
+        let read: Attempt = serde_json::from_value(old).unwrap();
+        assert!(!refused_recently(&read, chrono::Utc::now().timestamp()));
+        let node = Node::default();
+        node.nothing_known();
+        let provider = node.serve().await;
+        assert_eq!(
+            reconcile(&provider, &read, &message()).await.unwrap(),
+            Next::Resend
+        );
     }
 
     /// The claim targets exactly one address and one function, and both are the measured ones.

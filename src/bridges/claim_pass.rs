@@ -154,6 +154,8 @@ pub enum Hold {
     Network,
     /// The claim could not be sent or checked yet; it is tried again.
     Retrying,
+    /// The agent's wallet has no gas on the receiving network; the claim is sent once it does.
+    NeedsGas,
     /// The transfer's details could not be confirmed; it keeps checking.
     NeedsCheck,
 }
@@ -185,11 +187,17 @@ fn state(
     }
 }
 
+/// The claim's refusal when the agent's wallet can't pay for it.
+pub const NO_GAS_CLAIM: &str = "no gas for the claim on the receiving network";
+
 /// What holds a claim, read from the row's last recorded reason.
 fn hold_from(reason: Option<&str>) -> Option<Hold> {
     let r = reason?;
     if r.contains(NETWORK_HELD_CLAIM) {
         return Some(Hold::Network);
+    }
+    if r.contains(NO_GAS_CLAIM) {
+        return Some(Hold::NeedsGas);
     }
     let any = |needles: &[&str]| needles.iter().any(|n| r.contains(n));
     if any(&[
@@ -286,6 +294,9 @@ pub fn plain_state(
             }
             Some(Hold::Retrying) => {
                 "Orbit could not send the claim yet. It tries again on each check. The money is safe."
+            }
+            Some(Hold::NeedsGas) => {
+                "Your agent's wallet has no gas on the receiving network, so the claim was not sent. Orbit sends it once there is gas. The money is safe."
             }
             Some(Hold::NeedsCheck) => {
                 "Orbit could not confirm this transfer's details yet and keeps checking. If this lasts, ask your assistant to send support what happened. The money is safe."
@@ -593,6 +604,10 @@ pub(crate) mod tests {
                 .unwrap()
                 .contains("next check")
         );
+        let no_gas = format!("CCTP claim submission failed ({NO_GAS_CLAIM})");
+        let s = plain_state(&p, Some(&no_gas), now);
+        assert_eq!(s.hold, Some(Hold::NeedsGas));
+        assert!(s.code == "ready_to_claim" && s.why.unwrap().contains("was not sent"));
         p.claim_tx = Some("0x1".into());
         p.claim_submitted_unix = Some(now - 10);
         let sent = plain_state(&p, None, now);
