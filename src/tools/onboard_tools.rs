@@ -6622,6 +6622,16 @@ impl Service {
                 ));
             }
             let state = settings.state_dir();
+            // One that would end at logout is moved to this session first; the gate then finds the
+            // moved one, or none and starts it.
+            #[cfg(unix)]
+            {
+                let state = state.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::watchdog_autostart::take_over_from_login_start(&state)
+                })
+                .await;
+            }
             // The start gate: everything that decides whether a new watchdog may start runs in
             // `watchdog_start_gate`, which the tests drive.
             let (_startup, runtime) = match watchdog_start_gate(
