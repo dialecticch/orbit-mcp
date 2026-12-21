@@ -1,0 +1,86 @@
+{
+ "mode": "unifiedAccount",
+ "spot": {
+  "balances": [
+   {
+    "coin": "USDC",
+    "token": 0,
+    "total": "53807.41355959",
+    "hold": "23218.610548",
+    "entryNtl": "0.0"
+   }
+  ],
+  "tokenToAvailableAfterMaintenance": [
+   [
+    0,
+    "42198.10828559"
+   ]
+  ]
+ },
+ "perps": {
+  "marginSummary": {
+   "accountValue": "23181.315197",
+   "totalNtlPos": "232186.10548",
+   "totalRawUsd": "255367.420677",
+   "totalMarginUsed": "23218.610548"
+  },
+  "crossMarginSummary": {
+   "accountValue": "23181.315197",
+   "totalNtlPos": "232186.10548",
+   "totalRawUsd": "255367.420677",
+   "totalMarginUsed": "23218.610548"
+  },
+  "crossMaintenanceMarginUsed": "11609.305274",
+  "withdrawable": "0.0",
+  "assetPositions": [
+   {
+    "type": "oneWay",
+    "position": {
+     "coin": "HYPE",
+     "szi": "-895.86",
+     "leverage": {
+      "type": "cross",
+      "value": 10
+     },
+     "entryPx": "65.053",
+     "positionValue": "57624.40278",
+     "unrealizedPnl": "654.02469",
+     "returnOnEquity": "0.1122241485",
+     "liquidationPx": "109.1834408693",
+     "marginUsed": "5762.440278",
+     "maxLeverage": 10,
+     "cumFunding": {
+      "allTime": "-1.249698",
+      "sinceOpen": "-1.249698",
+      "sinceChange": "0.0"
+     }
+    }
+   },
+   {
+    "type": "oneWay",
+    "position": {
+     "coin": "ZEC",
+     "szi": "-283.43",
+     "leverage": {
+      "type": "cross",
+      "value": 10
+     },
+     "entryPx": "632.8281",
+     "positionValue": "174561.7027",
+     "unrealizedPnl": "4800.790931",
+     "returnOnEquity": "0.2676585742",
+     "liquidationPx": "757.6840040121",
+     "marginUsed": "17456.17027",
+     "maxLeverage": 10,
+     "cumFunding": {
+      "allTime": "-26.343548",
+      "sinceOpen": "-26.343548",
+      "sinceChange": "0.0"
+     }
+    }
+   }
+  ],
+  "time": 1797885544255
+ },
+ "exchange_account_value": "53807.413559"
+}

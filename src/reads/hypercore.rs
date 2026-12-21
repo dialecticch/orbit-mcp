@@ -4,8 +4,8 @@
 //! Sources: Hyperliquid Docs, Info endpoint and Interacting with HyperCore.
 use super::hypercore_account::{
     AccountIdentity, AccountKind, AccountMode, CoreSnapshot, Freshness, Observation, PerpAccount,
-    Provenance, SpotBalance, Surface, TriggerKind, VenueAccount, apply_venue_overlap,
-    parse_account, parse_perps,
+    Provenance, SpotBalance, Surface, TriggerKind, VenueAccount, apply_overlap,
+    apply_venue_overlap, parse_account, parse_perps, spot_holds_everything,
 };
 use alloy::primitives::Address;
 use serde::Serialize;
@@ -351,6 +351,43 @@ pub fn core_sleeves(scopes: &[ManagedCore], now_ms: u64) -> CoreSleeves {
                     note("Hyperliquid is busy right now; spot balances are missing.".into());
                 }
             }
+            // An answer that came back with a balance Orbit can't read has dropped that balance.
+            if account.spot.source == "fresh"
+                && account.spot.issues.iter().any(|i| {
+                    matches!(
+                        *i,
+                        "spot_balances_unavailable"
+                            | "invalid_spot_balance"
+                            | "duplicate_spot_identity"
+                    )
+                })
+            {
+                partial = true;
+                left_out = true;
+                note(
+                    "Some Hyperliquid spot balances couldn't be read, so the total leaves them out."
+                        .into(),
+                );
+            }
+            if account
+                .spot
+                .rows
+                .iter()
+                .any(|r| !r.counts_toward_nav && !is_zero_units(&r.total_units))
+            {
+                partial = true;
+                left_out = true;
+                note(
+                    if account.mode == AccountMode::Unknown {
+                        "Orbit couldn't read your Hyperliquid account mode, so the total leaves \
+                         out your spot USDC there rather than count it twice."
+                    } else {
+                        "Your Hyperliquid account mode may already count your spot USDC in perp \
+                         equity, so the total leaves it out rather than count it twice."
+                    }
+                    .into(),
+                );
+            }
             for row in account.spot.rows.iter().filter(|r| r.counts_toward_nav) {
                 match (usd, row.value_usd.as_deref().and_then(counted_usd)) {
                     (true, Some(v)) => spot = Signed::sum([spot, v]),
@@ -436,8 +473,9 @@ pub fn core_sleeves(scopes: &[ManagedCore], now_ms: u64) -> CoreSleeves {
                     }
                 }
                 if !perp.counts_toward_nav {
-                    // Shown, never added: the account mode may already hold it in the main account.
-                    if holds_anything(perp) {
+                    // Shown, never added. In the unified modes the spot balance above holds it, so
+                    // nothing is missing; in the others the mode can't say.
+                    if holds_anything(perp) && !spot_holds_everything(&account.mode) {
                         partial = true;
                         left_out = true;
                         note(format!(
@@ -489,6 +527,11 @@ pub(super) fn holds_anything(p: &PerpAccount) -> bool {
         })
 }
 
+/// A readable zero amount; an unreadable one is not zero.
+fn is_zero_units(units: &str) -> bool {
+    super::hypercore_prices::parts(units).is_some_and(|(v, _)| v.is_zero())
+}
+
 /// A venue in plain words: "the xyz venue", or "venue 1" when the exchange's name for it could not
 /// be read.
 pub(crate) fn venue_label(venue: &VenueAccount) -> String {
@@ -503,8 +546,9 @@ pub(crate) fn venue_label(venue: &VenueAccount) -> String {
 /// digits (an older cached read) is rounded down rather than dropped, so whether
 /// a row counts never depends on the last digit of a price.
 pub(crate) fn counted_usd(value: &str) -> Option<crate::portfolio::Signed> {
-    let value =
-        super::hypercore_prices::truncate_scale(value.trim(), super::hypercore_evm::USD_DECIMALS)?;
+    let value = super::hypercore_prices::signed(value.trim(), |v| {
+        super::hypercore_prices::truncate_scale(v, super::hypercore_evm::USD_DECIMALS)
+    })?;
     crate::portfolio::Signed::parse_humanized(&value, 18).ok()
 }
 
@@ -517,6 +561,17 @@ pub fn counted_core_usd(scopes: &[ManagedCore]) -> (Option<crate::portfolio::Sig
         Some(crate::portfolio::Signed::sum([sleeves.spot, sleeves.perps])),
         sleeves.partial,
     )
+}
+
+/// Whether any of these accounts keeps all its money in spot, so releases that added the perp side
+/// counted it wrongly. `None` when a mode isn't known.
+pub fn spot_is_all(scopes: &[ManagedCore]) -> Option<bool> {
+    let modes = || scopes.iter().flat_map(|s| &s.accounts).map(|a| &a.mode);
+    if modes().any(spot_holds_everything) {
+        return Some(true);
+    }
+    let known = |m: &AccountMode| matches!(m, AccountMode::Disabled | AccountMode::Default);
+    (modes().next().is_some() && modes().all(known)).then_some(false)
 }
 
 /// The Core entries `list_known_positions` carries beside the indexer's EVM rows:
@@ -1592,7 +1647,6 @@ pub(super) fn reconcile(
             stale(&mut provenance);
             account.mode_provenance = provenance;
             account.mode_issues = vec!["account_mode_from_last_good_read"];
-            super::hypercore_account::apply_overlap(&account.mode, &mut account.spot.rows);
         }
         if unavailable(&account.spot.issues, &account.spot.provenance)
             && let Some(cached) = &entry.spot
@@ -1602,7 +1656,6 @@ pub(super) fn reconcile(
             spot.source = "cached";
             spot.complete = false;
             spot.issues = vec!["spot_from_last_good_read"];
-            super::hypercore_account::apply_overlap(&account.mode, &mut spot.rows);
             account.spot = spot;
             if account.quote_usd.is_none() {
                 account.quote_usd = entry.quote_usd.clone();
@@ -1651,7 +1704,12 @@ pub(super) fn reconcile(
                 venue.perps = perps;
             }
         }
-        // The mode may have come from the cache above; a cached venue takes today's rule.
+        // The mode may have come from the cache above; every cached surface takes today's rule.
+        apply_overlap(
+            &account.mode,
+            &mut account.spot.rows,
+            &mut account.native_perps,
+        );
         apply_venue_overlap(&account.mode, &mut account.venues);
         if account.mode_provenance.is_some() && account.mode_issues.is_empty() {
             entry.mode = Some((
@@ -3673,3 +3731,6 @@ mod acceptance_extra_agents {
         server.abort();
     }
 }
+#[cfg(test)]
+#[path = "hypercore_unified_tests.rs"]
+mod hypercore_unified_tests;

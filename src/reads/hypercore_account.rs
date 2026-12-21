@@ -95,8 +95,8 @@ pub struct SpotBalance {
     pub total_units: String,
     /// Held units are a subset of total, not another asset balance to add.
     pub held_units: String,
-    /// False when this balance may already sit inside perp equity (unified account modes); shown,
-    /// never added twice.
+    /// False when this balance may already sit inside perp equity (see `apply_overlap`); shown, never
+    /// added twice.
     pub counts_toward_nav: bool,
     pub overlap_reason: Option<&'static str>,
 }
@@ -165,7 +165,7 @@ pub struct Surface<T> {
 pub struct PerpAccount {
     pub positions: Surface<PerpPosition>,
     /// Native-perp account equity, not the sum of position notionals. In unified
-    /// modes it may overlap spot collateral: callers must not blindly aggregate.
+    /// modes it is part of the spot balance: add it only when `counts_toward_nav`.
     pub reported_equity_usd: Option<String>,
     pub withdrawable_usd: Option<String>,
     pub margin_used_usd: Option<String>,
@@ -460,36 +460,51 @@ fn empty<T>() -> Surface<T> {
     }
 }
 
-/// In unified modes the perp equity may already include the spot USDC collateral, so that row is
-/// shown and not added; an unknown mode is treated the same way. Re-run when a cached account mode
-/// replaces an unreadable one.
-pub(super) fn apply_overlap(mode: &AccountMode, rows: &mut [SpotBalance]) {
-    let overlap = match mode {
-        AccountMode::UnifiedAccount
-        | AccountMode::PortfolioMargin
-        | AccountMode::DexAbstraction => Some("Counted in perp equity (unified account)"),
-        AccountMode::Unknown => Some("Account mode unknown; USDC may be perp collateral"),
-        AccountMode::Default | AccountMode::Disabled => None,
-    };
-    for row in rows.iter_mut().filter(|row| row.token == 0) {
-        row.counts_toward_nav = overlap.is_none();
-        row.overlap_reason = overlap;
-    }
+/// The modes where Hyperliquid keeps one balance per asset: "unified account and portfolio margin
+/// show all balances and holds in the spot clearinghouse state. Individual perp dex user states are
+/// not meaningful" (Hyperliquid docs, account abstraction modes). The spot total already holds the
+/// margin and the open profit or loss, so it is the money and a perp account value is a part of it.
+pub(super) fn spot_holds_everything(mode: &AccountMode) -> bool {
+    matches!(
+        mode,
+        AccountMode::UnifiedAccount | AccountMode::PortfolioMargin
+    )
 }
 
-/// A venue's account value is added to the total only in the modes where each venue's margin is
-/// plainly its own (`default`, `disabled`: USDC reaches a venue only by an explicit move). In the
-/// unified modes the main account may already hold it, and an unknown mode cannot say: there the
-/// venue is shown and not added, and a venue holding anything makes the total partial (never a
-/// guess either way). Re-run when a cached account mode replaces an unreadable one.
+/// Which side counts the USDC, so it is counted exactly once: the spot balance in the modes above,
+/// both in the separate modes, and the perp side only where the mode is unknown or the discontinued
+/// DEX abstraction. There a spot USDC balance is shown, not added, and makes the total partial (see
+/// `core_sleeves`). Re-run when a cached account mode replaces an unreadable one.
+pub(super) fn apply_overlap(
+    mode: &AccountMode,
+    rows: &mut [SpotBalance],
+    native: &mut PerpAccount,
+) {
+    let usdc = match mode {
+        AccountMode::DexAbstraction => Some("May already be counted in perp equity"),
+        AccountMode::Unknown => Some("Account mode unknown; USDC may be perp collateral"),
+        _ => None,
+    };
+    for row in rows.iter_mut().filter(|row| row.token == 0) {
+        row.counts_toward_nav = usdc.is_none();
+        row.overlap_reason = usdc;
+    }
+    let in_spot = spot_holds_everything(mode).then_some(IN_SPOT);
+    native.counts_toward_nav = in_spot.is_none();
+    native.overlap_reason = in_spot;
+}
+
+const IN_SPOT: &str = "Included in your Hyperliquid spot balance (unified account)";
+
+/// The same rule for the declared venues: a venue's account value is added only in the modes where
+/// each venue's margin is plainly its own (`default`, `disabled`).
 pub(super) fn apply_venue_overlap(mode: &AccountMode, venues: &mut [VenueAccount]) {
     let overlap = match mode {
-        AccountMode::UnifiedAccount
-        | AccountMode::PortfolioMargin
-        | AccountMode::DexAbstraction => {
+        AccountMode::DexAbstraction => {
             Some("The account mode may already count this venue in the main account")
         }
         AccountMode::Unknown => Some("Account mode unknown; this venue may already be counted"),
+        AccountMode::UnifiedAccount | AccountMode::PortfolioMargin => Some(IN_SPOT),
         AccountMode::Default | AccountMode::Disabled => None,
     };
     for venue in venues {
@@ -713,8 +728,10 @@ pub fn parse_account(
                 let parsed = (
                     row["token"].as_u64(),
                     label(&row["coin"]),
-                    decimal(&row["total"], false),
-                    decimal(&row["hold"], false),
+                    // Portfolio margin reports borrowed USDC as a negative total, and a negative
+                    // hold; refusing either would drop the balance.
+                    decimal(&row["total"], true),
+                    decimal(&row["hold"], true),
                 );
                 if let (Some(token), Some(coin), Some(total_units), Some(held_units)) = parsed {
                     if !seen.insert(token) {
@@ -754,8 +771,8 @@ pub fn parse_account(
         spot.complete = spot.issues.is_empty();
     }
 
-    let perps = parse_perps(&account, perp_observation, now_ms, max_age_ms);
-    apply_overlap(&mode, &mut spot.rows);
+    let mut perps = parse_perps(&account, perp_observation, now_ms, max_age_ms);
+    apply_overlap(&mode, &mut spot.rows, &mut perps);
     CoreSnapshot {
         spot_subtotal_usd: None,
         quote_usd: None,

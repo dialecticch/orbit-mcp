@@ -324,10 +324,14 @@ pub fn summary(sleeves: &Sleeves, core: &[ManagedCore]) -> Vec<String> {
     let mut positions = vec![];
     let mut notional = Signed::ZERO;
     let mut margin_only = false;
+    // A unified account: the perp margin is part of the spot figure.
+    let mut margin_in_spot = false;
     for scope in core {
         for account in &scope.accounts {
-            if account.native_perps.reported_equity_usd.is_some() {
-                margin_only = true;
+            if account.native_perps.counts_toward_nav {
+                margin_only |= account.native_perps.reported_equity_usd.is_some();
+            } else {
+                margin_in_spot = true;
             }
             // The default dex, then each declared HIP-3 venue (its coins carry the venue's
             // prefix, e.g. `xyz:NVDA`).
@@ -390,6 +394,12 @@ pub fn summary(sleeves: &Sleeves, core: &[ManagedCore]) -> Vec<String> {
             usd_text(&notional)
         )
     };
+    if margin_in_spot && !positions.is_empty() {
+        first.push_str(
+            " Your Hyperliquid account is unified, so the margin behind its perp positions is \
+             counted in spot.",
+        );
+    }
     if !sleeves.bridges.is_zero() {
         first.push_str(&format!(
             " {} is in transit between chains.",

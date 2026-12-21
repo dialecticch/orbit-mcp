@@ -1,0 +1,202 @@
+{
+ "mode": "portfolioMargin",
+ "spot": {
+  "portfolioMarginEnabled": true,
+  "balances": [
+   {
+    "coin": "USDC",
+    "token": 0,
+    "total": "-219.5093116",
+    "hold": "-160535.28149859",
+    "entryNtl": "0.0",
+    "spotHold": "-219.5093116",
+    "ltv": "0.0",
+    "borrowed": "207753.38929535"
+   },
+   {
+    "coin": "HYPE",
+    "token": 150,
+    "total": "8815.106202",
+    "hold": "4976.2050296",
+    "entryNtl": "0.0",
+    "ltv": "0.65",
+    "supplied": "8815.106202"
+   }
+  ],
+  "portfolioMarginRatio": "0.3577931251",
+  "tokenToPortfolioBorrowRatio": [
+   [
+    0,
+    "0.0041550678"
+   ],
+   [
+    360,
+    "0.0"
+   ]
+  ],
+  "tokenToPortfolioSupplyRatio": [
+   [
+    150,
+    "0.0088151062"
+   ]
+  ],
+  "tokenToAvailableAfterMaintenance": [
+   [
+    0,
+    "365352.86050799"
+   ],
+   [
+    150,
+    "6892.90988516"
+   ],
+   [
+    197,
+    "0.0"
+   ],
+   [
+    268,
+    "365638.05819338"
+   ],
+   [
+    360,
+    "0.0"
+   ]
+  ]
+ },
+ "perps": {
+  "marginSummary": {
+   "accountValue": "207533.88",
+   "totalNtlPos": "1949682.7749999999",
+   "totalRawUsd": "-1053683.345",
+   "totalMarginUsed": "203329.7625"
+  },
+  "crossMarginSummary": {
+   "accountValue": "207533.88",
+   "totalNtlPos": "1949682.7749999999",
+   "totalRawUsd": "-1053683.345",
+   "totalMarginUsed": "203329.7625"
+  },
+  "crossMaintenanceMarginUsed": "101664.88125",
+  "withdrawable": "0.0",
+  "assetPositions": [
+   {
+    "type": "oneWay",
+    "position": {
+     "coin": "SOL",
+     "szi": "-1500.0",
+     "leverage": {
+      "type": "cross",
+      "value": 20
+     },
+     "entryPx": "57.6585",
+     "positionValue": "85225.5",
+     "unrealizedPnl": "1262.385471",
+     "returnOnEquity": "0.2919219181",
+     "liquidationPx": "294.4448767011",
+     "marginUsed": "4261.275",
+     "maxLeverage": 20,
+     "cumFunding": {
+      "allTime": "-5.882805",
+      "sinceOpen": "-5.882805",
+      "sinceChange": "0.0"
+     }
+    }
+   },
+   {
+    "type": "oneWay",
+    "position": {
+     "coin": "INJ",
+     "szi": "-10000.0",
+     "leverage": {
+      "type": "cross",
+      "value": 5
+     },
+     "entryPx": "4.86985",
+     "positionValue": "48110.0",
+     "unrealizedPnl": "588.527722",
+     "returnOnEquity": "0.0604256175",
+     "liquidationPx": "38.0248964025",
+     "marginUsed": "9622.0",
+     "maxLeverage": 5,
+     "cumFunding": {
+      "allTime": "22.010074",
+      "sinceOpen": "22.010074",
+      "sinceChange": "0.0"
+     }
+    }
+   },
+   {
+    "type": "oneWay",
+    "position": {
+     "coin": "LINK",
+     "szi": "-17500.0",
+     "leverage": {
+      "type": "cross",
+      "value": 10
+     },
+     "entryPx": "7.6593",
+     "positionValue": "132779.675",
+     "unrealizedPnl": "1258.11261",
+     "returnOnEquity": "0.0938625318",
+     "liquidationPx": "27.4705588668",
+     "marginUsed": "13277.9675",
+     "maxLeverage": 10,
+     "cumFunding": {
+      "allTime": "-3.828256",
+      "sinceOpen": "-3.828256",
+      "sinceChange": "0.0"
+     }
+    }
+   },
+   {
+    "type": "oneWay",
+    "position": {
+     "coin": "ALGO",
+     "szi": "-800000.0",
+     "leverage": {
+      "type": "cross",
+      "value": 5
+     },
+     "entryPx": "0.099844",
+     "positionValue": "78117.6",
+     "unrealizedPnl": "1758.122408",
+     "returnOnEquity": "0.1100536155",
+     "liquidationPx": "0.512820705",
+     "marginUsed": "15623.52",
+     "maxLeverage": 5,
+     "cumFunding": {
+      "allTime": "18.991001",
+      "sinceOpen": "18.991001",
+      "sinceChange": "0.0"
+     }
+    }
+   },
+   {
+    "type": "oneWay",
+    "position": {
+     "coin": "HYPE",
+     "szi": "25000.0",
+     "leverage": {
+      "type": "cross",
+      "value": 10
+     },
+     "entryPx": "66.8697",
+     "positionValue": "1605450.0",
+     "unrealizedPnl": "-66293.245338",
+     "returnOnEquity": "-0.3965515968",
+     "liquidationPx": "48.8347216662",
+     "marginUsed": "160545.0",
+     "maxLeverage": 10,
+     "cumFunding": {
+      "allTime": "2875.177359",
+      "sinceOpen": "2875.177359",
+      "sinceChange": "288.775526"
+     }
+    }
+   }
+  ],
+  "time": 1797885615363
+ },
+ "exchange_account_value": "566195.139513",
+ "hype_mid": "64.2795"
+}

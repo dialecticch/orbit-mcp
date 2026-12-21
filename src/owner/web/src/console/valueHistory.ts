@@ -22,21 +22,28 @@ export type RangeId=typeof RANGES[number]['id'];
 export interface ValuePoint {at:number;value:number;partial:boolean}
 export interface ValueHistory {points:ValuePoint[];
  /** Change since about this time yesterday, in 18-decimal units; null hides it. Deposits and withdrawals are in it. */
- since:bigint|null}
+ since:bigint|null;
+ /** Orbit's sentence for a change it leaves out, to show in its place. */ sinceNote?:string|null}
 
-/** Orbit's total history (1.4). */
-export interface AllHistory {scope?:string;points?:{at:number;total:string|null;partial?:boolean}[];since_yesterday?:{change:string;from_at:number;partial?:boolean}|null}
+/** Orbit's value history (`get_history`): for `safe: "*"` it says `scope: "all"`, for one wallet it doesn't. `points` is
+ *  how many readings there are; the readings themselves are in `series`. `fixtures/valueHistory.json` has both answers. */
+export interface TotalHistory {scope?:string;currency?:string;points?:number;
+ /** `old_count`: this reading's Hyperliquid money was counted the earlier, wrong way, so it can't stand next to the others. */
+ series?:{at?:number;total?:string|null;partial?:boolean;old_count?:boolean}[];
+ since_yesterday?:{change:string|null;from_at:number;partial?:boolean;note?:string|null}|null}
 
 const dollars=(v:bigint)=>Number(v/10n**12n)/1e6;
 
 /** Orbit's total history as points; null when the answer isn't one. Partial points stay (the chart marks nothing
- *  else), but a "since yesterday" that is partial is hidden. */
-export function fromAll(answer:AllHistory|null|undefined):ValueHistory|null {
- if(!answer||answer.scope!=='all'||!Array.isArray(answer.points))return null;
- const points=answer.points.map(p=>({at:p.at,v:decimal(p.total),partial:p.partial===true}))
+ *  else), but a "since yesterday" that is partial is hidden. Points counted the old way are left out: next to the
+ *  corrected ones, and to the total shown now, they would read as a gain or a loss. */
+export function fromTotal(answer:TotalHistory|null|undefined):ValueHistory|null {
+ // One wallet's answer counts Hyperliquid too, but only since Orbit sends this change with it; and only in dollars.
+ if(!answer||!Array.isArray(answer.series)||(answer.scope!=='all'&&(answer.since_yesterday===undefined||!/^USD/.test(answer.currency??''))))return null;
+ const points=answer.series.filter(p=>p.old_count!==true).map(p=>({at:p.at??NaN,v:decimal(p.total),partial:p.partial===true}))
   .filter(p=>Number.isFinite(p.at)&&p.v!==null).map(p=>({at:p.at,value:dollars(p.v!),partial:p.partial})).sort((a,b)=>a.at-b.at);
  const s=answer.since_yesterday,change=s&&!s.partial?decimal(s.change)??null:null;
- return {points,since:change};
+ return {points,since:change,sinceNote:change===null?s?.note??null:null};
 }
 
 /** Each wallet's history summed at the times every wallet has a reading. */
@@ -76,7 +83,7 @@ export function useValueHistory(scopes:readonly SafeScope[],range:RangeId,opts:{
   const r=RANGES.find(x=>x.id===range)!,now=Date.now()/1000,from=fromArg(r,now);
   // Every wallet is `safe: '*'`, as get_portfolio asks (`scope` is an identity key Orbit no longer takes).
   const safe=scopes.length===1?scopes[0].safe:'*';
-  Promise.resolve().then(()=>consoleCall<AllHistory>('get_history',{safe,from,resolution:r.resolution})).then(fromAll,()=>null)
+  Promise.resolve().then(()=>consoleCall<TotalHistory>('get_history',{safe,from,resolution:r.resolution})).then(fromTotal,()=>null)
    .then(async all=>{
     if(all)return all;
     if(opts.hyperliquid||!scopes.length)return null;

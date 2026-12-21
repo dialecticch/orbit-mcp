@@ -87,6 +87,11 @@ export function coreAccountModels(scope:ManagedCore,now=Date.now()):CoreAccountM
   const cached=account.spot.source==='cached'||account.native_perps.positions.source==='cached'||account.native_perps.positions_source==='cached';
   for(const issue of [...scope.issues,...account.mode_issues,...account.spot.issues,...account.native_perps.positions.issues]){const sentence=`${source}: ${issueSentence(issue)}`;if(!warnings.includes(sentence))warnings.push(sentence);}
   if(scope.issues.includes('source_unavailable')||account.spot.issues.includes('spot_balances_unavailable'))reason=`${source}: Core balances are unavailable.`;
+  const note=(text:string)=>{const sentence=`${source}: ${text}`;if(!warnings.includes(sentence))warnings.push(sentence);};
+  // Unified account and portfolio margin: the spot balance is the whole account, so perp and venue values are a part of
+  // it and leaving them out of the sum leaves nothing out (same rule as the server's `spot_holds_everything`).
+  const spotHoldsAll=account.mode==='unified_account'||account.mode==='portfolio_margin';
+  if(account.spot.issues.some(i=>i==='spot_balances_unavailable'||i==='invalid_spot_balance'||i==='duplicate_spot_identity')){partialInputs=true;note('Some Hyperliquid spot balances couldn’t be read, so the total leaves them out.');}
   for(const row of account.spot.rows){
    const units=decimal(row.total_units);
    if(units===null||units===0n)continue;
@@ -96,9 +101,10 @@ export function coreAccountModels(scope:ManagedCore,now=Date.now()):CoreAccountM
    const countsRow=row.counts_toward_nav!==false;
    const stale=spotStale&&value!==null;
    const detail=`Spot · ${CORE_VENUE}${stale?` · Stale · Last observed ${spotAge??'time unknown'}`:''}${estimate!==null?' · Estimate':''}${!countsRow?` · ${row.overlap_reason??'Counted in perp equity'}`:''}${!hasUsd&&row.valuation?' · Core mark in quote units, not USD':''}`;
-   rows.push({id:`${prefix}:spot:${row.token}`,name:row.coin,detail,quantity:`${humanQuantity(row.total_units)??row.total_units} ${row.coin}`,value:value??estimate,category:'spot',debt:false,holdingId:`${prefix}:spot:${row.token}`,holdingLabel:`${row.coin} · ${CORE_VENUE}`,chain:'hyperevm',currency:'USD',venue:'core',kind:'value',counted:countsRow,countedNote:countsRow?undefined:(row.overlap_reason??'Counted in perp equity'),indicative:stale||estimate!==null,displayEligible:hasUsd});
-   if(value!==null&&countsRow){counted+=value;countedAssets+=value>0n?value:0n;spot+=value;holdings.push({id:`${prefix}:spot:${row.token}`,name:`${row.coin} · ${CORE_VENUE}`,value,category:'spot'});}
+   rows.push({id:`${prefix}:spot:${row.token}`,name:row.coin,detail,quantity:`${humanQuantity(row.total_units)??row.total_units} ${row.coin}`,value:value??estimate,category:'spot',debt:value!==null&&value<0n,holdingId:`${prefix}:spot:${row.token}`,holdingLabel:`${row.coin} · ${CORE_VENUE}`,chain:'hyperevm',currency:'USD',venue:'core',kind:'value',counted:countsRow,countedNote:countsRow?undefined:(row.overlap_reason??'Counted in perp equity'),indicative:stale||estimate!==null,displayEligible:hasUsd});
+   if(value!==null&&countsRow){counted+=value;if(value>0n)countedAssets+=value;else countedDebt+=-value;spot+=value;holdings.push({id:`${prefix}:spot:${row.token}`,name:`${row.coin} · ${CORE_VENUE}`,value,category:'spot'});}
    else if(countsRow)partialInputs=true;
+   else{partialInputs=true;note(account.mode==='unknown'?'Orbit couldn’t read your Hyperliquid account mode, so the total leaves out your spot USDC there rather than count it twice.':'Your Hyperliquid account mode may already count your spot USDC in perp equity, so the total leaves it out rather than count it twice.');}
   }
   const perps=account.native_perps;
   const check=perps.equity_check?.status;
@@ -117,7 +123,7 @@ export function coreAccountModels(scope:ManagedCore,now=Date.now()):CoreAccountM
     :disagree?`Equity reads disagree · ${CORE_VENUE}`:`${bits.join(' · ')}${perpsStale?` · Stale · Last observed ${perpsAge??'time unknown'}`:''}${!countsEquity?` · ${perps.overlap_reason??'Not counted'}`:''}`;
    rows.push({id:`${prefix}:equity`,name:'Perp account',detail,quantity:null,value:equity,category:'perps',debt:equity!==null&&equity<0n,holdingId:group,holdingLabel:label,chain:'hyperevm',currency:'USD',venue:'core',kind:'value',counted:countsEquity,countedNote:countsEquity?undefined:(perps.overlap_reason??'Not counted'),indicative:perpsStale&&equity!==null,displayEligible:true});
    if(equity!==null&&countsEquity){counted+=equity;if(equity>0n)countedAssets+=equity;else countedDebt+=-equity;perpsEquity+=equity;holdings.push({id:group,name:label,value:equity,category:'perps'});}
-   if(equity===null&&perps.reported_equity_usd!==null&&!disagree)reason??=`${source}: perp equity is unreadable.`;
+   if(equity===null&&countsEquity&&perps.reported_equity_usd!==null&&!disagree)reason??=`${source}: perp equity is unreadable.`;
    if(equity===null&&countsEquity)partialInputs=true;
    if(disagree)warnings.push(`${source}: equity reads disagree (Info ${perps.reported_equity_usd??'unavailable'} vs precompile ${perps.equity_check?.precompile_usd??'unavailable'}).`);
    for(const position of perps.positions.rows){
@@ -132,7 +138,6 @@ export function coreAccountModels(scope:ManagedCore,now=Date.now()):CoreAccountM
   // Each declared HIP-3 venue: its own account row and positions, counted exactly as the server counts it
   // (`counts_toward_nav`), and the same plain sentence whenever it makes the total partial.
   let venueCached=false,venueCachedAt:number|null|undefined=null;
-  const note=(text:string)=>{const sentence=`${source}: ${text}`;if(!warnings.includes(sentence))warnings.push(sentence);};
   for(const venue of account.venues??[]){
    const words=venueWords(venue),title=venue.venue?`${venue.venue} venue`:`Venue ${venue.dex}`;
    const vgroup=`${prefix}:venue:${venue.dex}`,vlabel=`${CORE_VENUE} ${title} · ${scope.safe}`;
@@ -145,7 +150,7 @@ export function coreAccountModels(scope:ManagedCore,now=Date.now()):CoreAccountM
    if(src==='cached'){venueCached=true;venueCachedAt??=observed;partialInputs=true;note(`Hyperliquid was busy; figures for ${words} are from ${agoText(observed,now)}.`);}
    else if(src==='fresh'&&vStale){partialInputs=true;note(`Figures for ${words} are from an earlier read.`);}
    else if(unread){partialInputs=true;note(`Orbit couldn’t read ${words} on Hyperliquid just now, so the total leaves out its money and positions.`);}
-   if(!counts&&holds){partialInputs=true;note(`Your Hyperliquid account mode may already count ${words} in your main account, so the total leaves it out rather than count it twice.`);}
+   if(!counts&&holds&&!spotHoldsAll){partialInputs=true;note(`Your Hyperliquid account mode may already count ${words} in your main account, so the total leaves it out rather than count it twice.`);}
    if(counts&&vEquity===null&&(venue.reported_equity_usd!=null||venue.positions.rows.length>0)){partialInputs=true;note(`Money on ${words} is unavailable while positions are open.`);}
    if(!holds&&!unread)continue;
    const age=ago(observed,now),shownStale=vStale&&!unread;
