@@ -1141,9 +1141,9 @@ export function LiveWizard({
   if (runErrorCode === 'access_code_needed' || runErrorCode === 'terms_acceptance_needed') return <AccessCodeStep token={token} terms={setupStatus.data?.terms} codeNeeded={runErrorCode === 'access_code_needed'} refused={countryRefusal(setupStatus.data?.access_code)} onAccepted={() => { setRunError(null); recheck(); }} />;
   if (network?.quick_setup === false) return <section className="wizard-loading">
     <p className="eyebrow">{chainDisplayName(network.chain)}</p>
-    <h2>{network.setup_retired ? "Not available in this release" : "Use your existing wallet"}</h2>
+    <h2>{network.setup_retired ? "Not available in this release" : "Not available on this network yet"}</h2>
     <p className="muted">{network.note}</p>
-    {!network.setup_retired && onConsole && <button className="wz-primary" onClick={onConsole}>Configure your wallet</button>}
+    {onManage && <button className="wz-primary" onClick={onManage}>Back to Overview</button>}
   </section>;
   // A newly selected supported network has no provider yet. Collect its RPC
   // before asking the rail to observe it; the record tool validates chain ID.
