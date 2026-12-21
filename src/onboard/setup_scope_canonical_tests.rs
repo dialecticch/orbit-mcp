@@ -333,3 +333,69 @@ async fn a_name_selects_a_safe_and_an_address_never_does() {
     let err = from_canonical(&settings, "base", &SetupIdentity::default()).unwrap_err();
     assert_eq!(err.data.unwrap()["code"], "source_safe_required");
 }
+
+/// A Safe the owner connected on a fresh install ("I already have a Safe wallet") has no setup
+/// receipts. The owner page's reads show it (so the page loads); every setup action still refuses
+/// it, so no run deploys a new Safe in its place. Receipts of ANOTHER Safe on the chain are
+/// refused on both, and the module check still holds.
+#[tokio::test]
+async fn a_connected_safe_without_setup_receipts_is_read_but_never_set_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = crate::tools::tests::offline_service(dir.path()).await;
+    let settings = svc.pipeline().settings.clone();
+    let demo = settings.machines["demo"].clone();
+    let scope = Scope {
+        destination_safe: Some("demo".into()),
+        expected_destination_safe: Some(demo.safe),
+        expected_destination_chain_id: 1,
+        ..Default::default()
+    };
+    const MISMATCH: &str =
+        "Chain-keyed setup receipts do not belong to this Safe; existing state was preserved";
+    let id = validate_for_read(&settings, "mainnet", Some(&scope)).unwrap();
+    assert_eq!(id.address, Some(demo.safe));
+    // The gate every write path (run_quick_setup, inputs, package selection) goes through.
+    assert_eq!(
+        validate(&settings, "mainnet", Some(&scope)).unwrap_err(),
+        MISMATCH
+    );
+
+    let store = Store::new(settings.state_dir().join("quick-setup"));
+    let mut other = receipt(
+        QuickSetupState::SafeDeployed,
+        Some(Address::repeat_byte(0x44)),
+        None,
+    );
+    other.chain = "mainnet".into();
+    store.put(&other).unwrap();
+    assert_eq!(
+        validate_for_read(&settings, "mainnet", Some(&scope)).unwrap_err(),
+        MISMATCH
+    );
+    assert_eq!(
+        validate(&settings, "mainnet", Some(&scope)).unwrap_err(),
+        MISMATCH
+    );
+
+    let mut ours = receipt(QuickSetupState::SafeDeployed, Some(demo.safe), None);
+    ours.chain = "mainnet".into();
+    store.put(&ours).unwrap();
+    assert!(validate(&settings, "mainnet", Some(&scope)).is_ok());
+    assert!(validate_for_read(&settings, "mainnet", Some(&scope)).is_ok());
+    let mut module = receipt(
+        QuickSetupState::ModuleDeployed,
+        Some(Address::repeat_byte(0x55)),
+        None,
+    );
+    module.chain = "mainnet".into();
+    store.put(&module).unwrap();
+    for v in [
+        validate(&settings, "mainnet", Some(&scope)),
+        validate_for_read(&settings, "mainnet", Some(&scope)),
+    ] {
+        assert_eq!(
+            v.unwrap_err(),
+            "Destination module differs from setup receipts"
+        );
+    }
+}
