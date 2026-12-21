@@ -149,6 +149,9 @@ fn only_the_sanctioned_paths_can_sign() {
             // activation message to prove identity tampering invalidates it.
             // No operator key, keystore read, provider wallet or broadcast.
             "policy/overlay_scope.rs".to_string(),
+            // Test module only: a throwaway random key (PrivateKeySigner::random) signs the
+            // pairing page's login text, so the portal's signature check is exercised.
+            "portal/pairing_tests.rs".to_string(),
             // THIS FILE. The scan tokens live in the predicate, so the
             // walk matches this source. It does not attach a wallet and
             // does not produce a signature.

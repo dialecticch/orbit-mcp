@@ -86,9 +86,6 @@ pub const EFFECTS: &[(&str, Effect)] = &[
     ("check_unused_wallets", Read),
     // The page's Clear from chat, on the owner's word.
     ("checkout_link", LocalWrite),
-    ("portal_link", LocalWrite),
-    ("portal_pairings", LocalWrite),
-    ("routine_check", LocalWrite),
     ("clear_failed_operation", LocalSettle),
     ("close_checkout", LocalReplace),
     ("complete_migration", LocalReplace),
@@ -196,6 +193,8 @@ pub const EFFECTS: &[(&str, Effect)] = &[
     // Review LOW 16: approving a review runs the action, and the guardian gas return sends.
     ("owner_signed_step", Broadcast),
     ("package_health", Read),
+    ("portal_link", LocalWrite),
+    ("portal_pairings", LocalWrite),
     ("prepare_checkout", LocalWrite),
     ("prepare_core_hype_top_up", LocalWrite),
     ("prepare_gas_return", LocalWrite),
@@ -252,6 +251,7 @@ pub const EFFECTS: &[(&str, Effect)] = &[
     ("resolve_operation", LocalWrite),
     ("restart_watchdog", LocalReplace),
     // Sends a package step the owner's root already approved.
+    ("routine_check", LocalWrite),
     ("run_activation_steps", Broadcast),
     // Sends only under the spending plan the owner approved.
     ("run_funding_plan", Broadcast),

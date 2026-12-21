@@ -217,7 +217,10 @@ fn a_resume_elsewhere_reaches_every_paired_browser() {
     let f = &src[src.find("pub(crate) fn portal_start_loop(").unwrap()..];
     let f = &f[..f.find("\n    }\n").unwrap()];
     let watch = f
-        .find("\n                service.portal_watch_flag();\n")
+        .find(&format!(
+            "\n{}service.portal_watch_flag();\n",
+            " ".repeat(16)
+        ))
         .expect("the loop reads the flag on every tick");
     assert!(watch < f.find("portal_confirm_onchain()").unwrap(), "{f}");
 }
@@ -293,7 +296,7 @@ fn pairing_a_browser_starts_the_loop() {
         .expect("pairing stored")..];
     let paired = &paired[..paired.find("Ok(())").unwrap()];
     assert!(
-        paired.contains("\n                    after.portal_start_loop();\n"),
+        paired.contains(&format!("\n{}after.portal_start_loop();\n", " ".repeat(20))),
         "{paired}"
     );
 }
