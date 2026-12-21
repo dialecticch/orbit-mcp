@@ -438,6 +438,11 @@ impl IndexerStore {
                 "ALTER TABLE bridge_absence ADD COLUMN seen_block INTEGER",
                 "bridge_absence.seen_block",
             ),
+            // NULL on readings of releases that counted a unified account's money another way.
+            (
+                "ALTER TABLE core_points ADD COLUMN spot_is_all INTEGER",
+                "core_points.spot_is_all",
+            ),
         ] {
             if let Err(e) = conn.execute(sql, []) {
                 let msg = e.to_string();
@@ -3260,6 +3265,7 @@ CREATE TABLE IF NOT EXISTS core_points (
     ts_unix         INTEGER NOT NULL,
     usd             TEXT,
     partial         INTEGER NOT NULL,
+    spot_is_all     INTEGER,
     PRIMARY KEY (machine, ts_unix)
 );
 

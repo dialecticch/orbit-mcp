@@ -8,6 +8,10 @@ pub struct CorePoint {
     pub ts_unix: i64,
     pub usd: Option<String>,
     pub partial: bool,
+    /// Whether spot was the whole account when this was taken (unified and portfolio margin).
+    /// `None` when that wasn't known, and on every reading of a release that counted such an
+    /// account another way.
+    pub spot_is_all: Option<bool>,
 }
 
 fn db(what: &'static str) -> impl Fn(rusqlite::Error) -> Error {
@@ -25,9 +29,15 @@ impl IndexerStore {
     pub fn insert_core_point(&self, machine: &str, point: &CorePoint) -> Result<()> {
         self.conn
             .execute(
-                "INSERT OR REPLACE INTO core_points (machine, ts_unix, usd, partial) \
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![machine, point.ts_unix, point.usd, point.partial as i64],
+                "INSERT OR REPLACE INTO core_points (machine, ts_unix, usd, partial, spot_is_all) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    machine,
+                    point.ts_unix,
+                    point.usd,
+                    point.partial as i64,
+                    point.spot_is_all
+                ],
             )
             .map_err(db("insert core point"))?;
         Ok(())
@@ -43,7 +53,7 @@ impl IndexerStore {
         let mut stmt = self
             .conn
             .prepare_cached(
-                "SELECT ts_unix, usd, partial FROM core_points \
+                "SELECT ts_unix, usd, partial, spot_is_all FROM core_points \
                  WHERE machine = ?1 AND ts_unix >= ?2 AND ts_unix <= ?3 \
                  ORDER BY ts_unix",
             )
@@ -54,11 +64,25 @@ impl IndexerStore {
                     ts_unix: r.get(0)?,
                     usd: r.get(1)?,
                     partial: r.get::<_, i64>(2)? != 0,
+                    spot_is_all: r.get(3)?,
                 })
             })
             .map_err(db("core points"))?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(db("core points"))
+    }
+
+    /// Whether spot was the whole account in the first reading that recorded it; `None` before one.
+    pub fn first_recorded_spot_is_all(&self, machine: &str) -> Result<Option<bool>> {
+        self.conn
+            .query_row(
+                "SELECT spot_is_all FROM core_points \
+                 WHERE machine = ?1 AND spot_is_all IS NOT NULL ORDER BY ts_unix LIMIT 1",
+                params![machine],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db("first recorded core point"))
     }
 
     /// When the newest Core reading for `machine` was taken, if any.
@@ -111,7 +135,24 @@ mod tests {
             ts_unix: ts,
             usd: usd.map(str::to_string),
             partial,
+            spot_is_all: None,
         }
+    }
+
+    #[test]
+    fn the_first_recorded_account_kind_is_found_past_older_readings() {
+        let (_d, s) = open_temp();
+        s.insert_core_point("m", &p(100, Some("1"), false)).unwrap();
+        assert_eq!(s.first_recorded_spot_is_all("m").unwrap(), None);
+        for (ts, kind) in [(200, true), (300, false)] {
+            let mut point = p(ts, Some("1"), false);
+            point.spot_is_all = Some(kind);
+            s.insert_core_point("m", &point).unwrap();
+        }
+        assert_eq!(s.first_recorded_spot_is_all("m").unwrap(), Some(true));
+        let kinds: Vec<_> = s.core_points("m", 0, 1_000).unwrap();
+        let kinds: Vec<_> = kinds.iter().map(|c| c.spot_is_all).collect();
+        assert_eq!(kinds, [None, Some(true), Some(false)]);
     }
 
     #[test]

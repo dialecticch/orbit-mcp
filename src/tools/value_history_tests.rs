@@ -24,6 +24,7 @@ fn point(ts: i64, usd_value: Option<&str>, partial: bool) -> CorePoint {
         ts_unix: ts,
         usd: usd_value.map(|v| usd(v).to_raw_string()),
         partial,
+        spot_is_all: None,
     }
 }
 
@@ -137,4 +138,30 @@ fn since_yesterday_needs_a_reading_twenty_hours_old() {
         value_parts(&row(now, "80"), false, true, None),
     ];
     assert_eq!(since_yesterday(&down, now)["change"], "-10.00");
+}
+
+#[test]
+fn a_change_in_how_money_is_counted_is_never_shown_as_a_gain() {
+    let now = 200_000;
+    let at = |ago_h: i64, nav: &str, old_count: bool| {
+        let mut p = value_parts(&row(now - ago_h * 3_600, nav), false, true, None);
+        p.old_count = old_count;
+        p
+    };
+    let across = vec![at(24, "100", true), at(0, "900", false)];
+    let j = since_yesterday(&across, now);
+    assert!(j["change"].is_null(), "{j}");
+    assert_eq!(j["partial"], true);
+    assert_eq!(j["note"], COUNTED_DIFFERENTLY);
+    assert_eq!(old_count_note(&across), Some(OLD_COUNT_NOTE));
+    // All wallets together carry it too.
+    let other = vec![at(24, "5", false), at(0, "5", false)];
+    let all = sum_wallets(&[across.clone(), other.clone()], 3_600);
+    assert!(since_yesterday(&all, now)["change"].is_null());
+    // The same way of counting on both sides compares as before.
+    let j = since_yesterday(&other, now);
+    assert_eq!(j["change"], "0.00");
+    assert!(j["note"].is_null() && old_count_note(&other).is_none());
+    let old = vec![at(24, "100", true), at(0, "101", true)];
+    assert_eq!(since_yesterday(&old, now)["change"], "1.00");
 }

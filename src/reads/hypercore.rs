@@ -563,6 +563,17 @@ pub fn counted_core_usd(scopes: &[ManagedCore]) -> (Option<crate::portfolio::Sig
     )
 }
 
+/// Whether any of these accounts keeps all its money in spot, so releases that added the perp side
+/// counted it wrongly. `None` when a mode isn't known.
+pub fn spot_is_all(scopes: &[ManagedCore]) -> Option<bool> {
+    let modes = || scopes.iter().flat_map(|s| &s.accounts).map(|a| &a.mode);
+    if modes().any(spot_holds_everything) {
+        return Some(true);
+    }
+    let known = |m: &AccountMode| matches!(m, AccountMode::Disabled | AccountMode::Default);
+    (modes().next().is_some() && modes().all(known)).then_some(false)
+}
+
 /// The Core entries `list_known_positions` carries beside the indexer's EVM rows:
 /// one per open perp position (exposure, never value) and one per priced, counted
 /// spot balance. The second value says where the perp entries came from: `fresh`,
