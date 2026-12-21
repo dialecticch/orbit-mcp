@@ -2594,7 +2594,9 @@ fn the_gate_refuses_a_dist_repo_that_cannot_take_a_release() {
     let gate = wf.find("\n  gate:\n").expect("a gate job");
     let build = wf.find("\n  build:\n").expect("a build job");
     let publish = wf.find("\n  publish:\n").expect("a publish job");
-    let create = wf.find("- name: Create release").expect("a create-release step");
+    let create = wf
+        .find("- name: Create release")
+        .expect("a create-release step");
     assert!(
         publish < step && step < create,
         "the readiness check is not in the publish job before the release is created"
@@ -2610,7 +2612,8 @@ fn the_gate_refuses_a_dist_repo_that_cannot_take_a_release() {
         "publish must wait for the release approval"
     );
     assert!(
-        !wf[gate..build].contains("\n    environment:") && !wf[build..publish].contains("\n    environment:"),
+        !wf[gate..build].contains("\n    environment:")
+            && !wf[build..publish].contains("\n    environment:"),
         "gate and build must not wait for an approval (the one approval is on publish)"
     );
     assert!(
