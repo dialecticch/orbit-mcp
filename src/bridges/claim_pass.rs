@@ -190,6 +190,9 @@ fn state(
 /// The claim's refusal when the agent's wallet can't pay for it.
 pub const NO_GAS_CLAIM: &str = "no gas for the claim on the receiving network";
 
+/// The claim reverted too often and Orbit signs no more; the alert carries the way out.
+pub const NO_MORE_CLAIMS: &str = "Orbit signs no more claims for this transfer";
+
 /// What holds a claim, read from the row's last recorded reason.
 fn hold_from(reason: Option<&str>) -> Option<Hold> {
     let r = reason?;
@@ -254,6 +257,14 @@ pub fn plain_state(
             "on_its_way",
             "On its way.",
             "The bridge delivers it; nothing needs claiming.",
+            None,
+        );
+    }
+    if reason.is_some_and(|r| r.contains(NO_MORE_CLAIMS)) {
+        return state(
+            "late",
+            "Needs a manual claim.",
+            "The network turned the claim down three times, so Orbit stopped sending it. The alert about this transfer says how to claim it. The money is safe.",
             None,
         );
     }
@@ -610,6 +621,9 @@ pub(crate) mod tests {
         assert!(s.code == "ready_to_claim" && s.why.unwrap().contains("was not sent"));
         p.claim_tx = Some("0x1".into());
         p.claim_submitted_unix = Some(now - 10);
+        let ended = format!("CCTP claim submission failed ({NO_MORE_CLAIMS})");
+        let s = plain_state(&p, Some(&ended), now);
+        assert!(s.code == "late" && s.why.unwrap().contains("stopped sending"));
         let sent = plain_state(&p, None, now);
         assert_eq!((sent.code, sent.words), ("claim_sent", "Claim sent."));
         // A claim that never lands is not "arriving" forever.
