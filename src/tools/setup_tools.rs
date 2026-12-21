@@ -1059,7 +1059,19 @@ impl Service {
         // plainly, with how to start it again.
         // A record that doesn't name its process (an older watchdog's, or a start the system
         // wouldn't give) can't say it stopped: that is said as can't tell, never as stopped.
-        if let Some(c) = crate::watchdog_runtime::load(&settings.state_dir()) {
+        #[cfg(feature = "write")]
+        let off = crate::watchdog_autostart::turned_off_words(&settings.state_dir());
+        #[cfg(not(feature = "write"))]
+        let off: Option<String> = None;
+        if let Some(off) = off {
+            blocking.push(serde_json::json!({
+                "what": "watchdog",
+                "status": "stopped",
+                "turned_off": true,
+                "consequence": format!("{off}, so actions aren't watched for loss and nothing can pause a Safe in an emergency."),
+                "remedy": "when the user wants it on again, call prepare_watchdog for each Safe; it starts the watchdog again",
+            }));
+        } else if let Some(c) = crate::watchdog_runtime::load(&settings.state_dir()) {
             if c.stopped() {
                 blocking.push(serde_json::json!({
                     "what": "watchdog",

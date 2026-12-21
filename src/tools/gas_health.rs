@@ -674,6 +674,17 @@ fn stuck_words(network: &str, wallet: &str) -> String {
     )
 }
 
+/// Turned off on purpose counts as stopped everywhere; only the words differ.
+fn turned_off_here(state: &std::path::Path) -> bool {
+    #[cfg(feature = "write")]
+    return crate::watchdog_autostart::turned_off(state).is_some();
+    #[cfg(not(feature = "write"))]
+    {
+        let _ = state;
+        false
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ProtectionVerdict {
     pub status: &'static str,
@@ -924,7 +935,8 @@ impl Service {
             host_supported: cfg!(unix),
             watchdog_stopped: cycle
                 .as_ref()
-                .is_some_and(crate::watchdog_runtime::Cycle::stopped),
+                .is_some_and(crate::watchdog_runtime::Cycle::stopped)
+                || turned_off_here(&settings.state_dir()),
             watchdog_stuck: guardian
                 .zip(crate::chain::chain_id_for(&cfg.chain))
                 .is_some_and(|(guardian, chain_id)| {
@@ -955,12 +967,21 @@ impl Service {
                     )
                 }),
         });
-        let reason = if status == "watchdog_stuck" {
+        #[cfg(feature = "write")]
+        let off = (reason == WATCHDOG_STOPPED)
+            .then(|| crate::watchdog_autostart::turned_off_words(&settings.state_dir()))
+            .flatten();
+        #[cfg(not(feature = "write"))]
+        let off: Option<String> = None;
+        let turned_off = off.is_some();
+        let reason = if let Some(off) = off {
+            format!("{off} and isn't watching this Safe. Turn it on again here.")
+        } else if status == "watchdog_stuck" {
             stuck_words(&crate::kit_chain::display_name(&cfg.chain), machine)
         } else {
             reason.to_owned()
         };
-        json!({"ready":status=="healthy","status":status,"reason":reason,"chain":cfg.chain,"safe":machine,"safe_address":cfg.safe,
+        json!({"ready":status=="healthy","status":status,"reason":reason,"turned_off":turned_off,"chain":cfg.chain,"safe":machine,"safe_address":cfg.safe,
             "guardian":gas["guardian"],"operator":gas["operator"],"native_unit":gas["native_unit"],"cycle":cycle,
             "next_action":protection_next_action(status, resume, &cfg.chain, machine, cfg.safe),
             "check_action":{"tool":"get_onboarding_status","args":{"chain":cfg.chain}}})

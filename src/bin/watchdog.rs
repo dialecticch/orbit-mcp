@@ -549,6 +549,7 @@ async fn run() -> eyre::Result<()> {
             "orbit-watchdog — independent loss circuit breaker for makinaX safes\n\n\
              USAGE\n\
              \x20 orbit-watchdog --config <watchdog.toml>   run the watchdog loop\n\
+             \x20 orbit-watchdog --turn-off --config <watchdog.toml>  turn protection off here and keep it off\n\
              \x20 orbit-watchdog --remove-login-start --config <watchdog.toml>   don't start at login\n\
              \x20 orbit-watchdog --restore-login-start --config <watchdog.toml>  start at login again\n\
              \x20 orbit-watchdog --version | -V             version + commit\n\

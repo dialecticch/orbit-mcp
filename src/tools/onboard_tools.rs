@@ -6726,6 +6726,8 @@ impl Service {
                             expected_chain_id: scope.chain_id,
                         },
                     );
+                    crate::watchdog_autostart::clear_turned_off(&state)
+                        .map_err(|e| McpError::internal_error(crate::redact::scrub(&e), None))?;
                     crate::watchdog_autostart::keep_login_item(&state);
                     let after_restart = crate::watchdog_autostart::after_restart(&state);
                     return Ok(CallToolResult::success(vec![Content::text(json_pretty(
@@ -6745,7 +6747,7 @@ impl Service {
                 FirstReport::NotYet => {}
             }
             Ok(CallToolResult::success(vec![Content::text(json_pretty(
-                &serde_json::json!({"status":"starting_or_blocked","pid":pid,"config":path,"log":log,"runtime":"user_process","restart_on_host_reboot":false,"completion_confirmed":false,"next":"Read get_onboarding_status and the watchdog log. A spawned process is not a verified healthy cycle; do not claim completion or launch another copy."}),
+                &serde_json::json!({"status":"starting_or_blocked","pid":pid,"config":path,"log":log,"runtime":"user_process","restart_on_host_reboot":false,"still_turned_off":crate::watchdog_autostart::turned_off(&state).is_some(),"completion_confirmed":false,"next":"Read get_onboarding_status and the watchdog log. A spawned process is not a verified healthy cycle; do not claim completion or launch another copy."}),
             ))]))
         }
     }
@@ -6935,6 +6937,9 @@ async fn watchdog_start_gate(
             && cycle.matches(scope, chrono::Utc::now().timestamp())
         {
             revalidate_scope()?;
+            // It reported after an earlier call stopped waiting for it.
+            crate::watchdog_autostart::clear_turned_off(state)
+                .map_err(|e| McpError::internal_error(crate::redact::scrub(&e), None))?;
             return Ok(StartGate::Answer(CallToolResult::success(vec![
                 Content::text(json_pretty(
                     &serde_json::json!({"status":"healthy","already_running":true,"version_note":cycle.older_version_note(),"scope":scope,"cycle":cycle,"next":"get_onboarding_status for available capabilities"}),

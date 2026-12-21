@@ -301,3 +301,143 @@ fn an_apps_own_unit_does_not_keep_protection_off_but_a_real_service_does() {
     recorded("app-org.kde.konsole@1.service");
     assert_eq!(start_saved(&state, &binary), Started::Yes);
 }
+
+#[test]
+fn turned_off_stays_off_whatever_starts_by_itself_and_an_unreadable_marker_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    stopped_here(&state);
+    let binary = stand_in(dir.path(), &state, "");
+    let marker = turned_off_path(&state);
+    // Not running: the marker is all there is to do.
+    turn_off(&state, |wallets| wallets == ["main on Base"], 4).unwrap();
+    assert!(turned_off(&state).unwrap().is_some());
+    assert!(matches!(
+        start_with_retries(&state, &binary, &[0, 0]),
+        Started::No(_)
+    ));
+    assert!(
+        turned_off_words(&state)
+            .unwrap()
+            .starts_with(&format!("{TURNED_OFF} since "))
+    );
+    assert_eq!(after_restart(&state).starts, "stays_off");
+    std::fs::write(&marker, "not json").unwrap();
+    assert!(matches!(start_saved(&state, &binary), Started::No(_)));
+    std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(matches!(start_saved(&state, &binary), Started::No(_)));
+    assert_eq!(runs(&state), 0);
+    clear_turned_off(&state).unwrap();
+    clear_turned_off(&state).unwrap();
+    assert_eq!(start_saved(&state, &binary), Started::Yes);
+}
+
+#[test]
+fn only_a_person_who_confirms_at_a_terminal_turns_it_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    stopped_here(&state);
+    assert!(turn_off_at(&state, false).unwrap_err().contains("terminal"));
+    assert!(turn_off(&state, |_| false, 4).is_err());
+    assert!(turned_off(&state).is_none());
+    // A service's watchdog is its own to turn off, asked before anything else.
+    let record = serde_json::json!({"pid":4_000_000,"process_start":"gone",
+        "supervisor":"systemd:orbit.service"});
+    config::save(
+        &runtime::directory(&state).join("supervisor.json"),
+        record.to_string().as_bytes(),
+    )
+    .unwrap();
+    let refused = turn_off(&state, |_| panic!("not asked"), 4).unwrap_err();
+    assert!(refused.contains("orbit.service"), "{refused}");
+    assert!(turned_off(&state).is_none());
+}
+
+/// A stand-in that runs: it holds the runtime lock and, if `obeys`, answers a stop request as the
+/// real watchdog does, by copying the request into its answer and ending.
+#[cfg(target_os = "linux")]
+fn running(dir: &Path, state: &Path, obeys: bool) -> runtime::Spawned {
+    let folder = runtime::directory(state);
+    let lock = folder.join("runtime.lock");
+    std::fs::write(&lock, "").unwrap();
+    let answer = if obeys {
+        "if [ -e restart-request.json ]; then cp restart-request.json a; mv a restart-ack.json; exit 0; fi"
+    } else {
+        ":"
+    };
+    let script = format!(
+        "cd '{}'; while :; do {answer}; sleep 0.1; done",
+        folder.display()
+    );
+    let mut command = std::process::Command::new("flock");
+    command
+        .arg("--no-fork")
+        .arg(&lock)
+        .args(["sh", "-c", &script]);
+    let log = std::fs::File::create(dir.join("log")).unwrap();
+    let env = vec![("PATH".into(), "/usr/bin:/bin".into())];
+    let spawned = runtime::spawn_in_own_session(command, env, log).unwrap();
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", spawned.pid)).unwrap();
+    let start = stat
+        .rsplit(')')
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(19)
+        .unwrap();
+    let digest = runtime::digest(&config::read(&config_path(state)).unwrap());
+    let control = serde_json::json!({"version":1,"pid":spawned.pid,"process_start":start,
+        "instance_id":"one","applied_revision":digest});
+    let cycle = serde_json::json!({"pid":spawned.pid,"process_start":start,"config_digest":digest,
+        "scopes":[],"observed_unix":1,"healthy":true,"error":null});
+    std::fs::write(folder.join("control.json"), control.to_string()).unwrap();
+    std::fs::write(folder.join("cycle.json"), cycle.to_string()).unwrap();
+    let begun = std::time::Instant::now();
+    while runtime::RuntimeLock::claim_for_start(state).is_ok() {
+        assert!(
+            begun.elapsed().as_secs() < 20,
+            "the stand-in never took the lock"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    spawned
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn turning_off_ends_the_running_watchdog_or_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    stopped_here(&state);
+    let stubborn = running(dir.path(), &state, false);
+    assert!(
+        turn_off(&state, |_| true, 4)
+            .unwrap_err()
+            .contains("still running")
+    );
+    assert!(turned_off(&state).is_none(), "still on, so not marked off");
+    let folder = runtime::directory(&state);
+    assert!(
+        !folder.join("restart-request.json").exists(),
+        "no stop is left waiting"
+    );
+
+    // A kill marks nothing: protection comes back.
+    // SAFETY: the pid is this test's own child, still running.
+    unsafe { libc::kill(stubborn.pid as i32, libc::SIGKILL) };
+    while stubborn.exited().is_none() {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(turned_off(&state).is_none());
+    let binary = stand_in(dir.path(), &state, "");
+    assert_eq!(start_saved(&state, &binary), Started::Yes);
+
+    let willing = running(dir.path(), &state, true);
+    // While it runs, the status follows the process.
+    config::save(&turned_off_path(&state), b"{\"since\":1}").unwrap();
+    assert!(turned_off_words(&state).is_none());
+    clear_turned_off(&state).unwrap();
+    turn_off(&state, |_| true, 80).unwrap();
+    assert!(willing.exited().is_some() || !runtime::load(&state).unwrap().live());
+    assert!(turned_off(&state).is_some());
+}
