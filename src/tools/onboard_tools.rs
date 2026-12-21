@@ -6625,12 +6625,13 @@ impl Service {
             // One that would end at logout is moved to this session first; the gate then finds the
             // moved one, or none and starts it.
             #[cfg(unix)]
-            {
-                let state = state.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    crate::watchdog_autostart::take_over_from_login_start(&state)
-                })
-                .await;
+            if let Some(moving) = crate::watchdog_autostart::move_to_this_session(&state) {
+                for _ in 0..150 {
+                    if moving.exited().is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
             }
             // The start gate: everything that decides whether a new watchdog may start runs in
             // `watchdog_start_gate`, which the tests drive.
