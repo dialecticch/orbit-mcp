@@ -50,6 +50,9 @@ describe('protection line',()=>{
  it('Orbit’s own status first: on everywhere, off somewhere, or not checked',()=>{
   expect(protectionLine([net('on'),net('on')],null,1)).toEqual({state:'on',count:2});
   expect(protectionLine([net('on'),net('off')],'on',2)).toEqual({state:'off'});
+  // Just turned off: the setup status says so first, and "Protection on" goes at once.
+  expect(protectionLine([net('on'),net('on')],'off',2)).toEqual({state:'off'});
+  expect(protectionLine([net('on')],'unread',1)).toEqual({state:'on',count:1});
   expect(protectionLine([net('on'),net('needs_restart')],'on',2)).toEqual({state:'off'});
   expect(protectionLine([net('on'),net('unknown')],'on',2)).toEqual({state:'unread'});
   expect(protectionLine([net('on',{read:{status:'unread',observed_at:null}})],'on',1)).toEqual({state:'unread'});

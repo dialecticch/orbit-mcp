@@ -28,7 +28,8 @@ export type ProtectionLine={state:'on';count:number}|{state:'off'}|{state:'unrea
 export function protectionLine(networks:readonly ProtectionNetwork[]|null|undefined,fallback:'on'|'off'|'unread'|null,count:number):ProtectionLine {
  if(networks?.length){
   if(networks.some(n=>n.state==='unknown'||n.read?.status==='unread'))return {state:'unread'};
-  if(networks.every(n=>n.state==='on'))return {state:'on',count:networks.length};
+  // The setup status is read apart and can be the first to say protection is off: "on" never stands beside it.
+  if(networks.every(n=>n.state==='on'))return fallback==='off'?{state:'off'}:{state:'on',count:networks.length};
   // Turning on is neither on nor off yet: nothing to say.
   return networks.some(n=>n.state==='off'||n.state==='needs_restart')?{state:'off'}:null;
  }
