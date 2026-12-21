@@ -88,6 +88,37 @@ describe('value history',()=>{
   // A wallet's own history is not the total.
   expect(fromAll({points:[]} as never)).toBeNull();
  });
+ describe('Hyperliquid money that was counted the old way',()=>{
+  const at=(h:number)=>NOW-h*3_600,NOTE='Orbit now counts the money in this Hyperliquid account differently.';
+  const affected={scope:'all',points:[{at:at(30),total:'900',old_count:true},{at:at(20),total:'905',old_count:true},{at:at(2),total:'1500',old_count:false},{at:at(1),total:'1501',old_count:false}],
+   since_yesterday:{change:null,from_at:at(24),partial:true,note:NOTE}};
+  const unaffected={scope:'all',points:affected.points.map(p=>({...p,old_count:false})),since_yesterday:{change:'596',from_at:at(24),partial:false,note:null}};
+  it('an affected account starts at its first corrected value and says why the change is missing',()=>{
+   const h=fromAll(affected)!;
+   expect(h.points.map(p=>p.value)).toEqual([1500,1501]);expect(h.since).toBeNull();expect(h.sinceNote).toBe(NOTE);
+   const home=renderToStaticMarkup(<HomeView {...props({week:h.points,since:h.since,sinceNote:h.sinceNote})}/>);
+   expect(home).toContain('b-spark');expect(home).toContain(NOTE);expect(home).toContain(`$1,500, ${atText(at(2))}`);
+   for(const no of ['$900','$905','a week ago','since yesterday</','+$'])expect(home).not.toContain(no);
+  });
+  it('with fewer than two corrected values there is no line, only the total and the sentence',()=>{
+   for(const n of [2,3]){
+    const h=fromAll({...affected,points:affected.points.slice(0,n)})!;expect(drawable(h)).toEqual([]);
+    const home=renderToStaticMarkup(<HomeView {...props({week:h.points,since:h.since,sinceNote:h.sinceNote})}/>);
+    expect(home).not.toContain('b-spark');expect(home).toContain(NOTE);expect(home).toContain('data-total');
+    const d=doc([safe()]),view={summary:portfolioSummary(d),sub:'',doc:d,points:h.points,since:h.since,sinceNote:h.sinceNote} as unknown as Parameters<typeof PortfolioSummaryView>[0];
+    const page=renderToStaticMarkup(<PortfolioSummaryView {...view} range="week"/>);expect(page).toContain(NOTE);expect(page).not.toContain('$905');
+    // Another range picked: the chart's own empty state, as for an account without history.
+    expect(renderToStaticMarkup(<PortfolioSummaryView {...view} range="day"/>)).toBe(renderToStaticMarkup(<PortfolioSummaryView {...view} points={[]} range="day"/>));
+   }
+  });
+  it('every other account keeps all its points and its change',()=>{
+   const h=fromAll(unaffected)!;
+   expect(h.points.map(p=>p.value)).toEqual([900,905,1500,1501]);expect(h.since).toBe(596n*10n**18n);expect(h.sinceNote).toBeNull();
+   // An Orbit that doesn't send the field.
+   expect(fromAll({scope:'all',points:affected.points.map(({at,total})=>({at,total}))})!.points).toHaveLength(4);
+   expect(renderToStaticMarkup(<HomeView {...props({week:h.points,since:h.since,sinceNote:h.sinceNote})}/>)).toContain('+$596.00');
+  });
+ });
  it('sums wallets only where every wallet has a reading; one missing wallet means no line',()=>{
   const iso=(t:number)=>new Date(t*1000).toISOString();
   const a={series:[{ts:iso(3600),nav:'1'},{ts:iso(7200),nav:'2'}]},b={series:[{ts:iso(7200),nav:'5'}]};

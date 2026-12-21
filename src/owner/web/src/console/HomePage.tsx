@@ -68,6 +68,8 @@ export interface HomeViewProps {
  portfolio:{value:PortfolioSummary|null;failed:boolean;retry:()=>void;old?:string|null;stale?:{network:string;at:string}[]};
  /** "+$X since yesterday"; null hides it. */
  since?:bigint|null;
+ /** Orbit's sentence when it leaves that change out. */
+ sinceNote?:string|null;
  /** The past week, oldest first; null or fewer than two points hides the line. */
  week?:ValuePoint[]|null;
  activity:{entries:TimelineEntry[]|null;failed:boolean;retry:()=>void};
@@ -123,7 +125,11 @@ function Guard({protection,count,oneSafe,agent,cardSaysOff,onOpen,onRetry}:{prot
  return running?<p className="v-ov-guard">{running}</p>:null;
 }
 
-function MoneyCard({portfolio,since,week,notSetUp,wallets=[],staleAt,onOpen}:Pick<HomeViewProps,'portfolio'|'since'|'week'|'notSetUp'|'wallets'|'staleAt'|'onOpen'>) {
+/** Where the week's line starts. History shorter than a week says when it starts instead. */
+function weekStart(p:ValuePoint):string {
+ return p.at<=Date.now()/1000-6*86_400?`${usd(p.value,false)} a week ago`:`${usd(p.value,false)}, ${atText(p.at)}`;
+}
+function MoneyCard({portfolio,since,sinceNote,week,notSetUp,wallets=[],staleAt,onOpen}:Pick<HomeViewProps,'portfolio'|'since'|'sinceNote'|'week'|'notSetUp'|'wallets'|'staleAt'|'onOpen'>) {
  const [who,setWho]=useState<string|null>(null);
  const s=portfolio.value;
  const head=<h2 id="v-mh" className="v-ov-label">Total value</h2>;
@@ -144,13 +150,14 @@ function MoneyCard({portfolio,since,week,notSetUp,wallets=[],staleAt,onOpen}:Pic
   :stale.length?<Warn onRetry={portfolio.retry}>{stale.map(x=>`Couldn’t read ${x.network} just now. Its last known value is counted, from ${x.at}.`).join(' ')}</Warn>
   :s!.missing.length?<Warn onRetry={portfolio.retry}>{s!.missing.map(missingSentence).join(' ')}</Warn>
   :s!.approximate?<p className="v-ov-since">Some holdings couldn’t be priced, so this is what could be.</p>
-  :since!=null?<p className="v-ov-since" data-since><b>{signedMoney(since)}</b> since yesterday<span className="v-sr">. Deposits, withdrawals and moves between networks count too, so this isn’t profit.</span></p>:null;
+  :since!=null?<p className="v-ov-since" data-since><b>{signedMoney(since)}</b> since yesterday<span className="v-sr">. Deposits, withdrawals and moves between networks count too, so this isn’t profit.</span></p>
+  :sinceNote?<p className="v-ov-since" data-since-note>{sinceNote}</p>:null;
  const big=<div className={old?'v-ov-big old':'v-ov-big'} data-total>{approx&&<><Glyph c="≈"/>{' '}</>}{money(s!.total,'USD')}</div>;
  const line=(week?.length??0)>=2?week!:null;
  if(!line)return <section className="v-card v-ov-money alone" aria-labelledby="v-mh" data-home-section="portfolio"><div>{head}{big}{note}</div>{link}</section>;
  return <section className="v-card v-ov-money" aria-labelledby="v-mh" data-home-section="portfolio">
   <div>{head}{big}{note}{link}</div>
-  <div className="v-ov-spark"><Sparkline points={line.map(p=>({label:'',value:p.value}))} label="Past week" startCaption={`${usd(line[0].value,false)} a week ago`} endLabel={old??'Now'}/></div>
+  <div className="v-ov-spark"><Sparkline points={line.map(p=>({label:'',value:p.value}))} label="Past week" startCaption={weekStart(line[0])} endLabel={old??'Now'}/></div>
  </section>;
 }
 
@@ -300,6 +307,7 @@ export function HomePage({scopes,scope,onNeed,onOpen,noSafes,onboardingChain=nul
   finishing={covered.some(sc=>orbitFinishingChange(at(sc)))?{stalled:(statuses as Partial<SetupStatuses>).stalled===true,onCheck:()=>(statuses as Partial<SetupStatuses>).checkAgain?.()}:null}
   portfolio={{value,failed:summary.failed||(!!s&&!fresh),retry:summary.retry,old,stale:staleWallets(scoped).map(x=>({network:x.network,at:atText(x.at)}))}}
   since={old?null:history.value?.since??null}
+  sinceNote={old?null:history.value?.sinceNote??null}
   week={history.value?.points??null}
   staleAt={staleLead}
   activity={{entries:s?entriesFor(s.activity,scope):noSafes?[]:null,failed:summary.failed,retry:summary.retry}}
