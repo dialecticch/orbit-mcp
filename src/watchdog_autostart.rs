@@ -234,6 +234,9 @@ pub fn start_saved(state: &Path, binary: &Path) -> Started {
     if runtime::load(state).is_some_and(|c| c.live()) {
         return Started::AlreadyRunning;
     }
+    if turned_off(state).is_some() {
+        return Started::No(format!("{TURNED_OFF}."));
+    }
     let (bytes, cfg) = match startable(state) {
         Ok(v) => v,
         Err(why) => return Started::No(why),
@@ -322,6 +325,135 @@ pub fn keep_login_item(state: &Path) {
     if let Err(why) = binary_beside_orbit().and_then(|b| ensure_login_item(state, &b)) {
         tracing::info!(reason = %crate::redact::scrub(&why), "no login start for protection");
     }
+}
+
+/// Protection the person turned off here on purpose. Only [`turn_off`] writes it; a signal never
+/// does, because a logout and a shutdown send the same one.
+#[derive(Debug, Serialize, Deserialize)]
+struct TurnedOff {
+    since: i64,
+}
+fn turned_off_path(state: &Path) -> PathBuf {
+    runtime::directory(state).join("turned-off.json")
+}
+/// Whether it is turned off, and since when if the file says. A file that can't be read counts.
+pub fn turned_off(state: &Path) -> Option<Option<i64>> {
+    let path = turned_off_path(state);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        _ => Some(
+            config::read(&path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<TurnedOff>(&b).ok())
+                .map(|t| t.since),
+        ),
+    }
+}
+/// `prepare_watchdog` only, once its watchdog has reported.
+pub fn clear_turned_off(state: &Path) -> Result<(), String> {
+    match std::fs::remove_file(turned_off_path(state)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!(
+            "Protection runs, but Orbit couldn't clear that it was turned off, so it won't come back after a restart: {e}"
+        )),
+        _ => Ok(()),
+    }
+}
+/// The start of every sentence that says so.
+pub const TURNED_OFF: &str = "Protection is turned off on this computer";
+/// "Protection is turned off on this computer since …" while nothing runs; the running process
+/// always wins over the marker.
+pub fn turned_off_words(state: &Path) -> Option<String> {
+    let since = turned_off(state)?;
+    if runtime::load(state).is_some_and(|c| c.live()) {
+        return None;
+    }
+    let when = since
+        .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+        .map(|t| format!(" since {}", t.format("%-d %b %Y, %H:%M UTC")))
+        .unwrap_or_default();
+    Some(format!("{TURNED_OFF}{when}"))
+}
+
+/// Turns protection off and keeps it off, after `confirm` was given the wallets that lose it.
+#[cfg(unix)]
+fn turn_off(
+    state: &Path,
+    confirm: impl FnOnce(&[String]) -> bool,
+    polls: u32,
+) -> Result<String, String> {
+    let cfg = config::parse(&config::read(&config_path(state))?)?;
+    let service = || {
+        crate::watchdog_restart::supervisor(state)
+            .or_else(|| {
+                let c = runtime::load(state)?;
+                crate::watchdog_restart::supervisor_of(state, c.pid, &c.process_start)
+            })
+            .or_else(|| cfg.supervisor.clone().filter(|s| !s.trim().is_empty()))
+    };
+    let refuse_service = || match service() {
+        Some(s) => Err(format!(
+            "A service manages the watchdog ({}). Turn it off there; nothing was changed.",
+            crate::watchdog_restart::unit_of(&s).unwrap_or(s)
+        )),
+        None => Ok(()),
+    };
+    refuse_service()?;
+    let wallets: Vec<String> = cfg
+        .machines
+        .iter()
+        .map(|(name, m)| format!("{name} on {}", crate::kit_chain::display_name(&m.chain)))
+        .collect();
+    if !confirm(&wallets) {
+        return Err("Nothing was changed.".into());
+    }
+    let _startup = runtime::StartupLock::acquire(state).map_err(
+        |_| "Protection is being started or changed right now. Nothing was changed; try again.",
+    )?;
+    refuse_service()?;
+    let before = turned_off(state).is_some();
+    let mark = serde_json::to_vec(&TurnedOff {
+        since: chrono::Utc::now().timestamp(),
+    })
+    .map_err(|e| e.to_string())?;
+    config::save(&turned_off_path(state), &mark)?;
+    // A free runtime lock means no watchdog runs, whatever its last record says.
+    if runtime::RuntimeLock::claim_for_start(state).is_err() {
+        let stopped = crate::watchdog_restart::stop_running(state, polls).and_then(|_| {
+            runtime::RuntimeLock::claim_for_start(state)
+                .map(drop)
+                .map_err(|_| "Protection is still running. Nothing was turned off.".into())
+        });
+        if let Err(why) = stopped {
+            if !before {
+                std::fs::remove_file(turned_off_path(state)).map_err(|e| e.to_string())?;
+            }
+            return Err(why);
+        }
+    }
+    Ok("Protection is off on this computer and stays off, also after a restart. To turn it on again, ask your agent to turn protection on.".into())
+}
+/// A person at a terminal types the words. There is no flag that skips this.
+#[cfg(unix)]
+fn ask_at_terminal(wallets: &[String]) -> bool {
+    use std::io::{BufRead, Write};
+    println!(
+        "This turns protection off on this computer. Nothing will watch for losses or pause in an emergency:"
+    );
+    for wallet in wallets {
+        println!("  {wallet}");
+    }
+    print!("It stays off until you turn it on again. Type \"turn off\" to confirm: ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line).is_ok() && line.trim() == "turn off"
+}
+#[cfg(unix)]
+fn turn_off_at(state: &Path, terminal: bool) -> Result<String, String> {
+    if !terminal {
+        return Err("This has to be typed by a person at a terminal. Nothing was changed.".into());
+    }
+    // A poll ends within its own time limit; a minute covers it.
+    turn_off(state, ask_at_terminal, 240)
 }
 
 /// The login item's files for this install.
@@ -487,7 +619,7 @@ fn place(item: &LoginItem, content: &str, once: &Path) -> Result<(), String> {
 /// What happens to protection when this computer restarts, for the answers that say so.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AfterRestart {
-    /// `by_itself`, `at_login`, `when_orbit_opens`, `service` or `manual`.
+    /// `by_itself`, `at_login`, `when_orbit_opens`, `service`, `manual` or `stays_off`.
     pub starts: &'static str,
     pub note: String,
     /// The one command that changes it, for the person to run.
@@ -505,6 +637,18 @@ impl AfterRestart {
     }
 }
 pub fn after_restart(state: &Path) -> AfterRestart {
+    if turned_off(state).is_some() {
+        return AfterRestart {
+            starts: "stays_off",
+            note: format!(
+                "{TURNED_OFF}, so it doesn't start again by itself after a restart. Your agent can turn it on again."
+            ),
+            command: None,
+            for_agent: Some(
+                "When the user wants protection on again, call prepare_watchdog for each Safe.",
+            ),
+        };
+    }
     let service = crate::watchdog_restart::supervisor(state)
         .filter(|s| Some(s) != crate::watchdog_restart::own_supervisor().as_ref());
     let mut answer = answer_for(
@@ -615,6 +759,7 @@ pub fn command(argv: &[String]) -> Option<i32> {
     let asked = argv.get(1)?.as_str();
     if ![
         "--start-saved",
+        "--turn-off",
         "--remove-login-start",
         "--restore-login-start",
     ]
@@ -639,6 +784,11 @@ pub fn command(argv: &[String]) -> Option<i32> {
     };
     let done = match asked {
         "--start-saved" => run_start_saved(&state),
+        "--turn-off" => {
+            use std::io::IsTerminal;
+            let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+            turn_off_at(&state, terminal)
+        }
         "--remove-login-start" => config::save(&switched_off(&state), b"")
             .and_then(|_| login_item(&state).map_or(Ok(()), |i| i.remove()))
             .map(|_| {

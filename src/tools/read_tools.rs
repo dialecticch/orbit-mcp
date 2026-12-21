@@ -164,10 +164,17 @@ impl Service {
 
     /// When a watchdog ran here and is not running now, the one
     /// sentence that says so and how to start it again.
-    pub(crate) fn protection_stopped_note(&self) -> Option<&'static str> {
+    pub(crate) fn protection_stopped_note(&self) -> Option<String> {
+        #[cfg(feature = "write")]
+        if let Some(off) = crate::watchdog_autostart::turned_off_words(&self.settings().state_dir())
+        {
+            return Some(format!(
+                "{off}, so actions aren't watched for loss. When the user wants it on again, call prepare_watchdog for each Safe."
+            ));
+        }
         crate::watchdog_runtime::load(&self.settings().state_dir())
             .filter(crate::watchdog_runtime::Cycle::stopped)
-            .map(|_| PROTECTION_STOPPED_NOTE)
+            .map(|_| PROTECTION_STOPPED_NOTE.to_owned())
     }
 }
 
