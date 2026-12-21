@@ -875,6 +875,46 @@ mod policy {
         );
     }
 
+    /// A position both packages declare as having no curator data: the removed
+    /// feed's silence about it was no caution, so the current feed's answer
+    /// (which also leaves it out) decides. Any other omitted position stays a
+    /// caution, and with no current feed nothing is lifted.
+    #[test]
+    fn a_position_without_curator_data_by_design_is_not_held_after_a_replacement() {
+        let no_data = |id: &str| {
+            let pkg = package(id, ROOTED_PID);
+            let mut v = serde_json::to_value(&pkg.manifest).unwrap();
+            v["chains"]["8453"]["positions"][0]["market_data"] = serde_json::json!("none");
+            InstalledPackage {
+                manifest: serde_json::from_value(v).unwrap(),
+                ..pkg
+            }
+        };
+        let answered = |at: i64| crate::feed::MachineFeed {
+            last_success_unix: Some(at),
+            last_contact_unix: Some(at),
+            ..Default::default()
+        };
+        let removed = last_status(&no_data("cur/a"), CHAIN, Some(&answered(10)), 0);
+        assert_eq!(removed[ROOTED_PID].level, Severity::Normal);
+        let omitted = removed.iter().find(|(k, _)| *k != ROOTED_PID).unwrap().1;
+        assert_eq!(omitted.level, Severity::Caution);
+
+        let (cache, src, removed_at) = moved(removed[ROOTED_PID], &[no_data("cur/c")]);
+        cache.insert_package_for_test("m", "cur/c", answered(removed_at + 5));
+        assert_eq!(
+            src.severity_resolution("m", Some(ROOTED_PID)),
+            R::Curator(P::Normal)
+        );
+
+        let (_, src, _) = moved(removed[ROOTED_PID], &[]);
+        assert_ne!(
+            src.severity_resolution("m", Some(ROOTED_PID)).level(),
+            P::Normal,
+            "no package speaks for the position any more"
+        );
+    }
+
     /// A twin installed after the removal lifts only on data verified after its
     /// own install, not on anything cached in between.
     #[test]
