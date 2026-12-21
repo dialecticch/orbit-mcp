@@ -6682,8 +6682,8 @@ impl Service {
                 &restart_settings.rpc_urls,
             )
             .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?;
-            let binary = std::env::current_exe().ok().and_then(|p|p.parent().map(|d|d.join("orbit-watchdog")))
-            .filter(|p|p.is_file()).ok_or_else(|| McpError::invalid_params("The matching orbit-watchdog binary is unavailable beside Orbit. Install the complete release on this host, then resume prepare_watchdog.", None))?;
+            let binary = crate::watchdog_autostart::binary_beside_orbit()
+                .map_err(|e| McpError::invalid_params(e, None))?;
             revalidate_scope()?;
             {
                 let current = self.inner.settings.read().unwrap();
@@ -6692,46 +6692,14 @@ impl Service {
                 crate::watchdog_config::save_startup(&path, saved.as_deref(), &config)
                     .map_err(|e| McpError::internal_error(crate::redact::scrub(&e), None))?;
             }
-            let log = crate::watchdog_runtime::directory(&state).join("watchdog.log");
-            let mut options = std::fs::OpenOptions::new();
-            options.create(true).append(true);
+            let log = crate::watchdog_autostart::log_path(&state);
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-            }
-            let output = options.open(&log).map_err(|e| {
-                McpError::internal_error(crate::redact::scrub(&e.to_string()), None)
-            })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                output
-                    .set_permissions(std::fs::Permissions::from_mode(0o600))
-                    .map_err(|e| {
-                        McpError::internal_error(crate::redact::scrub(&e.to_string()), None)
-                    })?;
-            }
-            drop(runtime); // The child acquires this same lock before opening its signer.
-            // In its own session, so an AI app reconnect doesn't stop it. Reaped by this process or, after it, the system.
-            let mut command = std::process::Command::new(&binary);
-            command.arg("--config").arg(&path);
-            // Only what the guardian's signer and the runtime need.
-            let guardian_signer = crate::watchdog_config::parse(&config)
-                .map(|c| c.guardian)
-                .map_err(|e| McpError::internal_error(crate::redact::scrub(&e), None))?;
-            let env = crate::watchdog_runtime::watchdog_env(&guardian_signer, std::env::vars_os());
-            #[cfg(unix)]
-            let spawned = crate::watchdog_runtime::spawn_in_own_session(command, env, output)
-                .map_err(|e| {
-                    McpError::internal_error(
-                        crate::redact::scrub(&format!("Watchdog startup failed: {e}")),
-                        None,
-                    )
-                })?;
+            let spawned =
+                crate::watchdog_autostart::start(&state, &path, &config, &binary, runtime)
+                    .map_err(|e| McpError::internal_error(crate::redact::scrub(&e), None))?;
             #[cfg(not(unix))]
             let spawned: crate::watchdog_runtime::Spawned = {
-                let _ = (command, env, output);
+                let _ = (binary, runtime);
                 return Err(McpError::invalid_params(
                     "This host cannot start a supported user watchdog process.",
                     None,
