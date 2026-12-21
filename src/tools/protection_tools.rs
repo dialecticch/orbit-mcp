@@ -2843,8 +2843,9 @@ const WATCHDOG_START_FAILED: &str = "Your guardian has its gas, but protection c
 /// that answered with an error).
 pub(crate) const WATCHDOG_NOT_ANSWERING: &str = "Your guardian has its gas, but the watchdog on this computer is not answering, so protection couldn't start yet. Nothing was sent again.";
 
-/// The agent's step while a funded review waits for its first fresh cycle.
+/// The agent's step while protection is turned off on this computer by a person.
 const TURNED_OFF_NEXT: &str = "A person turned protection off on this computer. Tell the user it is off. Only when they want it on, call prepare_watchdog for this Safe.";
+/// The agent's step while a funded review waits for its first fresh cycle.
 const AWAITING_CYCLE_NEXT: &str = "Call enable_guardian_protection again with this same revision in a minute; it only reads, and confirms once the watchdog reports a fresh check. If it is still not confirmed, read get_protection_plan and call enable_guardian_protection with the revision it shows.";
 
 /// The guardian used its gas again after the earlier step finished. Owner words; the agent's
