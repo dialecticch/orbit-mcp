@@ -29,6 +29,8 @@ export interface HoldingRow {
  /** The protocol of its first row, as Orbit names it. */
  protocol?:string|null;
  lines:HoldingLine[];
+ /** Shown, not added: where its money is counted instead, in Orbit's words. */
+ elsewhere?:string;
 }
 export interface ChartPart {key:string;label:string;color:string;value:bigint}
 export interface PortfolioSummary {
@@ -124,13 +126,18 @@ function plainName(name:string,network:string):string {
  return name.replace(/ · (Base|Ethereum|HyperEVM|Hyperliquid|Arbitrum|Optimism)( · .*)?$/,'');
 }
 
+/** A trading account whose value Orbit doesn't add, because another balance holds it: the reason, else null. */
+function notAdded(g:HoldingGroup):string|null {
+ const values=g.rows.filter(r=>r.kind==='value');
+ return values.length>0&&values.every(r=>r.counted===false)?values[0].countedNote??'Not counted':null;
+}
 function holdingRow(g:HoldingGroup,kind:HoldingKind,sources:Map<string,string>):HoldingRow {
  const first=g.rows[0],network=first?networkOf(first,sources):'';
  const estimate=g.rows.some(r=>r.indicative);
  const protocol=g.rows.find(r=>r.protocol)?.protocol??null;
  if(kind==='trading'&&g.core){
   const open=g.rows.filter(r=>r.kind==='exposure');
-  return {id:g.id,kind,name:'Hyperliquid account',network:'Hyperliquid',amount:null,value:g.value,estimate,protocol,
+  return {id:g.id,kind,name:'Hyperliquid account',network:'Hyperliquid',amount:null,value:g.value,estimate,protocol,...(notAdded(g)?{elsewhere:notAdded(g)!}:{}),
    lines:open.map(r=>({id:r.id,label:r.name,amount:r.quantity,value:r.value,pnl:true}))};
  }
  if(g.linked){
@@ -157,7 +164,8 @@ export function portfolioSummary(doc:GlobalPortfolioSnapshot,safes:readonly Safe
  const groups:PortfolioSummary['groups']=[];
  for(const k of HOLDING_KINDS){
   const all=counted.filter(g=>kindOf(g)===k.id);
-  if(!all.length||all.every(g=>g.value===null||g.value===0n))continue;
+  // An account counted elsewhere has no value of its own, but its open positions still show.
+  if(!all.length||all.every(g=>(g.value===null||g.value===0n)&&!(notAdded(g)&&g.rows.some(r=>r.kind==='exposure'))))continue;
   const sum=all.reduce((s,g)=>s+(g.value??0n),0n);
   const rows=visible.filter(g=>kindOf(g)===k.id).map(g=>holdingRow(g,k.id,sources));
   const dust=sum-rows.reduce((s,r)=>s+(r.value??0n),0n);

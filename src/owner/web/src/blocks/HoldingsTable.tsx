@@ -19,6 +19,8 @@ export interface Holding {
  side?:'Long'|'Short';quantity?:string;protocol?:string;position:string;network:string;
  /** Dollars; null when there is no price, which keeps it out of the total and sorts it last. */
  value:number|null;
+ /** Said in place of "No price" when the value is null for another reason. */
+ valueText?:string;
  /** A last-known price stands in: the value shows with ≈. */
  approx?:boolean;
  /** A second line under the position, e.g. size, margin and profit for a perp. */
@@ -58,7 +60,7 @@ export function HoldingsTable({rows,types,caption='Holdings',showKey=true}:{rows
  </th>;
  const used=types.map(t=>({...t,v:rows.filter(r=>r.type===t.key).reduce((a,r)=>a+(r.value??0),0)})).filter(t=>t.v>0);
  const dash=<><span className="b-sr">None</span><span aria-hidden="true">–</span></>;
- const money=(v:number|null,approx?:boolean)=><span className={v===null||approx?'b-money old':'b-money'}>{v===null?'No price':<>{approx&&<><Glyph c="≈"/>{' '}</>}{usd(v)}</>}</span>;
+ const money=(v:number|null,approx?:boolean,none='No price')=><span className={v===null||approx?'b-money old':'b-money'}>{v===null?none:<>{approx&&<><Glyph c="≈"/>{' '}</>}{usd(v)}</>}</span>;
  const bar=(v:number|null,c:string)=>v===null?dash:<>{share(v,total)}<span className="b-wbar" aria-hidden="true"><i style={{width:`${Math.max(1.5,v/total*100).toFixed(1)}%`,background:c}}/></span></>;
  return <div className="b-hold">
   {showKey&&<ul className="b-key" aria-label="Asset types">
@@ -81,7 +83,7 @@ export function HoldingsTable({rows,types,caption='Holdings',showKey=true}:{rows
       <td className="b-wide dim">{r.protocol||dash}</td>
       <td className="b-wide">{r.position}{r.extra?<small>{r.extra}</small>:null}</td>
       <td className="b-wide">{r.chains&&r.chains.length>1?<span className="b-onnet"><NetworkPile chains={r.chains} names={r.network.split(/,\s*/)}/><span aria-hidden="true">{r.network}</span></span>:<span className="b-onnet">{r.chains?.[0]!==undefined?<NetworkIcon chain={r.chains[0]} name={r.network}/>:null}{r.network}</span>}</td>
-      <td className="r">{money(r.value,r.approx)}</td>
+      <td className="r">{money(r.value,r.approx,r.valueText)}</td>
       <td className="r share">{bar(r.value,c)}</td>
      </tr>
      {on?r.places!.map(p=><tr key={p.key} className="b-place">

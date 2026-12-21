@@ -42,15 +42,21 @@ describe('HIP-3 venues in the Core rows',()=>{
  });
  it('a venue the account mode may already count is shown, not added, and the total is partial with a plain note',()=>{
   const v=xyz({counts_toward_nav:false,overlap_reason:'The account mode may already count this venue in the main account'});
-  const [m]=coreAccountModels(scope(account([v],{mode:'unifiedAccount'})),NOW);
+  const [m]=coreAccountModels(scope(account([v],{mode:'dex_abstraction'})),NOW);
   expect(m.counted).toBe(decimal('7.93'));expect(m.partial).toBe(true);
   const row=m.rows.find(r=>r.id.endsWith(':venue:1:account'))!;
   expect(row.counted).toBe(false);expect(row.value).toBe(decimal('12'));expect(row.detail).toContain('may already count this venue');
   expect(m.warnings).toContain('hyper · Hyperliquid: Your Hyperliquid account mode may already count the xyz venue in your main account, so the total leaves it out rather than count it twice.');
   // An empty venue in the same mode leaves nothing in doubt.
   const empty=xyz({counts_toward_nav:false,reported_equity_usd:'0.0',positions:{rows:[],complete:true,issues:[],provenance:fresh(),source:'fresh'}});
-  const [e]=coreAccountModels(scope(account([empty],{mode:'unifiedAccount'})),NOW);
+  const [e]=coreAccountModels(scope(account([empty],{mode:'dex_abstraction'})),NOW);
   expect(e.partial).toBe(false);expect(e.counted).toBe(decimal('7.93'));expect(e.rows.some(r=>r.id.includes(':venue:'))).toBe(false);
+ });
+ it('in a unified account a venue is part of the spot balance: shown, not added, and nothing is missing',()=>{
+  const v=xyz({counts_toward_nav:false,overlap_reason:'Included in your Hyperliquid spot balance (unified account)'});
+  const [m]=coreAccountModels(scope(account([v],{mode:'unified_account'})),NOW);
+  expect(m.partial).toBe(false);expect(m.warnings).toEqual([]);expect(m.counted).toBe(decimal('7.93'));
+  expect(m.rows.find(r=>r.id.endsWith(':venue:1:account'))!.detail).toContain('Included in your Hyperliquid spot balance');
  });
  it('a venue that cannot be read makes the total partial and is named',()=>{
   const v=xyz({reported_equity_usd:null,withdrawable_usd:null,margin_used_usd:null,positions:{rows:[],complete:false,issues:['source_unavailable'],provenance:null,source:'unavailable'},positions_source:'unavailable',positions_observed_at_ms:null});
