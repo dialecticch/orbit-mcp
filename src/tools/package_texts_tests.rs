@@ -63,6 +63,21 @@ fn a_newer_version_that_changes_other_metadata_is_an_update() {
 }
 
 #[test]
+fn a_release_is_newer_than_its_own_pre_releases() {
+    use super::version_newer;
+    for (newer, older) in [
+        ("0.4.0", "0.4.0-rc.1"),
+        ("0.4.0-rc.10", "0.4.0-rc.2"),
+        ("0.4.0-rc.1", "0.3.9"),
+        ("0.10.0", "0.9.0"),
+    ] {
+        assert!(version_newer(newer, older), "{newer} over {older}");
+        assert!(!version_newer(older, newer), "{older} over {newer}");
+    }
+    assert!(!version_newer("0.4.0", "0.4.0"));
+}
+
+#[test]
 fn the_same_or_an_older_version_is_never_an_update() {
     let have = installed(manifest(|v| v["version"] = "1.0.1".into()));
     let older = manifest(|v| v["metadata"]["risk_profile"] = "aggressive".into());

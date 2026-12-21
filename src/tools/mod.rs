@@ -467,16 +467,22 @@ impl AuditRollup {
 /// Kept in the report and listed as `advisories`.
 const ADVISORY_CODES: &[&str] = &["advisory_field_omitted"];
 
-/// Loose semver comparison for update surfacing: `a` strictly newer than `b`.
-/// Non-numeric segments fall back to string comparison. Only used to tell the user a version exists.
+/// Loose semver comparison for update surfacing: `a` strictly newer than `b`. A release is newer
+/// than its own pre-releases. A version with no number falls back to string comparison. Only used
+/// to tell the user a version exists.
 fn version_newer(a: &str, b: &str) -> bool {
-    let parse = |v: &str| -> Vec<u64> {
-        v.split(['.', '-', '+'])
-            .filter_map(|s| s.parse::<u64>().ok())
-            .collect()
+    let numbers =
+        |v: &str| -> Vec<u64> { v.split('.').filter_map(|s| s.parse::<u64>().ok()).collect() };
+    let parse = |v: &str| {
+        let v = v.split('+').next().unwrap_or(v);
+        let (core, pre) = match v.split_once('-') {
+            Some((core, pre)) => (core, Some(pre)),
+            None => (v, None),
+        };
+        (numbers(core), pre.is_none(), numbers(pre.unwrap_or("")))
     };
     let (pa, pb) = (parse(a), parse(b));
-    if pa.is_empty() || pb.is_empty() {
+    if pa.0.is_empty() || pb.0.is_empty() {
         return a > b;
     }
     pa > pb
