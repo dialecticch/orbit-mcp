@@ -397,7 +397,7 @@ fn turn_off(
     };
     let refuse_service = || match service() {
         Some(s) => Err(format!(
-            "A service manages the watchdog ({}). Turn it off there; nothing was changed.",
+            "A service manages the watchdog ({}), so protection can't be turned off separately here. Nothing was changed.",
             crate::watchdog_restart::unit_of(&s).unwrap_or(s)
         )),
         None => Ok(()),
