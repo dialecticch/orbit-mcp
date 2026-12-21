@@ -12,7 +12,8 @@ import type {SidebarItem} from './sidebarModel';
 import type {AgentControl} from './shellContext';
 import {useShell} from './shellContext';
 import {useHomeSummary,useSetupStatuses,type Read,type SetupStatuses} from './homeReads';
-import {pageNeeds,protectionNeeds,protectionWord,withoutCoveredReadiness,type NeedsYouAction,type NeedsYouItem} from './homeModel';
+import {termsPending} from './TermsAccept';
+import {isSetupItem,needsUnread,pageNeeds,protectionNeeds,protectionWord,wholeList,type NeedsYouAction,type NeedsYouItem} from './homeModel';
 import {NeedsYouCard} from './NeedsYouCard';
 import {OnchainSection,useOnchainPause} from './OnchainPause';
 import {NetworkCheckSection,useNetworkCheck} from './NetworkCheck';
@@ -38,13 +39,20 @@ export const SETUP_UNREAD='Orbit can’t check your setup right now.';
  * The heading and the line under it. The heading is the answer: what needs the owner, or why Orbit can't say. `needs` is
  * null until Orbit has said what needs the owner: never "Nothing needs you" before it has been checked.
  */
-export function leadSentence({agent,needs,down=false,staleAt=null,notSetUp=false,setupUnfinished=false,setupUnread=false,empty=false,held=null}:{agent:AgentRunState|null;needs:number|null;
+/** The paired page's words too (Docs Writer, 22 Dec). */
+export const NEEDS_UNREAD='We couldn’t check what needs you just now.';
+export const NEEDS_MAYBE_MORE='There may be more. Orbit couldn’t check everything just now.';
+/** The paired page's words too: the Terms banner stands above, so the title never says nothing needs the owner. */
+export const TERMS_WAITING='Orbit’s Terms are waiting for you.';
+export function leadSentence({agent,needs,down=false,staleAt=null,notSetUp=false,setupUnfinished=false,setupUnread=false,unread=false,termsOpen=false,empty=false,held=null}:{agent:AgentRunState|null;needs:number|null;
  /** The line of a review the owner approved that Orbit no longer lists (reviewHold.ts). */held?:string|null;
  /** Orbit answered nothing at all. */down?:boolean;
  /** Orbit stopped answering after an earlier read; when that read was ("09:12 today"). */staleAt?:string|null;
  notSetUp?:boolean;
  /** The setup card shows; the lead never says nothing needs the owner above it. */setupUnfinished?:boolean;
  /** A setup Orbit can't read right now is "can't check", never "Nothing needs you". */setupUnread?:boolean;
+ /** Orbit couldn't check everything that may need the owner. */unread?:boolean;
+ /** The Terms banner shows. */termsOpen?:boolean;
  /** Nothing held yet. */empty?:boolean}):[string,string] {
  const waiting=needs===1?'One thing needs you.':`${needs} things need you.`;
  if(notSetUp)return ['Let’s finish setting up your agent.','A few steps, then it can start.'];
@@ -52,12 +60,21 @@ export function leadSentence({agent,needs,down=false,staleAt=null,notSetUp=false
  if(staleAt)return ['Orbit couldn’t read your wallets just now.',`What you see is from ${staleAt}, and something may be waiting for you. Orbit keeps trying.`];
  if(setupUnfinished)return ['Let’s finish setting up your agent.','The next step is below.'];
  if(agent==='paused')return ['Your agent is paused.',`It won’t open or add to positions until you resume it.${needs?` ${waiting}`:''}`];
+ if(unread&&!needs&&!held)return [NEEDS_UNREAD,''];
  if(needs===null)return ['Checking your agent…',''];
- if(needs)return [waiting,''];
+ if(needs)return [waiting,unread?NEEDS_MAYBE_MORE:''];
  if(held)return [held,''];
  if(setupUnread)return [SETUP_UNREAD,''];
  if(empty)return ['Add money to get started.','Send USDC to one of your wallets below, on that wallet’s network only.'];
- return ['Nothing needs you.',''];
+ return [termsOpen?TERMS_WAITING:'Nothing needs you.',''];
+}
+
+/** The bell's words beside its list, by the heading's rules: never "Nothing needs you" when Orbit couldn't check, hasn't
+ *  answered yet, or the Terms are open. null = the list says it all. */
+export function bellNote(s:HomeSummary|null|undefined,failed:boolean,count:number):string|null {
+ if(!s)return failed?NEEDS_UNREAD:'Checking your agent…';
+ if(failed||needsUnread(s))return count?NEEDS_MAYBE_MORE:NEEDS_UNREAD;
+ return !count&&termsPending(s.terms)?TERMS_WAITING:null;
 }
 
 /** Protection in one word: on everywhere, off somewhere, or couldn't be checked. */
@@ -73,6 +90,10 @@ export interface HomeViewProps {
  activity:{entries:TimelineEntry[]|null;failed:boolean;retry:()=>void};
  /** `server` is null until the summary answers. */
  needs:{server:NeedItem[]|null;page:NeedsYouItem[];failed:boolean};
+ /** Orbit couldn't check everything: an empty list is then never "Nothing needs you." */
+ needsUnread?:boolean;
+ /** The Terms banner shows above. */
+ termsOpen?:boolean;
  agent:AgentControl;
  protection:ProtectionState;
  /** The protection line opens protection. */
@@ -189,7 +210,7 @@ export function HomeView(props:HomeViewProps) {
  const down=portfolio.failed&&!portfolio.value&&needs.server===null&&needs.failed&&!notSetUp;
  const s=portfolio.value,empty=!!s&&(s.total===null||s.total<=0n)&&!s.groups.length&&!s.unreadable&&!s.missing.length;
  const setupShown=!!setup&&!props.setupEmpty;
- const [lead,rest]=leadSentence({agent:agent.state,needs:needs.server===null&&!notSetUp?null:count,down,staleAt:down?null:props.staleAt??null,notSetUp,setupUnfinished:setupShown,setupUnread:!!props.setupUnread,empty,held:heldLine});
+ const [lead,rest]=leadSentence({agent:agent.state,needs:needs.server===null&&!notSetUp?null:count,down,staleAt:down?null:props.staleAt??null,notSetUp,setupUnfinished:setupShown,setupUnread:!!props.setupUnread,unread:!!props.needsUnread,termsOpen:!!props.termsOpen,empty,held:heldLine});
  const stale=!!props.staleAt&&!down;
  const cardSaysOff=[...(needs.server??[]),...needs.page].some(n=>n.id.startsWith('protection:'));
  const quiet=notSetUp||down||stale||setupShown||needs.server===null&&agent.state===null;
@@ -236,7 +257,7 @@ export function overviewPageNeeds(scopes:SafeScope[],statuses:(OnboardingStatus|
  // Only a setup step still open makes the setup card (protection and the backup are their own items).
  const setupScope=scopes.find((s,i)=>rows[i]&&!done[i]&&!protectionNeeds([s],[rows[i]]).length&&openSetupStep(rows[i],s)!=='backup');
  const setupChain=noSafes?onboardingChain:setupScope?.chain??null;
- const items=pageNeeds({scopes,statuses:rows,setupDone:done,noSafes}).filter(i=>keepSetup||!(setupChain&&(i.id==='setup'||i.id.startsWith('setup:'))));
+ const items=pageNeeds({scopes,statuses:rows,setupDone:done,noSafes}).filter(i=>keepSetup||!(setupChain&&isSetupItem(i)));
  return {items,setupScope,setupChain,rows};
 }
 
@@ -267,6 +288,7 @@ export function HomePage({scopes,scope,onNeed,onOpen,noSafes,onboardingChain=nul
  const inScope=scope?[scope]:scopes;
  // While setup is unfinished, Overview leads with the three setup steps.
  const {items:page,setupScope,setupChain,rows}=overviewPageNeeds(scopes,statuses.value,noSafes,onboardingChain);
+ const listed=wholeList(summary.value?.needs_you??null,!!summary.value?.overview,[...(noSafes?[]:planNeeds),...page],scopes);
  const s=summary.value,fresh=docOk(s?.portfolio)?s!.portfolio as GlobalPortfolioSnapshot:null;
  // The last good portfolio stays on screen, with its time, when a later read has none.
  const kept=useRef<GlobalPortfolioSnapshot|null>(null);
@@ -303,7 +325,9 @@ export function HomePage({scopes,scope,onNeed,onOpen,noSafes,onboardingChain=nul
   week={history.value?.points??null}
   staleAt={staleLead}
   activity={{entries:s?entriesFor(s.activity,scope):noSafes?[]:null,failed:summary.failed,retry:summary.retry}}
-  needs={{server:noSafes?[]:s?withoutCoveredReadiness(s.needs_you??[],page):null,page:noSafes?page:[...planNeeds,...page],failed:summary.failed||(!!s&&s.needs_you===null)}}
+  needs={{server:noSafes?[]:listed.server?.filter(i=>!(setupChain&&isSetupItem(i)))??null,page:listed.page,failed:summary.failed||(!!s&&s.needs_you===null)}}
+  needsUnread={!noSafes&&needsUnread(s)}
+  termsOpen={termsPending(s?.terms)}
   agent={agent} protection={line?.state??null}
   onProtection={()=>{const target=offAt??scope??scopes[0];onNeed({kind:'open',to:'protection',...(target?{scope:target}:{})});}}
   onProtectionRetry={()=>{statuses.retry();summary.retry();}}

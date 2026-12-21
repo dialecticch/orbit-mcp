@@ -42,9 +42,11 @@ export function TermsAccept({terms,onAccepted,accept=acceptTerms}:{terms:TermsSt
 }
 
 /** The quiet banner: shown while Orbit says the Terms are pending; gone once accepted. Never blocks the page. */
+/** Whether the banner shows. */
+export const termsPending=(terms:TermsStatus|null|undefined):terms is TermsStatus=>!!terms&&terms.pending!==false;
 export function TermsBanner({terms,onAccepted,accept=acceptTerms}:{terms:TermsStatus|null|undefined;onAccepted:()=>void;accept?:typeof acceptTerms}) {
  const [done,setDone]=useState(false);
- if(!terms||terms.pending===false||done)return null;
+ if(!termsPending(terms)||done)return null;
  return <div data-terms-banner><Notice><strong className="v-pk-strong">{TERMS_BANNER}</strong>{' '}
   <TermsAccept terms={terms} accept={accept} onAccepted={()=>{setDone(true);onAccepted();}}/></Notice></div>;
 }
