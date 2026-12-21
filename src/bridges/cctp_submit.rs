@@ -377,15 +377,18 @@ impl<'a> Claimer<'a> {
                 .lock()
                 .await
                 .map_err(|e| e.to_string())?;
-        send_or_replace(
-            self.wallet,
-            plain,
-            parsed,
-            (route.to_chain, transmitter),
-            (message, attestation),
-            &journal,
-            send_gate,
-        )
+        // On the heap: one more async level inline is too deep for the callers' layout.
+        crate::heap_future::on_heap(|| {
+            send_or_replace(
+                self.wallet,
+                plain,
+                parsed,
+                (route.to_chain, transmitter),
+                (message, attestation),
+                &journal,
+                send_gate,
+            )
+        })
         .await
     }
 }
