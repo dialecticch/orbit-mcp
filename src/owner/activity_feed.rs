@@ -34,6 +34,10 @@ pub struct Entry {
     pub technical: Value,
 }
 
+/// The line of a send Orbit couldn't settle by itself: it may be on chain.
+pub const MAY_HAVE_GONE_THROUGH: &str =
+    "This may have gone through. Ask your agent to show the position before trying again.";
+
 /// Statuses that never sent anything and can no longer run. Rows in these settle on their
 /// own after [`crate::reliability::SETTLE_AFTER_S`], or when the owner clears them.
 pub fn never_sent_final(status: &str) -> bool {
@@ -202,7 +206,7 @@ pub fn from_operation(o: &Value) -> Option<Entry> {
         st::PENDING | st::SEND_UNCONFIRMED | st::RECEIPT_UNCONFIRMED => {
             ("progress", "In progress".to_string())
         }
-        st::MANUAL_CHECK_REQUIRED => ("progress", "Being checked".to_string()),
+        st::MANUAL_CHECK_REQUIRED => ("progress", MAY_HAVE_GONE_THROUGH.to_string()),
         st::REFUNDED => ("info", "Refunded".to_string()),
         st::NOT_EXECUTED_ATTESTED | st::CANCELLED | st::NOT_ON_CHAIN => {
             ("info", "Didn’t happen · nothing moved".to_string())

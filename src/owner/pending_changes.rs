@@ -497,14 +497,49 @@ pub fn needs_item(c: &PendingCheckout, now: i64) -> NeedItem {
     }
 }
 
-/// Needs-you notices for every unfinished checkout. Local files only,
-/// so the attempt record is not read here.
+/// The notice of a plan payment that waits only for the agent (#378): the owner has nothing
+/// left to approve, and nothing moves until the agent is told.
+pub const PLAN_WAITS_TITLE: &str = "Your plan isn’t active yet";
+pub const PLAN_WAITS_DETAIL: &str =
+    "Your agent still has to make the payment. Tell your agent: “Finish my plan payment.”";
+
+/// Whether an entry waits only for the agent to pay the plan: every owner step in it is done
+/// (it ran, or it holds nothing but the payment) and the agent can make that payment now.
+fn plan_waits_for_agent(ctx: &PipelineCtx, c: &PendingCheckout) -> bool {
+    if !c.items.iter().any(|i| i.kind == "subscription")
+        || !(c.executed || c.items.iter().all(|i| i.kind == "subscription"))
+    {
+        return false;
+    }
+    let Some(draft) = scope_of(ctx, &c.safe).and_then(|s| drafts::load(ctx, &s).ok()) else {
+        return false;
+    };
+    draft.items.iter().any(|i| {
+        c.items.iter().any(|e| e.item_id == i.id)
+            && matches!(&i.intent, Intent::Subscription { tier, payment }
+                if super::subscription_checkout::waits_for_agent(ctx, payment, tier))
+    })
+}
+
+/// Needs-you notices for every unfinished checkout, and for a plan payment that waits for the
+/// agent, also after the owner's own approval ran. Local files only, so the attempt record is
+/// not read here.
 pub fn needs_items(ctx: &PipelineCtx, now: i64) -> Vec<NeedItem> {
     checkouts(ctx, |_| "unknown")
         .0
         .iter()
-        .filter(|c| !c.executed)
-        .map(|c| needs_item(c, now))
+        .filter_map(|c| {
+            let plan = plan_waits_for_agent(ctx, c);
+            if c.executed && !plan {
+                return None;
+            }
+            let mut item = needs_item(c, now);
+            if plan {
+                item.title = PLAN_WAITS_TITLE.into();
+                item.detail = Some(PLAN_WAITS_DETAIL.into());
+            }
+            Some(item)
+        })
         .collect()
 }
 
