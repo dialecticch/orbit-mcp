@@ -254,6 +254,18 @@ pub(crate) fn note_reading(
     }
 }
 
+/// Boot sweep of reviews stranded `executing`. A review claimed before this process's poller was
+/// spawned was claimed by one that ended: single_instance leaves no other actor, and
+/// `claim_pending` refuses non-`pending` rows. The owner page is up while the sweep's turn comes, so
+/// a review claimed since then is being sent and stays claimed.
+fn sweep_stranded_at_start(
+    store: &IndexerStore,
+    started_unix: i64,
+    now: i64,
+) -> crate::Result<Vec<crate::indexer::store::PendingConfirmation>> {
+    store.sweep_stranded_executing(started_unix - 1, now)
+}
+
 pub fn spawn(
     settings: Arc<std::sync::RwLock<Settings>>,
     providers: Arc<std::sync::RwLock<Providers>>,
@@ -278,6 +290,9 @@ pub fn spawn(
             crate::reliability::heartbeat_dir_in(&s.state_dir()),
         )
     };
+    // Before anything waits on the network: a review claimed from here on is being sent by this
+    // process ([`sweep_stranded_at_start`]).
+    let started_unix = Utc::now().timestamp();
     tokio::spawn(async move {
         tracing::info!(interval_s = interval, "portfolio poller started");
         // Reconcile on restart (once, before the loop): re-resolve pending operations
@@ -307,19 +322,14 @@ pub fn spawn(
             let _ =
                 crate::reliability::reconcile_pending(&store, &p, &s, Utc::now().timestamp()).await;
         }
-        // Boot sweep of reviews stranded `executing`: at boot any claimed row is
-        // stranded by definition (a fresh process, single_instance, no other actor),
-        // and `claim_pending` refuses non-`pending` rows.
+        match sweep_stranded_at_start(&store.lock().unwrap(), started_unix, Utc::now().timestamp())
         {
-            let now = Utc::now().timestamp();
-            match store.lock().unwrap().sweep_stranded_executing(now, now) {
-                Ok(recovered) => {
-                    for p in &recovered {
-                        tracing::warn!(pending_id = %p.id, machine = %p.machine, "review was stranded `executing` by a dead claimer — recovered to pending (re-approvable)");
-                    }
+            Ok(recovered) => {
+                for p in &recovered {
+                    tracing::warn!(pending_id = %p.id, machine = %p.machine, "review was stranded `executing` by a dead claimer — recovered to pending (re-approvable)");
                 }
-                Err(e) => tracing::warn!(error = %e, "stranded-executing sweep failed"),
             }
+            Err(e) => tracing::warn!(error = %e, "stranded-executing sweep failed"),
         }
         // ...and periodically thereafter: `never_broadcast` requires the operator's
         // nonce to stay unconsumed across two reads NONCE_UNCONSUMED_CONFIRM_S apart,
@@ -1043,6 +1053,45 @@ mod reconcile_cadence_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An approval made on the owner page while the start-up checks still read the network keeps its
+    /// review; only one claimed before this start goes back to waiting.
+    #[test]
+    fn the_start_up_sweep_leaves_a_review_claimed_since_the_start() {
+        let d = tempfile::tempdir().unwrap();
+        let store = IndexerStore::open(&d.path().join("index.sqlite3")).unwrap();
+        for id in ["before", "since"] {
+            store
+                .insert_pending(&crate::indexer::store::PendingConfirmation {
+                    id: id.into(),
+                    machine: "m1".into(),
+                    call_spec_json: "{}".into(),
+                    summary_json: "{}".into(),
+                    sim_json: "{}".into(),
+                    reason: "above threshold".into(),
+                    initiator: "agent".into(),
+                    created_unix: 100,
+                    expires_unix: 100_000,
+                    status: "pending".into(),
+                    result_json: None,
+                    mode: "explicit_approval".into(),
+                    resolve_after: None,
+                    target: "dev".into(),
+                })
+                .unwrap();
+        }
+        assert!(store.claim_pending("before", 999).unwrap());
+        assert!(store.claim_pending("since", 1_000).unwrap());
+        let back = sweep_stranded_at_start(&store, 1_000, 1_020).unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].id, "before");
+        assert!(!store.object_pending("since", None).unwrap(), "being sent");
+        // The start is noted before anything waits.
+        let src = include_str!("poller.rs");
+        let body = &src[src.find("\npub fn spawn(").unwrap()..];
+        assert!(body.find("let started_unix").unwrap() < body.find("tokio::spawn(").unwrap());
+        assert!(body.find("let started_unix").unwrap() < body.find(".await").unwrap());
+    }
 
     #[cfg(feature = "write")]
     #[test]
