@@ -479,6 +479,80 @@ fn a_tampered_record_is_never_used() {
     assert!(confirm(state, safe(), &call, "k3", NOW).unwrap().is_none());
 }
 
+/// An order that differs in value from the one prepared with a stop is held back; one that only
+/// spells the same values differently carries the stop.
+#[test]
+fn an_order_that_differs_from_the_one_with_a_stop_is_held_back() {
+    use crate::tools::perp_stops::{close_not_sent, differs_from_prepared};
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let order = |px: Value, sz: &str, reduce: bool| {
+        json!({"kind": "harvest", "action": "hl.place.HYPE", "swap_orders": [], "params": {
+            "is_buy": true, "limit_px": px, "sz": sz, "reduce_only": reduce, "tif": "3", "slot": "0"}})
+    };
+    let prepared = order(json!("4500"), "250", false);
+    let differs = |c: &Value| differs_from_prepared(state, safe(), c);
+    let hash = |c: &Value| crate::tools::perp_stops::call_hash(c);
+    // A prepared call is already in the one spelling: its hash is that of its own bytes.
+    assert_eq!(
+        hash(&prepared),
+        alloy::primitives::keccak256(serde_json::to_vec(&prepared).unwrap())
+    );
+    // Nothing prepared with a stop: nothing is held back.
+    assert!(!differs(&prepared));
+
+    let mut p = preview_of(price("38"), NOW);
+    p.entry_call_hash = hash(&prepared);
+    save_pending(state, &prepared, &p).unwrap();
+    for same in [
+        prepared.clone(),
+        order(json!("4500.0"), "0250", false),
+        order(json!(4500), "250", false),
+    ] {
+        assert!(!differs(&same), "{same}");
+        assert_eq!(hash(&same), hash(&prepared), "{same}");
+    }
+    for other in [
+        order(json!("4501"), "250", false),
+        order(json!("4500"), "251", false),
+        order(json!("4500.1"), "250", false),
+    ] {
+        assert!(differs(&other), "{other}");
+        assert!(confirm(state, safe(), &other, "k0", NOW).unwrap().is_none());
+    }
+    // A reduce-only order, another market and a call that is no order are never held back.
+    assert!(!differs(&order(json!("4501"), "250", true)));
+    let mut elsewhere = order(json!("4501"), "250", false);
+    elsewhere["action"] = json!("hl.place.ETH");
+    assert!(!differs(&elsewhere));
+    assert!(!differs(&json!({"kind": "swap", "quote_id": "q"})));
+
+    // Another spelling is sent with the stop, and then no order waits any more.
+    let changed = order(json!("4501"), "250", false);
+    let respelled = order(json!("4500.0"), "250", false);
+    let intent = confirm(state, safe(), &respelled, "k1", NOW)
+        .unwrap()
+        .unwrap();
+    assert!(!differs(&changed));
+    // Proven never sent: the stop waits for its order again.
+    close_not_sent(state, &intent);
+    assert!(differs(&changed));
+    // Preparing the changed order without a stop is an answer too.
+    forget_pending(state, safe(), &changed);
+    assert!(!differs(&changed));
+}
+
+/// Execute asks before it sends, and only for a call that found no stop of its own.
+#[test]
+fn execute_holds_back_a_differing_order_before_its_send() {
+    let src = include_str!("write_tools.rs");
+    let body = &src[src.find("async fn execute_action(").unwrap()..];
+    let confirm = body.find("perp_stops::confirm(").unwrap();
+    let check = body.find("perp_stops::differs_from_prepared(").unwrap();
+    let send = body.find("pipeline::execute_with_policy(").unwrap();
+    assert!(confirm < check && check < send);
+}
+
 #[test]
 fn the_preview_checks_the_stop_before_anything_is_recorded() {
     let px = |p: &str| WireDecimal::parse(p).unwrap();

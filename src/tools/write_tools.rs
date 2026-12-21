@@ -2447,6 +2447,29 @@ impl Service {
         } else {
             None
         };
+        // An order that isn't the one prepared with a stop-loss would go out without it. A retry of
+        // something already sent is answered from its record as always.
+        if run_on == RunOn::Live
+            && stop_intent.is_none()
+            && super::perp_stops::differs_from_prepared(&state_dir, safe, &call_key)
+            && super::perp_stops::nothing_sent(
+                &self
+                    .inner
+                    .indexer
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                &core.idempotency_key,
+            )
+        {
+            return Err(McpError::invalid_params(
+                super::perp_stops::DIFFERS_FROM_PREPARED,
+                Some(serde_json::json!({
+                    "state": "order_differs_from_prepared",
+                    "sent": false,
+                    "next": super::perp_stops::DIFFERS_NEXT,
+                })),
+            ));
+        }
         let idempotency_key = core.idempotency_key.clone();
         let stall = crate::writes::timings::StallMarker::new();
         let outcome = tokio::time::timeout(
