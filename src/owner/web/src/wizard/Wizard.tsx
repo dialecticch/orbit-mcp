@@ -1,3 +1,4 @@
+import {PROTECTION_STUCK_TITLE} from './ProtectionRestartCard';
 import {callOrbit} from '../transport';
 import { formatEther } from "viem";
 import { PhaseSteps } from "./Stepper";
@@ -479,6 +480,7 @@ export function protectionHeadline(status: string | undefined): string {
   switch (status) {
     case "needs_funding": return "Turn on protection.";
     case "needs_watchdog": return "Turn on protection.";
+    case "watchdog_stuck": return PROTECTION_STUCK_TITLE;
     case "unknown": return "Your protection wallet’s balance couldn’t be read.";
     case "watchdog_unverified": return "Protection is running but hasn’t reported yet.";
     case "unsupported_host": return "Protection can’t run on this computer.";
@@ -1343,7 +1345,7 @@ export function LiveWizard({
     <section className="wz-stop" data-stop="protection" data-protection-status={protection?.status}>
       <h2 className="wz-h">{headline}</h2>
       {!unknownReason && <p className="wz-lede" role={runError ? "alert" : "status"}>{sentence}</p>}
-      {protection?.status === "unsupported_host"
+      {protection?.status === "unsupported_host" || protection?.status === "watchdog_stuck"
         ? <button className="wz-primary" onClick={onManage ?? onConsole}>Open console</button>
         : canRun && !runError
           ? <button className="wz-primary" disabled={running || awaitingConfirmation} onClick={() => void run(true)}>{protection?.status === "needs_funding" ? "Fund the protection wallet" : "Turn on protection"}</button>
