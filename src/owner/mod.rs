@@ -37,6 +37,8 @@ pub mod pending_changes;
 pub mod permission_review;
 #[cfg(feature = "write")]
 pub mod plain_words;
+#[cfg(feature = "write")]
+pub(crate) mod portal_holdings;
 pub mod portal_pairings;
 mod portal_pairings_route;
 #[cfg(feature = "write")]

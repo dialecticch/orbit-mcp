@@ -1809,6 +1809,7 @@ pub async fn read_safe(
         Ok(mut cache) => reconcile(&mut result, &mut cache, &key),
         Err(poisoned) => reconcile(&mut result, &mut poisoned.into_inner(), &key),
     }
+    super::hypercore_holdings::remember(&result, now());
     result
 }
 
@@ -3613,7 +3614,7 @@ mod open_orders_read_tests {
 
 #[cfg(test)]
 #[path = "hypercore_nav_determinism_tests.rs"]
-mod hypercore_nav_determinism_tests;
+pub(crate) mod hypercore_nav_determinism_tests;
 #[cfg(test)]
 #[path = "hypercore_v18i_tests.rs"]
 mod hypercore_v18i_tests;

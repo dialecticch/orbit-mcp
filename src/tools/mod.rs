@@ -3816,6 +3816,30 @@ impl Service {
         Ok(doc)
     }
 
+    /// `machine`'s saved reading as the owner page names it, or `None` when it has none. Reads no
+    /// chain: unlike [`Self::portfolio_read_capped`] it leaves out the policy block, which does.
+    pub(crate) async fn saved_portfolio(
+        &self,
+        machine: &str,
+    ) -> Option<crate::portfolio::PortfolioDoc> {
+        let cfg = self.machine_cfg(machine).ok()?;
+        let row = {
+            let store = self.inner.indexer.lock().unwrap_or_else(|p| p.into_inner());
+            store.latest_snapshot(machine).ok()??
+        };
+        let mut doc = crate::portfolio::doc_from_snapshot(
+            &row,
+            &cfg.chain,
+            chrono::Utc::now().timestamp(),
+            self.settings().mcp.poll_interval_s,
+            &[],
+            &self.inner.indexer,
+        );
+        self.attach_package_display(machine, &mut doc, false, None)
+            .await;
+        Some(doc)
+    }
+
     /// Package positions are named by their governing curator's label (both builds), and
     /// request-then-collect exits get their `collect` state (write builds). `live`: no live read
     /// failed for this doc, so readiness is probed; `false` for a snapshot served because the live

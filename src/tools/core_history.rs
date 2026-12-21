@@ -34,6 +34,10 @@ impl Service {
         let settings = self.settings();
         let now = chrono::Utc::now().timestamp();
         let mut taken = 0;
+        // A paired page shows the last reading this Orbit holds in memory, so after a start there
+        // is one more reading per wallet, only while a page is paired.
+        let paired =
+            crate::owner::portal_pairings::list(&settings.state_dir()).is_ok_and(|l| !l.is_empty());
         for (machine, cfg) in &settings.machines {
             if crate::chain::chain_id_for(&cfg.chain) != Some(999) || cfg.safe.is_zero() {
                 continue;
@@ -44,8 +48,10 @@ impl Service {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .latest_core_point_unix(machine);
+            let page_waits =
+                paired && crate::reads::hypercore_holdings::last_reading(cfg.safe).is_none();
             match last {
-                Ok(Some(at)) if now - at < READING_AGE_S => continue,
+                Ok(Some(at)) if now - at < READING_AGE_S && !page_waits => continue,
                 Ok(_) => {}
                 Err(e) => {
                     tracing::warn!(machine = %machine, error = %e, "Core reading skipped");

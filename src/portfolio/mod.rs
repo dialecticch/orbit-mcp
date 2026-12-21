@@ -129,6 +129,9 @@ fn bridge_state_label(s: crate::bridges::BridgeState) -> String {
     .to_string()
 }
 
+/// The warning a document carries when the record of transfers on their way couldn't be read.
+pub(crate) const TRANSFERS_UNREADABLE: &str = "Bridge ledger is unavailable. In-flight transfers and total NAV are unverified; other holdings remain visible.";
+
 /// Pending `kind="bridge"` ops for `machine`, parsed. Short lock (dropped before
 /// returning), never held across an await. Unparseable detail_json is skipped
 /// from the list and reported as a warning.
@@ -140,9 +143,13 @@ fn parsed_pending_bridges(
     Vec<String>,
     bool,
 ) {
-    let ops = match store.lock().ok().and_then(|guard| guard.pending_operations().ok()) {
+    let ops = match store
+        .lock()
+        .ok()
+        .and_then(|guard| guard.pending_operations().ok())
+    {
         Some(ops) => ops,
-        None => return (Vec::new(), vec!["Bridge ledger is unavailable. In-flight transfers and total NAV are unverified; other holdings remain visible.".into()], false),
+        None => return (Vec::new(), vec![TRANSFERS_UNREADABLE.into()], false),
     };
     let mut out = Vec::new();
     let mut warnings = Vec::new();

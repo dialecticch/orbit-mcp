@@ -5,7 +5,8 @@
 //! reads on chain, rules, on-chain pause, pending checkouts, the Hyperliquid
 //! account. Install-wide, as the owner page shows them: agent state and limits,
 //! Needs-you titles, Activity (last 7 days, at most 50 sent).
-//! `orbit_valued` stays empty in v1: the page drops it (§4.7, v1.1 reads it on chain).
+//! `holdings` is everything those Safes hold ([`super::portal_holdings`]). `orbit_valued` stays
+//! empty: an older page adds up whatever is in it and knows no loans.
 
 use serde_json::{Value, json};
 
@@ -201,6 +202,8 @@ pub(crate) async fn parts(
             .then(|| cfg.safe.to_checksum(None))
     });
 
+    let holdings = super::portal_holdings::gather(service, owned, now).await;
+
     Parts {
         orbit_version: env!("CARGO_PKG_VERSION").to_owned(),
         hyperliquid_account,
@@ -212,6 +215,7 @@ pub(crate) async fn parts(
         onchain_pause,
         pending_changes: pending_titles,
         orbit_valued: Vec::<Value>::new(),
+        holdings: Some(holdings),
         protection,
         pause_receipts,
     }
