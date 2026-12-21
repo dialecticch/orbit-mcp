@@ -668,19 +668,28 @@ pub fn after_restart(state: &Path) -> AfterRestart {
         lingers(),
         ran_here(state),
     );
-    if matches!(answer.starts, "by_itself" | "at_login") && session_only_settings() {
+    let unsure = matches!(answer.starts, "by_itself" | "at_login") && session_only_settings();
+    if unsure {
         answer.starts = "at_login";
         answer.note = "After this computer restarts, protection may not start again by itself, because this Orbit uses proxy, certificate or folder settings that a start at login doesn't have. If it doesn't, it starts when your agent next opens Orbit.".into();
     }
-    if answer.starts == "at_login" && !lingers() && in_own_unit(state) {
-        answer
-            .note
-            .push_str(" It also stops when you log out of this computer.");
+    if answer.starts == "at_login" && !lingers() {
+        answer.note.push_str(at_logout(in_own_unit(state), unsure));
     }
     if answer.command.is_some() {
         answer.note.push_str(LINGER_OFFER);
     }
     answer
+}
+/// Without linger, protection that started at login ends with the last login session.
+fn at_logout(in_own_unit: bool, unsure: bool) -> &'static str {
+    match (in_own_unit, unsure) {
+        (true, _) => " It also stops when you log out of this computer.",
+        (false, false) => " From then on it also stops when you log out of this computer.",
+        (false, true) => {
+            " If it started at login, it also stops when you log out of this computer."
+        }
+    }
 }
 fn answer_for(service: bool, item: bool, lingers: bool, known_here: bool) -> AfterRestart {
     let (starts, note, command) = if service {
