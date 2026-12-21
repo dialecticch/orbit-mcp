@@ -573,24 +573,36 @@ pub fn plain_reason(text: &str) -> Option<String> {
     }
 }
 
-/// POST the signed action. `Err` is a transport failure (unreachable).
+/// POST the signed action. `Err`: it never left this machine. A send that got no readable answer may
+/// have been carried out; it is `Ok` with status `unreachable`, like a 5xx.
 pub async fn submit(body: &Value) -> Result<ExchangeOutcome, String> {
     // A test build never sends a signed action without its loopback stand-in.
     #[cfg(feature = "acceptance-fixtures")]
     if exchange_override(std::env::var("ORBIT_HYPERLIQUID_EXCHANGE_URL").ok()).is_none() {
         return Err(FIXTURES_EXCHANGE_REFUSED.into());
     }
+    submit_to(&exchange_url(), body).await
+}
+
+async fn submit_to(url: &str, body: &Value) -> Result<ExchangeOutcome, String> {
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(8))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())?;
-    let response = http
-        .post(exchange_url())
-        .json(body)
-        .send()
-        .await
-        .map_err(|e| crate::redact::url(&e.to_string()))?;
+    let response = match http.post(url).json(body).send().await {
+        Ok(r) => r,
+        Err(e) if e.is_connect() || e.is_builder() => {
+            return Err(crate::redact::url(&e.to_string()));
+        }
+        Err(e) => {
+            return Ok(ExchangeOutcome {
+                status: "unreachable",
+                reason: None,
+                raw: json!({"error": crate::redact::url(&e.to_string())}),
+            });
+        }
+    };
     let status = response.status().as_u16();
     let text = response.text().await.unwrap_or_default();
     let parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({"response": text}));
@@ -1497,6 +1509,26 @@ mod acceptance_gap_a_exchange {
 
     // The host is parsed: a name that only starts like a loopback address is
     // another machine, and the real endpoint stands.
+    /// Only a send that never left says nothing was sent. One whose answer was lost may have been
+    /// carried out, and a second try would move margin twice.
+    #[tokio::test]
+    async fn a_lost_answer_is_never_reported_as_not_sent() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/exchange", listener.local_addr().unwrap());
+        let taken = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            // Reads the request, then closes without answering.
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            s.read(&mut buf).await.unwrap()
+        });
+        let lost = submit_to(&url, &json!({"action": "x"})).await.unwrap();
+        assert!(taken.await.unwrap() > 0, "it was sent");
+        assert_eq!(lost.status, "unreachable");
+        // Nothing listens there any more: it never left.
+        assert!(submit_to(&url, &json!({"action": "x"})).await.is_err());
+    }
+
     #[test]
     fn exchange_url_override_needs_a_loopback_host_not_a_loopback_prefix() {
         for other in [

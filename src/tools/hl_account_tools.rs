@@ -936,10 +936,17 @@ pub(crate) fn card(
             "Prepare the change again; nothing was sent twice.".to_owned(),
             "Prepare again",
         ),
-        _ => (
+        "unreachable" => (
             "Hyperliquid could not be reached.".to_owned(),
             "Nothing was sent. Try again in a minute.".to_owned(),
             "Try again",
+        ),
+        // `unconfirmed`, and any state without words of its own: never "nothing was sent".
+        _ => (
+            "Hyperliquid didn't answer.".to_owned(),
+            "This may have gone through. Check your Hyperliquid account before trying again."
+                .to_owned(),
+            "Check again",
         ),
     };
     json!({"state": state, "headline": headline, "sentence": sentence, "primary": primary, "summary": format!("{headline} {sentence}")})
@@ -1584,8 +1591,9 @@ impl Service {
                 };
                 card(state, &preimage.market, &preimage.target, reason, None)
             }
+            // It was sent and no readable answer came back: never "nothing was sent".
             _ => card(
-                "unreachable",
+                "unconfirmed",
                 &preimage.market,
                 &preimage.target,
                 None,
@@ -2085,6 +2093,18 @@ mod tests {
     }
 
     #[test]
+    fn an_unanswered_change_says_to_check_first() {
+        for state in ["unconfirmed", "a state added later"] {
+            let c = card(state, "ETH-PERP", "Cross 2×", None, None);
+            assert_eq!(
+                c["sentence"],
+                "This may have gone through. Check your Hyperliquid account before trying again."
+            );
+            assert!(!c.to_string().contains("Nothing was sent"));
+        }
+    }
+
+    #[test]
     fn every_result_and_error_card_has_one_headline_one_sentence_one_primary() {
         for state in [
             "confirmed",
@@ -2098,6 +2118,7 @@ mod tests {
             "busy",
             "open_orders",
             "nonce",
+            "unconfirmed",
             "unreachable",
         ] {
             let c = card(
