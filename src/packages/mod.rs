@@ -34,7 +34,6 @@ pub mod provenance;
 pub mod registry;
 pub mod retired;
 pub mod root_provenance;
-pub mod transpile_verify;
 
 /// The signing domain: a FROZEN PROTOCOL IDENTIFIER that happens to contain a
 /// `3`. It is **not** `schema_version` and must never be made to track it.
