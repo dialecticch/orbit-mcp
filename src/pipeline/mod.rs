@@ -1812,6 +1812,52 @@ fn global_counters_for(
     ))
 }
 
+/// What every Safe the signed limits name, and the acting one, sent to `recipient` in the last 24 h,
+/// in `decimals`. Read as [`global_counters_for`] reads the fleet total: from the ledger by the
+/// signed name, so a Safe no longer in config counts, each at the scale of its latest snapshot.
+/// `Err` when any Safe's part can't be read: a smaller sum is never returned.
+fn fleet_sent_to(
+    ctx: &PipelineCtx,
+    g1: &crate::policy::global::GlobalMandate,
+    acting: &str,
+    recipient: alloy::primitives::Address,
+    decimals: u8,
+) -> std::result::Result<U256, String> {
+    let since = chrono::Utc::now().timestamp() - 86_400;
+    let key = recipient.to_checksum(None);
+    let mut safes: std::collections::BTreeSet<&str> =
+        g1.mandate.safes.iter().map(String::as_str).collect();
+    safes.insert(acting);
+    let guard = ctx.indexer.lock().unwrap();
+    let mut parts = Vec::new();
+    for safe in safes {
+        let rows = guard
+            .spends_since(safe, since)
+            .map_err(|e| format!("{safe}: its 24h spend couldn't be read: {e}"))?;
+        let (sent, corrupt) = net_spend_window(
+            &rows_to_recipient(&rows, &key),
+            |ref_id| guard.charge_ts(safe, ref_id).ok().flatten(),
+            since,
+        );
+        if !corrupt.is_empty() {
+            return Err(format!("{safe}: {}", corrupt.join("; ")));
+        }
+        let scale = guard
+            .latest_snapshot(safe)
+            .ok()
+            .flatten()
+            .and_then(|r| r.nav_decimals);
+        parts.push(g1_contributor(safe, sent, scale)?);
+    }
+    let total = crate::policy::g1_runtime::aggregate_spend(&parts, &Default::default(), Vec::new());
+    crate::portfolio::Signed::parse_units(&total.spent_24h, decimals).map_err(|e| {
+        format!(
+            "the 24h total sent to {key} ({}) does not convert at this safe's decimals: {e}",
+            total.spent_24h
+        )
+    })
+}
+
 /// The internal bridge sends in a Safe's 24 h window and what they were charged: each charge row
 /// (`ref_id` = the send's op id) whose op is a bridge to a governed network that went out (in
 /// flight or arrived), net of that send's own releases in the window, in the Safe's accounting
@@ -1930,7 +1976,7 @@ pub(crate) fn cadence_is_fleet_wide(ctx: &PipelineCtx) -> bool {
 
 /// Per-safe counters. `recipient` is the owner-leaf recipient of the action under evaluation,
 /// when it is one: its rolling-24h window is netted from the same ledger rows, filtered by the
-/// recipient the charge recorded.
+/// recipient the charge recorded. Under G1, `policy_for` replaces it with [`fleet_sent_to`].
 fn counters_for(
     ctx: &PipelineCtx,
     machine: &str,
@@ -3893,12 +3939,8 @@ pub async fn policy_for(
         None => governing_mandate(ctx, machine, &sim.operating_mode)
             .ok_or_else(|| Error::MandateRequired(machine.to_string()))?,
     };
-    let mut counters = counters_for(
-        ctx,
-        machine,
-        gathered.ccy_decimals,
-        owner_leaf_for(ctx, machine, call).map(|l| l.recipient),
-    )?;
+    let recipient = owner_leaf_for(ctx, machine, call).map(|l| l.recipient);
+    let mut counters = counters_for(ctx, machine, gathered.ccy_decimals, recipient)?;
 
     // Under G1 the daily budget is global: spend on one chain consumes the other's headroom. The
     // per-safe ledgers stay the source; this replaces only the reading the cap compares against,
@@ -3936,6 +3978,24 @@ pub async fn policy_for(
                     Some(format!("fleet 24h spend aggregation failed: {e}"));
                 tracing::warn!(error = %e, "global spend aggregation failed — reading marked incomplete (increases fail closed)")
             }
+        }
+        // The recipient's daily total is the fleet's too, under the same document. One that can't be
+        // read in full is not there, which the cap refuses.
+        if let Some(r) = recipient {
+            counters.spent_24h_to_recipient = match fleet_sent_to(
+                ctx,
+                g,
+                machine,
+                r,
+                gathered.ccy_decimals,
+            ) {
+                Ok(sent) => Some(sent),
+                Err(e) => {
+                    tracing::warn!(error = %e, "the fleet's 24h total to this recipient is incomplete");
+                    counters.spend_incomplete.get_or_insert(e);
+                    None
+                }
+            };
         }
     }
     // Re-measure held actions first, so a loss found now is in the window this check evaluates
