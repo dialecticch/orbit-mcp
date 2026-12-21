@@ -4634,6 +4634,8 @@ impl Service {
         );
         // What still stands between this wallet and working, in the words already behind each verdict.
         #[cfg(feature = "write")]
+        self.add_protection_state(&mut body);
+        #[cfg(feature = "write")]
         if let Some(readiness) = self.readiness_of(&body) {
             body["readiness"] = readiness;
         }
@@ -6620,6 +6622,17 @@ impl Service {
                 ));
             }
             let state = settings.state_dir();
+            // One that would end at logout is moved to this session first; the gate then finds the
+            // moved one, or none and starts it.
+            #[cfg(unix)]
+            if let Some(moving) = crate::watchdog_autostart::move_to_this_session(&state) {
+                for _ in 0..150 {
+                    if moving.exited().is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+            }
             // The start gate: everything that decides whether a new watchdog may start runs in
             // `watchdog_start_gate`, which the tests drive.
             let (_startup, runtime) = match watchdog_start_gate(
@@ -6682,8 +6695,8 @@ impl Service {
                 &restart_settings.rpc_urls,
             )
             .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?;
-            let binary = std::env::current_exe().ok().and_then(|p|p.parent().map(|d|d.join("orbit-watchdog")))
-            .filter(|p|p.is_file()).ok_or_else(|| McpError::invalid_params("The matching orbit-watchdog binary is unavailable beside Orbit. Install the complete release on this host, then resume prepare_watchdog.", None))?;
+            let binary = crate::watchdog_autostart::binary_beside_orbit()
+                .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?;
             revalidate_scope()?;
             {
                 let current = self.inner.settings.read().unwrap();
@@ -6692,46 +6705,14 @@ impl Service {
                 crate::watchdog_config::save_startup(&path, saved.as_deref(), &config)
                     .map_err(|e| McpError::internal_error(crate::redact::scrub(&e), None))?;
             }
-            let log = crate::watchdog_runtime::directory(&state).join("watchdog.log");
-            let mut options = std::fs::OpenOptions::new();
-            options.create(true).append(true);
+            let log = crate::watchdog_autostart::log_path(&state);
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-            }
-            let output = options.open(&log).map_err(|e| {
-                McpError::internal_error(crate::redact::scrub(&e.to_string()), None)
-            })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                output
-                    .set_permissions(std::fs::Permissions::from_mode(0o600))
-                    .map_err(|e| {
-                        McpError::internal_error(crate::redact::scrub(&e.to_string()), None)
-                    })?;
-            }
-            drop(runtime); // The child acquires this same lock before opening its signer.
-            // In its own session, so an AI app reconnect doesn't stop it. Reaped by this process or, after it, the system.
-            let mut command = std::process::Command::new(&binary);
-            command.arg("--config").arg(&path);
-            // Only what the guardian's signer and the runtime need.
-            let guardian_signer = crate::watchdog_config::parse(&config)
-                .map(|c| c.guardian)
-                .map_err(|e| McpError::internal_error(crate::redact::scrub(&e), None))?;
-            let env = crate::watchdog_runtime::watchdog_env(&guardian_signer, std::env::vars_os());
-            #[cfg(unix)]
-            let spawned = crate::watchdog_runtime::spawn_in_own_session(command, env, output)
-                .map_err(|e| {
-                    McpError::internal_error(
-                        crate::redact::scrub(&format!("Watchdog startup failed: {e}")),
-                        None,
-                    )
-                })?;
+            let spawned =
+                crate::watchdog_autostart::start(&state, &path, &config, &binary, runtime)
+                    .map_err(|e| McpError::internal_error(crate::redact::scrub(&e), None))?;
             #[cfg(not(unix))]
             let spawned: crate::watchdog_runtime::Spawned = {
-                let _ = (command, env, output);
+                let _ = (binary, runtime);
                 return Err(McpError::invalid_params(
                     "This host cannot start a supported user watchdog process.",
                     None,
@@ -6740,11 +6721,8 @@ impl Service {
             let pid = spawned.pid;
             let expected_digest = crate::watchdog_runtime::digest(&config);
             match first_report(&spawned, FIRST_REPORT_POLLS, || {
-                crate::watchdog_runtime::load(&state).filter(|cycle| {
-                    cycle.pid == pid
-                        && cycle.config_digest == expected_digest
-                        && cycle.matches(&scope, chrono::Utc::now().timestamp())
-                })
+                recorded_start(&state, pid, &expected_digest)
+                    .filter(|cycle| cycle.matches(&scope, chrono::Utc::now().timestamp()))
             })
             .await
             {
@@ -6758,8 +6736,12 @@ impl Service {
                             expected_chain_id: scope.chain_id,
                         },
                     );
+                    crate::watchdog_autostart::clear_turned_off(&state)
+                        .map_err(|e| McpError::internal_error(crate::redact::scrub(&e), None))?;
+                    crate::watchdog_autostart::keep_login_item(&state);
+                    let after_restart = crate::watchdog_autostart::after_restart(&state);
                     return Ok(CallToolResult::success(vec![Content::text(json_pretty(
-                        &serde_json::json!({"status":"healthy","scope":scope,"cycle":cycle,"config":path,"runtime":"user_process","restart_on_host_reboot":false,"next":"get_onboarding_status for available capabilities"}),
+                        &serde_json::json!({"status":"healthy","scope":scope,"cycle":cycle,"config":path,"runtime":"user_process","restart_on_host_reboot":after_restart.by_itself(),"after_restart":after_restart,"next":"get_onboarding_status for available capabilities"}),
                     ))]));
                 }
                 // It stopped before its first report: a failed start now, not a wait that can't end.
@@ -6775,7 +6757,7 @@ impl Service {
                 FirstReport::NotYet => {}
             }
             Ok(CallToolResult::success(vec![Content::text(json_pretty(
-                &serde_json::json!({"status":"starting_or_blocked","pid":pid,"config":path,"log":log,"runtime":"user_process","restart_on_host_reboot":false,"completion_confirmed":false,"next":"Read get_onboarding_status and the watchdog log. A spawned process is not a verified healthy cycle; do not claim completion or launch another copy."}),
+                &serde_json::json!({"status":"starting_or_blocked","pid":pid,"config":path,"log":log,"runtime":"user_process","restart_on_host_reboot":false,"still_turned_off":crate::watchdog_autostart::turned_off(&state).is_some(),"completion_confirmed":false,"next":"Read get_onboarding_status and the watchdog log. A spawned process is not a verified healthy cycle; do not claim completion or launch another copy."}),
             ))]))
         }
     }
@@ -6854,6 +6836,24 @@ enum FirstReport<T> {
     Exited(std::process::ExitStatus),
     /// Still running, no report yet.
     NotYet,
+}
+
+/// What the watchdog started as `pid` with these settings has recorded. Its first record, healthy or
+/// not, is what turns protection back on after it was turned off here: the first healthy check can
+/// come after `prepare_watchdog` stopped waiting.
+#[cfg(feature = "write")]
+fn recorded_start(
+    state: &std::path::Path,
+    pid: u32,
+    digest: &str,
+) -> Option<crate::watchdog_runtime::Cycle> {
+    let cycle = crate::watchdog_runtime::load(state)
+        .filter(|cycle| cycle.pid == pid && cycle.config_digest == digest && cycle.live())?;
+    if let Err(e) = crate::watchdog_autostart::clear_turned_off(state) {
+        // The answer to a healthy report repeats it, and the marker keeps saying so until then.
+        tracing::warn!(error = %crate::redact::scrub(&e), "turned-off marker not cleared");
+    }
+    Some(cycle)
 }
 
 /// Polls every half second, up to `polls` times, for the started watchdog's first report
@@ -6956,6 +6956,11 @@ async fn watchdog_start_gate(
     let startup = crate::watchdog_runtime::StartupLock::acquire(state)
         .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?;
     if let Some(cycle) = crate::watchdog_runtime::load(state) {
+        // It runs and the user wants it on, whatever it is asked to cover below.
+        if cycle.live() {
+            crate::watchdog_autostart::clear_turned_off(state)
+                .map_err(|e| McpError::internal_error(crate::redact::scrub(&e), None))?;
+        }
         let saved_digest = crate::watchdog_config::read(
             &crate::watchdog_runtime::directory(state).join("watchdog.toml"),
         )
@@ -7216,6 +7221,20 @@ fn new_setup_handoff_pending(
 }
 
 impl Service {
+    /// `protection.state`: the protection status's word for it, so the setup page needs no rule of
+    /// its own to tell a stopped watchdog from one that never started.
+    #[cfg(feature = "write")]
+    fn add_protection_state(&self, body: &mut serde_json::Value) {
+        if !body["protection"].is_object() {
+            return;
+        }
+        let pending =
+            crate::watchdog_restart::pending_restart(&self.settings().state_dir()).is_some();
+        let now = chrono::Utc::now().timestamp();
+        let entry = crate::owner::protection_status::entry("", &body["protection"], pending, now);
+        body["protection"]["state"] = entry["state"].clone();
+    }
+
     /// The status's `readiness` for the wallet it is about (`batch_prerequisites.machine`, else
     /// `safe`), or `None` when it names no configured wallet. Protection is the protection status's
     /// entry for this verdict, with its last good answer, so it says what the owner page says.
@@ -9141,6 +9160,69 @@ mod watchdog_start_tests {
             Ok(StartGate::Answer(a)) => panic!("answered instead of starting: {a:?}"),
             Err(e) => panic!("refused: {}", e.message),
         }
+    }
+
+    fn turned_off(state: &std::path::Path) -> bool {
+        crate::watchdog_autostart::turned_off(state).is_some()
+    }
+    fn turn_off(state: &std::path::Path) {
+        let path = crate::watchdog_runtime::directory(state).join("turned-off.json");
+        crate::watchdog_config::save(&path, b"{\"since\":1}").unwrap();
+    }
+
+    /// Protection turned off here is on again with the new watchdog's first record, healthy or not.
+    /// One that ended before that leaves it off.
+    #[tokio::test]
+    async fn the_first_record_of_the_new_watchdog_turns_protection_back_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        turn_off(state);
+        let me = std::process::id();
+        assert!(super::recorded_start(state, me, "new").is_none());
+        let starting = || Some("Starting; first verified cycle pending".to_owned());
+        crate::watchdog_runtime::record(state, "old", vec![], starting()).unwrap();
+        assert!(
+            super::recorded_start(state, me, "new").is_none(),
+            "other settings"
+        );
+        assert!(
+            super::recorded_start(state, me + 1, "old").is_none(),
+            "another process"
+        );
+        assert!(turned_off(state));
+        crate::watchdog_runtime::record(state, "new", vec![], starting()).unwrap();
+        assert!(!super::recorded_start(state, me, "new").unwrap().healthy);
+        assert!(!turned_off(state));
+    }
+
+    /// Asking for protection while a watchdog runs clears it too, though it isn't healthy yet.
+    #[tokio::test]
+    async fn the_start_gate_turns_it_back_on_for_a_running_watchdog_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        turn_off(state);
+        assert!(matches!(gate(state).await, Ok(StartGate::Start { .. })));
+        assert!(turned_off(state), "nothing runs yet");
+        let toml = b"# fixture\n";
+        let path = crate::watchdog_runtime::directory(state).join("watchdog.toml");
+        crate::watchdog_config::save(&path, toml).unwrap();
+        let svc = crate::tools::tests::offline_service(state).await;
+        let cfg = svc.machine_cfg("demo").unwrap();
+        let scope = crate::watchdog_runtime::Scope {
+            chain_id: crate::chain::chain_id_for(&cfg.chain).unwrap(),
+            safe: cfg.safe,
+            module: cfg.module,
+            guardian: alloy::primitives::Address::repeat_byte(9),
+        };
+        let digest = crate::watchdog_runtime::digest(toml);
+        let error = Some("not checked yet".to_owned());
+        crate::watchdog_runtime::record(state, &digest, vec![scope], error).unwrap();
+        let Ok(StartGate::Answer(answer)) = gate(state).await else {
+            panic!("a running watchdog is answered, not started again");
+        };
+        let answer = serde_json::to_string(&answer).unwrap();
+        assert!(answer.contains("verifying"), "{answer}");
+        assert!(!turned_off(state));
     }
 
     /// A running watchdog from an older Orbit is said by prepare_watchdog's "already running" answer and by

@@ -53,7 +53,7 @@ pub fn needs_fees(guardian: &Value, symbol: Option<&str>) -> Option<Value> {
 pub fn entry(machine: &str, p: &Value, restart_pending: bool, now: i64) -> Value {
     let status = p["status"].as_str().unwrap_or("unknown");
     let reason = p["reason"].as_str();
-    let stopped = reason == Some(crate::tools::WATCHDOG_STOPPED);
+    let stopped = reason == Some(crate::tools::WATCHDOG_STOPPED) || p["turned_off"] == true;
     let fees = needs_fees(&p["guardian"], p["native_unit"].as_str());
     let (state, action, reason) = match status {
         "healthy" if restart_pending => ("needs_restart", Some("restart"), None),
@@ -62,6 +62,7 @@ pub fn entry(machine: &str, p: &Value, restart_pending: bool, now: i64) -> Value
         "watchdog_unverified" => ("catching_up", None, reason),
         "needs_funding" => ("off", Some("turn_on"), reason),
         "needs_watchdog" if stopped => ("needs_restart", Some("restart"), reason),
+        "watchdog_stuck" => ("needs_restart", Some("restart"), reason),
         "needs_watchdog" => ("off", Some("turn_on"), reason),
         // Nothing the page can do here; the reason says why.
         "unsupported_host" => ("off", None, reason),
@@ -79,6 +80,7 @@ pub fn entry(machine: &str, p: &Value, restart_pending: bool, now: i64) -> Value
         "state": state,
         "action": action,
         "reason": reason,
+        "turned_off": p["turned_off"] == true,
         // A wallet short of fees shows the amount whatever the state; never "0".
         "needs_fees": if state == "unknown" { None } else { fees },
         "read": read,

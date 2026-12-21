@@ -32,7 +32,7 @@ async fn a_stopped_watchdog_is_said_where_the_owner_reads_and_a_running_one_is_n
     stop_the_recorded_watchdog(&state);
     let note = svc.protection_stopped_note().unwrap();
     assert!(note.contains("prepare_watchdog"), "{note}");
-    assert!(note.contains("restarts"), "{note}");
+    assert!(note.contains("restarted"), "{note}");
 }
 
 #[test]
@@ -45,6 +45,7 @@ fn protection_status_says_it_stopped_and_offers_to_start_it() {
         watchdog_extension_saved: false,
         host_supported: true,
         watchdog_stopped: true,
+        watchdog_stuck: false,
         watchdog_read_unanswered: None,
     });
     assert_eq!(v.status, "needs_watchdog");
@@ -65,6 +66,7 @@ fn a_failed_balance_read_never_hides_a_stopped_watchdog() {
         watchdog_extension_saved: false,
         host_supported: true,
         watchdog_stopped: stopped,
+        watchdog_stuck: false,
         watchdog_read_unanswered: None,
     };
     let v = protection_verdict(facts(false, true));
@@ -168,4 +170,29 @@ async fn the_session_start_read_says_a_stopped_watchdog_and_its_restart_step() {
 fn the_agent_is_told_to_surface_the_note_first() {
     let mod_rs = include_str!("mod.rs");
     assert!(mod_rs.contains("carries protection_note, tell the user that line"));
+}
+
+/// Protection that runs without one healthy check for too long asks for a restart, also when the
+/// balance read failed; a guardian short of gas keeps its own remedy.
+#[test]
+fn protection_that_never_completes_a_check_asks_for_a_restart() {
+    let facts = |guardian_sufficient| ProtectionFacts {
+        guardian_sufficient,
+        healthy: false,
+        watchdog_live: true,
+        watchdog_covers_scope: true,
+        watchdog_extension_saved: false,
+        host_supported: true,
+        watchdog_stopped: false,
+        watchdog_stuck: true,
+        watchdog_read_unanswered: None,
+    };
+    for gas in [Some(true), None] {
+        let v = protection_verdict(facts(gas));
+        assert_eq!((v.status, v.resume), ("watchdog_stuck", true));
+    }
+    assert_eq!(
+        protection_verdict(facts(Some(false))).status,
+        "needs_funding"
+    );
 }

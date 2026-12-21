@@ -57,7 +57,7 @@ function useWalletSettings(scopes:readonly SafeScope[],tick:number):Record<strin
  return m;
 }
 
-const PROTECTION:Record<ProtectionState|'loading',{v:string;mark?:RowMark}>={on:{v:'Watching',mark:'ok'},restart:{v:'Needs a restart',mark:'todo'},off:{v:'Off',mark:'todo'},unverified:{v:'Couldn’t check',mark:'todo'},loading:{v:'Checking…'}};
+const PROTECTION:Record<ProtectionState|'loading',{v:string;mark?:RowMark}>={on:{v:'Watching',mark:'ok'},restart:{v:'Needs a restart',mark:'todo'},stuck:{v:'Not checking',mark:'todo'},off:{v:'Off',mark:'todo'},unverified:{v:'Couldn’t check',mark:'todo'},loading:{v:'Checking…'}};
 
 /** The row a link to an old Settings item opens. */
 function rowOf(item:SettingsItem|undefined,scope:SafeScope|undefined,first:SafeScope|undefined):string|null {

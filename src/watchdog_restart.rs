@@ -54,7 +54,20 @@ fn write_supervisor(state: &Path, instance: &Instance, supervisor: Option<&str>)
 }
 fn recorded_supervisor(state: &Path, instance: &Instance) -> Option<String> {
     let r = read::<SupervisorRecord>(&supervisor_file(state)).ok()??;
-    (r.pid == instance.pid && r.process_start == instance.process_start).then_some(r.supervisor)
+    (r.pid == instance.pid && r.process_start == instance.process_start)
+        .then_some(r.supervisor)
+        .and_then(managing)
+}
+
+/// Some desktops run every app they open as `app-<name>@<random>.service`, new each time (systemd's
+/// naming for desktop apps). That is a launcher, not a service that manages what runs in it.
+fn is_app_unit(unit: &str) -> bool {
+    // The `@` is part of the convention: a service of someone's own may be called `app-orbit.service`.
+    unit.starts_with("app-") && unit.contains('@') && unit.ends_with(".service")
+}
+/// A record by an earlier version may still name such a unit.
+fn managing(supervisor: String) -> Option<String> {
+    (!unit_of(&supervisor).is_some_and(|u| is_app_unit(&u))).then_some(supervisor)
 }
 
 /// Which service manager runs a process, from what that process and
@@ -75,6 +88,8 @@ pub fn detect_supervisor(
         })
     });
     match unit {
+        // The desktop's own unit for an app: nothing there starts the watchdog again.
+        Some(unit) if is_app_unit(&unit) => return None,
         Some(unit) => return Some(format!("systemd:{unit}")),
         None if invocation_id.is_some_and(|v| !v.is_empty()) => return Some("systemd".into()),
         None => {}
@@ -83,6 +98,22 @@ pub fn detect_supervisor(
         .map(str::trim)
         .filter(|n| !n.is_empty() && *n != "0" && !n.starts_with("application."))
         .map(|n| format!("launchd:{n}"))
+}
+
+/// The service manager this very process runs under.
+pub fn own_supervisor() -> Option<String> {
+    detect_supervisor(
+        std::fs::read_to_string("/proc/self/cgroup").ok().as_deref(),
+        std::env::var("INVOCATION_ID").ok().as_deref(),
+        std::env::var("XPC_SERVICE_NAME").ok().as_deref(),
+    )
+}
+/// What the watchdog process named here recorded about its service manager, running or not.
+pub fn supervisor_of(state: &Path, pid: u32, start: &Option<String>) -> Option<String> {
+    let r = read::<SupervisorRecord>(&supervisor_file(state)).ok()??;
+    (r.pid == pid && Some(&r.process_start) == start.as_ref())
+        .then_some(r.supervisor)
+        .and_then(managing)
 }
 
 /// The service manager of the live watchdog holding this state's
@@ -446,15 +477,13 @@ impl DaemonControl {
             applied_revision: applied_revision.into(),
         };
         write(&path(state, "control.json"), &instance)?;
+        crate::watchdog_autostart::note_ran_here(state);
+        // This install's own login unit only started the watchdog; it doesn't manage it.
+        let own = format!("systemd:{}", crate::watchdog_autostart::unit_name(state));
         write_supervisor(
             state,
             &instance,
-            detect_supervisor(
-                std::fs::read_to_string("/proc/self/cgroup").ok().as_deref(),
-                std::env::var("INVOCATION_ID").ok().as_deref(),
-                std::env::var("XPC_SERVICE_NAME").ok().as_deref(),
-            )
-            .as_deref(),
+            own_supervisor().filter(|s| *s != own).as_deref(),
         );
         Ok(Self {
             state: state.into(),
@@ -710,6 +739,57 @@ pub fn acknowledged_stop(state: &Path) -> bool {
             let digest = runtime::digest(&bytes);
             digest == request.before_revision || digest == request.after_revision
         })
+}
+
+/// Asks the running watchdog to stop between two polls, never while it sends, and waits until it is
+/// gone. The caller holds the startup lock. If it doesn't stop, the request is taken back.
+pub(crate) fn stop_running(state: &Path, polls: u32) -> Result<(), String> {
+    const STILL_ON: &str =
+        "Protection is still running: it didn't stop in time. Nothing was turned off; try again.";
+    let bytes = config::read(&path(state, "watchdog.toml"))?;
+    let cfg = config::parse(&bytes)?;
+    let (name, machine) = cfg.machines.iter().next().ok_or(STILL_ON)?;
+    let instance = read::<Instance>(&path(state, "control.json"))?
+        .filter(Instance::live)
+        .ok_or("The running watchdog can't be asked to stop. Nothing was turned off.")?;
+    let request = Request {
+        id: format!("{:032x}", rand::random::<u128>()),
+        identity: crate::watchdog_settings::Identity {
+            safe: name.clone(),
+            expected_safe: machine.safe,
+            expected_chain_id: crate::chain::chain_id_for(&machine.chain).unwrap_or_default(),
+        },
+        before_revision: instance.applied_revision.clone(),
+        after_revision: instance.applied_revision.clone(),
+        // Matches no connections, so this is never taken for a restart to finish.
+        rpc_revision: String::new(),
+        expires_at: chrono::Utc::now().timestamp() + 300,
+        instance,
+    };
+    let (asked, answered) = (
+        path(state, "restart-request.json"),
+        path(state, "restart-ack.json"),
+    );
+    let gone = |polls: u32| {
+        (0..polls).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            !request.instance.live()
+        })
+    };
+    write(&asked, &request)?;
+    let mut stopped = gone(polls);
+    if !stopped {
+        std::fs::remove_file(&asked).map_err(|e| e.to_string())?;
+        // It may have agreed just before the request was taken back.
+        let agreed = read::<Request>(&answered)?.is_some_and(|a| ack_matches(&request, &a));
+        stopped = agreed && gone(polls);
+    }
+    if !stopped {
+        return Err(STILL_ON.into());
+    }
+    let _ = std::fs::remove_file(asked);
+    let _ = std::fs::remove_file(answered);
+    Ok(())
 }
 
 /// Holds StartupLock, asks the exact capable daemon to exit, then acquires its

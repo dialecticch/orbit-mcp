@@ -11,6 +11,7 @@ vi.mock('../api',()=>({getReviewedBatchStatus:vi.fn(async()=>({local_root_active
 vi.mock('./useSetupStatus',()=>({readSetupStatus:vi.fn(async()=>({protection:{ready:false,status:'watchdog_unverified',chain:'base'}}))}));
 vi.mock('./setupIntegration',()=>({exactExecution:()=>true}));
 vi.mock('./setupReads',()=>({readSafeFunding:async()=>({balances:[]}),readProtection:async()=>({}),guardianPlanMatches:()=>true,setupReady:()=>false,initialPrompts:[],bridgePrompt:()=>null}));
+vi.mock('../console/WatchdogPanel',()=>({WatchdogPanel:(p:{compact?:boolean;onOn?:()=>void})=><button onClick={p.onOn}>{`panel compact=${String(p.compact)}`}</button>}));
 vi.mock('./SetupReview',()=>({SetupReview:()=>null}));
 vi.mock('./RecoveryBackup',()=>({RecoveryBackup:()=>null}));
 
@@ -114,6 +115,54 @@ it('a later visit with a stopped watchdog (needs_watchdog) after a confirmed ena
  expect(enable).toHaveBeenCalledTimes(1);
  await step(11*60_000);
  expect(enable).toHaveBeenCalledTimes(1);
+});
+// N6: Orbit says `needs_restart`. The card stands, before and after the one automatic start, and until protection reports.
+const restarting=async(p:object)=>{const {readSetupStatus}=await import('./useSetupStatus');
+ vi.mocked(readSetupStatus).mockImplementation(async()=>({protection:{ready:false,chain:'base',state:'needs_restart',reason:'Orbit’s reason.',...p}}) as never);};
+it('a later visit to protection that stopped shows the restart card and never "Finishing your setup."',async()=>{
+ await restarting({status:'needs_watchdog'});
+ const enable=vi.fn(async()=>{await new Promise(r=>setTimeout(r,3_000));await status('watchdog_unverified');});
+ await mount({plan:vi.fn(async()=>later('confirmed','base-safe',funded)),enable});
+ expect(text()).toContain('Protection isn’t running.');expect(text()).toContain('Orbit’s reason.');expect(text()).toContain('panel compact=true');
+ for(let i=0;i<8;i++){expect(text()).not.toContain('Finishing your setup.');await step(2_000);}
+ expect(enable).toHaveBeenCalledTimes(1);
+ expect(text()).toContain('Protection is running but hasn’t reported yet.');
+});
+const byPress=[
+ ['a stuck watchdog',{status:'watchdog_stuck'},'Protection isn’t checking your wallet.'],
+ ['protection the person turned off',{status:'needs_watchdog',turned_off:true},'Protection is turned off.'],
+] as const;
+const everyPlan=()=>[later('confirmed','base-safe',funded),later('confirmed','base-safe',{...funded,already_approved_by:'setup_approval'}),later('confirmed','base-safe',{already_approved_by:'spending_plan'}),
+ later('none' as never,'base-safe',funded),later('none' as never)];
+it.each(byPress)('%s is never started by the setup page itself, whatever the plan says',async(_,p,title)=>{
+ for(const plan of everyPlan()){
+  await restarting(p);const {consoleCall}=await import('../api');vi.mocked(consoleCall).mockClear();
+  const enable=vi.fn(async()=>{});
+  await mount({plan:vi.fn(async()=>plan),enable});
+  await cycles(3);await step(11*60_000);
+  expect(text()).toContain(title);expect(text()).not.toContain('Finishing your setup.');
+  expect(enable).not.toHaveBeenCalled();expect(consoleCall).not.toHaveBeenCalled();
+  await act(async()=>view?.unmount());view=undefined;store.clear();await freshPage();
+ }
+});
+// The settings page gets its status from outside, so the plan can land first.
+it.each([...byPress,['a status not read yet',null,'']] as const)('%s: Settings starts nothing by itself either',async(_,p,title)=>{
+ for(const plan of everyPlan()){
+  const {consoleCall}=await import('../api');vi.mocked(consoleCall).mockClear();const enable=vi.fn(async()=>{}),scope=wallets['base-safe'];
+  const live={recheck:vi.fn(),status:p?{protection:{ready:false,chain:'base',state:'needs_restart',reason:'Orbit’s reason.',...p}}:undefined};
+  await act(async()=>{view=create(<page.SetupProtection context={{chain:scope.chain,chainId:scope.chainId,destination:scope} as never} live={live as never} protection={{plan:vi.fn(async()=>plan),enable} as never} navigate={()=>{}}/>);});
+  await step(10);await cycles(3);await step(11*60_000);
+  if(p){expect(text()).toContain(title);expect(text()).not.toContain('Finishing your setup.');}
+  expect(enable).not.toHaveBeenCalled();expect(consoleCall).not.toHaveBeenCalled();
+  await act(async()=>view?.unmount());view=undefined;store.clear();await freshPage();
+ }
+});
+it('an added network whose request is at work keeps its wait when the old watchdog stops for a moment',async()=>{
+ await status('needs_watchdog');
+ const enable=vi.fn(async()=>{await restarting({status:'needs_watchdog'});});
+ await mount({plan:vi.fn(async()=>later('none' as never,'base-safe',funded)),enable});
+ await cycles(2);
+ expect(enable).toHaveBeenCalledTimes(1);expect(text()).not.toContain('Protection isn’t running.');
 });
 it('a later visit with an unreported watchdog (watchdog_unverified) after a confirmed enable sends nothing',async()=>{
  await status('watchdog_unverified');
