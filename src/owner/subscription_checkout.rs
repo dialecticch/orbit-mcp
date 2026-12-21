@@ -369,6 +369,27 @@ fn continuation(
     })
 }
 
+/// Whether this plan payment waits only for the agent: the approval instruction for the exact
+/// confirmed terms is in the Safe's active permissions, and no refusal of its collection stands.
+/// Local records only; anything unread or not confirmed is `false`.
+pub(crate) fn waits_for_agent(ctx: &PipelineCtx, payment: &consent::Reference, tier: &str) -> bool {
+    let state = ctx.settings.state_dir();
+    let now = chrono::Utc::now().timestamp();
+    if payer(ctx, payment).is_err()
+        || consent::authorize(&state, payment, tier, now).is_err()
+        || consent::standing_refusal(&state, payment, tier).is_some()
+    {
+        return false;
+    }
+    let Ok(package) = installed(ctx, payment) else {
+        return false;
+    };
+    ctx.libraries
+        .get(&payment.payer.safe)
+        .filter(|l| !l.is_placeholder())
+        .is_some_and(|lib| matches!(continuation(ctx, payment, &package, lib, now), Ok(Some(_))))
+}
+
 /// Which case an empty active accounting is. The ACTIVE root's
 /// persisted composition, compared with what the INSTALLED package composes
 /// from (its positions and its integrations pin).
@@ -1215,6 +1236,47 @@ mod tests {
         assert_eq!(missing.status, Status::NeedsRoot);
         assert!(missing.required_root.is_none());
         assert!(missing.continuation.is_none());
+    }
+    /// #378: a confirmed plan payment the agent can make now shows in Needs you with what to
+    /// tell the agent. Without the approval in the active permissions the owner's own approval
+    /// comes first, and the notice says that instead.
+    #[tokio::test]
+    async fn a_plan_payment_that_waits_for_the_agent_says_what_to_tell_it() {
+        use crate::owner::{checkout_drafts, pending_changes as pc};
+        let t = temp();
+        let mut f = fixture(t.path(), true).await;
+        PackageRegistry::new(f.ctx.settings.registry_dir())
+            .install("demo", f.package.clone())
+            .unwrap();
+        let scope = pc::scope_of(&f.ctx, "demo").unwrap();
+        let intent = checkout_drafts::Intent::Subscription {
+            tier: "basic".into(),
+            payment: f.reference.clone(),
+        };
+        checkout_drafts::add(&f.ctx, &scope, 0, intent).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let items = pc::needs_items(&f.ctx, now);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "checkout_pending:demo");
+        assert_eq!(items[0].title, "Your plan isn’t active yet");
+        assert!(
+            items[0]
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("Tell your agent: “Finish my plan payment.”")
+        );
+        assert_eq!(items[0].open, Some("changes"));
+        f.ctx.libraries = Arc::new(BTreeMap::new());
+        let items = pc::needs_items(&f.ctx, now);
+        assert_eq!(items[0].title, "Finish approving your changes");
+        assert!(
+            items[0]
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("your approval keys")
+        );
     }
     #[tokio::test]
     async fn actual_fresh_candidate_uses_composed_provenance_before_owner_review() {
