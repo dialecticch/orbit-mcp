@@ -46,6 +46,8 @@ export interface PortfolioViewProps {
  /** The chosen range's readings; null while reading. */
  points?:ValuePoint[]|null;
  since?:bigint|null;
+ /** Orbit's sentence when it leaves that change out. */
+ sinceNote?:string|null;
  /** Wallets to show when nothing is held yet. */
  wallets?:{scope:SafeScope;name:string}[];
 }
@@ -63,7 +65,7 @@ function Fees({doc}:{doc:GlobalPortfolioSnapshot}) {
  </section>;
 }
 
-export function PortfolioSummaryView({summary:s,sub,doc,asOf,old,stale=[],busy,onRefresh,range='week',onRange,points,since,wallets=[]}:PortfolioViewProps) {
+export function PortfolioSummaryView({summary:s,sub,doc,asOf,old,stale=[],busy,onRefresh,range='week',onRange,points,since,sinceNote,wallets=[]}:PortfolioViewProps) {
  const [who,setWho]=useState<string|null>(null);
  const head=<PageHead title="Portfolio" sub={sub}/>;
  const nothing=(s.total===null||s.total<=0n)&&!s.groups.length&&!s.unreadable&&!s.missing.length;
@@ -83,7 +85,8 @@ export function PortfolioSummaryView({summary:s,sub,doc,asOf,old,stale=[],busy,o
  const note=old?<Warn onRetry={onRefresh}>{`Couldn’t read your balances just now. This is the last known value, from ${old}.`}</Warn>
   :sentences.length?<Warn onRetry={stale.length||s.missing.length?onRefresh:undefined}>{sentences.join(' ')}</Warn>
   :s.approximate?<p className="v-ov-since">Some holdings couldn’t be priced, so this is what could be.</p>
-  :since!=null?<p className="v-ov-since" data-since><b>{signedMoney(since)}</b> since yesterday<span className="v-sr">. Deposits, withdrawals and moves between networks count too, so this isn’t profit.</span></p>:null;
+  :since!=null?<p className="v-ov-since" data-since><b>{signedMoney(since)}</b> since yesterday<span className="v-sr">. Deposits, withdrawals and moves between networks count too, so this isn’t profit.</span></p>
+  :sinceNote?<p className="v-ov-since" data-since-note>{sinceNote}</p>:null;
  const line=points&&points.length>=2?points:null;
  // No history yet: the total stands alone. Once the owner picks another range, an empty one says so.
  const chart=!!line||range!=='week';
@@ -164,6 +167,6 @@ export function PortfolioPage({scope,scopeLabel,safeCount,safes=[],scopes=[],sav
  const at=readAt(scoped);
  return <PortfolioSummaryView summary={portfolioSummary(scoped,safes)} sub={sub} doc={scoped}
   asOf={at?atText(at):null} old={error&&at?atText(at):null} stale={staleWallets(scoped).map(x=>({network:x.network,at:atText(x.at)}))}
-  busy={busy} onRefresh={retry} range={range} onRange={setRange} points={history.done?(history.value?.points??[]):null} since={error?null:day.value?.since??null}
+  busy={busy} onRefresh={retry} range={range} onRange={setRange} points={history.done?(history.value?.points??[]):null} since={error?null:day.value?.since??null} sinceNote={error?null:day.value?.sinceNote??null}
   wallets={inScope.map(sc=>({scope:sc,name:chainName(sc.chain)}))}/>;
 }
