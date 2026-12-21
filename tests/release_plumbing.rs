@@ -2535,7 +2535,7 @@ fn run_dist_ready(
     (out.status.success(), log)
 }
 
-/// Before anything is published, the gate checks that the public dist repo
+/// Before anything is published, the publish job first checks that the public dist repo
 /// exists, has a commit (GitHub cannot release into an empty repository), and
 /// is writable with DIST_REPO_TOKEN. Each gap stops the release with an error
 /// that names it.
@@ -2585,16 +2585,37 @@ fn the_gate_refuses_a_dist_repo_that_cannot_take_a_release() {
         assert!(log.contains("Nothing was published"), "{what}: {log}");
     }
 
-    // It runs in the gate job, which everything that publishes waits on.
+    // It is the first step of the publish job, the one job that waits for the
+    // approval and reads the token, before this repository's release is created.
     let wf = std::fs::read_to_string(repo_root().join(".github/workflows/release.yml")).unwrap();
     let step = wf
         .find("- name: The public distribution repo is ready")
         .unwrap();
+    let gate = wf.find("\n  gate:\n").expect("a gate job");
     let build = wf.find("\n  build:\n").expect("a build job");
     let publish = wf.find("\n  publish:\n").expect("a publish job");
+    let create = wf.find("- name: Create release").expect("a create-release step");
     assert!(
-        wf.find("\n  gate:\n").unwrap() < step && step < build,
-        "the readiness check is not in the gate job"
+        publish < step && step < create,
+        "the readiness check is not in the publish job before the release is created"
+    );
+    assert_eq!(
+        wf[publish..step].matches("- name:").count() + wf[publish..step].matches("- uses:").count(),
+        1,
+        "only the checkout may come before the readiness check"
+    );
+    let publish_header = &wf[publish..step];
+    assert!(
+        publish_header.contains("\n    environment: release\n"),
+        "publish must wait for the release approval"
+    );
+    assert!(
+        !wf[gate..build].contains("\n    environment:") && !wf[build..publish].contains("\n    environment:"),
+        "gate and build must not wait for an approval (the one approval is on publish)"
+    );
+    assert!(
+        !wf[gate..publish].contains("secrets."),
+        "gate and build read no secret"
     );
     assert!(
         wf[build..publish].contains("needs: gate"),
