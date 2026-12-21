@@ -866,6 +866,10 @@ pub async fn sync_machine(
     sync_machine_with_endpoints(provider, &[], machine, cfg, store, chunk).await
 }
 
+/// Said when the saved history was reset while a range was being read.
+const HISTORY_RESET: &str =
+    "the saved history was reset during this read; the next read starts again from the beginning";
+
 /// [`sync_machine`], given the chain's configured endpoint list, so a range
 /// the hedged provider was refused is asked of each endpoint on its own
 /// (see [`crate::indexer::sync_stuck`]).
@@ -976,42 +980,64 @@ pub async fn sync_machine_with_endpoints(
                 refused_since = None;
                 {
                     let guard = store.lock().unwrap();
-                    sync_stuck::clear(&guard, machine)?;
-                    for log in &logs {
-                        let (Some(tx_hash), Some(block)) = (log.transaction_hash, log.block_number)
+                    // The rows and the checkpoint that covers them are one unit, and only on top
+                    // of the history this run started from: a reset (or a lowered start) since then
+                    // means earlier blocks are to be read again, and writing this range's end would
+                    // skip them.
+                    let added = guard.atomically(|guard| {
+                        let Some(at) = guard.checkpoint(machine)?.filter(|at| at + 1 >= from)
                         else {
-                            continue;
+                            return Ok(None);
                         };
-                        let tx_hash_s = format!("{:?}", tx_hash);
-                        let kind = log
-                            .topic0()
-                            .and_then(|t| kind_for_topic(*t))
-                            .unwrap_or("unknown")
-                            .to_string();
-                        let initiator = guard
-                            .get_execution_by_tx(&tx_hash_s)?
-                            .map(|e| e.initiator)
-                            .unwrap_or_else(|| "external".to_string());
-                        let row = EventRow {
-                            machine: machine.to_string(),
-                            block,
-                            tx_hash: tx_hash_s,
-                            log_index: log.log_index.unwrap_or(0),
-                            kind,
-                            initiator,
-                            payload_json: {
-                                let mut payload = payload_for(log);
-                                payload["activity_chain"] = serde_json::json!(cfg.chain);
-                                payload["activity_safe_address"] = serde_json::json!(cfg.safe);
-                                payload.to_string()
-                            },
-                            ts_unix: log.block_timestamp.map(|t| t as i64),
-                        };
-                        if guard.insert_event(&row)? {
-                            inserted += 1;
+                        let mut added = 0u64;
+                        for log in &logs {
+                            let (Some(tx_hash), Some(block)) =
+                                (log.transaction_hash, log.block_number)
+                            else {
+                                continue;
+                            };
+                            let tx_hash_s = format!("{:?}", tx_hash);
+                            let kind = log
+                                .topic0()
+                                .and_then(|t| kind_for_topic(*t))
+                                .unwrap_or("unknown")
+                                .to_string();
+                            let initiator = guard
+                                .get_execution_by_tx(&tx_hash_s)?
+                                .map(|e| e.initiator)
+                                .unwrap_or_else(|| "external".to_string());
+                            let row = EventRow {
+                                machine: machine.to_string(),
+                                block,
+                                tx_hash: tx_hash_s,
+                                log_index: log.log_index.unwrap_or(0),
+                                kind,
+                                initiator,
+                                payload_json: {
+                                    let mut payload = payload_for(log);
+                                    payload["activity_chain"] = serde_json::json!(cfg.chain);
+                                    payload["activity_safe_address"] = serde_json::json!(cfg.safe);
+                                    payload.to_string()
+                                },
+                                ts_unix: log.block_timestamp.map(|t| t as i64),
+                            };
+                            if guard.insert_event(&row)? {
+                                added += 1;
+                            }
                         }
-                    }
-                    guard.set_checkpoint(machine, to)?;
+                        guard.set_checkpoint(machine, at.max(to))?;
+                        Ok(Some(added))
+                    })?;
+                    let Some(added) = added else {
+                        tracing::warn!(
+                            machine,
+                            from,
+                            "the saved history was reset during this read; the next read starts again"
+                        );
+                        return Err(Error::Rpc(HISTORY_RESET.into()));
+                    };
+                    inserted += added;
+                    sync_stuck::clear(&guard, machine)?;
                     // Only a full-size answer says the range works; a
                     // clamped tail (every poll near head) proves nothing
                     // about `chunk`.
@@ -1466,6 +1492,55 @@ mod tests {
             crate::portfolio::catch_up_progress_this_run(&store, "demo"),
             Some((at, 1_099))
         );
+    }
+
+    /// The saved history changes while a range is being read (the pause between chunks stands in for
+    /// the wait on the connection): the run may only write on top of the history it started from.
+    #[tokio::test(start_paused = true)]
+    async fn a_reset_during_a_run_is_never_covered_by_the_runs_checkpoint() {
+        // What the other writer does at 250 ms, whether the run then fails, and the checkpoint left.
+        type Change = fn(&IndexerStore);
+        let cases: [(&str, Change, bool, Option<u64>); 4] = [
+            ("reset", |s| s.reset(Some("demo")).unwrap(), true, None),
+            (
+                "reset, then a new run's first ranges",
+                |s| {
+                    s.reset(Some("demo")).unwrap();
+                    s.set_checkpoint("demo", 50).unwrap();
+                },
+                true,
+                Some(50),
+            ),
+            (
+                "another run is ahead",
+                |s| s.set_checkpoint("demo", 5_000).unwrap(),
+                false,
+                Some(5_000),
+            ),
+            ("nothing", |_| {}, false, Some(1_099)),
+        ];
+        for (what, change, fails, left) in cases {
+            let (_d, store) = temp_store();
+            let cfg = base_cfg();
+            store.lock().unwrap().set_checkpoint("demo", 99).unwrap();
+            let (_mock, provider) = scripted(1_099, &[true; 10]);
+            let (run, ()) =
+                tokio::join!(sync_machine(&provider, "demo", &cfg, &store, 100), async {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    let g = store.lock().unwrap();
+                    assert!(g.checkpoint("demo").unwrap().unwrap() > 99, "mid-run");
+                    change(&g);
+                });
+            match run {
+                Err(e) => assert!(fails && e.to_string().contains("was reset"), "{what}: {e}"),
+                Ok(_) => assert!(!fails, "{what}"),
+            }
+            assert_eq!(
+                store.lock().unwrap().checkpoint("demo").unwrap(),
+                left,
+                "{what}"
+            );
+        }
     }
 
     /// A rate limit is not a range refusal. The same range is asked
