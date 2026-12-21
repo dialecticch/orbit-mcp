@@ -980,15 +980,15 @@ pub async fn sync_machine_with_endpoints(
                 refused_since = None;
                 {
                     let guard = store.lock().unwrap();
-                    // The rows and the checkpoint that covers them are one unit, and only on top
-                    // of the history this run started from: a reset (or a lowered start) since then
-                    // means earlier blocks are to be read again, and writing this range's end would
-                    // skip them.
-                    let added = guard.atomically(|guard| {
-                        let Some(at) = guard.checkpoint(machine)?.filter(|at| at + 1 >= from)
-                        else {
-                            return Ok(None);
-                        };
+                    // The rows and the checkpoint that covers them are one unit, written only while
+                    // the checkpoint is exactly the one this run left. Anything else is another
+                    // writer's: a reset, or a new run that may be reading another module.
+                    let left = from.saturating_sub(1);
+                    let written = guard.atomically(|guard| {
+                        let at = guard.checkpoint(machine)?;
+                        if at != Some(left) {
+                            return Ok(Err(at));
+                        }
                         let mut added = 0u64;
                         for log in &logs {
                             let (Some(tx_hash), Some(block)) =
@@ -1025,16 +1025,17 @@ pub async fn sync_machine_with_endpoints(
                                 added += 1;
                             }
                         }
-                        guard.set_checkpoint(machine, at.max(to))?;
-                        Ok(Some(added))
+                        guard.set_checkpoint(machine, to)?;
+                        Ok(Ok(added))
                     })?;
-                    let Some(added) = added else {
-                        tracing::warn!(
-                            machine,
-                            from,
-                            "the saved history was reset during this read; the next read starts again"
-                        );
-                        return Err(Error::Rpc(HISTORY_RESET.into()));
+                    let added = match written {
+                        Ok(added) => added,
+                        // Another run is ahead and does the work.
+                        Err(Some(at)) if at > left => return Ok(inserted),
+                        Err(_) => {
+                            tracing::warn!(machine, from, "{HISTORY_RESET}");
+                            return Err(Error::Rpc(HISTORY_RESET.into()));
+                        }
                     };
                     inserted += added;
                     sync_stuck::clear(&guard, machine)?;
@@ -1498,10 +1499,11 @@ mod tests {
     /// the wait on the connection): the run may only write on top of the history it started from.
     #[tokio::test(start_paused = true)]
     async fn a_reset_during_a_run_is_never_covered_by_the_runs_checkpoint() {
-        // What the other writer does at 250 ms, whether the run then fails, and the checkpoint left.
+        // What the other writer does at 250 ms (three ranges read), whether the run then fails, the
+        // checkpoint left, and how many of the run's rows are saved: each range has one.
         type Change = fn(&IndexerStore);
-        let cases: [(&str, Change, bool, Option<u64>); 4] = [
-            ("reset", |s| s.reset(Some("demo")).unwrap(), true, None),
+        let cases: [(&str, Change, bool, Option<u64>, usize); 5] = [
+            ("reset", |s| s.reset(Some("demo")).unwrap(), true, None, 0),
             (
                 "reset, then a new run's first ranges",
                 |s| {
@@ -1510,20 +1512,45 @@ mod tests {
                 },
                 true,
                 Some(50),
+                0,
+            ),
+            (
+                "reset, then a new run starts inside this run's next range",
+                |s| {
+                    s.reset(Some("demo")).unwrap();
+                    s.set_checkpoint("demo", 450).unwrap();
+                },
+                false,
+                Some(450),
+                0,
             ),
             (
                 "another run is ahead",
                 |s| s.set_checkpoint("demo", 5_000).unwrap(),
                 false,
                 Some(5_000),
+                3,
             ),
-            ("nothing", |_| {}, false, Some(1_099)),
+            ("nothing", |_| {}, false, Some(1_099), 10),
         ];
-        for (what, change, fails, left) in cases {
+        for (what, change, fails, left, rows) in cases {
             let (_d, store) = temp_store();
             let cfg = base_cfg();
             store.lock().unwrap().set_checkpoint("demo", 99).unwrap();
-            let (_mock, provider) = scripted(1_099, &[true; 10]);
+            let (mock, provider) = scripted(1_099, &[]);
+            for block in (150..=1_050u64).step_by(100) {
+                mock.push_success(&serde_json::json!([{
+                    "address": cfg.module,
+                    "topics": [IMakinaXModule::Swap::SIGNATURE_HASH],
+                    "data": "0x",
+                    "blockNumber": format!("{block:#x}"),
+                    "blockHash": B256::repeat_byte(1),
+                    "transactionHash": B256::left_padding_from(&block.to_be_bytes()),
+                    "transactionIndex": "0x0",
+                    "logIndex": "0x0",
+                    "removed": false,
+                }]));
+            }
             let (run, ()) =
                 tokio::join!(sync_machine(&provider, "demo", &cfg, &store, 100), async {
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -1535,11 +1562,10 @@ mod tests {
                 Err(e) => assert!(fails && e.to_string().contains("was reset"), "{what}: {e}"),
                 Ok(_) => assert!(!fails, "{what}"),
             }
-            assert_eq!(
-                store.lock().unwrap().checkpoint("demo").unwrap(),
-                left,
-                "{what}"
-            );
+            let g = store.lock().unwrap();
+            assert_eq!(g.checkpoint("demo").unwrap(), left, "{what}");
+            let saved = g.events_between("demo", 0, 2_000, 100).unwrap();
+            assert_eq!(saved.len(), rows, "{what}");
         }
     }
 
