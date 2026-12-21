@@ -2335,13 +2335,8 @@ async fn poll_machine(
                 if attempt.signed_raw.is_none()
                     || attempt.broadcasts.is_multiple_of(PAUSE_RAISE_EVERY)
                 {
-                    match sign_pause(
-                        &urls,
-                        &wallet,
-                        &scope,
-                        &PauseNonce::Replace(attempt.clone()),
-                    )
-                    .await
+                    match sign_pause(&urls, wallet, &scope, &PauseNonce::Replace(attempt.clone()))
+                        .await
                     {
                         Ok(Some(signed)) => {
                             attempt.replaced.extend(attempt.transaction_hash);
@@ -2370,7 +2365,7 @@ async fn poll_machine(
             }
             tracing::error!(machine = %name, reason = %evidence.reason, "TRIP — pausing the module with the guardian key");
             let at_least = others.iter().map(|o| o.nonce + 1).max().unwrap_or(0);
-            let signed = sign_pause(&urls, &wallet, &scope, &PauseNonce::Next(at_least))
+            let signed = sign_pause(&urls, wallet, &scope, &PauseNonce::Next(at_least))
                 .await?
                 .ok_or_else(|| eyre::eyre!("Watchdog pause could not be signed"))?;
             let st = states.get_mut(name).expect("known scope");
