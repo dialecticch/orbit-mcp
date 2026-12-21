@@ -23,6 +23,19 @@ pub(crate) struct ValueParts {
     pub total: Option<Signed>,
     pub in_flight: Signed,
     pub partial: bool,
+    /// Its Hyperliquid money was counted the way earlier releases did, which was wrong for this
+    /// account, so it can't be compared with a point that is counted right.
+    pub old_count: bool,
+}
+
+/// Said in place of a change that would compare the two ways of counting.
+pub(crate) const COUNTED_DIFFERENTLY: &str = "Orbit now counts this Hyperliquid account's money differently, so the change since yesterday comes back once there is a day of new history.";
+/// For the agent, on a series that holds both.
+pub(crate) const OLD_COUNT_NOTE: &str = "Points with old_count true counted the Hyperliquid account another way and aren't comparable with the others. Never report the difference between them as a gain or loss.";
+
+/// The note for a series that holds points counted the old way.
+pub(crate) fn old_count_note(points: &[ValueParts]) -> Option<&'static str> {
+    points.iter().any(|p| p.old_count).then_some(OLD_COUNT_NOTE)
 }
 
 /// The Core reading that belongs to a point at `at`: the nearest within
@@ -132,6 +145,7 @@ pub(crate) fn value_parts(
         total,
         in_flight,
         partial,
+        old_count: false,
     }
 }
 
@@ -162,6 +176,7 @@ pub(crate) fn parts_json(p: &ValueParts) -> serde_json::Value {
         "core": p.core.map(shown),
         "in_flight": shown(p.in_flight),
         "partial": p.partial,
+        "old_count": p.old_count,
     })
 }
 
@@ -193,6 +208,7 @@ pub(crate) fn sum_wallets(wallets: &[Vec<ValueParts>], bucket_s: i64) -> Vec<Val
                 core: add(|p| p.core),
                 in_flight: Signed::sum(members.iter().map(|p| p.in_flight)),
                 partial: !complete || total.is_none() || members.iter().any(|p| p.partial),
+                old_count: members.iter().any(|p| p.old_count),
                 total,
             }
         })
@@ -213,14 +229,16 @@ pub(crate) fn since_yesterday(points: &[ValueParts], now: i64) -> serde_json::Va
     else {
         return serde_json::Value::Null;
     };
+    let recounted = latest.old_count != from.old_count;
     let change = match (latest.total, from.total) {
-        (Some(a), Some(b)) => Some(Signed::sum([a, negate(b)])),
+        (Some(a), Some(b)) if !recounted => Some(Signed::sum([a, negate(b)])),
         _ => None,
     };
     serde_json::json!({
         "change": change.map(shown),
         "from_at": from.at,
         "partial": change.is_none() || latest.partial || from.partial,
+        "note": recounted.then_some(COUNTED_DIFFERENTLY),
     })
 }
 

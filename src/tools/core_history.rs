@@ -60,6 +60,7 @@ impl Service {
                 ts_unix: chrono::Utc::now().timestamp(),
                 usd: usd.map(|v| v.to_raw_string()),
                 partial,
+                spot_is_all: crate::reads::hypercore::spot_is_all(&scopes),
             };
             let stored = self
                 .inner
@@ -87,19 +88,22 @@ impl Service {
         same_currency: bool,
     ) -> eyre::Result<(Vec<SnapshotRow>, Vec<ValueParts>)> {
         let has_core = crate::chain::chain_id_for(&cfg.chain) == Some(999) && !cfg.safe.is_zero();
-        let (rows, core) = {
+        let (rows, core, recounted) = {
             let guard = self
                 .inner
                 .indexer
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let rows = guard.snapshots_between(machine, range.0, range.1)?;
-            let core = if has_core {
-                guard.core_points(machine, range.0 - 86_400, range.1 + 3_600)?
+            let (core, recounted) = if has_core {
+                (
+                    guard.core_points(machine, range.0 - 86_400, range.1 + 3_600)?,
+                    guard.first_recorded_spot_is_all(machine)? == Some(true),
+                )
             } else {
-                Vec::new()
+                (Vec::new(), false)
             };
-            (rows, core)
+            (rows, core, recounted)
         };
         let sampled = super::bucket_last(rows, bucket_s);
         let parts = sampled
@@ -107,7 +111,9 @@ impl Service {
             .map(|r| {
                 let usd = crate::portfolio::snapshot_currency(r, cfg, r.block)
                     .is_some_and(|c| c.is_zero());
-                let mut p = value_parts(r, has_core, usd, core_for(&core, r.ts_unix, bucket_s));
+                let point = core_for(&core, r.ts_unix, bucket_s);
+                let mut p = value_parts(r, has_core, usd, point);
+                p.old_count = recounted && point.is_some_and(|c| c.spot_is_all.is_none());
                 if same_currency && !usd {
                     p.evm = None;
                     p.total = None;

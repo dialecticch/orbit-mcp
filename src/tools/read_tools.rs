@@ -1367,6 +1367,7 @@ impl Service {
                     "points": series.len(),
                     "series": series,
                     "since_yesterday": value_history::since_yesterday(&recent, now),
+                    "old_count_note": value_history::old_count_note(&summed),
                 }))
                 .unwrap_or_default(),
             )]));
@@ -1427,6 +1428,7 @@ impl Service {
                 "points": series.len(),
                 "series": series,
                 "since_yesterday": value_history::since_yesterday(&recent, now),
+                "old_count_note": value_history::old_count_note(&parts),
                 "history_starts_unix": kept_from,
                 "history_starts_at": kept_from.and_then(|t| chrono::DateTime::from_timestamp(t, 0)).map(|d| d.to_rfc3339()),
                 "one_reading_a_day_before_unix": one_a_day_before,
