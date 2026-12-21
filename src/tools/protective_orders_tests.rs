@@ -2008,6 +2008,74 @@ async fn a_partial_reduce_cancels_nothing() {
     assert_eq!(left(&venue), vec![7, 8, 9, 10]);
 }
 
+/// An order that turns a long into a short, or back, never leaves the position flat. The orders
+/// for the old side go; the user's own and the ones for the new side stay.
+#[tokio::test]
+async fn a_position_that_turned_round_loses_only_its_old_sides_orders() {
+    let both_sides = |positions| {
+        let venue = btc_after_protect(positions);
+        let mut short_stop = btc_row(11, Some(ProtectiveKind::StopLoss), "99000");
+        short_stop.is_buy = true;
+        venue.book.lock().unwrap().push(short_stop);
+        venue
+    };
+    let mut record = btc_record();
+    record.get_mut(&0).unwrap().insert(11, NOW - 60_000);
+
+    // The fill lands a moment later: still long at first, then short.
+    let venue = both_sides(vec![Ok(Some("0.001".into())), Ok(Some("-0.001".into()))]);
+    let rows = sweep(&venue, &record).await.unwrap();
+    assert_eq!(rows[0].outcome.state, "cancelled", "{rows:?}");
+    assert_eq!(rows[0].outcome.oids, vec![7, 8]);
+    assert_eq!(
+        rows[0].outcome.in_words,
+        "Your BTC position is now short, so Orbit cancelled your stop-loss at $70,000.00 and your take-profit at $95,000.00 from the earlier long."
+    );
+    assert_eq!(left(&venue), vec![9, 10, 11]);
+    assert_eq!(venue.submitted().len(), 1, "one cancel");
+
+    // From short to long: only the short's stop goes.
+    let venue = both_sides(vec![Ok(Some("0.001".into()))]);
+    let rows = sweep(&venue, &record).await.unwrap();
+    assert_eq!(rows[0].outcome.oids, vec![11]);
+    assert_eq!(left(&venue), vec![7, 8, 9, 10]);
+
+    // It turned back before the send: nothing is cancelled.
+    let venue = btc_after_protect(vec![Ok(Some("-0.001".into())), Ok(Some("0.001".into()))]);
+    let rows = sweep(&venue, &btc_record()).await.unwrap();
+    assert_eq!(rows[0].outcome.state, "position_still_open");
+    assert!(venue.submitted().is_empty());
+}
+
+/// A cancel that fails after a turn is recorded, and the words say the old stop is still there.
+#[tokio::test]
+async fn an_old_sides_stop_that_could_not_be_cancelled_is_said() {
+    let answer = |status: &'static str| {
+        let mut out = ok().unwrap();
+        out.status = status;
+        Ok(out)
+    };
+    for (reply, state, said) in [
+        (answer("rejected"), "rejected", "are still there"),
+        (
+            Err("timed out".to_owned()),
+            "unconfirmed",
+            "may still be there",
+        ),
+    ] {
+        let venue = btc_after_protect(vec![Ok(Some("-0.001".into()))]);
+        *venue.reply.lock().unwrap() = vec![reply];
+        let rows = sweep(&venue, &btc_record()).await.unwrap();
+        let out = &rows[0].outcome;
+        assert_eq!(out.state, state);
+        assert!(close_cleanup_is_recorded(out.state));
+        let words = out.reason.as_deref().unwrap();
+        assert!(words.contains(said), "{words}");
+        assert!(words.contains("your stop-loss at $70,000.00"), "{words}");
+        assert_eq!(left(&venue), vec![7, 8, 9, 10]);
+    }
+}
+
 #[tokio::test]
 async fn a_failed_read_back_cancels_nothing_and_is_said() {
     // The position can't be read: unknown, never flat.
