@@ -101,7 +101,7 @@ describe('R28-11 unified Core rows',()=>{
   expect(s.approximate).toBe(false);expect(s.unpriced).toBe(0);
   const line=v.lines.find(l=>l.symbol==='Hyperliquid account')!;expect(line.elsewhere).toBe(IN_SPOT);expect(line.value).toBeNull();
   const html=renderToStaticMarkup(<PortfolioSummaryView summary={s} sub="" doc={d}/>);
-  expect(html).toContain('ETH · Short');expect(html).toContain(`${IN_SPOT}.`);expect(html).toContain('Not added');expect(html).not.toContain('no price just now');
+  expect(html).toContain('ETH · Short');expect(html).toContain(`${IN_SPOT}.`);expect(html).toContain('Included in spot</span>');expect(html).not.toContain('no price just now');
  });
  it('never turns quote-unit marks into USD',()=>{
   const acc=account({quote_usd:null});acc.spot.rows[0]={...acc.spot.rows[0],value_usd:null,valuation:{amount_quote:'5.0',quote_coin:'USDC',quote_token:0,quote_token_id:'0x06',base_token_id:'0x0d',market_index:null,mark_quote_per_unit:'1',observed_at_ms:1,source:'spotMetaAndAssetCtxs',status:'indicative_quote_units_not_usd'}};

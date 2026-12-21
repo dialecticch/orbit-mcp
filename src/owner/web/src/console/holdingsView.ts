@@ -86,7 +86,7 @@ export function holdingsView(summary:PortfolioSummary,doc?:GlobalPortfolioSnapsh
    ...(qty.length&&qty.every(Number.isFinite)&&!o.last?{quantity:fmt(qty.reduce((a,b)=>a+b,0))}:{}),
    protocol:protos.join(', ')||undefined,
    position:many?`In ${spots.length} place${spots.length===1?'':'s'}${way>0?` · ${wholeMoney(BigInt(Math.round(way*100))*10n**16n)} on its way`:''}`:biggest?.position??'',
-   network:nets.join(', '),value:o.unpriced&&!value?null:value,approx:o.approx,...(o.elsewhere?{elsewhere:o.elsewhere,valueText:'Not added'}:{}),
+   network:nets.join(', '),value:o.unpriced&&!value?null:value,approx:o.approx,...(o.elsewhere?{elsewhere:o.elsewhere,valueText:'Included in spot'}:{}),
    ...(o.extra.length?{extra:o.extra.join(' · ')}:{}),
    places:o.places};
  });
