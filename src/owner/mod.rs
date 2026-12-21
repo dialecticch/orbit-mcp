@@ -29,6 +29,8 @@ pub mod needs_sources;
 pub mod needs_you;
 #[cfg(feature = "write")]
 pub mod onchain_pause;
+#[cfg(feature = "write")]
+pub(crate) mod overview;
 pub(crate) mod owner_pin_gate;
 pub mod owner_signed;
 mod page;

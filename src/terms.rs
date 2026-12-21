@@ -606,6 +606,19 @@ pub fn not_accepted(settings: &crate::settings::Settings) -> bool {
         && !earlier_stands(settings)
 }
 
+/// The banner's question for the overview: `accepted` when no page asks for the Terms, `open` while
+/// they wait. `None`: an acceptance is on file but couldn't be read, so neither is known.
+pub fn overview_state(settings: &crate::settings::Settings) -> Option<&'static str> {
+    if !not_accepted(settings) {
+        return Some("accepted");
+    }
+    let state_dir = settings.state_dir();
+    match std::fs::read(path(&state_dir)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some("open"),
+        _ => load(&state_dir).map(|_| "open"),
+    }
+}
+
 /// Whether a paid checkout asks for the Terms first: any install without an
 /// acceptance of the Terms this build shows, an earlier text included.
 pub fn checkout_asks(settings: &crate::settings::Settings) -> bool {

@@ -40,7 +40,7 @@ pub(crate) mod routine_check;
 #[cfg(feature = "write")]
 pub(crate) use owner_chat_steps::page as owner_page_steps;
 #[cfg(all(test, feature = "write"))]
-mod owner_chat_steps_tests;
+pub(crate) mod owner_chat_steps_tests;
 pub mod promote;
 
 #[cfg(test)]

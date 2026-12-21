@@ -55,6 +55,19 @@ pub struct NeedLine {
     pub count: u32,
 }
 
+/// What the overview says beside the list: the same answer Orbit's own page gets.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct OverviewPart {
+    /// False when the list couldn't be read: an empty `needs_you` then says nothing.
+    pub needs_read: bool,
+    /// `on`, `off`, `unread`, or null when there is nothing to say yet.
+    pub protection: Option<&'static str>,
+    /// `open` while Orbit's Terms wait to be accepted, `accepted`, or null when that couldn't be read.
+    pub terms: Option<&'static str>,
+    /// Whose setup (`setup`) or plan (`plan`) couldn't be read.
+    pub not_read: Vec<NotRead>,
+}
+
 /// One pending change: title only.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Titled {
@@ -101,6 +114,7 @@ pub struct Parts {
     /// `/api/owner/home`'s agent summary and limits.
     pub home: Value,
     pub needs_you: Vec<NeedLine>,
+    pub overview: Option<OverviewPart>,
     /// Owner Activity entries, newest first.
     pub activity: Vec<crate::owner::activity_feed::Entry>,
     /// The rules per Safe name, as the owner page reads them.
@@ -181,7 +195,8 @@ pub struct NotRead {
     pub safe: String,
     pub wallet: String,
     pub account: Option<String>,
-    /// `wallet`, `hyperliquid` or `transfers`; the page words it.
+    /// `wallet`, `hyperliquid` or `transfers` in holdings, `setup` or `plan` in the overview; the
+    /// page words it.
     pub what: &'static str,
 }
 
@@ -275,6 +290,8 @@ struct Body<'a> {
     hyperliquid_account: Option<&'a str>,
     home: &'a Value,
     needs_you: &'a [NeedLine],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overview: Option<&'a OverviewPart>,
     activity: &'a [ActivityRow],
     rules: &'a BTreeMap<String, Value>,
     agent: Agent,
@@ -400,6 +417,9 @@ pub fn seal(
     for n in &mut p.needs_you {
         clean_str(&mut n.title);
     }
+    for n in p.overview.iter_mut().flat_map(|o| &mut o.not_read) {
+        clean_str(&mut n.wallet);
+    }
     for c in &mut p.pending_changes {
         clean_str(&mut c.title);
     }
@@ -428,6 +448,7 @@ pub fn seal(
             hyperliquid_account: p.hyperliquid_account.as_deref(),
             home: &p.home,
             needs_you: &p.needs_you,
+            overview: p.overview.as_ref(),
             activity: &activity,
             rules: &p.rules,
             agent: Agent { paused: p.paused },
