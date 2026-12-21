@@ -1,10 +1,11 @@
 // One Needs-you list for this page and the paired page: Orbit's, whole, with this page's buttons on it.
 import {renderToStaticMarkup} from 'react-dom/server';
 import {describe,expect,it,vi} from 'vitest';
-import type {NeedItem,ProtectionNetwork} from '../api';
+import type {NeedItem,ProtectionNetwork,TermsStatus} from '../api';
+import {termsPending} from './TermsAccept';
 import {needsUnread,wholeList,type NeedsYouItem} from './homeModel';
 import {NeedsYouCard,bellNeeds} from './NeedsYouCard';
-import {NEEDS_MAYBE_MORE,NEEDS_UNREAD,leadSentence} from './HomePage';
+import {NEEDS_MAYBE_MORE,NEEDS_UNREAD,TERMS_WAITING,leadSentence} from './HomePage';
 import {protectionLine} from './readState';
 import type {SafeScope} from './ownerNavigation';
 
@@ -40,6 +41,18 @@ describe('one Needs-you list',()=>{
   expect(leadSentence({agent:'running',needs:0,unread:true})[0]).toBe(NEEDS_UNREAD);
   expect(leadSentence({agent:'running',needs:null,unread:true})[0]).toBe(NEEDS_UNREAD);
   expect(leadSentence({agent:'running',needs:2,unread:true})).toEqual(['2 things need you.',NEEDS_MAYBE_MORE]);
+ });
+});
+
+describe('the Terms still open',()=>{
+ it('the title never says nothing needs the owner below the Terms banner, and doesn’t count them',()=>{
+  expect(leadSentence({agent:'running',needs:0,termsOpen:true})).toEqual([TERMS_WAITING,'']);
+  expect(leadSentence({agent:'running',needs:1,termsOpen:true})[0]).toBe('One thing needs you.');
+  expect(leadSentence({agent:'running',needs:0})[0]).toBe('Nothing needs you.');
+ });
+ it('by the banner’s own rule',()=>{
+  const t=(over:object)=>({needed:true,accepted:false,...over}) as TermsStatus;
+  expect([termsPending(null),termsPending(undefined),termsPending(t({pending:false})),termsPending(t({pending:true})),termsPending(t({}))]).toEqual([false,false,false,true,true]);
  });
 });
 
