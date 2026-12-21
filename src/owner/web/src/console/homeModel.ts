@@ -129,7 +129,7 @@ export function protectionNeeds(scopes:SafeScope[],statuses:(OnboardingStatus|nu
   const to={kind:'open' as const,to:'protection' as const,scope};
   if(p.status==='needs_funding')out.push({id:`protection:${scope.safe}`,title:`Protection on ${network} needs network fees`,detail:'Its key can’t pay for an emergency pause right now. Your agent can top it up.',action:{label:'Open protection',to}});
   // It runs but completes no check of this wallet; the reason, in Orbit's words, names the wallet and network.
-  else if(p.status==='watchdog_stuck')out.push({id:`protection:${scope.safe}`,title:`Protection on ${network} needs a restart`,detail:p.reason,action:{label:'Open protection',to}});
+  else if(p.status==='watchdog_stuck')out.push({id:`protection:${scope.safe}`,title:`Protection on ${network} isn’t checking your wallet`,detail:p.reason,action:{label:'Open protection',to}});
   // `watchdog_unverified` is a check that hasn't reported yet, not a stopped one; no card for it.
   else if(p.status==='needs_watchdog'&&p.turned_off)out.push({id:`protection:${scope.safe}`,title:`Protection is turned off on ${network}`,detail:p.reason,action:{label:'Open protection',to}});
   else if(p.status==='needs_watchdog')out.push({id:`protection:${scope.safe}`,title:`Protection isn’t running on ${network}`,detail:'The check that watches your wallet isn’t running on this computer.',action:{label:'Open protection',to}});

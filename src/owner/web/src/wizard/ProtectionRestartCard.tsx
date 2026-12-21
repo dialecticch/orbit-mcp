@@ -19,7 +19,7 @@ export function useRestartCard(key:string,p:ProtectionStatus|null|undefined,sent
  if(show)seen.current=key;
  return {show,seen:seen.current===key};
 }
-export const PROTECTION_STUCK_TITLE='Protection needs a restart.';
+export const PROTECTION_STUCK_TITLE='Protection isn’t checking your wallet.';
 export const PROTECTION_STOPPED_TITLE='Protection isn’t running.';
 export const PROTECTION_TURNED_OFF_TITLE='Protection is turned off.';
 /** Only the person's own press may start protection: they turned it off, or it runs without completing a check. */
