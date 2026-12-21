@@ -1,0 +1,274 @@
+use super::*;
+use std::os::unix::fs::PermissionsExt;
+
+/// A state directory whose watchdog last ran here on the saved settings, and has stopped.
+fn stopped_here(state: &Path) -> String {
+    let text = format!(
+        "state_dir = {:?}\n[rpc_urls]\nbase = \"http://127.0.0.1:1\"\n\
+         [safes.main]\nchain = \"base\"\n\
+         safe = \"0x1111111111111111111111111111111111111111\"\n\
+         module = \"0x2222222222222222222222222222222222222222\"\n\
+         [guardian]\ntype = \"keystore\"\npath = \"/nowhere/guardian.json\"\n\
+         passphrase_file = \"/nowhere/guardian.pass\"\n",
+        state.display().to_string()
+    );
+    std::fs::create_dir_all(state).unwrap();
+    config::parse(text.as_bytes()).unwrap();
+    config::save(&config_path(state), text.as_bytes()).unwrap();
+    let digest = runtime::digest(text.as_bytes());
+    cycle(state, &digest);
+    note_ran_here(state);
+    assert!(
+        ran_here(state),
+        "these tests need a computer with a machine id"
+    );
+    digest
+}
+fn cycle(state: &Path, digest: &str) {
+    let gone = serde_json::json!({"pid":4_000_000,"process_start":"gone","config_digest":digest,
+        "scopes":[],"observed_unix":1,"healthy":true,"error":null});
+    std::fs::write(
+        runtime::directory(state).join("cycle.json"),
+        gone.to_string(),
+    )
+    .unwrap();
+}
+/// Stands in for orbit-watchdog: notes its arguments and reports a cycle on the digest it was given.
+fn stand_in(dir: &Path, state: &Path, body: &str) -> PathBuf {
+    let path = dir.join("orbit-watchdog");
+    let runs = runtime::directory(state);
+    let script = format!(
+        "#!/bin/sh\necho \"$@\" >> '{0}/runs'\n{body}\n\
+         printf '{{\"pid\":%s,\"config_digest\":\"%s\",\"scopes\":[],\"observed_unix\":1,\"healthy\":true,\"error\":null}}' $$ \"$4\" > '{0}/new'\n\
+         mv '{0}/new' '{0}/cycle.json'\n",
+        runs.display()
+    );
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    path
+}
+fn runs(state: &Path) -> usize {
+    std::fs::read_to_string(runtime::directory(state).join("runs"))
+        .map(|t| t.lines().count())
+        .unwrap_or(0)
+}
+
+#[test]
+fn protection_that_ran_here_starts_again_on_exactly_the_saved_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("a state 100% \"mine\"");
+    let digest = stopped_here(&state);
+    let binary = stand_in(dir.path(), &state, "");
+    assert_eq!(start_saved(&state, &binary), Started::Yes);
+    let seen = std::fs::read_to_string(runtime::directory(&state).join("runs")).unwrap();
+    assert!(
+        seen.contains(&format!("--expect-digest {digest}")),
+        "{seen}"
+    );
+}
+
+#[test]
+fn nothing_starts_from_a_copy_changed_settings_or_a_missing_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let digest = stopped_here(&state);
+    let binary = stand_in(dir.path(), &state, "");
+    let refused = |state: &Path| matches!(start_saved(state, &binary), Started::No(_));
+
+    // The whole folder copied elsewhere on this computer.
+    let copy = dir.path().join("copy");
+    std::fs::create_dir_all(runtime::directory(&copy)).unwrap();
+    for name in ["watchdog.toml", "cycle.json", "ran-here.json"] {
+        std::fs::copy(
+            runtime::directory(&state).join(name),
+            runtime::directory(&copy).join(name),
+        )
+        .unwrap();
+    }
+    assert!(refused(&copy));
+
+    // The same place on another computer.
+    let record = std::fs::read(ran_here_path(&state)).unwrap();
+    let mut other: RanHere = serde_json::from_slice(&record).unwrap();
+    other.computer = "another".into();
+    std::fs::write(ran_here_path(&state), serde_json::to_vec(&other).unwrap()).unwrap();
+    assert!(refused(&state));
+    std::fs::remove_file(ran_here_path(&state)).unwrap();
+    assert!(refused(&state), "no record");
+    std::fs::write(ran_here_path(&state), &record).unwrap();
+
+    // Settings the watchdog never ran on.
+    cycle(&state, "0xother");
+    assert!(refused(&state));
+    cycle(&state, &digest);
+
+    // A link in the settings' place.
+    let real_settings = dir.path().join("settings.toml");
+    std::fs::rename(config_path(&state), &real_settings).unwrap();
+    std::os::unix::fs::symlink(&real_settings, config_path(&state)).unwrap();
+    assert!(refused(&state));
+
+    assert_eq!((runs(&state), runs(&copy)), (0, 0));
+}
+
+#[test]
+fn a_failed_try_is_repeated_and_holds_no_lock_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    stopped_here(&state);
+    // Fails until `up` exists, as with a network that isn't there yet.
+    let up = dir.path().join("up");
+    let body = format!("[ -e '{}' ] || exit 1", up.display());
+    let binary = stand_in(dir.path(), &state, &body);
+    let retrying = {
+        let (state, binary) = (state.clone(), binary.clone());
+        std::thread::spawn(move || start_with_retries(&state, &binary, &[4, 1, 1, 1]))
+    };
+    let begun = std::time::Instant::now();
+    while runs(&state) == 0 {
+        assert!(begun.elapsed().as_secs() < 30);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // Orbit's own start gets both locks while the retry waits.
+    let mut held = None;
+    while held.is_none() && begun.elapsed().as_secs() < 30 {
+        held = runtime::StartupLock::acquire(&state).ok();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(held.is_some());
+    assert!(runtime::RuntimeLock::claim_for_start(&state).is_ok());
+    assert!(
+        matches!(start_saved(&state, &binary), Started::Later(_)),
+        "one start at a time"
+    );
+    drop(held);
+    std::fs::write(&up, "").unwrap();
+    assert_eq!(retrying.join().unwrap(), Started::Yes);
+}
+
+#[test]
+fn a_login_item_carries_any_path_safely_and_only_paths() {
+    let binary = Path::new("/opt/or bit/orbit-watchdog");
+    let odd = Path::new("/home/a b/100%/\"q\"/$x/w.toml");
+    let unit = systemd_unit(binary, odd).unwrap();
+    assert!(
+        unit.contains(
+            "ExecStart=\"/opt/or bit/orbit-watchdog\" --start-saved --config \"/home/a b/100%%/\\\"q\\\"/$$x/w.toml\"\n"
+        ),
+        "{unit}"
+    );
+    assert!(unit.contains("KillMode=process") && unit.contains("Type=exec"));
+    for bad in ["/a\nExecStart=/bin/x", "relative/w.toml"] {
+        assert!(systemd_unit(binary, Path::new(bad)).is_err());
+    }
+    assert!(systemd_unit(Path::new("/opt/$x/orbit-watchdog"), odd).is_err());
+}
+
+#[test]
+fn a_login_item_is_private_follows_no_link_and_stays_off_once_switched_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let item = LoginItem {
+        file: dir.path().join("user/one.service"),
+        link: dir.path().join("user/default.target.wants/one.service"),
+    };
+    let once = dir.path().join("written");
+    let place = |content: &str| super::place(&item, content, &once);
+    place("first").unwrap();
+    assert!(item.on());
+    let mode = std::fs::metadata(&item.file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let through_link = std::fs::read_to_string(&item.link).unwrap();
+    assert_eq!(through_link, "first");
+    place("second").unwrap();
+    assert_eq!(std::fs::read_to_string(&item.file).unwrap(), "second");
+
+    // Switched off in systemd by the person: it stays off.
+    std::fs::remove_file(&item.link).unwrap();
+    assert!(place("second").is_err() && !item.on());
+
+    item.remove().unwrap();
+    item.remove().unwrap();
+    assert!(
+        place("second").is_err() && !item.file.exists(),
+        "removed stays removed"
+    );
+    std::fs::remove_file(&once).unwrap();
+    let theirs = dir.path().join("theirs");
+    std::fs::write(&theirs, "theirs").unwrap();
+    std::os::unix::fs::symlink(&theirs, &item.file).unwrap();
+    assert!(place("mine").is_err());
+    assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "theirs");
+}
+
+#[test]
+fn a_key_that_needs_the_apps_environment_gets_no_login_item() {
+    let parse = |guardian: &str| {
+        config::parse(
+            format!("[rpc_urls]\nbase = \"http://127.0.0.1:1\"\n[safes]\n[guardian]\n{guardian}")
+                .as_bytes(),
+        )
+        .unwrap()
+    };
+    let file = parse("type = \"keystore\"\npath = \"/g.json\"\npassphrase_file = \"/g.pass\"\n");
+    assert!(!needs_environment(&file));
+    let env = parse("type = \"keystore\"\npath = \"/g.json\"\npassphrase_env = \"SOME_PASS\"\n");
+    assert!(needs_environment(&env));
+}
+
+/// Security C1: only this install's exact unit is exempt; every other service still counts.
+#[test]
+fn only_this_installs_own_unit_is_not_a_supervisor() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    assert_ne!(unit_name(&a), unit_name(&b));
+    assert_eq!(unit_name(&a), unit_name(&dir.path().join("b/../a")));
+    let cgroup = |unit: &str| format!("0::/user.slice/user@1000.service/app.slice/{unit}\n");
+    let own = format!("systemd:{}", unit_name(&a));
+    let seen = |unit: &str| {
+        crate::watchdog_restart::detect_supervisor(Some(&cgroup(unit)), None, None)
+            .filter(|s| *s != own)
+    };
+    assert_eq!(seen(&unit_name(&a)), None);
+    assert!(seen(&unit_name(&b)).is_some());
+    assert!(seen("orbit-protection-.service").is_some());
+}
+
+#[test]
+fn the_answer_says_what_a_restart_does_and_names_the_one_command_only_where_it_helps() {
+    assert!(answer_for(false, true, true, true).by_itself());
+    let off = answer_for(false, true, false, true);
+    assert_eq!(
+        (off.starts, off.command),
+        ("at_login", Some(LINGER_COMMAND))
+    );
+    assert!(off.note.contains("only when you log in") && off.note.contains(LINGER_COMMAND));
+    assert_eq!(
+        answer_for(false, false, true, true).starts,
+        "when_orbit_opens"
+    );
+    assert_eq!(answer_for(false, false, true, false).starts, "manual");
+    assert_eq!(answer_for(true, true, true, true).starts, "service");
+}
+
+#[test]
+fn an_upgrade_does_not_leave_the_login_item_on_a_deleted_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let keg = root.join("Cellar/orbit/1.2.3/bin");
+    std::fs::create_dir_all(&keg).unwrap();
+    std::fs::write(keg.join("orbit-watchdog"), "").unwrap();
+    assert_eq!(
+        lasting_path(&keg.join("orbit-watchdog")),
+        keg.join("orbit-watchdog")
+    );
+    std::fs::create_dir_all(root.join("opt")).unwrap();
+    std::os::unix::fs::symlink("../Cellar/orbit/1.2.3", root.join("opt/orbit")).unwrap();
+    assert_eq!(
+        lasting_path(&keg.join("orbit-watchdog")),
+        root.join("opt/orbit/bin/orbit-watchdog")
+    );
+    let plain = Path::new("/usr/local/bin/orbit-watchdog");
+    assert_eq!(lasting_path(plain), plain);
+}

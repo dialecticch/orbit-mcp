@@ -6726,8 +6726,10 @@ impl Service {
                             expected_chain_id: scope.chain_id,
                         },
                     );
+                    crate::watchdog_autostart::keep_login_item(&state);
+                    let after_restart = crate::watchdog_autostart::after_restart(&state);
                     return Ok(CallToolResult::success(vec![Content::text(json_pretty(
-                        &serde_json::json!({"status":"healthy","scope":scope,"cycle":cycle,"config":path,"runtime":"user_process","restart_on_host_reboot":false,"next":"get_onboarding_status for available capabilities"}),
+                        &serde_json::json!({"status":"healthy","scope":scope,"cycle":cycle,"config":path,"runtime":"user_process","restart_on_host_reboot":after_restart.by_itself(),"after_restart":after_restart,"next":"get_onboarding_status for available capabilities"}),
                     ))]));
                 }
                 // It stopped before its first report: a failed start now, not a wait that can't end.

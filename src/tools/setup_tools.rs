@@ -1059,7 +1059,7 @@ impl Service {
                     "what": "watchdog",
                     "status": "stopped",
                     "last_cycle_unix": c.observed_unix,
-                    "consequence": "Protection isn't running, so actions aren't watched for loss and nothing can pause a Safe in an emergency. It doesn't start again by itself after this computer restarts.",
+                    "consequence": "Protection isn't running, so actions aren't watched for loss and nothing can pause a Safe in an emergency.",
                     "remedy": "call prepare_watchdog for each Safe; it starts the watchdog again",
                 }));
             } else if !c.live() {
