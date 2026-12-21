@@ -250,8 +250,8 @@ pub const EFFECTS: &[(&str, Effect)] = &[
     ("reset_index", LocalReplace),
     ("resolve_operation", LocalWrite),
     ("restart_watchdog", LocalReplace),
-    // Sends a package step the owner's root already approved.
     ("routine_check", LocalWrite),
+    // Sends a package step the owner's root already approved.
     ("run_activation_steps", Broadcast),
     // Sends only under the spending plan the owner approved.
     ("run_funding_plan", Broadcast),
