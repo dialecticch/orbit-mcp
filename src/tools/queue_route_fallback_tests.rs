@@ -246,6 +246,47 @@ async fn a_stale_setup_change_is_never_sent_or_offered_after_approval() {
     }
 }
 
+/// A withdrawn update is not sent after a proposal-key approval, and a failed approval hands
+/// over no file: it says the update was withdrawn.
+#[tokio::test]
+async fn a_withdrawn_update_is_never_sent_or_offered_after_approval() {
+    use super::withdraw::{UPDATE_WITHDRAWN, UPDATE_WITHDRAWN_NEXT, withdraw_update};
+    let dir = temporary();
+    let (svc, saved) = waiting_root_update(dir.path()).await;
+    let state = svc.settings().state_dir();
+    crate::onboard::setup_plan::record(
+        &state,
+        "hyperevm",
+        &crate::onboard::setup_plan::SetupPlan {
+            package_ids: vec!["dialectic/starter-kit".into()],
+            proposal_transport: crate::onboard::setup_plan::ProposalTransport::SafeService,
+        },
+    )
+    .unwrap();
+    let v = svc.registration_fallback("demo", true);
+    assert_eq!(v["tx_builder_json"].as_str(), Some(saved.as_str()), "{v}");
+    let withdrawn = withdraw_update(
+        &state,
+        "demo",
+        &svc.settings().machines["demo"],
+        super::discard::NonceState::Waiting,
+        None,
+        svc.presentations(),
+    )
+    .unwrap();
+    assert!(withdrawn.is_some());
+    assert!(svc.open_reviewed_digest("demo").is_none());
+    assert!(svc.propose_after_registration("demo").await.is_null());
+    for refused in [true, false] {
+        let v = svc.registration_fallback("demo", refused);
+        assert!(v["tx_builder_json"].is_null(), "{v}");
+        assert!(v["reviewed_batch"].is_null(), "{v}");
+        assert!(v["primary_action"].is_null(), "{v}");
+        assert_eq!(v["owner_summary"], UPDATE_WITHDRAWN);
+        assert_eq!(v["next"], UPDATE_WITHDRAWN_NEXT);
+    }
+}
+
 #[test]
 fn the_next_step_names_the_reviewed_change_only_when_it_is_current() {
     use crate::tools::queue_route::registered_next;
