@@ -668,7 +668,7 @@ pub(crate) const WATCHDOG_STOPPED: &str = "Protection stopped, for example after
 /// [`stuck_words`], which names what isn't watched.
 pub(crate) const WATCHDOG_STUCK: &str =
     "Protection is running but hasn't completed a check for more than 10 minutes. Restart it.";
-fn stuck_words(network: &str, wallet: &str) -> String {
+pub(crate) fn stuck_words(network: &str, wallet: &str) -> String {
     format!(
         "Protection hasn't completed a check of {wallet} on {network} for more than 10 minutes, so an emergency pause there isn't certain. Restart protection."
     )
