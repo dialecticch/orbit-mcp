@@ -257,14 +257,18 @@ fn the_answer_says_what_a_restart_does_and_names_the_one_command_only_where_it_h
     assert_eq!(answer_for(true, true, true, true).starts, "service");
     // Said before the first restart too, not only once it runs from the login start.
     assert_eq!(
-        at_logout(false, false),
-        " From then on it also stops when you log out of this computer."
+        at_logout(false, true, false),
+        " If you log out again before your agent has opened Orbit, it stops."
     );
     assert_eq!(
-        at_logout(true, false),
-        " It also stops when you log out of this computer."
+        at_logout(true, true, false),
+        " Right now it stops when you log out of this computer."
     );
-    assert!(at_logout(false, true).starts_with(" If it started at login, it also stops"));
+    assert_eq!(
+        at_logout(false, false, false),
+        " It stops when you log out of this computer."
+    );
+    assert!(at_logout(false, true, true).starts_with(" If it started at login and you log out"));
 }
 
 #[test]
@@ -420,6 +424,106 @@ fn running(dir: &Path, state: &Path, obeys: bool) -> runtime::Spawned {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     spawned
+}
+
+#[test]
+fn only_an_orbit_in_a_login_session_takes_protection_over() {
+    assert!(is_login_session(
+        "0::/user.slice/user-1000.slice/session-3.scope\n"
+    ));
+    for other in [
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-agent.scope\n",
+        "0::/user.slice/user-1000.slice/user@1000.service/session.slice/session-x.scope\n",
+        "0::/system.slice/orbit.service\n",
+        "0::/\n",
+        "",
+    ] {
+        assert!(!is_login_session(other), "{other}");
+    }
+}
+
+/// Orbit moves protection out of the login start: the old one stops first, the new one runs on the
+/// same settings, and whatever goes wrong leaves protection running or says that it is off.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_takeover_never_leaves_two_and_never_ends_protection_silently() {
+    let never = || -> Result<(), String> { panic!("the login start isn't needed") };
+    let set_up = || {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        stopped_here(&state);
+        (dir, state)
+    };
+
+    let (dir, state) = set_up();
+    let old = running(dir.path(), &state, true);
+    let binary = stand_in(dir.path(), &state, "");
+    let nothing = take_over(&state, &binary, 80, || false, never);
+    assert_eq!(nothing, Started::AlreadyRunning);
+    // Turned off, or being turned off right now: left alone.
+    config::save(&turned_off_path(&state), b"{\"since\":1}").unwrap();
+    let off = take_over(&state, &binary, 80, || true, never);
+    assert_eq!(off, Started::AlreadyRunning);
+    clear_turned_off(&state).unwrap();
+    let busy = runtime::StartupLock::acquire(&state).unwrap();
+    let later = take_over(&state, &binary, 80, || true, never);
+    assert!(matches!(later, Started::Later(_)));
+    drop(busy);
+    // Settings it didn't last run with: refused before anything stops.
+    let saved = config::read(&config_path(&state)).unwrap();
+    let mut changed = saved.clone();
+    changed.extend_from_slice(b"# changed\n");
+    config::save(&config_path(&state), &changed).unwrap();
+    let refused = take_over(&state, &binary, 80, || true, never);
+    assert!(matches!(&refused, Started::No(why) if why.contains("still runs")));
+    config::save(&config_path(&state), &saved).unwrap();
+    assert!(old.exited().is_none());
+    assert_eq!(runs(&state), 0);
+
+    let moved = take_over(&state, &binary, 80, || true, never);
+    assert_eq!(moved, Started::Yes);
+    assert_eq!(runs(&state), 1);
+    let still = runtime::load(&state).unwrap();
+    assert_ne!(still.pid, old.pid);
+
+    // It doesn't stop: untouched, no request left waiting.
+    let (dir, state) = set_up();
+    let stubborn = running(dir.path(), &state, false);
+    let binary = stand_in(dir.path(), &state, "");
+    let kept = take_over(&state, &binary, 4, || true, never);
+    assert!(matches!(kept, Started::Later(_)));
+    assert!(stubborn.exited().is_none());
+    assert_eq!(runs(&state), 0);
+    let request = runtime::directory(&state).join("restart-request.json");
+    assert!(!request.exists());
+    // SAFETY: the pid is this test's own child, still running.
+    unsafe { libc::kill(stubborn.pid as i32, libc::SIGKILL) };
+
+    // The new one fails: the login start gets its turn, with the startup lock free, once.
+    for works in [true, false] {
+        let (dir, state) = set_up();
+        let _old = running(dir.path(), &state, true);
+        let broken = stand_in(dir.path(), &state, "exit 3");
+        let asked = std::cell::Cell::new(0);
+        let result = take_over(
+            &state,
+            &broken,
+            80,
+            || true,
+            || {
+                asked.set(asked.get() + 1);
+                drop(runtime::StartupLock::acquire(&state).unwrap());
+                works.then_some(()).ok_or_else(|| "no unit.".into())
+            },
+        );
+        assert_eq!(asked.get(), 1);
+        let Started::No(why) = result else {
+            panic!("{result:?}")
+        };
+        assert!(why.contains("stopped right after it started"), "{why}");
+        assert_eq!(why.contains("runs from the login start again"), works);
+        assert_eq!(why.contains("Protection is off"), !works);
+    }
 }
 
 #[cfg(target_os = "linux")]

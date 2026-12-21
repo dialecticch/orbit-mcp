@@ -222,6 +222,16 @@ fn startable(state: &Path) -> Result<(Vec<u8>, WatchdogConfig), String> {
     if service.is_some() {
         return Err("A service manages the watchdog; it starts it again.".into());
     }
+    if let crate::settings::SignerConfig::Keystore(k) = &cfg.guardian
+        && k.passphrase_env
+            .as_deref()
+            .is_some_and(|name| std::env::var_os(name).is_none())
+    {
+        return Err(
+            "The guardian key's passphrase comes from the app that runs Orbit, which isn't here."
+                .into(),
+        );
+    }
     Ok((bytes, cfg))
 }
 
@@ -231,26 +241,21 @@ pub fn start_saved(state: &Path, binary: &Path) -> Started {
     let Ok(_startup) = runtime::StartupLock::acquire(state) else {
         return Started::Later("Protection is being started or changed right now.".into());
     };
+    start_locked(state, binary)
+}
+/// [`start_saved`] for a caller that holds the startup lock.
+#[cfg(unix)]
+fn start_locked(state: &Path, binary: &Path) -> Started {
     if runtime::load(state).is_some_and(|c| c.live()) {
         return Started::AlreadyRunning;
     }
     if turned_off(state).is_some() {
         return Started::No(format!("{TURNED_OFF}."));
     }
-    let (bytes, cfg) = match startable(state) {
+    let (bytes, _) = match startable(state) {
         Ok(v) => v,
         Err(why) => return Started::No(why),
     };
-    if let crate::settings::SignerConfig::Keystore(k) = &cfg.guardian
-        && k.passphrase_env
-            .as_deref()
-            .is_some_and(|name| std::env::var_os(name).is_none())
-    {
-        return Started::No(
-            "The guardian key's passphrase comes from the app that runs Orbit, which isn't here."
-                .into(),
-        );
-    }
     let Ok(lock) = runtime::RuntimeLock::claim_for_start(state) else {
         return Started::AlreadyRunning;
     };
@@ -287,6 +292,110 @@ fn start_with_retries(state: &Path, binary: &Path, waits: &[u64]) -> Started {
     last
 }
 
+/// Whether protection runs from the login start and would end with the last login session, while one
+/// started from this Orbit's own session would not. An Orbit that runs under systemd's user manager
+/// itself (many desktops) can't do better, and with linger nothing ends.
+#[cfg(unix)]
+fn ends_at_logout_needlessly(state: &Path) -> bool {
+    in_own_unit(state) && !lingers() && in_login_session()
+}
+/// Moves protection from the login start into this Orbit's session, so it outlives a logout as
+/// always. `Yes`: moved. `AlreadyRunning`: nothing to do. `Later`: untouched, a later try may work.
+/// `No`: it can't be moved; the words say whether protection runs.
+#[cfg(unix)]
+fn take_over(
+    state: &Path,
+    binary: &Path,
+    polls: u32,
+    needed: impl Fn() -> bool,
+    login_start: impl FnOnce() -> Result<(), String>,
+) -> Started {
+    if !needed() {
+        return Started::AlreadyRunning;
+    }
+    let Ok(startup) = runtime::StartupLock::acquire(state) else {
+        return Started::Later("Protection is being started or changed right now.".into());
+    };
+    // Turning off takes the same lock, so this holds until the new one runs.
+    if !needed() || turned_off(state).is_some() {
+        return Started::AlreadyRunning;
+    }
+    // Everything a start needs is checked before the running one is asked to stop.
+    if let Err(why) = startable(state) {
+        return Started::No(format!("{why} It still runs from the login start."));
+    }
+    if let Err(why) = crate::watchdog_restart::stop_running(state, polls) {
+        return Started::Later(why);
+    }
+    for _ in 0..20 {
+        if runtime::RuntimeLock::claim_for_start(state).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    let why = match start_locked(state, binary) {
+        Started::Yes => return Started::Yes,
+        Started::AlreadyRunning => "Another watchdog holds the lock.".into(),
+        Started::Later(why) | Started::No(why) => why,
+    };
+    // The login start takes the startup lock itself. The runtime lock keeps it from being a second one.
+    drop(startup);
+    Started::No(match login_start() {
+        Ok(()) => format!("{why} It runs from the login start again."),
+        Err(again) => format!("{why} The login start failed too: {again} Protection is off."),
+    })
+}
+/// Starts this install's login unit now, and waits until its watchdog runs.
+#[cfg(unix)]
+fn run_login_unit(state: &Path) -> Result<(), String> {
+    let mut command = std::process::Command::new("systemctl");
+    command.args(["--user", "start", &unit_name(state)]);
+    if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+        // SAFETY: getuid(2) has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        command.env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"));
+    }
+    let done = command
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("systemctl can't be run ({e})."))?;
+    if !done.status.success() {
+        return Err(format!("systemctl ended with {}.", done.status));
+    }
+    for _ in 0..60 {
+        if runtime::load(state).is_some_and(|c| c.live()) {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    Err("its watchdog hasn't reported.".into())
+}
+/// [`take_over`] with this install's programs; one try, logged. `prepare_watchdog` calls it first.
+#[cfg(unix)]
+pub fn take_over_from_login_start(state: &Path) -> Started {
+    if !ends_at_logout_needlessly(state) {
+        return Started::AlreadyRunning;
+    }
+    let result = match binary_beside_orbit() {
+        Ok(binary) => take_over(
+            state,
+            &binary,
+            STOP_POLLS,
+            || ends_at_logout_needlessly(state),
+            || run_login_unit(state),
+        ),
+        Err(e) => Started::No(e),
+    };
+    match &result {
+        Started::Yes => tracing::info!("protection moved from the login start to this session"),
+        Started::AlreadyRunning => {}
+        Started::Later(why) | Started::No(why) => {
+            tracing::warn!(reason = %crate::redact::scrub(why), "protection was not moved from the login start")
+        }
+    }
+    result
+}
+
 /// Orbit's own start: brings protection back when it ran here and stopped, and keeps the login item
 /// current. In the background; it never delays Orbit.
 #[cfg(unix)]
@@ -300,22 +409,38 @@ pub fn at_orbit_start(state: PathBuf) {
             if cycle.live() {
                 note_ran_here(&state);
             } else {
-                let started = match binary_beside_orbit() {
-                    Ok(binary) => start_with_retries(&state, &binary, &[15, 30, 60, 120]),
-                    Err(e) => Started::No(e),
-                };
-                match started {
-                    Started::Yes => tracing::info!("protection was off and is running again"),
-                    Started::AlreadyRunning => {}
-                    Started::Later(why) | Started::No(why) => {
-                        tracing::warn!(reason = %crate::redact::scrub(&why), "protection was not started")
+                bring_back(&state);
+            }
+            // Also when the login start was the one that just brought it back.
+            for wait in [15, 60, 0] {
+                match take_over_from_login_start(&state) {
+                    Started::Later(_) => std::thread::sleep(std::time::Duration::from_secs(wait)),
+                    Started::No(_) if !runtime::load(&state).is_some_and(|c| c.live()) => {
+                        bring_back(&state);
+                        break;
                     }
+                    _ => break,
                 }
             }
             keep_login_item(&state);
         });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "could not check whether protection has to start");
+    }
+}
+
+#[cfg(unix)]
+fn bring_back(state: &Path) {
+    let started = match binary_beside_orbit() {
+        Ok(binary) => start_with_retries(state, &binary, &[15, 30, 60, 120]),
+        Err(e) => Started::No(e),
+    };
+    match started {
+        Started::Yes => tracing::info!("protection was off and is running again"),
+        Started::AlreadyRunning => {}
+        Started::Later(why) | Started::No(why) => {
+            tracing::warn!(reason = %crate::redact::scrub(&why), "protection was not started")
+        }
     }
 }
 
@@ -379,6 +504,10 @@ pub fn turned_off_words(state: &Path) -> Option<String> {
     ))
 }
 
+/// How often a stop request is looked at, four times a second. A poll of the watchdog ends within its
+/// own time limit; a minute covers it.
+#[cfg(unix)]
+const STOP_POLLS: u32 = 240;
 /// Turns protection off and keeps it off, after `confirm` was given the wallets that lose it.
 #[cfg(unix)]
 fn turn_off(
@@ -457,8 +586,7 @@ fn turn_off_at(state: &Path, terminal: bool) -> Result<String, String> {
     if !terminal {
         return Err("This has to be typed by a person at a terminal. Nothing was changed.".into());
     }
-    // A poll ends within its own time limit; a minute covers it.
-    turn_off(state, ask_at_terminal, 240)
+    turn_off(state, ask_at_terminal, STOP_POLLS)
 }
 
 /// The login item's files for this install.
@@ -674,20 +802,26 @@ pub fn after_restart(state: &Path) -> AfterRestart {
         answer.note = "After this computer restarts, protection may not start again by itself, because this Orbit uses proxy, certificate or folder settings that a start at login doesn't have. If it doesn't, it starts when your agent next opens Orbit.".into();
     }
     if answer.starts == "at_login" && !lingers() {
-        answer.note.push_str(at_logout(in_own_unit(state), unsure));
+        answer
+            .note
+            .push_str(at_logout(in_own_unit(state), in_login_session(), unsure));
     }
     if answer.command.is_some() {
         answer.note.push_str(LINGER_OFFER);
     }
     answer
 }
-/// Without linger, protection that started at login ends with the last login session.
-fn at_logout(in_own_unit: bool, unsure: bool) -> &'static str {
-    match (in_own_unit, unsure) {
-        (true, _) => " It also stops when you log out of this computer.",
-        (false, false) => " From then on it also stops when you log out of this computer.",
-        (false, true) => {
-            " If it started at login, it also stops when you log out of this computer."
+/// Without linger, protection that started at login ends with the last login session, unless Orbit
+/// has moved it to its own ([`take_over`]).
+fn at_logout(in_own_unit: bool, in_login_session: bool, unsure: bool) -> &'static str {
+    match (in_own_unit, in_login_session, unsure) {
+        (true, _, _) => " Right now it stops when you log out of this computer.",
+        (false, false, _) => " It stops when you log out of this computer.",
+        (false, true, false) => {
+            " If you log out again before your agent has opened Orbit, it stops."
+        }
+        (false, true, true) => {
+            " If it started at login and you log out before your agent has opened Orbit, it stops."
         }
     }
 }
@@ -743,6 +877,18 @@ fn in_own_unit(state: &Path) -> bool {
         .filter(|c| c.live())
         .and_then(|c| std::fs::read_to_string(format!("/proc/{}/cgroup", c.pid)).ok())
         .is_some_and(|text| text.contains(&format!("/{}", unit_name(state))))
+}
+/// This process runs in a login session, not under systemd's user manager, which ends at logout.
+fn in_login_session() -> bool {
+    std::fs::read_to_string("/proc/self/cgroup").is_ok_and(|text| is_login_session(&text))
+}
+fn is_login_session(cgroup: &str) -> bool {
+    cgroup.lines().any(|line| {
+        !line.contains("/user@")
+            && line
+                .split('/')
+                .any(|part| part.starts_with("session-") && part.ends_with(".scope"))
+    })
 }
 /// systemd keeps this user's services running without a login.
 #[cfg(target_os = "linux")]
