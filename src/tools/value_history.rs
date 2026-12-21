@@ -180,8 +180,9 @@ pub(crate) fn parts_json(p: &ValueParts) -> serde_json::Value {
     })
 }
 
-/// Several wallets' points summed per bucket. A wallet missing from a bucket,
-/// or without a total there, marks the sum partial.
+/// Several wallets' points summed per bucket. A bucket some wallet has no reading in gives no
+/// amounts: a sum without it would read as a loss and then a gain. A wallet without a total there
+/// marks the sum partial.
 pub(crate) fn sum_wallets(wallets: &[Vec<ValueParts>], bucket_s: i64) -> Vec<ValueParts> {
     let mut buckets: std::collections::BTreeMap<i64, Vec<&ValueParts>> = Default::default();
     for w in wallets {
@@ -199,7 +200,7 @@ pub(crate) fn sum_wallets(wallets: &[Vec<ValueParts>], bucket_s: i64) -> Vec<Val
             let at = members.iter().map(|p| p.at).max().unwrap_or_default();
             let add = |f: fn(&ValueParts) -> Option<Signed>| -> Option<Signed> {
                 let vals: Option<Vec<Signed>> = members.iter().map(|p| f(p)).collect();
-                vals.map(Signed::sum)
+                vals.filter(|_| complete).map(Signed::sum)
             };
             let total = add(|p| p.total);
             ValueParts {

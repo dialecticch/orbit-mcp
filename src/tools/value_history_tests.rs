@@ -114,6 +114,7 @@ fn sum_wallets_marks_missing_wallet_partial() {
     let s = sum_wallets(&[a, b], 3_600);
     assert_eq!(s.len(), 2);
     assert!(s[0].partial);
+    assert_eq!((s[0].total, s[0].evm, s[0].core), (None, None, None));
     assert_eq!(s[1].at, 7_300);
     assert!(!s[1].partial);
     assert_eq!(s[1].total, Some(usd("5")));
