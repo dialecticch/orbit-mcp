@@ -358,20 +358,25 @@ pub fn clear_turned_off(state: &Path) -> Result<(), String> {
         _ => Ok(()),
     }
 }
-/// The start of every sentence that says so.
+/// The start of a sentence that says so.
 pub const TURNED_OFF: &str = "Protection is turned off on this computer";
-/// "Protection is turned off on this computer since …" while nothing runs; the running process
+/// "Protection has been turned off on this computer since …" while nothing runs; the running process
 /// always wins over the marker.
 pub fn turned_off_words(state: &Path) -> Option<String> {
     let since = turned_off(state)?;
     if runtime::load(state).is_some_and(|c| c.live()) {
         return None;
     }
-    let when = since
-        .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
-        .map(|t| format!(" since {}", t.format("%-d %b %Y, %H:%M UTC")))
-        .unwrap_or_default();
-    Some(format!("{TURNED_OFF}{when}"))
+    let when = since.and_then(|t| chrono::DateTime::from_timestamp(t, 0));
+    Some(when.map_or_else(
+        || TURNED_OFF.to_owned(),
+        |t| {
+            format!(
+                "Protection has been turned off on this computer since {}",
+                t.format("%-d %b %Y, %H:%M UTC")
+            )
+        },
+    ))
 }
 
 /// Turns protection off and keeps it off, after `confirm` was given the wallets that lose it.
@@ -437,7 +442,7 @@ fn turn_off(
 fn ask_at_terminal(wallets: &[String]) -> bool {
     use std::io::{BufRead, Write};
     println!(
-        "This turns protection off on this computer. Nothing will watch for losses or pause in an emergency:"
+        "This turns protection off on this computer. Nothing will watch these wallets for losses or pause them in an emergency:"
     );
     for wallet in wallets {
         println!("  {wallet}");
@@ -643,7 +648,7 @@ pub fn after_restart(state: &Path) -> AfterRestart {
         return AfterRestart {
             starts: "stays_off",
             note: if running {
-                "Protection is running, but it won't start again by itself after a restart. Ask your agent to turn it on again.".into()
+                "Protection is running now, but it won't start again by itself after a restart. To change that, ask your agent to turn protection on.".into()
             } else {
                 format!(
                     "{TURNED_OFF}, so it doesn't start again by itself after a restart. Your agent can turn it on again."

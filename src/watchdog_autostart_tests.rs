@@ -323,7 +323,7 @@ fn turned_off_stays_off_whatever_starts_by_itself_and_an_unreadable_marker_count
     assert!(
         turned_off_words(&state)
             .unwrap()
-            .starts_with(&format!("{TURNED_OFF} since "))
+            .starts_with("Protection has been turned off on this computer since ")
     );
     assert_eq!(after_restart(&state).starts, "stays_off");
     std::fs::write(&marker, "not json").unwrap();
