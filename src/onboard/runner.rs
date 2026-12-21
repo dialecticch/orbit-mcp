@@ -83,6 +83,18 @@ pub enum StopKind {
 /// The run's own prefix for a closed module factory.
 pub const MODULE_DEPLOYMENT_DISABLED: &str = "permissionless module deployment is disabled";
 
+/// The read that got no answer, when that is why the run waits. It never rides in the stop itself.
+pub fn failed_read(report: &RunReport) -> Option<&str> {
+    if report.stopped.as_deref() != Some(super::executor::NETWORK_UNCHECKED) {
+        return None;
+    }
+    report
+        .lines
+        .iter()
+        .rev()
+        .find_map(|line| super::executor::read_in_line(line))
+}
+
 /// The typed code for a run that stopped short. A Safe-service fault keeps its own code;
 /// otherwise the stop kind decides, and a wait or a person's next step has no code.
 pub fn stop_code(report: &RunReport) -> Option<&'static str> {
@@ -582,7 +594,8 @@ where
                     }))
                 }
                 super::quick_setup::OperatorFunding::Unreadable(reason) => {
-                    lines.push(format!("{} ({reason})", super::executor::NETWORK_UNCHECKED));
+                    lines.push(super::executor::unanswered_read(&reason));
+                    lines.push(super::executor::NETWORK_UNCHECKED.to_string());
                     Err(StopKind::Wait)
                 }
             }
@@ -616,7 +629,7 @@ where
                     Ok(Some(r))
                 }
                 Err(e) => {
-                    lines.push(e.message);
+                    lines.extend(super::executor::failure_lines(e.message));
                     crate::onboard::last_run::record_broadcast(
                         store,
                         req.chain_name,

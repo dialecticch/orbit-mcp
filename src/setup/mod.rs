@@ -342,7 +342,7 @@ pub fn unrooted_setup_under_way_report(
     }
 }
 
-pub const SETUP_APPROVAL_PREPARED: &str = "A setup approval is already prepared for this Safe. Do not prepare another. If the owner hasn't approved it, wait; if they have, call run_quick_setup for this chain with this safe to finish, then verify_setup.";
+pub const SETUP_APPROVAL_PREPARED: &str = "A setup approval is already prepared for this Safe. Do not prepare another. Read get_reviewed_batch_status: if it ran, failed or was rejected, follow its next. If the owner hasn't approved it, follow get_onboarding_status.next: it says whether to send it or wait.";
 pub const SETUP_NOT_FINISHED: &str = "Setup isn't finished. Follow get_onboarding_status.next.";
 
 /// Corridor packages are installed but the root is not composed yet.

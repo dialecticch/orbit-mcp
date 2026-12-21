@@ -4441,6 +4441,11 @@ impl Service {
                 self.remaining_operator_funding(&chain, operator, body["safe"].as_str()),
             )
             .await;
+            crate::onboard::quick_setup::mark_added_network(
+                &mut body["operator_funding"],
+                &settings.machines,
+                &chain,
+            );
             // Before a Safe is configured on this network, its address is known (owned by the owner's wallets).
             if body["safe"].is_null()
                 && let Ok(p) = self.providers().get(&chain)

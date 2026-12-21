@@ -1331,6 +1331,9 @@ fn with_live_state(ctx: &PipelineCtx, identity: &Identity, mut v: Value) -> Valu
         if v["reason"] == PROTECTION_ON {
             v["reason"] = json!(PROTECTION_NOT_CONFIRMED_NOW);
         }
+        if v["next"] == PROTECTION_ON_NEXT {
+            v["next"] = json!(PROTECTION_NOT_CONFIRMED_NEXT);
+        }
     }
     // A failed start is history once the watchdog runs healthy: the flag says what is true now.
     if healthy_now {
@@ -2397,10 +2400,7 @@ impl Service {
         if body["status"] == "healthy" && monitoring["healthy"] == true && funded {
             record.status = "confirmed".into();
             record.message = Some(PROTECTION_ON.into());
-            record.next = Some(
-                "Protection is on. Now `get_onboarding_status` and give the completion summary."
-                    .into(),
-            );
+            record.next = Some(PROTECTION_ON_NEXT.into());
             Ok(())
         } else {
             Err(AWAITING_CYCLE.into())
@@ -2447,10 +2447,7 @@ impl Service {
         } else if crate::watchdog_settings::overview(&ctx.settings, &identity)?["healthy"] == true {
             record.status = "confirmed".into();
             record.message = Some(PROTECTION_ON.into());
-            record.next = Some(
-                "Protection is on. Now `get_onboarding_status` and give the completion summary."
-                    .into(),
-            );
+            record.next = Some(PROTECTION_ON_NEXT.into());
         } else {
             record.message = Some(AWAITING_CYCLE.into());
         }
@@ -2674,8 +2671,11 @@ fn watchdog_failed(record: &mut Record, identity: &Identity, failure: &WatchdogS
 /// Said when the watchdog's check of this Safe confirmed protection. It is stored with the enable,
 /// so [`with_live_state`] replaces it whenever the watchdog isn't confirming now.
 const PROTECTION_ON: &str = "Protection is on. It watches your wallet from this computer and can pause your agent if something looks wrong.";
-const PROTECTION_NOT_CONFIRMED_NOW: &str =
-    "Protection was turned on, but Orbit can't confirm it is running right now.";
+const PROTECTION_NOT_CONFIRMED_NOW: &str = "Protection was turned on, but Orbit can't confirm it is running right now. Ask your agent to check it.";
+/// The matching `next`, stored and replaced the same way.
+const PROTECTION_ON_NEXT: &str =
+    "Protection is on. Now `get_onboarding_status` and give the completion summary.";
+const PROTECTION_NOT_CONFIRMED_NEXT: &str = "Orbit can't confirm the watchdog right now. Read watchdog_now and follow its fix, then `get_onboarding_status`. Don't tell the user protection is on until it is confirmed.";
 
 /// When one step of a reviewed plan stops being sendable. The conversion swap is held to its quote's
 /// life (`expires_at` was cut to it); every other step, the top-up after the swap included, to the
@@ -3907,6 +3907,7 @@ mod protection_recovery_tests {
         let plan = f.service.protection_plan(f.identity.clone()).await.unwrap();
         assert_eq!(plan["completion_confirmed"], false, "{plan}");
         assert_ne!(plan["reason"], PROTECTION_ON, "{plan}");
+        assert_ne!(plan["next"], PROTECTION_ON_NEXT, "{plan}");
         assert_eq!(plan["watchdog_now"]["status"], "missing", "{plan}");
         assert!(
             plan["watchdog_now"]["detail"]
