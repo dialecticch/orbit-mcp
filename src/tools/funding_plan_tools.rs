@@ -1148,6 +1148,29 @@ impl Service {
         Ok(None)
     }
 
+    /// The saved plan as `get_funding_plan` shows it, or `null` when there is none.
+    /// Never makes, refreshes or writes a plan: the owner page's waiting screen reads
+    /// this, so a status check during setup can't create a plan the owner must then
+    /// approve (#20 of the 0.1.18 review).
+    pub(crate) fn funding_plan_existing(&self) -> std::result::Result<Value, PlanRefused> {
+        let state = self.settings().state_dir();
+        let key = self.funding_plan_key()?;
+        Ok(fp::load(&state, &key)?
+            .filter(|r| !r.terms.lines.is_empty())
+            .map(|r| fp::public(&r, now()))
+            .unwrap_or(Value::Null))
+    }
+
+    /// The console's form of [`Self::funding_plan_existing`].
+    pub(crate) fn get_funding_plan_existing(
+        &self,
+    ) -> std::result::Result<CallToolResult, McpError> {
+        let value = self.funding_plan_existing().map_err(|e| e.to_mcp())?;
+        Ok(CallToolResult::success(vec![Content::text(json_pretty(
+            &value,
+        ))]))
+    }
+
     /// `get_funding_plan`: the plan in force, or a new one.
     pub(crate) async fn funding_plan_read(
         &self,
