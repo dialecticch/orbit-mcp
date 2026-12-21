@@ -204,8 +204,13 @@ fn a_login_item_is_private_follows_no_link_and_stays_off_once_switched_off() {
 fn a_key_that_needs_the_apps_environment_gets_no_login_item() {
     let parse = |guardian: &str| {
         config::parse(
-            format!("[rpc_urls]\nbase = \"http://127.0.0.1:1\"\n[safes]\n[guardian]\n{guardian}")
-                .as_bytes(),
+            format!(
+                "[rpc_urls]\nbase = \"http://127.0.0.1:1\"\n[safes.main]\nchain = \"base\"\n\
+                 safe = \"0x1111111111111111111111111111111111111111\"\n\
+                 module = \"0x2222222222222222222222222222222222222222\"\n\
+                 [guardian]\n{guardian}"
+            )
+            .as_bytes(),
         )
         .unwrap()
     };
