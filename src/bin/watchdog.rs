@@ -408,6 +408,11 @@ const PAUSE_RAISE_EVERY: u8 = 3;
 /// The fee is raised to at most this many times what the network asks for now.
 const PAUSE_FEE_CEILING: u128 = 4;
 
+/// The most one send of a pause takes over all connections: other Safes wait behind it.
+const PAUSE_SEND_CAP: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long the other connections still get once one has taken the pause.
+const PAUSE_SEND_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The emergency path's connection: bounded in time, never waiting for the endpoint's shared pace,
 /// and asking again only briefly when the endpoint is busy.
 fn pause_client(url: &str) -> eyre::Result<alloy::rpc::client::RpcClient> {
@@ -527,7 +532,21 @@ async fn sign_pause_on(
 }
 
 /// Send signed pauses, in order, through every connection. Whether one connection took the last.
+/// A connection that never answers doesn't hold up the next Safe; what it didn't take is sent again
+/// at the next poll.
 async fn send_pause(urls: &[String], raws: &[alloy::primitives::Bytes]) -> bool {
+    send_pause_within(urls, raws, PAUSE_SEND_CAP, PAUSE_SEND_GRACE).await
+}
+
+async fn send_pause_within(
+    urls: &[String],
+    raws: &[alloy::primitives::Bytes],
+    cap: std::time::Duration,
+    grace: std::time::Duration,
+) -> bool {
+    use futures::StreamExt as _;
+    // Every transaction gets its turn within the cap, however slow the ones before it are.
+    let each = cap / u32::try_from(raws.len().max(1)).unwrap_or(u32::MAX);
     let sends = urls.iter().enumerate().map(|(i, url)| async move {
         let provider = ProviderBuilder::new().connect_client(match pause_client(url) {
             Ok(client) => client,
@@ -535,9 +554,13 @@ async fn send_pause(urls: &[String], raws: &[alloy::primitives::Bytes]) -> bool 
         });
         let mut taken = false;
         for raw in raws {
-            taken = match provider.send_raw_transaction(raw).await {
-                Ok(pending) => *pending.tx_hash() == alloy::primitives::keccak256(raw),
-                Err(e) => {
+            taken = match tokio::time::timeout(each, provider.send_raw_transaction(raw)).await {
+                Ok(Ok(pending)) => *pending.tx_hash() == alloy::primitives::keccak256(raw),
+                Err(_) => {
+                    tracing::warn!(connection = i, "a connection did not answer to the pause in time");
+                    false
+                }
+                Ok(Err(e)) => {
                     tracing::warn!(connection = i, error = %orbit_mcp::redact::url(&e.to_string()), "a connection did not take the pause");
                     false
                 }
@@ -545,7 +568,16 @@ async fn send_pause(urls: &[String], raws: &[alloy::primitives::Bytes]) -> bool 
         }
         taken
     });
-    futures::future::join_all(sends).await.contains(&true)
+    let mut sends: futures::stream::FuturesUnordered<_> = sends.collect();
+    let mut until = tokio::time::Instant::now() + cap;
+    let mut taken = false;
+    while let Ok(Some(took)) = tokio::time::timeout_at(until, sends.next()).await {
+        if took && !taken {
+            taken = true;
+            until = until.min(tokio::time::Instant::now() + grace);
+        }
+    }
+    taken
 }
 
 /// What became of a pause already sent.
@@ -11019,6 +11051,37 @@ mod pause_send_tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// A connection that takes the call and never answers doesn't hold up the next Safe's pause, and
+    /// the connection that works still gets every transaction, in order.
+    #[tokio::test]
+    async fn a_connection_that_never_answers_does_not_hold_up_a_pause() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent = crate::mock_rpc_url(&listener);
+        let held = tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                open.push(socket);
+            }
+        });
+        let c = chain();
+        let good = [serve(c.clone()).await];
+        let w = wallet();
+        let first = signed(&good, &w, PauseNonce::Next(0)).await.raw;
+        let second = signed(&good, &w, PauseNonce::Next(1)).await.raw;
+        let raws = [first, second];
+        let secs = std::time::Duration::from_secs;
+        let started = std::time::Instant::now();
+        let both = [silent.clone(), good[0].clone()];
+        assert!(send_pause_within(&both, &raws, secs(20), secs(1)).await);
+        assert!(started.elapsed() < secs(10), "{:?}", started.elapsed());
+        assert_eq!(c.lock().unwrap().sent, raws);
+        // Nobody answers: it ends at the cap, and it isn't called sent.
+        let started = std::time::Instant::now();
+        assert!(!send_pause_within(&[silent], &raws, secs(2), secs(1)).await);
+        assert!(started.elapsed() < secs(10), "{:?}", started.elapsed());
+        held.abort();
     }
 
     #[tokio::test]
