@@ -2802,7 +2802,13 @@ impl Service {
             let mut positions = Vec::new();
             for pid in &src.expected {
                 let sev = feed.severity_for(pid);
-                match feed.positions.get(pid) {
+                // The last payload of a position the feed now leaves out is kept
+                // in the cache; it is shown as missing, not as current data.
+                let served = feed
+                    .positions
+                    .get(pid)
+                    .filter(|_| !feed.first_absence_unix.contains_key(pid));
+                match served {
                     Some(p) => {
                         let self_issued_note = p.self_issued.then_some({
                             "self_issued: the curator rates its own product. Mention it to the user when you discuss this position. There is no on-chain cross-check of the rate; the curator's market data is what Orbit uses."

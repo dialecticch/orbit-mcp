@@ -7919,7 +7919,7 @@ pub async fn portfolio_policy_block(
             for pid in feed.first_absence_unix.keys() {
                 // A position this package declares without curator data is not held for the
                 // feed's silence, so the warning does not apply while its status is normal.
-                if feed.severity_for(pid) == crate::feed::Severity::Normal
+                if feed.last_severity_for(pid) == crate::feed::Severity::Normal
                     && ctx
                         .provenance
                         .read()

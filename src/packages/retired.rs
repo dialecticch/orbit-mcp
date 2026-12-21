@@ -122,7 +122,12 @@ pub fn last_status(
             let status = match fresh {
                 Some(f) if f.severities.contains_key(pid) || f.positions.contains_key(pid) => {
                     RetainedStatus {
-                        level: f.severity_for(pid),
+                        // Left out by design is no caution; its last status stands.
+                        level: if p.declares_no_market_data() {
+                            f.last_severity_for(pid)
+                        } else {
+                            f.severity_for(pid)
+                        },
                         verified: true,
                         failed_verification: false,
                         unknown: false,

@@ -521,6 +521,8 @@ pub struct MachineFeed {
     /// we have never had one, so we have no coverage claim at all.
     pub last_success_unix: Option<i64>,
     /// position_id → when we FIRST saw a verified response omit it (SPEC §7.2).
+    /// Only positions from a full response are tracked: one known from the
+    /// status poll alone has no entry here.
     pub first_absence_unix: BTreeMap<String, i64>,
     /// Set when the curator serves a schema major we do not understand.
     pub refused_schema: Option<String>,
@@ -585,8 +587,20 @@ impl MachineFeed {
     }
 
     /// The severity for one position: the fast-path value wins when present.
-    /// An absent position is `caution` — silence is not consent.
+    /// An absent position is `caution` — silence is not consent. One the last
+    /// full response left out is at least `caution`; a stricter last status
+    /// stands.
     pub fn severity_for(&self, position_id: &str) -> Severity {
+        let last = self.last_severity_for(position_id);
+        if self.first_absence_unix.contains_key(position_id) {
+            return last.max(Severity::Caution);
+        }
+        last
+    }
+
+    /// The last status served for a position, whether or not the feed still
+    /// covers it.
+    pub(crate) fn last_severity_for(&self, position_id: &str) -> Severity {
         if let Some(s) = self.severities.get(position_id) {
             return *s;
         }
@@ -934,8 +948,13 @@ impl ScopedFeedSources {
                             if f.severities.contains_key(pid) || f.positions.contains_key(pid) =>
                         {
                             any_verified = true;
-                            let s = f.severity_for(pid);
+                            // A position the last full response left out is
+                            // silent; its last status binds only when stricter.
+                            let s = f.last_severity_for(pid);
                             worst = Some(worst.map_or(s, |w| w.max(s)));
+                            if f.first_absence_unix.contains_key(pid) && !by_design(pkg) {
+                                silent = true;
+                            }
                         }
                         // A feed we have heard from that OMITS this position is
                         // a verified "silence is not consent" caution — the
