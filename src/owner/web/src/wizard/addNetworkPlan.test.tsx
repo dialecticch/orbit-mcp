@@ -4,6 +4,7 @@ import {App} from '../App';
 import {consoleCall,type NetworkCapability} from '../api';
 import {serializeOwnerNavigation} from '../console/ownerNavigation';
 import {noRetryStep} from './FundingPlanCard';
+import {PLAN_READ_RETRY_MS,PLAN_READ_TRIES} from './AddNetworkPlan';
 vi.mock('../api',async original=>({...await original<typeof import('../api')>(),consoleCall:vi.fn(),getReviewedBatchStatus:vi.fn()}));
 vi.mock('./ProductionSetupAdapter',()=>({ProductionSetupAdapter:()=><div data-stop="adapter"/>}));
 const sign=vi.hoisted(()=>vi.fn());
@@ -295,4 +296,43 @@ it('when the Safe can’t pay, Orbit’s reason names the Safe’s fix first and
  expect(text()).toContain(WHY);
  expect(button('Send them from another wallet')).toBeDefined();
  expect(button('Fund gas from Orbit wallet')).toBeUndefined();
+});
+
+// A plan Orbit can't price for a moment (retry: true) is read again by the page itself, so the owner keeps the one Add
+// click and its go-ahead instead of falling to Continue and a second start click later.
+const reads=()=>vi.mocked(consoleCall).mock.calls.filter(([name])=>name==='get_funding_plan').length;
+it('a plan Orbit can’t price for a moment is read again by itself, then Add works as usual',async()=>{
+ vi.useFakeTimers({shouldAdvanceTime:true});
+ try{
+  let n=0;
+  await mount(async()=>{if(n++===0)throw refusal({code:'gas_price_unavailable',retry:true},'Orbit couldn’t price the gas for HyperEVM right now. Try again in a moment.');return plan();});
+  expect(reads()).toBe(1);
+  expect(text()).toContain('Checking what this costs…');
+  expect(text()).not.toContain('Continue');
+  await act(async()=>{await vi.advanceTimersByTimeAsync(PLAN_READ_RETRY_MS);});
+  await act(async()=>{await vi.advanceTimersByTimeAsync(0);});
+  expect(reads()).toBe(2);
+  expect(text()).toContain(LINE);
+  expect(text()).toContain('Add HyperEVM');
+ }finally{vi.useRealTimers();}
+});
+it('a plan Orbit keeps failing to price says so after a few tries and still lets the owner continue',async()=>{
+ vi.useFakeTimers({shouldAdvanceTime:true});
+ try{
+  await mount(async()=>{throw refusal({code:'gas_price_unavailable',retry:true},'Orbit couldn’t price the gas for HyperEVM right now. Try again in a moment.');});
+  for(let i=0;i<PLAN_READ_TRIES+2;i++){await act(async()=>{await vi.advanceTimersByTimeAsync(PLAN_READ_RETRY_MS);});await act(async()=>{await vi.advanceTimersByTimeAsync(0);});}
+  expect(reads()).toBe(1+PLAN_READ_TRIES);
+  expect(text()).toContain('Orbit couldn’t price the gas for HyperEVM right now.');
+  expect(text()).toContain('Check again');
+  expect(text()).toContain('Continue');
+ }finally{vi.useRealTimers();}
+});
+it('a refusal Orbit doesn’t call temporary is never read again by itself',async()=>{
+ vi.useFakeTimers({shouldAdvanceTime:true});
+ try{
+  await mount(async()=>{throw refusal({code:'gas_price_unavailable',retry:false});});
+  await act(async()=>{await vi.advanceTimersByTimeAsync(PLAN_READ_RETRY_MS*3);});
+  expect(reads()).toBe(1);
+  expect(text()).toContain('Continue');
+ }finally{vi.useRealTimers();}
 });
