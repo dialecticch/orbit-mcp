@@ -5,7 +5,7 @@
 use super::{
     hypercore::ManagedCore,
     hypercore_account::{AccountMode, CoreSnapshot, Freshness},
-    hypercore_prices::{SpotPrices, Token, USDC_ID, parts, product, truncate_scale},
+    hypercore_prices::{SpotPrices, Token, USDC_ID, parts, product, signed, truncate_scale},
 };
 use crate::chain::{
     RootProvider,
@@ -673,8 +673,9 @@ fn apply(snapshot: &mut CoreSnapshot, captured: &Captured) {
             }
             // The NAV counts USD on an 18-decimal basis and refuses a value with more digits; every
             // value is put on the basis, rounded down, and the subtotal adds exactly these values.
-            row.value_usd = product(&value.amount_quote, &quote.usd_per_quote_unit)
-                .and_then(|v| truncate_scale(&v, USD_DECIMALS));
+            row.value_usd = signed(&value.amount_quote, |v| {
+                product(v, &quote.usd_per_quote_unit).and_then(|v| truncate_scale(&v, USD_DECIMALS))
+            });
             row.usd_value_issue = if row.value_usd.is_some() {
                 None
             } else {
