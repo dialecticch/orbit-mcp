@@ -308,6 +308,43 @@ pub fn unrooted_first_sitting_incomplete_report(
     }
 }
 
+/// No Safe exists yet, or the first setup approval is already prepared: either way nothing is
+/// installed, composed or generated from here.
+pub fn unrooted_setup_under_way_report(
+    machine: &str,
+    chain: &str,
+    reason: &str,
+    approval_prepared: bool,
+) -> SetupReport {
+    let step = if approval_prepared {
+        SETUP_APPROVAL_PREPARED
+    } else {
+        SETUP_NOT_FINISHED
+    };
+    SetupReport {
+        machine: machine.to_string(),
+        chain: chain.to_string(),
+        ready: false,
+        checks: Vec::new(),
+        instructions: vec![step.into()],
+        note: Some(step.into()),
+        package_warnings: Vec::new(),
+        root_provenance: None,
+        verification_cost: None,
+        activation_steps: None,
+        containment: None,
+        unrooted: Some(serde_json::json!({
+            "reason": reason,
+            "execution_available": false,
+            "disposition": "notify",
+            "setup_approval_prepared": approval_prepared,
+        })),
+    }
+}
+
+pub const SETUP_APPROVAL_PREPARED: &str = "A setup approval is already prepared for this Safe. Do not prepare another. If the owner hasn't approved it, wait; if they have, call run_quick_setup for this chain with this safe to finish, then verify_setup.";
+pub const SETUP_NOT_FINISHED: &str = "Setup isn't finished. Follow get_onboarding_status.next.";
+
 /// Corridor packages are installed but the root is not composed yet.
 /// First sitting still owes `compose_root` (no mandate).
 pub fn unrooted_working_kit_report(machine: &str, chain: &str, reason: &str) -> SetupReport {
@@ -1246,7 +1283,7 @@ pub fn market_data_check(
         status,
         detail,
         fix: matches!(status, CheckStatus::Missing).then(|| Fix {
-            owner: Fixer::SafeOwner,
+            owner: Fixer::HostAgent,
             action: "inspect `get_market_context` for each package's last fetch error and usable \
                      data age, then `package_health` for access status. A serving endpoint alone \
                      does not prove fresh verified data. Correct credentials only for an absent \
@@ -1254,7 +1291,7 @@ pub fn market_data_check(
                      the reported provider, signature, coverage or freshness failure"
                 .to_string(),
             params: serde_json::json!({}),
-            where_: "your terminal".into(),
+            where_: "Orbit's tools".into(),
         }),
         out_of_scope: scoped_out,
     })

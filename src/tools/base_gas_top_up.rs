@@ -73,7 +73,8 @@ fn enough_message(name: &str, already_added: bool) -> String {
     }
 }
 
-const NO_AGENT_WALLET: &str = "Your agent's wallet isn't set up yet.";
+pub(super) const NO_AGENT_WALLET: &str =
+    "Your agent's wallet isn't set up yet. Finish setup first; your agent knows the next step.";
 const STOPPED_SWAP: &str =
     "Orbit couldn't swap for the gas, so it stopped. Nothing else was sent. Try again in a moment.";
 const STOPPED_TOP_UP: &str =

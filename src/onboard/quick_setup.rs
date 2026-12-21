@@ -2674,7 +2674,10 @@ mod tests {
             !nothing_needed.contains("check the network"),
             "{nothing_needed}"
         );
-        assert!(!nothing_needed.contains("Send 0"), "{nothing_needed}");
+        assert!(
+            !nothing_needed.contains("tell_the_user"),
+            "{nothing_needed}"
+        );
         // A bound that is there and unreadable does not drop out of the maximum: it
         // makes the figure unknown, because the surviving number would look computed
         // and be too small.
@@ -2691,8 +2694,8 @@ mod tests {
                 "{sentence}"
             );
             assert!(!sentence.contains("doesn't need funding"), "{sentence}");
-            assert!(!sentence.contains("Send 0.0005"), "{sentence}");
-            assert!(!sentence.contains("Send 0.0009"), "{sentence}");
+            assert!(!sentence.contains("0.0005"), "{sentence}");
+            assert!(!sentence.contains("0.0009"), "{sentence}");
         }
         // A bound the block does not carry at all is absent, not unreadable:
         // the ask is still the maximum of the ones that are there.
@@ -3840,7 +3843,7 @@ mod acceptance_spec5_gas {
         let z = json!({"address": ADDR, "known_shortfall_wei": "0",
                        "recommended_initial_wei": "1000000000000000000", "estimate_complete": true});
         let sz = fund_the_operator_from("base", &z);
-        assert!(!sz.contains("Send 0"), "{sz}");
+        assert!(!sz.contains("tell_the_user"), "{sz}");
     }
 }
 
