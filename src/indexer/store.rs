@@ -397,6 +397,12 @@ impl IndexerStore {
                 "ALTER TABLE pending_confirmations ADD COLUMN target TEXT NOT NULL DEFAULT 'dev'",
                 "pending_confirmations.target",
             ),
+            // When a review was claimed for execution (NULL on a row claimed by an
+            // older version): what a stranded claim's age is judged by.
+            (
+                "ALTER TABLE pending_confirmations ADD COLUMN claimed_unix INTEGER",
+                "pending_confirmations.claimed_unix",
+            ),
             // The policy verdict + evaluated rules that authorized an
             // execution live on the ledger row.
             (
@@ -1960,7 +1966,7 @@ impl IndexerStore {
     /// whose claimer died (process kill, poller restart, or the executor's own
     /// deadline between the claim and its terminal status) is otherwise
     /// unreachable: no sweep queries `executing` and `claim_pending` refuses
-    /// non-`pending`. Rows older than `stale_after_unix` flip back to
+    /// non-`pending`. Rows claimed at or before `stale_after_unix` flip back to
     /// `pending` (re-claimable — the claim/execute path re-quotes,
     /// re-simulates and dedupes on the operations ledger, so a re-approval of
     /// one that DID broadcast refuses on the recorded hash) with the lifecycle
@@ -1974,15 +1980,17 @@ impl IndexerStore {
             .conn
             .prepare(
                 "SELECT id, machine, call_spec_json, summary_json, sim_json, reason, initiator, created_unix, expires_unix, status, result_json, mode, resolve_after, target \
-                 FROM pending_confirmations WHERE status = 'executing'",
+                 FROM pending_confirmations WHERE status = 'executing' AND COALESCE(claimed_unix, created_unix) <= ?1",
             )
             .map_err(|e| Error::Internal(eyre::eyre!("{}", crate::redact::scrub(&format!("prepare stranded sweep: {}", e)))))?;
-        let rows = stmt.query_map([], pending_from_row).map_err(|e| {
-            Error::Internal(eyre::eyre!(
-                "{}",
-                crate::redact::scrub(&format!("query stranded sweep: {}", e))
-            ))
-        })?;
+        let rows = stmt
+            .query_map([stale_after_unix], pending_from_row)
+            .map_err(|e| {
+                Error::Internal(eyre::eyre!(
+                    "{}",
+                    crate::redact::scrub(&format!("query stranded sweep: {}", e))
+                ))
+            })?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r.map_err(|e| {
@@ -1992,10 +2000,8 @@ impl IndexerStore {
                 ))
             })?);
         }
-        // Age gate OUTSIDE the query: `executing` rows carry no claim
-        // timestamp, so age is judged from creation — good enough to separate
-        // "claimed seconds ago, still working" from "stranded".
-        out.retain(|p| p.created_unix <= stale_after_unix);
+        // Age is judged from the claim, never from creation: a review approved long after it was
+        // made is still being sent, and must not become rejectable meanwhile.
         for p in &out {
             self.conn
                 .execute(
@@ -2150,13 +2156,16 @@ impl IndexerStore {
     /// veto poller) could all pass a read-only `status == "pending"` check. A
     /// single conditional `UPDATE … WHERE status = 'pending'` closes the
     /// window: the losers see `executing` and back off.
-    pub fn claim_pending(&self, id: &str) -> Result<bool> {
+    ///
+    /// `now_unix` is stored as the claim's time. It names this claim in [`Self::renew_claim`] and
+    /// [`Self::release_claim`].
+    pub fn claim_pending(&self, id: &str, now_unix: i64) -> Result<bool> {
         let rows = self
             .conn
             .execute(
-                "UPDATE pending_confirmations SET status = 'executing' \
+                "UPDATE pending_confirmations SET status = 'executing', claimed_unix = ?2 \
                  WHERE id = ?1 AND status = 'pending'",
-                params![id],
+                params![id, now_unix],
             )
             .map_err(|e| {
                 Error::Internal(eyre::eyre!(
@@ -2165,6 +2174,63 @@ impl IndexerStore {
                 ))
             })?;
         Ok(rows == 1)
+    }
+
+    /// The last step before a send: `true` only when the claim taken at `claimed_unix` still holds
+    /// the review; its time then becomes `now_unix`. `false` means it was given back or rejected
+    /// meanwhile, and nothing may be sent for it.
+    pub fn renew_claim(&self, id: &str, claimed_unix: i64, now_unix: i64) -> Result<bool> {
+        self.conn
+            .execute(
+                "UPDATE pending_confirmations SET claimed_unix = ?3 \
+                 WHERE id = ?1 AND status = 'executing' AND claimed_unix = ?2",
+                params![id, claimed_unix, now_unix],
+            )
+            .map(|rows| rows == 1)
+            .map_err(|e| {
+                Error::Internal(eyre::eyre!(
+                    "{}",
+                    crate::redact::scrub(&format!("renew claim: {}", e))
+                ))
+            })
+    }
+
+    /// Give a claimed review back (`executing → pending`) when nothing was sent for it. Only the
+    /// claim taken at `claimed_unix` can. A review that runs by itself is due again at
+    /// `next_unix`, not at once.
+    pub fn release_claim(&self, id: &str, claimed_unix: i64, next_unix: i64) -> Result<bool> {
+        self.conn
+            .execute(
+                "UPDATE pending_confirmations SET status = 'pending', claimed_unix = NULL, \
+                 resolve_after = CASE WHEN resolve_after IS NULL THEN NULL ELSE MAX(resolve_after, ?3) END \
+                 WHERE id = ?1 AND status = 'executing' AND claimed_unix = ?2",
+                params![id, claimed_unix, next_unix],
+            )
+            .map(|rows| rows == 1)
+            .map_err(|e| {
+                Error::Internal(eyre::eyre!(
+                    "{}",
+                    crate::redact::scrub(&format!("release claim: {}", e))
+                ))
+            })
+    }
+
+    /// Reject a review that still waits (`pending → objected`), in one statement. `false` means it
+    /// no longer waits (an approval took it, or it ended), and nothing was changed.
+    pub fn object_pending(&self, id: &str, result_json: Option<&str>) -> Result<bool> {
+        self.conn
+            .execute(
+                "UPDATE pending_confirmations SET status = 'objected', result_json = COALESCE(?2, result_json) \
+                 WHERE id = ?1 AND status = 'pending'",
+                params![id, result_json],
+            )
+            .map(|rows| rows == 1)
+            .map_err(|e| {
+                Error::Internal(eyre::eyre!(
+                    "{}",
+                    crate::redact::scrub(&format!("object pending: {}", e))
+                ))
+            })
     }
 
     /// Test only: change a review's stored call (a call changed
@@ -4157,7 +4223,7 @@ mod tests {
 
         // First claim wins and moves the row out of `pending`.
         assert!(
-            store.claim_pending("pc_race").unwrap(),
+            store.claim_pending("pc_race", 400).unwrap(),
             "first claim must win"
         );
         assert_eq!(
@@ -4168,7 +4234,7 @@ mod tests {
         // Every subsequent claim loses — this is what stops the second
         // approval path from executing the same action.
         assert!(
-            !store.claim_pending("pc_race").unwrap(),
+            !store.claim_pending("pc_race", 400).unwrap(),
             "a second claim on an already-claimed row must LOSE"
         );
 
@@ -4179,7 +4245,7 @@ mod tests {
         );
 
         // An unknown id claims nothing.
-        assert!(!store.claim_pending("nope").unwrap());
+        assert!(!store.claim_pending("nope", 400).unwrap());
     }
 
     #[test]
@@ -4248,24 +4314,75 @@ mod tests {
         };
         store.insert_pending(&p).unwrap();
         assert!(
-            store.claim_pending("pc_stranded").unwrap(),
+            store.claim_pending("pc_stranded", 400).unwrap(),
             "first claim wins"
         );
-        assert!(!store.claim_pending("pc_stranded").unwrap());
-        // A FRESH claim (created after the staleness cutoff) is left alone.
-        assert!(store.sweep_stranded_executing(50, 500).unwrap().is_empty());
+        assert!(!store.claim_pending("pc_stranded", 400).unwrap());
+        // A FRESH claim is left alone, however long ago the review was made (created at 100,
+        // claimed at 400, cutoff 399): it is being sent, and must not become rejectable.
+        assert!(store.sweep_stranded_executing(399, 500).unwrap().is_empty());
         assert_eq!(
             store.get_pending("pc_stranded").unwrap().unwrap().status,
             "executing"
         );
         // A STALE one is recovered to pending — re-claimable.
-        let recovered = store.sweep_stranded_executing(150, 500).unwrap();
+        let recovered = store.sweep_stranded_executing(400, 500).unwrap();
         assert_eq!(recovered.len(), 1);
         assert_eq!(
             store.get_pending("pc_stranded").unwrap().unwrap().status,
             "pending"
         );
-        assert!(store.claim_pending("pc_stranded").unwrap(), "re-claimable");
+        assert!(
+            store.claim_pending("pc_stranded", 600).unwrap(),
+            "re-claimable"
+        );
+        // The first claim no longer holds it: its send may not start.
+        assert!(!store.renew_claim("pc_stranded", 400, 700).unwrap());
+        assert!(!store.release_claim("pc_stranded", 400, 700).unwrap());
+        assert!(store.renew_claim("pc_stranded", 600, 700).unwrap());
+    }
+
+    /// Reject and the send never both win: a Reject accepted before the send stops it, and once an
+    /// approval holds the review, Reject is refused.
+    #[test]
+    fn a_reject_and_a_send_never_both_win() {
+        let (_d, store) = open_temp();
+        let p = PendingConfirmation {
+            id: "pc_reject".into(),
+            machine: "m1".into(),
+            call_spec_json: "{}".into(),
+            summary_json: "{}".into(),
+            sim_json: "{}".into(),
+            reason: "above threshold".into(),
+            initiator: "agent".into(),
+            created_unix: 100,
+            expires_unix: 100_000,
+            status: "pending".into(),
+            result_json: None,
+            mode: "veto_window".into(),
+            resolve_after: Some(150),
+            target: "dev".into(),
+        };
+        store.insert_pending(&p).unwrap();
+        let status = || store.get_pending("pc_reject").unwrap().unwrap().status;
+        // Held by an approval: Reject changes nothing.
+        assert!(store.claim_pending("pc_reject", 9_000).unwrap());
+        assert!(!store.object_pending("pc_reject", None).unwrap());
+        assert_eq!(status(), "executing");
+        // Nothing was sent: given back, due again later and not at once, and rejectable.
+        assert!(store.release_claim("pc_reject", 9_000, 9_300).unwrap());
+        assert!(store.due_veto_reviews(9_299).unwrap().is_empty());
+        assert_eq!(store.due_veto_reviews(9_300).unwrap().len(), 1);
+        // A claim swept back and then rejected can't send any more.
+        assert!(store.claim_pending("pc_reject", 9_400).unwrap());
+        assert_eq!(
+            store.sweep_stranded_executing(9_400, 9_500).unwrap().len(),
+            1
+        );
+        assert!(store.object_pending("pc_reject", Some("no")).unwrap());
+        assert!(!store.renew_claim("pc_reject", 9_400, 9_600).unwrap());
+        assert!(!store.release_claim("pc_reject", 9_400, 9_600).unwrap());
+        assert_eq!(status(), "objected");
     }
 
     /// The position ledger must be 0600 in a non-world-traversable dir.

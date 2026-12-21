@@ -6710,23 +6710,60 @@ pub async fn reviewed_send_waited() {
     REVIEWED_SEND.notified().await;
 }
 
-/// [`run_confirmed_inner`], then a wake for the stop-loss pass when the review sent its action.
+/// A review that runs by itself and stopped before its send is due again this much later.
+const REVIEW_RETRY_S: i64 = 300;
+
+/// [`run_confirmed_inner`], then a wake for the stop-loss pass when the review sent its action. A
+/// run that stopped before its send gives the review back, so it never reads as being sent.
 pub async fn run_confirmed(
     ctx: &PipelineCtx,
     pending_id: &str,
     resolution: &ReviewResolution,
 ) -> Result<ExecutionResult> {
-    let result = run_confirmed_inner(ctx, pending_id, resolution).await;
-    if result.is_ok() {
-        reviewed_send_done();
+    let mut unsent_claim = None;
+    let result = run_confirmed_inner(ctx, pending_id, resolution, &mut unsent_claim).await;
+    match &result {
+        Ok(_) => reviewed_send_done(),
+        Err(e) => {
+            if let Some(claimed) = unsent_claim {
+                give_back_unsent(ctx, pending_id, claimed, e);
+            }
+        }
     }
     result
+}
+
+/// The review claimed at `claimed` goes back to waiting: its run failed before anything was sent.
+/// A run that already gave it another status keeps that one.
+fn give_back_unsent(ctx: &PipelineCtx, pending_id: &str, claimed: i64, e: &Error) {
+    let now = chrono::Utc::now().timestamp();
+    let guard = ctx.indexer.lock().unwrap();
+    match guard.release_claim(pending_id, claimed, now + REVIEW_RETRY_S) {
+        Ok(true) => {
+            if let Ok(Some(p)) = guard.get_pending(pending_id) {
+                let _ = guard.record_review_event(
+                    &p.machine,
+                    pending_id,
+                    "ReviewKept",
+                    "pending",
+                    "system",
+                    serde_json::json!({ "phase": "before the send", "reason": e.to_string() }),
+                    now,
+                );
+            }
+        }
+        Ok(false) => {}
+        Err(err) => {
+            tracing::warn!(pending_id = %pending_id, error = %err, "review not given back; the stranded sweep recovers it")
+        }
+    }
 }
 
 async fn run_confirmed_inner(
     ctx: &PipelineCtx,
     pending_id: &str,
     resolution: &ReviewResolution,
+    unsent_claim: &mut Option<i64>,
 ) -> Result<ExecutionResult> {
     // Only the owner page, the signed veto window, or a verified owner signature may execute a
     // review (DIA-3422: never the agent's word; fully checked before claim).
@@ -6805,12 +6842,19 @@ async fn run_confirmed_inner(
     // `claim_pending` moves the row out of `pending` in one statement, so exactly one caller
     // proceeds. A lost claim is reported as an in-progress conflict, not a failure of this action.
     agent_approval::require_authority(Some(&pending), resolution)?;
-    if !ctx.indexer.lock().unwrap().claim_pending(pending_id)? {
+    let claimed = chrono::Utc::now().timestamp();
+    if !ctx
+        .indexer
+        .lock()
+        .unwrap()
+        .claim_pending(pending_id, claimed)?
+    {
         return Err(Error::InvalidParams(format!(
             "pending confirmation `{pending_id}` is already being executed by another approval \
              path — nothing was sent by this call"
         )));
     }
+    *unsent_claim = Some(claimed);
 
     let machine = pending.machine.clone();
     // Lifecycle event for the resolution itself. The record_review_outcome tool writes its own
@@ -7088,6 +7132,20 @@ async fn run_confirmed_inner(
         record_operation_outcome(&exec_ctx, &machine, &core, &call, Err(&e));
         return Err(e);
     }
+    // The last check before the send: a review given back or rejected since the claim is not sent.
+    // From here on the run's own outcome decides the review's status.
+    if !ctx.indexer.lock().unwrap().renew_claim(
+        pending_id,
+        claimed,
+        chrono::Utc::now().timestamp(),
+    )? {
+        *unsent_claim = None;
+        return Err(Error::InvalidParams(format!(
+            "pending confirmation `{pending_id}` was rejected or taken back before it was sent — \
+             nothing was sent by this call"
+        )));
+    }
+    *unsent_claim = None;
     let _ = ctx.indexer.lock().unwrap().record_review_event(
         &machine,
         pending_id,
@@ -14346,6 +14404,32 @@ mod protection_review_tests {
             mode: mode.into(),
             resolve_after: (mode == "veto_window").then_some(now + 60),
             target: "mainnet".into(),
+        }
+    }
+
+    /// A run that fails after the claim and before the send gives the review back: it waits again,
+    /// can be rejected, and one that runs by itself isn't due again at once.
+    #[tokio::test]
+    async fn a_run_that_fails_before_the_send_gives_the_review_back() {
+        for mode in ["explicit_approval", "veto_window"] {
+            let (_dir, ctx, _built, _review) = fixture().await;
+            let id = format!("pc_{mode}");
+            let mut p = pending(&id, mode);
+            // The fixture loads no packages for this wallet, so the run stops right after the claim.
+            p.resolve_after = p.resolve_after.map(|_| p.created_unix);
+            ctx.indexer.lock().unwrap().insert_pending(&p).unwrap();
+            let resolution = if mode == "veto_window" {
+                ReviewResolution::veto_elapsed()
+            } else {
+                ReviewResolution::owner_page("approved")
+            };
+            let e = run_confirmed(&ctx, &id, &resolution).await.unwrap_err();
+            assert!(e.to_string().contains("unknown machine"), "{e}");
+            let store = ctx.indexer.lock().unwrap();
+            assert_eq!(store.get_pending(&id).unwrap().unwrap().status, "pending");
+            let now = chrono::Utc::now().timestamp();
+            assert!(store.due_veto_reviews(now).unwrap().is_empty(), "{mode}");
+            assert!(store.object_pending(&id, None).unwrap(), "{mode}");
         }
     }
 

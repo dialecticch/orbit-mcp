@@ -3118,9 +3118,13 @@ async fn confirmation_reject(
     let res = {
         let guard = ctx.indexer.lock().unwrap();
         match guard.get_pending(&id) {
-            Ok(Some(p)) if p.status == "pending" => guard
-                .set_pending_status(&id, "objected", None)
-                .map(|_| p.machine),
+            Ok(Some(p)) if p.status == "pending" => match guard.object_pending(&id, None) {
+                Ok(true) => Ok(p.machine),
+                Ok(false) => Err(Error::InvalidParams(format!(
+                    "pending `{id}` is no longer waiting"
+                ))),
+                Err(e) => Err(e),
+            },
             Ok(Some(p)) => Err(Error::InvalidParams(format!(
                 "pending `{}` is {}",
                 id, p.status

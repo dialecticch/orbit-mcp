@@ -3666,6 +3666,24 @@ impl Service {
         );
 
         if args.outcome == "objected" {
+            // Only a review that still waits can be stopped; one an approval holds may be sent.
+            let stopped = ctx
+                .indexer
+                .lock()
+                .unwrap()
+                .object_pending(&args.pending_id, Some(&args.user_message_quote))
+                .map_err(|e| {
+                    McpError::internal_error(crate::redact::scrub(&e.to_string()), None)
+                })?;
+            if !stopped {
+                return Err(McpError::invalid_params(
+                    format!(
+                        "review `{}` is no longer waiting, so it was not cancelled; read its status with get_confirmation",
+                        args.pending_id
+                    ),
+                    Some(serde_json::json!({ "code": "not_pending" })),
+                ));
+            }
             let _ = ctx
                 .indexer
                 .lock()
@@ -3680,13 +3698,6 @@ impl Service {
                     payload_json: serde_json::to_string(&resolution).unwrap_or_default(),
                     ts_unix: Some(chrono::Utc::now().timestamp()),
                 });
-            ctx.indexer
-                .lock()
-                .unwrap()
-                .set_pending_status(&args.pending_id, "objected", Some(&args.user_message_quote))
-                .map_err(|e| {
-                    McpError::internal_error(crate::redact::scrub(&e.to_string()), None)
-                })?;
             return Ok(CallToolResult::success(vec![Content::text(
                 serde_json::json!({
                     "pending_id": args.pending_id,
