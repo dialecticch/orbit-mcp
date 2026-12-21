@@ -54,6 +54,13 @@ pub const MAX_BODY: usize = 64 * 1024;
 #[derive(Clone, Debug)]
 pub struct RelayHttp(reqwest::Client);
 
+/// Reaching the relay or curator.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// One whole call, answer included. Longer than the longest read the relay may hold open
+/// ([`super::portal::MAX_WAIT_S`]), so a waiting read is never cut short.
+const CALL_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(super::portal::MAX_WAIT_S + 15);
+
 impl RelayHttp {
     /// https only, no redirects.
     pub fn new() -> Result<Self, String> {
@@ -68,9 +75,15 @@ impl RelayHttp {
     }
 
     fn build(https_only: bool) -> Result<Self, String> {
+        Self::build_with(https_only, CALL_TIMEOUT)
+    }
+
+    fn build_with(https_only: bool, call: std::time::Duration) -> Result<Self, String> {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .https_only(https_only)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(call)
             .build()
             .map(Self)
             .map_err(|_| "http client unavailable".to_string())
