@@ -638,11 +638,17 @@ impl AfterRestart {
 }
 pub fn after_restart(state: &Path) -> AfterRestart {
     if turned_off(state).is_some() {
+        // Both at once is left behind by a turn-off that was interrupted.
+        let running = runtime::load(state).is_some_and(|c| c.live());
         return AfterRestart {
             starts: "stays_off",
-            note: format!(
-                "{TURNED_OFF}, so it doesn't start again by itself after a restart. Your agent can turn it on again."
-            ),
+            note: if running {
+                "Protection is running, but it won't start again by itself after a restart. Ask your agent to turn it on again.".into()
+            } else {
+                format!(
+                    "{TURNED_OFF}, so it doesn't start again by itself after a restart. Your agent can turn it on again."
+                )
+            },
             command: None,
             for_agent: Some(
                 "When the user wants protection on again, call prepare_watchdog for each Safe.",
