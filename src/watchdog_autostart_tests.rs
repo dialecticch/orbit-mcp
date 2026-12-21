@@ -440,6 +440,12 @@ fn turning_off_ends_the_running_watchdog_or_changes_nothing() {
     // While it runs, the status follows the process.
     config::save(&turned_off_path(&state), b"{\"since\":1}").unwrap();
     assert!(turned_off_words(&state).is_none());
+    let after = after_restart(&state);
+    assert!(
+        after.note.starts_with("Protection is running"),
+        "{}",
+        after.note
+    );
     clear_turned_off(&state).unwrap();
     turn_off(&state, |_| true, 80).unwrap();
     assert!(willing.exited().is_some() || !runtime::load(&state).unwrap().live());
