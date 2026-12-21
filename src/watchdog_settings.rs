@@ -316,6 +316,13 @@ pub fn overview(settings: &Settings, identity: &Identity) -> Result<serde_json::
         rpc_settings["note"] = serde_json::json!(p.note);
     }
     with_rpc_next(&mut rpc_settings);
+    let stuck = cycle
+        .as_ref()
+        .filter(|c| c.stuck(&expected, chrono::Utc::now().timestamp()))
+        .map(|_| {
+            let chain = &settings.machines[&identity.safe].chain;
+            crate::tools::stuck_words(&crate::kit_chain::display_name(chain), &identity.safe)
+        });
     let after_restart = crate::watchdog_autostart::after_restart(&settings.state_dir());
     let mut value = serde_json::json!({
         "rpc_settings":rpc_settings,
@@ -328,6 +335,7 @@ pub fn overview(settings: &Settings, identity: &Identity) -> Result<serde_json::
         "covered_safes":cfg.as_ref().map(|c|c.machines.iter().map(|(name,m)|serde_json::json!({"name":name,"chain":m.chain,"safe":m.safe,"module":m.module})).collect::<Vec<_>>()).unwrap_or_default(),
         "restart_on_host_reboot":after_restart.by_itself(),
         "after_restart":after_restart,
+        "stuck":stuck,
         "continuity":"Saved observations and cursors survive local apply and restart. New scopes start with their first verified cycle.",
         "policy_scope":"These process settings apply to every covered Safe. They do not change the signed mandate or on-chain controls. Absolute loss amounts use each Safe's accounting currency.",
         "next":if healthy {"Monitoring verified for this scope."} else if cycle_healthy {"A healthy cycle is observed for this scope, but saved settings are not verified as applied. Inspect the existing process configuration; do not start a duplicate."} else {"Verify guardian funding and prepare_watchdog for this exact Safe. Saved settings are not protection."}

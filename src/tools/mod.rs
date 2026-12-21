@@ -92,7 +92,7 @@ pub(crate) mod funding_plan_tools;
 mod gas_health;
 /// The protection status read names a stopped watchdog by this sentence.
 #[cfg(feature = "write")]
-pub(crate) use gas_health::{PROTECTION_NOT_CHECKED, WATCHDOG_STOPPED};
+pub(crate) use gas_health::{PROTECTION_NOT_CHECKED, WATCHDOG_STOPPED, stuck_words};
 #[cfg(feature = "write")]
 pub(crate) mod gas_route_tools;
 mod gas_tools;

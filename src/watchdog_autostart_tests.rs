@@ -285,6 +285,10 @@ fn an_apps_own_unit_does_not_keep_protection_off_but_a_real_service_does() {
         app("orbit.service").as_deref(),
         Some("systemd:orbit.service")
     );
+    assert_eq!(
+        app("app-orbit.service").as_deref(),
+        Some("systemd:app-orbit.service")
+    );
 
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");

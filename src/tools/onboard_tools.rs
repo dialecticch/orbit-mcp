@@ -4634,6 +4634,8 @@ impl Service {
         );
         // What still stands between this wallet and working, in the words already behind each verdict.
         #[cfg(feature = "write")]
+        self.add_protection_state(&mut body);
+        #[cfg(feature = "write")]
         if let Some(readiness) = self.readiness_of(&body) {
             body["readiness"] = readiness;
         }
@@ -7191,6 +7193,20 @@ fn new_setup_handoff_pending(
 }
 
 impl Service {
+    /// `protection.state`: the protection status's word for it, so the setup page needs no rule of
+    /// its own to tell a stopped watchdog from one that never started.
+    #[cfg(feature = "write")]
+    fn add_protection_state(&self, body: &mut serde_json::Value) {
+        if !body["protection"].is_object() {
+            return;
+        }
+        let pending =
+            crate::watchdog_restart::pending_restart(&self.settings().state_dir()).is_some();
+        let now = chrono::Utc::now().timestamp();
+        let entry = crate::owner::protection_status::entry("", &body["protection"], pending, now);
+        body["protection"]["state"] = entry["state"].clone();
+    }
+
     /// The status's `readiness` for the wallet it is about (`batch_prerequisites.machine`, else
     /// `safe`), or `None` when it names no configured wallet. Protection is the protection status's
     /// entry for this verdict, with its last good answer, so it says what the owner page says.
