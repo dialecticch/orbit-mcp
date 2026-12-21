@@ -395,6 +395,214 @@ struct PauseAttempt {
     signed_raw: Option<alloy::primitives::Bytes>,
     #[serde(default)]
     broadcasts: u8,
+    /// Earlier versions of this pause, at the same nonce with a lower fee. Any one of them may be
+    /// the one that is mined.
+    #[serde(default)]
+    replaced: Vec<alloy::primitives::B256>,
+}
+
+/// Longest wait for one connection to prepare a pause, while another is left to try.
+const PAUSE_PREPARE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// A pause with no receipt is sent again every poll, and every this many sends with a higher fee.
+const PAUSE_RAISE_EVERY: u8 = 3;
+/// The fee is raised to at most this many times what the network asks for now.
+const PAUSE_FEE_CEILING: u128 = 4;
+
+/// The emergency path's connection: bounded in time, never waiting for the endpoint's shared pace,
+/// and asking again only briefly when the endpoint is busy.
+fn pause_client(url: &str) -> eyre::Result<alloy::rpc::client::RpcClient> {
+    let transport = orbit_mcp::chain::pacing::PacedHttp::priority(
+        alloy::transports::http::reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap_or_default(),
+        url.parse()?,
+    );
+    Ok(alloy::rpc::client::RpcClient::new(transport, false))
+}
+
+/// A signed pause, ready to save and send.
+struct SignedPause {
+    nonce: u64,
+    hash: alloy::primitives::B256,
+    raw: alloy::primitives::Bytes,
+}
+
+enum PauseNonce {
+    /// The guardian's next one, but at least this.
+    Next(u64),
+    /// Take the place of this attempt, at a higher fee when its transaction is known.
+    Replace(PauseAttempt),
+}
+
+/// Sign a pause through the first connection that can prepare it. `None`: the fee can't be raised
+/// further (the ceiling, or what the guardian holds).
+async fn sign_pause(
+    urls: &[String],
+    wallet: &EthereumWallet,
+    scope: &orbit_mcp::watchdog_runtime::Scope,
+    nonce: &PauseNonce,
+) -> eyre::Result<Option<SignedPause>> {
+    let mut last = eyre::eyre!("no connection is set for this network");
+    for (i, url) in urls.iter().enumerate() {
+        let attempt = sign_pause_on(url, wallet, scope, nonce);
+        let result = if i + 1 < urls.len() {
+            tokio::time::timeout(PAUSE_PREPARE_TIMEOUT, attempt)
+                .await
+                .unwrap_or_else(|_| Err(eyre::eyre!("the connection did not answer in time")))
+        } else {
+            attempt.await
+        };
+        match result {
+            Ok(signed) => return Ok(signed),
+            Err(e) => {
+                last = eyre::eyre!("{}", orbit_mcp::redact::scrub(&e.to_string()));
+                tracing::error!(connection = i, error = %last, "a connection could not prepare the pause");
+            }
+        }
+    }
+    Err(last)
+}
+
+async fn sign_pause_on(
+    url: &str,
+    wallet: &EthereumWallet,
+    scope: &orbit_mcp::watchdog_runtime::Scope,
+    nonce: &PauseNonce,
+) -> eyre::Result<Option<SignedPause>> {
+    use alloy::consensus::Transaction;
+    let provider = ProviderBuilder::new()
+        .wallet(wallet.clone())
+        .connect_client(pause_client(url)?);
+    eyre::ensure!(
+        provider.get_chain_id().await? == scope.chain_id,
+        "Watchdog pause endpoint chain mismatch"
+    );
+    let module = IMakinaXModule::new(scope.module, &provider);
+    let mut call = module.pause();
+    let nonce = match nonce {
+        PauseNonce::Next(at_least) => provider
+            .get_transaction_count(scope.guardian)
+            .pending()
+            .await?
+            .max(*at_least),
+        PauseNonce::Replace(attempt) => {
+            if let Some(raw) = &attempt.signed_raw {
+                use alloy::eips::Decodable2718;
+                let old = alloy::consensus::TxEnvelope::decode_2718(&mut raw.as_ref())?;
+                let raised = |v: u128| v.saturating_add(v / 4).saturating_add(1);
+                let now = provider.estimate_eip1559_fees().await?;
+                let max = raised(old.max_fee_per_gas());
+                if max > now.max_fee_per_gas.saturating_mul(PAUSE_FEE_CEILING) {
+                    return Ok(None);
+                }
+                let max = max.max(now.max_fee_per_gas);
+                let tip = raised(old.max_priority_fee_per_gas().unwrap_or_default())
+                    .max(now.max_priority_fee_per_gas)
+                    .min(max);
+                let cost = U256::from(max).saturating_mul(U256::from(old.gas_limit()));
+                if cost > provider.get_balance(scope.guardian).await? {
+                    return Ok(None);
+                }
+                call = call
+                    .gas(old.gas_limit())
+                    .max_fee_per_gas(max)
+                    .max_priority_fee_per_gas(tip);
+            }
+            attempt.nonce
+        }
+    };
+    let filled = provider
+        .fill(call.nonce(nonce).into_transaction_request())
+        .await?;
+    let envelope = filled
+        .as_envelope()
+        .ok_or_else(|| eyre::eyre!("Watchdog pause could not be signed"))?;
+    let raw: alloy::primitives::Bytes = envelope.encoded_2718().into();
+    Ok(Some(SignedPause {
+        nonce,
+        hash: alloy::primitives::keccak256(&raw),
+        raw,
+    }))
+}
+
+/// Send signed pauses, in order, through every connection. Whether one connection took the last.
+async fn send_pause(urls: &[String], raws: &[alloy::primitives::Bytes]) -> bool {
+    let sends = urls.iter().enumerate().map(|(i, url)| async move {
+        let provider = ProviderBuilder::new().connect_client(match pause_client(url) {
+            Ok(client) => client,
+            Err(_) => return false,
+        });
+        let mut taken = false;
+        for raw in raws {
+            taken = match provider.send_raw_transaction(raw).await {
+                Ok(pending) => *pending.tx_hash() == alloy::primitives::keccak256(raw),
+                Err(e) => {
+                    tracing::warn!(connection = i, error = %orbit_mcp::redact::url(&e.to_string()), "a connection did not take the pause");
+                    false
+                }
+            };
+        }
+        taken
+    });
+    futures::future::join_all(sends).await.contains(&true)
+}
+
+/// What became of a pause already sent.
+#[derive(Debug, PartialEq)]
+enum PauseOutcome {
+    /// Not mined yet, or it couldn't be read.
+    Waiting,
+    /// Mined and it paused the module, which has since been unpaused. Unix time it was mined.
+    Lifted(i64),
+    /// Mined without pausing, or its nonce went to another transaction: a new one is needed.
+    Failed,
+}
+
+async fn pause_outcome<P: Provider>(
+    provider: &P,
+    scope: &orbit_mcp::watchdog_runtime::Scope,
+    attempt: &PauseAttempt,
+) -> eyre::Result<PauseOutcome> {
+    let mined = async || -> eyre::Result<Option<(bool, u64)>> {
+        for hash in attempt.transaction_hash.iter().chain(&attempt.replaced) {
+            if let Some(r) = provider.get_transaction_receipt(*hash).await?
+                && let Some(block) = r.block_number
+            {
+                return Ok(Some((r.status(), block)));
+            }
+        }
+        Ok(None)
+    };
+    let mut found = mined().await?;
+    if found.is_none() {
+        if provider.get_transaction_count(scope.guardian).await? <= attempt.nonce {
+            return Ok(PauseOutcome::Waiting);
+        }
+        // It may have been mined between the two reads.
+        found = mined().await?;
+    }
+    let Some((true, block)) = found else {
+        return Ok(PauseOutcome::Failed);
+    };
+    // The module read before this may be older than the receipt: read it again, not before it.
+    let head = provider.get_block_number().await?;
+    if head < block
+        || IMakinaXModule::new(scope.module, provider)
+            .paused()
+            .block(head.into())
+            .call()
+            .await?
+    {
+        return Ok(PauseOutcome::Waiting);
+    }
+    let at = provider
+        .get_block_by_number(block.into())
+        .await?
+        .ok_or_else(|| eyre::eyre!("the pause's block could not be read"))?;
+    Ok(PauseOutcome::Lifted(
+        i64::try_from(at.header.timestamp).unwrap_or(i64::MAX),
+    ))
 }
 
 fn detection(state: &MachineState, now: i64, rules: &bleed::CircuitBreaker) -> BleedState {
@@ -2035,6 +2243,27 @@ async fn poll_machine(
         (other, _) => other,
     };
 
+    // A pause that was mined is finished: it never holds back the next one.
+    if let Some(attempt) = st.pause_attempt.clone() {
+        match pause_outcome(&provider, &scope, &attempt).await {
+            Ok(PauseOutcome::Waiting) => {}
+            Ok(PauseOutcome::Failed) => {
+                tracing::error!(machine = %name, "the pause did not take effect; sending a new one");
+                st.pause_attempt = None;
+            }
+            // As when the pause itself is observed: the owner's unpause starts a new window.
+            Ok(PauseOutcome::Lifted(at)) => {
+                tracing::info!(machine = %name, "the module was paused and has been unpaused since");
+                st.pause_attempt = None;
+                st.pending_trip = None;
+                st.observations.retain(|o| o.ts_unix > at);
+                st.hl.losses.clear();
+            }
+            Err(e) => {
+                tracing::warn!(machine = %name, error = %orbit_mcp::redact::scrub(&e.to_string()), "the pause's result could not be read yet");
+            }
+        }
+    }
     // The SAME detection core as Orbit.
     let state = detection(st, now, &cfg.circuit_breaker);
     if let BleedState::Tripped { evidence } = &state {
@@ -2046,108 +2275,89 @@ async fn poll_machine(
     states.insert(name.to_owned(), candidate);
     match &state {
         BleedState::Tripped { evidence } => {
-            if let Some(attempt) = states[name].pause_attempt.clone() {
-                let reason = if let Some(hash) = attempt.transaction_hash {
-                    match provider.get_transaction_receipt(hash).await? {
-                        None => {
-                            if let Some(raw) = &attempt.signed_raw
-                                && attempt.broadcasts < 3
-                                && alloy::primitives::keccak256(raw) == hash
-                            {
-                                // Retry only the same signed bytes/hash.
-                                let st = states.get_mut(name).expect("known scope");
-                                st.pause_attempt.as_mut().expect("saved attempt").broadcasts += 1;
-                                save_checkpoint(state_dir, &scope, st)?;
-                                let pending = provider.send_raw_transaction(raw).await?;
-                                eyre::ensure!(
-                                    *pending.tx_hash() == hash,
-                                    "Watchdog pause RPC returned a different transaction hash"
-                                );
-                            }
-                            "Watchdog pause is pending; waiting for its exact receipt and paused state"
+            let urls = endpoints.list();
+            // Other Safes' unmined pauses on this network share the guardian's nonces.
+            let others: Vec<PauseAttempt> = states
+                .iter()
+                .filter(|(other, _)| {
+                    *other != name
+                        && cfg.machines.get(*other).is_some_and(|entry| {
+                            orbit_mcp::chain::chain_id_for(&entry.chain) == Some(scope.chain_id)
+                        })
+                })
+                .filter_map(|(_, st)| st.pause_attempt.clone())
+                .collect();
+            // Sent along with this one: a dropped earlier nonce would hold this one back.
+            let with_earlier = |nonce: u64, raw: &alloy::primitives::Bytes| {
+                let mut earlier: Vec<&PauseAttempt> =
+                    others.iter().filter(|o| o.nonce < nonce).collect();
+                earlier.sort_by_key(|o| o.nonce);
+                earlier
+                    .into_iter()
+                    .filter_map(|o| o.signed_raw.clone())
+                    .chain([raw.clone()])
+                    .collect::<Vec<_>>()
+            };
+            if let Some(mut attempt) = states[name].pause_attempt.clone() {
+                attempt.broadcasts = attempt.broadcasts.checked_add(1).unwrap_or(1);
+                if attempt.signed_raw.is_none()
+                    || attempt.broadcasts.is_multiple_of(PAUSE_RAISE_EVERY)
+                {
+                    match sign_pause(
+                        &urls,
+                        &wallet,
+                        &scope,
+                        &PauseNonce::Replace(attempt.clone()),
+                    )
+                    .await
+                    {
+                        Ok(Some(signed)) => {
+                            attempt.replaced.extend(attempt.transaction_hash);
+                            attempt.transaction_hash = Some(signed.hash);
+                            attempt.signed_raw = Some(signed.raw);
                         }
-                        Some(receipt) if !receipt.status() => {
-                            "Watchdog pause reverted; the trip remains latched and requires explicit recovery"
-                        }
-                        Some(_) => {
-                            "Watchdog pause executed but current paused state is absent; the trip requires explicit recovery"
+                        Ok(None) => {}
+                        // The one already signed is still sent again.
+                        Err(e) => {
+                            tracing::warn!(machine = %name, error = %e, "the pause's fee could not be raised");
                         }
                     }
-                } else {
-                    "Watchdog pause submission is uncertain; reconcile the saved guardian nonce before explicitly retrying"
-                };
-                return Err(problem(K::Pausing, reason));
+                }
+                let raw = attempt.signed_raw.clone();
+                let nonce = attempt.nonce;
+                let st = states.get_mut(name).expect("known scope");
+                st.pause_attempt = Some(attempt);
+                save_checkpoint(state_dir, &scope, st)?;
+                if let Some(raw) = raw {
+                    send_pause(&urls, &with_earlier(nonce, &raw)).await;
+                }
+                return Err(problem(
+                    K::Pausing,
+                    "Watchdog pause is pending; waiting for its exact receipt and paused state",
+                ));
             }
             tracing::error!(machine = %name, reason = %evidence.reason, "TRIP — pausing the module with the guardian key");
-            eyre::ensure!(
-                !states.iter().any(|(other, st)| other != name
-                    && st.pause_attempt.is_some()
-                    && cfg
-                        .machines
-                        .get(other)
-                        .is_some_and(|entry| orbit_mcp::chain::chain_id_for(&entry.chain)
-                            == Some(scope.chain_id))),
-                "Another Safe has an unresolved guardian pause on this chain; reconcile it before using another nonce"
-            );
-            // The pause broadcast uses the primary endpoint (a signed tx, not a read).
-            let primary = endpoints
-                .primary()
-                .ok_or_else(|| eyre::eyre!("no rpc_urls.{}", m.chain))?;
-            // Timed transport: pause() must fail in bounded time on a hung
-            // endpoint so the strike loop can try again, not wedge forever.
-            // The emergency path: it never waits for the endpoint's shared
-            // pace, and asks again only briefly when the endpoint is busy.
-            let pause_transport = orbit_mcp::chain::pacing::PacedHttp::priority(
-                alloy::transports::http::reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(30))
-                    .build()
-                    .unwrap_or_default(),
-                primary.parse()?,
-            );
-            let signer_provider = ProviderBuilder::new()
-                .wallet(wallet.clone())
-                .connect_client(alloy::rpc::client::RpcClient::new(pause_transport, false));
-            let module_w = IMakinaXModule::new(m.module, &signer_provider);
-            eyre::ensure!(
-                signer_provider.get_chain_id().await? == scope.chain_id,
-                "Watchdog pause endpoint chain mismatch"
-            );
-            let nonce = signer_provider
-                .get_transaction_count(guardian_addr)
-                .pending()
-                .await?;
-            let filled = signer_provider
-                .fill(module_w.pause().nonce(nonce).into_transaction_request())
-                .await?;
-            let envelope = filled
-                .as_envelope()
+            let at_least = others.iter().map(|o| o.nonce + 1).max().unwrap_or(0);
+            let signed = sign_pause(&urls, &wallet, &scope, &PauseNonce::Next(at_least))
+                .await?
                 .ok_or_else(|| eyre::eyre!("Watchdog pause could not be signed"))?;
-            let raw: alloy::primitives::Bytes = envelope.encoded_2718().into();
-            let expected_hash = alloy::primitives::keccak256(&raw);
             let st = states.get_mut(name).expect("known scope");
             st.pause_attempt = Some(PauseAttempt {
-                nonce,
-                transaction_hash: Some(expected_hash),
+                nonce: signed.nonce,
+                transaction_hash: Some(signed.hash),
                 requested_unix: now,
-                signed_raw: Some(raw.clone()),
+                signed_raw: Some(signed.raw.clone()),
                 broadcasts: 1,
+                replaced: Vec::new(),
             });
             save_checkpoint(state_dir, &scope, st)?;
-            let pause_tx = match signer_provider.send_raw_transaction(&raw).await {
-                Ok(pending) => {
-                    let tx_hash = *pending.tx_hash();
-                    eyre::ensure!(
-                        tx_hash == expected_hash,
-                        "Watchdog pause RPC returned a different transaction hash"
-                    );
-                    let hash = format!("{tx_hash:?}");
-                    tracing::error!(machine = %name, tx = %hash, "pause() broadcast");
-                    Some(hash)
-                }
-                Err(e) => {
-                    tracing::error!(machine = %name, error = %orbit_mcp::redact::url(&e.to_string()), "pause() FAILED — is the guardian registered? (Safe: addGuardian)");
-                    None
-                }
+            let pause_tx = if send_pause(&urls, &with_earlier(signed.nonce, &signed.raw)).await {
+                let hash = format!("{:?}", signed.hash);
+                tracing::error!(machine = %name, tx = %hash, "pause() broadcast");
+                Some(hash)
+            } else {
+                tracing::error!(machine = %name, "pause() FAILED — is the guardian registered? (Safe: addGuardian)");
+                None
             };
             // A HyperEVM Safe's trip also names its open positions and armed
             // stops, read off the poll path (see `notify`).
@@ -6863,6 +7073,7 @@ mod checkpoint_tests {
                 requested_unix: 110,
                 signed_raw: Some(vec![1, 2, 3].into()),
                 broadcasts: 1,
+                replaced: Vec::new(),
             });
             save_checkpoint(dir.path(), &scope, &original).unwrap();
             let path = checkpoint_path(dir.path(), &scope);
@@ -7000,6 +7211,7 @@ mod checkpoint_tests {
             requested_unix: 110,
             signed_raw: None,
             broadcasts: 1,
+            replaced: Vec::new(),
         });
         original.observations.clear();
         save_checkpoint(dir.path(), &scope, &original).unwrap();
@@ -10636,5 +10848,242 @@ keychain_service = "orbit-guardian"
                 "{next}"
             );
         }
+    }
+}
+
+/// How a pause is sent, against a small chain of its own: which connection takes it, what happens
+/// while it isn't mined, and what a mined one means for the next.
+#[cfg(test)]
+mod pause_send_tests {
+    use super::*;
+    use alloy::consensus::{Transaction, TxEnvelope};
+    use alloy::eips::Decodable2718;
+    use alloy::primitives::{B256, Bytes};
+    use orbit_mcp::watchdog_runtime::Scope;
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+
+    const GWEI: u128 = 1_000_000_000;
+
+    #[derive(Default)]
+    struct Chain {
+        /// Every transaction a connection was given, in order.
+        sent: Vec<Bytes>,
+        /// Mined: hash, success.
+        mined: Vec<(B256, bool)>,
+        paused: bool,
+        mined_nonces: u64,
+        pending_nonces: u64,
+        balance: u128,
+    }
+
+    async fn serve(chain: Arc<Mutex<Chain>>) -> String {
+        use axum::{Json, Router, routing::post};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = crate::mock_rpc_url(&listener);
+        let app = Router::new().route(
+            "/{mock}",
+            post(move |Json(req): Json<Value>| {
+                let chain = chain.clone();
+                async move {
+                    let mut c = chain.lock().unwrap();
+                    let word = |n: u64| json!(format!("0x{n:064x}"));
+                    let hex = |n: u128| json!(format!("0x{n:x}"));
+                    let result = match req["method"].as_str().unwrap() {
+                        "eth_chainId" => json!("0x1"),
+                        "eth_blockNumber" => json!("0x64"),
+                        "eth_gasPrice" => hex(2 * GWEI),
+                        "eth_maxPriorityFeePerGas" => hex(GWEI),
+                        "eth_estimateGas" => json!("0xc350"),
+                        "eth_getBalance" => hex(c.balance),
+                        "eth_getTransactionCount" => hex(if req["params"][1] == "pending" {
+                            c.pending_nonces.into()
+                        } else {
+                            c.mined_nonces.into()
+                        }),
+                        "eth_feeHistory" => json!({"oldestBlock": "0x5a",
+                            "baseFeePerGas": vec!["0x3b9aca00"; 11],
+                            "gasUsedRatio": vec![0.5; 10],
+                            "reward": vec![vec!["0x3b9aca00"]; 10]}),
+                        "eth_call" => word(c.paused.into()),
+                        "eth_getBlockByNumber" => {
+                            let mut b = serde_json::to_value(alloy::rpc::types::Block::<
+                                alloy::rpc::types::Transaction,
+                            >::default(
+                            ))
+                            .unwrap();
+                            b["number"] = json!("0x5f");
+                            b["timestamp"] = json!("0x3e8");
+                            b["baseFeePerGas"] = json!("0x3b9aca00");
+                            b
+                        }
+                        "eth_getTransactionReceipt" => {
+                            let hash: B256 = req["params"][0].as_str().unwrap().parse().unwrap();
+                            c.mined.iter().find(|(h, _)| *h == hash).map_or(
+                                Value::Null,
+                                |(h, ok)| {
+                                    json!({"transactionHash": h, "blockHash": B256::ZERO,
+                                        "blockNumber": "0x5f", "transactionIndex": "0x0",
+                                        "from": Address::ZERO, "to": Address::ZERO,
+                                        "cumulativeGasUsed": "0x1", "gasUsed": "0x1",
+                                        "effectiveGasPrice": "0x1", "contractAddress": null,
+                                        "logs": [], "type": "0x2",
+                                        "logsBloom": format!("0x{}", "0".repeat(512)),
+                                        "status": if *ok { "0x1" } else { "0x0" }})
+                                },
+                            )
+                        }
+                        "eth_sendRawTransaction" => {
+                            let raw: Bytes = req["params"][0].as_str().unwrap().parse().unwrap();
+                            let hash = alloy::primitives::keccak256(&raw);
+                            c.sent.push(raw);
+                            json!(hash)
+                        }
+                        other => panic!("unexpected {other}"),
+                    };
+                    Json(json!({"jsonrpc": "2.0", "id": req["id"], "result": result}))
+                }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    /// A connection that is down: nothing listens there.
+    async fn dead() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        crate::mock_rpc_url(&listener)
+    }
+
+    fn chain() -> Arc<Mutex<Chain>> {
+        Arc::new(Mutex::new(Chain {
+            balance: 10u128.pow(18),
+            ..Default::default()
+        }))
+    }
+
+    fn scope(wallet: &EthereumWallet) -> Scope {
+        Scope {
+            chain_id: 1,
+            safe: Address::repeat_byte(1),
+            module: Address::repeat_byte(2),
+            guardian: wallet.default_signer().address(),
+        }
+    }
+
+    fn wallet() -> EthereumWallet {
+        EthereumWallet::from(alloy::signers::local::PrivateKeySigner::random())
+    }
+
+    fn attempt(s: SignedPause) -> PauseAttempt {
+        PauseAttempt {
+            nonce: s.nonce,
+            transaction_hash: Some(s.hash),
+            requested_unix: 1,
+            signed_raw: Some(s.raw),
+            broadcasts: 1,
+            replaced: vec![],
+        }
+    }
+
+    fn decode(raw: &Bytes) -> TxEnvelope {
+        TxEnvelope::decode_2718(&mut raw.as_ref()).unwrap()
+    }
+
+    async fn signed(urls: &[String], w: &EthereumWallet, nonce: PauseNonce) -> SignedPause {
+        sign_pause(urls, w, &scope(w), &nonce)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_pause_goes_out_when_the_first_connection_is_down() {
+        let c = chain();
+        let urls = [dead().await, serve(c.clone()).await];
+        let w = wallet();
+        let s = signed(&urls, &w, PauseNonce::Next(0)).await;
+        assert!(send_pause(&urls, std::slice::from_ref(&s.raw)).await);
+        assert_eq!(c.lock().unwrap().sent, vec![s.raw.clone()]);
+        let tx = decode(&s.raw);
+        assert_eq!(tx.to(), Some(Address::repeat_byte(2)));
+        assert_eq!(
+            tx.input()[..],
+            alloy::sol_types::SolCall::abi_encode(&IMakinaXModule::pauseCall {})
+        );
+        // Every connection down is an error, never a silent success.
+        let none = [dead().await];
+        assert!(!send_pause(&none, &[s.raw]).await);
+        assert!(
+            sign_pause(&none, &w, &scope(&w), &PauseNonce::Next(0))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replacement_keeps_the_nonce_pays_more_and_stops_at_the_ceiling() {
+        let c = chain();
+        let urls = [serve(c.clone()).await];
+        let w = wallet();
+        let mut a = attempt(signed(&urls, &w, PauseNonce::Next(7)).await);
+        assert_eq!(a.nonce, 7, "after another Safe's unmined pause");
+        let fees = |a: &PauseAttempt| {
+            let tx = decode(a.signed_raw.as_ref().unwrap());
+            (
+                tx.max_fee_per_gas(),
+                tx.max_priority_fee_per_gas().unwrap(),
+                tx.nonce(),
+            )
+        };
+        let mut rises = 0;
+        while let Some(s) = sign_pause(&urls, &w, &scope(&w), &PauseNonce::Replace(a.clone()))
+            .await
+            .unwrap()
+        {
+            let before = fees(&a);
+            a = attempt(s);
+            let after = fees(&a);
+            // A node takes a replacement only when both fees rise by a tenth.
+            assert!(after.0 * 10 >= before.0 * 11 && after.1 * 10 >= before.1 * 11);
+            assert_eq!(after.2, 7);
+            rises += 1;
+            assert!(rises < 20, "never without end");
+        }
+        assert!(rises >= 3, "{rises}");
+        // What the guardian can't pay for is not signed; the first one is still sent again.
+        c.lock().unwrap().balance = 1;
+        let a = attempt(signed(&urls, &w, PauseNonce::Next(0)).await);
+        let raised = sign_pause(&urls, &w, &scope(&w), &PauseNonce::Replace(a)).await;
+        assert!(raised.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_mined_pause_is_finished_and_an_unmined_one_is_waited_for() {
+        let c = chain();
+        let url = serve(c.clone()).await;
+        let w = wallet();
+        let s = scope(&w);
+        let provider = orbit_mcp::chain::provider_from_endpoints(&[url], "test").unwrap();
+        let mut a = attempt(SignedPause {
+            nonce: 0,
+            hash: B256::repeat_byte(2),
+            raw: Bytes::new(),
+        });
+        a.replaced = vec![B256::repeat_byte(1)];
+        let outcome = async || pause_outcome(&provider, &s, &a).await.unwrap();
+        assert_eq!(outcome().await, PauseOutcome::Waiting);
+        // The version with the lower fee was the one mined: paused, then unpaused by the owner.
+        c.lock().unwrap().mined = vec![(B256::repeat_byte(1), true)];
+        c.lock().unwrap().mined_nonces = 1;
+        assert_eq!(outcome().await, PauseOutcome::Lifted(1_000));
+        // Still paused: the next poll reads it and closes the trip.
+        c.lock().unwrap().paused = true;
+        assert_eq!(outcome().await, PauseOutcome::Waiting);
+        c.lock().unwrap().paused = false;
+        c.lock().unwrap().mined = vec![(B256::repeat_byte(2), false)];
+        assert_eq!(outcome().await, PauseOutcome::Failed, "reverted");
+        c.lock().unwrap().mined.clear();
+        assert_eq!(outcome().await, PauseOutcome::Failed, "its nonce was used");
     }
 }
