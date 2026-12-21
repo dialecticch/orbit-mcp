@@ -101,7 +101,8 @@ fn the_owner_step_links_each_safe_on_its_own_chain() {
         let n = chat_next(&awaiting_owner(chain));
         assert_eq!(n.step, RailStep::OwnerExecute, "{name}");
         let target = format!("safe={prefix}:{SAFE}");
-        assert_eq!(n.next.matches(&target).count(), 2, "{name}: {}", n.next);
+        // One link: the route in use.
+        assert_eq!(n.next.matches(&target).count(), 1, "{name}: {}", n.next);
         for other in WORKSPACE.iter().filter(|(_, c, _)| *c != chain) {
             assert!(
                 !n.next.contains(&format!("safe={}:", other.2)),

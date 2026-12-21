@@ -13220,8 +13220,8 @@ default_context = true
             "agents copy summary: {summary}"
         );
         assert!(
-            summary.contains("quick setup"),
-            "placeholder summary must name Option 1: {summary}"
+            summary.contains("setup creates one"),
+            "placeholder summary must say who creates the Safe: {summary}"
         );
         assert_eq!(
             st["ask_first"]["record_with"], "record_onboarding_surface",
@@ -13769,8 +13769,12 @@ default_context = true
         .unwrap();
         assert_eq!(v["recorded"]["threshold"], 1);
         assert_eq!(v["recorded"]["signers"][0], SAFE);
+        // The wait is still open here, so the next answer names the run.
         assert!(
-            v["next"].as_str().unwrap().contains("run_quick_setup"),
+            v["next"]
+                .as_str()
+                .unwrap()
+                .contains("follow that answer's next"),
             "{}",
             v["next"]
         );

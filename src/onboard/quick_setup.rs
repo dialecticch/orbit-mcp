@@ -3837,11 +3837,11 @@ mod acceptance_spec5_gas {
             !s.contains("0 ETH") && !s.contains("0 gas"),
             "no bare zero: {s}"
         );
-        // A zero shortfall does not become "Send 0 ETH": it takes the no-figure path.
+        // A zero shortfall does not become an ask for 0 ETH.
         let z = json!({"address": ADDR, "known_shortfall_wei": "0",
                        "recommended_initial_wei": "1000000000000000000", "estimate_complete": true});
         let sz = fund_the_operator_from("base", &z);
-        assert!(!sz.contains("tell_the_user"), "{sz}");
+        assert!(!sz.contains("for 0 ETH"), "{sz}");
     }
 }
 
