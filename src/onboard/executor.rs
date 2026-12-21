@@ -321,11 +321,30 @@ fn unread(what: &str, e: impl std::fmt::Display) -> StepFailure {
     StepFailure {
         kind: super::runner::StopKind::Wait,
         broadcast: None,
-        message: format!(
-            "{NETWORK_UNCHECKED} ({what}: {})",
-            crate::redact::scrub(&e.to_string())
-        ),
+        message: format!("{NETWORK_UNCHECKED}{FAILED_READ}{what}: {e}"),
     }
+}
+
+/// Between the stop's sentence and the read behind it, until the run splits them.
+const FAILED_READ: &str = "\nFailed read: ";
+
+/// The lines a failed step adds to the run: the read that got no answer first, if that is why, and
+/// the stop's own sentence last.
+pub(super) fn failure_lines(message: String) -> Vec<String> {
+    match message.split_once(FAILED_READ) {
+        Some((stop, read)) => vec![unanswered_read(read), stop.to_string()],
+        None => vec![message],
+    }
+}
+
+/// The run line that keeps a read's own error for the agent.
+pub(super) fn unanswered_read(why: &str) -> String {
+    format!("{} {}", FAILED_READ.trim(), crate::redact::scrub(why))
+}
+
+/// The error in a line [`unanswered_read`] wrote.
+pub(super) fn read_in_line(line: &str) -> Option<&str> {
+    line.strip_prefix(FAILED_READ.trim()).map(str::trim)
 }
 
 /// Deploy the quick-setup Safe, and record it only once the chain agrees.
@@ -1280,6 +1299,47 @@ mod tests {
         assert!(
             error.broadcast.is_none(),
             "nothing was sent, so no broadcast record"
+        );
+    }
+    /// A read that gets no answer before the Safe exists is a wait. The stop is one plain sentence,
+    /// and the error is kept apart from it.
+    #[tokio::test]
+    async fn an_unanswered_read_before_the_safe_is_a_wait() {
+        use crate::onboard::runner::{RunReport, StopKind, failed_read};
+        use alloy::providers::{Provider, ProviderBuilder};
+        let responses = alloy::transports::mock::Asserter::new();
+        responses.push_failure_msg("odd answer");
+        let provider = ProviderBuilder::new()
+            .connect_mocked_client(responses)
+            .erased();
+        let seed = crate::onboard::deploy::SafeSeed::new(
+            vec![Address::repeat_byte(0xA1)],
+            1,
+            Address::ZERO,
+        )
+        .unwrap();
+        let error = perform_safe_deployment(&provider, &provider, "base", &seed, &[])
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, StopKind::Wait);
+        let lines = failure_lines(error.message);
+        assert_eq!(lines.last().unwrap(), NETWORK_UNCHECKED);
+        let report = RunReport {
+            chain: "base".into(),
+            reached: QuickSetupState::OperatorReady,
+            stopped: lines.last().cloned(),
+            lines,
+            stopped_state: None,
+            stop_kind: Some(error.kind),
+            complete: false,
+            safe: None,
+            module: None,
+            deploy_block: None,
+        };
+        let read = failed_read(&report).unwrap();
+        assert!(
+            read.starts_with("the chain id: ") && read.contains("odd answer"),
+            "{read}"
         );
     }
     use alloy::primitives::address;

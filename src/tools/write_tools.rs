@@ -5656,14 +5656,16 @@ impl Service {
             && report.stopped_state == Some(QuickSetupState::OperatorReady)
             && report.stopped.is_some()
         {
-            Some(
-                self.remaining_operator_funding(
-                    &crate::kit_chain::canonicalize(&chain_for_funding),
-                    operator,
-                    machine.as_deref(),
-                )
-                .await,
-            )
+            let target = crate::kit_chain::canonicalize(&chain_for_funding);
+            let mut block = self
+                .remaining_operator_funding(&target, operator, machine.as_deref())
+                .await;
+            crate::onboard::quick_setup::mark_added_network(
+                &mut block,
+                &self.settings().machines,
+                &target,
+            );
+            Some(block)
         } else {
             None
         };
@@ -5761,6 +5763,8 @@ impl Service {
                 // the wizard's proposer screen keys on a code and never on the stop's text. Any
                 // other refusal is typed too (`module_deployment_disabled`, `setup_stopped`).
                 "stopped_code": stopped_code,
+                // The read that got no answer, for the agent; the stop itself stays plain.
+                "failed_read": crate::onboard::runner::failed_read(&report),
                 // Whether running again can help with this stop (a connection that failed while
                 // preparing); null when the stop doesn't say.
                 "retry": stop_retry(&corridor, stopped_code)
@@ -8360,10 +8364,7 @@ mod preparation_failure_tests {
             super::wait_retry(
                 Some(StopKind::Wait),
                 None,
-                Some(&format!(
-                    "{} (the block: odd answer)",
-                    crate::onboard::executor::NETWORK_UNCHECKED
-                ))
+                Some(crate::onboard::executor::NETWORK_UNCHECKED)
             ),
             Some(true)
         );

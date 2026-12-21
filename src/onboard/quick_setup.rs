@@ -835,6 +835,27 @@ pub fn starting_gas_bound(
 
 /// What the agent does once the owner has the gas ask. Funding is not consent.
 const AFTER_THE_GAS_ASK: &str = "When the user says it is sent, read `get_onboarding_status` for this chain; once the gas has arrived, say so and ask \"Start?\". Call `run_quick_setup` with owner_started: true only after they reply start: it creates the Safe.";
+/// The same for a network added to a running Orbit, whose run waits for no "Start?".
+const AFTER_THE_GAS_ASK_ADDED: &str = "When the user says it is sent, read `get_onboarding_status` for this chain; once the gas has arrived, say so and call `run_quick_setup` again: it creates the Safe.";
+
+/// Says in the funding block that this network is added to a running Orbit.
+pub fn mark_added_network(
+    funding: &mut serde_json::Value,
+    machines: &std::collections::BTreeMap<String, crate::settings::MachineConfig>,
+    chain_name: &str,
+) {
+    if !super::context::configured_elsewhere(machines, chain_name).is_empty() {
+        funding["added_network"] = serde_json::json!(true);
+    }
+}
+
+fn after_the_gas_ask(funding: &serde_json::Value) -> &'static str {
+    if funding["added_network"] == true {
+        AFTER_THE_GAS_ASK_ADDED
+    } else {
+        AFTER_THE_GAS_ASK
+    }
+}
 
 /// The owner's own sentence for the gas they are asked to send (`tell_the_user`), from the same
 /// figure as the agent's `next`. `None` when nobody is asked: nothing is short, the amount isn't
@@ -860,10 +881,16 @@ fn direct_gas_ask_words(chain_name: &str, funding: &serde_json::Value) -> Option
     let unit = crate::kit_chain::network_by_key(chain_name)
         .map(|n| n.native_symbol)
         .or_else(|| funding["asset"].as_str())?;
-    Some(format!(
-        "Please send {} {unit} on {network} to your agent's wallet: {address}. It pays the network fees for setup and your agent's first actions. Tell me when it's sent. Nothing is created until you say start.",
-        four_decimals(wei)
-    ))
+    let amount = four_decimals(wei);
+    Some(if funding["added_network"] == true {
+        format!(
+            "Please send {amount} {unit} on {network} to your agent's wallet: {address}. It pays the network fees for adding this network and your agent's first actions there. Tell me when it's sent."
+        )
+    } else {
+        format!(
+            "Please send {amount} {unit} on {network} to your agent's wallet: {address}. It pays the network fees for setup and your agent's first actions. Tell me when it's sent. Nothing is created until you say start."
+        )
+    })
 }
 
 /// The funding ask with the computed figure, from the `operator_funding` block
@@ -889,8 +916,9 @@ fn direct_funding_ask(chain_name: &str, funding: &serde_json::Value) -> String {
                 .to_owned()
         }
         Ok(Some(wei)) => format!(
-            "Show tell_the_user exactly as written: it asks for {} {unit} on {network} to {address}. {AFTER_THE_GAS_ASK}",
-            four_decimals(wei)
+            "Show tell_the_user exactly as written: it asks for {} {unit} on {network} to {address}. {}",
+            four_decimals(wei),
+            after_the_gas_ask(funding)
         ),
         // No bound at all is not "nothing is needed": the response carries no
         // figure, and the ask says so rather than inventing a zero.
@@ -930,6 +958,35 @@ mod start_after_gas_tests {
         assert!(ask.contains("\"Start?\""), "{ask}");
         assert!(ask.contains("only after they reply start"), "{ask}");
     }
+
+    /// Adding a network waits for no "Start?", so nothing promises one.
+    #[test]
+    fn an_added_network_promises_no_start() {
+        let mut block = serde_json::json!({
+            "address": "0x1111111111111111111111111111111111111111",
+            "known_shortfall_wei": "1000000000000000",
+            "balance_wei": "0",
+            "added_network": true
+        });
+        let words = super::gas_ask_for_the_owner("hyperevm", &block).unwrap();
+        assert!(words.contains("for adding this network"), "{words}");
+        block["gas_route_offer"] = serde_json::json!({"available": true, "from_chain": "base"});
+        let offered = super::fund_the_operator_from("hyperevm", &block);
+        assert!(offered.contains("for adding this network"), "{offered}");
+        for text in [words, offered] {
+            assert!(!text.to_lowercase().contains("start"), "{text}");
+        }
+        // Without an amount the owner is asked for nothing.
+        let unknown = super::fund_the_operator_from(
+            "hyperevm",
+            &serde_json::json!({
+                "address": "0x1111111111111111111111111111111111111111",
+                "gas_route_offer": {"available": true, "from_chain": "base"}
+            }),
+        );
+        assert!(unknown.contains("prepare_gas_route"), "{unknown}");
+        assert!(!unknown.contains("send it themselves"), "{unknown}");
+    }
 }
 
 pub fn fund_the_operator_from(chain_name: &str, funding: &serde_json::Value) -> String {
@@ -959,9 +1016,17 @@ pub fn fund_the_operator_from(chain_name: &str, funding: &serde_json::Value) -> 
     }
     if needed && offer["available"] == true {
         let from = crate::kit_chain::display_name(offer["from_chain"].as_str().unwrap_or("base"));
+        // An unknown amount asks the owner for nothing.
+        let themselves = direct_gas_ask_words(chain_name, funding)
+            .map(|words| {
+                format!(
+                    " If they'd rather send it themselves, tell them: \"{words}\" {}",
+                    after_the_gas_ask(funding)
+                )
+            })
+            .unwrap_or_default();
         return format!(
-            "Orbit can cover this from the agent's own gas on {from} and keep the agent's reserve there. Call `prepare_gas_route` with to_chain={chain_name} and show the user the one sentence it returns: the amount, the most it may cost in network fees, the reserve kept on {from}, and the wallet that receives it. Call `send_prepared_gas` only after they approve that sentence, then `get_gas_send_status` until it says delivered, then run `run_quick_setup` again. If they'd rather send it themselves, tell them: \"{}\" {AFTER_THE_GAS_ASK}",
-            direct_gas_ask_words(chain_name, funding).unwrap_or_default()
+            "Orbit can cover this from the agent's own gas on {from} and keep the agent's reserve there. Call `prepare_gas_route` with to_chain={chain_name} and show the user the one sentence it returns: the amount, the most it may cost in network fees, the reserve kept on {from}, and the wallet that receives it. Call `send_prepared_gas` only after they approve that sentence, then `get_gas_send_status` until it says delivered, then run `run_quick_setup` again.{themselves}"
         );
     }
     direct

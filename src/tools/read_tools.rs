@@ -487,7 +487,7 @@ impl Service {
 
     /// The answer of a balance read while the named (or default) Safe is still `init`'s zero
     /// placeholder. `None` for a real Safe, and for "*".
-    fn no_safe_yet(&self, requested: Option<&str>) -> Option<CallToolResult> {
+    fn no_safe_to_read(&self, requested: Option<&str>) -> Option<CallToolResult> {
         let (machine, source) = self.resolve_machine(requested.map(str::to_owned)).ok()?;
         self.settings()
             .machines
@@ -511,7 +511,7 @@ impl Service {
         &self,
         Parameters(args): Parameters<GetBalancesArgs>,
     ) -> Result<CallToolResult, McpError> {
-        if let Some(answer) = self.no_safe_yet(args.machine.as_deref()) {
+        if let Some(answer) = self.no_safe_to_read(args.machine.as_deref()) {
             return Ok(answer);
         }
         self.get_balances_within(args, PORTFOLIO_CALL_DEADLINE)
@@ -571,7 +571,7 @@ impl Service {
         &self,
         Parameters(args): Parameters<GetPortfolioArgs>,
     ) -> Result<CallToolResult, McpError> {
-        if let Some(answer) = self.no_safe_yet(args.machine.as_deref()) {
+        if let Some(answer) = self.no_safe_to_read(args.machine.as_deref()) {
             return Ok(answer);
         }
         self.get_portfolio_within(args, PORTFOLIO_CALL_DEADLINE)
