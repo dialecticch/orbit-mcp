@@ -696,7 +696,8 @@ mod tests {
         let node = Node::default();
         let provider = node.serve().await;
         let attempt = signed_attempt().await;
-        let next = || reconcile(&provider, &attempt, &message());
+        let claim = message();
+        let next = || reconcile(&provider, &attempt, &claim);
         let latest = "eth_getTransactionCount:latest";
         let pending = "eth_getTransactionCount:pending";
 
