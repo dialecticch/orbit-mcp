@@ -243,7 +243,7 @@ fn the_answer_says_what_a_restart_does_and_names_the_one_command_only_where_it_h
         (off.starts, off.command),
         ("at_login", Some(LINGER_COMMAND))
     );
-    assert!(off.note.contains("only when you log in") && off.note.contains(LINGER_COMMAND));
+    assert!(off.note.contains("once you log in") && !off.note.contains(LINGER_COMMAND));
     assert_eq!(
         answer_for(false, false, true, true).starts,
         "when_orbit_opens"

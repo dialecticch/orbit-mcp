@@ -62,6 +62,7 @@ pub fn entry(machine: &str, p: &Value, restart_pending: bool, now: i64) -> Value
         "watchdog_unverified" => ("catching_up", None, reason),
         "needs_funding" => ("off", Some("turn_on"), reason),
         "needs_watchdog" if stopped => ("needs_restart", Some("restart"), reason),
+        "watchdog_stuck" => ("needs_restart", Some("restart"), reason),
         "needs_watchdog" => ("off", Some("turn_on"), reason),
         // Nothing the page can do here; the reason says why.
         "unsupported_host" => ("off", None, reason),

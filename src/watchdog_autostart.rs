@@ -59,6 +59,8 @@ pub fn start(
 use crate::watchdog_config::{self as config, WatchdogConfig};
 use serde::{Deserialize, Serialize};
 
+const LINGER_OFFER: &str =
+    " If you want it to start without a login, your agent can give you one command to run.";
 /// `loginctl` with no user name acts on the person running it.
 pub const LINGER_COMMAND: &str = "loginctl enable-linger";
 
@@ -491,7 +493,12 @@ pub struct AfterRestart {
     /// The one command that changes it, for the person to run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<&'static str>,
+    /// How the agent handles this, never shown to the person as it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub for_agent: Option<&'static str>,
 }
+/// Orbit never switches linger on; the person decides.
+const LINGER_FOR_AGENT: &str = "Give the user this command only if they want protection to start without a login: loginctl enable-linger. They run it once, on this computer, as the user Orbit runs under. Don't run it for them without asking.";
 impl AfterRestart {
     pub fn by_itself(&self) -> bool {
         self.starts == "by_itself"
@@ -508,12 +515,15 @@ pub fn after_restart(state: &Path) -> AfterRestart {
     );
     if matches!(answer.starts, "by_itself" | "at_login") && session_only_settings() {
         answer.starts = "at_login";
-        answer.note.push_str(" It may not start by itself, because this Orbit uses proxy, certificate or folder settings that a start at login doesn't have. Opening Orbit starts it.");
+        answer.note = "After this computer restarts, protection may not start again by itself, because this Orbit uses proxy, certificate or folder settings that a start at login doesn't have. If it doesn't, it starts when your agent next opens Orbit.".into();
     }
     if answer.starts == "at_login" && !lingers() && in_own_unit(state) {
         answer
             .note
             .push_str(" It also stops when you log out of this computer.");
+    }
+    if answer.command.is_some() {
+        answer.note.push_str(LINGER_OFFER);
     }
     answer
 }
@@ -533,22 +543,20 @@ fn answer_for(service: bool, item: bool, lingers: bool, known_here: bool) -> Aft
     } else if item {
         (
             "at_login",
-            format!(
-                "After this computer restarts, protection starts again only when you log in to it. To have it start without that, run this once on this computer: {LINGER_COMMAND}"
-            ),
+            "After this computer restarts, protection starts again once you log in. Until then, nothing watches your wallet.".into(),
             Some(LINGER_COMMAND),
         )
     } else if known_here {
         (
             "when_orbit_opens",
-            "After this computer restarts, protection starts again when Orbit next opens, not before."
+            "After this computer restarts, protection starts again when your agent next opens Orbit. Until then, nothing watches your wallet."
                 .into(),
             None,
         )
     } else {
         (
             "manual",
-            "Protection doesn't start again by itself after this computer restarts. Start it with prepare_watchdog."
+            "Protection doesn't start again by itself after this computer restarts. After a restart, ask your agent to turn it back on."
                 .into(),
             None,
         )
@@ -557,6 +565,11 @@ fn answer_for(service: bool, item: bool, lingers: bool, known_here: bool) -> Aft
         starts,
         note,
         command,
+        for_agent: match starts {
+            "at_login" => Some(LINGER_FOR_AGENT),
+            "manual" => Some("After a restart, call prepare_watchdog for each Safe."),
+            _ => None,
+        },
     }
 }
 

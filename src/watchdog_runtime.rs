@@ -44,6 +44,43 @@ pub struct Cycle {
     /// The Orbit release the watchdog runs. Absent in older files.
     #[serde(default)]
     pub version: Option<String>,
+    /// Per Safe without a healthy check now, when that began. Carried from file to file, so a
+    /// watchdog that keeps stopping and starting never resets it. Absent in older files.
+    #[serde(default)]
+    pub unhealthy_since: Option<Vec<UnhealthySince>>,
+}
+/// A Safe whose checks are not healthy, and since when (unix).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnhealthySince {
+    pub scope: Scope,
+    pub since: i64,
+}
+/// How long protection may run without one healthy check before the owner is asked to restart it.
+pub const STUCK_AFTER_S: i64 = 600;
+/// Since when each scope that isn't healthy now has been so, continuing `before`.
+fn unhealthy_since(
+    before: Option<&Cycle>,
+    scopes: &[Scope],
+    healthy: impl Fn(&Scope) -> bool,
+    now: i64,
+) -> Vec<UnhealthySince> {
+    let earlier = |scope: &Scope| {
+        before?
+            .unhealthy_since
+            .as_ref()?
+            .iter()
+            .find(|u| u.scope == *scope)
+            .map(|u| u.since)
+            .filter(|since| *since <= now)
+    };
+    scopes
+        .iter()
+        .filter(|s| !healthy(s))
+        .map(|s| UnhealthySince {
+            scope: s.clone(),
+            since: earlier(s).unwrap_or(now),
+        })
+        .collect()
 }
 /// One Safe's result this cycle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -392,7 +429,18 @@ fn write_cycle(
     held_revision: Option<String>,
 ) -> std::io::Result<()> {
     let stamp = crate::single_instance::ProcessStamp::for_this_process();
+    let now = chrono::Utc::now().timestamp();
+    let unhealthy = unhealthy_since(
+        load(state).as_ref(),
+        &scopes,
+        |s| match &healthy_scopes {
+            Some(list) => list.contains(s),
+            None => error.is_none(),
+        },
+        now,
+    );
     let cycle = Cycle {
+        unhealthy_since: Some(unhealthy),
         version: Some(crate::update_policy::RUNNING_VERSION.into()),
         pid: stamp.pid,
         process_start: stamp.start,
@@ -402,7 +450,7 @@ fn write_cycle(
         restart_hold_version: Some(1),
         held_revision,
         scopes,
-        observed_unix: chrono::Utc::now().timestamp(),
+        observed_unix: now,
         healthy: error.is_none(),
         error: error.map(|e| crate::redact::url(&e)),
         healthy_scopes,
@@ -488,6 +536,27 @@ impl Cycle {
     /// never "stopped".
     pub fn stopped(&self) -> bool {
         self.process_start.is_some() && !self.live()
+    }
+    /// It runs and covers `scope`, but has had no healthy check of it for [`STUCK_AFTER_S`]. Not
+    /// while it sends or prepares a pause, and not while it waits by design and says until when.
+    pub fn stuck(&self, scope: &Scope, now: i64) -> bool {
+        use ProblemKind as K;
+        let busy = self.status_for(scope).is_some_and(|s| {
+            !s.ok
+                && matches!(
+                    s.kind,
+                    K::TripWaiting | K::Pausing | K::SkippedInWindow | K::Unmeasured
+                )
+        });
+        let since = match &self.unhealthy_since {
+            // Healthy when it last wrote: a watchdog that stopped writing is as old as that.
+            Some(list) => list
+                .iter()
+                .find(|u| u.scope == *scope)
+                .map_or(self.observed_unix, |u| u.since),
+            None => return false,
+        };
+        !busy && self.watching(scope) && now - since >= STUCK_AFTER_S
     }
     /// A live watchdog whose cycle covers `scope`: protection is still watching that Safe.
     pub fn watching(&self, scope: &Scope) -> bool {
@@ -687,6 +756,72 @@ impl StartupLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The time without a healthy check is kept across watchdog starts and ends with a healthy one.
+    #[test]
+    fn a_restarting_watchdog_never_resets_how_long_it_has_been_unhealthy() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = |n: u8| Scope {
+            chain_id: 8453,
+            safe: Address::repeat_byte(n),
+            module: Address::repeat_byte(9),
+            guardian: Address::repeat_byte(8),
+        };
+        let (good, bad) = (scope(1), scope(2));
+        let both = vec![good.clone(), bad.clone()];
+        let write = |healthy: Vec<Scope>, error: Option<&str>| {
+            record_scoped(
+                dir.path(),
+                "d",
+                both.clone(),
+                error.map(str::to_owned),
+                Some(healthy),
+            )
+            .unwrap();
+            load(dir.path()).unwrap()
+        };
+        let first = write(vec![good.clone()], Some("no"));
+        let now = first.observed_unix;
+        assert!(!first.stuck(&bad, now + STUCK_AFTER_S - 1));
+        assert!(first.stuck(&bad, now + STUCK_AFTER_S));
+
+        // Long ago; then the process starts again, over and over.
+        let mut aged = first.clone();
+        aged.unhealthy_since.as_mut().unwrap()[0].since = now - 5_000;
+        aged.process_start = Some("an earlier process".into());
+        let path = directory(dir.path()).join("cycle.json");
+        std::fs::write(&path, serde_json::to_vec(&aged).unwrap()).unwrap();
+        record(dir.path(), "d", both.clone(), Some("Starting".into())).unwrap();
+        let again = write(vec![good.clone()], Some("no"));
+        assert!(again.stuck(&bad, again.observed_unix));
+        assert!(
+            !again.stuck(&good, again.observed_unix),
+            "each Safe on its own"
+        );
+
+        // While a pause is sent nobody is asked to restart it.
+        let mut pausing = again.clone();
+        pausing.scope_status = Some(vec![ScopeStatus {
+            scope: bad.clone(),
+            ok: false,
+            kind: ProblemKind::Pausing,
+            reason: None,
+            skipped: None,
+            earlier_skipped: vec![],
+            confirmed_again_unix: None,
+            hyperliquid: None,
+        }]);
+        assert!(!pausing.stuck(&bad, pausing.observed_unix));
+
+        // One healthy check ends it; a watchdog that then stops writing is stuck in its turn.
+        let healthy = write(both.clone(), None);
+        assert!(!healthy.stuck(&bad, healthy.observed_unix));
+        assert!(healthy.stuck(&bad, healthy.observed_unix + STUCK_AFTER_S));
+        // An older watchdog says nothing about it.
+        let mut older = again;
+        older.unhealthy_since = None;
+        assert!(!older.stuck(&bad, older.observed_unix + 5_000));
+    }
 
     /// The spawned watchdog's environment is an allowlist: the guardian's passphrase variable and the runtime basics, nothing else of the parent's.
     #[cfg(unix)]
