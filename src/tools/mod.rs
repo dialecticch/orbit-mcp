@@ -3308,6 +3308,9 @@ impl Service {
         // A stop-loss given with a perp order, placed after the order fills.
         #[cfg(feature = "write")]
         self.spawn_perp_stop_watch(crate::single_instance::HolderKind::McpHost);
+        // Protection that ran here and stopped, for example when this computer restarted.
+        #[cfg(feature = "write")]
+        self.start_saved_protection();
         // Paired browsers' pauses and inboxes are looked after from the start, not only from the
         // first agent call (nothing starts while no browser is paired).
         #[cfg(feature = "write")]
@@ -3325,6 +3328,13 @@ impl Service {
             #[cfg(feature = "write")]
             Some(self.inner.pipeline.clone()),
         );
+    }
+
+    /// Brings back protection that ran here and stopped, in the background.
+    #[cfg(feature = "write")]
+    pub fn start_saved_protection(&self) {
+        #[cfg(unix)]
+        crate::watchdog_autostart::at_orbit_start(self.settings().state_dir());
     }
 
     /// The signer as the background poller reads it: live, from the same cell `health_check` and `refresh_state` use.

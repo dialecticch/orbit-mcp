@@ -85,6 +85,20 @@ pub fn detect_supervisor(
         .map(|n| format!("launchd:{n}"))
 }
 
+/// The service manager this very process runs under.
+pub fn own_supervisor() -> Option<String> {
+    detect_supervisor(
+        std::fs::read_to_string("/proc/self/cgroup").ok().as_deref(),
+        std::env::var("INVOCATION_ID").ok().as_deref(),
+        std::env::var("XPC_SERVICE_NAME").ok().as_deref(),
+    )
+}
+/// What the watchdog process named here recorded about its service manager, running or not.
+pub fn supervisor_of(state: &Path, pid: u32, start: &Option<String>) -> Option<String> {
+    let r = read::<SupervisorRecord>(&supervisor_file(state)).ok()??;
+    (r.pid == pid && Some(&r.process_start) == start.as_ref()).then_some(r.supervisor)
+}
+
 /// The service manager of the live watchdog holding this state's
 /// runtime lock, `None` when no verified-live watchdog is known or it has
 /// no supervisor.
@@ -446,15 +460,13 @@ impl DaemonControl {
             applied_revision: applied_revision.into(),
         };
         write(&path(state, "control.json"), &instance)?;
+        crate::watchdog_autostart::note_ran_here(state);
+        // This install's own login unit only started the watchdog; it doesn't manage it.
+        let own = format!("systemd:{}", crate::watchdog_autostart::unit_name(state));
         write_supervisor(
             state,
             &instance,
-            detect_supervisor(
-                std::fs::read_to_string("/proc/self/cgroup").ok().as_deref(),
-                std::env::var("INVOCATION_ID").ok().as_deref(),
-                std::env::var("XPC_SERVICE_NAME").ok().as_deref(),
-            )
-            .as_deref(),
+            own_supervisor().filter(|s| *s != own).as_deref(),
         );
         Ok(Self {
             state: state.into(),

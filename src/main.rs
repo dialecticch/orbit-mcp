@@ -453,6 +453,8 @@ async fn owner_serve() -> i32 {
     service.spawn_bridge_claim_watch(orbit_mcp::single_instance::HolderKind::OwnerServe);
     // The same for a stop-loss given with a perp order, once that order fills.
     service.spawn_perp_stop_watch(orbit_mcp::single_instance::HolderKind::OwnerServe);
+    // Protection that ran here and stopped, for example when this computer restarted.
+    service.start_saved_protection();
     // Probe through the same path `owner-url` uses, since a printed URL asserts
     // that something answers.
     //

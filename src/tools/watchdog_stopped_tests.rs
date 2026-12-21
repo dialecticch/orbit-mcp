@@ -32,7 +32,7 @@ async fn a_stopped_watchdog_is_said_where_the_owner_reads_and_a_running_one_is_n
     stop_the_recorded_watchdog(&state);
     let note = svc.protection_stopped_note().unwrap();
     assert!(note.contains("prepare_watchdog"), "{note}");
-    assert!(note.contains("restarts"), "{note}");
+    assert!(note.contains("restarted"), "{note}");
 }
 
 #[test]

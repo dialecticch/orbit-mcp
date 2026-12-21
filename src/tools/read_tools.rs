@@ -140,7 +140,7 @@ pub(crate) fn add_pause_fields(v: &mut serde_json::Value, paused: Option<bool>) 
 }
 
 /// The portfolio's sentence for a watchdog that stopped.
-pub(crate) const PROTECTION_STOPPED_NOTE: &str = "Protection isn't running (it doesn't start again by itself after this computer restarts), so actions aren't watched for loss. Start it again with prepare_watchdog for each Safe.";
+pub(crate) const PROTECTION_STOPPED_NOTE: &str = "Protection isn't running, for example because this computer restarted, so actions aren't watched for loss. Start it again with prepare_watchdog for each Safe.";
 
 impl Service {
     /// Has Orbit seen this Safe's module with code? A saved reading

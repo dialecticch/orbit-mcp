@@ -659,7 +659,7 @@ pub(super) const PROTECTION_SETUP_UNREAD: &str =
 pub(super) const PROTECTION_NO_CONNECTION: &str = "Orbit couldn't check protection because this network's connection isn't set up on this computer.";
 
 /// Protection that ran before and stopped, in the owner's words.
-pub(crate) const WATCHDOG_STOPPED: &str = "Protection stopped, for example after this computer restarted, and isn't watching this Safe. It doesn't start again by itself. Start it again here.";
+pub(crate) const WATCHDOG_STOPPED: &str = "Protection stopped, for example after this computer restarted, and isn't watching this Safe. Start it again here.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ProtectionVerdict {
