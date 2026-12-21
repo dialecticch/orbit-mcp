@@ -2965,17 +2965,26 @@ impl Service {
         machine: &str,
         outcome: &crate::pipeline::ExecOutcome,
     ) -> bool {
-        if !executed_now(outcome) {
-            return false;
+        // The moment the action is known to have executed. Only orders placed before it are ever cancelled.
+        executed_now(outcome)
+            && self.spawn_protection_sweep(machine, crate::reads::hypercore::now())
+    }
+
+    /// The same clean-up for the actions reviews executed: an approval runs without this service,
+    /// so the stop watch does it when the approval wakes it.
+    pub(crate) fn spawn_protection_sweeps_after_reviews(&self) {
+        for (machine, executed_ms) in crate::pipeline::take_reviewed_executions() {
+            self.spawn_protection_sweep(&machine, executed_ms);
         }
+    }
+
+    fn spawn_protection_sweep(&self, machine: &str, close_ms: u64) -> bool {
         let Ok(cfg) = self.machine_cfg(machine) else {
             return false;
         };
         if crate::chain::chain_id_for(&cfg.chain) != Some(999) {
             return false;
         }
-        // The moment the action is known to have executed. Only orders placed before it are ever cancelled.
-        let close_ms = crate::reads::hypercore::now();
         let service = self.clone();
         let machine = machine.to_owned();
         tokio::spawn(async move {

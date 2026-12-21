@@ -5442,17 +5442,66 @@ async fn execute_with_policy_inner(
     ) {
         persist_core_order_sent(&ctx.indexer.lock().unwrap(), &result.idempotency_key, &sent);
     }
-    // A withdraw is EVM-confirmed and Core-pending until Core says otherwise; a deposit says what
-    // the next withdraw will need. The top-level status is "success" only once HyperCore shows the
-    // move: execute reads Core within the existing post-broadcast re-ask budget; a move not seen
-    // by then is "sent_waiting_for_hyperliquid".
+    let core_headline = confirm_on_core(
+        ctx,
+        machine,
+        cfg,
+        call,
+        core.target,
+        transfer_plan.as_ref(),
+        &mut result,
+    )
+    .await;
+    if let Some(note) = requote_note {
+        let mut n = result.notes.take().unwrap_or_else(|| serde_json::json!({}));
+        n["requote"] = serde_json::json!(note);
+        result.notes = Some(n);
+    }
+    // Circuit breaker: record this action's realized-loss observation (best-effort; never fails the execution).
+    crate::heap_future::on_heap(|| {
+        breaker::record_observation(ctx, machine, cfg, &result, &facts_sim)
+    })
+    .await;
+    // The headline follows Core, and the ledger keeps the Core block so list_executions (and a
+    // same-key replay) can finish the check.
+    if let Some(headline) = core_headline {
+        result.status = headline.to_owned();
+        persist_core_transfer(ctx, &result);
+    }
+    // The order block goes into the ledger too: the order check (`hl_monitor`) and the order-slot
+    // check read what Orbit sent from the stored row, never from this reply.
+    if result.core_order.is_some() {
+        persist_core_order(&ctx.indexer.lock().unwrap(), &result);
+    }
+    timings.phase("accounting_refresh");
+    result.timings = Some(timings.json());
+    Ok(ExecOutcome::Executed(result))
+}
+
+/// A withdraw is EVM-confirmed and Core-pending until Core says otherwise; a deposit says what
+/// the next withdraw will need. The top-level status is "success" only once HyperCore shows the
+/// move: execute reads Core within the existing post-broadcast re-ask budget; a move not seen
+/// by then is "sent_waiting_for_hyperliquid".
+///
+/// Both paths that send call it (`execute_with_policy` and an approved review, `run_confirmed`).
+/// Returns that top-level status when the call moved money on Core; the caller applies it after the
+/// steps that read the EVM result. It only reads: nothing is ever sent again from here.
+async fn confirm_on_core(
+    ctx: &PipelineCtx,
+    machine: &str,
+    cfg: &crate::settings::MachineConfig,
+    call: &CallSpec,
+    target: ExecTarget,
+    transfer_plan: Option<&core_transfer::TransferPlan>,
+    result: &mut ExecutionResult,
+) -> Option<&'static str> {
     let mut core_headline: Option<&'static str> = None;
     if result.status == "success" {
-        if let Some(plan) = &transfer_plan {
+        if let Some(plan) = transfer_plan {
             let sent = core_transfer::sent_block(plan);
             let sent_unix = chrono::Utc::now().timestamp();
             // A test fork never runs HyperCore: nothing to wait for.
-            let attempts = if matches!(core.target, ExecTarget::Dev) {
+            let attempts = if matches!(target, ExecTarget::Dev) {
                 0
             } else {
                 crate::broadcast_outcome::RECONCILE_ATTEMPTS
@@ -5526,30 +5575,7 @@ async fn execute_with_policy_inner(
             }));
         }
     }
-    if let Some(note) = requote_note {
-        let mut n = result.notes.take().unwrap_or_else(|| serde_json::json!({}));
-        n["requote"] = serde_json::json!(note);
-        result.notes = Some(n);
-    }
-    // Circuit breaker: record this action's realized-loss observation (best-effort; never fails the execution).
-    crate::heap_future::on_heap(|| {
-        breaker::record_observation(ctx, machine, cfg, &result, &facts_sim)
-    })
-    .await;
-    // The headline follows Core, and the ledger keeps the Core block so list_executions (and a
-    // same-key replay) can finish the check.
-    if let Some(headline) = core_headline {
-        result.status = headline.to_owned();
-        persist_core_transfer(ctx, &result);
-    }
-    // The order block goes into the ledger too: the order check (`hl_monitor`) and the order-slot
-    // check read what Orbit sent from the stored row, never from this reply.
-    if result.core_order.is_some() {
-        persist_core_order(&ctx.indexer.lock().unwrap(), &result);
-    }
-    timings.phase("accounting_refresh");
-    result.timings = Some(timings.json());
-    Ok(ExecOutcome::Executed(result))
+    core_headline
 }
 
 /// Write the Core transfer block and the Core-aware status into the stored result. The ledger's
@@ -6705,6 +6731,36 @@ pub fn reviewed_send_done() {
     REVIEWED_SEND.notify_one();
 }
 
+/// Live actions a review executed since they were last taken: the wallet and the moment the action
+/// was known to have executed. The stop watch takes them and clears Orbit's leftover stop-loss and
+/// take-profit orders, as a direct send does itself.
+static REVIEWED_EXECUTED: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
+
+fn note_reviewed_execution(ctx: &PipelineCtx, pending_id: &str, result: &ExecutionResult) {
+    if result.duplicate
+        || !matches!(
+            result.status.as_str(),
+            "success" | core_transfer::SENT_WAITING_FOR_HYPERLIQUID
+        )
+    {
+        return;
+    }
+    let row = ctx.indexer.lock().unwrap().get_pending(pending_id);
+    if let Ok(Some(p)) = row
+        && p.target == "mainnet"
+    {
+        REVIEWED_EXECUTED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((p.machine, crate::reads::hypercore::now()));
+    }
+}
+
+/// The actions reviews executed since the last call, each given once.
+pub fn take_reviewed_executions() -> Vec<(String, u64)> {
+    std::mem::take(&mut *REVIEWED_EXECUTED.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// Resolves when a review sent its action (or at once when one did since the last wait).
 pub async fn reviewed_send_waited() {
     REVIEWED_SEND.notified().await;
@@ -6723,7 +6779,10 @@ pub async fn run_confirmed(
     let mut unsent_claim = None;
     let result = run_confirmed_inner(ctx, pending_id, resolution, &mut unsent_claim).await;
     match &result {
-        Ok(_) => reviewed_send_done(),
+        Ok(r) => {
+            note_reviewed_execution(ctx, pending_id, r);
+            reviewed_send_done();
+        }
         Err(e) => {
             if let Some(claimed) = unsent_claim {
                 give_back_unsent(ctx, pending_id, claimed, e);
@@ -7075,6 +7134,12 @@ async fn run_confirmed_inner(
     }
     // NeedsConfirmation is treated as Allow: the human just confirmed it.
 
+    // The Hyperliquid checks a direct send gets, against the balances as they are now. A refusal
+    // sends nothing, and the review goes back to waiting.
+    let transfer_plan =
+        crate::heap_future::on_heap(|| core_transfer::gather(ctx, &machine, cfg, &call, &sim))
+            .await?;
+
     ctx.audit.record(
         "review_resolution",
         &machine,
@@ -7174,6 +7239,10 @@ async fn run_confirmed_inner(
     // Orbit's and the order-slot check sees its id. Without it every approved order read as one
     // Orbit didn't send and stopped Orbit's key.
     if let Ok(r) = &mut result
+        // A withdraw or class transfer is not an order and carries no order block.
+        && transfer_plan
+            .as_ref()
+            .is_none_or(|p| core_transfer::keeps_order_block(&p.kind))
         && let Some(block) = core_order_block(sim.core_writer.as_ref(), cfg.safe, &r.status)
     {
         r.core_order = Some(block);
@@ -7218,6 +7287,22 @@ async fn run_confirmed_inner(
         n["requote"] = serde_json::json!(note);
         r.notes = Some(n);
     }
+    // Judged only now, with the send already on record: a run cut short here is recovered as sent.
+    let core_headline = match &mut result {
+        Ok(r) => {
+            confirm_on_core(
+                &exec_ctx,
+                &machine,
+                cfg,
+                &call,
+                target,
+                transfer_plan.as_ref(),
+                r,
+            )
+            .await
+        }
+        Err(_) => None,
+    };
     let done = chrono::Utc::now().timestamp();
     match &result {
         Ok(r) => {
@@ -7236,7 +7321,7 @@ async fn run_confirmed_inner(
             };
             let mut ev = serde_json::json!({
                 "tx_hash": r.tx_hash,
-                "execution_status": r.status,
+                "execution_status": core_headline.unwrap_or(&r.status),
                 "gas_used": r.gas_used,
                 "block": r.block,
             });
@@ -7248,13 +7333,18 @@ async fn run_confirmed_inner(
             if let Some(err) = &r.error {
                 ev["reason"] = serde_json::to_value(err).unwrap_or_default();
             }
+            // The review was sent (`executed`), and its result says whether Hyperliquid confirmed it.
+            let mut shown = r.clone();
+            if let Some(headline) = core_headline {
+                shown.status = headline.to_owned();
+            }
             {
                 // Lexical scope: the store guard must end before the await below (async Send analysis ignores explicit drop()).
                 let guard = ctx.indexer.lock().unwrap();
                 guard.set_pending_status(
                     pending_id,
                     status,
-                    Some(&serde_json::to_string(r).unwrap_or_default()),
+                    Some(&serde_json::to_string(&shown).unwrap_or_default()),
                 )?;
                 let _ = guard
                     .record_review_event(&machine, pending_id, kind, "result", "system", ev, done);
@@ -7276,6 +7366,11 @@ async fn run_confirmed_inner(
             let _ =
                 guard.record_review_event(&machine, pending_id, kind, status, "system", ev, done);
         }
+    }
+    // As on the direct path: the headline follows Core, and the ledger keeps the Core block.
+    if let (Ok(r), Some(headline)) = (&mut result, core_headline) {
+        r.status = headline.to_owned();
+        persist_core_transfer(&exec_ctx, r);
     }
     result
 }
@@ -14405,6 +14500,102 @@ mod protection_review_tests {
             resolve_after: (mode == "veto_window").then_some(now + 60),
             target: "mainnet".into(),
         }
+    }
+
+    fn sent(status: &str) -> ExecutionResult {
+        serde_json::from_value(serde_json::json!({
+            "idempotency_key": "pc_core", "duplicate": false, "status": status,
+            "tx_hash": null, "gas_used": null, "block": null, "decoded_events": [],
+            "core_order": {"execution": "enqueued"},
+        }))
+        .unwrap()
+    }
+
+    /// A Hyperliquid move that Hyperliquid hasn't confirmed never reads as done, and never as
+    /// failed; a send that didn't execute isn't judged at all.
+    #[tokio::test]
+    async fn a_move_hyperliquid_has_not_confirmed_is_sent_and_waiting() {
+        let (_dir, ctx, _built, _review) = fixture().await;
+        let cfg = ctx.cfg("demo").unwrap();
+        let call = CallSpec::Raw {
+            to: format!("{:#x}", cfg.safe),
+            data: "0x".into(),
+            value: None,
+        };
+        let plan = core_transfer::TransferPlan {
+            kind: core_transfer::TransferKind::WithdrawToEvm {
+                amount_8dp: 500_000_000,
+            },
+            amount_usdc: "5".into(),
+            before: core_transfer::CoreSpot {
+                usdc: "20".into(),
+                hype: "1".into(),
+                observed_at_ms: 1,
+            },
+            expected_usdc_after: "15".into(),
+            perp_before: None,
+            expected_perp_usdc_after: None,
+            notes: vec![],
+        };
+        // The practice target reads nothing, so this is a send nobody could confirm.
+        let mut r = sent("success");
+        let headline = confirm_on_core(
+            &ctx,
+            "demo",
+            cfg,
+            &call,
+            ExecTarget::Dev,
+            Some(&plan),
+            &mut r,
+        )
+        .await;
+        assert_eq!(headline, Some(core_transfer::SENT_WAITING_FOR_HYPERLIQUID));
+        assert_eq!(
+            r.core_transfer.as_ref().unwrap()["execution"],
+            "evm_confirmed_core_pending"
+        );
+        assert!(r.core_order.is_none(), "a withdraw is not an order");
+        for status in ["reverted", "pending", "unknown_broadcast", "dropped"] {
+            let mut r = sent(status);
+            let headline = confirm_on_core(
+                &ctx,
+                "demo",
+                cfg,
+                &call,
+                ExecTarget::Dev,
+                Some(&plan),
+                &mut r,
+            )
+            .await;
+            assert_eq!(headline, None, "{status}");
+            assert!(r.core_transfer.is_none(), "{status}");
+        }
+    }
+
+    /// Only a live action that executed is handed to the leftover-stop clean-up, and only once.
+    #[tokio::test]
+    async fn an_executed_review_is_handed_to_the_stop_clean_up_once() {
+        let (_dir, ctx, _built, _review) = fixture().await;
+        for (id, target) in [("pc_live", "mainnet"), ("pc_practice", "dev")] {
+            let mut p = pending(id, "explicit_approval");
+            p.machine = id.into();
+            p.target = target.into();
+            ctx.indexer.lock().unwrap().insert_pending(&p).unwrap();
+        }
+        for status in ["reverted", "pending", "unknown_broadcast", "dropped"] {
+            note_reviewed_execution(&ctx, "pc_live", &sent(status));
+        }
+        note_reviewed_execution(&ctx, "pc_practice", &sent("success"));
+        let mine = |all: Vec<(String, u64)>| {
+            all.into_iter()
+                .filter(|(m, _)| m.starts_with("pc_"))
+                .map(|(m, _)| m)
+                .collect::<Vec<_>>()
+        };
+        assert!(mine(take_reviewed_executions()).is_empty());
+        note_reviewed_execution(&ctx, "pc_live", &sent("success"));
+        assert_eq!(mine(take_reviewed_executions()), ["pc_live"]);
+        assert!(mine(take_reviewed_executions()).is_empty());
     }
 
     /// A run that fails after the claim and before the send gives the review back: it waits again,

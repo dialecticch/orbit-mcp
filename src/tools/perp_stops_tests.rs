@@ -1407,6 +1407,10 @@ async fn a_reviewed_send_wakes_the_stop_pass_at_once() {
         s(1),
         "never slower than the pace"
     );
+    // The same wake clears the stops a close left behind.
+    let src = include_str!("perp_stops.rs");
+    let arm = src.find("reviewed_send_waited() =>").unwrap();
+    assert!(src[arm..][..200].contains("spawn_protection_sweeps_after_reviews()"));
 }
 
 /// The pass that reads the review as sent also asks for the stop when the fill is there: the

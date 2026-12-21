@@ -3288,6 +3288,7 @@ impl super::Service {
                 tokio::select! {
                     () = tokio::time::sleep(sleep) => {}
                     () = crate::pipeline::reviewed_send_waited() => {
+                        svc.spawn_protection_sweeps_after_reviews();
                         follow_up = Some(0);
                     }
                 }

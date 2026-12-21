@@ -4731,6 +4731,19 @@ pub(crate) fn review_next(status: &str, result: Option<&str>, veto_window: bool)
         "unresolved" => Some(
             "Sent, outcome not confirmed yet. Orbit keeps checking. Don't prepare or send it again, and this review can't be approved again; get_confirmation shows the result when it settles. Tell the owner nothing is needed from them yet.".into(),
         ),
+        // Sent, and Hyperliquid hadn't shown the move when Orbit last looked.
+        "executed"
+            if result
+                .and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok())
+                .is_some_and(|r| {
+                    r["status"]
+                        == crate::broadcast_outcome::exec_status::SENT_WAITING_FOR_HYPERLIQUID
+                }) =>
+        {
+            Some(
+                "Sent, and it may have gone through: Hyperliquid hasn't confirmed it yet. Don't prepare or send it again; list_executions asks Hyperliquid again and shows when it arrives.".into(),
+            )
+        }
         "failed" => {
             let why = result
                 .map(str::trim)
@@ -4785,5 +4798,9 @@ mod review_next_tests {
         );
         assert!(review_next("pending", None, false).is_none());
         assert!(review_next("executed", None, false).is_none());
+        assert!(review_next("executed", Some(r#"{"status":"success"}"#), false).is_none());
+        let waiting = Some(r#"{"status":"sent_waiting_for_hyperliquid"}"#);
+        let waiting = review_next("executed", waiting, false).unwrap();
+        assert!(waiting.contains("may have gone through"), "{waiting}");
     }
 }
