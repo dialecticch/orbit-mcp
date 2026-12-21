@@ -129,7 +129,7 @@ it('a later visit to protection that stopped shows the restart card and never "F
  expect(text()).toContain('Protection is running but hasn’t reported yet.');
 });
 const byPress=[
- ['a stuck watchdog',{status:'watchdog_stuck'},'Protection needs a restart.'],
+ ['a stuck watchdog',{status:'watchdog_stuck'},'Protection isn’t checking your wallet.'],
  ['protection the person turned off',{status:'needs_watchdog',turned_off:true},'Protection is turned off.'],
 ] as const;
 const everyPlan=()=>[later('confirmed','base-safe',funded),later('confirmed','base-safe',{...funded,already_approved_by:'setup_approval'}),later('confirmed','base-safe',{already_approved_by:'spending_plan'}),
