@@ -22,7 +22,7 @@ import {wiredRenewal} from './RenewalStep';
 import {PackagesPage} from './PackagesPage';
 import {ActivityPage} from './ActivityPage';
 import {planScope,usePlanStatus,useRereadOnReturn} from './homeReads';
-import {planDueNeeds,planLine,protectionWord,withoutCoveredReadiness} from './homeModel';
+import {planDueNeeds,planLine,protectionWord,wholeList} from './homeModel';
 import {startPlanApproval} from './planApproval';
 import {AREA_LABELS,AREA_LEDES,areaDefaultItem,areaOfRoute,groupsForArea,networksHavePerps,sidebarRoute,type SidebarItem} from './sidebarModel';
 import type {NeedsYouAction} from './homeModel';
@@ -252,7 +252,8 @@ function ControlledConsole({route,navigate,safes,scopes,safesError=null,onboardi
  const settingUp=!!pageState.setupChain;
  // Same reading as Overview's protection line, for the wallet in view (or all of them).
  const protectionOff=!noSafes&&!!overview.statuses.value&&protectionWord((scope?[scope]:scopes).map(sc=>pageState.rows[scopes.findIndex(x=>x.safe===sc.safe)]??null))==='off';
- const bell=serverNeeds?bellNeeds(withoutCoveredReadiness(serverNeeds,shellNeeds.items),[...planNeeds,...shellNeeds.items],onNeed,()=>navigate({page:'home',...(scope?{scope}:{})})):undefined;
+ const listed=wholeList(serverNeeds,!!overview.summary.value?.overview,[...planNeeds,...shellNeeds.items],scopes);
+ const bell=listed.server?bellNeeds(listed.server,listed.page,onNeed,()=>navigate({page:'home',...(scope?{scope}:{})})):undefined;
  const scopeLabel=scope?shellSafes(safes,scopes).find(x=>x.scope.safe===scope.safe)?.label:undefined;
  return <OwnerShell route={route} navigate={navigate} waiting={pendingCount} needs={bell} settingUp={settingUp} protectionOff={protectionOff} changesChip={section!=='changes'?<ChangesChip count={changesTotal} onOpen={()=>navigate(CHANGES_ROUTE)}/>:null} plan={plan} defaultScope={planScope(scopes)} safes={shellSafes(safes,scopes)}><div data-console-root className="op-shell">
   <LossCheckHold pending={pending}/>

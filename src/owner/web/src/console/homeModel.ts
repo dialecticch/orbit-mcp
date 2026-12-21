@@ -1,6 +1,6 @@
 import {openSetupStep} from './setupDone';
 // What Home says, derived from reads the page already makes. Pure, so every sentence is tested without a server.
-import type {AgentRunState,BillingStatus,OnboardingStatus} from '../api';
+import type {AgentRunState,BillingStatus,NeedItem,OnboardingStatus} from '../api';
 import {chainName} from './ChainIcon';
 import {globalPortfolioModel,money,partialPortfolio,visibleHoldingGroups,type GlobalPortfolioSnapshot} from './portfolioModel';
 import {waitingRootUpdate} from './PendingRootUpdate';
@@ -92,6 +92,37 @@ export function planDueNeeds(status:BillingStatus|null,server:readonly {id:strin
  const [title,detail]=dueWords(name,plan.next_payment_due).split('. ');
  return [{id:'plan-due',title:title.replace(/\.$/,''),...(detail?{detail}:{}),action:{label:`Renew ${name}`,to:{kind:'renew',tier}}}];
 }
+/** The buttons of the items Orbit lists for a wallet's setup, by id, as `pageNeeds` gives them. */
+function actionById(id:string,scopes:SafeScope[]):NeedsYouItem['action'] {
+ if(id==='setup')return {label:'Continue setup',to:{kind:'setup'}};
+ const at=id.indexOf(':'),scope=at>0?scopes.find(s=>s.safe===id.slice(at+1)):undefined;
+ if(!scope)return undefined;
+ switch(id.slice(0,at)){
+  case 'setup':return {label:'Continue setup',to:{kind:'setup',scope}};
+  case 'root':return {label:'Review',to:{kind:'root-update',scope}};
+  case 'backup':return {label:'Save your backup',to:{kind:'open',to:'recovery',scope}};
+  case 'protection':return {label:'Open protection',to:{kind:'open',to:'protection',scope}};
+  default:return undefined;
+ }
+}
+/**
+ * One list for this page and the paired page: when Orbit sends the whole list (`overview` is there), the page adds nothing
+ * of its own and only puts its buttons on Orbit's items, by id. An Orbit that doesn't, or a list that couldn't be read
+ * (`server` null), keeps the page's own items beside whatever came.
+ */
+export function wholeList(server:NeedItem[]|null,whole:boolean,page:NeedsYouItem[],scopes:SafeScope[]):{server:NeedItem[]|null;page:NeedsYouItem[]} {
+ if(!server||!whole)return {server:server&&withoutCoveredReadiness(server,page),page};
+ return {server:server.map(item=>{
+  const action=page.find(p=>p.id===item.id)?.action??actionById(item.id,scopes);
+  return action?{...item,page_action:action}:item;
+ }),page:[]};
+}
+/** The setup items, which Overview's own setup card replaces. */
+export const isSetupItem=(i:{id:string}):boolean=>i.id==='setup'||i.id.startsWith('setup:');
+/** Orbit says it couldn't check everything that may need the owner. */
+export const needsUnread=(s:{needs_you?:unknown;overview?:{needs_read?:boolean;not_read?:unknown[]}|null}|null):boolean=>
+ !!s&&(s.needs_you===null||!!s.overview&&(s.overview.needs_read!==true||!Array.isArray(s.overview.not_read)||s.overview.not_read.length>0));
+
 export interface NeedsYouInput {
  scopes:SafeScope[];
  /** get_onboarding_status per scope, same order; null = not read. */

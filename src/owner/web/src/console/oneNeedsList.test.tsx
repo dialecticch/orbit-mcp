@@ -1,0 +1,64 @@
+// One Needs-you list for this page and the paired page: Orbit's, whole, with this page's buttons on it.
+import {renderToStaticMarkup} from 'react-dom/server';
+import {describe,expect,it,vi} from 'vitest';
+import type {NeedItem,ProtectionNetwork} from '../api';
+import {needsUnread,wholeList,type NeedsYouItem} from './homeModel';
+import {NeedsYouCard,bellNeeds} from './NeedsYouCard';
+import {NEEDS_MAYBE_MORE,NEEDS_UNREAD,leadSentence} from './HomePage';
+import {protectionLine} from './readState';
+import type {SafeScope} from './ownerNavigation';
+
+const HYPER={safe:'hyper-safe',chain:'hyperevm'} as SafeScope,scopes=[HYPER];
+const item=(id:string,title:string,open:string|null=null)=>({id,kind:'notice',title,since:0,open,open_safe:'hyper-safe'}) as unknown as NeedItem;
+const server=[item('protection:hyper-safe','Protection on HyperEVM needs network fees','protection'),item('backup:hyper-safe','Save your backup','recovery'),item('setup:hyper-safe','Finish setting up HyperEVM','wallets'),item('root:hyper-safe','Approve a permissions update on HyperEVM','changes'),item('n:1','A notice','billing')];
+const own:NeedsYouItem[]=[{id:'backup:hyper-safe',title:'Save your backup',action:{label:'Save your backup',to:{kind:'open',to:'recovery',scope:HYPER}}},{id:'plan-due',title:'Your Pro plan needs renewing',action:{label:'Renew Pro',to:{kind:'renew',tier:'pro'}}}];
+
+describe('one Needs-you list',()=>{
+ it('the whole list from Orbit is the list: nothing added, nothing twice, each with its button',()=>{
+  const l=wholeList(server,true,own,scopes);
+  expect(l.page).toEqual([]);
+  expect(l.server!.map(i=>i.id)).toEqual(server.map(i=>i.id));
+  const onPage=vi.fn(),html=renderToStaticMarkup(<NeedsYouCard server={l.server!.slice(0,3)} page={[]} onPage={onPage} onChanged={vi.fn()}/>);
+  for(const label of ['Open protection','Save your backup','Continue setup'])expect(html).toContain(`>${label}</button>`);
+  // The generic label for a wallets target never stands on a setup item.
+  expect(html).not.toContain('Confirm approval keys');
+  bellNeeds(l.server!,l.page,onPage,vi.fn()).forEach(n=>n.onOpen());
+  expect(onPage.mock.calls.map(c=>c[0])).toEqual([{kind:'open',to:'protection',scope:HYPER},{kind:'open',to:'recovery',scope:HYPER},{kind:'setup',scope:HYPER},{kind:'root-update',scope:HYPER},{kind:'open',to:'billing',safe:'hyper-safe'}]);
+ });
+ it('a due plan keeps Renew, from the page’s own reading',()=>{
+  expect(wholeList([item('plan-due','Your Pro plan needs renewing','billing')],true,own,scopes).server![0].page_action).toEqual({label:'Renew Pro',to:{kind:'renew',tier:'pro'}});
+ });
+ it('an Orbit that doesn’t send the whole list, or couldn’t read it: the page’s own items stay',()=>{
+  expect(wholeList([],false,own,scopes)).toEqual({server:[],page:own});
+  expect(wholeList(null,true,own,scopes)).toEqual({server:null,page:own});
+ });
+ it('never "Nothing needs you" when Orbit couldn’t check everything',()=>{
+  const ok={needs_read:true,not_read:[]};
+  expect(needsUnread({needs_you:[],overview:ok})).toBe(false);
+  expect(needsUnread({needs_you:[]})).toBe(false);
+  for(const s of [{needs_you:null},{needs_you:null,overview:ok},{needs_you:[],overview:{...ok,needs_read:false}},{needs_you:[],overview:{needs_read:true}},{needs_you:[],overview:{...ok,not_read:[{what:'setup'}]}}])expect(needsUnread(s)).toBe(true);
+  expect(leadSentence({agent:'running',needs:0,unread:true})[0]).toBe(NEEDS_UNREAD);
+  expect(leadSentence({agent:'running',needs:null,unread:true})[0]).toBe(NEEDS_UNREAD);
+  expect(leadSentence({agent:'running',needs:2,unread:true})).toEqual(['2 things need you.',NEEDS_MAYBE_MORE]);
+ });
+});
+
+describe('protection in one word',()=>{
+ const n=(state:string,over:object={})=>({safe:state,chain:'base',state,read:{status:'fresh',observed_at:1},...over}) as ProtectionNetwork;
+ const word=(...ns:ProtectionNetwork[])=>protectionLine(ns,'on',ns.length)?.state??null;
+ it('off anywhere is said, also beside a wallet that can’t be read',()=>{
+  expect(word(n('on'),n('off'))).toBe('off');
+  expect(word(n('unknown'),n('off'))).toBe('off');
+ });
+ it('a restart that only brings new settings is still protection; a stopped or stuck check isn’t',()=>{
+  expect(word(n('needs_restart',{reason:null}))).toBe('on');
+  expect(word(n('needs_restart',{reason:'It stopped.'}))).toBe('off');
+  expect(word(n('needs_restart',{reason:null,turned_off:true}))).toBe('off');
+ });
+ it('a last reading kept after a failed check: off stays off, on isn’t known',()=>{
+  const stale={read:{status:'stale',observed_at:1}};
+  expect(word(n('on',stale))).toBe('unread');
+  expect(word(n('off',stale))).toBe('off');
+ });
+ it('turning on: nothing to say yet',()=>expect(word(n('on'),n('catching_up'))).toBe(null));
+});
