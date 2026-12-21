@@ -93,8 +93,8 @@ pub const CHAT_ASK_FIRST_ANSWER: &str =
     "Answer the question below to accept Orbit's Terms and continue.";
 
 /// Said when the agent passed no reply in which the person accepts.
-pub const NEEDS_REPLY: &str = "The Terms weren't accepted: Orbit needs the person's own reply \
-     \"I accept\". Show them the Terms and wait for their answer. Nothing was changed.";
+pub const NEEDS_REPLY: &str = "The Terms aren't accepted yet. To accept them, reply \"I accept\". \
+     Nothing was changed.";
 /// Said when the version or hash isn't the text this Orbit shows.
 /// Said to the owner when their access code is kept and the Terms are still
 /// to be accepted (the instruction to the agent is in `next`).

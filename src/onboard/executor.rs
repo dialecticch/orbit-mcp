@@ -313,6 +313,21 @@ pub(crate) fn provider_route_gate(
     }
 }
 
+/// A read before Safe creation that got no usable answer: a wait, never a failed setup.
+pub const NETWORK_UNCHECKED: &str =
+    "Orbit couldn't check the network just now, so nothing was created. Try again in a moment.";
+
+fn unread(what: &str, e: impl std::fmt::Display) -> StepFailure {
+    StepFailure {
+        kind: super::runner::StopKind::Wait,
+        broadcast: None,
+        message: format!(
+            "{NETWORK_UNCHECKED} ({what}: {})",
+            crate::redact::scrub(&e.to_string())
+        ),
+    }
+}
+
 /// Deploy the quick-setup Safe, and record it only once the chain agrees.
 ///
 /// The send is deliberately not unwrapped into a receipt: a mined transaction
@@ -336,15 +351,16 @@ where
     let chain_id = provider
         .get_chain_id()
         .await
-        .map_err(|e| format!("could not read the chain id: {e}"))?;
+        .map_err(|e| unread("the chain id", e))?;
     crate::chain::module_factory::refuse_unmeasured_factory(chain_id)?;
     let module_factory = crate::chain::module_factory::measured_factory_for_chain(chain_id)
         .ok_or_else(|| format!("no measured module factory on chain {chain_id}"))?;
     let source = crate::chain::module_factory::module_source_for_chain(chain_id)
         .ok_or_else(|| format!("no measured module factory on chain {chain_id}"))?;
-    let block = reader.get_block_number().await.map_err(|e| {
-        format!("could not read the configured RPC's block before checking module deployment: {e}; no Safe was deployed")
-    })?;
+    let block = reader
+        .get_block_number()
+        .await
+        .map_err(|e| unread("the latest block", e))?;
     // A chain whose modules come from Orbit's provider is checked on the provider's
     // route at the same pinned block; a Safe is never created while it is closed.
     if let crate::chain::module_factory::ModuleSource::OrbitProvider { .. } = source {
@@ -367,11 +383,7 @@ where
                 .block(block.into())
                 .call()
                 .await
-                .map_err(|e| {
-                    format!(
-                        "could not verify permissionless module deployment before creating a Safe: {e}"
-                    )
-                })?
+                .map_err(|e| unread("whether modules can be created", e))?
         }
     };
     if !free {
@@ -395,7 +407,7 @@ where
         .proxyCreationCode()
         .call()
         .await
-        .map_err(|e| format!("could not read proxyCreationCode(): {e}"))?;
+        .map_err(|e| unread("the Safe factory's code", e))?;
     let operator = seed.operator;
     // The address shown for money is the one this pinned factory deploys to,
     // and the deploy refuses a factory whose creation code isn't that one.
