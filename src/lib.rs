@@ -211,6 +211,8 @@ pub mod update_policy;
 pub mod upgrade_011;
 pub mod vat_checkout;
 #[cfg(feature = "write")]
+pub mod watchdog_autostart;
+#[cfg(feature = "write")]
 pub mod watchdog_config;
 pub mod watchdog_hyperliquid;
 #[cfg(feature = "write")]
