@@ -2862,7 +2862,7 @@ impl Service {
         let health = self.gas_health(&machine, Some(&format!("{root:?}"))).await;
         if health["guardian"]["sufficient"] == true {
             return self
-                .prepare_watchdog_or_not_answering(super::PrepareWatchdogArgs {
+                .start_watchdog_along(super::PrepareWatchdogArgs {
                     machine: Some(machine),
                     expected_safe: Some(cfg.safe),
                     expected_chain_id: crate::chain::chain_id_for(&cfg.chain),
@@ -5456,6 +5456,8 @@ impl Service {
                         value["protection_ready"] = healthy.into();
                         value["next"] = if healthy {
                             "get_onboarding_status for the verified completion summary and available actions".into()
+                        } else if value["protection"]["turned_off"] == true {
+                            value["protection"]["next"].clone()
                         } else {
                             "Protection is starting. Read get_onboarding_status in a minute; if protection.next_action names prepare_watchdog, call it with the identity shown.".into()
                         };
