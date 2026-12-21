@@ -3375,8 +3375,8 @@ impl Service {
     }
 
     /// The reviewed change Orbit may still send for this Safe: the current one,
-    /// never one that is already active or was replaced by a later plan. `None`
-    /// when there is no such change (nothing to send).
+    /// never one that is already active, was replaced by a later plan or was
+    /// withdrawn. `None` when there is no such change (nothing to send).
     pub(crate) fn open_reviewed_digest(&self, machine: &str) -> Option<B256> {
         let digest = self.current_reviewed_digest(machine).ok()?;
         let state = self.settings().state_dir();
@@ -3384,7 +3384,8 @@ impl Service {
             serde_json::from_slice(&std::fs::read(binding_path(&state, machine)).ok()?).ok()?;
         (!b.finalized
             && crate::onboard::batch_show::digest(&b.preimage).ok()? == digest
-            && read_superseded(&state, machine, digest).is_none())
+            && read_superseded(&state, machine, digest).is_none()
+            && !withdraw::is_withdrawn(&state, machine, digest))
         .then_some(digest)
     }
 

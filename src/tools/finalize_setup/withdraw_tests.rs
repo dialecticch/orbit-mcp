@@ -1,4 +1,5 @@
 //! Withdrawing a waiting permission update.
+use super::super::discard::write_test_setup_review;
 use super::*;
 use crate::tools::proposal_journal::{ReviewedAttempt, Status, persist_reviewed_attempt};
 

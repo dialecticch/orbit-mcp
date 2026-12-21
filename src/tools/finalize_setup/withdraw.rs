@@ -13,7 +13,7 @@ use super::*;
 use crate::tools::proposal_journal::Remote;
 
 /// The owner's sentence after a withdrawal.
-pub(crate) const UPDATE_WITHDRAWN: &str = "The permission update was withdrawn. Nothing was sent and nothing changed in your wallet. If you already have its file, don't approve it.";
+pub(crate) const UPDATE_WITHDRAWN: &str = "The permission update was withdrawn. Nothing was sent and nothing changed in your wallet. If you already have its file, don't approve it. If it's already in your Safe app, reject it there.";
 /// The agent's instruction for a withdrawn update.
 pub(crate) const UPDATE_WITHDRAWN_NEXT: &str = "The permission update prepared earlier was withdrawn, so nothing waits for the owner. If they want a change, compose_root again and hand them the new batch; never the withdrawn one.";
 
@@ -128,6 +128,14 @@ impl Service {
             return Err(refuse("permission_update_withdrawn", UPDATE_WITHDRAWN_NEXT));
         }
         Ok(())
+    }
+
+    /// Whether the unfinished permission update prepared for this Safe was withdrawn.
+    pub(crate) fn waiting_update_withdrawn(&self, machine: &str) -> bool {
+        let state = self.settings().state_dir();
+        self.machine_cfg(machine)
+            .and_then(|cfg| waiting_update(&state, machine, &cfg))
+            .is_ok_and(|w| w.is_some_and(|(_, digest)| is_withdrawn(&state, machine, digest)))
     }
 
     /// Read the chain, then withdraw the waiting permission update. `Ok(None)`, with no chain
