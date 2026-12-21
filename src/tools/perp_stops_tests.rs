@@ -492,6 +492,12 @@ fn an_order_that_differs_from_the_one_with_a_stop_is_held_back() {
     };
     let prepared = order(json!("4500"), "250", false);
     let differs = |c: &Value| differs_from_prepared(state, safe(), c);
+    // The size as a number, not text.
+    let sized = |sz: u64| {
+        let mut c = prepared.clone();
+        c["params"]["sz"] = json!(sz);
+        c
+    };
     let hash = |c: &Value| crate::tools::perp_stops::call_hash(c);
     // A prepared call is already in the one spelling: its hash is that of its own bytes.
     assert_eq!(
@@ -508,6 +514,7 @@ fn an_order_that_differs_from_the_one_with_a_stop_is_held_back() {
         prepared.clone(),
         order(json!("4500.0"), "0250", false),
         order(json!(4500), "250", false),
+        sized(250),
     ] {
         assert!(!differs(&same), "{same}");
         assert_eq!(hash(&same), hash(&prepared), "{same}");
@@ -516,6 +523,7 @@ fn an_order_that_differs_from_the_one_with_a_stop_is_held_back() {
         order(json!("4501"), "250", false),
         order(json!("4500"), "251", false),
         order(json!("4500.1"), "250", false),
+        sized(251),
     ] {
         assert!(differs(&other), "{other}");
         assert!(confirm(state, safe(), &other, "k0", NOW).unwrap().is_none());
