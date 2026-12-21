@@ -17,7 +17,8 @@ export const HOLDING_KINDS:readonly {id:HoldingKind;label:string;color:string;ca
 const NETWORK_SLOTS=['var(--g1)','var(--g2)','var(--g3)'];
 
 /** One line under a holding: a loan's collateral or debt, or an open perp position. */
-export interface HoldingLine {id:string;label:string;amount:string|null;value:bigint|null;/** A position's profit or loss, not a value. */pnl?:boolean}
+export interface HoldingLine {id:string;label:string;amount:string|null;value:bigint|null;/** A position's profit or loss, not a value. */pnl?:boolean;
+ /** An open perp position's facts and its open orders (Orbit's words). */perp?:PortfolioRow['perp'];orders?:string[]}
 export interface HoldingRow {
  id:string;kind:HoldingKind;
  /** The symbol for a token; the holding's own label otherwise. */
@@ -29,6 +30,8 @@ export interface HoldingRow {
  /** The protocol of its first row, as Orbit names it. */
  protocol?:string|null;
  lines:HoldingLine[];
+ /** Open orders on the account with no open position of their own (Orbit's words). */
+ orders?:string[];
 }
 export interface ChartPart {key:string;label:string;color:string;value:bigint}
 export interface PortfolioSummary {
@@ -131,7 +134,8 @@ function holdingRow(g:HoldingGroup,kind:HoldingKind,sources:Map<string,string>):
  if(kind==='trading'&&g.core){
   const open=g.rows.filter(r=>r.kind==='exposure');
   return {id:g.id,kind,name:'Hyperliquid account',network:'Hyperliquid',amount:null,value:g.value,estimate,protocol,
-   lines:open.map(r=>({id:r.id,label:r.name,amount:r.quantity,value:r.value,pnl:true}))};
+   lines:open.map(r=>({id:r.id,label:r.name,amount:r.quantity,value:r.value,pnl:true,...(r.perp?{perp:r.perp}:{}),...(r.orders?.length?{orders:r.orders}:{})})),
+   ...(()=>{const rest=g.rows.flatMap(r=>r.kind!=='exposure'?r.orders??[]:[]);return rest.length?{orders:rest}:{};})()};
  }
  if(g.linked){
   return {id:g.id,kind,name:plainName(g.name,network),network,amount:null,value:g.value,estimate,protocol,

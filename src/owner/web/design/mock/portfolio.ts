@@ -86,3 +86,34 @@ export function healthyBooks(safes: FakeSafe[]): SafeBook[] {
       positions: [] },
   ];
 }
+
+/** A Hyperliquid account as Orbit sends it in `core_accounts`: a short ETH and a long BTC perp, and open orders in Orbit's
+ *  own words (a stop-loss and a take-profit on the short, a limit order with an attached stop on the long, an order on a
+ *  coin with no position, and one Orbit can't read). Design mock only. */
+export function hlPerpsCore(safeName: string, safeAddress: string) {
+  const at = Date.now(), fresh = { observed_at_ms: at - 40_000, source_time_ms: at - 41_000, freshness: "fresh" };
+  const perp = (coin: string) => ({ kind: "perp", dex: null, name: coin });
+  const order = (words: string, coin: string | null, side = "buy", children: unknown[] = []) => ({ words, ...(coin
+    ? { order: { coin, market: perp(coin), oid: 1, side, size: "0", limit_price: "0", reduce_only: true, is_trigger: true, trigger_price: null, whole_position: true, children } }
+    : { issue: "unreadable" }) });
+  const quote = { quote_token: 0, quote_token_id: "0x06", quote_contract: "0x" + "7".repeat(40), module: "0x" + "8".repeat(40), usd_per_quote_unit: "1.00", block: 1, block_hash: "0x" + "0".repeat(64), observed_at_ms: at, source: "configured_module_oracle_reference_usd" };
+  const account = {
+    account: { address: safeAddress, kind: "master" }, mode: "default", mode_issues: [], combined_nav_usd: null, aggregation_status: "separate_surfaces_unreconciled", quote_usd: quote,
+    spot: { rows: [], complete: true, issues: [], provenance: fresh },
+    native_perps: {
+      positions: { rows: [
+        { coin: "ETH", signed_size: "-1.5", notional_usd: "5130.00", entry_price_usd: "3456.10", unrealized_pnl_usd: "54.15", leverage: { type: "cross", value: 3 }, margin_used_usd: "1710.00", liquidation_price_usd: "4398.20", mark_price_usd: "3420.00" },
+        { coin: "BTC", signed_size: "0.04", notional_usd: "3890.00", entry_price_usd: "98110", unrealized_pnl_usd: "-34.40", leverage: { type: "isolated", value: 5 }, margin_used_usd: "778.00", liquidation_price_usd: "79600", mark_price_usd: "97250" },
+      ], complete: true, issues: [], provenance: fresh },
+      reported_equity_usd: "4200.00", withdrawable_usd: "1712.00", margin_used_usd: "2488.00",
+    },
+    open_orders: { rows: [
+      order("Buy the position in ETH, only reduces, triggers when the price rises to 3650 USDC", "ETH"),
+      order("Buy the position in ETH, only reduces, triggers when the price falls to 3150 USDC", "ETH"),
+      order("Buy 0.02 BTC at 95000 USDC", "BTC", "buy", [order("Sell the position in BTC, only reduces, triggers when the price falls to 92000 USDC", "BTC", "sell")]),
+      order("Sell 12 SOL at 260 USDC", "SOL", "sell"),
+      order("Orbit can't read this order", null),
+    ], complete: true, issues: [], provenance: fresh },
+  };
+  return { safe: safeName, safe_address: safeAddress, chain_id: 999, source: "info_api", issues: [], accounts: [account] };
+}

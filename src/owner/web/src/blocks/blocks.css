@@ -99,3 +99,5 @@
 
 @media (forced-colors:active){.b-sun path,.b-sun i,.b-wbar i,.b-key i,.b-knob,.b-dot{forced-color-adjust:none}.b-sun button[aria-pressed="true"]{background:Highlight;color:HighlightText}.b-tok,.b-tip{border:1px solid ButtonText}.b-wbar{border:1px solid ButtonText}}
 @media (prefers-reduced-motion:reduce){.b-sun path,.b-sun button,.b-fold svg{transition:none}}
+/* A holding's extra lines (a perp position, its margin, its orders) each on their own line. */
+.b-holdings td small{white-space:pre-line}

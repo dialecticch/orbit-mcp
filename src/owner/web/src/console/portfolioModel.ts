@@ -27,6 +27,10 @@ export interface PortfolioSnapshot {
   read?: {status:'fresh'|'stale'|'unread';observed_at:number|null;reason?:string|null} | null;
 }
 export interface PortfolioRow {
+  /** An open perp position's own facts (Hyperliquid): leverage as the settings page writes it, margin, liquidation price. */
+  perp?: {leverage: string | null; margin: bigint | null; liquidation: bigint | null};
+  /** Open orders shown under this row, each in Orbit's own words. */
+  orders?: string[];
   indicative?: boolean;displayEligible?:boolean;pricingIssue?:PricingIssue|null;
   /** 'exposure' rows are shown by notional and never valued into NAV. */
   kind?: 'value' | 'exposure';

@@ -4,8 +4,8 @@
 // splits by kind of place and by network only, and leaves out "Put to work" and "Idle cash".
 import type {Holding,HoldingPlace,RingPart,TokenRef} from '../blocks';
 import {markColor} from '../blocks';
-import {globalPortfolioModel,type GlobalPortfolioSnapshot} from './portfolioModel';
-import {dollars,signedMoney,wholeMoney,type HoldingRow,type PortfolioSummary} from './overviewModel';
+import {globalPortfolioModel,money,type GlobalPortfolioSnapshot} from './portfolioModel';
+import {dollars,signedMoney,wholeMoney,type HoldingLine,type HoldingRow,type PortfolioSummary} from './overviewModel';
 
 /** Where a place sits, with its colour. */
 export type PlaceKind='wallet'|'earning'|'trading'|'way';
@@ -43,12 +43,23 @@ function tokenOf(row:HoldingRow,symbol:string):TokenRef|undefined {
 }
 const chainOf=(network:string)=>NETWORK_CHAIN[network]??network.toLowerCase();
 
-function placeOf(row:HoldingRow):{symbol:string;place:PlaceLine;token?:TokenRef;extra?:string[];side?:'Long'|'Short';own?:boolean} {
+/** An open perp position's lines (Hyperliquid): "Short 1.5 ETH · Cross 3× · Loss -$55.00", then "Margin $500.00 ·
+ *  Liquidation $3,450.00" when Orbit sent them, then each open order on that coin in Orbit's own words. */
+function positionLines(l:HoldingLine):string[] {
+ const side=l.label.split(' · ')[1]??'',coin=l.label.replace(/-PERP\b.*/,'');
+ const size=l.amount?l.amount.replace(/^[-\u2212]/,''):null;
+ const head=[side&&size?`${side} ${size}`:`${coin}${side?` · ${side}`:''}`,l.perp?.leverage??null,
+  l.value!==null?`${l.value<0n?'Loss':'Profit'} ${signedMoney(l.value)}`:null].filter(Boolean).join(' · ');
+ const facts=[l.perp?.margin!=null?`Margin ${money(l.perp.margin,'USD')}`:null,l.perp?.liquidation!=null&&l.perp.liquidation>0n?`Liquidation ${money(l.perp.liquidation,'USD')}`:null].filter(Boolean).join(' · ');
+ return [head,...(facts?[facts]:[]),...(l.orders??[])];
+}
+
+function placeOf(row:HoldingRow):{symbol:string;place:PlaceLine;token?:TokenRef;extra?:string[];side?:'Long'|'Short';own?:boolean;lined?:boolean} {
  const value=row.value===null?0:dollars(row.value);
  const base={key:row.id,network:row.network,chain:chainOf(row.network),value};
  if(row.kind==='trading')return {symbol:row.name,own:true,token:{symbol:'HYPE',chain:'hyperliquid'},
   place:{...base,kind:'trading',protocol:'Hyperliquid',position:PLACE_KINDS[2].label},
-  extra:row.lines.map(l=>`${l.label.replace(/-PERP\b/,'')}${l.value!==null?` · ${l.value<0n?'Loss':'Profit'} ${signedMoney(l.value)}`:''}`)};
+  extra:[...row.lines.flatMap(positionLines),...(row.orders??[])],lined:true};
  if(row.lines.length)return {symbol:row.name,own:true,place:{...base,kind:'earning',protocol:protocolName(row.protocol),position:PLACE_KINDS[1].label},
   extra:[row.lines.map(l=>`${l.label.split(' · ')[0]} ${l.value===null?'':wholeMoney(l.value)}`).join(' · ')]};
  if(row.kind==='earning'){const symbol=unitOf(row.amount)??row.name;return {symbol,place:{...base,kind:'earning',protocol:protocolName(row.protocol),position:row.name,quantity:numberOf(row.amount)}};}
@@ -60,12 +71,12 @@ const total=(xs:{value:number}[])=>xs.reduce((a,x)=>a+x.value,0);
 const fmt=(n:number)=>n.toLocaleString('en-US',{maximumFractionDigits:6});
 
 export function holdingsView(summary:PortfolioSummary,doc?:GlobalPortfolioSnapshot|null):HoldingsView {
- const by=new Map<string,{symbol:string;token?:TokenRef;places:PlaceLine[];extra:string[];approx:boolean;own:boolean;last:boolean;unpriced:boolean}>();
+ const by=new Map<string,{symbol:string;token?:TokenRef;places:PlaceLine[];extra:string[];approx:boolean;own:boolean;last:boolean;unpriced:boolean;lined?:boolean}>();
  for(const g of summary.groups)for(const row of g.rows){
   if(row.id.endsWith(':small')){by.set(row.id,{symbol:'Small balances',places:[{key:row.id,kind:'wallet',network:'',position:row.amount??'',value:row.value===null?0:dollars(row.value)}],extra:[],approx:false,own:true,last:true,unpriced:false});continue;}
   const p=placeOf(row),k=p.own?row.id:`${p.symbol}`;
   const o=by.get(k)??{symbol:p.symbol,places:[],extra:[],approx:false,own:!!p.own,last:false,unpriced:false};
-  o.token??=p.token;o.places.push(p.place);o.extra.push(...(p.extra??[]));o.approx||=row.estimate;o.unpriced||=row.value===null;
+  o.token??=p.token;o.places.push(p.place);o.extra.push(...(p.extra??[]));o.lined||=!!p.lined;o.approx||=row.estimate;o.unpriced||=row.value===null;
   by.set(k,o);
  }
  // Money on its way between networks is counted in the total; it joins its token's line when Orbit names the token.
@@ -87,7 +98,7 @@ export function holdingsView(summary:PortfolioSummary,doc?:GlobalPortfolioSnapsh
    protocol:protos.join(', ')||undefined,
    position:many?`In ${spots.length} place${spots.length===1?'':'s'}${way>0?` · ${wholeMoney(BigInt(Math.round(way*100))*10n**16n)} on its way`:''}`:biggest?.position??'',
    network:nets.join(', '),value:o.unpriced&&!value?null:value,approx:o.approx,
-   ...(o.extra.length?{extra:o.extra.join(' · ')}:{}),
+   ...(o.extra.length?{extra:o.extra.join(o.lined?'\n':' · ')}:{}),
    places:o.places};
  });
  const kindParts=PLACE_KINDS.map(k=>({key:k.key,label:k.label,color:k.color,value:total(lines.flatMap(l=>l.places).filter(p=>p.kind===k.key))})).filter(p=>p.value>0);

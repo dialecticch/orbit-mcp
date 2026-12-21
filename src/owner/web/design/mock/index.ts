@@ -8,7 +8,7 @@
 //   3. otherwise a plain "not simulated" refusal, listed in the dev panel.
 import replay from "./replay.json";
 import { SAFES, CHAIN_IDS, CHAIN_LABEL, REPLAY_SAFE, REPLAY_MODULE, OPERATOR, GUARDIAN, fakeHash, listSafes, type FakeSafe } from "./ids";
-import { globalPortfolio, safeSnapshot } from "./portfolio";
+import { globalPortfolio, hlPerpsCore, safeSnapshot } from "./portfolio";
 import { buildScenarios, LIMITS, proposal, type World } from "./scenarios";
 import * as v015 from "./contracts";
 import * as setup from "./setup";
@@ -116,6 +116,7 @@ function withPackageIds<T extends { positions?: any[] }>(snap: T): T {
 function portfolio(w: World) {
   if (!w.books.length) return { core_accounts: [], safes: [], global: { nav: { amount: "0.00" }, summary: [], warnings: [] } };
   const g = globalPortfolio(w.books, { failSafe: w.failSafe });
+  if (w.hlPerps) { const h = w.safes.find((x) => x.chain === "hyperevm"); if (h) (g as { core_accounts: unknown[] }).core_accounts = [hlPerpsCore(h.name, h.safe)]; }
   // Sample: a stale Safe keeps its last good value, with when it was read.
   const read = (s: any) => s.safe === w.staleSafe ? { ...s, as_of: new Date((now() - 2 * 3600) * 1000).toISOString(), read: { status: "stale", observed_at: now() - 2 * 3600, reason: "rpc_timeout" } } : s;
   // Sample, plus a `role` Orbit doesn't send yet: the small wallets that pay network fees.

@@ -12,7 +12,10 @@ export interface CorePerpPosition {coin:string;signed_size:string;notional_usd:s
 export interface CorePerpAccount {positions:Surface<CorePerpPosition>;reported_equity_usd:string|null;withdrawable_usd?:string|null;margin_used_usd?:string|null;counts_toward_nav?:boolean;overlap_reason?:string|null;equity_check?:{status:string;precompile_usd?:string|null;block?:number|null}|null;gross_notional_usd?:string|null;account_leverage?:string|null;funding_paid_usd?:string|null;positions_source?:string;positions_observed_at_ms?:number|null;rate_limited_until_ms?:number|null}
 /** One HIP-3 venue the installed packages declare: Hyperliquid's own name for it (empty when its venue list could not be read), its dex index, and the same fields as `native_perps`. Each venue keeps its own margin. */
 export interface CoreVenueAccount extends CorePerpAccount {venue:string;dex:number}
-export interface CoreAccount {account:{address:string;kind:string};mode:string;mode_issues:string[];spot:Surface<CoreSpotRow>;native_perps:CorePerpAccount;/** Absent when no venue is declared. */venues?:CoreVenueAccount[];spot_subtotal_usd?:string|null;quote_usd?:QuoteUsd|null;combined_nav_usd:string|null;aggregation_status:string}
+/** One open Hyperliquid order as Orbit sends it: `words` is Orbit's own sentence for it (shown as it is, never rewritten
+ *  here); `order` its facts when the row could be read, with any attached take-profit or stop-loss in `children`. */
+export interface CoreOpenOrder {words:string;order?:{coin:string;market?:{kind:string;dex?:string|null;name?:string}|null;side?:string;size?:string;children?:CoreOpenOrder[]}|null;issue?:string|null}
+export interface CoreAccount {account:{address:string;kind:string};mode:string;mode_issues:string[];spot:Surface<CoreSpotRow>;native_perps:CorePerpAccount;/** Open orders on this account (absent from older Orbits). */open_orders?:Surface<CoreOpenOrder>;/** Absent when no venue is declared. */venues?:CoreVenueAccount[];spot_subtotal_usd?:string|null;quote_usd?:QuoteUsd|null;combined_nav_usd:string|null;aggregation_status:string}
 export interface ForwarderEscrow {forwarder:string;attributed_units:string;harvest_count:number;forwarder_core_hype_units:string|null;forwarder_balance_source?:string|null;observed_at_ms:number|null;status:string;note:string}
 export interface ManagedCore {
  safe:string;safe_address:string;chain_id:number;source:string;issues:string[];
@@ -25,6 +28,13 @@ export interface ManagedCore {
 export interface CoreAccountModel {id:string;label:string;rows:PortfolioRow[];counted:bigint;countedAssets:bigint;countedDebt:bigint;spot:bigint;/** Counted perp equity (the Perps sleeve); never notional. */perps:bigint;/** Kept at zero for Core: equity is the Perps sleeve, not DeFi. */defi:bigint;holdings:Allocation[];warnings:string[];reason:string|null;observedAge:string|null;stale:boolean;/** Some surface was served from the last complete read. */cached:boolean;/** When it was read, for the headline caption ("3m ago"). */cachedAge:string|null;/** Same rule as the chat total (counted_core_usd): a stale surface, an unpriced counted row, or missing equity with perps open. */partial:boolean}
 
 /** One plain sentence per backend issue code; identifiers never reach the page. */
+/** An order's lines: Orbit's own words, then each attached order's words. */
+const orderLines=(o:CoreOpenOrder):string[]=>[o.words,...(o.order?.children??[]).flatMap(orderLines)];
+/** A native perp order's coin (a HIP-3 venue's orders and spot orders have none here). */
+const nativePerpCoin=(o:CoreOpenOrder)=>o.order&&o.order.market?.kind==='perp'&&!o.order.market.dex?o.order.coin:null;
+/** "Cross 3×" / "Isolated 10×", the way the Hyperliquid settings page writes it. */
+export const leverageWords=(l:CorePerpPosition['leverage'])=>l&&Number.isFinite(l.value)&&l.value>0?`${l.type?l.type[0].toUpperCase()+l.type.slice(1):''} ${l.value}×`.trim():null;
+
 export function issueSentence(code:string):string {
  switch(code){
   case 'source_unavailable':return 'Hyperliquid could not be reached.';
@@ -111,6 +121,8 @@ export function coreAccountModels(scope:ManagedCore,now=Date.now()):CoreAccountM
   // not this case: it was read, and it was flat.
   const perpsUnread=!hasPerps&&perps.positions.source!=='cached'
    &&(perps.positions.source==='unavailable'||perps.positions.complete===false);
+  const orders=account.open_orders?.rows??[],placed=new Set<CoreOpenOrder>();
+  const mine=(coin:string)=>{const own=orders.filter(o=>nativePerpCoin(o)===coin);own.forEach(o=>placed.add(o));return own.flatMap(orderLines);};
   if(hasPerps||perpsUnread){
    const bits=[CORE_VENUE,perps.withdrawable_usd!=null?`Withdrawable ${money(usdValue(perps.withdrawable_usd),'USD')}`:null,perps.margin_used_usd!=null?`Margin used ${money(usdValue(perps.margin_used_usd),'USD')}`:null].filter(Boolean);
    const detail=perpsUnread?`${CORE_VENUE} · Perp account could not be read`
@@ -126,8 +138,11 @@ export function coreAccountModels(scope:ManagedCore,now=Date.now()):CoreAccountM
     const notional=usdValue(position.notional_usd),pnl=usdValue(position.unrealized_pnl_usd);
     const side=size<0n?'Short':'Long';
     const detail=`${position.entry_price_usd?`Entry ${money(usdValue(position.entry_price_usd),'USD')} · `:''}Notional ${notional===null?'unavailable':money(notional,'USD')} · ${CORE_VENUE} · Included in perp equity${perpsStale?` · Stale · Last observed ${perpsAge??'time unknown'}`:''}`;
-    rows.push({id:`${prefix}:position:${position.coin}`,name:`${position.coin}-PERP · ${side}`,detail,quantity:signedQuantity(position.signed_size,position.coin),value:pnl,category:'perps',debt:false,holdingId:group,holdingLabel:label,chain:'hyperevm',currency:'USD',venue:'core',kind:'exposure',counted:false,countedNote:'Included in perp equity',exposureUsd:notional===null?null:(notional<0n?-notional:notional),indicative:perpsStale&&pnl!==null,displayEligible:true});
+    rows.push({id:`${prefix}:position:${position.coin}`,name:`${position.coin}-PERP · ${side}`,detail,quantity:signedQuantity(position.signed_size,position.coin),value:pnl,category:'perps',debt:false,holdingId:group,holdingLabel:label,chain:'hyperevm',currency:'USD',venue:'core',kind:'exposure',perp:{leverage:leverageWords(position.leverage),margin:usdValue(position.margin_used_usd),liquidation:usdValue(position.liquidation_price_usd)},orders:mine(position.coin),counted:false,countedNote:'Included in perp equity',exposureUsd:notional===null?null:(notional<0n?-notional:notional),indicative:perpsStale&&pnl!==null,displayEligible:true});
    }
+   // Orders with no open position of their own (another coin, a spot order, one Orbit can't read): under the account.
+   const rest=orders.filter(o=>!placed.has(o)),eq=rows.find(r=>r.id===`${prefix}:equity`);
+   if(eq&&rest.length)eq.orders=rest.flatMap(orderLines);
   }
   // Each declared HIP-3 venue: its own account row and positions, counted exactly as the server counts it
   // (`counts_toward_nav`), and the same plain sentence whenever it makes the total partial.

@@ -31,6 +31,8 @@ export interface World {
   delayMs?: number;
   /** Data reads answer 503 (error state); the shell's own boot reads still answer. */
   failReads?: boolean;
+  /** A Hyperliquid account with a long and a short perp and open orders (stop-loss, take-profit, limit, one on a coin with no position). */
+  hlPerps?: boolean;
   /** An Orbit without the 0.1.5 reads (B7, B8, B11): they answer 404 and the page uses its fallbacks. */
   noV015?: boolean;
   /** Networks whose live actions Orbit paused (connection disagreed); "Check again" lifts on the second try. */
@@ -224,6 +226,7 @@ export function buildScenarios(): World[] {
     { ...pick, id: "rc5-gas-stopped", label: "rc.5 · Gas top-up stops (pick HyperEVM, Send)", rc5: "gas-stopped" },
     { ...pick, id: "rc5-gas-changed", label: "rc.5 · Gas amount changed (pick HyperEVM, Send)", rc5: "gas-changed" },
     { ...firstStep, id: "rc5-code", label: "rc.5 · Access code first (try ORB-1234-5678)", rc5: "code" },
+    { ...healthy, id: "hl-perps", label: "Hyperliquid perps with open orders", hlPerps: true },
     { ...healthy, id: "rc4-basic-code", label: "rc.4 · Basic from an access code", plan: "free" as Plan, grantedBasic: true },
     { ...healthy, id: "rc4-basic-code-lapsed-pro", label: "rc.4 · Pro ended, Basic from an access code", plan: "free" as Plan, grantedBasic: true, lapsedPro: true },
   ];

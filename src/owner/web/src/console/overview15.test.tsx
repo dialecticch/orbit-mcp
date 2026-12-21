@@ -297,7 +297,35 @@ describe('Portfolio',()=>{
   const trading=sum.groups.find(g=>g.kind==='trading')!;
   expect(trading.rows[0].name).toBe('Hyperliquid account');expect(trading.rows[0].network).toBe('Hyperliquid');
   const html=renderToStaticMarkup(<PortfolioSummaryView summary={sum} sub="x"/>);
-  expect(html).toContain('Hyperliquid account');expect(html).toContain('ETH · Short · Loss -$55.00');
+  expect(html).toContain('Hyperliquid account');expect(html).toContain('Short 1.5 ETH · Loss -$55.00');
+ });
+
+ it('each perp position shows its leverage, margin and liquidation, with its open orders under it in Orbit\'s words',()=>{
+  const now=Date.now(),fresh={observed_at_ms:now-60_000,source_time_ms:null,freshness:'fresh'};
+  const quote={quote_token:0,quote_token_id:'0x06',quote_contract:'0x'+'7'.repeat(40),module:'0x'+'8'.repeat(40),usd_per_quote_unit:'1.00',block:1,block_hash:'0x'+'0'.repeat(64),observed_at_ms:1,source:'configured_module_oracle_reference_usd'};
+  const perp=(coin:string)=>({kind:'perp',dex:null,name:coin});
+  const order=(words:string,coin:string|null,side='buy',children:unknown[]=[])=>({words,...(coin?{order:{coin,market:perp(coin),oid:1,side,size:'0',limit_price:'0',reduce_only:true,is_trigger:true,trigger_price:null,whole_position:true,children}}:{issue:'unreadable'})});
+  const SL='Buy the position in ETH, only reduces, triggers when the price rises to 3300 USDC';
+  const TP='Buy the position in ETH, only reduces, triggers when the price falls to 2700 USDC';
+  const LIMIT='Buy 0.05 BTC at 90000 USDC',CHILD='Sell the position in BTC, only reduces, triggers when the price falls to 85000 USDC';
+  const LONELY='Sell 3 SOL at 260 USDC',UNREAD="Orbit can't read this order";
+  const account={account:{address:'0x'+'2'.repeat(40),kind:'master'},mode:'default',mode_issues:[],combined_nav_usd:null,aggregation_status:'separate_surfaces_unreconciled',quote_usd:quote,
+   spot:{rows:[],complete:true,issues:[],provenance:fresh},
+   native_perps:{positions:{rows:[
+    {coin:'ETH',signed_size:'-1.5',notional_usd:'4500.0',entry_price_usd:'3000',unrealized_pnl_usd:'-55.00',leverage:{type:'cross',value:3},margin_used_usd:'1500.00',liquidation_price_usd:'3950.5',mark_price_usd:'3036.6'},
+    {coin:'BTC',signed_size:'0.1',notional_usd:'9500.0',entry_price_usd:'92000',unrealized_pnl_usd:'120.00',leverage:{type:'isolated',value:5},margin_used_usd:'1900.00',liquidation_price_usd:null},
+   ],complete:true,issues:[],provenance:{...fresh,source_time_ms:1}},reported_equity_usd:'5000.0',withdrawable_usd:'1600.0',margin_used_usd:'3400.0'},
+   open_orders:{rows:[order(SL,'ETH'),order(TP,'ETH'),order(LIMIT,'BTC','buy',[order(CHILD,'BTC','sell')]),order(LONELY,'SOL','sell'),order(UNREAD,null)],complete:true,issues:[],provenance:fresh}};
+  const d={...doc([safe({})]),core_accounts:[{safe:'hyper',safe_address:'0x'+'2'.repeat(40),chain_id:999,source:'x',issues:[],accounts:[account]}]} as unknown as GlobalPortfolioSnapshot;
+  const html=renderToStaticMarkup(<PortfolioSummaryView summary={portfolioSummary(d)} sub="x"/>).replace(/&#x27;/g,"'");
+  const lines=[...html.matchAll(/<td class="b-wide">[^<]*<small>([^<]*)<\/small>/g)].map(m=>m[1]).find(t=>t.includes('Short 1.5 ETH'))!.split('\n');
+  expect(lines).toEqual([
+   'Long 0.1 BTC · Isolated 5× · Profit +$120.00','Margin $1,900.00',LIMIT,CHILD,
+   'Short 1.5 ETH · Cross 3× · Loss -$55.00','Margin $1,500.00 · Liquidation $3,950.50',SL,TP,
+   LONELY,UNREAD,
+  ]);
+  // Nothing on the page names an order: no stop-loss or take-profit label is made up here.
+  expect(html).not.toMatch(/Stop-loss|Take-profit/);
  });
 });
 
