@@ -177,6 +177,70 @@ fn safe_required(
     }
 }
 
+/// Whether a configured Safe counts as set up when a setup call names none. One that was connected
+/// without Orbit's module, and that no setup here made, doesn't: it can't be used, so it never
+/// stands in the way of setting up a wallet that can. A setup record that can't be read counts.
+pub(crate) fn counts_as_set_up(settings: &Settings, cfg: &crate::settings::MachineConfig) -> bool {
+    if cfg.safe.is_zero() {
+        return false;
+    }
+    !cfg.module.is_zero()
+        || cfg.deploy_block.is_some()
+        || super::quick_setup::Store::new(settings.state_dir().join("quick-setup"))
+            .set_up_here(&cfg.chain, cfg.safe)
+            != Ok(false)
+}
+
+/// Whether any configured Safe [`counts_as_set_up`].
+pub(crate) fn any_set_up(settings: &Settings) -> bool {
+    settings
+        .machines
+        .values()
+        .any(|c| counts_as_set_up(settings, c))
+}
+
+/// The scope an owner page READ uses when its link names no Safe: the one Safe set up on that
+/// network, or, of several, the one this installation's setup made there. Otherwise the scope as
+/// given, so the read says which Safes there are. Never used for a setup action.
+pub fn for_read(settings: &Settings, chain: &str, scope: Option<Scope>) -> Option<Scope> {
+    let given = scope.clone().unwrap_or_default();
+    let Some(network) = crate::kit_chain::network_by_key(chain) else {
+        return scope;
+    };
+    if given.destination_safe.is_some()
+        || given.expected_destination_safe.is_some()
+        || given.source_safe.is_some()
+        || (scope.is_some() && given.expected_destination_chain_id != network.chain_id)
+    {
+        return scope;
+    }
+    let set_up: Vec<_> = settings
+        .machines
+        .iter()
+        .filter(|(_, c)| {
+            crate::chain::chain_id_for(&c.chain) == Some(network.chain_id)
+                && counts_as_set_up(settings, c)
+        })
+        .collect();
+    let chosen = match set_up.as_slice() {
+        [one] => Some(one.0),
+        _ => {
+            let made = super::quick_setup::Store::new(settings.state_dir().join("quick-setup"))
+                .get(chain, super::quick_setup::QuickSetupState::SafeDeployed)
+                .ok()
+                .flatten()
+                .and_then(|r| r.actual);
+            set_up
+                .iter()
+                .find(|(_, c)| Some(c.safe) == made)
+                .map(|(name, _)| *name)
+        }
+    };
+    chosen
+        .and_then(|name| for_configured(settings, chain, name).ok())
+        .or(scope)
+}
+
 pub fn validate(
     settings: &Settings,
     chain: &str,
@@ -222,9 +286,13 @@ fn validate_with(
             !c.safe.is_zero() && crate::chain::chain_id_for(&c.chain) == Some(network.chain_id)
         })
         .collect();
+    // Only a Safe that was set up needs naming; the others can be named.
+    let in_the_way = configured
+        .iter()
+        .any(|(_, c)| counts_as_set_up(settings, c));
     let scope = match scope {
         Some(s) => s.clone(),
-        None if configured.is_empty() => Scope {
+        None if !in_the_way => Scope {
             expected_destination_chain_id: network.chain_id,
             ..Default::default()
         },
@@ -233,9 +301,10 @@ fn validate_with(
     if scope.expected_destination_chain_id != network.chain_id {
         return Err("Destination chain identity changed".into());
     }
-    if configured.is_empty()
+    if !in_the_way
+        && scope.destination_safe.is_none()
         && scope.source_safe.is_none()
-        && settings.machines.values().any(|c| !c.safe.is_zero())
+        && any_set_up(settings)
     {
         return Err(source_safe_required(settings, network.key));
     }
@@ -247,7 +316,7 @@ fn validate_with(
                 .find(|(n, _)| *n == name)
                 .ok_or("Destination Safe is not configured on this chain")?,
         ),
-        None if configured.is_empty() => None,
+        None if !in_the_way => None,
         None => return Err(safe_required(settings, chain, &configured)),
     };
     let store = super::quick_setup::Store::new(settings.state_dir().join("quick-setup"));
@@ -553,7 +622,10 @@ pub fn from_canonical(
             }
             Some((name.clone(), cfg.safe))
         }
-        None if !configured.is_empty() => {
+        None if configured
+            .iter()
+            .any(|(_, c)| counts_as_set_up(settings, c)) =>
+        {
             return Err(safe_required(settings, chain, &configured));
         }
         None => None,
@@ -616,9 +688,7 @@ pub fn from_canonical(
                 }
                 Some((name, address, chain_id))
             }
-            None if destination.is_none()
-                && settings.machines.values().any(|c| !c.safe.is_zero()) =>
-            {
+            None if destination.is_none() && any_set_up(settings) => {
                 return Err(source_safe_required(settings, network.key));
             }
             None => None,

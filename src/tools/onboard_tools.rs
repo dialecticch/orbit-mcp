@@ -3487,7 +3487,7 @@ impl Service {
             body["requested_onboarding_surface"] =
                 serde_json::json!(crate::onboard::surface::requested(&settings.state_dir()));
             let initial_chain = crate::onboard::surface::load_chain(&settings.state_dir());
-            let initial_setup = !settings.machines.values().any(|m| m.safe != Address::ZERO);
+            let initial_setup = !crate::onboard::setup_scope::any_set_up(&settings);
             let inputs_recorded = crate::kit_chain::SUPPORTED
                 .iter()
                 .chain(crate::kit_chain::EXISTING_SAFE_NETWORKS.iter())
@@ -5231,7 +5231,7 @@ impl Service {
             let store =
                 crate::onboard::quick_setup::Store::new(settings.state_dir().join("quick-setup"));
             let existing = crate::onboard::surface::load_chain(&settings.state_dir());
-            let started = settings.machines.values().any(|m| m.safe != Address::ZERO)
+            let started = crate::onboard::setup_scope::any_set_up(&settings)
                 || crate::kit_chain::SUPPORTED
                     .iter()
                     .chain(crate::kit_chain::EXISTING_SAFE_NETWORKS.iter())
@@ -5324,7 +5324,7 @@ impl Service {
                 None,
             )
         })?;
-        if !settings.machines.values().any(|m| m.safe != Address::ZERO)
+        if !crate::onboard::setup_scope::any_set_up(&settings)
             && crate::onboard::surface::load_chain(&settings.state_dir())
                 .is_some_and(|selected| selected != chain)
         {
@@ -8289,7 +8289,7 @@ fn refuse_unavailable_initial_chain(
     chain: &str,
     scope: Option<&crate::onboard::setup_scope::Scope>,
 ) -> Result<(), McpError> {
-    let configured = settings.machines.values().any(|m| m.safe != Address::ZERO);
+    let configured = crate::onboard::setup_scope::any_set_up(settings);
     let adding = scope.is_some_and(|s| s.source_safe.is_some());
     let started = crate::onboard::quick_setup::Store::new(settings.state_dir().join("quick-setup"))
         .get(

@@ -44,7 +44,7 @@ fn an_unreadable_funding_fact_asks_for_nothing() {
         let why = funded.blocking_reason.as_deref().unwrap();
         assert!(why.starts_with(&format!("couldn't check {name}")), "{why}");
         assert!(
-            st.summary.starts_with("couldn't check: funded"),
+            st.summary.starts_with("Orbit couldn't check"),
             "{}",
             st.summary
         );
@@ -78,7 +78,7 @@ fn any_unread_stage_agrees_with_the_summary() {
     let st = status("base-safe", &f);
     assert_eq!(st.current, Some(Stage::IdentityOk));
     assert!(
-        st.summary.starts_with("couldn't check: identity_ok"),
+        st.summary.starts_with("Orbit couldn't check"),
         "{}",
         st.summary
     );

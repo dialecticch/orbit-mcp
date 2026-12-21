@@ -4568,7 +4568,7 @@ async fn onboarding_rail(
     }
 
     let scope = match crate::onboard::setup_scope::from_query(&q) {
-        Ok(v) => v,
+        Ok(v) => crate::onboard::setup_scope::for_read(&service.pipeline().settings, chain, v),
         Err(e) => {
             return rail_response(Envelope::CouldNotObserve {
                 chain: chain.into(),
@@ -4701,7 +4701,7 @@ async fn onboarding_last_run(
         return Json(serde_json::json!({ "exists": false, "chain": chain })).into_response();
     };
     let scope = match crate::onboard::setup_scope::from_query(&q) {
-        Ok(v) => v,
+        Ok(v) => crate::onboard::setup_scope::for_read(&service.pipeline().settings, chain, v),
         Err(e) => {
             return (
                 StatusCode::BAD_REQUEST,

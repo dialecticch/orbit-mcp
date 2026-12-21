@@ -2435,6 +2435,21 @@ impl Store {
         Ok(safes)
     }
 
+    /// Whether this installation's own setup made `safe`, or its module, on `chain`'s network. A
+    /// record that can't be read is an error, never "no".
+    pub fn set_up_here(
+        &self,
+        chain: &str,
+        safe: alloy::primitives::Address,
+    ) -> Result<bool, String> {
+        let network = crate::chain::chain_id_for(chain);
+        let created = self
+            .safes_created_on_chains()?
+            .into_iter()
+            .any(|(id, s)| s == safe && id.is_some() && id == network);
+        Ok(created || self.module_recorded_for(chain, safe)?)
+    }
+
     /// Whether a setup record names a module for `safe` on `chain`'s network. A record that can't be
     /// read is an error, never "none"; one that doesn't say whose module it is counts as this Safe's.
     pub fn module_recorded_for(

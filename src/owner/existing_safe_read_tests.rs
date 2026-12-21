@@ -5,6 +5,7 @@
 //! module (zero) and with one.
 
 use super::*;
+use alloy::primitives::Address;
 
 const SAFE: &str = "0x5aFE00000000000000000000000000000000A001";
 const MODULE: &str = "0x5AfE00000000000000000000000000000000b001";
@@ -131,4 +132,117 @@ async fn a_connected_safe_without_receipts_loads_on_the_page_with_and_without_a_
             "module {module}: {snapshot}"
         );
     }
+}
+
+fn only_the_network() -> crate::onboard::setup_scope::Scope {
+    serde_json::from_value(serde_json::json!({"expected_destination_chain_id": 8453})).unwrap()
+}
+
+fn with_wallet(
+    settings: &mut crate::settings::Settings,
+    name: &str,
+    safe: Address,
+    module: Address,
+) {
+    let mut m = settings.machines["demo"].clone();
+    (m.safe, m.module, m.default_context) = (safe, module, false);
+    settings.machines.insert(name.into(), m);
+}
+
+/// The normal owner link names no Safe. The page opens the wallet that is set up there: the only
+/// one, or of several the one this installation's setup made. When neither says, it asks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_that_names_no_safe_opens_the_one_that_was_set_up() {
+    use crate::onboard::setup_scope::{for_read, validate, validate_for_read};
+    let dir = tempfile::tempdir().unwrap();
+    let svc = connected(dir.path(), MODULE).await;
+    let mut settings = svc.settings();
+    let safe: Address = SAFE.parse().unwrap();
+    for given in [None, Some(only_the_network())] {
+        let scope = for_read(&settings, "base", given);
+        let shown = validate_for_read(&settings, "base", scope.as_ref()).unwrap();
+        assert_eq!(shown.address, Some(safe));
+        // An action still needs the Safe named.
+        assert!(validate(&settings, "base", None).is_err());
+    }
+
+    // A wallet that was never set up beside it changes nothing.
+    with_wallet(
+        &mut settings,
+        "never",
+        Address::repeat_byte(0x3c),
+        Address::ZERO,
+    );
+    let scope = for_read(&settings, "base", None).unwrap();
+    assert_eq!(scope.destination_safe.as_deref(), Some("demo"));
+
+    // Two set-up wallets: the one the setup records name, and without them the page asks.
+    let other = Address::repeat_byte(0x4d);
+    with_wallet(&mut settings, "other", other, Address::repeat_byte(0x4e));
+    assert!(for_read(&settings, "base", None).is_none());
+    setup_made(dir.path(), other);
+    let scope = for_read(&settings, "base", None).unwrap();
+    assert_eq!(scope.destination_safe.as_deref(), Some("other"));
+
+    // A link that names one is never changed.
+    let named: crate::onboard::setup_scope::Scope =
+        serde_json::from_str(&scope_query()["setup_scope"]).unwrap();
+    let kept = for_read(&settings, "base", Some(named.clone())).unwrap();
+    assert_eq!(
+        serde_json::to_value(&kept).unwrap(),
+        serde_json::to_value(&named).unwrap()
+    );
+}
+
+fn setup_made(dir: &std::path::Path, safe: Address) {
+    crate::onboard::quick_setup::Store::new(dir.join("quick-setup"))
+        .put(&crate::onboard::quick_setup::Receipt {
+            state: crate::onboard::quick_setup::QuickSetupState::SafeDeployed,
+            chain: "base".into(),
+            predicted: Some(safe),
+            actual: Some(safe),
+            detail: Default::default(),
+            expected_owners: None,
+            inputs: None,
+        })
+        .unwrap();
+}
+
+/// A wallet that was never set up doesn't stand in the way of setting up a new one, on its own
+/// network or another. One from an open setup here, one with a module, and one whose records can't
+/// be read still have to be named.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wallet_never_set_up_does_not_block_a_new_setup() {
+    use crate::onboard::setup_scope::{SetupIdentity, from_canonical, validate};
+    let zero = format!("0x{}", "0".repeat(40));
+    let starts = |settings: &crate::settings::Settings, chain: &str| {
+        let direct = validate(settings, chain, None).is_ok();
+        let named = from_canonical(settings, chain, &SetupIdentity::default()).is_ok();
+        assert_eq!(direct, named, "{chain}: the two ways in agree");
+        direct
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let svc = connected(dir.path(), &zero).await;
+    assert!(starts(&svc.settings(), "base"));
+    assert!(starts(&svc.settings(), "mainnet"));
+    // Its own setup actions are still refused by name.
+    let named: crate::onboard::setup_scope::Scope =
+        serde_json::from_str(&scope_query()["setup_scope"]).unwrap();
+    assert!(validate(&svc.settings(), "base", Some(&named)).is_err());
+
+    // Made by a setup here that is still open.
+    setup_made(dir.path(), SAFE.parse().unwrap());
+    assert!(!starts(&svc.settings(), "base"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let svc = connected(dir.path(), MODULE).await;
+    assert!(!starts(&svc.settings(), "base"));
+    assert!(!starts(&svc.settings(), "mainnet"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let svc = connected(dir.path(), &zero).await;
+    let records = dir.path().join("quick-setup").join("optimism");
+    std::fs::create_dir_all(&records).unwrap();
+    std::fs::write(records.join("safe_deployed.json"), "{").unwrap();
+    assert!(!starts(&svc.settings(), "base"));
 }
