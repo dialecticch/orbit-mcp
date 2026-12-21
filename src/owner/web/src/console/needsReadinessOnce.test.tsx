@@ -15,7 +15,7 @@ vi.mock('../wizard/FundingPlanCard',async original=>({...await original<typeof i
 // The server's words, as seen on the page.
 const BACKUP='Your setup page will ask you to save your recovery backup. Keep it somewhere safe, like a password manager.';
 const FEES='Your guardian needs a little gas before protection can start.';
-const STOPPED='Protection stopped, for example after this computer restarted, and isn\'t watching this Safe. It doesn\'t start again by itself. Start it again here.';
+const STOPPED='Protection stopped, for example after this computer restarted, and isn\'t watching this Safe. Start it again here.';
 const NOT_RUNNING='The check that watches your wallet isn\'t running.';
 
 const readiness=(key:string,words:string,safe='base-safe',others:{key:string;words:string|null}[]=[],chain='base'):NeedItem=>({

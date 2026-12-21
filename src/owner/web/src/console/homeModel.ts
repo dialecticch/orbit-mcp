@@ -128,7 +128,10 @@ export function protectionNeeds(scopes:SafeScope[],statuses:(OnboardingStatus|nu
   const network=chainName(scope.chain);
   const to={kind:'open' as const,to:'protection' as const,scope};
   if(p.status==='needs_funding')out.push({id:`protection:${scope.safe}`,title:`Protection on ${network} needs network fees`,detail:'Its key can’t pay for an emergency pause right now. Your agent can top it up.',action:{label:'Open protection',to}});
+  // It runs but completes no check of this wallet; the reason, in Orbit's words, names the wallet and network.
+  else if(p.status==='watchdog_stuck')out.push({id:`protection:${scope.safe}`,title:`Protection on ${network} needs a restart`,detail:p.reason,action:{label:'Open protection',to}});
   // `watchdog_unverified` is a check that hasn't reported yet, not a stopped one; no card for it.
+  else if(p.status==='needs_watchdog'&&p.turned_off)out.push({id:`protection:${scope.safe}`,title:`Protection is turned off on ${network}`,detail:p.reason,action:{label:'Open protection',to}});
   else if(p.status==='needs_watchdog')out.push({id:`protection:${scope.safe}`,title:`Protection isn’t running on ${network}`,detail:'The check that watches your wallet isn’t running on this computer.',action:{label:'Open protection',to}});
  });
  return out;
@@ -140,7 +143,7 @@ export function protectionNeeds(scopes:SafeScope[],statuses:(OnboardingStatus|nu
  * only the page item, with its button, is listed. The line's fact is the readiness entry whose words are its title, for
  * the wallet in `open_safe`. Server readiness keys per page item, from protection_status::entry: needs_funding and
  * needs_watchdog give `protection_off`, a stopped watchdog `protection_needs_restart`; the page lists `protection:` for
- * exactly those two statuses. Anything else, another wallet or another fact, shows as before.
+ * exactly those statuses, and for a stuck watchdog (`watchdog_stuck`, also `protection_needs_restart`). Anything else, another wallet or another fact, shows as before.
  */
 export const READINESS_COVERED_BY:Record<string,string>={backup_unsaved:'backup:',protection_off:'protection:',protection_needs_restart:'protection:'};
 /** The readiness entry the line shows: the one whose words are its title. */

@@ -18,6 +18,7 @@ import {readSafeFunding,readProtection,guardianPlanMatches,setupReady,initialPro
 import {SetupReview} from './SetupReview';
 import {RecoveryBackup,backupHoldsSetup,backupAskedAfterSetup} from './RecoveryBackup';
 import {FinishingList} from './Working';
+import {ProtectionRestartCard,holdAutoStart,useRestartCard} from './ProtectionRestartCard';
 import {txExplorerUrl} from './timeline';
 
 import {QuietChecking} from './QuietChecking';
@@ -334,7 +335,8 @@ export function SetupProtection({context,live,protection,navigate}:{context:Setu
  const stale=useGuardianPlanFresh({plan,active:!!protection&&status!=='healthy'&&!busy&&!loading,read:readPlan});
  // The same automatic protection as the setup page (shared hook); the settings-only page waits on the
  // finishing list while it works, and says plainly when the plan can't pay.
- const {bySetup,autoActive,sentByUs,planPays,planRunning,planPhase,planStop,holding,checkPlanAgain}=useProtectionAuto({plan,key,protectionStatus:status,pending,busy,loading,error,enable,recheck,afterSetup:true});
+ const {bySetup,autoActive,sentByUs,planPays,planRunning,planPhase,planStop,holding,checkPlanAgain}=useProtectionAuto({plan,key,protectionStatus:status,byPressOnly:holdAutoStart(live.status?.protection),pending,busy,loading,error,enable,recheck,afterSetup:true});
+ const restart=useRestartCard(key,live.status?.protection,sentByUs);
  // Once turned on, a watchdog that hasn't reported yet is still finishing.
  const awaitingReport=status==='watchdog_unverified'&&(pending||plan?.lastEnable==='confirmed'||plan?.lastEnable==='pending');
  // The answer "turned on, not reported yet" after this page's request is the same wait as setup's, even when the
@@ -350,13 +352,14 @@ export function SetupProtection({context,live,protection,navigate}:{context:Setu
  const lastRevision=useRef<string|undefined>(undefined);
  useEffect(()=>{setFinishingLong(false);lastRevision.current=undefined;},[key]);
  useEffect(()=>{const r=plan?.revision;if(r&&r!==lastRevision.current){if(lastRevision.current)setFinishingLong(false);lastRevision.current=r;}},[plan?.revision]);
- const finishing=!!protection&&!finishingLong&&!stuck&&!startFailed&&!refusal?.changed&&status!=='unsupported_host'
+ const finishing=!!protection&&!restart.seen&&!finishingLong&&!stuck&&!startFailed&&!refusal?.changed&&status!=='unsupported_host'
   &&(unverifiedWait||(!error&&((status==='watchdog_unverified'&&!!scope&&!plan&&!firstRead)||(plan?.lastEnable==='pending'&&!!plan.transactionHash)||autoActive||planRunning||holding||bySetup)));
  useEffect(()=>{if(!finishing)return;const t=setTimeout(()=>setFinishingLong(true),FINISHING_LONG_MS);return()=>clearTimeout(t);},[finishing,key]);
  // While protection turns on, check again by itself every few seconds, as setup does.
  useEffect(()=>{if(!finishing||(!sentByUs&&!bySetup&&!unverifiedWait))return;const t=setInterval(()=>recheck(),PROTECTION_RECHECK_MS);return()=>clearInterval(t);},[finishing,sentByUs,bySetup,unverifiedWait]); // eslint-disable-line react-hooks/exhaustive-deps
  if(!protection)return <section className="wz-stop" data-stop="watchdog-plan" data-adapter="missing"><h2 className="wz-h">Protection can’t be enabled from this page.</h2><p className="wz-lede" role="status">Ask your agent to enable the watchdog, or reload and try again.</p><button className="wz-primary" onClick={()=>window.location.reload()}>Reload</button></section>;
  if(planPays&&planPhase==='failed')return <Trouble sentence={planStop==='ended'?PLAN_ENDED:planStop==='line_failed'?PLAN_LINE_FAILED:PLAN_RUN_STOPPED} primary={{label:'Check again',onClick:checkPlanAgain,disabled:loading}}/>;
+ if(scope&&live.status?.protection&&restart.show)return <ProtectionRestartCard scope={scope} status={live.status.protection} onOn={recheck}/>;
  if(finishing)return <FinishingList activated protection="active"/>;
  if(fundDirectly&&plan)return <FundingDestination title="Fund your protection wallet" description="Send the amount below to your protection wallet from any wallet, then check again. Nothing else is needed." address={plan.guardianAddress} chain={plan.scope.chain} label="Guardian" amount={`${planFigure(plan,'amount')}`} amountNote="Exact shortfall from the current plan" status="Check again after the transfer confirms."><button className="wz-primary" disabled={loading} onClick={()=>{setFundDirectly(false);recheck();}}>Check again</button></FundingDestination>;
  // Only a reconciled typed refusal may offer another funding route.
@@ -451,7 +454,8 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
  const openedConfirmed=useRef<Record<string,boolean>>({});
  if(plan&&scope&&guardianPlanMatches(plan,scope)&&!(key in openedConfirmed.current))openedConfirmed.current[key]=plan.lastEnable==='confirmed';
  const afterSetup=readySeen.current===key||openedConfirmed.current[key]===true;
- const {bySetup,autoActive,sentByUs,planPays,planRunning,planPhase,planStop,holding,checkPlanAgain}=useProtectionAuto({plan,key,protectionStatus,pending,busy,loading,error,enable,recheck,afterSetup});
+ const {bySetup,autoActive,sentByUs,planPays,planRunning,planPhase,planStop,holding,checkPlanAgain}=useProtectionAuto({plan,key,protectionStatus,byPressOnly:holdAutoStart(read?.status.protection),pending,busy,loading,error,enable,recheck,afterSetup});
+ const restart=useRestartCard(key,read?.status.protection,sentByUs);
  // Waiting for the watchdog's first healthy cycle is the normal running state, not a card of its own.
  // Once protection was turned on, a watchdog that hasn't reported yet is still finishing.
  // Until the next plan lands after a new transaction, the last one on this network still counts.
@@ -512,7 +516,9 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
  // This view only opens once Orbit reports the setup locally active, so before the first read the list already stands.
  // After a reload, nothing is claimed before the first read lands; the first heading is the real one.
  if(!read&&!activeSeen.current)return <QuietChecking chain={scope.chain} onCheck={recheck}/>;
- if(!ready&&autoRunning&&pressedLater.current!==key&&(activeSeen.current||!read))return <FinishingList activated protection="active"/>;
+ // Protection that ran here before and needs a restart is a card of its own, never "Finishing your setup." (N6).
+ if(!ready&&protection&&read?.status.protection&&restart.show)return <ProtectionRestartCard scope={scope} status={read.status.protection} onOn={recheck}/>;
+ if(!ready&&autoRunning&&pressedLater.current!==key&&!restart.seen&&(activeSeen.current||!read))return <FinishingList activated protection="active"/>;
  // Adding a network funds the new wallet the same way as first setup, before its done screen.
  if(ready&&!walletFunded&&!fundLater)return <FundingDestination title={context.source?`Fund your Orbit wallet on ${fundingChainName(scope.chain).replace(/ mainnet$/,'')}.`:"Fund your Orbit wallet."} description={fundingWords(scope.chain).description} note={fundingWords(scope.chain).note} address={scope.address} chain={scope.chain} label="Orbit wallet"
   status={<>{fundsWaitLine(fundsSeenAt,fundsReadFailed||funding?.available===false)} <button type="button" className="wz-text-link" onClick={()=>setFundsCheck(n=>n+1)}>Check now</button></>}>
@@ -541,8 +547,8 @@ export function fundingWords(chain:string):{description:string;note:string}{
 /** Protection that turns on by itself shared by the setup page and the settings-only
  *  add-network page: the guard enables when the setup already pays the guardian or it has gas; the
  *  approved spending plan is run when it pays the guardian; nothing is ever sent from the operator wallet by itself. */
-function useProtectionAuto({plan,key,protectionStatus,pending,busy,loading,error,enable,recheck,afterSetup}:{plan:GuardianFundingPlan|null;key:string;
- protectionStatus?:string;pending:boolean;busy:boolean;loading:boolean;error:string|null;enable:()=>Promise<unknown>|void;recheck:()=>void;
+function useProtectionAuto({plan,key,protectionStatus,byPressOnly,pending,busy,loading,error,enable,recheck,afterSetup}:{plan:GuardianFundingPlan|null;key:string;
+ protectionStatus?:string;/** Turned off by the person, stuck, or not read yet: nothing here starts or pays by itself. */byPressOnly:boolean;pending:boolean;busy:boolean;loading:boolean;error:string|null;enable:()=>Promise<unknown>|void;recheck:()=>void;
  /** First setup was seen complete: only then does a confirmed enable hold the automatic step back. */afterSetup:boolean}){
  // The server's own field decides and the route must agree (defence in depth): never from the operator wallet; null, absent or
  // "spending_plan" keep the explicit screen.
@@ -562,10 +568,11 @@ function useProtectionAuto({plan,key,protectionStatus,pending,busy,loading,error
  const inFlight=!!plan&&(plan.lastEnable==='pending'||plan.lastEnable==='unknown');
  // After a failed watchdog start only the owner's Try again starts it again: each failed start writes a new revision,
  // and re-sending on every revision would start the watchdog over and over with no click.
- const autoEligible=autoRoute&&protectionStatus!=='unsupported_host'&&!error&&plan.lastEnable!=='watchdog_start_failed'&&plan.watchdog_start_failed!==true&&(nothingToSend?!inFlight:!priorRequest&&!refusedEnable(plan));
+ const autoEligible=autoRoute&&!byPressOnly&&protectionStatus!=='unsupported_host'&&!error&&plan.lastEnable!=='watchdog_start_failed'&&plan.watchdog_start_failed!==true&&(nothingToSend?!inFlight:!priorRequest&&!refusedEnable(plan));
  // The owner's setup approval covers protection; Orbit turns it on itself, so the page sends nothing
  // and shows it turning on. Fees that moved past that approval bring the explicit step back.
- const bySetup=!!plan&&plan.already_approved_by==='setup_approval'&&plan.outside_setup_approval!==true&&protectionStatus!=='unsupported_host';
+ // (Only words, so a status not read yet doesn't hold it back; one that says turned off or stuck does.)
+ const bySetup=!!plan&&!(byPressOnly&&protectionStatus!==undefined)&&plan.already_approved_by==='setup_approval'&&plan.outside_setup_approval!==true&&protectionStatus!=='unsupported_host';
  useEffect(()=>{
   // A start this browser already sent (another tab, or an earlier mount of this page) counts as this page's own.
   const elsewhere=readAutoStart(key);
@@ -597,7 +604,7 @@ function useProtectionAuto({plan,key,protectionStatus,pending,busy,loading,error
  // An earlier refused Enable doesn't hold the plan back (a plan run is not an Enable retry); a request still in
  // flight or unknown does.
  const enableInFlight=!!plan&&(plan.lastEnable==='pending'||plan.lastEnable==='unknown');
- const planPays=!!plan&&plan.available&&plan.already_approved_by==='spending_plan'&&protectionStatus!=='unsupported_host'&&!enableInFlight&&!error;
+ const planPays=!!plan&&!byPressOnly&&plan.available&&plan.already_approved_by==='spending_plan'&&protectionStatus!=='unsupported_host'&&!enableInFlight&&!error;
  const planRunning=planPays&&planPhase!=='failed';
  useEffect(()=>{
   if(!plan||!planPays||planPhase!=='idle'||pending||busy||loading)return;
@@ -622,7 +629,7 @@ function useProtectionAuto({plan,key,protectionStatus,pending,busy,loading,error
  const checkPlanAgain=()=>{clearTimeout(planTimer.current);planAttempts.current=0;setPlanPhase('idle');recheck();};
  // While protection isn't on, the step reads the plan again by itself, so gas that arrives (nothing_to_send)
  // turns protection on above with no reload and no click.
- const notOn=protectionStatus==='needs_funding'||protectionStatus==='needs_watchdog'||protectionStatus==='watchdog_unverified';
+ const notOn=protectionStatus==='needs_funding'||protectionStatus==='needs_watchdog'||protectionStatus==='watchdog_unverified'||protectionStatus==='watchdog_stuck';
  useEffect(()=>{if(!plan||!notOn||busy)return;const t=setInterval(()=>recheck(),WAITING_GAS_RECHECK_MS);return()=>clearInterval(t);},[!!plan,notOn,busy]); // eslint-disable-line react-hooks/exhaustive-deps
  const holding=!planPays&&sentHold.current>0&&!!plan&&plan.already_approved_by!=='setup_permission'&&plan.already_approved_by!=='nothing_to_send';
  useEffect(()=>{
