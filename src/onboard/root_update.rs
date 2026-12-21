@@ -170,9 +170,10 @@ pub fn status_next_rooted(update: RootUpdate) -> &'static str {
              batch (under owner export they import its tx_builder_json in the Safe app; otherwise \
              propose_reviewed_batch with its reviewed_batch.safe_tx_hash; \
              get_reviewed_batch_status says whether it ran). When the owner says it is executed, \
-             finalize_root_update, then verify_setup. If the owner no longer wants it, or \
-             finalize_root_update says it is stale, compose_root again with the packages to \
-             keep; that replaces it. Do not generate another setup batch for this Safe."
+             finalize_root_update, then verify_setup. If the owner no longer wants it, \
+             discard_setup_batch with this chain and Safe withdraws it. If they want another \
+             change, or finalize_root_update says it is stale, compose_root again with the \
+             packages to keep; that replaces it. Do not generate another setup batch for this Safe."
         }
         RootUpdate::Executed => {
             "The owner executed the reviewed permission update. Orbit activates it by itself; \

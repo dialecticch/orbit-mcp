@@ -450,6 +450,11 @@ impl Service {
                 "settings": t.settings,
                 "next": with_settings_first(EXPORT_NEXT.into(), &t.settings),
             }),
+            None if self.waiting_update_withdrawn(machine) => json!({
+                "route": "owner_export",
+                "owner_summary": super::finalize_setup::withdraw::UPDATE_WITHDRAWN,
+                "next": super::finalize_setup::withdraw::UPDATE_WITHDRAWN_NEXT,
+            }),
             None => json!({
                 "route": "owner_export",
                 "owner_summary": fallback_summary(refused),

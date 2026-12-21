@@ -37,7 +37,7 @@ pub(crate) enum NonceState {
     RanOrUnknown,
 }
 
-fn refuse(code: &str, message: &str) -> McpError {
+pub(super) fn refuse(code: &str, message: &str) -> McpError {
     McpError::invalid_params(
         message.to_owned(),
         Some(serde_json::json!({"code": code, "nothing_changed": true})),
@@ -283,7 +283,7 @@ pub(crate) async fn live_module_root<P: alloy::providers::Provider<alloy::networ
 
 /// The waiting batch's nonce, read now: still waiting, can never run, or may
 /// have run. Shared by the discard and by the re-prepare check.
-async fn read_nonce_state(
+pub(super) async fn read_nonce_state(
     providers: &crate::chain::Providers,
     cfg: &crate::settings::MachineConfig,
     binding: &Binding,
@@ -330,6 +330,29 @@ impl Service {
         read_nonce_state(&providers, &cfg, &binding).await.ok()
     }
 
+    /// An unsure proposal record is settled by asking the Safe service about this exact
+    /// transaction; `None` when the record is sure or the batch's nonce has moved.
+    pub(super) async fn remote_of_unsure_attempt(
+        &self,
+        state: &Path,
+        binding: &Binding,
+        digest: B256,
+        nonce: NonceState,
+    ) -> Option<Remote> {
+        match crate::tools::proposal_journal::read_reviewed_attempt(
+            state,
+            &binding.preimage,
+            digest,
+        ) {
+            Ok(Some(a)) if nonce == NonceState::Waiting && a.status == Status::Unknown => Some(
+                crate::tools::proposal_journal::Transport::new(state)
+                    .lookup(&binding.preimage, digest)
+                    .await,
+            ),
+            _ => None,
+        }
+    }
+
     /// Read the chain, then discard. Callers hold the setup mutation and send
     /// locks so no selection, composition or proposal runs in between.
     pub(crate) async fn discard_waiting_setup_batch(
@@ -348,19 +371,9 @@ impl Service {
         }
         let root = live_module_root(&provider, cfg.module).await?;
         let nonce = read_nonce_state(&providers, &cfg, &binding).await?;
-        // An unsure proposal record is settled by asking the Safe service about this exact transaction.
-        let remote = match crate::tools::proposal_journal::read_reviewed_attempt(
-            &state,
-            &binding.preimage,
-            digest,
-        ) {
-            Ok(Some(a)) if nonce == NonceState::Waiting && a.status == Status::Unknown => Some(
-                crate::tools::proposal_journal::Transport::new(&state)
-                    .lookup(&binding.preimage, digest)
-                    .await,
-            ),
-            _ => None,
-        };
+        let remote = self
+            .remote_of_unsure_attempt(&state, &binding, digest, nonce)
+            .await;
         discard_waiting_setup(
             &state,
             machine,

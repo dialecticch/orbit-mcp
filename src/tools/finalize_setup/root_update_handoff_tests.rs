@@ -162,7 +162,7 @@ fn an_update_past_its_nonce_shows_no_file_only_that_it_cant_run() {
         (None, true),
         (Some(5), false),
     ] {
-        let card = card_for(handoff.clone(), live, 4);
+        let card = card_for(handoff.clone(), live, 4, false);
         if kept {
             assert_eq!(card, handoff, "{live:?}");
         } else {
@@ -199,5 +199,41 @@ async fn without_the_root_read_the_handoff_stands() {
     let handoff = svc.pending_root_update_handoff("demo").unwrap();
     let card = svc.pending_root_update_card("demo", false).await.unwrap();
     assert_eq!(card, handoff);
+    assert_eq!(card["state"], "waiting");
+}
+
+/// A withdrawn update is not waiting: no file and no link, with or without a chain read, and it
+/// isn't proposed again. One the nonce has moved past still reads as unable to run.
+#[tokio::test]
+async fn a_withdrawn_update_no_longer_shows_as_waiting() {
+    use super::super::discard::NonceState;
+    use super::super::withdraw::{UPDATE_WITHDRAWN, withdraw_update};
+    let dir = tempfile::tempdir().unwrap();
+    let svc = crate::tools::tests::offline_service(dir.path()).await;
+    let digest = save_update(&svc, true);
+    let state = svc.settings().state_dir();
+    svc.refuse_withdrawn("demo", digest).unwrap();
+    withdraw_update(
+        &state,
+        "demo",
+        &svc.machine_cfg("demo").unwrap(),
+        NonceState::Waiting,
+        None,
+        svc.presentations(),
+    )
+    .unwrap();
+    let card = svc.pending_root_update_card("demo", false).await.unwrap();
+    assert_eq!(card["state"], "withdrawn");
+    assert_eq!(card["tell_the_user"], UPDATE_WITHDRAWN);
+    assert!(card["tx_builder_json"].is_null() && card["primary_action"].is_null());
+    let e = svc.refuse_withdrawn("demo", digest).unwrap_err();
+    assert_eq!(e.data.unwrap()["code"], "permission_update_withdrawn");
+    let handoff = svc.pending_root_update_handoff("demo").unwrap();
+    let at = |live| super::card_for(handoff.clone(), live, 4, true)["state"].clone();
+    assert_eq!(at(Some(4)), "withdrawn");
+    assert_eq!(at(Some(5)), "cannot_run");
+    // The next update is another batch and waits.
+    save_update_at(&svc, true, 5);
+    let card = svc.pending_root_update_card("demo", false).await.unwrap();
     assert_eq!(card["state"], "waiting");
 }
