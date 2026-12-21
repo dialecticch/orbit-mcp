@@ -694,12 +694,15 @@ pub(crate) fn placing_row_for(intent: &Intent, oid: u64) -> Option<Option<u64>> 
     }
 }
 
-/// The order slots (client ids) every open stop-loss intent holds (waiting, in review or
-/// guarding): a later order never takes one, so an intent never mistakes that order for its entry.
+/// The order slots (client ids) held by stop-loss intents whose entry hasn't filled yet (waiting or
+/// in review): a later order never takes one, so an intent never mistakes that order for its entry.
+/// A guarding intent holds none. Its entry filled, and its passes no longer read the entry
+/// ([`pass_one`]); holding the slot for as long as the stop rests would use up a market's three
+/// slots and refuse the order that closes the position.
 pub(crate) fn held_entry_slots(state: &Path, safe: Address) -> Vec<u128> {
     intents(state, safe)
         .into_iter()
-        .filter(|i| i.state == "waiting" || i.state == "in_review" || i.state == "guarding")
+        .filter(|i| i.state == "waiting" || i.state == "in_review")
         .filter_map(|i| {
             i.entry_cloid
                 .strip_prefix("0x")
@@ -837,8 +840,10 @@ pub(crate) fn stop_for_call(
     {
         return Some(p);
     }
+    // A guarding intent's order was sent: a later order with the same call is not that one.
     intents(state, safe)
         .iter()
+        .filter(|i| i.state != "guarding")
         .filter_map(|i| checked_preview(state, i))
         .find(|p| p.entry_call_hash == hash)
 }
@@ -1900,28 +1905,32 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
         return Step::Refused("preview_mismatch");
     };
     let now = (auth.now)();
-    // The entry, by its client order id. An order with that id from before this intent is an
-    // earlier use of the same slot, not this entry.
-    let entry = match venue.entry(&intent.entry_cloid).await {
-        Ok(e) => e.filter(|e| e.timestamp_ms >= intent.created_at_ms),
-        Err(_) => return Step::Waiting("busy"),
-    };
-    let Some(entry) = entry else {
-        return if never_arrived(intent, now) {
-            Step::Dropped
-        } else {
-            Step::Waiting("entry_not_seen_yet")
+    // A guarding intent's entry filled: only a stop on the book makes an intent guarding. Its slot
+    // may carry a later order by now ([`held_entry_slots`]), so the entry isn't read again.
+    if intent.state != "guarding" {
+        // The entry, by its client order id. An order with that id from before this intent is an
+        // earlier use of the same slot, not this entry.
+        let entry = match venue.entry(&intent.entry_cloid).await {
+            Ok(e) => e.filter(|e| e.timestamp_ms >= intent.created_at_ms),
+            Err(_) => return Step::Waiting("busy"),
         };
-    };
-    if entry.coin != preview.coin || entry.is_buy != preview.entry_is_buy {
-        return Step::Refused("entry_mismatch");
-    }
-    if !entry.filled_some {
-        return if entry.status == "open" {
-            Step::Waiting("entry_open")
-        } else {
-            Step::Dropped
+        let Some(entry) = entry else {
+            return if never_arrived(intent, now) {
+                Step::Dropped
+            } else {
+                Step::Waiting("entry_not_seen_yet")
+            };
         };
+        if entry.coin != preview.coin || entry.is_buy != preview.entry_is_buy {
+            return Step::Refused("entry_mismatch");
+        }
+        if !entry.filled_some {
+            return if entry.status == "open" {
+                Step::Waiting("entry_open")
+            } else {
+                Step::Dropped
+            };
+        }
     }
     // The stop already on the book from an earlier pass: found by its client order id. Each
     // replacement of a new size gets the next generation's id, so a pass that stopped between

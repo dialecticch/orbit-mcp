@@ -272,6 +272,55 @@ pub(crate) fn pick_slot(
     }
 }
 
+/// Each open order's words by its client order id ("buy 2.5 at 38"), from a `frontendOpenOrders`
+/// answer. A row whose side, size or price isn't readable has no words; [`open_cloids`] still
+/// counts it.
+pub(crate) fn open_order_words(body: &Value) -> std::collections::BTreeMap<u128, String> {
+    let number = |v: &Value| {
+        v.as_str()
+            .filter(|t| !t.is_empty() && t.len() <= 40)
+            .filter(|t| t.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+            .map(str::to_owned)
+    };
+    body.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let id = u128::from_str_radix(row["cloid"].as_str()?.strip_prefix("0x")?, 16).ok()?;
+            let side = match row["side"].as_str()? {
+                "B" => "buy",
+                "A" => "sell",
+                _ => return None,
+            };
+            let (size, price) = (number(&row["sz"])?, number(&row["limitPx"])?);
+            Some((id, format!("{side} {size} at {price}")))
+        })
+        .collect()
+}
+
+/// [`pick_slot`]'s `slots_full` refusal for an order that closes the position: the same state, naming what holds
+/// each slot and the way out.
+pub(crate) fn close_slots_full(
+    asset: u32,
+    coin: &str,
+    open: &std::collections::BTreeMap<u128, String>,
+) -> Refusal {
+    let held: Vec<String> = SLOTS
+        .into_iter()
+        .map(|s| match open.get(&cloid_for(asset, s)) {
+            Some(words) => format!("slot {s}: {words}"),
+            None => format!("slot {s}: waiting for approval or still being processed"),
+        })
+        .collect();
+    refuse(
+        "slots_full",
+        format!(
+            "All three {coin} order slots are taken by orders that haven't finished ({}); cancel one and its slot is free for this close, and stop-losses already in place stay in place. Nothing was prepared.",
+            held.join("; ")
+        ),
+    )
+}
+
 fn pow10(n: u32) -> U256 {
     U256::from(10u64).pow(U256::from(n))
 }
@@ -1093,15 +1142,22 @@ impl Service {
         safe: Address,
         asset: u32,
         dex: &str,
-    ) -> Result<std::collections::BTreeSet<u128>, ()> {
+    ) -> Result<
+        (
+            std::collections::BTreeSet<u128>,
+            std::collections::BTreeMap<u128, String>,
+        ),
+        (),
+    > {
         let body = super::protective_orders::info_post(
             json!({"type": "frontendOpenOrders", "user": format!("{safe:#x}"), "dex": dex}),
         )
         .await
         .map_err(|_| ())?;
         let mut held = open_cloids(&body)?;
-        // A stop-loss intent still open holds its slot: a later order never takes its id, so the
-        // intent never mistakes that order for its entry.
+        let words = open_order_words(&body);
+        // A stop-loss intent whose entry hasn't filled holds its slot: a later order never takes
+        // its id, so the intent never mistakes that order for its entry.
         held.extend(super::perp_stops::held_entry_slots(
             &self.settings().state_dir(),
             safe,
@@ -1126,7 +1182,7 @@ impl Service {
                 held.insert(cloid);
             }
         }
-        Ok(held)
+        Ok((held, words))
     }
 }
 
@@ -1298,7 +1354,7 @@ impl Service {
         // The slot is the order's client id. Every id this Safe's open orders
         // hold, and Orbit's own recorded orders on this market that Hyperliquid
         // still reports open (or can't say), is taken.
-        let held = match self
+        let (held, open_words) = match self
             .held_cloids(&name, cfg.safe, market.asset, dex_name)
             .await
         {
@@ -1314,6 +1370,13 @@ impl Service {
         };
         let slot = match pick_slot(args.slot.as_deref(), market.asset, &coin, &held) {
             Ok(s) => s,
+            Err(r) if r.state == "slots_full" && args.close_position => {
+                return output(refusal_json(&close_slots_full(
+                    market.asset,
+                    &coin,
+                    &open_words,
+                )));
+            }
             Err(r) => return output(refusal_json(&r)),
         };
         let position = if args.close_position {

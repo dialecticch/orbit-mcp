@@ -1295,6 +1295,11 @@ fn the_review_finds_the_stop_given_with_its_order() {
     // Another call: nothing.
     let other = stored.replace("\"10\"", "\"11\"");
     assert!(stop_for_call(d.path(), safe, &other).is_none());
+    // Its stop is on the book: a later order with the same call is another order, with no stop.
+    let mut i = intents(d.path(), safe).remove(0);
+    i.state = "guarding".into();
+    save_intent(d.path(), &i).unwrap();
+    assert!(stop_for_call(d.path(), safe, &stored).is_none());
 }
 
 /// A review that sends a perp order wakes the stop watch at once, and the looks that follow come
@@ -3230,8 +3235,9 @@ fn every_stop_that_comes_to_rest_has_one_placing_row() {
     assert_eq!(placing_row_for(&i, 8), Some(Some(7)), "a replacement");
 }
 
-/// An open intent's order slot is never chosen for another order (Security): waiting, in review
-/// and guarding intents hold their entry's client id; a closed one frees it.
+/// The slot of an entry that hasn't filled is never chosen for another order (Security): waiting
+/// and in-review intents hold their entry's client id. A guarding intent's entry filled and is
+/// never read again, so it frees the slot, as a closed one does.
 #[test]
 fn an_open_intents_slot_is_held() {
     let p = preview_of(price("38"), NOW - 1_000);
@@ -3239,7 +3245,7 @@ fn an_open_intents_slot_is_held() {
     let state = dir.path();
     let mut i = intent_for(&p);
     let slot = u128::from_str_radix(p.entry_cloid.trim_start_matches("0x"), 16).unwrap();
-    for st in ["waiting", "in_review", "guarding"] {
+    for st in ["waiting", "in_review"] {
         i.state = st.into();
         save_intent(state, &i).unwrap();
         assert_eq!(
@@ -3248,8 +3254,56 @@ fn an_open_intents_slot_is_held() {
             "{st}"
         );
     }
+    i.state = "guarding".into();
+    save_intent(state, &i).unwrap();
+    assert!(crate::tools::perp_stops::held_entry_slots(state, safe()).is_empty());
     crate::tools::perp_stops::close_intent(state, &i);
     assert!(crate::tools::perp_stops::held_entry_slots(state, safe()).is_empty());
+}
+
+/// Three filled orders on one market, each with its stop on the book: a fourth order, the one that
+/// closes the position, still gets a slot. Three entries still waiting use all three.
+#[test]
+fn three_resting_stops_never_use_up_a_markets_order_slots() {
+    use crate::tools::perp_order::{SLOTS, cloid_for, pick_slot};
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let slot_for = |st: &str| {
+        for slot in SLOTS {
+            let mut p = preview_of(price("38"), NOW - 1_000);
+            p.entry_cloid = crate::hl_exchange::cloid_text(cloid_for(p.asset, slot));
+            let mut i = intent_for(&p);
+            i.intent_id = format!("{}-{slot}", p.created_at_ms);
+            i.state = st.into();
+            save_intent(state, &i).unwrap();
+        }
+        assert_eq!(intents(state, safe()).len(), 3);
+        let held = crate::tools::perp_stops::held_entry_slots(state, safe())
+            .into_iter()
+            .collect();
+        pick_slot(None, 159, "HYPE", &held)
+    };
+    assert_eq!(slot_for("waiting").unwrap_err().state, "slots_full");
+    assert_eq!(slot_for("guarding").unwrap(), 0);
+}
+
+/// A later order that reuses the slot of a guarding intent's entry (here a sell that hasn't
+/// filled, then an id Hyperliquid can't read) never ends or changes that intent's stop.
+#[tokio::test]
+async fn a_guarding_stop_outlives_a_later_order_on_its_entrys_slot() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    let old = placed_first(&venue, &p).await;
+    let mut later = entry("open", "2.5", "2.5", NOW + 1_000);
+    later.is_buy = false;
+    for read in [Ok(Some(later)), Ok(None), Err("entry_unreadable")] {
+        *venue.entry.lock().unwrap() = vec![read];
+        match run_guarding(&venue, &p, old, 0).await {
+            Step::Placed { oid, .. } => assert_eq!(oid, old),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(venue.orders_sent(), 1, "the first stop only");
 }
 
 /// Packages L1c: a placed stop's answer carries the size Orbit sent (`size`), as sent to the venue;

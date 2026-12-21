@@ -412,6 +412,30 @@ fn the_slot_is_the_template_helpers_client_order_id() {
     );
 }
 
+/// A close refused because three orders haven't finished names each one, by slot, and the way out.
+#[test]
+fn a_close_with_no_free_slot_names_the_orders_and_the_way_out() {
+    let id = |s: u8| format!("{:#034x}", cloid_for(159, s));
+    let open = open_order_words(&json!([
+        {"coin": "HYPE", "side": "B", "sz": "2.5", "limitPx": "38", "cloid": id(0)},
+        {"coin": "HYPE", "side": "A", "sz": "1", "limitPx": "52.5", "cloid": id(1)},
+        {"coin": "HYPE", "side": "A", "sz": "<b>", "limitPx": "52.5", "cloid": id(2)},
+        {"coin": "HYPE", "side": "A", "sz": "1", "limitPx": "50"},
+    ]));
+    let r = close_slots_full(159, "HYPE", &open);
+    assert_eq!(r.state, "slots_full");
+    for part in [
+        "slot 0: buy 2.5 at 38;",
+        "slot 1: sell 1 at 52.5;",
+        "slot 2: waiting for approval or still being processed)",
+        "cancel one and its slot is free for this close",
+        "stop-losses already in place stay in place",
+        "Nothing was prepared.",
+    ] {
+        assert!(r.sentence.contains(part), "{part}: {}", r.sentence);
+    }
+}
+
 #[test]
 fn orbit_picks_a_free_slot_and_refuses_one_that_is_held() {
     use std::collections::BTreeSet;
