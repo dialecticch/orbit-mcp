@@ -1,11 +1,12 @@
 // One Needs-you list for this page and the paired page: Orbit's, whole, with this page's buttons on it.
 import {renderToStaticMarkup} from 'react-dom/server';
 import {describe,expect,it,vi} from 'vitest';
-import type {NeedItem,ProtectionNetwork,TermsStatus} from '../api';
+import type {HomeSummary,NeedItem,ProtectionNetwork,TermsStatus} from '../api';
 import {termsPending} from './TermsAccept';
 import {needsUnread,wholeList,type NeedsYouItem} from './homeModel';
 import {NeedsYouCard,bellNeeds} from './NeedsYouCard';
-import {NEEDS_MAYBE_MORE,NEEDS_UNREAD,TERMS_WAITING,leadSentence} from './HomePage';
+import {NEEDS_MAYBE_MORE,NEEDS_UNREAD,TERMS_WAITING,bellNote,leadSentence} from './HomePage';
+import {NeedsBell} from './OwnerShell';
 import {protectionLine} from './readState';
 import type {SafeScope} from './ownerNavigation';
 
@@ -53,6 +54,28 @@ describe('the Terms still open',()=>{
  it('by the banner’s own rule',()=>{
   const t=(over:object)=>({needed:true,accepted:false,...over}) as TermsStatus;
   expect([termsPending(null),termsPending(undefined),termsPending(t({pending:false})),termsPending(t({pending:true})),termsPending(t({}))]).toEqual([false,false,false,true,true]);
+ });
+});
+
+describe('the bell follows the heading',()=>{
+ const bell=(needs:{title:string;onOpen:()=>void}[],note:string|null)=>renderToStaticMarkup(<NeedsBell needs={needs} waiting={0} note={note} open onToggle={vi.fn()} onOverview={vi.fn()}/>);
+ const s=(over:object)=>({needs_you:[],overview:{needs_read:true,not_read:[]},terms:null,...over}) as unknown as HomeSummary;
+ it('empty and not fully read: says so in the menu and the label',()=>{
+  const html=bell([],bellNote(s({needs_you:null}),false,0));
+  expect(html).toContain(`>${NEEDS_UNREAD}</p>`);expect(html).toContain(`aria-label="Needs you. ${NEEDS_UNREAD}"`);
+  expect(html).not.toMatch(/Nothing needs you|nothing waiting/);
+ });
+ it('items and not fully read: the list, and that there may be more',()=>{
+  const html=bell([{title:'Save your backup',onOpen:vi.fn()}],bellNote(s({overview:{needs_read:true,not_read:[{what:'setup'}]}}),false,1));
+  expect(html).toContain('Save your backup');expect(html).toContain(NEEDS_MAYBE_MORE);
+ });
+ it('no answer yet, an answer that failed, open Terms, and a true all-clear',()=>{
+  expect(bellNote(null,false,0)).toBe('Checking your agent…');
+  expect(bellNote(null,true,0)).toBe(NEEDS_UNREAD);
+  expect(bellNote(s({}),true,0)).toBe(NEEDS_UNREAD);
+  expect(bellNote(s({terms:{pending:true}}),false,0)).toBe(TERMS_WAITING);
+  expect(bellNote(s({}),false,0)).toBeNull();
+  expect(bell([],null)).toContain('Nothing needs you');
  });
 });
 

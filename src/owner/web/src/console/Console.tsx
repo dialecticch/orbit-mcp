@@ -11,7 +11,7 @@ import {completedSetupFor} from './setupDone';
 import {scopeForSafe} from './ownerShellModel';
 import {initialOwnerSection,defaultSettingsItem,type SettingsGroup,type SettingsItem} from './ownerNavigation';
 import {OwnerShell,shellSafes} from './OwnerShell';
-import {HomePage,overviewPageNeeds,useOverviewReads} from './HomePage';
+import {HomePage,bellNote,overviewPageNeeds,useOverviewReads} from './HomePage';
 import {bellNeeds} from './NeedsYouCard';
 import {RulesPage,agentProposal} from './RulesPage';
 import {SettingsPage} from './SettingsPage';
@@ -255,7 +255,7 @@ function ControlledConsole({route,navigate,safes,scopes,safesError=null,onboardi
  const listed=wholeList(serverNeeds,!!overview.summary.value?.overview,[...planNeeds,...shellNeeds.items],scopes);
  const bell=listed.server?bellNeeds(listed.server,listed.page,onNeed,()=>navigate({page:'home',...(scope?{scope}:{})})):undefined;
  const scopeLabel=scope?shellSafes(safes,scopes).find(x=>x.scope.safe===scope.safe)?.label:undefined;
- return <OwnerShell route={route} navigate={navigate} waiting={pendingCount} needs={bell} settingUp={settingUp} protectionOff={protectionOff} changesChip={section!=='changes'?<ChangesChip count={changesTotal} onOpen={()=>navigate(CHANGES_ROUTE)}/>:null} plan={plan} defaultScope={planScope(scopes)} safes={shellSafes(safes,scopes)}><div data-console-root className="op-shell">
+ return <OwnerShell route={route} navigate={navigate} waiting={pendingCount} needs={bell} needsNote={noSafes?null:bellNote(overview.summary.value,overview.summary.failed,bell?.length??pendingCount)} settingUp={settingUp} protectionOff={protectionOff} changesChip={section!=='changes'?<ChangesChip count={changesTotal} onOpen={()=>navigate(CHANGES_ROUTE)}/>:null} plan={plan} defaultScope={planScope(scopes)} safes={shellSafes(safes,scopes)}><div data-console-root className="op-shell">
   <LossCheckHold pending={pending}/>
   <TermsBanner terms={overview.summary.value?.terms} onAccepted={overview.summary.retry}/>
   {route.review&&scope?(adapters.review?.({scope,reference:route.review,route,navigate})??<section role="status"><h2>Saved review</h2><p>This review cannot be reopened in this build. Its reference is preserved; no new transaction was submitted.</p></section>):<>

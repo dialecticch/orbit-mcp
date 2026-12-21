@@ -80,16 +80,18 @@ export function SafeSwitcher({safes,current,open,onToggle,onSelect,onManage}:{sa
 }
 
 /** The bell and its short list. Without a list, the count opens Overview. Exported for tests. */
-export function NeedsBell({needs,waiting,open,onToggle,onOverview}:{needs?:readonly ShellNeed[];waiting:number;open:boolean;onToggle:()=>void;onOverview:()=>void}) {
+export function NeedsBell({needs,waiting,note=null,open,onToggle,onOverview}:{needs?:readonly ShellNeed[];waiting:number;
+ /** Why an empty list isn't "nothing", or that there may be more. */note?:string|null;open:boolean;onToggle:()=>void;onOverview:()=>void}) {
  const count=needs?needs.length:waiting;
  const items:ShellNeed[]=needs?[...needs]:waiting>0?[{title:waiting===1?'One thing is waiting for you':`${waiting} things are waiting for you`,onOpen:onOverview}]:[];
  return <div className="v-switcher" data-switcher="needs">
-  <button type="button" className="v-icon-btn bell" aria-expanded={open} aria-controls="v-needs-menu" aria-label={count?`Needs you, ${count}`:'Needs you, nothing waiting'} title="Needs you" onClick={onToggle}>
+  <button type="button" className="v-icon-btn bell" aria-expanded={open} aria-controls="v-needs-menu" aria-label={count?`Needs you, ${count}${note?`. ${note}`:''}`:note?`Needs you. ${note}`:'Needs you, nothing waiting'} title="Needs you" onClick={onToggle}>
    <Icon name="bell"/>{count>0&&<span className="v-dot" aria-hidden="true">{count}</span>}
   </button>
   {open&&<div className="v-menu right" id="v-needs-menu" role="group" aria-label="Needs you">
-   <p className="v-menu-title">{items.length?'Needs you':'Nothing needs you'}</p>
+   <p className="v-menu-title">{items.length?'Needs you':note??'Nothing needs you'}</p>
    {!!items.length&&<ul>{items.map((n,i)=><li key={i}><button type="button" data-need-option={i} onClick={n.onOpen}><span className="v-status alert" aria-hidden="true"><i/></span>{n.title}</button></li>)}</ul>}
+   {!!items.length&&note&&<p className="v-menu-title" data-needs-note>{note}</p>}
   </div>}
  </div>;
 }
@@ -170,6 +172,8 @@ export function OwnerShell({route,navigate,waiting=0,plan=null,defaultScope,safe
  safes?:readonly ShellSafe[];
  /** What the bell lists. Without it the bell shows `waiting` and opens Overview. */
  needs?:readonly ShellNeed[];
+ /** What the bell adds to its list (homeModel's reading of it). */
+ needsNote?:string|null;
  /** A slot before the agent's state, for the changes-to-approve chip. */
  changesChip?:ReactNode;
  children:ReactNode}) {
@@ -216,7 +220,7 @@ export function OwnerShell({route,navigate,waiting=0,plan=null,defaultScope,safe
      <div className="v-spacer"/>
      {changesChip}
      {!agentHidden&&<AgentStatus agent={control} settingUp={settingUp} protectionOff={protectionOff}/>}
-     <NeedsBell needs={needs} waiting={waiting} open={menu==='needs'} onToggle={()=>toggle('needs')} onOverview={()=>{setMenu(null);go('home');}}/>
+     <NeedsBell needs={needs} waiting={waiting} note={needsNote} open={menu==='needs'} onToggle={()=>toggle('needs')} onOverview={()=>{setMenu(null);go('home');}}/>
     </header>
     <main className="v-content" id="page" tabIndex={-1}>{children}</main>
    </div>

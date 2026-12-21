@@ -69,6 +69,14 @@ export function leadSentence({agent,needs,down=false,staleAt=null,notSetUp=false
  return [termsOpen?TERMS_WAITING:'Nothing needs you.',''];
 }
 
+/** The bell's words beside its list, by the heading's rules: never "Nothing needs you" when Orbit couldn't check, hasn't
+ *  answered yet, or the Terms are open. null = the list says it all. */
+export function bellNote(s:HomeSummary|null|undefined,failed:boolean,count:number):string|null {
+ if(!s)return failed?NEEDS_UNREAD:'Checking your agent…';
+ if(failed||needsUnread(s))return count?NEEDS_MAYBE_MORE:NEEDS_UNREAD;
+ return !count&&termsPending(s.terms)?TERMS_WAITING:null;
+}
+
 /** Protection in one word: on everywhere, off somewhere, or couldn't be checked. */
 export type ProtectionState='on'|'off'|'unread'|null;
 export interface HomeViewProps {
