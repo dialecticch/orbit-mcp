@@ -295,6 +295,27 @@ async fn serve(fail: Arc<AtomicBool>) -> String {
     url
 }
 
+/// A first check that fails keeps its start: the losses made before the first
+/// check that works still count, also when Orbit's watchdog restarted between.
+#[tokio::test]
+async fn losses_before_the_first_check_that_works_still_count() {
+    let fail = Arc::new(AtomicBool::new(true));
+    let url = serve(fail.clone()).await;
+    let safe = Address::repeat_byte(0x0f);
+    let mut w = Watch::default();
+    assert!(
+        read_losses(&mut w, safe, &url, 4_000)
+            .await
+            .became_unreadable
+    );
+    let mut w: Watch = serde_json::from_value(serde_json::to_value(&w).unwrap()).unwrap();
+    fail.store(false, Ordering::SeqCst);
+    let found = read_losses(&mut w, safe, &url, 7_000).await;
+    let mut ids: Vec<_> = found.new_losses.iter().map(|l| l.ref_id.clone()).collect();
+    ids.sort();
+    assert_eq!(ids, ["hl:funding:5500:ETH", "hl:tid:1", "hl:tid:2"]);
+}
+
 #[tokio::test]
 async fn reads_every_dex_keeps_cursors_across_restarts_and_says_cant_check() {
     let fail = Arc::new(AtomicBool::new(false));

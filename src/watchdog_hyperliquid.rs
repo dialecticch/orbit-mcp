@@ -501,11 +501,14 @@ pub struct Found {
 
 /// Read new fills and funding since the cursors. All or nothing: a failed
 /// read leaves the cursors and losses as they were and marks the account
-/// unreadable. The first check of a Safe starts from `now_ms`.
+/// unreadable. The first check of a Safe starts from `now_ms`, and keeps that
+/// start when it fails, so the next one also reads what happened in between.
 pub async fn read_losses(w: &mut Watch, safe: Address, endpoint: &str, now_ms: u64) -> Found {
     let now = i64::try_from(now_ms / 1000).unwrap_or(i64::MAX);
     w.last_try_unix = Some(now);
     let was_unreadable = w.unreadable;
+    w.fills_from_ms.get_or_insert(now_ms);
+    w.funding_from_ms.get_or_insert(now_ms);
     let mut staged = w.clone();
     let result: Result<Vec<Loss>, &'static str> = async {
         let http = http()?;
