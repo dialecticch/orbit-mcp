@@ -1,9 +1,14 @@
 import {renderToStaticMarkup} from 'react-dom/server';
+import {readFileSync} from 'node:fs';
+import {fileURLToPath} from 'node:url';
 import {describe,expect,it} from 'vitest';
 import {PortfolioView} from './PortfolioPanel';
 import {coreAccountModels,type ManagedCore,type CoreAccount} from './coreRows';
 import {decimal,globalPortfolioModel,holdingGroups,partialPortfolio,visibleHoldingGroups,type GlobalPortfolioSnapshot} from './portfolioModel';
 import {approvedPortfolio} from './__fixtures__/portfolio';
+import {portfolioSummary} from './overviewModel';
+import {holdingsView} from './holdingsView';
+import {PortfolioSummaryView} from './PortfolioPage';
 
 const NOW=1_700_000_000_000;
 const safe='0x'+'2'.repeat(40);
@@ -32,11 +37,71 @@ describe('R28-11 unified Core rows',()=>{
   const html=renderToStaticMarkup(<PortfolioView snapshot={doc().safes[0] as typeof approvedPortfolio} aggregate={globalPortfolioModel(doc(),NOW)} chainAllocation={doc().global.chain_allocation}/>);
   expect(html).toContain('PnL -$55.00');expect(html).not.toMatch(/Perp account<\/td><td class="op-quantity-col"><\/td><td class="op-right">\$1\.00/);
  });
- it('unified-mode overlap is counted once, on the backend flag',()=>{
-  const acc=account({mode:'unified_account'});acc.spot.rows[0]={...acc.spot.rows[0],counts_toward_nav:false,overlap_reason:'Counted in perp equity'};
+ // The server's rule (hypercore_account.rs apply_overlap): the spot balance is the whole account in these two modes.
+ const IN_SPOT='Included in your Hyperliquid spot balance (unified account)';
+ const unified=(mode='unified_account',over:Partial<CoreAccount>={})=>{const acc=account({mode,...over});acc.spot.rows=[acc.spot.rows[0]];acc.native_perps={...acc.native_perps,counts_toward_nav:false,overlap_reason:IN_SPOT};return acc;};
+ it.each(['unified_account','portfolio_margin'])('%s: spot USDC counts once, perp equity is part of it, and nothing is missing',(mode)=>{
+  const [m]=coreAccountModels(scope(unified(mode)),NOW);
+  expect(m.counted).toBe(decimal('5'));expect(m.partial).toBe(false);expect(m.perps).toBe(0n);
+  const equity=m.rows.find(r=>r.id.endsWith(':equity'))!;expect(equity.counted).toBe(false);expect(equity.detail).toContain(IN_SPOT);
+  expect(partialPortfolio(m.rows,'USD').net).toBe(decimal('5'));
+  const g=globalPortfolioModel(doc(unified(mode)),NOW);expect(g.nav).toBe(decimal('82.24'));expect(g.partial).toBe(false);
+ });
+ // The accounts of the server's own tests (src/reads/hypercore_unified_tests.rs), as the server reports them: each must give
+ // the server's total and the server's partial. The recordings are Hyperliquid's own answers; the flags are apply_overlap's.
+ const recording=(name:string)=>JSON.parse(readFileSync(fileURLToPath(new URL(`../../../../../tests/fixtures/real/hyperliquid/${name}.json`,import.meta.url)),'utf8'));
+ const times=(units:string,price:string)=>{const v=decimal(units)!*decimal(price)!/10n**18n,n=v<0n?-v:v;return `${v<0n?'-':''}${n/10n**18n}.${(n%10n**18n).toString().padStart(18,'0')}`;};
+ type Balance={token:number;coin:string;total:string;hold:string};
+ const reported=(mode:string,balances:Balance[],equity:string,over:{hype?:string;issue?:string;positions?:{position:{coin:string;szi:string;positionValue:string;entryPx:string;unrealizedPnl:string}}[]}={}):CoreAccount=>{
+  const inSpot=mode==='unified_account'||mode==='portfolio_margin',usdcOut=mode==='unknown'||mode==='dex_abstraction';
+  return account({mode,spot:{complete:!over.issue,issues:over.issue?[over.issue]:[],provenance:fresh(),source:'fresh',rows:balances.map(b=>({token:b.token,coin:b.coin,total_units:b.total,held_units:b.hold,value_usd:times(b.total,b.token===0?'1':over.hype!),counts_toward_nav:!(usdcOut&&b.token===0),overlap_reason:usdcOut&&b.token===0?'x':null}))},
+   native_perps:{reported_equity_usd:equity,counts_toward_nav:!inSpot,overlap_reason:inSpot?IN_SPOT:null,positions:{complete:true,issues:[],provenance:fresh(),source:'fresh',rows:(over.positions??[]).map(({position:p})=>({coin:p.coin,signed_size:p.szi,notional_usd:p.positionValue,entry_price_usd:p.entryPx,unrealized_pnl_usd:p.unrealizedPnl}))}}});
+ };
+ const usdc=(total:string):Balance=>({token:0,coin:'USDC',total,hold:'0.0'});
+ const both=(acc:CoreAccount)=>{const [m]=coreAccountModels(scope(acc),NOW),g=globalPortfolioModel(doc(acc),NOW);expect(g.partial).toBe(m.partial);expect(partialPortfolio(m.rows,'USD').net??0n).toBe(m.counted);return m;};
+ it.each([['account_unified','unified_account','64',10n**16n],['account_portfolio_margin','portfolio_margin',null,null]] as const)('%s: the recorded account comes to Hyperliquid’s own figure, and is not partial',(name,mode,hype,within)=>{
+  const r=recording(name),exchange=decimal(r.exchange_account_value)!;
+  const m=both(reported(mode,r.spot.balances,r.perps.marginSummary.accountValue,{hype:hype??r.hype_mid,positions:r.perps.assetPositions}));
+  const off=m.counted-exchange;expect(off<0n?-off:off).toBeLessThanOrEqual(within??exchange/1000n);
+  expect(m.partial).toBe(false);expect(m.warnings).toEqual([]);expect(m.rows.some(x=>x.kind==='exposure')).toBe(true);
+ });
+ it.each([
+  ['default','5.0',undefined,'17',false],['disabled','5.0',undefined,'17',false],
+  ['unknown','5.0',undefined,'12',true],['dex_abstraction','5.0',undefined,'12',true],['unknown','0.0',undefined,'12',false],['dex_abstraction','0.0',undefined,'12',false],
+  ['unified_account',null,'spot_balances_unavailable','0',true],['unified_account',null,'invalid_spot_balance','0',true],['unified_account',null,'duplicate_spot_identity','0',true],
+  ['unified_account','50.0',undefined,'50',false],['disabled','50.0',undefined,'62',false],
+ ] as const)('server account: %s with spot %s (%s) is $%s, partial %s',(mode,spot,issue,total,partial)=>{
+  const m=both(reported(mode,spot===null?[]:[usdc(spot)],'12.0',{issue}));
+  expect(m.counted).toBe(decimal(total));expect(m.partial).toBe(partial);
+ });
+ it('an equity figure that is not counted never takes the total away when it is unreadable',()=>{
+  const acc=unified();acc.native_perps={...acc.native_perps,reported_equity_usd:'not a number'};
+  const g=globalPortfolioModel(doc(acc),NOW);expect(g.reason).toBeNull();expect(g.nav).toBe(decimal('82.24'));
+ });
+ it.each([['unknown','couldn’t read your Hyperliquid account mode'],['dex_abstraction','may already count your spot USDC']])('%s: spot USDC is left out, and the total says it is partial and why',(mode,why)=>{
+  const acc=account({mode});acc.spot.rows=[{...acc.spot.rows[0],counts_toward_nav:false,overlap_reason:'x'}];
   const [m]=coreAccountModels(scope(acc),NOW);
-  expect(m.counted).toBe(decimal('1'));expect(m.rows.find(r=>r.name==='USDC')!.detail).toContain('Counted in perp equity');
-  expect(partialPortfolio(m.rows,'USD').net).toBe(decimal('1'));
+  expect(m.counted).toBe(decimal('1'));expect(m.partial).toBe(true);expect(m.warnings.some(w=>w.includes(why))).toBe(true);
+  acc.spot.rows[0]={...acc.spot.rows[0],total_units:'0.0',value_usd:'0'};
+  expect(coreAccountModels(scope(acc),NOW)[0].partial).toBe(false);
+ });
+ it.each(['spot_balances_unavailable','invalid_spot_balance','duplicate_spot_identity'])('%s makes the total partial',(issue)=>{
+  const acc=unified();acc.spot={...acc.spot,issues:[issue]};
+  const [m]=coreAccountModels(scope(acc),NOW);expect(m.partial).toBe(true);expect(m.warnings.some(w=>w.includes('spot balances couldn’t be read'))).toBe(true);
+ });
+ it('USDC borrowed under portfolio margin is a debt: it lowers the total and shows as owed',()=>{
+  const acc=unified('portfolio_margin');acc.spot.rows=[{...acc.spot.rows[0],total_units:'-20.0',value_usd:'-20.00'},{token:150,coin:'HYPE',total_units:'2',held_units:'0',value_usd:'60.00'}];
+  const [m]=coreAccountModels(scope(acc),NOW);
+  expect(m.counted).toBe(decimal('40'));expect(m.countedAssets).toBe(decimal('60'));expect(m.countedDebt).toBe(decimal('20'));
+  expect(m.countedAssets-m.countedDebt).toBe(m.counted);expect(m.rows.find(r=>r.name==='USDC')!.debt).toBe(true);
+  const g=globalPortfolioModel(doc(acc),NOW);expect(g.debt! - globalPortfolioModel(doc(unified()),NOW).debt!).toBe(decimal('20'));
+ });
+ it('Portfolio keeps a unified account’s open positions and says where the money is counted, never "no price"',()=>{
+  const d=doc(unified()),s=portfolioSummary(d),v=holdingsView(s,d);
+  expect(s.approximate).toBe(false);expect(s.unpriced).toBe(0);
+  const line=v.lines.find(l=>l.symbol==='Hyperliquid account')!;expect(line.elsewhere).toBe(IN_SPOT);expect(line.value).toBeNull();
+  const html=renderToStaticMarkup(<PortfolioSummaryView summary={s} sub="" doc={d}/>);
+  expect(html).toContain('ETH · Short');expect(html).toContain(`${IN_SPOT}.`);expect(html).toContain('Not added');expect(html).not.toContain('no price just now');
  });
  it('never turns quote-unit marks into USD',()=>{
   const acc=account({quote_usd:null});acc.spot.rows[0]={...acc.spot.rows[0],value_usd:null,valuation:{amount_quote:'5.0',quote_coin:'USDC',quote_token:0,quote_token_id:'0x06',base_token_id:'0x0d',market_index:null,mark_quote_per_unit:'1',observed_at_ms:1,source:'spotMetaAndAssetCtxs',status:'indicative_quote_units_not_usd'}};

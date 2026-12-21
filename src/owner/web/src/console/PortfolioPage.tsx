@@ -74,7 +74,7 @@ export function PortfolioSummaryView({summary:s,sub,doc,asOf,old,stale=[],busy,o
   </div></section>}
  </div></div>;
  const view=holdingsView(s,doc);
- const unpriced=view.lines.filter(l=>l.value===null).map(l=>l.symbol);
+ const unpriced=view.lines.filter(l=>l.value===null&&!l.elsewhere).map(l=>l.symbol);
  const approx=s.approximate||s.missing.length>0||stale.length>0;
  const sentences=[
   ...stale.map(x=>`Couldn’t read ${x.network} just now. Its last known value is counted, from ${x.at}.`),
@@ -109,7 +109,7 @@ export function PortfolioSummaryView({summary:s,sub,doc,asOf,old,stale=[],busy,o
     <div><Ring title="By type" parts={view.byKind}/></div>
     <div><Ring title="By network" parts={view.byNetwork.map(p=>({...p,mark:<NetworkIcon chain={networkChain(p.label)} name={p.label}/>}))}/></div>
    </div>}
-   <HoldingsTable showKey={false} types={lineTypes(view.lines)} rows={view.lines.map(l=>l.value===null?{...l,note:`${l.symbol} has no price just now, so it isn’t in the total.`}:l)}/>
+   <HoldingsTable showKey={false} types={lineTypes(view.lines)} rows={view.lines.map(l=>l.elsewhere?{...l,note:`${l.elsewhere.replace(/\.$/,'')}.`}:l.value===null?{...l,note:`${l.symbol} has no price just now, so it isn’t in the total.`}:l)}/>
   </section>}
   {doc&&<Fees doc={doc}/>}
  </div></div>;

@@ -28,7 +28,7 @@ describe('Spec 1: sleeves and the HyperEVM fold',()=>{
   expect(g.nav).not.toBeNull();
   expect(g.sleeves.defi+g.sleeves.spot+g.sleeves.perps+g.sleeves.transit).toBe(g.nav);
   expect(html).toContain('DeFi $19.13 · Spot $63.73 · Perps $1.00');
-  const unified=account({mode:'unified_account'});unified.spot.rows[0]={...unified.spot.rows[0],counts_toward_nav:false,overlap_reason:'Counted in perp equity'};unified.spot.rows[1]={...unified.spot.rows[1],value_usd:'0.62'};
+  const unified=account({mode:'unified_account'});unified.native_perps={...unified.native_perps,counts_toward_nav:false,overlap_reason:'Included in your Hyperliquid spot balance (unified account)'};unified.spot.rows[1]={...unified.spot.rows[1],value_usd:'0.62'};
   const u=globalPortfolioModel(doc(unified),NOW);
   expect(u.sleeves.defi+u.sleeves.spot+u.sleeves.perps+u.sleeves.transit).toBe(u.nav);
  });
