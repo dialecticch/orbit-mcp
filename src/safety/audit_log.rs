@@ -58,7 +58,8 @@ pub enum AuditOutcome {
     /// A pending initial package-selection marker was retired. The reason is in params.
     SelectionMarkerRetired,
     /// A waiting, unexecuted first setup batch was set aside so the packages can be chosen again.
-    /// The digest and nonce are in params; the files are kept aside.
+    /// The digest and nonce are in params; the files are kept aside. With `permission_update` in
+    /// params, a waiting permission update was withdrawn instead; its files stay in place.
     SetupBatchDiscarded,
     /// A discarded first setup batch ran anyway; its kept binding was put back so setup finishes from its own snapshot.
     DiscardedSetupBatchRan,

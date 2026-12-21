@@ -4340,8 +4340,9 @@ impl Service {
                     )
                     .await
             {
-                // An update that can't run any more (item 100) is no longer the next step.
-                if card["state"] == "cannot_run" {
+                // An update that can't run any more (item 100), or was withdrawn, is no longer the
+                // next step.
+                if card["state"] != "waiting" {
                     body["batch_prerequisites"]["next"] = card["next"].clone();
                     body["next"] = card["next"].clone();
                 }
