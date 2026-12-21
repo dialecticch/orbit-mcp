@@ -2444,7 +2444,8 @@ mod tests {
             let fix = c.fix.as_ref().expect("fix");
             assert_eq!(c.status, CheckStatus::Missing);
             assert!(
-                fix.action.contains("<adapter> = 2") && fix.action.contains("will not guess"),
+                fix.action.contains("adapter=<adapter> and swapper_id=2")
+                    && fix.action.contains("will not guess"),
                 "{}",
                 fix.action
             );
