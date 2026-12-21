@@ -808,6 +808,8 @@ export interface NeedItem {
   /** Where the item's button goes. */
   open?: "billing" | "wallets" | "connections" | "protection" | "layout" | "hyperliquid" | null;
   open_safe?: string | null;
+  /** Set by the page, never sent: the button for an item the page knows how to fix (homeModel `wholeList`). */
+  page_action?: { label: string; to: unknown } | null;
   /** Orbit's own record, shown only behind "details". */
   technical?: unknown;
   /** Whether a signature request reached the owner's paired browser; absent when not known. */
@@ -839,6 +841,9 @@ export interface HomeSummary {
   activity: TimelineEntry[];
   /** Orbit's Terms while this install hasn't accepted them (the quiet banner); null once accepted. */
   terms?: TermsStatus | null;
+  /** Present when `needs_you` is the whole list, the one the paired page gets too (setup, backup, protection and plan
+   * items included). `not_read`: what Orbit couldn't check, so an empty list isn't "nothing". */
+  overview?: { needs_read?: boolean; not_read?: unknown[] } | null;
   /** One protection status per wallet and network; absent on an Orbit without it. */
   protection?: { networks: ProtectionNetwork[] } | null;
 }
@@ -850,6 +855,7 @@ export interface ProtectionNetwork {
   state: "on" | "catching_up" | "off" | "needs_restart" | "unknown";
   action?: "turn_on" | "add_fees" | "restart" | "check_again" | null;
   reason?: string | null;
+  turned_off?: boolean;
   read?: ReadState | null;
 }
 export interface TimelinePage { entries: TimelineEntry[]; from: number; to: number; complete: boolean }
