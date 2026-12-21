@@ -367,6 +367,204 @@ async fn a_failed_reading_of_a_pending_module_pauses_nothing() {
     assert_eq!(blocking[0]["chain"], "mainnet");
 }
 
+const NO_MODULE_FAILURE: &str =
+    "rpc: no code at 0x0000000000000000000000000000000000000000 at head block 100";
+
+/// `qwen` as a Safe connected without Orbit's module, and what its failed reading leaves behind.
+async fn after_failed_reading_without_a_module(
+    dir: &std::path::Path,
+    svc: &Service,
+    deploy_block: Option<u64>,
+) -> Vec<serde_json::Value> {
+    let settings = svc.settings();
+    let mut cfg = settings.machines["qwen"].clone();
+    cfg.module = Address::ZERO;
+    cfg.deploy_block = deploy_block;
+    crate::portfolio::poller::record_failed_reading(
+        &mocked(Asserter::new()),
+        dir,
+        &svc.inner.indexer,
+        "qwen",
+        &cfg,
+        &crate::onboard::reference_rpc::SpotOutcome::Agreed,
+        NO_MODULE_FAILURE,
+    )
+    .await;
+    crate::tools::setup_tools::network_pause_report(&settings)
+}
+
+/// The gate every live send takes, closes included, for a working Safe on `base` beside `qwen`.
+async fn the_working_safes_send(dir: &std::path::Path) -> crate::Result<Option<String>> {
+    crate::onboard::reference_rpc::confirm_unless_checked_clearing(
+        dir,
+        "base",
+        None,
+        DEPLOYED_SAFE,
+        DEPLOYED_MODULE,
+        None,
+        &[PENDING_SAFE, DEPLOYED_SAFE],
+        Default::default(),
+        true,
+    )
+    .await
+}
+
+/// A Safe that was never set up has no module to read: its failed reading is recorded nowhere, and
+/// a close on the working Safe of the same network passes the gate.
+#[tokio::test]
+async fn a_safe_never_set_up_does_not_hold_the_working_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path()).await;
+    let paused = after_failed_reading_without_a_module(dir.path(), &svc, None).await;
+    assert!(paused.is_empty(), "{paused:?}");
+    the_working_safes_send(dir.path()).await.unwrap();
+
+    // health_check says so, for that Safe only. No simulator: starting one without a network
+    // blocks this test's only thread.
+    {
+        let mut settings = svc.inner.settings.write().unwrap();
+        settings.fork.probe = "off".into();
+        settings.machines.get_mut("qwen").unwrap().module = Address::ZERO;
+    }
+    let health = svc
+        .health_check(Parameters(crate::tools::HealthCheckArgs::default()))
+        .await
+        .unwrap();
+    let health: serde_json::Value =
+        serde_json::from_str(&health.content[0].as_text().unwrap().text).unwrap();
+    let rows = health["machines"].as_array().unwrap();
+    let row = |name: &str| rows.iter().find(|r| r["name"] == name).unwrap();
+    assert_eq!(
+        row("qwen")["never_set_up"],
+        crate::portfolio::poller::NEVER_SET_UP,
+        "{health}"
+    );
+    assert!(row("older")["never_set_up"].is_null(), "{health}");
+}
+
+/// A difference the check finds on a Safe that was never set up is about the connection: it stops
+/// every Safe of the network, and the failed reading that follows doesn't cover it up.
+#[tokio::test]
+async fn a_real_disagreement_on_a_safe_never_set_up_stops_every_safe() {
+    use crate::onboard::reference_rpc as rr;
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path()).await;
+    rr::record_outcome(
+        dir.path(),
+        "base",
+        PENDING_SAFE,
+        &rr::SpotOutcome::Diverged("the owners differ".into()),
+    );
+    let paused = after_failed_reading_without_a_module(dir.path(), &svc, None).await;
+    assert_eq!(paused.len(), 1, "{paused:?}");
+    let e = the_working_safes_send(dir.path()).await.unwrap_err();
+    assert!(
+        matches!(
+            &e,
+            crate::Error::NetworkPaused {
+                failed_read: None,
+                ..
+            }
+        ),
+        "{e:?}"
+    );
+}
+
+/// A wallet that was set up and names no module now, or that may have been, stays strict: any one
+/// of its records is enough, and so is one that can't be read.
+#[tokio::test]
+async fn a_wallet_that_was_set_up_stays_strict_when_its_module_is_gone() {
+    type Before = fn(&std::path::Path, &Service);
+    let cases: [(&str, Before, Option<u64>); 6] = [
+        ("a start block in the config", |_, _| {}, Some(7)),
+        (
+            "a saved start block",
+            |_, svc| {
+                let store = svc.inner.indexer.lock().unwrap();
+                store.set_flag("deploy_block:qwen", "120").unwrap();
+            },
+            None,
+        ),
+        (
+            "a checked start block",
+            |_, svc| {
+                let store = svc.inner.indexer.lock().unwrap();
+                store.set_flag("deploy_block_checked:qwen", "120").unwrap();
+            },
+            None,
+        ),
+        (
+            "a saved reading",
+            |_, svc| {
+                let store = svc.inner.indexer.lock().unwrap();
+                store.insert_snapshot(&reading()).unwrap();
+            },
+            None,
+        ),
+        ("a setup record", |dir, _| record_module_of(dir), None),
+        (
+            "a setup record that can't be read",
+            |dir, _| {
+                record_module_of(dir);
+                std::fs::write(module_record(dir), "{").unwrap();
+            },
+            None,
+        ),
+    ];
+    for (what, before, deploy_block) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service(dir.path()).await;
+        before(dir.path(), &svc);
+        let paused = after_failed_reading_without_a_module(dir.path(), &svc, deploy_block).await;
+        assert_eq!(paused.len(), 1, "{what}: {paused:?}");
+        assert!(
+            the_working_safes_send(dir.path()).await.is_err(),
+            "{what}: the working Safe waits, as before"
+        );
+    }
+    // Another Safe's module record on this network says nothing about this one.
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path()).await;
+    let mut other = module_in_owner_batch_receipt("base", DEPLOYED_MODULE, Some(100));
+    other.detail.insert(
+        crate::onboard::quick_setup::MODULE_SAFE_KEY.into(),
+        format!("{DEPLOYED_SAFE:?}"),
+    );
+    Store::new(dir.path().join("quick-setup"))
+        .put(&other)
+        .unwrap();
+    let paused = after_failed_reading_without_a_module(dir.path(), &svc, None).await;
+    assert!(paused.is_empty(), "{paused:?}");
+}
+
+fn reading() -> crate::indexer::SnapshotRow {
+    crate::indexer::SnapshotRow {
+        machine: "qwen".into(),
+        block: 1,
+        ts_unix: 1,
+        nav: "0".into(),
+        nav_currency: "USDC".into(),
+        positions_json: "[]".into(),
+        balances_json: "[]".into(),
+        guardrails_json: "{}".into(),
+        warnings_json: "[]".into(),
+        nav_decimals: Some(6),
+    }
+}
+
+fn module_record(dir: &std::path::Path) -> std::path::PathBuf {
+    Store::new(dir.join("quick-setup")).path_for("base", QuickSetupState::ModuleDeployed)
+}
+
+fn record_module_of(dir: &std::path::Path) {
+    let mut receipt = module_in_owner_batch_receipt("base", PENDING_MODULE, Some(100));
+    receipt.detail.insert(
+        crate::onboard::quick_setup::MODULE_SAFE_KEY.into(),
+        format!("{PENDING_SAFE:?}"),
+    );
+    Store::new(dir.join("quick-setup")).put(&receipt).unwrap();
+}
+
 /// A module Orbit has read before is never pending again, and one the Safe has
 /// enabled with no code there (a wrong recorded address after the batch ran) is
 /// a real fault: both still pause.

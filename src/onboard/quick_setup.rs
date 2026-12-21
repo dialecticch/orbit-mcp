@@ -2435,6 +2435,58 @@ impl Store {
         Ok(safes)
     }
 
+    /// Whether a setup record names a module for `safe` on `chain`'s network. A record that can't be
+    /// read is an error, never "none"; one that doesn't say whose module it is counts as this Safe's.
+    pub fn module_recorded_for(
+        &self,
+        chain: &str,
+        safe: alloy::primitives::Address,
+    ) -> Result<bool, String> {
+        const UNREADABLE: &str = "Orbit couldn't read which modules its setup recorded.";
+        let read = |dir: &std::path::Path, state: QuickSetupState| match std::fs::read_to_string(
+            dir.join(format!("{}.json", state.label())),
+        ) {
+            Ok(raw) => serde_json::from_str::<Receipt>(&raw)
+                .ok()
+                .filter(|r| r.state == state)
+                .map(Some)
+                .ok_or_else(|| UNREADABLE.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(UNREADABLE.to_string()),
+        };
+        let entries = match std::fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err(UNREADABLE.into()),
+        };
+        let network = crate::chain::chain_id_for(chain);
+        for entry in entries {
+            let dir = entry.map_err(|_| UNREADABLE.to_string())?.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let Some(module) = read(&dir, QuickSetupState::ModuleDeployed)? else {
+                continue;
+            };
+            let recorded_on = crate::chain::chain_id_for(&module.chain);
+            if recorded_on.is_some() && network.is_some() && recorded_on != network {
+                continue;
+            }
+            if !module
+                .actual
+                .or(module.predicted)
+                .is_some_and(|m| !m.is_zero())
+            {
+                continue;
+            }
+            let created = read(&dir, QuickSetupState::SafeDeployed)?;
+            if module_receipt_safe(&module, created.as_ref()).is_none_or(|s| s == safe) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn get(&self, chain: &str, state: QuickSetupState) -> crate::Result<Option<Receipt>> {
         let path = self.path(chain, state);
         if !path.exists() {

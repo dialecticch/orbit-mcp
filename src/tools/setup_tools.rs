@@ -800,6 +800,11 @@ impl Service {
                         let g = self.inner.indexer.lock().unwrap();
                         crate::indexer::event_sync::deploy_block_mismatch(&g, name, m)
                     };
+                    let never_set_up = {
+                        let g = self.inner.indexer.lock().unwrap();
+                        crate::portfolio::poller::never_set_up(&g, &settings.state_dir(), name, m)
+                            .then_some(crate::portfolio::poller::NEVER_SET_UP)
+                    };
                     let guardian_move = tokio::time::timeout(
                         left(),
                         crate::guardian_move::read_status(settings, providers, name),
@@ -835,6 +840,7 @@ impl Service {
                     onchain_root,
                     root_matches,
                     module_enabled,
+                    never_set_up,
                     root_state,
                     // The shared sentence carries no tool name — a portal surface
                     // renders it as is — so the one reader who is at a terminal

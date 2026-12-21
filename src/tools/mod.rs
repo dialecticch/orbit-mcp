@@ -5913,6 +5913,9 @@ struct MachineHealth {
     /// Is the agent's module enabled on this Safe? `null` means the chain could not be asked (a
     /// failed read); `false` means the Safe was never set up for the agent, which no retry can change.
     module_enabled: Option<bool>,
+    /// Set for a Safe that was never set up with Orbit: what that means, in one sentence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    never_set_up: Option<&'static str>,
     /// What the live root is, so no surface reads a bare `root_matches: false` as "this Safe is wrong".
     root_state: crate::portfolio::RootState,
     /// The one sentence for `root_state`, so every surface says it the same way.

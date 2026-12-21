@@ -974,6 +974,74 @@ async fn a_check_that_compared_nothing_never_lifts_a_pause() {
     );
 }
 
+/// What 0.1.18 saved for a Safe that was never set up (no module address): it holds the working
+/// Safe until the background check of that Safe agrees, and a difference saved under the same entry
+/// is never dropped without that agreement.
+#[tokio::test]
+async fn an_older_pause_of_a_safe_without_a_module_lifts_at_an_agreeing_check() {
+    const NEVER_SET_UP: Address = Address::repeat_byte(0x3c);
+    let with_owner = |owner: Address| {
+        let s = endpoint(5);
+        let mut st = s.lock().unwrap();
+        st.owners.insert(NEVER_SET_UP, (vec![owner], 1));
+        // A call to an address without code answers nothing, and doesn't revert.
+        st.calls.insert(
+            (
+                Address::ZERO,
+                crate::chain::module::IMakinaXModule::accountingCurrencyCall {}.abi_encode(),
+            ),
+            vec![],
+        );
+        drop(st);
+        s
+    };
+    let held =
+        |dir: &Path| refuse_if_paused_among(dir, "base", Some(&[SAFE, NEVER_SET_UP])).is_err();
+    for (disagreed_before, owner_there, lifts) in [
+        (false, OWNER, true),
+        (true, OWNER, true),
+        (true, ACCT, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        if disagreed_before {
+            record_outcome(
+                dir.path(),
+                "base",
+                NEVER_SET_UP,
+                &SpotOutcome::Diverged("the owners differ".into()),
+            );
+        }
+        record_reading_failure(
+            dir.path(),
+            "base",
+            NEVER_SET_UP,
+            &SpotOutcome::Agreed,
+            "no code at 0x0000000000000000000000000000000000000000 at head block 100",
+        );
+        assert!(held(dir.path()), "held as 0.1.18 left it");
+        tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+        set_test_references(vec![rpc::serve(with_owner(OWNER)).await]);
+        let configured = crate::chain::provider_from_endpoints(
+            &[rpc::serve(with_owner(owner_there)).await],
+            "configured",
+        )
+        .unwrap();
+        let outcome = spot_check_safe(
+            dir.path(),
+            "base",
+            &configured,
+            NEVER_SET_UP,
+            Address::ZERO,
+            None,
+            "b",
+            Default::default(),
+        )
+        .await;
+        assert_eq!(outcome == SpotOutcome::Agreed, lifts, "{outcome:?}");
+        assert_eq!(held(dir.path()), !lifts, "{outcome:?}");
+    }
+}
+
 /// Another Safe's failed-reading pause on the same network still refuses this
 /// Safe's send, so a simulation does not say "ready" for it.
 #[tokio::test]
