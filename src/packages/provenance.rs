@@ -54,6 +54,10 @@ pub struct MachineProvenance {
     /// refused, never neutral).
     #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
     pub owner_leaves: BTreeMap<String, OwnerLeaf>,
+    /// The loaded root has no record on this computer, so which of its leaves are owner targets is
+    /// not known: a transfer verb no installed package declares is refused, never neutral.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub owner_leaves_unknown: bool,
     /// Installed package ids with a feed block on this chain.
     pub feed_packages: Vec<String>,
     /// Installed packages that DECLARE positions here but serve NO feed

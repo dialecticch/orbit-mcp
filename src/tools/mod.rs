@@ -588,7 +588,7 @@ fn migration_requirements(
 
 /// Rebuild the K4 provenance map from config + rootfiles + the installed
 /// registry. Called at startup, on refresh, and after install/remove.
-fn build_provenance(
+pub(crate) fn build_provenance(
     settings: &Settings,
     libraries: &BTreeMap<String, InstructionLibrary>,
     packages: &crate::packages::registry::PackageRegistry,
@@ -604,20 +604,25 @@ fn build_provenance(
             .unwrap_or_default();
         let installed = packages.list(name).unwrap_or_default();
         let mut prov = crate::packages::provenance::build(chain_id, &position_ids, &installed);
-        // A removed package governs its leaves until the live root drops them, judged against the
-        // loaded root's record.
-        let record = packages
-            .retired(name)
-            .is_ok_and(|r| !r.is_empty())
-            .then(|| {
-                let root = format!("{:?}", libraries.get(name)?.root());
-                let sc = crate::compose::load_caliber_for_root(&settings.state_dir(), name, &root)?;
-                Some(crate::compose::RecordLeaves::new(
+        // The loaded root's own record.
+        let loaded_root = libraries
+            .get(name)
+            .filter(|l| !l.is_placeholder() && !l.root().is_zero())
+            .map(|l| format!("{:?}", l.root()));
+        let stored = loaded_root.as_deref().and_then(|root| {
+            crate::compose::load_caliber_for_root(&settings.state_dir(), name, root)
+        });
+        // A removed package governs its leaves until the live root drops them, judged against that
+        // record.
+        let record = stored
+            .as_ref()
+            .filter(|_| packages.retired(name).is_ok_and(|r| !r.is_empty()))
+            .map(|sc| {
+                crate::compose::RecordLeaves::new(
                     &sc.doc,
                     &crate::compose::offline_template_trees(settings, Some(&sc.integrations_ref)),
-                ))
-            })
-            .flatten();
+                )
+            });
         crate::packages::retired::apply_stored(
             &mut prov,
             packages,
@@ -625,10 +630,13 @@ fn build_provenance(
             chain_id,
             record.as_ref(),
         );
-        // Orbit's own composed leaves (owner targets), from this Orbit's persisted caliber: the only
+        // Orbit's own composed leaves (owner targets), from the loaded root's record: the only
         // record of which position id carries which owner-attested recipient.
-        if let Some(sc) = crate::compose::load_caliber(&settings.state_dir(), name) {
-            prov.owner_leaves = crate::packages::provenance::owner_leaves_of(&sc.doc);
+        match &stored {
+            Some(sc) => {
+                prov.owner_leaves = crate::packages::provenance::owner_leaves_of(&sc.doc);
+            }
+            None => prov.owner_leaves_unknown = loaded_root.is_some(),
         }
         map.insert(name.clone(), prov);
     }

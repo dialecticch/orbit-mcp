@@ -1527,8 +1527,24 @@ pub fn harvest_refusal(
     }
     match harvest_direction(&prov.packages, action) {
         HarvestDirection::Refuse(r) => Some(r),
+        HarvestDirection::Silent if prov.owner_leaves_unknown => unrecorded_transfer(action),
         _ => None,
     }
+}
+
+/// With no record of the loaded root, a transfer verb Orbit composes for owner targets may be one:
+/// its recipient and cap are not known, so it is refused.
+fn unrecorded_transfer(action: &str) -> Option<crate::policy::engine::HarvestRefusal> {
+    let verb = action.split('.').nth(1).unwrap_or(action);
+    crate::owner_targets::is_kit_egress_verb(verb).then(|| crate::policy::engine::HarvestRefusal {
+        rule: "direction.transfer_unrecorded",
+        message: format!(
+            "Orbit has no record on this computer of the permissions this Safe uses now, so it can't \
+             tell which limit applies to `{verb}`. Nothing was sent. Prepare a permissions update \
+             with compose_root and have the owner sign it; Orbit then has the record and this \
+             transfer is checked against its own limit"
+        ),
+    })
 }
 
 pub fn feed_facts(
