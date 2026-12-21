@@ -29,7 +29,7 @@ pub(crate) struct ValueParts {
 }
 
 /// Said in place of a change that would compare the two ways of counting.
-pub(crate) const COUNTED_DIFFERENTLY: &str = "Orbit now counts this Hyperliquid account's money differently, so the change since yesterday comes back once there is a day of new history.";
+pub(crate) const COUNTED_DIFFERENTLY: &str = "Orbit now counts the money in this Hyperliquid account differently. The change since yesterday shows again once there is a day of new history.";
 /// For the agent, on a series that holds both.
 pub(crate) const OLD_COUNT_NOTE: &str = "Points with old_count true counted the Hyperliquid account another way and aren't comparable with the others. Never report the difference between them as a gain or loss.";
 
