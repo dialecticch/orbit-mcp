@@ -166,3 +166,47 @@ fn a_change_in_how_money_is_counted_is_never_shown_as_a_gain() {
     let old = vec![at(24, "100", true), at(0, "101", true)];
     assert_eq!(since_yesterday(&old, now)["change"], "1.00");
 }
+
+/// The owner page's tests read this file as get_history's answer, so its field names must be the real
+/// ones: none missing, none extra.
+#[tokio::test]
+async fn the_pages_sample_has_the_field_names_of_a_real_answer() {
+    use rmcp::handler::server::wrapper::Parameters;
+    type Names<'a> = std::collections::BTreeSet<&'a String>;
+    fn names(v: &serde_json::Value) -> Names<'_> {
+        v.as_object().expect("an object").keys().collect()
+    }
+    // Some names are only on some points, so all points count together.
+    fn point_names(v: &serde_json::Value) -> Names<'_> {
+        let points = v["series"].as_array().expect("a series");
+        points.iter().flat_map(names).collect()
+    }
+    let sample: serde_json::Value = serde_json::from_str(include_str!(
+        "../owner/web/src/console/fixtures/valueHistory.json"
+    ))
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let service = crate::tools::tests::offline_service(dir.path()).await;
+    let now = chrono::Utc::now().timestamp();
+    for (ago_h, nav) in [(24, "100"), (0, "101")] {
+        let mut reading = row(now - ago_h * 3_600, nav);
+        reading.machine = "demo".into();
+        if ago_h > 0 {
+            reading.warnings_json = r#"["one price is missing"]"#.into();
+        }
+        let store = service.inner.indexer.lock().unwrap();
+        store.insert_snapshot(&reading).unwrap();
+    }
+    for (kind, safe) in [("all", "*"), ("one", "demo")] {
+        let args = serde_json::json!({"safe": safe, "resolution": "hourly"});
+        let args = serde_json::from_value(args).unwrap();
+        let answer = service.get_history(Parameters(args)).await.unwrap();
+        let text = &answer.content[0].as_text().unwrap().text;
+        let real: serde_json::Value = serde_json::from_str(text).unwrap();
+        let shown = &sample[kind];
+        assert_eq!(names(shown), names(&real), "{kind}");
+        assert_eq!(point_names(shown), point_names(&real), "{kind} points");
+        let since = "since_yesterday";
+        assert_eq!(names(&shown[since]), names(&real[since]), "{kind} {since}");
+    }
+}
