@@ -6685,7 +6685,7 @@ impl Service {
             )
             .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?;
             let binary = crate::watchdog_autostart::binary_beside_orbit()
-                .map_err(|e| McpError::invalid_params(e, None))?;
+                .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?;
             revalidate_scope()?;
             {
                 let current = self.inner.settings.read().unwrap();
