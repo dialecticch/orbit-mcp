@@ -303,11 +303,10 @@ fn swapper_mapping_check(
                     swappers::range_note(scan)
                 ),
                 Fix {
-                    owner: Fixer::SafeOwner,
-                    // No "config.toml" in the action itself: `instruction_line`
-                    // already renders "In the config.toml: …" around it.
+                    // The agent writes that one local line with its own tool.
+                    owner: Fixer::HostAgent,
                     action: format!(
-                        "add these lines (NO Safe transaction needed — the router is already registered under swapperId {id}):\n{line}\nthen run refresh_state.{naming}"
+                        "Call add_swapper_mapping with safe={machine}, adapter={name} and swapper_id={id}, then refresh_state. Nothing for the owner to approve.{naming}"
                     ),
                     params: serde_json::json!({
                         "config_snippet": line,
@@ -2349,10 +2348,11 @@ mod tests {
             assert_eq!(c.status, CheckStatus::Missing);
             let fix = c.fix.as_ref().expect("fix present");
             assert_eq!(fix.where_, "config.toml");
-            assert_eq!(fix.owner, Fixer::SafeOwner);
+            assert_eq!(fix.owner, Fixer::HostAgent);
             assert!(
-                fix.action
-                    .contains("[safes.mainnet_safe.swappers]\nkyber = 1"),
+                fix.action.starts_with(
+                    "Call add_swapper_mapping with safe=mainnet_safe, adapter=kyber and swapper_id=1, then refresh_state."
+                ),
                 "{}",
                 fix.action
             );
@@ -2368,10 +2368,13 @@ mod tests {
                     .contains("setSwapperTargets"),
                 "a remedy that creates a duplicate registration is worse than none: {fix:?}"
             );
-            // And the rendered human step reads as a config edit, not a signature.
+            // And the rendered step is the agent's, not a signature.
             let line = crate::setup::instruction_line(fix);
             println!("─── instruction ───\n{line}");
-            assert!(line.starts_with("In the config.toml:"), "{line}");
+            assert!(
+                line.starts_with("Host agent: Call add_swapper_mapping"),
+                "{line}"
+            );
         }
 
         /// False-positive guard: Base registers Kyber under swapperId 0 while the manifest declares 1; `kyber = 0` is correct there,

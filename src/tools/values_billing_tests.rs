@@ -1079,6 +1079,35 @@ async fn get_context_says_the_placeholder_is_no_safe_yet() {
     assert!(v.get("safe_note").is_none(), "{v}");
 }
 
+/// A new install has no saved reading either. Asking for money says no Safe is set up yet, not
+/// that the network couldn't be reached.
+#[tokio::test]
+async fn before_a_safe_exists_the_balance_reads_say_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = placeholder_service(dir.path()).await;
+    let balances = text(
+        &svc.get_balances(Parameters(
+            serde_json::from_value(json!({"safe": "demo", "fresh": true})).unwrap(),
+        ))
+        .await
+        .unwrap(),
+    );
+    for v in [balances, portfolio(&svc, "demo").await] {
+        assert!(v["safe_address"].is_null(), "{v}");
+        assert_eq!(v["safe_note"], crate::onboard::context::NO_SAFE_YET, "{v}");
+        assert!(!v.to_string().contains("network"), "{v}");
+    }
+    let all = portfolio(&svc, "*").await;
+    let row = &all["safes"][0];
+    assert_eq!(
+        row["safe_note"],
+        crate::onboard::context::NO_SAFE_YET,
+        "{all}"
+    );
+    assert!(row.get("error").is_none(), "{all}");
+    assert!(!all.to_string().contains(ZERO), "{all}");
+}
+
 /// get_portfolio's all-Safes answer (the one that carries
 /// `safe_address`) shows none for the placeholder, and says why.
 #[tokio::test]

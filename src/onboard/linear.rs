@@ -105,6 +105,8 @@ pub struct LinearFacts {
     /// The setup batch is with the owner (queued in their Safe app, or its file downloaded) and has
     /// not landed yet.
     pub batch_handed_over: bool,
+    /// The owner imports the batch as a file; otherwise it waits in their Safe app.
+    pub owner_export: bool,
     /// A Safe connected with configure_safe (configured on this network, and not the Safe this
     /// computer's quick setup created here). Its setup goes install, compose, batch; nothing is
     /// created for it.
@@ -151,6 +153,7 @@ impl LinearFacts {
             source_threshold: 0,
             source_owners_copied: false,
             batch_handed_over: false,
+            owner_export: false,
             adopted: false,
             guardian_key_missing: false,
             limits_owed: false,
@@ -176,21 +179,26 @@ pub fn keystore_next() -> &'static str {
      `record_rpc_profile`, then `record_quick_setup_inputs`."
 }
 
+/// Chat takes over a setup that is already under way.
+pub const CONTINUE_IN_CHAT: &str = "Setup continues here in chat from where it was. Call \
+     get_onboarding_status and follow its next.";
+
 pub fn collect_inputs_next() -> &'static str {
     // First setup in chat is one reply.
     "Ask the owner ONE question, with the defaults shown as facts first: the wallet \
      address(es) that will control the Safe (and, if more than one, how many approvals are needed); \
      the care level, Cautious unless they change it (Cautious, Balanced or Active; it also \
      sets the wait between actions); roughly how much they will put in (their limits are \
-     sized from it); and the packages, all on except Token Transfers (Gas Top Up is on). \
+     sized from it); and the packages: \"Orbit's defaults, which I'll name once your wallet \
+     exists (Gas Top Up on, Token Transfers off)\". \
      They reply with their address and amount, changing any default or saying yes to the \
      defaults shown. Then record_quick_setup_inputs (signers, threshold, chain, preset, \
      balance_anchor), record the packages with select_setup_packages, and run_quick_setup: \
      it answers with the gas to send. After the gas arrives, tell the owner, \
      ask \"Start?\" and STOP until they reply; then run_quick_setup with \
      owner_started: true. \
-     Ask no separate wait question and no limits interview, and do not ask wizard or chat, \
-     or new or existing Safe, when that answer is already known. \
+     Ask no separate wait question and no limits interview, and do not ask wizard or chat \
+     when that answer is already known. \
      Do not ask which paid package. The owner page is served by the session \
      that is already running. If the owner closed it, tell them to reopen the owner page, or reopen it for them with \
      open_owner_wizard; never paste or build its link."
@@ -397,10 +405,34 @@ pub fn propose_batch_next(facts: &LinearFacts) -> String {
     )
 }
 
+/// The owner's approval of the setup, in their words, for the one route in use: the batch waits in
+/// their Safe app, or they import its file there.
 pub fn owner_execute_next(facts: &LinearFacts) -> String {
+    let link = |url: fn(&str, Address) -> Option<String>| {
+        facts
+            .safe
+            .and_then(|safe| url(&facts.chain, safe))
+            .unwrap_or_else(|| "https://app.safe.global".into())
+    };
+    let (words, file) = if facts.owner_export {
+        (
+            format!(
+                "Here is your setup as a file. Open {}, add the file, check it, approve it and run it. Tell me when it's done.",
+                link(crate::kit_chain::safe_builder_url)
+            ),
+            " Attach the batch file with it.",
+        )
+    } else {
+        (
+            format!(
+                "Your setup is waiting for you in your Safe app: {}. Check it, approve it and run it. Tell me when it's done.",
+                link(crate::kit_chain::safe_queue_url)
+            ),
+            "",
+        )
+    };
     format!(
-        "The setup is with the owner now: the Safe OWNER imports the exported batch when owner_export was selected, or opens the Safe-service proposal, and executes the onboarding batch. Do not generate or propose it again. {} Stay in this chat. Do not start owner-serve.",
-        safe_app_links(facts)
+        "The setup is with the owner now. Tell them: \"{words}\"{file} Do not generate or propose it again. Stay in this chat. Do not start owner-serve."
     )
 }
 
@@ -719,14 +751,26 @@ pub fn fund_safe_next(facts: &LinearFacts) -> String {
         .safe
         .map(|a| a.to_checksum(None))
         .unwrap_or_else(|| "the Safe address from get_onboarding_status".into());
-    let tokens = if facts.first_action_tokens.is_empty() {
-        "the ones get_first_action lists".to_owned()
+    fund_ask(
+        &crate::kit_chain::display_name(&facts.chain),
+        &address,
+        &facts.first_action_tokens,
+    )
+}
+
+/// The funding ask, shared by the rail's deposit step and the verified completion.
+fn fund_ask(network: &str, address: &str, tokens: &[String]) -> String {
+    let (listed, send) = if tokens.is_empty() {
+        (
+            "the ones get_first_action lists; read it first and name them in place of <tokens>"
+                .to_string(),
+            "<tokens>".to_string(),
+        )
     } else {
-        facts.first_action_tokens.join(", ")
+        (tokens.join(", "), tokens.join(" or "))
     };
     format!(
-        "Setup is verified and the Safe is empty. Tell the user they can fund it now: send {} assets to {address}; supported first-action tokens are {tokens}. Then wait for the user to say it is sent and read `get_balances` with fresh=true; continue when a balance is non-zero. Do not list verification details.",
-        crate::kit_chain::display_name(&facts.chain)
+        "Setup is verified and the Safe is empty. Tell the user: \"Your wallet is ready and empty. To start, send {send} on {network} to {address}. Tell me when it's sent.\" Supported first-action tokens are {listed}. Then wait for the user to say it is sent and read `get_balances` with fresh=true; continue when a balance is non-zero. Do not list verification details."
     )
 }
 
@@ -771,14 +815,7 @@ pub fn completion_next(
     if funding == SafeFunding::Funded {
         "Everything is ready and the Safe holds funds. Offer these five next moves, with the first marked as recommended: Build your portfolio (recommended: a short conversation about goals, time horizon and comfort with risk, then an example split the user decides on; if chosen, follow the orbit-portfolio-construction skill's bootstrap section); make a trade; set up a new chain; view the owner portal (only if `onboarding_access` says the browser link is reachable); subscribe to Basic or Pro packages for DeFi positions, tokenized stocks and Hyperliquid perps. Do not begin any of them before the user picks. Wait for the user's choice.".to_string()
     } else {
-        format!(
-            "Setup is verified and the Safe is empty. Tell the user they can fund it now: send {network} assets to {address}; supported first-action tokens are {}. Then wait for the user to say it is sent and read `get_balances` with fresh=true; continue when a balance is non-zero. Do not list verification details.",
-            if suggested.is_empty() {
-                "the ones get_first_action lists".to_string()
-            } else {
-                suggested.join(", ")
-            }
-        )
+        fund_ask(network, address, suggested)
     }
 }
 
@@ -1517,7 +1554,13 @@ mod tests {
             ..LinearFacts::blank_chat()
         });
         assert_eq!(unfunded.step, RailStep::AhaDeposit);
-        assert!(unfunded.next.contains("fund it now"), "{}", unfunded.next);
+        assert!(
+            unfunded
+                .next
+                .contains("To start, send USDC or WETH on Base to 0x"),
+            "{}",
+            unfunded.next
+        );
         assert!(
             unfunded
                 .next
@@ -1830,7 +1873,7 @@ mod tests {
         assert!(t.contains("ONE question"), "{t}");
         assert!(t.contains("Cautious unless they change it"), "{t}");
         assert!(
-            t.contains("all on except Token Transfers (Gas Top Up is on)"),
+            t.contains("name once your wallet") && t.contains("Gas Top Up on, Token Transfers off"),
             "{t}"
         );
         assert!(t.contains("preset"), "{t}");
@@ -2167,9 +2210,9 @@ mod completion_status_tests {
     }
 
     /// The funding ask for an empty or unreadable Safe, word for word.
-    fn pre_rc4_funding_ask() -> String {
+    fn funding_ask() -> String {
         format!(
-            "Setup is verified and the Safe is empty. Tell the user they can fund it now: send {NETWORK} assets to {ADDRESS}; supported first-action tokens are USDC, WETH. Then wait for the user to say it is sent and read `get_balances` with fresh=true; continue when a balance is non-zero. Do not list verification details."
+            "Setup is verified and the Safe is empty. Tell the user: \"Your wallet is ready and empty. To start, send USDC or WETH on {NETWORK} to {ADDRESS}. Tell me when it's sent.\" Supported first-action tokens are USDC, WETH. Then wait for the user to say it is sent and read `get_balances` with fresh=true; continue when a balance is non-zero. Do not list verification details."
         )
     }
 
@@ -2269,19 +2312,19 @@ mod completion_status_tests {
             completion_from_snapshot(snapshot(&["0", "0"]), NETWORK, ADDRESS, &suggested());
         assert_eq!(funding, SafeFunding::Empty);
         assert!(funded.is_empty());
-        assert_eq!(next, pre_rc4_funding_ask());
+        assert_eq!(next, funding_ask());
 
         let (funding, _, next) =
             completion_from_snapshot(snapshot(&["0", "n/a"]), NETWORK, ADDRESS, &suggested());
         assert_eq!(funding, SafeFunding::Unknown);
-        assert_eq!(next, pre_rc4_funding_ask());
+        assert_eq!(next, funding_ask());
     }
 
     /// An empty Safe keeps the funding ask and names no skill.
     #[test]
     fn an_unfunded_completion_keeps_the_funding_ask() {
         let next = completion_next(SafeFunding::Empty, NETWORK, ADDRESS, &suggested());
-        assert_eq!(next, pre_rc4_funding_ask());
+        assert_eq!(next, funding_ask());
         assert!(!next.contains("orbit-portfolio-construction"), "{next}");
         assert!(!next.contains("Build your portfolio"), "{next}");
     }
@@ -2290,7 +2333,7 @@ mod completion_status_tests {
     #[test]
     fn an_unreadable_completion_keeps_todays_next() {
         let next = completion_next(SafeFunding::Unknown, NETWORK, ADDRESS, &suggested());
-        assert_eq!(next, pre_rc4_funding_ask());
+        assert_eq!(next, funding_ask());
         let fallback = completion_next(SafeFunding::Unknown, NETWORK, ADDRESS, &[]);
         assert!(
             fallback.contains("the ones get_first_action lists"),
@@ -2383,6 +2426,36 @@ mod stable_s1_tests {
             !n.next.contains("Create the operator key now"),
             "{}",
             n.next
+        );
+    }
+
+    /// The approval step gives the owner one route: their Safe app queue, or the file.
+    #[test]
+    fn the_approval_step_names_only_the_route_in_use() {
+        let queue = LinearFacts {
+            safe: Some(Address::repeat_byte(1)),
+            ..LinearFacts::blank_chat()
+        };
+        let next = owner_execute_next(&queue);
+        assert!(
+            next.contains("\"Your setup is waiting for you in your Safe app: https://app.safe.global/transactions/queue?safe=base:"),
+            "{next}"
+        );
+        assert!(!next.contains("file") && !next.contains("import"), "{next}");
+        let file = LinearFacts {
+            owner_export: true,
+            ..queue
+        };
+        let next = owner_execute_next(&file);
+        assert!(
+            next.contains(
+                "\"Here is your setup as a file. Open https://app.safe.global/apps/open?safe=base:"
+            ),
+            "{next}"
+        );
+        assert!(
+            !next.contains("waiting for you") && !next.contains("queue"),
+            "{next}"
         );
     }
 

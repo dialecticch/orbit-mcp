@@ -428,9 +428,13 @@ impl Service {
 /// A first setup batch is never prepared for a Safe that already has permissions: it would sit
 /// beside them as a second, valid transaction.
 pub(crate) fn first_setup_already_live() -> McpError {
-    refuse(
-        "setup_already_ran",
+    McpError::invalid_params(
         "This Safe already has package permissions, so Orbit didn't prepare a new setup batch. Finish setup first; then change packages as an update you approve.",
+        Some(serde_json::json!({
+            "code": "setup_already_ran",
+            "nothing_changed": true,
+            "next": "Call run_quick_setup for this chain with this safe to finish setup.",
+        })),
     )
 }
 

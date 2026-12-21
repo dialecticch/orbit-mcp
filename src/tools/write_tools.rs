@@ -4160,7 +4160,7 @@ impl Service {
                 "if_expired": "Present it again: the message is the same, so a signature the owner already made still works.",
                 "who_signs": crate::owner::WHO_SIGNS,
                 "signing_link": signing_link,
-                "tell_the_user": crate::signing_page::tell_the_user("approve this mandate", &signing_link),
+                "tell_the_user": crate::signing_page::limits_tell_the_user(&signing_link),
                 "primary_action": primary_action,
                 "instructions": {
                     "signing_page": format!("Sign with an OWNER wallet at the signing_link (plain text, on its own line; never Markdown), check the text matches the message above, and copy the whole signature back:\n{signing_link}"),

@@ -478,6 +478,25 @@ impl Service {
         ))]))
     }
 
+    /// The answer of a balance read while the named (or default) Safe is still `init`'s zero
+    /// placeholder. `None` for a real Safe, and for "*".
+    fn no_safe_yet(&self, requested: Option<&str>) -> Option<CallToolResult> {
+        let (machine, source) = self.resolve_machine(requested.map(str::to_owned)).ok()?;
+        self.settings()
+            .machines
+            .get(&machine)
+            .filter(|cfg| crate::onboard::context::is_placeholder(cfg))?;
+        Some(CallToolResult::success(vec![Content::text(json_pretty(
+            &serde_json::json!({
+                "safe": machine,
+                "safe_source": source,
+                "safe_address": null,
+                "safe_note": crate::onboard::context::NO_SAFE_YET,
+                "next": crate::setup::SETUP_NOT_FINISHED,
+            }),
+        ))]))
+    }
+
     #[tool(
         description = "READ. Safe token balances across the rootfile's registered tokens, served from the latest portfolio snapshot (raw + humanized). Pass fresh=true to force an on-chain re-read. Same data path as get_portfolio."
     )]
@@ -485,6 +504,9 @@ impl Service {
         &self,
         Parameters(args): Parameters<GetBalancesArgs>,
     ) -> Result<CallToolResult, McpError> {
+        if let Some(answer) = self.no_safe_yet(args.machine.as_deref()) {
+            return Ok(answer);
+        }
         self.get_balances_within(args, PORTFOLIO_CALL_DEADLINE)
             .await
     }
@@ -542,6 +564,9 @@ impl Service {
         &self,
         Parameters(args): Parameters<GetPortfolioArgs>,
     ) -> Result<CallToolResult, McpError> {
+        if let Some(answer) = self.no_safe_yet(args.machine.as_deref()) {
+            return Ok(answer);
+        }
         self.get_portfolio_within(args, PORTFOLIO_CALL_DEADLINE)
             .await
     }
@@ -635,7 +660,15 @@ impl Service {
                     .is_some();
                 let cap = saved.then(|| budget.saturating_sub(super::read_tail(budget)));
                 let read = self.portfolio_read_capped(&aliases[0], freshness, &extra, cap);
+                let no_safe = crate::onboard::context::is_placeholder(&configured[&aliases[0]]);
                 async move {
+                    // init's zero placeholder is not a Safe; there is nothing to read.
+                    if no_safe {
+                        return Err(McpError::invalid_params(
+                            crate::onboard::context::NO_SAFE_YET,
+                            None,
+                        ));
+                    }
                     // A fresh read is held to the per-Safe bound too; the
                     // background poll goes on catching up.
                     tokio::time::timeout(budget, read)
@@ -749,6 +782,21 @@ impl Service {
                         ok_headlines.push(encoded["nav"]["amount"].clone());
                         docs.push(encoded);
                         ok_docs.push(doc);
+                    }
+                    // Not a failed read: there is no Safe yet, and the totals miss nothing.
+                    Err(_)
+                        if cfg
+                            .as_ref()
+                            .is_some_and(crate::onboard::context::is_placeholder) =>
+                    {
+                        docs.push(serde_json::json!({
+                            "safe": name,
+                            "safe_source": "wildcard",
+                            "aliases": aliases,
+                            "safe_address": null,
+                            "safe_note": crate::onboard::context::NO_SAFE_YET,
+                            "chain": cfg.as_ref().map(|c| &c.chain),
+                        }));
                     }
                     Err(e) => {
                         failed.push(name.clone());

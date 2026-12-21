@@ -1059,9 +1059,19 @@ pub(crate) fn batch_handed_over(
     digest: alloy::primitives::B256,
 ) -> bool {
     use super::proposal_journal as journal;
-    if journal::owner_exported(state, chain_id, safe, digest) {
-        return true;
-    }
+    journal::owner_exported(state, chain_id, safe, digest)
+        || queued_for_the_owner(state, chain_id, safe, digest)
+}
+
+/// Whether the batch was handed to Safe's service and that attempt was not refused.
+#[cfg(feature = "write")]
+fn queued_for_the_owner(
+    state: &std::path::Path,
+    chain_id: u64,
+    safe: Address,
+    digest: alloy::primitives::B256,
+) -> bool {
+    use super::proposal_journal as journal;
     let attempted = journal::reviewed_attempt_path(state, chain_id, safe, digest)
         .is_ok_and(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()));
     let refused = matches!(
@@ -1307,7 +1317,7 @@ pub(crate) fn uncomposed_permissions_refusal(missing: &[String], running: bool) 
 #[tool_router(router = onboard_tool_router, vis = "pub(crate)")]
 impl Service {
     #[tool(
-        description = "READ+local-files. Generate the ONBOARDING Safe Tx-Builder batch for a freshly configured safe: diff-based against current on-chain state — Safe.enableModule if not enabled, package-DECLARED initial config (manifest set-calls verbatim: feed routes etc.), addOperator (config/keystore), addGuardian (config), addRecipient (config bridge_intents). Values are NEVER invented: anything missing with no config/package source (inferred feed routes, swapper targets, loss-cap bps) is omitted WITH a note. Idempotent — everything already set returns nothing_to_do. Write builds SIMULATE the batch on a fork as the Safe (a reverting call REFUSES the artifact; the covered verify_setup checks must pass on the forked post-state). Batch JSON is returned inline — ATTACH it in chat for the owner to import into the Safe Tx Builder. Orbit signs nothing."
+        description = "READ+local-files. Generate the ONBOARDING Safe Tx-Builder batch for a freshly configured safe: diff-based against current on-chain state — Safe.enableModule if not enabled, package-DECLARED initial config (manifest set-calls verbatim: feed routes etc.), addOperator (config/keystore), addGuardian (config), addRecipient (config bridge_intents). Values are NEVER invented: anything missing with no config/package source (inferred feed routes, swapper targets, loss-cap bps) is omitted WITH a note. Idempotent — everything already set returns nothing_to_do. Write builds SIMULATE the batch on a fork as the Safe (a reverting call REFUSES the artifact; the covered verify_setup checks must pass on the forked post-state). Follow the answer's `next` and `delivery`: where the Safe app queue is used (Base by default), send it with propose_onboarding_batch and give the owner no file; only for owner_export attach the file for the owner to import. Orbit signs nothing."
     )]
     pub(crate) async fn generate_onboarding_batch(
         &self,
@@ -2512,6 +2522,7 @@ impl Service {
             source_threshold,
             source_owners_copied,
             batch_handed_over: false,
+            owner_export,
             adopted: false,
             guardian_key_missing: false,
             limits_owed: false,
@@ -2564,8 +2575,11 @@ impl Service {
                 ),
                 crate::chain::chain_id_for(&cfg.chain),
             ) {
-                facts.batch_handed_over =
-                    batch_handed_over(&settings.state_dir(), chain_id, cfg.safe, digest);
+                let state = settings.state_dir();
+                facts.batch_handed_over = batch_handed_over(&state, chain_id, cfg.safe, digest);
+                // Downloaded and never queued: the file is the route, whatever the plan said.
+                facts.owner_export |= facts.batch_handed_over
+                    && !queued_for_the_owner(&state, chain_id, cfg.safe, digest);
             }
         }
         if facts.batch_executed
@@ -3257,7 +3271,7 @@ impl Service {
                 })?;
                 v["safe"] = serde_json::Value::Null;
                 v["safe_note"] = serde_json::json!(format!(
-                    "no safe is configured yet: `[safes.{name}]` still carries the starter's zero-address placeholder — Option 1 (quick setup) deploys one, with a working owner page; configure_safe records an existing one, but tell the owner first that in this version the owner's Orbit page doesn't open for a Safe that wasn't set up with this installation of Orbit, so the owner can't see it, pause it or change its settings from the page"
+                    "no safe is configured yet: `[safes.{name}]` still carries the starter's zero-address placeholder — setup creates one, with a working owner page"
                 ));
                 // `summary` is `next: identity_ok`, which does not apply to 0x0.
                 v["quick_setup"] = quick_setup;
@@ -3267,10 +3281,10 @@ impl Service {
                     crate::onboard::corridor::apply_cursor_to_status(&mut v, &chain, own)
                 });
                 if !moved {
-                    let placeholder_next = "Option 1 (quick setup) deploys a Safe; configure_safe records an existing one, but tell the owner first that in this version the owner's Orbit page doesn't open for a Safe that wasn't set up with this installation of Orbit, so the owner can't see it, pause it or change its settings from the page";
+                    let placeholder_next = "Setup creates the Safe: follow this status's next.";
                     // Summary in owner words; next carries the tools.
                     v["summary"] = serde_json::json!(
-                        "No Safe is set up yet: quick setup creates one, or you can connect an existing Safe."
+                        "No Safe is set up yet: setup creates one for you."
                     );
                     if let Some(stages) = v["stages"].as_array_mut() {
                         for s in stages {
@@ -5182,7 +5196,7 @@ impl Service {
     }
 
     #[tool(
-        description = "LOCAL-STATE WRITE. Required surface: wizard or chat. Ask once: browser wizard or chat. Always allow either choice, including in a VM. On a remote host the browser link may need a private connection; if it does not open, switch to chat with saved progress. Do not ask environment or browser-proof questions. Optional browser_access evidence is advisory and never required to serve the owner page. Preserve authentication, signing and spend consent. Then choose an available network from get_onboarding_status.networks before its network connection; respect existing-Safe-only and coming-soon capabilities."
+        description = "LOCAL-STATE WRITE. Required surface: wizard or chat. Ask once: browser wizard or chat. Always allow either choice, including in a VM. On a remote host the browser link may need a private connection; if it does not open, switch to chat with saved progress. Do not ask environment or browser-proof questions. Optional browser_access evidence is advisory and never required to serve the owner page. Preserve authentication, signing and spend consent. Then follow `next`. Offer only networks whose quick_setup is true in get_onboarding_status.networks."
     )]
     pub(crate) async fn record_onboarding_surface(
         &self,
@@ -5228,24 +5242,8 @@ impl Service {
             crate::kit_chain::new_setup_availability(&chain)
                 .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?;
             refuse_unavailable_initial_chain(&settings, &chain, None)?;
-            let store =
-                crate::onboard::quick_setup::Store::new(settings.state_dir().join("quick-setup"));
             let existing = crate::onboard::surface::load_chain(&settings.state_dir());
-            let started = settings.machines.values().any(|m| m.safe != Address::ZERO)
-                || crate::kit_chain::SUPPORTED
-                    .iter()
-                    .chain(crate::kit_chain::EXISTING_SAFE_NETWORKS.iter())
-                    .any(|c| {
-                        store
-                            .get(
-                                c.key,
-                                crate::onboard::quick_setup::QuickSetupState::CollectInputs,
-                            )
-                            .ok()
-                            .flatten()
-                            .is_some()
-                    });
-            if started && existing.as_deref() != Some(chain.as_str()) {
+            if setup_started(&settings) && existing.as_deref() != Some(chain.as_str()) {
                 return Err(McpError::invalid_params(
                     "Initial setup is already recorded. Resume that chain; add another chain from Manage.",
                     None,
@@ -5263,11 +5261,24 @@ impl Service {
             }
             crate::onboard::surface::Surface::Chat => {
                 match crate::onboard::surface::load_chain(&settings.state_dir()) {
-                    None => crate::onboard::surface::choose_chain_next(),
+                    // With one network to start on there is nothing to choose: it is recorded here.
+                    None => match crate::onboard::surface::only_initial_network() {
+                        Some((key, once)) if !setup_started(&settings) => {
+                            crate::onboard::surface::record_chain(&settings.state_dir(), &key)
+                                .map_err(|e| {
+                                    McpError::internal_error(
+                                        crate::redact::scrub(&e.to_string()),
+                                        None,
+                                    )
+                                })?;
+                            format!("{once} {}", self.chat_setup_next(&settings))
+                        }
+                        _ => crate::onboard::surface::choose_chain_next(),
+                    },
                     Some(chain) if crate::kit_chain::new_safe_support(&chain).is_err() => {
                         crate::onboard::surface::existing_chain_next(&chain)
                     }
-                    Some(_) => crate::onboard::linear::keystore_next().to_owned(),
+                    Some(_) => self.chat_setup_next(&settings).to_owned(),
                 }
             }
         };
@@ -5708,8 +5719,22 @@ impl Service {
                         .transpose()
                 })
             };
+            // The owner's answers for this network are in already: a changed connection asks nothing again.
+            let answered = matches!(source, Ok(None))
+                && crate::onboard::quick_setup::Store::new(
+                    settings.state_dir().join("quick-setup"),
+                )
+                .get(
+                    &chain,
+                    crate::onboard::quick_setup::QuickSetupState::CollectInputs,
+                )
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.inputs.is_some());
             let next = if crate::kit_chain::new_safe_support(&chain).is_err() {
                 crate::onboard::surface::existing_chain_next(&chain)
+            } else if answered {
+                CONNECTION_CHANGED_NEXT.to_string()
             } else if let Ok(Some(src)) = &source {
                 // The source Safe's current owners, read on chain; the saved copy for review only when that fails.
                 match crate::onboard::copied_owners::read(&settings.state_dir(), src).await {
@@ -5740,7 +5765,8 @@ impl Service {
             } else {
                 crate::onboard::linear::collect_inputs_next().to_string()
             };
-            if crate::kit_chain::new_safe_support(&chain).is_ok()
+            if !answered
+                && crate::kit_chain::new_safe_support(&chain).is_ok()
                 && crate::onboard::setup_plan::default_for_chain(&chain).is_none()
             {
                 format!("{next} {}", crate::kit_chain::explicit_setup_next(&chain))
@@ -6138,7 +6164,13 @@ impl Service {
                 &args.chain,
                 &crate::onboard::context::configured_on_chain(&settings.machines, &args.chain),
             ),
-            "next": crate::onboarding_quick_setup::inputs_recorded_next(),
+            "next": if crate::onboard::context::configured_elsewhere(&settings.machines, &args.chain)
+                .is_empty()
+            {
+                crate::onboarding_quick_setup::inputs_recorded_next()
+            } else {
+                crate::onboarding_quick_setup::INPUTS_RECORDED_ADD_NETWORK_NEXT
+            },
             // The shell form only once the Safe exists; before it, the run that creates the Safe waits for the owner's start.
             "command_alternative": safe_exists_on_chain.then(|| format!(
                 "{} — runs (or resumes) Option 1 on this chain with these inputs; get_onboarding_status(chain) shows the picture",
@@ -7155,8 +7187,11 @@ pub(crate) fn terms_answer(
 /// could be read (it needs the access key, which is set up once the wallet exists).
 pub(crate) const DEFAULT_PACKAGES_NOT_KNOWN_YET: &str = "The defaults are recorded, but recorded.setup_plan.package_ids holds only the required packages for now: the full list of default packages can be read once the wallet exists and its free access key is set up. Do not name packages to the owner yet. When run_quick_setup then returns corridor.default_package_ids, pass those to select_setup_packages and name those packages to the owner in that same reply; do not ask again.";
 
+/// `next` of record_rpc_profile once the owner's setup answers are recorded.
+const CONNECTION_CHANGED_NEXT: &str = "The network connection is saved. The owner's answers are already recorded, so don't ask again. Follow get_onboarding_status.next.";
+
 fn inputs_recorded_wait_next() -> &'static str {
-    "Your wallets and approval threshold are recorded. One question is left before setup runs: ask the user module_wait.question, or for their care level (it sets the wait), and record the answer by calling record_quick_setup_inputs again with the same answers plus module_cooldown_seconds or preset. Then `run_quick_setup` on this chain; it deploys the Safe and module and stops only when the user must act."
+    "Your wallets and approval threshold are recorded. One question is left before setup runs: ask the user module_wait.question, or for their care level (it sets the wait), and record the answer by calling record_quick_setup_inputs again with the same answers plus module_cooldown_seconds or preset. Then follow that answer's next."
 }
 
 // A read-only build cannot reconcile the write pipeline's approval journals.
@@ -7385,6 +7420,38 @@ impl Service {
     }
 }
 
+/// Whether setup has begun on this computer: a Safe is configured, or the owner's answers are
+/// recorded for a network.
+fn setup_started(settings: &Settings) -> bool {
+    let store = crate::onboard::quick_setup::Store::new(settings.state_dir().join("quick-setup"));
+    settings.machines.values().any(|m| m.safe != Address::ZERO)
+        || crate::kit_chain::SUPPORTED
+            .iter()
+            .chain(crate::kit_chain::EXISTING_SAFE_NETWORKS.iter())
+            .any(|c| {
+                store
+                    .get(
+                        c.key,
+                        crate::onboard::quick_setup::QuickSetupState::CollectInputs,
+                    )
+                    .ok()
+                    .flatten()
+                    .is_some()
+            })
+}
+
+impl Service {
+    /// Where chat takes over: the agent's key first, or, once it exists, from where setup was.
+    fn chat_setup_next(&self, settings: &Settings) -> &'static str {
+        let key = settings.state_dir().join("keystore").join("operator.json");
+        if self.signer_operator().is_some() || key.exists() {
+            crate::onboard::linear::CONTINUE_IN_CHAT
+        } else {
+            crate::onboard::linear::keystore_next()
+        }
+    }
+}
+
 /// An owner batch that was already prepared (its reviewed artifact exists) and has not run is not offered
 /// for generation again; `next` points at its status instead.
 pub(crate) fn mark_existing_review(
@@ -7398,7 +7465,7 @@ pub(crate) fn mark_existing_review(
     prereq["can_generate"] = serde_json::json!(false);
     prereq["owner_batch_ready"] = serde_json::json!(true);
     prereq["next"] = serde_json::json!(
-        "The owner batch is already prepared and waits for approval in the Safe app. Read get_reviewed_batch_status for it; do not generate it again."
+        "The owner batch is already prepared; do not generate it again. Follow this status's `next`: it says whether to send it, have the owner import the file, or wait for their approval."
     );
 }
 
