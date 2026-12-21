@@ -160,7 +160,7 @@ function CopyAddress({address,label}:{address:string;label:string}) {
  return <><button type="button" className="v-icon-btn" aria-label={`Copy address: ${label}`} title={said||'Copy address'} onClick={copy}><Icon name={said==='Address copied'?'check':'copy'}/></button><span className="v-sr" role="status">{said}</span></>;
 }
 
-export function OwnerShell({route,navigate,waiting=0,plan=null,defaultScope,safes=[],needs,changesChip,children,settingUp=false,protectionOff=false,agentHidden=false}:{route:OwnerRoute;navigate:Navigate;waiting?:number;
+export function OwnerShell({route,navigate,waiting=0,plan=null,defaultScope,safes=[],needs,needsNote,changesChip,children,settingUp=false,protectionOff=false,agentHidden=false}:{route:OwnerRoute;navigate:Navigate;waiting?:number;
  /** A screen that can't vouch for the agent's state shows no badge. */ agentHidden?:boolean;
  /** A wallet's setup is open; the badge reads Setting up. */ settingUp?:boolean;
  /** Protection is off in the current view; the badge says the agent runs without it. */ protectionOff?:boolean;

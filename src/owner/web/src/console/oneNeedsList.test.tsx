@@ -96,5 +96,9 @@ describe('protection in one word',()=>{
   expect(word(n('on',stale))).toBe('unread');
   expect(word(n('off',stale))).toBe('off');
  });
+ it('a wallet without a reading isn’t passed over',()=>{
+  expect(protectionLine([n('on')],'on',2)).toEqual({state:'unread'});
+  expect(protectionLine([n('off')],'on',2)).toEqual({state:'off'});
+ });
  it('turning on: nothing to say yet',()=>expect(word(n('on'),n('catching_up'))).toBe(null));
 });

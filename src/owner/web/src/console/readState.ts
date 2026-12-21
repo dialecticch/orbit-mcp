@@ -37,7 +37,8 @@ export function protectionLine(networks:readonly ProtectionNetwork[]|null|undefi
   const words=networks.map(protectionWordOf);
   // Off anywhere is said first: a wallet that can't be read never hides one without protection.
   if(words.includes('off'))return {state:'off'};
-  if(words.includes('unread'))return {state:'unread'};
+  // So does a wallet Orbit sent no reading for (`count` wallets are in view).
+  if(words.includes('unread')||networks.length<count)return {state:'unread'};
   // The setup status is read apart and can be the first to say protection is off: "on" never stands beside it.
   // Turning on is neither on nor off yet: nothing to say.
   return words.every(w=>w==='on')?fallback==='off'?{state:'off'}:{state:'on',count:networks.length}:null;
