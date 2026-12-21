@@ -104,7 +104,16 @@ pub(super) async fn pairings_delete(
             .into_response();
     }
     let dir = state.ctx().settings.state_dir();
-    match portal_pairings::end(&dir, id) {
+    // With Orbit's service, ending also closes the pairing's inbox at the relay.
+    let ended = match state.service.as_ref() {
+        Some(service) => {
+            service
+                .portal_end_by_id(id, crate::tools::portal_lifecycle::EndedBy::OwnerPage)
+                .await
+        }
+        None => portal_pairings::end(&dir, id),
+    };
+    match ended {
         Ok(true) => Json(json!({"ended": true})).into_response(),
         Ok(false) => (StatusCode::NOT_FOUND, Json(json!({"error": "not_found"}))).into_response(),
         Err(_) => unreadable(),

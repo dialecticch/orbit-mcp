@@ -2510,95 +2510,282 @@ impl Service {
     }
 
     #[tool(
-        description = "WRITE. Cancel the stop-loss and/or take-profit on one Hyperliquid perp market of a HyperEVM Safe, using ORBIT's registered Hyperliquid signer. Only reduce-only stop-loss or take-profit orders Hyperliquid lists on that market right now are cancelled; nothing else is touched, and the position stays open. Call first without `preview_id` and show `in_words`; then call again with the same arguments and the returned `preview_id` to cancel exactly those orders. Pass safe, expected_safe, expected_chain_id, market and which (stop_loss, take_profit or both)."
+        description = "WRITE. Cancel the stop-loss and/or take-profit on one Hyperliquid perp market of a HyperEVM Safe, using ORBIT's registered Hyperliquid signer. Only reduce-only stop-loss or take-profit orders Hyperliquid lists on that market right now are cancelled; when which covers stop_loss, so is any stop-loss given with an order on that market that Orbit hasn't placed yet (it ends, and Orbit won't place it; this part works even before Orbit's own key is on Hyperliquid). Nothing else is touched, and the position stays open. Call first without `preview_id` and show `in_words`; then call again with the same arguments and the returned `preview_id` to cancel exactly those orders. Pass safe, expected_safe, expected_chain_id, market and which (stop_loss, take_profit or both)."
     )]
     pub(crate) async fn cancel_protection(
         &self,
         Parameters(args): Parameters<CancelProtectionArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let local = match self
+        let local = self
             .protective_local(&args.safe, args.expected_safe, args.expected_chain_id)
-            .await?
-        {
-            Ok(l) => l,
+            .await?;
+        // A stop-loss given with an order that Orbit hasn't placed yet is ended here too (#390), by
+        // the same preview and confirm and under the same stop switch and pause. It needs no
+        // Hyperliquid call, so a wallet without Orbit's key on Hyperliquid can end it as well.
+        let (machine, _) = self.resolve_machine(Some(args.safe.clone()))?;
+        let cfg = self.machine_cfg(&machine)?;
+        let state_dir = self.settings().state_dir();
+        let waiting = match coin_of(&args.market) {
+            Some(coin) if args.which.covers(Some(ProtectiveKind::StopLoss)) => {
+                super::perp_stops::waiting_on_market(&state_dir, cfg.safe, &coin)
+            }
+            _ => vec![],
+        };
+        let local = match local {
+            Ok(l) => Some(l),
+            // Only the missing key may give way, and only to waiting stops: a wrong chain never
+            // does. Whether it does is decided in one place (`waiting_end_rule`).
+            Err(r) if super::perp_stops::refusal_gives_way(r.state, !waiting.is_empty()) => None,
             Err(r) => return output(refusal_json(&r)),
         };
-        let gate_fn = || self.protective_gate(&local.machine, local.cfg.safe, false);
+        let machine = local.as_ref().map_or(machine, |l| l.machine.clone());
+        let gate_fn = || self.protective_gate(&machine, cfg.safe, false);
         let now_fn = crate::reads::hypercore::now;
         let auth = Authority {
-            account: local.cfg.safe,
+            account: cfg.safe,
             chain_id: 999,
             declared: Ok(None),
             covered_assets: vec![],
             listed_assets: vec![],
-            operator: local.operator,
+            operator: local.as_ref().map_or(Address::ZERO, |l| l.operator),
             gates: &gate_fn,
             now: &now_fn,
             owner_stop_slippage_bps: None,
         };
-        let venue = HttpVenue {
-            safe: local.cfg.safe,
+        let venue = HttpVenue { safe: cfg.safe };
+        let coin = coin_of(&args.market).unwrap_or_default();
+        let waiting_part = (!waiting.is_empty())
+            .then(|| super::perp_stops::waiting_cancel_hash(cfg.safe, &coin, &waiting));
+        let waiting_words = super::perp_stops::waiting_cancel_words(&waiting, &coin);
+        // The owner's switches, for both parts. With a waiting stop in the call, the refusal is the
+        // waiting stop's own (`waiting_end_rule`), which says what happens to it.
+        let gate = || -> Result<(), Refusal> {
+            match (auth.gates)() {
+                Ok(()) => Ok(()),
+                Err(r) if !waiting.is_empty() => {
+                    let condition = match r.state {
+                        "stopped" => super::perp_stops::EndCondition::KeyStopped,
+                        "paused" => super::perp_stops::EndCondition::Paused,
+                        _ => return Err(r),
+                    };
+                    super::perp_stops::waiting_end_rule(condition, &coin)?;
+                    Err(r)
+                }
+                Err(r) => Err(r),
+            }
         };
         let Some(expected_id) = args.preview_id.as_deref() else {
-            return output(
-                match cancel_preview(&venue, &auth, &args.market, args.which).await {
-                    Ok(p) => json!({
-                        "ready": !p.rows.is_empty(),
-                        "state": if p.rows.is_empty() { "nothing_to_cancel" } else { "preview" },
-                        "in_words": p.in_words,
-                        "preview_id": p.id,
-                        "next": if p.rows.is_empty() { "nothing to do" } else { "show in_words to the user; if they agree, call cancel_protection again with the same arguments and this preview_id" },
-                    }),
-                    Err(r) => {
-                        self.signer_refusal_json(&local.machine, &local.cfg, refusal_json(&r))
-                            .await
+            if let Err(r) = gate() {
+                return output(refusal_json(&r));
+            }
+            // The placed ones, read now (with Orbit's key); none to read without it.
+            let placed = match &local {
+                Some(_) => match cancel_preview(&venue, &auth, &args.market, args.which).await {
+                    Ok(p) => Some(p),
+                    Err(r) if waiting.is_empty() => {
+                        return output(
+                            self.signer_refusal_json(&machine, &cfg, refusal_json(&r))
+                                .await,
+                        );
                     }
+                    // Orbit's key isn't on Hyperliquid: nothing of Orbit's can be on the book, and
+                    // the waiting ones are ended without it.
+                    Err(r) if super::perp_stops::refusal_gives_way(r.state, true) => None,
+                    Err(r) => return output(refusal_json(&r)),
                 },
-            );
+                None => None,
+            };
+            let placed_rows = placed.as_ref().is_some_and(|p| !p.rows.is_empty());
+            let mut in_words = match (&placed, placed_rows, waiting.is_empty()) {
+                (Some(p), true, true) | (Some(p), _, true) => p.in_words.clone(),
+                (Some(p), true, false) => format!("{} {waiting_words}", p.in_words),
+                _ => waiting_words.clone(),
+            };
+            if placed.is_none()
+                && let Some(left) = left_without_key(&venue, &coin, args.which).await
+            {
+                in_words = format!("{in_words} {left}");
+            }
+            let ready = placed_rows || !waiting.is_empty();
+            let preview_id = match (&placed, &waiting_part) {
+                (Some(p), Some(w)) => format!("{}~{w}", p.id),
+                (Some(p), None) => p.id.clone(),
+                (None, Some(w)) => format!("~{w}"),
+                (None, None) => String::new(),
+            };
+            return output(json!({
+                "ready": ready,
+                "state": if ready { "preview" } else { "nothing_to_cancel" },
+                "in_words": in_words,
+                "preview_id": preview_id,
+                "next": if ready { "show in_words to the user; if they agree, call cancel_protection again with the same arguments and this preview_id" } else { "nothing to do" },
+            }));
         };
-        let nonces =
-            crate::hl_agent::Nonces::for_agent(&self.settings().state_dir(), local.operator);
-        let out = match cancel(
-            &venue,
-            &auth,
-            &args.market,
-            args.which,
-            expected_id,
-            &SpentPreviews::at(self.spent_previews(local.cfg.safe)),
-            local.signer.as_ref(),
-            &nonces,
-        )
-        .await
-        {
-            Ok(o) => o,
-            Err(r) => return output(refusal_json(&r)),
+        // The confirm: exactly the waiting stops its preview named, and the placed ones as before.
+        let (placed_id, waiting_id) = match expected_id.split_once('~') {
+            Some((placed, w)) => (placed, Some(w)),
+            None => (expected_id, None),
         };
-        if out.state != "nothing_to_cancel" {
+        if waiting_id != waiting_part.as_deref() && waiting_id.is_some() {
+            return output(refusal_json(&changed()));
+        }
+        let ending = if waiting_id.is_some() {
+            waiting.clone()
+        } else {
+            vec![]
+        };
+        if let Err(r) = gate() {
+            return output(refusal_json(&r));
+        }
+        let out = if placed_id.is_empty() {
+            if ending.is_empty() {
+                return output(refusal_json(&changed()));
+            }
+            if let Err(r) = SpentPreviews::at(self.spent_previews(cfg.safe))
+                .claim(expected_id, crate::reads::hypercore::now())
+            {
+                return output(refusal_json(&r));
+            }
+            None
+        } else {
+            let Some(local) = &local else {
+                return output(refusal_json(&changed()));
+            };
+            let nonces = crate::hl_agent::Nonces::for_agent(&state_dir, local.operator);
+            let out = match cancel(
+                &venue,
+                &auth,
+                &args.market,
+                args.which,
+                placed_id,
+                &SpentPreviews::at(self.spent_previews(cfg.safe)),
+                local.signer.as_ref(),
+                &nonces,
+            )
+            .await
+            {
+                Ok(o) => o,
+                Err(r) => return output(refusal_json(&r)),
+            };
+            if out.state != "nothing_to_cancel" {
+                self.record_protective(
+                    &machine,
+                    &cfg.chain,
+                    format!(
+                        "hl-unprotect-{}-{}",
+                        crate::reads::hypercore::now(),
+                        out.oids.first().copied().unwrap_or(0)
+                    ),
+                    out.state,
+                    &out.in_words,
+                    json!({"market": args.market, "oids": out.oids}),
+                );
+            }
+            Some(out)
+        };
+        // The waiting ones end whatever Hyperliquid said about the placed ones: nothing of them is
+        // on Hyperliquid, and the person asked for both.
+        let ended = match super::perp_stops::end_waiting_on_request(
+            &state_dir,
+            cfg.safe,
+            &ending,
+            crate::reads::hypercore::now(),
+        ) {
+            Ok(e) => e,
+            Err(_) => return output(refusal_json(&busy())),
+        };
+        for (intent, preview) in &ended {
+            let reason = super::perp_stops::ENDED_ON_REQUEST;
             self.record_protective(
-                &local.machine,
-                &local.cfg.chain,
-                format!(
-                    "hl-unprotect-{}-{}",
-                    crate::reads::hypercore::now(),
-                    out.oids.first().copied().unwrap_or(0)
-                ),
-                out.state,
-                &out.in_words,
-                json!({"market": args.market, "oids": out.oids}),
+                &machine,
+                &cfg.chain,
+                format!("hl-perp-stop-{}", intent.intent_id),
+                "stop_not_placed",
+                &super::perp_stops::not_placed_sentence(&preview.coin, reason),
+                super::perp_stops::not_placed_detail(intent, &preview.coin, reason),
             );
         }
+        let ended_ids: Vec<&str> = ended.iter().map(|(i, _)| i.intent_id.as_str()).collect();
+        let ended_words = (!ended.is_empty()).then(|| waiting_words.clone());
+        let Some(out) = out else {
+            let left = left_without_key(&venue, &coin, args.which).await;
+            let said = match ended_words {
+                Some(w) => format!("Done. {w}"),
+                None => {
+                    "The stop-loss had already been placed or ended, so there was nothing to end."
+                        .into()
+                }
+            };
+            return output(json!({
+                "ready": !ended.is_empty(),
+                "state": if ended.is_empty() { "nothing_to_cancel" } else { "cancelled" },
+                "in_words": match left {
+                    Some(left) => format!("{said} {left}"),
+                    None => said,
+                },
+                "technical": {"oids": [], "ended_waiting": ended_ids, "reason": null, "signed_by": null},
+            }));
+        };
+        let placed_words = match out.state {
+            "cancelled" => format!("Done. {}", out.in_words),
+            "nothing_to_cancel" => out.in_words.clone(),
+            "still_resting" => "Hyperliquid still shows the order, so it was NOT cancelled.".into(),
+            "busy" | "rejected" => "Hyperliquid didn't take the cancel, so the order is still there.".into(),
+            _ => "The cancel isn't confirmed on Hyperliquid, so the orders may still be there. Check your open orders.".into(),
+        };
+        let in_words = match ended_words {
+            Some(w) if out.state == "nothing_to_cancel" => format!("Done. {w}"),
+            Some(w) => format!("{placed_words} Ended: {w}"),
+            None => placed_words,
+        };
+        let state = if out.state == "nothing_to_cancel" && !ended.is_empty() {
+            "cancelled"
+        } else {
+            out.state
+        };
         output(json!({
-            "ready": out.state == "cancelled",
-            "state": out.state,
-            "in_words": match out.state {
-                "cancelled" => format!("Done. {}", out.in_words),
-                "nothing_to_cancel" => out.in_words.clone(),
-                "still_resting" => "Hyperliquid still shows the order, so it was NOT cancelled.".into(),
-                "busy" | "rejected" => "Hyperliquid didn't take the cancel, so the order is still there.".into(),
-                _ => "The cancel isn't confirmed on Hyperliquid, so the orders may still be there. Check your open orders.".into(),
-            },
-            "technical": {"oids": out.oids, "reason": out.reason, "signed_by": "kit_operator"},
+            "ready": state == "cancelled",
+            "state": state,
+            "in_words": in_words,
+            "technical": {"oids": out.oids, "ended_waiting": ended_ids, "reason": out.reason, "signed_by": "kit_operator"},
         }))
+    }
+}
+
+/// Without Orbit's key on Hyperliquid only waiting stop-losses end. Any stop-loss or take-profit
+/// Hyperliquid lists on the market stays, and the person is told so, never a silent half. `None`:
+/// none listed. A failed read says it couldn't check.
+async fn left_without_key<V: Venue>(venue: &V, coin: &str, which: Which) -> Option<String> {
+    match venue.open_orders(dex_of_coin(coin)).await {
+        Ok(rows) => {
+            let rows: Vec<OpenRow> = rows
+                .into_iter()
+                .filter(|r| r.is_protective_on(coin) && which.covers(r.kind))
+                .collect();
+            let named: Vec<String> = rows
+                .iter()
+                .filter_map(|r| {
+                    Some(format!(
+                        "your {} at {}",
+                        kind_name(r.kind?),
+                        r.trigger_px.as_ref()?.dollars()
+                    ))
+                })
+                .collect();
+            (!rows.is_empty()).then(|| {
+                let what = if named.is_empty() {
+                    "a stop-loss or take-profit".to_owned()
+                } else {
+                    named.join(" and ")
+                };
+                format!(
+                    "Hyperliquid also lists {what} on {coin}. Orbit can't cancel it until its own key is on Hyperliquid, so it stays."
+                )
+            })
+        }
+        Err(_) => Some(format!(
+            "Orbit couldn't check whether Hyperliquid lists other stop-loss or take-profit orders on {coin}; any there stay, because Orbit can't cancel them until its own key is on Hyperliquid."
+        )),
     }
 }
 

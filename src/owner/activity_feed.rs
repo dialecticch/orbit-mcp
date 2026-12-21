@@ -102,7 +102,84 @@ pub fn from_execution(x: &Value) -> Entry {
 }
 
 /// An operation from `list_operations`.
+/// The operation kind of a pause sent from a paired browser (`tools/portal_pause.rs`): its
+/// `reason` is the pairing owner's address, its `reason_code` what was done.
+pub const PORTAL_PAUSE_KIND: &str = "portal_pause";
+/// The operation kind of a pairing the agent or its expiry ended (`tools/portal_lifecycle.rs`):
+/// `reason` is the pairing owner's address, `reason_code` `agent` or `expired`.
+pub const PORTAL_END_KIND: &str = "portal_end";
+
+/// A paired browser ended by the agent or by its expiry: it can no longer show or pause Orbit.
+fn portal_end_entry(o: &Value) -> Entry {
+    let why = match s(o, "reason_code") {
+        Some("expired") => "Its time ran out",
+        _ => "Ended by your agent",
+    };
+    let id = s(o, "id").unwrap_or_default();
+    Entry {
+        id: format!("operation:{id}"),
+        time: o
+            .get("updated_unix")
+            .and_then(Value::as_i64)
+            .unwrap_or_default(),
+        category: "info",
+        kind: "other",
+        title: "A paired browser was ended".to_string(),
+        line: match s(o, "reason").filter(|a| a.len() >= 4) {
+            Some(a) => format!(
+                "{why} · paired with your approval key ending {}. It can no longer show or pause Orbit.",
+                &a[a.len() - 4..]
+            ),
+            None => format!("{why}. It can no longer show or pause Orbit."),
+        },
+        network: None,
+        review_id: None,
+        dismiss_id: None,
+        technical: json!({ "status": s(o, "status"), "code": s(o, "reason_code"), "owner": s(o, "reason") }),
+    }
+}
+
+/// A paired browser's pause, naming the owner it was paired to (Security, P5).
+fn portal_pause_entry(o: &Value) -> Entry {
+    let done = s(o, "reason_code").unwrap_or("soft");
+    let how = match done {
+        "onchain" => "Orbit and on-chain",
+        "waiting_owner" => "Orbit; the on-chain pause waits for you under Needs you",
+        _ => "Orbit",
+    };
+    let id = s(o, "id").unwrap_or_default();
+    Entry {
+        id: format!("operation:{id}"),
+        time: o
+            .get("updated_unix")
+            .and_then(Value::as_i64)
+            .unwrap_or_default(),
+        category: "info",
+        kind: "other",
+        title: "Paused from your paired browser".to_string(),
+        // Named as the owner page names it ("approval key ending …"); the full address is in
+        // `technical.owner`.
+        line: match s(o, "reason").filter(|a| a.len() >= 4) {
+            Some(a) => format!(
+                "Paused {how} · paired with your approval key ending {}",
+                &a[a.len() - 4..]
+            ),
+            None => format!("Paused {how}"),
+        },
+        network: None,
+        review_id: None,
+        dismiss_id: None,
+        technical: json!({ "status": s(o, "status"), "code": done, "owner": s(o, "reason") }),
+    }
+}
+
 pub fn from_operation(o: &Value) -> Option<Entry> {
+    if s(o, "kind") == Some(PORTAL_PAUSE_KIND) {
+        return Some(portal_pause_entry(o));
+    }
+    if s(o, "kind") == Some(PORTAL_END_KIND) {
+        return Some(portal_end_entry(o));
+    }
     let a = o.get("activity").cloned().unwrap_or_default();
     let kind = s(&a, "kind").or(s(o, "kind"));
     let status = s(o, "status").unwrap_or_default();

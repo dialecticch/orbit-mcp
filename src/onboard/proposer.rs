@@ -118,9 +118,14 @@ pub fn tx_service_host() -> String {
     host_from(std::env::var("ORBIT_TX_SERVICE_URL").ok())
 }
 
+/// A test build's (acceptance-fixtures) Safe service without a loopback value: a closed port on
+/// this computer, so a lane that forgot `ORBIT_TX_SERVICE_URL` fails here, loudly, instead of
+/// reading the real service's answer for a fork Safe.
+pub const FIXTURES_NO_TX_SERVICE: &str = "http://127.0.0.1:9";
+
 /// Absent or blank means the default; a set value is trimmed of trailing slashes. In a test build
-/// (acceptance-fixtures) only a loopback value is followed: any other is refused, and the default
-/// stands, whose signed or keyed requests `service_reads` then refuses before sending.
+/// (acceptance-fixtures) only a loopback value is followed, and the default is a closed local port
+/// ([`FIXTURES_NO_TX_SERVICE`]), never the real service.
 fn host_from(var: Option<String>) -> String {
     match var {
         Some(v)
@@ -129,6 +134,7 @@ fn host_from(var: Option<String>) -> String {
         {
             v.trim().trim_end_matches('/').to_string()
         }
+        _ if cfg!(feature = "acceptance-fixtures") => FIXTURES_NO_TX_SERVICE.to_string(),
         _ => "https://api.safe.global".to_string(),
     }
 }
@@ -430,16 +436,19 @@ mod tests {
     /// process env. One host serves both services.
     #[test]
     fn the_host_override_resolution_rule_and_its_reach() {
-        // A remote override: a normal build follows it (unchanged); a test build refuses it and
-        // keeps the default, whose signed or keyed requests are then refused before sending.
+        // A remote override: a normal build follows it (unchanged). A test build refuses it, and
+        // its default is a closed local port: no value, a blank one or a remote one never reaches
+        // the real service there.
         let remote = host_from(Some("https://tx.example.org/".into()));
-        if cfg!(feature = "acceptance-fixtures") {
-            assert_eq!(remote, "https://api.safe.global");
+        let default = if cfg!(feature = "acceptance-fixtures") {
+            assert_eq!(remote, FIXTURES_NO_TX_SERVICE);
+            FIXTURES_NO_TX_SERVICE
         } else {
             assert_eq!(remote, "https://tx.example.org");
-        }
-        assert_eq!(host_from(None), "https://api.safe.global");
-        assert_eq!(host_from(Some("  ".into())), "https://api.safe.global");
+            "https://api.safe.global"
+        };
+        assert_eq!(host_from(None), default);
+        assert_eq!(host_from(Some("  ".into())), default);
         assert_eq!(
             host_from(Some("http://127.0.0.1:9999/".into())),
             "http://127.0.0.1:9999"
@@ -465,7 +474,13 @@ mod tests {
         );
         assert_eq!(queue_base(137), None, "nor a Queue Service route");
         let url = delegates_url(8453).unwrap();
-        assert_eq!(url, "https://api.safe.global/queue/api/v1/delegates");
+        // A test build's default host is a closed local port, never the real service.
+        let host = if cfg!(feature = "acceptance-fixtures") {
+            FIXTURES_NO_TX_SERVICE
+        } else {
+            "https://api.safe.global"
+        };
+        assert_eq!(url, format!("{host}/queue/api/v1/delegates"));
     }
 
     /// The Transaction Service's delegate and proposal paths are gone for good:

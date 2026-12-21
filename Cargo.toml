@@ -123,6 +123,9 @@ tower = "0.5"
 # dependency, which relies on these feature flags via cargo feature
 # unification — keep non-optional even though read-only code doesn't call it.
 reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
+# #380: the process-level TLS provider both binaries install at start (`runtime::install_tls_provider`).
+# Already in the lock through reqwest; named here only to call it.
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 
 # Feature-unification shim, not used directly: the transpiler crate calls
 # `.query()`/`.json()` on alloy's re-exported reqwest 0.13 without enabling
@@ -170,6 +173,11 @@ rand = { version = "0.8", optional = true }
 # Signature return through the relay (src/relay, relay-protocol-v1 §1).
 aes-gcm = "0.10"
 hkdf = "0.12"
+# Remote portal (src/portal, relay-protocol-v1 §4): CPace on ristretto255 (draft-21),
+# HMAC-SHA256 key confirmation, secrets wiped on drop.
+curve25519-dalek = { version = "4.1.3", default-features = false, features = ["alloc", "zeroize"] }
+hmac = "0.12"
+zeroize = "1"
 # Echo-off terminal reads. Not optional: the read-only build also needs
 # `register-api-key`, and a credential prompt must not echo.
 rpassword = "7"

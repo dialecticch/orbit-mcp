@@ -4333,9 +4333,30 @@ impl Service {
             // The waiting update's link and file, for Pending changes.
             #[cfg(feature = "write")]
             if update == crate::onboard::root_update::RootUpdate::Waiting
-                && let Some(handoff) = self.pending_root_update_handoff(machine)
+                && let Some(card) = self
+                    .pending_root_update_card(
+                        machine,
+                        execution_unread.is_none() && live_root.is_some(),
+                    )
+                    .await
             {
-                body["batch_prerequisites"]["root_update"] = handoff;
+                // An update that can't run any more (item 100) is no longer the next step.
+                if card["state"] == "cannot_run" {
+                    body["batch_prerequisites"]["next"] = card["next"].clone();
+                    body["next"] = card["next"].clone();
+                }
+                body["batch_prerequisites"]["root_update"] = card;
+            }
+            // The hourly check (DIA-5424; owner: "yes ask once at setup"): once the first setup is
+            // done, until the routine has run once.
+            #[cfg(feature = "write")]
+            if first_setup_done
+                && super::routine_check::load(&self.settings().state_dir()).count == 0
+            {
+                body["hourly_check"] = serde_json::json!({
+                    "ask_once": super::routine_check::ASK_ONCE,
+                    "on_yes": super::routine_check::ON_YES,
+                });
             }
             if setup_plan.as_ref().is_some_and(|plan| {
                 plan.proposal_transport

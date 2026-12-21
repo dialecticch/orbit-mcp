@@ -73,7 +73,7 @@ fn renewal_consent_in(ctx: &crate::pipeline::PipelineCtx, machine: &str) -> bool
 
 /// Everything that needs the owner: the store's list plus renewal notices,
 /// stuck history and wallets to confirm (`needs_sources`).
-async fn needs(
+pub(super) async fn needs(
     ctx: &crate::pipeline::PipelineCtx,
     now: i64,
 ) -> crate::error::Result<Vec<needs_you::NeedItem>> {
@@ -445,7 +445,7 @@ async fn with_payment_amounts(service: &crate::tools::Service, events: &mut [Val
 /// `complete` is false when a source could not be read or hit its bound.
 /// `wait_for_amounts`: the Activity page waits (bounded) for payment
 /// receipts; Home never does.
-async fn timeline(
+pub(super) async fn timeline(
     service: &crate::tools::Service,
     reviews: &[needs_you::NeedItem],
     from: i64,

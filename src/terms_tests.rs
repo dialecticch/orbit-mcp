@@ -832,6 +832,10 @@ fn accepted_the_earlier_text(dir: &std::path::Path, posted_at: Option<i64>) {
             posted_at,
             last_try_at: None,
             not_sent_at: None,
+            last_outcome: None,
+            dead_key_refusals: None,
+            bound_safe: None,
+            context_safe: None,
         },
     )
     .unwrap();
@@ -1158,4 +1162,333 @@ async fn a_held_acceptance_with_a_time_ahead_is_posted_without_it() {
             assert!(load(dir.path()).unwrap().posted_at.is_none());
         }
     }
+}
+
+/// Each try leaves its outcome as a code; health shows it while waiting and
+/// drops it once posted.
+#[tokio::test]
+async fn every_try_records_its_outcome_and_health_shows_it_while_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let http = reqwest::Client::new();
+    assert!(health_json(dir.path()).is_none());
+    accept(dir.path(), VERSION, &text_hash(), Method::Page, 100).unwrap();
+    let outcome = || load(dir.path()).unwrap().last_outcome.unwrap();
+    assert_eq!(
+        flush(&http, None, "dlk_k", dir.path(), 200).await,
+        Flush::NotConfigured
+    );
+    assert_eq!(outcome(), "no_billing_url");
+    assert_eq!(
+        flush(&http, Some("http://127.0.0.1:9"), "dlk_k", dir.path(), 300).await,
+        Flush::Queued
+    );
+    assert_eq!(outcome(), "unreachable");
+    let (down, _) = billing(503).await;
+    assert_eq!(
+        flush(&http, Some(&down), "dlk_k", dir.path(), 400).await,
+        Flush::Queued
+    );
+    assert_eq!(outcome(), "refused:503");
+    let h = health_json(dir.path()).unwrap();
+    assert_eq!(
+        h,
+        serde_json::json!({"waiting": true, "since": 100, "last_try_at": 400, "last_outcome": "refused:503"})
+    );
+    let (up, seen) = billing(204).await;
+    assert_eq!(
+        flush(&http, Some(&up), "dlk_k", dir.path(), 500).await,
+        Flush::Posted
+    );
+    assert_eq!(outcome(), "posted");
+    assert!(health_json(dir.path()).is_none());
+    // The original acceptance time is what was sent; nothing re-stamped.
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen[0].1["accepted_at"], "1970-01-01T00:01:40Z");
+}
+
+/// Three 401/403 refusals in a row: one try a day after that. Any other answer
+/// starts the count again.
+#[tokio::test]
+async fn a_dead_key_is_tried_once_a_day_after_three_refusals() {
+    let dir = tempfile::tempdir().unwrap();
+    let http = reqwest::Client::new();
+    accept(dir.path(), VERSION, &text_hash(), Method::Page, 100).unwrap();
+    let (dead, seen) = billing(401).await;
+    for t in [1_000, 2_000, 3_000] {
+        assert_eq!(
+            flush(&http, Some(&dead), "dlk_x", dir.path(), t).await,
+            Flush::Queued
+        );
+    }
+    assert_eq!(load(dir.path()).unwrap().dead_key_refusals, Some(3));
+    // Six hours later (a renewal tick): not tried.
+    assert_eq!(
+        flush(&http, Some(&dead), "dlk_x", dir.path(), 3_000 + 6 * 3_600).await,
+        Flush::NotYet
+    );
+    assert_eq!(seen.lock().unwrap().len(), 3);
+    // A day later: tried once more.
+    assert_eq!(
+        flush(&http, Some(&dead), "dlk_x", dir.path(), 3_000 + 86_400).await,
+        Flush::Queued
+    );
+    assert_eq!(seen.lock().unwrap().len(), 4);
+    // Another kind of refusal resets the count.
+    let (busy, _) = billing(503).await;
+    assert_eq!(
+        flush(&http, Some(&busy), "dlk_x", dir.path(), 3_000 + 2 * 86_400).await,
+        Flush::Queued
+    );
+    assert_eq!(load(dir.path()).unwrap().dead_key_refusals, None);
+}
+
+/// At setup the acceptance comes before any key: it goes out with the first key registered at
+/// or after it, and stays bound to that Safe.
+#[test]
+fn at_setup_the_acceptance_is_bound_to_the_first_key_made_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::credentials::CredentialStore::new(dir.path().join("creds"));
+    let (first, later) = (
+        alloy::primitives::Address::repeat_byte(2),
+        alloy::primitives::Address::repeat_byte(3),
+    );
+    accept(dir.path(), VERSION, &text_hash(), Method::Page, 1_000).unwrap();
+    let a = load(dir.path()).unwrap();
+    assert_eq!(bound_key(&a, &store, "dialectic", &[first, later]), None);
+    store
+        .store("dialectic", "dlk_later", "https://c", 2_000, Some(later))
+        .unwrap();
+    store
+        .store("dialectic", "dlk_first", "https://c", 1_500, Some(first))
+        .unwrap();
+    assert_eq!(
+        bound_key(&a, &store, "dialectic", &[later, first]),
+        Some((first, "dlk_first".to_string()))
+    );
+    // Once bound, only that Safe's key.
+    let bound = Acceptance {
+        bound_safe: Some(later),
+        ..a
+    };
+    assert_eq!(
+        bound_key(&bound, &store, "dialectic", &[first, later]),
+        Some((later, "dlk_later".to_string()))
+    );
+}
+
+/// `flush_for` against the billing stand-in: what it answered and the keys it posted with.
+async fn flush_with(
+    dir: &std::path::Path,
+    store: &crate::credentials::CredentialStore,
+    safes: &[alloy::primitives::Address],
+) -> (Flush, Vec<String>) {
+    let (url, seen) = billing(204).await;
+    let mut settings: crate::settings::Settings = toml::from_str("").unwrap();
+    settings.state_dir = Some(dir.to_path_buf());
+    settings.packages.billing_url = Some(url);
+    let f = flush_for(&settings, store, "dialectic", safes).await;
+    let keys = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(k, _)| k.clone())
+        .collect();
+    (f, keys)
+}
+
+/// Asked once outside setup (the Terms skipped at setup, say): the person accepts after the
+/// Safe's key exists. It is posted with that key, and a key made later never takes it over.
+/// Before 21 Dec it waited as no_key for ever.
+#[tokio::test]
+async fn an_acceptance_given_after_the_key_exists_is_posted_with_that_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::credentials::CredentialStore::new(dir.path().join("creds"));
+    let (had, made_later) = (
+        alloy::primitives::Address::repeat_byte(6),
+        alloy::primitives::Address::repeat_byte(7),
+    );
+    let now = chrono::Utc::now().timestamp();
+    store
+        .store("dialectic", "dlk_had", "https://c", now - 1_000, Some(had))
+        .unwrap();
+    accept(dir.path(), VERSION, &text_hash(), Method::Agent, now - 10).unwrap();
+    // A key made after the acceptance, before the first post.
+    store
+        .store(
+            "dialectic",
+            "dlk_later",
+            "https://c",
+            now - 5,
+            Some(made_later),
+        )
+        .unwrap();
+    let (f, keys) = flush_with(dir.path(), &store, &[made_later, had]).await;
+    assert_eq!(
+        (f, keys),
+        (Flush::Posted, vec!["Bearer dlk_had".to_string()])
+    );
+    assert_eq!(load(dir.path()).unwrap().bound_safe, Some(had));
+
+    // Several keys at the acceptance and no checkout: the most recently registered.
+    let a = Acceptance {
+        bound_safe: None,
+        ..load(dir.path()).unwrap()
+    };
+    let newer = alloy::primitives::Address::repeat_byte(8);
+    store
+        .store(
+            "dialectic",
+            "dlk_newer",
+            "https://c",
+            now - 500,
+            Some(newer),
+        )
+        .unwrap();
+    assert_eq!(
+        bound_key(&a, &store, "dialectic", &[had, newer, made_later]),
+        Some((newer, "dlk_newer".to_string()))
+    );
+}
+
+/// A paid checkout asks an install that accepted an earlier text (never bound to a Safe, as
+/// 0.1.18 left it) for the current one: it is posted with the key of that checkout's Safe, not
+/// the most recent one. Before 21 Dec it waited as no_key for ever.
+#[tokio::test]
+async fn a_re_acceptance_at_a_paid_checkout_is_posted_with_that_checkouts_key() {
+    let now = chrono::Utc::now().timestamp();
+    let (paying, other) = (
+        alloy::primitives::Address::repeat_byte(9),
+        alloy::primitives::Address::repeat_byte(10),
+    );
+    let earlier_posted = Acceptance {
+        terms_version: 1,
+        text_hash: EARLIER_TEXTS[0].to_string(),
+        method: Method::Page,
+        accepted_at: now - 5_000,
+        by: None,
+        posted_at: Some(now - 4_000),
+        last_try_at: Some(now - 4_000),
+        not_sent_at: None,
+        last_outcome: Some("posted".into()),
+        dead_key_refusals: None,
+        bound_safe: None,
+        context_safe: None,
+    };
+    for (noted_at, expect) in [
+        (Some(now - 60), "Bearer dlk_paying"),
+        (Some(now - CHECKOUT_CONTEXT_SECS - 60), "Bearer dlk_other"),
+        (None, "Bearer dlk_other"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::credentials::CredentialStore::new(dir.path().join("creds"));
+        store
+            .store(
+                "dialectic",
+                "dlk_paying",
+                "https://c",
+                now - 3_000,
+                Some(paying),
+            )
+            .unwrap();
+        store
+            .store(
+                "dialectic",
+                "dlk_other",
+                "https://c",
+                now - 2_000,
+                Some(other),
+            )
+            .unwrap();
+        save(dir.path(), &earlier_posted).unwrap();
+        if let Some(at) = noted_at {
+            note_checkout_safe(dir.path(), paying, at);
+        }
+        accept(dir.path(), VERSION, &text_hash(), Method::Agent, now - 10).unwrap();
+        let (f, keys) = flush_with(dir.path(), &store, &[paying, other]).await;
+        assert_eq!(
+            (f, keys),
+            (Flush::Posted, vec![expect.to_string()]),
+            "{noted_at:?}"
+        );
+    }
+}
+
+/// start_checkout notes its Safe when it asks for the Terms, before answering.
+#[test]
+fn the_checkout_gate_notes_its_safe() {
+    let src = include_str!("tools/vat_checkout_tools.rs");
+    let gate = &src[src.find("crate::terms::checkout_gate(").unwrap()..];
+    let gate = &gate[..gate.find("return answer(first);").unwrap()];
+    assert!(gate.contains("crate::terms::note_checkout_safe("), "{gate}");
+}
+
+/// A key stored for a Safe that is no longer configured is never used, bound or not.
+#[test]
+fn a_key_of_a_safe_no_longer_configured_is_never_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::credentials::CredentialStore::new(dir.path().join("creds"));
+    let gone = alloy::primitives::Address::repeat_byte(11);
+    let kept = alloy::primitives::Address::repeat_byte(12);
+    store
+        .store("dialectic", "dlk_gone", "https://c", 500, Some(gone))
+        .unwrap();
+    accept(dir.path(), VERSION, &text_hash(), Method::Page, 1_000).unwrap();
+    let a = load(dir.path()).unwrap();
+    assert_eq!(bound_key(&a, &store, "dialectic", &[kept]), None);
+    let bound = Acceptance {
+        bound_safe: Some(gone),
+        ..a
+    };
+    assert_eq!(bound_key(&bound, &store, "dialectic", &[kept]), None);
+}
+
+/// A re-acceptance after a posted one keeps the Safe that sent it; with that
+/// key gone it waits as no_key, never an older key.
+#[test]
+fn a_re_acceptance_after_a_posted_one_keeps_its_safe() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::credentials::CredentialStore::new(dir.path().join("creds"));
+    let (bound, other) = (
+        alloy::primitives::Address::repeat_byte(4),
+        alloy::primitives::Address::repeat_byte(5),
+    );
+    store
+        .store("dialectic", "dlk_bound", "https://c", 50, Some(bound))
+        .unwrap();
+    store
+        .store("dialectic", "dlk_other", "https://c", 60, Some(other))
+        .unwrap();
+    // An earlier text, posted with `bound`'s key.
+    save(
+        dir.path(),
+        &Acceptance {
+            terms_version: 1,
+            text_hash: EARLIER_TEXTS[0].to_string(),
+            method: Method::Page,
+            accepted_at: 10,
+            by: None,
+            posted_at: Some(70),
+            last_try_at: Some(70),
+            not_sent_at: None,
+            last_outcome: Some("posted".into()),
+            dead_key_refusals: None,
+            bound_safe: Some(bound),
+            context_safe: None,
+        },
+    )
+    .unwrap();
+    // The current text accepted later: both keys are older than it.
+    accept(dir.path(), VERSION, &text_hash(), Method::Page, 1_000).unwrap();
+    let a = load(dir.path()).unwrap();
+    assert_eq!(a.bound_safe, Some(bound));
+    assert_eq!(
+        bound_key(&a, &store, "dialectic", &[other, bound]),
+        Some((bound, "dlk_bound".to_string()))
+    );
+    // The inherited key gone: nothing, not the other (older) key.
+    std::fs::remove_dir_all(dir.path().join("creds")).unwrap();
+    store
+        .store("dialectic", "dlk_other", "https://c", 60, Some(other))
+        .unwrap();
+    assert_eq!(bound_key(&a, &store, "dialectic", &[other, bound]), None);
 }

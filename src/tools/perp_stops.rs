@@ -193,6 +193,10 @@ pub(crate) struct Intent {
     /// the agent only). Cleared by a stop on the book or a send that wasn't refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<Refusals>,
+    /// Hyperliquid kept refusing to resize this guarding stop to the grown position for
+    /// [`REFUSED_MAX_MS`]: since then Orbit keeps the stop at its old size and stops trying (#376).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resize_ended_ms: Option<u64>,
 }
 
 /// Placements Hyperliquid refused in a row. At most one send a pass ([`PassHooks::refused_gap_ms`]),
@@ -235,6 +239,15 @@ pub(crate) fn note_refusal(
                 && now_ms.saturating_sub(r.first_ms) >= REFUSED_MAX_MS =>
         {
             Step::Stale("rejected")
+        }
+        // A guarding stop's resize, bounded the same way (#376): the stop on the book stays at its
+        // old size and Orbit stops trying; Needs you says so.
+        (Step::Waiting("rejected"), Some(r))
+            if intent.state == "guarding"
+                && now_ms.saturating_sub(r.first_ms) >= REFUSED_MAX_MS =>
+        {
+            intent.resize_ended_ms.get_or_insert(now_ms);
+            step
         }
         _ => step,
     }
@@ -468,6 +481,7 @@ pub(crate) fn confirm(
         idempotency_key: Some(idempotency_key.to_owned()),
         send_unknown_at_ms: None,
         refused: None,
+        resize_ended_ms: None,
     };
     save_intent(state, &intent)?;
     let _ = std::fs::remove_file(pending);
@@ -787,6 +801,7 @@ pub(crate) fn intents(state: &Path, safe: Address) -> Vec<Intent> {
                     idempotency_key: None,
                     send_unknown_at_ms: None,
                     refused: None,
+                    resize_ended_ms: None,
                 })
         })
         .collect();
@@ -831,12 +846,15 @@ pub(crate) fn stop_for_call(
 /// The review's line about the stop given with an order: the same words the preview said.
 pub(crate) fn review_stop_line(p: &StopPreview) -> Option<String> {
     let ask = p.ask()?;
+    // The review is read later than the preview: whether an earlier stop is kept may have changed,
+    // so it says the sentence that holds either way.
     Some(preview_words(
         &ask,
         p.entry_is_buy,
         p.whole_position,
         &p.coin,
         true,
+        None,
     ))
 }
 
@@ -1060,6 +1078,432 @@ pub(crate) fn check_at_preview(
     }
 }
 
+/// Why Orbit can't place a stop-loss for this wallet now, for each state the owner or the agent
+/// can act on (#389 at prepare, #390 once the order is sent). Reasons that clear by themselves (the
+/// fill not seen yet, the settle wait, a busy read) are not here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StopBlock {
+    /// The wallet's Hyperliquid package declares no stop-losses (Perps 0.2.0).
+    NeedsPackage,
+    /// The package declares them, but the wallet's permissions leave Orbit's own key out.
+    KeyNotAllowed,
+    /// Orbit's key is allowed but not on Hyperliquid yet (before the first deposit, or before the
+    /// owner's approval). Also every waiting `signer_not_registered`: once sent, one sentence.
+    KeyNotAdded,
+    /// The market isn't in the wallet's Hyperliquid permissions for stop-losses.
+    MarketNotCovered,
+    /// Two packages disagree about stop-losses.
+    PackageConflict,
+    /// The packages couldn't be read.
+    PackagesUnreadable,
+}
+
+impl StopBlock {
+    /// The stop pass's waiting reason that means this, if it is one the owner or agent acts on.
+    pub(crate) fn of_waiting(reason: &str) -> Option<Self> {
+        Some(match reason {
+            "needs_package" => Self::NeedsPackage,
+            "signer_not_registered" => Self::KeyNotAdded,
+            "market_not_covered" => Self::MarketNotCovered,
+            "package_conflict" => Self::PackageConflict,
+            "packages_unreadable" => Self::PackagesUnreadable,
+            _ => return None,
+        })
+    }
+
+    /// The stop pass's waiting reason for this.
+    pub(crate) fn waiting_reason(self) -> &'static str {
+        match self {
+            Self::NeedsPackage => "needs_package",
+            Self::KeyNotAllowed | Self::KeyNotAdded => "signer_not_registered",
+            Self::MarketNotCovered => "market_not_covered",
+            Self::PackageConflict => "package_conflict",
+            Self::PackagesUnreadable => "packages_unreadable",
+        }
+    }
+
+    /// The refusal's state at prepare.
+    pub(crate) fn prepare_state(self) -> &'static str {
+        match self {
+            Self::NeedsPackage => "stop_needs_package",
+            Self::KeyNotAllowed => "stop_needs_key_allowed",
+            Self::KeyNotAdded => "stop_needs_key_added",
+            Self::MarketNotCovered => "stop_market_not_covered",
+            Self::PackageConflict => "stop_package_conflict",
+            Self::PackagesUnreadable => "packages_unreadable",
+        }
+    }
+
+    /// What the person is told at prepare: nothing was prepared, and both ways on.
+    pub(crate) fn prepare_sentence(self, coin: &str) -> String {
+        match self {
+            Self::NeedsPackage => "Orbit can't place stop-losses for this wallet yet: its Hyperliquid permissions don't include them. Nothing was prepared. You can update the wallet's Hyperliquid permissions on your Orbit page first, allowing Orbit's own Hyperliquid key, and then place the order with its stop-loss, or send this order without one.".into(),
+            Self::KeyNotAllowed => "Orbit can't place stop-losses for this wallet: they need Orbit's own Hyperliquid key, which this wallet's permissions leave out. Nothing was prepared. You can allow Orbit's key on your Orbit page first (one more approval) and then place the order with its stop-loss, or send this order without one.".into(),
+            Self::KeyNotAdded => "Orbit can't place stop-losses for this wallet yet: its own Hyperliquid key hasn't been added. Nothing was prepared. Orbit adds it after the wallet's first deposit reaches Hyperliquid, or once you approve it on your Orbit page if the page asks you to. You can wait for that and then place the order with its stop-loss, or send this order without one.".into(),
+            Self::MarketNotCovered => format!("This wallet's Hyperliquid permissions don't cover stop-losses on {coin}. Nothing was prepared. You can add {coin} to the wallet's Hyperliquid markets on your Orbit page first and then place the order with its stop-loss, or send this order without one."),
+            Self::PackageConflict => "This wallet's Hyperliquid packages disagree about stop-losses, so Orbit can't place one. Nothing was prepared. You can update or remove one of them on your Orbit page, or send this order without a stop-loss.".into(),
+            Self::PackagesUnreadable => "Orbit couldn't read this wallet's Hyperliquid permissions just now, so it can't tell whether it may place the stop-loss. Nothing was prepared. Try again in a minute, or send the order without a stop-loss.".into(),
+        }
+    }
+
+    /// The agent's way to a stop-loss Orbit can place (the order not sent yet, or already sent).
+    pub(crate) fn way_on(self) -> &'static str {
+        match self {
+            Self::NeedsPackage => {
+                "the owner updates the Hyperliquid package on the Orbit page and saves its markets with Orbit's key (get_perp_permissions shows what is missing); then run_activation_steps adds Orbit's key"
+            }
+            Self::KeyNotAllowed => {
+                "save_perp_markets with with_signer true, the owner approves that update on the Orbit page, then run_activation_steps adds Orbit's key"
+            }
+            Self::KeyNotAdded => {
+                "run_activation_steps adds Orbit's key (it waits for the wallet's first deposit to Hyperliquid; if it asks for the owner's approval, the owner gives it on the Orbit page)"
+            }
+            Self::MarketNotCovered => {
+                "save_perp_markets including this market, and the owner approves that update on the Orbit page"
+            }
+            Self::PackageConflict => {
+                "the owner updates or removes one of the conflicting packages (list_packages)"
+            }
+            Self::PackagesUnreadable => "try again in a minute",
+        }
+    }
+
+    /// The agent's `next` at prepare.
+    pub(crate) fn prepare_next(self) -> String {
+        format!(
+            "Ask which they want. Without a stop-loss: prepare_perp_order again without stop_loss_price or stop_loss_percent. With one: {}; then prepare this order again.",
+            self.way_on()
+        )
+    }
+
+    /// The agent's `next` for a stop-loss already given with a sent order: Orbit places it by
+    /// itself once this is done, if the position is still open.
+    pub(crate) fn sent_next(self) -> String {
+        if self == Self::PackagesUnreadable {
+            return "The order is sent; its stop-loss waits because Orbit couldn't read this wallet's Hyperliquid permissions. Orbit reads them again by itself; if this stays, the owner checks them on the Orbit page.".into();
+        }
+        format!(
+            "The order is sent; its stop-loss waits. For Orbit to place it: {}. Orbit then places it by itself if the position is still open on that side. If the stop price is already past the market when that is done, it triggers at once; tell the owner before they finish the step.",
+            self.way_on()
+        )
+    }
+
+    /// What the person and the owner page are told for a stop-loss already sent: the reason and
+    /// what lets Orbit place it. `page`: "this page" on the owner page, "the Orbit page" elsewhere.
+    pub(crate) fn sent_sentence(self, page: &str) -> String {
+        const THEN: &str = "then Orbit places the stop if the position is still open on that side, and if the price has already passed it, it goes off at once.";
+        match self {
+            Self::NeedsPackage => format!(
+                "This wallet's Hyperliquid permissions don't include stop-losses. Update them on {page} and allow Orbit's own Hyperliquid key; {THEN}"
+            ),
+            Self::KeyNotAllowed | Self::KeyNotAdded => format!(
+                "Orbit's own Hyperliquid key isn't added for this wallet. If {page} asks you to allow it, do so; otherwise Orbit adds it after the wallet's first deposit reaches Hyperliquid. Then Orbit places the stop if the position is still open on that side, and if the price has already passed it, it goes off at once."
+            ),
+            Self::MarketNotCovered => format!(
+                "This wallet's Hyperliquid permissions don't cover this market. Add it on {page}; {THEN}"
+            ),
+            Self::PackageConflict => format!(
+                "This wallet's Hyperliquid packages disagree about stop-losses. Update or remove one on {page}; once they agree, Orbit places the stop if the position is still open on that side, and if the price has already passed it, it goes off at once."
+            ),
+            Self::PackagesUnreadable => format!(
+                "Orbit couldn't read this wallet's Hyperliquid permissions. It keeps trying by itself; if this stays, open the permissions on {page}."
+            ),
+        }
+    }
+}
+
+/// The refusal at prepare for a stop-loss Orbit couldn't place (#389): nothing prepared, the
+/// person's two ways on and the agent's `next`.
+pub(crate) fn block_refusal(block: StopBlock, coin: &str) -> super::protective_orders::Refusal {
+    super::protective_orders::Refusal {
+        state: block.prepare_state(),
+        sentence: block.prepare_sentence(coin),
+        next: Some(block.prepare_next()),
+    }
+}
+
+impl super::Service {
+    /// #389: whether Orbit could place a stop-loss on `asset` for this wallet now, by the stop
+    /// pass's own checks (package, market, Orbit's key). The package and market are local; the key
+    /// takes one read of the keys Hyperliquid lists for the wallet. A failed read refuses: nothing
+    /// is prepared on a guess.
+    pub(crate) async fn stop_placeable(
+        &self,
+        machine: &str,
+        cfg: &crate::settings::MachineConfig,
+        asset: u32,
+        coin: &str,
+    ) -> Result<(), super::protective_orders::Refusal> {
+        let (declared, coverage) = self.protective_declared(machine);
+        if let Some(block) = stop_block(&declared, &coverage.assets, asset, true, true) {
+            return Err(block_refusal(block, coin));
+        }
+        let Ok((listed, _)) = crate::reads::hypercore::extra_agents(cfg.safe).await else {
+            return Err(super::protective_orders::Refusal {
+                state: "busy",
+                sentence: "Hyperliquid's list of this wallet's keys couldn't be read just now, so Orbit can't tell whether it may place the stop-loss. Nothing was prepared. Try again in a minute, or send the order without a stop-loss.".into(),
+                next: None,
+            });
+        };
+        let now = crate::reads::hypercore::now();
+        let registered = self.hl_identity(cfg, Some(&listed)).is_some_and(|id| {
+            crate::hl_agent::operator_is_registered(&listed, id.address, now).is_ok()
+        });
+        let key_allowed = self.live_signer_step(machine);
+        match stop_block(&declared, &coverage.assets, asset, registered, key_allowed) {
+            Some(block) => Err(block_refusal(block, coin)),
+            None => Ok(()),
+        }
+    }
+}
+
+/// What a resting order's execute answer says about its stop-loss when nothing blocks it.
+pub(crate) const RESTING_STOP_SENTENCE: &str = "Orbit places the stop-loss after your order fills.";
+
+/// The execute answer's sentence for a stop-loss Orbit can't place yet (#390).
+pub(crate) fn sent_blocked_sentence(block: StopBlock) -> String {
+    format!(
+        "The order was sent, but Orbit can't place its stop-loss yet. {}",
+        block.sent_sentence("the Orbit page")
+    )
+}
+
+/// Stop-losses given with orders that wait for Orbit's key on Hyperliquid.
+pub(crate) fn waiting_for_key(state: &Path, safe: Address) -> usize {
+    intents(state, safe)
+        .iter()
+        .filter(|i| i.state == "waiting" && i.reason.as_deref() == Some("signer_not_registered"))
+        .count()
+}
+
+/// get_hyperliquid_signer_status's `stop_losses` line while Orbit's key isn't on Hyperliquid (#390).
+pub(crate) fn key_status_stop_line(expired: bool, waiting: usize) -> String {
+    let mut line = if expired {
+        "Until Orbit's own key is on Hyperliquid again, Orbit can't place stop-losses for this wallet."
+    } else {
+        "Until Orbit's own key is on Hyperliquid, Orbit can't place stop-losses for this wallet."
+    }
+    .to_owned();
+    match waiting {
+        0 => {}
+        1 => line.push_str(" 1 stop-loss given with an order is waiting for it."),
+        n => line.push_str(&format!(
+            " {n} stop-losses given with orders are waiting for it."
+        )),
+    }
+    line
+}
+
+/// The not-placed reason of a waiting stop-loss ended with cancel_protection. Its record gives the
+/// Activity row, never a Needs-you item: the person asked for it.
+pub(crate) const ENDED_ON_REQUEST: &str = "cancelled";
+
+/// Stop-losses given with orders on `coin` that wait to be placed: cancel_protection ends them with
+/// the placed ones (a stop that waits on the owner would otherwise only go by acting).
+pub(crate) fn waiting_on_market(
+    state: &Path,
+    safe: Address,
+    coin: &str,
+) -> Vec<(Intent, StopPreview)> {
+    let mut out: Vec<(Intent, StopPreview)> = intents(state, safe)
+        .into_iter()
+        .filter(|i| i.state == "waiting" && i.stop_oid.is_none())
+        .filter_map(|i| {
+            let p = checked_preview(state, &i)?;
+            (p.coin == coin).then_some((i, p))
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.intent_id.cmp(&b.0.intent_id));
+    out
+}
+
+/// Binds a cancel's confirm to exactly the waiting stop-losses its preview named.
+pub(crate) fn waiting_cancel_hash(
+    safe: Address,
+    coin: &str,
+    waiting: &[(Intent, StopPreview)],
+) -> String {
+    let ids: Vec<&str> = waiting.iter().map(|(i, _)| i.intent_id.as_str()).collect();
+    let h = keccak256(format!("{safe:#x}|{coin}|{}", ids.join(",")));
+    format!("0x{}", alloy::hex::encode(&h[..8]))
+}
+
+/// The cancel preview's words for the waiting stop-losses on `coin`.
+pub(crate) fn waiting_cancel_words(waiting: &[(Intent, StopPreview)], coin: &str) -> String {
+    let named: Vec<String> = waiting
+        .iter()
+        .map(|(_, p)| match (&p.stop_price, p.stop_percent_bps) {
+            (Some(px), _) => match crate::hl_exchange::WireDecimal::parse(px) {
+                Ok(d) => format!("the stop-loss at {}", d.dollars()),
+                Err(_) => "a stop-loss".to_owned(),
+            },
+            (None, Some(bps)) => format!(
+                "the stop-loss {} {} your average entry price",
+                super::protective_orders::percent(bps),
+                if p.entry_is_buy { "below" } else { "above" }
+            ),
+            (None, None) => "a stop-loss".to_owned(),
+        })
+        .collect();
+    match named.len() {
+        0 => String::new(),
+        1 => format!(
+            "End {} given with your {coin} order, which Orbit hasn't placed yet; Orbit won't place it. Your {coin} position then has no stop-loss from that order.",
+            named[0]
+        ),
+        n => format!(
+            "End the {n} stop-losses given with your {coin} orders that Orbit hasn't placed yet ({}); Orbit won't place them. Your {coin} position then has no stop-loss from those orders.",
+            named.join(", ")
+        ),
+    }
+}
+
+/// The conditions that would refuse a cancel on Hyperliquid's side, for ending a stop-loss Orbit
+/// hasn't placed yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EndCondition {
+    /// Orbit's key isn't on Hyperliquid (not registered).
+    KeyNotRegistered,
+    /// The owner's stop of Orbit's Hyperliquid key (or the orders alert) is on.
+    KeyStopped,
+    /// Execution is paused.
+    Paused,
+}
+
+/// The one place each condition is allowed or refused for ending a waiting stop-loss. A missing key
+/// gives way: ending sends nothing to Hyperliquid, and those without the key are the ones whose
+/// stop waits (decided 20 Dec, subject to Security). The owner's two switches refuse: under them the
+/// agent changes nothing, and ending a stop-loss removes a protection. The refusal says the truth:
+/// the stop waits, and what happens to it.
+pub(crate) fn waiting_end_rule(
+    condition: EndCondition,
+    coin: &str,
+) -> Result<(), super::protective_orders::Refusal> {
+    match condition {
+        EndCondition::KeyNotRegistered => Ok(()),
+        EndCondition::KeyStopped => Err(super::protective_orders::Refusal {
+            state: "stopped",
+            sentence: format!(
+                "The stop-loss given with your {coin} order is waiting to be placed. It can't be ended while Orbit's Hyperliquid key is stopped for this wallet, and resuming the key places it, if the position is still open. Nothing was changed."
+            ),
+            next: Some("Tell the person before anyone resumes Orbit's key: resuming places this stop-loss. To end it, the key is resumed first and cancel_protection called before Orbit places it.".into()),
+        }),
+        EndCondition::Paused => Err(super::protective_orders::Refusal {
+            state: "paused",
+            sentence: format!(
+                "The stop-loss given with your {coin} order is waiting to be placed. It can't be ended while execution is paused. The pause doesn't stop Orbit placing it, so Orbit places it as soon as it can, if the position is still open. Nothing was changed."
+            ),
+            next: Some("Tell the person: the pause doesn't hold this stop-loss. To end it, execution is resumed first (set_execution_paused { paused: false }) and cancel_protection called again.".into()),
+        }),
+    }
+}
+
+/// Whether a cancel refusal gives way to ending the waiting stop-losses on the market: only a key
+/// Orbit can't sign with (no key here, not listed, expired, or one that won't load: all
+/// `signer_not_registered`), and only with waiting stops in the call. A wrong chain, a key list
+/// that can't be read (`busy`) and every other refusal still refuse (Security, 20 Dec).
+pub(crate) fn refusal_gives_way(state: &str, waiting: bool) -> bool {
+    waiting
+        && state == "signer_not_registered"
+        && waiting_end_rule(EndCondition::KeyNotRegistered, "").is_ok()
+}
+
+/// End waiting stop-losses on request: each closes as not placed ([`ENDED_ON_REQUEST`]) under its
+/// own lock, so no pass places it meanwhile. One a running pass holds is not ended: the call says
+/// so and nothing of it changes.
+pub(crate) fn end_waiting_on_request(
+    state: &Path,
+    safe: Address,
+    waiting: &[(Intent, StopPreview)],
+    now_ms: u64,
+) -> Result<Vec<(Intent, StopPreview)>, &'static str> {
+    let mut locks = Vec::new();
+    for (i, _) in waiting {
+        match lock_intent(state, safe, &i.intent_id) {
+            IntentLock::Busy => return Err("busy"),
+            l => locks.push(l),
+        }
+    }
+    let mut ended = Vec::new();
+    for (i, p) in waiting {
+        // Read again under the lock: a pass may have placed it since the preview.
+        let Some(now) = intent_now(state, safe, &i.intent_id) else {
+            continue;
+        };
+        if now.state != "waiting" || now.stop_oid.is_some() {
+            continue;
+        }
+        if end_without_stop(state, &now, &p.coin, ENDED_ON_REQUEST, now_ms).is_ok() {
+            ended.push((now, p.clone()));
+        }
+    }
+    drop(locks);
+    Ok(ended)
+}
+
+/// The first thing that keeps Orbit from placing a stop-loss on `asset`, in the stop pass's own
+/// order (package, market, key). `registered`: Orbit's key is on Hyperliquid and usable now.
+/// `key_allowed`: the wallet's live permissions carry Orbit's signer step.
+pub(crate) fn stop_block(
+    declared: &Result<Option<crate::packages::ProtectiveOrders>, &'static str>,
+    covered: &[u32],
+    asset: u32,
+    registered: bool,
+    key_allowed: bool,
+) -> Option<StopBlock> {
+    let declared = match declared {
+        Ok(Some(d)) if d.allows(ProtectiveKind::StopLoss) => d,
+        Ok(_) => return Some(StopBlock::NeedsPackage),
+        Err(_) => return Some(StopBlock::PackagesUnreadable),
+    };
+    if ProtectiveGrouping::from_declared(&declared.grouping).is_none() {
+        return Some(StopBlock::PackageConflict);
+    }
+    if !covered.contains(&asset) {
+        return Some(StopBlock::MarketNotCovered);
+    }
+    if registered {
+        return None;
+    }
+    Some(if key_allowed {
+        StopBlock::KeyNotAdded
+    } else {
+        StopBlock::KeyNotAllowed
+    })
+}
+
+/// The preview, when Orbit already keeps a stop-loss on this position from an earlier order: that
+/// one is resized to the grown position at its own price, and both stay.
+pub(crate) const EARLIER_STOP_GROWS: &str = "Orbit's earlier stop-loss on this position stays at its own price and grows with the position, so you'll have both. Stop-losses you placed yourself stay as they are.";
+/// The preview otherwise.
+pub(crate) const YOURS_STAY: &str =
+    "Orbit adds it and never changes or removes a stop-loss you placed yourself.";
+/// Added when Orbit can't tell whether it keeps an earlier stop-loss on this position.
+pub(crate) const EARLIER_STOP_MAYBE: &str =
+    "If Orbit already keeps a stop-loss on this position, that one grows with the position too.";
+
+/// Whether Orbit keeps a stop-loss on this position from an earlier order: a guarding intent of
+/// this Safe on this market, on the same side. `None` when a record can't be read.
+pub(crate) fn earlier_stop_on(
+    state: &Path,
+    safe: Address,
+    coin: &str,
+    entry_is_buy: bool,
+) -> Option<bool> {
+    let mut unknown = false;
+    for i in intents(state, safe)
+        .iter()
+        .filter(|i| i.state == "guarding")
+    {
+        match checked_preview(state, i) {
+            Some(p) if p.coin == coin && p.entry_is_buy == entry_is_buy => return Some(true),
+            Some(_) => {}
+            None => unknown = true,
+        }
+    }
+    (!unknown).then_some(false)
+}
+
 /// The preview's lines about the stop.
 pub(crate) fn preview_words(
     ask: &StopAsk,
@@ -1067,6 +1511,7 @@ pub(crate) fn preview_words(
     whole: bool,
     coin: &str,
     resting: bool,
+    earlier: Option<bool>,
 ) -> String {
     let mut parts = vec![match ask {
         StopAsk::Price(p) => format!(
@@ -1084,7 +1529,15 @@ pub(crate) fn preview_words(
             "It is a stop for your whole {coin} position, including what you already hold."
         ));
     }
-    parts.push("It can only close the position. Orbit adds it and never changes or removes a stop you already have.".into());
+    parts.push("It can only close the position.".into());
+    match (whole, earlier) {
+        (true, Some(true)) => parts.push(EARLIER_STOP_GROWS.into()),
+        (true, None) => {
+            parts.push(YOURS_STAY.into());
+            parts.push(EARLIER_STOP_MAYBE.into());
+        }
+        _ => parts.push(YOURS_STAY.into()),
+    }
     if resting {
         parts.push("Orbit places the stop after your order fills. If Orbit isn't running then, the stop waits until it runs.".into());
     }
@@ -1311,6 +1764,23 @@ pub(crate) struct NotPlaced {
     pub coin: String,
     pub reason: String,
     pub ended_at_ms: u64,
+    /// When the order it came with was made: tells two not placed on one market apart. Absent
+    /// in records written before 0.1.19.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordered_at_ms: Option<u64>,
+}
+
+/// The time a not-placed stop-loss's Needs-you item adds to its title when another one for the
+/// same market is shown: its order's (`ordered`), or its end for an older record (`ended`). The
+/// page formats it. `None` when it is the only one.
+pub(crate) fn not_placed_title_at(gone: &NotPlaced, same_market_shown: usize) -> Option<Value> {
+    if same_market_shown < 2 {
+        return None;
+    }
+    Some(match gone.ordered_at_ms {
+        Some(ms) => serde_json::json!({"kind": "ordered", "at_unix": ms / 1000}),
+        None => serde_json::json!({"kind": "ended", "at_unix": gone.ended_at_ms / 1000}),
+    })
 }
 
 fn not_placed_path(state: &Path, safe: Address, intent_id: &str) -> PathBuf {
@@ -1332,6 +1802,7 @@ pub(crate) fn end_without_stop(
         coin: coin.to_owned(),
         reason: reason.to_owned(),
         ended_at_ms: now_ms,
+        ordered_at_ms: Some(intent.created_at_ms),
     };
     put_atomic(
         &not_placed_path(state, intent.safe, &intent.intent_id),
@@ -1390,6 +1861,9 @@ pub(crate) fn not_placed_sentence(coin: &str, reason: &str) -> String {
         ),
         "preview_mismatch" | "entry_mismatch" | "refused" => format!(
             "Orbit didn't place the stop-loss for your {coin} order, because Orbit's record of the order doesn't match what was confirmed."
+        ),
+        ENDED_ON_REQUEST => format!(
+            "The stop-loss for your {coin} order was ended at your agent's request before Orbit placed it. Orbit won't place it."
         ),
         "review_expired" | "review_not_sent" | "review_missing" => format!(
             "Orbit didn't place the stop-loss for your {coin} order, because its review ended and the order was never sent."
@@ -1532,7 +2006,9 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
                 }
                 let same = WireDecimal::parse(&row.size).map(|s| s.value_cmp(position.size()))
                     == Ok(std::cmp::Ordering::Equal);
-                if same {
+                // A resize Hyperliquid kept refusing (#376): the stop of the old size stays, and
+                // Orbit doesn't send another.
+                if same || intent.resize_ended_ms.is_some() {
                     return Step::Placed {
                         oid: row.oid,
                         crossed: false,
@@ -1724,6 +2200,11 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
             let extra = list.len().saturating_sub(SENT_RECORDS_KEPT);
             list.drain(..extra);
             saved.sends = Some(list);
+            // The send is marked unconfirmed in the same write: if the process dies before its
+            // answer, the next process's order watch waits for it (`unconfirmed_send_recent`)
+            // instead of judging a stop Orbit sent as someone else's order, and no twin is signed
+            // until it settles. The settle after this pass replaces the mark as before.
+            saved.unconfirmed_ms = Some(now);
             if !(hooks.record)(&saved) {
                 return Step::Waiting("record_unwritable");
             }
@@ -2541,7 +3022,25 @@ impl super::Service {
         let intent = &sent;
         let resting = checked_preview(state, intent).is_some_and(|p| p.entry_tif != "ioc");
         if resting {
-            return serde_json::json!({"state": "after_fill", "intent_id": intent.intent_id});
+            // A resting order: the stop waits for the fill. What already keeps Orbit from placing
+            // it (the package, the market; no read here) is said now, not after the fill (#390).
+            // Orbit's key is read by the pass after the fill; a key gone by then shows in Needs you.
+            let (declared, coverage) = self.protective_declared(machine);
+            let block = checked_preview(state, intent)
+                .and_then(|p| stop_block(&declared, &coverage.assets, p.asset, true, true));
+            return match block {
+                Some(block) => serde_json::json!({
+                    "state": "after_fill",
+                    "reason": block.waiting_reason(),
+                    "intent_id": intent.intent_id,
+                    "sentence": sent_blocked_sentence(block),
+                }),
+                None => serde_json::json!({
+                    "state": "after_fill",
+                    "intent_id": intent.intent_id,
+                    "sentence": RESTING_STOP_SENTENCE,
+                }),
+            };
         }
         let steps = self
             .perp_stop_pass_for(machine, Some(&intent.intent_id), CONFIRM_WAIT)
@@ -2724,6 +3223,89 @@ pub(crate) fn waiting_state(intent: &Intent, key_stopped: bool) -> Option<&'stat
     }
 }
 
+/// Needs you for a guarding stop Hyperliquid refused to resize to the grown position (#376):
+/// while Orbit retries, and after it stopped trying. `others_cover`: another of Orbit's stop-losses
+/// covers the whole position.
+pub(crate) fn resize_refused_sentence(coin: &str, ended: bool, others_cover: bool) -> String {
+    let mut s = if ended {
+        format!(
+            "Your {coin} position grew, and Hyperliquid refused to enlarge Orbit's earlier stop-loss to match. Orbit has stopped trying: that stop-loss stays at its old size, so part of the position may have no stop-loss from that order. Ask your agent whether the position is covered."
+        )
+    } else {
+        format!(
+            "Your {coin} position grew, and Hyperliquid refused to enlarge Orbit's earlier stop-loss to match, so that one covers only part of the position. Orbit keeps trying."
+        )
+    };
+    if others_cover {
+        s.push_str(" Your other stop-losses on this position aren't affected.");
+    }
+    s
+}
+
+/// The agent's `next` for the same.
+pub(crate) fn resize_refused_next(ended: bool) -> &'static str {
+    if ended {
+        "Orbit stopped trying to enlarge its earlier stop-loss after Hyperliquid refused; it stays at its old size. If `get_portfolio` shows the position `partly_protected`, tell the owner, and if they want it covered, place a stop-loss for the position with `protect_position`."
+    } else {
+        "Hyperliquid refused to enlarge Orbit's earlier stop-loss after the position grew; Orbit retries each pass. `perp_stops` shows `partly_protected` until it lands. Tell the owner; don't place another stop-loss for this position while Orbit retries."
+    }
+}
+
+/// A guarding stop whose resize Hyperliquid refused: `Some(ended)`, else `None`.
+pub(crate) fn resize_refused(i: &Intent) -> Option<bool> {
+    if i.state != "guarding" {
+        return None;
+    }
+    if i.resize_ended_ms.is_some() {
+        Some(true)
+    } else {
+        i.refused.as_ref().map(|_| false)
+    }
+}
+
+/// Whether another of Orbit's guarding stops on this market and side, not refused, covers the
+/// whole position.
+pub(crate) fn others_cover(
+    state: &Path,
+    safe: Address,
+    me: &Intent,
+    coin: &str,
+    is_buy: bool,
+) -> bool {
+    intents(state, safe).iter().any(|i| {
+        i.intent_id != me.intent_id
+            && i.state == "guarding"
+            && resize_refused(i).is_none()
+            && checked_preview(state, i)
+                .is_some_and(|p| p.coin == coin && p.entry_is_buy == is_buy && p.whole_position)
+    })
+}
+
+/// Rows for get_portfolio's waiting stops: a guarding stop whose resize Hyperliquid refused.
+pub(crate) fn resize_refused_rows(state: &Path, machine: &str, safe: Address) -> Vec<Value> {
+    intents(state, safe)
+        .into_iter()
+        .filter_map(|i| {
+            let ended = resize_refused(&i)?;
+            let p = checked_preview(state, &i)?;
+            let cover = others_cover(state, safe, &i, &p.coin, p.entry_is_buy);
+            let mut row = serde_json::json!({
+                "safe": machine,
+                "state": if ended { "resize_ended" } else { "resize_refused_retrying" },
+                "coin": p.coin.clone(),
+                "intent_id": i.intent_id.clone(),
+                "since_ms": i.refused.as_ref().map_or(i.created_at_ms, |r| r.first_ms),
+                "sentence": resize_refused_sentence(&p.coin, ended, cover),
+                "next": resize_refused_next(ended),
+            });
+            if let Some(text) = i.refused.as_ref().and_then(|r| r.text.clone()) {
+                row["hyperliquid_said"] = text.into();
+            }
+            Some(row)
+        })
+        .collect()
+}
+
 /// One row per stop-loss of this Safe that isn't on Hyperliquid yet, from the intent files only (no
 /// read): the wallet's name, the coin, the stop as given, its plain state, and the order it goes
 /// with. A record that can't be read is listed as such, never dropped.
@@ -2751,6 +3333,14 @@ pub(crate) fn waiting_stops(state: &Path, machine: &str, safe: Address) -> Vec<V
                 && let Some(text) = i.refused.as_ref().and_then(|r| r.text.clone())
             {
                 row["hyperliquid_said"] = text.into();
+            }
+            // #390: a stop that waits on the owner or the agent says why and the way on; the agent
+            // reads it here (get_portfolio is where waiting stops are listed).
+            if plain == "waiting"
+                && let Some(block) = reason.and_then(StopBlock::of_waiting)
+            {
+                row["sentence"] = block.sent_sentence("the Orbit page").into();
+                row["next"] = block.sent_next().into();
             }
             match checked_preview(state, &i) {
                 Some(p) => {
@@ -2899,7 +3489,12 @@ pub(crate) fn step_json(step: Option<&Step>, intent_id: &str) -> Value {
             json!({"state": "in_review", "intent_id": intent_id, "sentence": IN_REVIEW_SENTENCE})
         }
         Some(Step::Waiting(why)) => {
-            json!({"state": "after_fill", "reason": why, "intent_id": intent_id})
+            let mut v = json!({"state": "after_fill", "reason": why, "intent_id": intent_id});
+            // #390: a wait on the owner says so, in words the person can be told.
+            if let Some(block) = StopBlock::of_waiting(why) {
+                v["sentence"] = json!(sent_blocked_sentence(block));
+            }
+            v
         }
         Some(Step::Unconfirmed) => json!({"state": "unconfirmed", "intent_id": intent_id}),
         None => json!({"state": "after_fill", "intent_id": intent_id}),

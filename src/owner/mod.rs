@@ -41,6 +41,8 @@ pub mod portal_pairings;
 mod portal_pairings_route;
 #[cfg(feature = "write")]
 mod portal_routes;
+#[cfg(feature = "write")]
+pub(crate) mod portal_snapshot;
 pub(crate) mod proposal_records;
 #[cfg(feature = "write")]
 pub mod protection_status;
@@ -3041,12 +3043,67 @@ async fn confirmation_approve(
         Ok(result) => {
             Json(serde_json::json!({ "approved": true, "result": result })).into_response()
         }
-        Err(e) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({ "approved": false, "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => {
+            let mut body = approve_refusal_body(&e);
+            // What the review is now: `pending` (it can be approved again: a busy gate, or a
+            // recheck that refused only on a wallet's reading), `unresolved` (the send may land),
+            // `failed`, ... The card reads it, never the text.
+            let status = ctx
+                .indexer
+                .lock()
+                .unwrap()
+                .get_pending(&id)
+                .ok()
+                .flatten()
+                .map(|p| p.status);
+            if let Some(status) = status {
+                body["review"] = status.into();
+            }
+            (StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response()
+        }
     }
+}
+
+/// The page's answer when an approved review didn't run to a send with a known outcome: the text
+/// as before, plus `code` (and `retry` where Orbit can say it) so the card can say which case it is
+/// without reading the text. `broadcast_unknown`: the send went out and its outcome isn't known
+/// (never sent again by Orbit); `policy_denied`: a check after the signature refused, nothing was
+/// sent; `refused`: Orbit refused the input, nothing was sent; `sim_failed`: the check just before
+/// sending showed it wouldn't go through, nothing was sent; `other`: anything else. The rule is
+/// for the page to pick its sentence, never to show.
+pub(crate) fn approve_refusal_body(e: &Error) -> serde_json::Value {
+    let mut body = serde_json::json!({ "approved": false, "error": e.to_string() });
+    let (code, retry, rule): (String, Option<bool>, Option<String>) = match e {
+        Error::PolicyDenied { rule, .. } => {
+            ("policy_denied".into(), Some(false), Some(rule.clone()))
+        }
+        Error::InputRefused { code, .. } => (format!("refused:{code}"), Some(false), None),
+        // The re-simulation after the signature: nothing was sent. A swap whose price moved past
+        // the approved minimum lands here too (the requote keeps the approved floor).
+        Error::SimFailed { code, .. } => ("sim_failed".into(), Some(false), Some(code.clone())),
+        _ => match e.server_side_data() {
+            Some(d) => {
+                // The agent route's advice (an unknown send: never again under a new key).
+                if let Some(next) = d["next"].as_str() {
+                    body["next"] = next.into();
+                }
+                (
+                    d["code"].as_str().unwrap_or("other").to_owned(),
+                    d["retry"].as_bool(),
+                    None,
+                )
+            }
+            None => ("other".into(), None, None),
+        },
+    };
+    body["code"] = code.into();
+    if let Some(r) = retry {
+        body["retry"] = r.into();
+    }
+    if let Some(r) = rule {
+        body["rule"] = r.into();
+    }
+    body
 }
 
 async fn confirmation_reject(
@@ -8974,5 +9031,55 @@ mod wallet_words_tests {
         ] {
             assert!(src.contains(line), "{line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod approve_refusal_body_tests {
+    /// The page's 422 carries the review's status after the refusal, read from the review itself.
+    #[test]
+    fn the_approve_refusal_carries_the_review_status() {
+        let src = include_str!("mod.rs");
+        let f = &src[src.find("async fn confirmation_approve(").unwrap()..];
+        let f = &f[..f.find("\n}\n").unwrap()];
+        let err = &f[f.find("let mut body = approve_refusal_body(&e);").unwrap()..];
+        assert!(err.contains(".get_pending(&id)"));
+        assert!(err.contains("body[\"review\"] = status.into();"));
+        assert!(err.find("body[\"review\"]").unwrap() < err.find("UNPROCESSABLE_ENTITY").unwrap());
+    }
+
+    use super::*;
+
+    /// The review card tells the cases apart by `code`, never by the text.
+    #[test]
+    fn each_refusal_carries_its_code() {
+        let unknown = approve_refusal_body(&Error::BroadcastUnknown("x".into()));
+        assert_eq!(unknown["approved"], false);
+        assert_eq!(unknown["code"], "broadcast_unknown");
+        assert_eq!(unknown["retry"], false);
+        assert_eq!(unknown["next"], crate::writes::execute::UNCERTAIN_NEXT);
+        let denied = approve_refusal_body(&Error::PolicyDenied {
+            rule: "global.caps.concentration.nav_stale_safe".into(),
+            explanation: "e".into(),
+            remediation: None,
+        });
+        assert_eq!(denied["code"], "policy_denied");
+        assert_eq!(denied["rule"], "global.caps.concentration.nav_stale_safe");
+        let refused = approve_refusal_body(&Error::InputRefused {
+            code: "gas_top_up_too_early",
+            message: "m".into(),
+        });
+        assert_eq!(refused["code"], "refused:gas_top_up_too_early");
+        let sim = approve_refusal_body(&Error::SimFailed {
+            code: "min_output".into(),
+            explanation: "e".into(),
+            remediation: None,
+            details: None,
+        });
+        assert_eq!(sim["code"], "sim_failed");
+        assert_eq!(sim["rule"], "min_output");
+        let other = approve_refusal_body(&Error::InvalidParams("p".into()));
+        assert_eq!(other["code"], "other");
+        assert!(other["error"].as_str().is_some());
     }
 }

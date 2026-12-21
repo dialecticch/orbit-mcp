@@ -14,8 +14,13 @@
 //! minted on demand; when minting fails (passes off, key refused, no
 //! network) the link goes out without `&r=` and the owner pastes.
 //!
+//! [`portal`] (vendored) addresses the remote portal's `code` and `inbox`
+//! mailboxes (relay-protocol-v1 4.1a(c), 4.2): bytes only; `crate::portal`
+//! seals and opens them.
+//!
 //! Provenance: the vendored files are copied from the orbit-relay client
-//! at commit ba225f4 (module paths and `Nonce::from` aside). The shared
+//! at commit 0dcefa7 (module paths and `Nonce::from` aside; `client.rs` keeps
+//! Orbit's `refused` list). The shared
 //! vectors in `relay/tests/vectors.rs` catch drift; there is no automatic sync,
 //! and the relay team says when the client changes.
 
@@ -26,17 +31,20 @@ pub mod envelope;
 pub mod fake;
 pub mod link;
 pub mod orbit;
+pub mod portal;
 pub mod returns;
 pub mod transport;
 
 pub use client::{
     Answer, Client, Collected, Error, PassCache, PassGrant, PendingReturn, Receipt, open_answer,
 };
+pub use portal::{PageTokens, PortalKind, PortalMailbox, Read, Written};
 pub use transport::{HttpRequest, HttpResponse, Method, Transport};
 
 #[cfg(test)]
 mod tests {
     mod flow;
     mod hardening;
+    mod portal_vectors;
     mod vectors;
 }

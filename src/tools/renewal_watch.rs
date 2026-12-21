@@ -471,6 +471,15 @@ impl Service {
         if SPAWNED.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
+        // One try at start-up for a waiting Terms acceptance, after the
+        // same jitter, so upgraded installs don't all post at once.
+        let first = self.clone();
+        handle.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(jitter_s(rand::random()))).await;
+            if first.renewal_check_may_act() {
+                first.spawn_terms_flush();
+            }
+        });
         let svc = self.clone();
         handle.spawn(async move {
             loop {
@@ -494,6 +503,10 @@ impl Service {
                 };
                 tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
                 svc.renewal_check_once().await;
+                // A Terms acceptance still waiting goes out with the tick.
+                if svc.renewal_check_may_act() {
+                    svc.spawn_terms_flush();
+                }
             }
         });
     }

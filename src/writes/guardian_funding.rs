@@ -1405,7 +1405,16 @@ pub async fn execute(
         let sent = crate::heap_future::on_heap(|| provider.send_raw_transaction(&raw)).await;
         let status = match sent {
             Ok(pending) if *pending.tx_hash() == hash => "submitted",
-            _ => "submission_unverified",
+            // G4a: the answer stays `submission_unverified` (the outcome isn't known), and the
+            // send's own error is logged once, so a refusal is never seen nowhere.
+            Ok(_) => {
+                tracing::warn!(wallet = %machine, "{}", send_unverified_line(None));
+                "submission_unverified"
+            }
+            Err(e) => {
+                tracing::warn!(wallet = %machine, "{}", send_unverified_line(Some(&e.to_string())));
+                "submission_unverified"
+            }
         };
         crate::writes::operator_native::audit_send_outcome(
             &ctx,
@@ -2183,5 +2192,51 @@ mod tests {
             .contains("scope changed")
         );
         assert!(f.rpc.lock().unwrap().sends.is_empty());
+    }
+}
+
+/// The WARN line for a guardian-funding send whose outcome is left unknown: what the network said
+/// (scrubbed: no key material, no keyed RPC address), or that it answered with another
+/// transaction id. The wallet is named by its label in the line's `wallet` field.
+pub(crate) fn send_unverified_line(error: Option<&str>) -> String {
+    match error {
+        Some(e) => format!(
+            "guardian funding: the send was refused or not answered ({}); its outcome is left unknown (submission_unverified) and reconcile checks it",
+            crate::redact::no_urls(e)
+        ),
+        None => "guardian funding: the network answered with a different transaction id; the outcome is left unknown (submission_unverified) and reconcile checks it".into(),
+    }
+}
+
+#[cfg(test)]
+mod send_unverified_line_tests {
+    use super::send_unverified_line;
+
+    /// G4a: the refusal is in the log with its own words; the answer is unchanged.
+    #[test]
+    fn a_send_error_is_logged_and_the_answer_stays_unverified() {
+        let line = send_unverified_line(Some("nonce too low"));
+        assert!(
+            line.contains("nonce too low") && line.contains("submission_unverified"),
+            "{line}"
+        );
+        let keyed = send_unverified_line(Some(
+            "error sending request for url (https://rpc.example/v2/0123456789abcdef0123456789abcdef)",
+        ));
+        assert!(
+            !keyed.contains("0123456789abcdef0123456789abcdef"),
+            "{keyed}"
+        );
+        assert!(send_unverified_line(None).contains("different transaction id"));
+        let src = include_str!("guardian_funding.rs");
+        let arms = &src[src.find("let status = match sent {").unwrap()..];
+        let arms = &arms[..arms.find("};").unwrap()];
+        assert_eq!(
+            arms.matches("\"submission_unverified\"").count(),
+            2,
+            "{arms}"
+        );
+        assert_eq!(arms.matches("send_unverified_line(").count(), 2, "{arms}");
+        assert!(!arms.contains("not_sent"));
     }
 }

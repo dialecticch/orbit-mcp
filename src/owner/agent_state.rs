@@ -166,6 +166,13 @@ pub(super) async fn agent_post(
             .into_response();
     };
     let ctx = state.ctx();
+    // The owner's resume: a paired browser's pause made before it is not applied (§4.4).
+    if !paused && let Ok(g) = ctx.indexer.lock() {
+        let _ = g.set_flag(
+            crate::portal::pause::RESUMED_AT_FLAG,
+            &chrono::Utc::now().timestamp().to_string(),
+        );
+    }
     if let Err(e) = set_paused(&ctx.indexer, paused) {
         tracing::warn!(error = %e, "owner pause could not be saved");
         return (

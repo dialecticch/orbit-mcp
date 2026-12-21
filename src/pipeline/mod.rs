@@ -5265,7 +5265,9 @@ async fn execute_with_policy_inner(
     } else {
         core
     };
-    let result = match crate::heap_future::on_heap(|| {
+    // R1: no order placed before this moment is this send's (`core_order_sent`).
+    let mut sent_from_ms = now_unix_ms();
+    let sent = match crate::heap_future::on_heap(|| {
         run_execute(
             ctx,
             machine,
@@ -5337,6 +5339,7 @@ async fn execute_with_policy_inner(
                 core_transfer::gather(ctx, machine, cfg, call, &facts_sim)
             })
             .await?;
+            sent_from_ms = now_unix_ms();
             let retried = ExecuteArgsCore {
                 sim_receipt: facts_sim.sim_receipt.id.clone(),
                 idempotency_key: core.idempotency_key.clone(),
@@ -5357,10 +5360,22 @@ async fn execute_with_policy_inner(
                     Some(request_digest.as_str()),
                 )
             })
-            .await?
+            .await
         }
-        other => other?,
+        other => other,
     };
+    // R1: a send whose own answer was lost has no execution row, only its `send_unconfirmed`
+    // operation: what it sent goes there, so its order is Orbit's while the outcome is settled.
+    if let Err(Error::BroadcastUnknown(_)) = &sent {
+        persist_lost_answer_order(
+            &ctx.indexer,
+            facts_sim.core_writer.as_ref(),
+            cfg.safe,
+            &core.idempotency_key,
+            sent_from_ms,
+        );
+    }
+    let result = sent?;
     // Budget lifecycle: charges follow the tx outcome. success → charge; dropped → charge
     // conservatively (the tx may still mine; event-sync reconciliation releases it if it never
     // does); reverted → no charge, recorded as a reconciliation event.
@@ -5416,6 +5431,16 @@ async fn execute_with_policy_inner(
     if let Some(block) = core_order_block(facts_sim.core_writer.as_ref(), cfg.safe, &result.status)
     {
         result.core_order = Some(block);
+    }
+    // R1: a send whose outcome isn't known yet keeps what it sent, so its order is Orbit's while
+    // the outcome is settled.
+    if let Some(sent) = core_order_sent(
+        facts_sim.core_writer.as_ref(),
+        cfg.safe,
+        &result.status,
+        sent_from_ms,
+    ) {
+        persist_core_order_sent(&ctx.indexer.lock().unwrap(), &result.idempotency_key, &sent);
     }
     // A withdraw is EVM-confirmed and Core-pending until Core says otherwise; a deposit says what
     // the next withdraw will need. The top-level status is "success" only once HyperCore shows the
@@ -5558,6 +5583,102 @@ pub(crate) fn core_order_block(
 ) -> Option<serde_json::Value> {
     (core_writer.is_some_and(|e| e.complete && !e.actions.is_empty()) && status == "success")
         .then(|| crate::pipeline::core_perp::enqueued_block(core_writer, safe))
+}
+
+/// R1: what a HyperCore send whose outcome isn't known yet sent (`core_order_sent` in its stored
+/// row): the order as the block records it, and `sent_from_ms`, a moment just before signing (no
+/// order placed earlier is this send's). The order check claims with it provisionally until the
+/// row settles (`hl_monitor::module_sends`); the block itself is written only for a success.
+pub(crate) fn core_order_sent(
+    core_writer: Option<&crate::writes::corewriter::CoreWriterEvidence>,
+    safe: Address,
+    status: &str,
+    sent_from_ms: u64,
+) -> Option<serde_json::Value> {
+    if !crate::broadcast_outcome::is_unresolved_exec_status(status)
+        || !core_writer.is_some_and(|e| e.complete && !e.actions.is_empty())
+    {
+        return None;
+    }
+    let order = crate::pipeline::core_perp::enqueued_block(core_writer, safe)
+        .get("order")?
+        .clone();
+    Some(serde_json::json!({"order": order, "sent_from_ms": sent_from_ms}))
+}
+
+/// Write `core_order_sent` into the stored row, and nothing else.
+pub(crate) fn persist_core_order_sent(indexer: &IndexerStore, key: &str, sent: &serde_json::Value) {
+    let Ok(Some(row)) = indexer.get_execution(key) else {
+        return;
+    };
+    let Ok(mut stored) = serde_json::from_str::<serde_json::Value>(&row.result_json) else {
+        return;
+    };
+    stored["core_order_sent"] = sent.clone();
+    if let Ok(text) = serde_json::to_string(&stored) {
+        let _ = indexer.set_execution_result_json(key, &text);
+    }
+}
+
+/// R1: a HyperCore send whose own answer was lost (`send_transaction` gave no usable response, so
+/// no execution row exists) keeps what it sent as `core_order_sent` in its operation row's detail;
+/// the order check claims from it provisionally ([`crate::hl_monitor::operation_sends`]). Written
+/// only over the row as read (compare-and-set), so a reconcile resolving it meanwhile wins.
+pub(crate) fn persist_lost_answer_order(
+    indexer: &std::sync::Mutex<IndexerStore>,
+    core_writer: Option<&crate::writes::corewriter::CoreWriterEvidence>,
+    safe: Address,
+    key: &str,
+    sent_from_ms: u64,
+) {
+    let Some(sent) = core_order_sent(
+        core_writer,
+        safe,
+        crate::broadcast_outcome::exec_status::UNKNOWN_BROADCAST,
+        sent_from_ms,
+    ) else {
+        return;
+    };
+    // Right after a send whose outcome is unknown: a poisoned lock warns, never panics.
+    let noted = match indexer.lock() {
+        Ok(store) => note_lost_answer_order(&store, key, sent),
+        Err(_) => false,
+    };
+    if !noted {
+        tracing::warn!(op = %key, "the lost send's order could not be noted on its operation row");
+    }
+}
+
+/// [`persist_lost_answer_order`]'s write: `sent` into the open operation row's detail, nothing
+/// else. False when the row is missing, settled, not an object, or changed meanwhile.
+pub(crate) fn note_lost_answer_order(
+    store: &IndexerStore,
+    key: &str,
+    sent: serde_json::Value,
+) -> bool {
+    let Ok(Some(old)) = store.get_operation(key) else {
+        return false;
+    };
+    if !lost_answer_status(&old.status) || old.tx_hash.is_some() {
+        return false;
+    }
+    let Ok(serde_json::Value::Object(mut detail)) =
+        serde_json::from_str::<serde_json::Value>(&old.detail_json)
+    else {
+        return false;
+    };
+    detail.insert("core_order_sent".into(), sent);
+    let new = crate::indexer::store::OperationRow {
+        detail_json: serde_json::Value::Object(detail).to_string(),
+        ..old.clone()
+    };
+    matches!(store.replace_operation_if_unchanged(&old, &new), Ok(true))
+}
+
+pub(crate) use crate::reliability::lost_answer_status;
+
+pub(crate) fn now_unix_ms() -> u64 {
+    crate::reads::hypercore::now()
 }
 
 pub(crate) fn persist_core_order(indexer: &IndexerStore, result: &ExecutionResult) {
@@ -6277,16 +6398,105 @@ fn confirmed_core(pending_id: &str, sim_receipt: String, target: ExecTarget) -> 
 /// (`tools::snapshot_needs_refresh`: older than three poll intervals or NAV not positive, or a
 /// transfer landed since; none saved counts as old). One read (`owner::first_reading`), waited
 /// on as long as the tool path waits; a read still running then goes on in the background.
-async fn refresh_acting_reading(ctx: &PipelineCtx, machine: &str, chain: &str) {
+async fn refresh_acting_reading(ctx: &PipelineCtx, machine: &str, chain: &str) -> ReadingRefresh {
     if !acting_reading_is_old(ctx, machine, chain, chrono::Utc::now().timestamp()) {
-        return;
+        return ReadingRefresh::NotDue;
     }
+    let started = std::time::Instant::now();
     // The tool path's bound (`ensure_nav_fresh`), so both paths wait the same before a recheck.
-    let _ = crate::owner::first_reading::wait(
+    let rows = crate::owner::first_reading::wait(
         crate::owner::first_reading::start(ctx, &[machine.to_owned()]),
         std::time::Duration::from_secs(crate::portfolio::poller::MACHINE_POLL_TIMEOUT_S),
     )
     .await;
+    let outcome = reading_refresh_of(&rows);
+    tracing::info!(
+        machine,
+        ms = started.elapsed().as_millis() as u64,
+        outcome = outcome.word(),
+        "reviewed send: read the wallet again before the recheck"
+    );
+    outcome
+}
+
+/// What [`refresh_acting_reading`] did: the reading wasn't old, or it was read again, or the read
+/// failed or took too long (the saved reading stays).
+#[cfg(feature = "write")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadingRefresh {
+    NotDue,
+    Read,
+    Failed,
+}
+
+#[cfg(feature = "write")]
+impl ReadingRefresh {
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            ReadingRefresh::NotDue => "not_due",
+            ReadingRefresh::Read => "read",
+            ReadingRefresh::Failed => "failed",
+        }
+    }
+}
+
+/// A refresh read failed when its row says `not_recorded` (or there is no row).
+#[cfg(feature = "write")]
+pub(crate) fn reading_refresh_of(rows: &serde_json::Value) -> ReadingRefresh {
+    match rows.get(0) {
+        Some(r) if r["snapshot"] != "not_recorded" => ReadingRefresh::Read,
+        _ => ReadingRefresh::Failed,
+    }
+}
+
+/// How many times an approved review is kept for another approval when its recheck refused only
+/// because a wallet's reading was old or unreadable. The next refusal of that kind ends it.
+#[cfg(feature = "write")]
+pub(crate) const REVIEW_KEPT_FOR_READING_MAX: u32 = 2;
+
+/// Whether a recheck refusal is about a wallet's reading (old or unreadable), not the action: a
+/// later approval can pass once the reading is fresh.
+#[cfg(feature = "write")]
+pub(crate) fn reading_rule(rule: &str) -> bool {
+    rule.ends_with(".nav_stale_safe")
+        || rule.ends_with(&format!(".{}", crate::policy::global_eval::NAV_UNREAD_SAFE))
+}
+
+/// The times this review was already kept for a reading (from its row's `result_json`). No row
+/// text, or one without the field, was never kept. A row that can't be read counts as kept the
+/// most times, so an unreadable count never buys another keep.
+pub(crate) fn kept_for_reading(result_json: Option<&str>) -> u32 {
+    let Some(text) = result_json else {
+        return 0;
+    };
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(v) => match &v["kept_for_reading"] {
+            serde_json::Value::Null => 0,
+            n => n
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(REVIEW_KEPT_FOR_READING_MAX),
+        },
+        Err(_) => REVIEW_KEPT_FOR_READING_MAX,
+    }
+}
+
+/// Whether a recheck refusal keeps the review for another approval, and the count it then carries:
+/// only a refusal about a wallet's reading, and only [`REVIEW_KEPT_FOR_READING_MAX`] times.
+#[cfg(feature = "write")]
+pub(crate) fn keep_for_reading(rule: &str, result_json: Option<&str>) -> Option<u32> {
+    let kept = kept_for_reading(result_json);
+    (reading_rule(rule) && kept < REVIEW_KEPT_FOR_READING_MAX).then_some(kept + 1)
+}
+
+/// The review status after an execution error: an unknown send outcome is `unresolved` (it may
+/// still land; the review must never read as failed), anything else `failed`.
+#[cfg(feature = "write")]
+pub(crate) fn review_status_after_error(e: &Error) -> (&'static str, &'static str) {
+    match e {
+        Error::BroadcastUnknown(_) => ("unresolved", "ReviewUnresolved"),
+        _ => ("failed", "ReviewFailed"),
+    }
 }
 
 /// Whether [`refresh_acting_reading`] reads the Safe again.
@@ -6726,7 +6936,7 @@ async fn run_confirmed_inner(
     // the acting Safe's reading is read again here when it is old, as the agent's own tools do
     // before an evaluation (`ensure_nav_fresh`, then simulate), so a fleet-wide limit isn't refused on an old
     // reading. Bounded; a read that fails leaves the saved one, and the limit then refuses as before.
-    refresh_acting_reading(ctx, &machine, &cfg.chain).await;
+    let _refresh = refresh_acting_reading(ctx, &machine, &cfg.chain).await;
     // Fresh sim + fresh receipt (the queued one may be long stale). Same flow-evidence backend
     // order as execute_with_policy.
     let mut sim = simulate(
@@ -6780,16 +6990,36 @@ async fn run_confirmed_inner(
     } = &policy.verdict
     {
         let guard = ctx.indexer.lock().unwrap();
-        guard.set_pending_status(pending_id, "failed", Some(explanation))?;
-        let _ = guard.record_review_event(
-            &machine,
-            pending_id,
-            "ReviewFailed",
-            "failed",
-            "system",
-            serde_json::json!({ "phase": "policy-recheck", "rule": rule, "reason": explanation }),
-            now,
-        );
+        // A refusal only about a wallet's reading keeps the review for another approval, a
+        // bounded number of times; nothing was sent. Any other refusal ends it.
+        if let Some(kept) = keep_for_reading(rule, pending.result_json.as_deref()) {
+            let note = serde_json::json!({
+                "kept_for_reading": kept,
+                "rule": rule,
+                "reason": explanation,
+            });
+            guard.set_pending_status(pending_id, "pending", Some(&note.to_string()))?;
+            let _ = guard.record_review_event(
+                &machine,
+                pending_id,
+                "ReviewKept",
+                "pending",
+                "system",
+                serde_json::json!({ "phase": "policy-recheck", "rule": rule, "reason": explanation, "kept_for_reading": kept }),
+                now,
+            );
+        } else {
+            guard.set_pending_status(pending_id, "failed", Some(explanation))?;
+            let _ = guard.record_review_event(
+                &machine,
+                pending_id,
+                "ReviewFailed",
+                "failed",
+                "system",
+                serde_json::json!({ "phase": "policy-recheck", "rule": rule, "reason": explanation }),
+                now,
+            );
+        }
         drop(guard);
         let err = Error::PolicyDenied {
             rule: rule.clone(),
@@ -6867,6 +7097,7 @@ async fn run_confirmed_inner(
         serde_json::json!({ "source": resolution.source }),
         chrono::Utc::now().timestamp(),
     );
+    let sent_from_ms = now_unix_ms();
     let mut result = run_execute(
         &exec_ctx,
         &machine,
@@ -6889,6 +7120,21 @@ async fn run_confirmed_inner(
     {
         r.core_order = Some(block);
         persist_core_order(&exec_ctx.indexer.lock().unwrap(), r);
+    }
+    if let Ok(r) = &result
+        && let Some(sent) =
+            core_order_sent(sim.core_writer.as_ref(), cfg.safe, &r.status, sent_from_ms)
+    {
+        persist_core_order_sent(&exec_ctx.indexer.lock().unwrap(), &r.idempotency_key, &sent);
+    }
+    if let Err(Error::BroadcastUnknown(_)) = &result {
+        persist_lost_answer_order(
+            &exec_ctx.indexer,
+            sim.core_writer.as_ref(),
+            cfg.safe,
+            &core.idempotency_key,
+            sent_from_ms,
+        );
     }
     // The owner-approved path lands in the operations ledger too: `record_operation_outcome` is
     // otherwise reachable only through `execute_with_policy`, which this path bypasses (policy was
@@ -6961,16 +7207,16 @@ async fn run_confirmed_inner(
         }
         Err(e) => {
             let guard = ctx.indexer.lock().unwrap();
-            guard.set_pending_status(pending_id, "failed", Some(&e.to_string()))?;
-            let _ = guard.record_review_event(
-                &machine,
-                pending_id,
-                "ReviewFailed",
-                "failed",
-                "system",
-                serde_json::json!({ "phase": "execution", "reason": e.to_string() }),
-                done,
-            );
+            // An unknown send outcome is `unresolved`, with the same advice the agent route gives:
+            // the send may still land, so the review never reads as failed.
+            let (status, kind) = review_status_after_error(e);
+            guard.set_pending_status(pending_id, status, Some(&e.to_string()))?;
+            let mut ev = serde_json::json!({ "phase": "execution", "reason": e.to_string() });
+            if status == "unresolved" {
+                ev["remediation"] = crate::writes::execute::UNCERTAIN_NEXT.into();
+            }
+            let _ =
+                guard.record_review_event(&machine, pending_id, kind, status, "system", ev, done);
         }
     }
     result
@@ -14653,3 +14899,171 @@ mod future_size_tests;
 #[cfg(all(test, feature = "write"))]
 #[path = "core_order_ledger_tests.rs"]
 mod core_order_ledger_tests;
+
+#[cfg(all(test, feature = "write"))]
+mod reviewed_send_tests {
+    use super::*;
+
+    /// Packages' OO-provisional: a send whose own answer was lost has only its operation row. What
+    /// it sent goes there (its probe kept), the order check lists it as a provisional send, and
+    /// once the operation settles never broadcast it lists nothing (the claim is dropped).
+    #[test]
+    fn a_lost_answer_send_claims_its_order_provisionally_from_its_operation() {
+        use crate::indexer::store::OperationRow;
+        use crate::reliability::status as st;
+        let store = IndexerStore::open(std::path::Path::new(":memory:")).unwrap();
+        let probe = serde_json::json!({"broadcast_probe": {"from": format!("{:#x}", Address::repeat_byte(1)), "chain": "hyperevm", "nonce": 7}});
+        let row = OperationRow {
+            id: "OOprov-1".into(),
+            machine: "m".into(),
+            kind: "core_order".into(),
+            status: st::SEND_UNCONFIRMED.into(),
+            reason_code: Some("send_response_lost".into()),
+            reason: None,
+            remediation: None,
+            tx_hash: None,
+            detail_json: probe.to_string(),
+            created_unix: 100,
+            updated_unix: 100,
+        };
+        store.record_operation(&row).unwrap();
+        let sent = serde_json::json!({"order": {"cloid": "0x0000000000000000000000000000004d", "asset": 3,
+            "is_buy": true, "sz_wire": "10000000", "limit_px_wire": "300000000000"}, "sent_from_ms": 99_000});
+        assert!(note_lost_answer_order(&store, "OOprov-1", sent.clone()));
+        let ops = store
+            .operations_page(crate::indexer::store::OperationQuery {
+                machine: Some("m"),
+                status: None,
+                since: 0,
+                before: None,
+                limit: 10,
+                incomplete_only: false,
+            })
+            .unwrap();
+        assert!(
+            crate::reliability::parse_broadcast_probe(&ops[0].detail_json).is_some(),
+            "probe kept"
+        );
+        let sends = crate::hl_monitor::operation_sends(&ops, &[]);
+        assert_eq!(sends.len(), 1);
+        assert_eq!(
+            (
+                sends[0].cloid,
+                sends[0].asset,
+                sends[0].provisional,
+                sends[0].sent_from_ms,
+                sends[0].block
+            ),
+            (0x4d, 3, true, Some(99_000), None)
+        );
+        // An execution row under the same key wins.
+        assert!(crate::hl_monitor::operation_sends(&ops, &sends).is_empty());
+        // Settled never broadcast: nothing listed, and nothing more is noted.
+        store
+            .record_operation(&OperationRow {
+                status: st::NEVER_BROADCAST.into(),
+                ..ops[0].clone()
+            })
+            .unwrap();
+        let ops = store
+            .operations_page(crate::indexer::store::OperationQuery {
+                machine: Some("m"),
+                status: None,
+                since: 0,
+                before: None,
+                limit: 10,
+                incomplete_only: false,
+            })
+            .unwrap();
+        assert!(crate::hl_monitor::operation_sends(&ops, &[]).is_empty());
+        assert!(!note_lost_answer_order(&store, "OOprov-1", sent));
+        // The nonce probe's wait and a used slot with no hash stay open.
+        for s in [st::PENDING, st::MANUAL_CHECK_REQUIRED] {
+            assert!(lost_answer_status(s));
+        }
+    }
+
+    #[test]
+    fn only_a_reading_refusal_keeps_the_review_and_only_twice() {
+        let stale = "global.caps.concentration.nav_stale_safe";
+        let unread = format!(
+            "chains.max_nav_allocation_pct.{}",
+            crate::policy::global_eval::NAV_UNREAD_SAFE
+        );
+        assert_eq!(keep_for_reading(stale, None), Some(1));
+        assert_eq!(
+            keep_for_reading(&unread, Some(r#"{"kept_for_reading":1}"#)),
+            Some(2)
+        );
+        assert_eq!(
+            keep_for_reading(stale, Some(r#"{"kept_for_reading":2}"#)),
+            None,
+            "the bound ends it"
+        );
+        // The breaker's unread value is a reading refusal (Packages' RVR, default profile);
+        // a value read as zero or below is not.
+        assert_eq!(
+            keep_for_reading("circuit_breaker.nav_unknown.nav_unread_safe", None),
+            Some(1)
+        );
+        assert_eq!(keep_for_reading("circuit_breaker.nav_unknown", None), None);
+        // A refusal at the recheck about the action itself still ends the review as failed.
+        assert_eq!(keep_for_reading("global.caps.daily_spend", None), None);
+        assert_eq!(
+            keep_for_reading("chains.max_nav_allocation_pct", None),
+            None
+        );
+    }
+
+    #[test]
+    fn an_unknown_send_leaves_the_review_unresolved_and_anything_else_failed() {
+        assert_eq!(
+            review_status_after_error(&Error::BroadcastUnknown("x".into())),
+            ("unresolved", "ReviewUnresolved")
+        );
+        assert_eq!(
+            review_status_after_error(&Error::InvalidParams("x".into())),
+            ("failed", "ReviewFailed")
+        );
+    }
+
+    #[test]
+    fn a_refresh_that_records_nothing_is_a_failed_read() {
+        assert_eq!(
+            reading_refresh_of(&serde_json::json!([{"safe":"a","snapshot":"not_recorded"}])),
+            ReadingRefresh::Failed
+        );
+        assert_eq!(
+            reading_refresh_of(&serde_json::json!([])),
+            ReadingRefresh::Failed
+        );
+        assert_eq!(
+            reading_refresh_of(&serde_json::json!([{"safe":"a","snapshot":"recorded"}])),
+            ReadingRefresh::Read
+        );
+    }
+
+    /// The recheck's two refusal arms and the execution arm, as written: a reading refusal is kept
+    /// (pending, ReviewKept), every other refusal ends failed, an unknown send is unresolved.
+    #[test]
+    fn the_review_exits_are_wired() {
+        let src = include_str!("mod.rs");
+        let body = &src[src.find("async fn run_confirmed_inner(").unwrap()..];
+        let body = &body[..body.find("\nfn ").unwrap_or(body.len())];
+        assert!(body.contains(
+            "if let Some(kept) = keep_for_reading(rule, pending.result_json.as_deref())"
+        ));
+        assert!(body.contains(
+            r#"guard.set_pending_status(pending_id, "pending", Some(&note.to_string()))?;"#
+        ));
+        assert!(
+            body.contains(r#"guard.set_pending_status(pending_id, "failed", Some(explanation))?;"#)
+        );
+        assert!(body.contains("let (status, kind) = review_status_after_error(e);"));
+        assert!(
+            body.contains(
+                "let _refresh = refresh_acting_reading(ctx, &machine, &cfg.chain).await;"
+            )
+        );
+    }
+}

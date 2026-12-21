@@ -148,3 +148,56 @@ async fn a_waiting_update_says_what_it_does_for_its_own_batch_only() {
             .is_none()
     );
 }
+
+/// Item 100: an update the Safe's nonce has moved past can never run: no file, no link, only
+/// that it can't run. At or before its nonce, or with the nonce unread, the handoff stands.
+#[test]
+fn an_update_past_its_nonce_shows_no_file_only_that_it_cant_run() {
+    use super::{UPDATE_CANNOT_RUN, card_for};
+    let handoff = serde_json::json!({"state": "waiting", "reviewed_batch": {"safe": "demo"},
+        "primary_action": {"url": "x"}, "tx_builder_json": {"t": 1}, "owner_sentence": "s"});
+    for (live, kept) in [
+        (Some(4), true),
+        (Some(3), true),
+        (None, true),
+        (Some(5), false),
+    ] {
+        let card = card_for(handoff.clone(), live, 4);
+        if kept {
+            assert_eq!(card, handoff, "{live:?}");
+        } else {
+            assert_eq!(card["state"], "cannot_run");
+            assert!(card["tx_builder_json"].is_null() && card["primary_action"].is_null());
+            assert!(card.get("owner_sentence").is_none());
+            assert_eq!(card["tell_the_user"], UPDATE_CANNOT_RUN);
+        }
+    }
+}
+
+/// Item 100: a finalized update waits for nothing.
+#[tokio::test]
+async fn a_finalized_update_has_no_handoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = crate::tools::tests::offline_service(dir.path()).await;
+    save_update(&svc, true);
+    assert!(svc.pending_root_update_handoff("demo").is_some());
+    let state = svc.settings().state_dir();
+    let path = binding_path(&state, "demo");
+    let mut b: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    b["finalized"] = serde_json::json!(true);
+    std::fs::write(&path, serde_json::to_vec(&b).unwrap()).unwrap();
+    assert!(svc.pending_root_update_handoff("demo").is_none());
+}
+
+/// Security F4: without the live root read, a moved nonce can't tell "never ran" from "ran", so
+/// the waiting update keeps its handoff and is never called one that can't run.
+#[tokio::test]
+async fn without_the_root_read_the_handoff_stands() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = crate::tools::tests::offline_service(dir.path()).await;
+    save_update(&svc, true);
+    let handoff = svc.pending_root_update_handoff("demo").unwrap();
+    let card = svc.pending_root_update_card("demo", false).await.unwrap();
+    assert_eq!(card, handoff);
+    assert_eq!(card["state"], "waiting");
+}

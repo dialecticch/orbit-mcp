@@ -65,6 +65,9 @@ pub struct Outcome {
     pub unreadable: usize,
     /// Rows past the per-pass cap or the time budget: read at the next pass.
     pub left: usize,
+    /// R1: sends in the window whose outcome isn't known yet. While any is, the backfill isn't
+    /// done: one that settles success later gets its block at a later pass.
+    pub waiting: usize,
 }
 
 fn marker_path(state: &Path, safe: Address) -> PathBuf {
@@ -161,6 +164,10 @@ where
         // Not read: nothing is decided, the next start tries again.
         _ => return out,
     };
+    out.waiting = rows
+        .iter()
+        .filter(|r| crate::broadcast_outcome::is_unresolved_exec_status(&r.status))
+        .count();
     let todo: Vec<&ExecutionRow> = rows
         .iter()
         .filter(|r| needs_block(r))
@@ -208,7 +215,8 @@ where
             }
         }
     }
-    marker.done = out.left == 0 && marker.attempts.values().all(|n| *n >= MAX_ATTEMPTS);
+    marker.done =
+        out.left == 0 && out.waiting == 0 && marker.attempts.values().all(|n| *n >= MAX_ATTEMPTS);
     save_marker(state, safe, &marker);
     if out.filled + out.settled + out.unreadable + out.left > 0 {
         tracing::info!(

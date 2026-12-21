@@ -49,6 +49,17 @@ impl<T: Transport> Setup<T> {
             passes: tokio::sync::Mutex::new(PassCache::default()),
         }
     }
+
+    /// The relay client (the portal opens its own mailboxes with it).
+    pub(crate) fn client(&self) -> &Client<T> {
+        &self.client
+    }
+
+    /// A mailbox pass from the shared cache (one use counted).
+    pub(crate) async fn pass(&self, now: u64) -> Result<String, crate::relay::Error> {
+        let mut cache = self.passes.lock().await;
+        self.client.pass(&mut cache, &self.orbit_key, now).await
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

@@ -562,6 +562,7 @@ const RELIABILITY_KEEP: &[&str] = &[
     "unclaimed_cctp_burns",
     "bridge_transfers",
     "network_check_unconfirmed",
+    "terms_acceptance",
 ];
 
 fn non_empty(v: &Value) -> bool {

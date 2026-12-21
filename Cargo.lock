@@ -4847,6 +4847,7 @@ dependencies = [
  "base64",
  "chrono",
  "config",
+ "curve25519-dalek",
  "dirs",
  "eyre",
  "filetime",
@@ -4854,6 +4855,7 @@ dependencies = [
  "gcloud-sdk",
  "hex",
  "hkdf",
+ "hmac",
  "if-addrs",
  "libc",
  "makinax",
@@ -4865,6 +4867,7 @@ dependencies = [
  "rmcp",
  "rpassword",
  "rusqlite",
+ "rustls",
  "schemars 1.2.1",
  "serde",
  "serde_jcs",
@@ -4880,6 +4883,7 @@ dependencies = [
  "tracing-subscriber",
  "transpiler",
  "url",
+ "zeroize",
 ]
 
 [[package]]

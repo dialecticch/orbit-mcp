@@ -811,7 +811,7 @@ async fn an_unknown_nav_refuses_increases_at_the_breaker_and_exits_still_run() {
     m.caps.max_position_concentration_pct = None;
     assert_eq!(
         verdict(&m, &call(), &gathered, gathered.nav_raw).as_deref(),
-        Some("circuit_breaker.nav_unknown")
+        Some("circuit_breaker.nav_unknown.nav_unread_safe")
     );
     // A measured non-positive NAV is refused the same way.
     assert_eq!(

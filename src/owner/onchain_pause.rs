@@ -182,6 +182,7 @@ pub fn need_item(w: &WaitingBatch) -> super::needs_you::NeedItem {
     let network = network_name(&w.chain);
     let pausing = w.function == "pause";
     super::needs_you::NeedItem {
+        title_at: None,
         sign_return: None,
         id: format!("onchain:{}", w.safe),
         kind: "signature",
@@ -210,7 +211,7 @@ pub fn need_item(w: &WaitingBatch) -> super::needs_you::NeedItem {
 }
 
 /// One module per network: Safes sharing a chain and module are one target.
-fn targets(ctx: &PipelineCtx) -> Vec<(String, crate::settings::MachineConfig)> {
+pub(super) fn targets(ctx: &PipelineCtx) -> Vec<(String, crate::settings::MachineConfig)> {
     let mut seen = std::collections::BTreeSet::new();
     ctx.settings
         .machines
@@ -221,7 +222,10 @@ fn targets(ctx: &PipelineCtx) -> Vec<(String, crate::settings::MachineConfig)> {
         .collect()
 }
 
-async fn paused(ctx: &PipelineCtx, cfg: &crate::settings::MachineConfig) -> Option<bool> {
+pub(super) async fn paused(
+    ctx: &PipelineCtx,
+    cfg: &crate::settings::MachineConfig,
+) -> Option<bool> {
     let provider = ctx.providers.get(&cfg.chain).ok()?;
     IMakinaXModule::new(cfg.module, &provider)
         .paused()

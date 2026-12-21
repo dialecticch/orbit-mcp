@@ -2,12 +2,15 @@
 // cancelled confirmation shows nothing new; anything else keeps the fixed line.
 import {act,create,type ReactTestRenderer} from 'react-test-renderer';
 import {afterEach,expect,it,vi} from 'vitest';
+// The page always has a window; this test runs in node, so give it one to carry the signed event.
+if(typeof window==='undefined')vi.stubGlobal('window',new EventTarget());
 const decide=vi.hoisted(()=>vi.fn());
 vi.mock('../api',()=>({decideReview:decide,resetLossLimit:vi.fn()}));
-import {DECIDE_FAILED,ReviewActions} from './NeedsYouList';
+import {clearReviewHolds} from './reviewHold';
+import {APPROVE_UNCONFIRMED,ReviewActions} from './NeedsYouList';
 
 let view:ReactTestRenderer|undefined;
-afterEach(async()=>{await act(async()=>view?.unmount());view=undefined;decide.mockReset();});
+afterEach(async()=>{await act(async()=>view?.unmount());view=undefined;decide.mockReset();clearReviewHolds();});
 const refused=(status:number,body:unknown)=>Object.assign(new Error('x'),{status,body});
 async function press(err:unknown){
  decide.mockRejectedValue(err);
@@ -25,8 +28,8 @@ it('a signature Orbit refused shows Orbit’s words',async()=>{
 it('a cancelled confirmation shows nothing new',async()=>{
  expect(await press(refused(403,{code:'owner_signature_required',error:'Confirm this with your wallet to continue. Nothing was changed.'}))).toEqual([]);
 });
-it('a failure without Orbit’s words keeps the fixed line',async()=>{
- expect(await press(new TypeError('Failed to fetch'))).toEqual([DECIDE_FAILED]);
+it('an approval that failed without Orbit’s code says Orbit couldn’t confirm (0.1.19 c2: never "try again")',async()=>{
+ expect(await press(new TypeError('Failed to fetch'))).toEqual([APPROVE_UNCONFIRMED]);
  await act(async()=>view?.unmount());
- expect(await press(refused(500,{error:'internal'}))).toEqual([DECIDE_FAILED]);
+ expect(await press(refused(500,{error:'internal'}))).toEqual([APPROVE_UNCONFIRMED]);
 });

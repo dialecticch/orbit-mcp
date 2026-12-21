@@ -9,14 +9,47 @@ pub const WORKER_STACK_BYTES: usize = 8 << 20;
 /// The multi-thread runtime `#[tokio::main]` would build, with
 /// [`WORKER_STACK_BYTES`] per thread.
 pub fn build() -> std::io::Result<tokio::runtime::Runtime> {
+    install_tls_provider();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(WORKER_STACK_BYTES)
         .build()
 }
 
+/// #380: both rustls crypto backends are in the build (ring through reqwest, aws-lc-rs through
+/// the managed-key signer), so rustls can't pick one by itself and panics at the first TLS client
+/// built without an explicit provider (a gcp guardian or signer). Both binaries start through
+/// [`build`], which installs ring, the backend Orbit's own HTTP clients already use, once for the
+/// process. A provider installed earlier is kept.
+pub fn install_tls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 #[cfg(test)]
 mod tests {
+    /// #380: after the start, a TLS client config without an explicit provider builds (no panic).
+    #[test]
+    fn a_process_level_tls_provider_is_installed_at_start() {
+        super::install_tls_provider();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+        let _ = rustls::ClientConfig::builder()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        // Twice is harmless.
+        super::install_tls_provider();
+    }
+
+    /// #380: the runtime both binaries start through installs the provider before anything else
+    /// (the test above installs it itself, so this pins the start).
+    #[test]
+    fn the_runtime_installs_the_tls_provider_first() {
+        let src = include_str!("runtime.rs");
+        let build = &src[src.find("pub fn build()").unwrap()..];
+        let body = &build[..build.find("\n}\n").unwrap()];
+        let first = body.lines().nth(1).unwrap().trim();
+        assert_eq!(first, "install_tls_provider();");
+    }
+
     /// Both binaries build this runtime, never tokio's default one.
     #[test]
     fn both_binaries_run_on_this_runtime() {

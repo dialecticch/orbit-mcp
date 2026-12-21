@@ -22,9 +22,20 @@ mod health_short_tests;
 pub(crate) mod hl_owner_steps;
 #[cfg(feature = "write")]
 mod owner_chat_steps;
+/// Paired browsers: list, end, sweep the expired (DIA-5421 part 6).
+#[cfg(feature = "write")]
+pub(crate) mod portal_lifecycle;
+/// The remote portal's one-time pairing link (DIA-5421).
+#[cfg(feature = "write")]
+mod portal_link;
+#[cfg(feature = "write")]
+mod portal_pause;
 /// The signature return: relay setup per curator key, and wake-time collect.
 #[cfg(feature = "write")]
 mod relay_wake;
+/// The hourly check a routine calls (DIA-5424 part 7).
+#[cfg(feature = "write")]
+pub(crate) mod routine_check;
 /// DIA-3418: the owner page's signed steps (the same verifier as chat's class-A steps).
 #[cfg(feature = "write")]
 pub(crate) use owner_chat_steps::page as owner_page_steps;
@@ -1984,6 +1995,9 @@ impl Service {
                 + Self::gas_tool_router()
                 + Self::core_hype_tool_router()
                 + Self::base_gas_top_up_tool_router()
+                + Self::portal_link_tool_router()
+                + Self::portal_lifecycle_tool_router()
+                + Self::routine_check_tool_router()
                 + Self::hyperliquid_signer_tool_router()
                 + Self::activation_tool_router()
                 + Self::hl_account_tool_router()
@@ -3288,6 +3302,10 @@ impl Service {
         // A stop-loss given with a perp order, placed after the order fills.
         #[cfg(feature = "write")]
         self.spawn_perp_stop_watch(crate::single_instance::HolderKind::McpHost);
+        // Paired browsers' pauses and inboxes are looked after from the start, not only from the
+        // first agent call (nothing starts while no browser is paired).
+        #[cfg(feature = "write")]
+        self.portal_start_loop();
         crate::portfolio::poller::spawn(
             self.inner.settings.clone(),
             self.inner.providers.clone(),
@@ -5153,6 +5171,11 @@ impl ServerHandler for Service {
         // Every call is a wake: pick up signature returns in the background.
         #[cfg(feature = "write")]
         self.relay_wake();
+        #[cfg(feature = "write")]
+        self.portal_wake();
+        // A paired browser's pause is taken before the agent's call (§4.4).
+        #[cfg(feature = "write")]
+        self.portal_pause_gate().await;
         // What the wire carries is compact (and a finished setup's status is short unless `detail`); console and internal calls aren't.
         let (tool, args) = (request.name.to_string(), request.arguments.clone());
         compact_result::on_wire(

@@ -263,6 +263,96 @@ impl Service {
             .map_err(|_| HELD_UNREADABLE)
     }
 
+    /// Who signed a portal login, if it is an owner of a Safe set up here, read
+    /// now through Orbit's reference connections (Security P3 rule (e)). A
+    /// wallet Orbit keeps here never counts. `owners_unread` when no Safe's
+    /// owners could be read and no Safe matched.
+    pub(crate) async fn portal_owner(
+        &self,
+        message: &str,
+        signature: &[u8],
+        hint: Option<alloy::primitives::Address>,
+    ) -> Result<alloy::primitives::Address, crate::portal::pairing::Refusal> {
+        use crate::portal::pairing::Refusal;
+        let settings = self.settings();
+        let named = self
+            .named_safes(&configured_safes(&settings))
+            .map_err(|_| Refusal::NotOwner)?;
+        let mut unread = false;
+        for n in &named {
+            let Ok(owners) = reference_owners(&settings, n).await else {
+                unread = true;
+                continue;
+            };
+            let Some(p) = crate::onboard::reference_rpc::reference_provider(&n.cfg.chain).await
+            else {
+                unread = true;
+                continue;
+            };
+            match crate::owner::verify_signature_bounded(
+                &p,
+                &n.cfg.chain,
+                &owners,
+                message,
+                signature,
+                hint,
+                "the Orbit portal login",
+            )
+            .await
+            {
+                Ok(a) => {
+                    let held = self.held_here().map_err(|_| Refusal::OwnersUnread)?;
+                    return if held.contains(a) {
+                        Err(Refusal::NotOwner)
+                    } else {
+                        Ok(a)
+                    };
+                }
+                Err(crate::Error::Rpc(_)) => unread = true,
+                Err(_) => {}
+            }
+        }
+        if unread {
+            return Err(Refusal::OwnersUnread);
+        }
+        let readable = hint.is_some()
+            || alloy::primitives::Signature::try_from(signature)
+                .ok()
+                .and_then(|s| s.recover_address_from_msg(message.as_bytes()).ok())
+                .is_some();
+        Err(if readable {
+            Refusal::NotOwner
+        } else {
+            Refusal::BadSignature
+        })
+    }
+
+    /// The configured Safes `owner` controls now, read through Orbit's
+    /// reference connections. `Err` when some Safe's owners couldn't be read and
+    /// none of the readable ones is the owner's: the caller then waits, and never
+    /// ends a pairing on a failed read.
+    pub(crate) async fn portal_owned_safes(
+        &self,
+        owner: alloy::primitives::Address,
+    ) -> Result<Vec<String>, ()> {
+        let settings = self.settings();
+        let Ok(named) = self.named_safes(&configured_safes(&settings)) else {
+            return Ok(Vec::new());
+        };
+        let (mut owned, mut unread) = (Vec::new(), false);
+        for n in &named {
+            match reference_owners(&settings, n).await {
+                Ok(o) if o.contains(&owner) => owned.push(n.name.clone()),
+                Ok(_) => {}
+                Err(_) => unread = true,
+            }
+        }
+        if owned.is_empty() && unread {
+            return Err(());
+        }
+        Ok(owned)
+    }
+
     /// The owners recorded for each Safe, after the live chain agreed.
     async fn owners_of(
         &self,

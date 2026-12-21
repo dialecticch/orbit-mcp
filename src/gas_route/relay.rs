@@ -282,11 +282,17 @@ pub fn delivery(body: &Value) -> Delivery {
     }
 }
 
-fn client() -> Result<reqwest::Client, String> {
+/// A test build (acceptance-fixtures, or unit tests) may reach a plain-http loopback stand-in; any
+/// other address, and every address in a release build, is https only (as the Core Info read,
+/// `core_perp::info_https_only`).
+fn client(api_base: &str) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
-        .https_only(!cfg!(test))
+        .https_only(crate::pipeline::core_perp::info_https_only(
+            api_base,
+            cfg!(any(test, feature = "acceptance-fixtures")),
+        ))
         .build()
         .map_err(|_| "Relay client unavailable".into())
 }
@@ -320,7 +326,7 @@ async fn read_json(response: reqwest::Response) -> Result<Value, String> {
 
 pub async fn quote(api_base: &str, req: &QuoteRequest) -> Result<Value, String> {
     let url = format!("{}/quote", api_base.trim_end_matches('/'));
-    let response = client()?
+    let response = client(api_base)?
         .post(url)
         .json(&req.body())
         .send()
@@ -334,7 +340,7 @@ pub async fn status(api_base: &str, request_id: B256) -> Result<Value, String> {
         "{}/intents/status/v2?requestId={request_id:#x}",
         api_base.trim_end_matches('/')
     );
-    let response = client()?
+    let response = client(api_base)?
         .get(url)
         .send()
         .await
@@ -734,5 +740,21 @@ mod tests {
         let s = status(&format!("{base}/"), REQUEST_ID).await.unwrap();
         assert_eq!(delivery(&s), Delivery::Pending);
         assert!(quote(&format!("{base}/nothing"), &request()).await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod relay_client_https_tests {
+    /// The relay client takes the same rule as the Core Info read: never plain http in a release
+    /// build, and in a test build only to a loopback stand-in.
+    #[test]
+    fn the_relay_client_is_https_only_except_a_test_builds_loopback() {
+        use crate::pipeline::core_perp::info_https_only;
+        assert!(info_https_only("http://127.0.0.1:9", false));
+        assert!(!info_https_only("http://127.0.0.1:9", true));
+        assert!(info_https_only("http://relay.example", true));
+        let src = include_str!("relay.rs");
+        assert!(!src.contains(&format!("https_only(!cfg!{}", "(test))")));
+        assert!(src.contains("cfg!(any(test, feature = \"acceptance-fixtures\"))"));
     }
 }

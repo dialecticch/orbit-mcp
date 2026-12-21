@@ -536,7 +536,7 @@ impl Service {
     }
 
     #[tool(
-        description = "READ. One compact portfolio document per safe: NAV in accounting currency, idle Safe balances, position values (accountForPositionBatch), guardrail state (lockdown/pause/suspend, loss-bps, root match), data age, warnings, and `exposure_groups` — per (protocol, chain) deployment gross_credit / gross_debt / net / net_floored, where debt counts NEGATIVE (so supply 10 + borrow 5 + re-supply 5 nets to 10, not 15). Read on demand: the last reading is served while it is younger than the usage cadence (`[mcp] poll_interval_s`, default 60s, or the usage mode), and read again on chain otherwise; `as_of` and `data_age_seconds` say when it was read. Pass fresh=true to force an immediate on-chain re-read. After a swap, pass tokens=[input,output] as 0x addresses (a swap quote's input.token and output.token; symbols are refused here) so both are balanceOf'd (registered_in=discovered). safe=\"*\" returns {safes:[...], global:{...}} where `global` sums NAV across safes and gives per-protocol CROSS-CHAIN exposure (each chain floored at 0 first, never netted across chains). Exposure numbers are REPORTING ONLY — no cap binds on them yet. nav.amount (single answer, each safes[] entry and global) is the portfolio value to quote: on a HyperEVM Safe it includes Hyperliquid perp account equity and the spot we can price; nav.partial and value_note say when part of it is missing or estimated; nav.evm_amount is the EVM-only figure. hyperliquid_open_orders lists each open Hyperliquid order; placed_by_orbit says whether Orbit placed it: yes, no, owner_confirmed (the owner accepted it after an alert; it may be Orbit's or the owner's) or cant_tell. get_portfolio lists in waiting_stop_losses every stop-loss given with an order that is not on Hyperliquid yet, with its state; before going back to an older version this list should be empty."
+        description = "READ. One compact portfolio document per safe: NAV in accounting currency, idle Safe balances, position values (accountForPositionBatch), guardrail state (lockdown/pause/suspend, loss-bps, root match), data age, warnings, and `exposure_groups` — per (protocol, chain) deployment gross_credit / gross_debt / net / net_floored, where debt counts NEGATIVE (so supply 10 + borrow 5 + re-supply 5 nets to 10, not 15). Read on demand: the last reading is served while it is younger than the usage cadence (`[mcp] poll_interval_s`, default 60s, or the usage mode), and read again on chain otherwise; `as_of` and `data_age_seconds` say when it was read. Pass fresh=true to force an immediate on-chain re-read. After a swap, pass tokens=[input,output] as 0x addresses (a swap quote's input.token and output.token; symbols are refused here) so both are balanceOf'd (registered_in=discovered). safe=\"*\" returns {safes:[...], global:{...}} where `global` sums NAV across safes and gives per-protocol CROSS-CHAIN exposure (each chain floored at 0 first, never netted across chains). Exposure numbers are REPORTING ONLY — no cap binds on them yet. nav.amount (single answer, each safes[] entry and global) is the portfolio value to quote: on a HyperEVM Safe it includes Hyperliquid perp account equity and the spot we can price; nav.partial and value_note say when part of it is missing or estimated; nav.evm_amount is the EVM-only figure. hyperliquid_open_orders lists each open Hyperliquid order; placed_by_orbit says whether Orbit placed it: yes, no, owner_confirmed (the owner accepted it after an alert; it may be Orbit's or the owner's) or cant_tell. get_portfolio lists in waiting_stop_losses every stop-loss given with an order that is not on Hyperliquid yet, with its state; a row that waits on the owner or on you (the package, a market, Orbit's own key) has sentence, for the person, and next, the way on; before going back to an older version this list should be empty."
     )]
     pub(crate) async fn get_portfolio(
         &self,
@@ -2987,6 +2987,13 @@ impl Service {
         if let Some(wait) = wait {
             answer["wait"] = wait;
         }
+        if let Some(next) = review_next(
+            &pending.status,
+            pending.result_json.as_deref(),
+            pending.mode == "veto_window",
+        ) {
+            answer["next"] = next.into();
+        }
         // The title the owner's review shows, and a stop-loss given with a perp order: the same
         // words the owner page uses.
         #[cfg(feature = "write")]
@@ -4674,7 +4681,18 @@ impl Service {
             core_accounts
                 .iter()
                 .filter(|c| seen.insert(c.safe_address))
-                .flat_map(|c| super::perp_stops::waiting_stops(&state, &c.safe, c.safe_address))
+                .flat_map(|c| {
+                    let mut rows =
+                        super::perp_stops::waiting_stops(&state, &c.safe, c.safe_address);
+                    // A stop on the book whose resize Hyperliquid refused (#376): listed with its
+                    // sentence and next, beside the stops not placed yet.
+                    rows.extend(super::perp_stops::resize_refused_rows(
+                        &state,
+                        &c.safe,
+                        c.safe_address,
+                    ));
+                    rows
+                })
                 .collect()
         }
         #[cfg(not(feature = "write"))]
@@ -4682,5 +4700,88 @@ impl Service {
             let _ = core_accounts;
             vec![]
         }
+    }
+}
+
+/// get_confirmation's `next` once the owner approved: sending, sent with its outcome unknown, or
+/// not sent after the approval (its reason). `None` for any other status.
+pub(crate) fn review_next(status: &str, result: Option<&str>, veto_window: bool) -> Option<String> {
+    match status {
+        // Kept open after a refusal only on a wallet's reading (`kept_for_reading` in its row).
+        "pending"
+            if result
+                .and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok())
+                .and_then(|v| v["kept_for_reading"].as_u64())
+                .is_some_and(|n| n > 0) =>
+        {
+            Some(format!(
+            "Not sent: the limits couldn't be checked against the wallet's latest balances. Nothing was sent{} Don't prepare it again while it is open; if the review ends as failed, tell the owner and prepare it again only if they still want it.",
+            if veto_window {
+                "; Orbit tries again by itself on its next check."
+            } else {
+                ", and the review is still open: the owner can approve it again on the Orbit page."
+            }
+        ))
+        }
+        "executing" | "broadcast_pending" => Some(
+            "The owner approved and Orbit is sending it. Don't prepare or send it again; call get_confirmation again shortly.".into(),
+        ),
+        "unresolved" => Some(
+            "Sent, outcome not confirmed yet. Orbit keeps checking. Don't prepare or send it again, and this review can't be approved again; get_confirmation shows the result when it settles. Tell the owner nothing is needed from them yet.".into(),
+        ),
+        "failed" => {
+            let why = result
+                .map(str::trim)
+                .filter(|r| !r.is_empty() && !r.starts_with('{'))
+                .unwrap_or("Orbit couldn't confirm it was still safe to send");
+            Some(format!(
+                "Not sent after the owner's approval: {why}. This review can't be approved again. Tell the owner, deal with what the reason names (for an old balance reading: get_portfolio with fresh: true), and prepare it again only if they still want it."
+            ))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod review_next_tests {
+    use super::review_next;
+
+    #[test]
+    fn each_state_after_the_approval_has_its_next() {
+        assert!(
+            review_next("executing", None, false)
+                .unwrap()
+                .contains("Don't prepare or send it again")
+        );
+        assert!(
+            review_next("broadcast_pending", None, false)
+                .unwrap()
+                .contains("sending it")
+        );
+        let unknown = review_next("unresolved", Some("send task failed"), false).unwrap();
+        assert!(unknown.contains("outcome not confirmed yet"));
+        assert!(unknown.contains("this review can't be approved again"));
+        let kept = Some(r#"{"kept_for_reading":1,"rule":"x.nav_stale_safe"}"#);
+        let page = review_next("pending", kept, false).unwrap();
+        assert!(
+            page.contains("the owner can approve it again on the Orbit page"),
+            "{page}"
+        );
+        let veto = review_next("pending", kept, true).unwrap();
+        assert!(
+            veto.contains("Orbit tries again by itself on its next check"),
+            "{veto}"
+        );
+        assert!(!veto.contains("approve it again"), "{veto}");
+        let failed = review_next("failed", Some("over the limit"), false).unwrap();
+        assert!(failed.starts_with("Not sent after the owner's approval: over the limit."));
+        // A stored result object is never quoted as the reason.
+        assert!(
+            review_next("failed", Some("{\"status\":\"reverted\"}"), false)
+                .unwrap()
+                .contains("still safe to send")
+        );
+        assert!(review_next("pending", None, false).is_none());
+        assert!(review_next("executed", None, false).is_none());
     }
 }

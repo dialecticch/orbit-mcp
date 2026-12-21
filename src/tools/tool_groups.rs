@@ -36,6 +36,8 @@ pub(crate) const GROUPS: &[Group] = &[
             "list_owner_targets",
             "open_owner_wizard",
             "owner_signed_step",
+            "portal_link",
+            "portal_pairings",
             "prepare_hyperliquid_signer",
             "prepare_hyperliquid_signer_removal",
             "present_batch_for_signing",

@@ -63,9 +63,16 @@ export function metaLine(l:TimelineLine):string {
 }
 
 /** "Goes ahead at 14:30 unless you reject it" / "Waits for you until 18:00". */
+/** A time as the page shows it elsewhere: the clock today, else the day and the clock. */
+const atTime=(unix:number,now:number)=>{const label=dayLabel(unix,now);return label==='Today'?clock(unix):`${label} ${clock(unix)}`;};
+/** The item's title, with the time Orbit gives to tell same-titled items apart (title_at), in the page's own time format. */
+export function needTitle(item:Pick<NeedItem,'title'|'title_at'>,now=Date.now()):string {
+ const t=item.title_at;if(!t||typeof t.at_unix!=='number'||!Number.isFinite(t.at_unix))return item.title;
+ return `${item.title} (${t.kind==='ended'?'ended':'ordered'} ${atTime(t.at_unix,now)})`;
+}
 export function reviewTiming(item:NeedItem,now=Date.now()):string|null {
  const r=item.review;if(!r)return null;
- const at=(unix:number)=>{const label=dayLabel(unix,now);return label==='Today'?clock(unix):`${label} ${clock(unix)}`;};
+ const at=(unix:number)=>atTime(unix,now);
  if(r.mode==='veto_window'&&typeof r.resolve_after==='number')return `Goes ahead at ${at(r.resolve_after)} unless you reject it`;
  return `Waits for you until ${at(r.expires_unix)}`;
 }

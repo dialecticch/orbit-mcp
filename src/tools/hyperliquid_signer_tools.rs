@@ -1478,6 +1478,15 @@ impl Service {
                     .unwrap_or("prepare_hyperliquid_signer")
             );
         }
+        // What this status means for stop-losses (#390): without Orbit's key on Hyperliquid none is
+        // placed, and the ones given with orders wait for it.
+        if state == "not_registered" || state == "expired" {
+            let waiting = crate::tools::perp_stops::waiting_for_key(&state_dir, cfg.safe);
+            body["stop_losses"] = json!(crate::tools::perp_stops::key_status_stop_line(
+                state == "expired",
+                waiting
+            ));
+        }
         body["state"] = json!(state);
         body["signers"] = json!(signers);
         body["summary"] = json!(summary);
@@ -2117,7 +2126,7 @@ impl Service {
     }
 
     /// Do the live permissions carry Orbit's signer step?
-    fn live_signer_step(&self, machine: &str) -> bool {
+    pub(crate) fn live_signer_step(&self, machine: &str) -> bool {
         let installed = self.inner.packages.list(machine).unwrap_or_default();
         let libs = self.libraries();
         libs.get(machine).is_some_and(|lib| {

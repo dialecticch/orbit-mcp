@@ -1000,6 +1000,8 @@ impl Service {
                 // Nonempty means reconciliation is overdue in local records;
                 // this probe has not established destination settlement.
                 "unclaimed_cctp_burns": stuck_burns,
+                // A Terms acceptance still waiting to reach billing (codes only).
+                "terms_acceptance": crate::terms::health_json(&self.state_dir()),
                 // Every transfer on its way, in plain words, and who claims it.
                 "bridge_transfers": self.bridge_transfers_report(),
                 "heartbeat_stale_after_s": crate::reliability::HEARTBEAT_STALE_S,

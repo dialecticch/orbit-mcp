@@ -79,8 +79,14 @@ export function pickerModel(status:SignerStatus,selected:string[],connected?:str
  const chosen=rows.filter(r=>r.checked).map(r=>r.address);
  return {rows,sole,chosen,canContinue:chosen.length>0};
 }
+/** Refusals Orbit already words for the owner, by their code: the page shows Orbit's sentence as it is, not
+ *  the generic line (a waiting removal of Orbit's signer, or one Orbit couldn't read). */
+export const SIGNER_REFUSALS_IN_WORDS=new Set(['signer_removal_pending','signer_removal_unreadable']);
+/** The refusal's code, from the console route's answer (`data.code`). */
+export function refusalCode(e:unknown):string|null {const c=(e as {body?:{data?:{code?:unknown}}})?.body?.data?.code;return typeof c==='string'?c:null;}
 /** The sentence and its primary from a backend refusal; the parenthetical technical suffix goes behind the disclosure. */
-export function troubleFor(message:string):{sentence:string;primary:'picker'|'retry'|'check'|'back';raw:string|null} {
+export function troubleFor(message:string,code:string|null=null):{sentence:string;primary:'picker'|'retry'|'check'|'back';raw:string|null} {
+ if(code&&SIGNER_REFUSALS_IN_WORDS.has(code))return {sentence:message,primary:'retry',raw:null};
  const m=message.match(/^(.*?\.)\s*(\(.*\))?\s*$/s);
  const sentence=m?m[1]:message;const raw=m?.[2]?.slice(1,-1)??null;
  if(/isn't an owner of this Safe any more/.test(sentence))return {sentence,primary:'picker',raw};
@@ -97,21 +103,21 @@ export function HyperliquidSigner({safe,safeAddress,chainId,chainLabel,connected
  const [name,setName]=useState(DEFAULT_SIGNER_NAME);
  const [busy,setBusy]=useState(false);
  const [downloaded,setDownloaded]=useState<string|null>(null);
- const [error,setError]=useState<string|null>(null);
+ const [error,setError]=useState<string|null>(null),[errorCode,setErrorCode]=useState<string|null>(null);
  const alive=useRef(true);
  const identity={safe,expected_safe:safeAddress,expected_chain_id:chainId};
  const accept=(next:SignerStatus)=>{if(next.safe!==safe||next.safe_address.toLowerCase()!==safeAddress.toLowerCase())throw new Error('The status belongs to another wallet.');setStatus(next);};
- const read=async()=>{setBusy(true);try{const next=await consoleCall<SignerStatus>('get_hyperliquid_signer_status',identity);if(alive.current){accept(next);setError(null);}}catch(e){if(alive.current)setError(e instanceof Error?e.message:String(e));}finally{if(alive.current)setBusy(false);}};
+ const read=async()=>{setBusy(true);try{const next=await consoleCall<SignerStatus>('get_hyperliquid_signer_status',identity);if(alive.current){accept(next);setError(null);}}catch(e){if(alive.current){setError(e instanceof Error?e.message:String(e));setErrorCode(null);}}finally{if(alive.current)setBusy(false);}};
  useEffect(()=>{alive.current=true;void read();return()=>{alive.current=false;};},[safe,safeAddress,chainId]);
  useEffect(()=>{if(!status||!(status.state==='registering'||status.state==='approved_waiting'))return;const t=setInterval(()=>{void read();},POLL_MS);return()=>clearInterval(t);},[status?.state,safe]);
- const prepare=async(wallets:string[],replace=false)=>{setBusy(true);setError(null);try{const next=await consoleCall<SignerStatus>('prepare_hyperliquid_signer',replace?{...identity,wallets,replace:true}:{...identity,wallets,name});if(alive.current){accept(next);setPhase('status');}}catch(e){if(alive.current)setError(e instanceof Error?e.message:String(e));}finally{if(alive.current)setBusy(false);}};
+ const prepare=async(wallets:string[],replace=false)=>{setBusy(true);setError(null);setErrorCode(null);try{const next=await consoleCall<SignerStatus>('prepare_hyperliquid_signer',replace?{...identity,wallets,replace:true}:{...identity,wallets,name});if(alive.current){accept(next);setPhase('status');}}catch(e){if(alive.current){setError(e instanceof Error?e.message:String(e));setErrorCode(refusalCode(e));}}finally{if(alive.current)setBusy(false);}};
  function download(batch:SignerBatch){const url=URL.createObjectURL(new Blob([batch.tx_builder_json],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download=`${safe}-hyperliquid-signer.json`;a.click();URL.revokeObjectURL(url);setDownloaded(batch.safe_tx_hash);}
  if(!status&&!error)return <section className="op-card" aria-label="Hyperliquid signer" data-console-panel="hl-signer"><h3>Hyperliquid signer</h3><p className="op-caption" role="status">Checking who can sign for this wallet on Hyperliquid…</p></section>;
  if(status&&!status.route_available)return null;
  const picker=status?pickerModel(status,selected,connected):null;
  const names=picker?signerNames(name,picker.chosen.length):[];
- const trouble=error?troubleFor(error):null;
- const retry=()=>{setError(null);};
+ const trouble=error?troubleFor(error,errorCode):null;
+ const retry=()=>{setError(null);setErrorCode(null);};
  // The key's standing: a replacement under way speaks in place of the notice. With Replace key on offer it is the one
  // action, so the switch and the expired state's Register a signer step aside.
  const replacement=status?.key_replacement??null;

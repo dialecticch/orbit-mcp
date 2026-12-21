@@ -108,6 +108,10 @@ pub const ACCEPTED: &str = "Thanks, the Terms are accepted.";
 /// How often a queued acceptance is offered again (seconds); internal pacing
 /// of a background retry, not a limit anyone sees.
 const RETRY_AFTER_SECS: i64 = 60;
+/// Refusals in a row for a key billing doesn't take (401/403) before the
+/// re-send drops to one try a day (Security, 20 Dec).
+const DEAD_KEY_REFUSALS: u32 = 3;
+const DEAD_KEY_EVERY_SECS: i64 = 86_400;
 
 /// SHA-256 of [`TEXT`], lowercase hex.
 pub fn text_hash() -> String {
@@ -189,6 +193,49 @@ pub struct Acceptance {
     /// offered to billing again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_sent_at: Option<i64>,
+    /// What the last try did, as a code: `no_billing_url`, `no_key`,
+    /// `refused:<status>`, `unreachable`, `posted`, `not_sent_again`. Local only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_outcome: Option<String>,
+    /// 401/403 refusals in a row (a key billing no longer takes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_key_refusals: Option<u32>,
+    /// The Safe whose key posts this acceptance ([`bound_key`]). Set once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_safe: Option<alloy::primitives::Address>,
+    /// The Safe of the paid checkout that asked for this acceptance, if one
+    /// did ([`note_checkout_safe`]). Local only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_safe: Option<alloy::primitives::Address>,
+}
+
+/// How long a checkout's Safe stays the context of an acceptance given after
+/// it asked for the Terms.
+const CHECKOUT_CONTEXT_SECS: i64 = 3_600;
+
+/// The Safe of the last paid checkout that asked for the Terms, per state dir.
+static CHECKOUT_SAFE: std::sync::LazyLock<
+    std::sync::Mutex<
+        std::collections::BTreeMap<std::path::PathBuf, (alloy::primitives::Address, i64)>,
+    >,
+> = std::sync::LazyLock::new(Default::default);
+
+/// A paid checkout for `safe` asked for the Terms: an acceptance recorded within the hour is
+/// bound to that Safe's key (Security, 21 Dec).
+pub fn note_checkout_safe(state_dir: &Path, safe: alloy::primitives::Address, now: i64) {
+    CHECKOUT_SAFE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(state_dir.to_path_buf(), (safe, now));
+}
+
+fn checkout_context(state_dir: &Path, now: i64) -> Option<alloy::primitives::Address> {
+    CHECKOUT_SAFE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(state_dir)
+        .filter(|(_, at)| (0..=CHECKOUT_CONTEXT_SECS).contains(&(now - at)))
+        .map(|(safe, _)| safe)
 }
 
 impl Acceptance {
@@ -318,6 +365,12 @@ fn accept_as(
     if accepted_current(state_dir) {
         return Ok(());
     }
+    // A newer text replacing an acceptance this install already sent keeps the
+    // Safe whose key sent it (Security, 20 Dec): attribution doesn't change, and
+    // it never falls back to an older key.
+    let inherited = load(state_dir)
+        .filter(|prev| prev.posted_at.is_some())
+        .and_then(|prev| prev.bound_safe);
     save(
         state_dir,
         &Acceptance {
@@ -329,6 +382,10 @@ fn accept_as(
             posted_at: None,
             last_try_at: None,
             not_sent_at: None,
+            last_outcome: None,
+            dead_key_refusals: None,
+            bound_safe: inherited,
+            context_safe: checkout_context(state_dir, now),
         },
     )
     .map_err(|_| Refusal::SaveFailed)
@@ -661,20 +718,23 @@ pub async fn flush(
     if !a.waits_to_be_sent() {
         return Flush::NothingQueued;
     }
-    let Some(base) = billing_url.map(str::trim).filter(|u| !u.is_empty()) else {
-        return Flush::NotConfigured;
-    };
-    if a.last_try_at
-        .is_some_and(|t| now - t < RETRY_AFTER_SECS && now >= t)
+    let recent = |every: i64| a.last_try_at.is_some_and(|t| now - t < every && now >= t);
+    if recent(RETRY_AFTER_SECS)
+        || (a.dead_key_refusals.unwrap_or(0) >= DEAD_KEY_REFUSALS && recent(DEAD_KEY_EVERY_SECS))
     {
         return Flush::NotYet;
     }
+    let Some(base) = billing_url.map(str::trim).filter(|u| !u.is_empty()) else {
+        note(state_dir, &mut a, now, "no_billing_url");
+        return Flush::NotConfigured;
+    };
     a.last_try_at = Some(now);
     let _ = save(state_dir, &a);
     let url = format!("{}/v1/terms/acceptance", base.trim_end_matches('/'));
     // The frozen interface sends the key to billing (it introspects it by
     // hash with the curator); only over https or to a loopback address.
     let Some(bearer) = crate::key_scope::wire_bearer(&url, Some(api_key)) else {
+        note(state_dir, &mut a, now, "no_billing_url");
         return Flush::NotConfigured;
     };
     let post = |body: serde_json::Value| http.post(&url).bearer_auth(bearer).json(&body).send();
@@ -689,6 +749,8 @@ pub async fn flush(
                 .ok()
                 .and_then(|v| v["error"].as_str().map(str::to_string));
             if slug.as_deref() != Some("bad_accepted_at") {
+                a.dead_key_refusals = None;
+                note(state_dir, &mut a, now, "refused:400");
                 tracing::info!(status = 400, "terms acceptance kept for later");
                 return Flush::Queued;
             }
@@ -703,6 +765,9 @@ pub async fn flush(
     match sent {
         Ok(r) if r.status().is_success() => {
             a.posted_at = Some(now);
+            a.dead_key_refusals = None;
+            a.last_outcome = Some("posted".into());
+            tracing::info!(outcome = "posted", "terms acceptance");
             match save(state_dir, &a) {
                 Ok(()) => Flush::Posted,
                 Err(_) => Flush::Queued,
@@ -720,44 +785,131 @@ pub async fn flush(
             // this way (billing not updated yet) stays queued.
             if unknown_text && !a.is_current() {
                 a.not_sent_at = Some(now);
+                a.last_outcome = Some("not_sent_again".into());
                 if save(state_dir, &a).is_ok() {
                     tracing::info!("terms acceptance of an earlier text is not sent again");
                     return Flush::NotSentAgain;
                 }
             }
+            a.dead_key_refusals = if matches!(status, 401 | 403) {
+                Some(a.dead_key_refusals.unwrap_or(0) + 1)
+            } else {
+                None
+            };
+            note(state_dir, &mut a, now, &format!("refused:{status}"));
             tracing::info!(status, "terms acceptance kept for later");
             Flush::Queued
         }
         Err(_) => {
+            note(state_dir, &mut a, now, "unreachable");
             tracing::info!("terms acceptance kept for later: billing unreachable");
             Flush::Queued
         }
     }
 }
 
-/// [`flush`] for an install: the billing URL from config, the key for this
-/// Safe from the store. Quiet when there is nothing to do.
+/// Record a try's outcome (codes only; never the key or the text).
+fn note(state_dir: &Path, a: &mut Acceptance, now: i64, outcome: &str) {
+    a.last_try_at = Some(now);
+    a.last_outcome = Some(outcome.to_owned());
+    let _ = save(state_dir, a);
+    tracing::info!(outcome, "terms acceptance");
+}
+
+/// The Safe whose key posts the acceptance (Security, 20 + 21 Dec). The acceptance names no
+/// Safe, so this key decides whose acceptance billing records. Only Safes in the current config
+/// (`safes`), with the key stored for them now:
+/// - the one already bound, and never another once bound;
+/// - else a key that existed when the acceptance was given (registered before it): the paid
+///   checkout's Safe that asked for it, else the only one, else the most recently registered;
+/// - else the first key registered at or after it (the key this setup makes).
+///
+/// A key that existed at the acceptance always wins over a later one, so a key made after
+/// the acceptance never takes it over. A replaced key counts from its replacement.
+fn bound_key(
+    a: &Acceptance,
+    store: &crate::credentials::CredentialStore,
+    curator: &str,
+    safes: &[alloy::primitives::Address],
+) -> Option<(alloy::primitives::Address, String)> {
+    let read = |safe: alloy::primitives::Address| {
+        store
+            .get_for_safe(curator, safe)
+            .ok()
+            .flatten()
+            .map(|(c, _)| (safe, c))
+            .filter(|(_, c)| !c.api_key.trim().is_empty())
+    };
+    if let Some(safe) = a.bound_safe {
+        return safes
+            .contains(&safe)
+            .then(|| read(safe))
+            .flatten()
+            .map(|(s, c)| (s, c.api_key));
+    }
+    let live: Vec<_> = safes.iter().filter_map(|s| read(*s)).collect();
+    let (before, after): (Vec<_>, Vec<_>) = live
+        .into_iter()
+        .partition(|(_, c)| c.registered_at_unix < a.accepted_at);
+    let chosen = if before.is_empty() {
+        after.into_iter().min_by_key(|(_, c)| c.registered_at_unix)
+    } else if let Some(hit) = a
+        .context_safe
+        .and_then(|ctx| before.iter().find(|(s, _)| *s == ctx).cloned())
+    {
+        Some(hit)
+    } else {
+        before.into_iter().max_by_key(|(_, c)| c.registered_at_unix)
+    };
+    chosen.map(|(s, c)| (s, c.api_key))
+}
+
+/// [`flush`] for an install: the billing URL from config, the key of the Safe
+/// the acceptance is bound to. Quiet when there is nothing to do.
 pub async fn flush_for(
     settings: &crate::settings::Settings,
     store: &crate::credentials::CredentialStore,
     curator: &str,
-    safe: alloy::primitives::Address,
+    safes: &[alloy::primitives::Address],
 ) -> Flush {
     let state_dir = settings.state_dir();
-    if load(&state_dir).is_none_or(|a| !a.waits_to_be_sent()) {
+    let Some(mut a) = load(&state_dir).filter(Acceptance::waits_to_be_sent) else {
         return Flush::NothingQueued;
-    }
-    let Some(key) = store.key_for_safe(curator, safe) else {
+    };
+    let now = chrono::Utc::now().timestamp();
+    let Some((safe, key)) = bound_key(&a, store, curator, safes) else {
+        if !a
+            .last_try_at
+            .is_some_and(|t| now - t < RETRY_AFTER_SECS && now >= t)
+        {
+            note(&state_dir, &mut a, now, "no_key");
+        }
         return Flush::NotYet;
     };
+    if a.bound_safe.is_none() {
+        a.bound_safe = Some(safe);
+        let _ = save(&state_dir, &a);
+    }
     flush(
         &crate::feed::http_client_15s(),
         settings.packages.billing_url(),
-        &key.api_key,
+        &key,
         &state_dir,
-        chrono::Utc::now().timestamp(),
+        now,
     )
     .await
+}
+
+/// `reliability.terms_acceptance` on health_check while an acceptance waits to
+/// be sent: codes and times only (no text for the person). `None` once sent.
+pub fn health_json(state_dir: &Path) -> Option<serde_json::Value> {
+    let a = load(state_dir).filter(Acceptance::waits_to_be_sent)?;
+    Some(serde_json::json!({
+        "waiting": true,
+        "since": a.accepted_at,
+        "last_try_at": a.last_try_at,
+        "last_outcome": a.last_outcome,
+    }))
 }
 
 #[cfg(test)]

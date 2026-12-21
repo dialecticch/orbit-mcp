@@ -180,6 +180,14 @@ pub fn live(
     Ok(None)
 }
 
+/// The stored row for `id`, expired or not (to close its inbox when it ends).
+pub fn raw(state_dir: &Path, id: &str) -> std::io::Result<Option<serde_json::Value>> {
+    Ok(read(state_dir)?
+        .pairings
+        .into_iter()
+        .find(|v| row_id(v) == Some(id)))
+}
+
 /// Record a use of a live pairing. Never adds a row: `Ok(false)` when the id is gone
 /// (ended) or expired, and the store is left as it is.
 pub fn touch(state_dir: &Path, id: &str, now_unix: i64) -> std::io::Result<bool> {

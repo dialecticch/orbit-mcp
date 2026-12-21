@@ -2,6 +2,8 @@
 // quiet line under it. Then what needs the owner, the total with a week's line, and recent activity, each read and failed
 // on its own. A failed read never blanks a part: it shows the last known value with its time, a plain sentence and
 // Try again. The page changes nothing except through the Needs-you actions.
+import {useHeldOutside} from './reviewHold';
+import {REVIEW_SENDING} from './NeedsYouList';
 import {useCallback,useEffect,useRef,useState,type ReactNode} from 'react';
 import type {AgentRunState,HomeSummary,NeedItem,OnboardingStatus,TimelineEntry} from '../api';
 import {NetworkIcon,Sparkline,usd} from '../blocks';
@@ -36,7 +38,8 @@ export const SETUP_UNREAD='Orbit can’t check your setup right now.';
  * The heading and the line under it. The heading is the answer: what needs the owner, or why Orbit can't say. `needs` is
  * null until Orbit has said what needs the owner: never "Nothing needs you" before it has been checked.
  */
-export function leadSentence({agent,needs,down=false,staleAt=null,notSetUp=false,setupUnfinished=false,setupUnread=false,empty=false}:{agent:AgentRunState|null;needs:number|null;
+export function leadSentence({agent,needs,down=false,staleAt=null,notSetUp=false,setupUnfinished=false,setupUnread=false,empty=false,held=null}:{agent:AgentRunState|null;needs:number|null;
+ /** The line of a review the owner approved that Orbit no longer lists (reviewHold.ts). */held?:string|null;
  /** Orbit answered nothing at all. */down?:boolean;
  /** Orbit stopped answering after an earlier read; when that read was ("09:12 today"). */staleAt?:string|null;
  notSetUp?:boolean;
@@ -51,6 +54,7 @@ export function leadSentence({agent,needs,down=false,staleAt=null,notSetUp=false
  if(agent==='paused')return ['Your agent is paused.',`It won’t open or add to positions until you resume it.${needs?` ${waiting}`:''}`];
  if(needs===null)return ['Checking your agent…',''];
  if(needs)return [waiting,''];
+ if(held)return [held,''];
  if(setupUnread)return [SETUP_UNREAD,''];
  if(empty)return ['Add money to get started.','Send USDC to one of your wallets below, on that wallet’s network only.'];
  return ['Nothing needs you.',''];
@@ -178,10 +182,14 @@ function RecentActivity({activity,names,onOpen}:Pick<HomeViewProps,'activity'|'n
 export function HomeView(props:HomeViewProps) {
  const {needs,agent,onNeed,onChanged,setup,notSetUp=false,portfolio}=props;
  const count=(needs.server?.length??0)+needs.page.length;
+ // A review approved here stays on the card after Orbit's list drops it (reviewHold.ts), so the card stays too.
+ const heldOut=useHeldOutside(needs.server??[]),held=heldOut.length;
+ // With nothing else waiting, the heading says what the held card says, never "Nothing needs you." above it.
+ const heldLine=heldOut.length?(heldOut[0].phase==='approving'?REVIEW_SENDING:heldOut[0].line):null;
  const down=portfolio.failed&&!portfolio.value&&needs.server===null&&needs.failed&&!notSetUp;
  const s=portfolio.value,empty=!!s&&(s.total===null||s.total<=0n)&&!s.groups.length&&!s.unreadable&&!s.missing.length;
  const setupShown=!!setup&&!props.setupEmpty;
- const [lead,rest]=leadSentence({agent:agent.state,needs:needs.server===null&&!notSetUp?null:count,down,staleAt:down?null:props.staleAt??null,notSetUp,setupUnfinished:setupShown,setupUnread:!!props.setupUnread,empty});
+ const [lead,rest]=leadSentence({agent:agent.state,needs:needs.server===null&&!notSetUp?null:count,down,staleAt:down?null:props.staleAt??null,notSetUp,setupUnfinished:setupShown,setupUnread:!!props.setupUnread,empty,held:heldLine});
  const stale=!!props.staleAt&&!down;
  const cardSaysOff=[...(needs.server??[]),...needs.page].some(n=>n.id.startsWith('protection:'));
  const quiet=notSetUp||down||stale||setupShown||needs.server===null&&agent.state===null;
@@ -198,7 +206,7 @@ export function HomeView(props:HomeViewProps) {
    :<p className="v-muted v-small" role="status">Finishing your change. There’s nothing for you to do.</p>)}
   {setup}
   <div className="v-ov-stack">
-   {(count>0||(!down&&needs.server===null&&needs.failed))&&<NeedsYouCard server={needs.server??[]} page={needs.page} failed={!down&&needs.server===null&&needs.failed} onPage={onNeed} onChanged={onChanged}/>}
+   {(count>0||held>0||(!down&&needs.server===null&&needs.failed))&&<NeedsYouCard server={needs.server??[]} page={needs.page} failed={!down&&needs.server===null&&needs.failed} onPage={onNeed} onChanged={onChanged}/>}
    {props.onchain}
    {props.networkCheck}
    {props.transfers}

@@ -140,6 +140,7 @@ fn payments_and_account_changes_come_from_events_and_chain_actions_do_not_repeat
 #[test]
 fn reviews_lead_as_waiting_for_you_with_their_review_id() {
     let need = super::super::needs_you::NeedItem {
+        title_at: None,
         sign_return: None,
         id: "review:pc_1".into(),
         kind: "review",
@@ -478,6 +479,7 @@ fn payments_and_permission_changes_from_events_carry_their_kind() {
 #[test]
 fn a_review_is_kinded_by_its_action_and_protocol() {
     let need = |technical: Value| super::super::needs_you::NeedItem {
+        title_at: None,
         sign_return: None,
         id: "review:pc_2".into(),
         kind: "review",
@@ -504,4 +506,33 @@ fn a_review_is_kinded_by_its_action_and_protocol() {
     assert_eq!(from_review(&perp).unwrap().kind, "perp");
     assert_eq!(from_review(&lend).unwrap().kind, "position");
     assert_eq!(from_review(&unknown).unwrap().kind, "other");
+}
+
+/// A paired browser's pause and a pairing the agent or its expiry ended: plain lines naming the
+/// approval key by its last 4 characters; the full address only in `technical`.
+#[test]
+fn paired_browser_rows_name_the_key_by_its_end_only() {
+    let owner = "0x000000000000000000000000000000000000bEEF";
+    let row = |kind: &str, code: &str| {
+        json!({"id":"x","machine":"all","kind":kind,"status":"executed","reason_code":code,
+               "reason":owner,"updated_unix":5,"created_unix":5})
+    };
+    let pause = from_operation(&row(PORTAL_PAUSE_KIND, "onchain")).unwrap();
+    assert_eq!(pause.title, "Paused from your paired browser");
+    assert_eq!(
+        pause.line,
+        "Paused Orbit and on-chain · paired with your approval key ending bEEF"
+    );
+    let agent = from_operation(&row(PORTAL_END_KIND, "agent")).unwrap();
+    assert_eq!(agent.title, "A paired browser was ended");
+    assert_eq!(
+        agent.line,
+        "Ended by your agent · paired with your approval key ending bEEF. It can no longer show or pause Orbit."
+    );
+    let expired = from_operation(&row(PORTAL_END_KIND, "expired")).unwrap();
+    assert!(expired.line.starts_with("Its time ran out · "));
+    for e in [&pause, &agent, &expired] {
+        assert!(!e.line.contains(owner) && !e.title.contains(owner));
+        assert_eq!(e.technical["owner"], owner);
+    }
 }

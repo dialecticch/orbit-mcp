@@ -2,7 +2,7 @@ import {act,create,type ReactTestRenderer} from 'react-test-renderer';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
 import {consoleCall,hyperliquidNoticeSeen,hyperliquidResume,hyperliquidSelfTrading} from '../api';
-import {HyperliquidSigner,consentLine,pickerModel,signerNames,troubleFor,validSignerName,type SignerStatus} from './HyperliquidSigner';
+import {HyperliquidSigner,consentLine,pickerModel,refusalCode,signerNames,troubleFor,validSignerName,type SignerStatus} from './HyperliquidSigner';
 import {PerpPermissionsPanel} from './PerpPermissionsPanel';
 
 vi.mock('wagmi',()=>({useSignMessage:()=>({signMessageAsync:vi.fn()}),useAccount:()=>({address:undefined,isConnected:false}),useSignTypedData:()=>({signTypedDataAsync:vi.fn(),isPending:false})}));
@@ -180,6 +180,14 @@ describe('Replace key and key expiry',()=>{
   await click(r,'Replace key');
   expect(call).toHaveBeenLastCalledWith('prepare_hyperliquid_signer',{safe:'hyper',expected_safe:safe,expected_chain_id:999,wallets:[op],replace:true});
  });
+ it('Replace key refused because a removal of Orbit’s signer waits: the page shows Orbit’s reason',async()=>{
+  const said="A removal of Orbit's signer is waiting for your approval, so Orbit won't prepare adding it again at the same time. Approve the removal in your wallet, or, if you no longer want it, ask your agent to discard it first. Nothing was prepared.";
+  const r=await mount(registered({key_life:GONE}));
+  call.mockRejectedValueOnce(Object.assign(new Error(said),{status:400,body:{error:said,code:-32602,data:{code:'signer_removal_pending',removal_state:'prepared'}}}));
+  await click(r,'Replace key');
+  expect(flat(r)).toContain(said);
+  expect(flat(r)).not.toContain("The registration couldn't be prepared.");
+ });
  it('case 2, approval ready: its text takes the place of the notice, with the usual batch steps',async()=>{
   const r=await mount(registered({state:'registering',batch:batch(),key_life:SOON,key_replacement:{state:'prepared',text:PREPARED}}));
   expect(flat(r)).toContain(PREPARED);expect(flat(r)).not.toContain(AFTER);expect(flat(r)).not.toContain(SOON.notice.title);
@@ -256,4 +264,14 @@ describe('Replace key and key expiry',()=>{
   await click(r,'Try again');
   expect(flat(r)).toContain(CANT);expect(buttons(r)).toContain('Replace key');
  });
+});
+
+it('Replace key shows Orbit’s own words when a removal of its signer waits, not the generic line',()=>{
+ const said="A removal of Orbit's signer is waiting for your approval, so Orbit won't prepare adding it again at the same time. Approve the removal in your wallet, or, if you no longer want it, ask your agent to discard it first. Nothing was prepared.";
+ const e=Object.assign(new Error(said),{status:400,body:{error:said,code:-32602,data:{code:'signer_removal_pending',removal_state:'prepared'}}});
+ expect(refusalCode(e)).toBe('signer_removal_pending');
+ expect(troubleFor(said,refusalCode(e))).toEqual({sentence:said,primary:'retry',raw:null});
+ // Without the code, as before: the generic line.
+ expect(troubleFor(said).sentence).toBe("The registration couldn't be prepared. Nothing was sent.");
+ expect(refusalCode(new Error('x'))).toBeNull();
 });

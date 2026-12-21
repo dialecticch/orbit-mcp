@@ -557,6 +557,14 @@ impl Service {
         // A paid plan needs Orbit's Terms first, with or without billing.
         // Nothing else waits for them.
         if let Some(first) = crate::terms::checkout_gate(&self.settings()) {
+            // The acceptance this asks for is bound to this checkout's Safe (Security, 21 Dec).
+            if let Ok((_, scope, _)) = self.billing_scope(args.machine.clone()) {
+                crate::terms::note_checkout_safe(
+                    &self.settings().state_dir(),
+                    scope.safe,
+                    chrono::Utc::now().timestamp(),
+                );
+            }
             return answer(first);
         }
         let (machine, scope, key) = self.billing_scope(args.machine)?;

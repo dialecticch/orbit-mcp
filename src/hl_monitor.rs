@@ -4,9 +4,12 @@
 //! limits. Orbit places two kinds of orders there:
 //! - stop-loss and take-profit orders signed with its Hyperliquid key, whose order ids it records
 //!   when the exchange accepts them (`protective-<safe>.json`);
-//! - module orders sent by the Safe through CoreWriter, recorded in the execution ledger with their
-//!   client order id. Their order ids are read once from Hyperliquid (`orderStatus`); a spot order
-//!   without a client id is matched by its coin, side and the moments around its send.
+//! - module orders sent by the Safe through CoreWriter, recorded in the execution ledger with what
+//!   they sent (client order id, market, side, size, limit price). An order is a send's when it
+//!   was placed in the window after the send's block with exactly that, as its open row shows, or
+//!   its fills inside that window, or (for a fill that came later, of an order no check saw open)
+//!   the order's own record (`orderStatus`, read once). A client id alone is never proof. A send
+//!   whose outcome isn't known yet claims provisionally until its row settles.
 //!
 //! Any other order or fill after the monitor started is foreign: placed by the owner by hand, or by
 //! someone holding Orbit's key. Orbit can't tell those apart. By default (owner Q7 (a), 11 Dec) it
@@ -20,9 +23,10 @@
 //! HyperEVM Safe where Hyperliquid lists one of Orbit's wallets. Reads are Hyperliquid Info reads
 //! only (rate-limit weight, no paid RPC): the Safe's agents, its fills since the last check (fills
 //! span every dex), its open orders on the default dex and on each HIP-3 dex it has traded on, and
-//! one `orderStatus` per module order Orbit sent. A read that fails judges nothing and is said as
-//! "can't check", never "clean". An order resting on a dex the account never traded on is seen
-//! when it fills.
+//! one `orderStatus` per late fill of one of Orbit's sends that no check saw open. A read that
+//! fails judges nothing and is said as "can't check", never "clean"; a failed `orderStatus` sets
+//! aside only that order's fills (not Orbit's, not judged), named in the status after repeated
+//! failures. Open orders are read on each HIP-3 dex the account traded on or Orbit sent to.
 //!
 //! The alert lives in Orbit, not in the watchdog: only Orbit holds the records of what it sent and
 //! the stop on its own key. The watchdog may run on another device without either, and its reads
@@ -198,6 +202,9 @@ pub struct Watch {
     pub placing_waits: u32,
     /// When the checks started failing to read Hyperliquid, while they still do (review R2).
     pub cant_check_since_ms: u64,
+    /// (b) Late fills of an unclaimed send's client id whose order's own record (`orderStatus`)
+    /// couldn't be read yet, by order id: neither Orbit's nor judged until it is read.
+    pub proving: BTreeMap<u64, Proving>,
 }
 
 /// Review R1: wait for an order Orbit is placing at most [`HOLD_CHECKS`] checks in a row; the
@@ -241,6 +248,31 @@ pub struct Claimed {
     /// The fills counted as Orbit's (fill id -> size on the wire, as decimal text).
     #[serde(default)]
     pub filled: BTreeMap<u64, String>,
+    /// R1: claimed by a send whose outcome wasn't known yet. Confirmed against its block once the
+    /// send settles success; dropped, and the rows it counted judged, if it settles otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provisional: bool,
+    /// R1: still provisional past [`PROVISIONAL_HORIZON_MS`]: its rows are neither Orbit's nor
+    /// judged, and are shown as not judged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
+    /// When the claimed order was placed (its record's `timestamp`, else its first fill).
+    #[serde(default)]
+    pub placed_ms: u64,
+    /// R1: the fills a provisional claim counted, judged if it is dropped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub counted: Vec<Foreign>,
+}
+
+/// (b) A late fill of an unclaimed send's client id, waiting for the order's own record.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Proving {
+    /// The send's execution key.
+    pub send: String,
+    /// The order's fills as Hyperliquid listed them.
+    pub fills: Vec<Value>,
+    /// Reads of the order's record that failed in a row.
+    pub fails: u32,
 }
 
 impl Claimed {
@@ -255,6 +287,8 @@ impl Claimed {
             sz_wire: send.sz_wire.to_string(),
             limit_px_wire: send.limit_px_wire.to_string(),
             filled: BTreeMap::new(),
+            provisional: send.provisional,
+            ..Self::default()
         }
     }
 }
@@ -402,7 +436,7 @@ pub fn protective_oids(state: &Path, safe: Address) -> Result<BTreeSet<u64>, &'s
 }
 
 /// One Core order Orbit sent through the Safe, from the execution ledger.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModuleSend {
     pub key: String,
     pub cloid: u128,
@@ -415,6 +449,11 @@ pub struct ModuleSend {
     pub block: Option<u64>,
     /// When Orbit recorded it.
     pub at_ms: u64,
+    /// R1: the send's outcome isn't known yet (its row keeps `core_order_sent`): it claims
+    /// provisionally, from `sent_from_ms`, until the row settles.
+    pub provisional: bool,
+    /// R1: a moment just before the send was signed: no order placed earlier is the send's.
+    pub sent_from_ms: Option<u64>,
 }
 
 /// Whether Orbit placed an open order, from what Orbit already recorded for this Safe (its
@@ -452,13 +491,29 @@ pub fn placed_by(
     "cant_tell"
 }
 
-/// The Core orders in these ledger rows (only sends that succeeded on chain reach Hyperliquid).
+/// The Core orders in these ledger rows: sends that succeeded on chain (their `core_order`), and
+/// sends whose outcome isn't known yet (R1: their `core_order_sent`, provisional). A reverted or
+/// lost send placed nothing.
 pub fn module_sends(rows: &[crate::indexer::store::ExecutionRow]) -> Vec<ModuleSend> {
     rows.iter()
-        .filter(|r| r.status == "success")
         .filter_map(|r| {
             let v: Value = serde_json::from_str(&r.result_json).ok()?;
-            let order = &v["core_order"]["order"];
+            // Security F1: a send settled success after its outcome wasn't known has only
+            // `core_order_sent` until the backfill writes its block: it stays provisional (its
+            // claim waits for the block) rather than reading as gone.
+            let provisional = if r.status == "success" {
+                v.get("core_order").is_none_or(Value::is_null)
+                    && !v["core_order_sent"]["order"].is_null()
+            } else if crate::broadcast_outcome::is_unresolved_exec_status(&r.status) {
+                true
+            } else {
+                return None;
+            };
+            let order = if provisional {
+                &v["core_order_sent"]["order"]
+            } else {
+                &v["core_order"]["order"]
+            };
             let cloid = order["cloid"]
                 .as_str()?
                 .strip_prefix("0x")
@@ -472,6 +527,47 @@ pub fn module_sends(rows: &[crate::indexer::store::ExecutionRow]) -> Vec<ModuleS
                 limit_px_wire: order["limit_px_wire"].as_str()?.parse().ok()?,
                 block: r.block,
                 at_ms: u64::try_from(r.ts_unix).ok()?.saturating_mul(1000),
+                provisional,
+                sent_from_ms: if provisional {
+                    Some(v["core_order_sent"]["sent_from_ms"].as_u64()?)
+                } else {
+                    None
+                },
+            })
+        })
+        .collect()
+}
+
+/// R1: sends whose own answer was lost (no execution row; the operation row keeps
+/// `core_order_sent`, `pipeline::persist_lost_answer_order`), provisional while the operation is
+/// open. A key already among `known` (an execution row) is skipped; a settled operation lists
+/// nothing, so its claim is dropped and its rows judged.
+pub fn operation_sends(
+    ops: &[crate::indexer::store::OperationRow],
+    known: &[ModuleSend],
+) -> Vec<ModuleSend> {
+    ops.iter()
+        .filter(|o| crate::reliability::lost_answer_status(&o.status) && o.tx_hash.is_none())
+        .filter(|o| !known.iter().any(|s| s.key == o.id))
+        .filter_map(|o| {
+            let v: Value = serde_json::from_str(&o.detail_json).ok()?;
+            let sent = &v["core_order_sent"];
+            let order = &sent["order"];
+            let cloid = order["cloid"]
+                .as_str()?
+                .strip_prefix("0x")
+                .and_then(|h| u128::from_str_radix(h, 16).ok())?;
+            Some(ModuleSend {
+                key: o.id.clone(),
+                cloid,
+                asset: u32::try_from(order["asset"].as_u64()?).ok()?,
+                is_buy: order["is_buy"].as_bool()?,
+                sz_wire: order["sz_wire"].as_str()?.parse().ok()?,
+                limit_px_wire: order["limit_px_wire"].as_str()?.parse().ok()?,
+                block: None,
+                at_ms: u64::try_from(o.created_unix).ok()?.saturating_mul(1000),
+                provisional: true,
+                sent_from_ms: Some(sent["sent_from_ms"].as_u64()?),
             })
         })
         .collect()
@@ -492,7 +588,7 @@ pub fn spot_coin(asset: u32) -> Option<String> {
 /// could have placed it. Its client id is deterministic (`CLOID` and the asset and slot), so it
 /// only narrows the candidates: anyone holding a registered key can place an order with it.
 #[cfg(feature = "write")]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SendClaim {
     /// The send's execution key (what a claim is kept under).
     pub key: String,
@@ -502,7 +598,31 @@ pub struct SendClaim {
     pub sz_wire: U256,
     pub limit_px_wire: U256,
     pub from_ms: u64,
+    /// R1: the send's outcome isn't known yet (see [`ModuleSend::provisional`]).
+    pub provisional: bool,
 }
+
+#[cfg(feature = "write")]
+impl SendClaim {
+    /// The latest placement time of an order this send can claim: the processing window after
+    /// its block, or for a send whose outcome isn't known yet, the horizon after it was signed.
+    pub fn until_ms(&self, window_ms: u64) -> u64 {
+        self.from_ms.saturating_add(if self.provisional {
+            PROVISIONAL_HORIZON_MS
+        } else {
+            window_ms
+        })
+    }
+}
+
+/// R1: how long after its signing a send whose outcome isn't known yet can claim an order, and
+/// how long its claim stays provisional before its rows are shown as not judged (the reconcile
+/// horizon: a send unknown this long is settled `lost` by the budget reconciliation).
+pub const PROVISIONAL_HORIZON_MS: u64 = 1_800 * 1000;
+
+/// (b) Reads of an order's record that may fail in a row before its fills are shown as not
+/// judged ("can't check"); the read goes on at every check.
+pub const PROVE_FAILS_SHOWN: u32 = 10;
 
 /// What Orbit itself sent on this account.
 #[cfg(feature = "write")]
@@ -529,9 +649,10 @@ pub fn apply_claims(
 ) {
     for (oid, key) in claims(orders, fills, &ours.sends, window_ms) {
         if let Some(send) = ours.sends.iter().find(|s| s.key == key) {
-            w.claimed
-                .entry(oid)
-                .or_insert_with(|| Claimed::of(send, now_ms));
+            w.claimed.entry(oid).or_insert_with(|| Claimed {
+                placed_ms: placed_ms(orders, fills, oid),
+                ..Claimed::of(send, now_ms)
+            });
         }
     }
     w.claimed
@@ -605,6 +726,9 @@ pub fn claimed_still_ours(
                 Some(total) if same(f) && priced && total <= sz => {
                     counted = total;
                     c.filled.insert(tid, size.unwrap_or_default().to_string());
+                    if c.provisional {
+                        c.counted.push(foreign_fill(f));
+                    }
                 }
                 _ => {
                     excess.insert(tid);
@@ -649,7 +773,8 @@ pub fn claims(
 ) -> BTreeMap<u64, String> {
     let mut claimed: BTreeMap<u64, String> = BTreeMap::new();
     for send in sends {
-        let within = |t: u64| t >= send.from_ms && t <= send.from_ms.saturating_add(window_ms);
+        let until = send.until_ms(window_ms);
+        let within = |t: u64| t >= send.from_ms && t <= until;
         let fits = |row: &Value| {
             row["coin"].as_str() == Some(send.coin.as_str())
                 && side_is(row, send.is_buy)
@@ -684,7 +809,10 @@ pub fn claims(
                 }
             });
             let time = f["time"].as_u64();
-            let ok = priced && time.is_some_and(within);
+            // An order whose own row proves it was placed in the window (open, or its record): its
+            // fills are the send's at any time, up to its size (as for a kept claim). Without such
+            // a row, each fill must come in the window.
+            let ok = priced && (candidates.contains_key(&oid) || time.is_some_and(within));
             let entry = sums.entry(oid).or_insert((Some(U256::ZERO), u64::MAX));
             entry.0 = match (ok, entry.0, wire(f["sz"].as_str())) {
                 (true, Some(sum), Some(sz)) => sum.checked_add(sz),
@@ -717,6 +845,87 @@ pub fn claims(
         }
     }
     claimed
+}
+
+/// When the order `oid` was placed: its open row's or record's `timestamp`, else its first fill.
+#[cfg(feature = "write")]
+fn placed_ms(orders: &[Value], fills: &Value, oid: u64) -> u64 {
+    orders
+        .iter()
+        .filter(|o| o["oid"].as_u64() == Some(oid))
+        .find_map(|o| o["timestamp"].as_u64())
+        .or_else(|| {
+            fills
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|f| f["oid"].as_u64() == Some(oid))
+                .filter_map(|f| f["time"].as_u64())
+                .min()
+        })
+        .unwrap_or(0)
+}
+
+/// A fill row as the alert lists it.
+pub fn foreign_fill(row: &Value) -> Foreign {
+    Foreign {
+        kind: "fill".into(),
+        coin: row["coin"].as_str().unwrap_or("?").into(),
+        oid: row["oid"].as_u64(),
+        tid: row["tid"].as_u64(),
+        side: row["side"].as_str().map(str::to_string),
+        size: row["sz"].as_str().map(str::to_string),
+        price: row["px"].as_str().map(str::to_string),
+        time_ms: row["time"].as_u64().unwrap_or(0),
+    }
+}
+
+/// (b) Fills of an unclaimed send's client id, market and side that came after the latest time
+/// the send could have placed its order: by order id, the send's key. Only the order's own record
+/// can prove such an order is the send's (`proof_row`). A client id alone is never proof.
+#[cfg(feature = "write")]
+pub fn late_fills(
+    fills: &Value,
+    sends: &[SendClaim],
+    claimed: &BTreeMap<u64, Claimed>,
+    window_ms: u64,
+) -> BTreeMap<u64, String> {
+    let mut out = BTreeMap::new();
+    for f in fills.as_array().into_iter().flatten() {
+        let (Some(oid), Some(time)) = (f["oid"].as_u64(), f["time"].as_u64()) else {
+            continue;
+        };
+        let cloid = cloid_of(f);
+        if cloid == 0 || claimed.contains_key(&oid) {
+            continue;
+        }
+        if let Some(send) = sends.iter().find(|s| {
+            s.cloid == cloid
+                && f["coin"].as_str() == Some(s.coin.as_str())
+                && side_is(f, s.is_buy)
+                && time > s.until_ms(window_ms)
+        }) {
+            out.entry(oid).or_insert_with(|| send.key.clone());
+        }
+    }
+    out
+}
+
+/// (b) The order's own record from an `orderStatus` answer, as an open-order row (coin, side,
+/// oid, cloid, origSz, limitPx and its placement `timestamp`), for `claims` to judge with the same
+/// proof as an open row. `None` when the answer doesn't describe this order: a failed read or
+/// `unknownOid` proves nothing either way.
+#[cfg(feature = "write")]
+pub fn proof_row(answer: &Value, oid: u64) -> Option<Value> {
+    if answer["status"] != "order" {
+        return None;
+    }
+    let order = &answer["order"]["order"];
+    (order["oid"].as_u64() == Some(oid)
+        && order["timestamp"].as_u64().is_some()
+        && order["coin"].is_string()
+        && order["side"].is_string())
+    .then(|| order.clone())
 }
 
 #[cfg(feature = "write")]
@@ -771,6 +980,16 @@ pub fn classify(
         take("fill", row, "time");
     }
     out
+}
+
+/// (a) The HIP-3 dexes of these sends' markets (`dex:COIN`).
+#[cfg(feature = "write")]
+pub fn send_dexes(sends: &[SendClaim]) -> BTreeSet<String> {
+    sends
+        .iter()
+        .filter_map(|s| s.coin.split_once(':').map(|(dex, _)| dex.to_string()))
+        .filter(|dex| !dex.is_empty())
+        .collect()
 }
 
 /// The HIP-3 dexes named by these rows' coins (`dex:COIN`).
@@ -913,6 +1132,13 @@ pub fn save(state: &Path, safe: Address, w: &Watch) -> Result<(), String> {
 }
 
 /// Every Safe with an open alert or notice.
+/// #374: whether the "Orbit kept using its key" notice shows. Not while the earlier orders' alert
+/// stands: that alert keeps Orbit's key stopped until the owner answers it, so it shows alone.
+/// Overview (`needs_you`) and the Hyperliquid panel both ask this.
+pub fn notice_shows(w: &Watch) -> bool {
+    !w.noticed.is_empty() && w.foreign.is_empty()
+}
+
 pub fn open_alerts(state: &Path) -> Vec<(Address, Watch)> {
     watched(state)
         .into_iter()
@@ -1002,6 +1228,13 @@ pub fn health(state: &Path) -> (Vec<Value>, Vec<Value>) {
         }
         if !w.unresolved_sends.is_empty() {
             row["unresolved_sends"] = unresolved_note(w.unresolved_sends.len()).into();
+        }
+        let waiting = not_judged(&w);
+        if !waiting.is_empty() {
+            row["not_judged"] = serde_json::json!({
+                "sentence": NOT_JUDGED_NOTE,
+                "fills": waiting,
+            });
         }
         if !w.noticed.is_empty() {
             row["notice"] = serde_json::json!({
@@ -1263,7 +1496,21 @@ where
             u32::MAX,
         )
         .map_err(|_| "record_unreadable")?;
-    let sends = module_sends(&rows);
+    let mut sends = module_sends(&rows);
+    // R1: sends whose own answer was lost have only their operation row.
+    let ops = store
+        .lock()
+        .map_err(|_| "record_unreadable")?
+        .operations_page(crate::indexer::store::OperationQuery {
+            machine: Some(machine),
+            status: None,
+            since: i64::try_from(earliest_ms / 1000).unwrap_or(i64::MAX) - window_s,
+            before: None,
+            limit: u32::MAX,
+            incomplete_only: false,
+        })
+        .map_err(|_| "record_unreadable")?;
+    sends.extend(operation_sends(&ops, &sends));
     let mut ours = Ours::default();
     // A send that can't be resolved claims nothing (its orders read as not Orbit's) and is named;
     // the rest is checked as normal (review M7).
@@ -1281,6 +1528,8 @@ where
     .map_err(|_| "cant_check")?;
     fills_list(&fills)?;
     w.dexes.extend(dexes_in(&fills));
+    // (a) The dex of each of Orbit's own sends: a first resting order there is seen open.
+    w.dexes.extend(send_dexes(&ours.sends));
     if !w.dexes_seeded {
         let recent = crate::watchdog_hyperliquid::info(
             &http,
@@ -1313,13 +1562,76 @@ where
     // Issue 280: a copy taken before any claim is added, for recording Orbit's own stop fills after
     // the judgement below. The judgement itself never sees it.
     let protective = ours.oids.clone();
+    // R1: provisional claims against their sends as the ledger says now.
+    let dropped = confirm_provisional(&mut w, &sends, window_ms, now_ms);
+    // (b) A late fill of an unclaimed send's client id: the order's own record is read once and
+    // judged with the same proof as an open row. A read that fails proves nothing either way: its
+    // fills wait (not Orbit's, not judged) and are read again at every check.
+    for (oid, key) in late_fills(&fills, &ours.sends, &w.claimed, window_ms) {
+        let p = w.proving.entry(oid).or_insert_with(|| Proving {
+            send: key,
+            ..Proving::default()
+        });
+        for f in fills
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|f| f["oid"].as_u64() == Some(oid))
+        {
+            if !p.fills.iter().any(|k| k["tid"] == f["tid"]) {
+                p.fills.push(f.clone());
+            }
+        }
+    }
+    let mut proofs = Vec::new();
+    let mut answered_fills: Vec<Value> = Vec::new();
+    for (oid, p) in &mut w.proving {
+        let coin = p
+            .fills
+            .first()
+            .and_then(|f| f["coin"].as_str())
+            .unwrap_or_default();
+        let mut body = json!({"type":"orderStatus","user":user,"oid":oid});
+        // A HIP-3 order is asked of its own dex.
+        if let Some((dex, _)) = coin.split_once(':') {
+            body["dex"] = dex.into();
+        }
+        let answer = crate::watchdog_hyperliquid::info(&http, &endpoint, body)
+            .await
+            .ok();
+        match answer.as_ref().and_then(|a| proof_row(a, *oid)) {
+            Some(row) => {
+                proofs.push(row);
+                answered_fills.append(&mut p.fills);
+            }
+            None => p.fails = p.fails.saturating_add(1),
+        }
+    }
+    w.proving.retain(|_, p| !p.fills.is_empty());
+    let mut all_fills = fills.as_array().cloned().unwrap_or_default();
+    for f in answered_fills {
+        if !all_fills.iter().any(|k| k["tid"] == f["tid"]) {
+            all_fills.push(f);
+        }
+    }
+    let fills = Value::Array(all_fills);
+    let mut claim_orders = orders.clone();
+    claim_orders.extend(proofs);
     // Orders Orbit's sends placed stay Orbit's, their later fills too (review M4), but only while
     // each is still exactly what its send placed and its fills stay within it (review N1).
-    apply_claims(&mut w, &mut ours, &orders, &fills, window_ms, now_ms);
-    let found: Vec<Foreign> = classify(&orders, &fills, &ours, w.since_ms, window_ms)
-        .into_iter()
-        .filter(|f| !w.answered.iter().any(|a| a.same(f)))
+    apply_claims(&mut w, &mut ours, &claim_orders, &fills, window_ms, now_ms);
+    let waiting: BTreeSet<u64> = w
+        .proving
+        .keys()
+        .copied()
+        .chain(w.claimed.iter().filter(|(_, c)| c.stale).map(|(o, _)| *o))
         .collect();
+    let found = rows_to_judge(
+        classify(&orders, &fills, &ours, w.since_ms, window_ms),
+        &waiting,
+        dropped,
+        &w.answered,
+    );
     let latest_fill = fills
         .as_array()
         .into_iter()
@@ -1357,6 +1669,16 @@ where
     // answered row with a time.
     let open_oids: BTreeSet<u64> = orders.iter().filter_map(|o| o["oid"].as_u64()).collect();
     keep_answered(&mut now, &open_oids);
+    now.proving = w.proving.clone();
+    // Claims this check confirmed, dropped or marked stale (R1).
+    now.claimed.retain(|oid, _| w.claimed.contains_key(oid));
+    for (oid, c) in &w.claimed {
+        if let Some(n) = now.claimed.get_mut(oid) {
+            n.provisional = c.provisional;
+            n.stale = c.stale;
+            n.counted = c.counted.clone();
+        }
+    }
     // A check that ran: the waits and the failing reads start over.
     now.placing_waits = 0;
     now.cant_check_since_ms = 0;
@@ -1369,6 +1691,11 @@ where
         self_trading(state, safe),
         &crate::hl_agent::LocalStop::for_safe(state, safe),
     );
+    // Security C2: rows Orbit can't judge yet make the check "can't check", naming them.
+    if !not_judged(&now).is_empty() && (now.last_result == "clean" || now.last_result == "waiting")
+    {
+        now.last_result = "cant_check".into();
+    }
     save_watch(state, safe, &now).map_err(|_| "record_unwritable")?;
     drop(_l);
     record_protective_outcomes(
@@ -1435,6 +1762,91 @@ pub async fn record_protective_outcomes<S, SF>(
     }
 }
 
+/// R1: each provisional claim against its send as the ledger says now. A send settled success is
+/// confirmed when its order was placed in the window after its block (else the claim is
+/// dropped); a send no longer listed (reverted, lost or failed) drops its claim; one still
+/// unknown past [`PROVISIONAL_HORIZON_MS`] is marked stale. Returns the rows dropped claims had
+/// counted as Orbit's: they are judged now.
+#[cfg(feature = "write")]
+pub fn confirm_provisional(
+    w: &mut Watch,
+    sends: &[ModuleSend],
+    window_ms: u64,
+    now_ms: u64,
+) -> Vec<Foreign> {
+    let mut dropped = Vec::new();
+    let blocks = &w.send_block_ms;
+    w.claimed.retain(|_, c| {
+        if !c.provisional {
+            return true;
+        }
+        match sends.iter().find(|s| s.key == c.send) {
+            None => {
+                dropped.append(&mut c.counted);
+                false
+            }
+            // Mined (settled success, with or without its block written yet, F1): confirmed
+            // against the block's time once it is read.
+            Some(s) if s.block.is_some() => match blocks.get(&c.send) {
+                Some(b) if c.placed_ms >= *b && c.placed_ms <= b.saturating_add(window_ms) => {
+                    c.provisional = false;
+                    c.stale = false;
+                    c.counted.clear();
+                    true
+                }
+                Some(_) => {
+                    dropped.append(&mut c.counted);
+                    false
+                }
+                // Its block time isn't read yet: unchanged until it is.
+                None => true,
+            },
+            Some(s) => {
+                c.stale = now_ms
+                    > s.sent_from_ms
+                        .unwrap_or(0)
+                        .saturating_add(PROVISIONAL_HORIZON_MS);
+                true
+            }
+        }
+    });
+    dropped
+}
+
+/// What a check judges: the rows not Orbit's, except those of an order waiting for its proof
+/// (Security C1: only that order's rows are set aside; every other row is judged as always),
+/// plus the rows of dropped provisional claims, less what the owner answered.
+pub fn rows_to_judge(
+    classified: Vec<Foreign>,
+    waiting: &BTreeSet<u64>,
+    dropped: Vec<Foreign>,
+    answered: &[Foreign],
+) -> Vec<Foreign> {
+    classified
+        .into_iter()
+        .filter(|f| !f.oid.is_some_and(|o| waiting.contains(&o)))
+        .chain(dropped)
+        .filter(|f| !answered.iter().any(|a| a.same(f)))
+        .collect()
+}
+
+/// Rows Orbit can't judge yet, for the status: late fills whose order's record couldn't be read
+/// [`PROVE_FAILS_SHOWN`] times in a row, and the fills of a provisional claim gone stale. Neither
+/// Orbit's nor someone else's until settled.
+pub fn not_judged(w: &Watch) -> Vec<Foreign> {
+    let mut out: Vec<Foreign> = Vec::new();
+    for p in w.proving.values().filter(|p| p.fails >= PROVE_FAILS_SHOWN) {
+        out.extend(p.fills.iter().map(foreign_fill));
+    }
+    for c in w.claimed.values().filter(|c| c.stale) {
+        out.extend(c.counted.iter().cloned());
+    }
+    out
+}
+
+/// For agents: rows Orbit can't judge yet (`not_judged`).
+pub const NOT_JUDGED_NOTE: &str = "Orbit can't tell yet whether these fills belong to its own orders: Hyperliquid's record of the order couldn't be read, or Orbit's send isn't settled. They count neither as Orbit's nor as someone else's, and Orbit checks again by itself.";
+
 /// The claims Orbit's recorded sends can make, each from its block's time and its market's name
 /// (read once each and kept). A send whose block or market can't be read claims nothing and is
 /// returned by key, so its orders read as not Orbit's while every other send is checked as normal.
@@ -1455,7 +1867,44 @@ where
     let mut out = Vec::new();
     let mut unresolved = Vec::new();
     for send in sends {
-        if w.claimed.values().any(|c| c.send == send.key) {
+        // A send that settled success after a provisional claim: only its block time is read,
+        // for the claim's confirmation (`confirm_provisional`).
+        let confirming = send.block.is_some()
+            && w.claimed
+                .values()
+                .any(|c| c.send == send.key && c.provisional);
+        if !confirming && w.claimed.values().any(|c| c.send == send.key) {
+            continue;
+        }
+        if send.provisional && !confirming {
+            // R1: no order placed before it was signed is the send's.
+            let Some(from_ms) = send.sent_from_ms else {
+                unresolved.push(send.key.clone());
+                continue;
+            };
+            let coin = match w.coins.get(&send.asset) {
+                Some(c) => c.clone(),
+                None => match coin_of(send.asset).await {
+                    Ok(c) => {
+                        w.coins.insert(send.asset, c.clone());
+                        c
+                    }
+                    Err(_) => {
+                        unresolved.push(send.key.clone());
+                        continue;
+                    }
+                },
+            };
+            out.push(SendClaim {
+                key: send.key.clone(),
+                coin,
+                is_buy: send.is_buy,
+                cloid: send.cloid,
+                sz_wire: send.sz_wire,
+                limit_px_wire: send.limit_px_wire,
+                from_ms,
+                provisional: true,
+            });
             continue;
         }
         // No order before the send's own block is the send's. A send whose block isn't recorded
@@ -1476,6 +1925,9 @@ where
                 }
             },
         };
+        if confirming {
+            continue;
+        }
         let coin = match w.coins.get(&send.asset) {
             Some(c) => c.clone(),
             None => match coin_of(send.asset).await {
@@ -1497,6 +1949,7 @@ where
             sz_wire: send.sz_wire,
             limit_px_wire: send.limit_px_wire,
             from_ms,
+            provisional: false,
         });
     }
     (out, unresolved)
@@ -1588,6 +2041,7 @@ mod tests {
             sz_wire: U256::from(50_000_000u64),
             limit_px_wire: U256::from(3_000_000_000u64),
             from_ms: 5_000,
+            provisional: false,
         }
     }
 
@@ -1601,6 +2055,7 @@ mod tests {
             sz_wire: U256::from(10_000_000u64),
             limit_px_wire: U256::from(300_000_000_000u64),
             from_ms: 5_000,
+            provisional: false,
         }
     }
 
@@ -1956,7 +2411,8 @@ mod tests {
                 sz_wire: U256::from(10_000_000u64),
                 limit_px_wire: U256::from(300_000_000_000u64),
                 block: None,
-                at_ms: 100_000
+                at_ms: 100_000,
+                ..ModuleSend::default()
             }]
         );
     }
@@ -2401,6 +2857,7 @@ mod tests {
             limit_px_wire: U256::from(1u8),
             block: Some(block),
             at_ms: 0,
+            ..ModuleSend::default()
         };
         let sends = vec![
             send("ok", 0, 10),
@@ -2490,5 +2947,302 @@ mod tests {
         assert!(!waits_for_a_send(state, safe, now, false).unwrap());
         // A send right now still holds it, as before.
         assert!(waits_for_a_send(state, safe, now, true).unwrap());
+    }
+
+    // ───────────── Orbit always recognises its own orders (second candidate) ─────────────
+
+    fn late_fill(oid: u64, tid: u64, time: u64) -> Value {
+        json!({"coin": "BTC", "side": "B", "px": "2999.0", "sz": "0.1", "oid": oid, "tid": tid,
+               "cloid": CLOID_PERP, "time": time})
+    }
+
+    fn record(oid: u64, placed: u64, sz: &str, px: &str) -> Value {
+        json!({"status": "order", "order": {"order": {"coin": "BTC", "side": "B", "oid": oid,
+               "cloid": CLOID_PERP, "origSz": sz, "limitPx": px, "timestamp": placed},
+               "status": "filled"}})
+    }
+
+    /// The claim and judging of one check, as `check` wires them, with the order's record (if it
+    /// was read) given as a proof row.
+    fn judged_with(sends: Vec<SendClaim>, fills: &Value, proof: Option<Value>) -> Vec<Foreign> {
+        let mut w = Watch::default();
+        let mut ours = Ours {
+            sends,
+            ..Ours::default()
+        };
+        let orders: Vec<Value> = proof.into_iter().collect();
+        apply_claims(&mut w, &mut ours, &orders, fills, 60_000, 700_000);
+        classify(&[], fills, &ours, 0, 60_000)
+    }
+
+    /// Pin 1: a resting limit no check saw open (Orbit wasn't running), filled 10 minutes after its
+    /// block, then Orbit starts: the fill is late, the order's record proves the send placed it in
+    /// the window with exactly what it sent, and nothing is foreign.
+    #[test]
+    fn a_resting_order_never_seen_open_and_filled_late_is_orbits_own() {
+        let fills = json!([late_fill(77, 7001, 605_000)]);
+        assert_eq!(
+            late_fills(&fills, &[perp_send()], &BTreeMap::new(), 60_000),
+            [(77, "perp-send".to_string())].into()
+        );
+        // Without the record (today), the late fill is foreign.
+        assert_eq!(judged_with(vec![perp_send()], &fills, None).len(), 1);
+        let proof = proof_row(&record(77, 6_000, "0.1", "3000.0"), 77).unwrap();
+        let found = judged_with(vec![perp_send()], &fills, Some(proof));
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    /// Pin 2: the record proves nothing else: placed after the window, another size or another
+    /// limit price, the fill stays foreign (a client id alone is never proof).
+    #[test]
+    fn a_record_that_differs_from_the_send_proves_nothing() {
+        let fills = json!([late_fill(77, 7001, 605_000)]);
+        for answer in [
+            record(77, 125_000, "0.1", "3000.0"),
+            record(77, 6_000, "0.2", "3000.0"),
+            record(77, 6_000, "0.1", "3100.0"),
+        ] {
+            let proof = proof_row(&answer, 77).unwrap();
+            assert_eq!(
+                judged_with(vec![perp_send()], &fills, Some(proof)).len(),
+                1,
+                "{answer}"
+            );
+        }
+    }
+
+    /// Pins 3 and 4: a failed read or `unknownOid` proves nothing either way; only that order's
+    /// fills are set aside (not Orbit's, not judged), and after repeated failures the status
+    /// names them. Security C1: a foreign fill of another order in the same check is still judged.
+    #[test]
+    fn an_unread_record_sets_aside_only_its_own_order_and_is_named() {
+        assert_eq!(proof_row(&json!({"status": "unknownOid"}), 77), None);
+        assert_eq!(proof_row(&json!({"error": "rate limited"}), 77), None);
+        assert_eq!(proof_row(&record(78, 6_000, "0.1", "3000.0"), 77), None);
+        let mine = late_fill(77, 7001, 605_000);
+        let theirs = json!({"coin": "ETH", "side": "A", "px": "3.0", "sz": "1", "oid": 99,
+                            "tid": 9901, "cloid": null, "time": 606_000});
+        let fills = json!([mine.clone(), theirs]);
+        let classified = judged_with(vec![perp_send()], &fills, None);
+        assert_eq!(classified.len(), 2);
+        let found = rows_to_judge(classified, &[77].into(), vec![], &[]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].oid, Some(99), "the other order is judged");
+        let mut w = Watch::default();
+        w.proving.insert(
+            77,
+            Proving {
+                send: "perp-send".into(),
+                fills: vec![mine],
+                fails: PROVE_FAILS_SHOWN - 1,
+            },
+        );
+        assert!(not_judged(&w).is_empty(), "not named before the bound");
+        w.proving.get_mut(&77).unwrap().fails = PROVE_FAILS_SHOWN;
+        let named = not_judged(&w);
+        assert_eq!(named.len(), 1);
+        assert_eq!(
+            (
+                named[0].coin.as_str(),
+                named[0].side.as_deref(),
+                named[0].size.as_deref(),
+                named[0].time_ms
+            ),
+            ("BTC", Some("B"), Some("0.1"), 605_000),
+            "Security C2: market, side, size and time"
+        );
+    }
+
+    /// Pin 5: the first resting order on a HIP-3 dex the account never traded is read open (its
+    /// send's dex is read).
+    #[test]
+    fn a_sends_own_hip3_dex_is_read() {
+        let mut gold = perp_send();
+        gold.coin = "xyz:GOLD".into();
+        assert_eq!(send_dexes(&[gold, perp_send()]), ["xyz".to_string()].into());
+    }
+
+    /// An order seen open in its window with a fill that came later, in the same check: the fill is
+    /// the order's (today the late fill spoiled the open row and both read foreign).
+    #[test]
+    fn a_fill_after_the_window_of_an_order_seen_open_is_its_own() {
+        let open = json!({"coin": "BTC", "side": "B", "oid": 77, "cloid": CLOID_PERP,
+                          "origSz": "0.1", "limitPx": "3000.0", "timestamp": 6_000});
+        let fills = json!([late_fill(77, 7001, 605_000)]);
+        let found = judged_with(vec![perp_send()], &fills, Some(open));
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    fn provisional_send() -> SendClaim {
+        SendClaim {
+            from_ms: 5_000,
+            provisional: true,
+            ..perp_send()
+        }
+    }
+
+    /// Pin 6 (R1): a send whose outcome isn't known yet claims its order provisionally (here placed
+    /// 2 s after it was signed, filled at once); settled success with the order placed in the
+    /// window after its block, the claim is confirmed; settled reverted or lost (gone from the
+    /// ledger's sends), the claim is dropped and the fill it counted is judged; still unknown past
+    /// the horizon, it is shown as not judged.
+    #[test]
+    fn a_send_whose_outcome_is_not_known_yet_claims_provisionally() {
+        let fill = json!({"coin": "BTC", "side": "B", "px": "2999.0", "sz": "0.1", "oid": 77,
+                          "tid": 7001, "cloid": CLOID_PERP, "time": 7_000});
+        let fills = json!([fill]);
+        let claim = |w: &mut Watch| {
+            let mut ours = Ours {
+                sends: vec![provisional_send()],
+                ..Ours::default()
+            };
+            apply_claims(w, &mut ours, &[], &fills, 60_000, 8_000);
+            classify(&[], &fills, &ours, 0, 60_000)
+        };
+        let unresolved = ModuleSend {
+            key: "perp-send".into(),
+            provisional: true,
+            sent_from_ms: Some(5_000),
+            ..ModuleSend::default()
+        };
+        // Claimed while unknown, and the fill counted.
+        let mut w = Watch::default();
+        assert!(claim(&mut w).is_empty());
+        assert!(w.claimed[&77].provisional);
+        assert_eq!(w.claimed[&77].counted.len(), 1);
+        // Success, placed 1 s after its block: confirmed.
+        let mut ok = w.clone();
+        ok.send_block_ms.insert("perp-send".into(), 6_000);
+        let settled = ModuleSend {
+            provisional: false,
+            sent_from_ms: None,
+            block: Some(42),
+            ..unresolved.clone()
+        };
+        assert!(
+            confirm_provisional(&mut ok, std::slice::from_ref(&settled), 60_000, 9_000).is_empty()
+        );
+        assert!(!ok.claimed[&77].provisional);
+        // Success, but the order was placed before the block: dropped, the fill judged.
+        let mut early = w.clone();
+        early.send_block_ms.insert("perp-send".into(), 7_500);
+        assert_eq!(
+            confirm_provisional(&mut early, &[settled], 60_000, 9_000).len(),
+            1
+        );
+        assert!(early.claimed.is_empty());
+        // Reverted or lost: no longer among the sends: dropped, the fill judged.
+        let mut gone = w.clone();
+        assert_eq!(confirm_provisional(&mut gone, &[], 60_000, 9_000).len(), 1);
+        assert!(gone.claimed.is_empty());
+        // Unknown past the horizon: kept, stale, named.
+        let mut stale = w.clone();
+        let late = 5_000 + PROVISIONAL_HORIZON_MS + 1;
+        assert!(
+            confirm_provisional(&mut stale, std::slice::from_ref(&unresolved), 60_000, late)
+                .is_empty()
+        );
+        assert!(stale.claimed[&77].stale);
+        assert_eq!(not_judged(&stale).len(), 1);
+        assert!(
+            rows_to_judge(
+                vec![foreign_fill(&json!({"oid": 77, "tid": 7002}))],
+                &[77].into(),
+                vec![],
+                &[]
+            )
+            .is_empty()
+        );
+        // An order placed before the send was signed is never its own.
+        let mut before = Watch::default();
+        let early_fills = json!([{"coin": "BTC", "side": "B", "px": "2999.0", "sz": "0.1",
+                                  "oid": 78, "tid": 7801, "cloid": CLOID_PERP, "time": 4_000}]);
+        let mut ours = Ours {
+            sends: vec![provisional_send()],
+            ..Ours::default()
+        };
+        apply_claims(&mut before, &mut ours, &[], &early_fills, 60_000, 8_000);
+        assert!(before.claimed.is_empty());
+    }
+
+    /// Security F1: a provisional claim whose send settled success before its block was written
+    /// (only `core_order_sent` in the row, the block number set by reconcile) is neither dropped
+    /// nor alerted: it is confirmed once the block's time is read.
+    #[test]
+    fn a_send_settled_before_its_block_is_written_keeps_its_claim() {
+        let mut w = Watch::default();
+        w.claimed.insert(
+            77,
+            Claimed {
+                send: "perp-send".into(),
+                provisional: true,
+                placed_ms: 7_000,
+                counted: vec![foreign_fill(
+                    &json!({"oid": 77, "tid": 7001, "time": 7_000}),
+                )],
+                ..Claimed::default()
+            },
+        );
+        let row = crate::indexer::store::ExecutionRow {
+            idempotency_key: "perp-send".into(),
+            machine: "m".into(),
+            initiator: "agent".into(),
+            sim_receipt_id: "sim".into(),
+            tx_hash: Some("0x01".into()),
+            status: "success".into(),
+            gas_used: None,
+            block: Some(42),
+            decoded_events_json: "[]".into(),
+            result_json: json!({"core_order_sent": {"sent_from_ms": 5_000, "order": {
+                "cloid": CLOID_PERP, "asset": 0, "is_buy": true, "sz_wire": "10000000",
+                "limit_px_wire": "300000000000"}}})
+            .to_string(),
+            ts_unix: 9,
+            policy_json: None,
+        };
+        let sends = module_sends(&[row]);
+        assert_eq!(
+            sends.len(),
+            1,
+            "a success row with only what it sent is still a send"
+        );
+        assert!(sends[0].provisional && sends[0].block == Some(42));
+        // Block time not read yet: held, nothing judged.
+        assert!(confirm_provisional(&mut w, &sends, 60_000, 9_000).is_empty());
+        assert!(w.claimed[&77].provisional);
+        // Read: placed 1 s after it, confirmed.
+        w.send_block_ms.insert("perp-send".into(), 6_000);
+        assert!(confirm_provisional(&mut w, &sends, 60_000, 9_000).is_empty());
+        assert!(!w.claimed[&77].provisional);
+    }
+
+    /// R1: the ledger's unresolved row with what it sent is a provisional send; a reverted one is
+    /// none.
+    #[test]
+    fn an_unresolved_row_is_a_provisional_send() {
+        let sent = json!({"core_order_sent": {"sent_from_ms": 5_000, "order": {
+            "cloid": CLOID_PERP, "asset": 0, "is_buy": true, "sz_wire": "10000000",
+            "limit_px_wire": "300000000000"}}});
+        let row = |status: &str| crate::indexer::store::ExecutionRow {
+            idempotency_key: format!("k-{status}"),
+            machine: "m".into(),
+            initiator: "agent".into(),
+            sim_receipt_id: "sim".into(),
+            tx_hash: Some("0x01".into()),
+            status: status.into(),
+            gas_used: None,
+            block: None,
+            decoded_events_json: "[]".into(),
+            result_json: sent.to_string(),
+            ts_unix: 9,
+            policy_json: None,
+        };
+        let sends = module_sends(&[row("pending"), row("dropped"), row("reverted"), row("lost")]);
+        assert_eq!(sends.len(), 2);
+        assert!(
+            sends
+                .iter()
+                .all(|s| s.provisional && s.sent_from_ms == Some(5_000))
+        );
     }
 }

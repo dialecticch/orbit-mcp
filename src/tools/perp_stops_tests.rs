@@ -78,6 +78,7 @@ fn intent_for(p: &StopPreview) -> Intent {
         idempotency_key: None,
         send_unknown_at_ms: None,
         refused: None,
+        resize_ended_ms: None,
     }
 }
 
@@ -2156,6 +2157,17 @@ async fn a_send_whose_record_cannot_be_saved_is_not_sent() {
     assert_eq!(saved[0].step_overs, 1);
     let rec = &saved[0].sends.as_ref().unwrap()[0];
     assert_eq!((rec.generation, rec.trigger.as_str()), (1, "38"));
+    // XL-bc-exec-first: the same write marks the send unconfirmed, so a process that dies before
+    // the answer leaves a mark the next process's order watch waits for.
+    assert!(saved[0].unconfirmed_ms.is_some(), "marked before signing");
+    let dir = tempfile::tempdir().unwrap();
+    save_intent(dir.path(), &saved[0]).unwrap();
+    let at = saved[0].unconfirmed_ms.unwrap();
+    assert!(crate::tools::perp_stops::unconfirmed_send_recent(
+        dir.path(),
+        p.safe,
+        at + 1
+    ));
 }
 
 /// Needs you for a stop another order blocks: the order named as the orders alert names it, or
@@ -3532,4 +3544,616 @@ fn a_background_end_tells_the_agent_through_the_not_placed_row() {
             .get("hyperliquid_said")
             .is_none()
     );
+}
+
+mod stop_says_why {
+    //! #389: a stop-loss Orbit couldn't place is refused at prepare, one way on per wallet state.
+    //! #390: one sent and waiting on the owner says so everywhere it shows.
+    use super::*;
+    use crate::packages::ProtectiveOrders;
+    use crate::tools::perp_stops::{
+        StopBlock, block_refusal, key_status_stop_line, sent_blocked_sentence, step_json,
+        stop_block, waiting_for_key, waiting_stops,
+    };
+
+    fn declares(kinds: &[&str], grouping: &str) -> Result<Option<ProtectiveOrders>, &'static str> {
+        Ok(Some(ProtectiveOrders {
+            kinds: kinds.iter().map(|k| (*k).to_owned()).collect(),
+            reduce_only: true,
+            grouping: grouping.into(),
+            market_slippage_bps: None,
+            unlisted_market_slippage_bps: None,
+        }))
+    }
+
+    /// The three wallets Product named, and the others, each give their own block; a wallet where
+    /// everything is in place gives none. The order is the stop pass's: package, market, key.
+    #[test]
+    fn each_wallet_state_gives_its_own_block() {
+        let sl = declares(&["sl"], "na");
+        // (a) Perps 0.2.0: no stop-losses declared.
+        assert_eq!(
+            stop_block(&Ok(None), &[3], 3, false, false),
+            Some(StopBlock::NeedsPackage)
+        );
+        assert_eq!(
+            stop_block(&declares(&["tp"], "na"), &[3], 3, true, true),
+            Some(StopBlock::NeedsPackage)
+        );
+        // (b1) 0.4.0 saved without Orbit's key.
+        assert_eq!(
+            stop_block(&sl, &[3], 3, false, false),
+            Some(StopBlock::KeyNotAllowed)
+        );
+        // (b2) allowed, not on Hyperliquid yet.
+        assert_eq!(
+            stop_block(&sl, &[3], 3, false, true),
+            Some(StopBlock::KeyNotAdded)
+        );
+        assert_eq!(
+            stop_block(&sl, &[4], 3, true, true),
+            Some(StopBlock::MarketNotCovered)
+        );
+        assert_eq!(
+            stop_block(&declares(&["sl"], "both"), &[3], 3, true, true),
+            Some(StopBlock::PackageConflict)
+        );
+        assert_eq!(
+            stop_block(&Err("unreadable"), &[3], 3, true, true),
+            Some(StopBlock::PackagesUnreadable)
+        );
+        // Everything in place: Orbit can place it.
+        assert_eq!(stop_block(&sl, &[3], 3, true, false), None);
+        // The package comes first: a key alone never hides a package that can't.
+        assert_eq!(
+            stop_block(&Ok(None), &[3], 3, true, true),
+            Some(StopBlock::NeedsPackage)
+        );
+    }
+
+    /// Each refusal prepares nothing, offers setting it up first and then the order without a
+    /// stop-loss, names no tool to the person, and gives the agent the tool for the way on.
+    #[test]
+    fn each_refusal_says_both_ways_and_the_agent_gets_the_tool() {
+        for (block, tool) in [
+            (StopBlock::NeedsPackage, "get_perp_permissions"),
+            (StopBlock::KeyNotAllowed, "save_perp_markets"),
+            (StopBlock::KeyNotAdded, "run_activation_steps"),
+            (StopBlock::MarketNotCovered, "save_perp_markets"),
+            (StopBlock::PackageConflict, "list_packages"),
+        ] {
+            let r = block_refusal(block, "BTC");
+            assert!(r.sentence.contains("Nothing was prepared."), "{block:?}");
+            let first = r.sentence.find("Orbit page").unwrap_or(usize::MAX);
+            let without = r.sentence.find("without").unwrap();
+            assert!(first < without, "set-up way first: {block:?}");
+            for word in ["Safe", "_", "prepare_perp_order", "signer"] {
+                assert!(!r.sentence.contains(word), "{block:?}: {word}");
+            }
+            let next = r.next.unwrap();
+            assert!(next.contains("prepare_perp_order again without stop_loss_price"));
+            assert!(next.contains(tool), "{block:?}: {next}");
+            assert!(r.state.starts_with("stop_"), "{}", r.state);
+        }
+        // (b2): the person isn't given a step they can't take before the first deposit.
+        assert!(
+            block_refusal(StopBlock::KeyNotAdded, "BTC")
+                .sentence
+                .contains("after the wallet's first deposit reaches Hyperliquid")
+        );
+        // (a): the package update alone isn't the whole way.
+        assert!(
+            block_refusal(StopBlock::NeedsPackage, "BTC")
+                .sentence
+                .contains("allowing Orbit's own Hyperliquid key")
+        );
+        assert!(
+            block_refusal(StopBlock::MarketNotCovered, "BTC")
+                .sentence
+                .contains("stop-losses on BTC")
+        );
+    }
+
+    /// A stop waiting on the owner says so in the execute answer; one that clears by itself
+    /// doesn't. The sentence carries the two facts of placing it later.
+    #[test]
+    fn a_wait_on_the_owner_says_so_in_the_execute_answer() {
+        for reason in [
+            "needs_package",
+            "signer_not_registered",
+            "market_not_covered",
+            "package_conflict",
+        ] {
+            let v = step_json(Some(&Step::Waiting(reason)), "i1");
+            let s = v["sentence"].as_str().unwrap();
+            assert!(s.starts_with("The order was sent, but Orbit can't place its stop-loss yet."));
+            assert!(s.contains("still open on that side"), "{reason}");
+            assert!(s.contains("goes off at once"), "{reason}");
+            assert!(s.contains("the Orbit page"), "{reason}");
+        }
+        for reason in ["fill_not_seen", "entry_open", "busy", "entry_not_seen_yet"] {
+            let v = step_json(Some(&Step::Waiting(reason)), "i1");
+            assert!(v.get("sentence").is_none(), "{reason}");
+        }
+        assert!(sent_blocked_sentence(StopBlock::NeedsPackage).contains("allow Orbit's own"));
+    }
+
+    /// Needs you keeps a standing item for each wait on the owner, in this page's words; none for
+    /// a wait that clears by itself.
+    #[test]
+    fn needs_you_keeps_an_item_for_each_wait_on_the_owner() {
+        use crate::owner::needs_sources::perp_stop_need_text;
+        for reason in [
+            "needs_package",
+            "signer_not_registered",
+            "market_not_covered",
+            "package_conflict",
+            "packages_unreadable",
+        ] {
+            let t = perp_stop_need_text("waiting", reason).unwrap();
+            assert!(t.contains("this page"), "{reason}: {t}");
+            assert!(!t.contains("Orbit page"), "{reason}: {t}");
+            assert!(!t.contains("Safe"), "{reason}: {t}");
+        }
+        for reason in [
+            "fill_not_seen",
+            "entry_open",
+            "busy",
+            "in_review",
+            "rejected",
+        ] {
+            assert_eq!(perp_stop_need_text("waiting", reason), None, "{reason}");
+        }
+    }
+
+    /// get_portfolio's row for a stop waiting on the owner has the person's sentence and the
+    /// agent's next; a row waiting for its fill has neither.
+    #[test]
+    fn the_portfolio_row_gives_the_way_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let mut p = preview_of(price("38"), NOW);
+        let safe = p.safe;
+        let call = serde_json::json!({"kind": "harvest", "action": "a", "params": {}});
+        p.entry_call_hash = call_hash(&call);
+        save_pending(state, &call, &p).unwrap();
+        let mut intent = confirm(state, safe, &call, "k1", NOW).unwrap().unwrap();
+        let row = &waiting_stops(state, "hl", safe)[0];
+        assert!(row.get("next").is_none() && row.get("sentence").is_none());
+        intent.state = "waiting".into();
+        intent.reason = Some("signer_not_registered".into());
+        crate::tools::perp_stops::save_intent(state, &intent).unwrap();
+        let row = &waiting_stops(state, "hl", safe)[0];
+        assert!(
+            row["next"]
+                .as_str()
+                .unwrap()
+                .contains("run_activation_steps")
+        );
+        assert!(
+            row["next"]
+                .as_str()
+                .unwrap()
+                .contains("when that is done, it triggers at once")
+        );
+        assert!(
+            !StopBlock::PackagesUnreadable
+                .sent_next()
+                .contains("try again in a minute")
+        );
+        assert!(
+            row["sentence"]
+                .as_str()
+                .unwrap()
+                .contains("Orbit's own Hyperliquid key")
+        );
+        assert_eq!(waiting_for_key(state, safe), 1);
+    }
+
+    /// The signer status says what it means for stop-losses, with the right plural.
+    #[test]
+    fn the_key_status_says_what_it_means_for_stop_losses() {
+        assert_eq!(
+            key_status_stop_line(false, 0),
+            "Until Orbit's own key is on Hyperliquid, Orbit can't place stop-losses for this wallet."
+        );
+        assert!(key_status_stop_line(true, 0).contains("on Hyperliquid again"));
+        assert!(
+            key_status_stop_line(false, 1)
+                .ends_with(" 1 stop-loss given with an order is waiting for it.")
+        );
+        assert!(
+            key_status_stop_line(false, 3)
+                .ends_with(" 3 stop-losses given with orders are waiting for it.")
+        );
+    }
+
+    /// Guard: prepare_perp_order checks the stop can be placed before it records or promises it.
+    #[test]
+    fn prepare_checks_the_stop_before_it_records_or_promises_it() {
+        let src = include_str!("perp_order.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        let start = code
+            .find("pub(crate) async fn prepare_perp_order(")
+            .unwrap();
+        let body = &code[start..];
+        let check = body
+            .find(".stop_placeable(")
+            .expect("prepare checks the stop");
+        let record = body.find("perp_stops::save_pending(").unwrap();
+        let promise = body.find("perp_stops::preview_words(").unwrap();
+        assert!(check < record && check < promise);
+    }
+
+    /// cancel_protection ends a waiting stop-loss: it closes as not placed, its waiting row and
+    /// its standing Needs-you item go, the Activity row says the agent ended it, and nothing
+    /// places it later when Orbit's key arrives.
+    #[test]
+    fn a_waiting_stop_ended_on_request_goes_everywhere_and_is_never_placed() {
+        use crate::tools::perp_stops::{
+            ENDED_ON_REQUEST, end_waiting_on_request, intents, not_placed, not_placed_sentence,
+            waiting_cancel_hash, waiting_cancel_words, waiting_on_market,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let mut p = preview_of(price("38"), NOW);
+        let safe = p.safe;
+        let coin = p.coin.clone();
+        let call = serde_json::json!({"kind": "harvest", "action": "a", "params": {}});
+        p.entry_call_hash = call_hash(&call);
+        save_pending(state, &call, &p).unwrap();
+        let mut intent = confirm(state, safe, &call, "k1", NOW).unwrap().unwrap();
+        intent.state = "waiting".into();
+        intent.reason = Some("signer_not_registered".into());
+        crate::tools::perp_stops::save_intent(state, &intent).unwrap();
+        assert!(
+            crate::owner::needs_sources::perp_stop_need_text("waiting", "signer_not_registered")
+                .is_some()
+        );
+        let waiting = waiting_on_market(state, safe, &coin);
+        assert_eq!(waiting.len(), 1);
+        assert!(waiting_on_market(state, safe, "OTHER").is_empty());
+        assert!(waiting_cancel_words(&waiting, &coin).contains("Orbit won't place it"));
+        let bound = waiting_cancel_hash(safe, &coin, &waiting);
+        assert_ne!(bound, waiting_cancel_hash(safe, &coin, &[]));
+        // Ended.
+        let ended = end_waiting_on_request(state, safe, &waiting, NOW + 1).unwrap();
+        assert_eq!(ended.len(), 1);
+        assert!(waiting_stops(state, "hl", safe).is_empty());
+        assert!(
+            intents(state, safe).is_empty(),
+            "no intent: no pass, no Needs-you item"
+        );
+        let rec = not_placed(state, safe);
+        assert_eq!(rec[0].reason, ENDED_ON_REQUEST);
+        assert!(not_placed_sentence(&coin, ENDED_ON_REQUEST).contains("at your agent's request"));
+        // Not a week-long "wasn't placed" item: the person ended it.
+        assert!(!crate::owner::needs_sources::not_placed_shown(
+            ENDED_ON_REQUEST,
+            NOW,
+            0
+        ));
+        assert!(crate::owner::needs_sources::not_placed_shown(
+            "rejected", NOW, 0
+        ));
+        // The key arrives: nothing is left to place, and ending again ends nothing.
+        assert!(waiting_on_market(state, safe, &coin).is_empty());
+        assert!(
+            end_waiting_on_request(state, safe, &waiting, NOW + 2)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// A stop a running pass holds is not ended: the cancel says busy and nothing changes.
+    #[test]
+    fn a_stop_a_pass_holds_is_not_ended() {
+        use crate::tools::perp_stops::{
+            IntentLock, end_waiting_on_request, intents, lock_intent, waiting_on_market,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let mut p = preview_of(price("38"), NOW);
+        let safe = p.safe;
+        let call = serde_json::json!({"kind": "harvest", "action": "a", "params": {}});
+        p.entry_call_hash = call_hash(&call);
+        save_pending(state, &call, &p).unwrap();
+        let intent = confirm(state, safe, &call, "k1", NOW).unwrap().unwrap();
+        let waiting = waiting_on_market(state, safe, &p.coin);
+        let held = lock_intent(state, safe, &intent.intent_id);
+        assert!(matches!(held, IntentLock::Held(_)));
+        assert!(matches!(
+            end_waiting_on_request(state, safe, &waiting, NOW),
+            Err("busy")
+        ));
+        assert_eq!(intents(state, safe).len(), 1);
+    }
+
+    /// Guard: ending a waiting stop goes by the placed cancel's rules: its preview and confirm,
+    /// the stop switch and the pause on both, and the confirm ends only what the preview named.
+    #[test]
+    fn ending_a_waiting_stop_keeps_the_cancel_rules() {
+        // The whole file: an early `#[cfg(test)]` helper sits above the tool, so no split there.
+        let code = include_str!("protective_orders.rs");
+        let start = code.find("pub(crate) async fn cancel_protection(").unwrap();
+        let body = &code[start
+            ..code[start..]
+                .find("\n/// Reads the placement record")
+                .unwrap()
+                + start];
+        assert_eq!(body.matches("(auth.gates)()").count(), 1, "one gate");
+        assert_eq!(
+            body.matches("if let Err(r) = gate()").count(),
+            2,
+            "preview and confirm"
+        );
+        assert!(body.contains("EndCondition::KeyStopped") && body.contains("EndCondition::Paused"));
+        // The missing key gives way only through `refusal_gives_way`, which asks the same rule.
+        let stops = include_str!("perp_stops.rs");
+        let gives_way = &stops[stops.find("pub(crate) fn refusal_gives_way(").unwrap()..];
+        assert!(
+            gives_way[..gives_way.find("\n}\n").unwrap()]
+                .contains("waiting_end_rule(EndCondition::KeyNotRegistered")
+        );
+        let flat: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains(
+                "let ending = if waiting_id.is_some() { waiting.clone() } else { vec![] };"
+            )
+        );
+        assert!(body.contains("return output(refusal_json(&changed()));"));
+        assert!(body.contains(".claim(expected_id"));
+        assert_eq!(body.matches("refusal_gives_way(").count(), 2);
+        // The switches are checked whether or not Orbit's key is there: the gate comes before the
+        // placed ones are read in the preview, and before anything ends in the confirm.
+        let preview_gate = body.find("if let Err(r) = gate()").unwrap();
+        assert!(preview_gate < body.find("let placed = match &local").unwrap());
+        let confirm_gate = body.rfind("if let Err(r) = gate()").unwrap();
+        assert!(confirm_gate < body.find("end_waiting_on_request(").unwrap());
+    }
+
+    /// Each condition is decided in one place: a missing key gives way; the owner's stop and the
+    /// pause refuse, and say the stop waits and what happens to it, before anyone resumes.
+    #[test]
+    fn the_owners_switches_still_refuse_ending_a_waiting_stop() {
+        use crate::tools::perp_stops::{EndCondition, waiting_end_rule};
+        assert!(waiting_end_rule(EndCondition::KeyNotRegistered, "BTC").is_ok());
+        let stopped = waiting_end_rule(EndCondition::KeyStopped, "BTC").unwrap_err();
+        assert_eq!(stopped.state, "stopped");
+        assert!(stopped.sentence.contains("is waiting to be placed"));
+        assert!(stopped.sentence.contains("resuming the key places it"));
+        assert!(stopped.sentence.contains("Nothing was changed."));
+        assert!(stopped.next.unwrap().contains("before anyone resumes"));
+        let paused = waiting_end_rule(EndCondition::Paused, "BTC").unwrap_err();
+        assert_eq!(paused.state, "paused");
+        assert!(
+            paused
+                .sentence
+                .contains("The pause doesn't stop Orbit placing it")
+        );
+        assert!(paused.sentence.contains("Nothing was changed."));
+        for r in [&stopped.sentence, &paused.sentence] {
+            assert!(!r.contains("placed nothing"), "{r}");
+            assert!(!r.contains("Safe"), "{r}");
+        }
+    }
+
+    /// Only a key Orbit can't sign with gives way, and only with waiting stops; a wrong chain, an
+    /// unreadable key list and every other refusal refuse. With the key missing, the owner's
+    /// switches still refuse (their rule is separate).
+    #[test]
+    fn only_a_key_orbit_cant_sign_with_gives_way() {
+        use crate::tools::perp_stops::{EndCondition, refusal_gives_way, waiting_end_rule};
+        assert!(refusal_gives_way("signer_not_registered", true));
+        assert!(!refusal_gives_way("signer_not_registered", false));
+        for state in [
+            "wrong_chain",
+            "busy",
+            "stopped",
+            "paused",
+            "changed",
+            "spent",
+        ] {
+            assert!(!refusal_gives_way(state, true), "{state}");
+        }
+        assert!(waiting_end_rule(EndCondition::KeyStopped, "BTC").is_err());
+        assert!(waiting_end_rule(EndCondition::Paused, "BTC").is_err());
+    }
+
+    /// A pass that places the stop between the preview and the confirm wins: the confirm skips it
+    /// and the intent stays as the pass left it. A set that changed binds to a different id.
+    #[test]
+    fn a_stop_placed_after_the_preview_is_skipped_and_a_new_set_changes_the_id() {
+        use crate::tools::perp_stops::{
+            end_waiting_on_request, intent_now, save_intent, waiting_cancel_hash, waiting_on_market,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let mut p = preview_of(price("38"), NOW);
+        let safe = p.safe;
+        let call = serde_json::json!({"kind": "harvest", "action": "a", "params": {}});
+        p.entry_call_hash = call_hash(&call);
+        save_pending(state, &call, &p).unwrap();
+        let mut intent = confirm(state, safe, &call, "k1", NOW).unwrap().unwrap();
+        let previewed = waiting_on_market(state, safe, &p.coin);
+        let one = waiting_cancel_hash(safe, &p.coin, &previewed);
+        // A second waiting stop on the market: a different set, a different id.
+        let call2 = serde_json::json!({"kind": "harvest", "action": "b", "params": {}});
+        let mut p2 = preview_of(price("37"), NOW + 1);
+        p2.entry_call_hash = call_hash(&call2);
+        p2.entry_cloid = format!("{:#034x}", 7u128);
+        save_pending(state, &call2, &p2).unwrap();
+        confirm(state, safe, &call2, "k2", NOW + 1)
+            .unwrap()
+            .unwrap();
+        let two = waiting_cancel_hash(safe, &p.coin, &waiting_on_market(state, safe, &p.coin));
+        assert_ne!(one, two);
+        // The pass places the first one before the confirm.
+        intent.state = "guarding".into();
+        intent.stop_oid = Some(42);
+        save_intent(state, &intent).unwrap();
+        let ended = end_waiting_on_request(state, safe, &previewed, NOW + 2).unwrap();
+        assert!(ended.is_empty());
+        let kept = intent_now(state, safe, &intent.intent_id).unwrap();
+        assert_eq!(kept.state, "guarding");
+        assert_eq!(kept.stop_oid, Some(42));
+    }
+}
+
+// ───────────── An earlier stop on the same market (#376, second candidate) ─────────────
+mod earlier_stop_on_the_market {
+    use super::*;
+    use crate::tools::perp_stops::{
+        EARLIER_STOP_GROWS, EARLIER_STOP_MAYBE, REFUSED_MAX_MS, Refusals, Step, YOURS_STAY,
+        earlier_stop_on, note_refusal, others_cover, preview_words, resize_refused,
+        resize_refused_next, resize_refused_sentence,
+    };
+
+    #[test]
+    fn the_preview_says_what_happens_to_orbits_earlier_stop() {
+        let words = |earlier| preview_words(&price("38"), true, true, "HYPE", false, earlier);
+        let kept = words(Some(true));
+        assert!(kept.contains(EARLIER_STOP_GROWS), "{kept}");
+        assert!(!kept.contains("never changes or removes"), "{kept}");
+        let none = words(Some(false));
+        assert!(none.ends_with(YOURS_STAY), "{none}");
+        assert!(!none.contains("earlier"), "{none}");
+        let unknown = words(None);
+        assert!(
+            unknown.contains(YOURS_STAY) && unknown.contains(EARLIER_STOP_MAYBE),
+            "{unknown}"
+        );
+        // A new position has no earlier stop to speak of.
+        let fresh = preview_words(&price("38"), true, false, "HYPE", false, Some(true));
+        assert!(fresh.ends_with(YOURS_STAY), "{fresh}");
+    }
+
+    #[test]
+    fn prepare_finds_a_guarding_stop_on_the_same_market_and_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        assert_eq!(earlier_stop_on(state, safe(), "HYPE", true), Some(false));
+        let call = json!({"kind": "manage_position", "mgmt_action": "x"});
+        let mut p = preview_of(price("38"), NOW - 1_000);
+        p.entry_call_hash = crate::tools::perp_stops::call_hash(&call);
+        save_pending(state, &call, &p).unwrap();
+        let mut intent = confirm(state, safe(), &call, "k1", NOW).unwrap().unwrap();
+        // Waiting for its fill: no stop on the book yet.
+        assert_eq!(earlier_stop_on(state, safe(), "HYPE", true), Some(false));
+        intent.state = "guarding".into();
+        save_intent(state, &intent).unwrap();
+        assert_eq!(earlier_stop_on(state, safe(), "HYPE", true), Some(true));
+        assert_eq!(
+            earlier_stop_on(state, safe(), "HYPE", false),
+            Some(false),
+            "the other side"
+        );
+        assert_eq!(
+            earlier_stop_on(state, safe(), "BTC", true),
+            Some(false),
+            "another market"
+        );
+    }
+
+    #[test]
+    fn a_guarding_stops_refused_resize_is_bounded_like_a_first_stop() {
+        let mut i = intent_for(&preview_of(price("38"), NOW));
+        i.state = "guarding".into();
+        let first = NOW;
+        let step = note_refusal(
+            &mut i,
+            Some(Some("no".into())),
+            Step::Waiting("rejected"),
+            first,
+        );
+        assert_eq!(step, Step::Waiting("rejected"));
+        assert_eq!(i.resize_ended_ms, None);
+        assert_eq!(resize_refused(&i), Some(false), "said while Orbit retries");
+        let later = first + REFUSED_MAX_MS;
+        let step = note_refusal(&mut i, Some(None), Step::Waiting("rejected"), later);
+        assert_eq!(
+            step,
+            Step::Waiting("rejected"),
+            "the stop on the book is never ended"
+        );
+        assert_eq!(i.resize_ended_ms, Some(later));
+        assert_eq!(resize_refused(&i), Some(true), "said after the bound");
+        // A first stop still ends as not placed, as before.
+        let mut w = intent_for(&preview_of(price("38"), NOW));
+        let _ = note_refusal(&mut w, Some(None), Step::Waiting("rejected"), first);
+        assert_eq!(
+            note_refusal(&mut w, Some(None), Step::Waiting("rejected"), later),
+            Step::Stale("rejected")
+        );
+        assert_eq!(w.resize_ended_ms, None);
+        let _ = Refusals {
+            first_ms: 0,
+            last_ms: 0,
+            text: None,
+        };
+    }
+
+    #[test]
+    fn the_needs_you_line_and_next_for_a_refused_resize() {
+        let retrying = resize_refused_sentence("HYPE", false, false);
+        assert!(retrying.ends_with("Orbit keeps trying."), "{retrying}");
+        let ended = resize_refused_sentence("HYPE", true, true);
+        assert!(ended.contains("Orbit has stopped trying"), "{ended}");
+        assert!(ended.ends_with("Your other stop-losses on this position aren't affected."));
+        assert!(resize_refused_next(false).contains("don't place another stop-loss"));
+        assert!(resize_refused_next(true).contains("protect_position"));
+        assert!(!resize_refused_next(true).contains("don't place another"));
+        // No other covering stop is claimed when none is recorded.
+        let dir = tempfile::tempdir().unwrap();
+        let me = intent_for(&preview_of(price("38"), NOW));
+        assert!(!others_cover(dir.path(), safe(), &me, "HYPE", true));
+    }
+
+    /// Wired where it acts: the pass keeps the old stop once the resize ended, prepare asks
+    /// whether an earlier stop is kept, Needs you and get_portfolio list the refused resize.
+    #[test]
+    fn the_earlier_stop_rules_are_wired() {
+        let stops = include_str!("perp_stops.rs");
+        assert!(stops.contains("if same || intent.resize_ended_ms.is_some() {"));
+        let order = include_str!("perp_order.rs");
+        assert!(order.contains("super::perp_stops::earlier_stop_on("));
+        let needs = include_str!("../owner/needs_sources.rs");
+        assert!(needs.contains("crate::tools::perp_stops::resize_refused(&intent)"));
+        let reads = include_str!("read_tools.rs");
+        assert!(reads.contains("super::perp_stops::resize_refused_rows("));
+    }
+}
+
+/// Two stop-losses not placed on one market read apart: each item carries its order's time
+/// (an older record without it, its end) for the page to format. One alone carries none.
+#[test]
+fn two_not_placed_stops_on_one_market_tell_themselves_apart() {
+    use crate::tools::perp_stops::{NotPlaced, not_placed_title_at};
+    let rec = |id: &str, ordered: Option<u64>, ended: u64| NotPlaced {
+        intent_id: id.into(),
+        coin: "BTC".into(),
+        reason: "rejected".into(),
+        ended_at_ms: ended,
+        ordered_at_ms: ordered,
+    };
+    let a = rec("a", Some(1_766_264_700_000), 1_766_268_000_000);
+    let b = rec("b", Some(1_766_268_300_000), 1_766_270_000_000);
+    assert_eq!(not_placed_title_at(&a, 1), None);
+    let (ta, tb) = (not_placed_title_at(&a, 2), not_placed_title_at(&b, 2));
+    assert_ne!(ta, tb);
+    assert_eq!(
+        ta,
+        Some(serde_json::json!({"kind": "ordered", "at_unix": 1_766_264_700u64}))
+    );
+    let old = rec("c", None, 1_766_268_000_000);
+    assert_eq!(
+        not_placed_title_at(&old, 2),
+        Some(serde_json::json!({"kind": "ended", "at_unix": 1_766_268_000u64}))
+    );
+    // A record written before 0.1.19 still reads.
+    let parsed: NotPlaced = serde_json::from_str(
+        r#"{"intent_id":"x","coin":"ETH","reason":"rejected","ended_at_ms":5}"#,
+    )
+    .unwrap();
+    assert_eq!(parsed.ordered_at_ms, None);
 }

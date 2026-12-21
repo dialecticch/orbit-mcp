@@ -19,6 +19,7 @@ fn item(
     since: i64,
 ) -> NeedItem {
     NeedItem {
+        title_at: None,
         sign_return: None,
         id,
         kind: "notice",
@@ -471,6 +472,7 @@ pub fn readiness(wallets: &[serde_json::Value], now: i64) -> Option<NeedItem> {
     let (w, it, words) = best?;
     let chain = it["chain"].as_str().or_else(|| w["chain"].as_str());
     Some(NeedItem {
+        title_at: None,
         sign_return: None,
         id: "readiness".to_string(),
         kind: "notice",
@@ -678,17 +680,44 @@ pub const PERP_STOP_NEED_TITLE: &str = "A stop-loss given with a perp order isn'
 
 /// The text under [`PERP_STOP_NEED_TITLE`] for a stop in this state, or `None` when it needs
 /// nothing from the owner. Only the reason: the page shows the title with it.
-pub fn perp_stop_need_text(state: &str, reason: &str) -> Option<&'static str> {
-    Some(match (state, reason) {
-        ("stale", _) => "The position was already closed or had turned the other way.",
-        ("refused", "profit_side") => {
-            "After the fill, its price was on the profit side of your average entry price."
+pub fn perp_stop_need_text(state: &str, reason: &str) -> Option<String> {
+    Some(
+        match (state, reason) {
+            ("stale", _) => "The position was already closed or had turned the other way.",
+            ("refused", "profit_side") => {
+                "After the fill, its price was on the profit side of your average entry price."
+            }
+            ("refused", "no_usable_price") => {
+                "Orbit couldn't work out a price Hyperliquid accepts."
+            }
+            ("refused", _) => "Orbit's record of that order doesn't match what was confirmed.",
+            ("waiting", "stopped") => {
+                "Orbit has stopped using its Hyperliquid key for this wallet."
+            }
+            // #390: a stop that waits on the owner (the package, a market, Orbit's key) says so for as
+            // long as it waits, with what lets Orbit place it. Waits that clear by themselves don't.
+            ("waiting", reason) => return waiting_on_owner(reason),
+            _ => return None,
         }
-        ("refused", "no_usable_price") => "Orbit couldn't work out a price Hyperliquid accepts.",
-        ("refused", _) => "Orbit's record of that order doesn't match what was confirmed.",
-        ("waiting", "stopped") => "Orbit has stopped using its Hyperliquid key for this wallet.",
-        _ => return None,
-    })
+        .to_owned(),
+    )
+}
+
+#[cfg(feature = "write")]
+fn waiting_on_owner(reason: &str) -> Option<String> {
+    crate::tools::perp_stops::StopBlock::of_waiting(reason).map(|b| b.sent_sentence("this page"))
+}
+
+#[cfg(not(feature = "write"))]
+fn waiting_on_owner(_reason: &str) -> Option<String> {
+    None
+}
+
+/// Whether a stop-loss that ended without a stop shows in Needs you: for a week, and never one
+/// the person ended themselves (cancel_protection): Activity says that, and nothing is left to do.
+#[cfg(feature = "write")]
+pub fn not_placed_shown(reason: &str, ended_at_ms: u64, week_ago: u64) -> bool {
+    ended_at_ms >= week_ago && reason != crate::tools::perp_stops::ENDED_ON_REQUEST
 }
 
 /// A stop-loss given with a perp order that Orbit didn't place, or that waits on the owner's stop
@@ -711,7 +740,25 @@ pub fn perp_stops_from_state(ctx: &PipelineCtx) -> Vec<NeedItem> {
                 continue;
             }
             let blocked: String;
-            let detail = if intent.state == "waiting"
+            // A guarding stop whose resize Hyperliquid refused (#376): said while Orbit retries
+            // and after it stopped trying.
+            let resize = crate::tools::perp_stops::resize_refused(&intent).and_then(|ended| {
+                let p = crate::tools::perp_stops::checked_preview(&state, &intent)?;
+                let cover = crate::tools::perp_stops::others_cover(
+                    &state,
+                    cfg.safe,
+                    &intent,
+                    &p.coin,
+                    p.entry_is_buy,
+                );
+                Some(crate::tools::perp_stops::resize_refused_sentence(
+                    &p.coin, ended, cover,
+                ))
+            });
+            let detail = if let Some(text) = resize {
+                blocked = text;
+                blocked.as_str()
+            } else if intent.state == "waiting"
                 && reason == crate::tools::perp_stops::STOP_ID_IN_USE
             {
                 blocked = crate::tools::perp_stops::stop_id_in_use_sentence(&state, &intent);
@@ -720,7 +767,8 @@ pub fn perp_stops_from_state(ctx: &PipelineCtx) -> Vec<NeedItem> {
                 let Some(detail) = perp_stop_need_text(intent.state.as_str(), reason) else {
                     continue;
                 };
-                detail
+                blocked = detail;
+                blocked.as_str()
             };
             let since = i64::try_from(intent.created_at_ms / 1000).unwrap_or(0);
             out.push(item(
@@ -735,11 +783,13 @@ pub fn perp_stops_from_state(ctx: &PipelineCtx) -> Vec<NeedItem> {
         }
         // Stop-losses that ended without a stop on the book, for a week after.
         let week_ago = crate::reads::hypercore::now().saturating_sub(7 * 24 * 60 * 60 * 1000);
-        for gone in crate::tools::perp_stops::not_placed(&state, cfg.safe) {
-            if gone.ended_at_ms < week_ago {
-                continue;
-            }
-            out.push(item(
+        let shown: Vec<_> = crate::tools::perp_stops::not_placed(&state, cfg.safe)
+            .into_iter()
+            .filter(|g| not_placed_shown(&g.reason, g.ended_at_ms, week_ago))
+            .collect();
+        for gone in &shown {
+            let same_market = shown.iter().filter(|g| g.coin == gone.coin).count();
+            let mut need = item(
                 format!("perp-stop-not-placed:{}", gone.intent_id),
                 format!("Your {} stop-loss wasn't placed", gone.coin),
                 &crate::tools::perp_stops::not_placed_sentence(&gone.coin, &gone.reason),
@@ -747,7 +797,9 @@ pub fn perp_stops_from_state(ctx: &PipelineCtx) -> Vec<NeedItem> {
                 "hyperliquid",
                 Some(machine.clone()),
                 i64::try_from(gone.ended_at_ms / 1000).unwrap_or(0),
-            ));
+            );
+            need.title_at = crate::tools::perp_stops::not_placed_title_at(gone, same_market);
+            out.push(need);
         }
     }
     out

@@ -231,8 +231,8 @@ impl Service {
             .cloned()
     }
 
-    /// Post a queued Terms acceptance in the background, with the
-    /// first key this install holds. Never waited for; never blocks setup.
+    /// Post a queued Terms acceptance in the background, with the key of the
+    /// Safe it is bound to. Never waited for; never blocks setup.
     pub(crate) fn spawn_terms_flush(&self) {
         let settings = self.settings();
         if crate::terms::load(&settings.state_dir()).is_none_or(|a| !a.waits_to_be_sent()) {
@@ -249,13 +249,7 @@ impl Service {
         };
         rt.spawn(async move {
             let store = crate::credentials::CredentialStore::new(settings.credentials_dir());
-            for safe in safes {
-                if crate::terms::flush_for(&settings, &store, "dialectic", safe).await
-                    != crate::terms::Flush::NotYet
-                {
-                    break;
-                }
-            }
+            crate::terms::flush_for(&settings, &store, "dialectic", &safes).await;
         });
     }
 

@@ -6,8 +6,9 @@ import type {NeedItem} from '../api';
 import {chainName} from './ChainIcon';
 import {NetworkIcon} from '../blocks/tokenIcons';
 import {ReadableDetails} from './ReadableDetails';
-import {reviewTiming} from './timelineModel';
+import {needTitle,reviewTiming} from './timelineModel';
 import type {NeedsYouAction,NeedsYouItem} from './homeModel';
+import {pastWaiting,useReviewHold,useWithHeld} from './reviewHold';
 import {BatchActions,HyperliquidActions,OPEN_LABELS,ResetAction,ReviewActions,hasDetails,hyperliquidKind,openTarget} from './NeedsYouList';
 
 /** The network a task is on, with its mark, unless the title already names it. */
@@ -17,23 +18,23 @@ function OnNetwork({title,network}:{title:string;network?:string|null}) {
  return title.includes(name)?null:<p className="v-need-net"><NetworkIcon chain={network} name={name}/>{name}</p>;
 }
 
-function ServerTask({item,primary,onPage,onChanged}:{item:NeedItem;primary:boolean;onPage:(a:NeedsYouAction)=>void;onChanged:()=>void}) {
+function ServerTask({item,held=false,primary,onPage,onChanged}:{item:NeedItem;held?:boolean;primary:boolean;onPage:(a:NeedsYouAction)=>void;onChanged:()=>void}) {
  const [open,setOpen]=useState(false);
- const timing=reviewTiming(item),target=openTarget(item);
+ const hold=useReviewHold(item.review?.id??''),timing=pastWaiting(hold,held)?null:reviewTiming(item),target=openTarget(item);
  const look={v15:true,primary};
  // An alert or notice that carries its own answers keeps Open as the quiet way to everything else.
  const answersHere=hyperliquidKind(item)==='orders'||hyperliquidKind(item)==='notice';
  return <li className="v-need" data-need={item.id} data-kind={item.kind}>
   <div className="v-need-what">
-   <h3>{item.title}</h3>
-   <OnNetwork title={item.title} network={item.network}/>
+   <h3>{needTitle(item)}</h3>
+   <OnNetwork title={needTitle(item)} network={item.network}/>
    {item.detail&&<p>{item.detail}</p>}
    {timing&&<p>{timing}</p>}
-   {hasDetails(item.technical)&&<button type="button" className="v-link v-need-more" aria-expanded={open} aria-label={`${open?'Hide details':'Details'}: ${item.title}`} onClick={()=>setOpen(o=>!o)}>{open?'Hide details':'Details'}</button>}
+   {hasDetails(item.technical)&&<button type="button" className="v-link v-need-more" aria-expanded={open} aria-label={`${open?'Hide details':'Details'}: ${needTitle(item)}`} onClick={()=>setOpen(o=>!o)}>{open?'Hide details':'Details'}</button>}
    {open&&<div className="v-need-details"><ReadableDetails value={item.technical}/></div>}
   </div>
   <div className="v-need-do">
-   {item.kind==='review'&&item.review&&<ReviewActions item={item} onDone={onChanged} {...look}/>}
+   {item.kind==='review'&&item.review&&<ReviewActions item={item} held={held} onDone={onChanged} {...look}/>}
    {item.batch&&<BatchActions batch={item.batch} {...look}/>}
    {item.kind==='signature'&&item.proposal_id&&<button type="button" className={primary?'v-btn primary':'v-btn'} onClick={()=>onPage({kind:'proposal',id:item.proposal_id!})}>Review and sign</button>}
    {item.kind==='notice'&&item.reset_safe&&<ResetAction safe={item.reset_safe} onDone={onChanged} {...look}/>}
@@ -51,10 +52,11 @@ export function NeedsYouCard({server,page,failed=false,onPage,onChanged}:{
  failed?:boolean;
  onPage:(action:NeedsYouAction)=>void;onChanged:()=>void}) {
  const [all,setAll]=useState(false);
- const tasks=[...server.map((item,i)=><ServerTask key={item.id} item={item} primary={i===0} onPage={onPage} onChanged={onChanged}/>),
+ const shown=useWithHeld(server);
+ const tasks=[...shown.map(({item,held},i)=><ServerTask key={item.id} item={item} held={held} primary={i===0} onPage={onPage} onChanged={onChanged}/>),
   ...page.map((item,i)=><li key={item.id} className="v-need" data-need={item.id}>
    <div className="v-need-what"><h3>{item.title}</h3>{item.detail&&<p>{item.detail}</p>}</div>
-   {item.action&&<div className="v-need-do"><button type="button" className={!server.length&&i===0?'v-btn primary':'v-btn'} onClick={()=>onPage(item.action!.to)}>{item.action.label}</button></div>}
+   {item.action&&<div className="v-need-do"><button type="button" className={!shown.length&&i===0?'v-btn primary':'v-btn'} onClick={()=>onPage(item.action!.to)}>{item.action.label}</button></div>}
   </li>)];
  const rest=tasks.length-NEEDS_SHOWN;
  return <section className="v-card v-needs" aria-labelledby="v-needs-title" data-home-section="needs">
@@ -70,7 +72,7 @@ export function bellNeeds(server:NeedItem[],page:NeedsYouItem[],onPage:(a:NeedsY
  return [
   ...server.map(item=>{
    const target=openTarget(item);
-   return {title:item.title,onOpen:item.kind==='signature'&&item.proposal_id?()=>onPage({kind:'proposal',id:item.proposal_id!}):target?()=>onPage({kind:'open',to:target,safe:item.open_safe??null}):onOverview};
+   return {title:needTitle(item),onOpen:item.kind==='signature'&&item.proposal_id?()=>onPage({kind:'proposal',id:item.proposal_id!}):target?()=>onPage({kind:'open',to:target,safe:item.open_safe??null}):onOverview};
   }),
   ...page.map(item=>({title:item.title,onOpen:item.action?()=>onPage(item.action!.to):onOverview})),
  ];

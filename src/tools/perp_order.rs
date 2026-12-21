@@ -197,12 +197,15 @@ pub(crate) struct Ask {
 pub(crate) struct Refusal {
     pub state: &'static str,
     pub sentence: String,
+    /// What the agent can do instead, when there is a way on (#389).
+    pub next: Option<String>,
 }
 
 fn refuse(state: &'static str, sentence: impl Into<String>) -> Refusal {
     Refusal {
         state,
         sentence: sentence.into(),
+        next: None,
     }
 }
 
@@ -1160,13 +1163,16 @@ fn refusal_json(r: &Refusal) -> Value {
         // Every refusal here comes from prepare_perp_order, which sends nothing (pinned by a test).
         super::write_tools::with_rule_place(&mut v, crate::owner::plain_words::PERP_MARKETS, true);
     }
+    if let Some(next) = &r.next {
+        v["next"] = json!(next);
+    }
     v
 }
 
 #[tool_router(router = perp_order_tool_router, vis = "pub(crate)")]
 impl Service {
     #[tool(
-        description = "READ. Prepare one Hyperliquid perp order for a HyperEVM Safe: the exact `call` for simulate_action and execute_action, with the words its simulation will show. Never hand-encode limit_px or sz yourself. Pass safe, market (its coin such as BTC, or its package label), side (buy or sell), the size in coins (size) OR dollars (size_usd), order_type limit with limit_price, or market with slippage_bps (basis points from the current price, required: Orbit picks none, so ask the user). Optional: reduce_only, tif (gtc, ioc, alo), close_position (reduce-only, fills right away; without a size it closes the whole position), slot (0, 1 or 2; omit it and Orbit picks one no open order of this market holds; the answer's order.slot is what the package's cancel names), stop_loss_price OR stop_loss_percent (for an order that opens or adds: a stop-loss Orbit places after the order fills, for the whole position on that market; it is part of in_words, and execute_action's answer says in stop_loss whether it is in place). Size and price are rounded to the market's steps, never in your disfavour, and each rounding is said in in_words; too small, unknown or mismatched markets are refused in plain words. It sends nothing: show in_words, then pass call unchanged to simulate_action and execute_action as usual."
+        description = "READ. Prepare one Hyperliquid perp order for a HyperEVM Safe: the exact `call` for simulate_action and execute_action, with the words its simulation will show. Never hand-encode limit_px or sz yourself. Pass safe, market (its coin such as BTC, or its package label), side (buy or sell), the size in coins (size) OR dollars (size_usd), order_type limit with limit_price, or market with slippage_bps (basis points from the current price, required: Orbit picks none, so ask the user). Optional: reduce_only, tif (gtc, ioc, alo), close_position (reduce-only, fills right away; without a size it closes the whole position), slot (0, 1 or 2; omit it and Orbit picks one no open order of this market holds; the answer's order.slot is what the package's cancel names), stop_loss_price OR stop_loss_percent (for an order that opens or adds: a stop-loss Orbit places after the order fills, for the whole position on that market; it is part of in_words, and execute_action's answer says in stop_loss whether it is in place; a stop-loss Orbit can't place for this wallet now, because of its Hyperliquid package, its markets or Orbit's own key, is refused with nothing prepared, and next gives both ways on). Size and price are rounded to the market's steps, never in your disfavour, and each rounding is said in in_words; too small, unknown or mismatched markets are refused in plain words. It sends nothing: show in_words, then pass call unchanged to simulate_action and execute_action as usual."
     )]
     pub(crate) async fn prepare_perp_order(
         &self,
@@ -1370,6 +1376,16 @@ impl Service {
             Ok(a) => a,
             Err(r) => return as_refusal(r),
         };
+        // #389: a stop-loss Orbit couldn't place is refused here, never promised.
+        if stop_ask.is_some()
+            && let Err(r) = self.stop_placeable(&name, &cfg, market.asset, &coin).await
+        {
+            return output(refusal_json(&Refusal {
+                state: r.state,
+                sentence: r.sentence,
+                next: r.next,
+            }));
+        }
         let state_dir = self.settings().state_dir();
         let call_key = serde_json::to_value(&call)
             .map_err(|e| McpError::internal_error(crate::redact::scrub(&e.to_string()), None))?;
@@ -1490,6 +1506,12 @@ impl Service {
                     whole,
                     &coin,
                     prepared.tif != Tif::Ioc,
+                    super::perp_stops::earlier_stop_on(
+                        &state_dir,
+                        cfg.safe,
+                        &coin,
+                        prepared.is_buy,
+                    ),
                 ));
                 stop_out = json!({
                     "preview_id": preview.preview_id(),

@@ -131,6 +131,10 @@ pub mod perp_markets;
 pub mod pipeline;
 #[cfg(feature = "write")]
 pub mod policy;
+/// The remote portal, Orbit's side (relay-protocol-v1 §4): view and pause
+/// from a paired browser. Write builds only, like the relay it uses.
+#[cfg(feature = "write")]
+pub mod portal;
 pub mod portfolio;
 pub mod presets;
 #[cfg(feature = "write")]

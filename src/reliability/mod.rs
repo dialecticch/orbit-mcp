@@ -1258,6 +1258,17 @@ pub fn heartbeat_dir_in(state_dir: &Path) -> PathBuf {
     state_dir.join("heartbeats")
 }
 
+/// The operation statuses of a hash-less send whose outcome is still open: lost answer, the nonce
+/// probe's wait, or its slot used with the hash never learned. A `never_broadcast` send placed
+/// nothing.
+pub(crate) fn lost_answer_status(status: &str) -> bool {
+    use self::status as st;
+    matches!(
+        status,
+        st::SEND_UNCONFIRMED | st::PENDING | st::MANUAL_CHECK_REQUIRED
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

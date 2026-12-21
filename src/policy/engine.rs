@@ -1383,7 +1383,14 @@ pub fn evaluate_with_reasons(
     if mandate.circuit_breaker_enabled() && is_increase {
         let measured = facts.nav_raw.filter(|n| n.is_positive());
         if measured.is_none() {
-            rules.push("circuit_breaker.nav_unknown".into());
+            // An unread value is a reading refusal (its rule ends like the other reading
+            // rules, so a reviewed send is kept for another approval); a value read as zero or
+            // below is not.
+            let rule = match facts.nav_raw {
+                Some(_) => "circuit_breaker.nav_unknown",
+                None => "circuit_breaker.nav_unknown.nav_unread_safe",
+            };
+            rules.push(rule.into());
             let explanation = match facts.nav_raw {
                 Some(_) => "your Safe's value is zero or below, so recent losses cannot be \
                             measured against it. Adding to positions and swaps out are paused"
@@ -1395,7 +1402,7 @@ pub fn evaluate_with_reasons(
             };
             return base(
                 deny(
-                    "circuit_breaker.nav_unknown",
+                    rule,
                     explanation,
                     Some(
                         "exits and withdrawals still run. Try again in a moment; if it keeps \
@@ -2875,7 +2882,7 @@ allow_debt_positions = false
                 Severity::Normal,
                 "OPEN",
             )),
-            Some("circuit_breaker.nav_unknown")
+            Some("circuit_breaker.nav_unknown.nav_unread_safe")
         );
         facts.nav_raw = Some(crate::portfolio::Signed::credit(U256::from(
             40_000_000_000u64,

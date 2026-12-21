@@ -812,6 +812,8 @@ export interface NeedItem {
   technical?: unknown;
   /** Whether a signature request reached the owner's paired browser; absent when not known. */
   sign_return?: { state: "sent" | "received"; at_unix: number } | null;
+  /** Only when two or more not-placed stop-losses for one market are shown: when this one was ordered, or for an older record when it ended. */
+  title_at?: { kind: "ordered" | "ended"; at_unix: number } | null;
 }
 export type ActivityKind = "swap" | "bridge" | "perp" | "position" | "payment" | "wallet_change" | "other";
 export type ActivityCategory2 = "done" | "waiting" | "stopped" | "failed" | "progress" | "payment" | "info";
@@ -865,7 +867,7 @@ export interface PortalPairing {
   expired: boolean;
 }
 export const getPortalPairings = () => api<{ pairings: PortalPairing[] }>("/api/owner/portal-pairings");
-/** End one pairing: that browser can no longer receive signature requests. */
+/** End one pairing: that browser sees nothing new and can no longer pause. */
 export const endPortalPairing = (id: string) =>
   api<{ ended: boolean }>("/api/owner/portal-pairings", { method: "DELETE", body: JSON.stringify({ id }) });
 /** Clear a failed attempt that can no longer run. */

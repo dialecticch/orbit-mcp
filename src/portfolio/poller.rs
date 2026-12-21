@@ -884,7 +884,7 @@ pub fn spawn(
                                 },
                             )
                             .await;
-                            if out.left == 0 {
+                            if out.left == 0 && out.waiting == 0 {
                                 backfilled.insert(safe);
                             }
                         }

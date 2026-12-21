@@ -344,7 +344,7 @@ fn valid_code(c: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-fn refused(r: &HttpResponse) -> Error {
+pub(crate) fn refused(r: &HttpResponse) -> Error {
     let code = serde_json::from_slice::<serde_json::Value>(&r.body)
         .ok()
         .and_then(|v| v.get("error")?.as_str().map(str::to_string))
@@ -409,7 +409,7 @@ impl<T: Transport> Client<T> {
         })
     }
 
-    async fn call(
+    pub(crate) async fn call(
         &self,
         method: Method,
         url: String,
@@ -437,6 +437,10 @@ impl<T: Transport> Client<T> {
                     Ok(r)
                 }
             })
+    }
+
+    pub(crate) fn relay_url(&self) -> &str {
+        &self.relay
     }
 
     /// A pass from curator for this install's key (`POST /v1/relay-pass`).

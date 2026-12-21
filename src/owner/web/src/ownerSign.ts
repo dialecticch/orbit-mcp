@@ -7,6 +7,8 @@ import {TOKEN} from './api';
 
 export const OWNER_SIGNATURE_HEADER = 'x-orbit-owner-signature';
 export const OWNER_SIGN_BEGIN = '/api/owner-sign/begin';
+/** Fired once the owner has signed a request and it is sent again with the signature. `detail.path`. */
+export const OWNER_SIGNED_EVENT = 'orbit:owner-signed';
 const REQUIRED = 'owner_signature_required';
 
 /** What the confirm card needs to ask, and how it answers: the header value, or `null` when the owner cancels. */
@@ -100,6 +102,10 @@ export async function ownerSignFetch(input: RequestInfo | URL, init?: RequestIni
   if (code !== REQUIRED) return first;
   const proof = await askOwner(path, body);
   if (!proof) return first;
+  // The owner has signed: the request now goes out with the signature. A caller that waits on it
+  // (the review card) can say so from here on, not before.
+  // Only a notice: a window without events (some tests stub one) still sends the signed request.
+  if (typeof window?.dispatchEvent === 'function') window.dispatchEvent(new CustomEvent(OWNER_SIGNED_EVENT, {detail: {path}}));
   const headers = new Headers(init?.headers);
   headers.set(OWNER_SIGNATURE_HEADER, proof);
   return nativeFetch(input, {...init, headers});

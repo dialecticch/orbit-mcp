@@ -86,6 +86,9 @@ pub const EFFECTS: &[(&str, Effect)] = &[
     ("check_unused_wallets", Read),
     // The page's Clear from chat, on the owner's word.
     ("checkout_link", LocalWrite),
+    ("portal_link", LocalWrite),
+    ("portal_pairings", LocalWrite),
+    ("routine_check", LocalWrite),
     ("clear_failed_operation", LocalSettle),
     ("close_checkout", LocalReplace),
     ("complete_migration", LocalReplace),

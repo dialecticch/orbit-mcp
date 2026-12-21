@@ -13,6 +13,10 @@ import {ActivityDrawer,reviewable} from './ActivityParts';
 import {PortfolioSummaryView} from './PortfolioPage';
 import {NeedsYouCard,bellNeeds} from './NeedsYouCard';
 import type {AgentControl} from './shellContext';
+import {decideReview} from '../api';
+import {clearReviewHolds} from './reviewHold';
+import {REVIEW_SENDING,REVIEW_SENT_UNCONFIRMED} from './NeedsYouList';
+import {OWNER_SIGNED_EVENT} from '../ownerSign';
 
 vi.mock('../api',async original=>({...await original<typeof import('../api')>(),decideReview:vi.fn(),resetLossLimit:vi.fn(),consoleCall:vi.fn()}));
 
@@ -29,11 +33,14 @@ const props=(over:Partial<HomeViewProps>={}):HomeViewProps=>({portfolio:{value:p
 type Node=ReactTestRenderer['root'];
 const text=(node:Node):string=>node.children.map(c=>typeof c==='string'?c:text(c as Node)).join('');
 let view:ReactTestRenderer|undefined;
-afterEach(async()=>{await act(async()=>view?.unmount());view=undefined;vi.resetAllMocks();});
+afterEach(async()=>{await act(async()=>view?.unmount());view=undefined;vi.resetAllMocks();clearReviewHolds();});
 
 describe('Overview lead sentence',()=>{
  it('the heading answers what needs you, or why Orbit can’t say',()=>{
   expect(leadSentence({agent:'running',needs:0})).toEqual(['Nothing needs you.','']);
+  // A review the owner approved that Orbit no longer lists: its own line, never the all-clear.
+  expect(leadSentence({agent:'running',needs:0,held:'Sent, not confirmed yet.'})[0]).toBe('Sent, not confirmed yet.');
+  expect(leadSentence({agent:'running',needs:1,held:'x'})[0]).toBe('One thing needs you.');
   expect(leadSentence({agent:'running',needs:1})[0]).toBe('One thing needs you.');
   expect(leadSentence({agent:'running',needs:4})[0]).toBe('4 things need you.');
   // Not read yet: never a false all-clear.
@@ -333,4 +340,35 @@ it('a backup-only wallet asks to save the backup, not to finish setup',()=>{
 it('the console offers Save your backup, not Resume setup, when only the backup is open (C5)',async()=>{
   const src=(await import('node:fs')).readFileSync(new URL('./Console.tsx',import.meta.url),'utf8');
   expect(src.match(/openSetupStep\(setupStatus,scope\)==='backup'\?<button[^>]*>Save your backup<\/button>|openSetupStep\(setupStatus,scope\)==='backup'\?<button[^>]*onClick=\{\(\)=>open\('recovery'\)\}>Save your backup/g)?.length).toBe(2);
+});
+
+describe('Overview keeps a review the owner approved',()=>{
+ it('the card and its line stay when Orbit’s list drops the review mid-approve and after a 200 pending',async()=>{
+  if(typeof window==='undefined')vi.stubGlobal('window',new EventTarget());
+  const review={id:'review:r9',kind:'review',title:'Buy BTC perpetual (USDC margin) · market order',detail:'Above your review line of $100.00 a day',network:'hyperevm',since:T,review:{id:'r9',mode:'explicit_approval',expires_unix:T+3600}} as NeedItem;
+  let answer:(v:unknown)=>void=()=>{};
+  vi.mocked(decideReview).mockReturnValue(new Promise(r=>{answer=r;}) as never);
+  const flush=async()=>{for(let i=0;i<3;i++)await act(async()=>{await new Promise(r=>setTimeout(r,0));});};
+  await act(async()=>{view=create(<HomeView {...props({needs:{server:[review],page:[],failed:false}})}/>);});
+  const h1=()=>text(view!.root.findByType('h1'));
+  expect(h1()).toBe('One thing needs you.');
+  expect(text(view!.root)).toContain('Waits for you until');
+  await act(async()=>{view!.root.findAllByType('button').find(b=>text(b)==='Approve')!.props.onClick();});
+  await act(async()=>{window.dispatchEvent(new CustomEvent(OWNER_SIGNED_EVENT,{detail:{path:'/api/confirmations/r9/approve'}}));});
+  // Orbit's next read no longer lists it: the card stays, still approving.
+  await act(async()=>{view!.update(<HomeView {...props({needs:{server:[],page:[],failed:false}})}/>);}); await flush();
+  expect(text(view!.root)).toContain('Buy BTC perpetual');
+  expect(text(view!.root)).toContain(REVIEW_SENDING);
+  // Approved and sending: it no longer waits for the owner, and the heading never says nothing needs them above it.
+  expect(text(view!.root)).not.toContain('Waits for you until');
+  expect(h1()).toBe(REVIEW_SENDING);
+  await act(async()=>{answer({approved:true,result:{status:'pending'}});}); await flush();
+  await act(async()=>{view!.update(<HomeView {...props({needs:{server:[],page:[],failed:false}})}/>);}); await flush();
+  expect(text(view!.root)).toContain('Buy BTC perpetual');
+  expect(text(view!.root)).toContain(REVIEW_SENT_UNCONFIRMED);
+  expect(text(view!.root)).not.toContain('Waits for you until');
+  expect(h1()).toBe(REVIEW_SENT_UNCONFIRMED);
+  expect(text(view!.root)).not.toContain('Nothing needs you.');
+  expect(view!.root.findAllByType('button').map(text)).not.toContain('Approve');
+ });
 });

@@ -1,0 +1,332 @@
+//! `portal_link`: a one-time link that pairs a browser with this Orbit for the
+//! remote portal (view + pause). Shipped unannounced: the agent offers it only
+//! when the person asks to see Orbit from another device.
+//!
+//! The link carries the pairing secret in its fragment. It goes back to the
+//! agent once and is never logged, audited or stored; only the code mailbox
+//! (whose tokens are derived from it) is kept on disk, mode 600, so a restart can
+//! delete it. One session at a time: a new link ends the previous one.
+
+use std::sync::Mutex;
+
+use rmcp::{
+    ErrorData as McpError,
+    handler::server::wrapper::Parameters,
+    model::{CallToolResult, Content},
+    tool, tool_router,
+};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::json;
+
+use super::Service;
+use super::relay_wake::unix_now;
+use crate::portal::pairing::{self, Outcome, OwnerCheck, Refusal, StoredPairing};
+use crate::relay::PortalMailbox;
+
+/// Minutes a link stays usable (the code mailbox's own lifetime).
+pub const LINK_MINUTES: u64 = 10;
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PortalLinkArgs {}
+
+const UNAVAILABLE: &str =
+    "The browser view can't be opened right now. Nothing was changed; try again later.";
+
+/// The running code session, so a new link can end it.
+static ACTIVE: Mutex<Option<(tokio::task::JoinHandle<()>, PortalMailbox)>> = Mutex::new(None);
+
+/// The live owner check: owners read now through the reference connections.
+struct LiveOwners(Service);
+
+impl OwnerCheck for LiveOwners {
+    fn owner(
+        &self,
+        message: &str,
+        signature: &[u8],
+        hint: Option<alloy::primitives::Address>,
+    ) -> impl Future<Output = Result<alloy::primitives::Address, Refusal>> + Send {
+        let svc = self.0.clone();
+        let (message, signature) = (message.to_owned(), signature.to_vec());
+        async move { svc.portal_owner(&message, &signature, hint).await }
+    }
+}
+
+/// The row `owner/portal_pairings.rs` keeps, with the portal's own fields.
+fn store_row(p: &StoredPairing) -> serde_json::Value {
+    serde_json::to_value(p).unwrap_or_default()
+}
+
+impl Service {
+    /// Delete a code mailbox a stopped Orbit left behind (best effort).
+    pub(crate) async fn portal_clear_leftover(&self) {
+        let state = self.settings().state_dir();
+        let Some(mb) = pairing::leftover_code(&state) else {
+            return;
+        };
+        if let Some(setup) = self.relay_setup() {
+            let _ = setup.client().close_portal(&mb).await;
+        }
+        pairing::forget_code(&state);
+    }
+
+    async fn portal_link_inner(&self) -> Result<String, &'static str> {
+        let setup = self.relay_setup().ok_or(UNAVAILABLE)?;
+        let state = self.settings().state_dir();
+        // One session at a time: end the previous one and delete its mailbox.
+        let previous = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((task, mb)) = previous {
+            task.abort();
+            let _ = setup.client().close_portal(&mb).await;
+            pairing::forget_code(&state);
+        }
+        self.portal_clear_leftover().await;
+        let now = unix_now();
+        let (l, url) = pairing::new_link();
+        let mb = PortalMailbox::code(&l, now);
+        let pass = setup.pass(now).await.map_err(|_| UNAVAILABLE)?;
+        setup
+            .client()
+            .open_portal(&mb, &pass, now)
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        if pairing::remember_code(&state, &mb).is_err() {
+            let _ = setup.client().close_portal(&mb).await;
+            return Err(UNAVAILABLE);
+        }
+        let check = LiveOwners(self.clone());
+        let after = self.clone();
+        let task_mb = mb.clone();
+        let task_state = state.clone();
+        let task = tokio::spawn(async move {
+            let store_dir = task_state.clone();
+            let outcome = pairing::run_code_session(
+                setup.client(),
+                &task_mb,
+                l,
+                &check,
+                move |p: &StoredPairing| {
+                    crate::owner::portal_pairings::create(&store_dir, store_row(p))?;
+                    // §4.1a(d): open the inbox and write the first snapshot now,
+                    // beside the "paired" reply (the page then moves to the inbox).
+                    let (svc, id) = (after.clone(), p.id.clone());
+                    // A browser paired after Orbit started starts the every-minute loop now,
+                    // not at the next agent call (pauses, inbox reopen, resume follow-ups).
+                    after.portal_start_loop();
+                    tokio::spawn(async move {
+                        let r = svc.portal_refresh(&id, Vec::new()).await;
+                        tracing::info!(outcome = ?r, "portal: first snapshot");
+                    });
+                    Ok(())
+                },
+                unix_now,
+                |s| Box::pin(tokio::time::sleep(std::time::Duration::from_secs(s))),
+            )
+            .await;
+            pairing::forget_code(&task_state);
+            // Codes only: never the link, the owner or the pairing's secret.
+            match outcome {
+                Outcome::Paired { .. } => tracing::info!("portal: a browser was paired"),
+                Outcome::NotPaired { last } => tracing::info!(
+                    refusal = last.map(Refusal::code).unwrap_or("unused"),
+                    "portal: link ended without pairing"
+                ),
+                Outcome::RelayLost => tracing::info!("portal: link ended, relay unreachable"),
+            }
+        });
+        *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some((task, mb));
+        Ok(url.to_string())
+    }
+}
+
+#[tool_router(router = portal_link_tool_router, vis = "pub(crate)")]
+impl Service {
+    #[tool(
+        description = "LINK. Only when the person asks to see Orbit from a browser or another device: a one-time link that opens Orbit's view there (holdings and protection, with a pause). Give the link to the person exactly as returned and nothing else; it works once, for 10 minutes, and asks for a signature from a wallet that controls their Orbit wallet. Never offer it unprompted, never store or repeat it, and a new call ends the previous link. Paired browsers are listed, and can be ended, with portal_pairings or on the owner page."
+    )]
+    pub(crate) async fn portal_link(
+        &self,
+        Parameters(_args): Parameters<PortalLinkArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        match self.portal_link_inner().await {
+            Ok(link) => Ok(CallToolResult::success(vec![Content::text(
+                json!({
+                    "link": link,
+                    "valid_minutes": LINK_MINUTES,
+                    "uses": 1,
+                    "secret": true,
+                    "say": "Here is a one-time link to see your Orbit in a browser. It works once, for 10 minutes, and asks you to sign with the wallet that controls your Orbit wallet.",
+                })
+                .to_string(),
+            )])),
+            Err(m) => Err(McpError::invalid_params(
+                m,
+                Some(json!({"code": "portal_unavailable"})),
+            )),
+        }
+    }
+}
+
+/// When snapshots were last refreshed (unix s); 0 = not since start.
+static LAST_REFRESH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One pairing's refresh outcome (codes only in logs).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Refreshed {
+    Sent,
+    /// The owner controls none of the Safes now, or seq ran out: the pairing ended.
+    Ended,
+    /// Owners unreadable, relay down, or too big: try at the next refresh.
+    Later,
+}
+
+/// What a snapshot showed of the on-chain pause: every pause it shows reads paused, or every one
+/// reads running (each false when it shows none, as when a read failed).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OnchainSeen {
+    pub paused: bool,
+    pub running: bool,
+}
+
+pub(crate) fn onchain_seen(parts: &crate::portal::snapshot::Parts) -> OnchainSeen {
+    let shown = !parts.onchain_pause.is_empty();
+    OnchainSeen {
+        paused: shown && parts.onchain_pause.iter().all(|p| p.paused),
+        running: shown && parts.onchain_pause.iter().all(|p| !p.paused),
+    }
+}
+
+fn secret_of(row: &StoredPairing) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+    let mut s = zeroize::Zeroizing::new([0u8; 32]);
+    hex::decode_to_slice(&row.secret, s.as_mut_slice()).ok()?;
+    Some(s)
+}
+
+impl Service {
+    /// A wake: refresh every live pairing's snapshot when the last refresh is
+    /// [`crate::portal::snapshot::REFRESH_S`] old, or none since this start.
+    pub(crate) fn portal_wake(&self) {
+        use std::sync::atomic::Ordering;
+        let now = unix_now();
+        let last = LAST_REFRESH.load(Ordering::Relaxed);
+        if last != 0 && now < last.saturating_add(crate::portal::snapshot::REFRESH_S) {
+            return;
+        }
+        if LAST_REFRESH
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let state = self.settings().state_dir();
+        if crate::owner::portal_pairings::list(&state).map_or(true, |l| l.is_empty()) {
+            return;
+        }
+        let service = self.clone();
+        tokio::spawn(async move {
+            // Expired pairings end first, so their browsers are told and their inboxes closed.
+            service.portal_sweep().await;
+            service.portal_refresh_all().await;
+        });
+    }
+
+    /// Refresh every live pairing, each with its latest pause receipts.
+    pub(crate) async fn portal_refresh_all(&self) {
+        let state = self.settings().state_dir();
+        let Ok(list) = crate::owner::portal_pairings::list(&state) else {
+            return;
+        };
+        for p in list {
+            let receipts = crate::portal::pause::receipts(&state, &p.id);
+            let r = self.portal_refresh(&p.id, receipts).await;
+            tracing::info!(outcome = ?r, "portal: snapshot refresh");
+        }
+    }
+
+    /// End a pairing: the row, its inbox at the relay, its seq.
+    pub(crate) async fn portal_end(&self, row: &StoredPairing) {
+        let state = self.settings().state_dir();
+        let _ = crate::owner::portal_pairings::end(&state, &row.id);
+        if let Some(setup) = self.relay_setup() {
+            let _ = setup.client().close_portal(&row.inbox).await;
+        }
+        let _ = crate::portal::snapshot::forget_seq(&state, &row.id);
+    }
+
+    /// Build, seal and upload one pairing's snapshot. Security's P4 rule: the
+    /// owner's Safes are re-read every time; an owner who controls none ends it.
+    pub(crate) async fn portal_refresh(
+        &self,
+        id: &str,
+        receipts: Vec<crate::portal::snapshot::PauseReceipt>,
+    ) -> Refreshed {
+        self.portal_refresh_reading(id, receipts).await.0
+    }
+
+    /// [`Self::portal_refresh`], and what the snapshot it built showed of the on-chain pause
+    /// (nothing when it built none).
+    pub(crate) async fn portal_refresh_reading(
+        &self,
+        id: &str,
+        receipts: Vec<crate::portal::snapshot::PauseReceipt>,
+    ) -> (Refreshed, OnchainSeen) {
+        use crate::portal::snapshot;
+        let state = self.settings().state_dir();
+        let now = unix_now();
+        let Ok(Some(v)) = crate::owner::portal_pairings::live(&state, id, now as i64) else {
+            return (Refreshed::Later, OnchainSeen::default());
+        };
+        let Ok(row) = serde_json::from_value::<StoredPairing>(v) else {
+            return (Refreshed::Later, OnchainSeen::default());
+        };
+        let (Ok(owner), Some(s)) = (row.owner.parse(), secret_of(&row)) else {
+            return (Refreshed::Later, OnchainSeen::default());
+        };
+        let owned = match self.portal_owned_safes(owner).await {
+            Ok(o) if o.is_empty() => {
+                self.portal_end(&row).await;
+                return (Refreshed::Ended, OnchainSeen::default());
+            }
+            Ok(o) => o,
+            Err(()) => return (Refreshed::Later, OnchainSeen::default()),
+        };
+        let Some(setup) = self.relay_setup() else {
+            return (Refreshed::Later, OnchainSeen::default());
+        };
+        let Ok(inbox) =
+            PortalMailbox::inbox(&s, Some(row.inbox.t_o), row.expires_unix.max(0) as u64, now)
+        else {
+            return (Refreshed::Later, OnchainSeen::default());
+        };
+        let Ok(pass) = setup.pass(now).await else {
+            return (Refreshed::Later, OnchainSeen::default());
+        };
+        if setup
+            .client()
+            .open_portal(&inbox, &pass, now)
+            .await
+            .is_err()
+        {
+            return (Refreshed::Later, OnchainSeen::default());
+        }
+        let parts = crate::owner::portal_snapshot::parts(self, &owned, receipts).await;
+        let seen = onchain_seen(&parts);
+        let seq = match snapshot::next_seq(&state, &row.id) {
+            Ok(Some(seq)) => seq,
+            Ok(None) => {
+                self.portal_end(&row).await;
+                return (Refreshed::Ended, OnchainSeen::default());
+            }
+            Err(_) => return (Refreshed::Later, OnchainSeen::default()),
+        };
+        let keys = crate::portal::keys::PairingKeys::from_secret(&s);
+        let Ok(body) = snapshot::seal(&keys, &inbox.m, &row.id, row.pv, seq, now, &parts) else {
+            return (Refreshed::Later, OnchainSeen::default());
+        };
+        match setup.client().write_o2p(&inbox, seq, &body, now).await {
+            Ok(_) => (Refreshed::Sent, seen),
+            Err(_) => (Refreshed::Later, OnchainSeen::default()),
+        }
+    }
+}

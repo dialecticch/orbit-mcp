@@ -149,6 +149,9 @@ fn expected_tools() -> Vec<&'static str> {
             "get_core_hype_top_up_status",
             "get_add_network_gas_check",
             "get_base_gas_top_up_status",
+            "portal_link",
+            "portal_pairings",
+            "routine_check",
             "get_hyperliquid_signer_status",
             "prepare_hyperliquid_signer",
             // One owner batch that removes Orbit's signer.

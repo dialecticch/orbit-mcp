@@ -1674,8 +1674,9 @@ pub(crate) async fn quote_for_coin(coin: &str) -> Option<String> {
     if let Some(q) = quote_known(coin) {
         return Some(q);
     }
-    // Test and fixtures builds never reach Hyperliquid: no token, the bare number.
-    if cfg!(any(test, feature = "acceptance-fixtures")) {
+    // Unit tests never read: no token, the bare number. A test build (acceptance-fixtures) reads
+    // the loopback stand-in through `info_read`, as a release build reads Hyperliquid.
+    if cfg!(test) {
         return None;
     }
     // A failed read is not retried for QUOTE_RETRY, so a slow Hyperliquid never delays every
