@@ -8,6 +8,7 @@ mod owner_change;
 mod root_update_handoff;
 mod settings_adoption;
 mod simulation;
+pub(crate) mod withdraw;
 mod zero_root_update;
 use crate::onboard::batch_show::{BatchPreimage, ShownCall};
 use alloy::{
@@ -3181,6 +3182,7 @@ impl Service {
                             "Existing reviewed binding changed; no original artifact was replaced",
                         ));
                     }
+                    withdraw::forget(&settings.state_dir(), machine)?;
                     return Ok(
                         serde_json::json!({"safe":machine,"expected_safe":previous.safe,"expected_chain_id":previous.chain_id,"safe_tx_hash":safe_tx_hash}),
                     );

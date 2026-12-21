@@ -6088,6 +6088,7 @@ impl Service {
         let pipeline = self.pipeline();
         let _guard = pipeline.send_lock.lock().await;
         let target = self.reviewed_target(machine, digest)?;
+        self.refuse_withdrawn(machine, digest)?;
         // A Core HYPE top-up is re-checked right before it is sent to the Safe app: no
         // HyperCore account, or unknown, sends nothing.
         if target.kind == super::finalize_setup::ReviewedKind::CoreHypeTopUp {

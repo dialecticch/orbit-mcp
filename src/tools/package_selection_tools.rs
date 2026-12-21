@@ -216,7 +216,7 @@ impl Service {
     }
 
     #[tool(
-        description = "LOCAL SETUP CONFIGURATION. Requires chain. Discard this network's waiting first setup batch when it has not run, so the owner can choose packages again and still approve setup once. The batch is unsigned: only Orbit's review copy is set aside (kept for the record) and open signing requests for it are closed; nothing is sent and nothing on chain changes. Refuses when the batch was already sent to the Safe app (reject it there first), ran or may have run, or permissions are already active. Then select_setup_packages, compose and generate_onboarding_batch again. Name the Safe with safe; adding a network also passes source_safe and context_revision."
+        description = "LOCAL SETUP CONFIGURATION. Requires chain. Discard this network's waiting first setup batch when it has not run, so the owner can choose packages again and still approve setup once. The batch is unsigned: only Orbit's review copy is set aside (kept for the record) and open signing requests for it are closed; nothing is sent and nothing on chain changes. Refuses when the batch was already sent to the Safe app (reject it there first), ran or may have run, or permissions are already active. On a Safe whose setup is complete it withdraws the waiting permission update from compose_root instead (`withdrawn: true`): the update no longer shows as waiting and its file is no longer offered; the same refusals apply. After a discarded setup batch: select_setup_packages, compose and generate_onboarding_batch again. Name the Safe with safe; adding a network also passes source_safe and context_revision."
     )]
     pub(crate) async fn discard_setup_batch(
         &self,
@@ -254,6 +254,34 @@ impl Service {
             ));
         }
         let machine = matches[0].0.clone();
+        if let Some(digest) = self.withdraw_waiting_update(&machine).await? {
+            pipeline.audit.record(
+                "discard_setup_batch",
+                &machine,
+                "local",
+                crate::safety::audit_log::AuditOutcome::SetupBatchDiscarded,
+                &serde_json::json!({
+                    "chain": network.key,
+                    "safe_tx_hash": format!("{digest:?}"),
+                    "permission_update": true,
+                })
+                .to_string(),
+                None,
+                None,
+                None,
+                None,
+            );
+            return Ok(CallToolResult::success(vec![Content::text(
+                serde_json::json!({
+                    "withdrawn": true,
+                    "chain": network.key,
+                    "safe_tx_hash": digest,
+                    "owner_summary": super::finalize_setup::withdraw::UPDATE_WITHDRAWN,
+                    "next": super::finalize_setup::withdraw::UPDATE_WITHDRAWN_NEXT,
+                })
+                .to_string(),
+            )]));
+        }
         let discarded = self.discard_waiting_setup_batch(&machine).await?;
         pipeline.audit.record(
             "discard_setup_batch",
