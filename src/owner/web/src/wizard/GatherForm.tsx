@@ -16,6 +16,13 @@ import { Trouble } from "./Trouble";
 import { OwnersMismatch } from "./ownersMismatch";
 import { OwnConnection } from "./OwnConnection";
 
+/** Orbit's own sentence for the owner when a save is refused (`data.owner_words`, the refusal's typed words), or null.
+ * Only that field is shown: any other error text (a page check, a technical reason) keeps the screen's fixed sentence. */
+export function orbitWords(e:unknown):string|null{
+  const words=(e as {data?:{owner_words?:unknown}}|null)?.data?.owner_words;
+  return typeof words==='string'&&words.trim()?words.trim():null;
+}
+
 export interface GatherSubmission {
   signers: string[]; threshold: number; tier: GatherAnswers["tier"]; preset: string;
   /** The user saw Orbit's warning that these differ from the source wallet's and continued anyway. */
@@ -79,7 +86,7 @@ export function GatherForm({paymentModes, chain, onSubmit, onExisting, requiresS
     catch(e){
       // Orbit's fresh read of the source wallet differs; show its current owners to check.
       if(e instanceof OwnersMismatch){if(e.signers.length){setSigners(e.signers);if(e.threshold!==null)setThresholdChoice(e.threshold);}setMismatch(true);setBusy(false);setStep('owners');return false;}
-      setFailed((e as Error).message);setBusy(false);return false;}
+      setFailed(orbitWords(e)??'');setBusy(false);return false;}
   };
   const [mismatch,setMismatch]=useState(false);
   // Owners copied from the source wallet on chain are recorded at once, with Orbit's public connection. If that
@@ -110,7 +117,7 @@ export function GatherForm({paymentModes, chain, onSubmit, onExisting, requiresS
     if(!onSubmit)return;
     setBusy(true);
     try {await onSubmit({...answers,signers:signers.map(s=>s.trim()).filter(Boolean),rpcUrl:rpcUrl.trim(),...(requiresSetupPlan?{packageIds:packages,proposalTransport:'owner_export' as const}:{})});}
-    catch(e){setFailed((e as Error).message);setBusy(false);}
+    catch(e){setFailed(orbitWords(e)??'');setBusy(false);}
   };
   const back=()=>{
     if(step==='owners'){if(firstSetup)go('connect');else if(onExisting&&!inherited)go('route');}
@@ -136,7 +143,7 @@ export function GatherForm({paymentModes, chain, onSubmit, onExisting, requiresS
     <ConnectBoundary fallback={<div className="wz-actions"><button className="wz-primary" disabled>Connect wallet</button></div>}>
       <ConnectOwnerWhenAvailable busy={busy} onConnected={connected}/>
     </ConnectBoundary>
-    {failed&&<Trouble sentence="Your wallet couldn’t be saved. Check your connection, then try again." primary={{label:'Try again',onClick:()=>void record(lastSigners.current),disabled:busy}}/>}
+    {failed!==null&&<Trouble sentence={failed||"Your wallet couldn’t be saved. Check your connection, then try again."} primary={{label:'Try again',onClick:()=>void record(lastSigners.current),disabled:busy}}/>}
     <div className="wz-connect-alternatives">
       <button type="button" className="wz-text-link" disabled={busy} onClick={()=>go('owners')}>Paste an address instead</button>
       {onExisting&&<button type="button" className="wz-text-link" disabled={busy} onClick={onExisting}>I already have a Safe wallet</button>}
@@ -183,7 +190,7 @@ export function GatherForm({paymentModes, chain, onSubmit, onExisting, requiresS
     {step==='owners'&&ownConnection}
     {mismatch&&step==='owners'&&<p className="wz-small" role="status">These wallets don’t match the ones that control your other Orbit wallet right now. Orbit filled in the ones it just read; check them, then continue.</p>}
     {errors.length>0&&<ul className="wz-list wz-problem" role="alert">{errors.map(e=><li key={e}>{e}</li>)}</ul>}
-    {failed&&<Trouble sentence="These settings could not be saved. Check the network and connection, then try again."/>}
+    {failed!==null&&<Trouble sentence={failed||"These settings could not be saved. Check the network and connection, then try again."}/>}
     <div className="wz-actions"><button className="wz-primary" disabled={busy||(step==='packages'&&!planReady)||(step==='review'&&(!onSubmit||(requiresSetupPlan&&!planReady)))||(step==='route'&&hasSafe&&!onExisting)} onClick={()=>void next()}>{busy?'Recording…':step==='route'&&hasSafe?'Connect existing wallet':step==='review'?'Continue to agent wallet':'Continue'}</button></div>
     {step==='review'&&!onSubmit&&<p role="status">Setup recording is unavailable in this view.</p>}
     {step!=='route'&&(firstSetup&&step==='owners'||!(step==='owners'&&(inherited||!onExisting)))&&<p className="wz-small"><button className="wz-text-link" disabled={busy} onClick={back}>Back</button></p>}

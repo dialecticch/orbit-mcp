@@ -223,3 +223,25 @@ it("offers no existing-wallet link when the page gives no onExisting", async () 
   expect(button("I already have a Safe wallet")).toBeUndefined();
   expect(text()).not.toContain("Connect an existing wallet");
 });
+
+// A refused save shows Orbit's own sentence for the owner (its owner_words), never a guess; any other error keeps the fixed one.
+it("shows Orbit's own sentence when adding a network's owners is refused, and the fixed one otherwise", async () => {
+  const WORDS = "Orbit couldn't reach an Ethereum connection at this address. Check the address and try again.";
+  const refused = Object.assign(new Error("RPC identity check failed: error sending request"), { data: { code: "connection_unreachable", owner_words: WORDS } });
+  const onSubmit = vi.fn(async () => { throw refused; });
+  const inherited = { owners: [OWNER], threshold: 1, provenance: "From your Base wallet." };
+  await act(async () => { view = create(form({ onSubmit, inherited })); });
+  await act(async () => { button("Continue")!.props.onClick(); });
+  await flush();
+  expect(onSubmit).toHaveBeenCalledOnce();
+  expect(text()).toContain(WORDS);
+  expect(text()).not.toContain("These settings could not be saved");
+  expect(text()).not.toContain("RPC identity check failed");
+  await act(async () => view.unmount());
+  const plain = vi.fn(async () => { throw new Error("Refresh the add-chain source context before continuing."); });
+  await act(async () => { view = create(form({ onSubmit: plain, inherited })); });
+  await act(async () => { button("Continue")!.props.onClick(); });
+  await flush();
+  expect(text()).toContain("These settings could not be saved. Check the network and connection, then try again.");
+  expect(text()).not.toContain("Refresh the add-chain source context");
+});
