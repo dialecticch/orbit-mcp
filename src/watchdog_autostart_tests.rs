@@ -438,6 +438,10 @@ fn turning_off_ends_the_running_watchdog_or_changes_nothing() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(turned_off(&state).is_none());
+    // The stand-in's last `sleep` inherited its lock and outlives it by a moment.
+    while runtime::RuntimeLock::claim_for_start(&state).is_err() {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     let binary = stand_in(dir.path(), &state, "");
     assert_eq!(start_saved(&state, &binary), Started::Yes);
 
