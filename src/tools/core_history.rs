@@ -36,6 +36,9 @@ impl Service {
         let mut taken = 0;
         // A paired page shows the last reading this Orbit holds in memory, so after a start there
         // is one more reading per wallet, only while a page is paired.
+        #[cfg(not(feature = "write"))]
+        let paired = false;
+        #[cfg(feature = "write")]
         let paired =
             crate::owner::portal_pairings::list(&settings.state_dir()).is_ok_and(|l| !l.is_empty());
         for (machine, cfg) in &settings.machines {
