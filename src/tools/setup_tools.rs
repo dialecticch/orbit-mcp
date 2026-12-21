@@ -2399,6 +2399,7 @@ mod loss_check_report_tests {
 
     fn cycle(unmeasured: Option<Vec<ScopeUnmeasured>>) -> Cycle {
         Cycle {
+            unhealthy_since: None,
             version: None,
             pid: 1,
             process_start: None,
