@@ -582,8 +582,8 @@ where
                     }))
                 }
                 super::quick_setup::OperatorFunding::Unreadable(reason) => {
-                    lines.push(reason);
-                    Err(StopKind::Failed)
+                    lines.push(format!("{} ({reason})", super::executor::NETWORK_UNCHECKED));
+                    Err(StopKind::Wait)
                 }
             }
         }

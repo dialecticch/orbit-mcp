@@ -833,6 +833,39 @@ pub fn starting_gas_bound(
     Ok(safest)
 }
 
+/// What the agent does once the owner has the gas ask. Funding is not consent.
+const AFTER_THE_GAS_ASK: &str = "When the user says it is sent, read `get_onboarding_status` for this chain; once the gas has arrived, say so and ask \"Start?\". Call `run_quick_setup` with owner_started: true only after they reply start: it creates the Safe.";
+
+/// The owner's own sentence for the gas they are asked to send (`tell_the_user`), from the same
+/// figure as the agent's `next`. `None` when nobody is asked: nothing is short, the amount isn't
+/// known, or Orbit can move the gas itself.
+pub fn gas_ask_for_the_owner(chain_name: &str, funding: &serde_json::Value) -> Option<String> {
+    let offer = &funding["gas_route_offer"];
+    if offer["reason"] == "route_in_flight" || offer["available"] == true {
+        return None;
+    }
+    if offer["funding_plan"] == true && offer["funding_plan_top_up"] == true {
+        return None;
+    }
+    direct_gas_ask_words(chain_name, funding)
+}
+
+fn direct_gas_ask_words(chain_name: &str, funding: &serde_json::Value) -> Option<String> {
+    let wei = starting_gas_bound(funding)
+        .ok()
+        .flatten()
+        .filter(|wei| !wei.is_zero())?;
+    let address = funding["address"].as_str()?;
+    let network = crate::kit_chain::display_name(chain_name);
+    let unit = crate::kit_chain::network_by_key(chain_name)
+        .map(|n| n.native_symbol)
+        .or_else(|| funding["asset"].as_str())?;
+    Some(format!(
+        "Please send {} {unit} on {network} to your agent's wallet: {address}. It pays the network fees for setup and your agent's first actions. Tell me when it's sent. Nothing is created until you say start.",
+        four_decimals(wei)
+    ))
+}
+
 /// The funding ask with the computed figure, from the `operator_funding` block
 /// (`known_shortfall_wei` when the balance is readable and the estimate complete,
 /// else `recommended_initial_wei`), formatted to at most four decimals with the
@@ -856,7 +889,7 @@ fn direct_funding_ask(chain_name: &str, funding: &serde_json::Value) -> String {
                 .to_owned()
         }
         Ok(Some(wei)) => format!(
-            "Send {} {unit} on {network} to the operator wallet {address}. This includes the known setup allowance and retained gas reserve; unpriced costs may require more. Payments still require their own review. Funding is not consent: when the user says it is sent, read `get_onboarding_status` for this chain; once the gas has arrived, tell them so and ask \"Start?\". Run `run_quick_setup` again with owner_started: true only after they reply start: it creates the Safe.",
+            "Show tell_the_user exactly as written: it asks for {} {unit} on {network} to {address}. {AFTER_THE_GAS_ASK}",
             four_decimals(wei)
         ),
         // No bound at all is not "nothing is needed": the response carries no
@@ -891,8 +924,8 @@ mod start_after_gas_tests {
                 "balance_wei": "0"
             }),
         );
-        assert!(ask.starts_with("Send 0.001 ETH on Base"), "{ask}");
-        assert!(ask.contains("Funding is not consent"), "{ask}");
+        assert!(ask.contains("0.001 ETH on Base"), "{ask}");
+        assert!(ask.starts_with("Show tell_the_user"), "{ask}");
         assert!(!ask.contains("package access amount"), "{ask}");
         assert!(ask.contains("\"Start?\""), "{ask}");
         assert!(ask.contains("only after they reply start"), "{ask}");
@@ -927,7 +960,8 @@ pub fn fund_the_operator_from(chain_name: &str, funding: &serde_json::Value) -> 
     if needed && offer["available"] == true {
         let from = crate::kit_chain::display_name(offer["from_chain"].as_str().unwrap_or("base"));
         return format!(
-            "Orbit can cover this from the agent's own gas on {from} and keep the agent's reserve there. Call `prepare_gas_route` with to_chain={chain_name} and show the user the one sentence it returns: the amount, the most it may cost in network fees, the reserve kept on {from}, and the wallet that receives it. Call `send_prepared_gas` only after they approve that sentence, then `get_gas_send_status` until it says delivered, then run `run_quick_setup` again. If they'd rather send it themselves: {direct}"
+            "Orbit can cover this from the agent's own gas on {from} and keep the agent's reserve there. Call `prepare_gas_route` with to_chain={chain_name} and show the user the one sentence it returns: the amount, the most it may cost in network fees, the reserve kept on {from}, and the wallet that receives it. Call `send_prepared_gas` only after they approve that sentence, then `get_gas_send_status` until it says delivered, then run `run_quick_setup` again. If they'd rather send it themselves, tell them: \"{}\" {AFTER_THE_GAS_ASK}",
+            direct_gas_ask_words(chain_name, funding).unwrap_or_default()
         );
     }
     direct
@@ -2490,9 +2524,16 @@ mod tests {
     fn the_amount_to_send_is_one_string_for_the_agent_and_the_page() {
         let block = serde_json::json!({"address":"0x1111111111111111111111111111111111111111","status":"partial","known_shortfall_wei":"5320000000000000","balance_wei":"0","recommended_initial_wei":"500000000000000"});
         assert_eq!(send_amount(&block).as_deref(), Some("0.0054"));
-        assert!(fund_the_operator_from("base", &block).starts_with("Send 0.0054 ETH on Base"));
+        assert!(fund_the_operator_from("base", &block).contains(" 0.0054 ETH on Base"));
+        assert_eq!(
+            gas_ask_for_the_owner("base", &block).as_deref(),
+            Some(
+                "Please send 0.0054 ETH on Base to your agent's wallet: 0x1111111111111111111111111111111111111111. It pays the network fees for setup and your agent's first actions. Tell me when it's sent. Nothing is created until you say start."
+            )
+        );
         let covered = serde_json::json!({"known_shortfall_wei":"0","balance_wei":"900000000000000","recommended_initial_wei":"500000000000000"});
         assert_eq!(send_amount(&covered), None);
+        assert_eq!(gas_ask_for_the_owner("base", &covered), None);
         assert_eq!(send_amount(&serde_json::json!({"unavailable":"x"})), None);
     }
 
@@ -2505,11 +2546,13 @@ mod tests {
         let ask = fund_the_operator_from("mainnet", &block);
         assert!(ask.contains("run_funding_plan"), "{ask}");
         assert!(ask.contains("Safe on Base first tops up"), "{ask}");
-        assert!(!ask.starts_with("Send "), "{ask}");
+        assert!(!ask.contains("tell_the_user"), "{ask}");
+        assert_eq!(gas_ask_for_the_owner("mainnet", &block), None);
         // Without the plan's top-up, the owner is asked as before.
         let mut short = block.clone();
         short["gas_route_offer"] = serde_json::json!({"available": false});
-        assert!(fund_the_operator_from("mainnet", &short).starts_with("Send "));
+        assert!(fund_the_operator_from("mainnet", &short).starts_with("Show tell_the_user"));
+        assert!(gas_ask_for_the_owner("mainnet", &short).is_some());
     }
 
     /// A stray `recommendation_unavailable` key from an old block does not change
@@ -2541,14 +2584,14 @@ mod tests {
         // not lower the ask.
         let block = serde_json::json!({"address":"0x1111111111111111111111111111111111111111","known_shortfall_wei":"350000000000000","estimate_complete":true,"recommended_initial_wei":"500000000000000"});
         let exact = fund_the_operator_from("base", &block);
-        assert!(exact.starts_with("Send 0.0005 ETH on Base to the operator wallet 0x1111111111111111111111111111111111111111."));
-        assert!(exact.contains("retained gas reserve"));
-        assert!(exact.contains("Payments still require their own review"));
-        assert!(exact.contains("again with owner_started: true only after they reply start"));
+        assert!(
+            exact.contains("0.0005 ETH on Base to 0x1111111111111111111111111111111111111111.")
+        );
+        assert!(exact.contains("with owner_started: true only after they reply start"));
         let above = serde_json::json!({"address":"0x1111111111111111111111111111111111111111","known_shortfall_wei":"900000000000000","estimate_complete":true,"recommended_initial_wei":"500000000000000"});
-        assert!(fund_the_operator_from("base", &above).starts_with("Send 0.0009 ETH on Base"));
+        assert!(fund_the_operator_from("base", &above).contains(" 0.0009 ETH on Base"));
         let partial = serde_json::json!({"address":"0x1111111111111111111111111111111111111111","known_shortfall_wei":"1","estimate_complete":false,"recommended_initial_wei":"500000000000000"});
-        assert!(fund_the_operator_from("base", &partial).starts_with("Send 0.0005 ETH on Base"));
+        assert!(fund_the_operator_from("base", &partial).contains(" 0.0005 ETH on Base"));
         // Three answers, kept apart. A response carrying no bound has no figure and
         // says so; a bound that was read and is zero is a wallet that needs nothing,
         // and must not be told the amount could not be estimated.
@@ -2587,7 +2630,7 @@ mod tests {
         // A bound the block does not carry at all is absent, not unreadable:
         // the ask is still the maximum of the ones that are there.
         let only_shortfall = serde_json::json!({"address":"0x1111111111111111111111111111111111111111","known_shortfall_wei":"900000000000000"});
-        assert!(fund_the_operator_from("base", &only_shortfall).starts_with("Send 0.0009 ETH"));
+        assert!(fund_the_operator_from("base", &only_shortfall).contains(" 0.0009 ETH"));
         assert_eq!(
             four_decimals(alloy::primitives::U256::from(1_000_000_000_000_000u128)),
             "0.001"
@@ -3662,13 +3705,13 @@ mod acceptance_spec5_gas {
         let f = json!({"address": ADDR, "known_shortfall_wei": "150000000000000000",
                        "recommended_initial_wei": "1000000000000000000", "estimate_complete": true});
         let s = fund_the_operator_from("base", &f);
-        assert!(s.contains("Send 1 ETH"), "{s}");
+        assert!(s.contains(" 1 ETH"), "{s}");
         assert!(!s.contains("0.15"), "{s}");
         // … and with the shortfall above it, the shortfall.
         let bigger_shortfall = json!({"address": ADDR, "known_shortfall_wei": "1000000000000000000",
                        "recommended_initial_wei": "150000000000000000", "estimate_complete": true});
         let s = fund_the_operator_from("base", &bigger_shortfall);
-        assert!(s.contains("Send 1 ETH"), "{s}");
+        assert!(s.contains(" 1 ETH"), "{s}");
         assert!(s.contains("ETH"), "{s}"); // unit
         assert!(s.contains("Base"), "{s}"); // network display name
         assert!(s.contains(ADDR), "{s}"); // the full address
@@ -3682,7 +3725,7 @@ mod acceptance_spec5_gas {
         let f = json!({"address": ADDR, "known_shortfall_wei": "150000000000000000",
                        "recommended_initial_wei": "1000000000000000000", "estimate_complete": false});
         let s = fund_the_operator_from("base", &f);
-        assert!(s.contains("Send 1 ETH"), "{s}");
+        assert!(s.contains(" 1 ETH"), "{s}");
         assert!(!s.contains("0.15"), "{s}");
     }
 
@@ -3694,12 +3737,12 @@ mod acceptance_spec5_gas {
         let f = json!({"address": ADDR, "known_shortfall_wei": "4413909805265936",
                        "recommended_initial_wei": "500000000000000", "estimate_complete": false});
         let s = fund_the_operator_from("base", &f);
-        assert!(s.contains("Send 0.0045 ETH"), "{s}");
+        assert!(s.contains(" 0.0045 ETH"), "{s}");
         assert!(!s.contains("0.0005"), "{s}");
         // And with the estimate complete, the same rule gives the same answer.
         let complete = json!({"address": ADDR, "known_shortfall_wei": "4413909805265936",
                               "recommended_initial_wei": "500000000000000", "estimate_complete": true});
-        assert!(fund_the_operator_from("base", &complete).contains("Send 0.0045 ETH"));
+        assert!(fund_the_operator_from("base", &complete).contains(" 0.0045 ETH"));
     }
 
     #[test]
@@ -4267,6 +4310,15 @@ mod w5_gas_route_offer_tests {
             ask.contains("0.001 HYPE on HyperEVM"),
             "the direct ask stays: {ask}"
         );
+        // The owner is asked for the one approval, not for the gas.
+        assert!(ask.contains("Please send 0.001 HYPE on HyperEVM"), "{ask}");
+        assert_eq!(
+            gas_ask_for_the_owner(
+                "hyperevm",
+                &needs(serde_json::json!({"available": true, "from_chain": "base"}))
+            ),
+            None
+        );
         let ask =
             fund_the_operator_from("hyperevm", &needs(serde_json::json!({"available": false})));
         assert!(!ask.contains("prepare_gas_route"), "{ask}");
@@ -4306,7 +4358,7 @@ mod w5_gas_route_offer_tests {
             &needs(serde_json::json!({"available": false, "reason": "no_signed_route"})),
         );
         assert!(
-            ask.starts_with("Send 0.001 HYPE on HyperEVM to the operator wallet"),
+            ask.starts_with("Show tell_the_user") && ask.contains("0.001 HYPE on HyperEVM"),
             "{ask}"
         );
         assert!(!ask.contains("prepare_gas_route"), "{ask}");

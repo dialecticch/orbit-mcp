@@ -106,7 +106,9 @@ fn a_fresh_quick_setup_is_refused_before_any_write() {
     let t = text(&out);
     assert_eq!(out.status.code(), Some(3), "{t}");
     assert!(
-        t.contains("An access code is needed before setup can start. Nothing was changed."),
+        t.contains("An access code is needed before setup can start.")
+            && t.contains("https://orbit.dialectic.com/beta")
+            && t.contains("Nothing was changed."),
         "{t}"
     );
     assert_eq!(

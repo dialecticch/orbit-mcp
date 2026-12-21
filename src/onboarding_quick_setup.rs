@@ -734,9 +734,11 @@ mod tests {
                 .ends_with("no command applies until that is resolved")
         );
         assert!(
-            v.next.why.as_deref().unwrap().starts_with(
-                "safe_deployed REFUSES to advance — what was recorded and what is true disagree."
-            ),
+            v.next
+                .why
+                .as_deref()
+                .unwrap()
+                .starts_with("Setup is paused: your wallet doesn't match what was recorded."),
             "{:?}",
             v.next.why
         );

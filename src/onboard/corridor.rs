@@ -202,6 +202,15 @@ pub fn mandate_not_drafted_next() -> &'static str {
      run run_quick_setup again."
 }
 
+/// The next step when the recorded answers were there and drafting the limits failed.
+pub fn limits_draft_failed_next(why: &str) -> String {
+    format!(
+        "Orbit couldn't draft the limits: {}. Fix that, then run run_quick_setup again. Don't ask \
+         the owner again for answers already recorded.",
+        why.trim_end_matches('.')
+    )
+}
+
 /// `next` when a mandate proposal is already pending: present it.
 pub fn mandate_pending_next() -> &'static str {
     "A mandate proposal is pending. Call present_mandate_for_signing, relay its signing link to \
