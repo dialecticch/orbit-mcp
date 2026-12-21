@@ -44,6 +44,14 @@ impl Rig {
             state.join("pass"),
         );
         private(rig.config(), &text);
+        // Orbit's own settings for the same wallet; without any it starts in its diagnostic mode.
+        std::fs::create_dir_all(rig.dir.path().join("xdg/orbit")).unwrap();
+        private(
+            rig.dir.path().join("xdg/orbit/config.toml"),
+            "[rpc_urls]\nbase = \"http://127.0.0.1:1\"\n[safes.main]\nchain = \"base\"\n\
+             safe = \"0x1111111111111111111111111111111111111111\"\n\
+             module = \"0x2222222222222222222222222222222222222222\"\n",
+        );
         rig
     }
     fn state(&self) -> PathBuf {
@@ -69,6 +77,7 @@ impl Rig {
     /// Opens Orbit as an AI app does. Dropping its input closes it.
     fn open_orbit(&self) -> Child {
         let mut c = self.program(env!("CARGO_BIN_EXE_orbit-mcp"));
+        c.stderr(std::fs::File::create(self.dir.path().join("orbit.log")).unwrap());
         let mut orbit = c.stdin(Stdio::piped()).spawn().unwrap();
         let hello = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"rig","version":"1"}}}"#;
         let done = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
@@ -156,7 +165,10 @@ fn killed_protection_comes_back_and_turned_off_protection_stays_off() {
     first.wait().unwrap();
 
     let orbit = rig.open_orbit();
-    let back = rig.watchdog(ran, 60).expect("Orbit starts it again");
+    let back = rig.watchdog(ran, 60).unwrap_or_else(|| {
+        let log = std::fs::read_to_string(rig.dir.path().join("orbit.log")).unwrap_or_default();
+        panic!("Orbit didn't start it again. Its log:\n{log}")
+    });
     close(orbit);
     assert!(runs(back), "it outlives Orbit");
 
