@@ -526,6 +526,37 @@ fn a_takeover_never_leaves_two_and_never_ends_protection_silently() {
     }
 }
 
+/// The old one ignores the request and stops by itself once the try has given up: protection still
+/// ends up on. Turned off meanwhile, it stays off.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_watchdog_that_stops_late_is_started_again_unless_it_was_turned_off() {
+    for off in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        stopped_here(&state);
+        let late = running(dir.path(), &state, false);
+        let binary = stand_in(dir.path(), &state, "");
+        let live = || runtime::load(&state).is_some_and(|c| c.live());
+        let result = std::thread::scope(|threads| {
+            threads.spawn(|| {
+                // Past the four looks, a second in all, that the try below gives it.
+                std::thread::sleep(std::time::Duration::from_millis(2_500));
+                if off {
+                    config::save(&turned_off_path(&state), b"{\"since\":1}").unwrap();
+                }
+                // SAFETY: the pid is this test's own child, still running.
+                unsafe { libc::kill(late.pid as i32, libc::SIGKILL) };
+            });
+            take_over_until_it_runs(&state, &binary, 4, &[4], live, || {
+                panic!("the login start isn't needed")
+            })
+        });
+        assert_eq!(result.is_err(), off, "{result:?}");
+        assert_eq!(runs(&state), usize::from(!off), "{result:?}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn turning_off_ends_the_running_watchdog_or_changes_nothing() {

@@ -17,6 +17,20 @@ pub fn log_path(state: &Path) -> PathBuf {
     runtime::directory(state).join("watchdog.log")
 }
 
+#[cfg(unix)]
+fn open_log(state: &Path) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(log_path(state))
+        .map_err(|e| e.to_string())?;
+    log.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| e.to_string())?;
+    Ok(log)
+}
 /// Starts the watchdog on the saved `path`, whose content is `config`. The caller has saved the
 /// file and holds the startup lock; `lock` is released just before the start, because the child
 /// takes the same lock before opening its signer.
@@ -28,17 +42,7 @@ pub fn start(
     binary: &Path,
     lock: runtime::RuntimeLock,
 ) -> Result<runtime::Spawned, String> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let output = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(log_path(state))
-        .map_err(|e| e.to_string())?;
-    output
-        .set_permissions(std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| e.to_string())?;
+    let output = open_log(state)?;
     // Only what the guardian's signer and the runtime need.
     let guardian = crate::watchdog_config::parse(config)?.guardian;
     let env = runtime::watchdog_env(&guardian, std::env::vars_os());
@@ -370,30 +374,65 @@ fn run_login_unit(state: &Path) -> Result<(), String> {
     }
     Err("its watchdog hasn't reported.".into())
 }
-/// [`take_over`] with this install's programs; one try, logged. `prepare_watchdog` calls it first.
+/// The whole move, in a process of its own ([`move_to_this_session`]): tries again when the running
+/// one couldn't be stopped, and never ends with protection off that wasn't turned off, also when the
+/// old one stops only after a try gave up on it.
 #[cfg(unix)]
-pub fn take_over_from_login_start(state: &Path) -> Started {
-    if !ends_at_logout_needlessly(state) {
-        return Started::AlreadyRunning;
+fn take_over_until_it_runs(
+    state: &Path,
+    binary: &Path,
+    polls: u32,
+    waits: &[u64],
+    needed: impl Fn() -> bool,
+    login_start: impl Fn() -> Result<(), String>,
+) -> Result<String, String> {
+    let mut last = take_over(state, binary, polls, &needed, &login_start);
+    for wait in waits {
+        if !matches!(last, Started::Later(_)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(*wait));
+        last = take_over(state, binary, polls, &needed, &login_start);
     }
-    let result = match binary_beside_orbit() {
-        Ok(binary) => take_over(
-            state,
-            &binary,
-            STOP_POLLS,
-            || ends_at_logout_needlessly(state),
-            || run_login_unit(state),
-        ),
-        Err(e) => Started::No(e),
+    if last == Started::Yes {
+        return Ok("Protection moved from the login start to this session.".into());
+    }
+    let now = start_with_retries(state, binary, &[15, 30, 60, 120]);
+    let moved = match last {
+        Started::Later(why) | Started::No(why) => format!("Protection was not moved: {why}"),
+        _ => "Protection didn't need to be moved.".into(),
     };
-    match &result {
-        Started::Yes => tracing::info!("protection moved from the login start to this session"),
-        Started::AlreadyRunning => {}
-        Started::Later(why) | Started::No(why) => {
-            tracing::warn!(reason = %crate::redact::scrub(why), "protection was not moved from the login start")
+    match now {
+        Started::Yes => Ok(format!("{moved} It had stopped and was started again.")),
+        Started::AlreadyRunning => Ok(format!("{moved} It is running.")),
+        Started::Later(why) | Started::No(why) => Err(format!("{moved} It isn't running: {why}")),
+    }
+}
+/// Moves protection from the login start to this Orbit's session, if it would end at logout there.
+/// A separate process does it, so protection comes back even when Orbit is closed or killed halfway.
+#[cfg(unix)]
+pub fn move_to_this_session(state: &Path) -> Option<runtime::Spawned> {
+    if !ends_at_logout_needlessly(state) || turned_off(state).is_some() {
+        return None;
+    }
+    let started = binary_beside_orbit().and_then(|binary| {
+        let mut command = std::process::Command::new(binary);
+        command
+            .arg("--take-over")
+            .arg("--config")
+            .arg(config_path(state));
+        // Orbit's own environment: the guardian key's passphrase may come from it. The watchdog
+        // itself gets only what `start` picks from it.
+        runtime::spawn_in_own_session(command, std::env::vars_os().collect(), open_log(state)?)
+            .map_err(|e| e.to_string())
+    });
+    match started {
+        Ok(process) => Some(process),
+        Err(why) => {
+            tracing::warn!(reason = %crate::redact::scrub(&why), "protection was not moved from the login start");
+            None
         }
     }
-    result
 }
 
 /// Orbit's own start: brings protection back when it ran here and stopped, and keeps the login item
@@ -412,16 +451,7 @@ pub fn at_orbit_start(state: PathBuf) {
                 bring_back(&state);
             }
             // Also when the login start was the one that just brought it back.
-            for wait in [15, 60, 0] {
-                match take_over_from_login_start(&state) {
-                    Started::Later(_) => std::thread::sleep(std::time::Duration::from_secs(wait)),
-                    Started::No(_) if !runtime::load(&state).is_some_and(|c| c.live()) => {
-                        bring_back(&state);
-                        break;
-                    }
-                    _ => break,
-                }
-            }
+            move_to_this_session(&state);
             keep_login_item(&state);
         });
     if let Err(e) = spawned {
@@ -925,6 +955,7 @@ pub fn command(argv: &[String]) -> Option<i32> {
     let asked = argv.get(1)?.as_str();
     if ![
         "--start-saved",
+        "--take-over",
         "--turn-off",
         "--remove-login-start",
         "--restore-login-start",
@@ -950,6 +981,17 @@ pub fn command(argv: &[String]) -> Option<i32> {
     };
     let done = match asked {
         "--start-saved" => run_start_saved(&state),
+        // Orbit's own, not for a person: see `move_to_this_session`.
+        "--take-over" => binary_beside_orbit().and_then(|binary| {
+            take_over_until_it_runs(
+                &state,
+                &binary,
+                STOP_POLLS,
+                &[15, 60, 60],
+                || ends_at_logout_needlessly(&state),
+                || run_login_unit(&state),
+            )
+        }),
         "--turn-off" => {
             use std::io::IsTerminal;
             let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
