@@ -318,11 +318,13 @@ describe('Portfolio',()=>{
    open_orders:{rows:[order(SL,'ETH'),order(TP,'ETH'),order(LIMIT,'BTC','buy',[order(CHILD,'BTC','sell')]),order(LONELY,'SOL','sell'),order(UNREAD,null)],complete:true,issues:[],provenance:fresh}};
   const d={...doc([safe({})]),core_accounts:[{safe:'hyper',safe_address:'0x'+'2'.repeat(40),chain_id:999,source:'x',issues:[],accounts:[account]}]} as unknown as GlobalPortfolioSnapshot;
   const html=renderToStaticMarkup(<PortfolioSummaryView summary={portfolioSummary(d)} sub="x"/>).replace(/&#x27;/g,"'");
-  const lines=[...html.matchAll(/<td class="b-wide">[^<]*<small>([^<]*)<\/small>/g)].map(m=>m[1]).find(t=>t.includes('Short 1.5 ETH'))!.split('\n');
+  // One element per line; each open order sits indented (b-order) under its position.
+  const block=[...html.matchAll(/<td class="b-wide">[^<]*<small>(.*?)<\/small><\/td>/g)].map(m=>m[1]).find(t=>t.includes('Short 1.5 ETH'))!;
+  const lines=[...block.matchAll(/<span class="(b-line(?: b-order)?)">([^<]*)<\/span>/g)].map(m=>(m[1].includes('b-order')?'  ':'')+m[2]);
   expect(lines).toEqual([
-   'Long 0.1 BTC · Isolated 5× · Profit +$120.00','Margin $1,900.00',LIMIT,CHILD,
-   'Short 1.5 ETH · Cross 3× · Loss -$55.00','Margin $1,500.00 · Liquidation $3,950.50',SL,TP,
-   LONELY,UNREAD,
+   'Long 0.1 BTC · Isolated 5× · Profit +$120.00','Margin $1,900.00','  '+LIMIT,'  '+CHILD,
+   'Short 1.5 ETH · Cross 3× · Loss -$55.00','Margin $1,500.00 · Liquidation $3,950.50','  '+SL,'  '+TP,
+   '  '+LONELY,'  '+UNREAD,
   ]);
   // Nothing on the page names an order: no stop-loss or take-profit label is made up here.
   expect(html).not.toMatch(/Stop-loss|Take-profit/);

@@ -109,7 +109,7 @@ export function PortfolioSummaryView({summary:s,sub,doc,asOf,old,stale=[],busy,o
     <div><Ring title="By type" parts={view.byKind}/></div>
     <div><Ring title="By network" parts={view.byNetwork.map(p=>({...p,mark:<NetworkIcon chain={networkChain(p.label)} name={p.label}/>}))}/></div>
    </div>}
-   <HoldingsTable showKey={false} types={lineTypes(view.lines)} rows={view.lines.map(l=>l.value===null?{...l,note:`${l.symbol} has no price just now, so it isn’t in the total.`}:l)}/>
+   <HoldingsTable showKey={false} types={lineTypes(view.lines)} rows={view.lines.map(l=>{const r=l.extraLines?{...l,extra:<>{l.extraLines.map((x,i)=><span key={i} className={x.order?'b-line b-order':'b-line'}>{x.text}</span>)}</>}:l;return r.value===null?{...r,note:`${r.symbol} has no price just now, so it isn’t in the total.`}:r;})}/>
   </section>}
   {doc&&<Fees doc={doc}/>}
  </div></div>;

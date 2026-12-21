@@ -101,3 +101,5 @@
 @media (prefers-reduced-motion:reduce){.b-sun path,.b-sun button,.b-fold svg{transition:none}}
 /* A holding's extra lines (a perp position, its margin, its orders) each on their own line. */
 .b-holdings td small{white-space:pre-line}
+/* Line by line, with each open order indented under its position. */
+.b-holdings small .b-line{display:block}.b-holdings small .b-order{padding-left:1.25em}
