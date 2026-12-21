@@ -216,6 +216,10 @@ pub(crate) fn confirmation_status(
     let (Some(at), Some((owners, threshold))) = (locate(ctx, name), live) else {
         return "unknown";
     };
+    // A record taken from the network says who controls the Safe, not that the user does.
+    if crate::onboard::connected_safe::not_confirmed(&ctx.settings, name) {
+        return "unknown";
+    }
     let pin = owner_pin::trusted(&ctx.settings.state_dir(), &at.qs_key, at.chain_id, at.safe);
     match owner_pin::judge(pin, owners, threshold) {
         Ok(_) => "confirmed",

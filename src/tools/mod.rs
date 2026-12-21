@@ -5236,9 +5236,14 @@ impl ServerHandler for Service {
                 known,
                 for_people(scrub_tool_outcome(
                     // A refusal at a nonce another send holds says which, and how to settle it.
-                    self.call_with_identity(request, context)
-                        .await
-                        .map_err(held_send_data),
+                    // A connected wallet Orbit can't confirm as the user's is never asked money for.
+                    crate::onboard::connected_safe::hold_outcome(
+                        &self.settings(),
+                        &tool,
+                        args.as_ref(),
+                        self.call_with_identity(request, context).await,
+                    )
+                    .map_err(held_send_data),
                 )),
             ),
         )
@@ -5982,6 +5987,9 @@ pub(crate) struct MachineListEntry {
     /// "No Safe is set up yet." beside a null `safe`.
     #[serde(skip_serializing_if = "Option::is_none")]
     safe_note: Option<&'static str>,
+    /// The Safe was connected and Orbit can't confirm it is the user's (`connected_safe`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    ownership_not_confirmed: bool,
     module: String,
     rootfile_source: String,
     action_count: usize,

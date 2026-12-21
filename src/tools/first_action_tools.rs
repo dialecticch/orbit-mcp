@@ -222,6 +222,14 @@ impl Service {
         Parameters(args): Parameters<FirstActionArgs>,
     ) -> Result<CallToolResult, McpError> {
         let cfg = self.machine_cfg(&args.safe)?;
+        if crate::onboard::connected_safe::not_confirmed(&self.settings(), &args.safe) {
+            return response(
+                json!({"ready": false, "safe": args.safe, "chain": cfg.chain,
+                "ownership_not_confirmed": true, "checked_at": chrono::Utc::now().to_rfc3339(),
+                "reason": crate::onboard::connected_safe::NOT_CONFIRMED,
+                "next": crate::onboard::connected_safe::NOT_CONFIRMED_NEXT}),
+            );
+        }
         let base = json!({"ready": false, "safe": args.safe, "safe_address": cfg.safe, "chain": cfg.chain,
             "checked_at": chrono::Utc::now().to_rfc3339(), "reason": "First action has not been verified."});
         match tokio::time::timeout(

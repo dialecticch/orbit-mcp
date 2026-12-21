@@ -98,13 +98,19 @@ pub async fn probe_chain(rpc: &str, safe: Address) -> ProbeOutcome {
     match provider.get_code_at(safe).await {
         Ok(code) if code.is_empty() => ProbeOutcome::NoContract,
         Ok(_) => {
-            // Code exists; a call failure now is a shape verdict, not reachability.
+            // Code exists; a call that reverts or answers something else is a shape verdict.
             match ISafeThreshold::new(safe, &provider)
                 .getThreshold()
                 .call()
                 .await
             {
                 Ok(_) => ProbeOutcome::Safe,
+                // A busy or dropped connection says nothing about the contract.
+                Err(alloy::contract::Error::TransportError(e))
+                    if !crate::onboard::reference_rpc::is_revert_error(&e) =>
+                {
+                    ProbeOutcome::Unreachable(e.to_string())
+                }
                 Err(_) => ProbeOutcome::ContractNotSafe,
             }
         }
@@ -129,6 +135,20 @@ pub enum ModuleSource {
     None,
 }
 
+/// Whether Orbit's module is enabled on the Safe, as far as the reads say.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OnSafe {
+    /// The adopted module is in the Safe's own list of enabled modules.
+    Enabled,
+    /// More than one module there could be it, and the caller named none.
+    Several,
+    /// The Safe's list was read, and it isn't in it.
+    NotThere,
+    /// A read got no answer, so nothing is known.
+    NotRead,
+}
+
 /// The identification result for one chain: what was adopted (if anything),
 /// how, and the enumeration/verification words VERBATIM (`lines`).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -137,6 +157,7 @@ pub struct ModuleIdentification {
     pub module: Option<String>,
     pub deploy_block: Option<u64>,
     pub source: ModuleSource,
+    pub on_safe: OnSafe,
     /// The enumeration verdict, each candidate with what matched, and — for a
     /// supplied address — the verification verdict. In the words the
     /// discovery code uses; nothing paraphrased.
@@ -155,6 +176,26 @@ pub async fn identify_module(
     let mut lines: Vec<String> = Vec::new();
     let outcome = crate::onboard::discover::discover(provider, safe, chain, name).await;
     let mut adopted: Option<(String, Option<u64>)> = None;
+    let on_safe = match &outcome {
+        Err(_) => OnSafe::NotRead,
+        Ok(d) => match supplied {
+            Some(m) => match d
+                .candidates
+                .iter()
+                .find(|c| c.address == m.to_checksum(None))
+            {
+                Some(c) if c.verified => OnSafe::Enabled,
+                Some(c) if c.unread => OnSafe::NotRead,
+                _ => OnSafe::NotThere,
+            },
+            None => match d.candidates.iter().filter(|c| c.verified).count() {
+                1 => OnSafe::Enabled,
+                0 if d.candidates.iter().any(|c| c.unread) => OnSafe::NotRead,
+                0 => OnSafe::NotThere,
+                _ => OnSafe::Several,
+            },
+        },
+    };
     match &outcome {
         Ok(d) => {
             lines.push(d.verdict.clone());
@@ -194,6 +235,7 @@ pub async fn identify_module(
             module: Some(m),
             deploy_block: b,
             source: ModuleSource::Enumerated,
+            on_safe,
             lines,
         };
     }
@@ -202,6 +244,7 @@ pub async fn identify_module(
             module: None,
             deploy_block: None,
             source: ModuleSource::None,
+            on_safe,
             lines,
         };
     };
@@ -218,6 +261,7 @@ pub async fn identify_module(
                 module: Some(m.to_checksum(None)),
                 deploy_block: None,
                 source: ModuleSource::SuppliedUnverified,
+                on_safe,
                 lines,
             }
         }
@@ -231,6 +275,7 @@ pub async fn identify_module(
                 module: None,
                 deploy_block: None,
                 source: ModuleSource::None,
+                on_safe,
                 lines,
             }
         }
@@ -243,6 +288,7 @@ pub async fn identify_module(
                     module: Some(v.candidate.address.clone()),
                     deploy_block: None,
                     source: ModuleSource::SuppliedVerified,
+                    on_safe,
                     lines,
                 }
             } else {
@@ -254,6 +300,7 @@ pub async fn identify_module(
                     module: None,
                     deploy_block: None,
                     source: ModuleSource::None,
+                    on_safe,
                     lines,
                 }
             }

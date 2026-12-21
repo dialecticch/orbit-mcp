@@ -1,0 +1,727 @@
+//! Connecting an existing Safe: only a Safe that answers, never one the user doesn't control
+//! without saying so, and no request for money until Orbit knows it is the user's.
+use super::*;
+use crate::onboard::{
+    connected_safe,
+    owner_pin::{OwnerPin, PinSource},
+    quick_setup::{ExpectedOwners, QuickSetupState, Receipt, Store},
+    reference_rpc,
+    rpc_stub_tests_support::{self as rpc, Stub},
+};
+use crate::tools::ConfigureSafeChain;
+use alloy::primitives::{Address, address};
+
+const SAFE: Address = address!("f39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
+const USER: Address = Address::repeat_byte(0xa1);
+const STRANGER: Address = Address::repeat_byte(0xee);
+const OTHER_SAFE: Address = Address::repeat_byte(0x5a);
+const MODULE: Address = Address::repeat_byte(0x6b);
+
+fn network(owners: Option<Address>) -> Stub {
+    let s = rpc::state(100, 7);
+    if let Some(o) = owners {
+        let mut st = s.lock().unwrap();
+        st.owners.insert(SAFE, (vec![o], 1));
+        st.code_also.push(SAFE);
+        drop(st);
+        rpc::enable_module(&s, SAFE, MODULE);
+    }
+    s
+}
+
+/// A service whose Base connection is `url`. Its config is not on disk yet.
+async fn service(dir: &std::path::Path, url: &str) -> Service {
+    let url = url.to_string();
+    crate::tools::tests::offline_service_with(dir, |s| {
+        s.rpc_urls
+            .insert("base".into(), crate::settings::Endpoints::One(url));
+    })
+    .await
+}
+
+async fn connect(svc: &Service, apply: bool) -> Result<serde_json::Value, McpError> {
+    let r = svc
+        .configure_safe(Parameters(ConfigureSafeArgs {
+            safe: SAFE.to_checksum(None),
+            chains: Some(vec![ConfigureSafeChain {
+                chain: "base".into(),
+                rpc: None,
+                module: None,
+            }]),
+            apply_config: Some(apply),
+        }))
+        .await?;
+    Ok(serde_json::from_str(&r.content[0].as_text().unwrap().text).unwrap())
+}
+
+/// The setup receipts of a Safe Orbit created and handed to `owner`.
+fn finished_setup(state: &std::path::Path, chain: &str, safe: Address, owner: Address) {
+    let store = Store::new(state.join("quick-setup"));
+    let receipt = |state: &str, extra: serde_json::Value| -> Receipt {
+        let mut v = serde_json::json!({"state": state, "chain": chain, "detail": {}, "at": 1});
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(v).unwrap()
+    };
+    store
+        .put(&receipt(
+            "safe_deployed",
+            serde_json::json!({"actual": safe}),
+        ))
+        .unwrap();
+    let mut transferred = receipt("ownership_transferred", serde_json::json!({}));
+    transferred.expected_owners = Some(ExpectedOwners {
+        signers: vec![owner],
+        threshold: 1,
+        operator: Address::repeat_byte(0x0b),
+    });
+    assert_eq!(transferred.state, QuickSetupState::OwnershipTransferred);
+    store.put(&transferred).unwrap();
+}
+
+fn marked(dir: &std::path::Path) -> bool {
+    dir.join("connected-safes").exists()
+}
+
+/// The configured Safe `base-safe`, put in place whether or not the test build took the written
+/// config at its reload.
+fn configured(svc: &Service) {
+    let mut s = svc.inner.settings.write().unwrap();
+    let mut m = s.machines["demo"].clone();
+    m.chain = "base".into();
+    m.safe = SAFE;
+    m.default_context = false;
+    s.machines.insert("base-safe".into(), m);
+}
+
+fn code(e: &McpError) -> &str {
+    e.data.as_ref().unwrap()["code"].as_str().unwrap()
+}
+
+#[tokio::test]
+async fn an_address_that_is_no_safe_is_refused_and_nothing_is_saved() {
+    let contract = network(None);
+    contract.lock().unwrap().code_also.push(SAFE);
+    for (stub, expected) in [
+        (network(None), "no_safe_at_address"),
+        (contract, "not_a_safe"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service(dir.path(), &rpc::serve(stub).await).await;
+        let e = connect(&svc, true).await.unwrap_err();
+        assert_eq!(code(&e), expected, "{}", e.message);
+        assert!(e.message.contains("nothing was saved"), "{}", e.message);
+        assert!(!svc.settings().config_path().exists());
+        assert!(!marked(dir.path()));
+    }
+}
+
+#[tokio::test]
+async fn a_network_that_cannot_be_read_saves_nothing_and_says_try_again() {
+    let busy = network(Some(USER));
+    busy.lock().unwrap().call_error = Some("header not found".into());
+    for url in [
+        "http://127.0.0.1:1".to_string(),
+        // The address has code, and the calls to it get no answer: not a verdict on the wallet.
+        rpc::serve(busy).await,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service(dir.path(), &url).await;
+        let e = connect(&svc, true).await.unwrap_err();
+        assert_eq!(code(&e), "safe_unreadable", "{}", e.message);
+        assert!(e.message.contains("Try again"), "{}", e.message);
+        assert!(!svc.settings().config_path().exists());
+        // A dry run never says it would connect it.
+        let v = connect(&svc, false).await.unwrap();
+        assert_eq!(v["config"]["would_write"], serde_json::json!([]), "{v}");
+        assert!(v["next"].as_str().unwrap().contains("refused"), "{v}");
+    }
+}
+
+/// The reference connections decide who controls it, not a connection the agent may have supplied.
+#[tokio::test]
+async fn the_reference_connections_decide_who_controls_it() {
+    let dir = tempfile::tempdir().unwrap();
+    finished_setup(dir.path(), "mainnet", OTHER_SAFE, USER);
+    let svc = service(dir.path(), &rpc::serve(network(Some(USER))).await).await;
+    reference_rpc::set_test_references(vec![rpc::serve(network(Some(STRANGER))).await]);
+    let e = connect(&svc, true).await.unwrap_err();
+    assert_eq!(code(&e), "not_the_users_safe", "{}", e.message);
+    reference_rpc::set_test_references(vec!["http://127.0.0.1:1".into()]);
+    let e = connect(&svc, true).await.unwrap_err();
+    assert_eq!(code(&e), "safe_unreadable", "{}", e.message);
+    assert!(!marked(dir.path()));
+}
+
+#[tokio::test]
+async fn a_safe_the_users_known_key_does_not_control_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    finished_setup(dir.path(), "mainnet", OTHER_SAFE, USER);
+    let svc = service(dir.path(), &rpc::serve(network(Some(STRANGER))).await).await;
+    let e = connect(&svc, true).await.unwrap_err();
+    assert_eq!(code(&e), "not_the_users_safe", "{}", e.message);
+    for key in [USER, STRANGER] {
+        assert!(
+            e.message.contains(&key.to_checksum(None)),
+            "names both keys: {}",
+            e.message
+        );
+    }
+    assert!(!svc.settings().config_path().exists());
+    assert!(!marked(dir.path()));
+}
+
+#[tokio::test]
+async fn an_unknown_owner_is_listed_marked_and_never_asked_for_money() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path(), &rpc::serve(network(Some(STRANGER))).await).await;
+    // On disk, so the reload after the write keeps the other Safe.
+    let s = svc.settings();
+    std::fs::write(s.config_path(), toml::to_string(&s).unwrap()).unwrap();
+    let v = connect(&svc, true).await.unwrap();
+    let keys = &v["approval_keys"][0];
+    assert_eq!(keys["ownership"], "not_confirmed", "{v}");
+    assert_eq!(keys["approval_keys"][0], STRANGER.to_checksum(None), "{v}");
+    assert!(
+        keys["tell_the_user"].as_str().unwrap().contains("Check"),
+        "{v}"
+    );
+    let text = v.to_string();
+    for promise in [
+        "owner batch",
+        "compose_root",
+        "UNROOTED",
+        "setAllowedInstrRoot",
+    ] {
+        assert!(!v["next"].to_string().contains(promise), "{text}");
+    }
+    assert!(marked(dir.path()));
+
+    configured(&svc);
+    assert!(connected_safe::not_confirmed(&svc.settings(), "base-safe"));
+    // The other configured Safe is untouched.
+    assert!(!connected_safe::not_confirmed(&svc.settings(), "demo"));
+
+    // list_safes: no address for the agent; the page's own list keeps it, with the flag.
+    let agent = serde_json::to_value(svc.safe_list(true)).unwrap();
+    let row = |rows: &serde_json::Value, name: &str| {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert!(row(&agent, "base-safe")["safe"].is_null(), "{agent}");
+    assert_eq!(
+        row(&agent, "base-safe")["safe_note"],
+        connected_safe::NOT_CONFIRMED
+    );
+    assert!(row(&agent, "demo")["safe"].is_string(), "{agent}");
+    let page = serde_json::to_value(svc.safe_list(false)).unwrap();
+    assert!(row(&page, "base-safe")["safe"].is_string(), "{page}");
+    assert_eq!(row(&page, "base-safe")["ownership_not_confirmed"], true);
+    assert!(row(&page, "demo")["ownership_not_confirmed"].is_null());
+
+    // get_first_action and get_onboarding_status: nothing asks for money or names the address.
+    let first = svc
+        .get_first_action(Parameters(
+            serde_json::from_value(serde_json::json!({"safe": "base-safe"})).unwrap(),
+        ))
+        .await
+        .unwrap();
+    let status = svc
+        .get_onboarding_status(Parameters(OnboardingStatusArgs {
+            detail: Some(true),
+            machine: Some("base-safe".into()),
+            chain: None,
+        }))
+        .await
+        .unwrap();
+    for (what, r) in [("first action", first), ("status", status)] {
+        let text = r.content[0].as_text().unwrap().text.clone();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["ownership_not_confirmed"], true, "{what}: {v}");
+        assert_eq!(v["next"], connected_safe::NOT_CONFIRMED_NEXT, "{what}: {v}");
+        assert!(
+            !text.contains("deposit into the Safe") && !text.contains("Fund this Safe"),
+            "{what}: {text}"
+        );
+    }
+}
+
+/// A record taken from the network says who controls the Safe, not that the user does.
+#[tokio::test]
+async fn only_a_signed_record_clears_the_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path(), "http://127.0.0.1:1").await;
+    configured(&svc);
+    connected_safe::mark(dir.path(), 8453, SAFE, &[STRANGER]).unwrap();
+    let pins = dir.path().join("owner-pins");
+    let record = |source| {
+        let pin = OwnerPin::new(8453, SAFE, &[STRANGER], 1, source).unwrap();
+        std::fs::create_dir_all(&pins).unwrap();
+        std::fs::write(
+            crate::onboard::owner_pin::path(dir.path(), 8453, SAFE),
+            serde_json::to_vec(&pin).unwrap(),
+        )
+        .unwrap();
+    };
+    record(PinSource::Reference);
+    assert!(connected_safe::not_confirmed(&svc.settings(), "base-safe"));
+    record(PinSource::OwnerPage);
+    assert!(!connected_safe::not_confirmed(&svc.settings(), "base-safe"));
+    // A mark that can't be read counts.
+    std::fs::remove_dir_all(&pins).unwrap();
+    std::fs::write(
+        dir.path()
+            .join("connected-safes")
+            .join(format!("8453-{SAFE:x}.json")),
+        "{",
+    )
+    .unwrap();
+    assert!(connected_safe::not_confirmed(&svc.settings(), "base-safe"));
+}
+
+/// Normal case 1: another wallet the user's known key controls connects with no mark.
+#[tokio::test]
+async fn a_wallet_the_users_known_key_controls_connects_without_a_question() {
+    let dir = tempfile::tempdir().unwrap();
+    finished_setup(dir.path(), "mainnet", OTHER_SAFE, USER);
+    let svc = service(dir.path(), &rpc::serve(network(Some(USER))).await).await;
+    let v = connect(&svc, true).await.unwrap();
+    assert_eq!(v["approval_keys"][0]["ownership"], "known", "{v}");
+    assert!(!marked(dir.path()));
+    assert!(
+        !v["next"]
+            .as_str()
+            .unwrap()
+            .contains(connected_safe::NOT_CONFIRMED_NEXT),
+        "{v}"
+    );
+}
+
+/// Normal case 2: the wallet Orbit created, connected again from a restored state folder, even
+/// when its approval keys changed since (the owner record's own check handles that).
+#[tokio::test]
+async fn a_wallet_orbit_created_reconnects_from_a_restored_state_folder() {
+    for owner_now in [USER, STRANGER] {
+        let dir = tempfile::tempdir().unwrap();
+        finished_setup(dir.path(), "base", SAFE, USER);
+        let svc = service(dir.path(), &rpc::serve(network(Some(owner_now))).await).await;
+        let v = connect(&svc, true).await.unwrap();
+        assert_eq!(v["approval_keys"][0]["ownership"], "known", "{v}");
+        assert!(!marked(dir.path()));
+    }
+}
+
+/// Normal case 3: a wallet already configured by an earlier version (our agents' wallets) has no
+/// mark, whatever Orbit has on record for it, and keeps its address.
+#[tokio::test]
+async fn a_wallet_configured_before_this_check_is_never_marked() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path(), "http://127.0.0.1:1").await;
+    configured(&svc);
+    assert!(!connected_safe::not_confirmed(&svc.settings(), "base-safe"));
+    let rows = serde_json::to_value(svc.safe_list(true)).unwrap();
+    assert!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["safe"].is_string() && r["safe_note"].is_null()),
+        "{rows}"
+    );
+}
+
+/// Every sentence in Orbit's source that asks for money or names a deposit address is held back
+/// for a wallet Orbit can't confirm (`MONEY_REQUESTS`), or is listed here with why it isn't about
+/// sending money to a Safe. A new one fails this test until it is put in one of the two.
+#[test]
+fn every_request_for_money_is_held_back_or_is_about_something_else() {
+    let asks = regex::Regex::new(
+        r"(?i)\b(deposit (into|usdc|to|address|creates)|fund (the|this|that|your|it|them)\b|add(s|ed)? (more )?(funds|usdc|money|gas|wrapped)|add(s|ed)? .{0,20}to the safe\b|send .{0,40}(hype|eth|usdc|assets|funds|money).{0,30} to|ask (the (owner|user)|them) (to (send|fund|add|deposit)|for usdc)|top up (the|your) (safe|wallet)|needs? (more|a little) (hype|usdc|eth|funds)|hold enough usdc)",
+    )
+    .unwrap();
+    // Not a request to send money to the user's Safe.
+    let other: &[(&str, &[&str])] = &[
+        (
+            "gas for a wallet Orbit made itself: the agent's or the guardian's",
+            &[
+                "fund that operator address",
+                "fund this address with a little gas",
+                "fund the operator",
+                "fund the agent",
+                "fund the guardian",
+                "create the operator key and fund it",
+                "fund the remaining native gas directly",
+                "add gas to",
+                "add gas for",
+                "add gas top up",
+                "may fund this plan",
+            ],
+        ),
+        (
+            "says not to ask, or that nothing needs funding",
+            &[
+                "don't ask the user to fund",
+                "don't ask the owner to fund",
+                "don't send money to it",
+                "shouldn't send money to it",
+                "won't add money to",
+                "the safe cannot fund this fixed native top-up yet, and you can fix this yourself",
+            ],
+        ),
+        (
+            "what the agent may do with money already there",
+            &[
+                "your agent may send funds to",
+                "your agent could send funds to",
+                "lets your agent send funds to",
+                "from the safe to hypercore",
+                "from your wallet to hypercore",
+                "any funded address can send this",
+                "it waits for the wallet's first deposit to hyperliquid",
+                "orbit will send the gas left",
+            ],
+        ),
+        (
+            "refuses an address, or checks one; nobody is asked for anything",
+            &[
+                "hypercore deposit address",
+                "deposit token, wallet or shared amount",
+                "is not a full 42-character 0x address",
+                "the deposit address is a completion fact",
+            ],
+        ),
+    ];
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = vec![root.clone()];
+    let mut read = 0;
+    let mut loose = Vec::new();
+    while let Some(path) = files.pop() {
+        if path.is_dir() {
+            if path != root.join("owner").join("web") {
+                files.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+            }
+            continue;
+        }
+        let name = path.strip_prefix(&root).unwrap().display().to_string();
+        if !name.ends_with(".rs") || name.contains("test") || name.contains("acceptance") {
+            continue;
+        }
+        read += 1;
+        let source = std::fs::read_to_string(&path).unwrap();
+        // Up to the file's own tests, with continued strings joined.
+        let code =
+            regex::Regex::new(r"\n#\[cfg\((all\()?test[^\n]*\]\n(pub(\(crate\))? )?mod \w+ \{")
+                .unwrap()
+                .split(&source)
+                .next()
+                .unwrap()
+                .to_string();
+        let code = regex::Regex::new(r"\\\n\s*")
+            .unwrap()
+            .replace_all(&code, "")
+            .to_string();
+        for line in code.lines().map(str::trim) {
+            if line.starts_with("//") || !line.contains('"') || !asks.is_match(line) {
+                continue;
+            }
+            let lower = line.to_lowercase();
+            // A phrase of the list itself.
+            let listed = name.ends_with("connected_safe.rs");
+            // A tool's description says what it does; the agent's own steps are in its answers.
+            let description = line.starts_with("description =");
+            if !listed
+                && !description
+                && !connected_safe::asks_for_money(line)
+                && !other
+                    .iter()
+                    .any(|(_, w)| w.iter().any(|w| lower.contains(w)))
+            {
+                loose.push(format!("{name}: {line}"));
+            }
+        }
+    }
+    assert!(read > 200, "read only {read} files");
+    assert!(
+        loose.is_empty(),
+        "{} requests for money that a wallet Orbit can't confirm would still show; add each to \
+         connected_safe::MONEY_REQUESTS, or above with why it isn't one:\n{}",
+        loose.len(),
+        loose.join("\n")
+    );
+    // What a held answer says is never held itself.
+    for said in [
+        connected_safe::NOT_CONFIRMED,
+        connected_safe::NOT_CONFIRMED_NEXT,
+    ] {
+        assert!(!connected_safe::asks_for_money(said));
+    }
+}
+
+/// The exit every answer passes: about the marked Safe each request for money goes, by the Safe a
+/// row names, and every other Safe's answer is untouched.
+#[tokio::test]
+async fn an_answer_about_an_unconfirmed_wallet_leaves_without_a_request_for_money() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path(), "http://127.0.0.1:1").await;
+    configured(&svc);
+    let args = |safe: &str| serde_json::json!({"safe": safe}).as_object().cloned();
+    let hype = crate::perp_markets::core_hype_step(None);
+    let answer = serde_json::json!({"rows": [
+        {"machine": "base-safe", "action": hype, "amount": 5},
+        {"machine": "demo", "action": hype},
+    ], "note": "Your Safe holds none, so it can't refill until some WETH is added to the Safe."});
+    // No mark: nothing changes, whatever the Safe.
+    let mut v = answer.clone();
+    assert!(!connected_safe::hold_answer(
+        &svc.settings(),
+        "health_check",
+        args("base-safe").as_ref(),
+        &mut v
+    ));
+    assert_eq!(v, answer);
+
+    connected_safe::mark(dir.path(), 8453, SAFE, &[STRANGER]).unwrap();
+    let mut v = answer.clone();
+    connected_safe::hold_answer(
+        &svc.settings(),
+        "health_check",
+        args("base-safe").as_ref(),
+        &mut v,
+    );
+    assert_eq!(v["rows"][0]["action"], connected_safe::NOT_CONFIRMED);
+    assert_eq!(v["rows"][0]["amount"], 5);
+    assert_eq!(v["rows"][1]["action"], answer["rows"][1]["action"]);
+    assert_eq!(v["note"], connected_safe::NOT_CONFIRMED);
+    // Asked about the other Safe: only the marked row changes.
+    let mut v = answer.clone();
+    connected_safe::hold_answer(
+        &svc.settings(),
+        "health_check",
+        args("demo").as_ref(),
+        &mut v,
+    );
+    assert_eq!(v["note"], answer["note"]);
+    assert_eq!(v["rows"][0]["action"], connected_safe::NOT_CONFIRMED);
+
+    // A refusal's sentence and its next step too.
+    let refusal = McpError::invalid_params(
+        "Hyperliquid needs a little HYPE on your Hyperliquid spot account",
+        Some(serde_json::json!({"code": "core_hype_missing", "next": hype})),
+    );
+    let e = connected_safe::hold_outcome(
+        &svc.settings(),
+        "simulate_action",
+        args("base-safe").as_ref(),
+        Err(refusal),
+    )
+    .unwrap_err();
+    assert_eq!(e.message, connected_safe::NOT_CONFIRMED);
+    let data = e.data.unwrap();
+    assert_eq!(data["next"], connected_safe::NOT_CONFIRMED);
+    assert_eq!(data["code"], "core_hype_missing");
+}
+
+/// Both exits use it: the agent's tool calls and the owner page's.
+#[test]
+fn chat_and_the_page_both_pass_the_exit() {
+    let count = |s: &str, what: &str| s.matches(what).count();
+    assert_eq!(
+        count(include_str!("mod.rs"), "connected_safe::hold_outcome("),
+        1
+    );
+    assert_eq!(
+        count(
+            include_str!("../owner/console.rs"),
+            "connected_safe::hold_answer("
+        ),
+        1
+    );
+}
+
+/// The connect answer never promises the owner batch for a Safe with no modules. Uses discovery's
+/// own sentence, so a change there shows here.
+#[test]
+fn the_connect_answer_promises_no_setup_step() {
+    let source = include_str!("../onboard/discover.rs");
+    assert!(source.contains("{} has NO modules enabled"));
+    let line = super::connected_identification(
+        "base-safe: 0x01 has NO modules enabled \u{2014} NORMAL before onboarding: the owner batch",
+    );
+    assert!(
+        line.starts_with("base-safe: 0x01 has no modules enabled"),
+        "{line}"
+    );
+    assert!(
+        !line.contains("batch") && !line.contains("NORMAL"),
+        "{line}"
+    );
+    assert_eq!(super::connected_identification("other"), "other");
+}
+
+/// A Safe's own record doesn't make it the user's when every key in it is one Orbit holds, or when
+/// Orbit can't read which keys it holds.
+#[tokio::test]
+async fn a_record_of_keys_orbit_holds_or_cannot_check_is_not_the_users() {
+    let judge = |svc: &Service, owner| connected_safe::judge(&svc.settings(), 8453, SAFE, &[owner]);
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path(), "http://127.0.0.1:1").await;
+    finished_setup(dir.path(), "base", SAFE, USER);
+    assert_eq!(judge(&svc, STRANGER), connected_safe::Ownership::Known);
+    // The record's only key is the agent's own.
+    {
+        let mut s = svc.inner.settings.write().unwrap();
+        s.machines.get_mut("demo").unwrap().operator_address = Some(USER);
+    }
+    assert_eq!(judge(&svc, USER), connected_safe::Ownership::NotConfirmed);
+
+    // The key folder can't be read.
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path(), "http://127.0.0.1:1").await;
+    finished_setup(dir.path(), "base", SAFE, USER);
+    let folder = svc.settings().state_dir().join("proposer-keys");
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::write(&folder, "not a folder").unwrap();
+    assert!(crate::held_addresses::HeldAddresses::collect(&svc.settings(), None).is_err());
+    assert_eq!(judge(&svc, USER), connected_safe::Ownership::NotConfirmed);
+}
+
+/// A Safe without Orbit's module is refused, whoever controls it, with nothing saved: Orbit could
+/// neither read nor use it. A dry run says it would be refused.
+#[tokio::test]
+async fn a_safe_without_orbits_module_is_refused_and_nothing_is_saved() {
+    for known in [false, true] {
+        let stub = network(Some(USER));
+        rpc::no_modules(&stub, SAFE);
+        let dir = tempfile::tempdir().unwrap();
+        if known {
+            finished_setup(dir.path(), "mainnet", OTHER_SAFE, USER);
+        }
+        let svc = service(dir.path(), &rpc::serve(stub).await).await;
+        let e = connect(&svc, true).await.unwrap_err();
+        assert_eq!(code(&e), "no_orbit_module", "{}", e.message);
+        assert!(e.message.contains("nothing was saved"), "{}", e.message);
+        assert!(e.message.contains("a new wallet"), "{}", e.message);
+        assert!(!svc.settings().config_path().exists());
+        assert!(!marked(dir.path()));
+        let v = connect(&svc, false).await.unwrap();
+        assert_eq!(v["config"]["would_write"], serde_json::json!([]), "{v}");
+        assert_eq!(v["chains"][0]["orbits_module"], "not_there", "{v}");
+        assert!(v["next"].as_str().unwrap().contains("refused"), "{v}");
+    }
+}
+
+/// "It isn't there" is said only after a read that says so: a list or a module that gives no answer
+/// saves nothing and says to try again.
+#[tokio::test]
+async fn a_module_that_cannot_be_checked_saves_nothing_and_says_try_again() {
+    let list = network(Some(USER));
+    // The Safe and its owners answer; its module list gets an error that is no verdict.
+    {
+        let mut st = list.lock().unwrap();
+        st.calls.retain(|(to, _), _| *to != SAFE);
+        st.unknown_call_error = Some("header not found".into());
+    }
+    let module = network(Some(USER));
+    {
+        let mut st = module.lock().unwrap();
+        st.calls.retain(|(to, _), _| *to != MODULE);
+        st.unknown_call_error = Some("header not found".into());
+    }
+    for stub in [list, module] {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service(dir.path(), &rpc::serve(stub).await).await;
+        let e = connect(&svc, true).await.unwrap_err();
+        assert_eq!(code(&e), "module_unreadable", "{}", e.message);
+        assert!(e.message.contains("Try again"), "{}", e.message);
+        assert!(!svc.settings().config_path().exists());
+        assert!(!marked(dir.path()));
+    }
+}
+
+/// A module that answers as Orbit's but isn't enabled on this Safe is another wallet's.
+#[tokio::test]
+async fn a_supplied_module_the_safe_has_not_enabled_is_refused() {
+    let stub = network(Some(USER));
+    rpc::no_modules(&stub, SAFE);
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path(), &rpc::serve(stub).await).await;
+    let e = svc
+        .configure_safe(Parameters(ConfigureSafeArgs {
+            safe: SAFE.to_checksum(None),
+            chains: Some(vec![ConfigureSafeChain {
+                chain: "base".into(),
+                rpc: None,
+                module: Some(MODULE.to_checksum(None)),
+            }]),
+            apply_config: Some(true),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), "no_orbit_module", "{}", e.message);
+    assert!(!svc.settings().config_path().exists());
+}
+
+/// The exception: a wallet from this installation's own setup, brought back while that setup was
+/// still open, connects without a module as before. A setup record that can't be read doesn't
+/// count as one.
+#[tokio::test]
+async fn a_wallet_from_an_open_setup_here_reconnects_without_a_module() {
+    let stub = network(Some(USER));
+    rpc::no_modules(&stub, SAFE);
+    let url = rpc::serve(stub).await;
+    let dir = tempfile::tempdir().unwrap();
+    finished_setup(dir.path(), "base", SAFE, USER);
+    let svc = service(dir.path(), &url).await;
+    let v = connect(&svc, true).await.unwrap();
+    assert!(v["chains"][0]["module"].is_null(), "{v}");
+    assert!(
+        v["next"]
+            .as_str()
+            .unwrap()
+            .contains("get_onboarding_status"),
+        "{v}"
+    );
+    assert!(svc.settings().config_path().exists());
+
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("quick-setup").join("mainnet");
+    std::fs::create_dir_all(&records).unwrap();
+    std::fs::write(records.join("safe_deployed.json"), "{").unwrap();
+    let svc = service(dir.path(), &url).await;
+    assert!(connect(&svc, true).await.is_err());
+    assert!(!svc.settings().config_path().exists());
+}
+
+/// A module record that names no Safe is nobody's: it lets no Safe through, and still keeps the
+/// strict rules of one that may have been set up.
+#[test]
+fn a_module_record_that_names_no_safe_lets_none_through() {
+    use crate::onboard::quick_setup::{MODULE_SAFE_KEY, QuickSetupState, Receipt, Store};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("quick-setup"));
+    let safe = Address::repeat_byte(0x5a);
+    let mut receipt = Receipt {
+        state: QuickSetupState::ModuleDeployed,
+        chain: "base".into(),
+        predicted: None,
+        actual: Some(Address::repeat_byte(0x6b)),
+        detail: Default::default(),
+        expected_owners: None,
+        inputs: None,
+    };
+    store.put(&receipt).unwrap();
+    assert_eq!(store.set_up_here("base", safe), Ok(false));
+    assert_eq!(store.module_recorded_for("base", safe), Ok(true));
+
+    receipt
+        .detail
+        .insert(MODULE_SAFE_KEY.into(), safe.to_checksum(None));
+    store.put(&receipt).unwrap();
+    assert_eq!(store.set_up_here("base", safe), Ok(true));
+    let other = Address::repeat_byte(0x5b);
+    assert_eq!(store.set_up_here("base", other), Ok(false));
+}

@@ -184,11 +184,11 @@ pub(crate) fn counts_as_set_up(settings: &Settings, cfg: &crate::settings::Machi
     if cfg.safe.is_zero() {
         return false;
     }
+    let records = super::quick_setup::Store::new(settings.state_dir().join("quick-setup"));
     !cfg.module.is_zero()
         || cfg.deploy_block.is_some()
-        || super::quick_setup::Store::new(settings.state_dir().join("quick-setup"))
-            .set_up_here(&cfg.chain, cfg.safe)
-            != Ok(false)
+        || records.set_up_here(&cfg.chain, cfg.safe) != Ok(false)
+        || records.module_recorded_for(&cfg.chain, cfg.safe) != Ok(false)
 }
 
 /// Whether any configured Safe [`counts_as_set_up`].

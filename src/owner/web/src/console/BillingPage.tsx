@@ -394,7 +394,7 @@ export function BillingPage({safe,scopes=[],nav}:{safe:string|null;scopes?:SafeS
   :(()=>{const terms=renewalTerms(catalog?.tiers.find(t=>t.id===tier));return terms?nav.renewal!.offer({safe,terms,onDone:done}):<Notice tone="error">{PLANS_UNAVAILABLE}</Notice>;})();
  return <BillingView billing={read.billing} failed={read.failed} onRetry={read.retry} plans={catalog}
   payments={{lines:payments,failed:payFailed,onRetry:()=>setPayTick(t=>t+1)}}
-  onChangePlan={()=>nav.changePlan()} onRenew={tier=>nav.changePlan(tier)} onRenewal={()=>setStep(s=>s?null:read.billing?.auto_renew.on?'off':'offer')} safe={safe} renewalStep={renewalStep} payer={scopes.find(s=>s.chainId===8453)??null}/>;
+  onChangePlan={()=>nav.changePlan()} onRenew={tier=>nav.changePlan(tier)} onRenewal={()=>setStep(s=>s?null:read.billing?.auto_renew.on?'off':'offer')} safe={safe} renewalStep={renewalStep} payer={scopes.find(s=>s.chainId===8453&&!s.notConfirmed)??null}/>;
 }
 
 export function ChangePlanPage({safe,pick:initial,nav}:{safe:string|null;pick?:TierId|null;nav:BillingNav}) {

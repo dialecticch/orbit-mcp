@@ -88,6 +88,10 @@ pub struct SafeSettings {
     /// this Safe; "needs_confirmation" offers the one-click confirmation;
     /// "unknown" when the chain could not be read.
     pub owners_record: &'static str,
+    /// The Safe was connected and Orbit can't confirm it is the user's: the page shows no address
+    /// to copy.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ownership_not_confirmed: bool,
     /// DIA-3421: where this Safe's protection wallet is kept ("this_computer" or "another_device");
     /// `None` when it has none.
     pub guardian_kept: Option<crate::settings::GuardianKept>,
@@ -322,6 +326,10 @@ pub async fn overview(
     Ok(SafeSettings {
         guardian_move,
         owners_record,
+        ownership_not_confirmed: crate::onboard::connected_safe::not_confirmed(
+            &ctx.settings,
+            machine,
+        ),
         guardian_kept: crate::settings::guardian_kept(config, &ctx.settings.state_dir()),
         machine: machine.into(),
         display_name: crate::safe_labels::get(&ctx.settings.state_dir(), config),

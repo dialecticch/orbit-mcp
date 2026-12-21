@@ -18,6 +18,7 @@ pub mod batch_show;
 pub mod billing_ping;
 pub mod billing_record;
 pub mod compose;
+pub mod connected_safe;
 pub mod context;
 pub mod copied_owners;
 pub mod corridor;

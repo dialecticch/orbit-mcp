@@ -40,6 +40,10 @@ pub struct Candidate {
     pub code_bytes: usize,
     /// Every probe answered — this looks like a genuine makinaX module.
     pub verified: bool,
+    /// A read got no answer at all (the connection's fault, not the contract's), so `verified:
+    /// false` is not a verdict on the address.
+    #[serde(skip)]
+    pub unread: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -87,18 +91,24 @@ pub async fn enabled_modules(provider: &DynProvider, safe: Address) -> crate::Re
 /// Safe module reverts on these selectors, and a zero accountingCurrency is a
 /// normal state, so values cannot be an identification gate.
 pub async fn probe(provider: &DynProvider, addr: Address) -> Candidate {
-    let code_bytes = provider
-        .get_code_at(addr)
-        .await
-        .map(|c| c.len())
-        .unwrap_or(0);
+    let code = provider.get_code_at(addr).await;
+    let mut unread = code.is_err();
+    let code_bytes = code.map(|c| c.len()).unwrap_or(0);
+    // A revert, or an answer that isn't this getter's, is the contract's own answer.
+    let mut no_answer = |e: &alloy::contract::Error| {
+        unread |= matches!(e, alloy::contract::Error::TransportError(_))
+            && !crate::onboard::reference_rpc::is_call_revert(e);
+    };
     let m = IMakinaXModule::new(addr, provider);
     let mut matched = Vec::new();
     let mut did_not_match = Vec::new();
 
     match m.allowedInstrRoot().call().await {
         Ok(root) => matched.push(format!("allowedInstrRoot() -> {root:?}")),
-        Err(e) => did_not_match.push(format!("allowedInstrRoot(): {e}")),
+        Err(e) => {
+            no_answer(&e);
+            did_not_match.push(format!("allowedInstrRoot(): {e}"))
+        }
     }
     match m.accountingCurrency().call().await {
         // Zero is normal ("oracle USD reference"); identification gates on the
@@ -106,15 +116,24 @@ pub async fn probe(provider: &DynProvider, addr: Address) -> Candidate {
         Ok(c) if c == Address::ZERO => matched
             .push("accountingCurrency() -> address(0) (oracle USD reference — normal)".into()),
         Ok(c) => matched.push(format!("accountingCurrency() -> {}", c.to_checksum(None))),
-        Err(e) => did_not_match.push(format!("accountingCurrency(): {e}")),
+        Err(e) => {
+            no_answer(&e);
+            did_not_match.push(format!("accountingCurrency(): {e}"))
+        }
     }
     match m.maxPositionIncreaseLossBps().call().await {
         Ok(v) => matched.push(format!("maxPositionIncreaseLossBps() -> {v}")),
-        Err(e) => did_not_match.push(format!("maxPositionIncreaseLossBps(): {e}")),
+        Err(e) => {
+            no_answer(&e);
+            did_not_match.push(format!("maxPositionIncreaseLossBps(): {e}"))
+        }
     }
     match m.maxSwapLossBps().call().await {
         Ok(v) => matched.push(format!("maxSwapLossBps() -> {v}")),
-        Err(e) => did_not_match.push(format!("maxSwapLossBps(): {e}")),
+        Err(e) => {
+            no_answer(&e);
+            did_not_match.push(format!("maxSwapLossBps(): {e}"))
+        }
     }
 
     Candidate {
@@ -125,6 +144,7 @@ pub async fn probe(provider: &DynProvider, addr: Address) -> Candidate {
         matched,
         did_not_match,
         code_bytes,
+        unread,
     }
 }
 

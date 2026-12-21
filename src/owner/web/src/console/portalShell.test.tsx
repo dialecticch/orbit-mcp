@@ -94,6 +94,17 @@ describe('top bar',()=>{
   await act(async()=>view!.root.findByProps({'data-safe-option':'eth-safe'}).props.onClick());
   expect(navigate).toHaveBeenCalledTimes(2);
  });
+ it('a connected wallet Orbit can’t confirm shows no address to copy, and says why',async()=>{
+  vi.mocked(getAgentState).mockResolvedValue({state:'running'});
+  const at=(rows:Parameters<typeof shellSafes>[0])=><OwnerShell route={{page:'home',scope:base}} navigate={vi.fn()} safes={shellSafes(rows,[base])}><p>page</p></OwnerShell>;
+  await act(async()=>{view=create(at([{name:'base-safe',ownership_not_confirmed:true}]));});
+  expect(JSON.stringify(view!.toJSON())).not.toContain('Copy address');
+  expect(view!.root.findByProps({'data-wallet-not-confirmed':true}).children.join('')).toContain('don’t send money to it');
+  // Every other wallet keeps its address and says nothing.
+  await act(async()=>{view!.update(at([{name:'base-safe'}]));});
+  expect(JSON.stringify(view!.toJSON())).toContain('Copy address: Base');
+  expect(view!.root.findAllByProps({'data-wallet-not-confirmed':true})).toHaveLength(0);
+ });
  it('hides the switcher when no Safe is configured yet',async()=>{
   vi.mocked(getAgentState).mockResolvedValue({state:'running'});
   await act(async()=>{view=create(<OwnerShell route={{page:'home'}} navigate={vi.fn()}><p>page</p></OwnerShell>);});

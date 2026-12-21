@@ -11852,6 +11852,39 @@ mod configure_and_inputs {
 
     const SAFE: &str = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
 
+    /// A connection on which `SAFE` is a Safe with one approval key: only a Safe that answers is
+    /// connected.
+    async fn a_network_with_the_safe(chain_id: u64) -> String {
+        use crate::onboard::rpc_stub_tests_support as rpc;
+        let stub = rpc::state(100, 7);
+        {
+            let safe: Address = SAFE.parse().unwrap();
+            let mut st = stub.lock().unwrap();
+            st.chain_id = chain_id;
+            st.owners
+                .insert(safe, (vec![Address::repeat_byte(0xa1)], 1));
+            st.code_also.push(safe);
+        }
+        rpc::enable_module(&stub, SAFE.parse().unwrap(), Address::repeat_byte(0x6b));
+        rpc::serve(stub).await
+    }
+
+    /// The same, with no module enabled on the Safe.
+    async fn a_network_with_no_module(chain_id: u64) -> String {
+        use crate::onboard::rpc_stub_tests_support as rpc;
+        let stub = rpc::state(100, 7);
+        let safe: Address = SAFE.parse().unwrap();
+        {
+            let mut st = stub.lock().unwrap();
+            st.chain_id = chain_id;
+            st.owners
+                .insert(safe, (vec![Address::repeat_byte(0xa1)], 1));
+            st.code_also.push(safe);
+        }
+        rpc::no_modules(&stub, safe);
+        rpc::serve(stub).await
+    }
+
     #[tokio::test]
     async fn configure_safe_refuses_bad_input_at_the_boundary() {
         let dir = tempfile::tempdir().unwrap();
@@ -11944,7 +11977,7 @@ mod configure_and_inputs {
         }
         assert!(!dir.path().join("config.toml").exists(), "nothing written");
         // A node on this device and an https address are taken as before (dead here: the probe
-        // reads "could not check", and the dry run names the block).
+        // reads "could not check", and the dry run still names the wallet).
         for ok in [
             "http://127.0.0.1:1",
             "http://localhost:1",
@@ -11952,7 +11985,7 @@ mod configure_and_inputs {
         ] {
             let v = call(with_rpc(ok, false).await).await.unwrap();
             assert_eq!(v["chains"][0]["rpc_source"], "supplied", "{ok}: {v}");
-            assert_eq!(v["config"]["would_write"][0], "[safes.base-safe]", "{ok}");
+            assert_eq!(v["chains"][0]["name"], "base-safe", "{ok}");
         }
     }
 
@@ -12062,8 +12095,8 @@ mod configure_and_inputs {
 
     /// Dead RPC: every probe reads "could not check" (never "no
     /// contract"), identification says it could not run, and with
-    /// `apply_config=false` the report names the block that WOULD be
-    /// written — and writes nothing.
+    /// `apply_config=false` the report says connecting it now would be
+    /// refused — and writes nothing.
     #[tokio::test]
     async fn configure_safe_reports_honestly_offline_and_writes_nothing_on_dry_run() {
         let dir = tempfile::tempdir().unwrap();
@@ -12101,7 +12134,9 @@ mod configure_and_inputs {
             "{v}"
         );
         assert_eq!(v["config"]["applied"], false);
-        assert_eq!(v["config"]["would_write"][0], "[safes.mainnet-safe]");
+        // Not read, so it wouldn't be connected, and the dry run doesn't say it would.
+        assert_eq!(v["config"]["would_write"], serde_json::json!([]), "{v}");
+        assert!(v["next"].as_str().unwrap().contains("refused"), "{v}");
         assert!(v["refresh"].is_null());
         assert!(!dir.path().join("config.toml").exists());
     }
@@ -12115,7 +12150,12 @@ mod configure_and_inputs {
     #[tokio::test]
     async fn configure_safe_writes_this_services_config_and_reloads_it() {
         let dir = tempfile::tempdir().unwrap();
-        let svc = offline_service(dir.path()).await;
+        let url = a_network_with_the_safe(8453).await;
+        let svc = offline_service_with(dir.path(), |s| {
+            s.rpc_urls
+                .insert("base".into(), crate::settings::Endpoints::One(url));
+        })
+        .await;
         let cfg_path = svc.settings().config_path();
         assert!(cfg_path.starts_with(dir.path()));
         let v = call(
@@ -12144,10 +12184,8 @@ mod configure_and_inputs {
             v["refresh"]
         );
         assert_eq!(svc.resolve_machine(None).unwrap().0, "base-safe");
-        assert!(
-            v["next"].as_str().unwrap().contains("NOT identified"),
-            "{v}"
-        );
+        assert_eq!(v["chains"][0]["orbits_module"], "enabled", "{v}");
+        assert!(v["next"].as_str().unwrap().contains("is connected"), "{v}");
     }
 
     /// A configured machine with an unhealthy checkout is refused, never silently given the production catalog; the refusal names what was configured.
@@ -12228,7 +12266,12 @@ mod configure_and_inputs {
     #[tokio::test]
     async fn a_fleet_change_on_refresh_rebuilds_the_mandate_registry() {
         let dir = tempfile::tempdir().unwrap();
-        let svc = offline_service(dir.path()).await;
+        let url = a_network_with_the_safe(8453).await;
+        let svc = offline_service_with(dir.path(), |s| {
+            s.rpc_urls
+                .insert("base".into(), crate::settings::Endpoints::One(url));
+        })
+        .await;
         assert_eq!(svc.pipeline().mandates.configured_safes(), ["demo"]);
         let v = call(
             svc.configure_safe(Parameters(ConfigureSafeArgs {
@@ -13270,11 +13313,12 @@ default_context = true
 
     /// A safe already configured on that chain with the PLACEHOLDER module
     /// is not refused: the call becomes "set the module on that block".
-    /// Offline nothing can be identified, so nothing is written — and the
+    /// With no module enabled nothing can be identified, so nothing is written — and the
     /// answer says so, naming the block and what enumeration needs.
     #[tokio::test]
     async fn configure_safe_sets_the_module_on_a_placeholder_block_instead_of_refusing() {
         let dir = tempfile::tempdir().unwrap();
+        let url = a_network_with_no_module(1).await;
         let toml = format!(
             r#"
 [mcp]
@@ -13282,7 +13326,7 @@ position_index_db = "{db}"
 audit_log = "{audit}"
 
 [rpc_urls]
-mainnet = "http://127.0.0.1:1"
+mainnet = "{url}"
 
 [safes.mainnet-safe]
 chain = "mainnet"

@@ -669,6 +669,8 @@ export interface SafeSettings {
   queried_delegator:string|null; proposers:DelegatePage; proposer_owner_check:'current_owners_verified'|'owner_membership_unknown';
   /** Whether the wallets shown are the ones Orbit has on record. */
   owners_record?:'confirmed'|'needs_confirmation'|'unknown';
+  /** Connected, and Orbit can't confirm it is the user's: its address isn't shown to copy. */
+  ownership_not_confirmed?:boolean;
   /** Where the protection wallet is kept (this computer by default); null when there is none. */
   guardian_kept?:GuardianKept|null;
   /** The last protection wallet move and whether the wallet's module has agreed to it; absent without one. */

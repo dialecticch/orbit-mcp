@@ -224,16 +224,22 @@ impl Service {
             let module_pending_in_owner_batch =
                 crate::onboard::quick_setup::module_in_owner_batch(&state_dir, &m.chain, m.module)
                     && !self.module_seen_created(name);
+            // No address to copy for a wallet Orbit can't confirm as the user's. The owner page
+            // needs it to tell its Safes apart, and hides it itself.
+            let not_confirmed = crate::onboard::connected_safe::not_confirmed(&settings, name);
             out.push(MachineListEntry {
+                ownership_not_confirmed: not_confirmed,
                 module_pending_in_owner_batch,
                 display_name: crate::safe_labels::get(&settings.state_dir(), m),
                 name: name.clone(),
                 chain: m.chain.clone(),
                 chain_id: crate::chain::chain_id_for(&m.chain),
-                safe: (!hide_placeholder || !crate::onboard::context::is_placeholder(m))
+                safe: (!hide_placeholder
+                    || (!crate::onboard::context::is_placeholder(m) && !not_confirmed))
                     .then(|| format!("{:?}", m.safe)),
                 safe_note: (hide_placeholder && crate::onboard::context::is_placeholder(m))
-                    .then_some(crate::onboard::context::NO_SAFE_YET),
+                    .then_some(crate::onboard::context::NO_SAFE_YET)
+                    .or(not_confirmed.then_some(crate::onboard::connected_safe::NOT_CONFIRMED)),
                 module: format!("{:?}", m.module),
                 rootfile_source: crate::settings::describe_rootfile(m.rootfile.as_ref()),
                 action_count: lib.map(|l| l.count()).unwrap_or(0),

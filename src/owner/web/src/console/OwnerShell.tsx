@@ -17,18 +17,20 @@ import './ui/v15.css';
 import './ui/legacy.css';
 
 /** One configured Safe as the switcher shows it. */
-export interface ShellSafe {scope:SafeScope;label:string}
+/** Said instead of the address of a connected wallet Orbit can't confirm as the user's. */
+export const NOT_CONFIRMED_NOTE="Orbit can’t confirm that this wallet is yours, so don’t send money to it. Setup creates a new wallet that you control.";
+export interface ShellSafe {scope:SafeScope;label:string;/** Connected, and Orbit can't confirm it is the user's: no address to copy. */notConfirmed?:boolean}
 /** One thing waiting for the owner, as the bell lists it. */
 export interface ShellNeed {title:string;onOpen:()=>void}
 /** The switcher's entries from the list_safes rows and their resolved scopes:
  * each is labelled by its network ("Base"); only when two Safes share a
  * network is the Safe's own name (else its Orbit name) appended
  * ("Base · trading"). */
-export function shellSafes(rows:readonly {name:string;display_name?:string|null}[],scopes:readonly SafeScope[]):ShellSafe[] {
+export function shellSafes(rows:readonly {name:string;display_name?:string|null;ownership_not_confirmed?:boolean}[],scopes:readonly SafeScope[]):ShellSafe[] {
  return scopes.map(scope=>{
-  const own=rows.find(r=>r.name===scope.safe)?.display_name?.trim();
+  const row=rows.find(r=>r.name===scope.safe),own=row?.display_name?.trim();
   const unique=scopes.filter(s=>s.chain===scope.chain).length===1;
-  return {scope,label:unique?chainName(scope.chain):`${chainName(scope.chain)} · ${own||scope.safe}`};
+  return {scope,label:unique?chainName(scope.chain):`${chainName(scope.chain)} · ${own||scope.safe}`,...(row?.ownership_not_confirmed?{notConfirmed:true}:{})};
  });
 }
 const ICONS:Record<SidebarItem,IconName>={home:'overview',activity:'activity',portfolio:'portfolio',packages:'packages',rules:'rules',billing:'billing',settings:'settings'};
@@ -216,13 +218,13 @@ export function OwnerShell({route,navigate,waiting=0,plan=null,defaultScope,safe
      <button ref={menuButton} type="button" className="v-icon-btn v-menu-btn" onClick={()=>setDrawer(true)} aria-label="Open the menu" aria-expanded={drawer}><Icon name="menu"/></button>
      {safes.length>0&&<SafeSwitcher safes={safes} current={route.scope} open={menu==='safes'} onToggle={()=>toggle('safes')} onSelect={selectSafe}
       onManage={()=>{setMenu(null);navigate({page:'settings',group:'safe',item:'owners-networks',...(route.scope?{scope:route.scope}:{})});}}/>}
-     {shown&&<CopyAddress address={shown.scope.address} label={shown.label}/>}
+     {shown&&!shown.notConfirmed&&<CopyAddress address={shown.scope.address} label={shown.label}/>}
      <div className="v-spacer"/>
      {changesChip}
      {!agentHidden&&<AgentStatus agent={control} settingUp={settingUp} protectionOff={protectionOff}/>}
      <NeedsBell needs={needs} waiting={waiting} note={needsNote} open={menu==='needs'} onToggle={()=>toggle('needs')} onOverview={()=>{setMenu(null);go('home');}}/>
     </header>
-    <main className="v-content" id="page" tabIndex={-1}>{children}</main>
+    <main className="v-content" id="page" tabIndex={-1}>{shown?.notConfirmed&&<p className="v-warnp" role="note" data-wallet-not-confirmed>{NOT_CONFIRMED_NOTE}</p>}{children}</main>
    </div>
    {confirming&&<PauseDialog busy={control.busy} error={control.error} onConfirm={confirm} onCancel={cancel} pausedNow={pausedNow}/>}
   </div>

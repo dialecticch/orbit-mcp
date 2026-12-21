@@ -150,6 +150,52 @@ pub fn state(head: u64, hash: u8) -> Stub {
     }))
 }
 
+/// `safe` has `module` enabled, and it answers as Orbit's.
+pub fn enable_module(stub: &Stub, safe: Address, module: Address) {
+    use crate::chain::module::{IMakinaXModule as M, ISafe};
+    let first = Address::with_last_byte(1);
+    let mut st = stub.lock().unwrap();
+    st.code_also.push(module);
+    st.calls.insert(
+        (
+            safe,
+            ISafe::getModulesPaginatedCall {
+                start: first,
+                pageSize: U256::from(50u64),
+            }
+            .abi_encode(),
+        ),
+        (vec![module], first).abi_encode_params(),
+    );
+    for (call, answer) in [
+        (M::allowedInstrRootCall {}.abi_encode(), U256::from(7)),
+        (M::accountingCurrencyCall {}.abi_encode(), U256::ZERO),
+        (
+            M::maxPositionIncreaseLossBpsCall {}.abi_encode(),
+            U256::from(100),
+        ),
+        (M::maxSwapLossBpsCall {}.abi_encode(), U256::from(100)),
+    ] {
+        st.calls.insert((module, call), answer.abi_encode());
+    }
+}
+
+/// `safe` has no module enabled at all.
+pub fn no_modules(stub: &Stub, safe: Address) {
+    let first = Address::with_last_byte(1);
+    stub.lock().unwrap().calls.insert(
+        (
+            safe,
+            crate::chain::module::ISafe::getModulesPaginatedCall {
+                start: first,
+                pageSize: U256::from(50u64),
+            }
+            .abi_encode(),
+        ),
+        (Vec::<Address>::new(), first).abi_encode_params(),
+    );
+}
+
 fn block(number: u64, hash: B256, timestamp: u64) -> serde_json::Value {
     let z32 = format!("{:?}", B256::ZERO);
     serde_json::json!({

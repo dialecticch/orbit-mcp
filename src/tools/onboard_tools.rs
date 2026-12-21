@@ -1314,6 +1314,120 @@ pub(crate) fn uncomposed_permissions_refusal(missing: &[String], running: bool) 
     missing_packages_refusal(PACKAGES_WAIT_FOR_SETUP, missing, None, running)
 }
 
+/// What `configure_safe` says about the permissions of a Safe it just connected.
+const CONNECTED_NO_PERMISSIONS: &str = "none: Orbit has no permissions on this wallet, and setup \
+     can't be completed for a connected wallet in this version";
+
+/// An identification line in the answer that connects a Safe. Discovery's own words for a Safe with
+/// no modules promise a setup step (the owner batch) that a connected wallet doesn't have.
+fn connected_identification(line: &str) -> String {
+    match line.split_once(" has NO modules enabled") {
+        Some((safe, _)) => format!(
+            "{safe} has no modules enabled, so Orbit's isn't there. If the user has the module's address, pass `module`: it is checked before it is saved."
+        ),
+        None => line.to_string(),
+    }
+}
+
+/// Full addresses, as a list for a sentence.
+fn full_addresses(addresses: &[Address]) -> String {
+    addresses
+        .iter()
+        .map(|a| a.to_checksum(None))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `configure_safe`'s refusal of an address that isn't a Safe, or that couldn't be checked, on a
+/// network the caller named. Nothing has been saved when this runs.
+fn refuse_not_a_safe(
+    outcome: &crate::safe_config::ProbeOutcome,
+    safe: &str,
+    chain: &str,
+) -> Result<(), McpError> {
+    use crate::safe_config::ProbeOutcome;
+    let network = crate::kit_chain::display_name(chain);
+    let (code, words) = match outcome {
+        ProbeOutcome::Safe => return Ok(()),
+        ProbeOutcome::NoContract => (
+            "no_safe_at_address",
+            format!(
+                "There is no wallet at {safe} on {network}, so nothing was saved. Ask the user to check the address and the network in their Safe app. Setup can also create a new wallet for them."
+            ),
+        ),
+        ProbeOutcome::ContractNotSafe => (
+            "not_a_safe",
+            format!(
+                "The address {safe} on {network} isn't a Safe wallet, so nothing was saved. Ask the user to check the address and the network in their Safe app. Setup can also create a new wallet for them."
+            ),
+        ),
+        ProbeOutcome::Unreachable(_) => (
+            "safe_unreadable",
+            crate::onboard::connected_safe::UNREADABLE.to_string(),
+        ),
+    };
+    Err(McpError::invalid_params(
+        words,
+        Some(serde_json::json!({"code": code})),
+    ))
+}
+
+/// Whether a dry run found a Safe on `chain` whose approval keys could be read.
+fn connectable(
+    probes: &[serde_json::Value],
+    keys: &[serde_json::Value],
+    reports: &[serde_json::Value],
+    own_setup: &[String],
+    chain: &str,
+) -> bool {
+    probes
+        .iter()
+        .any(|p| p["chain"] == chain && p["kind"] == "safe")
+        && keys
+            .iter()
+            .any(|k| k["chain"] == chain && k["ownership"] != "not_read")
+        && (own_setup.iter().any(|c| c == chain)
+            || reports
+                .iter()
+                .any(|r| r["chain"] == chain && r["orbits_module"] == "enabled"))
+}
+
+/// `configure_safe`'s refusal of a Safe that doesn't have Orbit's module: Orbit could neither read
+/// nor use it. Nothing has been saved when this runs.
+fn refuse_without_orbits_module(
+    on_safe: crate::safe_config::OnSafe,
+    safe: &str,
+    chain: &str,
+) -> Result<(), McpError> {
+    use crate::safe_config::OnSafe;
+    let network = crate::kit_chain::display_name(chain);
+    let (code, words) = match on_safe {
+        OnSafe::Enabled => return Ok(()),
+        OnSafe::NotThere => (
+            "no_orbit_module",
+            format!(
+                "The wallet {safe} on {network} doesn't have Orbit's module, so Orbit can't read or use it, and nothing was saved. This version can't add the module to an existing wallet. What works today is a new wallet from setup."
+            ),
+        ),
+        OnSafe::Several => (
+            "several_modules",
+            format!(
+                "The wallet {safe} on {network} has more than one module that could be Orbit's, so nothing was saved. Call again with `module` set to the right one; a call with apply_config=false lists them."
+            ),
+        ),
+        OnSafe::NotRead => (
+            "module_unreadable",
+            format!(
+                "Orbit couldn't check whether the wallet {safe} on {network} has Orbit's module, so nothing was saved. Try again in a minute."
+            ),
+        ),
+    };
+    Err(McpError::invalid_params(
+        words,
+        Some(serde_json::json!({"code": code})),
+    ))
+}
+
 #[tool_router(router = onboard_tool_router, vis = "pub(crate)")]
 impl Service {
     #[tool(
@@ -4662,6 +4776,13 @@ impl Service {
             crate::access_code::stored_code(&settings.state_dir())
                 .and(crate::access_code::load(&settings.state_dir()).perk_tier)
         );
+        // A connected wallet Orbit can't confirm as the user's: no step of it may ask for money.
+        if body["safe"]
+            .as_str()
+            .is_some_and(|name| crate::onboard::connected_safe::not_confirmed(&settings, name))
+        {
+            crate::onboard::connected_safe::hold_status(&mut body);
+        }
         // What still stands between this wallet and working, in the words already behind each verdict.
         #[cfg(feature = "write")]
         self.add_protection_state(&mut body);
@@ -4773,7 +4894,7 @@ impl Service {
     }
 
     #[tool(
-        description = "LOCAL-CONFIG WRITE + chain reads. Configure an EXISTING Safe into Orbit (Options 2/3): probes each chain for a Safe-shaped contract at the address (unreachable is reported as could-not-check, never as absent), enumerates the Safe's ENABLED modules on each chain and adopts the ONE that answers the makinaX interface (a supplied `module` is verified the same way; reachable + wrong ⇒ not written), then writes one `[safes.<chain>-safe]` block per chain into the config — appended to the existing file after a timestamped backup, or replacing `orbit-mcp init`'s zero-address placeholder in place — and hot-reloads. Refuses a safe already configured on that chain (names the block). Every probe and identification sentence is returned verbatim. Writes NO chain state and no secrets; `apply_config=false` reports without writing. BEFORE CONNECTING, tell the owner: in this version the owner's Orbit page doesn't open for a Safe that wasn't set up with this installation of Orbit, so the owner can't see it, pause it or change its settings from the page (it opens when this installation has Orbit's setup records for that Safe: set up here, or the state folder copied over). Connect only if they still want it. Quick Setup creates a new Safe with a working page. A Safe without Orbit's module can't be read or used after connecting. For a Safe with its module, balances can be read; Orbit's setup status will still ask for setup steps (keystores, owner batch) that can't be completed for it in this version, so don't start them."
+        description = "LOCAL-CONFIG WRITE + chain reads. Configure an EXISTING Safe into Orbit (Options 2/3): probes each chain for a Safe-shaped contract at the address (unreachable is reported as could-not-check, never as absent), enumerates the Safe's ENABLED modules on each chain and adopts the ONE that answers the makinaX interface (a supplied `module` is verified the same way; reachable + wrong ⇒ not written), then writes one `[safes.<chain>-safe]` block per chain into the config — appended to the existing file after a timestamped backup, or replacing `orbit-mcp init`'s zero-address placeholder in place — and hot-reloads. Refuses a safe already configured on that chain (names the block). Every probe and identification sentence is returned verbatim. Writes NO chain state and no secrets; `apply_config=false` reports without writing. Only a Safe that answers on the network is connected: anything else, or a network that can't be read, is refused and nothing is saved. The answer lists the wallet's approval keys (approval_keys): ask the user to check that they are their own. If Orbit already knows the user's approval key and it doesn't control the wallet, it is refused. If Orbit can't confirm the wallet is the user's (ownership not_confirmed), never give its address for sending money and never ask the user to fund it. BEFORE CONNECTING, tell the user: a connected wallet can be looked at, but Orbit can't be set up on it in this version (one this installation has Orbit's setup records for, set up here or with the state folder copied over, works as before); Quick Setup creates a new wallet that works with everything. Connect only if they still want it. A Safe without Orbit's module enabled is refused and nothing is saved: what works today is a new wallet from setup. Orbit's setup status will still list setup steps (keystores, owner batch) that can't be completed for it in this version, so don't start them."
     )]
     pub(crate) async fn configure_safe(
         &self,
@@ -4798,6 +4919,8 @@ impl Service {
         }
         let mut probes: Vec<serde_json::Value> = Vec::new();
         let mut picks: Vec<Pick> = Vec::new();
+        // No network named: the wallet is connected where it can be used, and the rest is reported.
+        let every_network = args.chains.is_none();
         match args.chains {
             None => {
                 for chain in sc::BUILTIN_CHAINS {
@@ -4944,7 +5067,10 @@ impl Service {
                     probes.push(serde_json::json!({
                         "chain": c.chain, "probe": outcome.describe(), "kind": outcome.kind(),
                     }));
-                    // Named by the caller: kept whatever the probe said; the sentence travels.
+                    // Named by the caller, and still only a Safe is connected. A dry run reports.
+                    if apply {
+                        refuse_not_a_safe(&outcome, &checksummed, &c.chain)?;
+                    }
                     let custom_rpc = match (rpc_source, &c.rpc) {
                         ("supplied", Some(u)) if !settings.rpc_urls.contains_key(&c.chain) => {
                             Some(u.clone())
@@ -5020,6 +5146,7 @@ impl Service {
                         module: None,
                         deploy_block: None,
                         source: sc::ModuleSource::None,
+                        on_safe: sc::OnSafe::NotRead,
                         lines: vec![format!("`{}` is not a URL ({e}); no identification", p.rpc)],
                     },
                 };
@@ -5090,6 +5217,73 @@ impl Service {
                 }),
             ))]));
         }
+        // Who controls it, and whether Orbit knows that to be the user, before anything is saved.
+        use crate::onboard::connected_safe as cs;
+        let mut keys: Vec<serde_json::Value> = Vec::new();
+        let mut marks: Vec<(u64, Vec<Address>)> = Vec::new();
+        for p in &picks {
+            let network = crate::kit_chain::display_name(&p.chain);
+            let refusal = |words: String, code: &str| {
+                McpError::invalid_params(words, Some(serde_json::json!({"code": code})))
+            };
+            let read = match p.rpc.parse::<reqwest::Url>() {
+                Ok(url) => {
+                    let provider = alloy::providers::ProviderBuilder::new()
+                        .connect_client(crate::chain::pacing::client(url));
+                    let provider = alloy::providers::Provider::erased(provider);
+                    cs::approval_keys(&provider, &p.chain, safe).await
+                }
+                Err(e) => Err(e.to_string()),
+            };
+            let (owners, threshold) = match read {
+                Ok(read) => read,
+                Err(_) if apply => {
+                    return Err(refusal(cs::UNREADABLE.into(), "safe_unreadable"));
+                }
+                Err(_) => {
+                    keys.push(serde_json::json!({"chain": p.chain, "ownership": "not_read"}));
+                    continue;
+                }
+            };
+            let chain_id = crate::chain::chain_id_for(&p.chain);
+            let ownership = match chain_id {
+                Some(id) => cs::judge(&settings, id, safe, &owners),
+                None => {
+                    return Err(refusal(
+                        format!(
+                            "Orbit doesn't know the network `{}`, so it can't connect a wallet there. Nothing was saved.",
+                            p.chain
+                        ),
+                        "unknown_network",
+                    ));
+                }
+            };
+            if let cs::Ownership::SomeoneElses(known) = &ownership {
+                return Err(refusal(
+                    format!(
+                        "The wallet {checksummed} on {network} isn't controlled by the approval key Orbit knows as the user's ({}), so it wasn't connected and nothing was saved. Its approval keys are {}. Ask the user to check the address. If it is right, the user adds their approval key to that wallet in the Safe app first.",
+                        full_addresses(known),
+                        full_addresses(&owners)
+                    ),
+                    "not_the_users_safe",
+                ));
+            }
+            let known = ownership == cs::Ownership::Known;
+            if !known && let Some(id) = chain_id {
+                marks.push((id, owners.clone()));
+            }
+            keys.push(serde_json::json!({
+                "chain": p.chain,
+                "approval_keys": owners.iter().map(|o| o.to_checksum(None)).collect::<Vec<_>>(),
+                "approvals_needed": threshold,
+                "ownership": if known { "known" } else { "not_confirmed" },
+                "tell_the_user": format!(
+                    "On {network}, this wallet is controlled by {} ({threshold} needed to approve). Check that {} yours.",
+                    full_addresses(&owners),
+                    if owners.len() == 1 { "this approval key is" } else { "these approval keys are" }
+                ),
+            }));
+        }
         // `orbit-mcp init`'s zero-address placeholder machine, if the host
         // booted from the starter: the first block replaces it in place.
         let placeholder: Option<String> = settings
@@ -5106,6 +5300,11 @@ impl Service {
         }
         let mut blocks: Vec<sc::SafeBlock> = Vec::new();
         let mut chain_reports: Vec<serde_json::Value> = Vec::new();
+        // Where this installation's own setup made the Safe or its module: connected without a
+        // module too (a state folder brought back while setup was still open).
+        let mut own_setup: Vec<String> = Vec::new();
+        // Networks nobody named where the Safe doesn't have the module.
+        let mut left_out: Vec<(String, McpError)> = Vec::new();
         for p in &picks {
             let name = sc::machine_name_for(&p.chain, &checksummed, &taken);
             taken.push(name.clone());
@@ -5121,18 +5320,41 @@ impl Service {
                     module: None,
                     deploy_block: None,
                     source: sc::ModuleSource::None,
+                    on_safe: sc::OnSafe::NotRead,
                     lines: vec![format!("`{}` is not a URL ({e}); no identification", p.rpc)],
                 },
             };
+            let set_up_here =
+                crate::onboard::quick_setup::Store::new(settings.state_dir().join("quick-setup"))
+                    .set_up_here(&p.chain, safe);
+            if set_up_here == Ok(true) {
+                own_setup.push(p.chain.clone());
+            } else if apply {
+                let on_safe = if set_up_here.is_err() && ident.on_safe != sc::OnSafe::Enabled {
+                    sc::OnSafe::NotRead
+                } else {
+                    ident.on_safe
+                };
+                if let Err(e) = refuse_without_orbits_module(on_safe, &checksummed, &p.chain) {
+                    if !every_network || on_safe != sc::OnSafe::NotThere {
+                        return Err(e);
+                    }
+                    left_out.push((p.chain.clone(), e));
+                }
+            }
             chain_reports.push(serde_json::json!({
                 "chain": p.chain,
                 "name": name,
                 "rpc_source": p.rpc_source,
                 "module": ident.module,
                 "module_source": ident.source,
+                "orbits_module": ident.on_safe,
                 "deploy_block": ident.deploy_block,
-                "identification": ident.lines,
+                "identification": ident.lines.iter().map(|l| if set_up_here == Ok(true) { l.clone() } else { connected_identification(l) }).collect::<Vec<_>>(),
             }));
+            if left_out.iter().any(|(chain, _)| *chain == p.chain) {
+                continue;
+            }
             blocks.push(sc::SafeBlock {
                 name,
                 chain: p.chain.clone(),
@@ -5142,10 +5364,30 @@ impl Service {
             });
         }
 
+        if blocks.is_empty()
+            && let Some((_, e)) = left_out.pop()
+        {
+            return Err(e);
+        }
+        marks.retain(|(id, _)| {
+            blocks
+                .iter()
+                .any(|b| crate::chain::chain_id_for(&b.chain) == Some(*id))
+        });
+
         let (config, refresh) = if apply {
             let path = settings.config_path();
             // No watcher reload between this write and its own refresh.
             let config_write = self.config_write_guard().await;
+            // The marks first: a Safe is never connected without the one it needs.
+            for (chain_id, owners) in &marks {
+                cs::mark(&settings.state_dir(), *chain_id, safe, owners).map_err(|_| {
+                    McpError::internal_error(
+                        "Orbit couldn't save its record of this wallet, so nothing was changed",
+                        None,
+                    )
+                })?;
+            }
             // A connection supplied here for a network with no Safe and no guard is the plain route (as
             // record_rpc_profile is there), so it is the approved list. A guarded network keeps its approved list;
             // the load gate reports the difference.
@@ -5173,14 +5415,31 @@ impl Service {
             .map_err(|e| {
                 McpError::internal_error(crate::redact::scrub(&format!("config write: {e}")), None)
             })?;
-            let refresh = self.apply_refresh().await;
+            let mut refresh = self.apply_refresh().await;
             drop(config_write);
+            // The reload's own row for a Safe with no permissions lists setup steps that can't be
+            // completed for a connected Safe in this version.
+            for b in blocks.iter().filter(|b| !own_setup.contains(&b.chain)) {
+                if let Some(row) = refresh
+                    .get_mut("safes")
+                    .and_then(|rows| rows.get_mut(&b.name))
+                    && row["rootfile"]
+                        .as_str()
+                        .is_some_and(|r| r.starts_with("none"))
+                {
+                    row["rootfile"] = serde_json::json!(CONNECTED_NO_PERMISSIONS);
+                }
+            }
             (serde_json::json!(w), refresh)
         } else {
             (
                 serde_json::json!({
                     "applied": false,
-                    "would_write": blocks.iter().map(|b| format!("[safes.{}]", b.name)).collect::<Vec<_>>(),
+                    "would_write": blocks
+                        .iter()
+                        .filter(|b| connectable(&probes, &keys, &chain_reports, &own_setup, &b.chain))
+                        .map(|b| format!("[safes.{}]", b.name))
+                        .collect::<Vec<_>>(),
                     "replaces_placeholder": placeholder,
                 }),
                 serde_json::json!(null),
@@ -5190,21 +5449,43 @@ impl Service {
             .iter()
             .filter(|r| r["module"].is_null())
             .filter_map(|r| r["chain"].as_str().map(str::to_string))
+            .filter(|chain| own_setup.contains(chain))
             .collect();
-        let next = if !apply {
-            "nothing was written (apply_config=false) — call again with apply_config omitted to write and hot-reload".to_string()
+        let mut next = if !apply {
+            if blocks
+                .iter()
+                .all(|b| connectable(&probes, &keys, &chain_reports, &own_setup, &b.chain))
+            {
+                "Nothing was written (apply_config=false). Relay each approval_keys.tell_the_user, then call again with apply_config omitted to connect the wallet.".to_string()
+            } else {
+                "Nothing was written (apply_config=false), and connecting it now would be refused: read `probes`, `approval_keys` and each network's `orbits_module` (it must be enabled on the wallet) to see why.".to_string()
+            }
         } else if unidentified.is_empty() {
-            "verify_setup(<name>) for each block — the identified module is written; the setup walk says what remains".to_string()
+            "The wallet is connected and its balances can be read; verify_setup(<name>) says what else works. Relay each approval_keys.tell_the_user.".to_string()
         } else {
             format!(
-                "the config is written; on {} the module is NOT identified (placeholder written): read `identification`, then either call configure_safe again with `module` for that chain (it will refuse the safe as already configured — use `orbit-mcp discover-module --module` there) or wait for the owner batch that enables the module",
+                "The wallet is connected, but its setup on {} isn't finished, so Orbit can't read or use it there yet. Relay each approval_keys.tell_the_user, then call get_onboarding_status for the next step.",
                 unidentified.join(", ")
             )
         };
+        if !left_out.is_empty() {
+            next = format!(
+                "{next} Not connected on {}: the wallet doesn't have Orbit's module there.",
+                left_out
+                    .iter()
+                    .map(|(chain, _)| crate::kit_chain::display_name(chain))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        if apply && !marks.is_empty() {
+            next = format!("{next} {}", cs::NOT_CONFIRMED_NEXT);
+        }
         Ok(CallToolResult::success(vec![Content::text(json_pretty(
             &serde_json::json!({
                 "safe": checksummed,
                 "probes": probes,
+                "approval_keys": keys,
                 "chains": chain_reports,
                 "config": config,
                 "refresh": refresh,
@@ -9208,6 +9489,9 @@ mod existing_review_tests {
     }
 }
 
+#[cfg(test)]
+#[path = "connected_safe_tests.rs"]
+mod connected_safe_tests;
 #[cfg(test)]
 mod rail_focus_tests;
 #[cfg(test)]

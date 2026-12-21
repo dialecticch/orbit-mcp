@@ -110,6 +110,8 @@ export interface HomeViewProps {
  staleAt?:string|null;
  /** Wallets money can be sent to (setup finished), for the empty state. */
  wallets?:{scope:SafeScope;name:string}[];
+ /** A wallet shown here is connected, and Orbit can't confirm it is the user's: money is asked for only when another wallet can take it. */
+ unconfirmed?:boolean;
  onNeed:(action:NeedsYouAction)=>void;
  onOpen:(item:SidebarItem)=>void;
  /** Something was decided, or Try again: read again. */
@@ -218,7 +220,7 @@ export function HomeView(props:HomeViewProps) {
  const down=portfolio.failed&&!portfolio.value&&needs.server===null&&needs.failed&&!notSetUp;
  const s=portfolio.value,empty=!!s&&(s.total===null||s.total<=0n)&&!s.groups.length&&!s.unreadable&&!s.missing.length&&!s.unpricedNames.length;
  const setupShown=!!setup&&!props.setupEmpty;
- const [lead,rest]=leadSentence({agent:agent.state,needs:needs.server===null&&!notSetUp?null:count,down,staleAt:down?null:props.staleAt??null,notSetUp,setupUnfinished:setupShown,setupUnread:!!props.setupUnread,unread:!!props.needsUnread,termsOpen:!!props.termsOpen,empty,held:heldLine});
+ const [lead,rest]=leadSentence({agent:agent.state,needs:needs.server===null&&!notSetUp?null:count,down,staleAt:down?null:props.staleAt??null,notSetUp,setupUnfinished:setupShown,setupUnread:!!props.setupUnread,unread:!!props.needsUnread,termsOpen:!!props.termsOpen,empty:empty&&!(props.unconfirmed&&!props.wallets?.length),held:heldLine});
  const stale=!!props.staleAt&&!down;
  const cardSaysOff=[...(needs.server??[]),...needs.page].some(n=>n.id.startsWith('protection:'));
  const quiet=notSetUp||down||stale||setupShown||needs.server===null&&agent.state===null;
@@ -263,7 +265,7 @@ export function overviewPageNeeds(scopes:SafeScope[],statuses:(OnboardingStatus|
  const rows:(OnboardingStatus|null)[]=statuses??scopes.map(()=>null);
  const done=scopes.map((s,i)=>completedSetupFor(rows[i],s));
  // Only a setup step still open makes the setup card (protection and the backup are their own items).
- const setupScope=scopes.find((s,i)=>rows[i]&&!done[i]&&!protectionNeeds([s],[rows[i]]).length&&openSetupStep(rows[i],s)!=='backup');
+ const setupScope=scopes.find((s,i)=>rows[i]&&!done[i]&&!s.notConfirmed&&!protectionNeeds([s],[rows[i]]).length&&openSetupStep(rows[i],s)!=='backup');
  const setupChain=noSafes?onboardingChain:setupScope?.chain??null;
  const items=pageNeeds({scopes,statuses:rows,setupDone:done,noSafes}).filter(i=>keepSetup||!(setupChain&&isSetupItem(i)));
  return {items,setupScope,setupChain,rows};
@@ -346,7 +348,8 @@ export function HomePage({scopes,scope,onNeed,onOpen,noSafes,onboardingChain=nul
   onProtection={()=>{const target=offAt??scope??scopes[0];onNeed({kind:'open',to:'protection',...(target?{scope:target}:{})});}}
   onProtectionRetry={()=>{statuses.retry();summary.retry();}}
   safeCount={line?.state==='on'?line.count:covered.length} oneSafe={!!scope}
-  wallets={covered.filter(sc=>completedSetupFor(at(sc),sc)).map(sc=>({scope:sc,name:chainName(sc.chain)}))}
+  unconfirmed={covered.some(sc=>scopes.some(x=>x.safe===sc.safe&&x.notConfirmed))}
+  wallets={covered.filter(sc=>completedSetupFor(at(sc),sc)&&!scopes.some(x=>x.safe===sc.safe&&x.notConfirmed)).map(sc=>({scope:sc,name:chainName(sc.chain)}))}
   notSetUp={noSafes} names={names}
   onNeed={onNeed} onOpen={onOpen} onChanged={summary.retry}/>;
 }

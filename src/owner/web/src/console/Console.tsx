@@ -53,7 +53,7 @@ import {ChangesChip,ChangesPage,CHANGES_ROUTE,usePendingTotal} from './ChangesPa
 export function planRoute(tier:string,scope?:SafeScope):OwnerRoute {
  return {page:'billing',section:'plans',...(tier==='basic'||tier==='pro'?{planPick:tier}:{}),...(scope?{scope}:{})};
 }
-export interface ManagedSafe {display_name?:string|null;name:string;chain:string;safe:string;module:string;default_context:boolean}
+export interface ManagedSafe {display_name?:string|null;name:string;chain:string;safe:string;module:string;default_context:boolean;/** Connected, and Orbit can't confirm it is the user's. */ownership_not_confirmed?:boolean}
 /** Alias; the rule lives in setupDone.ts. */
 export const completedSetup=completedSetupFor;
 function ControlledConsole({route,navigate,safes,scopes,safesError=null,onboardingChain=null,setupScreen,onAddChain,onSetup,onApprovals,pendingApprovals,pendingCount=0,pending=null,packageName,adapters={},setupRetired=false}:{

@@ -2534,8 +2534,8 @@ impl Store {
         Ok(safes)
     }
 
-    /// Whether this installation's own setup made `safe`, or its module, on `chain`'s network. A
-    /// record that can't be read is an error, never "no".
+    /// Whether this installation's own setup made `safe`, or its module, on `chain`'s network. Only a
+    /// record that names this Safe says so. One that can't be read is an error, never "no".
     pub fn set_up_here(
         &self,
         chain: &str,
@@ -2546,7 +2546,7 @@ impl Store {
             .safes_created_on_chains()?
             .into_iter()
             .any(|(id, s)| s == safe && id.is_some() && id == network);
-        Ok(created || self.module_recorded_for(chain, safe)?)
+        Ok(created || self.module_record(chain, |s| s == Some(safe))?)
     }
 
     /// Whether a setup record names a module for `safe` on `chain`'s network. A record that can't be
@@ -2555,6 +2555,16 @@ impl Store {
         &self,
         chain: &str,
         safe: alloy::primitives::Address,
+    ) -> Result<bool, String> {
+        self.module_record(chain, |s| s.is_none_or(|s| s == safe))
+    }
+
+    /// Whether a module recorded on `chain`'s network belongs to a Safe that `whose` accepts; it gets
+    /// `None` for a record that names none.
+    fn module_record(
+        &self,
+        chain: &str,
+        whose: impl Fn(Option<alloy::primitives::Address>) -> bool,
     ) -> Result<bool, String> {
         const UNREADABLE: &str = "Orbit couldn't read which modules its setup recorded.";
         let read = |dir: &std::path::Path, state: QuickSetupState| match std::fs::read_to_string(
@@ -2594,7 +2604,7 @@ impl Store {
                 continue;
             }
             let created = read(&dir, QuickSetupState::SafeDeployed)?;
-            if module_receipt_safe(&module, created.as_ref()).is_none_or(|s| s == safe) {
+            if whose(module_receipt_safe(&module, created.as_ref())) {
                 return Ok(true);
             }
         }

@@ -5,6 +5,7 @@ import { formatUnits } from 'viem';
 import { getSafeSettings, type SafeSettings, type RoleWallet } from '../api';
 import { ConfirmWallets } from './ConfirmWallets';
 import { GuardianPlace } from './GuardianPlace';
+import { NOT_CONFIRMED_NOTE } from './OwnerShell';
 
 import {Glyph} from '../components/Glyph';
 function Address({value}: {value:string}) {
@@ -30,7 +31,7 @@ export function SafeSettingsView({value,busy,error,onRefresh,onNext,onOwner,onAp
   const {onchain,proposers}=value,proposal=agentProposal(value);
   return <div className="card settings-safe">
     <div className="pr-head"><h3>{chainName(value.chain)} · {value.machine}</h3><button disabled={busy} onClick={onRefresh}>{busy?'Reading…':'Refresh'}</button></div>
-    <Address value={value.safe}/>
+    {value.ownership_not_confirmed?<p className="small" role="note">{NOT_CONFIRMED_NOTE}</p>:<Address value={value.safe}/>}
     <div className="actions">{value.settings_url&&<a href={value.settings_url} target="_blank" rel="noreferrer">Edit in Safe app settings <Glyph c="↗"/></a>}{value.explorer_url&&<a href={value.explorer_url} target="_blank" rel="noreferrer">Explorer <Glyph c="↗"/></a>}</div>
     <section><h4>Approval keys that control the wallet</h4><p><strong>{onchain.threshold.status==='observed'&&onchain.owners.status==='observed' ? (onchain.owners.value!.length===1?`Approvals needed: ${onchain.threshold.value}`:`Approvals needed: ${onchain.threshold.value} of your ${onchain.owners.value!.length} approval keys`):'The approval keys that control the wallet couldn’t be read.'}</strong></p>{onchain.owners.value?.map(address=><p key={address}><Address value={address}/></p>)}{value.owners_record==='needs_confirmation'&&onchain.owners.value&&onchain.threshold.value!==null&&<ConfirmWallets machine={value.machine} owners={onchain.owners.value} threshold={onchain.threshold.value} onDone={onRefresh}/>}</section>
     <section data-agent-proposal={proposal}><h4>Agent can propose: {proposal}</h4><p>{proposalSentence[proposal]}{proposal==='unknown'&&<> Adding a {onApiKey?<button type="button" className="link" onClick={onApiKey}>Safe API key</button>:'Safe API key'} usually fixes this.</>}</p></section>

@@ -141,7 +141,8 @@ export function pageNeeds({scopes,statuses,setupDone,noSafes}:NeedsYouInput):Nee
   const network=chainName(scope.chain);
   if(waitingRootUpdate(statuses[i]??null,scope.safe))items.push({id:`root:${scope.safe}`,title:`Approve a permissions update on ${network}`,detail:'Your agent prepared it. Nothing changes until you approve it.',action:{label:'Review',to:{kind:'root-update',scope}}});
   else if(protectionNeeds([scope],[statuses[i]??null]).length)items.push(...protectionNeeds([scope],[statuses[i]??null]));
-  else if(statuses[i]&&!setupDone[i]){
+  // Setup can't be finished on a wallet Orbit can't confirm; the page's note says so.
+  else if(statuses[i]&&!setupDone[i]&&!scope.notConfirmed){
    // A finished setup with only the backup unsaved asks for the backup, never to finish setting up.
    if(openSetupStep(statuses[i]??null,scope)==='backup')items.push({id:`backup:${scope.safe}`,title:'Save your backup',detail:'It’s the only way to recover your agent’s wallet and the funds on it.',action:{label:'Save your backup',to:{kind:'open',to:'recovery',scope}}});
    else items.push({id:`setup:${scope.safe}`,title:`Finish setting up ${network}`,action:{label:'Continue setup',to:{kind:'setup',scope}}});

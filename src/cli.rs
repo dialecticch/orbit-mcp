@@ -2285,6 +2285,7 @@ mod choose_tests {
             did_not_match: if verified { vec![] } else { vec!["x".into()] },
             code_bytes: if verified { 45 } else { 0 },
             verified,
+            unread: false,
         }
     }
 

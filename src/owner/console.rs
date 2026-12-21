@@ -315,16 +315,51 @@ pub async fn console_dispatch(
     action: ConsoleAction,
     input: Value,
 ) -> ConsoleOutcome {
-    crate::tools::identity_compat::console_call(
+    let tool = action.row().mcp_tool;
+    let args = input.as_object().cloned();
+    let outcome = crate::tools::identity_compat::console_call(
         service,
-        action.row().mcp_tool,
+        tool,
         input,
         unwrap_result,
         // Each action's future lives on the heap, so the owner page's worker stack holds a
         // pointer, not the largest arm.
         |input| dispatch(service, action, input),
     )
-    .await
+    .await;
+    // A connected wallet Orbit can't confirm as the user's is never asked money for.
+    let settings = service.settings();
+    let hold = |v: &mut Value| {
+        crate::onboard::connected_safe::hold_answer(&settings, tool, args.as_ref(), v);
+    };
+    let words = |text: String| {
+        let mut v = Value::String(text);
+        hold(&mut v);
+        v.as_str().unwrap_or_default().to_string()
+    };
+    match outcome {
+        ConsoleOutcome::Ok(mut v) => {
+            hold(&mut v);
+            ConsoleOutcome::Ok(v)
+        }
+        ConsoleOutcome::Refused {
+            code,
+            message,
+            mut data,
+        } => {
+            if let Some(v) = data.as_mut() {
+                hold(v);
+            }
+            ConsoleOutcome::Refused {
+                code,
+                message: words(message),
+                data,
+            }
+        }
+        ConsoleOutcome::ToolError { message } => ConsoleOutcome::ToolError {
+            message: words(message),
+        },
+    }
 }
 
 /// Home's portfolio opens fast; the Portfolio page is where a fresh read happens.

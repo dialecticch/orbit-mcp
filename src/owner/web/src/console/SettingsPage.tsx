@@ -17,6 +17,7 @@ import type {SafeScope,SettingsItem} from './ownerNavigation';
 import {humanQuantity} from './portfolioModel';
 import {formatUnits} from 'viem';
 import {ProtectionOffCard} from './ProtectionTopUp';
+import {NOT_CONFIRMED_NOTE} from './OwnerShell';
 import {openSetupStep,protectionOpensSetup} from './setupDone';
 import {PairedBrowsers} from './PairedBrowsers';
 import {RpcEditor} from './SettingsPanel';
@@ -100,10 +101,11 @@ export function SettingsPage({item,scope,safes,scopes,panelFor,actions,note,onAd
 
  // Your wallets
  const walletRows=shown.filter(sc=>safes.some(s=>s.name===sc.safe&&realSafe(s))||!safes.length).map(sc=>{
-  const unfinished=statuses.value&&openSetupStep(status(sc),sc)==='setup',s=settingsOf(sc);
+  const notConfirmed=safes.some(x=>x.name===sc.safe&&x.ownership_not_confirmed);
+  const unfinished=!notConfirmed&&statuses.value&&openSetupStep(status(sc),sc)==='setup',s=settingsOf(sc);
   return <Row key={sc.safe} {...rowProps(`w:${sc.safe}`)} icon={<NetworkIcon chain={sc.chainId} name={name(sc)}/>} label={name(sc)} value={unfinished?'Setup not finished':undefined} mark={unfinished?'todo':undefined}>
    {unfinished&&onContinueSetup&&<div className="v-fix"><Do><button type="button" className="v-btn primary" onClick={()=>onContinueSetup(sc)}>Continue setup</button></Do></div>}
-   <FullAddress value={sc.address} name={`${name(sc)} wallet`} href={s?.explorer_url}/>
+   {notConfirmed?<p className="v-warnp" role="note">{NOT_CONFIRMED_NOTE}</p>:<FullAddress value={sc.address} name={`${name(sc)} wallet`} href={s?.explorer_url}/>}
   </Row>;
  });
 

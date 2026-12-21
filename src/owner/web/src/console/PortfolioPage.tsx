@@ -167,5 +167,5 @@ export function PortfolioPage({scope,scopeLabel,safeCount,safes=[],scopes=[],sav
  return <PortfolioSummaryView summary={portfolioSummary(scoped,safes)} sub={sub} doc={scoped}
   asOf={at?atText(at):null} old={error&&at?atText(at):null} stale={staleWallets(scoped).map(x=>({network:x.network,at:atText(x.at)}))}
   busy={busy} onRefresh={retry} range={range} onRange={setRange} points={history.done?(history.value?.points??[]):null} since={error?null:day.value?.since??null} sinceNote={error?null:day.value?.sinceNote??null}
-  wallets={inScope.map(sc=>({scope:sc,name:chainName(sc.chain)}))}/>;
+  wallets={inScope.filter(sc=>!scopes.some(x=>x.safe===sc.safe&&x.notConfirmed)).map(sc=>({scope:sc,name:chainName(sc.chain)}))}/>;
 }
