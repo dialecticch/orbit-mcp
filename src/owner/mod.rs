@@ -4986,6 +4986,7 @@ const VERSION_CHOICE_REFUSAL: &str =
 /// as everywhere; the owner is not floored.
 async fn self_update_owner(
     State(state): State<AppState>,
+    gate: Option<axum::Extension<owner_signed::Gate>>,
     headers: HeaderMap,
     body: std::result::Result<Json<OwnerUpdateRequest>, axum::extract::rejection::JsonRejection>,
 ) -> axum::response::Response {
@@ -5023,9 +5024,25 @@ async fn self_update_owner(
         });
     };
     let going_back = request.rollback;
-    let args = match UpdateRequest::from_inputs(request.tag.as_deref(), request.rollback)
-        .and_then(|r| r.script_args(Caller::Owner))
+    let parsed = UpdateRequest::from_inputs(request.tag.as_deref(), request.rollback);
+    // The gate's decision has to fit the request this route read.
+    if matches!(gate, Some(axum::Extension(owner_signed::Gate::NotNeeded)))
+        && parsed.as_ref().is_ok_and(UpdateRequest::needs_owner_yes)
     {
+        audit(
+            &requested,
+            AttemptOutcome::Refused(owner_signed::REQUIRED_CODE),
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": owner_signed::words::REQUIRED,
+                "code": owner_signed::REQUIRED_CODE,
+            })),
+        )
+            .into_response();
+    }
+    let args = match parsed.and_then(|r| r.script_args(Caller::Owner)) {
         Ok(args) => args,
         Err(r) => {
             audit(&requested, AttemptOutcome::Refused(r.code));

@@ -123,12 +123,13 @@ pub fn parse_proof(header: &str) -> Option<Proof> {
     serde_json::from_slice(&raw).ok()
 }
 
-/// The body as JSON for the digest: an empty body is `null`; anything else must be JSON.
+/// The body as JSON for the digest: an empty body is `null`; anything else must be a JSON object,
+/// the one shape every page request has and the steps read by field name.
 pub fn body_value(bytes: &[u8]) -> Option<Value> {
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Some(Value::Null);
     }
-    serde_json::from_slice(bytes).ok()
+    serde_json::from_slice(bytes).ok().filter(Value::is_object)
 }
 
 /// A concrete path fits a table path with `{param}` segments.
