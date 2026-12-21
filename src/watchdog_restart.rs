@@ -54,7 +54,19 @@ fn write_supervisor(state: &Path, instance: &Instance, supervisor: Option<&str>)
 }
 fn recorded_supervisor(state: &Path, instance: &Instance) -> Option<String> {
     let r = read::<SupervisorRecord>(&supervisor_file(state)).ok()??;
-    (r.pid == instance.pid && r.process_start == instance.process_start).then_some(r.supervisor)
+    (r.pid == instance.pid && r.process_start == instance.process_start)
+        .then_some(r.supervisor)
+        .and_then(managing)
+}
+
+/// Some desktops run every app they open as `app-<name>@<random>.service`, new each time (systemd's
+/// naming for desktop apps). That is a launcher, not a service that manages what runs in it.
+fn is_app_unit(unit: &str) -> bool {
+    unit.starts_with("app-") && unit.ends_with(".service")
+}
+/// A record by an earlier version may still name such a unit.
+fn managing(supervisor: String) -> Option<String> {
+    (!unit_of(&supervisor).is_some_and(|u| is_app_unit(&u))).then_some(supervisor)
 }
 
 /// Which service manager runs a process, from what that process and
@@ -75,6 +87,8 @@ pub fn detect_supervisor(
         })
     });
     match unit {
+        // The desktop's own unit for an app: nothing there starts the watchdog again.
+        Some(unit) if is_app_unit(&unit) => return None,
         Some(unit) => return Some(format!("systemd:{unit}")),
         None if invocation_id.is_some_and(|v| !v.is_empty()) => return Some("systemd".into()),
         None => {}
@@ -96,7 +110,9 @@ pub fn own_supervisor() -> Option<String> {
 /// What the watchdog process named here recorded about its service manager, running or not.
 pub fn supervisor_of(state: &Path, pid: u32, start: &Option<String>) -> Option<String> {
     let r = read::<SupervisorRecord>(&supervisor_file(state)).ok()??;
-    (r.pid == pid && Some(&r.process_start) == start.as_ref()).then_some(r.supervisor)
+    (r.pid == pid && Some(&r.process_start) == start.as_ref())
+        .then_some(r.supervisor)
+        .and_then(managing)
 }
 
 /// The service manager of the live watchdog holding this state's

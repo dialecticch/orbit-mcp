@@ -272,3 +272,32 @@ fn an_upgrade_does_not_leave_the_login_item_on_a_deleted_folder() {
     let plain = Path::new("/usr/local/bin/orbit-watchdog");
     assert_eq!(lasting_path(plain), plain);
 }
+
+/// A watchdog an earlier Orbit started from a desktop app's own unit, whose name is new every time.
+#[test]
+fn an_apps_own_unit_does_not_keep_protection_off_but_a_real_service_does() {
+    let app = |unit: &str| {
+        let cgroup = format!("0::/user.slice/user@1000.service/app.slice/{unit}\n");
+        crate::watchdog_restart::detect_supervisor(Some(&cgroup), Some("an-invocation"), None)
+    };
+    assert_eq!(app("app-org.kde.konsole@1.service"), None);
+    assert_eq!(
+        app("orbit.service").as_deref(),
+        Some("systemd:orbit.service")
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    stopped_here(&state);
+    let binary = stand_in(dir.path(), &state, "");
+    let recorded = |unit: &str| {
+        let record = serde_json::json!({"pid":4_000_000,"process_start":"gone",
+            "supervisor":format!("systemd:{unit}")});
+        let path = runtime::directory(&state).join("supervisor.json");
+        config::save(&path, record.to_string().as_bytes()).unwrap();
+    };
+    recorded("orbit.service");
+    assert!(matches!(start_saved(&state, &binary), Started::No(_)));
+    recorded("app-org.kde.konsole@1.service");
+    assert_eq!(start_saved(&state, &binary), Started::Yes);
+}
