@@ -428,6 +428,10 @@ async fn scan_windows(
             // Never advance the cursor past a window that failed to read.
             Err(e) => {
                 tracing::warn!(machine, from = cursor, to, error = %e, "cctp discovery: getLogs failed; reporting only the windows read cleanly");
+                let _ = store
+                    .lock()
+                    .unwrap()
+                    .set_checkpoint(&window_key, scan.window_after(&e));
                 // `cursor - 1` is the last block actually read (the caller
                 // never lets it fall below the stored cursor).
                 return (out, cursor.checked_sub(1), false);

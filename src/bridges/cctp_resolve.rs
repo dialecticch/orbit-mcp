@@ -197,7 +197,13 @@ async fn find_mint_inner(
                 p.dest_scan_window = Some(scan.window());
                 continue;
             }
-            Err(_) => return (None, cursor.checked_sub(1)),
+            Err(e) => {
+                let window = scan.window_after(&e);
+                if window != scan.window() {
+                    p.dest_scan_window = Some(window);
+                }
+                return (None, cursor.checked_sub(1));
+            }
         }
     }
     (None, cursor.checked_sub(1))

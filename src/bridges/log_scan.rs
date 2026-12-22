@@ -28,6 +28,8 @@ pub(super) struct Scan {
     asked: u64,
     at_head: bool,
     refused: bool,
+    /// Something was answered in this pass.
+    any_answer: bool,
     /// The server that answers was behind the head in this pass.
     behind: bool,
     requests: usize,
@@ -74,6 +76,7 @@ impl Scan {
             asked: 0,
             at_head: false,
             refused: false,
+            any_answer: false,
             behind: false,
             requests: 0,
             started: Instant::now(),
@@ -150,6 +153,7 @@ impl Scan {
     /// The range just asked was answered. A read that ended at the head says nothing about larger
     /// ranges, so only a full step counts. True when the window to save changed.
     pub(super) fn answered(&mut self) -> bool {
+        self.any_answer = true;
         if self.asked > self.window {
             self.larger_step_answered();
         }
@@ -164,6 +168,17 @@ impl Scan {
             self.step = larger;
         }
         self.window != before
+    }
+    /// The window to save when a read ended the pass. Normally the same as before. But a pass in
+    /// which nothing was answered because of "too many requests" may have asked too much at once,
+    /// and the same size would be refused every time: the next pass starts much smaller, because
+    /// failed passes are minutes apart. If it was a real rate limit, a few answers bring the size
+    /// back.
+    pub(super) fn window_after(&self, error: &str) -> u64 {
+        if self.any_answer || !is_rate_limit(error) {
+            return self.window;
+        }
+        (self.asked / 32).max(1)
     }
     pub(super) fn retry_smaller(&mut self, error: &str) -> bool {
         // One block can't be too many: whatever the text says, a smaller range doesn't exist.
@@ -211,6 +226,13 @@ impl Scan {
         self.refused = true;
         true
     }
+}
+
+fn is_rate_limit(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    ["429", "rate limit", "too many requests", "request limit"]
+        .iter()
+        .any(|text| e.contains(text))
 }
 
 /// Whether a refusal is about where the range lies, not how large it is: past the newest block of
@@ -628,6 +650,51 @@ mod tests {
             );
             assert_eq!(scan.window(), 38);
         }
+    }
+
+    /// A size nobody answered yet, refused with "too many requests" (a new install, or a saved size
+    /// after a restart): the pass ends after one request, and the third or fourth one moves on.
+    #[test]
+    fn a_first_size_that_is_refused_with_429_gets_smaller_from_pass_to_pass() {
+        for (n, first) in [None, Some(76)].into_iter().enumerate() {
+            let urls = connection(&format!("first-{n}"));
+            let (mut saved, mut from, mut stopped) = (first, 0, 0);
+            for _ in 0..6 {
+                let mut scan = Scan::new(saved, 10_000).on(Some(&urls));
+                let start = from;
+                loop {
+                    let Some(end) = scan.end(from, 5_500_000) else {
+                        saved = Some(scan.window());
+                        break;
+                    };
+                    if end - from < 38 {
+                        scan.answered();
+                        from = end + 1;
+                    } else if !scan.retry_smaller(REFUSALS[0]) {
+                        assert_eq!(scan.requests, 1);
+                        saved = Some(scan.window_after(REFUSALS[0]));
+                        stopped += 1;
+                        break;
+                    }
+                }
+                assert!(from > start || stopped <= 2, "{first:?}: {saved:?}");
+            }
+            assert!(stopped >= 1);
+            assert!(from > 3 * 1_024, "{first:?}: {from}");
+        }
+    }
+
+    /// Only "too many requests" with no answer at all in the pass changes the saved size.
+    #[test]
+    fn other_failures_leave_the_saved_size() {
+        let mut scan = Scan::new(None, 10_000);
+        scan.end(0, 1_000_000);
+        assert_eq!(scan.window_after("Unauthorized"), 10_000);
+        assert_eq!(scan.window_after("Log read timed out"), 10_000);
+        assert_eq!(scan.window_after(REFUSALS[0]), 312);
+        scan.answered();
+        scan.end(10_000, 1_000_000);
+        assert_eq!(scan.window_after(REFUSALS[0]), 10_000);
     }
 
     /// HyperEVM: a server behind the head says nothing about size, so nothing is remembered and
