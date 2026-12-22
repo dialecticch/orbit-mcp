@@ -9,6 +9,8 @@ const APPROVAL = '[data-approve="wallet"]', PRESENT = '/api/console/present_batc
 const STANDS = 10_000;
 /** Presses that fail one after the other for a minute stop the test: at least five, and never more than 20 s between two. */
 const FAILING = 60_000, FAILURES = 5, APART = 20_000;
+/** The same button is pressed again after ten seconds at the earliest: each press starts the page's own reading over. */
+const BETWEEN = 10_000;
 /** The page's message when Orbit couldn't check the setup before asking for its approval. */
 export const UNCHECKED = 'Orbit couldn’t check your setup safely just now';
 /** Every button but that message's “Check again”: it asks for a few minutes' wait, so only the step that waits presses it. */
@@ -37,6 +39,8 @@ export class Retry {
   private started: string | null = null;
   private approvalPressed = false;
   private readonly twice = new Set<string>();
+  /** When each button was last pressed, by its label. */
+  private readonly last = new Map<string, number>();
 
   constructor(private readonly page: Page, private readonly counted: string) {
     page.on('request', r => {
@@ -59,11 +63,17 @@ export class Retry {
    * and never the “Check again” of `UNCHECKED`.
    */
   async whileActing(unless: () => Promise<boolean>) {
-    const offered = () => this.page.locator(`body:not(:has(${APPROVAL}))`).getByRole('button', { name: RETRY, disabled: false }).and(this.page.locator(NOT_UNCHECKED)).first();
-    await this.page.addLocatorHandler(offered(), async () => {
-      if (this.pressing || await unless()) return;
-      await this.press(offered());
-    }, { noWaitAfter: true, times: 200 });
+    await this.page.addLocatorHandler(this.offered(), () => this.whileWaiting(unless), { noWaitAfter: true });
+  }
+
+  /** The same, once, where the test only looks: the handler above runs for its actions, not for its looks. */
+  async whileWaiting(unless: () => Promise<boolean>) {
+    if (this.pressing || !await this.offered().isVisible() || await unless()) return;
+    await this.press(this.offered());
+  }
+
+  private offered() {
+    return this.page.locator(`body:not(:has(${APPROVAL}))`).getByRole('button', { name: RETRY, disabled: false }).and(this.page.locator(NOT_UNCHECKED)).first();
   }
 
   /** Presses what the page offers right now, once. */
@@ -106,10 +116,11 @@ export class Retry {
   private async press(button: Locator, whose = 'another message’s') {
     const at = time(), approval = whose === 'the approval’s';
     this.pressing = true;
-    if (approval) this.approvalPressed = true;
     try {
       // The words around the button say which message it belongs to.
       const label = flat(await button.innerText({ timeout: 1_000 }).catch(() => '?'));
+      if (Date.now() - (this.last.get(label) ?? 0) < BETWEEN) return;
+      if (approval) this.approvalPressed = true;
       const near = flat(approval ? (await this.approval().getByRole('status').allInnerTexts().catch(() => [])).join(' ') || 'no sentence beside it' : await button.evaluate(b => {
         let at = b.parentElement;
         while (at?.parentElement && at.innerText.trim() === (b as HTMLElement).innerText.trim()) at = at.parentElement;
@@ -120,6 +131,7 @@ export class Retry {
         const counts = !approval && await this.page.getByText(this.counted).first().isVisible();
         await button.click({ timeout: 5_000 });
         this.presses.push(which);
+        this.last.set(label, Date.now());
         this.failures = [];
         if (counts) this.countedPresses++;
       } catch (e) { this.failed(which, e as Error); }

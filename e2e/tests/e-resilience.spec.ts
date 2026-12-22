@@ -241,6 +241,7 @@ test('first setup completes through a rate-limited, flaky connection', async ({ 
   // The same for a step's own button when a cut connection brings it back.
   const again = new Again(page);
   owner.patient = true;
+  owner.meanwhile = () => retry.whileWaiting(() => protect.shown());
   const safe = await upToLimits(owner, world, retry, again);
 
   // (a) The limits are signed once. Orbit's first check of the signature can't read the owners (every

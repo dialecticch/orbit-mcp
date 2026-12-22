@@ -38,12 +38,16 @@ export class Owner {
 
   /** On a flaky connection: a button of a step that comes back after a failed save is pressed again. Off everywhere else. */
   patient = false;
+  /** On a flaky connection the page can read for minutes before it shows a button. Everywhere else: the usual limits. */
+  private get slow() { return this.patient ? { timeout: 300_000 } : {}; }
+  /** What a person presses meanwhile, when the page offers its own retry. */
+  meanwhile: () => Promise<void> = async () => {};
   /** Those presses, with the step's own words. */
   readonly pressedAgain: string[] = [];
 
   /** Presses `button` and waits for `next`. Only when `patient`: pressed again once it stood there for ten seconds, three times at most. */
   private async pressOn(button: Locator, next: Locator, what: string, timeout: number) {
-    await button.click();
+    await button.click(this.slow);
     if (!this.patient) return;
     const end = Date.now() + timeout;
     let since = 0, more = 0;
@@ -61,6 +65,7 @@ export class Owner {
         } else if (await button.isVisible()) throw new Error(`${what} could not be pressed again`);
         since = 0;
       }
+      await this.meanwhile();
       await this.page.waitForTimeout(500);
     }
   }
@@ -158,17 +163,19 @@ export class Owner {
       if (this.wallet.sent.length === before && await send.isVisible()) await send.click();
     }
     await expect.poll(() => this.wallet.sent.length, { message: 'the wallet sent the gas' }).toBeGreaterThan(before);
-    await expect(this.page.getByText('Your agent’s wallet is funded.')).toBeVisible({ timeout: 180_000 });
-    await this.button('Start Orbit setup').click();
+    await expect(this.page.getByText('Your agent’s wallet is funded.')).toBeVisible({ timeout: 180_000, ...this.slow });
+    await this.button('Start Orbit setup').click(this.slow);
   }
 
   /** The package choice: Gas Top Up on (the default), anything in `off` turned off. */
   async choosePackages(off: string[] = []) {
     await expect(this.page.getByText('Approve your setup.')).toBeVisible({ timeout: 600_000 });
-    await this.button('Change').first().click();
-    await expect(this.page.getByText('Choose your packages.')).toBeVisible();
+    // The heading comes first; “Change” only once Orbit's state is read.
+    const choose = this.page.getByText('Choose your packages.');
+    await this.pressOn(this.button('Change').first(), choose, '“Change”', 300_000);
+    await expect(choose).toBeVisible(this.slow);
     const gas = this.page.getByRole('checkbox', { name: /Gas Top Up/ });
-    await expect(gas).toBeChecked();
+    await expect(gas).toBeChecked(this.slow);
     for (const name of off) {
       const box = this.page.getByRole('checkbox', { name: new RegExp(name) });
       if (await box.isChecked()) await box.uncheck();
@@ -176,12 +183,12 @@ export class Owner {
     const allows = this.page.getByText('What your agent can use');
     await this.pressOn(this.button('Continue'), allows, '“Continue” on the packages', 300_000);
     await expect(allows).toBeVisible({ timeout: 300_000 });
-    await expect(this.page.getByText('Gas Top Up').first()).toBeVisible();
+    await expect(this.page.getByText('Gas Top Up').first()).toBeVisible(this.slow);
   }
 
   async limits(dollars = '1000', care: 'Cautious' | 'Balanced' | 'Active' = 'Cautious') {
-    await this.page.getByLabel('Amount in US dollars').fill(dollars);
-    await this.page.getByRole('radio', { name: new RegExp(care) }).check();
+    await this.page.getByLabel('Amount in US dollars').fill(dollars, this.slow);
+    await this.page.getByRole('radio', { name: new RegExp(care) }).check(this.slow);
     await this.pressOn(this.button('Continue to approve'), this.signButton().first(), '“Continue to approve”', 300_000);
   }
 
@@ -193,8 +200,8 @@ export class Owner {
     const before = this.signatures();
     const sign = this.signButton();
     await expect(sign).toBeVisible({ timeout: 300_000 });
-    const label = (await sign.first().innerText()).trim();
-    await sign.first().click();
+    const label = (await sign.first().innerText(this.slow)).trim();
+    await sign.first().click(this.slow);
     this.stepTwoBySelf = label === 'Approve with your wallet';
     await expect.poll(() => this.signatures(), { message: 'the wallet signed the limits' }).toBeGreaterThan(before);
     this.limitsSignedAt = before + 1;
