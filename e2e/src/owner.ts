@@ -19,8 +19,6 @@ export class Owner {
    */
   readonly faults: string[] = [];
 
-  /** The owner took “Add <network>”: the agent's Base wallet pays the new network's gas under the approved fees. */
-  private feesApproved = false;
   /** Adding a network: the fees signed for and paid. */
   fees: NetworkFees | null = null;
 
@@ -245,7 +243,6 @@ export class Owner {
    * should be carried over).
    */
   async startAddingNetwork(network: 'Ethereum' | 'HyperEVM'): Promise<{ ownerShown: boolean }> {
-    this.feesApproved = false;
     const paid = this.fees = new NetworkFees(this.page, this.world, this.wallet, network);
     const other = this.button('Send them from another wallet');
     const cont = this.button('Continue');
@@ -274,12 +271,11 @@ export class Owner {
       await this.button('Back to Settings').click();
       await this.page.waitForTimeout(30_000);
     }
+    await paid.mark();
     if (await cont.isVisible()) await cont.click();
     else if (await add.isVisible()) {
-      // Add approves the fees shown; where Orbit offers it, the plan and the limits go in one signature first.
-      await paid.mark();
+      // Add approves the fees shown, if there are any; where Orbit offers it, the plan and the limits go in one signature first.
       await add.click();
-      this.feesApproved = true;
       const sign = this.signButton();
       await expect(other.or(owners).or(sign).or(paid.dialog()).first()).toBeVisible({ timeout: 180_000 });
       // Approving the plan on its own asks the wallet once, for exactly these fees.
@@ -321,13 +317,13 @@ export class Owner {
     const field = this.page.getByLabel('Your wallet address');
     if ((await field.count()) && !(await field.first().inputValue())) await field.first().fill(OWNER);
     await this.button('Continue').click();
-    if (this.feesApproved) {
+    if (this.fees!.approved) {
       // Orbit's own transfer first, so it is really made and counted; the arrival is the harness's either way.
-      if (this.fees?.shown) this.fees.notes.push(`${network}: the agent's gas ${await this.fees.gasLeftBase(180_000) ? 'left its Base wallet' : 'did not leave its Base wallet within 3 minutes'}`);
+      this.fees!.notes.push(`${network}: the agent's gas ${await this.fees!.gasLeftBase(180_000) ? 'left its Base wallet' : 'did not leave its Base wallet within 3 minutes'}`);
       await this.gasArrives(network === 'Ethereum' ? 'mainnet' : 'hyperevm');
     }
     // The steps that follow depend on the network and on where the gas comes from: the owner's wallet
-    // (“Fund your agent.”, send) or the agent's Base wallet under the approved fees (no send). Each is done
+    // (“Fund your agent.”, send) when no plan pays it, or the agent's Base wallet under the approved fees (no send). Each is done
     // once, as the page shows it.
     const connection = this.page.getByRole('heading', { name: 'Connect to your network.' });
     const packages = this.page.getByRole('heading', { name: 'Choose your packages.' });
@@ -371,6 +367,7 @@ export class Owner {
         sent = true;
       }
     }
+    this.fees!.ownerPaid(sent);
     await this.approveBatch();
   }
 }

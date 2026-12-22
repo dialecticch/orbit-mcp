@@ -32,6 +32,10 @@ export class NetworkFees {
   /** The plan went into one signature with the limits instead. */
   together = false;
   private before: { base: At; there: At } | null = null;
+  /** The plan Orbit answered last has gas for exactly this network. */
+  private pays = false;
+  private told = false;
+  private counted = false;
   private readonly answers: string[] = [];
   private readonly stopListening: () => void;
   private readonly chain: Chain;
@@ -41,7 +45,10 @@ export class NetworkFees {
     // Orbit's answers about the plan while the network is chosen: why there is one, or none.
     const heard = (r: Response) => {
       if (!r.url().endsWith('/api/console/get_funding_plan')) return;
-      void r.json().then(j => { this.answers.push(r.ok() ? 'priced' : String(j?.data?.code ?? r.status())); }).catch(() => {});
+      void r.json().then((j: { data?: { code?: string }; networks?: { chain: string; lines?: { kind: string }[] }[] }) => {
+        this.pays = r.ok() && !!j.networks?.some(n => n.chain === this.chain && n.lines?.some(l => l.kind === 'gas_route'));
+        this.answers.push(!r.ok() ? String(j?.data?.code ?? r.status()) : this.pays ? 'priced' : `a plan without gas for ${this.network}`);
+      }).catch(() => {});
     };
     page.on('response', heard);
     this.stopListening = () => page.off('response', heard);
@@ -62,8 +69,17 @@ export class NetworkFees {
     return { nonce: Number(nonce), block: Number(block), agent, guardian };
   }
 
+  /** The owner approved a plan that pays this network's gas: on its own, or in one signature with the limits. */
+  get approved(): boolean { return !!this.shown || (this.together && this.pays); }
+
+  /** The owner's own sends to the agent's wallet since the network was chosen: the gas, when no plan pays it. */
+  private asked = 0;
+  private ownerSends(): number {
+    return this.wallet.calls.slice(this.asked).filter(c => c.method === 'eth_sendTransaction' && String((c.params[0] as { to?: string })?.to).toLowerCase() === this.key('operator')).length;
+  }
+
   /** Before the owner's click: what has gone out so far. */
-  async mark() { this.before = { base: await this.at('base'), there: await this.at(this.chain) }; }
+  async mark() { this.asked = this.wallet.calls.length; this.before = { base: await this.at('base'), there: await this.at(this.chain) }; }
 
   /** The one signature: exactly this network's fees, and nothing paid before it. */
   async sign() {
@@ -88,7 +104,8 @@ export class NetworkFees {
   /** The network is chosen: which way the fees go, and why. */
   chosen() {
     this.stopListening();
-    this.notes.push(`${this.network}: ${this.shown ? 'a priced plan pays the fees' : this.together ? 'the plan was approved in one signature with the limits' : 'no plan was approved, the owner sends the fees'} (Orbit about the plan: ${this.answers.join(', ') || 'nothing'})`);
+    this.told = true;
+    this.notes.push(`${this.network}: ${this.shown ? 'a priced plan pays the fees' : this.approved ? 'the plan was approved in one signature with the limits' : 'no plan was approved, the owner sends the fees'} (Orbit about the plan: ${this.answers.join(', ') || 'nothing'})`);
   }
 
   /** The agent's payments (a value was sent) on `chain` since the owner signed. */
@@ -113,18 +130,44 @@ export class NetworkFees {
     return left();
   }
 
-  /** The network is set up: what was paid is never more than the owner was shown. */
-  async compare() {
-    if (!this.shown) return;
+  /** Without a plan the page's own screen has to ask the owner for the gas. */
+  ownerPaid(sent: boolean) {
+    if (this.approved) return;
+    expect(sent, `Add a network → ${this.network}: without an approved plan the page asks the owner to send the fees`).toBe(true);
+  }
+
+  /** What was paid, counted and noted. */
+  private async count() {
     const sum = (p: Payment[]) => ({ value: p.reduce((s, x) => s + x.value, 0n), fee: p.reduce((s, x) => s + x.fee, 0n) });
     const base = await this.payments('base'), there = await this.payments(this.chain), moved = sum(base), guardian = sum(there.filter(p => p.toGuardian));
-    this.notes.push(`${this.network}: from the agent on Base ${base.length} payment(s), ${moved.value} wei of at most ${this.shown.gas}, fees ${moved.fee} of at most ${this.shown.fees[0]}; `
-      + `to the guardian ${there.filter(p => p.toGuardian).length} payment(s), ${guardian.value} wei of at most ${this.shown.guardian}, fees ${guardian.fee} of at most ${this.shown.fees[1]}`);
+    const most = (n?: bigint) => n === undefined ? '' : ` of at most ${n}`;
+    this.notes.push(`${this.network}: from the agent on Base ${base.length} payment(s), ${moved.value} wei${most(this.shown?.gas)}, fees ${moved.fee}${most(this.shown?.fees[0])}; `
+      + `to the guardian ${there.filter(p => p.toGuardian).length} payment(s), ${guardian.value} wei${most(this.shown?.guardian)}, fees ${guardian.fee}${most(this.shown?.fees[1])}; the owner to the agent ${this.ownerSends()} payment(s)`);
+    this.counted = true;
+    return { base, there, moved, guardian };
+  }
+
+  /** The network is set up: what was paid is never more than the owner was shown. */
+  async compare() {
+    const { base, there, moved, guardian } = await this.count();
     expect(there.filter(p => !p.toGuardian), `the agent pays nobody but the guardian on ${this.network}`).toHaveLength(0);
+    if (!this.approved) expect(base, `without an approved plan the agent sends no gas from Base for ${this.network}`).toHaveLength(0);
+    expect(this.ownerSends(), `${this.network}: how often the owner pays the agent's gas`).toBe(this.approved ? 0 : 1);
+    if (!this.shown) return;
     expect(moved.value <= this.shown.gas, `${this.network}: the gas moved from Base is within what was signed`).toBe(true);
     expect(moved.fee <= this.shown.fees[0], `${this.network}: the fees on Base are within what was signed`).toBe(true);
     expect(guardian.value <= this.shown.guardian, `${this.network}: the guardian's money is within what was signed`).toBe(true);
     expect(guardian.fee <= this.shown.fees[1], `${this.network}: the fees there are within what was signed`).toBe(true);
+  }
+
+  /** Whatever happened: the way taken and the payments are in the notes, also when the run ended early. Never fails. */
+  async finish(): Promise<string[]> {
+    if (!this.told) this.chosen();
+    if (!this.counted && this.before) {
+      const late = new Promise<never>((_, no) => setTimeout(() => no(new Error('no answer in 30 s')), 30_000).unref());
+      await Promise.race([this.count(), late]).catch(() => this.notes.push(`${this.network}: the run ended early and the payments couldn't be counted, a test network doesn't answer`));
+    }
+    return this.notes;
   }
 
   /**
