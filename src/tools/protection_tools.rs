@@ -679,6 +679,24 @@ async fn guardian_funded_now(ctx: &PipelineCtx, r: &Review) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether the guardian can start protection as it is ([`crate::setup::protection_can_start`]), at
+/// its balance and the gas price read now, never at an earlier plan's price. `None` when either
+/// can't be read (a price of zero is not a price): neither enough nor empty.
+async fn can_start_now(ctx: &PipelineCtx, r: &Review) -> Option<bool> {
+    let provider = ctx.providers.get(&r.chain).ok()?;
+    let read = async {
+        let balance = provider.get_balance(r.guardian).await.ok()?;
+        let price = provider.get_gas_price().await.ok()?;
+        (price != 0).then(|| crate::setup::protection_can_start(balance, price))
+    };
+    tokio::time::timeout(crate::owner::needs_sources::OWNER_READ_TIMEOUT, read)
+        .await
+        .ok()
+        .flatten()
+}
+/// The guardian's gas couldn't be read before starting protection with what it holds.
+pub(crate) const GUARDIAN_GAS_UNREAD: &str = "Orbit couldn't check the gas in your protection wallet just now, so protection isn't on yet. Nothing was sent. Try again in a minute.";
+
 /// The approval source when the owner's setup approval covers it.
 pub(crate) const SETUP_APPROVAL: &str = "setup_approval";
 
@@ -1481,6 +1499,8 @@ impl Service {
                 && chrono::Utc::now().timestamp() <= record.review.expires_at
                 && quote_fresh
                 && !guardian_funded_now(&ctx, &record.review).await
+                && (self.protection_watching(&identity)
+                    || can_start_now(&ctx, &record.review).await != Some(true))
             {
                 return Ok(public(*revision, record, None));
             }
@@ -1604,9 +1624,23 @@ impl Service {
         if record.status != "prepared" {
             return Ok(public(current, &record, None));
         }
+        // Protection that isn't on yet starts with what the guardian holds, when that is enough at
+        // today's price: nothing is sent, so neither the spending plan nor a new quote matters. A
+        // plan that sends nothing is started only on that reading.
+        let sends = !record.review.amount.is_zero();
+        let starts_as_it_is = if self.protection_watching(&args.identity) {
+            false
+        } else {
+            match can_start_now(&ctx, &record.review).await {
+                Some(enough) => enough,
+                None if sends => false,
+                None => return Err(GUARDIAN_GAS_UNREAD.into()),
+            }
+        };
         // The guardian's gas from the agent's own wallet is the approved spending plan's to pay while
         // its guardian line is open; enable never pays it outside the plan's accounting.
-        if matches!(record.review.source, Source::OperatorNative { .. })
+        if !starts_as_it_is
+            && matches!(record.review.source, Source::OperatorNative { .. })
             && self
                 .funding_plan_guardian_line_open(&record.review.chain, args.identity.expected_safe)
         {
@@ -1615,9 +1649,10 @@ impl Service {
         // Gas moved since the review, or its quote expired. Refresh it under the same consent; within
         // the disclosed caps the approval still covers it, and outside them it is a new review that
         // needs a new approval, with nothing sent.
-        if let Some((next_id, mut next)) = self
-            .refresh_within_consent(&ctx, &args.identity, &record)
-            .await?
+        if !starts_as_it_is
+            && let Some((next_id, mut next)) = self
+                .refresh_within_consent(&ctx, &args.identity, &record)
+                .await?
         {
             if consent_revision(&next)? != args.revision {
                 if next.next.is_none() {
@@ -1631,7 +1666,12 @@ impl Service {
         // Read the guardian's balance at send time. If it already has its gas, nothing is sent: the
         // plan is built again (nothing to send) under the same consent and protection turns on with no transfer.
         let mut nothing_to_send = false;
-        if guardian_funded_now(&ctx, &record.review).await {
+        let no_longer_enough =
+            !sends && !starts_as_it_is && !self.protection_watching(&args.identity);
+        if (sends && starts_as_it_is)
+            || no_longer_enough
+            || guardian_funded_now(&ctx, &record.review).await
+        {
             let anchor = carried_anchor(&ctx, &args.identity, &record);
             let (review, _) = self
                 .build_under(&ctx, &args.identity, anchor.as_ref())
@@ -1873,7 +1913,17 @@ impl Service {
             amount_cap: None,
             steps_expire_at: None,
         };
-        if !observed.amount_raw.is_zero() {
+        // Protection that isn't on yet starts with what the guardian holds, when that is enough at
+        // the price just read; a top-up up to the full reserve stays advised, and possible.
+        let starts_as_it_is = !observed.amount_raw.is_zero()
+            && !self.protection_watching(identity)
+            && observed.gas_bid.is_some_and(|price| {
+                crate::setup::protection_can_start(observed.guardian_balance_raw, price)
+            });
+        if starts_as_it_is {
+            review.reason = "Guardian gas is enough to start. Enable monitoring for this exact Safe. Its gas is below the usual reserve, so a small top-up is advised.".into();
+        }
+        if !observed.amount_raw.is_zero() && !starts_as_it_is {
             let root = crate::instructions::verify::fetch_onchain_root(provider, observed.module)
                 .await
                 .map_err(|_| "Active permission root unavailable")?;

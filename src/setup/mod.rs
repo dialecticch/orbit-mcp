@@ -912,6 +912,15 @@ pub const ACTION_GAS_UNITS: u128 = 1_200_000;
 /// protected. See [`guardian_reserve`].
 pub const PAUSE_RESERVE_MULTIPLE: u128 = 5;
 
+/// How many pauses the guardian must be able to pay for, at the current gas price, before
+/// protection starts without a top-up.
+///
+/// More than one, because a pause signs with a fee limit of about twice the current price. Fewer
+/// than [`PAUSE_RESERVE_MULTIPLE`], because a guardian a little under its full reserve is safer
+/// with protection on than off. It decides only that start: the level a top-up fills to and the
+/// alert line are unchanged.
+pub const PROTECTION_START_PAUSES: u128 = 3;
+
 /// How many actions the operator's reserve covers at the current gas price: the
 /// level it is funded to, and the line under which a top-up is advised.
 ///
@@ -1071,6 +1080,14 @@ pub async fn send_fee_per_gas<P: alloy::providers::Provider>(
 /// The guardian's levels: [`gas_reserve`] for [`GasRole::Guardian`].
 pub fn guardian_reserve(balance_wei: alloy::primitives::U256, gas_price_wei: u128) -> GasReserve {
     gas_reserve(GasRole::Guardian, balance_wei, gas_price_wei)
+}
+
+/// Whether the guardian holds enough to start protection without a top-up
+/// ([`PROTECTION_START_PAUSES`]), at a price read now. A price of zero is not a price.
+pub fn protection_can_start(balance_wei: alloy::primitives::U256, gas_price_wei: u128) -> bool {
+    let needed = one_pause_wei(gas_price_wei)
+        .saturating_mul(alloy::primitives::U256::from(PROTECTION_START_PAUSES));
+    gas_price_wei != 0 && balance_wei >= needed
 }
 
 /// The price a guardian top-up is judged at: today's, or a reviewed plan's
