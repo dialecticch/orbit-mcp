@@ -294,6 +294,15 @@ async fn setup_saves_its_wallet_beside_an_unconfirmed_one() {
         assert_eq!(s.machines.contains_key("my-safe"), starter);
         assert!(connected_safe::not_confirmed(&s, name));
         crate::onboard::setup_scope::validate(&s, "base", None).unwrap();
+        // It stands for no finished setup: the new wallet waits for the owner's start.
+        #[cfg(feature = "write")]
+        for chain in ["base", "mainnet"] {
+            let store = crate::onboard::quick_setup::Store::new(s.state_dir().join("quick-setup"));
+            let waits = |started| {
+                crate::tools::write_tools::owner_start_needed_on_host(&s, &store, chain, started)
+            };
+            assert!(waits(false) && !waits(true), "{chain}");
+        }
 
         let made = Address::repeat_byte(0x77);
         record_deployed_safe(
