@@ -442,6 +442,18 @@ async fn deliver_routes(w: &Walk, checks: &mut Vec<Check>) {
     }
 }
 
+/// Orbit's own answer when no price can be had for now: the only one after which this walk waits, as
+/// the answer tells the user to. Any other refusal fails the walk.
+fn asks_for_a_minute(answer: &str) -> bool {
+    answer.contains("Orbit couldn't get a price for") && answer.contains("Try again in a minute.")
+}
+
+/// The minute the answer asks for, once for the plan and once for its run, plain in the log.
+async fn a_minute_later(call: &str, answer: &str) {
+    println!("WAITED A MINUTE, then asked {call} once more. The answer was: {answer}");
+    tokio::time::sleep(std::time::Duration::from_secs(62)).await;
+}
+
 #[tokio::test]
 #[ignore = "spawns anvil forks of Base, Ethereum and HyperEVM — 0.1.4 acceptance"]
 async fn three_networks_two_transfers_one_plan_one_signature_each() {
@@ -589,7 +601,13 @@ async fn three_networks_two_transfers_one_plan_one_signature_each() {
         format!("{:?}", generated.as_ref().map(|g| g["sim"].clone())),
     );
 
-    let plan = w.call("get_funding_plan", serde_json::json!({})).await;
+    let mut plan = w.call("get_funding_plan", serde_json::json!({})).await;
+    if let Err(e) = &plan
+        && asks_for_a_minute(e)
+    {
+        a_minute_later("get_funding_plan", e).await;
+        plan = w.call("get_funding_plan", serde_json::json!({})).await;
+    }
     let plan = match plan {
         Ok(p) => p,
         Err(e) => {
@@ -688,7 +706,15 @@ async fn three_networks_two_transfers_one_plan_one_signature_each() {
         "run_funding_plan 1: {:?}",
         ran.as_ref().map(|r| r["steps"].clone())
     );
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let first_run = match &ran {
+        Ok(r) => r["steps"].to_string(),
+        Err(e) => e.to_string(),
+    };
+    if asks_for_a_minute(&first_run) {
+        a_minute_later("run_funding_plan", &first_run).await;
+    } else {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    }
     let ran2 = w.call("run_funding_plan", serde_json::json!({})).await;
     println!(
         "run_funding_plan 2: {:?}",
