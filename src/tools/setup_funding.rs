@@ -5,10 +5,7 @@ use crate::{
     pipeline::PipelineCtx,
     reads::balances,
 };
-use alloy::{
-    primitives::{Address, B256, U256},
-    providers::Provider,
-};
+use alloy::primitives::{Address, U256};
 use rmcp::ErrorData as McpError;
 use serde_json::{Value, json};
 use std::{
@@ -343,6 +340,7 @@ mod slow_connection_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy::{primitives::B256, providers::Provider};
     fn scope() -> Scope {
         Scope {
             safe: "demo".into(),

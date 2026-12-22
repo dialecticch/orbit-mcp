@@ -1,7 +1,10 @@
 //! The funding answer over a connection that refuses, hangs, or loses the block.
 use super::*;
 use crate::chain::module::{IERC20, IMakinaXModule, IOracleRegistry, ISafe};
-use alloy::{primitives::Bytes, sol_types::SolCall};
+use alloy::{
+    primitives::{B256, Bytes},
+    sol_types::SolCall,
+};
 use axum::{http::StatusCode, response::IntoResponse as _};
 use std::sync::{Arc, Mutex};
 
