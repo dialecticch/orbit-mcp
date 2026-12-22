@@ -512,7 +512,7 @@ fn in_flight(
     for (_, p) in parsed {
         if p.state.is_terminal()
             || (p.sent_block.is_none() && p.deposit_id.is_none())
-            || p.settled_by.as_deref() == Some(crate::bridges::RECEIVED_MINT_UNREAD)
+            || crate::bridges::arrived_mint_unread(&p)
         {
             continue;
         }

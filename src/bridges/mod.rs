@@ -35,8 +35,19 @@ pub use makinax::ext::bridges::{
 pub type PendingBridge = makinax::ext::bridges::PendingBridge<metadata::Route>;
 
 /// `settled_by` of a CCTP transfer whose message was received on the destination while its
-/// mint is not matched. The row stays pending until the mint is read.
+/// mint is not matched, as an earlier version noted it. The row stays pending until the
+/// mint is read.
 pub(crate) const RECEIVED_MINT_UNREAD: &str = "received_mint_unread";
+/// The same, with the search for the mint started again from the send, which happens once.
+pub(crate) const RECEIVED_MINT_SEARCHED_AGAIN: &str = "received_mint_searched_again";
+
+/// Whether the message was received on the destination while the row still waits for its mint.
+pub(crate) fn arrived_mint_unread(p: &PendingBridge) -> bool {
+    matches!(
+        p.settled_by.as_deref(),
+        Some(RECEIVED_MINT_UNREAD | RECEIVED_MINT_SEARCHED_AGAIN)
+    )
+}
 
 /// Resolve a configured lane's default recipient. An explicit order recipient
 /// is handled by the caller before this fallback. Setup and execution share

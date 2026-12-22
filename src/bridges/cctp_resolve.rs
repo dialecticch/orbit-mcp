@@ -199,8 +199,37 @@ async fn find_mint_inner(
     (None, cursor.checked_sub(1))
 }
 
-/// Bind settlement value to the verified source operation. A batched receipt
-/// with multiple messages needs per-message event pairing; never guess from a
+/// The part of a claim receipt that belongs to the message with `nonce`. The transmitter
+/// emits `MessageReceived` after the messenger handled the message, so a message's mint is
+/// logged after the previous message's event and before its own. `None` when the nonce is
+/// not there exactly once.
+fn logs_of_message<'a>(
+    logs: &'a [alloy::rpc::types::Log],
+    deployment: &super::metadata::Deployment,
+    nonce: B256,
+) -> Option<&'a [alloy::rpc::types::Log]> {
+    let topic0 = MESSAGE_RECEIVED_TOPIC0.parse::<B256>().ok()?;
+    let received: Vec<(usize, bool)> = logs
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| {
+            !l.removed
+                && l.address() == deployment.message_transmitter
+                && l.topics().first() == Some(&topic0)
+        })
+        .map(|(i, l)| (i, l.topics().get(2) == Some(&nonce)))
+        .collect();
+    let mut ours = received.iter().enumerate().filter(|(_, (_, own))| *own);
+    let (at, (end, _)) = ours.next()?;
+    if ours.next().is_some() {
+        return None;
+    }
+    let start = at.checked_sub(1).map_or(0, |prev| received[prev].0 + 1);
+    logs.get(start..=*end)
+}
+
+/// Bind settlement value to the verified source operation. In a receipt with several
+/// messages only our message's own logs count ([`logs_of_message`]); never guess from a
 /// different mint in the same receipt, even when it shares the recipient.
 fn decode_operation_mint(
     logs: &[alloy::rpc::types::Log],
@@ -210,19 +239,7 @@ fn decode_operation_mint(
     input_amount: &str,
 ) -> Option<(MintInfo, &'static str)> {
     expected?;
-    let topic0 = MESSAGE_RECEIVED_TOPIC0.parse::<B256>().ok()?;
-    if logs
-        .iter()
-        .filter(|l| {
-            !l.removed
-                && l.address() == deployment.message_transmitter
-                && l.topics().first() == Some(&topic0)
-        })
-        .count()
-        != 1
-    {
-        return None;
-    }
+    let logs = logs_of_message(logs, deployment, nonce)?;
     let mint = decode_claim_mint(logs, expected, deployment, nonce)?;
     let input = input_amount.parse::<U256>().ok()?;
     if mint.0.amount.checked_add(mint.0.fee_collected)? != input {
@@ -686,7 +703,12 @@ pub(crate) async fn resolve_cctp_with_iris(
             // Someone received the message; the mint either shares that block or
             // is moments away. Stay pending — the mint is what settles. Kept on the row, so a
             // later pass that cannot read the nonce does not undo it.
-            p.settled_by = Some(super::RECEIVED_MINT_UNREAD.into());
+            // Once per transfer the search starts again from the send: an earlier version may
+            // have read past the claim without recognizing the mint.
+            if p.settled_by.as_deref() != Some(super::RECEIVED_MINT_SEARCHED_AGAIN) {
+                p.dest_scan_from = None;
+                p.settled_by = Some(super::RECEIVED_MINT_SEARCHED_AGAIN.into());
+            }
             let reason = format!(
                 "CCTP message {nonce} already received on {} (the claim is permissionless — us, \
                  Circle's forwarder, or anyone). Awaiting the mint, which is what settles it.",
@@ -1079,9 +1101,24 @@ mod receipt_binding_tests {
         let mut removed = logs.clone();
         removed[0].removed = true;
         assert!(decode_operation_mint(&removed, Some(safe), &d, nonce, "50").is_none());
-        let mut batch = logs.clone();
-        batch.push(received(&d, B256::repeat_byte(8)));
+        // The same nonce twice proves nothing.
+        let mut twice = logs.clone();
+        twice.push(received(&d, nonce));
+        assert!(decode_operation_mint(&twice, Some(safe), &d, nonce, "50").is_none());
+        // Another message's mint is never ours, whatever its amount and recipient.
+        let theirs = B256::repeat_byte(8);
+        let batch = vec![
+            mint(&d, safe, 50),
+            received(&d, theirs),
+            mint(&d, safe, 90),
+            received(&d, nonce),
+        ];
         assert!(decode_operation_mint(&batch, Some(safe), &d, nonce, "50").is_none());
+        let of = |nonce, sent| {
+            decode_operation_mint(&batch, Some(safe), &d, nonce, sent).map(|(m, _)| m.amount)
+        };
+        assert_eq!(of(nonce, "90"), Some(U256::from(90)));
+        assert_eq!(of(theirs, "50"), Some(U256::from(50)));
         assert!(decode_operation_mint(&logs, None, &d, nonce, "50").is_none());
     }
     #[test]
@@ -1169,6 +1206,14 @@ mod receipt_binding_tests {
                     && log.topics().get(2) == Some(&nonce))
             );
             assert!(decode_claim_mint(&logs, Some(safe), &d, nonce).is_none());
+        }
+        // Each transfer still finds its own mint, and only for the amount it sent.
+        for (nonce, own) in nonces.iter().zip([0, 1]) {
+            let nonce: B256 = nonce.as_str().unwrap().parse().unwrap();
+            let sent = |i: usize| (mints[i].data.amount + mints[i].data.feeCollected).to_string();
+            let found = |sent: &str| decode_operation_mint(&logs, Some(safe), &d, nonce, sent);
+            assert_eq!(found(&sent(own)).unwrap().0.amount, mints[own].data.amount);
+            assert!(found(&sent(1 - own)).is_none());
         }
     }
 }
