@@ -10,8 +10,11 @@ import {ResidenceWords,isResidenceCode} from '../residenceWords';
 /// refuse with access_code_needed until a code is accepted).
 /// The same screen carries Orbit's Terms (verbatim, with the link) and the one button "Accept Terms and continue"; that click
 /// accepts them. No extra screen, no tick box.
-/** How often a status read that failed (or never answered) is tried again, so a code Orbit needs is still asked. */
+/** How long after a status read ended without an answer it is tried again, so a code Orbit needs is still asked. A read that is
+ *  still open is never cut for the next one: on a poor connection an answer takes up to 30 s. */
 export const ACCESS_RECHECK_MS=5000;
+/** How long one status read may take before it counts as ended. */
+export const ACCESS_READ_MS=45_000;
 /** The page button, exactly. */
 export const TERMS_BUTTON='Accept Terms and continue';
 export function AccessCodeGate({chain,token,children,source}:{chain:string;token:string;children:ReactNode;/** When adding a network, the source wallet (named with the chain). */source?:string}){
@@ -24,20 +27,22 @@ export function AccessCodeGate({chain,token,children,source}:{chain:string;token
  const [refused,setRefused]=useState<string|null>(null);
  // Until a read has answered, setup opens (never held up) but the read is tried again by itself.
  const [answered,setAnswered]=useState(false),[round,setRound]=useState(0);
- useEffect(()=>{if(answered||needed===null)return;const t=setTimeout(()=>setRound(n=>n+1),ACCESS_RECHECK_MS);return()=>clearTimeout(t);},[answered,needed,round]);
  useEffect(()=>{
-  const controller=new AbortController();
+  const controller=new AbortController();let left=false,got=answered,again:ReturnType<typeof setTimeout>|undefined;
+  const ended=()=>{clearTimeout(limit);if(!left&&!got&&!again)again=setTimeout(()=>setRound(n=>n+1),ACCESS_RECHECK_MS);};
+  const limit=setTimeout(()=>{controller.abort();ended();},ACCESS_READ_MS);
   callOrbit('/api/console/get_onboarding_status',{method:'POST',signal:controller.signal,headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify(statusArgs(chain,undefined,source))})
    .then(r=>r.ok?r.json() as Promise<OnboardingStatus>:null)
-   .then(body=>{if(controller.signal.aborted)return;if(body?.access_code)setAnswered(true);
+   .then(body=>{if(left)return;if(body?.access_code){got=true;setAnswered(true);}
     const ask=body?.access_code?.needed===true||body?.terms?.needed===true;
     if(body?.access_code)setRefused(countryRefusal(body.access_code));
     if(ask){setCodeNeeded(body?.access_code?.needed===true);setTerms(body?.terms?.needed?body.terms:null);setCodeStored(!!body?.access_code?.masked);}
     setNeeded(n=>ask?true:n===null?false:n);})
-   .catch(()=>{if(!controller.signal.aborted)setNeeded(false);});
+   .catch(()=>{if(!controller.signal.aborted)setNeeded(false);})
+   .finally(ended);
   // A slow status read never holds setup up: after 4 s setup opens, and the read still gates it if it answers "needed".
   const slow=setTimeout(()=>setNeeded(n=>n===null?false:n),4000);
-  return()=>{clearTimeout(slow);controller.abort();};
+  return()=>{left=true;clearTimeout(slow);clearTimeout(limit);clearTimeout(again);controller.abort();};
  },[chain,token,source,round]);
  if(needed===null)return <section className="wizard-loading"><p className="muted" role="status">Opening setup…</p></section>;
  if(!needed)return <>{children}</>;

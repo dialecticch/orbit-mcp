@@ -1,6 +1,6 @@
 import {act,create,type ReactTestRenderer} from 'react-test-renderer';
-import {afterEach,expect,it,vi} from 'vitest';
-import {AccessCodeGate,ACCESS_RECHECK_MS} from './AccessCodeGate';
+import {afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
+import {AccessCodeGate,ACCESS_READ_MS,ACCESS_RECHECK_MS} from './AccessCodeGate';
 // The owner page asks for the Orbit access code first, only when Orbit says one is needed.
 let view:ReactTestRenderer|undefined;
 afterEach(()=>{view?.unmount();view=undefined;vi.unstubAllGlobals();});
@@ -256,4 +256,60 @@ it('a residence answer whose link is not the residence page shows no link',async
  await mount();
  await submit('ORB-7K2P-9QXM');
  expect(view!.root.findAllByType('a')).toHaveLength(0);
+});
+
+// On a poor connection the status takes up to 30 s. An open read is never cut for the next one, and what Orbit asks for is
+// asked exactly as with a quick answer.
+describe('an answer that comes after 30 s',()=>{
+ const late=(answer:()=>Response,ms=30_000)=>{
+  const c={asked:0,open:0,most:0,cut:0,paths:[] as string[]};
+  vi.stubGlobal('fetch',vi.fn((path:string,init:RequestInit)=>{
+   c.paths.push(path);if(!path.endsWith('/get_onboarding_status'))return Promise.resolve(ok({state:'country_not_supported',message:WORDS}));
+   c.asked++;c.open++;c.most=Math.max(c.most,c.open);
+   return new Promise<Response>((yes,no)=>{let done=false;const t=setTimeout(()=>{done=true;c.open--;yes(answer());},ms);
+    init.signal!.addEventListener('abort',()=>{if(done)return;clearTimeout(t);c.open--;c.cut++;no(new Error('cut'));});});
+  }));
+  return c;
+ };
+ const pass=async(ms:number)=>{for(let t=0;t<ms;t+=1000)await act(async()=>{await vi.advanceTimersByTimeAsync(Math.min(1000,ms-t));});await settle();};
+ beforeEach(()=>{vi.useFakeTimers();});
+ afterEach(()=>{vi.useRealTimers();});
+ it('the access code is still asked',async()=>{
+  const c=late(()=>status(true));await mount();await pass(29_000);
+  expect(text()).toContain('setup screens');
+  await pass(2_000);
+  expect(c).toMatchObject({asked:1,most:1,cut:0});
+  expect(text()).toContain('Do you have an Orbit access code?');expect(text()).not.toContain('setup screens');
+ });
+ it('the Terms are still asked',async()=>{
+  const c=late(()=>ok({access_code:{needed:false,masked:'ORB-…9QXM'},terms:TERMS}));await mount();await pass(31_000);
+  expect(c).toMatchObject({asked:1,cut:0});
+  expect(text()).toContain('Orbit’s Terms');expect(text()).not.toContain('setup screens');
+  expect(view!.root.findAllByType('input')).toHaveLength(0);
+ });
+ it('the country is still checked',async()=>{
+  const c=late(()=>refusedStatus());await mount();await pass(31_000);
+  expect(c).toMatchObject({asked:1,cut:0});
+  expect(text()).toContain(WORDS);expect(text()).not.toContain('setup screens');
+  expect(view!.root.findAllByType('input')).toHaveLength(0);
+  expect(c.paths.filter(p=>p==='/api/owner/access-code')).toHaveLength(1);
+ });
+ it('a read that never answers ends after its time and is tried again, and what it then says counts',async()=>{
+  const c=late(()=>status(true),10*60_000),never=globalThis.fetch;
+  vi.stubGlobal('fetch',(path:string,init:RequestInit)=>c.asked===0?never(path,init):Promise.resolve(status(true)));
+  await mount();await pass(ACCESS_READ_MS+ACCESS_RECHECK_MS-1000);
+  expect(text()).toContain('setup screens');expect(c).toMatchObject({asked:1,cut:1});
+  await pass(1_000);
+  expect(text()).toContain('Do you have an Orbit access code?');
+ });
+ it('reads that fail at once are tried again every time, at the same pace as before',async()=>{
+  const down=vi.fn().mockRejectedValue(new Error('down'));vi.stubGlobal('fetch',down);await mount();
+  await pass(21_000);expect(down).toHaveBeenCalledTimes(5);
+  down.mockResolvedValue(status(true));await pass(5_000);
+  expect(text()).toContain('Do you have an Orbit access code?');
+ });
+ it('an answer without the access code part is asked again after the pause, not at once',async()=>{
+  const c=late(()=>ok({}),10_000);await mount();await pass(14_000);expect(c.asked).toBe(1);
+  await pass(2_000);expect(c).toMatchObject({asked:2,most:1,cut:0});
+ });
 });
