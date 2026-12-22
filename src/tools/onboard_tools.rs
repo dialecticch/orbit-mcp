@@ -8057,6 +8057,53 @@ mod rpc_scope_tests {
         server.abort();
     }
 
+    /// Before the Safe exists, a changed connection asks the setup questions only while they are open.
+    #[tokio::test]
+    async fn a_changed_connection_does_not_ask_recorded_answers_again() {
+        use crate::onboard::quick_setup::{QuickSetupInputs, QuickSetupState, Receipt, Store};
+        let dir = tempfile::tempdir().unwrap();
+        let svc = crate::tools::tests::offline_service(dir.path()).await;
+        svc.inner.settings.write().unwrap().machines.clear();
+        save_config(&svc);
+        let (url, _, _, server) = endpoint(8453, false).await;
+        let open = body(
+            svc.record_rpc_profile(Parameters(args("base", &url, None)))
+                .await
+                .unwrap(),
+        );
+        let questions = crate::onboard::linear::collect_inputs_next();
+        assert!(
+            open["next"].as_str().unwrap().contains(questions),
+            "{}",
+            open["next"]
+        );
+        Store::new(dir.path().join("quick-setup"))
+            .put(&Receipt {
+                state: QuickSetupState::CollectInputs,
+                chain: "base".into(),
+                predicted: None,
+                actual: None,
+                detail: Default::default(),
+                expected_owners: None,
+                inputs: Some(QuickSetupInputs {
+                    signers: vec![Address::repeat_byte(1)],
+                    threshold: 1,
+                    tier: None,
+                    preset: None,
+                    balance_anchor: None,
+                    allow_debt: None,
+                }),
+            })
+            .unwrap();
+        let answered = body(
+            svc.record_rpc_profile(Parameters(args("base", &url, None)))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(answered["next"], super::CONNECTION_CHANGED_NEXT);
+        server.abort();
+    }
+
     /// A setup on this network whose last run stopped before the end.
     fn unfinished_run(svc: &Service, chain: &str) {
         let store =
