@@ -27,7 +27,7 @@ export const SENT_UNCONFIRMED='Your setup was sent. Orbit is still confirming it
  *  transaction, so at most one runs). A landing one moves the review on before this ends. */
 export const SENT_CONFIRM_MAX_MS=120_000;
 /** Orbit was asked to send and its answer didn't come back. It may have gone out, so never "nothing was sent". */
-export const SUBMIT_UNKNOWN='Orbit couldn’t confirm your approval yet. If it went through, this page moves on by itself. If nothing changes in a minute, try again.';
+export const SUBMIT_UNKNOWN='Orbit couldn’t confirm your approval yet. If it went through, this page moves on by itself. If nothing changes in a minute, try again. Your wallet will then ask you to sign the same approval once more.';
 
 /** The plain sentence for what Orbit answered after a signature. */
 export function approvalWords(a:SubmitAnswer):{done:boolean;sentence:string} {
