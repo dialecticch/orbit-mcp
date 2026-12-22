@@ -88,6 +88,29 @@ function composedIn(v: unknown, out: Record<string, unknown>[] = []): Record<str
 /** Orbit's words when a simulation did not start within its time. */
 const NOT_STARTED = /waiting for node to spawn|did not start within/;
 
+/** The page's message when Orbit couldn't check the setup before asking for its approval. */
+const UNCHECKED = 'Orbit couldn’t check your setup safely just now';
+/** It asks to check again in a few minutes: a person waits a minute first, and gives up after five tries. */
+const UNCHECKED_WAIT = 60_000, UNCHECKED_PRESSES = 5;
+
+/** Presses “Check again” inside that message only, never another one on the page; every press is noted with its time. */
+function checkAgain(page: Page) {
+  const button = page.getByRole('alert').filter({ hasText: UNCHECKED }).locator('xpath=..').getByRole('button', { name: 'Check again', exact: true });
+  let since = 0, presses = 0;
+  return async () => {
+    if (!await button.isVisible()) { since = 0; return; }
+    since ||= Date.now();
+    if (Date.now() - since < UNCHECKED_WAIT || !await button.isEnabled()) return;
+    if (presses >= UNCHECKED_PRESSES) throw new Error(`Orbit still couldn’t check the setup after ${presses} presses of “Check again”`);
+    await button.click({ timeout: 5_000 });
+    presses++;
+    const said = `${new Date().toISOString().slice(11, 19)} press ${presses}, ${Math.round((Date.now() - since) / 1000)} s after “${UNCHECKED}” appeared`;
+    console.log(`check again ${said}`);
+    note('check again', said);
+    since = 0;
+  };
+}
+
 /** What Orbit answered the page: limits approvals, and setup runs whose composition lost its connection. */
 function listen(page: Page) {
   const seen = { approvals: [] as { status: number; retryable: boolean; signature: string }[], composeRetry: 0, runs: 0 };
@@ -126,14 +149,16 @@ async function approveThroughFaults(owner: Owner, page: Page, retry: Retry) {
   // After limits signed from “Approve with your wallet”, the setup approval (step 2 of 2) starts by itself once Orbit
   // has prepared it: nothing is pressed for it, only the page's “Try again” when offered, or the
   // approval's own button once the page had started it and it stands there again. Otherwise the owner presses.
+  // When Orbit couldn't check the setup, a person presses that message's “Check again”; the approval still starts by itself.
   const bySelf = owner.setupStartsBySelf();
   const asked = () => owner.wallet.calls.filter(c => /^(personal_sign|eth_signTypedData_v4|eth_sendTransaction)$/.test(c.method)).length;
   const before = asked();
   const done = () => bySelf ? owner.signedAfterLimits() : asked() > before;
-  const end = Date.now() + (PATIENCE || 600_000);
+  const end = Date.now() + (PATIENCE || 600_000), unchecked = checkAgain(page);
   while (!done()) {
     if (Date.now() > end) throw new Error(`${bySelf ? 'the wallet was never asked to approve the setup by itself' : 'the wallet was never asked to approve the setup'}; pressed: ${retry.said()}`);
     await retry.pressOffered('Try again');
+    await unchecked();
     await page.waitForTimeout(3_000);
   }
 }
