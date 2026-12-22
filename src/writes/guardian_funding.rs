@@ -40,8 +40,14 @@ pub struct Plan {
     pub operator_shortfall_raw: U256,
     /// Conservative reviewed ceiling; never the bid for a new plan.
     pub gas_price: u128,
+    /// The price the amount was worked out at: the price read, or the reviewed plan's own when
+    /// that is higher, never past the ceiling. The send judges the amount at it again, so gas
+    /// easing after the review doesn't turn the same plan into one that needs less.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gas_bid: Option<u128>,
+    /// The price read when this plan was observed. Never saved: a loaded plan has none (0).
+    #[serde(skip)]
+    pub price_now: u128,
     pub issued_at: i64,
     pub expires_at: i64,
     /// The most this plan's consent covers sending if gas rises before
@@ -52,14 +58,10 @@ pub struct Plan {
     pub amount_cap_raw: Option<U256>,
 }
 impl Plan {
-    /// The guardian's level at this plan's observed price, from the shared
-    /// producer the watchdog and `verify_setup` read. A plan without
-    /// an observed price cannot say, and reads as unable to pause.
+    /// The guardian's level at the price just read, from the shared producer the watchdog and
+    /// `verify_setup` read. A saved plan has no such price, and reads as unable to pause.
     pub fn guardian_level(&self) -> crate::setup::GasReserve {
-        self.gas_bid
-            .map_or(crate::setup::GasReserve::CannotAct, |price| {
-                crate::setup::guardian_reserve(self.guardian_balance_raw, price)
-            })
+        crate::setup::guardian_reserve(self.guardian_balance_raw, self.price_now)
     }
     /// Would sending this reviewed plan now need more than it was reviewed
     /// for? `fresh` is observed under the reviewed ceiling; `bid` is the
@@ -948,7 +950,8 @@ async fn observe(ctx: &PipelineCtx, identity: &Identity, reviewed: Reviewed) -> 
         operator_required_raw: required,
         operator_shortfall_raw: required.saturating_sub(operator_balance),
         gas_price,
-        gas_bid: Some(price),
+        gas_bid: Some(judged.min(gas_price)),
+        price_now: price,
         issued_at: now,
         expires_at: now + QUOTE_SECONDS,
         amount_cap_raw: (!amount.is_zero()).then_some(cap),

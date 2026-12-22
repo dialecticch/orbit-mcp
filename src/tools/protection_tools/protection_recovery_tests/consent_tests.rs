@@ -947,6 +947,69 @@ async fn a_need_that_falls_just_before_the_send_goes_through_in_the_same_press()
     assert_eq!(load(&state, refused[0]).unwrap().status, "unknown");
 }
 
+/// Gas eases between the plan and the press while the agent wallet holds only what setup asks
+/// for. One press sends one transfer, never more than approved: a little lower, by more than
+/// half, and down before the plan is read again and part of the way back up at the press.
+#[tokio::test]
+async fn a_fee_that_eases_before_the_press_still_sends_once() {
+    use alloy::eips::Decodable2718 as _;
+    for (label, eased, at_press) in [
+        ("a little", GWEI, 999 * GWEI / 1000),
+        ("past half", GWEI, 2 * GWEI / 5),
+        ("down and back up", 3 * GWEI / 5, 4 * GWEI / 5),
+    ] {
+        let f = fixture().await;
+        f.rpc.lock().unwrap().root = B256::ZERO;
+        let operator_reserve = crate::setup::gas_floor_wei(crate::setup::GasRole::Operator, GWEI);
+        // What setup asks for: both reserves at today's price and the fee budget.
+        let asked = {
+            let g = fixture().await;
+            g.rpc.lock().unwrap().root = B256::ZERO;
+            fresh_plan(&g).await;
+            reserve_at(GWEI) + latest_review(&g).fee + operator_reserve
+        };
+        f.rpc.lock().unwrap().operator_balance = Some(asked);
+        let mut approved = fresh_plan(&f).await;
+        let review = latest_review(&f);
+        assert_eq!(review.amount, reserve_at(GWEI), "{label}: plain funding");
+        if eased != GWEI {
+            // Ageing the plan saves it under its own revision, the one the owner then sees.
+            approved = expire_latest(&f);
+            f.rpc.lock().unwrap().gas_price = eased;
+            let read = f.service.protection_plan(f.identity.clone()).await.unwrap();
+            assert_eq!(read["revision"], json!(approved), "{label}: {read}");
+        }
+        {
+            let mut rpc = f.rpc.lock().unwrap();
+            rpc.gas_price = at_press;
+            rpc.revert_sends = true;
+        }
+        let answer = f.recover(approved).await.unwrap();
+        assert!(
+            !answer.to_string().contains("needs less than reviewed"),
+            "{label}: {answer}"
+        );
+        assert_eq!(answer["revision"], json!(approved), "{label}: {answer}");
+        let sends = f.rpc.lock().unwrap().sends.clone();
+        assert_eq!(sends.len(), 1, "{label}: one press, one transfer: {answer}");
+        let tx = alloy::consensus::TxEnvelope::decode_2718(&mut sends[0].as_ref()).unwrap();
+        assert!(tx.value() > U256::ZERO, "{label}");
+        assert!(
+            tx.value() <= review.amount,
+            "{label}: never more than approved"
+        );
+        assert!(
+            tx.max_fee_per_gas() <= review.gas_price,
+            "{label}: within the approved ceiling"
+        );
+        let left = asked - tx.value() - review.fee;
+        assert!(
+            left >= crate::setup::gas_floor_wei(crate::setup::GasRole::Operator, at_press),
+            "{label}: the agent wallet keeps its reserve"
+        );
+    }
+}
+
 /// When the guardian needs more than reviewed at the send, nothing changes: the press refuses
 /// as before and nothing is sent.
 #[tokio::test]

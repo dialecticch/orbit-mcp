@@ -1917,9 +1917,10 @@ impl Service {
         // the price just read; a top-up up to the full reserve stays advised, and possible.
         let starts_as_it_is = !observed.amount_raw.is_zero()
             && !self.protection_watching(identity)
-            && observed.gas_bid.is_some_and(|price| {
-                crate::setup::protection_can_start(observed.guardian_balance_raw, price)
-            });
+            && crate::setup::protection_can_start(
+                observed.guardian_balance_raw,
+                observed.price_now,
+            );
         if starts_as_it_is {
             review.reason = "Guardian gas is enough to start. Enable monitoring for this exact Safe. Its gas is below the usual reserve, so a small top-up is advised.".into();
         }
