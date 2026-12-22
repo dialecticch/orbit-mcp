@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -166,7 +166,7 @@ async function fork(chain: Chain, logDir: string): Promise<Fork> {
     // An upstream that failed under anvil is an environment fault naming it, not a timeout.
     throw new Error(startFault(chain, logDir) ?? String((e as Error)?.message ?? e));
   }
-  const relay = await rpcRelay(url);
+  const relay = await rpcRelay(url, undefined, line => { try { appendFileSync(join(logDir, `relay-${chain}.log`), `${line}\n`); } catch { /* the folder is gone: the test is over */ } });
   const listeners: ((fault: string) => void)[] = [];
   const f: Fork = {
     chain, url, relay, door, upstream: up, proc, clock: undefined as unknown as NodeJS.Timeout, fault: null, stopping: false,
@@ -301,10 +301,11 @@ default_context = true
       ORBIT_TEST_REFERENCE_RPCS: Object.values(forks).map(f => `${f!.chain}=${f!.relay.url}`).join(';'),
       ORBIT_KEYSTORE_PASSPHRASE: 'orbit-e2e-test-passphrase',
       ORBIT_GUARDIAN_KEYSTORE_PASSPHRASE: 'orbit-e2e-test-passphrase',
-      RUST_LOG: process.env.ORBIT_E2E_RUST_LOG ?? 'warn',
+      // Warnings, and when each simulation is started and ready.
+      RUST_LOG: process.env.ORBIT_E2E_RUST_LOG ?? 'warn,makinax::sim::fork=info',
     };
     // stdout is the MCP wire (never logged); stderr goes to the log.
-    const orbit = start('orbit-mcp', binary(), [], { log: join(logs, 'orbit.log'), env, stdio: ['pipe', 'pipe', 'pipe'], cwd: dir });
+    const orbit = start('orbit-mcp', binary(), [], { log: join(logs, 'orbit.log'), stamp: true, env, stdio: ['pipe', 'pipe', 'pipe'], cwd: dir });
     orbit.child.stdout!.unpipe();
     procs.push(orbit);
     const mcp = new Mcp(orbit.child);

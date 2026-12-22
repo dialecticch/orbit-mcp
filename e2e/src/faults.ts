@@ -16,7 +16,9 @@ import type { Socket } from 'node:net';
  *
  * The draw is a seeded PRNG, so a run with the same seed and the same request
  * order injects the same faults. `methods` and `injected` record what Orbit
- * asked and what was refused, for the test to assert on.
+ * asked and what was refused, for the test to assert on. `log` gets one line,
+ * with its time, for each fault, and for each request the chain itself left
+ * without an answer (never a request's content).
  */
 export interface RpcCall { method: string; params: unknown[] }
 export interface FaultSettings { rate429: number; rateDrop: number; only?: string[]; match?: (call: RpcCall) => boolean }
@@ -42,13 +44,14 @@ function prng(seed: number): () => number {
   };
 }
 
-export async function rpcRelay(target: string, seed = Number(process.env.ORBIT_E2E_FAULT_SEED ?? 1)): Promise<RpcRelay> {
+export async function rpcRelay(target: string, seed = Number(process.env.ORBIT_E2E_FAULT_SEED ?? 1), log: (line: string) => void = () => {}): Promise<RpcRelay> {
   const t = new URL(target);
   const rand = prng(seed);
   const methods: string[] = [];
   const injected: RpcRelay['injected'] = [];
   const faults: FaultSettings = { rate429: 0, rateDrop: 0 };
   const sockets = new Set<Socket>();
+  const say = (what: string, names: string[]) => log(`${new Date().toISOString()} ${what}: ${names.join(',')}`);
   const server: Server = createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on('data', c => chunks.push(c));
@@ -64,11 +67,13 @@ export async function rpcRelay(target: string, seed = Number(process.env.ORBIT_E
       const hit = (!faults.only || names.some(n => faults.only!.includes(n))) && (!faults.match || calls.some(c => faults.match!(c)));
       if (hit && faults.rateDrop > 0 && rand() < faults.rateDrop) {
         injected.push({ method: names.join(','), kind: 'drop' });
+        say('connection cut on purpose', names);
         req.socket.destroy();
         return;
       }
       if (hit && faults.rate429 > 0 && rand() < faults.rate429) {
         injected.push({ method: names.join(','), kind: '429' });
+        say('answered 429 on purpose', names);
         const msg = JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32005, message: 'Too Many Requests: rate limit exceeded' } });
         res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '1' });
         res.end(msg);
@@ -78,7 +83,7 @@ export async function rpcRelay(target: string, seed = Number(process.env.ORBIT_E
         { hostname: t.hostname, port: t.port, path: t.pathname + t.search, method: 'POST', headers: { 'content-type': 'application/json', 'content-length': body.length } },
         r => { res.writeHead(r.statusCode ?? 502, r.headers); r.pipe(res); },
       );
-      up.on('error', () => { try { res.writeHead(502); res.end(); } catch { req.socket.destroy(); } });
+      up.on('error', () => { say('no answer from the chain', names); try { res.writeHead(502); res.end(); } catch { req.socket.destroy(); } });
       up.end(body);
     });
   });

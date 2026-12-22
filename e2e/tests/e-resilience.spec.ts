@@ -58,11 +58,20 @@ function composedIn(v: unknown, out: Record<string, unknown>[] = []): Record<str
   return out;
 }
 
+/** Orbit's words when a simulation did not start within its time. */
+const NOT_STARTED = /waiting for node to spawn|did not start within/;
+
 /** What Orbit answered the page: limits approvals, and setup runs whose composition lost its connection. */
 function listen(page: Page) {
   const seen = { approvals: [] as { status: number; retryable: boolean; signature: string }[], composeRetry: 0, runs: 0 };
   page.on('response', async (r: Response) => {
     const path = new URL(r.url()).pathname;
+    // For the log only: when each of these steps was answered, and whether its simulation was not started in time.
+    const step = /^\/api\/console\/(generate_onboarding_batch|present_batch_for_signing|run_quick_setup)$/.exec(path)?.[1];
+    if (step && r.request().method() === 'POST') {
+      const at = new Date().toISOString(), late = NOT_STARTED.test(await r.text().catch(() => ''));
+      console.log(`orbit ${at} ${step}: ${r.status()}${late ? ', the simulation did not start in time' : ''}`);
+    }
     if (/^\/api\/proposals\/[^/]+\/approve$/.test(path) && r.request().method() === 'POST') {
       const body = await r.json().catch(() => ({}));
       const signature = String(JSON.parse(r.request().postData() ?? '{}').signature ?? '');

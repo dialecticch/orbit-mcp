@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { createWriteStream, type WriteStream } from 'node:fs';
 import { createServer } from 'node:net';
+import { Transform } from 'node:stream';
 
 /**
  * Every process this harness starts, by exact pid. Teardown stops only these:
@@ -14,12 +15,30 @@ export interface Proc {
   log: string;
 }
 
-export function start(name: string, cmd: string, args: string[], opts: SpawnOptions & { log: string }): Proc {
+/** Puts the time in front of each line that doesn't start with one, so every line of a log can be placed. */
+export function stampLines(now: () => string = () => new Date().toISOString()): Transform {
+  let rest = '';
+  const stamped = (l: string) => (l.trim() && !/^(\x1b\[[0-9;]*m)*\d{4}-\d\d-\d\dT/.test(l) ? `${now()} ${l}` : l);
+  return new Transform({
+    decodeStrings: false,
+    transform(chunk, _enc, cb) {
+      const lines = (rest + String(chunk)).split('\n');
+      rest = lines.pop()!;
+      cb(null, lines.map(l => `${stamped(l)}\n`).join(''));
+    },
+    flush(cb) { cb(null, rest ? stamped(rest) : ''); },
+  });
+}
+
+export function start(name: string, cmd: string, args: string[], opts: SpawnOptions & { log: string; stamp?: boolean }): Proc {
   const out: WriteStream = createWriteStream(opts.log, { flags: 'a' });
   const child = spawn(cmd, args, { ...opts, stdio: opts.stdio ?? ['ignore', 'pipe', 'pipe'] });
   if (!child.pid) throw new Error(`${name} did not start`);
   child.stdout?.pipe(out, { end: false });
-  child.stderr?.pipe(out, { end: false });
+  if (opts.stamp && child.stderr) {
+    child.stderr.setEncoding('utf8');
+    child.stderr.pipe(stampLines()).pipe(out, { end: false });
+  } else child.stderr?.pipe(out, { end: false });
   return { name, child, pid: child.pid, log: opts.log };
 }
 
