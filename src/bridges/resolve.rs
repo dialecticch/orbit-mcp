@@ -42,16 +42,19 @@ use crate::{
 /// `TimedOut`; 30 minutes is well past any legitimate relayer delay.
 pub const TIMEOUT_GRACE_S: i64 = 1800;
 
+/// More blocks a second than any supported chain makes. Base makes 5.0 (measured 22 Dec 2026),
+/// Arbitrum about 4.
+const MOST_BLOCKS_PER_SECOND: u64 = 6;
+
 /// Conservative initial destination-chain getLogs cursor for a bridge never scanned
 /// (`dest_scan_from` is `None`).
 ///
-/// Estimates elapsed destination blocks from wall-clock time assuming the fastest plausible
-/// block time (0.25s, Arbitrum), so the estimate overshoots the true distance on every
-/// supported chain. A too-wide window only costs extra `getLogs` chunks on the first pass;
-/// a too-short one is a silent, permanent miss.
+/// Estimates elapsed destination blocks from wall-clock time at [`MOST_BLOCKS_PER_SECOND`], so the
+/// estimate overshoots the true distance on every supported chain. A too-wide window only costs
+/// extra `getLogs` chunks on the first pass; a too-short one is a silent, permanent miss.
 pub fn initial_scan_start(head: u64, sent_unix: i64, now: i64, chunk: u64) -> u64 {
     let elapsed_s = (now - sent_unix).max(0) as u64;
-    let est_blocks = elapsed_s.saturating_mul(4);
+    let est_blocks = elapsed_s.saturating_mul(MOST_BLOCKS_PER_SECOND);
     head.saturating_sub(est_blocks.max(chunk))
 }
 
@@ -1179,7 +1182,7 @@ arbitrum = "0x2222222222222222222222222222222222222222"
         let head = 1_000_000u64;
         let chunk = 1_000u64;
         let sent_unix = 1_800_000_000i64;
-        let now = sent_unix + 100; // 100s ago — 400 est. blocks, under one chunk
+        let now = sent_unix + 100; // 100s ago — 600 est. blocks, under one chunk
         assert_eq!(
             initial_scan_start(head, sent_unix, now, chunk),
             head - chunk
@@ -1197,23 +1200,23 @@ arbitrum = "0x2222222222222222222222222222222222222222"
             got < head - chunk,
             "an old send must widen the window past one chunk: got {got}"
         );
-        // 100_000s × 4 blocks/s (fastest plausible chain) = 400_000 blocks back.
-        assert_eq!(got, head - 400_000);
+        // 100_000s × 6 blocks/s = 600_000 blocks back.
+        assert_eq!(got, head - 600_000);
     }
 
     /// The window must overshoot the true block distance on the fastest supported destination
-    /// (Arbitrum ~0.25s/block = 4 blocks/s): an hour of downtime is ~14_400 real blocks.
+    /// (Base, 5 blocks/s): an hour of downtime is ~18_000 real blocks.
     #[test]
     fn initial_scan_start_covers_the_fastest_chain() {
         let head = 10_000_000u64;
         let chunk = 10_000u64;
         let sent_unix = 1_800_000_000i64;
         let now = sent_unix + 3_600; // 1h downtime
-        let true_arbitrum_blocks = 3_600u64 * 4;
+        let true_base_blocks = 3_600u64 * 5;
         let got = initial_scan_start(head, sent_unix, now, chunk);
         assert!(
-            head - got >= true_arbitrum_blocks,
-            "window ({}) must cover 1h of Arbitrum blocks ({true_arbitrum_blocks})",
+            head - got >= true_base_blocks,
+            "window ({}) must cover 1h of Base blocks ({true_base_blocks})",
             head - got
         );
     }

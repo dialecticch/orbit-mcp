@@ -1116,6 +1116,90 @@ mod receipt_binding_tests {
         )));
         server.abort();
     }
+    /// Base makes 5 blocks a second. Orbit was off for an hour, and the transfer arrived two minutes
+    /// after it was sent: the first search starts early enough to find it.
+    #[tokio::test]
+    async fn an_arrival_on_base_is_found_after_an_hour_off() {
+        use axum::{Json, Router, routing::post};
+        use serde_json::{Value, json};
+        const HEAD: u64 = 40_000_000;
+        const ARRIVED: u64 = HEAD - 3_600 * 5 + 120 * 5;
+        let d = deployment();
+        let safe = Address::repeat_byte(6);
+        let nonce = B256::repeat_byte(7);
+        let mut received_log = received(&d, nonce);
+        received_log.transaction_hash = Some(B256::repeat_byte(9));
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/cctp-identical-source-burns.json"
+        ))
+        .unwrap();
+        let mut receipt = fixture["receipt"].clone();
+        receipt["logs"] = json!([mint(&d, safe, 50), received_log.clone()]);
+        receipt["transactionHash"] = json!(B256::repeat_byte(9));
+        receipt["blockNumber"] = json!(format!("{ARRIVED:#x}"));
+        let app = Router::new().route(
+            "/",
+            post(move |Json(request): Json<Value>| {
+                let (receipt, received_log) = (receipt.clone(), received_log.clone());
+                async move {
+                    let result = match request["method"].as_str().unwrap() {
+                        "eth_chainId" => json!("0x2105"),
+                        "eth_blockNumber" => json!(format!("{HEAD:#x}")),
+                        "eth_getLogs" => {
+                            let block = |k: &str| {
+                                let hex = request["params"][0][k].as_str().unwrap();
+                                u64::from_str_radix(hex.trim_start_matches("0x"), 16).unwrap()
+                            };
+                            if (block("fromBlock")..=block("toBlock")).contains(&ARRIVED) {
+                                json!([received_log])
+                            } else {
+                                json!([])
+                            }
+                        }
+                        "eth_getTransactionReceipt" => receipt,
+                        other => panic!("unexpected RPC method: {other}"),
+                    };
+                    Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        crate::chain::pacing::forget(&url);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let settings: Settings =
+            serde_json::from_value(json!({"rpc_urls":{"base":url},"safes":{}})).unwrap();
+        let providers = Providers::from_settings(&settings).await.unwrap();
+        let sent = 1_800_000_000i64;
+        let mut pending: PendingBridge = serde_json::from_value(json!({"bridge":"cctp_v2","bridge_id":3,"source_chain":"mainnet","dest_chain":"base","dest_chain_id":8453,"input_token":d.usdc,"output_token":d.usdc,"input_amount":"50","min_output_amount":"50","output_amount":"50","recipient":safe,"sent_unix":sent,"state":"sent"})).unwrap();
+        pending.cctp_route = Some(super::super::metadata::Route {
+            from_chain: 1,
+            to_chain: 8453,
+            source: d.clone(),
+            destination: d,
+            finality: super::super::metadata::Finality::Standard,
+            message_sender: None,
+        });
+        let op = OperationRow {
+            id: "hour-off".into(),
+            machine: "demo".into(),
+            kind: "bridge".into(),
+            status: "pending".into(),
+            reason_code: None,
+            reason: None,
+            remediation: None,
+            tx_hash: None,
+            detail_json: serde_json::to_string(&pending).unwrap(),
+            created_unix: sent,
+            updated_unix: sent,
+        };
+        let now = sent + 3_600;
+        let (found, _) = find_mint(&mut pending, &op, &providers, &settings, nonce, now).await;
+        server.abort();
+        let (found, _) = found.expect("the arrival is inside the first search");
+        assert_eq!(found.amount, U256::from(50));
+    }
+
     /// A connection that never answers more than 38 blocks. The caller's time limit ends the pass
     /// before the read's own does, and the next pass still starts smaller and gets to the head.
     #[tokio::test]

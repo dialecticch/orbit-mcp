@@ -38,7 +38,8 @@ alloy::sol! {
     );
 }
 
-/// How far back a first scan looks when no cursor exists (~7 days of Base blocks at 2s).
+/// How far back a first scan looks when no cursor exists (302,400 blocks: about 17 hours on Base
+/// at 5 blocks a second, 3.5 days on HyperEVM at 1 a second).
 ///
 /// A burn older than this and unknown to the ledger is not discovered automatically.
 pub const FIRST_SCAN_LOOKBACK_BLOCKS: u64 = 7 * 24 * 60 * 60 / 2;
