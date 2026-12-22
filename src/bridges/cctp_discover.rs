@@ -386,7 +386,7 @@ async fn scan_windows(
     };
     let window_key = format!("{}:window", cursor_key(machine));
     let learned_window = store.lock().unwrap().checkpoint(&window_key).ok().flatten();
-    let mut scan = super::log_scan::Scan::new(learned_window.unwrap_or(chunk).min(chunk));
+    let mut scan = super::log_scan::Scan::new(learned_window, chunk);
     while let Some(to) = scan.end(cursor, head) {
         let filter = Filter::new()
             .address(deployment.token_messenger)
@@ -412,6 +412,12 @@ async fn scan_windows(
                 return (out, cursor.checked_sub(1), false);
             }
         };
+        if scan.answered() {
+            let _ = store
+                .lock()
+                .unwrap()
+                .set_checkpoint(&window_key, scan.window());
+        }
         logs.sort_by_key(|log| (log.block_number, log.log_index));
         for log in &logs {
             let (Some(tx), Some(block), Some(log_index)) =

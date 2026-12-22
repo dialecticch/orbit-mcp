@@ -73,9 +73,21 @@ struct Knobs {
     /// The source answers every burn-discovery `eth_getLogs` with
     /// an error that is not a range limit (a dead or refusing endpoint).
     burn_logs_fail: AtomicBool,
+    /// The same, only for windows that reach this block or a later one (0: off).
+    burn_logs_fail_from: AtomicU64,
+    /// Both chains refuse larger log ranges than this (0: off), without saying why.
+    logs_at_most: AtomicU64,
     /// Burn-discovery `eth_getLogs` calls the source received,
     /// with the window each asked for.
     burn_scans: Mutex<Vec<(u64, u64)>>,
+}
+
+impl Knobs {
+    fn refuses(&self, filter: &Value) -> bool {
+        let most = self.logs_at_most.load(Ordering::SeqCst);
+        let at = |k: &str| hex_u64(&filter[k]).unwrap_or(0);
+        most > 0 && at("toBlock") - at("fromBlock") + 1 > most
+    }
 }
 
 /// The first four bytes of a function's selector, as hex.
@@ -337,6 +349,10 @@ async fn rpc(chain_id: u64, burns: Value, knobs: Arc<Knobs>) -> String {
                     "eth_getTransactionReceipt" if chain_id == 1 && knobs.claimed_nonce.lock().unwrap().is_some() => {
                         Some(bundled_claim_receipt(&receipt, &deployments, &knobs))
                     }
+                    "eth_getLogs" if knobs.refuses(&req["params"][0]) => {
+                        return Json(json!({"jsonrpc": "2.0", "id": req["id"],
+                            "error": {"code": -32603, "message": "403 Forbidden"}}));
+                    }
                     "eth_getLogs"
                         if chain_id == 1
                             && knobs.bundled_claim.load(Ordering::SeqCst)
@@ -358,7 +374,10 @@ async fn rpc(chain_id: u64, burns: Value, knobs: Arc<Knobs>) -> String {
                         let burn_topic = format!("{:?}", <super::cctp_discover::DepositForBurn as alloy::sol_types::SolEvent>::SIGNATURE_HASH);
                         if chain_id == 999 && filter["topics"][0].to_string().contains(&burn_topic) {
                             knobs.burn_scans.lock().unwrap().push((from_block, to_block));
-                            if knobs.burn_logs_fail.load(Ordering::SeqCst) {
+                            let fail_from = knobs.burn_logs_fail_from.load(Ordering::SeqCst);
+                            if knobs.burn_logs_fail.load(Ordering::SeqCst)
+                                || (fail_from > 0 && to_block >= fail_from)
+                            {
                                 return Json(json!({"jsonrpc": "2.0", "id": req["id"],
                                     "error": {"code": -32603, "message": "internal error"}}));
                             }
@@ -1131,6 +1150,160 @@ mod claims_159 {
             assert_eq!(listed(), 0, "{noted:?}: no longer in transit");
             assert_eq!(c.sends(), 0, "a received message is never claimed again");
         }
+    }
+
+    /// A step saved as 1 grows back within a pass, without a restart. Every block is read once and
+    /// in order, and a transfer that is already recorded, open or settled, gets no second record
+    /// and no claim.
+    #[tokio::test]
+    async fn a_saved_step_of_one_grows_back_and_finds_nothing_twice() {
+        use crate::bridges::cctp_discover::cursor_key;
+        for settled in [false, true] {
+            let c = claims().await;
+            let mut row = c.h.row(OP);
+            if settled {
+                let mut p = c.detail();
+                p.state = crate::bridges::BridgeState::Credited;
+                row.status = status::EXECUTED.into();
+                row.detail_json = serde_json::to_string(&p).unwrap();
+                c.h.persist(row);
+            }
+            let window = format!("{}:window", cursor_key("source"));
+            {
+                let s = c.h.store.lock().unwrap();
+                s.set_checkpoint(&cursor_key("source"), BURN_BLOCK - 300)
+                    .unwrap();
+                s.set_checkpoint(&window, 1).unwrap();
+            }
+            facts_checked(&c.h);
+            reconcile_at(&c.h, NOW).await;
+            let scans = c.h.knobs.burn_scans.lock().unwrap().clone();
+            assert!(scans[0].0 <= BURN_BLOCK - 299, "{scans:?}");
+            assert_eq!(scans[0].0, scans[0].1, "starts with the saved step");
+            assert!(
+                scans.windows(2).all(|w| w[1].0 == w[0].1 + 1),
+                "no block skipped or read twice: {scans:?}"
+            );
+            assert_eq!(scans.last().unwrap().1, BURN_BLOCK + 20, "up to the head");
+            assert!(scans.len() <= 9, "{scans:?}");
+            let saved = c.h.store.lock().unwrap().checkpoint(&window).unwrap();
+            assert_eq!(saved, Some(100), "the configured size again");
+            assert_eq!(discovery_cursor(&c.h), Some(BURN_BLOCK + 20));
+            let rows =
+                c.h.store
+                    .lock()
+                    .unwrap()
+                    .operations_by_tx_hash(BURN_TX)
+                    .unwrap();
+            assert_eq!(rows.len(), 1, "settled {settled}: one transfer, one record");
+            assert_eq!(c.sends(), 0);
+        }
+    }
+
+    /// A read that fails while the step grows leaves the position at the last block read. A new
+    /// process goes on from there with the step it had reached.
+    #[tokio::test]
+    async fn a_failed_read_and_a_restart_leave_no_gap_while_the_step_grows() {
+        use crate::bridges::cctp_discover::cursor_key;
+        let c = claims().await;
+        let window = format!("{}:window", cursor_key("source"));
+        {
+            let s = c.h.store.lock().unwrap();
+            s.set_checkpoint(&cursor_key("source"), BURN_BLOCK - 300)
+                .unwrap();
+            s.set_checkpoint(&window, 1).unwrap();
+        }
+        facts_checked(&c.h);
+        let fail_from = BURN_BLOCK - 250;
+        c.h.knobs
+            .burn_logs_fail_from
+            .store(fail_from, Ordering::SeqCst);
+        reconcile_at(&c.h, NOW).await;
+        let stopped = discovery_cursor(&c.h).unwrap();
+        let read = |scans: Vec<(u64, u64)>| -> Vec<(u64, u64)> {
+            scans.into_iter().filter(|s| s.1 < fail_from).collect()
+        };
+        let first = read(c.h.knobs.burn_scans.lock().unwrap().clone());
+        assert_eq!(first.last().unwrap().1, stopped, "at the last block read");
+        let reached = c.h.store.lock().unwrap().checkpoint(&window).unwrap();
+        assert!(reached > Some(1), "{reached:?}");
+
+        c.h.knobs.burn_logs_fail_from.store(0, Ordering::SeqCst);
+        c.h.knobs.burn_scans.lock().unwrap().clear();
+        let store = c.fresh_store();
+        reliability::reconcile_pending(&store, &c.h.providers, &c.h.settings, NOW + 86_400).await;
+        let second = c.h.knobs.burn_scans.lock().unwrap().clone();
+        assert!(second[0].0 <= stopped + 1, "no gap: {stopped} {second:?}");
+        assert!(second.windows(2).all(|w| w[1].0 == w[0].1 + 1));
+        assert_eq!(second.last().unwrap().1, BURN_BLOCK + 20);
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .operations_by_tx_hash(BURN_TX)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// Both searches against a connection that refuses more than 4 blocks with words that say
+    /// nothing about ranges: the saved step is the last one answered, and every pass gets further.
+    #[tokio::test]
+    async fn a_refused_larger_step_is_never_saved_and_both_searches_move_on() {
+        use crate::bridges::cctp_discover::cursor_key;
+        let c = claims().await;
+        c.h.knobs.logs_at_most.store(4, Ordering::SeqCst);
+        c.h.knobs.nonce_used.store(true, Ordering::SeqCst);
+        let window = format!("{}:window", cursor_key("source"));
+        let start = BURN_BLOCK - 1_000;
+        {
+            let s = c.h.store.lock().unwrap();
+            s.set_checkpoint(&cursor_key("source"), start).unwrap();
+            s.set_checkpoint(&window, 1).unwrap();
+        }
+        let mut p = c.detail();
+        p.dest_scan_from = Some(start);
+        p.dest_scan_window = Some(1);
+        p.settled_by = Some(crate::bridges::RECEIVED_MINT_SEARCHED_AGAIN.into());
+        let mut row = c.h.row(OP);
+        row.detail_json = serde_json::to_string(&p).unwrap();
+        c.h.persist(row);
+        facts_checked(&c.h);
+        let (mut burns_at, mut arrivals_at) = (start, start);
+        for round in 0..3 {
+            let at = NOW + 3_600 * round;
+            reconcile_at(&c.h, at).await;
+            c.one_shot(&c.h.store, at + 60).await;
+            let saved = c.h.store.lock().unwrap().checkpoint(&window).unwrap();
+            assert_eq!(saved, Some(4), "round {round}");
+            assert_eq!(c.detail().dest_scan_window, Some(4), "round {round}");
+            let burns = discovery_cursor(&c.h).unwrap();
+            let arrivals = c.detail().dest_scan_from.unwrap();
+            assert!(burns > burns_at, "round {round}: {burns}");
+            assert!(arrivals > arrivals_at, "round {round}: {arrivals}");
+            (burns_at, arrivals_at) = (burns, arrivals);
+        }
+    }
+
+    /// The search for the arrival heals the same way and still finds it.
+    #[tokio::test]
+    async fn an_arrival_is_found_from_a_saved_step_of_one() {
+        let c = claims().await;
+        c.h.knobs.bundled_claim.store(true, Ordering::SeqCst);
+        c.h.knobs.nonce_used.store(true, Ordering::SeqCst);
+        let mut p = c.detail();
+        p.dest_scan_from = Some(CLAIM_BLOCK - 300);
+        p.dest_scan_window = Some(1);
+        let mut row = c.h.row(OP);
+        row.detail_json = serde_json::to_string(&p).unwrap();
+        c.h.persist(row);
+        c.one_shot(&c.h.store, NOW).await;
+        let (row, p) = (c.h.row(OP), c.detail());
+        assert_eq!(row.status, status::EXECUTED, "{:?}", row.reason);
+        assert_eq!(p.received_amount.as_deref(), Some(EXACT_AMOUNT));
+        assert_eq!(p.dest_scan_window, Some(100));
+        assert_eq!(c.sends(), 0, "a received message is never claimed again");
     }
 
     /// A received message whose mint can't be found is searched from the send on once more,

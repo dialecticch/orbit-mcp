@@ -141,7 +141,7 @@ async fn find_mint_inner(
             crate::bridges::resolve::initial_scan_start(head, p.sent_unix, now, chunk)
         })
         .min(head);
-    let mut scan = super::log_scan::Scan::new(p.dest_scan_window.unwrap_or(chunk).min(chunk));
+    let mut scan = super::log_scan::Scan::new(p.dest_scan_window, chunk);
     while let Some(to) = scan.end(cursor, head) {
         // Filtered on the transmitter AND our nonce: at most a handful of logs
         // ever match, and a match is unambiguous.
@@ -153,6 +153,9 @@ async fn find_mint_inner(
             .to_block(to);
         match super::log_scan::read(dest, &filter).await {
             Ok(logs) => {
+                if scan.answered() {
+                    p.dest_scan_window = Some(scan.window());
+                }
                 for log in &logs {
                     let Some(tx) = log.transaction_hash else {
                         continue;
