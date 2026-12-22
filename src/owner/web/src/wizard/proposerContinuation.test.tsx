@@ -1,6 +1,6 @@
 import {readFileSync} from 'node:fs';
 import {act,create,type ReactTestRenderer} from 'react-test-renderer';
-import {afterEach,expect,it,vi} from 'vitest';
+import {afterEach,describe,expect,it,vi} from 'vitest';
 import {SetupReview} from './SetupReview';
 import {Erc20Allowlist} from './Erc20Allowlist';
 import {ProductionSetupAdapter} from './ProductionSetupAdapter';
@@ -143,4 +143,43 @@ it('the owner shell form opens on Connect wallet once Start has carried the Safe
  await act(async()=>{view=create(<ProductionSetupAdapter {...props}/>);});
  const text=JSON.stringify(view!.toJSON());
  expect(text).toContain('"data-question":"connect"');expect(text).not.toContain('Your wallet, your choice');expect(text).not.toContain('Connect an existing wallet');
+});
+
+// The wallet is created but not saved yet, and its module comes with the owner's approval (skipped, no address).
+describe('a created wallet that isn’t saved yet',()=>{
+ const open=async(status:object,remembered:boolean,lastRun:object={chain:'base',exists:false})=>{
+  const storage=new Map<string,string>(remembered?[[`orbit:setup-corridor:base:${operator}`,'yes']]:[]);
+  const store={getItem:(k:string)=>storage.get(k)??null,setItem:(k:string,v:string)=>{storage.set(k,v);},removeItem:(k:string)=>{storage.delete(k);}};
+  vi.stubGlobal('sessionStorage',store);vi.stubGlobal('localStorage',store);vi.stubGlobal('fetch',vi.fn(async()=>new Response('{}')));
+  const wire={outcome:'rail',chain:'base',setup_scope:{chain:'base',chain_id:8453,safe:null,address:safe,module:null,source_safe:null,source_address:null,source_chain_id:null},rail:{safe:null,operator,complete:false,payment_modes:['operator_pays'],tier:'free',current_stage_id:'proposer_set',stages:[
+   ...['collect_inputs','operator_ready','safe_deployed'].map(id=>({id,label:id,status:{kind:'done'},authority:'auto'})),
+   {id:'module_deployed',label:'Module',status:{kind:'skipped',reason:'It is created in the setup you approve.'},authority:'auto'},
+   {id:'proposer_set',label:'Register the operator as proposer',status,authority:'auto'},
+   {id:'ownership_transferred',label:'Hand the Safe to your signers',status:{kind:'pending'},authority:'auto'}]}};
+  const {transport:reader}=createSetupTransports('test',vi.fn().mockResolvedValue(new Response(JSON.stringify(wire))));
+  const decoded=await reader.readRail({chain:'base',chainId:8453},new AbortController().signal);
+  if(decoded.outcome!=='rail')throw new Error('Expected scoped rail');fixture.rail=decoded.rail;
+  fixture.status={recovery_backup:{required:true,saved_by_user:true},batch_prerequisites:{chain:'base',safe_address:null,package_selection_confirmed:true,credential_saved:true,catalog_access_available:true,setup_plan:{package_ids:[]}}} as unknown as OnboardingStatus;
+  const run=vi.fn(async()=>new Promise<never>(()=>{}));
+  const props={route:{page:'setup'},context:null,network:{chain:'base',chain_id:8453,quick_setup:true},token:'test',presets:{unavailable:'fixture'},navigate:vi.fn(),onAddChain:vi.fn(),transport:{run,readLastRun:async()=>lastRun}} as unknown as ProductionSetupProps;
+  await act(async()=>{view=create(<ProductionSetupAdapter {...props}/>);});
+  // The proposal-key step shows once it has held a moment.
+  await act(async()=>{await new Promise(r=>setTimeout(r,1100));});
+  return run;
+ };
+ const resume=()=>view!.root.findAllByType('button').find(b=>b.children.includes('Resume setup'));
+ it('goes on by itself, once, after the Start click of this browser when the service answers',async()=>{
+  const run=await open({kind:'pending'},true);
+  expect(run).toHaveBeenCalledOnce();
+ });
+ it.each([['the service answers',{kind:'pending'}],['the service doesn’t answer',{kind:'could_not_observe',why:'no answer',actor:'curator',code:'unreachable'}]] as const)('without that click it waits for Resume setup, one run for a double press (%s)',async(_,status)=>{
+  const run=await open(status,false);
+  expect(run).not.toHaveBeenCalled();expect(resume()).toBeDefined();expect(resume()!.props.disabled).toBeFalsy();
+  const click=resume()!.props.onClick;await act(async()=>{click();click();});
+  expect(run).toHaveBeenCalledOnce();
+ });
+ it('with an unconfirmed send there is nothing to press and nothing runs',async()=>{
+  const run=await open({kind:'pending'},true,{chain:'base',exists:true,stopped_state:'proposer_set',stopped:'broadcast not confirmed',broadcast:{step:'proposer_set',state:'unconfirmed',tx_hash:'0xabc'}});
+  expect(!resume()||resume()!.props.disabled).toBe(true);expect(run).not.toHaveBeenCalled();
+ });
 });

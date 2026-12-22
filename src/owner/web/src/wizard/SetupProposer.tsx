@@ -15,10 +15,14 @@ export function SetupProposer({context,live,transport}:{context:SetupContext;liv
  if(!stage)return <p role="status">Proposer status unavailable. Check setup status.</p>;
  const validAddress=(a:string|null|undefined):a is string=>!!a&&/^0x[0-9a-f]{40}$/i.test(a)&&!/^0x0{40}$/i.test(a);
  const scope=live.rail?.setupScope;
- const deployed=scope?.chain===context.chain&&scope.chain_id===context.chainId&&validAddress(scope.address)&&validAddress(scope.module)?scope.address:null;
+ const wallet=scope?.chain===context.chain&&scope.chain_id===context.chainId&&validAddress(scope.address)?scope.address:null;
+ const deployed=validAddress(scope?.module)?wallet:null;
  const safe=[context.destination?.address,live.readiness?.safe_address,deployed,live.rail?.safe].find(validAddress)??null;
- // A module skipped because it is created in the owner's approval counts as made.
- const needsRecording=!validAddress(live.readiness?.safe_address)&&validAddress(deployed)&&walletCreated(live.rail?.stages);
+ const fault=serviceFault(stage.status)??live.runFault??null;
+ // A module skipped because it is created in the owner's approval counts as made. It has no address yet, so the wallet
+ // alone is enough while Safe's service doesn't answer or the step is Orbit's own to run: no other button here could go on.
+ const open=stage.status.kind==='pending'&&stage.authority==='auto';
+ const needsRecording=!validAddress(live.readiness?.safe_address)&&walletCreated(live.rail?.stages)&&(deployed!==null||(wallet!==null&&(fault!==null||open)));
  const canRegister=stage.status.kind==='pending'&&stage.authority==='auto'&&live.rail?.current_stage_id==='proposer_set'
   &&validAddress(deployed)&&validAddress(safe)&&safe.toLowerCase()===deployed.toLowerCase()&&validAddress(live.rail?.operator);
  // The last run stopped after the wallet step: the Safe's receipt shows predicted = actual for this setup's own address,
@@ -50,7 +54,6 @@ export function SetupProposer({context,live,transport}:{context:SetupContext;liv
  const handoff=live.readiness?.handoff;
  // Safe's service did not answer: owner export is the one primary action; trying again is secondary. Typed on the stage's
  // code or on the run report's stop code (the set-proposer path stops the run instead of marking the stage), never on any text.
- const fault=serviceFault(stage.status)??live.runFault??null;
  const serviceDown=fault!==null;
  const busyService=fault==='rate_limited'||fault==='monthly_quota';
  const exportPrimary=serviceDown&&!!transport&&!needsRecording;
@@ -67,7 +70,7 @@ export function SetupProposer({context,live,transport}:{context:SetupContext;liv
  approve={context.destination?.safe?<ProposerApprove safe={context.destination.safe} safeAddress={context.destination.address} chain={context.chain} chainId={context.chainId} owners={live.status?.predicted_safe?.owners??null} onOutcome={outcome=>{if(registrationFellBack(outcome))void exportBatch();}} onDone={()=>live.checkRequestStatus()}/>:null}/>
   {(live.preparationError===PREPARATION_COPY.save_safe||live.preparationError===PREPARATION_COPY.activate_safe)&&<Trouble sentence={live.preparationError}/>}
   {live.runError&&<Trouble sentence="Setup stopped before finishing. Check the current status before continuing."/>}
-  {needsRecording&&<p className="wz-small">Your wallet and module are deployed. Resume to finish saving this setup; they will not be deployed again.</p>}
+  {needsRecording&&<p className="wz-small">{deployed?'Your wallet and module are deployed. Resume to finish saving this setup; they will not be deployed again.':'Your wallet is created. Resume to finish saving this setup; it will not be created again.'}</p>}
   {needsRecording&&!serviceDown&&<button className="wz-primary" disabled={busy||live.running||live.awaitingConfirmation||!!live.runError} onClick={()=>void resume()}>{live.running?'Resuming…':'Resume setup'}</button>}
   {canRegister&&!needsRecording&&!serviceDown&&!live.stopped&&<button className="wz-primary" disabled={busy||!live.canRun||live.running||live.awaitingConfirmation||!!live.runError} onClick={()=>void resume()}>Continue setup</button>}
   {continueStopped&&!serviceDown&&!live.stopped&&<button className="wz-primary" disabled={busy||!canGo||live.running||live.awaitingConfirmation||!!live.runError} onClick={()=>void resume()}>Continue setup</button>}

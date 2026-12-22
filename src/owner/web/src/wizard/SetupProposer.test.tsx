@@ -237,3 +237,48 @@ it.each(['stopped','module-unknown','receipt-mismatch','not-stopped','unconfirme
  await act(async()=>{button!.props.onClick();button!.props.onClick();});
  expect(state.run).toHaveBeenCalledOnce();await act(async()=>finish());
 });
+
+// The wallet is created but not saved, its module comes with the owner's approval (skipped, no address), and Safe's
+// service doesn't answer: Resume setup is the one way on, and it starts the run.
+const unsaved=(over:{address?:string|null;code?:string;stage?:object;runFault?:string|null;safe?:string}={})=>{
+ const state=live();state.run=vi.fn().mockResolvedValue(undefined);state.canRun=false;state.runFault=(over.runFault??null) as never;
+ state.rail={...state.rail!,current_stage_id:'proposer_set',safe:null,setupScope:{chain:'base',chain_id:8453,safe:null,address:over.address===undefined?'0x'+'4'.repeat(40):over.address,module:null,source_safe:null,source_address:null,source_chain_id:null},stages:[
+  {id:'safe_deployed',label:'Safe',authority:'auto',status:{kind:'done'}},
+  {id:'module_deployed',label:'Module',authority:'auto',status:{kind:'skipped',why:'It is created in the setup you approve.'}},
+  {id:'proposer_set',label:'Register proposer',authority:'auto',status:over.stage??{kind:'could_not_observe',why:'no answer',actor:'curator',code:over.code??'unreachable'}}]} as never;
+ state.readiness=(over.safe?{safe_address:over.safe}:{}) as never;state.status={} as never;
+ return state;
+};
+const names=()=>view!.root.findAllByType('button').map(b=>b.children.join(''));
+const offered={selectTransport:vi.fn()} as unknown as ScopedSetupTransport;
+it.each(['unreachable','service_error','rate_limited','monthly_quota'])('a created wallet that isn’t saved yet can resume while Safe’s service gives no answer (%s)',async code=>{
+ const state=unsaved({code});
+ await act(async()=>{view=create(<SetupProposer context={{chain:'base',chainId:8453}} live={state} transport={offered}/>);});
+ expect(names()).toContain('Resume setup');expect(names()).not.toContain('Use owner export');
+ const text=JSON.stringify(view!.toJSON());
+ expect(text).toContain('Your wallet is created. Resume to finish saving this setup; it will not be created again.');
+ expect(text).not.toContain('module');
+ expect(state.run).not.toHaveBeenCalled();
+ await act(async()=>view!.root.findAllByType('button').find(b=>b.children.includes('Resume setup'))!.props.onClick());
+ expect(state.run).toHaveBeenCalledOnce();
+});
+it('the same after a run that Safe’s service stopped',async()=>{
+ const state=unsaved({stage:{kind:'pending'},runFault:'unreachable'});
+ await act(async()=>{view=create(<SetupProposer context={{chain:'base',chainId:8453}} live={state} transport={offered}/>);});
+ expect(names()).toContain('Resume setup');
+});
+it('the same once the service answers and the step is Orbit’s own to run',async()=>{
+ const state=unsaved({stage:{kind:'pending'}});
+ await act(async()=>{view=create(<SetupProposer context={{chain:'base',chainId:8453}} live={state} transport={offered}/>);});
+ expect(names()).toContain('Resume setup');expect(state.run).not.toHaveBeenCalled();
+});
+it.each(['awaitingConfirmation','running'] as const)('Resume setup for an unsaved wallet waits while %s',async flag=>{
+ const state=unsaved();state[flag]=true as never;
+ await act(async()=>{view=create(<SetupProposer context={{chain:'base',chainId:8453}} live={state} transport={offered}/>);});
+ const b=view!.root.findAllByType('button').find(x=>/^Resum/.test(x.children.join('')))!;
+ expect(b.props.disabled).toBe(true);await act(async()=>{b.props.onClick();});expect(state.run).not.toHaveBeenCalled();
+});
+it.each([['no wallet address',{address:null}],['a wallet already saved',{safe:'0x'+'4'.repeat(40)}],['a service that answers',{stage:{kind:'waiting',actor:'user',on:'Add the proposer.'}}]] as const)('no Resume setup with %s',async(_,over)=>{
+ await act(async()=>{view=create(<SetupProposer context={{chain:'base',chainId:8453}} live={unsaved(over as never)} transport={offered}/>);});
+ expect(names()).not.toContain('Resume setup');
+});
