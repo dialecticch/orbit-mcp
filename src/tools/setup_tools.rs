@@ -1893,6 +1893,7 @@ impl Service {
             // (its own check passes on the forked post-state) or it is refused.
             #[cfg(feature = "write")]
             self.simulate_fixes(name, &cfg, &mut report).await;
+            crate::setup::name_the_approval_first(&mut report);
             // Record the verdict: the only production place a `SetupReport` exists, so
             // the only place that can hand the onboarding status a real `ready` to carry.
             // Recorded here rather than at `assemble` so it reflects the report as shipped

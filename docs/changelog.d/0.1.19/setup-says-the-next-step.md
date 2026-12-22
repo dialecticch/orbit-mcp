@@ -7,3 +7,5 @@
 - Before a Safe exists, `get_balances` and `get_portfolio` say that no Safe is set up yet.
 - New users are no longer offered a Safe they already have: setup creates a new one, which can have the same approval keys.
 - An access code that isn't valid says how to get one.
+- Before the owner approves the setup, `verify_setup` says that the approval creates the module. It no longer says setup is blocked on Makina.
+- When the network can't be read while an approved setup is being finished, the answer says it can be read again.
