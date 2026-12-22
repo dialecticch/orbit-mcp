@@ -16,7 +16,7 @@ vi.mock('@rainbow-me/rainbowkit',()=>({useConnectModal:()=>({openConnectModal:w.
 vi.mock('../api',()=>({getReviewedBatchStatus:vi.fn(async()=>({local_root_active:true})),consoleCall:vi.fn(async()=>({})),refusalData:()=>null}));
 vi.mock('./useSetupStatus',()=>({readSetupStatus:vi.fn(async()=>({protection:{ready:false,status:'needs_watchdog',chain:'base'}}))}));
 vi.mock('./setupIntegration',()=>({exactExecution:()=>true}));
-vi.mock('./setupReads',()=>({readSafeFunding:async()=>({balances:[]}),readProtection:async()=>({}),guardianPlanMatches:()=>true,setupReady:()=>false,initialPrompts:[],bridgePrompt:()=>null}));
+vi.mock('./setupReads',()=>({readSafeFunding:async()=>({balances:[]}),readProtection:async()=>({}),guardianPlanMatches:()=>true,protectionReady:()=>false,setupReady:()=>false,initialPrompts:[],bridgePrompt:()=>null}));
 vi.mock('./SetupReview',()=>({SetupReview:()=>null}));
 vi.mock('./RecoveryBackup',()=>({RecoveryBackup:()=>null}));
 const {FundFromWallet,FUND_HOLD_MS}=await import('./FundFromWallet');

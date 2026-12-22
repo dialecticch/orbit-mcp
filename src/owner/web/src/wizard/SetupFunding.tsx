@@ -14,7 +14,7 @@ import type {Navigate} from '../console/ownerNavigationHost';
 import type {GuardianFundingPlan,LiveSetupContext,SafeFundingRead,ScopedSetupTransport,SetupContext,SetupProtectionTransport} from './setupIntegration';
 import {exactExecution} from './setupIntegration';
 import {safeHomeUrl} from './safeApp';
-import {readSafeFunding,readProtection,guardianPlanMatches,setupReady,initialPrompts,bridgePrompt,type ProtectionRead} from './setupReads';
+import {readSafeFunding,readProtection,guardianPlanMatches,setupReady,protectionReady,initialPrompts,bridgePrompt,type ProtectionRead} from './setupReads';
 import {SetupReview} from './SetupReview';
 import {RecoveryBackup,backupHoldsSetup,backupAskedAfterSetup} from './RecoveryBackup';
 import {FinishingList} from './Working';
@@ -377,6 +377,8 @@ export function SetupProtection({context,live,protection,navigate}:{context:Setu
 }
 /** How long "Finishing your setup." may stand before the protection card with Check again takes over (a page wait). */
 export const FINISHING_LONG_MS=10*60*1000;
+/** How long the page waits by itself for protection's own answer once the status says it is on, before the card with Check again. */
+export const PROTECTION_CATCH_UP_MS=60_000;
 // What the last plan said about the enable, per network. A new transaction clears the plan, not this, and the page
 // above may mount this screen again while Orbit is busy: the wait must not turn into the card because of either.
 const lastEnableByKey=new Map<string,GuardianFundingPlan['lastEnable']>();
@@ -469,6 +471,19 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
  // Once protection was turned on, a watchdog that hasn't reported yet is still finishing.
  // Until the next plan lands after a new transaction, the last one on this network still counts.
  const lastEnable=plan?plan.lastEnable:lastEnableByKey.get(key);
+ // The status and protection are read side by side. When the first healthy check lands between the two answers, the status
+ // says on and protection's answer is a moment older: only that one is read again, until it agrees or the minute is over.
+ // Ready still needs both answers.
+ const catchingUp=!!scope&&!!read&&!ready&&!operatorShort&&protectionStatus==='healthy'&&!protectionReady(scope,read.status,read.protection);
+ const [catchUpLong,setCatchUpLong]=useState(false);
+ useEffect(()=>{
+  if(!catchingUp||!scope)return;setCatchUpLong(false);let alive=true,asking=false;
+  const ask=setInterval(()=>{if(asking)return;asking=true;
+   // Taken over only when it settles the wait, so an answer that arrives late never replaces a newer one.
+   readProtection(scope).then(p=>{if(alive)setRead(r=>r&&protectionReady(scope,r.status,p)?{...r,protection:p}:r);}).catch(()=>{/* asked again */}).finally(()=>{asking=false;});},PROTECTION_RECHECK_MS);
+  const end=setTimeout(()=>{clearInterval(ask);setCatchUpLong(true);},PROTECTION_CATCH_UP_MS);
+  return()=>{alive=false;clearInterval(ask);clearTimeout(end);};
+ },[catchingUp,key]); // eslint-disable-line react-hooks/exhaustive-deps
  // The page's own saved request counts too: a new mount reads it before the plan says confirmed. So does a Finishing
  // wait already showing for this network (a setup-funded guardian never says confirmed): a new mount whose first read is
  // busy keeps that wait, still bounded by FINISHING_LONG_MS from when it first showed.
@@ -527,7 +542,7 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
  if(!read&&!activeSeen.current)return <QuietChecking chain={scope.chain} onCheck={recheck}/>;
  // Protection that ran here before and needs a restart is a card of its own, never "Finishing your setup." (N6).
  if(!ready&&protection&&read?.status.protection&&restart.show)return <ProtectionRestartCard scope={scope} status={read.status.protection} onOn={recheck}/>;
- if(!ready&&autoRunning&&pressedLater.current!==key&&!restart.seen&&(activeSeen.current||!read))return <FinishingList activated protection="active"/>;
+ if(!ready&&(autoRunning||(catchingUp&&!catchUpLong))&&pressedLater.current!==key&&!restart.seen&&(activeSeen.current||!read))return <FinishingList activated protection="active"/>;
  // Some balances weren't read and none that was holds money: whether there is money isn't known, so nobody is asked to send any.
  const unread=unreadBalances(funding?.missing);
  if(ready&&!walletFunded&&!fundLater&&unread)return <section className="wz-stop" data-stop="funds-unread"><h2 className="wz-h">Orbit can’t check your balance right now.</h2>
