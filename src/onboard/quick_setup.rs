@@ -868,6 +868,10 @@ pub fn gas_ask_for_the_owner(chain_name: &str, funding: &serde_json::Value) -> O
     if offer["funding_plan"] == true && offer["funding_plan_top_up"] == true {
         return None;
     }
+    // Orbit may be able to move it itself in a minute.
+    if offer["reason"] == "route_price_pending" {
+        return None;
+    }
     direct_gas_ask_words(chain_name, funding)
 }
 
@@ -959,6 +963,28 @@ mod start_after_gas_tests {
         assert!(ask.contains("only after they reply start"), "{ask}");
     }
 
+    /// While the transfer from Base has no price for a moment, the user is not told to send gas that
+    /// Orbit may be able to move itself a minute later.
+    #[test]
+    fn a_transfer_without_a_price_for_now_is_waited_for() {
+        let block = serde_json::json!({
+            "address": "0x1111111111111111111111111111111111111111",
+            "known_shortfall_wei": "1000000000000000",
+            "balance_wei": "0",
+            "added_network": true,
+            "gas_route_offer": {"available": false, "reason": "route_price_pending",
+                "from_chain": "base"}
+        });
+        assert_eq!(super::gas_ask_for_the_owner("hyperevm", &block), None);
+        let next = super::fund_the_operator_from("hyperevm", &block);
+        assert!(next.contains("again in a minute, before asking"), "{next}");
+        assert!(
+            next.contains("If they'd rather send it themselves"),
+            "{next}"
+        );
+        assert!(!next.contains("prepare_gas_route"), "{next}");
+    }
+
     /// Adding a network waits for no "Start?", so nothing promises one.
     #[test]
     fn an_added_network_promises_no_start() {
@@ -1006,6 +1032,20 @@ pub fn fund_the_operator_from(chain_name: &str, funding: &serde_json::Value) -> 
     if needed && offer["funding_plan"] == true && offer["funding_plan_top_up"] == true {
         return format!(
             "The spending plan the owner approved covers this: the owner's Safe on Base first tops up the agent's own gas there, then Orbit moves it to {network}. Call `run_funding_plan` (ask nobody to approve or send anything) until the gas to {network} is sent, then `get_gas_send_status` until it says delivered, then run `run_quick_setup` again."
+        );
+    }
+    if needed && offer["reason"] == "route_price_pending" {
+        let from = crate::kit_chain::display_name(offer["from_chain"].as_str().unwrap_or("base"));
+        let themselves = direct_gas_ask_words(chain_name, funding)
+            .map(|words| {
+                format!(
+                    " If they'd rather send it themselves, tell them: \"{words}\" {}",
+                    after_the_gas_ask(funding)
+                )
+            })
+            .unwrap_or_default();
+        return format!(
+            "Orbit may be able to cover this from the agent's own gas on {from}, but couldn't get a price for that right now. Read `get_onboarding_status` with chain={chain_name} again in a minute, before asking the user to send anything.{themselves}"
         );
     }
     if needed && offer["available"] == true && offer["funding_plan"] == true {

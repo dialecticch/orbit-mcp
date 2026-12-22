@@ -30,6 +30,11 @@ const MAX_BODY: usize = 256 * 1024;
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// A field Orbit depends on is missing or has another shape.
 pub const CHANGED: &str = "Relay's answer changed; nothing was sent";
+/// Relay's "too many requests" for a price, in the words the owner and the agent read (Relay's name
+/// and the HTTP status are in the log). It doesn't say whether anything was sent: a run of the
+/// spending plan may have sent another network's gas before.
+pub const BUSY: &str =
+    "Orbit couldn't get a price for moving this gas right now. Try again in a minute.";
 
 /// What Orbit asks Relay for: exactly `amount_out` of native gas delivered
 /// to `recipient` on the destination, paid by `user` on the origin, any
@@ -332,7 +337,36 @@ pub async fn quote(api_base: &str, req: &QuoteRequest) -> Result<Value, String> 
         .send()
         .await
         .map_err(|_| "Relay is unreachable right now".to_string())?;
+    note_refusal(api_base, req, &response);
+    if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(BUSY.into());
+    }
     read_json(response).await
+}
+
+/// Log a refused price request with its reason, and have the reads that only inform stay away
+/// after "too many requests".
+fn note_refusal(api_base: &str, req: &QuoteRequest, response: &reqwest::Response) {
+    let status = response.status();
+    if status.is_success() {
+        return;
+    }
+    let named = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse().ok())
+        .map(std::time::Duration::from_secs);
+    let away = (status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+        .then(|| super::relay_pace::note_refused(api_base, named));
+    tracing::warn!(
+        status = status.as_u16(),
+        from_chain = req.origin_chain_id,
+        to_chain = req.destination_chain_id,
+        named_wait_s = named.map(|d| d.as_secs()),
+        shown_prices_pause_s = away.map(|d| d.as_secs()),
+        "Relay refused a price request"
+    );
 }
 
 pub async fn status(api_base: &str, request_id: B256) -> Result<Value, String> {

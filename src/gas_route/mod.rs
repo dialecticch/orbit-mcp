@@ -19,6 +19,7 @@
 //! The Relay client is the one approved protocol-specific integration in
 //! Orbit.
 pub mod relay;
+pub(crate) mod relay_pace;
 
 use crate::{
     packages::gas_routes::RelayRoutes,
@@ -1030,6 +1031,7 @@ fn says_reverted(error: &alloy::transports::TransportError) -> bool {
 fn relay_refusal(why: String) -> PlanError {
     let transient = why.starts_with("Relay is unreachable")
         || why.starts_with("Relay's answer was interrupted")
+        || why == relay::BUSY
         || why == "Relay answered HTTP 429"
         || why.starts_with("Relay answered HTTP 5");
     if transient {
@@ -1250,6 +1252,7 @@ pub async fn prepare_capped_within(
         need_ceiling,
         true,
         cap,
+        false,
     )
     .await?;
     let (id, record) = native::create::<Plan, Sent>(&dir(ctx), plan)?;
@@ -1342,7 +1345,8 @@ impl From<&str> for PlanError {
 }
 
 /// Would a route for the agent's own wallet be planned right now, with the same
-/// quote, simulation, fee and reserve checks as [`prepare`]? The add-network
+/// simulation, fee and reserve checks as [`prepare`], at a price that may be a
+/// minute old ([`relay_pace::price_to_show`])? The add-network
 /// stop offers the route only then. Writes and sends nothing.
 pub async fn route_would_fit(
     ctx: &PipelineCtx,
@@ -1362,13 +1366,15 @@ pub async fn route_would_fit(
         None,
         false,
         None,
+        true,
     )
     .await
     .map(|_| ())
 }
 
 /// The one plan computation. `settle` also settles and prunes earlier routes
-/// first (a real plan); the offer check leaves the records alone.
+/// first (a real plan); the offer check leaves the records alone. `only_shown`:
+/// nothing is planned from the result, so a kept price will do.
 #[allow(clippy::too_many_arguments)]
 async fn plan_route(
     ctx: &PipelineCtx,
@@ -1381,6 +1387,7 @@ async fn plan_route(
     need_ceiling: Option<U256>,
     settle: bool,
     cap: Option<SpendCap>,
+    only_shown: bool,
 ) -> std::result::Result<Plan, PlanError> {
     match plan_route_priced(
         ctx,
@@ -1394,6 +1401,7 @@ async fn plan_route(
         settle,
         cap,
         false,
+        only_shown,
     )
     .await?
     {
@@ -1429,6 +1437,7 @@ pub async fn price_for_plan(
         false,
         None,
         true,
+        false,
     )
     .await?;
     let record = Record { plan, sent: None };
@@ -1448,6 +1457,7 @@ async fn plan_route_priced(
     settle: bool,
     cap: Option<SpendCap>,
     price_only: bool,
+    only_shown: bool,
 ) -> std::result::Result<(Plan, Option<PlanError>), PlanError> {
     let stated_need = stated_need.filter(|_| role == Role::Operator);
     let need_ceiling = need_ceiling
@@ -1550,13 +1560,19 @@ async fn plan_route_priced(
         destination_chain_id: to_id,
         amount_out,
     };
-    let quoted = relay::verify_quote(
-        &relay::quote(&routes.api_base, &request)
+    let quoted = if only_shown {
+        relay_pace::price_to_show(&routes.api_base, &contracts, &request)
             .await
-            .map_err(relay_refusal)?,
-        &request,
-        &contracts,
-    )?;
+            .map_err(relay_refusal)?
+    } else {
+        relay::verify_quote(
+            &relay::quote(&routes.api_base, &request)
+                .await
+                .map_err(relay_refusal)?,
+            &request,
+            &contracts,
+        )?
+    };
     let price = usable_price(
         source
             .get_gas_price()
@@ -2428,7 +2444,7 @@ pub(crate) mod tests {
     };
     use std::sync::{Arc, Mutex};
 
-    const DEPOSIT: Address = Address::repeat_byte(0x11);
+    pub(crate) const DEPOSIT: Address = Address::repeat_byte(0x11);
     const HYPER_DEPOSIT: Address = Address::repeat_byte(0x12);
     const BASE_PRICE: u128 = 1_000_000_000;
     pub(crate) const HYPER_PRICE: u128 = 100_000_000;
@@ -4558,7 +4574,7 @@ pub(crate) mod tests {
         assert!(row.amount.is_some(), "{:?}", row.detail);
         assert_eq!(
             f.stub.lock().unwrap().asked_out,
-            vec![setup.max(floors.saturating_sub(have)).to_string()],
+            vec![relay_pace::amount_to_ask(setup.max(floors.saturating_sub(have))).to_string()],
             "Relay is asked for the setup shortfall"
         );
         // Never below the floors when the setup needs less.
@@ -4576,7 +4592,9 @@ pub(crate) mod tests {
         .expect("a row");
         let asked = f.stub.lock().unwrap().asked_out.clone();
         assert!(
-            asked.is_empty() || asked == vec![floors.saturating_sub(have).to_string()],
+            asked.is_empty()
+                || asked
+                    == vec![relay_pace::amount_to_ask(floors.saturating_sub(have)).to_string()],
             "{asked:?}"
         );
     }

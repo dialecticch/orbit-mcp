@@ -452,6 +452,14 @@ pub(crate) fn route_refused(name: &str, e: crate::gas_route::PlanError) -> PlanR
         E::Underfunded(m) => (m.message, "source_gas_short", false),
         E::Reserve(m) => (m.message, "source_reserve_short", false),
         E::AboveCap(m) => (m, "above_approved_plan", false),
+        // Relay counts by the minute, so "in a moment" would be refused again.
+        E::Transient(why) if why == crate::gas_route::relay::BUSY => (
+            format!(
+                "Orbit couldn't get a price for the gas on {name} right now. Nothing was sent. Try again in a minute."
+            ),
+            "gas_price_unavailable",
+            true,
+        ),
         E::Transient(_) => (
             format!("Orbit couldn't price the gas for {name} right now. Try again in a moment."),
             "gas_price_unavailable",

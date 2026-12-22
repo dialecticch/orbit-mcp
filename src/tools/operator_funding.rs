@@ -96,8 +96,9 @@ const OFFER_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Whether this network's operator can be funded from the agent's gas on Base through the signed
 /// route (installed, or the pinned curator's package in the signed catalog). Offered only when a
-/// plan for this exact need would pass prepare's own quote, simulation, fee and reserve checks right
-/// now; a transfer already on its way is named instead. Writes and sends nothing.
+/// plan for this need would pass prepare's own quote, simulation, fee and reserve checks now, at a
+/// price up to a minute old; the plan itself asks for its own. A transfer already on its way is
+/// named instead. Writes and sends nothing.
 #[cfg(feature = "write")]
 pub(crate) async fn route_offer(
     ctx: &crate::pipeline::PipelineCtx,
@@ -169,6 +170,12 @@ pub(crate) async fn route_offer(
         Ok(Err(crate::gas_route::PlanError::Underfunded(_))) => {
             json!({"available": false, "reason": "no_spare_source_gas", "from_chain": SOURCE})
         }
+        // Not "no": Orbit may well be able to in a minute.
+        Ok(Err(crate::gas_route::PlanError::Transient(why)))
+            if why == crate::gas_route::relay::BUSY =>
+        {
+            json!({"available": false, "reason": "route_price_pending", "from_chain": SOURCE})
+        }
         Ok(Err(crate::gas_route::PlanError::Transient(_))) => {
             json!({"available": false, "reason": "route_unpriced"})
         }
@@ -199,7 +206,7 @@ pub(crate) async fn later_chains_gas(
     needs: &std::collections::BTreeMap<String, Result<U256, String>>,
     bound: std::time::Duration,
 ) -> Option<Component> {
-    use crate::gas_route::relay;
+    use crate::gas_route::{relay, relay_pace};
     const NAME: &str = "later_chains_gas";
     let routes = routes?;
     let base_id = crate::chain::chain_id_for("base")?;
@@ -246,9 +253,9 @@ pub(crate) async fn later_chains_gas(
                 destination_chain_id: to_id,
                 amount_out: out,
             };
-            relay::quote(&routes.api_base, &request)
+            // Read often and only shown: a price from a moment ago is enough.
+            relay_pace::price_to_show(&routes.api_base, contracts, &request)
                 .await
-                .and_then(|body| relay::verify_quote(&body, &request, contracts))
                 .map(|q| q.value)
         }
     };
