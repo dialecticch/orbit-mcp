@@ -73,6 +73,10 @@ export const SETUP_ROUTE_WAIT_MS=20_000;
 export {UPDATE_WAITING};
 /** How often, and how many times, preparation asks again while the packages install. */
 export const INSTALL_RETRY_MS=3000,INSTALL_TRIES=40;
+/** The run that installs the packages failed and they are still missing: started again by itself after each of these waits,
+ *  then only by the owner's press. */
+export const INSTALL_AGAIN_MS=[5_000,15_000,45_000,90_000];
+export const INSTALL_AGAIN="Your packages aren’t installed yet. Orbit is trying again.";
 /** module_creation_unverified with retry:true (a passing connection fault): tried again by itself this often, at most this many times. */
 export const UNCHECKED_RETRY_MS=5000,UNCHECKED_TRIES=4;
 /** Preparation that lost its connection (Orbit marked it retry): run again by itself this often, at most this many times. */
@@ -180,6 +184,15 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  // The first automatic preparation run starts once per setup, whichever path asks first: preparing that finds the
  // packages not installed, or Orbit's read that shows them installing. Two guards started it twice, 20 ms apart.
  const autoRunFor=useRef<string|null>(null);
+ // That run can fail as a whole (say the connection dropped), and then nothing installs any more. Orbit's own answer that
+ // the packages are missing, with no run live, starts it again: the same run, which only installs and prepares.
+ const liveNow=useRef(live);liveNow.current=live;
+ const [notInstalled,setNotInstalled]=useState(false),[runFailed,setRunFailed]=useState(false),[againTries,setAgainTries]=useState(0);
+ useEffect(()=>{setNotInstalled(false);setRunFailed(false);setAgainTries(0);},[key]);
+ // A run that starts or ends makes what was known before it old.
+ useEffect(()=>{setNotInstalled(false);if(live.running)setRunFailed(false);},[live.running]);
+ useEffect(()=>{if(live.runError&&autoRunFor.current===key)setRunFailed(true);},[live.runError,key]);
+ useEffect(()=>{if(currentId)setAgainTries(0);},[currentId]);
  // One button for both signatures: the limits (step 1) were just signed from "Approve with your wallet", so once the setup
  // is prepared the wallet is asked for step 2 without another click. A reload starts at step 2 by itself (limits active).
  const stepKey=scope?`${scope.safe}:${scope.chainId}:${scope.address}`:context.chain;
@@ -252,6 +265,7 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
     if(!valid())return;
     try{const saved=await transport.recoverBatch(context);if(saved&&valid()){const checked=validateSetupArtifact(saved,scope);rememberArtifact(checked);setArtifact(checked);onIdentity(checked.identity);setInstallWait(0);return;}}catch{/* asked again shortly */}
     if(autoRunFor.current!==key&&live.runAuto&&!live.running){autoRunFor.current=key;void live.runAuto();}
+    else setNotInstalled(refusalData(error)?.code==='packages_not_installed');
     setInstallWait(n=>n+1);return;
    }
    // Preparation may have saved the original after our first recovery read.
@@ -275,7 +289,7 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
   if(!installWait||currentId||artifact)return;
   // The run already said the download didn't work: nothing is installing, so nothing is waited for.
   if(downloadFailed){setInstallWait(0);return;}
-  if(installWait>INSTALL_TRIES){setInstallWait(0);setError('Your packages are still being installed. Check again in a moment.');return;}
+  if(installWait>INSTALL_TRIES){setInstallWait(0);if(notInstalled&&!live.running)return;setError('Your packages are still being installed. Check again in a moment.');return;}
   const t=setTimeout(()=>void prepare(),INSTALL_RETRY_MS);return()=>clearTimeout(t);
  },[installWait,currentId,artifact,downloadFailed]); // eslint-disable-line react-hooks/exhaustive-deps
  const currentArtifact=async(valid:()=>boolean)=>{
@@ -355,8 +369,22 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  // (so nothing would be running), keeps the usual controls.
  const installing=!askWait&&!currentId&&!live.readiness?.can_generate&&!live.preparationCause&&live.readiness?.owner_batch_ready!==true;
  useEffect(()=>{if(installing&&live.canRun&&!live.running&&!live.awaitingConfirmation&&!live.runError&&!live.registrationUnknown&&!live.preparationError&&autoRunFor.current!==key){autoRunFor.current=key;void (live.runAuto??live.run)();}},[installing,live.canRun,live.running,live.awaitingConfirmation,live.runError,live.registrationUnknown,live.preparationError,key]); // eslint-disable-line react-hooks/exhaustive-deps
+ // The packages are missing and nothing installs them: every other wait, stop or question on this page goes first.
+ const installMissing=(notInstalled||(runFailed&&live.readiness?.packages_ready===false&&live.readiness?.owner_batch_ready!==true))&&!live.running&&!currentId&&!artifact&&!askWait&&!limitsFirst&&!error&&!paidRefused&&!unchecked&&!keptWords
+  &&!live.stopped&&!live.awaitingConfirmation&&!live.registrationUnknown&&!live.preparationRetry&&!live.preparationError&&!live.preparationCause&&!live.paidAccessWait&&!live.readiness?.execution_confirmed;
+ const installGaveUp=installMissing&&againTries>=INSTALL_AGAIN_MS.length;
+ useEffect(()=>{
+  if(!installMissing||againTries>=INSTALL_AGAIN_MS.length)return;
+  const t=setTimeout(()=>{
+   if(liveNow.current.running)return;
+   setNotInstalled(false);setRunFailed(false);setAgainTries(n=>n+1);setInstallWait(n=>n||live.readiness?.can_generate?1:0);void (liveNow.current.runAuto??liveNow.current.run)();
+  },INSTALL_AGAIN_MS[againTries]);
+  return()=>clearTimeout(t);
+ },[installMissing,againTries]); // eslint-disable-line react-hooks/exhaustive-deps
+ /** The owner's press: at once, and with a fresh set of tries after it. */
+ const installNow=()=>{if(liveNow.current.running)return;setNotInstalled(false);setRunFailed(false);setAgainTries(0);setInstallWait(n=>n||live.readiness?.can_generate?1:0);void live.run();};
  // Never once the setup has run: an executed setup that is still loading its saved transaction is not being prepared.
- const quietPrepare=!live.stopped&&!prepGaveUp&&!limitsFirst&&!error&&!paidRefused&&!unchecked&&!keptWords&&!askWait&&!currentId&&!live.readiness?.execution_confirmed&&(installWait>0||(installing&&(live.canRun||live.running)&&!live.runError&&!live.registrationUnknown&&!live.preparationError&&!live.awaitingConfirmation)||(!!live.readiness?.can_generate));
+ const quietPrepare=!live.stopped&&!prepGaveUp&&!limitsFirst&&!error&&!paidRefused&&!unchecked&&!keptWords&&!askWait&&!currentId&&!live.readiness?.execution_confirmed&&(installWait>0||installMissing||(installing&&(live.canRun||live.running)&&!live.runError&&!live.registrationUnknown&&!live.preparationError&&!live.awaitingConfirmation)||(!!live.readiness?.can_generate));
  useEffect(()=>{if(!live.stopped&&!askWait&&!currentId&&!pending&&!busy&&!error&&recoveryReady&&attemptReady&&!!transport&&!!scope&&live.readiness?.can_generate&&autoPrepared.current!==key){autoPrepared.current=key;void prepare();}},[currentId,pending,busy,error,recoveryReady,attemptReady,transport,scope?.address,live.readiness?.can_generate,key,askWait,live.stopped]); // eslint-disable-line react-hooks/exhaustive-deps
  useEffect(()=>{if(!currentId||executed||dead||!scope)return;const timer=setInterval(()=>{if(!busy)void check();},SETUP_REVIEW_RECHECK_MS);return()=>clearInterval(timer);},[currentId?.safe_tx_hash,executed,dead,busy,scope?.address]); // eslint-disable-line react-hooks/exhaustive-deps
  useEffect(()=>{if(performed&&status&&!status.local_root_active&&artifact?.body.nothing_to_root!==true&&artifact?.body.installs_root!==false&&transport&&!busy&&!error&&currentId&&autoFinalized.current!==currentId.safe_tx_hash){autoFinalized.current=currentId.safe_tx_hash;void finalize();}},[performed,status?.local_root_active,artifact?.body.nothing_to_root,artifact?.body.installs_root,transport,busy,error,currentId?.safe_tx_hash]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -471,10 +499,15 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
   <h2 className="wz-h">Your setup couldn’t be prepared.</h2>
   <Trouble sentence={PREPARATION_COPY.download} primary={{label:'Try again',onClick:()=>{setError(null);setInstallWait(0);autoRunFor.current=key;void live.run();}}}/>
  </section>;
+ if(installGaveUp)return <section className="wz-stop" data-stop="setup-review" data-install-failed="">
+  <h2 className="wz-h">Your setup couldn’t be prepared.</h2>
+  <Trouble sentence={PREPARATION_COPY.packages} primary={{label:'Try again',onClick:installNow}}/>
+ </section>;
  if(quietPrepare)return <section className="wz-stop wz-working" data-stop="setup-review" data-preparing="">
   <h2 className="wz-h">Preparing your setup.</h2>
   {secondStep&&<p className="wz-small" role="status" data-step="2">{STEP_TWO_PREPARING}</p>}
-  <LateLine normal={RUNNING_LEDE} onCheck={()=>live.recheck()}/>
+  {installMissing?<p className="wz-lede" role="status" data-install-again="">{INSTALL_AGAIN} <button type="button" className="wz-text-link" onClick={installNow}>Try again now</button></p>
+   :<LateLine normal={RUNNING_LEDE} onCheck={()=>live.recheck()}/>}
   <PreparationProgress stage={installing?PREP_INSTALL(true):PREP_APPROVAL(true)} stages={[PREP_INSTALL(installing,!installing),PREP_APPROVAL(!installing,false)]}/>
  </section>;
  // Only the draft that carries the signed limits over is called "the same"; other limits show as they are.
@@ -495,7 +528,7 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
   {!dead&&live.readiness?.proposal_transport==='owner_export'&&proposerStage?.kind==='skipped'&&<p className="wz-small" role="status">{proposerStage.reason}</p>}
   {error&&<Trouble sentence="That step did not complete. Nothing was sent twice."/>}
   {/* Said once: while the setup page shows the run's own stop card, this one stays away. */}
-  {unchecked&&!currentId&&!live.stopped&&<Trouble sentence="Orbit couldn’t check your setup safely just now, so nothing was prepared and nothing was sent." note={unchecked.retry?'Try again in a moment.':UNCHECKED_LATER} primary={unchecked.retry?{label:'Try again',onClick:()=>{setUnchecked(null);void prepare();},disabled:busy}:{label:'Check again',onClick:()=>{setUnchecked(null);live.recheck();void prepare();},disabled:busy}}/>}
+  {unchecked&&!currentId&&!live.stopped&&<Trouble sentence="Orbit couldn’t check your setup safely just now, so nothing was prepared and nothing was sent." note={unchecked.retry?'Try again in a moment.':UNCHECKED_LATER} primary={unchecked.retry?{label:'Try again',onClick:()=>{setUnchecked(null);void prepare();},disabled:busy}:{label:'Check again',onClick:()=>{setUnchecked(null);setAgainTries(0);live.recheck();void prepare();},disabled:busy}}/>}
   {secondStep&&!currentId&&!error&&<p className="wz-small" role="status" data-step="2">{STEP_TWO_PREPARING}</p>}
   {keptWords&&!currentId&&<p className="wz-small" role="status" data-kept-update="">{keptWords}</p>}
   {keptWords&&!currentId&&transport?.discardBatch&&<div className="wz-actions"><button className="wz-primary" disabled={busy} onClick={()=>void prepareAgain()}>Prepare again</button></div>}
