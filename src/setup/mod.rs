@@ -344,7 +344,7 @@ pub fn unrooted_setup_under_way_report(
 
 pub const SETUP_APPROVAL_PREPARED: &str = "A setup approval is already prepared for this Safe. Do not prepare another. Read get_reviewed_batch_status: if it ran, failed or was rejected, follow its next. If the owner hasn't approved it, follow get_onboarding_status.next: it says whether to send it or wait.";
 /// The module isn't there yet because the owner's setup approval creates it.
-pub const MODULE_CREATED_BY_APPROVAL: &str = "The owner's setup approval creates this Safe's module. Nothing is missing, and there is nothing to ask Makina. Follow get_onboarding_status.next: it says whether to send the approval or wait for it.";
+pub const MODULE_CREATED_BY_APPROVAL: &str = "The owner's setup approval creates this Safe's module, so it isn't there yet. That is expected, and there is nothing to ask Makina. Setup isn't finished: follow get_onboarding_status.next.";
 pub const SETUP_NOT_FINISHED: &str = "Setup isn't finished. Follow get_onboarding_status.next.";
 
 /// While the owner's setup approval still has to create the module, that approval is the one next
