@@ -59,6 +59,7 @@ export function protectionReady(scope:SafeScope,status:OnboardingStatus|null,rea
 /** Finished is about the setup, not about the money: a balance Orbit couldn't read this time doesn't hold it back, as long as
  *  Orbit answered for exactly this wallet and says which ones are missing. */
 export function setupReady(scope:SafeScope,status:OnboardingStatus|null,identity:ReviewedBatchIdentity,review:ReviewedBatchStatus|null,funding:SafeFundingRead|null,protection:ProtectionRead|null):boolean {
+ if(status?.ownership_not_confirmed===true)return false;
  const p=status?.batch_prerequisites;
  const configOnlyDone=!!status&&p?.configuration_only===true&&p.execution_confirmed===true&&statusMatchesScope(status,scope);
  const rootedDone=exactExecution(review,identity,scope)&&review?.local_root_active===true&&p?.local_root_active===true;

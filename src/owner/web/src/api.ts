@@ -400,6 +400,8 @@ export interface AccessCodeAnswer { state: AccessCodeState; message: string; lin
 /** A 401/403/400 from the route (or its browser guard) has no `state`; `message` is the plain sentence ("Refresh this page, then try again." for a token or origin problem). */
 export interface AccessCodeRefusal { error: string; message: string }
 export interface OnboardingStatus {
+  /** Orbit can't confirm this wallet is the user's: nothing is finished or asked for on it. */
+  ownership_not_confirmed?: boolean;
   /** The owner's RPC usage setting; `checks_every_s` is how often Orbit checks the accounts in the background. */
   rpc_usage?: {mode?: string; checks_every_s?: number} | null;
   /** Always present; while `needed`, the first stage is `access_code` and setup steps refuse with `access_code_needed`. */

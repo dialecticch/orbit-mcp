@@ -78,6 +78,7 @@ describe('observed funding and protection',()=>{
   for(const age of [0,1,90]){vi.mocked(consoleCall).mockResolvedValue(answer({data_age_seconds:age}));expect((await readSafeFunding(scope)).available).toBe(true);}
   for(const age of [91,-1,undefined,null,'5x']){vi.mocked(consoleCall).mockResolvedValue(answer({data_age_seconds:age}));await expect(readSafeFunding(scope)).rejects.toThrow('could not be read');}
  });
+ it('a wallet that is not confirmed as the user’s is never finished',()=>{expect(setupReady(scope,{...status(),ownership_not_confirmed:true},identity,review(),funding,protection())).toBe(false);expect(setupReady(scope,{...status(),ownership_not_confirmed:false},identity,review(),funding,protection())).toBe(true);});
  it('permits known zero assets but never unknown funding, missing backup or partial protection',()=>{expect(setupReady(scope,status(),identity,review(),funding,protection())).toBe(true);expect(setupReady(scope,status(),identity,review(),{...funding,available:false},protection())).toBe(false);expect(setupReady(scope,status(),identity,review(),null,protection())).toBe(false);expect(setupReady(scope,{...status(),recovery_backup:{required:true,saved_by_user:false}},identity,review(),funding,protection())).toBe(false);expect(setupReady(scope,status(),identity,review(),funding,null)).toBe(false);});
  /**
   * The completion card waits on the outcome, not on the guardian funding operation record (which stays "pending" when nothing
