@@ -4357,15 +4357,10 @@ impl Service {
             let update_pending = false;
             // It ran only once the permissions it brings are the live ones. A confirmed setup alone doesn't
             // say so: it can be the setup before the update, or what a withdrawn update left in force.
-            let ran = execution_confirmed
-                && live_root.is_some()
-                && live_root
-                    == crate::onboard::zero_root_update::waiting_update_root(
-                        &settings.state_dir(),
-                        machine,
-                        cfg.safe,
-                        cfg.module,
-                    );
+            #[cfg(feature = "write")]
+            let ran = execution_confirmed && self.bound_update_is_live(machine, cfg, live_root);
+            #[cfg(not(feature = "write"))]
+            let ran = false;
             let update = match (update_pending, ran) {
                 (false, _) => crate::onboard::root_update::RootUpdate::None,
                 (true, false) => crate::onboard::root_update::RootUpdate::Waiting,

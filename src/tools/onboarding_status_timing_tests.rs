@@ -874,6 +874,35 @@ async fn a_first_update_waits_until_its_permissions_are_live() {
     }
 }
 
+/// An update that ran and was finalized never reads as waiting again, also when its permissions file
+/// isn't the loaded one any more: the owner is not handed the same batch twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finalized_update_whose_file_is_not_loaded_is_an_executed_one() {
+    for first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, counts, server, next, knobs) = if first {
+            with_a_first_update(dir.path(), true).await
+        } else {
+            let knobs = Arc::new(Knobs::default());
+            let (svc, counts, server, _, next) =
+                with_a_prepared_update(dir.path(), knobs.clone()).await;
+            (svc, counts, server, next, knobs)
+        };
+        let path = crate::onboard::zero_root_update::binding_path(dir.path(), "demo");
+        let mut bound: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        bound["finalized"] = true.into();
+        std::fs::write(&path, bound.to_string()).unwrap();
+        *knobs.live_root.lock().unwrap() = Some(next);
+        assert!(svc.root_update_pending("demo"), "its file is not loaded");
+        let (body, _, _) = measure(&svc, &counts).await;
+        let p = &body["batch_prerequisites"];
+        assert_eq!(p["root_update"]["state"], "executed", "{first}: {p}");
+        assert_eq!(body["current"], "finalize_root_update", "{first}: {body}");
+        server.abort();
+    }
+}
+
 /// Withdrawing it leaves the wallet as it was: set up, without permissions, its protection read and
 /// shown, and nothing asked of the owner.
 #[tokio::test(flavor = "multi_thread")]
