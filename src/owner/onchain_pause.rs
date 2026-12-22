@@ -376,65 +376,109 @@ async fn prepare_owner(
     .map_err(|_| "the change couldn't be saved".to_string())
 }
 
+/// What one network needs after its first step.
+enum Step {
+    Done(OnchainState),
+    /// The owner's own change (`pause` or `unpause`) has to be prepared.
+    Prepare(&'static str),
+}
+
+/// Read one network and, for a pause, send it if the guardian can. Prepares nothing.
+async fn first_step(
+    ctx: &PipelineCtx,
+    name: &str,
+    cfg: &crate::settings::MachineConfig,
+    action: Action,
+) -> Step {
+    let state = ctx.settings.state_dir();
+    let now_paused = paused(ctx, cfg).await;
+    if let Some(p) = now_paused {
+        let _ = settle(&state, name, p);
+    }
+    match action {
+        Action::Read => {
+            let waiting_here = waiting(&state).iter().any(|w| w.safe == name);
+            Step::Done(match now_paused {
+                _ if waiting_here => OnchainState::WaitingForYou,
+                Some(true) => OnchainState::Paused,
+                Some(false) => OnchainState::Running,
+                None => OnchainState::Unknown,
+            })
+        }
+        Action::Pause => match choose(now_paused, false) {
+            Route::Already => Step::Done(OnchainState::Paused),
+            Route::Unknown => Step::Done(OnchainState::Unknown),
+            _ => match guardian_ready(ctx, cfg).await {
+                Some((wallet, from, price)) => {
+                    match guardian_pause(ctx, name, cfg, wallet, from, price).await {
+                        Ok(()) => Step::Done(OnchainState::Sent),
+                        Err(e) => {
+                            tracing::warn!(safe = %name, error = %e, "guardian pause not sent");
+                            Step::Done(OnchainState::Unknown)
+                        }
+                    }
+                }
+                None => Step::Prepare("pause"),
+            },
+        },
+        Action::Resume => match now_paused {
+            Some(false) => Step::Done(OnchainState::Running),
+            None => Step::Done(OnchainState::Unknown),
+            Some(true) => Step::Prepare("unpause"),
+        },
+    }
+}
+
 /// Read, pause or prepare a resume on every network.
+///
+/// The networks' first steps run side by side, and every pause the guardian can send goes out
+/// before any owner change is prepared: preparing one simulates it, which can take minutes, and no
+/// network may hold up the pause of another. There is no limit of its own here: every request has
+/// one, and a network whose first connection is silent may still be paused through the next.
+/// Modules on the same network take turns, because they can share one guardian key and its nonce.
 pub async fn run(
     ctx: &PipelineCtx,
     service: Option<&crate::tools::Service>,
     action: Action,
 ) -> Vec<NetworkLine> {
-    let state = ctx.settings.state_dir();
+    let targets = targets(ctx);
+    let mut by_network = std::collections::BTreeMap::<String, Vec<usize>>::new();
+    for (i, (_, cfg)) in targets.iter().enumerate() {
+        let network = crate::kit_chain::canonicalize(&cfg.chain);
+        by_network.entry(network).or_default().push(i);
+    }
+    let targets = &targets;
+    let mut steps: Vec<(usize, Step)> =
+        futures::future::join_all(by_network.into_values().map(|members| async move {
+            let mut done = Vec::new();
+            for i in members {
+                let (name, cfg) = &targets[i];
+                done.push((i, first_step(ctx, name, cfg, action).await));
+            }
+            done
+        }))
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+    steps.sort_by_key(|(i, _)| *i);
     let mut out = Vec::new();
-    for (name, cfg) in targets(ctx) {
+    for (i, step) in steps {
+        let (name, cfg) = &targets[i];
         let network = network_name(&cfg.chain);
-        let now_paused = paused(ctx, &cfg).await;
-        if let Some(p) = now_paused {
-            let _ = settle(&state, &name, p);
-        }
-        let waiting_here = waiting(&state).iter().any(|w| w.safe == name);
-        let result = match action {
-            Action::Read => match now_paused {
-                _ if waiting_here => OnchainState::WaitingForYou,
-                Some(true) => OnchainState::Paused,
-                Some(false) => OnchainState::Running,
-                None => OnchainState::Unknown,
-            },
-            Action::Pause => match choose(now_paused, false) {
-                Route::Already => OnchainState::Paused,
-                Route::Unknown => OnchainState::Unknown,
-                _ => match guardian_ready(ctx, &cfg).await {
-                    Some((wallet, from, price)) => {
-                        match guardian_pause(ctx, &name, &cfg, wallet, from, price).await {
-                            Ok(()) => OnchainState::Sent,
-                            Err(e) => {
-                                tracing::warn!(safe = %name, error = %e, "guardian pause not sent");
-                                OnchainState::Unknown
-                            }
-                        }
-                    }
-                    None => match service {
-                        Some(s) => match prepare_owner(ctx, s, &name, &cfg, "pause").await {
-                            Ok(()) => OnchainState::WaitingForYou,
-                            Err(_) => OnchainState::Unknown,
-                        },
-                        None => OnchainState::Unknown,
-                    },
-                },
-            },
-            Action::Resume => match now_paused {
-                Some(false) => OnchainState::Running,
-                None => OnchainState::Unknown,
-                Some(true) => match service {
-                    Some(s) => match prepare_owner(ctx, s, &name, &cfg, "unpause").await {
-                        Ok(()) => OnchainState::WaitingForYou,
-                        Err(_) => OnchainState::Unknown,
-                    },
-                    None => OnchainState::Unknown,
-                },
-            },
+        let result = match (step, service) {
+            (Step::Done(state), _) => state,
+            (Step::Prepare(function), Some(s)) => {
+                match prepare_owner(ctx, s, name, cfg, function).await {
+                    Ok(()) => OnchainState::WaitingForYou,
+                    Err(_) => OnchainState::Unknown,
+                }
+            }
+            (Step::Prepare(_), None) => OnchainState::Unknown,
         };
         out.push(NetworkLine {
             sentence: sentence(&network, result, action),
-            safe: name,
+            safe: name.clone(),
             network: crate::kit_chain::canonicalize(&cfg.chain),
             state: result,
         });
