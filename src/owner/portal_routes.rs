@@ -686,12 +686,21 @@ pub(super) async fn wallet_reads(service: &crate::tools::Service) -> WalletReads
 
 /// The uncached read behind `wallet_reads`. A status that couldn't be read gives protection
 /// `unknown` and readiness `ready: null`, each with its last good answer when there is one.
-async fn read_wallets(service: &crate::tools::Service) -> WalletReads {
+pub(super) async fn read_wallets(service: &crate::tools::Service) -> WalletReads {
     let settings = service.settings();
     let state_dir = settings.state_dir();
     let restart_pending = crate::watchdog_restart::pending_restart(&state_dir).is_some();
     let saved = protection_status::load_saved(&state_dir);
     let saved_readiness = readiness::load_saved(&state_dir);
+    // A connected Safe that was never set up has no protection and no setup to finish.
+    let never_set_up: std::collections::BTreeSet<_> = settings
+        .machines
+        .iter()
+        .filter(|(_, c)| {
+            !c.safe.is_zero() && !crate::onboard::setup_scope::counts_as_set_up(&settings, c)
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
     let reads = settings.machines.iter().map(|(machine, cfg)| {
         let svc = service.clone();
         let machine = machine.clone();
@@ -732,7 +741,8 @@ async fn read_wallets(service: &crate::tools::Service) -> WalletReads {
     let mut wallets = Vec::new();
     for (machine, chain, address, verdict, ready, status) in futures::future::join_all(reads).await
     {
-        if !address.is_zero() {
+        let unused = never_set_up.contains(&machine);
+        if !address.is_zero() && !unused {
             wallets.push(WalletRead {
                 safe: machine.clone(),
                 address: address.to_checksum(None),
@@ -749,8 +759,9 @@ async fn read_wallets(service: &crate::tools::Service) -> WalletReads {
         };
         ready_out.push(json!({
             "safe": machine, "address": address, "chain": chain, "readiness": ready,
+            "never_set_up": unused,
         }));
-        if verdict.is_null() {
+        if verdict.is_null() || unused {
             continue;
         }
         let fresh = protection_status::entry(&machine, &verdict, restart_pending, now);

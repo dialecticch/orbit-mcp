@@ -172,6 +172,22 @@ pub fn configured_elsewhere(
         .collect()
 }
 
+/// [`configured_elsewhere`], without a connected Safe that was never set up: it makes no network an
+/// added one.
+pub fn set_up_elsewhere(
+    settings: &crate::settings::Settings,
+    target_chain: &str,
+) -> Vec<(String, String, String)> {
+    let mut listed = configured_elsewhere(&settings.machines, target_chain);
+    listed.retain(|(name, _, _)| {
+        settings
+            .machines
+            .get(name)
+            .is_some_and(|c| super::setup_scope::counts_as_set_up(settings, c))
+    });
+    listed
+}
+
 /// The configured `(name, checksummed safe)` pairs on a chain, placeholders
 /// excluded — a zero-address block is not a Safe that exists.
 pub fn configured_on_chain(

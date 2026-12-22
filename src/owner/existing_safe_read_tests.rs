@@ -250,3 +250,57 @@ async fn a_wallet_never_set_up_does_not_block_a_new_setup() {
     std::fs::write(records.join("safe_deployed.json"), "{").unwrap();
     assert!(!starts(&svc.settings(), "base"));
 }
+
+/// A first setup in chat waits for the owner's start, also beside a connected Safe that was never
+/// set up, on this network or another. Adding a network to a finished Safe doesn't wait, and neither
+/// does a setup whose Safe exists.
+#[cfg(feature = "write")]
+#[tokio::test]
+async fn a_safe_never_set_up_does_not_stand_for_the_owners_start() {
+    use crate::onboard::{context, quick_setup};
+    let zero = format!("0x{}", "0".repeat(40));
+    let waits = |settings: &crate::settings::Settings, chain: &str| {
+        let store = quick_setup::Store::new(settings.state_dir().join("quick-setup"));
+        crate::tools::write_tools::owner_start_needed_on_host(settings, &store, chain, false)
+    };
+    let source = crate::onboard::add_chain_context::source_name;
+    let dir = tempfile::tempdir().unwrap();
+    let svc = connected(dir.path(), &zero).await;
+    let s = svc.settings();
+    assert!(waits(&s, "mainnet"), "unused Safe on another network");
+    assert!(waits(&s, "base"), "unused Safe on the same network");
+    assert_eq!(source(&s, "mainnet", None), Ok(None));
+    assert!(context::set_up_elsewhere(&s, "mainnet").is_empty());
+    let mut funding = serde_json::json!({});
+    quick_setup::mark_added_network(&mut funding, &s, "mainnet");
+    assert!(funding["added_network"].is_null());
+
+    // Its Safe was created by the setup here: that setup goes on.
+    setup_made(dir.path(), SAFE.parse().unwrap());
+    assert!(!waits(&svc.settings(), "base"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let svc = connected(dir.path(), MODULE).await;
+    let s = svc.settings();
+    assert!(!waits(&s, "mainnet"), "adding a network");
+    assert!(source(&s, "mainnet", None).unwrap().is_some());
+    assert_eq!(context::set_up_elsewhere(&s, "mainnet").len(), 1);
+}
+
+/// It is not listed as a wallet whose protection or setup is open.
+#[tokio::test]
+async fn a_safe_never_set_up_leaves_the_protection_reading_alone() {
+    let zero = format!("0x{}", "0".repeat(40));
+    let dir = tempfile::tempdir().unwrap();
+    let svc = connected(dir.path(), &zero).await;
+    let reads = super::portal_routes::read_wallets(&svc).await;
+    assert!(reads.wallets.is_empty() && reads.protection.is_empty());
+    assert!(reads.none_set_up);
+    // The page still gets its readiness row, which asks for nothing.
+    assert_eq!(reads.readiness[0]["never_set_up"], true);
+    let mut row = reads.readiness[0].clone();
+    row["readiness"] = serde_json::json!({"ready": false, "items": [{"key": "k", "words": "w"}]});
+    assert!(super::needs_sources::readiness(&[row.clone()], 1).is_none());
+    row["never_set_up"] = false.into();
+    assert!(super::needs_sources::readiness(&[row], 1).is_some());
+}

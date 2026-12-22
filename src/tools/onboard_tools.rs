@@ -2199,7 +2199,8 @@ impl Service {
         let target = crate::kit_chain::canonicalize(chain);
         if crate::setup::cooldowns::chosen_seconds(&settings.state_dir(), chain).is_some()
             || settings.machines.values().any(|m| {
-                m.safe != Address::ZERO && crate::kit_chain::canonicalize(&m.chain) == target
+                crate::kit_chain::canonicalize(&m.chain) == target
+                    && crate::onboard::setup_scope::counts_as_set_up(settings, m)
             })
         {
             return None;
@@ -2252,11 +2253,10 @@ impl Service {
         String,
     )> {
         let target = crate::kit_chain::canonicalize(chain);
-        if settings
-            .machines
-            .values()
-            .any(|m| m.safe != Address::ZERO && crate::kit_chain::canonicalize(&m.chain) == target)
-        {
+        if settings.machines.values().any(|m| {
+            crate::kit_chain::canonicalize(&m.chain) == target
+                && crate::onboard::setup_scope::counts_as_set_up(settings, m)
+        }) {
             return None;
         }
         let name = crate::onboard::add_chain_context::source_name(
@@ -2309,7 +2309,10 @@ impl Service {
             .or_else(|| crate::onboard::surface::load_chain(&settings.state_dir()));
         let machine_chain =
             |m: &crate::settings::MachineConfig| crate::kit_chain::canonicalize(&m.chain);
-        let live = |m: &crate::settings::MachineConfig| m.safe != Address::ZERO;
+        // A connected Safe that doesn't count as set up is not what the next setup step is about.
+        let live = |m: &crate::settings::MachineConfig| {
+            crate::onboard::setup_scope::counts_as_set_up(settings, m)
+        };
         let has_focus_safe = focus_key.as_ref().is_some_and(|f| {
             settings
                 .machines
@@ -2371,14 +2374,14 @@ impl Service {
                 settings
                     .machines
                     .iter()
-                    .find(|(_, m)| machine_chain(m) == chain && m.safe != Address::ZERO)
+                    .find(|(_, m)| machine_chain(m) == chain && live(m))
                     .map(|(name, _)| name.clone())
             })
             .or_else(|| {
                 settings
                     .machines
                     .iter()
-                    .find(|(_, m)| machine_chain(m) == chain)
+                    .find(|(_, m)| machine_chain(m) == chain && m.safe.is_zero())
                     .map(|(name, _)| name.clone())
             })
             .unwrap_or_else(|| crate::onboard::corridor::machine_name(&chain));
@@ -4451,7 +4454,7 @@ impl Service {
             .await;
             crate::onboard::quick_setup::mark_added_network(
                 &mut body["operator_funding"],
-                &settings.machines,
+                &settings,
                 &chain,
             );
             // Before a Safe is configured on this network, its address is known (owned by the owner's wallets).
@@ -5717,7 +5720,8 @@ impl Service {
             )
         } else {
             let target_has_safe = settings.machines.values().any(|m| {
-                m.safe != Address::ZERO && crate::kit_chain::canonicalize(&m.chain) == chain
+                crate::kit_chain::canonicalize(&m.chain) == chain
+                    && crate::onboard::setup_scope::counts_as_set_up(&settings, m)
             });
             let source = if target_has_safe {
                 Ok(None)
@@ -6173,13 +6177,13 @@ impl Service {
             // one constant. `deploys_a_new_safe` keys on "this chain already has a Safe", so add-a-chain needs its own line.
             "adding_a_chain": crate::onboard::context::adding_a_chain_line(
                 &args.chain,
-                &crate::onboard::context::configured_elsewhere(&settings.machines, &args.chain),
+                &crate::onboard::context::set_up_elsewhere(&settings, &args.chain),
             ),
             "deploys_a_new_safe": crate::onboard::context::deploys_a_new_safe_line(
                 &args.chain,
                 &crate::onboard::context::configured_on_chain(&settings.machines, &args.chain),
             ),
-            "next": if crate::onboard::context::configured_elsewhere(&settings.machines, &args.chain)
+            "next": if crate::onboard::context::set_up_elsewhere(&settings, &args.chain)
                 .is_empty()
             {
                 crate::onboarding_quick_setup::inputs_recorded_next()

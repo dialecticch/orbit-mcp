@@ -503,7 +503,7 @@ fn readiness_open(action: Option<&str>) -> Option<&'static str> {
 pub fn readiness(wallets: &[serde_json::Value], now: i64) -> Option<NeedItem> {
     let mut best: Option<(&serde_json::Value, &serde_json::Value, &str)> = None;
     for w in wallets {
-        if w["readiness"]["ready"].as_bool() != Some(false) {
+        if w["readiness"]["ready"].as_bool() != Some(false) || w["never_set_up"] == true {
             continue;
         }
         let Some(list) = w["readiness"]["items"].as_array() else {

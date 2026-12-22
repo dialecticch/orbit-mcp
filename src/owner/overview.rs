@@ -24,7 +24,7 @@ pub(crate) struct WalletRead {
 pub(crate) struct WalletReads {
     /// `protection_status::entry` per wallet that has one.
     pub protection: Vec<Value>,
-    /// `{safe, address, chain, readiness}` per wallet.
+    /// `{safe, address, chain, readiness, never_set_up}` per wallet.
     pub readiness: Vec<Value>,
     pub wallets: Vec<WalletRead>,
     /// No wallet is set up on this installation at all.

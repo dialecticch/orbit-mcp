@@ -841,10 +841,10 @@ const AFTER_THE_GAS_ASK_ADDED: &str = "When the user says it is sent, read `get_
 /// Says in the funding block that this network is added to a running Orbit.
 pub fn mark_added_network(
     funding: &mut serde_json::Value,
-    machines: &std::collections::BTreeMap<String, crate::settings::MachineConfig>,
+    settings: &crate::settings::Settings,
     chain_name: &str,
 ) {
-    if !super::context::configured_elsewhere(machines, chain_name).is_empty() {
+    if !super::context::set_up_elsewhere(settings, chain_name).is_empty() {
         funding["added_network"] = serde_json::json!(true);
     }
 }

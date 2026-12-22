@@ -5386,9 +5386,6 @@ impl Service {
             &store,
             &args.chain,
             args.owner_started == Some(true),
-            args.setup_scope
-                .as_ref()
-                .is_some_and(|s| s.source_safe.is_some()),
         ) {
             let target = crate::kit_chain::canonicalize(&args.chain);
             let funding = self
@@ -5660,11 +5657,7 @@ impl Service {
             let mut block = self
                 .remaining_operator_funding(&target, operator, machine.as_deref())
                 .await;
-            crate::onboard::quick_setup::mark_added_network(
-                &mut block,
-                &self.settings().machines,
-                &target,
-            );
+            crate::onboard::quick_setup::mark_added_network(&mut block, &self.settings(), &target);
             Some(block)
         } else {
             None
@@ -8690,28 +8683,23 @@ pub(crate) fn needs_owner_start(
 
 /// [`needs_owner_start`] from this host's facts. One producer for the MCP and
 /// console run (`run_quick_setup`) and the shell (`orbit-mcp quick-setup`).
-/// `scoped_add_network`: the call named a source Safe.
+/// Only a Safe that counts as set up makes this an added network, or an existing Safe.
 pub(crate) fn owner_start_needed_on_host(
     settings: &crate::settings::Settings,
     store: &crate::onboard::quick_setup::Store,
     chain: &str,
     owner_started: bool,
-    scoped_add_network: bool,
 ) -> bool {
-    use alloy::primitives::Address;
+    use crate::onboard::setup_scope::counts_as_set_up;
     let target = crate::kit_chain::canonicalize(chain);
     let wizard = crate::onboard::surface::load(&settings.state_dir())
         == Some(crate::onboard::surface::Surface::Wizard);
-    let add_network = scoped_add_network
-        || settings
-            .machines
-            .values()
-            .any(|m| m.safe != Address::ZERO && crate::kit_chain::canonicalize(&m.chain) != target);
-    let safe_exists = if settings
-        .machines
-        .values()
-        .any(|m| m.safe != Address::ZERO && crate::kit_chain::canonicalize(&m.chain) == target)
-    {
+    let add_network = settings.machines.values().any(|m| {
+        crate::kit_chain::canonicalize(&m.chain) != target && counts_as_set_up(settings, m)
+    });
+    let safe_exists = if settings.machines.values().any(|m| {
+        crate::kit_chain::canonicalize(&m.chain) == target && counts_as_set_up(settings, m)
+    }) {
         Ok(true)
     } else {
         match store.get(
@@ -8809,7 +8797,10 @@ impl Service {
         let mut on_chain = settings
             .machines
             .iter()
-            .filter(|(_, c)| crate::kit_chain::canonicalize(&c.chain) == chain && !c.safe.is_zero())
+            .filter(|(_, c)| {
+                crate::kit_chain::canonicalize(&c.chain) == chain
+                    && crate::onboard::setup_scope::counts_as_set_up(&settings, c)
+            })
             .map(|(name, _)| name.clone());
         match (on_chain.next(), on_chain.next()) {
             (Some(name), None) => Some(name),
