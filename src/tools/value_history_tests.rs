@@ -40,6 +40,19 @@ fn core_for_matches_nearest_hour_and_last_of_day() {
     assert!(core_for(&pts, 86_400, 86_400).is_none());
 }
 
+/// A reading that got no value never hides one that did.
+#[test]
+fn core_for_prefers_a_reading_with_a_value() {
+    let pts = [
+        point(5_000, Some("1"), false),
+        point(7_000, None, true),
+        point(90_000, None, true),
+    ];
+    assert_eq!(core_for(&pts, 7_000, 3_600).unwrap().ts_unix, 5_000);
+    assert_eq!(core_for(&pts, 7_000, 86_400).unwrap().ts_unix, 5_000);
+    assert_eq!(core_for(&pts, 90_000, 86_400).unwrap().ts_unix, 90_000);
+}
+
 #[test]
 fn evm_only_wallet_is_complete_with_zero_core() {
     let p = value_parts(&row(100, "1234.567"), false, false, None);

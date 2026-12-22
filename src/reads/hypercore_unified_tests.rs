@@ -241,3 +241,68 @@ fn the_summary_says_where_a_unified_accounts_margin_is_counted() {
     let sleeves = crate::portfolio::sleeves::sleeves(&[], &separate, NOW);
     assert!(!crate::portfolio::sleeves::summary(&sleeves, &separate)[0].contains("unified"));
 }
+
+/// Money that could not be read gives a history point without a value, never a smaller one.
+#[test]
+fn an_unread_part_gives_no_history_value() {
+    let value = |scope: &ManagedCore| counted_core_usd(std::slice::from_ref(scope)).0;
+    let standard = json!("default");
+    let whole = || read(Some(&standard), &spot_usdc("100"), &flat("50"), "64");
+    assert_eq!(value(&whole()), Some(usd("150")));
+    assert_eq!(counted_core_usd(&[]).0, None);
+    assert_eq!(value(&timed_out("hyper", Address::repeat_byte(2))), None);
+
+    let mut spot = whole();
+    spot.accounts[0].spot.source = "unavailable";
+    spot.accounts[0].spot.rows.clear();
+    assert_eq!(value(&spot), None);
+
+    let mut perps = whole();
+    perps.accounts[0].native_perps.positions.source = "unavailable";
+    perps.accounts[0].native_perps.reported_equity_usd = None;
+    assert_eq!(value(&perps), None);
+    let sleeves = core_sleeves(std::slice::from_ref(&perps), NOW);
+    assert!(sleeves.left_out, "missing, not only estimated");
+
+    // Answers that arrive without the figures in them.
+    let no_equity = read(
+        Some(&standard),
+        &spot_usdc("100"),
+        &json!({"assetPositions":[]}),
+        "64",
+    );
+    let sleeves = core_sleeves(std::slice::from_ref(&no_equity), NOW);
+    assert!(sleeves.partial && sleeves.left_out, "{:?}", sleeves.notes);
+    assert_eq!(value(&no_equity), None);
+    let no_balances = read(Some(&standard), &json!({}), &flat("50"), "64");
+    assert_eq!(value(&no_balances), None);
+    let no_mode = read(None, &spot_usdc("100"), &flat("50"), "64");
+    assert_eq!(value(&no_mode), None);
+}
+
+/// In the unified modes spot holds the money, so unread perps leave nothing out.
+#[test]
+fn a_unified_account_keeps_its_value_when_only_perps_are_unread() {
+    let r = unified();
+    let mut scope = read(Some(&r["mode"]), &r["spot"], &r["perps"], "64");
+    let before = counted_core_usd(std::slice::from_ref(&scope)).0;
+    scope.accounts[0].native_perps.positions.source = "unavailable";
+    let (after, partial) = counted_core_usd(std::slice::from_ref(&scope));
+    assert!(before.is_some());
+    assert_eq!(after, before);
+    assert!(partial);
+}
+
+#[test]
+fn an_answer_without_a_position_list_is_not_no_open_positions() {
+    let standard = json!("default");
+    let listed = read(Some(&standard), &spot_usdc("1"), &flat("50"), "64");
+    assert!(positions_read(&listed.accounts[0].native_perps));
+    let missing = read(
+        Some(&standard),
+        &spot_usdc("1"),
+        &json!({"marginSummary":{"accountValue":"50"}}),
+        "64",
+    );
+    assert!(!positions_read(&missing.accounts[0].native_perps));
+}

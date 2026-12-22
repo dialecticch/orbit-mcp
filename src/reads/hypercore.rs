@@ -152,6 +152,10 @@ pub struct CoreSleeves {
     /// only estimated: the total's note then says something is missing.
     #[serde(skip)]
     pub left_out: bool,
+    /// True when Hyperliquid gave no answer (or an unreadable one) for money that counts,
+    /// and no earlier read stands in for it: spot and perps here are then not a total.
+    #[serde(skip)]
+    pub unread: bool,
     #[serde(skip)]
     pub spot: crate::portfolio::Signed,
     #[serde(skip)]
@@ -222,6 +226,7 @@ pub fn core_sleeves(scopes: &[ManagedCore], now_ms: u64) -> CoreSleeves {
     let mut partial = false;
     let mut cached = false;
     let mut left_out = false;
+    let mut unread = false;
     let mut unconfirmed_tokens: Vec<UnconfirmedToken> = vec![];
     let mut notes: Vec<String> = vec![];
     let mut note = |text: String| {
@@ -230,6 +235,8 @@ pub fn core_sleeves(scopes: &[ManagedCore], now_ms: u64) -> CoreSleeves {
         }
     };
     for scope in scopes {
+        // The read timed out or never started: nothing of this Safe is in the figures.
+        unread |= scope.accounts.is_empty();
         // A token's LINK or DECIMALS issue counts only when the Safe holds a balance of
         // that token anywhere: a spot row, or (for USDC, the margin token) perp margin.
         // An unreadable balance counts as held (fail closed). A USD quote issue is never
@@ -348,6 +355,7 @@ pub fn core_sleeves(scopes: &[ManagedCore], now_ms: u64) -> CoreSleeves {
                 _ => {
                     partial = true;
                     left_out = true;
+                    unread = true;
                     note("Hyperliquid is busy right now; spot balances are missing.".into());
                 }
             }
@@ -364,6 +372,7 @@ pub fn core_sleeves(scopes: &[ManagedCore], now_ms: u64) -> CoreSleeves {
             {
                 partial = true;
                 left_out = true;
+                unread = true;
                 note(
                     "Some Hyperliquid spot balances couldn't be read, so the total leaves them out."
                         .into(),
@@ -377,6 +386,8 @@ pub fn core_sleeves(scopes: &[ManagedCore], now_ms: u64) -> CoreSleeves {
             {
                 partial = true;
                 left_out = true;
+                // The mode call failed. A mode Orbit doesn't know was read, and stays partial.
+                unread |= account.mode_provenance.is_none();
                 note(
                     if account.mode == AccountMode::Unknown {
                         "Orbit couldn't read your Hyperliquid account mode, so the total leaves \
@@ -418,6 +429,11 @@ pub fn core_sleeves(scopes: &[ManagedCore], now_ms: u64) -> CoreSleeves {
                 "fresh" => {}
                 _ => {
                     partial = true;
+                    // In the unified modes the spot balance holds the money.
+                    if !spot_holds_everything(&account.mode) {
+                        left_out = true;
+                        unread = true;
+                    }
                     note("Hyperliquid is busy right now; perp positions are missing.".into());
                 }
             }
@@ -443,6 +459,16 @@ pub fn core_sleeves(scopes: &[ManagedCore], now_ms: u64) -> CoreSleeves {
                         partial = true;
                         note("Perp equity is unavailable while positions are open.".into());
                     }
+                    None if perp.positions.source == "fresh" => {
+                        partial = true;
+                        left_out = true;
+                        unread = true;
+                        note(
+                            "Hyperliquid's answer about your perp account couldn't be read, so \
+                             the total leaves it out."
+                                .into(),
+                        );
+                    }
                     None => {}
                 }
             }
@@ -466,6 +492,7 @@ pub fn core_sleeves(scopes: &[ManagedCore], now_ms: u64) -> CoreSleeves {
                     _ => {
                         partial = true;
                         left_out = true;
+                        unread |= !spot_holds_everything(&account.mode);
                         note(format!(
                             "Orbit couldn't read {label} on Hyperliquid just now, so the total \
                              leaves out its money and positions."
@@ -499,6 +526,15 @@ pub fn core_sleeves(scopes: &[ManagedCore], now_ms: u64) -> CoreSleeves {
                             "Money on {label} is unavailable while positions are open."
                         ));
                     }
+                    None if perp.positions.source == "fresh" => {
+                        partial = true;
+                        left_out = true;
+                        unread = true;
+                        note(format!(
+                            "Hyperliquid's answer about {label} couldn't be read, so the total \
+                             leaves it out."
+                        ));
+                    }
                     None => {}
                 }
             }
@@ -512,6 +548,7 @@ pub fn core_sleeves(scopes: &[ManagedCore], now_ms: u64) -> CoreSleeves {
         cached,
         unconfirmed_tokens,
         left_out,
+        unread,
         spot,
         perps,
     }
@@ -554,9 +591,13 @@ pub(crate) fn counted_usd(value: &str) -> Option<crate::portfolio::Signed> {
 
 /// What the page counts from these accounts, in USD at the global 18-decimal basis,
 /// and whether any counted input is missing or stale. The same flags the page
-/// reads; nothing is re-derived here.
+/// reads; nothing is re-derived here. No value when part of the money could not be read:
+/// a history point without it would draw a loss and a gain that never happened.
 pub fn counted_core_usd(scopes: &[ManagedCore]) -> (Option<crate::portfolio::Signed>, bool) {
     let sleeves = core_sleeves(scopes, now());
+    if scopes.is_empty() || sleeves.unread {
+        return (None, true);
+    }
     (
         Some(crate::portfolio::Signed::sum([sleeves.spot, sleeves.perps])),
         sleeves.partial,
@@ -918,6 +959,15 @@ pub async fn position_briefs(safe: Address) -> Result<(Vec<PositionBrief>, u64),
     position_briefs_in(safe, "").await
 }
 
+/// Whether the answer listed positions at all: one without the list is not "no open positions".
+fn positions_read(perps: &PerpAccount) -> bool {
+    perps.positions.provenance.is_some()
+        && !perps
+            .positions
+            .issues
+            .contains(&"perp_positions_unavailable")
+}
+
 /// [`position_briefs`] on one named perp dex (`""` is the default dex). A HIP-3 dex margins
 /// separately, so its positions are only in its own `clearinghouseState{dex}`.
 pub async fn position_briefs_in(
@@ -956,7 +1006,7 @@ pub async fn position_briefs_in(
         now(),
         60_000,
     );
-    if parsed.native_perps.positions.provenance.is_none() {
+    if !positions_read(&parsed.native_perps) {
         return Err("source_unavailable");
     }
     Ok((
