@@ -25,6 +25,7 @@ import { Held } from "./useHeld";
 import { walletCreated } from "./setupIntegration";
 import { connectionKept, ownerConnectionSaved } from "./productionSetupTransport";
 import { readSetupStatus, useSetupStatus } from "./useSetupStatus";
+import { stepsKey } from "./stepsKey";
 import { StatusSource } from "./statusSource";
 import { AccessCodeStep, countryRefusal } from "./AccessCodeGate";
 import type { NetworkCapability, BatchPrerequisites, ProtectionStatus } from "../api";
@@ -520,7 +521,9 @@ export function LiveWizard({
   // Status polling can replace the child that paused rail updates during
   // key creation. Recovery completion therefore releases the pause here.
   const recoveryCompleted = () => { setPaused(false); recheck(); };
-  const setupStatus = useSetupStatus(chain, token, !!rail, statusRevision, integration?.scope, integration?.sourceSafe);
+  const [running, setRunning] = useState(false);
+  const setupStatus = useSetupStatus(chain, token, !!rail, statusRevision, integration?.scope, integration?.sourceSafe,
+    { live: running, steps: stepsKey(rail) });
   useEffect(()=>integration?.onStatus?.(setupStatus.data),[setupStatus.data,integration?.onStatus]);
   const recovery = setupStatus.data?.recovery_backup ?? null;
   const protection = setupStatus.data?.protection;
@@ -553,7 +556,6 @@ export function LiveWizard({
         setTimeout(() => { carryOverAsked.current = null; setCarryOverTick(n => n + 1); }, 15_000);
       });
   }, [batchPrerequisites?.mandate?.uncovered, batchPrerequisites?.mandate?.pending_proposal, setupStatus.data?.add_chain?.mandate?.uncovered, carryOverKey, carryOverTick]);
-  const [running, setRunning] = useState(false);
   // The server's confirmation after old wallets were set aside, held
   // here so the next status read can't replace it before the owner reads it.
   const [setAsideNote, setSetAsideNote] = useState<string | null>(null);
