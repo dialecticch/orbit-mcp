@@ -5,6 +5,7 @@ import { eventually, isOwner, moduleEnabled, moduleOf, safeOf } from '../src/cha
 import { setupDoneByOrbit } from '../src/onboard.js';
 import type { RpcCall } from '../src/faults.js';
 import type { Owner } from '../src/owner.js';
+import { Finish, nothingSentTwice } from '../src/finish.js';
 
 test.use({ chains: ['base'] });
 
@@ -145,6 +146,9 @@ async function upToLimits(owner: Owner, world: World) {
  * page sends the same signature again; the wallet signs once), and composing
  * the setup loses its connection after the limits (the page prepares again;
  * nobody presses Prepare or the preparation's Try again).
+ *
+ * The page's own finish after the setup went through is refused once too: “Finish” is on screen, a person presses it, and
+ * setup then ends with protection on and nothing sent twice.
  */
 test('first setup completes through a rate-limited, flaky connection', async ({ owner, world, page }) => {
   test.setTimeout(45 * 60_000 + 2 * PATIENCE);
@@ -152,6 +156,9 @@ test('first setup completes through a rate-limited, flaky connection', async ({ 
   const steady = () => relay.set({ rate429: RATE_429, rateDrop: RATE_DROP, only: undefined, match: undefined });
   steady();
   const seen = listen(page);
+  const start = Number(BigInt(await world.rpc('base', 'eth_blockNumber')));
+  const finish = new Finish(page);
+  await finish.refuseFirst();
   // A person presses the page's own retry when it offers one; nothing else. A press on the preparation's own
   // Try again is counted: preparation must get past its connection fault by itself.
   const retry = page.getByRole('button', { name: RETRY });
@@ -184,8 +191,14 @@ test('first setup completes through a rate-limited, flaky connection', async ({ 
 
   await approveThroughFaults(owner, page);
   expect(limitSignatures(owner), 'the limits were never asked again').toBe(1);
-  await waitPressingRetries(page, 'Orbit to finish setup with protection on', async () => (await setupDoneByOrbit(world, 'base').catch(() => false)) || null, PATIENCE || 900_000);
+  await waitPressingRetries(page, 'Orbit to finish setup with protection on', async () => {
+    await finish.pressIfShown();
+    return (await setupDoneByOrbit(world, 'base').catch(() => false)) || null;
+  }, PATIENCE || 900_000).finally(() => { if (!finish.worked) note('finish', `pressed: ${finish.presses.join(' | ') || 'never'}`); });
+  finish.check();
+  note('finish', `${new Date().toISOString().slice(11, 19)} setup done with protection on`);
   expect(await moduleEnabled(world, 'base', safe)).toBe(true);
+  await nothingSentTwice(world, 'base', start);
 
   note('faults', `${relay.injected.length} of ${relay.methods.length} requests refused or dropped`);
   expect(relay.injected.length, 'the relay did inject faults').toBeGreaterThan(0);
