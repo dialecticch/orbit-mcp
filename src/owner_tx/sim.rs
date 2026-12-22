@@ -25,9 +25,23 @@ pub struct SafeForkSession(
     makinax::ext::SafeForkSession,
     crate::writes::fork::ForkTurn,
     std::time::Duration,
+    Address,
     /// The restore point: replaced when a run starts over ([`SafeForkSession::run`]).
-    std::sync::Mutex<String>,
+    std::sync::Mutex<RestorePoint>,
+    /// A second run was cut off or couldn't start: a call may still wait in the fork, so nobody else gets it.
+    std::sync::atomic::AtomicBool,
 );
+
+/// Where a run starts, and goes back to.
+#[derive(Clone)]
+struct RestorePoint {
+    id: String,
+    /// The fork's block number and the Safe's nonce at that moment; `None` when they couldn't be read.
+    state: Option<(u64, u64)>,
+}
+
+/// How long the fork is watched after going back, for a call that was still running in it.
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
 
 impl std::ops::Deref for SafeForkSession {
     type Target = makinax::ext::SafeForkSession;
@@ -126,7 +140,7 @@ impl SafeForkSession {
                 return Err(why);
             }
         };
-        Self::guarded(session, turn, deadline).await
+        Self::guarded(session, turn, deadline, safe).await
     }
 
     /// Take the session's own restore point; without one the session is
@@ -135,14 +149,24 @@ impl SafeForkSession {
         session: makinax::ext::SafeForkSession,
         mut turn: crate::writes::fork::ForkTurn,
         deadline: std::time::Duration,
+        safe: Address,
     ) -> Result<Self, String> {
         match tokio::time::timeout(deadline, session.checkpoint()).await {
-            Ok(Ok(checkpoint)) => Ok(Self(
-                session,
-                turn,
-                deadline,
-                std::sync::Mutex::new(checkpoint),
-            )),
+            Ok(Ok(id)) => {
+                // Without these values the session works as usual; only a second run isn't possible.
+                let state = tokio::time::timeout(deadline, block_and_nonce(session.url(), safe))
+                    .await
+                    .ok()
+                    .flatten();
+                Ok(Self(
+                    session,
+                    turn,
+                    deadline,
+                    safe,
+                    std::sync::Mutex::new(RestorePoint { id, state }),
+                    Default::default(),
+                ))
+            }
             _ => {
                 let _ = tokio::time::timeout(deadline, session.teardown()).await;
                 crate::writes::fork::mark_dirty(&mut turn);
@@ -195,41 +219,43 @@ impl SafeForkSession {
         };
         match tokio::time::timeout(self.2.saturating_sub(started.elapsed()), again).await {
             Ok(Some(second)) => second,
-            _ => first,
+            _ => {
+                self.5.store(true, std::sync::atomic::Ordering::SeqCst);
+                first
+            }
         }
     }
 
-    /// Back to the restore point, with a new one set. `false`: the fork couldn't be restored, and nothing may run on it
-    /// (teardown then finds its restore point gone and marks the turn dirty).
+    /// Back to the restore point, with a new one set. `false`: the fork isn't known to be exactly where the first run
+    /// started, and nothing may run on it.
+    ///
+    /// makinax stops waiting for a receipt after about five seconds, so a call of the first run can still be running here.
+    /// Waiting calls are removed before and after the revert, and the new restore point counts only when the block number and
+    /// the Safe's nonce are the first one's, also a moment later.
     async fn start_over(&self) -> bool {
-        use alloy::providers::{Provider, ProviderBuilder};
         let from = self.restore_point().clone();
-        let Ok(url) = self.0.url().parse() else {
+        let url = self.0.url();
+        if from.state.is_none() || !drop_waiting(url).await || !revert(url, &from.id).await {
+            return false;
+        }
+        if !drop_waiting(url).await {
+            return false;
+        }
+        let Ok(id) = self.0.checkpoint().await else {
             return false;
         };
-        if !revert(self.0.url(), &from).await {
-            return false;
-        }
-        // A call whose receipt never came may still wait in the fork's pool; it must not run next to the new one.
-        let emptied = ProviderBuilder::new()
-            .connect_client(crate::chain::pacing::client(url))
-            .raw_request::<_, serde_json::Value>("anvil_dropAllTransactions".into(), ())
-            .await
-            .is_ok();
-        if !emptied {
-            return false;
-        }
-        match self.0.checkpoint().await {
-            Ok(new) => {
-                *self.restore_point() = new;
-                true
+        for pause in [std::time::Duration::ZERO, SETTLE] {
+            tokio::time::sleep(pause).await;
+            if block_and_nonce(url, self.3).await != from.state {
+                return false;
             }
-            Err(_) => false,
         }
+        *self.restore_point() = RestorePoint { id, ..from };
+        true
     }
 
-    fn restore_point(&self) -> std::sync::MutexGuard<'_, String> {
-        self.3
+    fn restore_point(&self) -> std::sync::MutexGuard<'_, RestorePoint> {
+        self.4
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -239,10 +265,11 @@ impl SafeForkSession {
     /// Anything that fails or runs out of time marks the turn dirty, so the
     /// next user starts from a fresh fork. Then the turn is given back.
     pub async fn teardown(self) {
-        let Self(session, mut turn, deadline, checkpoint) = self;
+        let Self(session, mut turn, deadline, _, checkpoint, cut_off) = self;
         let checkpoint = checkpoint
             .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .id;
         let reverted = matches!(
             tokio::time::timeout(deadline, revert(session.url(), &checkpoint)).await,
             Ok(true)
@@ -250,7 +277,7 @@ impl SafeForkSession {
         let torn = tokio::time::timeout(deadline, session.teardown())
             .await
             .is_ok();
-        if !(reverted && torn) {
+        if !(reverted && torn) || cut_off.into_inner() {
             crate::writes::fork::mark_dirty(&mut turn);
         }
         drop(turn);
@@ -268,6 +295,27 @@ async fn revert(url: &str, checkpoint: &str) -> bool {
         .raw_request::<_, bool>("evm_revert".into(), (checkpoint.to_string(),))
         .await
         .unwrap_or(false)
+}
+
+/// Remove every call that waits in the fork's pool.
+async fn drop_waiting(url: &str) -> bool {
+    use alloy::providers::{Provider, ProviderBuilder};
+    let Ok(url) = url.parse() else {
+        return false;
+    };
+    ProviderBuilder::new()
+        .connect_client(crate::chain::pacing::client(url))
+        .raw_request::<_, serde_json::Value>("anvil_dropAllTransactions".into(), ())
+        .await
+        .is_ok()
+}
+
+/// The fork's block number and `safe`'s nonce on it.
+async fn block_and_nonce(url: &str, safe: Address) -> Option<(u64, u64)> {
+    use alloy::providers::{Provider, ProviderBuilder};
+    let p = ProviderBuilder::new().connect_client(crate::chain::pacing::client(url.parse().ok()?));
+    let block = p.get_block_number().await.ok()?;
+    Some((block, p.get_transaction_count(safe).await.ok()?))
 }
 
 /// Whether a run that couldn't finish ended for the network. A reason that names a revert is the batch's own.
@@ -348,11 +396,18 @@ mod tests {
     /// `evm_revert` answers `reverts` (`None`: never answers), anything else
     /// `true`.
     async fn fake_fork(reverts: Option<bool>) -> String {
+        fake_fork_at(reverts, false).await
+    }
+
+    /// [`fake_fork`] whose block number stays at 5, or `moves` on with every read.
+    async fn fake_fork_at(reverts: Option<bool>, moves: bool) -> String {
+        let block = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(5));
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             while let Ok((mut sock, _)) = listener.accept().await {
+                let block = block.clone();
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 4096];
@@ -383,6 +438,14 @@ mod tests {
                             serde_json::from_str(&body[..len]).unwrap_or_default();
                         let result = match (req["method"].as_str(), reverts) {
                             (Some("evm_snapshot"), _) => serde_json::json!("0x1"),
+                            (Some("eth_blockNumber"), _) => {
+                                let n = block.fetch_add(
+                                    u64::from(moves),
+                                    std::sync::atomic::Ordering::SeqCst,
+                                );
+                                serde_json::json!(format!("{n:#x}"))
+                            }
+                            (Some("eth_getTransactionCount"), _) => serde_json::json!("0x0"),
                             // Never answers: the caller's deadline decides.
                             (Some("evm_revert"), None) => {
                                 tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
@@ -419,7 +482,7 @@ mod tests {
             let session = makinax::ext::SafeForkSession::attach(url, Address::ZERO)
                 .await
                 .unwrap();
-            let session = SafeForkSession::guarded(session, turn, deadline)
+            let session = SafeForkSession::guarded(session, turn, deadline, Address::ZERO)
                 .await
                 .unwrap();
             session.teardown().await;
@@ -430,16 +493,20 @@ mod tests {
     }
 
     /// How many trials ran, and which result stood, when the trials answer `results` in turn.
-    async fn runs(reverts: bool, results: &[&'static str]) -> (usize, &'static str) {
+    async fn runs(fork: String, results: &[&'static str]) -> (usize, &'static str) {
         let forks = ForkManager::new();
         let turn = forks.exclusive("chain").await;
-        let session =
-            makinax::ext::SafeForkSession::attach(fake_fork(Some(reverts)).await, Address::ZERO)
-                .await
-                .unwrap();
-        let session = SafeForkSession::guarded(session, turn, std::time::Duration::from_secs(5))
+        let session = makinax::ext::SafeForkSession::attach(fork, Address::ZERO)
             .await
             .unwrap();
+        let session = SafeForkSession::guarded(
+            session,
+            turn,
+            std::time::Duration::from_secs(5),
+            Address::ZERO,
+        )
+        .await
+        .unwrap();
         let ran = std::sync::atomic::AtomicUsize::new(0);
         let stood = session
             .run(
@@ -453,13 +520,60 @@ mod tests {
 
     #[tokio::test]
     async fn a_trial_run_starts_over_once_and_only_for_the_network() {
-        assert_eq!(runs(true, &["network", "proven"]).await, (2, "proven"));
-        assert_eq!(runs(true, &["network", "refused"]).await, (2, "refused"));
-        assert_eq!(runs(true, &["network", "network"]).await, (2, "network"));
-        assert_eq!(runs(true, &["refused"]).await, (1, "refused"));
-        assert_eq!(runs(true, &["proven"]).await, (1, "proven"));
-        // Nothing runs on a fork that couldn't go back to its restore point.
-        assert_eq!(runs(false, &["network", "proven"]).await, (1, "network"));
+        for (results, expected) in [
+            (vec!["network", "proven"], (2, "proven")),
+            (vec!["network", "refused"], (2, "refused")),
+            (vec!["network", "network"], (2, "network")),
+            (vec!["refused"], (1, "refused")),
+            (vec!["proven"], (1, "proven")),
+        ] {
+            assert_eq!(runs(fake_fork(Some(true)).await, &results).await, expected);
+        }
+        // Nothing runs on a fork that couldn't go back, or that isn't where the first run started.
+        let results = ["network", "proven"];
+        assert_eq!(
+            runs(fake_fork(Some(false)).await, &results).await,
+            (1, "network")
+        );
+        assert_eq!(
+            runs(fake_fork_at(Some(true), true).await, &results).await,
+            (1, "network")
+        );
+    }
+
+    /// A second run cut off by the time budget: the first result stands, and the next user gets a fresh fork.
+    #[tokio::test]
+    async fn a_second_run_that_is_cut_off_leaves_a_fresh_fork_next() {
+        let forks = ForkManager::new();
+        let turn = forks.exclusive("chain").await;
+        let session =
+            makinax::ext::SafeForkSession::attach(fake_fork(Some(true)).await, Address::ZERO)
+                .await
+                .unwrap();
+        let session = SafeForkSession::guarded(
+            session,
+            turn,
+            std::time::Duration::from_secs(2),
+            Address::ZERO,
+        )
+        .await
+        .unwrap();
+        let ran = std::sync::atomic::AtomicUsize::new(0);
+        let stood = session
+            .run(
+                |r| *r == "network",
+                || async {
+                    if ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                        std::future::pending::<()>().await;
+                    }
+                    "network"
+                },
+            )
+            .await;
+        assert_eq!((ran.into_inner(), stood), (2, "network"));
+        session.teardown().await;
+        drop(forks.exclusive("chain").await);
+        assert_eq!(forks.dirty_resets(), 1);
     }
 
     #[test]
@@ -489,9 +603,10 @@ mod tests {
             .await
             .unwrap();
         let turn = forks.exclusive("chain").await;
-        let session = SafeForkSession::guarded(session, turn, std::time::Duration::from_secs(30))
-            .await
-            .unwrap();
+        let session =
+            SafeForkSession::guarded(session, turn, std::time::Duration::from_secs(30), safe)
+                .await
+                .unwrap();
         let network = |r: &Result<u64, ApplyFailure>| r.as_ref().is_err_and(is_network);
         let ran = std::sync::atomic::AtomicUsize::new(0);
         let count = || ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -528,6 +643,31 @@ mod tests {
         assert_eq!(started_at.len(), 2);
         assert_eq!(started_at[0], started_at[1], "the second run starts clean");
         assert_eq!(second.ok(), Some(started_at[0] + 1));
+
+        // The first run ends while its call still waits in the fork: the second run never meets it.
+        let automine =
+            |on: bool| p.raw_request::<_, serde_json::Value>("evm_setAutomine".into(), (on,));
+        automine(false).await.unwrap();
+        let nonces = std::sync::Mutex::new(Vec::new());
+        let after = session
+            .run(network, || async {
+                let nonce = p.get_transaction_count(safe).await.unwrap();
+                nonces.lock().unwrap().push(nonce);
+                if nonces.lock().unwrap().len() == 2 {
+                    automine(true).await.unwrap();
+                }
+                session.apply_single(&to, "0x").await?;
+                Ok(p.get_transaction_count(safe).await.unwrap())
+            })
+            .await;
+        let nonces = nonces.into_inner().unwrap();
+        assert_eq!(nonces.len(), 2);
+        assert_eq!(nonces[0], nonces[1]);
+        assert_eq!(
+            after.ok(),
+            Some(nonces[0] + 1),
+            "only the second run's call ran"
+        );
         session.teardown().await;
     }
 
@@ -540,10 +680,14 @@ mod tests {
         let session = makinax::ext::SafeForkSession::attach(url, Address::ZERO)
             .await
             .unwrap();
-        let session =
-            SafeForkSession::guarded(session, turn, std::time::Duration::from_millis(300))
-                .await
-                .unwrap();
+        let session = SafeForkSession::guarded(
+            session,
+            turn,
+            std::time::Duration::from_millis(300),
+            Address::ZERO,
+        )
+        .await
+        .unwrap();
         let started = std::time::Instant::now();
         session.teardown().await;
         assert!(
