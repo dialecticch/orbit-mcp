@@ -962,8 +962,7 @@ pub async fn position_briefs(safe: Address) -> Result<(Vec<PositionBrief>, u64),
 /// Whether Hyperliquid answered but the account's value in that answer couldn't be read. An
 /// account that simply has no perp value is not one of these.
 fn equity_unread(perps: &PerpAccount) -> bool {
-    perps.positions.source == "fresh"
-        && perps.positions.issues.contains(&"perp_equity_unavailable")
+    perps.positions.source == "fresh" && perps.positions.issues.contains(&"perp_equity_unavailable")
 }
 
 /// Whether the answer listed positions at all: one without the list is not "no open positions".
