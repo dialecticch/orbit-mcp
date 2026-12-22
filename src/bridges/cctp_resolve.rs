@@ -1119,6 +1119,18 @@ mod receipt_binding_tests {
         };
         assert_eq!(of(nonce, "90"), Some(U256::from(90)));
         assert_eq!(of(theirs, "50"), Some(U256::from(50)));
+        // Ours handled inside another message's delivery: the outer message has no mint of
+        // its own and doesn't get ours, even for the same amount.
+        let nested = vec![
+            mint(&d, safe, 50),
+            received(&d, nonce),
+            received(&d, theirs),
+        ];
+        let of = |nonce| {
+            decode_operation_mint(&nested, Some(safe), &d, nonce, "50").map(|(m, _)| m.amount)
+        };
+        assert_eq!(of(nonce), Some(U256::from(50)));
+        assert_eq!(of(theirs), None);
         assert!(decode_operation_mint(&logs, None, &d, nonce, "50").is_none());
     }
     #[test]
