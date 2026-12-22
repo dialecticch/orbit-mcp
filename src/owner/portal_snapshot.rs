@@ -5,10 +5,12 @@
 //! reads on chain, rules, on-chain pause, pending checkouts, the Hyperliquid
 //! account. Install-wide, as the owner page shows them: agent state and limits,
 //! Needs-you titles, Activity (last 7 days, at most 50 sent).
-//! `orbit_valued` stays empty in v1: the page drops it (§4.7, v1.1 reads it on chain).
+//! `holdings` is everything those Safes hold ([`super::portal_holdings`]). `orbit_valued` stays
+//! empty: an older page adds up whatever is in it and knows no loans.
 
 use serde_json::{Value, json};
 
+use super::overview::{PlanRead, WalletReads};
 use super::{agent_state, onchain_pause, pending_changes, portal_routes};
 use crate::portal::snapshot::{NeedLine, OnchainPause, Parts, PauseReceipt, Titled, Wallet};
 use crate::tools::Service;
@@ -87,6 +89,13 @@ impl Scope {
         let own = [n.open_safe.as_deref(), n.reset_safe.as_deref()];
         self.sees(&named_safes(&n.technical, &own), n.network.as_deref())
     }
+
+    /// An earlier address belongs to no wallet here, so its network decides, as for its item.
+    pub(crate) fn sees_unread(&self, u: &super::needs_sources::Unread) -> bool {
+        let own = [u.safe.as_str()];
+        let named = if u.safe.is_empty() { &[][..] } else { &own };
+        self.sees(named, Some(&u.chain))
+    }
 }
 
 /// The Safes a row names, by name or address.
@@ -106,6 +115,17 @@ pub(crate) async fn parts(
     owned: &[String],
     pause_receipts: Vec<PauseReceipt>,
 ) -> Parts {
+    let reads = portal_routes::overview_reads(service);
+    parts_from(service, owned, pause_receipts, reads).await
+}
+
+/// [`parts`], from these wallet and plan reads.
+pub(super) async fn parts_from(
+    service: &Service,
+    owned: &[String],
+    pause_receipts: Vec<PauseReceipt>,
+    reads: impl std::future::Future<Output = (WalletReads, Option<PlanRead>)>,
+) -> Parts {
     let ctx = service.pipeline();
     let settings = service.settings();
     let now = chrono::Utc::now().timestamp();
@@ -118,11 +138,21 @@ pub(crate) async fn parts(
         .map(|(n, c)| (n.clone(), c.safe.to_checksum(None), c.chain.clone()))
         .collect();
     let scope = Scope::new(&all_safes, owned);
-    let needs = portal_routes::needs(&ctx, now).await.unwrap_or_default();
+    let list = portal_routes::needs(&ctx, now).await.ok();
+    let reviews = list.as_ref().map_or(&[][..], |l| &l.items);
     let (mut activity, _) =
-        portal_routes::timeline(service, &needs, now - 7 * DAY, now, false).await;
+        portal_routes::timeline(service, reviews, now - 7 * DAY, now, false).await;
     activity.retain(|e| scope.sees_entry(e));
-    let needs: Vec<_> = needs.into_iter().filter(|n| scope.sees_need(n)).collect();
+    // The same overview Orbit's own page shows, for this owner's wallets.
+    let (reads, plan) = reads.await;
+    let reads = reads.only(ours);
+    let plan = plan.filter(|p| ours(&p.safe));
+    let list = list.map(|mut l| {
+        l.items.retain(|n| scope.sees_need(n));
+        l.unread.retain(|u| scope.sees_unread(u));
+        l
+    });
+    let shown = super::overview::overview(list, &reads, plan.as_ref(), now);
     let state = agent_state::read_state(&ctx.indexer, ctx.settings.mcp.execution_paused);
     let home = json!({
         "agent": {
@@ -175,14 +205,11 @@ pub(crate) async fn parts(
         );
     }
 
-    let (entries, _) = portal_routes::wallet_reads(service).await;
-    let protection = entries
+    let protection = reads
+        .protection
         .into_iter()
         .filter_map(|e| {
             let name = e["safe"].as_str()?.to_owned();
-            if !ours(&name) {
-                return None;
-            }
             let cfg = settings.machines.get(&name)?;
             Some(Wallet {
                 chain: crate::chain::chain_id_for(&cfg.chain)?,
@@ -201,17 +228,21 @@ pub(crate) async fn parts(
             .then(|| cfg.safe.to_checksum(None))
     });
 
+    let holdings = super::portal_holdings::gather(service, owned, now).await;
+
     Parts {
         orbit_version: env!("CARGO_PKG_VERSION").to_owned(),
         hyperliquid_account,
         home,
-        needs_you: need_lines(needs.iter().map(|i| i.title.as_str())),
+        needs_you: need_lines(shown.needs.iter().flatten().map(|i| i.title.as_str())),
+        overview: Some(shown.part(crate::terms::overview_state(&ctx.settings))),
         activity,
         rules,
         paused: state == agent_state::AgentState::Paused,
         onchain_pause,
         pending_changes: pending_titles,
         orbit_valued: Vec::<Value>::new(),
+        holdings: Some(holdings),
         protection,
         pause_receipts,
     }

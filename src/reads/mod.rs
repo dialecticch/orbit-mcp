@@ -3,6 +3,7 @@ pub mod funding_recommendation;
 pub mod hypercore;
 pub mod hypercore_account;
 pub mod hypercore_evm;
+pub mod hypercore_holdings;
 pub mod hypercore_margin;
 pub mod hypercore_prices;
 pub mod hypercore_transfers;

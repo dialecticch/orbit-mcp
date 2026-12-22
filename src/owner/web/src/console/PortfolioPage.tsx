@@ -11,7 +11,7 @@ import {money} from './portfolioModel';
 import type {SafeScope} from './ownerNavigation';
 import {chainName} from './ChainIcon';
 import {FullAddress,PageHead,Row} from './ui';
-import {missingSentence,portfolioSummary,scopeDoc,signedMoney,type PortfolioSummary,type SafeRow} from './overviewModel';
+import {missingSentence,unpricedSentences,portfolioSummary,scopeDoc,signedMoney,type PortfolioSummary,type SafeRow} from './overviewModel';
 import {holdingsView,lineTypes,networkChain} from './holdingsView';
 import {RANGES,useValueHistory,type RangeId,type ValuePoint} from './valueHistory';
 import {atText,readAt,staleWallets} from './readState';
@@ -46,6 +46,8 @@ export interface PortfolioViewProps {
  /** The chosen range's readings; null while reading. */
  points?:ValuePoint[]|null;
  since?:bigint|null;
+ /** Orbit's sentence when it leaves that change out. */
+ sinceNote?:string|null;
  /** Wallets to show when nothing is held yet. */
  wallets?:{scope:SafeScope;name:string}[];
 }
@@ -63,10 +65,10 @@ function Fees({doc}:{doc:GlobalPortfolioSnapshot}) {
  </section>;
 }
 
-export function PortfolioSummaryView({summary:s,sub,doc,asOf,old,stale=[],busy,onRefresh,range='week',onRange,points,since,wallets=[]}:PortfolioViewProps) {
+export function PortfolioSummaryView({summary:s,sub,doc,asOf,old,stale=[],busy,onRefresh,range='week',onRange,points,since,sinceNote,wallets=[]}:PortfolioViewProps) {
  const [who,setWho]=useState<string|null>(null);
  const head=<PageHead title="Portfolio" sub={sub}/>;
- const nothing=(s.total===null||s.total<=0n)&&!s.groups.length&&!s.unreadable&&!s.missing.length;
+ const nothing=(s.total===null||s.total<=0n)&&!s.groups.length&&!s.unreadable&&!s.missing.length&&!s.unpricedNames.length;
  if(nothing)return <div className="v-pf v-portfolio" data-page="portfolio">{head}<div className="v-pf-stack">
   <section className="v-card v-pf-worth"><h2 className="v-ov-label">Total value</h2><div className="v-ov-big" data-total>$0.00</div><p className="v-ov-since">Nothing here yet. When you add money to your wallet, it shows here.</p></section>
   {wallets.length>0&&<section className="v-card" aria-labelledby="v-eh"><div className="v-pf-empty-head"><h2 id="v-eh">Your wallets</h2></div><div className="v-ov-wallets">
@@ -74,16 +76,16 @@ export function PortfolioSummaryView({summary:s,sub,doc,asOf,old,stale=[],busy,o
   </div></section>}
  </div></div>;
  const view=holdingsView(s,doc);
- const unpriced=view.lines.filter(l=>l.value===null).map(l=>l.symbol);
  const approx=s.approximate||s.missing.length>0||stale.length>0;
  const sentences=[
   ...stale.map(x=>`Couldn’t read ${x.network} just now. Its last known value is counted, from ${x.at}.`),
   ...s.missing.map(missingSentence),
-  ...(unpriced.length>1?[`${unpriced.join(' and ')} have no price just now, so they aren’t in the total.`]:unpriced.length?[`${unpriced[0]} has no price just now, so it isn’t in the total.`]:[])];
+  ...unpricedSentences(s)];
  const note=old?<Warn onRetry={onRefresh}>{`Couldn’t read your balances just now. This is the last known value, from ${old}.`}</Warn>
   :sentences.length?<Warn onRetry={stale.length||s.missing.length?onRefresh:undefined}>{sentences.join(' ')}</Warn>
   :s.approximate?<p className="v-ov-since">Some holdings couldn’t be priced, so this is what could be.</p>
-  :since!=null?<p className="v-ov-since" data-since><b>{signedMoney(since)}</b> since yesterday<span className="v-sr">. Deposits, withdrawals and moves between networks count too, so this isn’t profit.</span></p>:null;
+  :since!=null?<p className="v-ov-since" data-since><b>{signedMoney(since)}</b> since yesterday<span className="v-sr">. Deposits, withdrawals and moves between networks count too, so this isn’t profit.</span></p>
+  :sinceNote?<p className="v-ov-since" data-since-note>{sinceNote}</p>:null;
  const line=points&&points.length>=2?points:null;
  // No history yet: the total stands alone. Once the owner picks another range, an empty one says so.
  const chart=!!line||range!=='week';
@@ -109,7 +111,7 @@ export function PortfolioSummaryView({summary:s,sub,doc,asOf,old,stale=[],busy,o
     <div><Ring title="By type" parts={view.byKind}/></div>
     <div><Ring title="By network" parts={view.byNetwork.map(p=>({...p,mark:<NetworkIcon chain={networkChain(p.label)} name={p.label}/>}))}/></div>
    </div>}
-   <HoldingsTable showKey={false} types={lineTypes(view.lines)} rows={view.lines.map(l=>l.value===null?{...l,note:`${l.symbol} has no price just now, so it isn’t in the total.`}:l)}/>
+   <HoldingsTable showKey={false} types={lineTypes(view.lines)} rows={view.lines.map(l=>l.elsewhere?{...l,note:`${l.elsewhere.replace(/\.$/,'')}.`}:l.value===null?{...l,note:`${l.symbol} has no price just now, so it isn’t in the total.`}:l)}/>
   </section>}
   {doc&&<Fees doc={doc}/>}
  </div></div>;
@@ -164,6 +166,6 @@ export function PortfolioPage({scope,scopeLabel,safeCount,safes=[],scopes=[],sav
  const at=readAt(scoped);
  return <PortfolioSummaryView summary={portfolioSummary(scoped,safes)} sub={sub} doc={scoped}
   asOf={at?atText(at):null} old={error&&at?atText(at):null} stale={staleWallets(scoped).map(x=>({network:x.network,at:atText(x.at)}))}
-  busy={busy} onRefresh={retry} range={range} onRange={setRange} points={history.done?(history.value?.points??[]):null} since={error?null:day.value?.since??null}
+  busy={busy} onRefresh={retry} range={range} onRange={setRange} points={history.done?(history.value?.points??[]):null} since={error?null:day.value?.since??null} sinceNote={error?null:day.value?.sinceNote??null}
   wallets={inScope.map(sc=>({scope:sc,name:chainName(sc.chain)}))}/>;
 }

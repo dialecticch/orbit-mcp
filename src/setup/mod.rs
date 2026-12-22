@@ -308,6 +308,60 @@ pub fn unrooted_first_sitting_incomplete_report(
     }
 }
 
+/// No Safe exists yet, or the first setup approval is already prepared: either way nothing is
+/// installed, composed or generated from here.
+pub fn unrooted_setup_under_way_report(
+    machine: &str,
+    chain: &str,
+    reason: &str,
+    approval_prepared: bool,
+) -> SetupReport {
+    let step = if approval_prepared {
+        SETUP_APPROVAL_PREPARED
+    } else {
+        SETUP_NOT_FINISHED
+    };
+    SetupReport {
+        machine: machine.to_string(),
+        chain: chain.to_string(),
+        ready: false,
+        checks: Vec::new(),
+        instructions: vec![step.into()],
+        note: Some(step.into()),
+        package_warnings: Vec::new(),
+        root_provenance: None,
+        verification_cost: None,
+        activation_steps: None,
+        containment: None,
+        unrooted: Some(serde_json::json!({
+            "reason": reason,
+            "execution_available": false,
+            "disposition": "notify",
+            "setup_approval_prepared": approval_prepared,
+        })),
+    }
+}
+
+pub const SETUP_APPROVAL_PREPARED: &str = "A setup approval is already prepared for this Safe. Do not prepare another. Read get_reviewed_batch_status: if it ran, failed or was rejected, follow its next. If the owner hasn't approved it, follow get_onboarding_status.next: it says whether to send it or wait.";
+/// The module isn't there yet because the owner's setup approval creates it.
+pub const MODULE_CREATED_BY_APPROVAL: &str = "The owner's setup approval creates this Safe's module, so it isn't there yet. That is expected, and there is nothing to ask Makina. Setup isn't finished: follow get_onboarding_status.next.";
+pub const SETUP_NOT_FINISHED: &str = "Setup isn't finished. Follow get_onboarding_status.next.";
+
+/// While the owner's setup approval still has to create the module, that approval is the one next
+/// step: every other gap is something the same approval sets, or can't be read before it. The
+/// checks stay in the report.
+pub fn name_the_approval_first(report: &mut SetupReport) {
+    let waits = report.checks.iter().any(|c| {
+        c.fix
+            .as_ref()
+            .is_some_and(|f| f.action == MODULE_CREATED_BY_APPROVAL)
+    });
+    if waits {
+        report.instructions = vec![MODULE_CREATED_BY_APPROVAL.into()];
+        report.note = Some(MODULE_CREATED_BY_APPROVAL.into());
+    }
+}
+
 /// Corridor packages are installed but the root is not composed yet.
 /// First sitting still owes `compose_root` (no mandate).
 pub fn unrooted_working_kit_report(machine: &str, chain: &str, reason: &str) -> SetupReport {
@@ -858,6 +912,15 @@ pub const ACTION_GAS_UNITS: u128 = 1_200_000;
 /// protected. See [`guardian_reserve`].
 pub const PAUSE_RESERVE_MULTIPLE: u128 = 5;
 
+/// How many pauses the guardian must be able to pay for, at the current gas price, before
+/// protection starts without a top-up.
+///
+/// More than one, because a pause signs with a fee limit of about twice the current price. Fewer
+/// than [`PAUSE_RESERVE_MULTIPLE`], because a guardian a little under its full reserve is safer
+/// with protection on than off. It decides only that start: the level a top-up fills to and the
+/// alert line are unchanged.
+pub const PROTECTION_START_PAUSES: u128 = 3;
+
 /// How many actions the operator's reserve covers at the current gas price: the
 /// level it is funded to, and the line under which a top-up is advised.
 ///
@@ -1017,6 +1080,14 @@ pub async fn send_fee_per_gas<P: alloy::providers::Provider>(
 /// The guardian's levels: [`gas_reserve`] for [`GasRole::Guardian`].
 pub fn guardian_reserve(balance_wei: alloy::primitives::U256, gas_price_wei: u128) -> GasReserve {
     gas_reserve(GasRole::Guardian, balance_wei, gas_price_wei)
+}
+
+/// Whether the guardian holds enough to start protection without a top-up
+/// ([`PROTECTION_START_PAUSES`]), at a price read now. A price of zero is not a price.
+pub fn protection_can_start(balance_wei: alloy::primitives::U256, gas_price_wei: u128) -> bool {
+    let needed = one_pause_wei(gas_price_wei)
+        .saturating_mul(alloy::primitives::U256::from(PROTECTION_START_PAUSES));
+    gas_price_wei != 0 && balance_wei >= needed
 }
 
 /// The price a guardian top-up is judged at: today's, or a reviewed plan's
@@ -1246,7 +1317,7 @@ pub fn market_data_check(
         status,
         detail,
         fix: matches!(status, CheckStatus::Missing).then(|| Fix {
-            owner: Fixer::SafeOwner,
+            owner: Fixer::HostAgent,
             action: "inspect `get_market_context` for each package's last fetch error and usable \
                      data age, then `package_health` for access status. A serving endpoint alone \
                      does not prove fresh verified data. Correct credentials only for an absent \
@@ -1254,7 +1325,7 @@ pub fn market_data_check(
                      the reported provider, signature, coverage or freshness failure"
                 .to_string(),
             params: serde_json::json!({}),
-            where_: "your terminal".into(),
+            where_: "Orbit's tools".into(),
         }),
         out_of_scope: scoped_out,
     })

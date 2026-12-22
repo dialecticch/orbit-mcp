@@ -1,4 +1,4 @@
-import {afterEach,expect,it,vi} from 'vitest';
+import {afterEach,describe,expect,it,vi} from 'vitest';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {WatchdogPanel,matchesWatchdogScope} from './WatchdogPanel';
 import {getWatchdogSettings,applyWatchdogSettings,type WatchdogIdentity,type WatchdogSettings} from '../api';
@@ -132,6 +132,30 @@ it('renders stopped recovery as a separate explicit review action',()=>{
  expect(html).toContain('Turn on protection instead');expect(html).not.toContain('New process and monitoring verified');expect(onRecovery).not.toHaveBeenCalled();
 });
 
+describe('a watchdog that runs but completes no check (stuck)',()=>{
+ const WHY='Protection hasn’t completed a check of source on Ethereum for more than 10 minutes.';
+ const stuck=():ControlledWatchdogSettings=>{const s=restartStatus();return {...s,healthy:false,cycle:{...s.cycle!,healthy:false,error:'x'},rpc_settings:{...s.rpc_settings!,status:'matches',affected_chains:[]},stuck:WHY,after_restart:{starts:'at_login',note:'After a restart, log in.',command:'a command',for_agent:'only for the agent'}};};
+ it('says why, offers the restart, and never reads as on',()=>{
+  expect(protectionState(stuck(),restartIdentity)).toBe('stuck');expect(protectionLine('stuck',stuck())).toBe(WHY);expect(protectionPrimary('stuck')).toBe('Restart protection');
+  expect(protectionState({...stuck(),stuck:null},restartIdentity)).toBe('unverified');expect(protectionState({...stuck(),process:'stopped'},restartIdentity)).toBe('off');
+ });
+ it('one press opens the review, a second sends restart_watchdog with Orbit’s own arguments; prepare_watchdog is never called',async()=>{
+  const {act,create}=await import('react-test-renderer');
+  const calls:[string,unknown][]=[];
+  vi.stubGlobal('fetch',vi.fn(async(path:string,o?:RequestInit)=>{if(path.startsWith('/api/settings/watchdog?'))return new Response(JSON.stringify(stuck()));calls.push([path,JSON.parse(String(o?.body??'{}'))]);return new Response(JSON.stringify({status:'stop_pending',completion_confirmed:false}));}));
+  for(const compact of [false,true]){
+   vi.stubGlobal('sessionStorage',{...memoryStorage(),removeItem:()=>{}});calls.length=0;let view!:import('react-test-renderer').ReactTestRenderer;
+   await act(async()=>{view=create(<WatchdogPanel identity={restartIdentity} compact={compact}/>);});await act(async()=>{await new Promise(r=>setTimeout(r,20));});
+   const press=async(label:string)=>{const b=view.root.findAll(n=>n.type==='button'&&JSON.stringify(n.children)===JSON.stringify([label]));expect(b,label).toHaveLength(1);await act(async()=>{b[0].props.onClick();await new Promise(r=>setTimeout(r,20));});};
+   const words=()=>JSON.stringify(view.toJSON());
+   expect(calls).toEqual([]);expect(words()).not.toContain('only for the agent');expect(words()).not.toContain('a command');
+   expect(words().includes('After a restart, log in.')).toBe(!compact);expect(words().includes('Advanced settings')).toBe(!compact);
+   await press('Restart protection');expect(calls).toEqual([]);expect(words()).not.toContain('network settings');
+   await press('Restart');expect(calls).toEqual([['/api/console/restart_watchdog',flatArgs(args)]]);
+   await act(async()=>view.unmount());
+  }
+ });
+});
 it('separates an observed cycle from unverified saved settings without enabling healthy restart',()=>{
  const observed={...restartStatus(),configured:false,scope_configured:false,desired_revision:null,application:'not_configured' as const,healthy:false,cycle_healthy:true};
  expect(watchdogStatus(observed,restartIdentity)).toBe('Healthy cycle observed · Saved settings unverified');

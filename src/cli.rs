@@ -521,6 +521,10 @@ pub(crate) async fn onboard_access_code_step(
     Err(3)
 }
 
+/// Said beside a connected Safe that was never set up, while the next step is a new setup.
+const SETUP_CREATES_A_NEW_SAFE: &str = "Setup creates a new Safe. Using a Safe you already have \
+     isn't possible yet; the new one can have the same approval keys.";
+
 /// `orbit-mcp onboard [--safe NAME]`. Onboarding state is never persisted: every
 /// stage is re-derived from config, disk and chain on each call, so the command
 /// is idempotent and a stage can go backwards.
@@ -641,6 +645,10 @@ pub async fn run_onboard(argv: &[String]) -> i32 {
     print_targets(&status);
     print_quick_setup(&status);
     print_stages(&status);
+    // A connected Safe that was never set up doesn't hold back a new setup, and can't be set up itself.
+    if status["initial_setup"] == true {
+        println!("{SETUP_CREATES_A_NEW_SAFE}");
+    }
     if status["ready"].as_bool() == Some(true) {
         0
     } else {
@@ -1444,13 +1452,14 @@ pub(crate) fn quick_setup_cli_start_refusal(
 ) -> Option<[String; 2]> {
     let store = crate::onboard::quick_setup::Store::new(settings.state_dir().join("quick-setup"));
     let started = args.get("owner-started") == Some(&serde_json::Value::Bool(true));
-    crate::tools::write_tools::owner_start_needed_on_host(settings, &store, chain, started, false)
-        .then(|| {
+    crate::tools::write_tools::owner_start_needed_on_host(settings, &store, chain, started).then(
+        || {
             [
                 crate::tools::write_tools::OWNER_START_REFUSAL.to_string(),
                 "Once the owner has said start, run this again with --owner-started.".to_string(),
             ]
-        })
+        },
+    )
 }
 
 /// `orbit-mcp quick-setup --chain <c> --signers <a,b> --threshold <n> [--rpc <url>]`
@@ -1594,7 +1603,7 @@ pub async fn run_quick_setup_cli(argv: &[String]) -> i32 {
     for line in [
         crate::onboard::context::adding_a_chain_line(
             &chain,
-            &crate::onboard::context::configured_elsewhere(&settings.machines, &chain),
+            &crate::onboard::context::set_up_elsewhere(&settings, &chain),
         ),
         crate::onboard::context::deploys_a_new_safe_line(
             &chain,

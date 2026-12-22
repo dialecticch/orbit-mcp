@@ -6,8 +6,11 @@ pub(crate) use batch_nonce::handoff_safe_nonce;
 pub(crate) mod discard;
 mod owner_change;
 mod root_update_handoff;
+#[cfg(test)]
+pub(crate) use root_update_handoff::tests::save_update_between;
 mod settings_adoption;
 mod simulation;
+pub(crate) mod withdraw;
 mod zero_root_update;
 use crate::onboard::batch_show::{BatchPreimage, ShownCall};
 use alloy::{
@@ -50,6 +53,45 @@ struct Binding {
     /// The settings this batch carries for the owner to approve with its signature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     settings: Option<crate::settings_consent::Snapshot>,
+}
+impl Binding {
+    /// The Safe's first permissions, not a later update or another owner change.
+    fn is_first_setup(&self) -> bool {
+        self.kind.is_root() && self.previous.is_none()
+    }
+}
+/// What a reviewed batch's status says to do next, from what was observed.
+struct BatchOutcome {
+    /// It ran, and the Safe is in the state it was to leave.
+    confirmed: bool,
+    postconditions_met: bool,
+    local_active: bool,
+    reverted: bool,
+    /// A first setup that can never run: set aside, then prepared again.
+    prepare_again: bool,
+    nonce_advanced: bool,
+    first_setup: bool,
+}
+fn reviewed_batch_next(o: &BatchOutcome) -> &'static str {
+    if o.confirmed && !o.postconditions_met {
+        "This batch executed, but its required current state is not present. Review the changed state before continuing."
+    } else if o.confirmed && o.local_active {
+        "This reviewed root is active locally. Check funding and protection."
+    } else if o.confirmed && o.first_setup {
+        "The owner's setup ran. Call run_quick_setup for this chain with this safe to finish it, then verify_setup. Nothing new to approve."
+    } else if o.confirmed {
+        "Finalize this exact reviewed batch locally, then check funding and protection."
+    } else if o.reverted && o.prepare_again {
+        "This setup ran but failed, so it changed nothing and can't run again. Set it aside with discard_setup_batch, then prepare setup again for the owner to review."
+    } else if o.reverted {
+        "This batch ran and reverted. Inspect the Safe transaction history; do not submit another transaction automatically."
+    } else if o.prepare_again {
+        "This setup batch can never run: the Safe moved past it (rejected in the Safe app). Set it aside with discard_setup_batch for this chain, then prepare setup again; nothing was sent."
+    } else if o.nonce_advanced {
+        "Safe nonce advanced without this exact execution being observed. Inspect the Safe transaction history; do not submit another transaction automatically."
+    } else {
+        "Wait for Safe owner execution, then check this same transaction again."
+    }
 }
 /// The kinds of reviewed owner batch this store holds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,6 +345,26 @@ pub(crate) fn mark_reviews_superseded(
         marked.push(digest);
     }
     Ok(marked)
+}
+
+/// Whether this Safe's first setup approval is prepared and not finished here yet, whether or not
+/// the owner has run it. Read from this computer only.
+pub(crate) fn first_setup_prepared(
+    state: &Path,
+    machine: &str,
+    cfg: &crate::settings::MachineConfig,
+) -> bool {
+    std::fs::read(binding_path(state, machine))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Binding>(&bytes).ok())
+        .is_some_and(|b| {
+            b.is_first_setup()
+                && !b.finalized
+                && b.machine == machine
+                && b.chain == cfg.chain
+                && b.safe == cfg.safe
+                && b.module == cfg.module
+        })
 }
 
 /// Test support: write an unfinalized setup binding for `module` as the
@@ -3181,6 +3243,7 @@ impl Service {
                             "Existing reviewed binding changed; no original artifact was replaced",
                         ));
                     }
+                    withdraw::forget(&settings.state_dir(), machine)?;
                     return Ok(
                         serde_json::json!({"safe":machine,"expected_safe":previous.safe,"expected_chain_id":previous.chain_id,"safe_tx_hash":safe_tx_hash}),
                     );
@@ -3373,8 +3436,8 @@ impl Service {
     }
 
     /// The reviewed change Orbit may still send for this Safe: the current one,
-    /// never one that is already active or was replaced by a later plan. `None`
-    /// when there is no such change (nothing to send).
+    /// never one that is already active, was replaced by a later plan or was
+    /// withdrawn. `None` when there is no such change (nothing to send).
     pub(crate) fn open_reviewed_digest(&self, machine: &str) -> Option<B256> {
         let digest = self.current_reviewed_digest(machine).ok()?;
         let state = self.settings().state_dir();
@@ -3382,7 +3445,8 @@ impl Service {
             serde_json::from_slice(&std::fs::read(binding_path(&state, machine)).ok()?).ok()?;
         (!b.finalized
             && crate::onboard::batch_show::digest(&b.preimage).ok()? == digest
-            && read_superseded(&state, machine, digest).is_none())
+            && read_superseded(&state, machine, digest).is_none()
+            && !withdraw::is_withdrawn(&state, machine, digest))
         .then_some(digest)
     }
 
@@ -3638,7 +3702,15 @@ impl Service {
             "postconditions":{"root_matches":root==b.root,"module_enabled":enabled,"operator_active":operator_active,"observed_at_block":at},
             "local_root_active":local_active,"execution_postconditions_met":confirmed&&root==b.root&&enabled&&operator_active,
             "settings":settings_adoption::status(&settings.state_dir(), b.settings.as_ref()),
-            "next":if confirmed && !(root==b.root&&enabled&&operator_active) {"This batch executed, but its required current state is not present. Review the changed state before continuing."} else if confirmed && local_active {"This reviewed root is active locally. Check funding and protection."} else if confirmed {"Finalize this exact reviewed batch locally, then check funding and protection."} else if reviewed_execution_status(&observed)=="reverted" {"This batch ran and reverted. Inspect the Safe transaction history; do not submit another transaction automatically."} else if prepare_again {"This setup batch can never run: the Safe moved past it (rejected in the Safe app). Set it aside with discard_setup_batch for this chain, then prepare setup again; nothing was sent."} else if nonce_advanced {"Safe nonce advanced without this exact execution being observed. Inspect the Safe transaction history; do not submit another transaction automatically."} else {"Wait for Safe owner execution, then check this same transaction again."}
+            "next":reviewed_batch_next(&BatchOutcome {
+                confirmed,
+                postconditions_met: root == b.root && enabled && operator_active,
+                local_active,
+                reverted: reviewed_execution_status(&observed) == "reverted",
+                prepare_again,
+                nonce_advanced,
+                first_setup: b.is_first_setup(),
+            }),
         });
         if prepare_again {
             answer["next_action"] = serde_json::json!({"tool": "discard_setup_batch", "args": {"chain": b.chain, "safe": args.safe}});
@@ -3683,14 +3755,14 @@ impl Service {
                 if provider
                     .get_code_at(cfg.module)
                     .await
-                    .map_err(err)?
+                    .map_err(|e| status_read_unknown("the module", e))?
                     .is_empty()
                 {
                     return Ok(None);
                 }
                 let live = crate::instructions::verify::root_at(&provider, cfg.module, None)
                     .await
-                    .map_err(err)?;
+                    .map_err(|e| status_read_unknown("the module's permissions", e))?;
                 // A discarded first setup batch that ran.
                 if let Some(done) = self
                     .finish_from_discarded_setup(machine, cfg, Some(live), None)
@@ -4074,13 +4146,16 @@ impl Service {
         let b: Binding = serde_json::from_slice(&bytes).map_err(err)?;
         let providers = self.providers();
         let provider = providers.get(chain).map_err(err)?;
-        let chain_id = provider.get_chain_id().await.map_err(err)?;
+        let chain_id = provider
+            .get_chain_id()
+            .await
+            .map_err(|e| status_read_unknown("the network's chain id", e))?;
         validate_identity(&b, machine, chain, chain_id, cfg.safe, cfg.module).map_err(err)?;
         use crate::chain::module::{IMakinaXModule, ISafe};
         let module = IMakinaXModule::new(cfg.module, &provider);
         let mut live_root = crate::instructions::verify::root_at(&provider, cfg.module, None)
             .await
-            .map_err(err)?;
+            .map_err(|e| status_read_unknown("the module's permissions", e))?;
         // Whether an execution of the reviewed update was observed.
         let mut executed_seen = false;
         if let Some(previous) = &b.previous {
@@ -4110,17 +4185,20 @@ impl Service {
                             Some(batch.block_number),
                         )
                         .await
-                        .map_err(err)?;
+                        .map_err(|e| status_read_unknown("the module's permissions", e))?;
                         // And at the current head (never before the execution), so a root set back
                         // after the execution is caught by the check below.
-                        let head = provider.get_block_number().await.map_err(err)?;
+                        let head = provider
+                            .get_block_number()
+                            .await
+                            .map_err(|e| status_read_unknown("the newest block", e))?;
                         let now = crate::instructions::verify::root_at(
                             &provider,
                             cfg.module,
                             Some(head.max(batch.block_number)),
                         )
                         .await
-                        .map_err(err)?;
+                        .map_err(|e| status_read_unknown("the module's permissions", e))?;
                         Some((at_execution, now))
                     }
                     _ => None,
@@ -4194,19 +4272,22 @@ impl Service {
             .unwrap_or(false);
         let at = crate::chain::recent_head(provider, local_chain)
             .await
-            .map_err(recent_head_err)?;
+            .map_err(|e| match e {
+                makinax::ext::chain::RecentHeadError::Behind { .. } => recent_head_err(e),
+                e => status_read_unknown("the newest block", e),
+            })?;
         if !ISafe::new(cfg.safe, &provider)
             .isModuleEnabled(cfg.module)
             .block(at.into())
             .call()
             .await
-            .map_err(err)?
+            .map_err(|e| status_read_unknown("whether the module is enabled", e))?
             || !module
                 .isOperator(operator)
                 .block(at.into())
                 .call()
                 .await
-                .map_err(err)?
+                .map_err(|e| status_read_unknown("the operator's role", e))?
         {
             return Err(err("reviewed module/operator configuration is not active"));
         }
@@ -4418,6 +4499,42 @@ fn validate_saved_artifact(
 
 #[cfg(test)]
 mod tests {
+    /// The status of a reviewed batch names the step that works for that batch: a first setup is
+    /// finished by the setup run, an update by its own finalize, and a failed first setup is set
+    /// aside rather than "do not submit another".
+    #[test]
+    fn a_reviewed_batch_names_the_step_that_works_for_it() {
+        let ran = |first_setup| BatchOutcome {
+            confirmed: true,
+            postconditions_met: true,
+            local_active: false,
+            reverted: false,
+            prepare_again: false,
+            nonce_advanced: true,
+            first_setup,
+        };
+        assert!(
+            reviewed_batch_next(&ran(true))
+                .starts_with("The owner's setup ran. Call run_quick_setup for this chain")
+        );
+        assert!(reviewed_batch_next(&ran(false)).starts_with("Finalize this exact reviewed batch"));
+        let failed = |prepare_again| BatchOutcome {
+            confirmed: false,
+            postconditions_met: false,
+            reverted: true,
+            prepare_again,
+            ..ran(true)
+        };
+        assert!(reviewed_batch_next(&failed(true)).contains("discard_setup_batch"));
+        assert!(reviewed_batch_next(&failed(false)).contains("do not submit another"));
+        // Ran, but the Safe isn't in the state it was to leave: nothing is finished.
+        let changed = BatchOutcome {
+            postconditions_met: false,
+            ..ran(true)
+        };
+        assert!(reviewed_batch_next(&changed).contains("Review the changed state"));
+    }
+
     /// Right after a rejection in the Safe app the outcome is unknown until the block is settled.
     /// That read is "not yet", typed so the page waits quietly instead of saying a step failed.
     #[test]

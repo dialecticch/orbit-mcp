@@ -75,7 +75,7 @@ it('a cancelled confirmation shows nothing new and no sending line',async()=>{
  expect(said('status')).toEqual([]);
 });
 it('a 200 whose send is not known yet says so, without a second try',async()=>{
- for(const [status,line] of [['pending',REVIEW_SENT_UNCONFIRMED],['unknown_broadcast',REVIEW_OUTCOME_UNKNOWN]] as const){
+ for(const [status,line] of [['pending',REVIEW_SENT_UNCONFIRMED],['sent_waiting_for_hyperliquid',REVIEW_SENT_UNCONFIRMED],['unknown_broadcast',REVIEW_OUTCOME_UNKNOWN]] as const){
   decide.mockResolvedValue({approved:true,result:{status}});
   const onDone=await open(); await press(); await flush();
   expect(said('status')).toEqual([line]);

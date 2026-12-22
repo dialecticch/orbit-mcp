@@ -77,41 +77,61 @@ pub fn record_chain(state_dir: &std::path::Path, chain: &str) -> std::io::Result
 }
 
 pub fn choose_chain_next() -> String {
-    let name = |network: &serde_json::Value| match network["chain"].as_str().unwrap_or_default() {
-        "mainnet" => "Ethereum (mainnet)".to_owned(),
-        chain => crate::kit_chain::display_name(chain),
-    };
-    let networks = crate::kit_chain::network_capabilities();
-    let offered: Vec<&serde_json::Value> = networks
-        .iter()
-        .filter(|network| network["new_setup_available"] == true && network["quick_setup"] == true)
-        .collect();
-    let initial: Vec<String> = offered
-        .iter()
-        .filter(|network| network["initial_setup_available"] == true)
-        .map(|network| name(network))
-        .collect();
-    let later: Vec<String> = offered
-        .iter()
-        .filter(|network| network["initial_setup_available"] != true)
-        .map(|network| name(network))
-        .collect();
     // One billed starting network: explain once, ask nothing, record it.
-    if let ([only], false) = (initial.as_slice(), later.is_empty()) {
-        let key = offered
-            .iter()
-            .find(|network| network["initial_setup_available"] == true)
-            .and_then(|network| network["chain"].as_str())
-            .unwrap_or_default();
+    if let Some((key, once)) = only_initial_network() {
         return format!(
-            "Initial setup runs on {only}; {} can be added from Manage after onboarding. Tell the user this once and do not ask which network. Record chain={key} with record_onboarding_surface using the selected surface; recording a chain spends nothing and deploys nothing.",
-            later.join(" and ")
+            "{once} Record chain={key} with record_onboarding_surface using the selected surface; recording a chain spends nothing and deploys nothing."
         );
     }
-    let choices = initial.join(", ");
+    let choices = crate::kit_chain::network_capabilities()
+        .iter()
+        .filter(|n| {
+            n["new_setup_available"] == true
+                && n["quick_setup"] == true
+                && n["initial_setup_available"] == true
+        })
+        .filter_map(|n| n["chain"].as_str())
+        .map(offered_name)
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
         "Choose your initial network: {choices}. Record the choice with record_onboarding_surface using the selected surface and chain. Add other chains later in Manage."
     )
+}
+
+/// The one network a first setup can start on, with what the owner is told once. `None` when there
+/// is a choice to make.
+pub fn only_initial_network() -> Option<(String, String)> {
+    let offered: Vec<serde_json::Value> = crate::kit_chain::network_capabilities()
+        .into_iter()
+        .filter(|n| n["new_setup_available"] == true && n["quick_setup"] == true)
+        .collect();
+    let (initial, later): (Vec<_>, Vec<_>) = offered
+        .iter()
+        .filter_map(|n| Some((n["chain"].as_str()?, n["initial_setup_available"] == true)))
+        .partition(|(_, first)| *first);
+    let [(key, _)] = initial.as_slice() else {
+        return None;
+    };
+    if later.is_empty() {
+        return None;
+    }
+    let later: Vec<String> = later.iter().map(|(chain, _)| offered_name(chain)).collect();
+    Some((
+        (*key).to_owned(),
+        format!(
+            "Initial setup runs on {}; {} can be added from Manage after onboarding. Tell the user this once and do not ask which network.",
+            offered_name(key),
+            later.join(" and ")
+        ),
+    ))
+}
+
+fn offered_name(chain: &str) -> String {
+    match chain {
+        "mainnet" => "Ethereum (mainnet)".to_owned(),
+        chain => crate::kit_chain::display_name(chain),
+    }
 }
 
 pub fn existing_chain_next(chain: &str) -> String {
@@ -121,8 +141,15 @@ pub fn existing_chain_next(chain: &str) -> String {
     if crate::kit_chain::new_safe_support(chain).is_ok() {
         return crate::kit_chain::explicit_setup_next(chain);
     }
+    not_available_yet_next(chain)
+}
+
+/// A network Orbit knows but can't create a Safe on. No existing Safe is offered either: a new
+/// user couldn't finish that way.
+fn not_available_yet_next(chain: &str) -> String {
     format!(
-        "{chain} supports connecting an existing Safe with an enabled Makina X module. Configure this network's connection with record_rpc_profile if needed, then use configure_safe with the user's existing Safe, after telling the owner that in this version the owner's Orbit page doesn't open for a Safe that wasn't set up with this installation of Orbit, so the owner can't see it, pause it or change its settings from the page. New-Safe deployment is unavailable on this network; credentials and packages require separate verification."
+        "Setup isn't available on {} yet: Orbit can't create a Safe there, and it can't use one the user already has. Tell the user that, and offer a network whose quick_setup is true in get_onboarding_status.networks.",
+        crate::kit_chain::display_name(chain)
     )
 }
 
@@ -181,7 +208,7 @@ pub fn wizard_next() -> &'static str {
 /// The read-only build's `record_onboarding_surface`
 /// description. It has no setup wizard, so the tool does not ask for a choice.
 #[cfg(not(feature = "write"))]
-pub const READ_ONLY_SURFACE_DESCRIPTION: &str = "LOCAL-STATE WRITE. This read-only build has no setup wizard: record surface=chat and continue in chat; do not ask the user to choose. Do not ask environment or browser-proof questions. Preserve authentication, signing and spend consent. Then choose an available network from get_onboarding_status.networks before its network connection; respect existing-Safe-only and coming-soon capabilities.";
+pub const READ_ONLY_SURFACE_DESCRIPTION: &str = "LOCAL-STATE WRITE. This read-only build has no setup wizard: record surface=chat and continue in chat; do not ask the user to choose. Do not ask environment or browser-proof questions. Preserve authentication, signing and spend consent. Then follow `next`. Offer only networks whose quick_setup is true in get_onboarding_status.networks.";
 
 /// The `init` epilogue's surface line, by build. The read-only
 /// build has no setup wizard, so it does not offer one.
@@ -276,6 +303,44 @@ pub fn status_has_started_work(body: &serde_json::Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// A new user can't finish with a Safe they already have, so nothing they or their agent read
+    /// on the way in offers one.
+    #[test]
+    fn no_text_for_a_new_user_offers_an_existing_safe() {
+        let mut texts = vec![
+            super::choose_chain_next(),
+            super::blank_slate_next(std::path::Path::new("/nonexistent")).to_owned(),
+            super::not_available_yet_next("mainnet"),
+            crate::kit_chain::not_available_yet_note("mainnet"),
+            crate::onboard::linear::keystore_next().to_owned(),
+            crate::onboard::linear::collect_inputs_next().to_owned(),
+            crate::onboard::linear::CONTINUE_IN_CHAT.to_owned(),
+            include_str!("../../skills/orbit-onboarding/SKILL.md").to_owned(),
+        ];
+        for network in crate::kit_chain::network_capabilities() {
+            texts.push(network["note"].as_str().unwrap().to_owned());
+            texts.push(super::existing_chain_next(
+                network["chain"].as_str().unwrap(),
+            ));
+        }
+        for text in texts {
+            let lower = text.to_lowercase();
+            for offer in [
+                "connect an existing",
+                "connecting an existing",
+                "connect-existing",
+                "new or existing safe",
+                "configure_safe",
+            ] {
+                assert!(!lower.contains(offer), "{offer}: {text}");
+            }
+        }
+        assert_eq!(
+            crate::kit_chain::not_available_yet_note("mainnet"),
+            "Setup isn't available on Ethereum yet. Choose another network, or ask your agent which ones you can add now."
+        );
+    }
+
     use super::*;
 
     #[test]

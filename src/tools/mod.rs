@@ -40,7 +40,7 @@ pub(crate) mod routine_check;
 #[cfg(feature = "write")]
 pub(crate) use owner_chat_steps::page as owner_page_steps;
 #[cfg(all(test, feature = "write"))]
-mod owner_chat_steps_tests;
+pub(crate) mod owner_chat_steps_tests;
 pub mod promote;
 
 #[cfg(test)]
@@ -53,6 +53,8 @@ pub mod arg_schema;
 #[cfg(feature = "write")]
 pub(crate) mod base_gas_top_up;
 mod billing_feed_access;
+#[cfg(all(test, feature = "write"))]
+pub(crate) use billing_feed_access::tests as billing_feed_access_tests;
 mod bridge_claims;
 #[cfg(feature = "write")]
 pub(crate) mod bridge_eligibility;
@@ -92,7 +94,7 @@ pub(crate) mod funding_plan_tools;
 mod gas_health;
 /// The protection status read names a stopped watchdog by this sentence.
 #[cfg(feature = "write")]
-pub(crate) use gas_health::{PROTECTION_NOT_CHECKED, WATCHDOG_STOPPED};
+pub(crate) use gas_health::{PROTECTION_NOT_CHECKED, WATCHDOG_STOPPED, stuck_words};
 #[cfg(feature = "write")]
 pub(crate) mod gas_route_tools;
 mod gas_tools;
@@ -467,16 +469,22 @@ impl AuditRollup {
 /// Kept in the report and listed as `advisories`.
 const ADVISORY_CODES: &[&str] = &["advisory_field_omitted"];
 
-/// Loose semver comparison for update surfacing: `a` strictly newer than `b`.
-/// Non-numeric segments fall back to string comparison. Only used to tell the user a version exists.
+/// Loose semver comparison for update surfacing: `a` strictly newer than `b`. A release is newer
+/// than its own pre-releases. A version with no number falls back to string comparison. Only used
+/// to tell the user a version exists.
 fn version_newer(a: &str, b: &str) -> bool {
-    let parse = |v: &str| -> Vec<u64> {
-        v.split(['.', '-', '+'])
-            .filter_map(|s| s.parse::<u64>().ok())
-            .collect()
+    let numbers =
+        |v: &str| -> Vec<u64> { v.split('.').filter_map(|s| s.parse::<u64>().ok()).collect() };
+    let parse = |v: &str| {
+        let v = v.split('+').next().unwrap_or(v);
+        let (core, pre) = match v.split_once('-') {
+            Some((core, pre)) => (core, Some(pre)),
+            None => (v, None),
+        };
+        (numbers(core), pre.is_none(), numbers(pre.unwrap_or("")))
     };
     let (pa, pb) = (parse(a), parse(b));
-    if pa.is_empty() || pb.is_empty() {
+    if pa.0.is_empty() || pb.0.is_empty() {
         return a > b;
     }
     pa > pb
@@ -3302,6 +3310,9 @@ impl Service {
         // A stop-loss given with a perp order, placed after the order fills.
         #[cfg(feature = "write")]
         self.spawn_perp_stop_watch(crate::single_instance::HolderKind::McpHost);
+        // Protection that ran here and stopped, for example when this computer restarted.
+        #[cfg(feature = "write")]
+        self.start_saved_protection();
         // Paired browsers' pauses and inboxes are looked after from the start, not only from the
         // first agent call (nothing starts while no browser is paired).
         #[cfg(feature = "write")]
@@ -3319,6 +3330,13 @@ impl Service {
             #[cfg(feature = "write")]
             Some(self.inner.pipeline.clone()),
         );
+    }
+
+    /// Brings back protection that ran here and stopped, in the background.
+    #[cfg(feature = "write")]
+    pub fn start_saved_protection(&self) {
+        #[cfg(unix)]
+        crate::watchdog_autostart::at_orbit_start(self.settings().state_dir());
     }
 
     /// The signer as the background poller reads it: live, from the same cell `health_check` and `refresh_state` use.
@@ -3808,6 +3826,31 @@ impl Service {
         )
         .await;
         Ok(doc)
+    }
+
+    /// `machine`'s saved reading as the owner page names it, or `None` when it has none. Reads no
+    /// chain: unlike [`Self::portfolio_read_capped`] it leaves out the policy block, which does.
+    #[cfg(feature = "write")]
+    pub(crate) async fn saved_portfolio(
+        &self,
+        machine: &str,
+    ) -> Option<crate::portfolio::PortfolioDoc> {
+        let cfg = self.machine_cfg(machine).ok()?;
+        let row = {
+            let store = self.inner.indexer.lock().unwrap_or_else(|p| p.into_inner());
+            store.latest_snapshot(machine).ok()??
+        };
+        let mut doc = crate::portfolio::doc_from_snapshot(
+            &row,
+            &cfg.chain,
+            chrono::Utc::now().timestamp(),
+            self.settings().mcp.poll_interval_s,
+            &[],
+            &self.inner.indexer,
+        );
+        self.attach_package_display(machine, &mut doc, false, None)
+            .await;
+        Some(doc)
     }
 
     /// Package positions are named by their governing curator's label (both builds), and
@@ -5883,6 +5926,9 @@ struct MachineHealth {
     /// Is the agent's module enabled on this Safe? `null` means the chain could not be asked (a
     /// failed read); `false` means the Safe was never set up for the agent, which no retry can change.
     module_enabled: Option<bool>,
+    /// Set for a Safe that was never set up with Orbit: what that means, in one sentence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    never_set_up: Option<&'static str>,
     /// What the live root is, so no surface reads a bare `root_matches: false` as "this Safe is wrong".
     root_state: crate::portfolio::RootState,
     /// The one sentence for `root_state`, so every surface says it the same way.

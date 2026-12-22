@@ -1059,9 +1059,19 @@ pub(crate) fn batch_handed_over(
     digest: alloy::primitives::B256,
 ) -> bool {
     use super::proposal_journal as journal;
-    if journal::owner_exported(state, chain_id, safe, digest) {
-        return true;
-    }
+    journal::owner_exported(state, chain_id, safe, digest)
+        || queued_for_the_owner(state, chain_id, safe, digest)
+}
+
+/// Whether the batch was handed to Safe's service and that attempt was not refused.
+#[cfg(feature = "write")]
+fn queued_for_the_owner(
+    state: &std::path::Path,
+    chain_id: u64,
+    safe: Address,
+    digest: alloy::primitives::B256,
+) -> bool {
+    use super::proposal_journal as journal;
     let attempted = journal::reviewed_attempt_path(state, chain_id, safe, digest)
         .is_ok_and(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()));
     let refused = matches!(
@@ -1307,7 +1317,7 @@ pub(crate) fn uncomposed_permissions_refusal(missing: &[String], running: bool) 
 #[tool_router(router = onboard_tool_router, vis = "pub(crate)")]
 impl Service {
     #[tool(
-        description = "READ+local-files. Generate the ONBOARDING Safe Tx-Builder batch for a freshly configured safe: diff-based against current on-chain state — Safe.enableModule if not enabled, package-DECLARED initial config (manifest set-calls verbatim: feed routes etc.), addOperator (config/keystore), addGuardian (config), addRecipient (config bridge_intents). Values are NEVER invented: anything missing with no config/package source (inferred feed routes, swapper targets, loss-cap bps) is omitted WITH a note. Idempotent — everything already set returns nothing_to_do. Write builds SIMULATE the batch on a fork as the Safe (a reverting call REFUSES the artifact; the covered verify_setup checks must pass on the forked post-state). Batch JSON is returned inline — ATTACH it in chat for the owner to import into the Safe Tx Builder. Orbit signs nothing."
+        description = "READ+local-files. Generate the ONBOARDING Safe Tx-Builder batch for a freshly configured safe: diff-based against current on-chain state — Safe.enableModule if not enabled, package-DECLARED initial config (manifest set-calls verbatim: feed routes etc.), addOperator (config/keystore), addGuardian (config), addRecipient (config bridge_intents). Values are NEVER invented: anything missing with no config/package source (inferred feed routes, swapper targets, loss-cap bps) is omitted WITH a note. Idempotent — everything already set returns nothing_to_do. Write builds SIMULATE the batch on a fork as the Safe (a reverting call REFUSES the artifact; the covered verify_setup checks must pass on the forked post-state). Follow the answer's `next` and `delivery`: where the Safe app queue is used (Base by default), send it with propose_onboarding_batch and give the owner no file; only for owner_export attach the file for the owner to import. Orbit signs nothing."
     )]
     pub(crate) async fn generate_onboarding_batch(
         &self,
@@ -2189,7 +2199,8 @@ impl Service {
         let target = crate::kit_chain::canonicalize(chain);
         if crate::setup::cooldowns::chosen_seconds(&settings.state_dir(), chain).is_some()
             || settings.machines.values().any(|m| {
-                m.safe != Address::ZERO && crate::kit_chain::canonicalize(&m.chain) == target
+                crate::kit_chain::canonicalize(&m.chain) == target
+                    && crate::onboard::setup_scope::counts_as_set_up(settings, m)
             })
         {
             return None;
@@ -2242,11 +2253,10 @@ impl Service {
         String,
     )> {
         let target = crate::kit_chain::canonicalize(chain);
-        if settings
-            .machines
-            .values()
-            .any(|m| m.safe != Address::ZERO && crate::kit_chain::canonicalize(&m.chain) == target)
-        {
+        if settings.machines.values().any(|m| {
+            crate::kit_chain::canonicalize(&m.chain) == target
+                && crate::onboard::setup_scope::counts_as_set_up(settings, m)
+        }) {
             return None;
         }
         let name = crate::onboard::add_chain_context::source_name(
@@ -2299,7 +2309,10 @@ impl Service {
             .or_else(|| crate::onboard::surface::load_chain(&settings.state_dir()));
         let machine_chain =
             |m: &crate::settings::MachineConfig| crate::kit_chain::canonicalize(&m.chain);
-        let live = |m: &crate::settings::MachineConfig| m.safe != Address::ZERO;
+        // A connected Safe that doesn't count as set up is not what the next setup step is about.
+        let live = |m: &crate::settings::MachineConfig| {
+            crate::onboard::setup_scope::counts_as_set_up(settings, m)
+        };
         let has_focus_safe = focus_key.as_ref().is_some_and(|f| {
             settings
                 .machines
@@ -2361,14 +2374,14 @@ impl Service {
                 settings
                     .machines
                     .iter()
-                    .find(|(_, m)| machine_chain(m) == chain && m.safe != Address::ZERO)
+                    .find(|(_, m)| machine_chain(m) == chain && live(m))
                     .map(|(name, _)| name.clone())
             })
             .or_else(|| {
                 settings
                     .machines
                     .iter()
-                    .find(|(_, m)| machine_chain(m) == chain)
+                    .find(|(_, m)| machine_chain(m) == chain && m.safe.is_zero())
                     .map(|(name, _)| name.clone())
             })
             .unwrap_or_else(|| crate::onboard::corridor::machine_name(&chain));
@@ -2512,6 +2525,7 @@ impl Service {
             source_threshold,
             source_owners_copied,
             batch_handed_over: false,
+            owner_export,
             adopted: false,
             guardian_key_missing: false,
             limits_owed: false,
@@ -2564,8 +2578,11 @@ impl Service {
                 ),
                 crate::chain::chain_id_for(&cfg.chain),
             ) {
-                facts.batch_handed_over =
-                    batch_handed_over(&settings.state_dir(), chain_id, cfg.safe, digest);
+                let state = settings.state_dir();
+                facts.batch_handed_over = batch_handed_over(&state, chain_id, cfg.safe, digest);
+                // Downloaded and never queued: the file is the route, whatever the plan said.
+                facts.owner_export |= facts.batch_handed_over
+                    && !queued_for_the_owner(&state, chain_id, cfg.safe, digest);
             }
         }
         if facts.batch_executed
@@ -3257,7 +3274,7 @@ impl Service {
                 })?;
                 v["safe"] = serde_json::Value::Null;
                 v["safe_note"] = serde_json::json!(format!(
-                    "no safe is configured yet: `[safes.{name}]` still carries the starter's zero-address placeholder — Option 1 (quick setup) deploys one, with a working owner page; configure_safe records an existing one, but tell the owner first that in this version the owner's Orbit page doesn't open for a Safe that wasn't set up with this installation of Orbit, so the owner can't see it, pause it or change its settings from the page"
+                    "no safe is configured yet: `[safes.{name}]` still carries the starter's zero-address placeholder — setup creates one, with a working owner page"
                 ));
                 // `summary` is `next: identity_ok`, which does not apply to 0x0.
                 v["quick_setup"] = quick_setup;
@@ -3267,10 +3284,10 @@ impl Service {
                     crate::onboard::corridor::apply_cursor_to_status(&mut v, &chain, own)
                 });
                 if !moved {
-                    let placeholder_next = "Option 1 (quick setup) deploys a Safe; configure_safe records an existing one, but tell the owner first that in this version the owner's Orbit page doesn't open for a Safe that wasn't set up with this installation of Orbit, so the owner can't see it, pause it or change its settings from the page";
+                    let placeholder_next = "Setup creates the Safe: follow this status's next.";
                     // Summary in owner words; next carries the tools.
                     v["summary"] = serde_json::json!(
-                        "No Safe is set up yet: quick setup creates one, or you can connect an existing Safe."
+                        "No Safe is set up yet: setup creates one for you."
                     );
                     if let Some(stages) = v["stages"].as_array_mut() {
                         for s in stages {
@@ -3487,7 +3504,7 @@ impl Service {
             body["requested_onboarding_surface"] =
                 serde_json::json!(crate::onboard::surface::requested(&settings.state_dir()));
             let initial_chain = crate::onboard::surface::load_chain(&settings.state_dir());
-            let initial_setup = !settings.machines.values().any(|m| m.safe != Address::ZERO);
+            let initial_setup = !crate::onboard::setup_scope::any_set_up(&settings);
             let inputs_recorded = crate::kit_chain::SUPPORTED
                 .iter()
                 .chain(crate::kit_chain::EXISTING_SAFE_NETWORKS.iter())
@@ -3897,7 +3914,13 @@ impl Service {
                 && selection_error.is_none()
                 && crate::onboard::latest_compose_attempt(&settings.state_dir(), machine)
                     == crate::onboard::ComposeAttempt::Composed;
-            let expected_root = composed_root.map(|(_, root)| root);
+            // After a withdrawal the permissions in force are the ones to compare with, not the
+            // composition the owner withdrew.
+            #[cfg(feature = "write")]
+            let kept_root = self.root_kept_by_withdrawal(machine, live_root);
+            #[cfg(not(feature = "write"))]
+            let kept_root: Option<alloy::primitives::B256> = None;
+            let expected_root = kept_root.or(composed_root.map(|(_, root)| root));
             let configuration_only = crate::chain::chain_id_for(&cfg.chain).is_some_and(|id| {
                 crate::packages::configuration_only(
                     &crate::packages::setup_scoped(
@@ -3922,7 +3945,7 @@ impl Service {
                     } else if let Some(expected) = expected_root {
                         setup_plan.is_some()
                             && missing.is_empty()
-                            && composed
+                            && (composed || kept_root.is_some())
                             && expected != alloy::primitives::B256::ZERO
                             && live_root == Some(expected)
                             && enabled == Some(true)
@@ -4319,7 +4342,8 @@ impl Service {
                 first_setup_done && root_update_applies && self.root_update_pending(machine);
             #[cfg(not(feature = "write"))]
             let update_pending = false;
-            let update = match (update_pending, execution_confirmed) {
+            // A withdrawn update never ran: what is confirmed then is the permissions it left in force.
+            let update = match (update_pending, execution_confirmed && kept_root.is_none()) {
                 (false, _) => crate::onboard::root_update::RootUpdate::None,
                 (true, false) => crate::onboard::root_update::RootUpdate::Waiting,
                 (true, true) => crate::onboard::root_update::RootUpdate::Executed,
@@ -4340,8 +4364,9 @@ impl Service {
                     )
                     .await
             {
-                // An update that can't run any more (item 100) is no longer the next step.
-                if card["state"] == "cannot_run" {
+                // An update that can't run any more (item 100), or was withdrawn, is no longer the
+                // next step.
+                if card["state"] != "waiting" {
                     body["batch_prerequisites"]["next"] = card["next"].clone();
                     body["next"] = card["next"].clone();
                 }
@@ -4427,6 +4452,11 @@ impl Service {
                 self.remaining_operator_funding(&chain, operator, body["safe"].as_str()),
             )
             .await;
+            crate::onboard::quick_setup::mark_added_network(
+                &mut body["operator_funding"],
+                &settings,
+                &chain,
+            );
             // Before a Safe is configured on this network, its address is known (owned by the owner's wallets).
             if body["safe"].is_null()
                 && let Ok(p) = self.providers().get(&chain)
@@ -4633,6 +4663,8 @@ impl Service {
                 .and(crate::access_code::load(&settings.state_dir()).perk_tier)
         );
         // What still stands between this wallet and working, in the words already behind each verdict.
+        #[cfg(feature = "write")]
+        self.add_protection_state(&mut body);
         #[cfg(feature = "write")]
         if let Some(readiness) = self.readiness_of(&body) {
             body["readiness"] = readiness;
@@ -5182,7 +5214,7 @@ impl Service {
     }
 
     #[tool(
-        description = "LOCAL-STATE WRITE. Required surface: wizard or chat. Ask once: browser wizard or chat. Always allow either choice, including in a VM. On a remote host the browser link may need a private connection; if it does not open, switch to chat with saved progress. Do not ask environment or browser-proof questions. Optional browser_access evidence is advisory and never required to serve the owner page. Preserve authentication, signing and spend consent. Then choose an available network from get_onboarding_status.networks before its network connection; respect existing-Safe-only and coming-soon capabilities."
+        description = "LOCAL-STATE WRITE. Required surface: wizard or chat. Ask once: browser wizard or chat. Always allow either choice, including in a VM. On a remote host the browser link may need a private connection; if it does not open, switch to chat with saved progress. Do not ask environment or browser-proof questions. Optional browser_access evidence is advisory and never required to serve the owner page. Preserve authentication, signing and spend consent. Then follow `next`. Offer only networks whose quick_setup is true in get_onboarding_status.networks."
     )]
     pub(crate) async fn record_onboarding_surface(
         &self,
@@ -5228,24 +5260,8 @@ impl Service {
             crate::kit_chain::new_setup_availability(&chain)
                 .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?;
             refuse_unavailable_initial_chain(&settings, &chain, None)?;
-            let store =
-                crate::onboard::quick_setup::Store::new(settings.state_dir().join("quick-setup"));
             let existing = crate::onboard::surface::load_chain(&settings.state_dir());
-            let started = settings.machines.values().any(|m| m.safe != Address::ZERO)
-                || crate::kit_chain::SUPPORTED
-                    .iter()
-                    .chain(crate::kit_chain::EXISTING_SAFE_NETWORKS.iter())
-                    .any(|c| {
-                        store
-                            .get(
-                                c.key,
-                                crate::onboard::quick_setup::QuickSetupState::CollectInputs,
-                            )
-                            .ok()
-                            .flatten()
-                            .is_some()
-                    });
-            if started && existing.as_deref() != Some(chain.as_str()) {
+            if setup_started(&settings) && existing.as_deref() != Some(chain.as_str()) {
                 return Err(McpError::invalid_params(
                     "Initial setup is already recorded. Resume that chain; add another chain from Manage.",
                     None,
@@ -5263,11 +5279,24 @@ impl Service {
             }
             crate::onboard::surface::Surface::Chat => {
                 match crate::onboard::surface::load_chain(&settings.state_dir()) {
-                    None => crate::onboard::surface::choose_chain_next(),
+                    // With one network to start on there is nothing to choose: it is recorded here.
+                    None => match crate::onboard::surface::only_initial_network() {
+                        Some((key, once)) if !setup_started(&settings) => {
+                            crate::onboard::surface::record_chain(&settings.state_dir(), &key)
+                                .map_err(|e| {
+                                    McpError::internal_error(
+                                        crate::redact::scrub(&e.to_string()),
+                                        None,
+                                    )
+                                })?;
+                            format!("{once} {}", self.chat_setup_next(&settings))
+                        }
+                        _ => crate::onboard::surface::choose_chain_next(),
+                    },
                     Some(chain) if crate::kit_chain::new_safe_support(&chain).is_err() => {
                         crate::onboard::surface::existing_chain_next(&chain)
                     }
-                    Some(_) => crate::onboard::linear::keystore_next().to_owned(),
+                    Some(_) => self.chat_setup_next(&settings).to_owned(),
                 }
             }
         };
@@ -5324,7 +5353,7 @@ impl Service {
                 None,
             )
         })?;
-        if !settings.machines.values().any(|m| m.safe != Address::ZERO)
+        if !crate::onboard::setup_scope::any_set_up(&settings)
             && crate::onboard::surface::load_chain(&settings.state_dir())
                 .is_some_and(|selected| selected != chain)
         {
@@ -5691,7 +5720,8 @@ impl Service {
             )
         } else {
             let target_has_safe = settings.machines.values().any(|m| {
-                m.safe != Address::ZERO && crate::kit_chain::canonicalize(&m.chain) == chain
+                crate::kit_chain::canonicalize(&m.chain) == chain
+                    && crate::onboard::setup_scope::counts_as_set_up(&settings, m)
             });
             let source = if target_has_safe {
                 Ok(None)
@@ -5708,8 +5738,22 @@ impl Service {
                         .transpose()
                 })
             };
+            // The owner's answers for this network are in already: a changed connection asks nothing again.
+            let answered = matches!(source, Ok(None))
+                && crate::onboard::quick_setup::Store::new(
+                    settings.state_dir().join("quick-setup"),
+                )
+                .get(
+                    &chain,
+                    crate::onboard::quick_setup::QuickSetupState::CollectInputs,
+                )
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.inputs.is_some());
             let next = if crate::kit_chain::new_safe_support(&chain).is_err() {
                 crate::onboard::surface::existing_chain_next(&chain)
+            } else if answered {
+                CONNECTION_CHANGED_NEXT.to_string()
             } else if let Ok(Some(src)) = &source {
                 // The source Safe's current owners, read on chain; the saved copy for review only when that fails.
                 match crate::onboard::copied_owners::read(&settings.state_dir(), src).await {
@@ -5740,7 +5784,8 @@ impl Service {
             } else {
                 crate::onboard::linear::collect_inputs_next().to_string()
             };
-            if crate::kit_chain::new_safe_support(&chain).is_ok()
+            if !answered
+                && crate::kit_chain::new_safe_support(&chain).is_ok()
                 && crate::onboard::setup_plan::default_for_chain(&chain).is_none()
             {
                 format!("{next} {}", crate::kit_chain::explicit_setup_next(&chain))
@@ -6132,13 +6177,19 @@ impl Service {
             // one constant. `deploys_a_new_safe` keys on "this chain already has a Safe", so add-a-chain needs its own line.
             "adding_a_chain": crate::onboard::context::adding_a_chain_line(
                 &args.chain,
-                &crate::onboard::context::configured_elsewhere(&settings.machines, &args.chain),
+                &crate::onboard::context::set_up_elsewhere(&settings, &args.chain),
             ),
             "deploys_a_new_safe": crate::onboard::context::deploys_a_new_safe_line(
                 &args.chain,
                 &crate::onboard::context::configured_on_chain(&settings.machines, &args.chain),
             ),
-            "next": crate::onboarding_quick_setup::inputs_recorded_next(),
+            "next": if crate::onboard::context::set_up_elsewhere(&settings, &args.chain)
+                .is_empty()
+            {
+                crate::onboarding_quick_setup::inputs_recorded_next()
+            } else {
+                crate::onboarding_quick_setup::INPUTS_RECORDED_ADD_NETWORK_NEXT
+            },
             // The shell form only once the Safe exists; before it, the run that creates the Safe waits for the owner's start.
             "command_alternative": safe_exists_on_chain.then(|| format!(
                 "{} — runs (or resumes) Option 1 on this chain with these inputs; get_onboarding_status(chain) shows the picture",
@@ -6620,6 +6671,17 @@ impl Service {
                 ));
             }
             let state = settings.state_dir();
+            // One that would end at logout is moved to this session first; the gate then finds the
+            // moved one, or none and starts it.
+            #[cfg(unix)]
+            if let Some(moving) = crate::watchdog_autostart::move_to_this_session(&state) {
+                for _ in 0..150 {
+                    if moving.exited().is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+            }
             // The start gate: everything that decides whether a new watchdog may start runs in
             // `watchdog_start_gate`, which the tests drive.
             let (_startup, runtime) = match watchdog_start_gate(
@@ -6682,8 +6744,8 @@ impl Service {
                 &restart_settings.rpc_urls,
             )
             .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?;
-            let binary = std::env::current_exe().ok().and_then(|p|p.parent().map(|d|d.join("orbit-watchdog")))
-            .filter(|p|p.is_file()).ok_or_else(|| McpError::invalid_params("The matching orbit-watchdog binary is unavailable beside Orbit. Install the complete release on this host, then resume prepare_watchdog.", None))?;
+            let binary = crate::watchdog_autostart::binary_beside_orbit()
+                .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?;
             revalidate_scope()?;
             {
                 let current = self.inner.settings.read().unwrap();
@@ -6692,46 +6754,14 @@ impl Service {
                 crate::watchdog_config::save_startup(&path, saved.as_deref(), &config)
                     .map_err(|e| McpError::internal_error(crate::redact::scrub(&e), None))?;
             }
-            let log = crate::watchdog_runtime::directory(&state).join("watchdog.log");
-            let mut options = std::fs::OpenOptions::new();
-            options.create(true).append(true);
+            let log = crate::watchdog_autostart::log_path(&state);
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-            }
-            let output = options.open(&log).map_err(|e| {
-                McpError::internal_error(crate::redact::scrub(&e.to_string()), None)
-            })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                output
-                    .set_permissions(std::fs::Permissions::from_mode(0o600))
-                    .map_err(|e| {
-                        McpError::internal_error(crate::redact::scrub(&e.to_string()), None)
-                    })?;
-            }
-            drop(runtime); // The child acquires this same lock before opening its signer.
-            // In its own session, so an AI app reconnect doesn't stop it. Reaped by this process or, after it, the system.
-            let mut command = std::process::Command::new(&binary);
-            command.arg("--config").arg(&path);
-            // Only what the guardian's signer and the runtime need.
-            let guardian_signer = crate::watchdog_config::parse(&config)
-                .map(|c| c.guardian)
-                .map_err(|e| McpError::internal_error(crate::redact::scrub(&e), None))?;
-            let env = crate::watchdog_runtime::watchdog_env(&guardian_signer, std::env::vars_os());
-            #[cfg(unix)]
-            let spawned = crate::watchdog_runtime::spawn_in_own_session(command, env, output)
-                .map_err(|e| {
-                    McpError::internal_error(
-                        crate::redact::scrub(&format!("Watchdog startup failed: {e}")),
-                        None,
-                    )
-                })?;
+            let spawned =
+                crate::watchdog_autostart::start(&state, &path, &config, &binary, runtime)
+                    .map_err(|e| McpError::internal_error(crate::redact::scrub(&e), None))?;
             #[cfg(not(unix))]
             let spawned: crate::watchdog_runtime::Spawned = {
-                let _ = (command, env, output);
+                let _ = (binary, runtime);
                 return Err(McpError::invalid_params(
                     "This host cannot start a supported user watchdog process.",
                     None,
@@ -6740,11 +6770,8 @@ impl Service {
             let pid = spawned.pid;
             let expected_digest = crate::watchdog_runtime::digest(&config);
             match first_report(&spawned, FIRST_REPORT_POLLS, || {
-                crate::watchdog_runtime::load(&state).filter(|cycle| {
-                    cycle.pid == pid
-                        && cycle.config_digest == expected_digest
-                        && cycle.matches(&scope, chrono::Utc::now().timestamp())
-                })
+                recorded_start(&state, pid, &expected_digest)
+                    .filter(|cycle| cycle.matches(&scope, chrono::Utc::now().timestamp()))
             })
             .await
             {
@@ -6758,8 +6785,12 @@ impl Service {
                             expected_chain_id: scope.chain_id,
                         },
                     );
+                    crate::watchdog_autostart::clear_turned_off(&state)
+                        .map_err(|e| McpError::internal_error(crate::redact::scrub(&e), None))?;
+                    crate::watchdog_autostart::keep_login_item(&state);
+                    let after_restart = crate::watchdog_autostart::after_restart(&state);
                     return Ok(CallToolResult::success(vec![Content::text(json_pretty(
-                        &serde_json::json!({"status":"healthy","scope":scope,"cycle":cycle,"config":path,"runtime":"user_process","restart_on_host_reboot":false,"next":"get_onboarding_status for available capabilities"}),
+                        &serde_json::json!({"status":"healthy","scope":scope,"cycle":cycle,"config":path,"runtime":"user_process","restart_on_host_reboot":after_restart.by_itself(),"after_restart":after_restart,"next":"get_onboarding_status for available capabilities"}),
                     ))]));
                 }
                 // It stopped before its first report: a failed start now, not a wait that can't end.
@@ -6775,7 +6806,7 @@ impl Service {
                 FirstReport::NotYet => {}
             }
             Ok(CallToolResult::success(vec![Content::text(json_pretty(
-                &serde_json::json!({"status":"starting_or_blocked","pid":pid,"config":path,"log":log,"runtime":"user_process","restart_on_host_reboot":false,"completion_confirmed":false,"next":"Read get_onboarding_status and the watchdog log. A spawned process is not a verified healthy cycle; do not claim completion or launch another copy."}),
+                &serde_json::json!({"status":"starting_or_blocked","pid":pid,"config":path,"log":log,"runtime":"user_process","restart_on_host_reboot":false,"still_turned_off":crate::watchdog_autostart::turned_off(&state).is_some(),"completion_confirmed":false,"next":"Read get_onboarding_status and the watchdog log. A spawned process is not a verified healthy cycle; do not claim completion or launch another copy."}),
             ))]))
         }
     }
@@ -6854,6 +6885,24 @@ enum FirstReport<T> {
     Exited(std::process::ExitStatus),
     /// Still running, no report yet.
     NotYet,
+}
+
+/// What the watchdog started as `pid` with these settings has recorded. Its first record, healthy or
+/// not, is what turns protection back on after it was turned off here: the first healthy check can
+/// come after `prepare_watchdog` stopped waiting.
+#[cfg(feature = "write")]
+fn recorded_start(
+    state: &std::path::Path,
+    pid: u32,
+    digest: &str,
+) -> Option<crate::watchdog_runtime::Cycle> {
+    let cycle = crate::watchdog_runtime::load(state)
+        .filter(|cycle| cycle.pid == pid && cycle.config_digest == digest && cycle.live())?;
+    if let Err(e) = crate::watchdog_autostart::clear_turned_off(state) {
+        // The answer to a healthy report repeats it, and the marker keeps saying so until then.
+        tracing::warn!(error = %crate::redact::scrub(&e), "turned-off marker not cleared");
+    }
+    Some(cycle)
 }
 
 /// Polls every half second, up to `polls` times, for the started watchdog's first report
@@ -6956,6 +7005,11 @@ async fn watchdog_start_gate(
     let startup = crate::watchdog_runtime::StartupLock::acquire(state)
         .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?;
     if let Some(cycle) = crate::watchdog_runtime::load(state) {
+        // It runs and the user wants it on, whatever it is asked to cover below.
+        if cycle.live() {
+            crate::watchdog_autostart::clear_turned_off(state)
+                .map_err(|e| McpError::internal_error(crate::redact::scrub(&e), None))?;
+        }
         let saved_digest = crate::watchdog_config::read(
             &crate::watchdog_runtime::directory(state).join("watchdog.toml"),
         )
@@ -7155,8 +7209,11 @@ pub(crate) fn terms_answer(
 /// could be read (it needs the access key, which is set up once the wallet exists).
 pub(crate) const DEFAULT_PACKAGES_NOT_KNOWN_YET: &str = "The defaults are recorded, but recorded.setup_plan.package_ids holds only the required packages for now: the full list of default packages can be read once the wallet exists and its free access key is set up. Do not name packages to the owner yet. When run_quick_setup then returns corridor.default_package_ids, pass those to select_setup_packages and name those packages to the owner in that same reply; do not ask again.";
 
+/// `next` of record_rpc_profile once the owner's setup answers are recorded.
+const CONNECTION_CHANGED_NEXT: &str = "The network connection is saved. The owner's answers are already recorded, so don't ask again. Follow get_onboarding_status.next.";
+
 fn inputs_recorded_wait_next() -> &'static str {
-    "Your wallets and approval threshold are recorded. One question is left before setup runs: ask the user module_wait.question, or for their care level (it sets the wait), and record the answer by calling record_quick_setup_inputs again with the same answers plus module_cooldown_seconds or preset. Then `run_quick_setup` on this chain; it deploys the Safe and module and stops only when the user must act."
+    "Your wallets and approval threshold are recorded. One question is left before setup runs: ask the user module_wait.question, or for their care level (it sets the wait), and record the answer by calling record_quick_setup_inputs again with the same answers plus module_cooldown_seconds or preset. Then follow that answer's next."
 }
 
 // A read-only build cannot reconcile the write pipeline's approval journals.
@@ -7216,6 +7273,20 @@ fn new_setup_handoff_pending(
 }
 
 impl Service {
+    /// `protection.state`: the protection status's word for it, so the setup page needs no rule of
+    /// its own to tell a stopped watchdog from one that never started.
+    #[cfg(feature = "write")]
+    fn add_protection_state(&self, body: &mut serde_json::Value) {
+        if !body["protection"].is_object() {
+            return;
+        }
+        let pending =
+            crate::watchdog_restart::pending_restart(&self.settings().state_dir()).is_some();
+        let now = chrono::Utc::now().timestamp();
+        let entry = crate::owner::protection_status::entry("", &body["protection"], pending, now);
+        body["protection"]["state"] = entry["state"].clone();
+    }
+
     /// The status's `readiness` for the wallet it is about (`batch_prerequisites.machine`, else
     /// `safe`), or `None` when it names no configured wallet. Protection is the protection status's
     /// entry for this verdict, with its last good answer, so it says what the owner page says.
@@ -7385,6 +7456,38 @@ impl Service {
     }
 }
 
+/// Whether setup has begun on this computer: a Safe was set up
+/// ([`crate::onboard::setup_scope::any_set_up`]), or the owner's answers are recorded for a network.
+fn setup_started(settings: &Settings) -> bool {
+    let store = crate::onboard::quick_setup::Store::new(settings.state_dir().join("quick-setup"));
+    crate::onboard::setup_scope::any_set_up(settings)
+        || crate::kit_chain::SUPPORTED
+            .iter()
+            .chain(crate::kit_chain::EXISTING_SAFE_NETWORKS.iter())
+            .any(|c| {
+                store
+                    .get(
+                        c.key,
+                        crate::onboard::quick_setup::QuickSetupState::CollectInputs,
+                    )
+                    .ok()
+                    .flatten()
+                    .is_some()
+            })
+}
+
+impl Service {
+    /// Where chat takes over: the agent's key first, or, once it exists, from where setup was.
+    fn chat_setup_next(&self, settings: &Settings) -> &'static str {
+        let key = settings.state_dir().join("keystore").join("operator.json");
+        if self.signer_operator().is_some() || key.exists() {
+            crate::onboard::linear::CONTINUE_IN_CHAT
+        } else {
+            crate::onboard::linear::keystore_next()
+        }
+    }
+}
+
 /// An owner batch that was already prepared (its reviewed artifact exists) and has not run is not offered
 /// for generation again; `next` points at its status instead.
 pub(crate) fn mark_existing_review(
@@ -7398,7 +7501,7 @@ pub(crate) fn mark_existing_review(
     prereq["can_generate"] = serde_json::json!(false);
     prereq["owner_batch_ready"] = serde_json::json!(true);
     prereq["next"] = serde_json::json!(
-        "The owner batch is already prepared and waits for approval in the Safe app. Read get_reviewed_batch_status for it; do not generate it again."
+        "The owner batch is already prepared; do not generate it again. Follow this status's `next`: it says whether to send it, have the owner import the file, or wait for their approval."
     );
 }
 
@@ -7965,6 +8068,53 @@ mod rpc_scope_tests {
         server.abort();
     }
 
+    /// Before the Safe exists, a changed connection asks the setup questions only while they are open.
+    #[tokio::test]
+    async fn a_changed_connection_does_not_ask_recorded_answers_again() {
+        use crate::onboard::quick_setup::{QuickSetupInputs, QuickSetupState, Receipt, Store};
+        let dir = tempfile::tempdir().unwrap();
+        let svc = crate::tools::tests::offline_service(dir.path()).await;
+        svc.inner.settings.write().unwrap().machines.clear();
+        save_config(&svc);
+        let (url, _, _, server) = endpoint(8453, false).await;
+        let open = body(
+            svc.record_rpc_profile(Parameters(args("base", &url, None)))
+                .await
+                .unwrap(),
+        );
+        let questions = crate::onboard::linear::collect_inputs_next();
+        assert!(
+            open["next"].as_str().unwrap().contains(questions),
+            "{}",
+            open["next"]
+        );
+        Store::new(dir.path().join("quick-setup"))
+            .put(&Receipt {
+                state: QuickSetupState::CollectInputs,
+                chain: "base".into(),
+                predicted: None,
+                actual: None,
+                detail: Default::default(),
+                expected_owners: None,
+                inputs: Some(QuickSetupInputs {
+                    signers: vec![Address::repeat_byte(1)],
+                    threshold: 1,
+                    tier: None,
+                    preset: None,
+                    balance_anchor: None,
+                    allow_debt: None,
+                }),
+            })
+            .unwrap();
+        let answered = body(
+            svc.record_rpc_profile(Parameters(args("base", &url, None)))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(answered["next"], super::CONNECTION_CHANGED_NEXT);
+        server.abort();
+    }
+
     /// A setup on this network whose last run stopped before the end.
     fn unfinished_run(svc: &Service, chain: &str) {
         let store =
@@ -8289,7 +8439,7 @@ fn refuse_unavailable_initial_chain(
     chain: &str,
     scope: Option<&crate::onboard::setup_scope::Scope>,
 ) -> Result<(), McpError> {
-    let configured = settings.machines.values().any(|m| m.safe != Address::ZERO);
+    let configured = crate::onboard::setup_scope::any_set_up(settings);
     let adding = scope.is_some_and(|s| s.source_safe.is_some());
     let started = crate::onboard::quick_setup::Store::new(settings.state_dir().join("quick-setup"))
         .get(
@@ -9141,6 +9291,69 @@ mod watchdog_start_tests {
             Ok(StartGate::Answer(a)) => panic!("answered instead of starting: {a:?}"),
             Err(e) => panic!("refused: {}", e.message),
         }
+    }
+
+    fn turned_off(state: &std::path::Path) -> bool {
+        crate::watchdog_autostart::turned_off(state).is_some()
+    }
+    fn turn_off(state: &std::path::Path) {
+        let path = crate::watchdog_runtime::directory(state).join("turned-off.json");
+        crate::watchdog_config::save(&path, b"{\"since\":1}").unwrap();
+    }
+
+    /// Protection turned off here is on again with the new watchdog's first record, healthy or not.
+    /// One that ended before that leaves it off.
+    #[tokio::test]
+    async fn the_first_record_of_the_new_watchdog_turns_protection_back_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        turn_off(state);
+        let me = std::process::id();
+        assert!(super::recorded_start(state, me, "new").is_none());
+        let starting = || Some("Starting; first verified cycle pending".to_owned());
+        crate::watchdog_runtime::record(state, "old", vec![], starting()).unwrap();
+        assert!(
+            super::recorded_start(state, me, "new").is_none(),
+            "other settings"
+        );
+        assert!(
+            super::recorded_start(state, me + 1, "old").is_none(),
+            "another process"
+        );
+        assert!(turned_off(state));
+        crate::watchdog_runtime::record(state, "new", vec![], starting()).unwrap();
+        assert!(!super::recorded_start(state, me, "new").unwrap().healthy);
+        assert!(!turned_off(state));
+    }
+
+    /// Asking for protection while a watchdog runs clears it too, though it isn't healthy yet.
+    #[tokio::test]
+    async fn the_start_gate_turns_it_back_on_for_a_running_watchdog_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        turn_off(state);
+        assert!(matches!(gate(state).await, Ok(StartGate::Start { .. })));
+        assert!(turned_off(state), "nothing runs yet");
+        let toml = b"# fixture\n";
+        let path = crate::watchdog_runtime::directory(state).join("watchdog.toml");
+        crate::watchdog_config::save(&path, toml).unwrap();
+        let svc = crate::tools::tests::offline_service(state).await;
+        let cfg = svc.machine_cfg("demo").unwrap();
+        let scope = crate::watchdog_runtime::Scope {
+            chain_id: crate::chain::chain_id_for(&cfg.chain).unwrap(),
+            safe: cfg.safe,
+            module: cfg.module,
+            guardian: alloy::primitives::Address::repeat_byte(9),
+        };
+        let digest = crate::watchdog_runtime::digest(toml);
+        let error = Some("not checked yet".to_owned());
+        crate::watchdog_runtime::record(state, &digest, vec![scope], error).unwrap();
+        let Ok(StartGate::Answer(answer)) = gate(state).await else {
+            panic!("a running watchdog is answered, not started again");
+        };
+        let answer = serde_json::to_string(&answer).unwrap();
+        assert!(answer.contains("verifying"), "{answer}");
+        assert!(!turned_off(state));
     }
 
     /// A running watchdog from an older Orbit is said by prepare_watchdog's "already running" answer and by

@@ -213,3 +213,122 @@ fn urls_are_stripped_and_plain_words_kept() {
     assert_eq!(strip_urls("a \"wss://x/y\" b"), "a \"[url removed]\" b");
     assert_eq!(strip_urls("://dangling"), "[url removed]");
 }
+
+fn holding(i: usize, kind: HoldingKind, value: Option<&str>) -> Holding {
+    Holding {
+        id: format!("8453:0x{}:token:{i}", "11".repeat(20)),
+        chain: 8453,
+        safe: format!("0x{}", "11".repeat(20)),
+        wallet: "main".into(),
+        account: Some("0xacc".into()),
+        kind,
+        name: "USDC".into(),
+        asset: Some("USDC".into()),
+        asset_address: Some(format!("0x{}", "22".repeat(20))),
+        amount: Some("1250.5".into()),
+        protocol: Some("aavev3".into()),
+        group: Some("g".into()),
+        value_usd: value.map(str::to_owned),
+        priced: if value.is_some() {
+            Priced::Now
+        } else {
+            Priced::No
+        },
+        counted: true,
+        as_of: 1_800_000_000,
+    }
+}
+
+fn with_holdings(rows: Vec<Holding>) -> Parts {
+    let mut p = parts();
+    p.holdings = Some(Holdings {
+        v: 1,
+        rows,
+        not_read: vec![NotRead {
+            chain: 999,
+            safe: "0x33".into(),
+            wallet: "trading".into(),
+            account: None,
+            what: "hyperliquid",
+        }],
+        more: 0,
+        complete: true,
+    });
+    p
+}
+
+fn sealed(p: &Parts) -> Value {
+    let body = seal(&PairingKeys::from_secret(&S), &INBOX, "id", 1, 1, 1, p).unwrap();
+    assert!(body.len() <= SNAPSHOT_MAX);
+    open(1, &body)
+}
+
+/// Every field of a row and of a not-read entry reaches the page, and none is one the exclusion
+/// rule drops.
+#[test]
+fn a_full_holdings_row_survives_sealing_unchanged() {
+    let p = with_holdings(vec![holding(0, HoldingKind::HlEquity, Some("-3.50"))]);
+    let sent = sealed(&p)["holdings"].clone();
+    assert_eq!(
+        sent,
+        serde_json::to_value(p.holdings.as_ref().unwrap()).unwrap()
+    );
+    let mut cleaned = sent.clone();
+    clean(&mut cleaned);
+    assert_eq!(cleaned, sent);
+    assert_eq!(sent["rows"][0].as_object().unwrap().len(), 16);
+    // An older Orbit's snapshot has no such field, so the page can tell the two apart.
+    assert!(sealed(&parts()).get("holdings").is_none());
+}
+
+#[test]
+fn holdings_text_carries_no_links_and_stays_short() {
+    let mut r = holding(0, HoldingKind::Token, None);
+    r.name = format!("visit https://x.example/key {}", "é".repeat(200));
+    let v = sealed(&with_holdings(vec![r]));
+    let name = v["holdings"]["rows"][0]["name"].as_str().unwrap();
+    assert!(!name.contains("://"), "{name}");
+    assert_eq!(name.chars().count(), LABEL_MAX);
+}
+
+/// Too much to send: activity goes first, then the smallest holdings, and the page is told.
+#[test]
+fn holdings_are_cut_last_and_never_silently() {
+    // 251 rows of ordinary size: one too many.
+    let mut rows: Vec<Holding> = (0..249)
+        .map(|i| holding(i, HoldingKind::Token, Some(&format!("{}", i + 1))))
+        .collect();
+    rows.push(holding(249, HoldingKind::Loan, Some("0.01")));
+    rows.push(holding(250, HoldingKind::Token, None));
+    let mut p = with_holdings(rows);
+    p.activity = (0..50)
+        .map(|i| row(i, json!({"note": "x".repeat(900)})))
+        .collect();
+    let v = sealed(&p);
+    let h = &v["holdings"];
+    assert_eq!(
+        (h["more"].clone(), h["complete"].clone()),
+        (json!(1), json!(false))
+    );
+    let kept = h["rows"].as_array().unwrap();
+    assert_eq!(kept.len(), 250);
+    assert!(kept.iter().any(|r| r["kind"] == "loan"));
+    assert!(kept.iter().any(|r| r["value_usd"].is_null()));
+    assert!(
+        kept.iter().all(|r| r["value_usd"] != "1"),
+        "the smallest went"
+    );
+    assert!(v["activity"].as_array().unwrap().len() < 50);
+    // Rows too long for the space even with no activity: more are cut, and it is still sent.
+    for r in &mut p.holdings.as_mut().unwrap().rows {
+        r.id = "i".repeat(700);
+    }
+    let v = sealed(&p);
+    let (n, more) = (
+        v["holdings"]["rows"].as_array().unwrap().len(),
+        v["holdings"]["more"].as_u64().unwrap() as usize,
+    );
+    assert!(n > 50 && n < 250, "{n}");
+    assert_eq!(n + more, 251);
+    assert!(v["activity"].as_array().unwrap().is_empty());
+}

@@ -244,7 +244,51 @@ pub fn wallets(machine: &str, chain: &str, changed: bool, now: i64) -> NeedItem 
 /// How long a wallet check is reused (about 5 min).
 pub const WALLET_CHECK_TTL_S: i64 = 300;
 
-type WalletCache = std::sync::Mutex<Option<(i64, String, Vec<NeedItem>)>>;
+/// A check that couldn't be made: `safe` is the wallet's name, empty when it has none here.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unread {
+    pub safe: String,
+    pub address: String,
+    pub chain: String,
+    /// `setup`, `plan`, `wallet` (who controls it) or `earlier_address`.
+    pub what: &'static str,
+}
+
+/// Items and the checks behind them that couldn't be made.
+#[derive(Clone, Debug, Default)]
+pub struct Listed {
+    pub items: Vec<NeedItem>,
+    pub unread: Vec<Unread>,
+}
+
+impl From<Vec<NeedItem>> for Listed {
+    fn from(items: Vec<NeedItem>) -> Self {
+        Self {
+            items,
+            unread: Vec::new(),
+        }
+    }
+}
+
+impl Listed {
+    fn of(checks: Vec<Result<Option<NeedItem>, Unread>>) -> Self {
+        let mut out = Self::default();
+        for check in checks {
+            match check {
+                Ok(item) => out.items.extend(item),
+                Err(unread) => out.unread.push(unread),
+            }
+        }
+        out
+    }
+
+    pub fn extend(&mut self, other: Self) {
+        self.items.extend(other.items);
+        self.unread.extend(other.unread);
+    }
+}
+
+type WalletCache = std::sync::Mutex<Option<(i64, String, Listed)>>;
 static WALLET_CACHE: std::sync::OnceLock<WalletCache> = std::sync::OnceLock::new();
 
 /// A cached answer is reused while it is younger than the TTL and was taken
@@ -262,8 +306,9 @@ fn safes_key(ctx: &PipelineCtx) -> String {
         .join("|")
 }
 
-/// [`wallets_read`], reused for [`WALLET_CHECK_TTL_S`]: Home asks every 30 s.
-pub async fn wallets_live(ctx: &PipelineCtx, now: i64) -> Vec<NeedItem> {
+/// [`wallets_read`], reused for [`WALLET_CHECK_TTL_S`] when every wallet was read: Home asks every
+/// 30 s, and a check that failed is made again.
+pub async fn wallets_live(ctx: &PipelineCtx, now: i64) -> Listed {
     let key = safes_key(ctx);
     let cache = WALLET_CACHE.get_or_init(|| std::sync::Mutex::new(None));
     if let Ok(guard) = cache.lock()
@@ -272,41 +317,49 @@ pub async fn wallets_live(ctx: &PipelineCtx, now: i64) -> Vec<NeedItem> {
     {
         return items.clone();
     }
-    let items = wallets_read(ctx, now).await;
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((now, key, items.clone()));
+    let read = wallets_read(ctx, now).await;
+    if read.unread.is_empty()
+        && let Ok(mut guard) = cache.lock()
+    {
+        *guard = Some((now, key, read.clone()));
     }
-    items
+    read
 }
 
 /// How long one Safe's owner read (or one earlier
 /// address's money check) may take on Home. One that doesn't answer in time
-/// says nothing, like one that fails.
+/// is unread, like one that fails.
 pub const OWNER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// One owners-and-threshold read per Safe, judged against its record. A read
-/// that fails or doesn't answer in time says nothing (no item), never
-/// "confirm". The Safes are read together, not one after another.
-pub async fn wallets_read(ctx: &PipelineCtx, now: i64) -> Vec<NeedItem> {
+/// that fails or doesn't answer in time is unread, never "confirm". The Safes
+/// are read together, not one after another.
+pub async fn wallets_read(ctx: &PipelineCtx, now: i64) -> Listed {
     use crate::onboard::owner_pin;
     let state = ctx.settings.state_dir();
     let reads = ctx.settings.machines.iter().filter_map(|(name, cfg)| {
         if cfg.safe.is_zero() || cfg.module.is_zero() {
             return None;
         }
-        let (Ok(provider), Some(chain_id)) = (
-            ctx.providers.get(&cfg.chain),
-            crate::chain::chain_id_for(&cfg.chain),
-        ) else {
-            return None;
-        };
         let state = &state;
         Some(async move {
+            let unread = || Unread {
+                safe: name.clone(),
+                address: cfg.safe.to_checksum(None),
+                chain: cfg.chain.clone(),
+                what: "wallet",
+            };
+            let (Ok(provider), Some(chain_id)) = (
+                ctx.providers.get(&cfg.chain),
+                crate::chain::chain_id_for(&cfg.chain),
+            ) else {
+                return Err(unread());
+            };
             let Ok(Ok((owners, threshold))) =
                 tokio::time::timeout(OWNER_READ_TIMEOUT, owner_pin::read_live(provider, cfg.safe))
                     .await
             else {
-                return None;
+                return Err(unread());
             };
             let pin = owner_pin::trusted(
                 state,
@@ -314,20 +367,16 @@ pub async fn wallets_read(ctx: &PipelineCtx, now: i64) -> Vec<NeedItem> {
                 chain_id,
                 cfg.safe,
             );
-            match owner_pin::judge(pin, &owners, threshold) {
+            Ok(match owner_pin::judge(pin, &owners, threshold) {
                 Err(owner_pin::PinVerdict::Changed) => Some(wallets(name, &cfg.chain, true, now)),
                 Err(owner_pin::PinVerdict::NotRecorded) => {
                     Some(wallets(name, &cfg.chain, false, now))
                 }
                 _ => None,
-            }
+            })
         })
     });
-    futures::future::join_all(reads)
-        .await
-        .into_iter()
-        .flatten()
-        .collect()
+    Listed::of(futures::future::join_all(reads).await)
 }
 
 /// Money at an address shown earlier for wallets that have since
@@ -358,12 +407,12 @@ pub fn earlier_address(entry: &crate::onboard::predicted_safe::ShownAddress, now
     )
 }
 
-type EarlierCache = std::sync::Mutex<Option<(i64, Vec<NeedItem>)>>;
+type EarlierCache = std::sync::Mutex<Option<(i64, Listed)>>;
 static EARLIER_CACHE: std::sync::OnceLock<EarlierCache> = std::sync::OnceLock::new();
 
 /// The earlier addresses with money at them, reused for
 /// [`WALLET_CHECK_TTL_S`] like the wallet checks.
-pub async fn earlier_addresses_live(ctx: &PipelineCtx, now: i64) -> Vec<NeedItem> {
+pub async fn earlier_addresses_live(ctx: &PipelineCtx, now: i64) -> Listed {
     let cache = EARLIER_CACHE.get_or_init(|| std::sync::Mutex::new(None));
     if let Ok(guard) = cache.lock()
         && let Some((at, items)) = guard.as_ref()
@@ -372,19 +421,28 @@ pub async fn earlier_addresses_live(ctx: &PipelineCtx, now: i64) -> Vec<NeedItem
     {
         return items.clone();
     }
-    let items = earlier_addresses_read(ctx, now).await;
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((now, items.clone()));
+    let read = earlier_addresses_read(ctx, now).await;
+    if read.unread.is_empty()
+        && let Ok(mut guard) = cache.lock()
+    {
+        *guard = Some((now, read.clone()));
     }
-    items
+    read
 }
 
 /// Every shown address that isn't for the current wallets, checked for
-/// money. A read that fails says nothing for that address.
-pub async fn earlier_addresses_read(ctx: &PipelineCtx, now: i64) -> Vec<NeedItem> {
+/// money. A read that fails leaves that address unread, and so does the record
+/// of them when it can't be read.
+pub async fn earlier_addresses_read(ctx: &PipelineCtx, now: i64) -> Listed {
     let state = ctx.settings.state_dir();
+    let unread = |address: String, chain: &str| Unread {
+        safe: String::new(),
+        address,
+        chain: chain.to_string(),
+        what: "earlier_address",
+    };
     let Ok(all) = crate::onboard::predicted_safe::shown(&state) else {
-        return Vec::new();
+        return Listed::of(vec![Err(unread(String::new(), ""))]);
     };
     let store = crate::onboard::quick_setup::Store::new(state.join("quick-setup"));
     let checks = all.iter().filter_map(|entry| {
@@ -395,13 +453,14 @@ pub async fn earlier_addresses_read(ctx: &PipelineCtx, now: i64) -> Vec<NeedItem
         if current.as_ref().is_some_and(|seed| entry.is_for(seed)) {
             return None;
         }
-        let (Ok(provider), Some(chain_id)) = (
-            ctx.providers.get(&entry.chain),
-            crate::chain::chain_id_for(&entry.chain),
-        ) else {
-            return None;
-        };
+        let failed = unread(entry.address.to_checksum(None), &entry.chain);
         Some(async move {
+            let (Ok(provider), Some(chain_id)) = (
+                ctx.providers.get(&entry.chain),
+                crate::chain::chain_id_for(&entry.chain),
+            ) else {
+                return Err(failed);
+            };
             let there = tokio::time::timeout(
                 OWNER_READ_TIMEOUT,
                 crate::onboard::predicted_safe::money_may_be_there(
@@ -411,14 +470,13 @@ pub async fn earlier_addresses_read(ctx: &PipelineCtx, now: i64) -> Vec<NeedItem
                 ),
             )
             .await;
-            (there == Ok(Ok(true))).then(|| earlier_address(entry, now))
+            match there {
+                Ok(Ok(there)) => Ok(there.then(|| earlier_address(entry, now))),
+                _ => Err(failed),
+            }
         })
     });
-    futures::future::join_all(checks)
-        .await
-        .into_iter()
-        .flatten()
-        .collect()
+    Listed::of(futures::future::join_all(checks).await)
 }
 
 #[cfg(test)]
@@ -445,7 +503,7 @@ fn readiness_open(action: Option<&str>) -> Option<&'static str> {
 pub fn readiness(wallets: &[serde_json::Value], now: i64) -> Option<NeedItem> {
     let mut best: Option<(&serde_json::Value, &serde_json::Value, &str)> = None;
     for w in wallets {
-        if w["readiness"]["ready"].as_bool() != Some(false) {
+        if w["readiness"]["ready"].as_bool() != Some(false) || w["never_set_up"] == true {
             continue;
         }
         let Some(list) = w["readiness"]["items"].as_array() else {

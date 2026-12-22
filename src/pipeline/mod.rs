@@ -5442,17 +5442,86 @@ async fn execute_with_policy_inner(
     ) {
         persist_core_order_sent(&ctx.indexer.lock().unwrap(), &result.idempotency_key, &sent);
     }
-    // A withdraw is EVM-confirmed and Core-pending until Core says otherwise; a deposit says what
-    // the next withdraw will need. The top-level status is "success" only once HyperCore shows the
-    // move: execute reads Core within the existing post-broadcast re-ask budget; a move not seen
-    // by then is "sent_waiting_for_hyperliquid".
+    let core_headline = confirm_on_core(
+        ctx,
+        machine,
+        cfg,
+        call,
+        core.target,
+        transfer_plan.as_ref(),
+        &mut result,
+    )
+    .await;
+    if let Some(note) = requote_note {
+        let mut n = result.notes.take().unwrap_or_else(|| serde_json::json!({}));
+        n["requote"] = serde_json::json!(note);
+        result.notes = Some(n);
+    }
+    // Circuit breaker: record this action's realized-loss observation (best-effort; never fails the execution).
+    crate::heap_future::on_heap(|| {
+        breaker::record_observation(ctx, machine, cfg, &result, &facts_sim)
+    })
+    .await;
+    // The headline follows Core, and the ledger keeps the Core block so list_executions (and a
+    // same-key replay) can finish the check.
+    if let Some(headline) = core_headline {
+        result.status = headline.to_owned();
+        persist_core_transfer(ctx, &result);
+    }
+    // The order block goes into the ledger too: the order check (`hl_monitor`) and the order-slot
+    // check read what Orbit sent from the stored row, never from this reply.
+    if result.core_order.is_some() {
+        persist_core_order(&ctx.indexer.lock().unwrap(), &result);
+    }
+    timings.phase("accounting_refresh");
+    result.timings = Some(timings.json());
+    Ok(ExecOutcome::Executed(result))
+}
+
+/// A withdraw is EVM-confirmed and Core-pending until Core says otherwise; a deposit says what
+/// the next withdraw will need. The top-level status is "success" only once HyperCore shows the
+/// move: execute reads Core within the existing post-broadcast re-ask budget; a move not seen
+/// by then is "sent_waiting_for_hyperliquid".
+///
+/// Both paths that send call it (`execute_with_policy` and an approved review, `run_confirmed`).
+/// Returns that top-level status when the call moved money on Core; the caller applies it after the
+/// steps that read the EVM result. It only reads: nothing is ever sent again from here.
+async fn confirm_on_core(
+    ctx: &PipelineCtx,
+    machine: &str,
+    cfg: &crate::settings::MachineConfig,
+    call: &CallSpec,
+    target: ExecTarget,
+    transfer_plan: Option<&core_transfer::TransferPlan>,
+    result: &mut ExecutionResult,
+) -> Option<&'static str> {
     let mut core_headline: Option<&'static str> = None;
+    // Noted before Hyperliquid is asked, and also while the outcome is open: a balance read before
+    // this move is never added to one read after it.
+    if !matches!(target, ExecTarget::Dev)
+        && !matches!(result.status.as_str(), "reverted" | "dropped")
+        && transfer_plan.map_or_else(
+            || core_transfer::is_perp_deposit(ctx, machine, call),
+            |p| matches!(p.kind, core_transfer::TransferKind::WithdrawToEvm { .. }),
+        )
+    {
+        crate::reads::hypercore_holdings::note_move(
+            &ctx.indexer,
+            cfg.safe,
+            chrono::Utc::now().timestamp(),
+        );
+    }
     if result.status == "success" {
-        if let Some(plan) = &transfer_plan {
+        if let Some(plan) = transfer_plan {
             let sent = core_transfer::sent_block(plan);
             let sent_unix = chrono::Utc::now().timestamp();
+            // On record before the wait: a run cut short in it reads as sent and waiting, not done.
+            let mut waiting = result.clone();
+            waiting.status = core_transfer::SENT_WAITING_FOR_HYPERLIQUID.into();
+            waiting.core_transfer = Some(sent.clone());
+            persist_core_transfer(ctx, &waiting);
             // A test fork never runs HyperCore: nothing to wait for.
-            let attempts = if matches!(core.target, ExecTarget::Dev) {
+            let attempts = if matches!(target, ExecTarget::Dev) {
                 0
             } else {
                 crate::broadcast_outcome::RECONCILE_ATTEMPTS
@@ -5526,30 +5595,7 @@ async fn execute_with_policy_inner(
             }));
         }
     }
-    if let Some(note) = requote_note {
-        let mut n = result.notes.take().unwrap_or_else(|| serde_json::json!({}));
-        n["requote"] = serde_json::json!(note);
-        result.notes = Some(n);
-    }
-    // Circuit breaker: record this action's realized-loss observation (best-effort; never fails the execution).
-    crate::heap_future::on_heap(|| {
-        breaker::record_observation(ctx, machine, cfg, &result, &facts_sim)
-    })
-    .await;
-    // The headline follows Core, and the ledger keeps the Core block so list_executions (and a
-    // same-key replay) can finish the check.
-    if let Some(headline) = core_headline {
-        result.status = headline.to_owned();
-        persist_core_transfer(ctx, &result);
-    }
-    // The order block goes into the ledger too: the order check (`hl_monitor`) and the order-slot
-    // check read what Orbit sent from the stored row, never from this reply.
-    if result.core_order.is_some() {
-        persist_core_order(&ctx.indexer.lock().unwrap(), &result);
-    }
-    timings.phase("accounting_refresh");
-    result.timings = Some(timings.json());
-    Ok(ExecOutcome::Executed(result))
+    core_headline
 }
 
 /// Write the Core transfer block and the Core-aware status into the stored result. The ledger's
@@ -6705,28 +6751,154 @@ pub fn reviewed_send_done() {
     REVIEWED_SEND.notify_one();
 }
 
+/// Live actions a review executed since they were last taken: the wallet and the moment the action
+/// was known to have executed. The stop watch takes them and clears Orbit's leftover stop-loss and
+/// take-profit orders, as a direct send does itself.
+static REVIEWED_EXECUTED: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
+
+fn note_reviewed_execution(ctx: &PipelineCtx, pending_id: &str, result: &ExecutionResult) {
+    if result.duplicate
+        || !matches!(
+            result.status.as_str(),
+            "success" | core_transfer::SENT_WAITING_FOR_HYPERLIQUID
+        )
+    {
+        return;
+    }
+    let row = ctx.indexer.lock().unwrap().get_pending(pending_id);
+    if let Ok(Some(p)) = row {
+        note_recovered_execution(&p);
+    }
+}
+
+/// An executed review joins the stop clean-up when it was live. Called directly for one whose run
+/// was cut short after its send, once the ledger showed it executed.
+pub(crate) fn note_recovered_execution(p: &PendingConfirmation) {
+    if p.target == "mainnet" {
+        REVIEWED_EXECUTED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((p.machine.clone(), crate::reads::hypercore::now()));
+    }
+}
+
+/// A review whose earlier run was cut short after its send takes that send's status and answers
+/// with its stored result: nothing is sent again, and it never waits or reads as rejected. `None`:
+/// it was never sent. A ledger that can't be read is an error, and the review stays claimed (the
+/// stranded sweep looks again). `exec_ctx` holds the ledger this review runs on (practice or live).
+fn already_sent_review(
+    ctx: &PipelineCtx,
+    exec_ctx: &PipelineCtx,
+    pending: &PendingConfirmation,
+) -> Result<Option<ExecutionResult>> {
+    // Bound in its own statement: the review's own store is locked below, and may be the same one.
+    let sent = exec_ctx.indexer.lock().unwrap().sent_review(&pending.id);
+    let sent = match sent {
+        Ok(None) => return Ok(None),
+        Ok(Some(sent)) => sent,
+        Err(e) => {
+            return Err(Error::BroadcastUnknown(format!(
+                "review `{}` may have gone through already: Orbit's own record of what it sent \
+                 can't be read ({e}). Check first; this approval didn't send it again",
+                pending.id
+            )));
+        }
+    };
+    let now = chrono::Utc::now().timestamp();
+    ctx.indexer
+        .lock()
+        .unwrap()
+        .settle_sent_review(pending, &sent, now)?;
+    if sent.status == "executed" {
+        note_recovered_execution(pending);
+        reviewed_send_done();
+    }
+    match serde_json::from_str::<ExecutionResult>(&sent.result_json) {
+        Ok(mut result) => {
+            result.duplicate = true;
+            Ok(Some(result))
+        }
+        // Only the operations row knows of it.
+        Err(_) => Err(Error::BroadcastUnknown(format!(
+            "review `{}` was already approved, and its action was sent or may have been (now \
+             `{}`{}). Check it first; this approval didn't send it again",
+            pending.id,
+            sent.status,
+            sent.tx_hash
+                .as_deref()
+                .map(|h| format!(", tx {h}"))
+                .unwrap_or_default()
+        ))),
+    }
+}
+
+/// The actions reviews executed since the last call, each given once.
+pub fn take_reviewed_executions() -> Vec<(String, u64)> {
+    std::mem::take(&mut *REVIEWED_EXECUTED.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// Resolves when a review sent its action (or at once when one did since the last wait).
 pub async fn reviewed_send_waited() {
     REVIEWED_SEND.notified().await;
 }
 
-/// [`run_confirmed_inner`], then a wake for the stop-loss pass when the review sent its action.
+/// A review that runs by itself and stopped before its send is due again this much later.
+const REVIEW_RETRY_S: i64 = 300;
+
+/// [`run_confirmed_inner`], then a wake for the stop-loss pass when the review sent its action. A
+/// run that stopped before its send gives the review back, so it never reads as being sent.
 pub async fn run_confirmed(
     ctx: &PipelineCtx,
     pending_id: &str,
     resolution: &ReviewResolution,
 ) -> Result<ExecutionResult> {
-    let result = run_confirmed_inner(ctx, pending_id, resolution).await;
-    if result.is_ok() {
-        reviewed_send_done();
+    let mut unsent_claim = None;
+    let result = run_confirmed_inner(ctx, pending_id, resolution, &mut unsent_claim).await;
+    match &result {
+        Ok(r) => {
+            note_reviewed_execution(ctx, pending_id, r);
+            reviewed_send_done();
+        }
+        Err(e) => {
+            if let Some(claimed) = unsent_claim {
+                give_back_unsent(ctx, pending_id, claimed, e);
+            }
+        }
     }
     result
+}
+
+/// The review claimed at `claimed` goes back to waiting: its run failed before anything was sent.
+/// A run that already gave it another status keeps that one.
+fn give_back_unsent(ctx: &PipelineCtx, pending_id: &str, claimed: i64, e: &Error) {
+    let now = chrono::Utc::now().timestamp();
+    let guard = ctx.indexer.lock().unwrap();
+    match guard.release_claim(pending_id, claimed, now + REVIEW_RETRY_S) {
+        Ok(true) => {
+            if let Ok(Some(p)) = guard.get_pending(pending_id) {
+                let _ = guard.record_review_event(
+                    &p.machine,
+                    pending_id,
+                    "ReviewKept",
+                    "pending",
+                    "system",
+                    serde_json::json!({ "phase": "before the send", "reason": e.to_string() }),
+                    now,
+                );
+            }
+        }
+        Ok(false) => {}
+        Err(err) => {
+            tracing::warn!(pending_id = %pending_id, error = %err, "review not given back; the stranded sweep recovers it")
+        }
+    }
 }
 
 async fn run_confirmed_inner(
     ctx: &PipelineCtx,
     pending_id: &str,
     resolution: &ReviewResolution,
+    unsent_claim: &mut Option<i64>,
 ) -> Result<ExecutionResult> {
     // Only the owner page, the signed veto window, or a verified owner signature may execute a
     // review (DIA-3422: never the agent's word; fully checked before claim).
@@ -6805,12 +6977,23 @@ async fn run_confirmed_inner(
     // `claim_pending` moves the row out of `pending` in one statement, so exactly one caller
     // proceeds. A lost claim is reported as an in-progress conflict, not a failure of this action.
     agent_approval::require_authority(Some(&pending), resolution)?;
-    if !ctx.indexer.lock().unwrap().claim_pending(pending_id)? {
+    let claimed = chrono::Utc::now().timestamp();
+    if !ctx
+        .indexer
+        .lock()
+        .unwrap()
+        .claim_pending(pending_id, claimed)?
+    {
         return Err(Error::InvalidParams(format!(
             "pending confirmation `{pending_id}` is already being executed by another approval \
              path — nothing was sent by this call"
         )));
     }
+    // Before anything that can refuse or give the review back: an earlier run may have sent it.
+    if let Some(result) = already_sent_review(ctx, &exec_ctx, &pending)? {
+        return Ok(result);
+    }
+    *unsent_claim = Some(claimed);
 
     let machine = pending.machine.clone();
     // Lifecycle event for the resolution itself. The record_review_outcome tool writes its own
@@ -7031,6 +7214,12 @@ async fn run_confirmed_inner(
     }
     // NeedsConfirmation is treated as Allow: the human just confirmed it.
 
+    // The Hyperliquid checks a direct send gets, against the balances as they are now. A refusal
+    // sends nothing, and the review goes back to waiting.
+    let transfer_plan =
+        crate::heap_future::on_heap(|| core_transfer::gather(ctx, &machine, cfg, &call, &sim))
+            .await?;
+
     ctx.audit.record(
         "review_resolution",
         &machine,
@@ -7088,6 +7277,20 @@ async fn run_confirmed_inner(
         record_operation_outcome(&exec_ctx, &machine, &core, &call, Err(&e));
         return Err(e);
     }
+    // The last check before the send: a review given back or rejected since the claim is not sent.
+    // From here on the run's own outcome decides the review's status.
+    if !ctx.indexer.lock().unwrap().renew_claim(
+        pending_id,
+        claimed,
+        chrono::Utc::now().timestamp(),
+    )? {
+        *unsent_claim = None;
+        return Err(Error::InvalidParams(format!(
+            "pending confirmation `{pending_id}` was rejected or taken back before it was sent — \
+             nothing was sent by this call"
+        )));
+    }
+    *unsent_claim = None;
     let _ = ctx.indexer.lock().unwrap().record_review_event(
         &machine,
         pending_id,
@@ -7116,6 +7319,10 @@ async fn run_confirmed_inner(
     // Orbit's and the order-slot check sees its id. Without it every approved order read as one
     // Orbit didn't send and stopped Orbit's key.
     if let Ok(r) = &mut result
+        // A withdraw or class transfer is not an order and carries no order block.
+        && transfer_plan
+            .as_ref()
+            .is_none_or(|p| core_transfer::keeps_order_block(&p.kind))
         && let Some(block) = core_order_block(sim.core_writer.as_ref(), cfg.safe, &r.status)
     {
         r.core_order = Some(block);
@@ -7160,6 +7367,23 @@ async fn run_confirmed_inner(
         n["requote"] = serde_json::json!(note);
         r.notes = Some(n);
     }
+    // Judged only now, with the send already on record: a run cut short here leaves the review
+    // `executing`, and `sent_review` gives it the send's status (stranded sweep, next approval).
+    let core_headline = match &mut result {
+        Ok(r) => {
+            confirm_on_core(
+                &exec_ctx,
+                &machine,
+                cfg,
+                &call,
+                target,
+                transfer_plan.as_ref(),
+                r,
+            )
+            .await
+        }
+        Err(_) => None,
+    };
     let done = chrono::Utc::now().timestamp();
     match &result {
         Ok(r) => {
@@ -7178,7 +7402,7 @@ async fn run_confirmed_inner(
             };
             let mut ev = serde_json::json!({
                 "tx_hash": r.tx_hash,
-                "execution_status": r.status,
+                "execution_status": core_headline.unwrap_or(&r.status),
                 "gas_used": r.gas_used,
                 "block": r.block,
             });
@@ -7190,13 +7414,18 @@ async fn run_confirmed_inner(
             if let Some(err) = &r.error {
                 ev["reason"] = serde_json::to_value(err).unwrap_or_default();
             }
+            // The review was sent (`executed`), and its result says whether Hyperliquid confirmed it.
+            let mut shown = r.clone();
+            if let Some(headline) = core_headline {
+                shown.status = headline.to_owned();
+            }
             {
                 // Lexical scope: the store guard must end before the await below (async Send analysis ignores explicit drop()).
                 let guard = ctx.indexer.lock().unwrap();
                 guard.set_pending_status(
                     pending_id,
                     status,
-                    Some(&serde_json::to_string(r).unwrap_or_default()),
+                    Some(&serde_json::to_string(&shown).unwrap_or_default()),
                 )?;
                 let _ = guard
                     .record_review_event(&machine, pending_id, kind, "result", "system", ev, done);
@@ -7218,6 +7447,11 @@ async fn run_confirmed_inner(
             let _ =
                 guard.record_review_event(&machine, pending_id, kind, status, "system", ev, done);
         }
+    }
+    // As on the direct path: the headline follows Core, and the ledger keeps the Core block.
+    if let (Ok(r), Some(headline)) = (&mut result, core_headline) {
+        r.status = headline.to_owned();
+        persist_core_transfer(&exec_ctx, r);
     }
     result
 }
@@ -14346,6 +14580,364 @@ mod protection_review_tests {
             mode: mode.into(),
             resolve_after: (mode == "veto_window").then_some(now + 60),
             target: "mainnet".into(),
+        }
+    }
+
+    fn sent(status: &str) -> ExecutionResult {
+        serde_json::from_value(serde_json::json!({
+            "idempotency_key": "pc_core", "duplicate": false, "status": status,
+            "tx_hash": null, "gas_used": null, "block": null, "decoded_events": [],
+            "core_order": {"execution": "enqueued"},
+        }))
+        .unwrap()
+    }
+
+    /// A Hyperliquid move that Hyperliquid hasn't confirmed never reads as done, and never as
+    /// failed; a send that didn't execute isn't judged at all.
+    #[tokio::test]
+    async fn a_move_hyperliquid_has_not_confirmed_is_sent_and_waiting() {
+        let (_dir, ctx, _built, _review) = fixture().await;
+        let cfg = ctx.cfg("demo").unwrap();
+        let call = CallSpec::Raw {
+            to: format!("{:#x}", cfg.safe),
+            data: "0x".into(),
+            value: None,
+        };
+        let plan = core_transfer::TransferPlan {
+            kind: core_transfer::TransferKind::WithdrawToEvm {
+                amount_8dp: 500_000_000,
+            },
+            amount_usdc: "5".into(),
+            before: core_transfer::CoreSpot {
+                usdc: "20".into(),
+                hype: "1".into(),
+                observed_at_ms: 1,
+            },
+            expected_usdc_after: "15".into(),
+            perp_before: None,
+            expected_perp_usdc_after: None,
+            notes: vec![],
+        };
+        // The practice target reads nothing, so this is a send nobody could confirm.
+        let mut r = sent("success");
+        let mut row = sent_exec("pc_core", "success");
+        row.result_json = serde_json::to_string(&r).unwrap();
+        ctx.indexer.lock().unwrap().insert_execution(&row).unwrap();
+        let headline = confirm_on_core(
+            &ctx,
+            "demo",
+            cfg,
+            &call,
+            ExecTarget::Dev,
+            Some(&plan),
+            &mut r,
+        )
+        .await;
+        assert_eq!(headline, Some(core_transfer::SENT_WAITING_FOR_HYPERLIQUID));
+        assert_eq!(
+            r.core_transfer.as_ref().unwrap()["execution"],
+            "evm_confirmed_core_pending"
+        );
+        assert!(r.core_order.is_none(), "a withdraw is not an order");
+        // Written before the wait, by this step alone: a run cut short in it is recovered as sent
+        // and waiting.
+        let cut_short = ctx
+            .indexer
+            .lock()
+            .unwrap()
+            .sent_review("pc_core")
+            .unwrap()
+            .unwrap();
+        assert_eq!(cut_short.status, "executed");
+        let stored: serde_json::Value = serde_json::from_str(&cut_short.result_json).unwrap();
+        assert_eq!(
+            stored["status"],
+            core_transfer::SENT_WAITING_FOR_HYPERLIQUID
+        );
+        assert_eq!(stored["core_transfer"]["kind"], "withdraw_to_evm");
+        let src = include_str!("mod.rs");
+        let f = &src[src.find("\nasync fn confirm_on_core(").unwrap()..];
+        assert!(
+            f.find("persist_core_transfer(ctx, &waiting);").unwrap() < f.find(".await").unwrap()
+        );
+        for status in ["reverted", "pending", "unknown_broadcast", "dropped"] {
+            let mut r = sent(status);
+            let headline = confirm_on_core(
+                &ctx,
+                "demo",
+                cfg,
+                &call,
+                ExecTarget::Dev,
+                Some(&plan),
+                &mut r,
+            )
+            .await;
+            assert_eq!(headline, None, "{status}");
+            assert!(r.core_transfer.is_none(), "{status}");
+        }
+        // Orbit notes when it moved money between the two: not for a practice run or a send that
+        // failed, and already while the outcome is open.
+        let noted = || crate::reads::hypercore_holdings::last_move(&ctx.indexer, cfg.safe);
+        assert_eq!(noted(), None);
+        for (status, moved) in [("reverted", false), ("dropped", false), ("pending", true)] {
+            let mut r = sent(status);
+            let live = ExecTarget::Mainnet;
+            confirm_on_core(&ctx, "demo", cfg, &call, live, Some(&plan), &mut r).await;
+            assert_eq!(noted().is_some(), moved, "{status}");
+        }
+    }
+
+    /// Only a live action that executed is handed to the leftover-stop clean-up, and only once.
+    #[tokio::test]
+    async fn an_executed_review_is_handed_to_the_stop_clean_up_once() {
+        let (_dir, ctx, _built, _review) = fixture().await;
+        for (id, target) in [("pc_live", "mainnet"), ("pc_practice", "dev")] {
+            let mut p = pending(id, "explicit_approval");
+            p.machine = id.into();
+            p.target = target.into();
+            ctx.indexer.lock().unwrap().insert_pending(&p).unwrap();
+        }
+        for status in ["reverted", "pending", "unknown_broadcast", "dropped"] {
+            note_reviewed_execution(&ctx, "pc_live", &sent(status));
+        }
+        note_reviewed_execution(&ctx, "pc_practice", &sent("success"));
+        let mine = |all: Vec<(String, u64)>| {
+            all.into_iter()
+                .filter(|(m, _)| m.starts_with("pc_"))
+                .map(|(m, _)| m)
+                .collect::<Vec<_>>()
+        };
+        assert!(mine(take_reviewed_executions()).is_empty());
+        note_reviewed_execution(&ctx, "pc_live", &sent("success"));
+        assert_eq!(mine(take_reviewed_executions()), ["pc_live"]);
+        assert!(mine(take_reviewed_executions()).is_empty());
+    }
+
+    /// A send that shows only in the operations ledger, as before its receipt.
+    fn sent_op(id: &str, status: &str, tx: Option<&str>) -> crate::indexer::store::OperationRow {
+        crate::indexer::store::OperationRow {
+            id: id.into(),
+            machine: id.into(),
+            kind: "execute".into(),
+            status: status.into(),
+            reason_code: None,
+            reason: None,
+            remediation: None,
+            tx_hash: tx.map(Into::into),
+            detail_json: "{}".into(),
+            created_unix: 1,
+            updated_unix: 1,
+        }
+    }
+
+    /// A finished send, as `run_execute` records it.
+    fn sent_exec(id: &str, status: &str) -> crate::indexer::ExecutionRow {
+        let mut result = sent(status);
+        result.idempotency_key = id.into();
+        result.tx_hash = Some("0xab".into());
+        crate::indexer::ExecutionRow {
+            idempotency_key: id.into(),
+            machine: id.into(),
+            initiator: "owner".into(),
+            sim_receipt_id: "sim".into(),
+            tx_hash: Some("0xab".into()),
+            status: status.into(),
+            gas_used: None,
+            block: None,
+            decoded_events_json: "[]".into(),
+            result_json: serde_json::to_string(&result).unwrap(),
+            ts_unix: 1,
+            policy_json: None,
+        }
+    }
+
+    fn live_review(ctx: &PipelineCtx, id: &str) {
+        let mut p = pending(id, "explicit_approval");
+        // Its own name, so the shared clean-up list shows whose entry it is. No such wallet is
+        // configured: a run that got past the ledger check would fail and give the review back.
+        p.machine = id.into();
+        ctx.indexer.lock().unwrap().insert_pending(&p).unwrap();
+    }
+
+    fn review_of(ctx: &PipelineCtx, id: &str) -> PendingConfirmation {
+        ctx.indexer
+            .lock()
+            .unwrap()
+            .get_pending(id)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn cleaned_up(id: &str) -> usize {
+        let mut list = REVIEWED_EXECUTED.lock().unwrap_or_else(|e| e.into_inner());
+        let before = list.len();
+        list.retain(|(m, _)| m != id);
+        before - list.len()
+    }
+
+    /// Stopped between the send and the review's final status, then started again: the review
+    /// takes the send's status. Neither Approve nor Reject changes it, and nothing is sent again.
+    #[tokio::test]
+    async fn a_review_cut_short_after_its_send_is_never_approvable_or_rejectable_again() {
+        let (_dir, ctx, _built, _review) = fixture().await;
+        let id = "pc_cut_short";
+        live_review(&ctx, id);
+        {
+            let store = ctx.indexer.lock().unwrap();
+            assert!(store.claim_pending(id, 1_000).unwrap());
+            store.insert_execution(&sent_exec(id, "success")).unwrap();
+            let changed = store.sweep_stranded_executing(1_000, 1_100).unwrap();
+            assert_eq!(changed.len(), 1);
+            assert_eq!(changed[0].status, "executed");
+        }
+        let e = run_confirmed(&ctx, id, &ReviewResolution::owner_page("approved"))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("not approvable"), "{e}");
+        assert!(
+            !ctx.indexer
+                .lock()
+                .unwrap()
+                .object_pending(id, None)
+                .unwrap()
+        );
+        let p = review_of(&ctx, id);
+        assert_eq!(p.status, "executed");
+        assert!(p.result_json.unwrap().contains("0xab"));
+    }
+
+    /// The same review put back to waiting before this check existed (or a practice one, which the
+    /// sweep can't look up): Approve finds the send first, before the wallet is even looked at, so
+    /// an amount that no longer fits the balance is never judged.
+    #[tokio::test]
+    async fn an_approval_finds_the_earlier_send_before_anything_can_refuse_it() {
+        let (_dir, ctx, _built, _review) = fixture().await;
+        for (id, status, ends) in [
+            ("pc_again_ok", "success", "executed"),
+            ("pc_again_rev", "reverted", "failed"),
+            ("pc_again_drop", "dropped", "dropped"),
+            ("pc_again_pend", "pending", "broadcast_pending"),
+            ("pc_again_unk", "unknown_broadcast", "unresolved"),
+        ] {
+            live_review(&ctx, id);
+            ctx.indexer
+                .lock()
+                .unwrap()
+                .insert_execution(&sent_exec(id, status))
+                .unwrap();
+            let r = run_confirmed(&ctx, id, &ReviewResolution::owner_page("approved"))
+                .await
+                .unwrap();
+            assert!(r.duplicate, "{id}: the first send's answer");
+            assert_eq!(r.status, status);
+            assert_eq!(review_of(&ctx, id).status, ends);
+            assert_eq!(cleaned_up(id), usize::from(status == "success"), "{id}");
+            assert!(
+                !ctx.indexer
+                    .lock()
+                    .unwrap()
+                    .object_pending(id, None)
+                    .unwrap()
+            );
+        }
+        // Only the operations row knows of the send.
+        let id = "pc_again_op";
+        live_review(&ctx, id);
+        ctx.indexer
+            .lock()
+            .unwrap()
+            .record_operation(&sent_op(id, "pending", Some("0xcd")))
+            .unwrap();
+        let e = run_confirmed(&ctx, id, &ReviewResolution::owner_page("approved"))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, Error::BroadcastUnknown(_)), "{e}");
+        assert!(e.to_string().contains("0xcd"), "{e}");
+        assert_eq!(review_of(&ctx, id).status, "unresolved");
+    }
+
+    /// A practice review waits in the live store and its send is in the practice one.
+    #[tokio::test]
+    async fn a_practice_review_is_looked_up_in_the_practice_ledger() {
+        let (_dir, mut ctx, _built, _review) = fixture().await;
+        let mut settings = ctx.settings.clone();
+        settings.mcp.dev_mode = true;
+        ctx.settings = settings;
+        let id = "pc_practice_sent";
+        let mut p = pending(id, "explicit_approval");
+        p.machine = id.into();
+        p.target = "dev".into();
+        ctx.indexer.lock().unwrap().insert_pending(&p).unwrap();
+        ctx.for_run(crate::writes::RunOn::Fork)
+            .unwrap()
+            .indexer
+            .lock()
+            .unwrap()
+            .insert_execution(&sent_exec(id, "success"))
+            .unwrap();
+        let r = run_confirmed(&ctx, id, &ReviewResolution::owner_page("approved"))
+            .await
+            .unwrap();
+        assert!(r.duplicate);
+        assert_eq!(review_of(&ctx, id).status, "executed");
+        assert_eq!(cleaned_up(id), 0, "practice orders have no live stops");
+    }
+
+    /// A ledger that can't be read never lets the review wait again or be rejected.
+    #[tokio::test]
+    async fn an_unreadable_ledger_keeps_the_review_claimed() {
+        for (table, damage) in [
+            ("executions", "UPDATE executions SET sim_receipt_id = x'00'"),
+            ("operations", "UPDATE operations SET reason = x'00'"),
+        ] {
+            let (_dir, ctx, _built, _review) = fixture().await;
+            let id = "pc_unreadable";
+            live_review(&ctx, id);
+            {
+                let store = ctx.indexer.lock().unwrap();
+                if table == "executions" {
+                    store.insert_execution(&sent_exec(id, "success")).unwrap();
+                } else {
+                    store
+                        .record_operation(&sent_op(id, "pending", Some("0xcd")))
+                        .unwrap();
+                }
+                store.run_sql_for_tests(damage);
+            }
+            let e = run_confirmed(&ctx, id, &ReviewResolution::owner_page("approved"))
+                .await
+                .unwrap_err();
+            assert!(matches!(e, Error::BroadcastUnknown(_)), "{table}: {e}");
+            assert!(e.to_string().contains("may have gone through"), "{e}");
+            assert_eq!(review_of(&ctx, id).status, "executing", "{table}");
+            let store = ctx.indexer.lock().unwrap();
+            assert!(!store.object_pending(id, None).unwrap(), "{table}");
+        }
+    }
+
+    /// A run that fails after the claim and before the send gives the review back: it waits again,
+    /// can be rejected, and one that runs by itself isn't due again at once.
+    #[tokio::test]
+    async fn a_run_that_fails_before_the_send_gives_the_review_back() {
+        for mode in ["explicit_approval", "veto_window"] {
+            let (_dir, ctx, _built, _review) = fixture().await;
+            let id = format!("pc_{mode}");
+            let mut p = pending(&id, mode);
+            // The fixture loads no packages for this wallet, so the run stops right after the claim.
+            p.resolve_after = p.resolve_after.map(|_| p.created_unix);
+            ctx.indexer.lock().unwrap().insert_pending(&p).unwrap();
+            let resolution = if mode == "veto_window" {
+                ReviewResolution::veto_elapsed()
+            } else {
+                ReviewResolution::owner_page("approved")
+            };
+            let e = run_confirmed(&ctx, &id, &resolution).await.unwrap_err();
+            assert!(e.to_string().contains("unknown machine"), "{e}");
+            let store = ctx.indexer.lock().unwrap();
+            assert_eq!(store.get_pending(&id).unwrap().unwrap().status, "pending");
+            let now = chrono::Utc::now().timestamp();
+            assert!(store.due_veto_reviews(now).unwrap().is_empty(), "{mode}");
+            assert!(store.object_pending(&id, None).unwrap(), "{mode}");
         }
     }
 

@@ -177,18 +177,26 @@ fn margin_counted_once_equity_only_never_notional() {
         "5 spot + 1 equity; notional 4500 never enters"
     );
     assert!(!partial);
-    let unified = scope(
+    // One balance in the exchange's unified mode: the spot USDC holds the perp margin.
+    let mut unified = scope(
         quote("1.00"),
-        vec![spot("USDC", 0, Some("5.00"), false)],
+        vec![spot("USDC", 0, Some("5.00"), true)],
         true,
         perps(Some("1.0"), true, true, Some("agrees")),
         vec![],
     );
+    let account = &mut unified.accounts[0];
+    account.mode = AccountMode::UnifiedAccount;
+    apply_overlap(
+        &account.mode,
+        &mut account.spot.rows,
+        &mut account.native_perps,
+    );
     let (total, partial) = counted_core_usd(&[unified]);
     assert_eq!(
         total,
-        Some(usd("1")),
-        "unified overlap: spot not added again"
+        Some(usd("5")),
+        "the spot balance once; the perp value is part of it"
     );
     assert!(!partial);
 }

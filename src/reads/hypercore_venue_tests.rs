@@ -213,17 +213,38 @@ async fn a_failed_venue_read_shows_the_last_good_one_as_cached_and_partial() {
 }
 
 #[tokio::test]
-async fn unified_mode_shows_the_venue_but_never_counts_it_twice() {
+async fn unified_mode_shows_the_venue_and_counts_it_only_in_the_spot_balance() {
     let mock = Arc::new(Mutex::new(Mock {
         mode: "unifiedAccount",
         ..Mock::default()
     }));
+    let (endpoint, _seen, server) = info(mock).await;
+    let result = read_at_in("hyper", SAFE, &endpoint, None, Ok(vec![1])).await;
+    server.abort();
+    let account = &result.accounts[0];
+    for perps in [&account.native_perps, &account.venues[0].perps] {
+        assert!(!perps.counts_toward_nav);
+        assert!(perps.overlap_reason.is_some());
+    }
+    assert_eq!(account.venues[0].perps.positions.rows[0].coin, "xyz:NVDA");
+    // The spot balance is the whole account in this mode, so nothing is in doubt.
+    let sleeves = core_sleeves(std::slice::from_ref(&result), now());
+    assert_eq!(
+        sleeves.perps_equity_usd,
+        crate::portfolio::Signed::ZERO.humanize(18)
+    );
+    assert!(!sleeves.partial, "{:?}", sleeves.notes);
+}
+
+#[tokio::test]
+async fn an_unknown_mode_shows_the_venue_and_makes_the_total_partial() {
+    let mock = Arc::new(Mutex::new(Mock {
+        mode: "aModeOrbitDoesNotKnow",
+        ..Mock::default()
+    }));
     let (endpoint, _seen, server) = info(mock.clone()).await;
     let result = read_at_in("hyper", SAFE, &endpoint, None, Ok(vec![1])).await;
-    let venue = &result.accounts[0].venues[0];
-    assert!(!venue.perps.counts_toward_nav);
-    assert!(venue.perps.overlap_reason.is_some());
-    assert_eq!(venue.perps.positions.rows[0].coin, "xyz:NVDA");
+    assert!(!result.accounts[0].venues[0].perps.counts_toward_nav);
     let sleeves = core_sleeves(std::slice::from_ref(&result), now());
     assert_eq!(sleeves.perps_equity_usd, "7.93", "the venue is not added");
     assert!(sleeves.partial);

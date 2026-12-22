@@ -153,6 +153,7 @@ impl Service {
                     v["held_by"] = serde_json::json!(match hold {
                         claim_pass::Hold::Network => "network_check",
                         claim_pass::Hold::Retrying => "retrying",
+                        claim_pass::Hold::NeedsGas => "needs_gas",
                         claim_pass::Hold::NeedsCheck => "needs_check",
                     });
                 }

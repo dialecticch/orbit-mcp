@@ -29,6 +29,8 @@ pub mod needs_sources;
 pub mod needs_you;
 #[cfg(feature = "write")]
 pub mod onchain_pause;
+#[cfg(feature = "write")]
+pub(crate) mod overview;
 pub(crate) mod owner_pin_gate;
 pub mod owner_signed;
 mod page;
@@ -37,6 +39,8 @@ pub mod pending_changes;
 pub mod permission_review;
 #[cfg(feature = "write")]
 pub mod plain_words;
+#[cfg(feature = "write")]
+pub(crate) mod portal_holdings;
 pub mod portal_pairings;
 mod portal_pairings_route;
 #[cfg(feature = "write")]
@@ -3116,9 +3120,13 @@ async fn confirmation_reject(
     let res = {
         let guard = ctx.indexer.lock().unwrap();
         match guard.get_pending(&id) {
-            Ok(Some(p)) if p.status == "pending" => guard
-                .set_pending_status(&id, "objected", None)
-                .map(|_| p.machine),
+            Ok(Some(p)) if p.status == "pending" => match guard.object_pending(&id, None) {
+                Ok(true) => Ok(p.machine),
+                Ok(false) => Err(Error::InvalidParams(format!(
+                    "pending `{id}` is no longer waiting"
+                ))),
+                Err(e) => Err(e),
+            },
             Ok(Some(p)) => Err(Error::InvalidParams(format!(
                 "pending `{}` is {}",
                 id, p.status
@@ -4562,7 +4570,7 @@ async fn onboarding_rail(
     }
 
     let scope = match crate::onboard::setup_scope::from_query(&q) {
-        Ok(v) => v,
+        Ok(v) => crate::onboard::setup_scope::for_read(&service.pipeline().settings, chain, v),
         Err(e) => {
             return rail_response(Envelope::CouldNotObserve {
                 chain: chain.into(),
@@ -4571,7 +4579,7 @@ async fn onboarding_rail(
             });
         }
     };
-    let identity = match crate::onboard::setup_scope::validate(
+    let identity = match crate::onboard::setup_scope::validate_for_read(
         &service.pipeline().settings,
         chain,
         scope.as_ref(),
@@ -4639,9 +4647,13 @@ async fn onboarding_rail(
         let _ = module_live;
         crate::onboard::first_swap::none_because_this_build_cannot_probe()
     };
-    if crate::onboard::setup_scope::validate(&service.pipeline().settings, chain, scope.as_ref())
-        .as_ref()
-        .ok()
+    if crate::onboard::setup_scope::validate_for_read(
+        &service.pipeline().settings,
+        chain,
+        scope.as_ref(),
+    )
+    .as_ref()
+    .ok()
         != Some(&identity)
     {
         return rail_response(Envelope::CouldNotObserve {
@@ -4691,7 +4703,7 @@ async fn onboarding_last_run(
         return Json(serde_json::json!({ "exists": false, "chain": chain })).into_response();
     };
     let scope = match crate::onboard::setup_scope::from_query(&q) {
-        Ok(v) => v,
+        Ok(v) => crate::onboard::setup_scope::for_read(&service.pipeline().settings, chain, v),
         Err(e) => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -4700,7 +4712,7 @@ async fn onboarding_last_run(
                 .into_response();
         }
     };
-    let identity = match crate::onboard::setup_scope::validate(
+    let identity = match crate::onboard::setup_scope::validate_for_read(
         &service.pipeline().settings,
         chain,
         scope.as_ref(),
@@ -4710,6 +4722,14 @@ async fn onboarding_last_run(
             return (StatusCode::CONFLICT, Json(serde_json::json!({"error":e}))).into_response();
         }
     };
+    // A saved run names no Safe. Without this Safe's own receipts it belongs to another setup.
+    let its_own =
+        crate::onboard::setup_scope::validate(&service.pipeline().settings, chain, scope.as_ref())
+            .is_ok();
+    if !its_own {
+        return Json(serde_json::json!({ "exists": false, "chain": chain,"setup_scope":identity }))
+            .into_response();
+    }
     let path = service.quick_setup_store().last_run_path(chain);
     let last = match std::fs::read(path) {
         Ok(bytes) => match serde_json::from_slice::<crate::onboard::last_run::LastRun>(&bytes) {
@@ -8588,6 +8608,10 @@ above_daily = "200"
         assert_eq!(rows[1]["error"], "proposal_not_pending");
     }
 }
+
+#[cfg(all(test, feature = "write"))]
+#[path = "existing_safe_read_tests.rs"]
+mod existing_safe_read_tests;
 
 /// The owner writes (pause and resume, on-chain pause, dismiss) need the owner token and the page's
 /// own origin.

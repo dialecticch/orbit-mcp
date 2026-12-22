@@ -800,6 +800,11 @@ impl Service {
                         let g = self.inner.indexer.lock().unwrap();
                         crate::indexer::event_sync::deploy_block_mismatch(&g, name, m)
                     };
+                    let never_set_up = {
+                        let g = self.inner.indexer.lock().unwrap();
+                        crate::portfolio::poller::never_set_up(&g, &settings.state_dir(), name, m)
+                            .then_some(crate::portfolio::poller::NEVER_SET_UP)
+                    };
                     let guardian_move = tokio::time::timeout(
                         left(),
                         crate::guardian_move::read_status(settings, providers, name),
@@ -835,6 +840,7 @@ impl Service {
                     onchain_root,
                     root_matches,
                     module_enabled,
+                    never_set_up,
                     root_state,
                     // The shared sentence carries no tool name — a portal surface
                     // renders it as is — so the one reader who is at a terminal
@@ -1053,13 +1059,25 @@ impl Service {
         // plainly, with how to start it again.
         // A record that doesn't name its process (an older watchdog's, or a start the system
         // wouldn't give) can't say it stopped: that is said as can't tell, never as stopped.
-        if let Some(c) = crate::watchdog_runtime::load(&settings.state_dir()) {
+        #[cfg(feature = "write")]
+        let off = crate::watchdog_autostart::turned_off_words(&settings.state_dir());
+        #[cfg(not(feature = "write"))]
+        let off: Option<String> = None;
+        if let Some(off) = off {
+            blocking.push(serde_json::json!({
+                "what": "watchdog",
+                "status": "stopped",
+                "turned_off": true,
+                "consequence": format!("{off}, so actions aren't watched for loss and nothing can pause a Safe in an emergency."),
+                "remedy": "when the user wants it on again, call prepare_watchdog for each Safe; it starts the watchdog again",
+            }));
+        } else if let Some(c) = crate::watchdog_runtime::load(&settings.state_dir()) {
             if c.stopped() {
                 blocking.push(serde_json::json!({
                     "what": "watchdog",
                     "status": "stopped",
                     "last_cycle_unix": c.observed_unix,
-                    "consequence": "Protection isn't running, so actions aren't watched for loss and nothing can pause a Safe in an emergency. It doesn't start again by itself after this computer restarts.",
+                    "consequence": "Protection isn't running, so actions aren't watched for loss and nothing can pause a Safe in an emergency.",
                     "remedy": "call prepare_watchdog for each Safe; it starts the watchdog again",
                 }));
             } else if !c.live() {
@@ -1537,7 +1555,24 @@ impl Service {
                 };
                 #[cfg(not(feature = "write"))]
                 let (working_kit, corridor_in) = (false, false);
-                reports.push(if working_kit && !corridor_in {
+                // The owner's approval may already be out: nothing is prepared a second time.
+                #[cfg(feature = "write")]
+                let approval_prepared = super::finalize_setup::first_setup_prepared(
+                    &self.settings().state_dir(),
+                    name,
+                    &cfg,
+                );
+                #[cfg(not(feature = "write"))]
+                let approval_prepared = false;
+                let no_safe_yet = crate::onboard::context::is_placeholder(&cfg);
+                reports.push(if no_safe_yet || approval_prepared {
+                    crate::setup::unrooted_setup_under_way_report(
+                        name,
+                        &cfg.chain,
+                        &why,
+                        approval_prepared && !no_safe_yet,
+                    )
+                } else if working_kit && !corridor_in {
                     crate::setup::unrooted_first_sitting_incomplete_report(name, &cfg.chain, &why)
                 } else if working_kit {
                     crate::setup::unrooted_working_kit_report(name, &cfg.chain, &why)
@@ -1876,6 +1911,7 @@ impl Service {
             // (its own check passes on the forked post-state) or it is refused.
             #[cfg(feature = "write")]
             self.simulate_fixes(name, &cfg, &mut report).await;
+            crate::setup::name_the_approval_first(&mut report);
             // Record the verdict: the only production place a `SetupReport` exists, so
             // the only place that can hand the onboarding status a real `ready` to carry.
             // Recorded here rather than at `assemble` so it reflects the report as shipped
@@ -2399,6 +2435,7 @@ mod loss_check_report_tests {
 
     fn cycle(unmeasured: Option<Vec<ScopeUnmeasured>>) -> Cycle {
         Cycle {
+            unhealthy_since: None,
             version: None,
             pid: 1,
             process_start: None,

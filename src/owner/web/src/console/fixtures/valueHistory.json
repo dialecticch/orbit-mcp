@@ -1,0 +1,141 @@
+{
+ "all": {
+  "currency": "USD",
+  "from_unix": 1797282000,
+  "old_count_note": "Points with old_count true counted the Hyperliquid account another way and aren't comparable with the others. Never report the difference between them as a gain or loss.",
+  "points": 6,
+  "resolution": "hourly",
+  "safe": "*",
+  "safe_source": "wildcard",
+  "scope": "all",
+  "series": [
+   {
+    "at": 1797800400,
+    "core": "500.00",
+    "evm": "400.00",
+    "in_flight": "0.00",
+    "old_count": true,
+    "partial": false,
+    "total": "900.00"
+   },
+   {
+    "at": 1797818400,
+    "core": "505.00",
+    "evm": "400.00",
+    "in_flight": "0.00",
+    "old_count": true,
+    "partial": false,
+    "total": "905.00"
+   },
+   {
+    "at": 1797872400,
+    "core": "1100.00",
+    "evm": null,
+    "in_flight": "0.00",
+    "old_count": false,
+    "partial": true,
+    "total": null
+   },
+   {
+    "at": 1797879600,
+    "core": "1100.00",
+    "evm": "400.00",
+    "in_flight": "0.00",
+    "old_count": false,
+    "partial": false,
+    "total": "1500.00"
+   },
+   {
+    "at": 1797883200,
+    "core": "1100.00",
+    "evm": "401.00",
+    "in_flight": "0.00",
+    "old_count": false,
+    "partial": true,
+    "total": "1501.00"
+   },
+   {
+    "at": 1797886800,
+    "core": "1101.50",
+    "evm": "401.00",
+    "in_flight": "0.00",
+    "old_count": false,
+    "partial": false,
+    "total": "1502.50"
+   }
+  ],
+  "since_yesterday": {
+   "change": null,
+   "from_at": 1797800400,
+   "note": "Orbit now counts the money in this Hyperliquid account differently. The change since yesterday shows again once there is a day of new history.",
+   "partial": true
+  },
+  "to_unix": 1797886800,
+  "wallets": 2
+ },
+ "one": {
+  "currency": "USD (oracle reference)",
+  "from_unix": 1797282000,
+  "history_note": null,
+  "history_starts_at": "2026-12-20T21:00:00+00:00",
+  "history_starts_unix": 1797800400,
+  "old_count_note": null,
+  "one_reading_a_day_before_unix": null,
+  "points": 3,
+  "resolution": "hourly",
+  "safe": "base-main",
+  "safe_source": "explicit",
+  "series": [
+   {
+    "at": 1797800400,
+    "block": 1000,
+    "core": "0.00",
+    "evm": "70.00",
+    "in_flight": "0.00",
+    "nav": "70.001",
+    "old_count": false,
+    "partial": false,
+    "positions": {},
+    "total": "70.00",
+    "ts": "2026-12-20T21:00:00Z"
+   },
+   {
+    "at": 1797843600,
+    "block": 1012,
+    "core": "0.00",
+    "evm": "75.00",
+    "in_flight": "0.00",
+    "nav": "75.001",
+    "old_count": false,
+    "partial": true,
+    "positions": {},
+    "total": "75.00",
+    "ts": "2026-12-21T09:00:00Z",
+    "warnings": [
+     "A token has no price."
+    ]
+   },
+   {
+    "at": 1797886800,
+    "block": 1024,
+    "core": "0.00",
+    "evm": "77.24",
+    "in_flight": "0.00",
+    "nav": "77.241",
+    "old_count": false,
+    "partial": false,
+    "positions": {},
+    "total": "77.24",
+    "ts": "2026-12-21T21:00:00Z"
+   }
+  ],
+  "since_yesterday": {
+   "change": "7.24",
+   "from_at": 1797800400,
+   "note": null,
+   "partial": false
+  },
+  "synced_through_block": 1024,
+  "to_unix": 1797886800
+ }
+}

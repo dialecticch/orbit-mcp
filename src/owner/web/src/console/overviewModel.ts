@@ -29,6 +29,8 @@ export interface HoldingRow {
  /** The protocol of its first row, as Orbit names it. */
  protocol?:string|null;
  lines:HoldingLine[];
+ /** Shown, not added: where its money is counted instead, in Orbit's words. */
+ elsewhere?:string;
 }
 export interface ChartPart {key:string;label:string;color:string;value:bigint}
 export interface PortfolioSummary {
@@ -37,6 +39,8 @@ export interface PortfolioSummary {
  /** Some holdings couldn't be priced, so the total is what could be. */
  approximate:boolean;
  unpriced:number;
+ /** The holdings without a price, by name; the total leaves them out. */
+ unpricedNames:string[];
  /** Assets and debt; `owe` is null or zero when there is no debt. */
  own:bigint|null;owe:bigint|null;
  byType:ChartPart[];
@@ -62,6 +66,11 @@ export function withoutText(missing:readonly MissingPart[]):string {
 /** "Your Ethereum Safe couldn’t be read just now, so it’s left out of the total." */
 export function missingSentence(m:MissingPart):string {
  return `Your ${m.label} couldn’t be read just now, so it’s left out of the total.`;
+}
+/** What the total leaves out for want of a price, by name. */
+export function unpricedSentences(s:Pick<PortfolioSummary,'unpricedNames'>):string[] {
+ const n=s.unpricedNames;
+ return n.length>1?[`${n.join(' and ')} have no price just now, so they aren’t in the total.`]:n.length?[`${n[0]} has no price just now, so it isn’t in the total.`]:[];
 }
 function missingParts(doc:GlobalPortfolioSnapshot,rows:readonly SafeRow[]):MissingPart[] {
  const out:MissingPart[]=[];
@@ -124,13 +133,18 @@ function plainName(name:string,network:string):string {
  return name.replace(/ · (Base|Ethereum|HyperEVM|Hyperliquid|Arbitrum|Optimism)( · .*)?$/,'');
 }
 
+/** A trading account whose value Orbit doesn't add, because another balance holds it: the reason, else null. */
+function notAdded(g:HoldingGroup):string|null {
+ const values=g.rows.filter(r=>r.kind==='value');
+ return values.length>0&&values.every(r=>r.counted===false)?values[0].countedNote??'Not counted':null;
+}
 function holdingRow(g:HoldingGroup,kind:HoldingKind,sources:Map<string,string>):HoldingRow {
  const first=g.rows[0],network=first?networkOf(first,sources):'';
  const estimate=g.rows.some(r=>r.indicative);
  const protocol=g.rows.find(r=>r.protocol)?.protocol??null;
  if(kind==='trading'&&g.core){
   const open=g.rows.filter(r=>r.kind==='exposure');
-  return {id:g.id,kind,name:'Hyperliquid account',network:'Hyperliquid',amount:null,value:g.value,estimate,protocol,
+  return {id:g.id,kind,name:'Hyperliquid account',network:'Hyperliquid',amount:null,value:g.value,estimate,protocol,...(notAdded(g)?{elsewhere:notAdded(g)!}:{}),
    lines:open.map(r=>({id:r.id,label:r.name,amount:r.quantity,value:r.value,pnl:true}))};
  }
  if(g.linked){
@@ -157,7 +171,8 @@ export function portfolioSummary(doc:GlobalPortfolioSnapshot,safes:readonly Safe
  const groups:PortfolioSummary['groups']=[];
  for(const k of HOLDING_KINDS){
   const all=counted.filter(g=>kindOf(g)===k.id);
-  if(!all.length||all.every(g=>g.value===null||g.value===0n))continue;
+  // An account counted elsewhere has no value of its own, but its open positions still show.
+  if(!all.length||all.every(g=>(g.value===null||g.value===0n)&&!(notAdded(g)&&g.rows.some(r=>r.kind==='exposure'))))continue;
   const sum=all.reduce((s,g)=>s+(g.value??0n),0n);
   const rows=visible.filter(g=>kindOf(g)===k.id).map(g=>holdingRow(g,k.id,sources));
   const dust=sum-rows.reduce((s,r)=>s+(r.value??0n),0n);
@@ -179,7 +194,8 @@ export function portfolioSummary(doc:GlobalPortfolioSnapshot,safes:readonly Safe
   .sort((a,b)=>(order.indexOf(a.key)+1||99)-(order.indexOf(b.key)+1||99));
  const transit=model.rows.filter(r=>r.category==='transit');
  const movingValues=transit.map(r=>r.value).filter((v):v is bigint=>v!==null);
- return {total,approximate,unpriced,own,owe,byType,byNetwork,groups,
+ const unpricedNames=[...new Set(model.rows.filter(r=>r.counted!==false&&r.value===null&&r.category!=='transit'&&!/^0(\.0*)?( |$)/.test(r.quantity??'')).map(r=>r.category==='spot'?symbolOf(r):r.holdingLabel??r.name))];
+ return {total,approximate,unpriced,unpricedNames,own,owe,byType,byNetwork,groups,
   moving:{count:transit.length,value:transit.length&&movingValues.length===transit.length?movingValues.reduce((s,v)=>s+v,0n):null},
   unreadable:doc.safes.some(x=>'error' in x)||(doc.core_accounts??[]).some(c=>c.issues?.length&&!c.accounts?.length),missing:missingParts(doc,safes)};
 }

@@ -373,6 +373,10 @@ export interface OnboardingAccess {
 export interface ProtectionStatus {
   ready: boolean;
   status: string;
+  /** Orbit's one word for it, as in `ProtectionNetwork`; an older Orbit omits it. */
+  state?: ProtectionNetwork["state"];
+  /** The person turned it off on this computer: only their own press may turn it on again. */
+  turned_off?: boolean;
   reason: string;
   chain: string;
   /** `sufficient`: Orbit's answer that the guardian can pay for one pause. `floor_base_units` is its full reserve; under it Orbit sends `reserve_advisory` and protection stays on. An older Orbit omits `sufficient`. */
@@ -720,6 +724,10 @@ export interface WatchdogSettings {
  process:'live'|'stopped'|'unknown';healthy:boolean;cycle_healthy?:boolean;
  cycle:{pid:number;process_start:string|null;config_digest:string;observed_unix:number;healthy:boolean;error:string|null}|null;
  covered_safes:Array<{name:string;chain:string;safe:string;module:string}>;
+ /** Orbit's sentence when this wallet has had no completed check for too long although the watchdog runs; else null. */
+ stuck?:string|null;
+ /** What happens after this computer restarts. Only `note` is for the owner; `for_agent` is never shown. */
+ after_restart?:{starts:string;note:string;command?:string|null;for_agent?:string|null};
  restart_on_host_reboot:boolean;continuity:string;policy_scope:string;next:string;
 }
 export const getWatchdogSettings=(identity:WatchdogIdentity)=>api<WatchdogSettings>(`/api/settings/watchdog?${new URLSearchParams({safe:identity.safe,expected_safe:identity.expected_safe,expected_chain_id:String(identity.expected_chain_id)})}`,{cache:'no-store'});
@@ -808,6 +816,8 @@ export interface NeedItem {
   /** Where the item's button goes. */
   open?: "billing" | "wallets" | "connections" | "protection" | "layout" | "hyperliquid" | null;
   open_safe?: string | null;
+  /** Set by the page, never sent: the button for an item the page knows how to fix (homeModel `wholeList`). */
+  page_action?: { label: string; to: unknown } | null;
   /** Orbit's own record, shown only behind "details". */
   technical?: unknown;
   /** Whether a signature request reached the owner's paired browser; absent when not known. */
@@ -839,6 +849,9 @@ export interface HomeSummary {
   activity: TimelineEntry[];
   /** Orbit's Terms while this install hasn't accepted them (the quiet banner); null once accepted. */
   terms?: TermsStatus | null;
+  /** Present when `needs_you` is the whole list, the one the paired page gets too (setup, backup, protection and plan
+   * items included). `not_read`: what Orbit couldn't check, so an empty list isn't "nothing". */
+  overview?: { needs_read?: boolean; not_read?: unknown[] } | null;
   /** One protection status per wallet and network; absent on an Orbit without it. */
   protection?: { networks: ProtectionNetwork[] } | null;
 }
@@ -850,6 +863,7 @@ export interface ProtectionNetwork {
   state: "on" | "catching_up" | "off" | "needs_restart" | "unknown";
   action?: "turn_on" | "add_fees" | "restart" | "check_again" | null;
   reason?: string | null;
+  turned_off?: boolean;
   read?: ReadState | null;
 }
 export interface TimelinePage { entries: TimelineEntry[]; from: number; to: number; complete: boolean }

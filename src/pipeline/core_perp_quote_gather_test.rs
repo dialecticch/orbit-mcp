@@ -20,6 +20,12 @@ struct Chain {
     route_registered: bool,
     /// Core token 0's `weiDecimals + evmExtraWeiDecimals` (8 and -2 = 6).
     core_wei: (u8, i8),
+    /// The mark and oracle price; 1_000_000 when unset.
+    mark: Option<u64>,
+    /// The position read: (szi, isolatedRawUsd, isIsolated); a cross long of 100 when unset.
+    core_position: Option<(i64, i64, bool)>,
+    /// The account summary (accountValue, marginUsed, ntlPos, rawUsd).
+    margin: Option<(i64, u64, u64, i64)>,
     /// Addresses with no contract code at the pinned block.
     no_code: Vec<Address>,
     /// The account's resting orders; `[]` when unset.
@@ -164,14 +170,15 @@ async fn harness() -> Harness {
                             }
                             .abi_encode()
                         } else if hex.ends_with("0806") || hex.ends_with("0807") {
-                            1_000_000u64.abi_encode()
+                            c.mark.unwrap_or(1_000_000).abi_encode()
                         } else if hex.ends_with("0813") {
+                            let (szi, raw, isolated) = c.core_position.unwrap_or((100, 0, false));
                             Position {
-                                szi: 100,
+                                szi,
                                 entryNtl: 100_000_000,
-                                isolatedRawUsd: 0,
+                                isolatedRawUsd: raw,
                                 leverage: 5,
-                                isIsolated: false,
+                                isIsolated: isolated,
                             }
                             .abi_encode()
                         } else if hex.ends_with("080c") {
@@ -193,7 +200,9 @@ async fn harness() -> Harness {
                             }
                             .abi_encode()
                         } else if hex.ends_with("080f") {
-                            (1_000_000_000i64, 20_000_000u64, 100_000_000u64, 0i64).abi_encode()
+                            c.margin
+                                .unwrap_or((1_000_000_000, 20_000_000, 100_000_000, 0))
+                                .abi_encode()
                         } else if to == MODULE {
                             let selector: [u8; 4] = data[..4].try_into().unwrap();
                             if selector == IOracleRegistry::getReferencePriceCall::SELECTOR {
@@ -1074,6 +1083,153 @@ async fn live_on(
         &h.endpoint,
     ))
     .await
+}
+
+/// [`live_on`], and what the confirming task saw.
+async fn live_noted(
+    h: &Harness,
+    reference: &Harness,
+    name: &str,
+    reduce_only: bool,
+) -> (
+    Result<Option<Risk>>,
+    Option<(String, String)>,
+    Option<crate::policy::engine::Direction>,
+) {
+    let url = reference.ctx.settings.rpc_urls["hyperevm"]
+        .primary()
+        .unwrap()
+        .to_string();
+    crate::onboard::reference_rpc::set_test_references(vec![url]);
+    let (call, built, sim) = inputs(h, name, reduce_only);
+    let (risk, noted) = crate::reads::pinned_call::confirming_noted(super::gather_at(
+        &h.ctx,
+        "demo",
+        &h.cfg,
+        &call,
+        &built,
+        &sim,
+        USDC,
+        &h.endpoint,
+    ))
+    .await;
+    let direction = risk.as_ref().ok().and_then(|r| r.as_ref()?.direction);
+    (risk, noted.contradiction, direction)
+}
+
+/// The mark and oracle price move between two honest answers. The order goes on, counted at the
+/// higher price, and nothing is recorded: not for an increase, a reduce-only order or a close.
+#[tokio::test]
+async fn a_moved_mark_price_pauses_nothing_and_counts_at_the_higher_answer() {
+    use crate::policy::engine::Direction;
+    let (h, reference) = (harness().await, harness().await);
+    for (ours, theirs) in [(1_000_000, 1_000_500), (1_000_500, 1_000_000)] {
+        h.chain.lock().unwrap().mark = Some(ours);
+        reference.chain.lock().unwrap().mark = Some(theirs);
+        let (risk, contradiction, _) = live_noted(&h, &reference, "place_limit_order", false).await;
+        assert_eq!(contradiction, None);
+        assert_eq!(
+            risk.unwrap().unwrap().notional,
+            Some(U256::from(100_050_000u64)),
+            "0.001 at 100,050"
+        );
+        for (name, reduce_only) in [("place_limit_order", true), ("close_position", false)] {
+            let (risk, contradiction, direction) =
+                live_noted(&h, &reference, name, reduce_only).await;
+            assert!(risk.is_ok(), "{name}");
+            assert_eq!(contradiction, None, "{name}");
+            assert_eq!(direction, Some(Direction::Decrease), "{name}");
+        }
+    }
+    // No price on one side refuses this order only.
+    reference.chain.lock().unwrap().mark = Some(0);
+    let (risk, contradiction, _) = live_noted(&h, &reference, "place_limit_order", false).await;
+    assert!(risk.is_err());
+    assert_eq!(contradiction, None);
+}
+
+/// With an open position the account summary moves with the price. Two answers record nothing, and
+/// each limit counts the stricter figure, whichever connection gave it.
+#[tokio::test]
+async fn a_moved_account_summary_pauses_nothing_and_counts_the_stricter_figures() {
+    let (h, reference) = (harness().await, harness().await);
+    let set = |ours, theirs| {
+        h.chain.lock().unwrap().margin = Some(ours);
+        reference.chain.lock().unwrap().margin = Some(theirs);
+    };
+    let one = (1_000_000_000, 20_000_000, 100_000_000, 7);
+    let other = (990_000_000, 21_000_000, 105_000_000, 9);
+    let strict = (990_000_000, 21_000_000, 105_000_000, 7);
+    let mut seen = Vec::new();
+    for (ours, theirs) in [(strict, strict), (one, other), (other, one)] {
+        set(ours, theirs);
+        let (risk, contradiction, _) = live_noted(&h, &reference, "place_limit_order", false).await;
+        assert_eq!(contradiction, None);
+        let risk = risk.unwrap().unwrap();
+        let e = risk.exposure.unwrap().unwrap();
+        let l = risk.leverage.unwrap().unwrap();
+        seen.push((
+            e.account_value,
+            e.position_margin_after,
+            e.account_margin_after,
+            l.gross_after,
+            l.equity,
+        ));
+    }
+    assert_eq!(seen[1], seen[0]);
+    assert_eq!(seen[2], seen[0]);
+    // An account below zero on either side is never counted as an account.
+    let below = (-1, 20_000_000, 100_000_000, 0);
+    for (ours, theirs) in [(one, below), (below, one)] {
+        set(ours, theirs);
+        let (risk, contradiction, _) = live_noted(&h, &reference, "place_limit_order", false).await;
+        assert_eq!(contradiction, None);
+        let gap = risk.unwrap().unwrap().exposure.unwrap().unwrap_err();
+        assert_eq!(gap.gap, Gap::NegativeValue);
+    }
+}
+
+/// A position that differs is still a difference: refused, and recorded.
+#[tokio::test]
+async fn a_different_position_is_still_a_contradiction() {
+    let (h, reference) = (harness().await, harness().await);
+    h.chain.lock().unwrap().core_position = Some((50, 0, false));
+    let (risk, contradiction, _) = live_noted(&h, &reference, "place_limit_order", false).await;
+    assert!(risk.is_err());
+    let (_, fact) = contradiction.expect("recorded");
+    assert!(fact.contains("0813"), "{fact}");
+}
+
+/// An isolated short has more margin posted at the lower price, and more notional at the higher
+/// one: with two prices, each limit counts at least what either price alone gives.
+#[tokio::test]
+async fn an_isolated_short_counts_the_stricter_of_two_prices() {
+    let (h, reference) = (harness().await, harness().await);
+    // 0.001 short with 200 USD of raw collateral: posted 100 at 100,000 and 50 at 150,000.
+    for c in [&h, &reference] {
+        c.chain.lock().unwrap().core_position = Some((-100, 200_000_000, true));
+    }
+    let mut seen = Vec::new();
+    for (ours, theirs) in [
+        (1_000_000, 1_000_000),
+        (1_500_000, 1_500_000),
+        (1_000_000, 1_500_000),
+        (1_500_000, 1_000_000),
+    ] {
+        h.chain.lock().unwrap().mark = Some(ours);
+        reference.chain.lock().unwrap().mark = Some(theirs);
+        let (risk, contradiction, _) = live_noted(&h, &reference, "place_limit_order", false).await;
+        assert_eq!(contradiction, None);
+        let e = risk.unwrap().unwrap().exposure.unwrap().unwrap();
+        seen.push((e.position_margin_after, e.account_margin_after));
+    }
+    let strict = (seen[0].0.max(seen[1].0), seen[0].1.max(seen[1].1));
+    assert!(
+        seen[0].0 > seen[1].0,
+        "the lower price is the strict one here"
+    );
+    assert_eq!(seen[2], strict);
+    assert_eq!(seen[3], strict);
 }
 
 /// A reference pinned at 100 whose head then moves to 101, answering

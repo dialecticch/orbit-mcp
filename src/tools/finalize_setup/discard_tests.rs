@@ -601,7 +601,9 @@ async fn no_first_setup_batch_is_bound_for_a_safe_that_already_has_permissions()
         .await
         .unwrap_err();
     server.abort();
-    assert_eq!(e.data.clone().unwrap()["code"], "setup_already_ran");
+    let data = e.data.clone().unwrap();
+    assert_eq!(data["code"], "setup_already_ran");
+    assert!(data["next"].as_str().unwrap().contains("run_quick_setup"));
     assert!(!e.message.contains('_'), "plain words: {}", e.message);
     assert!(e.message.contains("already has package permissions"));
     assert!(!binding_path(&state, "demo").exists(), "nothing was bound");

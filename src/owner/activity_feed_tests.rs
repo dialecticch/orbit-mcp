@@ -536,3 +536,15 @@ fn paired_browser_rows_name_the_key_by_its_end_only() {
         assert_eq!(e.technical["owner"], owner);
     }
 }
+
+/// A send Orbit couldn't settle may be on chain: the line says so and says what to do first.
+#[test]
+fn a_send_that_needs_a_check_says_it_may_have_gone_through() {
+    let e = from_operation(&op("m", st::MANUAL_CHECK_REQUIRED, 1, None)).unwrap();
+    assert_eq!(e.category, "progress");
+    assert_eq!(
+        e.line,
+        "This may have gone through. Ask your agent to show the position before trying again."
+    );
+    assert!(e.dismiss_id.is_none());
+}

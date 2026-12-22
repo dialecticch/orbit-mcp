@@ -760,16 +760,6 @@ async fn inspect_inner(
     selection: &Selection,
     extra: &[Address],
 ) -> Result<Snapshot> {
-    inspect_inner_at(ctx, machine, selection, extra, None).await
-}
-
-async fn inspect_inner_at(
-    ctx: &PipelineCtx,
-    machine: &str,
-    selection: &Selection,
-    extra: &[Address],
-    at_block: Option<u64>,
-) -> Result<Snapshot> {
     let cfg = ctx
         .settings
         .machines
@@ -787,11 +777,8 @@ async fn inspect_inner_at(
     let tuning = crate::onboard::reference_reads::Tuning::from_fork(&ctx.settings.fork);
     // One budget for the newest-block read and the settings read after it.
     let deadline = tokio::time::Instant::now() + SETTINGS_READ_BUDGET;
-    let block = match at_block {
-        Some(block) => block,
-        None => newest_block(provider, tuning, deadline).await?,
-    };
-    let inventory = feed_inventory::inspect(ctx, machine, block).await;
+    let block = newest_block(provider, tuning, deadline).await?;
+    let inventory = feed_inventory::inspect(ctx, machine, block, feed_inventory::LIMIT).await;
     let mut selection = selection.clone();
     selection.tokens.extend(&inventory.tokens);
     let selection = clean_selection(selection)?;
@@ -807,7 +794,9 @@ async fn inspect_inner_at(
         deadline,
     )
     .await?;
-    let (inventory_complete, inventory_note) = inventory.verdict(provider, &state).await;
+    let (inventory_complete, inventory_note) = inventory
+        .verdict(provider, state.module_code_hash, &state.feeds)
+        .await;
     Ok(Snapshot {
         machine: machine.into(),
         chain: cfg.chain.clone(),
@@ -826,16 +815,22 @@ pub async fn inspect(ctx: &PipelineCtx, machine: &str, selection: Selection) -> 
     inspect_inner(ctx, machine, &selection, &[]).await
 }
 
-/// Same bound candidates and canonical feed inventory as inspect, at the
-/// caller's captured block. Caller retains its before/after block-hash check.
-pub(crate) async fn inspect_at(
+/// The tokens whose feed registration `inspect` checks before it searches the event history.
+pub(crate) fn feed_candidates(ctx: &PipelineCtx, machine: &str) -> Result<BTreeSet<Address>> {
+    Ok(bound_selection(ctx, machine, Selection::default())?
+        .tokens
+        .into_iter()
+        .collect())
+}
+
+/// The canonical feed inventory at `block`, searched for at most `limit`.
+pub(crate) async fn feed_inventory_at(
     ctx: &PipelineCtx,
     machine: &str,
-    selection: Selection,
     block: u64,
-) -> Result<Snapshot> {
-    let selection = bound_selection(ctx, machine, selection)?;
-    inspect_inner_at(ctx, machine, &selection, &[], Some(block)).await
+    limit: std::time::Duration,
+) -> feed_inventory::Inventory {
+    feed_inventory::inspect(ctx, machine, block, limit).await
 }
 
 fn edit_feeds(edit: &Edit) -> Vec<Address> {
@@ -2253,7 +2248,7 @@ mod pinned_read_tests {
             );
             let ctx =
                 crate::setup::requirements::tests_support::offline_pipeline_ctx(&settings).await;
-            inspect_inner_at(&ctx, "demo", &Selection::default(), &[], None).await
+            inspect_inner(&ctx, "demo", &Selection::default(), &[]).await
         };
         let stub = rpc::state(100, 0x11);
         stub.lock().unwrap().http_status = Some(503);

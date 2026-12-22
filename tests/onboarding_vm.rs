@@ -656,10 +656,11 @@ fn initial_chat_next_offers_only_supported_setup_networks_without_hiding_diagnos
         &["record_onboarding_surface", "--surface", "chat"],
     ));
     let status = json(run(root.path(), Some(MANAGED), &["get_onboarding_status"]));
-    for next in [
-        recorded["next"].as_str().unwrap(),
-        status["next"].as_str().unwrap(),
-    ] {
+    // Chat with one starting network records it; the status goes on with setup and asks nothing.
+    assert_eq!(status["initial_chain"], "base");
+    assert!(status["next"].as_str().unwrap().contains("keystore"));
+    {
+        let next = recorded["next"].as_str().unwrap();
         for supported in ["Ethereum (mainnet)", "Base", "HyperEVM"] {
             assert!(next.contains(supported), "{next}");
         }

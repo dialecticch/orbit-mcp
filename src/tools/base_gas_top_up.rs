@@ -73,7 +73,8 @@ fn enough_message(name: &str, already_added: bool) -> String {
     }
 }
 
-const NO_AGENT_WALLET: &str = "Your agent's wallet isn't set up yet.";
+pub(super) const NO_AGENT_WALLET: &str =
+    "Your agent's wallet isn't set up yet. Finish setup first; your agent knows the next step.";
 const STOPPED_SWAP: &str =
     "Orbit couldn't swap for the gas, so it stopped. Nothing else was sent. Try again in a moment.";
 const STOPPED_TOP_UP: &str =
@@ -116,6 +117,54 @@ impl TopUpPlan {
             .to_string(),
         )
     }
+}
+
+/// The key for the next top-up send to this wallet: the first of its numbered keys whose send isn't
+/// finished. A send whose answer was lost keeps its key, so another try never pays beside it; once
+/// it is known to have landed, reverted or never gone out, the next send gets a key of its own.
+/// `None`: the ledger couldn't be read.
+fn next_top_up_key(
+    ledger: &std::sync::Arc<std::sync::Mutex<crate::indexer::IndexerStore>>,
+    plan: &TopUpPlan,
+) -> Option<String> {
+    let wallet = keccak256(
+        json!({"v": 2, "machine": plan.machine, "operator": plan.operator, "action": plan.action})
+            .to_string(),
+    );
+    (0u32..100_000)
+        .map(|n| format!("base-gas-top-up-{wallet}-{n}"))
+        .find_map(|key| match top_up_finished(ledger, &key) {
+            Ok(true) => None,
+            Ok(false) => Some(Some(key)),
+            Err(_) => Some(None),
+        })
+        .flatten()
+}
+
+/// Whether the send under `key` went out and its result is settled.
+fn top_up_finished(
+    ledger: &std::sync::Arc<std::sync::Mutex<crate::indexer::IndexerStore>>,
+    key: &str,
+) -> crate::Result<bool> {
+    use crate::broadcast_outcome::exec_status;
+    let (execution, operation) = {
+        let store = ledger.lock().unwrap_or_else(|p| p.into_inner());
+        (store.get_execution(key)?, store.get_operation(key)?)
+    };
+    if let Some(e) = &execution
+        && matches!(
+            e.status.as_str(),
+            exec_status::SUCCESS | exec_status::REVERTED
+        )
+    {
+        return Ok(true);
+    }
+    // Otherwise only what the reconcile pass or a person established.
+    Ok(operation.is_some_and(|o| {
+        use crate::reliability::{is_closed, status};
+        [status::REVERTED, status::NEVER_BROADCAST].contains(&o.status.as_str())
+            || is_closed(&o.status)
+    }))
 }
 
 /// How many fixed sends cover `need` (lives with the plan sizing, which the
@@ -700,7 +749,7 @@ impl Service {
             job_update(|j| j.state = "topping_up");
         }
         for i in 0..plan.calls {
-            match self.top_up_once(&plan, i).await {
+            match self.top_up_once(&plan).await {
                 Ok(()) => job_update(|j| j.calls_done = i + 1),
                 Err(why) => {
                     job_update(|j| {
@@ -818,8 +867,9 @@ impl Service {
     }
 
     /// One fixed Gas Top Up send to the agent's Base wallet.
-    async fn top_up_once(&self, plan: &TopUpPlan, i: u64) -> Result<(), &'static str> {
-        let key = format!("base-gas-top-up-{}-{i}", plan.revision());
+    async fn top_up_once(&self, plan: &TopUpPlan) -> Result<(), &'static str> {
+        let ctx = self.pipeline();
+        let key = next_top_up_key(&ctx.indexer, plan).ok_or(STOPPED_TOP_UP)?;
         self.top_up_send(&plan.machine, &plan.action, key).await
     }
 
@@ -948,6 +998,75 @@ mod tests {
             wrapped_short: U256::ZERO,
             swap_from: None,
         }
+    }
+
+    /// A second top-up of the same amount is a send of its own; another try of one whose answer
+    /// was lost is not, whatever the new plan's amount.
+    #[test]
+    fn a_new_top_up_gets_a_new_key_and_a_lost_one_keeps_its_key() {
+        use crate::indexer::store::{ExecutionRow, OperationRow};
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::indexer::IndexerStore::open(&dir.path().join("i.sqlite")).unwrap();
+        let ledger = std::sync::Arc::new(std::sync::Mutex::new(store));
+        let key = |p: &TopUpPlan| next_top_up_key(&ledger, p).unwrap();
+        let executed = |key: &str, status: &str| {
+            let row = ExecutionRow {
+                idempotency_key: key.into(),
+                machine: "base-main".into(),
+                initiator: "agent".into(),
+                sim_receipt_id: "sim".into(),
+                tx_hash: Some(format!("{:?}", keccak256(key))),
+                status: status.into(),
+                gas_used: Some(1),
+                block: Some(1),
+                decoded_events_json: "[]".into(),
+                result_json: "{}".into(),
+                ts_unix: 1,
+                policy_json: None,
+            };
+            ledger.lock().unwrap().insert_execution(&row).unwrap();
+        };
+        let operation = |key: &str, status: &str| {
+            let row = OperationRow {
+                id: key.into(),
+                machine: "base-main".into(),
+                kind: "execute".into(),
+                status: status.into(),
+                reason_code: None,
+                reason: None,
+                remediation: None,
+                tx_hash: Some(format!("{:?}", keccak256(key))),
+                detail_json: "{}".into(),
+                created_unix: 1,
+                updated_unix: 1,
+            };
+            ledger.lock().unwrap().record_operation(&row).unwrap();
+        };
+        let mut other = plan();
+        other.calls = 1;
+        // Nothing sent yet: asking again changes nothing.
+        let first = key(&plan());
+        assert_eq!(key(&plan()), first);
+        // Landed: the same amounts months later are a new send.
+        executed(&first, "success");
+        let second = key(&plan());
+        assert_ne!(second, first);
+        // Sent, answer lost: every other try keeps the key, for any amount.
+        operation(&second, "receipt_unconfirmed");
+        assert_eq!(key(&plan()), second);
+        assert_eq!(key(&other), second);
+        executed(&second, "unknown_broadcast");
+        assert_eq!(key(&plan()), second);
+        // Then it is found to have landed.
+        operation(&second, crate::reliability::status::EXECUTED);
+        let third = key(&plan());
+        assert_ne!(third, second);
+        // A revert is final too.
+        executed(&third, "reverted");
+        assert_ne!(key(&plan()), third);
+        // Another wallet has keys of its own.
+        other.operator = Address::repeat_byte(9);
+        assert!(![first, second, third].contains(&key(&other)));
     }
 
     /// With a wait between two top-ups only one send is planned, and the card says what

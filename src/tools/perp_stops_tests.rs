@@ -479,6 +479,88 @@ fn a_tampered_record_is_never_used() {
     assert!(confirm(state, safe(), &call, "k3", NOW).unwrap().is_none());
 }
 
+/// An order that differs in value from the one prepared with a stop is held back; one that only
+/// spells the same values differently carries the stop.
+#[test]
+fn an_order_that_differs_from_the_one_with_a_stop_is_held_back() {
+    use crate::tools::perp_stops::{close_not_sent, differs_from_prepared};
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let order = |px: Value, sz: &str, reduce: bool| {
+        json!({"kind": "harvest", "action": "hl.place.HYPE", "swap_orders": [], "params": {
+            "is_buy": true, "limit_px": px, "sz": sz, "reduce_only": reduce, "tif": "3", "slot": "0"}})
+    };
+    let prepared = order(json!("4500"), "250", false);
+    let differs = |c: &Value| differs_from_prepared(state, safe(), c);
+    // The size as a number, not text.
+    let sized = |sz: u64| {
+        let mut c = prepared.clone();
+        c["params"]["sz"] = json!(sz);
+        c
+    };
+    let hash = |c: &Value| crate::tools::perp_stops::call_hash(c);
+    // A prepared call is already in the one spelling: its hash is that of its own bytes.
+    assert_eq!(
+        hash(&prepared),
+        alloy::primitives::keccak256(serde_json::to_vec(&prepared).unwrap())
+    );
+    // Nothing prepared with a stop: nothing is held back.
+    assert!(!differs(&prepared));
+
+    let mut p = preview_of(price("38"), NOW);
+    p.entry_call_hash = hash(&prepared);
+    save_pending(state, &prepared, &p).unwrap();
+    for same in [
+        prepared.clone(),
+        order(json!("4500.0"), "0250", false),
+        order(json!(4500), "250", false),
+        sized(250),
+    ] {
+        assert!(!differs(&same), "{same}");
+        assert_eq!(hash(&same), hash(&prepared), "{same}");
+    }
+    for other in [
+        order(json!("4501"), "250", false),
+        order(json!("4500"), "251", false),
+        order(json!("4500.1"), "250", false),
+        sized(251),
+    ] {
+        assert!(differs(&other), "{other}");
+        assert!(confirm(state, safe(), &other, "k0", NOW).unwrap().is_none());
+    }
+    // A reduce-only order, another market and a call that is no order are never held back.
+    assert!(!differs(&order(json!("4501"), "250", true)));
+    let mut elsewhere = order(json!("4501"), "250", false);
+    elsewhere["action"] = json!("hl.place.ETH");
+    assert!(!differs(&elsewhere));
+    assert!(!differs(&json!({"kind": "swap", "quote_id": "q"})));
+
+    // Another spelling is sent with the stop, and then no order waits any more.
+    let changed = order(json!("4501"), "250", false);
+    let respelled = order(json!("4500.0"), "250", false);
+    let intent = confirm(state, safe(), &respelled, "k1", NOW)
+        .unwrap()
+        .unwrap();
+    assert!(!differs(&changed));
+    // Proven never sent: the stop waits for its order again.
+    close_not_sent(state, &intent);
+    assert!(differs(&changed));
+    // Preparing the changed order without a stop is an answer too.
+    forget_pending(state, safe(), &changed);
+    assert!(!differs(&changed));
+}
+
+/// Execute asks before it sends, and only for a call that found no stop of its own.
+#[test]
+fn execute_holds_back_a_differing_order_before_its_send() {
+    let src = include_str!("write_tools.rs");
+    let body = &src[src.find("async fn execute_action(").unwrap()..];
+    let confirm = body.find("perp_stops::confirm(").unwrap();
+    let check = body.find("perp_stops::differs_from_prepared(").unwrap();
+    let send = body.find("pipeline::execute_with_policy(").unwrap();
+    assert!(confirm < check && check < send);
+}
+
 #[test]
 fn the_preview_checks_the_stop_before_anything_is_recorded() {
     let px = |p: &str| WireDecimal::parse(p).unwrap();
@@ -1295,6 +1377,11 @@ fn the_review_finds_the_stop_given_with_its_order() {
     // Another call: nothing.
     let other = stored.replace("\"10\"", "\"11\"");
     assert!(stop_for_call(d.path(), safe, &other).is_none());
+    // Its stop is on the book: a later order with the same call is another order, with no stop.
+    let mut i = intents(d.path(), safe).remove(0);
+    i.state = "guarding".into();
+    save_intent(d.path(), &i).unwrap();
+    assert!(stop_for_call(d.path(), safe, &stored).is_none());
 }
 
 /// A review that sends a perp order wakes the stop watch at once, and the looks that follow come
@@ -1320,6 +1407,10 @@ async fn a_reviewed_send_wakes_the_stop_pass_at_once() {
         s(1),
         "never slower than the pace"
     );
+    // The same wake clears the stops a close left behind.
+    let src = include_str!("perp_stops.rs");
+    let arm = src.find("reviewed_send_waited() =>").unwrap();
+    assert!(src[arm..][..200].contains("spawn_protection_sweeps_after_reviews()"));
 }
 
 /// The pass that reads the review as sent also asks for the stop when the fill is there: the
@@ -3230,8 +3321,9 @@ fn every_stop_that_comes_to_rest_has_one_placing_row() {
     assert_eq!(placing_row_for(&i, 8), Some(Some(7)), "a replacement");
 }
 
-/// An open intent's order slot is never chosen for another order (Security): waiting, in review
-/// and guarding intents hold their entry's client id; a closed one frees it.
+/// The slot of an entry that hasn't filled is never chosen for another order (Security): waiting
+/// and in-review intents hold their entry's client id. A guarding intent's entry filled and is
+/// never read again, so it frees the slot, as a closed one does.
 #[test]
 fn an_open_intents_slot_is_held() {
     let p = preview_of(price("38"), NOW - 1_000);
@@ -3239,7 +3331,7 @@ fn an_open_intents_slot_is_held() {
     let state = dir.path();
     let mut i = intent_for(&p);
     let slot = u128::from_str_radix(p.entry_cloid.trim_start_matches("0x"), 16).unwrap();
-    for st in ["waiting", "in_review", "guarding"] {
+    for st in ["waiting", "in_review"] {
         i.state = st.into();
         save_intent(state, &i).unwrap();
         assert_eq!(
@@ -3248,8 +3340,56 @@ fn an_open_intents_slot_is_held() {
             "{st}"
         );
     }
+    i.state = "guarding".into();
+    save_intent(state, &i).unwrap();
+    assert!(crate::tools::perp_stops::held_entry_slots(state, safe()).is_empty());
     crate::tools::perp_stops::close_intent(state, &i);
     assert!(crate::tools::perp_stops::held_entry_slots(state, safe()).is_empty());
+}
+
+/// Three filled orders on one market, each with its stop on the book: a fourth order, the one that
+/// closes the position, still gets a slot. Three entries still waiting use all three.
+#[test]
+fn three_resting_stops_never_use_up_a_markets_order_slots() {
+    use crate::tools::perp_order::{SLOTS, cloid_for, pick_slot};
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let slot_for = |st: &str| {
+        for slot in SLOTS {
+            let mut p = preview_of(price("38"), NOW - 1_000);
+            p.entry_cloid = crate::hl_exchange::cloid_text(cloid_for(p.asset, slot));
+            let mut i = intent_for(&p);
+            i.intent_id = format!("{}-{slot}", p.created_at_ms);
+            i.state = st.into();
+            save_intent(state, &i).unwrap();
+        }
+        assert_eq!(intents(state, safe()).len(), 3);
+        let held = crate::tools::perp_stops::held_entry_slots(state, safe())
+            .into_iter()
+            .collect();
+        pick_slot(None, 159, "HYPE", &held)
+    };
+    assert_eq!(slot_for("waiting").unwrap_err().state, "slots_full");
+    assert_eq!(slot_for("guarding").unwrap(), 0);
+}
+
+/// A later order that reuses the slot of a guarding intent's entry (here a sell that hasn't
+/// filled, then an id Hyperliquid can't read) never ends or changes that intent's stop.
+#[tokio::test]
+async fn a_guarding_stop_outlives_a_later_order_on_its_entrys_slot() {
+    let p = preview_of(price("38"), NOW - 1_000);
+    let venue = venue_with("2.5", "45", entry("filled", "0.0", "2.5", NOW - 500));
+    let old = placed_first(&venue, &p).await;
+    let mut later = entry("open", "2.5", "2.5", NOW + 1_000);
+    later.is_buy = false;
+    for read in [Ok(Some(later)), Ok(None), Err("entry_unreadable")] {
+        *venue.entry.lock().unwrap() = vec![read];
+        match run_guarding(&venue, &p, old, 0).await {
+            Step::Placed { oid, .. } => assert_eq!(oid, old),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(venue.orders_sent(), 1, "the first stop only");
 }
 
 /// Packages L1c: a placed stop's answer carries the size Orbit sent (`size`), as sent to the venue;

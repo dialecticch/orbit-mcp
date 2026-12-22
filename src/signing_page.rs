@@ -22,6 +22,13 @@ pub fn tell_the_user(what: &str, link: &str) -> String {
     )
 }
 
+/// The same for the owner's limits, in their words.
+pub fn limits_tell_the_user(link: &str) -> String {
+    format!(
+        "Open this link on the device that holds your wallet to approve your limits, check they match, sign, then paste the signature back to me:\n{link}"
+    )
+}
+
 /// The link version of a proposer approval: `2` is the Queue Service's typed
 /// data (domain `Safe Queue Service` with the Safe in it, `action: "add"`).
 /// Orbit builds only this version. A `v=1` delegate link is an older Orbit's,

@@ -1,0 +1,1083 @@
+{
+  "complete": {
+    "holdings": {
+      "complete": true,
+      "more": 0,
+      "not_read": [],
+      "rows": [
+        {
+          "account": null,
+          "amount": "500",
+          "as_of": 1797883200,
+          "asset": "USDC",
+          "asset_address": null,
+          "chain": 8453,
+          "counted": true,
+          "group": "8453:0x0101010101010101010101010101010101010101:aave",
+          "id": "8453:0x0101010101010101010101010101010101010101:position:7",
+          "kind": "position",
+          "name": "USDC lent on Aave",
+          "priced": "now",
+          "protocol": "aavev3",
+          "safe": "0x0101010101010101010101010101010101010101",
+          "value_usd": "500.00",
+          "wallet": "main"
+        },
+        {
+          "account": null,
+          "amount": "200",
+          "as_of": 1797883200,
+          "asset": "USDC",
+          "asset_address": null,
+          "chain": 8453,
+          "counted": true,
+          "group": "8453:0x0101010101010101010101010101010101010101:aave",
+          "id": "8453:0x0101010101010101010101010101010101010101:position:8",
+          "kind": "loan",
+          "name": "USDC borrowed on Aave",
+          "priced": "now",
+          "protocol": "aavev3",
+          "safe": "0x0101010101010101010101010101010101010101",
+          "value_usd": "200.00",
+          "wallet": "main"
+        },
+        {
+          "account": null,
+          "amount": "300.5",
+          "as_of": 1797883200,
+          "asset": "USDC",
+          "asset_address": null,
+          "chain": 8453,
+          "counted": true,
+          "group": null,
+          "id": "8453:0x0101010101010101010101010101010101010101:position:9",
+          "kind": "position",
+          "name": "Morpho vault",
+          "priced": "now",
+          "protocol": "aavev3",
+          "safe": "0x0101010101010101010101010101010101010101",
+          "value_usd": "300.50",
+          "wallet": "main"
+        },
+        {
+          "account": null,
+          "amount": "1000.5",
+          "as_of": 1797883200,
+          "asset": "USDC",
+          "asset_address": "0x1111111111111111111111111111111111111111",
+          "chain": 8453,
+          "counted": true,
+          "group": null,
+          "id": "8453:0x0101010101010101010101010101010101010101:token:0x1111111111111111111111111111111111111111",
+          "kind": "token",
+          "name": "USDC",
+          "priced": "now",
+          "protocol": null,
+          "safe": "0x0101010101010101010101010101010101010101",
+          "value_usd": "1000.25",
+          "wallet": "main"
+        },
+        {
+          "account": null,
+          "amount": "0.1",
+          "as_of": 1797883200,
+          "asset": "WETH",
+          "asset_address": "0x1212121212121212121212121212121212121212",
+          "chain": 8453,
+          "counted": true,
+          "group": null,
+          "id": "8453:0x0101010101010101010101010101010101010101:token:0x1212121212121212121212121212121212121212",
+          "kind": "token",
+          "name": "WETH",
+          "priced": "now",
+          "protocol": null,
+          "safe": "0x0101010101010101010101010101010101010101",
+          "value_usd": "300.00",
+          "wallet": "main"
+        },
+        {
+          "account": null,
+          "amount": "1",
+          "as_of": 1797883200,
+          "asset": "WHYPE",
+          "asset_address": "0x2121212121212121212121212121212121212121",
+          "chain": 999,
+          "counted": true,
+          "group": null,
+          "id": "999:0x0202020202020202020202020202020202020202:token:0x2121212121212121212121212121212121212121",
+          "kind": "token",
+          "name": "WHYPE",
+          "priced": "now",
+          "protocol": null,
+          "safe": "0x0202020202020202020202020202020202020202",
+          "value_usd": "40.00",
+          "wallet": "trading"
+        },
+        {
+          "account": "0x5afe00000000000000000000000000000000c001",
+          "amount": "1.485",
+          "as_of": 1797883200,
+          "asset": "USDC",
+          "asset_address": null,
+          "chain": 999,
+          "counted": true,
+          "group": null,
+          "id": "999:0x0202020202020202020202020202020202020202:hl:0x5afe00000000000000000000000000000000c001:spot:0",
+          "kind": "hl_spot",
+          "name": "USDC",
+          "priced": "now",
+          "protocol": null,
+          "safe": "0x0202020202020202020202020202020202020202",
+          "value_usd": "1.4847728841",
+          "wallet": "trading"
+        },
+        {
+          "account": "0x5afe00000000000000000000000000000000c001",
+          "amount": "0.02061049",
+          "as_of": 1797883200,
+          "asset": "HYPE",
+          "asset_address": null,
+          "chain": 999,
+          "counted": true,
+          "group": null,
+          "id": "999:0x0202020202020202020202020202020202020202:hl:0x5afe00000000000000000000000000000000c001:spot:150",
+          "kind": "hl_spot",
+          "name": "HYPE",
+          "priced": "now",
+          "protocol": null,
+          "safe": "0x0202020202020202020202020202020202020202",
+          "value_usd": "1.587486269861881879",
+          "wallet": "trading"
+        },
+        {
+          "account": "0x5afe00000000000000000000000000000000c001",
+          "amount": null,
+          "as_of": 1797883200,
+          "asset": "",
+          "asset_address": null,
+          "chain": 999,
+          "counted": true,
+          "group": null,
+          "id": "999:0x0202020202020202020202020202020202020202:hl:0x5afe00000000000000000000000000000000c001:equity:0",
+          "kind": "hl_equity",
+          "name": "Perp account",
+          "priced": "now",
+          "protocol": null,
+          "safe": "0x0202020202020202020202020202020202020202",
+          "value_usd": "5.824019",
+          "wallet": "trading"
+        }
+      ],
+      "v": 1
+    },
+    "portfolio": {
+      "core_accounts": [
+        {
+          "accounts": [
+            {
+              "account": {
+                "address": "0x5afe00000000000000000000000000000000c001",
+                "kind": "master"
+              },
+              "aggregation_status": "mode_or_open_positions_require_separate_accounting",
+              "combined_nav_usd": null,
+              "mode": "default",
+              "mode_issues": [],
+              "mode_provenance": {
+                "endpoint": "info",
+                "freshness": "fresh",
+                "observed_at_ms": 1900,
+                "source_time_ms": null
+              },
+              "native_perps": {
+                "account_leverage": null,
+                "counts_toward_nav": true,
+                "equity_check": null,
+                "funding_paid_usd": null,
+                "gross_notional_usd": null,
+                "margin_used_usd": "6.753854",
+                "overlap_reason": null,
+                "positions": {
+                  "complete": true,
+                  "issues": [],
+                  "provenance": {
+                    "endpoint": "info",
+                    "freshness": "fresh",
+                    "observed_at_ms": 1900,
+                    "source_time_ms": null
+                  },
+                  "rows": [],
+                  "source": "fresh"
+                },
+                "positions_observed_at_ms": 1900,
+                "positions_source": "fresh",
+                "rate_limited_until_ms": null,
+                "reported_equity_usd": "5.824019",
+                "withdrawable_usd": "0.0"
+              },
+              "open_orders": {
+                "complete": false,
+                "issues": [],
+                "provenance": null,
+                "rows": [],
+                "source": "unavailable"
+              },
+              "quote_usd": {
+                "basis": "package_declared_reference",
+                "block": 49243540,
+                "block_hash": "0x0101010101010101010101010101010101010101010101010101010101010101",
+                "module": "0x0808080808080808080808080808080808080808",
+                "observed_at_ms": 2000,
+                "quote_contract": "0x0707070707070707070707070707070707070707",
+                "quote_token": 0,
+                "quote_token_id": "0x6d1e7cde53ba9467b783cb7c530ce054",
+                "source": "configured_module_oracle_reference_usd",
+                "usd_per_quote_unit": "0.99984706"
+              },
+              "spot": {
+                "complete": true,
+                "issues": [],
+                "provenance": {
+                  "endpoint": "info",
+                  "freshness": "fresh",
+                  "observed_at_ms": 1900,
+                  "source_time_ms": null
+                },
+                "rows": [
+                  {
+                    "coin": "USDC",
+                    "counts_toward_nav": true,
+                    "evm_link": null,
+                    "held_units": "0.0",
+                    "overlap_reason": null,
+                    "token": 0,
+                    "total_units": "1.485",
+                    "usd_value_issue": null,
+                    "valuation": {
+                      "amount_quote": "1.485",
+                      "base_token_id": "0x6d1e7cde53ba9467b783cb7c530ce054",
+                      "mark_quote_per_unit": "1",
+                      "market_index": null,
+                      "observed_at_ms": 1900,
+                      "quote_coin": "USDC",
+                      "quote_token": 0,
+                      "quote_token_id": "0x6d1e7cde53ba9467b783cb7c530ce054",
+                      "source": "spotMetaAndAssetCtxs",
+                      "status": "indicative_quote_units_not_usd"
+                    },
+                    "valuation_issue": null,
+                    "value_usd": "1.4847728841"
+                  },
+                  {
+                    "coin": "HYPE",
+                    "counts_toward_nav": true,
+                    "evm_link": null,
+                    "held_units": "0.0",
+                    "overlap_reason": null,
+                    "token": 150,
+                    "total_units": "0.02061049",
+                    "usd_value_issue": null,
+                    "valuation": {
+                      "amount_quote": "1.58772909715",
+                      "base_token_id": "0x6d1e7cde53ba9467b783cb7c530ce054",
+                      "mark_quote_per_unit": "1",
+                      "market_index": null,
+                      "observed_at_ms": 1900,
+                      "quote_coin": "USDC",
+                      "quote_token": 0,
+                      "quote_token_id": "0x6d1e7cde53ba9467b783cb7c530ce054",
+                      "source": "spotMetaAndAssetCtxs",
+                      "status": "indicative_quote_units_not_usd"
+                    },
+                    "valuation_issue": null,
+                    "value_usd": "1.587486269861881879"
+                  }
+                ],
+                "source": "fresh"
+              },
+              "spot_subtotal_usd": "3.072259153961881879"
+            }
+          ],
+          "chain_id": 999,
+          "issues": [],
+          "ownership_basis": "configured",
+          "safe": "trading",
+          "safe_address": "0x0202020202020202020202020202020202020202",
+          "source": "info",
+          "token_issues": [],
+          "transfer_observations": []
+        }
+      ],
+      "global": {
+        "nav": {
+          "in_flight_double_count_risk": {
+            "amount": "0",
+            "ops": []
+          }
+        }
+      },
+      "safes": [
+        {
+          "accounting_basis": "oracle_reference_usd",
+          "as_of": "2026-12-21T20:00:00Z",
+          "block": 1,
+          "bridges_in_flight": [],
+          "chain": "base",
+          "chain_id": 8453,
+          "data_age_seconds": 0,
+          "guardrails": {
+            "instr_cooldown_s": 0,
+            "max_pos_decrease_loss_bps": 0,
+            "max_pos_increase_loss_bps": 0,
+            "max_swap_loss_bps": 0,
+            "operating_mode": "OPEN",
+            "paused": false,
+            "root": "0x0",
+            "root_matches_local_rootfile": true,
+            "suspended": false
+          },
+          "idle_balances": [
+            {
+              "address": "0x1111111111111111111111111111111111111111",
+              "amount": "1000.5",
+              "quantity_unit": "USDC",
+              "registered_in": "both",
+              "token": "USDC",
+              "value": "1000.25"
+            },
+            {
+              "address": "0x1212121212121212121212121212121212121212",
+              "amount": "0.1",
+              "quantity_unit": "WETH",
+              "registered_in": "both",
+              "token": "WETH",
+              "value": "300"
+            },
+            {
+              "address": "0x1313131313131313131313131313131313131313",
+              "amount": "0",
+              "quantity_unit": "DUST",
+              "registered_in": "both",
+              "token": "DUST",
+              "value": "0"
+            }
+          ],
+          "machine": "main",
+          "nav": {
+            "amount": "1900.75",
+            "currency": "USD (oracle reference)",
+            "decimals": 18
+          },
+          "positions": [
+            {
+              "description": "",
+              "display_label": "USDC lent on Aave",
+              "group_id": "0",
+              "holding_id": "aave",
+              "holding_label": "Aave account",
+              "is_debt": false,
+              "label": "x.7",
+              "last_accounted_block": 1,
+              "position_id": "7",
+              "protocol": "aavev3",
+              "quantity": "500",
+              "quantity_unit": "USDC",
+              "valuation_source": "accounting_instruction",
+              "value": "500"
+            },
+            {
+              "description": "",
+              "display_label": "USDC borrowed on Aave",
+              "group_id": "0",
+              "holding_id": "aave",
+              "holding_label": "Aave account",
+              "is_debt": true,
+              "label": "x.8",
+              "last_accounted_block": 1,
+              "position_id": "8",
+              "protocol": "aavev3",
+              "quantity": "200",
+              "quantity_unit": "USDC",
+              "valuation_source": "accounting_instruction",
+              "value": "200"
+            },
+            {
+              "description": "",
+              "display_label": "Morpho vault",
+              "group_id": "0",
+              "holding_id": null,
+              "holding_label": null,
+              "is_debt": false,
+              "label": "x.9",
+              "last_accounted_block": 1,
+              "position_id": "9",
+              "protocol": "aavev3",
+              "quantity": "300.5",
+              "quantity_unit": "USDC",
+              "valuation_source": "accounting_instruction",
+              "value": "300.5"
+            }
+          ],
+          "safe": "main",
+          "safe_address": "0x0101010101010101010101010101010101010101",
+          "warnings": []
+        },
+        {
+          "accounting_basis": "oracle_reference_usd",
+          "as_of": "2026-12-21T20:00:00Z",
+          "block": 1,
+          "bridges_in_flight": [],
+          "chain": "hyperevm",
+          "chain_id": 999,
+          "data_age_seconds": 0,
+          "guardrails": {
+            "instr_cooldown_s": 0,
+            "max_pos_decrease_loss_bps": 0,
+            "max_pos_increase_loss_bps": 0,
+            "max_swap_loss_bps": 0,
+            "operating_mode": "OPEN",
+            "paused": false,
+            "root": "0x0",
+            "root_matches_local_rootfile": true,
+            "suspended": false
+          },
+          "idle_balances": [
+            {
+              "address": "0x2121212121212121212121212121212121212121",
+              "amount": "1",
+              "quantity_unit": "WHYPE",
+              "registered_in": "both",
+              "token": "WHYPE",
+              "value": "40"
+            }
+          ],
+          "machine": "trading",
+          "nav": {
+            "amount": "40",
+            "currency": "USD (oracle reference)",
+            "decimals": 18
+          },
+          "positions": [],
+          "safe": "trading",
+          "safe_address": "0x0202020202020202020202020202020202020202",
+          "warnings": []
+        }
+      ]
+    }
+  },
+  "partial": {
+    "holdings": {
+      "complete": false,
+      "more": 0,
+      "not_read": [],
+      "rows": [
+        {
+          "account": null,
+          "amount": "500",
+          "as_of": 1797883200,
+          "asset": "USDC",
+          "asset_address": null,
+          "chain": 8453,
+          "counted": true,
+          "group": "8453:0x0101010101010101010101010101010101010101:aave",
+          "id": "8453:0x0101010101010101010101010101010101010101:position:7",
+          "kind": "position",
+          "name": "USDC lent on Aave",
+          "priced": "now",
+          "protocol": "aavev3",
+          "safe": "0x0101010101010101010101010101010101010101",
+          "value_usd": "500.00",
+          "wallet": "main"
+        },
+        {
+          "account": null,
+          "amount": "200",
+          "as_of": 1797883200,
+          "asset": "USDC",
+          "asset_address": null,
+          "chain": 8453,
+          "counted": true,
+          "group": "8453:0x0101010101010101010101010101010101010101:aave",
+          "id": "8453:0x0101010101010101010101010101010101010101:position:8",
+          "kind": "loan",
+          "name": "USDC borrowed on Aave",
+          "priced": "now",
+          "protocol": "aavev3",
+          "safe": "0x0101010101010101010101010101010101010101",
+          "value_usd": "200.00",
+          "wallet": "main"
+        },
+        {
+          "account": null,
+          "amount": "300.5",
+          "as_of": 1797883200,
+          "asset": "USDC",
+          "asset_address": null,
+          "chain": 8453,
+          "counted": true,
+          "group": null,
+          "id": "8453:0x0101010101010101010101010101010101010101:position:9",
+          "kind": "position",
+          "name": "Morpho vault",
+          "priced": "now",
+          "protocol": "aavev3",
+          "safe": "0x0101010101010101010101010101010101010101",
+          "value_usd": "300.50",
+          "wallet": "main"
+        },
+        {
+          "account": null,
+          "amount": "1000.5",
+          "as_of": 1797883200,
+          "asset": "USDC",
+          "asset_address": "0x1111111111111111111111111111111111111111",
+          "chain": 8453,
+          "counted": true,
+          "group": null,
+          "id": "8453:0x0101010101010101010101010101010101010101:token:0x1111111111111111111111111111111111111111",
+          "kind": "token",
+          "name": "USDC",
+          "priced": "now",
+          "protocol": null,
+          "safe": "0x0101010101010101010101010101010101010101",
+          "value_usd": "1000.25",
+          "wallet": "main"
+        },
+        {
+          "account": null,
+          "amount": "0.1",
+          "as_of": 1797883200,
+          "asset": "WETH",
+          "asset_address": "0x1212121212121212121212121212121212121212",
+          "chain": 8453,
+          "counted": true,
+          "group": null,
+          "id": "8453:0x0101010101010101010101010101010101010101:token:0x1212121212121212121212121212121212121212",
+          "kind": "token",
+          "name": "WETH",
+          "priced": "now",
+          "protocol": null,
+          "safe": "0x0101010101010101010101010101010101010101",
+          "value_usd": "300.00",
+          "wallet": "main"
+        },
+        {
+          "account": null,
+          "amount": "10",
+          "as_of": 1797883200,
+          "asset": "OLD",
+          "asset_address": "0x1414141414141414141414141414141414141414",
+          "chain": 8453,
+          "counted": true,
+          "group": null,
+          "id": "8453:0x0101010101010101010101010101010101010101:token:0x1414141414141414141414141414141414141414",
+          "kind": "token",
+          "name": "OLD",
+          "priced": "last_known",
+          "protocol": null,
+          "safe": "0x0101010101010101010101010101010101010101",
+          "value_usd": "12.50",
+          "wallet": "main"
+        },
+        {
+          "account": null,
+          "amount": "3",
+          "as_of": 1797883200,
+          "asset": "NEW",
+          "asset_address": "0x1515151515151515151515151515151515151515",
+          "chain": 8453,
+          "counted": true,
+          "group": null,
+          "id": "8453:0x0101010101010101010101010101010101010101:token:0x1515151515151515151515151515151515151515",
+          "kind": "token",
+          "name": "NEW",
+          "priced": "no",
+          "protocol": null,
+          "safe": "0x0101010101010101010101010101010101010101",
+          "value_usd": null,
+          "wallet": "main"
+        },
+        {
+          "account": null,
+          "amount": null,
+          "as_of": 1797883200,
+          "asset": null,
+          "asset_address": null,
+          "chain": 8453,
+          "counted": true,
+          "group": null,
+          "id": "8453:0x0101010101010101010101010101010101010101:transfer:0xab",
+          "kind": "in_transit",
+          "name": "On its way to Arbitrum",
+          "priced": "now",
+          "protocol": null,
+          "safe": "0x0101010101010101010101010101010101010101",
+          "value_usd": "50.00",
+          "wallet": "main"
+        },
+        {
+          "account": null,
+          "amount": "1",
+          "as_of": 1797883200,
+          "asset": "WHYPE",
+          "asset_address": "0x2121212121212121212121212121212121212121",
+          "chain": 999,
+          "counted": true,
+          "group": null,
+          "id": "999:0x0202020202020202020202020202020202020202:token:0x2121212121212121212121212121212121212121",
+          "kind": "token",
+          "name": "WHYPE",
+          "priced": "now",
+          "protocol": null,
+          "safe": "0x0202020202020202020202020202020202020202",
+          "value_usd": "40.00",
+          "wallet": "trading"
+        },
+        {
+          "account": "0x5afe00000000000000000000000000000000c001",
+          "amount": "0.02061049",
+          "as_of": 1797883200,
+          "asset": "HYPE",
+          "asset_address": null,
+          "chain": 999,
+          "counted": true,
+          "group": null,
+          "id": "999:0x0202020202020202020202020202020202020202:hl:0x5afe00000000000000000000000000000000c001:spot:150",
+          "kind": "hl_spot",
+          "name": "HYPE",
+          "priced": "now",
+          "protocol": null,
+          "safe": "0x0202020202020202020202020202020202020202",
+          "value_usd": "1.587486269861881879",
+          "wallet": "trading"
+        },
+        {
+          "account": "0x5afe00000000000000000000000000000000c001",
+          "amount": "12.5",
+          "as_of": 1797883200,
+          "asset": "USDC",
+          "asset_address": null,
+          "chain": 999,
+          "counted": true,
+          "group": null,
+          "id": "999:0x0202020202020202020202020202020202020202:hl:0x5afe00000000000000000000000000000000c001:spot:0",
+          "kind": "hl_spot",
+          "name": "USDC",
+          "priced": "now",
+          "protocol": null,
+          "safe": "0x0202020202020202020202020202020202020202",
+          "value_usd": "-12.25",
+          "wallet": "trading"
+        },
+        {
+          "account": "0x5afe00000000000000000000000000000000c001",
+          "amount": null,
+          "as_of": 1797883200,
+          "asset": "",
+          "asset_address": null,
+          "chain": 999,
+          "counted": true,
+          "group": null,
+          "id": "999:0x0202020202020202020202020202020202020202:hl:0x5afe00000000000000000000000000000000c001:equity:0",
+          "kind": "hl_equity",
+          "name": "Perp account",
+          "priced": "now",
+          "protocol": null,
+          "safe": "0x0202020202020202020202020202020202020202",
+          "value_usd": "5.824019",
+          "wallet": "trading"
+        },
+        {
+          "account": "0x5afe00000000000000000000000000000000c001",
+          "amount": null,
+          "as_of": 1797883200,
+          "asset": "xyz",
+          "asset_address": null,
+          "chain": 999,
+          "counted": true,
+          "group": null,
+          "id": "999:0x0202020202020202020202020202020202020202:hl:0x5afe00000000000000000000000000000000c001:equity:1",
+          "kind": "hl_equity",
+          "name": "xyz venue account",
+          "priced": "no",
+          "protocol": null,
+          "safe": "0x0202020202020202020202020202020202020202",
+          "value_usd": null,
+          "wallet": "trading"
+        }
+      ],
+      "v": 1
+    },
+    "portfolio": {
+      "core_accounts": [
+        {
+          "accounts": [
+            {
+              "account": {
+                "address": "0x5afe00000000000000000000000000000000c001",
+                "kind": "master"
+              },
+              "aggregation_status": "mode_or_open_positions_require_separate_accounting",
+              "combined_nav_usd": null,
+              "mode": "default",
+              "mode_issues": [],
+              "mode_provenance": {
+                "endpoint": "info",
+                "freshness": "fresh",
+                "observed_at_ms": 1900,
+                "source_time_ms": null
+              },
+              "native_perps": {
+                "account_leverage": null,
+                "counts_toward_nav": true,
+                "equity_check": null,
+                "funding_paid_usd": null,
+                "gross_notional_usd": null,
+                "margin_used_usd": "6.753854",
+                "overlap_reason": null,
+                "positions": {
+                  "complete": true,
+                  "issues": [],
+                  "provenance": {
+                    "endpoint": "info",
+                    "freshness": "fresh",
+                    "observed_at_ms": 1900,
+                    "source_time_ms": null
+                  },
+                  "rows": [],
+                  "source": "fresh"
+                },
+                "positions_observed_at_ms": 1900,
+                "positions_source": "fresh",
+                "rate_limited_until_ms": null,
+                "reported_equity_usd": "5.824019",
+                "withdrawable_usd": "0.0"
+              },
+              "open_orders": {
+                "complete": false,
+                "issues": [],
+                "provenance": null,
+                "rows": [],
+                "source": "unavailable"
+              },
+              "quote_usd": {
+                "basis": "package_declared_reference",
+                "block": 49243540,
+                "block_hash": "0x0101010101010101010101010101010101010101010101010101010101010101",
+                "module": "0x0808080808080808080808080808080808080808",
+                "observed_at_ms": 2000,
+                "quote_contract": "0x0707070707070707070707070707070707070707",
+                "quote_token": 0,
+                "quote_token_id": "0x6d1e7cde53ba9467b783cb7c530ce054",
+                "source": "configured_module_oracle_reference_usd",
+                "usd_per_quote_unit": "0.99984706"
+              },
+              "spot": {
+                "complete": true,
+                "issues": [],
+                "provenance": {
+                  "endpoint": "info",
+                  "freshness": "fresh",
+                  "observed_at_ms": 1900,
+                  "source_time_ms": null
+                },
+                "rows": [
+                  {
+                    "coin": "HYPE",
+                    "counts_toward_nav": true,
+                    "evm_link": null,
+                    "held_units": "0.0",
+                    "overlap_reason": null,
+                    "token": 150,
+                    "total_units": "0.02061049",
+                    "usd_value_issue": null,
+                    "valuation": {
+                      "amount_quote": "1.58772909715",
+                      "base_token_id": "0x6d1e7cde53ba9467b783cb7c530ce054",
+                      "mark_quote_per_unit": "1",
+                      "market_index": null,
+                      "observed_at_ms": 1900,
+                      "quote_coin": "USDC",
+                      "quote_token": 0,
+                      "quote_token_id": "0x6d1e7cde53ba9467b783cb7c530ce054",
+                      "source": "spotMetaAndAssetCtxs",
+                      "status": "indicative_quote_units_not_usd"
+                    },
+                    "valuation_issue": null,
+                    "value_usd": "1.587486269861881879"
+                  },
+                  {
+                    "coin": "USDC",
+                    "counts_toward_nav": true,
+                    "evm_link": null,
+                    "held_units": "0.0",
+                    "overlap_reason": null,
+                    "token": 0,
+                    "total_units": "-12.5",
+                    "usd_value_issue": null,
+                    "valuation": {
+                      "amount_quote": "1.485",
+                      "base_token_id": "0x6d1e7cde53ba9467b783cb7c530ce054",
+                      "mark_quote_per_unit": "1",
+                      "market_index": null,
+                      "observed_at_ms": 1900,
+                      "quote_coin": "USDC",
+                      "quote_token": 0,
+                      "quote_token_id": "0x6d1e7cde53ba9467b783cb7c530ce054",
+                      "source": "spotMetaAndAssetCtxs",
+                      "status": "indicative_quote_units_not_usd"
+                    },
+                    "valuation_issue": null,
+                    "value_usd": "-12.25"
+                  }
+                ],
+                "source": "fresh"
+              },
+              "spot_subtotal_usd": "3.072259153961881879",
+              "venues": [
+                {
+                  "account_leverage": null,
+                  "counts_toward_nav": true,
+                  "dex": 1,
+                  "equity_check": null,
+                  "funding_paid_usd": null,
+                  "gross_notional_usd": null,
+                  "margin_used_usd": null,
+                  "overlap_reason": null,
+                  "positions": {
+                    "complete": true,
+                    "issues": [],
+                    "provenance": {
+                      "endpoint": "info",
+                      "freshness": "fresh",
+                      "observed_at_ms": 1900,
+                      "source_time_ms": null
+                    },
+                    "rows": [],
+                    "source": "unavailable"
+                  },
+                  "positions_observed_at_ms": 1900,
+                  "positions_source": "unavailable",
+                  "rate_limited_until_ms": null,
+                  "reported_equity_usd": null,
+                  "venue": "xyz",
+                  "withdrawable_usd": null
+                }
+              ]
+            }
+          ],
+          "chain_id": 999,
+          "issues": [],
+          "ownership_basis": "configured",
+          "safe": "trading",
+          "safe_address": "0x0202020202020202020202020202020202020202",
+          "source": "info",
+          "token_issues": [],
+          "transfer_observations": []
+        }
+      ],
+      "global": {
+        "nav": {
+          "in_flight_double_count_risk": {
+            "amount": "0",
+            "ops": []
+          }
+        }
+      },
+      "safes": [
+        {
+          "accounting_basis": "oracle_reference_usd",
+          "as_of": "2026-12-21T20:00:00Z",
+          "block": 1,
+          "bridges_in_flight": [
+            {
+              "amount_raw": "50000000",
+              "bridge": "cctp",
+              "dest_chain": "arbitrum",
+              "dest_chain_id": 42161,
+              "op_id": "0xAB",
+              "sent_unix": 1797883200,
+              "state": "sent",
+              "token": "0x1111111111111111111111111111111111111111",
+              "value_raw": "50000000000000000000"
+            }
+          ],
+          "chain": "base",
+          "chain_id": 8453,
+          "data_age_seconds": 0,
+          "guardrails": {
+            "instr_cooldown_s": 0,
+            "max_pos_decrease_loss_bps": 0,
+            "max_pos_increase_loss_bps": 0,
+            "max_swap_loss_bps": 0,
+            "operating_mode": "OPEN",
+            "paused": false,
+            "root": "0x0",
+            "root_matches_local_rootfile": true,
+            "suspended": false
+          },
+          "idle_balances": [
+            {
+              "address": "0x1111111111111111111111111111111111111111",
+              "amount": "1000.5",
+              "quantity_unit": "USDC",
+              "registered_in": "both",
+              "token": "USDC",
+              "value": "1000.25"
+            },
+            {
+              "address": "0x1212121212121212121212121212121212121212",
+              "amount": "0.1",
+              "quantity_unit": "WETH",
+              "registered_in": "both",
+              "token": "WETH",
+              "value": "300"
+            },
+            {
+              "address": "0x1313131313131313131313131313131313131313",
+              "amount": "0",
+              "quantity_unit": "DUST",
+              "registered_in": "both",
+              "token": "DUST",
+              "value": "0"
+            },
+            {
+              "address": "0x1414141414141414141414141414141414141414",
+              "amount": "10",
+              "indicative_value": {
+                "age_seconds": 600,
+                "amount": "12.5",
+                "price": {
+                  "block": 1,
+                  "identity": {
+                    "chain": "base",
+                    "currency": "0x0000000000000000000000000000000000000000",
+                    "currency_decimals": 18,
+                    "module": "0x0909090909090909090909090909090909090909",
+                    "safe": "0x0101010101010101010101010101010101010101",
+                    "token": "0x1414141414141414141414141414141414141414",
+                    "token_decimals": 18
+                  },
+                  "observed_unix": 1797882660,
+                  "raw": "0x1"
+                },
+                "source": "last_good_module_oracle_display_only"
+              },
+              "quantity_unit": "OLD",
+              "registered_in": "both",
+              "token": "OLD",
+              "value": null
+            },
+            {
+              "address": "0x1515151515151515151515151515151515151515",
+              "amount": "3",
+              "quantity_unit": "NEW",
+              "registered_in": "both",
+              "token": "NEW",
+              "value": null
+            }
+          ],
+          "machine": "main",
+          "nav": {
+            "amount": "unverifiable",
+            "currency": "USD (oracle reference)",
+            "decimals": 18
+          },
+          "positions": [
+            {
+              "description": "",
+              "display_label": "USDC lent on Aave",
+              "group_id": "0",
+              "holding_id": "aave",
+              "holding_label": "Aave account",
+              "is_debt": false,
+              "label": "x.7",
+              "last_accounted_block": 1,
+              "position_id": "7",
+              "protocol": "aavev3",
+              "quantity": "500",
+              "quantity_unit": "USDC",
+              "valuation_source": "accounting_instruction",
+              "value": "500"
+            },
+            {
+              "description": "",
+              "display_label": "USDC borrowed on Aave",
+              "group_id": "0",
+              "holding_id": "aave",
+              "holding_label": "Aave account",
+              "is_debt": true,
+              "label": "x.8",
+              "last_accounted_block": 1,
+              "position_id": "8",
+              "protocol": "aavev3",
+              "quantity": "200",
+              "quantity_unit": "USDC",
+              "valuation_source": "accounting_instruction",
+              "value": "200"
+            },
+            {
+              "description": "",
+              "display_label": "Morpho vault",
+              "group_id": "0",
+              "holding_id": null,
+              "holding_label": null,
+              "is_debt": false,
+              "label": "x.9",
+              "last_accounted_block": 1,
+              "position_id": "9",
+              "protocol": "aavev3",
+              "quantity": "300.5",
+              "quantity_unit": "USDC",
+              "valuation_source": "accounting_instruction",
+              "value": "300.5"
+            }
+          ],
+          "safe": "main",
+          "safe_address": "0x0101010101010101010101010101010101010101",
+          "warnings": []
+        },
+        {
+          "accounting_basis": "oracle_reference_usd",
+          "as_of": "2026-12-21T20:00:00Z",
+          "block": 1,
+          "bridges_in_flight": [],
+          "chain": "hyperevm",
+          "chain_id": 999,
+          "data_age_seconds": 0,
+          "guardrails": {
+            "instr_cooldown_s": 0,
+            "max_pos_decrease_loss_bps": 0,
+            "max_pos_increase_loss_bps": 0,
+            "max_swap_loss_bps": 0,
+            "operating_mode": "OPEN",
+            "paused": false,
+            "root": "0x0",
+            "root_matches_local_rootfile": true,
+            "suspended": false
+          },
+          "idle_balances": [
+            {
+              "address": "0x2121212121212121212121212121212121212121",
+              "amount": "1",
+              "quantity_unit": "WHYPE",
+              "registered_in": "both",
+              "token": "WHYPE",
+              "value": "40"
+            }
+          ],
+          "machine": "trading",
+          "nav": {
+            "amount": "40",
+            "currency": "USD (oracle reference)",
+            "decimals": 18
+          },
+          "positions": [],
+          "safe": "trading",
+          "safe_address": "0x0202020202020202020202020202020202020202",
+          "warnings": []
+        }
+      ]
+    }
+  }
+}

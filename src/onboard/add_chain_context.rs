@@ -86,7 +86,12 @@ pub fn source_name(
             .map(|(n, _)| Some((*n).clone()))
             .ok_or_else(|| "Source Safe is not configured on a different chain".into());
     }
-    match candidates.as_slice() {
+    // Unnamed, only a Safe that was set up can be the one a network is added from.
+    let set_up: Vec<_> = candidates
+        .into_iter()
+        .filter(|(_, cfg)| super::setup_scope::counts_as_set_up(settings, cfg))
+        .collect();
+    match set_up.as_slice() {
         [] => Ok(None),
         [(name, _)] => Ok(Some((*name).clone())),
         many => Err(format!(

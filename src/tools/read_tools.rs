@@ -140,7 +140,7 @@ pub(crate) fn add_pause_fields(v: &mut serde_json::Value, paused: Option<bool>) 
 }
 
 /// The portfolio's sentence for a watchdog that stopped.
-pub(crate) const PROTECTION_STOPPED_NOTE: &str = "Protection isn't running (it doesn't start again by itself after this computer restarts), so actions aren't watched for loss. Start it again with prepare_watchdog for each Safe.";
+pub(crate) const PROTECTION_STOPPED_NOTE: &str = "Protection isn't running, for example because this computer restarted, so actions aren't watched for loss. Start it again with prepare_watchdog for each Safe.";
 
 impl Service {
     /// Has Orbit seen this Safe's module with code? A saved reading
@@ -164,10 +164,17 @@ impl Service {
 
     /// When a watchdog ran here and is not running now, the one
     /// sentence that says so and how to start it again.
-    pub(crate) fn protection_stopped_note(&self) -> Option<&'static str> {
+    pub(crate) fn protection_stopped_note(&self) -> Option<String> {
+        #[cfg(feature = "write")]
+        if let Some(off) = crate::watchdog_autostart::turned_off_words(&self.settings().state_dir())
+        {
+            return Some(format!(
+                "{off}, so actions aren't watched for loss. When the user wants it on again, call prepare_watchdog for each Safe."
+            ));
+        }
         crate::watchdog_runtime::load(&self.settings().state_dir())
             .filter(crate::watchdog_runtime::Cycle::stopped)
-            .map(|_| PROTECTION_STOPPED_NOTE)
+            .map(|_| PROTECTION_STOPPED_NOTE.to_owned())
     }
 }
 
@@ -478,6 +485,25 @@ impl Service {
         ))]))
     }
 
+    /// The answer of a balance read while the named (or default) Safe is still `init`'s zero
+    /// placeholder. `None` for a real Safe, and for "*".
+    fn no_safe_to_read(&self, requested: Option<&str>) -> Option<CallToolResult> {
+        let (machine, source) = self.resolve_machine(requested.map(str::to_owned)).ok()?;
+        self.settings()
+            .machines
+            .get(&machine)
+            .filter(|cfg| crate::onboard::context::is_placeholder(cfg))?;
+        Some(CallToolResult::success(vec![Content::text(json_pretty(
+            &serde_json::json!({
+                "safe": machine,
+                "safe_source": source,
+                "safe_address": null,
+                "safe_note": crate::onboard::context::NO_SAFE_YET,
+                "next": crate::setup::SETUP_NOT_FINISHED,
+            }),
+        ))]))
+    }
+
     #[tool(
         description = "READ. Safe token balances across the rootfile's registered tokens, served from the latest portfolio snapshot (raw + humanized). Pass fresh=true to force an on-chain re-read. Same data path as get_portfolio."
     )]
@@ -485,6 +511,9 @@ impl Service {
         &self,
         Parameters(args): Parameters<GetBalancesArgs>,
     ) -> Result<CallToolResult, McpError> {
+        if let Some(answer) = self.no_safe_to_read(args.machine.as_deref()) {
+            return Ok(answer);
+        }
         self.get_balances_within(args, PORTFOLIO_CALL_DEADLINE)
             .await
     }
@@ -542,6 +571,9 @@ impl Service {
         &self,
         Parameters(args): Parameters<GetPortfolioArgs>,
     ) -> Result<CallToolResult, McpError> {
+        if let Some(answer) = self.no_safe_to_read(args.machine.as_deref()) {
+            return Ok(answer);
+        }
         self.get_portfolio_within(args, PORTFOLIO_CALL_DEADLINE)
             .await
     }
@@ -635,7 +667,15 @@ impl Service {
                     .is_some();
                 let cap = saved.then(|| budget.saturating_sub(super::read_tail(budget)));
                 let read = self.portfolio_read_capped(&aliases[0], freshness, &extra, cap);
+                let no_safe = crate::onboard::context::is_placeholder(&configured[&aliases[0]]);
                 async move {
+                    // init's zero placeholder is not a Safe; there is nothing to read.
+                    if no_safe {
+                        return Err(McpError::invalid_params(
+                            crate::onboard::context::NO_SAFE_YET,
+                            None,
+                        ));
+                    }
                     // A fresh read is held to the per-Safe bound too; the
                     // background poll goes on catching up.
                     tokio::time::timeout(budget, read)
@@ -749,6 +789,21 @@ impl Service {
                         ok_headlines.push(encoded["nav"]["amount"].clone());
                         docs.push(encoded);
                         ok_docs.push(doc);
+                    }
+                    // Not a failed read: there is no Safe yet, and the totals miss nothing.
+                    Err(_)
+                        if cfg
+                            .as_ref()
+                            .is_some_and(crate::onboard::context::is_placeholder) =>
+                    {
+                        docs.push(serde_json::json!({
+                            "safe": name,
+                            "safe_source": "wildcard",
+                            "aliases": aliases,
+                            "safe_address": null,
+                            "safe_note": crate::onboard::context::NO_SAFE_YET,
+                            "chain": cfg.as_ref().map(|c| &c.chain),
+                        }));
                     }
                     Err(e) => {
                         failed.push(name.clone());
@@ -1367,6 +1422,7 @@ impl Service {
                     "points": series.len(),
                     "series": series,
                     "since_yesterday": value_history::since_yesterday(&recent, now),
+                    "old_count_note": value_history::old_count_note(&summed),
                 }))
                 .unwrap_or_default(),
             )]));
@@ -1427,6 +1483,7 @@ impl Service {
                 "points": series.len(),
                 "series": series,
                 "since_yesterday": value_history::since_yesterday(&recent, now),
+                "old_count_note": value_history::old_count_note(&parts),
                 "history_starts_unix": kept_from,
                 "history_starts_at": kept_from.and_then(|t| chrono::DateTime::from_timestamp(t, 0)).map(|d| d.to_rfc3339()),
                 "one_reading_a_day_before_unix": one_a_day_before,
@@ -4724,11 +4781,34 @@ pub(crate) fn review_next(status: &str, result: Option<&str>, veto_window: bool)
         ))
         }
         "executing" | "broadcast_pending" => Some(
-            "The owner approved and Orbit is sending it. Don't prepare or send it again; call get_confirmation again shortly.".into(),
+            "The owner approved and Orbit is sending it; it may already have gone through. Don't prepare or send it again; call get_confirmation again shortly, and if it still says this, check list_executions first.".into(),
         ),
         "unresolved" => Some(
             "Sent, outcome not confirmed yet. Orbit keeps checking. Don't prepare or send it again, and this review can't be approved again; get_confirmation shows the result when it settles. Tell the owner nothing is needed from them yet.".into(),
         ),
+        // Sent, and Hyperliquid hadn't shown the move when Orbit last looked.
+        "executed"
+            if result
+                .and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok())
+                .is_some_and(|r| {
+                    r["status"]
+                        == crate::broadcast_outcome::exec_status::SENT_WAITING_FOR_HYPERLIQUID
+                }) =>
+        {
+            Some(
+                "Sent, and it may have gone through: Hyperliquid hasn't confirmed it yet. Don't prepare or send it again; list_executions asks Hyperliquid again and shows when it arrives.".into(),
+            )
+        }
+        // Sent, and the network ran it and undid it.
+        "failed"
+            if result
+                .and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok())
+                .is_some_and(|r| r["status"] == "reverted" && r["tx_hash"].is_string()) =>
+        {
+            Some(
+                "Sent after the owner's approval, but the transaction failed on the network, so the action didn't happen. This review can't be approved again. Tell the owner, and prepare it again only if they still want it.".into(),
+            )
+        }
         "failed" => {
             let why = result
                 .map(str::trim)
@@ -4775,6 +4855,14 @@ mod review_next_tests {
         assert!(!veto.contains("approve it again"), "{veto}");
         let failed = review_next("failed", Some("over the limit"), false).unwrap();
         assert!(failed.starts_with("Not sent after the owner's approval: over the limit."));
+        let reverted = Some(r#"{"status":"reverted","tx_hash":"0xab"}"#);
+        let reverted = review_next("failed", reverted, false).unwrap();
+        assert!(reverted.starts_with("Sent after"), "{reverted}");
+        assert!(
+            review_next("executing", None, false)
+                .unwrap()
+                .contains("may already have gone through")
+        );
         // A stored result object is never quoted as the reason.
         assert!(
             review_next("failed", Some("{\"status\":\"reverted\"}"), false)
@@ -4783,5 +4871,9 @@ mod review_next_tests {
         );
         assert!(review_next("pending", None, false).is_none());
         assert!(review_next("executed", None, false).is_none());
+        assert!(review_next("executed", Some(r#"{"status":"success"}"#), false).is_none());
+        let waiting = Some(r#"{"status":"sent_waiting_for_hyperliquid"}"#);
+        let waiting = review_next("executed", waiting, false).unwrap();
+        assert!(waiting.contains("may have gone through"), "{waiting}");
     }
 }

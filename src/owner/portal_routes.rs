@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use rmcp::handler::server::wrapper::Parameters;
 
 use super::console::{ConsoleAction, ConsoleOutcome, console_dispatch};
+use super::overview::{PlanRead, WalletRead, WalletReads, overview};
 use super::{
     AppState, activity_feed, agent_state, authed, needs_sources, needs_you, protection_status,
     readiness,
@@ -76,7 +77,7 @@ fn renewal_consent_in(ctx: &crate::pipeline::PipelineCtx, machine: &str) -> bool
 pub(super) async fn needs(
     ctx: &crate::pipeline::PipelineCtx,
     now: i64,
-) -> crate::error::Result<Vec<needs_you::NeedItem>> {
+) -> crate::error::Result<needs_sources::Listed> {
     let mut items = needs_you::collect(
         &ctx.indexer,
         &ctx.settings.state_dir(),
@@ -96,12 +97,13 @@ pub(super) async fn needs(
     #[cfg(feature = "write")]
     items.extend(needs_sources::hl_key_gone_from_ctx(ctx));
     items.extend(needs_sources::connections_from_settings(ctx, now));
-    items.extend(needs_sources::wallets_live(ctx, now).await);
-    items.extend(needs_sources::earlier_addresses_live(ctx, now).await);
     // Unfinished checkouts (local files only).
     items.extend(super::pending_changes::needs_items(ctx, now));
-    needs_you::order(&mut items);
-    Ok(items)
+    let mut list = needs_sources::Listed::from(items);
+    list.extend(needs_sources::wallets_live(ctx, now).await);
+    list.extend(needs_sources::earlier_addresses_live(ctx, now).await);
+    needs_you::order(&mut list.items);
+    Ok(list)
 }
 
 async fn read(
@@ -505,13 +507,78 @@ pub(super) async fn timeline(
     (entries, complete)
 }
 
-/// The wallets' readiness line joins the list, in its place by the list's order.
-fn with_readiness(items: &mut Vec<needs_you::NeedItem>, wallets: Option<&[Value]>) {
-    let now = chrono::Utc::now().timestamp();
-    if let Some(n) = wallets.and_then(|w| super::needs_sources::readiness(w, now)) {
-        items.push(n);
-        needs_you::order(items);
+/// Whether every curator that was asked reported the plan. Without a key, or without a curator,
+/// nothing was asked, and that is no failed read.
+fn plan_reported(status: &Value) -> bool {
+    status["curators"].as_array().is_some_and(|all| {
+        all.iter().all(|c| {
+            matches!(
+                c["read"].as_str(),
+                Some("reported" | "no_key" | "key_not_for_this_endpoint")
+            )
+        })
+    })
+}
+
+/// How long a reported plan is used again: its state changes by the day. One that is due is read
+/// each time, so the item goes as soon as it is paid.
+const PLAN_REUSE: std::time::Duration = std::time::Duration::from_secs(300);
+type LastPlan = Option<(std::time::Instant, PlanRead)>;
+static LAST_PLAN: std::sync::Mutex<LastPlan> = std::sync::Mutex::new(None);
+
+pub(super) fn plan_kept(status: Option<&Value>) -> bool {
+    status.is_some_and(|s| super::rules_read::current_plan(s)["state"] != "due")
+}
+
+/// One wallet's billing answer; `None` when it failed, or a curator that was asked didn't report.
+/// Passive: it runs on its own while a page is paired, and must not touch a payment.
+pub(super) async fn plan_answer(service: &crate::tools::Service, safe: &str) -> Option<Value> {
+    let input = json!({"safe": safe, "refresh_index": false});
+    tokio::time::timeout(
+        needs_sources::OWNER_READ_TIMEOUT,
+        read(service, ConsoleAction::BillingStatus, input),
+    )
+    .await
+    .ok()
+    .flatten()
+    .filter(plan_reported)
+}
+
+/// The paying wallet's plan (the one on Base, else the first), within the owner-read bound.
+/// `None` when no wallet is set up.
+pub(super) async fn plan_read(service: &crate::tools::Service) -> Option<PlanRead> {
+    let settings = service.settings();
+    let wallets = || settings.machines.iter().filter(|(_, c)| !c.safe.is_zero());
+    let (name, cfg) = wallets()
+        .find(|(_, c)| crate::chain::chain_id_for(&c.chain) == Some(8453))
+        .or_else(|| wallets().next())?;
+    let mut plan = PlanRead {
+        safe: name.clone(),
+        address: cfg.safe.to_checksum(None),
+        chain: cfg.chain.clone(),
+        status: None,
+    };
+    if let Ok(last) = LAST_PLAN.lock()
+        && let Some((at, p)) = last.as_ref()
+        && at.elapsed() < PLAN_REUSE
+        && (&p.safe, &p.address, &p.chain) == (&plan.safe, &plan.address, &plan.chain)
+    {
+        return Some(p.clone());
     }
+    plan.status = plan_answer(service, name).await;
+    if plan_kept(plan.status.as_ref())
+        && let Ok(mut last) = LAST_PLAN.lock()
+    {
+        *last = Some((std::time::Instant::now(), plan.clone()));
+    }
+    Some(plan)
+}
+
+/// Each wallet's reads and the paying wallet's plan, together: what [`overview`] is made from.
+pub(super) async fn overview_reads(
+    service: &crate::tools::Service,
+) -> (WalletReads, Option<PlanRead>) {
+    futures::join!(wallet_reads(service), plan_read(service))
 }
 
 pub(super) async fn needs_you_get(
@@ -525,14 +592,21 @@ pub(super) async fn needs_you_get(
     // Each wallet's readiness beside the list (ORBIT-SHAPES 1.3), when the tools are up.
     let (items, wallets) = futures::join!(needs(&ctx, chrono::Utc::now().timestamp()), async {
         match state.service.as_ref() {
-            Some(service) => Some(wallet_reads(service).await.1),
+            Some(service) => Some(overview_reads(service).await),
             None => None,
         }
     });
     match items {
-        Ok(mut items) => {
-            with_readiness(&mut items, wallets.as_deref());
-            Json(json!({ "items": items, "readiness": wallets })).into_response()
+        Ok(items) => {
+            let Some((reads, plan)) = wallets else {
+                return Json(json!({ "items": items.items, "readiness": null })).into_response();
+            };
+            let now = chrono::Utc::now().timestamp();
+            let all = overview(Some(items), &reads, plan.as_ref(), now);
+            Json(
+                json!({ "items": all.needs, "readiness": reads.readiness, "overview": all.part(crate::terms::overview_state(&ctx.settings)) }),
+            )
+            .into_response()
         }
         Err(e) => {
             tracing::warn!(error = %e, "needs-you list could not be read");
@@ -566,7 +640,7 @@ pub(super) async fn activity_get(
     let ctx = state.ctx();
     // Reviews only belong on the newest page.
     let reviews = if q.before.is_none() {
-        needs(&ctx, now).await.unwrap_or_default()
+        needs(&ctx, now).await.unwrap_or_default().items
     } else {
         Vec::new()
     };
@@ -582,22 +656,24 @@ pub(super) async fn activity_get(
 /// share an answer this young while every entry in it was read fresh; anything not read fresh is
 /// read again, so "check again" always checks.
 const PROTECTION_REUSE: std::time::Duration = std::time::Duration::from_secs(60);
-type WalletReads = (Vec<Value>, Vec<Value>);
 static LAST_PROTECTION: std::sync::Mutex<Option<(std::time::Instant, WalletReads)>> =
     std::sync::Mutex::new(None);
 
 pub(super) async fn protection_networks(service: &crate::tools::Service) -> Vec<Value> {
-    wallet_reads(service).await.0
+    wallet_reads(service).await.protection
 }
 
 /// Each Safe's setup status, read once within the owner-read bound, as the protection status per
 /// Safe and the readiness per Safe (`{safe, address, chain, readiness}`). A read where every
 /// protection entry was fresh is shared for `PROTECTION_REUSE`; any other read is redone.
-pub(super) async fn wallet_reads(service: &crate::tools::Service) -> (Vec<Value>, Vec<Value>) {
+pub(super) async fn wallet_reads(service: &crate::tools::Service) -> WalletReads {
     if let Ok(last) = LAST_PROTECTION.lock()
         && let Some((at, reads)) = last.as_ref()
         && at.elapsed() < PROTECTION_REUSE
-        && reads.0.iter().all(|n| n["read"]["status"] == "fresh")
+        && reads
+            .protection
+            .iter()
+            .all(|n| n["read"]["status"] == "fresh")
     {
         return reads.clone();
     }
@@ -610,12 +686,21 @@ pub(super) async fn wallet_reads(service: &crate::tools::Service) -> (Vec<Value>
 
 /// The uncached read behind `wallet_reads`. A status that couldn't be read gives protection
 /// `unknown` and readiness `ready: null`, each with its last good answer when there is one.
-async fn read_wallets(service: &crate::tools::Service) -> (Vec<Value>, Vec<Value>) {
+pub(super) async fn read_wallets(service: &crate::tools::Service) -> WalletReads {
     let settings = service.settings();
     let state_dir = settings.state_dir();
     let restart_pending = crate::watchdog_restart::pending_restart(&state_dir).is_some();
     let saved = protection_status::load_saved(&state_dir);
     let saved_readiness = readiness::load_saved(&state_dir);
+    // A connected Safe that was never set up has no protection and no setup to finish.
+    let never_set_up: std::collections::BTreeSet<_> = settings
+        .machines
+        .iter()
+        .filter(|(_, c)| {
+            !c.safe.is_zero() && !crate::onboard::setup_scope::counts_as_set_up(&settings, c)
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
     let reads = settings.machines.iter().map(|(machine, cfg)| {
         let svc = service.clone();
         let machine = machine.clone();
@@ -645,15 +730,26 @@ async fn read_wallets(service: &crate::tools::Service) -> (Vec<Value>, Vec<Value
                 .as_ref()
                 .map(|v| v["protection"].clone())
                 .unwrap_or(unread);
-            let ready = status.and_then(|v| v.get("readiness").cloned());
-            (machine, chain, address, verdict, ready)
+            let ready = status.as_ref().and_then(|v| v.get("readiness").cloned());
+            (machine, chain, address, verdict, ready, status)
         }
     });
     let now = chrono::Utc::now().timestamp();
     let mut out = Vec::new();
     let mut ready_out = Vec::new();
     let mut fresh_readiness = Vec::new();
-    for (machine, chain, address, verdict, ready) in futures::future::join_all(reads).await {
+    let mut wallets = Vec::new();
+    for (machine, chain, address, verdict, ready, status) in futures::future::join_all(reads).await
+    {
+        let unused = never_set_up.contains(&machine);
+        if !address.is_zero() && !unused {
+            wallets.push(WalletRead {
+                safe: machine.clone(),
+                address: address.to_checksum(None),
+                chain: chain.clone(),
+                status,
+            });
+        }
         let ready = match ready {
             Some(r) => {
                 fresh_readiness.push((machine.clone(), r.clone()));
@@ -663,8 +759,9 @@ async fn read_wallets(service: &crate::tools::Service) -> (Vec<Value>, Vec<Value
         };
         ready_out.push(json!({
             "safe": machine, "address": address, "chain": chain, "readiness": ready,
+            "never_set_up": unused,
         }));
-        if verdict.is_null() {
+        if verdict.is_null() || unused {
             continue;
         }
         let fresh = protection_status::entry(&machine, &verdict, restart_pending, now);
@@ -677,7 +774,12 @@ async fn read_wallets(service: &crate::tools::Service) -> (Vec<Value>, Vec<Value
     // Saving is a convenience for the next failed read; a failed save changes nothing now.
     let _ = protection_status::save(&state_dir, &out);
     let _ = readiness::save(&state_dir, &fresh_readiness);
-    (out, ready_out)
+    WalletReads {
+        protection: out,
+        readiness: ready_out,
+        none_set_up: wallets.is_empty(),
+        wallets,
+    }
 }
 
 pub(super) async fn protection_get(
@@ -703,42 +805,47 @@ pub(super) async fn home_get(
     let Some(service) = state.service.as_ref() else {
         return unavailable();
     };
-    let ctx = state.ctx();
     let now = chrono::Utc::now().timestamp();
+    Json(home_doc(service, &state.ctx(), now, overview_reads(service)).await).into_response()
+}
+
+/// The overview's answer, from these wallet and plan reads.
+pub(super) async fn home_doc(
+    service: &crate::tools::Service,
+    ctx: &crate::pipeline::PipelineCtx,
+    now: i64,
+    reads: impl std::future::Future<Output = (WalletReads, Option<PlanRead>)>,
+) -> Value {
     // What needs the owner (and the timeline after it)
     // runs beside the portfolio, which is the saved readings only: Home opens
     // fast and the Portfolio page is where a fresh read happens.
-    let ((items, (mut activity, _)), portfolio, protection) = futures::join!(
+    let ((items, (mut activity, _)), portfolio, (reads, plan)) = futures::join!(
         async {
-            let items = needs(&ctx, now).await;
-            let reviews = items.as_ref().map(Vec::as_slice).unwrap_or_default();
+            let items = needs(ctx, now).await;
+            let reviews = items.as_ref().map_or(&[][..], |l| &l.items);
             let activity = timeline(service, reviews, now - 7 * DAY, now, false).await;
             (items, activity)
         },
         super::console::home_portfolio(service),
-        wallet_reads(service),
+        reads,
     );
-    let (protection, wallets) = protection;
-    let items = items.map(|mut items| {
-        with_readiness(&mut items, Some(&wallets));
-        items
-    });
+    let all = overview(items.ok(), &reads, plan.as_ref(), now);
     activity.truncate(HOME_ACTIVITY);
     // The quiet Terms banner for an install that
     // hasn't accepted the current Terms; null once they are.
     let terms =
         crate::terms::not_accepted(&ctx.settings).then(|| crate::terms::status_json(&ctx.settings));
-    Json(json!({
+    json!({
         "terms": terms,
-        "agent": { "state": agent_state::read_state(&ctx.indexer, ctx.settings.mcp.execution_paused), "actions_today": agent_state::actions_today(&ctx, now),
-            "limits": agent_state::limits(&ctx) },
-        "needs_you": items.as_ref().ok(),
+        "agent": { "state": agent_state::read_state(&ctx.indexer, ctx.settings.mcp.execution_paused), "actions_today": agent_state::actions_today(ctx, now),
+            "limits": agent_state::limits(ctx) },
+        "needs_you": all.needs,
+        "overview": all.part(crate::terms::overview_state(&ctx.settings)),
         "portfolio": portfolio,
-        "protection": { "networks": protection },
-        "readiness": wallets,
+        "protection": { "networks": reads.protection },
+        "readiness": reads.readiness,
         "activity": activity,
-    }))
-    .into_response()
+    })
 }
 
 /// `{"id"}` for one failed attempt, or `{"ids": [...]}` for the attempts the page shows as one line,

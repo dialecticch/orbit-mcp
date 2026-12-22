@@ -102,7 +102,7 @@ fn perps(equity: &str) -> PerpAccount {
 
 /// One HyperEVM Safe's Core read: default mode, spot USDC and HYPE (HYPE with its native EVM link),
 /// perp equity, valued through the same `apply` the live read runs.
-fn read(equity: &str, hype_quote: &str) -> ManagedCore {
+pub(crate) fn read(equity: &str, hype_quote: &str) -> ManagedCore {
     let mut account = CoreSnapshot {
         spot_subtotal_usd: None,
         quote_usd: None,

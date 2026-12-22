@@ -1519,3 +1519,35 @@ fn the_top_up_is_wired_through_the_shared_code() {
         " ".repeat(24)
     )));
 }
+
+#[tokio::test]
+async fn the_waiting_screens_plan_read_never_makes_or_changes_a_plan() {
+    // The owner page's waiting screen ("Checking your setup…") reads the plan while setup is
+    // being prepared. That read must never make a plan: one made then is unapproved, and the
+    // page would leave guided setup for "Approve spending" (#20 of the 0.1.18 review).
+    use crate::owner::console::{ConsoleAction, ConsoleOutcome, console_dispatch};
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path()).await;
+    let file = dir.path().join(fp::DIR).join("current.json");
+    let read = || {
+        console_dispatch(
+            &svc,
+            ConsoleAction::GetFundingPlan,
+            json!({"existing_only": true}),
+        )
+    };
+    // No plan: the answer is null and no plan file is written.
+    assert_eq!(read().await, ConsoleOutcome::Ok(Value::Null));
+    assert!(!file.exists(), "a status read wrote a spending plan");
+    // A saved plan waiting for approval: shown as the tool shows it, the file left as it was.
+    let r = saved(dir.path(), OPERATOR, vec![guardian_line()], now());
+    let before = std::fs::read(&file).unwrap();
+    match read().await {
+        ConsoleOutcome::Ok(v) => {
+            assert_eq!(v["digest"], json!(r.digest));
+            assert_eq!(v["status"], "awaiting_approval");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+}

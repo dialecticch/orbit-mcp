@@ -25,6 +25,10 @@ use super::keys::PairingKeys;
 pub const SNAPSHOT_MAX: usize = 128 * 1024;
 /// Activity rows at most, newest first.
 pub const ACTIVITY_MAX: usize = 50;
+/// Holdings rows sent at most; the rest is named by [`Holdings::more`].
+pub const HOLDINGS_MAX: usize = 250;
+/// Longest name, symbol or protocol a holdings row carries.
+const LABEL_MAX: usize = 80;
 /// How often a snapshot is replaced while Orbit is awake.
 pub const REFRESH_S: u64 = 15 * 60;
 /// The last `seq` per pairing, kept across restarts (owner-only).
@@ -49,6 +53,19 @@ pub fn inbox_aad(m: &[u8; 16], dir: &str, seq: u32) -> Vec<u8> {
 pub struct NeedLine {
     pub title: String,
     pub count: u32,
+}
+
+/// What the overview says beside the list: the same answer Orbit's own page gets.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct OverviewPart {
+    /// False when the list couldn't be read: an empty `needs_you` then says nothing.
+    pub needs_read: bool,
+    /// `on`, `off`, `unread`, or null when there is nothing to say yet.
+    pub protection: Option<&'static str>,
+    /// `open` while Orbit's Terms wait to be accepted, `accepted`, or null when that couldn't be read.
+    pub terms: Option<&'static str>,
+    /// What couldn't be read, per wallet ([`NotRead::what`]). Never left out.
+    pub not_read: Vec<NotRead>,
 }
 
 /// One pending change: title only.
@@ -97,6 +114,7 @@ pub struct Parts {
     /// `/api/owner/home`'s agent summary and limits.
     pub home: Value,
     pub needs_you: Vec<NeedLine>,
+    pub overview: Option<OverviewPart>,
     /// Owner Activity entries, newest first.
     pub activity: Vec<crate::owner::activity_feed::Entry>,
     /// The rules per Safe name, as the owner page reads them.
@@ -106,8 +124,122 @@ pub struct Parts {
     pub pending_changes: Vec<Titled>,
     /// Positions only Orbit can value (§4.7), each with its own time.
     pub orbit_valued: Vec<Value>,
+    pub holdings: Option<Holdings>,
     pub protection: Vec<Wallet>,
     pub pause_receipts: Vec<PauseReceipt>,
+}
+
+/// What the paired owner's wallets hold, from the readings Orbit already has.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Holdings {
+    pub v: u32,
+    pub rows: Vec<Holding>,
+    /// Wallets or accounts with no reading. Never shown as zero, never left out silently.
+    pub not_read: Vec<NotRead>,
+    /// Rows left out for size.
+    pub more: usize,
+    /// False when the total over `rows` leaves something out or uses an older price.
+    pub complete: bool,
+}
+
+/// One holding. A field name containing any of [`excluded_key`]'s words would be dropped by
+/// [`clean`]; rows are typed and never pass through it.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Holding {
+    pub id: String,
+    pub chain: u64,
+    pub safe: String,
+    pub wallet: String,
+    /// The Hyperliquid account, on `hl_spot` and `hl_equity` rows.
+    pub account: Option<String>,
+    pub kind: HoldingKind,
+    pub name: String,
+    pub asset: Option<String>,
+    pub asset_address: Option<String>,
+    /// Plain decimal, never negative.
+    pub amount: Option<String>,
+    pub protocol: Option<String>,
+    /// Links a loan to its collateral.
+    pub group: Option<String>,
+    /// US dollars, plain decimal; `None` = not valued. Below zero only on `hl_equity`, and on `hl_spot` for a borrowed balance.
+    pub value_usd: Option<String>,
+    pub priced: Priced,
+    /// Whether the total adds this row (a `loan` is subtracted).
+    pub counted: bool,
+    /// Unix seconds of the reading, not of the snapshot.
+    pub as_of: i64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldingKind {
+    Token,
+    Position,
+    Loan,
+    HlSpot,
+    HlEquity,
+    InTransit,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Priced {
+    Now,
+    LastKnown,
+    No,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct NotRead {
+    pub chain: u64,
+    pub safe: String,
+    pub wallet: String,
+    pub account: Option<String>,
+    /// `wallet`, `hyperliquid` or `transfers` in holdings, `setup`, `plan`, `wallet`
+    /// (who controls it) or `earlier_address` in the overview; the
+    /// page words it.
+    pub what: &'static str,
+}
+
+impl Holdings {
+    /// Text cleaned and cut to length, rows in the order they are kept: loans and rows without a
+    /// value first (never cut before a valued one), then by value, largest first.
+    fn prepare(&mut self) {
+        let label = |s: &mut String| {
+            clean_str(s);
+            if s.chars().count() > LABEL_MAX {
+                *s = s.chars().take(LABEL_MAX).collect();
+            }
+        };
+        for r in &mut self.rows {
+            label(&mut r.wallet);
+            label(&mut r.name);
+            r.asset.iter_mut().for_each(label);
+            r.protocol.iter_mut().for_each(label);
+        }
+        for n in &mut self.not_read {
+            label(&mut n.wallet);
+        }
+        let size = |r: &Holding| match (&r.value_usd, r.kind) {
+            (None, _) | (_, HoldingKind::Loan) => alloy::primitives::U256::MAX,
+            (Some(v), _) => crate::portfolio::Signed::parse_humanized(v, 18)
+                .map_or(alloy::primitives::U256::MAX, |v| v.abs()),
+        };
+        self.rows.sort_by_key(|r| std::cmp::Reverse(size(r)));
+        while self.rows.len() > HOLDINGS_MAX {
+            self.cut_one();
+        }
+    }
+
+    /// Leave out the last row and say so. `false` when there is none left.
+    fn cut_one(&mut self) -> bool {
+        if self.rows.pop().is_none() {
+            return false;
+        }
+        self.more += 1;
+        self.complete = false;
+        true
+    }
 }
 
 /// An activity row as the page gets it.
@@ -159,12 +291,16 @@ struct Body<'a> {
     hyperliquid_account: Option<&'a str>,
     home: &'a Value,
     needs_you: &'a [NeedLine],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overview: Option<&'a OverviewPart>,
     activity: &'a [ActivityRow],
     rules: &'a BTreeMap<String, Value>,
     agent: Agent,
     onchain_pause: &'a [OnchainPause],
     pending_changes: &'a [Titled],
     orbit_valued: &'a [Value],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    holdings: Option<&'a Holdings>,
     protection: &'a [Wallet],
     pause_receipts: &'a [PauseReceipt],
 }
@@ -254,11 +390,12 @@ fn clean_str(s: &mut String) {
 /// Why no snapshot was sealed.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SealError {
-    /// Over [`SNAPSHOT_MAX`] even with no activity.
+    /// Over [`SNAPSHOT_MAX`] even with no activity and no holdings rows.
     TooBig,
 }
 
-/// Build, cut to size (activity first) and seal one snapshot for `seq`.
+/// Build, cut to size (activity first, then holdings rows, counted in `more`) and seal one snapshot
+/// for `seq`.
 pub fn seal(
     keys: &PairingKeys,
     inbox: &[u8; 16],
@@ -272,11 +409,17 @@ pub fn seal(
     clean(&mut p.home);
     p.rules.values_mut().for_each(clean);
     p.orbit_valued.iter_mut().for_each(clean);
+    if let Some(h) = &mut p.holdings {
+        h.prepare();
+    }
     for w in &mut p.protection {
         clean(&mut w.status);
     }
     for n in &mut p.needs_you {
         clean_str(&mut n.title);
+    }
+    for n in p.overview.iter_mut().flat_map(|o| &mut o.not_read) {
+        clean_str(&mut n.wallet);
     }
     for c in &mut p.pending_changes {
         clean_str(&mut c.title);
@@ -306,12 +449,14 @@ pub fn seal(
             hyperliquid_account: p.hyperliquid_account.as_deref(),
             home: &p.home,
             needs_you: &p.needs_you,
+            overview: p.overview.as_ref(),
             activity: &activity,
             rules: &p.rules,
             agent: Agent { paused: p.paused },
             onchain_pause: &p.onchain_pause,
             pending_changes: &p.pending_changes,
             orbit_valued: &p.orbit_valued,
+            holdings: p.holdings.as_ref(),
             protection: &p.protection,
             pause_receipts: &p.pause_receipts,
         };
@@ -319,7 +464,7 @@ pub fn seal(
         if plain.len() + SEAL_OVERHEAD <= SNAPSHOT_MAX {
             return Ok(keys.seal_o2p(&inbox_aad(inbox, "o2p", seq), &plain));
         }
-        if activity.pop().is_none() {
+        if activity.pop().is_none() && !p.holdings.as_mut().is_some_and(Holdings::cut_one) {
             return Err(SealError::TooBig);
         }
     }

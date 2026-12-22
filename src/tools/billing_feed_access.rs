@@ -165,4 +165,4 @@ impl Service {
 
 #[cfg(test)]
 #[path = "billing_feed_access_tests.rs"]
-mod tests;
+pub(crate) mod tests;

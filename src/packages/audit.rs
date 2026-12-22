@@ -972,8 +972,18 @@ pub async fn fetch_feed_probe(
             match req.send().await {
                 Ok(resp) => {
                     let code = resp.status().as_u16();
-                    let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
-                    Ok((code, body))
+                    let body = crate::feed::text_capped(resp, super::catalog::FETCH_BODY_CAP)
+                        .await
+                        .and_then(|t| {
+                            serde_json::from_str::<serde_json::Value>(&t)
+                                .map_err(|_| "the answer is not JSON".to_string())
+                        });
+                    // A refusal needs no body. A 200 that can't be read says nothing about what
+                    // the feed serves, so it is a failed read and not an empty feed.
+                    match body {
+                        Err(e) if code == 200 => Err(e),
+                        body => Ok((code, body.unwrap_or_default())),
+                    }
                 }
                 Err(e) => Err(e.to_string()),
             }
@@ -4248,6 +4258,46 @@ mod tests {
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!(got[0].0, "api_key_missing");
         assert!(got[0].1.contains("NO api_key was sent"), "{}", got[0].1);
+    }
+
+    /// A 200 whose body is not JSON is a read that failed, never a feed that serves nothing.
+    #[tokio::test]
+    async fn a_feed_answer_that_is_not_json_is_not_read_as_an_empty_feed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            // /v1/feed answers a page with 200; /v1/status answers one with 503.
+            for status in ["200 OK", "503 Service Unavailable"] {
+                let (mut sock, _) = l.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                let body = "<html>please wait</html>";
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let probe = fetch_feed_probe(&endpoint, "dialectic/usd-yield", None).await;
+        assert_eq!(probe.feed, Some(Err("the answer is not JSON".to_string())));
+        assert_eq!(probe.status, Some(Ok((503, serde_json::Value::Null))));
+        let out = l3_evaluate(
+            8453,
+            &feed_block(),
+            &declared_two(),
+            &Default::default(),
+            &probe,
+            1_800_000_000,
+        );
+        assert!(
+            out.unverified
+                .iter()
+                .any(|u| u.contains("the answer is not JSON")),
+            "{:?}",
+            out.unverified
+        );
     }
 
     /// A key WAS sent and came back 401, so "rejected" is the true statement

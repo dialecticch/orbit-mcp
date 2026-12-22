@@ -2868,6 +2868,28 @@ fn covered_by(source: &str, agreed: &[String]) -> Vec<String> {
     }
 }
 
+/// A HyperCore read that follows the market, which older versions recorded as a difference. It
+/// proves nothing, so it never holds a pause on its own.
+fn market_fact(fact: &str) -> bool {
+    fact.starts_with("core:")
+        && parse_call_fact(fact)
+            .is_some_and(|(to, _)| crate::reads::pinned_call::follows_the_market(to))
+}
+
+/// [`covered_by`] for `entry`: an agreeing background check (both connections answered, and
+/// everything tied to the block agrees) also covers its [`market_fact`]s.
+fn covered_in(entry: &serde_json::Value, source: &str, agreed: &[String]) -> Vec<String> {
+    let mut covered = covered_by(source, agreed);
+    if source == SOURCE_BACKGROUND {
+        covered.extend(
+            entry_facts_closed(entry)
+                .into_iter()
+                .filter(|f| market_fact(f)),
+        );
+    }
+    covered
+}
+
 /// THE lift rule: `entry` after an agreement covering `covered`. Every fact
 /// it covers is removed; `None` once nothing is left (the pause lifts).
 fn after_agreement(entry: &serde_json::Value, covered: &[String]) -> Option<serde_json::Value> {
@@ -3358,7 +3380,7 @@ fn record_outcome_detailed(
             // Only the kinds this check re-read are lifted; the
             // pause stands while another kind is left.
             let changed = match all.get(&key) {
-                Some(v) if lift => match after_agreement(v, &covered_by(source, facts)) {
+                Some(v) if lift => match after_agreement(v, &covered_in(v, source, facts)) {
                     None => {
                         all.remove(&key);
                         true
@@ -4069,7 +4091,16 @@ where
             // A revert, an empty `0x` answer, an error or a timeout on either
             // side is no answer, and the fact stays.
             match (side(got), want) {
-                (Side::Got(a), Ok(Some(b))) => !a.is_empty() && a == b,
+                (Side::Got(a), Ok(Some(b))) => {
+                    use crate::reads::pinned_call::market_answer_is_valid;
+                    // A HyperCore read that follows the market is never proof of a difference
+                    // (older versions recorded it as one): two valid answers clear it.
+                    !a.is_empty()
+                        && (a == b
+                            || market_fact(fact)
+                                && market_answer_is_valid(to, &a)
+                                && market_answer_is_valid(to, &b))
+                }
                 _ => false,
             }
         } else {

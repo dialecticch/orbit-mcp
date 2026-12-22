@@ -114,9 +114,47 @@ impl StopPreview {
     }
 }
 
-/// The hash of an entry `call`, the key a pending stop preview is found by at the confirm.
+/// The hash of an entry `call`, the key a pending stop preview is found by at the confirm. Over the
+/// call's values, not their spelling: `"1.0"`, `"1"` and `1` are the same.
 pub(crate) fn call_hash(call: &Value) -> B256 {
-    keccak256(serde_json::to_vec(call).unwrap_or_default())
+    keccak256(serde_json::to_vec(&one_spelling(call)).unwrap_or_default())
+}
+
+/// `v` with each plain decimal and each yes/no in one spelling: the one a prepared call already
+/// has, so its hash is the hash of the call as prepared. Anything else is left as it is.
+fn one_spelling(v: &Value) -> Value {
+    match v {
+        Value::Object(o) => o
+            .iter()
+            .map(|(k, v)| (k.clone(), one_spelling(v)))
+            .collect::<serde_json::Map<_, _>>()
+            .into(),
+        Value::Array(a) => a.iter().map(one_spelling).collect(),
+        Value::Number(n) => plain_decimal(&n.to_string()).map_or_else(|| v.clone(), Value::from),
+        Value::String(s) => match s.trim() {
+            "true" => Value::Bool(true),
+            "false" => Value::Bool(false),
+            t => plain_decimal(t).map_or_else(|| v.clone(), Value::from),
+        },
+        _ => v.clone(),
+    }
+}
+
+/// `1`, `01` and `1.0` as `1`; `None` for anything but digits with at most one point.
+fn plain_decimal(s: &str) -> Option<String> {
+    let (whole, fraction) = s.split_once('.').unwrap_or((s, "0"));
+    let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    if !digits(whole) || !digits(fraction) {
+        return None;
+    }
+    let whole = match whole.trim_start_matches('0') {
+        "" => "0",
+        w => w,
+    };
+    Some(match fraction.trim_end_matches('0') {
+        "" => whole.to_owned(),
+        f => format!("{whole}.{f}"),
+    })
 }
 
 /// The intent: references only. Nothing in it is a value the stop is built from.
@@ -418,21 +456,68 @@ pub(crate) fn put_atomic(path: &Path, body: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The refusal of an order that isn't the one prepared with a stop-loss.
+pub(crate) const DIFFERS_FROM_PREPARED: &str = "This order doesn't match the one prepared with a stop-loss, so nothing was sent. Sent this way, it would have had no stop-loss.";
+/// What the agent does next: for the agent, never part of the person's sentence.
+pub(crate) const DIFFERS_NEXT: &str = "Prepare the order again with the price and size you want and the same stop-loss, then send exactly what that answer gives. Leave the stop-loss out only if the user says they don't want it.";
+
+/// Where the latest order prepared with a stop is kept for one harvest action (one market's
+/// orders); `None` for a call that names no such action.
+fn latest_path(state: &Path, safe: Address, call: &Value) -> Option<PathBuf> {
+    let action = call["action"].as_str()?;
+    Some(dir(state, safe).join("latest").join(format!(
+        "{}.json",
+        alloy::hex::encode(keccak256(action.as_bytes()))
+    )))
+}
+
+/// Whether the latest order prepared for this call's action has a stop-loss and is not this call:
+/// sent, it would go out without that stop. A reduce-only order is never held back, and neither is
+/// one with no such order waiting: preparing an order without a stop takes the record away, and
+/// one that was sent has no pending preview left.
+pub(crate) fn differs_from_prepared(state: &Path, safe: Address, call: &Value) -> bool {
+    if one_spelling(&call["params"]["reduce_only"]) == Value::Bool(true) {
+        return false;
+    }
+    let Some(path) = latest_path(state, safe, call) else {
+        return false;
+    };
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<B256>(&bytes) {
+            Ok(latest) => latest != call_hash(call) && pending_path(state, safe, latest).exists(),
+            Err(_) => true,
+        },
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 /// Record a stop preview for this entry call (the latest preview of a call wins).
 pub(crate) fn save_pending(
     state: &Path,
     call: &Value,
     preview: &StopPreview,
 ) -> std::io::Result<()> {
+    let hash = call_hash(call);
     put_atomic(
-        &pending_path(state, preview.safe, call_hash(call)),
+        &pending_path(state, preview.safe, hash),
         &serde_json::to_vec_pretty(preview).map_err(std::io::Error::other)?,
-    )
+    )?;
+    if let Some(latest) = latest_path(state, preview.safe, call) {
+        put_atomic(
+            &latest,
+            &serde_json::to_vec(&hash).map_err(std::io::Error::other)?,
+        )?;
+    }
+    Ok(())
 }
 
-/// A preview of the same call without a stop takes the earlier stop away.
+/// A preview of the same call without a stop takes the earlier stop away, and is now the latest
+/// order prepared for its action.
 pub(crate) fn forget_pending(state: &Path, safe: Address, call: &Value) {
     let _ = std::fs::remove_file(pending_path(state, safe, call_hash(call)));
+    if let Some(latest) = latest_path(state, safe, call) {
+        let _ = std::fs::remove_file(latest);
+    }
 }
 
 /// At the confirm, before the entry is sent: if this call was previewed with a stop, move that
@@ -694,12 +779,15 @@ pub(crate) fn placing_row_for(intent: &Intent, oid: u64) -> Option<Option<u64>> 
     }
 }
 
-/// The order slots (client ids) every open stop-loss intent holds (waiting, in review or
-/// guarding): a later order never takes one, so an intent never mistakes that order for its entry.
+/// The order slots (client ids) held by stop-loss intents whose entry hasn't filled yet (waiting or
+/// in review): a later order never takes one, so an intent never mistakes that order for its entry.
+/// A guarding intent holds none. Its entry filled, and its passes no longer read the entry
+/// ([`pass_one`]); holding the slot for as long as the stop rests would use up a market's three
+/// slots and refuse the order that closes the position.
 pub(crate) fn held_entry_slots(state: &Path, safe: Address) -> Vec<u128> {
     intents(state, safe)
         .into_iter()
-        .filter(|i| i.state == "waiting" || i.state == "in_review" || i.state == "guarding")
+        .filter(|i| i.state == "waiting" || i.state == "in_review")
         .filter_map(|i| {
             i.entry_cloid
                 .strip_prefix("0x")
@@ -837,8 +925,10 @@ pub(crate) fn stop_for_call(
     {
         return Some(p);
     }
+    // A guarding intent's order was sent: a later order with the same call is not that one.
     intents(state, safe)
         .iter()
+        .filter(|i| i.state != "guarding")
         .filter_map(|i| checked_preview(state, i))
         .find(|p| p.entry_call_hash == hash)
 }
@@ -1900,28 +1990,32 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
         return Step::Refused("preview_mismatch");
     };
     let now = (auth.now)();
-    // The entry, by its client order id. An order with that id from before this intent is an
-    // earlier use of the same slot, not this entry.
-    let entry = match venue.entry(&intent.entry_cloid).await {
-        Ok(e) => e.filter(|e| e.timestamp_ms >= intent.created_at_ms),
-        Err(_) => return Step::Waiting("busy"),
-    };
-    let Some(entry) = entry else {
-        return if never_arrived(intent, now) {
-            Step::Dropped
-        } else {
-            Step::Waiting("entry_not_seen_yet")
+    // A guarding intent's entry filled: only a stop on the book makes an intent guarding. Its slot
+    // may carry a later order by now ([`held_entry_slots`]), so the entry isn't read again.
+    if intent.state != "guarding" {
+        // The entry, by its client order id. An order with that id from before this intent is an
+        // earlier use of the same slot, not this entry.
+        let entry = match venue.entry(&intent.entry_cloid).await {
+            Ok(e) => e.filter(|e| e.timestamp_ms >= intent.created_at_ms),
+            Err(_) => return Step::Waiting("busy"),
         };
-    };
-    if entry.coin != preview.coin || entry.is_buy != preview.entry_is_buy {
-        return Step::Refused("entry_mismatch");
-    }
-    if !entry.filled_some {
-        return if entry.status == "open" {
-            Step::Waiting("entry_open")
-        } else {
-            Step::Dropped
+        let Some(entry) = entry else {
+            return if never_arrived(intent, now) {
+                Step::Dropped
+            } else {
+                Step::Waiting("entry_not_seen_yet")
+            };
         };
+        if entry.coin != preview.coin || entry.is_buy != preview.entry_is_buy {
+            return Step::Refused("entry_mismatch");
+        }
+        if !entry.filled_some {
+            return if entry.status == "open" {
+                Step::Waiting("entry_open")
+            } else {
+                Step::Dropped
+            };
+        }
     }
     // The stop already on the book from an earlier pass: found by its client order id. Each
     // replacement of a new size gets the next generation's id, so a pass that stopped between
@@ -3194,6 +3288,7 @@ impl super::Service {
                 tokio::select! {
                     () = tokio::time::sleep(sleep) => {}
                     () = crate::pipeline::reviewed_send_waited() => {
+                        svc.spawn_protection_sweeps_after_reviews();
                         follow_up = Some(0);
                     }
                 }

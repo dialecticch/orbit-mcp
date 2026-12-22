@@ -245,10 +245,18 @@ pub fn network_capabilities() -> Vec<serde_json::Value> {
                 Err(reason) => reason,
                 Ok(()) if explicit_plan => "Create a Safe with explicitly selected signed packages, approved in the owner's Safe app. Factory availability is checked on your network connection before deployment; feed credentials and package access are verified separately.".to_owned(),
                 Ok(()) if quick_setup => "New-Safe setup remains subject to live prerequisites and owner signatures.".to_owned(),
-                Ok(()) => "Connect an existing Safe with an enabled Makina X module. New-Safe setup is not enabled in Orbit profile. Factory availability, credential acquisition and package availability require separate verification.".to_owned(),
+                Ok(()) => not_available_yet_note(c.key),
             },
         })
     }).collect()
+}
+
+/// The owner's sentence for a network Orbit knows but can't set up. The owner page prints it.
+pub(crate) fn not_available_yet_note(chain: &str) -> String {
+    format!(
+        "Setup isn't available on {} yet. Choose another network, or ask your agent which ones you can add now.",
+        display_name(chain)
+    )
 }
 
 /// Static deployment support, not permission to send. A selected plan and

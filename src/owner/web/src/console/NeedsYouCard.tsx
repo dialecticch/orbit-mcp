@@ -20,7 +20,7 @@ function OnNetwork({title,network}:{title:string;network?:string|null}) {
 
 function ServerTask({item,held=false,primary,onPage,onChanged}:{item:NeedItem;held?:boolean;primary:boolean;onPage:(a:NeedsYouAction)=>void;onChanged:()=>void}) {
  const [open,setOpen]=useState(false);
- const hold=useReviewHold(item.review?.id??''),timing=pastWaiting(hold,held)?null:reviewTiming(item),target=openTarget(item);
+ const hold=useReviewHold(item.review?.id??''),timing=pastWaiting(hold,held)?null:reviewTiming(item),own=item.page_action as NeedsYouItem['action'],target=own?null:openTarget(item);
  const look={v15:true,primary};
  // An alert or notice that carries its own answers keeps Open as the quiet way to everything else.
  const answersHere=hyperliquidKind(item)==='orders'||hyperliquidKind(item)==='notice';
@@ -39,6 +39,7 @@ function ServerTask({item,held=false,primary,onPage,onChanged}:{item:NeedItem;he
    {item.kind==='signature'&&item.proposal_id&&<button type="button" className={primary?'v-btn primary':'v-btn'} onClick={()=>onPage({kind:'proposal',id:item.proposal_id!})}>Review and sign</button>}
    {item.kind==='notice'&&item.reset_safe&&<ResetAction safe={item.reset_safe} onDone={onChanged} {...look}/>}
    <HyperliquidActions item={item} onDone={onChanged} {...look}/>
+   {own&&<button type="button" className={primary?'v-btn primary':'v-btn'} onClick={()=>onPage(own.to)}>{own.label}</button>}
    {target&&<button type="button" className={primary&&!answersHere?'v-btn primary':'v-btn'} onClick={()=>onPage({kind:'open',to:target,safe:item.open_safe??null})}>{OPEN_LABELS[target]}</button>}
   </div>
  </li>;
@@ -72,7 +73,8 @@ export function bellNeeds(server:NeedItem[],page:NeedsYouItem[],onPage:(a:NeedsY
  return [
   ...server.map(item=>{
    const target=openTarget(item);
-   return {title:needTitle(item),onOpen:item.kind==='signature'&&item.proposal_id?()=>onPage({kind:'proposal',id:item.proposal_id!}):target?()=>onPage({kind:'open',to:target,safe:item.open_safe??null}):onOverview};
+   const own=item.page_action as NeedsYouItem['action'];
+   return {title:needTitle(item),onOpen:own?()=>onPage(own.to):item.kind==='signature'&&item.proposal_id?()=>onPage({kind:'proposal',id:item.proposal_id!}):target?()=>onPage({kind:'open',to:target,safe:item.open_safe??null}):onOverview};
   }),
   ...page.map(item=>({title:item.title,onOpen:item.action?()=>onPage(item.action!.to):onOverview})),
  ];

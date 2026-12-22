@@ -37,6 +37,7 @@ fn every_verdict_maps_to_one_state_and_one_action() {
             "needs_restart",
             json!("restart"),
         ),
+        ("watchdog_stuck", "x", "needs_restart", json!("restart")),
         ("unsupported_host", "x", "off", Value::Null),
         ("unknown", "x", "unknown", json!("check_again")),
         ("something_new", "x", "unknown", json!("check_again")),

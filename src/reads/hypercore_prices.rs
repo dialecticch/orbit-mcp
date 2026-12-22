@@ -84,6 +84,19 @@ pub(super) fn product(a: &str, b: &str) -> Option<String> {
         format!("{whole}.{fraction}")
     })
 }
+/// `f` on the size of a signed amount, the sign kept: portfolio margin reports borrowed USDC as a
+/// negative balance, and a debt must lower the total rather than drop out of it.
+pub(super) fn signed(text: &str, f: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let Some(size) = text.strip_prefix('-') else {
+        return f(text);
+    };
+    let out = f(size)?;
+    Some(if parts(&out)?.0.is_zero() {
+        out
+    } else {
+        format!("-{out}")
+    })
+}
 /// `text` with at most `scale` fractional digits, rounded down (a display value never overstates a
 /// holding). `None` for anything [`parts`] refuses.
 pub(super) fn truncate_scale(text: &str, scale: usize) -> Option<String> {
@@ -282,7 +295,7 @@ impl SpotPrices {
                 row.valuation_issue = Some("spot_balance_token_metadata_mismatch");
                 continue;
             }
-            let Some(amount) = product(&row.total_units, &mark.price) else {
+            let Some(amount) = signed(&row.total_units, |u| product(u, &mark.price)) else {
                 row.valuation_issue = Some("spot_value_precision_or_overflow");
                 continue;
             };

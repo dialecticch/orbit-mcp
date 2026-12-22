@@ -128,8 +128,14 @@ pub fn last_status(
                         unknown: false,
                     }
                 }
+                // The feed answered and leaves the position out: a caution,
+                // unless the package declares no curator data for it.
                 Some(_) => RetainedStatus {
-                    level: Severity::Caution,
+                    level: if p.declares_no_market_data() {
+                        Severity::Normal
+                    } else {
+                        Severity::Caution
+                    },
                     verified: true,
                     failed_verification: false,
                     unknown: false,

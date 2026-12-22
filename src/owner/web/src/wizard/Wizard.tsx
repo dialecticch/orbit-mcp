@@ -1,3 +1,4 @@
+import {PROTECTION_STUCK_TITLE} from './ProtectionRestartCard';
 import {callOrbit} from '../transport';
 import { formatEther } from "viem";
 import { PhaseSteps } from "./Stepper";
@@ -24,6 +25,7 @@ import { Held } from "./useHeld";
 import { walletCreated } from "./setupIntegration";
 import { connectionKept, ownerConnectionSaved } from "./productionSetupTransport";
 import { readSetupStatus, useSetupStatus } from "./useSetupStatus";
+import { stepsKey } from "./stepsKey";
 import { StatusSource } from "./statusSource";
 import { AccessCodeStep, countryRefusal } from "./AccessCodeGate";
 import type { NetworkCapability, BatchPrerequisites, ProtectionStatus } from "../api";
@@ -479,6 +481,7 @@ export function protectionHeadline(status: string | undefined): string {
   switch (status) {
     case "needs_funding": return "Turn on protection.";
     case "needs_watchdog": return "Turn on protection.";
+    case "watchdog_stuck": return PROTECTION_STUCK_TITLE;
     case "unknown": return "Your protection wallet’s balance couldn’t be read.";
     case "watchdog_unverified": return "Protection is running but hasn’t reported yet.";
     case "unsupported_host": return "Protection can’t run on this computer.";
@@ -518,7 +521,9 @@ export function LiveWizard({
   // Status polling can replace the child that paused rail updates during
   // key creation. Recovery completion therefore releases the pause here.
   const recoveryCompleted = () => { setPaused(false); recheck(); };
-  const setupStatus = useSetupStatus(chain, token, !!rail, statusRevision, integration?.scope, integration?.sourceSafe);
+  const [running, setRunning] = useState(false);
+  const setupStatus = useSetupStatus(chain, token, !!rail, statusRevision, integration?.scope, integration?.sourceSafe,
+    { live: running, steps: stepsKey(rail) });
   useEffect(()=>integration?.onStatus?.(setupStatus.data),[setupStatus.data,integration?.onStatus]);
   const recovery = setupStatus.data?.recovery_backup ?? null;
   const protection = setupStatus.data?.protection;
@@ -551,7 +556,6 @@ export function LiveWizard({
         setTimeout(() => { carryOverAsked.current = null; setCarryOverTick(n => n + 1); }, 15_000);
       });
   }, [batchPrerequisites?.mandate?.uncovered, batchPrerequisites?.mandate?.pending_proposal, setupStatus.data?.add_chain?.mandate?.uncovered, carryOverKey, carryOverTick]);
-  const [running, setRunning] = useState(false);
   // The server's confirmation after old wallets were set aside, held
   // here so the next status read can't replace it before the owner reads it.
   const [setAsideNote, setSetAsideNote] = useState<string | null>(null);
@@ -1141,9 +1145,9 @@ export function LiveWizard({
   if (runErrorCode === 'access_code_needed' || runErrorCode === 'terms_acceptance_needed') return <AccessCodeStep token={token} terms={setupStatus.data?.terms} codeNeeded={runErrorCode === 'access_code_needed'} refused={countryRefusal(setupStatus.data?.access_code)} onAccepted={() => { setRunError(null); recheck(); }} />;
   if (network?.quick_setup === false) return <section className="wizard-loading">
     <p className="eyebrow">{chainDisplayName(network.chain)}</p>
-    <h2>{network.setup_retired ? "Not available in this release" : "Use your existing wallet"}</h2>
+    <h2>{network.setup_retired ? "Not available in this release" : "Not available on this network yet"}</h2>
     <p className="muted">{network.note}</p>
-    {!network.setup_retired && onConsole && <button className="wz-primary" onClick={onConsole}>Configure your wallet</button>}
+    {onManage && <button className="wz-primary" onClick={onManage}>Back to Overview</button>}
   </section>;
   // A newly selected supported network has no provider yet. Collect its RPC
   // before asking the rail to observe it; the record tool validates chain ID.
@@ -1343,7 +1347,7 @@ export function LiveWizard({
     <section className="wz-stop" data-stop="protection" data-protection-status={protection?.status}>
       <h2 className="wz-h">{headline}</h2>
       {!unknownReason && <p className="wz-lede" role={runError ? "alert" : "status"}>{sentence}</p>}
-      {protection?.status === "unsupported_host"
+      {protection?.status === "unsupported_host" || protection?.status === "watchdog_stuck"
         ? <button className="wz-primary" onClick={onManage ?? onConsole}>Open console</button>
         : canRun && !runError
           ? <button className="wz-primary" disabled={running || awaitingConfirmation} onClick={() => void run(true)}>{protection?.status === "needs_funding" ? "Fund the protection wallet" : "Turn on protection"}</button>

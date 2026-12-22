@@ -190,9 +190,10 @@ default_context = true
                       'wizard status lost the selected surface guidance')
             else:
                 next_action = json.loads(response.stdout)['next']
-                # A fresh Orbit starts on Base; chat explains once and records it, never asks.
-                check('Initial setup runs on Base' in next_action and 'record_onboarding_surface' in next_action
-                      and 'chain=base' in next_action and 'do not ask which network' in next_action,
+                # A fresh Orbit starts on Base; choosing chat records it in the same call, explains once, never asks.
+                check('Initial setup runs on Base' in next_action and 'do not ask which network' in next_action
+                      and 'record_onboarding_surface' not in next_action
+                      and json.loads(response.stdout)['chain'] == 'base',
                       'chat must explain the Base-only first setup and record it without a question')
                 check('Choose your initial network' not in next_action, 'chat must not ask for the initial network')
                 for supported in ('Ethereum (mainnet)', 'Base', 'HyperEVM'):
@@ -202,8 +203,9 @@ default_context = true
                 status = run('get_onboarding_status')
                 check(status.returncode == 0, 'chat status failed')
                 body = json.loads(status.stdout)
-                check(body['current'] == 'initial_chain' and body['initial_chain'] is None and body['next'] == next_action,
-                      'chat must retain the initial network question before RPC configuration')
+                check(body['initial_chain'] == 'base' and body['current'] not in ('surface', 'initial_chain')
+                      and 'which network' not in body['next'],
+                      'chat must continue setup on the recorded network')
                 networks = body['networks']
                 base = next(n for n in networks if n['chain'] == 'base')
                 check(base['initial_setup_available'] is True and base['initial_setup_note'] is None,

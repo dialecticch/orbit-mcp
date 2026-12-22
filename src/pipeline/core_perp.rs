@@ -1874,6 +1874,25 @@ pub(crate) fn spot_buy_bounds(
     wire_notional(U256::from(order.limitPx), U256::from(order.sz))
 }
 
+/// [`spot_buy_bounds`] with the lower and the higher of the two connections' prices: the order must
+/// pass with both. One that passes with only one of them is refused as a price that moved.
+pub(crate) fn spot_buy_bounds_at_both(
+    order: &CoreLimitOrder,
+    sz_decimals: u8,
+    mids: (u64, u64),
+    slippage_bps: Option<u32>,
+) -> Result<U256> {
+    let bounds = |mid| spot_buy_bounds(order, sz_decimals, mid, slippage_bps);
+    match (bounds(mids.0), bounds(mids.1)) {
+        (Err(_), Ok(_)) => Err(Error::InvalidParams(PRICE_MOVED.into())),
+        (low, high) => high.and(low),
+    }
+}
+
+/// Said when an order passes with one connection's price but not with the other's.
+const PRICE_MOVED: &str = "Hyperliquid's price moved while Orbit checked this order, and the order \
+     fits only one of the two prices. Nothing was sent. Try again.";
+
 /// The curator's signed `market_slippage_bps` from the installed perps template packages (the
 /// source a stop-loss's worst price uses). An unreadable store or a conflict is `None`, which
 /// refuses.
@@ -1924,15 +1943,22 @@ async fn spot_buy_risk(
     }
     // Hyperliquid's spot price precompile answers in 10^(8 - szDecimals)
     // units of USDC per token; the order wire carries 8 decimals.
-    let raw = read(pinned, 0x808, index.abi_encode(), number).await?;
-    let px = u64::abi_decode(&raw).map_err(|_| bad("invalid Core spot price"))?;
-    let mid_wire = px
-        .checked_mul(10u64.pow(u32::from(base.szDecimals)))
-        .ok_or_else(|| bad("Core spot price overflow"))?;
-    let quote = spot_buy_bounds(
+    let (low, high) = read_price(
+        pinned,
+        crate::reads::pinned_call::SPOT_PRICE,
+        index.abi_encode(),
+        number,
+    )
+    .await?;
+    let wire = |px: u64| {
+        px.checked_mul(10u64.pow(u32::from(base.szDecimals)))
+            .ok_or_else(|| bad("Core spot price overflow"))
+    };
+    let mids = (wire(low)?, wire(high)?);
+    let quote = spot_buy_bounds_at_both(
         order,
         base.szDecimals,
-        mid_wire,
+        mids,
         signed_buy_allowance(ctx, machine),
     )?;
     let conversion = match quote_source(declared_quote(ctx, machine), currency) {
@@ -1974,7 +2000,7 @@ async fn spot_buy_risk(
             escrow.as_deref(),
             at.timestamp,
             order,
-            mid_wire,
+            mids,
             margin.amounts.margin_used,
         )?;
         // The declared HIP-3 dexes add their posted margin and resting orders to the account (never
@@ -2059,6 +2085,8 @@ pub(crate) struct SpotBuyBlock<'a> {
 
 /// What a spot buy adds to the Safe's value and position, in 6-decimal USD, from
 /// `safe_core_spot`'s answer `(usdc, hype, observed_at_ms)`. Pure.
+/// `mids` is the lower and the higher of the two connections' spot prices: the value takes the
+/// lower, the position the higher.
 /// - value: spot USDC plus spot HYPE at Hyperliquid's spot price (rounded
 ///   down). The perp account is NOT added: in unified mode its value can
 ///   already hold the spot collateral, and counting it twice would loosen
@@ -2077,7 +2105,7 @@ pub(crate) fn spot_buy_exposure(
     escrow_hype: Option<&str>,
     block_timestamp: u64,
     order: &CoreLimitOrder,
-    mid_wire: u64,
+    mids: (u64, u64),
     margin_used: u64,
 ) -> std::result::Result<(U256, U256, U256), ExposureGap> {
     let unread = |d: &str| ExposureGap::new(Gap::Unreadable, d);
@@ -2095,16 +2123,31 @@ pub(crate) fn spot_buy_exposure(
     }
     let scale = U256::from(10_000_000_000u64);
     let value =
-        U256::from(usdc) / U256::from(100u64) + U256::from(hype) * U256::from(mid_wire) / scale;
+        U256::from(usdc) / U256::from(100u64) + U256::from(hype) * U256::from(mids.0) / scale;
     let escrow = escrow_hype
         .and_then(crate::perp_markets::decimal_8)
         .ok_or_else(|| unread("HYPE on its way to Core unreadable"))?;
     // A3: HYPE in transit is held for the cap (numerator), and left out of the total (`value`):
     // it may still show on the EVM side too, and an undercount there only tightens.
     let held_after = U256::from(hype) + U256::from(escrow) + U256::from(order.sz);
-    let px = U256::from(mid_wire.max(order.limitPx));
+    let px = U256::from(mids.1.max(order.limitPx));
     let position = ceil_div(held_after * px, scale).map_err(|e| unread(&e.to_string()))?;
     Ok((value, position, position + U256::from(margin_used)))
+}
+
+/// [`read`] for a price: the lower and the higher of the two connections' answers.
+async fn read_price(
+    ep: &crate::reads::pinned_call::PinnedEndpoints<'_>,
+    price: Address,
+    data: Vec<u8>,
+    block: u64,
+) -> Result<(u64, u64)> {
+    crate::reads::pinned_call::pinned_price(ep, price, Bytes::from(data), block)
+        .await
+        .map_err(|e| {
+            crate::pipeline::reference_unavailable::core_read_refusal(&e)
+                .unwrap_or_else(|| bad(&format!("Core price read failed: {e}")))
+        })
 }
 
 async fn read(
@@ -3040,24 +3083,26 @@ async fn gather_at(
     let declared_set = dex::declared_dexes(declared.as_ref());
     // The exchange's dex names, read once when a HIP-3 dex is declared.
     let mut names: Option<(Vec<(u32, String)>, u32)> = None;
+    let mut mark_low: Option<U256> = None;
     let (metadata, mark_wire, position, orders, orders_observed_at, dex_name) = if order_dex == 0 {
+        use crate::reads::pinned_call::{MARK_PRICE, ORACLE_PRICE};
         let asset = order.asset.abi_encode();
         let (mark, oracle, position, orders) = tokio::try_join!(
-            read(&pinned, 0x806, asset.clone(), number),
-            read(&pinned, 0x807, asset, number),
+            read_price(&pinned, MARK_PRICE, asset.clone(), number),
+            read_price(&pinned, ORACLE_PRICE, asset, number),
             read(&pinned, 0x813, (cfg.safe, order.asset).abi_encode(), number),
             open_orders(cfg.safe, endpoint)
         )?;
         let (orders, orders_observed_at) = orders;
-        let mark = u64::abi_decode(&mark).map_err(|_| bad("invalid Core mark"))?;
-        let oracle = u64::abi_decode(&oracle).map_err(|_| bad("invalid Core oracle price"))?;
-        if mark == 0 || oracle == 0 {
-            return Err(bad("Core mark or oracle price is zero"));
-        }
         let price_scale = U256::from(10).pow(U256::from(2 + metadata.szDecimals));
-        let mark_wire = U256::from(mark.max(oracle))
-            .checked_mul(price_scale)
-            .ok_or_else(|| bad("Core price overflow"))?;
+        let wire = |price: u64| {
+            U256::from(price)
+                .checked_mul(price_scale)
+                .ok_or_else(|| bad("Core price overflow"))
+        };
+        // The higher answer everywhere; the lower one only where a lower price is stricter.
+        let mark_wire = wire(mark.1.max(oracle.1))?;
+        mark_low = Some(wire(mark.0.max(oracle.0))?);
         let position =
             Position::abi_decode(&position).map_err(|_| bad("Core position is unavailable"))?;
         (
@@ -3291,19 +3336,30 @@ async fn gather_at(
         (Some(Ok(_)), Some(amounts)) => Some(
             async {
                 let unread = |e: Error| ExposureGap::new(Gap::Unreadable, e.to_string());
-                let (position_now, other_resting) =
-                    market_split(&metadata, &position, &orders, mark_wire).map_err(unread)?;
-                let (value, position_margin, account_margin) = exposure_from(
-                    &amounts,
-                    position_now,
-                    gross.ok_or_else(|| {
-                        ExposureGap::new(Gap::Unreadable, "exposure not computed")
-                    })?,
-                    other_resting,
-                    position.leverage,
-                    position.szi,
-                    position.isIsolated.then_some(position.isolatedRawUsd),
-                )?;
+                let at = |mark: U256, gross: U256| {
+                    let (position_now, other_resting) =
+                        market_split(&metadata, &position, &orders, mark).map_err(unread)?;
+                    exposure_from(
+                        &amounts,
+                        position_now,
+                        gross,
+                        other_resting,
+                        position.leverage,
+                        position.szi,
+                        position.isIsolated.then_some(position.isolatedRawUsd),
+                    )
+                };
+                let gross_high = gross
+                    .ok_or_else(|| ExposureGap::new(Gap::Unreadable, "exposure not computed"))?;
+                let (value, mut position_margin, mut account_margin) = at(mark_wire, gross_high)?;
+                // An isolated short has MORE margin posted at the lower price.
+                if let Some(low) = mark_low.filter(|low| *low < mark_wire) {
+                    let gross_low =
+                        gross_after(&order, &metadata, &position, &orders, low).map_err(unread)?;
+                    let (_, position_low, account_low) = at(low, gross_low)?;
+                    position_margin = position_margin.max(position_low);
+                    account_margin = account_margin.max(account_low);
+                }
                 // The other declared dexes join the account: their value, and their posted margin
                 // plus resting orders at full notional.
                 let (other_value, other_margin) = dex::others_exposure(&others_seen)?;

@@ -64,6 +64,8 @@ export interface SafeFundingRead {
  scope:SafeScope;block:number;available:boolean;reason?:string;balances:{address:string;symbol:string|null;decimals:number|null;raw:string;amount:string}[];
  feeds:{address:string;symbol:string|null}[];
  feedInventory?:{complete:boolean;note:string};
+ /** Tokens Orbit asked for and couldn't read this time. They are not in `balances`: unknown, never zero. */
+ missing?:{address:string;symbol:string|null}[];
 }
 /** View model supplied by the planner; revision and exact amounts remain opaque backend facts. */
 export interface GuardianFundingPlan {

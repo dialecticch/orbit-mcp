@@ -503,6 +503,30 @@ fn an_approved_or_waiting_review_reads_the_safe_again_before_its_recheck() {
     );
 }
 
+/// An approved Hyperliquid move gets the checks a direct one gets, before its last check and its
+/// send, and is judged on Hyperliquid after the send is on record.
+#[test]
+fn an_approved_move_is_checked_and_confirmed_like_a_direct_one() {
+    let approved = bodies_of("run_confirmed");
+    let at = |what: &str| {
+        approved
+            .find(what)
+            .unwrap_or_else(|| panic!("the approved path has no {what}"))
+    };
+    let order = [
+        at("let policy = policy_for("),
+        at("core_transfer::gather("),
+        at(".renew_claim("),
+        at("run_execute("),
+        at(
+            "record_operation_outcome(\n        &exec_ctx,\n        &machine,\n        &core,\n        &call,\n        match",
+        ),
+        at("confirm_on_core("),
+        at("persist_core_transfer("),
+    ];
+    assert!(order.is_sorted(), "{order:?}");
+}
+
 /// The test the approved path shares with the agent's tools: a reading over three poll intervals
 /// old, or one whose value isn't positive, is read again; a recent one isn't.
 #[test]

@@ -88,7 +88,8 @@ fn check(checks: &mut Vec<Check>, id: impl Into<String>, ok: bool, detail: impl 
 fn asks_for_gas(v: &serde_json::Value) -> Option<String> {
     let text = v.to_string();
     for needle in [
-        "to the operator wallet",
+        "to your agent's wallet: 0x",
+        "Show tell_the_user exactly as written: it asks for",
         "add gas to your agent",
         "Send gas to",
         "needs ETH for gas",

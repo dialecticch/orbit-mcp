@@ -902,11 +902,21 @@ pub(crate) fn with_unconsumed_since(detail_json: &str, when: i64) -> String {
 /// A hash-less `pending` row that still carries its saved slot: reconcile has read the nonce
 /// unconsumed once and is waiting out its confirmation window before it may say `never_broadcast`.
 /// The outcome is still unknown, so the row is protected like `send_unconfirmed`.
-#[cfg(feature = "write")]
 pub(crate) fn is_probed_pending(op: &OperationRow) -> bool {
     op.tx_hash.is_none()
         && op.status == status::PENDING
         && parse_broadcast_probe(&op.detail_json).is_some()
+}
+
+/// Whether this row says a send went out or may have (the states listed at
+/// `writes::execute::already_broadcast`).
+pub(crate) fn may_have_been_sent(op: &OperationRow) -> bool {
+    op.tx_hash.is_some()
+        || matches!(
+            op.status.as_str(),
+            status::SEND_UNCONFIRMED | status::MANUAL_CHECK_REQUIRED | status::EXECUTED_ATTESTED
+        )
+        || is_probed_pending(op)
 }
 
 pub(crate) fn parse_broadcast_probe(detail_json: &str) -> Option<BroadcastProbe> {

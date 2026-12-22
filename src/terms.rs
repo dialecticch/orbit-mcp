@@ -93,8 +93,8 @@ pub const CHAT_ASK_FIRST_ANSWER: &str =
     "Answer the question below to accept Orbit's Terms and continue.";
 
 /// Said when the agent passed no reply in which the person accepts.
-pub const NEEDS_REPLY: &str = "The Terms weren't accepted: Orbit needs the person's own reply \
-     \"I accept\". Show them the Terms and wait for their answer. Nothing was changed.";
+pub const NEEDS_REPLY: &str = "The Terms aren't accepted yet. To accept them, reply \"I accept\". \
+     Nothing was changed.";
 /// Said when the version or hash isn't the text this Orbit shows.
 /// Said to the owner when their access code is kept and the Terms are still
 /// to be accepted (the instruction to the agent is in `next`).
@@ -604,6 +604,19 @@ pub fn not_accepted(settings: &crate::settings::Settings) -> bool {
     settings.packages.terms_gate
         && !accepted_current(&settings.state_dir())
         && !earlier_stands(settings)
+}
+
+/// The banner's question for the overview: `accepted` when no page asks for the Terms, `open` while
+/// they wait. `None`: an acceptance is on file but couldn't be read, so neither is known.
+pub fn overview_state(settings: &crate::settings::Settings) -> Option<&'static str> {
+    if !not_accepted(settings) {
+        return Some("accepted");
+    }
+    let state_dir = settings.state_dir();
+    match std::fs::read(path(&state_dir)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some("open"),
+        _ => load(&state_dir).map(|_| "open"),
+    }
 }
 
 /// Whether a paid checkout asks for the Terms first: any install without an

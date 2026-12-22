@@ -181,7 +181,7 @@ fn legacy_cached_deploy_block(store: &IndexerStore, machine: &str) -> Option<u64
 /// `runtime_flags` key for a deploy block established on ONE
 /// endpoint ([`crate::onboard::discover::find_deploy_block_each`]): a fact
 /// the scan start may be raised to.
-fn deploy_checked_key(machine: &str) -> String {
+pub(crate) fn deploy_checked_key(machine: &str) -> String {
     format!("deploy_block_checked:{machine}")
 }
 

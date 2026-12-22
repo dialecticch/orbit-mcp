@@ -50,6 +50,11 @@ pub fn align_chat_next(body: &mut Value, chain: &str) {
         };
     if body["current"] == "deploy" {
         body["next"] = json!(ask);
+        if let Some(words) =
+            super::quick_setup::gas_ask_for_the_owner(chain, &body["operator_funding"])
+        {
+            body["tell_the_user"] = json!(words);
+        }
         body["summary"] =
             json!("Next: add gas to your agent's wallet so Orbit can create your Safe.");
         if body["rail"].is_object() {
@@ -594,6 +599,14 @@ mod tests {
         );
         assert_eq!(body["next"], body["quick_setup"]["base"]["next"]["why"]);
         assert!(body["next"].as_str().unwrap().contains("0.0005"));
+        // `next` points at the owner's sentence, so the answer carries it.
+        assert!(
+            body["tell_the_user"]
+                .as_str()
+                .unwrap()
+                .starts_with("Please send 0.0005 ETH on Base to your agent's wallet: 0x1111"),
+            "{body}"
+        );
         body["current"] = json!("collect_inputs");
         body["next"] = json!("record owners");
         align_chat_next(&mut body, "base");

@@ -549,12 +549,19 @@ async fn run() -> eyre::Result<()> {
             "orbit-watchdog — independent loss circuit breaker for makinaX safes\n\n\
              USAGE\n\
              \x20 orbit-watchdog --config <watchdog.toml>   run the watchdog loop\n\
+             \x20 orbit-watchdog --turn-off --config <watchdog.toml>  turn protection off here and keep it off\n\
+             \x20 orbit-watchdog --remove-login-start --config <watchdog.toml>   don't start at login\n\
+             \x20 orbit-watchdog --restore-login-start --config <watchdog.toml>  start at login again\n\
              \x20 orbit-watchdog --version | -V             version + commit\n\
              \x20 orbit-watchdog --help | -h                this text\n\n\
              Config template: watchdog.example.toml, shipped in the package's share/ \
              directory (see `orbit-mcp --help` for where that lives on this machine)."
         );
         return Ok(());
+    }
+    #[cfg(unix)]
+    if let Some(code) = orbit_mcp::watchdog_autostart::command(&argv) {
+        std::process::exit(code);
     }
     let cfg_path = argv
         .iter()
@@ -563,6 +570,16 @@ async fn run() -> eyre::Result<()> {
         .ok_or_else(|| eyre::eyre!("usage: orbit-watchdog --config <watchdog.toml>"))?;
     let mut config_bytes =
         orbit_mcp::watchdog_config::read(cfg_path.as_ref()).map_err(eyre::Report::msg)?;
+    if let Some(expected) = argv
+        .iter()
+        .position(|a| a == "--expect-digest")
+        .and_then(|i| argv.get(i + 1))
+    {
+        eyre::ensure!(
+            *expected == orbit_mcp::watchdog_runtime::digest(&config_bytes),
+            "The watchdog settings changed while it was being started; start it again"
+        );
+    }
     let mut cfg = orbit_mcp::watchdog_config::parse(&config_bytes).map_err(eyre::Report::msg)?;
     eyre::ensure!(
         !cfg.machines.is_empty(),

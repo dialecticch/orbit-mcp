@@ -708,14 +708,30 @@ pub(crate) async fn resolve_cctp_with_iris(
             // (no such code exists) or no signer is configured. Both are honest
             // states, and neither is a failure of the transfer.
             let submitted: Option<std::result::Result<(String, bool), String>> = {
+                // The bool: a node said it has the claim. A refusal is an error here: nothing is out.
                 #[cfg(feature = "write")]
                 {
                     match claimer {
-                        Some(c) => Some(
-                            c.submit(&p, &message, &attestation)
-                                .await
-                                .map(|s| (s.hash, s.acknowledged)),
-                        ),
+                        Some(c) => {
+                            use crate::bridges::cctp_submit::Delivery;
+                            match c.submit(&p, &message, &attestation).await {
+                                Ok(s) => match s.delivery {
+                                    Delivery::Sent => Some(Ok((s.hash, true))),
+                                    Delivery::Unknown => Some(Ok((s.hash, false))),
+                                    Delivery::Refused { no_gas } => {
+                                        // No claim is out, so the row must not say one is.
+                                        p.claim_tx = None;
+                                        p.claim_submitted_unix = None;
+                                        Some(Err(if no_gas {
+                                            super::claim_pass::NO_GAS_CLAIM.into()
+                                        } else {
+                                            "the network refused the claim; nothing was sent".into()
+                                        }))
+                                    }
+                                },
+                                Err(e) => Some(Err(e)),
+                            }
+                        }
                         None => None,
                     }
                 }

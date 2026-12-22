@@ -303,11 +303,10 @@ fn swapper_mapping_check(
                     swappers::range_note(scan)
                 ),
                 Fix {
-                    owner: Fixer::SafeOwner,
-                    // No "config.toml" in the action itself: `instruction_line`
-                    // already renders "In the config.toml: …" around it.
+                    // The agent writes that one local line with its own tool.
+                    owner: Fixer::HostAgent,
                     action: format!(
-                        "add these lines (NO Safe transaction needed — the router is already registered under swapperId {id}):\n{line}\nthen run refresh_state.{naming}"
+                        "Call add_swapper_mapping with safe={machine}, adapter={name} and swapper_id={id}, then refresh_state. Nothing for the owner to approve.{naming}"
                     ),
                     params: serde_json::json!({
                         "config_snippet": line,
@@ -1123,6 +1122,13 @@ pub(crate) async fn module_exists_check(
     use alloy::providers::Provider;
 
     let factory = crate::chain::chain_id_for(&cfg.chain).and_then(measured_factory_for_chain);
+    let absent = || {
+        if crate::onboard::quick_setup::module_in_owner_batch(state_dir, &cfg.chain, cfg.module) {
+            ModulePresence::CreatedByApproval
+        } else {
+            ModulePresence::NoContract
+        }
+    };
     // A module this install recorded as created through Orbit's provider is judged by that recorded source (isOrbitModule and safe()); every other module by the legacy factory.
     let recorded = crate::onboard::quick_setup::recorded_module_creation_for(
         state_dir,
@@ -1143,7 +1149,7 @@ pub(crate) async fn module_exists_check(
                 Err(e) => {
                     ModulePresence::Unreadable(format!("could not read code at that address: {e}"))
                 }
-                Ok(c) if c.is_empty() => ModulePresence::NoContract,
+                Ok(c) if c.is_empty() => absent(),
                 // isOrbitModule and safe() can be forged by any role-2 holder; only the Safe can switch a module on, so the module exists for this Safe only when it is enabled too.
                 Ok(_) => {
                     let genuine = crate::chain::module_factory::module_is_genuine(
@@ -1176,7 +1182,7 @@ pub(crate) async fn module_exists_check(
             Err(e) => {
                 ModulePresence::Unreadable(format!("could not read code at that address: {e}"))
             }
-            Ok(c) if c.is_empty() => ModulePresence::NoContract,
+            Ok(c) if c.is_empty() => absent(),
             Ok(_) => match factory {
                 None => ModulePresence::ShapeUnasked,
                 Some(f) => match IModuleFactory::new(f, provider)
@@ -1262,6 +1268,8 @@ pub enum ModulePresence {
     NoAddressConfigured,
     /// Asked, and there is nothing there.
     NoContract,
+    /// Nothing there yet, and this install recorded that the owner's setup approval creates it.
+    CreatedByApproval,
     /// Asked, and this factory created it.
     MakinaModule,
     /// Asked, and this factory did not create it; the remedy is the opposite of `NoContract`.
@@ -1327,6 +1335,16 @@ fn module_presence_check(
                     "configured_module": module,
                 }),
                 where_: "Makina governance".into(),
+            },
+        ),
+        ModulePresence::CreatedByApproval => missing(
+            req,
+            format!("no contract at {module} yet: the owner's setup approval creates it"),
+            Fix {
+                owner: Fixer::SafeOwner,
+                action: crate::setup::MODULE_CREATED_BY_APPROVAL.into(),
+                params: serde_json::json!({ "configured_module": module }),
+                where_: "setup approval".into(),
             },
         ),
         ModulePresence::ForeignContract => missing(
@@ -2349,10 +2367,11 @@ mod tests {
             assert_eq!(c.status, CheckStatus::Missing);
             let fix = c.fix.as_ref().expect("fix present");
             assert_eq!(fix.where_, "config.toml");
-            assert_eq!(fix.owner, Fixer::SafeOwner);
+            assert_eq!(fix.owner, Fixer::HostAgent);
             assert!(
-                fix.action
-                    .contains("[safes.mainnet_safe.swappers]\nkyber = 1"),
+                fix.action.starts_with(
+                    "Call add_swapper_mapping with safe=mainnet_safe, adapter=kyber and swapper_id=1, then refresh_state."
+                ),
                 "{}",
                 fix.action
             );
@@ -2368,10 +2387,13 @@ mod tests {
                     .contains("setSwapperTargets"),
                 "a remedy that creates a duplicate registration is worse than none: {fix:?}"
             );
-            // And the rendered human step reads as a config edit, not a signature.
+            // And the rendered step is the agent's, not a signature.
             let line = crate::setup::instruction_line(fix);
             println!("─── instruction ───\n{line}");
-            assert!(line.starts_with("In the config.toml:"), "{line}");
+            assert!(
+                line.starts_with("Host agent: Call add_swapper_mapping"),
+                "{line}"
+            );
         }
 
         /// False-positive guard: Base registers Kyber under swapperId 0 while the manifest declares 1; `kyber = 0` is correct there,
@@ -2441,7 +2463,8 @@ mod tests {
             let fix = c.fix.as_ref().expect("fix");
             assert_eq!(c.status, CheckStatus::Missing);
             assert!(
-                fix.action.contains("<adapter> = 2") && fix.action.contains("will not guess"),
+                fix.action.contains("adapter=<adapter> and swapper_id=2")
+                    && fix.action.contains("will not guess"),
                 "{}",
                 fix.action
             );
@@ -3479,6 +3502,53 @@ mod round4_forged_orbit_module {
             )
             .unwrap();
         cfg
+    }
+
+    /// A module the owner's setup approval creates is not there before it: that names the
+    /// approval, and nobody is told to ask Makina. Without that record it stays Makina's.
+    #[tokio::test]
+    async fn a_module_the_setup_approval_creates_is_not_blocked_on_makina() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = setup(dir.path());
+        let stub = rpc::state(100, 0x11);
+        {
+            // The network has code elsewhere, none at this address.
+            let mut st = stub.lock().unwrap();
+            st.chain_id = 8453;
+            st.code_from = Some((SAFE, 0));
+        }
+        let provider =
+            crate::chain::provider_from_endpoints(&[rpc::serve(stub).await], "configured").unwrap();
+        let check = || module_exists_check(&Requirement::ModuleExists, &provider, &cfg, dir.path());
+
+        let c = check().await;
+        assert_eq!(c.status, CheckStatus::Missing, "{c:?}");
+        assert_eq!(
+            c.fix.as_ref().unwrap().action,
+            crate::setup::MODULE_CREATED_BY_APPROVAL
+        );
+        assert!(crate::setup::third_party_blockers(std::slice::from_ref(&c)).is_empty());
+        let mut report = crate::setup::assemble("demo", "base", vec![c]);
+        crate::setup::name_the_approval_first(&mut report);
+        assert!(!report.ready);
+        assert_eq!(
+            report.instructions,
+            vec![crate::setup::MODULE_CREATED_BY_APPROVAL.to_string()]
+        );
+        assert_eq!(
+            report.note.as_deref(),
+            Some(crate::setup::MODULE_CREATED_BY_APPROVAL)
+        );
+
+        std::fs::remove_dir_all(dir.path().join("quick-setup")).unwrap();
+        let c = check().await;
+        assert_eq!(c.fix.as_ref().unwrap().owner, Fixer::Makina, "{c:?}");
+        let blockers = crate::setup::third_party_blockers(std::slice::from_ref(&c));
+        assert_eq!(blockers.len(), 1);
+        let mut report = crate::setup::assemble("demo", "base", vec![c]);
+        let before = report.instructions.clone();
+        crate::setup::name_the_approval_first(&mut report);
+        assert_eq!(report.instructions, before);
     }
 
     #[tokio::test]

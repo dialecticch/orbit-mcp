@@ -594,6 +594,9 @@ pub(super) struct ProtectionFacts {
     /// A watchdog ran here before (its last cycle is on record) and is not running
     /// now, for example after this computer restarted.
     pub watchdog_stopped: bool,
+    /// It runs for this Safe but has had no healthy check for
+    /// [`STUCK_AFTER_S`](crate::watchdog_runtime::STUCK_AFTER_S).
+    pub watchdog_stuck: bool,
     /// The running watchdog's fresh last poll of this Safe could not read the
     /// network, with the reason (by the poll's kind, never its words). A read that
     /// did not happen says nothing about protection, so it is "couldn't check",
@@ -659,7 +662,28 @@ pub(super) const PROTECTION_SETUP_UNREAD: &str =
 pub(super) const PROTECTION_NO_CONNECTION: &str = "Orbit couldn't check protection because this network's connection isn't set up on this computer.";
 
 /// Protection that ran before and stopped, in the owner's words.
-pub(crate) const WATCHDOG_STOPPED: &str = "Protection stopped, for example after this computer restarted, and isn't watching this Safe. It doesn't start again by itself. Start it again here.";
+pub(crate) const WATCHDOG_STOPPED: &str = "Protection stopped, for example after this computer restarted, and isn't watching this Safe. Start it again here.";
+
+/// Protection that runs but hasn't had a healthy check for too long. The answer to a person is
+/// [`stuck_words`], which names what isn't watched.
+pub(crate) const WATCHDOG_STUCK: &str =
+    "Protection is running but hasn't completed a check for more than 10 minutes. Restart it.";
+pub(crate) fn stuck_words(network: &str, wallet: &str) -> String {
+    format!(
+        "Protection hasn't completed a check of {wallet} on {network} for more than 10 minutes, so an emergency pause there isn't certain. Restart protection."
+    )
+}
+
+/// Turned off on purpose counts as stopped everywhere; only the words differ.
+fn turned_off_here(state: &std::path::Path) -> bool {
+    #[cfg(feature = "write")]
+    return crate::watchdog_autostart::turned_off(state).is_some();
+    #[cfg(not(feature = "write"))]
+    {
+        let _ = state;
+        false
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ProtectionVerdict {
@@ -687,14 +711,19 @@ pub(super) fn protection_next_action(
     if !resume {
         return None;
     }
+    let args = json!({
+        "safe":machine,"expected_safe":safe,"expected_chain_id":crate::chain::chain_id_for(chain)
+    });
+    if status == "watchdog_stuck" {
+        return Some(json!({"tool":"get_watchdog_settings","args":args,
+            "note":"Tell the user what isn't watched and ask before restarting. After their yes, call restart_watchdog with restart.call_args from this answer."}));
+    }
     let tool = match status {
         "needs_funding" => "get_protection_plan",
         "needs_watchdog" => "prepare_watchdog",
         _ => return None,
     };
-    Some(json!({"tool":tool,"args":{
-        "safe":machine,"expected_safe":safe,"expected_chain_id":crate::chain::chain_id_for(chain)
-    }}))
+    Some(json!({"tool":tool,"args":args}))
 }
 
 #[cfg(feature = "write")]
@@ -745,6 +774,9 @@ pub(super) fn protection_verdict(f: ProtectionFacts) -> ProtectionVerdict {
         // S2: a stopped watchdog is read locally, so a failed balance read never hides it
         // behind the last good "on".
         v("needs_watchdog", WATCHDOG_STOPPED, true)
+    } else if f.watchdog_stuck && f.guardian_sufficient != Some(false) {
+        // Read locally too. A wallet short of gas has its own remedy below.
+        v("watchdog_stuck", WATCHDOG_STUCK, true)
     } else if f.guardian_sufficient.is_none() {
         v(
             "unknown",
@@ -903,7 +935,23 @@ impl Service {
             host_supported: cfg!(unix),
             watchdog_stopped: cycle
                 .as_ref()
-                .is_some_and(crate::watchdog_runtime::Cycle::stopped),
+                .is_some_and(crate::watchdog_runtime::Cycle::stopped)
+                || turned_off_here(&settings.state_dir()),
+            watchdog_stuck: guardian
+                .zip(crate::chain::chain_id_for(&cfg.chain))
+                .is_some_and(|(guardian, chain_id)| {
+                    cycle.as_ref().is_some_and(|c| {
+                        c.stuck(
+                            &crate::watchdog_runtime::Scope {
+                                chain_id,
+                                safe: cfg.safe,
+                                module: cfg.module,
+                                guardian,
+                            },
+                            chrono::Utc::now().timestamp(),
+                        )
+                    })
+                }),
             watchdog_read_unanswered: guardian
                 .zip(crate::chain::chain_id_for(&cfg.chain))
                 .and_then(|(guardian, chain_id)| {
@@ -919,7 +967,21 @@ impl Service {
                     )
                 }),
         });
-        json!({"ready":status=="healthy","status":status,"reason":reason,"chain":cfg.chain,"safe":machine,"safe_address":cfg.safe,
+        #[cfg(feature = "write")]
+        let off = (reason == WATCHDOG_STOPPED)
+            .then(|| crate::watchdog_autostart::turned_off_words(&settings.state_dir()))
+            .flatten();
+        #[cfg(not(feature = "write"))]
+        let off: Option<String> = None;
+        let turned_off = off.is_some();
+        let reason = if let Some(off) = off {
+            format!("{off}, so nothing is watching this wallet. Turn it on again here.")
+        } else if status == "watchdog_stuck" {
+            stuck_words(&crate::kit_chain::display_name(&cfg.chain), machine)
+        } else {
+            reason.to_owned()
+        };
+        json!({"ready":status=="healthy","status":status,"reason":reason,"turned_off":turned_off,"chain":cfg.chain,"safe":machine,"safe_address":cfg.safe,
             "guardian":gas["guardian"],"operator":gas["operator"],"native_unit":gas["native_unit"],"cycle":cycle,
             "next_action":protection_next_action(status, resume, &cfg.chain, machine, cfg.safe),
             "check_action":{"tool":"get_onboarding_status","args":{"chain":cfg.chain}}})
@@ -1150,6 +1212,7 @@ mod tests {
             watchdog_extension_saved: false,
             host_supported: true,
             watchdog_stopped: false,
+            watchdog_stuck: false,
             watchdog_read_unanswered: None,
         }
     }
@@ -1179,6 +1242,7 @@ mod tests {
     fn a_refused_or_overdue_extension_is_no_longer_a_wait() {
         let cycle =
             |digest: &str, error: Option<&str>, observed_unix| crate::watchdog_runtime::Cycle {
+                unhealthy_since: None,
                 version: None,
                 pid: 1,
                 process_start: None,
@@ -2004,6 +2068,7 @@ mod rate_limited_watchdog_tests {
             watchdog_extension_saved: false,
             host_supported: true,
             watchdog_stopped: false,
+            watchdog_stuck: false,
             watchdog_read_unanswered: unanswered,
         }
     }
@@ -2084,6 +2149,7 @@ mod rate_limited_watchdog_tests {
         let stopped = ProtectionFacts {
             watchdog_live: false,
             watchdog_stopped: true,
+            watchdog_stuck: false,
             ..watched(Some(PROTECTION_UNCHECKED))
         };
         assert_eq!(protection_verdict(stopped).status, "needs_watchdog");

@@ -616,7 +616,7 @@ pub fn line_words(line: &Line) -> String {
             units(&line.from_chain, line.amount_cap),
         ),
         Kind::Guardian => format!(
-            "Up to {} to your guardian on {to}, from your agent's gas, so it can pause your Safe if something looks wrong. Network fees up to {fee}.",
+            "Up to {} to your protection wallet on {to}, from your agent's wallet, so it can pause your Safe if something looks wrong. Network fees up to {fee}.",
             units(&line.chain, line.amount_cap),
         ),
         Kind::PackageAccess => format!(

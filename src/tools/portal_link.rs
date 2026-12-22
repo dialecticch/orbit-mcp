@@ -117,6 +117,8 @@ impl Service {
                     tokio::spawn(async move {
                         let r = svc.portal_refresh(&id, Vec::new()).await;
                         tracing::info!(outcome = ?r, "portal: first snapshot");
+                        // The first goes out at once from what Orbit has; this one with money read now.
+                        svc.portal_refresh_all().await;
                     });
                     Ok(())
                 },
@@ -197,6 +199,58 @@ pub(crate) fn onchain_seen(parts: &crate::portal::snapshot::Parts) -> OnchainSee
     }
 }
 
+/// The most one reading of Hyperliquid and the wallets takes before a snapshot goes out without it.
+const MONEY_LIMIT: std::time::Duration = std::time::Duration::from_secs(8);
+/// How long after a move the every-minute loop keeps trying to read past it; later the ordinary
+/// refresh does.
+const MOVE_WATCH_S: i64 = crate::pipeline::core_transfer::CORE_SETTLE_WINDOW_S;
+/// Per Safe, the last move the paired browsers were sent a snapshot for, and whether that snapshot
+/// had a Hyperliquid reading from after it.
+static TOLD: Mutex<std::collections::BTreeMap<alloy::primitives::Address, (i64, bool)>> =
+    Mutex::new(std::collections::BTreeMap::new());
+static MOVE_REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// What the paired browsers are owed after a move, least first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum MoveDue {
+    No,
+    /// A snapshot from the readings Orbit has.
+    Saved,
+    /// A new reading, then a snapshot.
+    Read,
+}
+
+fn after_move(read_at: Option<i64>, moved: i64) -> bool {
+    read_at.is_some_and(|at| {
+        at >= moved.saturating_add(crate::reads::hypercore_holdings::MOVE_SETTLE_S)
+    })
+}
+
+pub(crate) fn move_due(
+    moved: i64,
+    read_at: Option<i64>,
+    told: Option<(i64, bool)>,
+    now: i64,
+) -> MoveDue {
+    let told = told.filter(|(m, _)| *m == moved);
+    if now.saturating_sub(moved) > MOVE_WATCH_S || told.is_some_and(|(_, read)| read) {
+        MoveDue::No
+    } else if after_move(read_at, moved) {
+        MoveDue::Saved
+    } else if after_move(Some(now), moved) {
+        MoveDue::Read
+    } else if told.is_none() {
+        MoveDue::Saved
+    } else {
+        MoveDue::No
+    }
+}
+
+fn on_hyperliquid(cfg: &crate::settings::MachineConfig) -> bool {
+    crate::chain::chain_id_for(&cfg.chain) == Some(crate::portal::HYPEREVM_CHAIN_ID)
+        && !cfg.safe.is_zero()
+}
+
 fn secret_of(row: &StoredPairing) -> Option<zeroize::Zeroizing<[u8; 32]>> {
     let mut s = zeroize::Zeroizing::new([0u8; 32]);
     hex::decode_to_slice(&row.secret, s.as_mut_slice()).ok()?;
@@ -231,8 +285,94 @@ impl Service {
         });
     }
 
-    /// Refresh every live pairing, each with its latest pause receipts.
+    /// Read Hyperliquid and its wallets together, once for every paired browser, then refresh them
+    /// all. Never on the way to a pause: those snapshots use what Orbit has.
     pub(crate) async fn portal_refresh_all(&self) {
+        let state = self.settings().state_dir();
+        if crate::owner::portal_pairings::list(&state).map_or(true, |l| l.is_empty()) {
+            return;
+        }
+        self.portal_read_money(MONEY_LIMIT).await;
+        self.portal_refresh_saved().await;
+    }
+
+    /// A new reading of every HyperEVM wallet and its Hyperliquid account, side by side, each held
+    /// to `limit`. One that fails leaves the earlier reading, whose age the snapshot then tells.
+    pub(crate) async fn portal_read_money(&self, limit: std::time::Duration) {
+        let settings = self.settings();
+        let reads = settings
+            .machines
+            .iter()
+            .filter(|(_, cfg)| on_hyperliquid(cfg))
+            .map(|(name, cfg)| async move {
+                let wallet = Box::pin(self.portfolio_read_capped(
+                    name,
+                    crate::portfolio::Freshness::Live,
+                    &[],
+                    Some(limit),
+                ));
+                let _ = tokio::join!(
+                    Box::pin(self.core_accounts_for(name, cfg, limit)),
+                    tokio::time::timeout(limit, wallet),
+                );
+            });
+        futures::future::join_all(reads).await;
+    }
+
+    /// The every-minute loop's look at moves Orbit made between Hyperliquid and a wallet: the
+    /// paired browsers get a snapshot without the outdated reading, then one read after the move.
+    /// Runs on its own task, so the next look for a pause never waits for it.
+    pub(crate) fn portal_watch_moves(&self) {
+        use crate::reads::hypercore_holdings::{last_move, last_reading};
+        let settings = self.settings();
+        let now = unix_now() as i64;
+        let mut due = MoveDue::No;
+        let mut moves = Vec::new();
+        for cfg in settings.machines.values().filter(|c| on_hyperliquid(c)) {
+            let Some(moved) = last_move(&self.pipeline().indexer, cfg.safe) else {
+                continue;
+            };
+            let read_at = last_reading(cfg.safe).and_then(|r| r.read_at());
+            let told = TOLD
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&cfg.safe)
+                .copied();
+            let d = move_due(moved, read_at, told, now);
+            if d != MoveDue::No {
+                moves.push((cfg.safe, moved));
+            }
+            due = due.max(d);
+        }
+        // The loop outlives the last pairing; with none, nothing is read.
+        let state = settings.state_dir();
+        if due == MoveDue::No
+            || crate::owner::portal_pairings::list(&state).map_or(true, |l| l.is_empty())
+        {
+            return;
+        }
+        let service = self.clone();
+        tokio::spawn(async move {
+            let Ok(_one) = MOVE_REFRESH.try_lock() else {
+                return;
+            };
+            if due == MoveDue::Read {
+                service.portal_read_money(MONEY_LIMIT).await;
+            }
+            let told: Vec<_> = moves
+                .into_iter()
+                .map(|(safe, moved)| {
+                    let at = last_reading(safe).and_then(|r| r.read_at());
+                    (safe, (moved, after_move(at, moved)))
+                })
+                .collect();
+            service.portal_refresh_saved().await;
+            TOLD.lock().unwrap_or_else(|p| p.into_inner()).extend(told);
+        });
+    }
+
+    /// Refresh every live pairing from the readings Orbit has, each with its latest pause receipts.
+    async fn portal_refresh_saved(&self) {
         let state = self.settings().state_dir();
         let Ok(list) = crate::owner::portal_pairings::list(&state) else {
             return;

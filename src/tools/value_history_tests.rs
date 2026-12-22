@@ -24,6 +24,7 @@ fn point(ts: i64, usd_value: Option<&str>, partial: bool) -> CorePoint {
         ts_unix: ts,
         usd: usd_value.map(|v| usd(v).to_raw_string()),
         partial,
+        spot_is_all: None,
     }
 }
 
@@ -113,6 +114,7 @@ fn sum_wallets_marks_missing_wallet_partial() {
     let s = sum_wallets(&[a, b], 3_600);
     assert_eq!(s.len(), 2);
     assert!(s[0].partial);
+    assert_eq!((s[0].total, s[0].evm, s[0].core), (None, None, None));
     assert_eq!(s[1].at, 7_300);
     assert!(!s[1].partial);
     assert_eq!(s[1].total, Some(usd("5")));
@@ -137,4 +139,74 @@ fn since_yesterday_needs_a_reading_twenty_hours_old() {
         value_parts(&row(now, "80"), false, true, None),
     ];
     assert_eq!(since_yesterday(&down, now)["change"], "-10.00");
+}
+
+#[test]
+fn a_change_in_how_money_is_counted_is_never_shown_as_a_gain() {
+    let now = 200_000;
+    let at = |ago_h: i64, nav: &str, old_count: bool| {
+        let mut p = value_parts(&row(now - ago_h * 3_600, nav), false, true, None);
+        p.old_count = old_count;
+        p
+    };
+    let across = vec![at(24, "100", true), at(0, "900", false)];
+    let j = since_yesterday(&across, now);
+    assert!(j["change"].is_null(), "{j}");
+    assert_eq!(j["partial"], true);
+    assert_eq!(j["note"], COUNTED_DIFFERENTLY);
+    assert_eq!(old_count_note(&across), Some(OLD_COUNT_NOTE));
+    // All wallets together carry it too.
+    let other = vec![at(24, "5", false), at(0, "5", false)];
+    let all = sum_wallets(&[across.clone(), other.clone()], 3_600);
+    assert!(since_yesterday(&all, now)["change"].is_null());
+    // The same way of counting on both sides compares as before.
+    let j = since_yesterday(&other, now);
+    assert_eq!(j["change"], "0.00");
+    assert!(j["note"].is_null() && old_count_note(&other).is_none());
+    let old = vec![at(24, "100", true), at(0, "101", true)];
+    assert_eq!(since_yesterday(&old, now)["change"], "1.00");
+}
+
+/// The owner page's tests read this file as get_history's answer, so its field names must be the real
+/// ones: none missing, none extra.
+#[tokio::test]
+async fn the_pages_sample_has_the_field_names_of_a_real_answer() {
+    use rmcp::handler::server::wrapper::Parameters;
+    type Names<'a> = std::collections::BTreeSet<&'a String>;
+    fn names(v: &serde_json::Value) -> Names<'_> {
+        v.as_object().expect("an object").keys().collect()
+    }
+    // Some names are only on some points, so all points count together.
+    fn point_names(v: &serde_json::Value) -> Names<'_> {
+        let points = v["series"].as_array().expect("a series");
+        points.iter().flat_map(names).collect()
+    }
+    let sample: serde_json::Value = serde_json::from_str(include_str!(
+        "../owner/web/src/console/fixtures/valueHistory.json"
+    ))
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let service = crate::tools::tests::offline_service(dir.path()).await;
+    let now = chrono::Utc::now().timestamp();
+    for (ago_h, nav) in [(24, "100"), (0, "101")] {
+        let mut reading = row(now - ago_h * 3_600, nav);
+        reading.machine = "demo".into();
+        if ago_h > 0 {
+            reading.warnings_json = r#"["one price is missing"]"#.into();
+        }
+        let store = service.inner.indexer.lock().unwrap();
+        store.insert_snapshot(&reading).unwrap();
+    }
+    for (kind, safe) in [("all", "*"), ("one", "demo")] {
+        let args = serde_json::json!({"safe": safe, "resolution": "hourly"});
+        let args = serde_json::from_value(args).unwrap();
+        let answer = service.get_history(Parameters(args)).await.unwrap();
+        let text = &answer.content[0].as_text().unwrap().text;
+        let real: serde_json::Value = serde_json::from_str(text).unwrap();
+        let shown = &sample[kind];
+        assert_eq!(names(shown), names(&real), "{kind}");
+        assert_eq!(point_names(shown), point_names(&real), "{kind} points");
+        let since = "since_yesterday";
+        assert_eq!(names(&shown[since]), names(&real[since]), "{kind} {since}");
+    }
 }

@@ -60,29 +60,53 @@ async fn scoped_setup_reads_and_finalize_keep_identity_auth_and_no_write_boundar
     }
     let scope=serde_json::json!({"destination_safe":"demo","expected_destination_safe":ctx.settings.machines["demo"].safe,"expected_destination_chain_id":1}).to_string();
     let q = [("chain", "mainnet"), ("setup_scope", scope.as_str())];
-    let missing = client
-        .get(format!("{base}/api/onboarding/last-run"))
-        .query(&q)
-        .bearer_auth(token.trim())
-        .send()
-        .await
-        .unwrap();
+    let read_last_run = || async {
+        let r = client
+            .get(format!("{base}/api/onboarding/last-run"))
+            .query(&q)
+            .bearer_auth(token.trim())
+            .send()
+            .await
+            .unwrap();
+        (
+            r.status().as_u16(),
+            r.json::<serde_json::Value>().await.unwrap(),
+        )
+    };
+    let store = Store::new(dir.path().join("quick-setup"));
+    let deployed = |safe| Receipt {
+        chain: "mainnet".into(),
+        state: QuickSetupState::SafeDeployed,
+        predicted: None,
+        actual: Some(safe),
+        inputs: None,
+        expected_owners: None,
+        detail: Default::default(),
+    };
+    // A Safe the owner connected, with no receipts: its page loads, and a run saved for this
+    // network is never shown as its own.
+    let run = orbit_mcp::onboard::last_run::LastRun::now(
+        "mainnet",
+        "prepared",
+        false,
+        None,
+        None,
+        vec![],
+    );
+    orbit_mcp::onboard::last_run::record(&store, &run);
+    let (status, body) = read_last_run().await;
+    assert_eq!((status, &body["exists"]), (200, &false.into()));
+    std::fs::remove_file(store.last_run_path("mainnet")).unwrap();
+    let mut other = ctx.settings.machines["demo"].safe;
+    other.0[0] ^= 0xff;
+    store.put(&deployed(other)).unwrap();
     assert_eq!(
-        missing.status(),
+        read_last_run().await.0,
         409,
         "unbound chain receipts cannot be claimed by a Safe"
     );
-    let store = Store::new(dir.path().join("quick-setup"));
     store
-        .put(&Receipt {
-            chain: "mainnet".into(),
-            state: QuickSetupState::SafeDeployed,
-            predicted: None,
-            actual: Some(ctx.settings.machines["demo"].safe),
-            inputs: None,
-            expected_owners: None,
-            detail: Default::default(),
-        })
+        .put(&deployed(ctx.settings.machines["demo"].safe))
         .unwrap();
     let before = std::fs::read_dir(store.last_run_path("mainnet").parent().unwrap())
         .unwrap()

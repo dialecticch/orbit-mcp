@@ -12,12 +12,13 @@ import type {SidebarItem} from './sidebarModel';
 import type {AgentControl} from './shellContext';
 import {useShell} from './shellContext';
 import {useHomeSummary,useSetupStatuses,type Read,type SetupStatuses} from './homeReads';
-import {pageNeeds,protectionNeeds,protectionWord,withoutCoveredReadiness,type NeedsYouAction,type NeedsYouItem} from './homeModel';
+import {termsPending} from './TermsAccept';
+import {isSetupItem,needsUnread,pageNeeds,protectionNeeds,protectionWord,wholeList,type NeedsYouAction,type NeedsYouItem} from './homeModel';
 import {NeedsYouCard} from './NeedsYouCard';
 import {OnchainSection,useOnchainPause} from './OnchainPause';
 import {NetworkCheckSection,useNetworkCheck} from './NetworkCheck';
 import {TransfersSection} from './TransfersCard';
-import {activityStatus,doneBy,entriesFor,missingSentence,portfolioSummary,scopeDoc,signedMoney,type PortfolioSummary} from './overviewModel';
+import {activityStatus,doneBy,entriesFor,missingSentence,unpricedSentences,portfolioSummary,scopeDoc,signedMoney,type PortfolioSummary} from './overviewModel';
 import {globalPortfolioModel,money,type GlobalPortfolioSnapshot} from './portfolioModel';
 import {completedSetupFor,openSetupStep,orbitFinishingChange,setupUnread} from './setupDone';
 import {HomeSetup} from './HomeSetup';
@@ -27,7 +28,7 @@ import {Do,FullAddress,Icon,Row} from './ui';
 import {reviewable,safeLabel,why,type SafeNames} from './ActivityParts';
 import {clock,dayLabel,transactionLink} from './timelineModel';
 import {useValueHistory,type ValuePoint} from './valueHistory';
-import {atText,protectionLine,readAt,staleWallets} from './readState';
+import {atText,protectionLine,readAt,staleWallets,type ProtectionLine} from './readState';
 import './ui/pages-overview.css';
 import './ui/overview.css';
 
@@ -38,13 +39,20 @@ export const SETUP_UNREAD='Orbit can’t check your setup right now.';
  * The heading and the line under it. The heading is the answer: what needs the owner, or why Orbit can't say. `needs` is
  * null until Orbit has said what needs the owner: never "Nothing needs you" before it has been checked.
  */
-export function leadSentence({agent,needs,down=false,staleAt=null,notSetUp=false,setupUnfinished=false,setupUnread=false,empty=false,held=null}:{agent:AgentRunState|null;needs:number|null;
+/** The paired page's words too (Docs Writer, 22 Dec). */
+export const NEEDS_UNREAD='We couldn’t check what needs you just now.';
+export const NEEDS_MAYBE_MORE='There may be more. Orbit couldn’t check everything just now.';
+/** The paired page's words too: the Terms banner stands above, so the title never says nothing needs the owner. */
+export const TERMS_WAITING='Orbit’s Terms are waiting for you.';
+export function leadSentence({agent,needs,down=false,staleAt=null,notSetUp=false,setupUnfinished=false,setupUnread=false,unread=false,termsOpen=false,empty=false,held=null}:{agent:AgentRunState|null;needs:number|null;
  /** The line of a review the owner approved that Orbit no longer lists (reviewHold.ts). */held?:string|null;
  /** Orbit answered nothing at all. */down?:boolean;
  /** Orbit stopped answering after an earlier read; when that read was ("09:12 today"). */staleAt?:string|null;
  notSetUp?:boolean;
  /** The setup card shows; the lead never says nothing needs the owner above it. */setupUnfinished?:boolean;
  /** A setup Orbit can't read right now is "can't check", never "Nothing needs you". */setupUnread?:boolean;
+ /** Orbit couldn't check everything that may need the owner. */unread?:boolean;
+ /** The Terms banner shows. */termsOpen?:boolean;
  /** Nothing held yet. */empty?:boolean}):[string,string] {
  const waiting=needs===1?'One thing needs you.':`${needs} things need you.`;
  if(notSetUp)return ['Let’s finish setting up your agent.','A few steps, then it can start.'];
@@ -52,12 +60,21 @@ export function leadSentence({agent,needs,down=false,staleAt=null,notSetUp=false
  if(staleAt)return ['Orbit couldn’t read your wallets just now.',`What you see is from ${staleAt}, and something may be waiting for you. Orbit keeps trying.`];
  if(setupUnfinished)return ['Let’s finish setting up your agent.','The next step is below.'];
  if(agent==='paused')return ['Your agent is paused.',`It won’t open or add to positions until you resume it.${needs?` ${waiting}`:''}`];
+ if(unread&&!needs&&!held)return [NEEDS_UNREAD,''];
  if(needs===null)return ['Checking your agent…',''];
- if(needs)return [waiting,''];
+ if(needs)return [waiting,unread?NEEDS_MAYBE_MORE:''];
  if(held)return [held,''];
  if(setupUnread)return [SETUP_UNREAD,''];
  if(empty)return ['Add money to get started.','Send USDC to one of your wallets below, on that wallet’s network only.'];
- return ['Nothing needs you.',''];
+ return [termsOpen?TERMS_WAITING:'Nothing needs you.',''];
+}
+
+/** The bell's words beside its list, by the heading's rules: never "Nothing needs you" when Orbit couldn't check, hasn't
+ *  answered yet, or the Terms are open. null = the list says it all. */
+export function bellNote(s:HomeSummary|null|undefined,failed:boolean,count:number):string|null {
+ if(!s)return failed?NEEDS_UNREAD:'Checking your agent…';
+ if(failed||needsUnread(s))return count?NEEDS_MAYBE_MORE:NEEDS_UNREAD;
+ return !count&&termsPending(s.terms)?TERMS_WAITING:null;
 }
 
 /** Protection in one word: on everywhere, off somewhere, or couldn't be checked. */
@@ -68,11 +85,17 @@ export interface HomeViewProps {
  portfolio:{value:PortfolioSummary|null;failed:boolean;retry:()=>void;old?:string|null;stale?:{network:string;at:string}[]};
  /** "+$X since yesterday"; null hides it. */
  since?:bigint|null;
+ /** Orbit's sentence when it leaves that change out. */
+ sinceNote?:string|null;
  /** The past week, oldest first; null or fewer than two points hides the line. */
  week?:ValuePoint[]|null;
  activity:{entries:TimelineEntry[]|null;failed:boolean;retry:()=>void};
  /** `server` is null until the summary answers. */
  needs:{server:NeedItem[]|null;page:NeedsYouItem[];failed:boolean};
+ /** Orbit couldn't check everything: an empty list is then never "Nothing needs you." */
+ needsUnread?:boolean;
+ /** The Terms banner shows above. */
+ termsOpen?:boolean;
  agent:AgentControl;
  protection:ProtectionState;
  /** The protection line opens protection. */
@@ -123,14 +146,18 @@ function Guard({protection,count,oneSafe,agent,cardSaysOff,onOpen,onRetry}:{prot
  return running?<p className="v-ov-guard">{running}</p>:null;
 }
 
-function MoneyCard({portfolio,since,week,notSetUp,wallets=[],staleAt,onOpen}:Pick<HomeViewProps,'portfolio'|'since'|'week'|'notSetUp'|'wallets'|'staleAt'|'onOpen'>) {
+/** Where the week's line starts. History shorter than a week says when it starts instead. */
+function weekStart(p:ValuePoint):string {
+ return p.at<=Date.now()/1000-6*86_400?`${usd(p.value,false)} a week ago`:`${usd(p.value,false)}, ${atText(p.at)}`;
+}
+function MoneyCard({portfolio,since,sinceNote,week,notSetUp,wallets=[],staleAt,onOpen}:Pick<HomeViewProps,'portfolio'|'since'|'sinceNote'|'week'|'notSetUp'|'wallets'|'staleAt'|'onOpen'>) {
  const [who,setWho]=useState<string|null>(null);
  const s=portfolio.value;
  const head=<h2 id="v-mh" className="v-ov-label">Total value</h2>;
  const link=<p className="v-ov-go-line"><button type="button" className="v-link" onClick={()=>onOpen('portfolio')}>View portfolio</button></p>;
  if(!s&&portfolio.failed&&!notSetUp)return <section className="v-card v-ov-money" aria-labelledby="v-mh" data-home-section="portfolio"><div>{head}<Warn onRetry={portfolio.retry}>Couldn’t load your balances just now.</Warn></div></section>;
  if(!s&&!notSetUp)return <section className="v-card v-ov-money" aria-labelledby="v-mh" data-home-section="portfolio"><div>{head}<span className="v-ov-sk big"/><p className="v-ov-since" role="status">Reading your balances…</p></div><span className="v-ov-sk line"/></section>;
- const empty=notSetUp||(!!s&&(s.total===null||s.total<=0n)&&!s.groups.length&&!s.unreadable&&!s.missing.length);
+ const empty=notSetUp||(!!s&&(s.total===null||s.total<=0n)&&!s.groups.length&&!s.unreadable&&!s.missing.length&&!s.unpricedNames.length);
  if(empty)return <section className="v-card" aria-labelledby="v-mh" data-home-section="portfolio">
   <div className="v-ov-money one"><div>{head}<div className="v-ov-big">$0.00</div><p className="v-ov-since">{notSetUp?'Your balances show here once your wallet is set up.':'Nothing here yet. When you add money to your wallet, it shows here.'}</p></div></div>
   {!notSetUp&&wallets.length>0&&<div className="v-ov-wallets">{wallets.map(w=><Row key={w.scope.safe} id={`add:${w.scope.safe}`} icon={<NetworkIcon chain={w.scope.chainId} name={w.name}/>} label={w.name} open={who===w.scope.safe} onToggle={()=>setWho(x=>x===w.scope.safe?null:w.scope.safe)}>
@@ -141,16 +168,18 @@ function MoneyCard({portfolio,since,week,notSetUp,wallets=[],staleAt,onOpen}:Pic
  const old=portfolio.old??null,stale=portfolio.stale??[];
  const approx=s!.approximate||s!.missing.length>0||stale.length>0;
  const note=old?(staleAt?<p className="v-ov-since">{`Last known value, from ${old}`}</p>:<Warn onRetry={portfolio.retry}>{`Couldn’t read your balances just now. This is the last known value, from ${old}.`}</Warn>)
-  :stale.length?<Warn onRetry={portfolio.retry}>{stale.map(x=>`Couldn’t read ${x.network} just now. Its last known value is counted, from ${x.at}.`).join(' ')}</Warn>
-  :s!.missing.length?<Warn onRetry={portfolio.retry}>{s!.missing.map(missingSentence).join(' ')}</Warn>
+  :stale.length?<Warn onRetry={portfolio.retry}>{stale.map(x=>`Couldn’t read ${x.network} just now. Its last known value is counted, from ${x.at}.`).concat(unpricedSentences(s!)).join(' ')}</Warn>
+  :s!.missing.length?<Warn onRetry={portfolio.retry}>{s!.missing.map(missingSentence).concat(unpricedSentences(s!)).join(' ')}</Warn>
+  :s!.unpricedNames.length?<p className="v-ov-since">{unpricedSentences(s!).join(' ')}</p>
   :s!.approximate?<p className="v-ov-since">Some holdings couldn’t be priced, so this is what could be.</p>
-  :since!=null?<p className="v-ov-since" data-since><b>{signedMoney(since)}</b> since yesterday<span className="v-sr">. Deposits, withdrawals and moves between networks count too, so this isn’t profit.</span></p>:null;
+  :since!=null?<p className="v-ov-since" data-since><b>{signedMoney(since)}</b> since yesterday<span className="v-sr">. Deposits, withdrawals and moves between networks count too, so this isn’t profit.</span></p>
+  :sinceNote?<p className="v-ov-since" data-since-note>{sinceNote}</p>:null;
  const big=<div className={old?'v-ov-big old':'v-ov-big'} data-total>{approx&&<><Glyph c="≈"/>{' '}</>}{money(s!.total,'USD')}</div>;
  const line=(week?.length??0)>=2?week!:null;
  if(!line)return <section className="v-card v-ov-money alone" aria-labelledby="v-mh" data-home-section="portfolio"><div>{head}{big}{note}</div>{link}</section>;
  return <section className="v-card v-ov-money" aria-labelledby="v-mh" data-home-section="portfolio">
   <div>{head}{big}{note}{link}</div>
-  <div className="v-ov-spark"><Sparkline points={line.map(p=>({label:'',value:p.value}))} label="Past week" startCaption={`${usd(line[0].value,false)} a week ago`} endLabel={old??'Now'}/></div>
+  <div className="v-ov-spark"><Sparkline points={line.map(p=>({label:'',value:p.value}))} label="Past week" startCaption={weekStart(line[0])} endLabel={old??'Now'}/></div>
  </section>;
 }
 
@@ -187,9 +216,9 @@ export function HomeView(props:HomeViewProps) {
  // With nothing else waiting, the heading says what the held card says, never "Nothing needs you." above it.
  const heldLine=heldOut.length?(heldOut[0].phase==='approving'?REVIEW_SENDING:heldOut[0].line):null;
  const down=portfolio.failed&&!portfolio.value&&needs.server===null&&needs.failed&&!notSetUp;
- const s=portfolio.value,empty=!!s&&(s.total===null||s.total<=0n)&&!s.groups.length&&!s.unreadable&&!s.missing.length;
+ const s=portfolio.value,empty=!!s&&(s.total===null||s.total<=0n)&&!s.groups.length&&!s.unreadable&&!s.missing.length&&!s.unpricedNames.length;
  const setupShown=!!setup&&!props.setupEmpty;
- const [lead,rest]=leadSentence({agent:agent.state,needs:needs.server===null&&!notSetUp?null:count,down,staleAt:down?null:props.staleAt??null,notSetUp,setupUnfinished:setupShown,setupUnread:!!props.setupUnread,empty,held:heldLine});
+ const [lead,rest]=leadSentence({agent:agent.state,needs:needs.server===null&&!notSetUp?null:count,down,staleAt:down?null:props.staleAt??null,notSetUp,setupUnfinished:setupShown,setupUnread:!!props.setupUnread,unread:!!props.needsUnread,termsOpen:!!props.termsOpen,empty,held:heldLine});
  const stale=!!props.staleAt&&!down;
  const cardSaysOff=[...(needs.server??[]),...needs.page].some(n=>n.id.startsWith('protection:'));
  const quiet=notSetUp||down||stale||setupShown||needs.server===null&&agent.state===null;
@@ -236,8 +265,15 @@ export function overviewPageNeeds(scopes:SafeScope[],statuses:(OnboardingStatus|
  // Only a setup step still open makes the setup card (protection and the backup are their own items).
  const setupScope=scopes.find((s,i)=>rows[i]&&!done[i]&&!protectionNeeds([s],[rows[i]]).length&&openSetupStep(rows[i],s)!=='backup');
  const setupChain=noSafes?onboardingChain:setupScope?.chain??null;
- const items=pageNeeds({scopes,statuses:rows,setupDone:done,noSafes}).filter(i=>keepSetup||!(setupChain&&(i.id==='setup'||i.id.startsWith('setup:'))));
+ const items=pageNeeds({scopes,statuses:rows,setupDone:done,noSafes}).filter(i=>keepSetup||!(setupChain&&isSetupItem(i)));
  return {items,setupScope,setupChain,rows};
+}
+
+/** Protection for the wallets in view, in one word: Overview's line and the header's badge both say this one. `rows`: each
+ *  one's setup status. */
+export function pageProtection(s:HomeSummary|null|undefined,statuses:{value:unknown;failed:boolean},rows:(OnboardingStatus|null)[],scope?:SafeScope):ProtectionLine {
+ const fallback=statuses.failed&&!statuses.value?'unread':statuses.value?(rows.some(r=>r?.protection?.status==='unknown')?'unread':protectionWord(rows)):null;
+ return protectionLine(s?.protection?.networks?.filter(n=>!scope||n.safe===scope.safe)??null,fallback,rows.length);
 }
 
 const docOk=(d:unknown):d is GlobalPortfolioSnapshot=>!!d&&Array.isArray((d as GlobalPortfolioSnapshot).safes)&&!!(d as GlobalPortfolioSnapshot).global;
@@ -267,6 +303,7 @@ export function HomePage({scopes,scope,onNeed,onOpen,noSafes,onboardingChain=nul
  const inScope=scope?[scope]:scopes;
  // While setup is unfinished, Overview leads with the three setup steps.
  const {items:page,setupScope,setupChain,rows}=overviewPageNeeds(scopes,statuses.value,noSafes,onboardingChain);
+ const listed=wholeList(summary.value?.needs_you??null,!!summary.value?.overview,[...(noSafes?[]:planNeeds),...page],scopes);
  const s=summary.value,fresh=docOk(s?.portfolio)?s!.portfolio as GlobalPortfolioSnapshot:null;
  // The last good portfolio stays on screen, with its time, when a later read has none.
  const kept=useRef<GlobalPortfolioSnapshot|null>(null);
@@ -281,9 +318,7 @@ export function HomePage({scopes,scope,onNeed,onOpen,noSafes,onboardingChain=nul
  const at=(sc:SafeScope)=>rows[scopes.findIndex(x=>x.safe===sc.safe)]??null;
  const covered=scope?[scope]:scopes;
  const offAt=covered.find(sc=>{const p=at(sc)?.protection;return !!p&&p.ready!==true;});
- const fallback=statuses.failed&&!statuses.value?'unread':statuses.value?(covered.some(sc=>at(sc)?.protection?.status==='unknown')?'unread':protectionWord(covered.map(at))):null;
- const nets=s?.protection?.networks?.filter(n=>!scope||n.safe===scope.safe)??null;
- const line=protectionLine(nets,fallback,covered.length);
+ const line=pageProtection(s,statuses,covered.map(at),scope);
  // Every network, whatever Safe is chosen: the lift covers every paused network.
  const onchain=useOnchainPause(agent.state,summary.retry);
  const network=useNetworkCheck(agent.state,summary.retry);
@@ -300,10 +335,13 @@ export function HomePage({scopes,scope,onNeed,onOpen,noSafes,onboardingChain=nul
   finishing={covered.some(sc=>orbitFinishingChange(at(sc)))?{stalled:(statuses as Partial<SetupStatuses>).stalled===true,onCheck:()=>(statuses as Partial<SetupStatuses>).checkAgain?.()}:null}
   portfolio={{value,failed:summary.failed||(!!s&&!fresh),retry:summary.retry,old,stale:staleWallets(scoped).map(x=>({network:x.network,at:atText(x.at)}))}}
   since={old?null:history.value?.since??null}
+  sinceNote={old?null:history.value?.sinceNote??null}
   week={history.value?.points??null}
   staleAt={staleLead}
   activity={{entries:s?entriesFor(s.activity,scope):noSafes?[]:null,failed:summary.failed,retry:summary.retry}}
-  needs={{server:noSafes?[]:s?withoutCoveredReadiness(s.needs_you??[],page):null,page:noSafes?page:[...planNeeds,...page],failed:summary.failed||(!!s&&s.needs_you===null)}}
+  needs={{server:noSafes?[]:listed.server?.filter(i=>!(setupChain&&isSetupItem(i)))??null,page:listed.page,failed:summary.failed||(!!s&&s.needs_you===null)}}
+  needsUnread={!noSafes&&needsUnread(s)}
+  termsOpen={termsPending(s?.terms)}
   agent={agent} protection={line?.state??null}
   onProtection={()=>{const target=offAt??scope??scopes[0];onNeed({kind:'open',to:'protection',...(target?{scope:target}:{})});}}
   onProtectionRetry={()=>{statuses.retry();summary.retry();}}

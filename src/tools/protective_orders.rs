@@ -189,6 +189,11 @@ impl OpenRow {
     fn is_protective_on(&self, coin: &str) -> bool {
         self.coin == coin && self.reduce_only && self.is_trigger && self.kind.is_some()
     }
+    /// Whether this reduce-only order can't reduce a position on this side: a sell guards a long,
+    /// a buy guards a short.
+    fn is_for_the_other_side(&self, long: bool) -> bool {
+        self.is_buy == long
+    }
 }
 
 /// The reads and the one write the flow needs. Production is [`HttpVenue`];
@@ -1257,6 +1262,9 @@ pub(crate) type Placed = std::collections::BTreeMap<u64, u64>;
 /// placed after the close, never an order Orbit did not place. The close lands on Core a moment
 /// after the EVM transaction, so the position is read up to `attempts` times; a position still
 /// open (a partial close) keeps its protection, and an unreadable one is unknown, never flat.
+///
+/// An action can also turn the position round, from long to short or back, without it ever being
+/// flat. Then only the orders for the old side go: the ones that can no longer reduce it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn cancel_after_close<V: Venue>(
     venue: &V,
@@ -1290,9 +1298,16 @@ pub(crate) async fn cancel_after_close<V: Venue>(
     };
     let lock = market_lock(account, coin);
     let _serial = lock.lock().await;
+    let leftover = |r: &OpenRow| {
+        ours.get(&r.oid).is_some_and(|placed| *placed < close_ms)
+            && r.placed_ms.is_some_and(|t| t < close_ms)
+    };
     // "Flat" only from a read that SAYS flat.
     let mut seen_open = false;
     let mut flat = false;
+    // Whether the position is long now, once it has turned round.
+    let mut turned: Option<bool> = None;
+    let mut book: Option<Vec<OpenRow>> = None;
     for attempt in 0..attempts.max(1) {
         if attempt > 0 {
             venue.settle().await;
@@ -1300,13 +1315,35 @@ pub(crate) async fn cancel_after_close<V: Venue>(
         match venue.position(coin).await {
             Ok(None) => {
                 flat = true;
+                turned = None;
                 break;
             }
-            Ok(Some(_)) => seen_open = true,
+            Ok(Some(size)) => {
+                seen_open = true;
+                let long = is_long(&size);
+                if book.is_none() {
+                    book = venue.open_orders(dex_of_coin(coin)).await.ok();
+                }
+                let turned_to = book
+                    .iter()
+                    .flatten()
+                    .any(|r| {
+                        r.is_protective_on(coin) && leftover(r) && r.is_for_the_other_side(long)
+                    })
+                    .then_some(long);
+                // Two reads that agree, or the last one: the first can still show the old side.
+                if turned_to.is_some() && turned_to == turned {
+                    break;
+                }
+                turned = turned_to;
+            }
             Err(_) => {}
         }
     }
-    if !flat {
+    if seen_open && !flat && book.is_none() {
+        return outcome("open_orders_unreadable", vec![]);
+    }
+    if !flat && turned.is_none() {
         return outcome(
             if seen_open {
                 "position_still_open"
@@ -1318,22 +1355,33 @@ pub(crate) async fn cancel_after_close<V: Venue>(
     }
     let p = match cancel_preview(venue, &auth, coin, Which::Both).await {
         Ok(p) => p,
-        Err(r) => return outcome(r.state, vec![]),
+        Err(r) => {
+            let mut out = outcome(r.state, vec![]);
+            out.reason = turned.map(|long| {
+                let old: Vec<OpenRow> = book
+                    .into_iter()
+                    .flatten()
+                    .filter(|r| {
+                        r.is_protective_on(coin) && leftover(r) && r.is_for_the_other_side(long)
+                    })
+                    .collect();
+                turned_words(&old, coin, long, r.state)
+            });
+            return out;
+        }
     };
     let rows: Vec<OpenRow> = p
         .rows
         .into_iter()
-        .filter(|r| {
-            ours.get(&r.oid).is_some_and(|placed| *placed < close_ms)
-                && r.placed_ms.is_some_and(|t| t < close_ms)
-        })
+        .filter(|r| leftover(r) && turned.is_none_or(|long| r.is_for_the_other_side(long)))
         .collect();
     if rows.is_empty() {
         return outcome("nothing_to_cancel", vec![]);
     }
-    // The position again, immediately before the send: still flat.
+    // The position again, immediately before the send: still flat, or still on its new side.
     match venue.position(coin).await {
         Ok(None) => {}
+        Ok(Some(size)) if turned == Some(is_long(&size)) => {}
         Ok(Some(_)) => return outcome("position_still_open", vec![]),
         Err(_) => return outcome("position_unreadable", vec![]),
     }
@@ -1342,8 +1390,22 @@ pub(crate) async fn cancel_after_close<V: Venue>(
         Ok(oids) => outcome("cancelled", oids),
         Err(state) => outcome(state, vec![]),
     };
-    out.in_words = cleanup_words(&rows, &p.coin);
+    match turned {
+        None => out.in_words = cleanup_words(&rows, &p.coin),
+        Some(long) => {
+            let words = turned_words(&rows, &p.coin, long, out.state);
+            if out.state != "cancelled" {
+                out.reason = Some(words.clone());
+            }
+            out.in_words = words;
+        }
+    }
     out
+}
+
+/// Whether a signed position size, as [`Venue::position`] gives it, is a long.
+fn is_long(size: &str) -> bool {
+    !size.trim_start().starts_with('-')
 }
 
 /// Ledger status for each outcome (`reliability::status` constants only).
@@ -2855,7 +2917,8 @@ pub(crate) struct SweepRow {
     pub outcome: CancelOutcome,
 }
 
-/// Cancels Orbit's leftover protective orders on every market whose position is now flat or gone.
+/// Cancels Orbit's leftover protective orders on every market whose position is now flat or gone,
+/// or has turned to the other side.
 ///
 /// Only orders in Orbit's own placement record (`placed`: asset → oid →
 /// placement ms), placed before `close_ms`, are considered. Nothing is read
@@ -2934,6 +2997,14 @@ pub(crate) fn leftover_ours(
 
 /// The words for a cleanup that cancelled leftover orders.
 fn cleanup_words(rows: &[OpenRow], coin: &str) -> String {
+    format!(
+        "Your {coin} position is closed, so Orbit cancelled {} on {coin}.",
+        named_rows(rows).unwrap_or_else(|| "its leftover stop-loss and take-profit".to_owned())
+    )
+}
+
+/// Each order as "your stop-loss at $70,000.00"; `None` when none can be named.
+fn named_rows(rows: &[OpenRow]) -> Option<String> {
     let named: Vec<String> = rows
         .iter()
         .filter_map(|r| {
@@ -2944,20 +3015,39 @@ fn cleanup_words(rows: &[OpenRow], coin: &str) -> String {
             ))
         })
         .collect();
-    format!(
-        "Your {coin} position is closed, so Orbit cancelled {} on {coin}.",
-        if named.is_empty() {
-            "its leftover stop-loss and take-profit".to_owned()
-        } else {
-            named.join(" and ")
-        }
-    )
+    (!named.is_empty()).then(|| named.join(" and "))
+}
+
+/// The words for a position that turned round: what happened to the old side's orders.
+fn turned_words(rows: &[OpenRow], coin: &str, long: bool, state: &str) -> String {
+    let (now, before) = if long {
+        ("long", "short")
+    } else {
+        ("short", "long")
+    };
+    let old = named_rows(rows).unwrap_or_else(|| "the stop-loss and take-profit".to_owned());
+    let (may, still, them) = if rows.len() == 1 {
+        ("it may", "is", "it")
+    } else {
+        ("they may", "are", "them")
+    };
+    match state {
+        "cancelled" => format!(
+            "Your {coin} position is now {now}, so Orbit cancelled {old} from the earlier {before}."
+        ),
+        "unconfirmed" => format!(
+            "Your {coin} position is now {now}. Orbit couldn't confirm that it cancelled {old} from the earlier {before}, so {may} still be there. Check your open orders."
+        ),
+        _ => format!(
+            "Your {coin} position is now {now}, but {old} from the earlier {before} {still} still there: Orbit couldn't cancel {them}. Check your open orders."
+        ),
+    }
 }
 
 impl Service {
     /// Hook to call right after `execute_action` has its outcome. When an action executed now on a
     /// HyperEVM Safe, Orbit's leftover stop-loss/take-profit on markets whose position is now flat
-    /// are cancelled in the background (see [`sweep_protection`]), so the action's own answer is
+    /// or on the other side are cancelled in the background (see [`sweep_protection`]), so the action's own answer is
     /// never delayed or blocked. Results are written to the ledger; a stopped signer, a missing
     /// registration or a busy exchange are recorded, never raised.
     pub(crate) fn spawn_protection_sweep_after_action(
@@ -2965,17 +3055,26 @@ impl Service {
         machine: &str,
         outcome: &crate::pipeline::ExecOutcome,
     ) -> bool {
-        if !executed_now(outcome) {
-            return false;
+        // The moment the action is known to have executed. Only orders placed before it are ever cancelled.
+        executed_now(outcome)
+            && self.spawn_protection_sweep(machine, crate::reads::hypercore::now())
+    }
+
+    /// The same clean-up for the actions reviews executed: an approval runs without this service,
+    /// so the stop watch does it when the approval wakes it.
+    pub(crate) fn spawn_protection_sweeps_after_reviews(&self) {
+        for (machine, executed_ms) in crate::pipeline::take_reviewed_executions() {
+            self.spawn_protection_sweep(&machine, executed_ms);
         }
+    }
+
+    fn spawn_protection_sweep(&self, machine: &str, close_ms: u64) -> bool {
         let Ok(cfg) = self.machine_cfg(machine) else {
             return false;
         };
         if crate::chain::chain_id_for(&cfg.chain) != Some(999) {
             return false;
         }
-        // The moment the action is known to have executed. Only orders placed before it are ever cancelled.
-        let close_ms = crate::reads::hypercore::now();
         let service = self.clone();
         let machine = machine.to_owned();
         tokio::spawn(async move {
@@ -3108,6 +3207,8 @@ impl Service {
             let coin = &row.coin;
             let words = match out.state {
                 "cancelled" => out.in_words.clone(),
+                _ if out.reason.is_some() => out.reason.clone().unwrap_or_default(),
+                "open_orders_unreadable" => format!("Orbit couldn't read your open {coin} orders, so it left your stop-loss and take-profit orders as they are. Check your open orders."),
                 "position_unreadable" => format!("Orbit couldn't read your {coin} position, so it left its stop-loss and take-profit orders as they are. Check your open orders."),
                 "stopped" => "Orbit's Hyperliquid signer is stopped for this Safe, so leftover stop-loss or take-profit orders were not cancelled.".into(),
                 _ => format!("Orbit couldn't confirm that the leftover stop-loss or take-profit orders on {coin} were cancelled. Check your open orders."),

@@ -15,6 +15,7 @@
 //! `enable_guardian_protection`, the operator guardian funding pair,
 //! `acquire_credential`) stay as they are: the plan is a consent layer over
 //! them, not a gate in front of them, and each keeps its own pending checks.
+use super::base_gas_top_up::NO_AGENT_WALLET;
 use super::owner_chat_steps::{OwnerAnswer, OwnerSignedStep, refusal};
 use super::{Service, json_pretty};
 use crate::onboard::funding_plan::{
@@ -625,7 +626,7 @@ impl Service {
         let operator = ctx
             .operator
             .filter(|a| !a.is_zero())
-            .ok_or("Your agent's wallet isn't set up yet.")?;
+            .ok_or(NO_AGENT_WALLET)?;
         let routes = match crate::heap_future::on_heap(|| self.gas_route()).await {
             super::gas_route_tools::GasRoute::Installed(r)
             | super::gas_route_tools::GasRoute::Catalog(r) => Some(r),
@@ -1148,6 +1149,29 @@ impl Service {
         Ok(None)
     }
 
+    /// The saved plan as `get_funding_plan` shows it, or `null` when there is none.
+    /// Never makes, refreshes or writes a plan: the owner page's waiting screen reads
+    /// this, so a status check during setup can't create a plan the owner must then
+    /// approve (#20 of the 0.1.18 review).
+    pub(crate) fn funding_plan_existing(&self) -> std::result::Result<Value, PlanRefused> {
+        let state = self.settings().state_dir();
+        let key = self.funding_plan_key()?;
+        Ok(fp::load(&state, &key)?
+            .filter(|r| !r.terms.lines.is_empty())
+            .map(|r| fp::public(&r, now()))
+            .unwrap_or(Value::Null))
+    }
+
+    /// The console's form of [`Self::funding_plan_existing`].
+    pub(crate) fn get_funding_plan_existing(
+        &self,
+    ) -> std::result::Result<CallToolResult, McpError> {
+        let value = self.funding_plan_existing().map_err(|e| e.to_mcp())?;
+        Ok(CallToolResult::success(vec![Content::text(json_pretty(
+            &value,
+        ))]))
+    }
+
     /// `get_funding_plan`: the plan in force, or a new one.
     pub(crate) async fn funding_plan_read(
         &self,
@@ -1206,10 +1230,7 @@ impl Service {
         let lines = self
             .with_chosen_connections(self.funding_plan_lines())
             .await?;
-        let operator = self
-            .pipeline()
-            .operator
-            .ok_or("Your agent's wallet isn't set up yet.")?;
+        let operator = self.pipeline().operator.ok_or(NO_AGENT_WALLET)?;
         let record = with_carried(lines, &carried, operator, now())?;
         // Checked under the record lock against what is there now: a plan approved
         // meanwhile is never replaced; any other only with exactly the steps checked

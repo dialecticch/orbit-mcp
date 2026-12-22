@@ -66,7 +66,8 @@ export function refusalKey(body:{code?:unknown;rule?:unknown}|undefined):string 
 export function approveOutcome(r:{ok:true;body:unknown}|{ok:false;err:unknown}):{line:string|null;keep:boolean;done:boolean;ended?:boolean} {
  if(r.ok){
   const st=(r.body as {result?:{status?:unknown}}|null)?.result?.status;
-  if(st==='pending')return {line:REVIEW_SENT_UNCONFIRMED,keep:true,done:false};
+  // The second: sent, and Hyperliquid hasn't confirmed the move yet.
+  if(st==='pending'||st==='sent_waiting_for_hyperliquid')return {line:REVIEW_SENT_UNCONFIRMED,keep:true,done:false};
   if(st==='unknown_broadcast')return {line:REVIEW_OUTCOME_UNKNOWN,keep:true,done:false};
   if(st==='reverted')return {line:REVIEW_REVERTED,keep:true,done:false};
   if(st==='dropped')return {line:REVIEW_DROPPED,keep:true,done:false};

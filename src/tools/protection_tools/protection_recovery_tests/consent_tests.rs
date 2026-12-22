@@ -255,6 +255,158 @@ async fn an_in_cap_refresh_sends_exactly_one_transfer_within_the_cap() {
     );
 }
 
+fn pauses(n: u64, price: u128) -> U256 {
+    crate::setup::one_pause_wei(price) * U256::from(n)
+}
+
+/// The protection wallet was paid for a plan at one price, then the price moved a little and the
+/// wallet is 0.09% under its full reserve. Protection starts with what it holds: nothing is sent,
+/// no new approval is asked, and the plan says a top-up is advised.
+#[tokio::test]
+async fn a_wallet_just_under_its_full_reserve_starts_protection_without_a_top_up() {
+    let f = fixture().await;
+    f.rpc.lock().unwrap().root = B256::ZERO;
+    let approved = fresh_plan(&f).await;
+    let full = reserve_at(GWEI);
+    f.rpc.lock().unwrap().guardian_balance =
+        Some(full - full * U256::from(9u64) / U256::from(10_000u64));
+    let answer = f.recover(approved).await.unwrap();
+    assert_eq!(answer["nothing_to_send"], true, "{answer}");
+    assert_eq!(
+        answer["revision"],
+        json!(approved),
+        "same approval: {answer}"
+    );
+    assert_eq!(answer["approved"], true, "{answer}");
+    assert_eq!(latest_review(&f).amount, U256::ZERO);
+    assert!(f.rpc.lock().unwrap().sends.is_empty());
+
+    let plan = fixture().await;
+    plan.rpc.lock().unwrap().guardian_balance = Some(full - U256::from(1u64));
+    let shown = plan
+        .service
+        .protection_plan(plan.identity.clone())
+        .await
+        .unwrap();
+    assert_eq!(shown["route"], "already_funded", "{shown}");
+    assert!(
+        shown["reason"]
+            .as_str()
+            .unwrap()
+            .contains("top-up is advised"),
+        "{shown}"
+    );
+}
+
+/// The price the plan was made at is not the price protection is judged at: one that fell since
+/// lets the wallet start, one that really rose asks for the full top-up.
+#[tokio::test]
+async fn protection_starts_at_todays_price_not_the_plans() {
+    // Paid at 2 gwei, two pauses' worth; at 1 gwei that is four.
+    let f = fixture().await;
+    {
+        let mut rpc = f.rpc.lock().unwrap();
+        rpc.root = B256::ZERO;
+        rpc.gas_price = 2 * GWEI;
+        rpc.guardian_balance = Some(pauses(2, 2 * GWEI));
+    }
+    let approved = fresh_plan(&f).await;
+    f.rpc.lock().unwrap().gas_price = GWEI;
+    let answer = f.recover(approved).await.unwrap();
+    assert_eq!(answer["nothing_to_send"], true, "{answer}");
+    assert!(f.rpc.lock().unwrap().sends.is_empty());
+
+    // Four pauses when the plan was made, two once the price doubled: not started.
+    let g = fixture().await;
+    {
+        let mut rpc = g.rpc.lock().unwrap();
+        rpc.root = B256::ZERO;
+        rpc.guardian_balance = Some(pauses(4, GWEI));
+    }
+    let plan = g.service.protection_plan(g.identity.clone()).await.unwrap();
+    assert_eq!(plan["route"], "already_funded", "{plan}");
+    let revision: B256 = serde_json::from_value(plan["revision"].clone()).unwrap();
+    g.rpc.lock().unwrap().gas_price = 2 * GWEI;
+    let answer = g.recover(revision).await.unwrap();
+    assert_eq!(answer["route"], "operator_native", "{answer}");
+    assert_eq!(answer["approved"], false, "{answer}");
+    assert_ne!(answer["completion_confirmed"], true, "{answer}");
+    // The usual full amount, not the difference to three pauses.
+    assert_eq!(
+        latest_review(&g).amount,
+        reserve_at(4 * GWEI) - pauses(4, GWEI)
+    );
+    assert!(g.rpc.lock().unwrap().sends.is_empty());
+}
+
+/// Exactly three pauses start; one base unit less asks for the top-up.
+#[tokio::test]
+async fn three_pauses_start_protection_and_one_unit_less_does_not() {
+    for (balance, route) in [
+        (pauses(3, GWEI), "already_funded"),
+        (pauses(3, GWEI) - U256::from(1u64), "operator_native"),
+    ] {
+        let f = fixture().await;
+        {
+            let mut rpc = f.rpc.lock().unwrap();
+            rpc.root = B256::ZERO;
+            rpc.guardian_balance = Some(balance);
+        }
+        let plan = f.service.protection_plan(f.identity.clone()).await.unwrap();
+        assert_eq!(plan["route"], route, "{balance}: {plan}");
+    }
+    assert!(!crate::setup::protection_can_start(U256::MAX, 0));
+}
+
+/// A price that can't be read is neither enough nor empty: protection doesn't start, the approval
+/// stays as it was, and the same press works once the network answers.
+#[tokio::test]
+async fn an_unread_price_starts_nothing_and_keeps_the_approval() {
+    let f = fixture().await;
+    f.rpc.lock().unwrap().guardian_balance = Some(pauses(4, GWEI));
+    let plan = f.service.protection_plan(f.identity.clone()).await.unwrap();
+    let revision: B256 = serde_json::from_value(plan["revision"].clone()).unwrap();
+    f.rpc.lock().unwrap().gas_price = 0;
+    let e = f.recover(revision).await.unwrap_err();
+    assert_eq!(e, GUARDIAN_GAS_UNREAD);
+    assert_eq!(
+        latest(&f.ctx, &f.identity).unwrap().unwrap().1.status,
+        "prepared"
+    );
+    f.rpc.lock().unwrap().gas_price = GWEI;
+    let answer = f.recover(revision).await.unwrap();
+    assert_eq!(answer["revision"], json!(revision), "{answer}");
+    assert_eq!(answer["approved"], true, "{answer}");
+}
+
+/// The same for a balance that can't be read.
+#[tokio::test]
+async fn an_unread_balance_starts_nothing_and_keeps_the_approval() {
+    let f = fixture().await;
+    f.rpc.lock().unwrap().guardian_balance = Some(pauses(4, GWEI));
+    let plan = f.service.protection_plan(f.identity.clone()).await.unwrap();
+    let revision: B256 = serde_json::from_value(plan["revision"].clone()).unwrap();
+    f.rpc.lock().unwrap().guardian_unread = true;
+    assert_eq!(f.recover(revision).await.unwrap_err(), GUARDIAN_GAS_UNREAD);
+    let (current, record) = latest(&f.ctx, &f.identity).unwrap().unwrap();
+    assert_eq!((current, record.status.as_str()), (revision, "prepared"));
+    f.rpc.lock().unwrap().guardian_unread = false;
+    let answer = f.recover(revision).await.unwrap();
+    assert_eq!(answer["revision"], json!(revision), "{answer}");
+    assert_eq!(answer["approved"], true, "{answer}");
+}
+
+/// Protection can start at four pauses, and the owner can still choose to fill the wallet up.
+#[tokio::test]
+async fn a_chosen_top_up_at_four_pauses_is_still_offered() {
+    let f = fixture().await;
+    f.rpc.lock().unwrap().guardian_balance = Some(pauses(4, GWEI));
+    let quote = writes::guardian_funding::prepare(&f.ctx, &f.identity)
+        .await
+        .unwrap();
+    assert_eq!(quote["status"], "review_required", "{quote}");
+}
+
 /// A refresh from get_protection_plan keeps the approved revision and shows the original cap;
 /// every later refresh is judged against that original cap, not the previous refresh's own, and
 /// once outside it is rebuilt at its usual ceiling. The plan funds to its cap, so the

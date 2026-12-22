@@ -2447,6 +2447,29 @@ impl Service {
         } else {
             None
         };
+        // An order that isn't the one prepared with a stop-loss would go out without it. A retry of
+        // something already sent is answered from its record as always.
+        if run_on == RunOn::Live
+            && stop_intent.is_none()
+            && super::perp_stops::differs_from_prepared(&state_dir, safe, &call_key)
+            && super::perp_stops::nothing_sent(
+                &self
+                    .inner
+                    .indexer
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                &core.idempotency_key,
+            )
+        {
+            return Err(McpError::invalid_params(
+                super::perp_stops::DIFFERS_FROM_PREPARED,
+                Some(serde_json::json!({
+                    "state": "order_differs_from_prepared",
+                    "sent": false,
+                    "next": super::perp_stops::DIFFERS_NEXT,
+                })),
+            ));
+        }
         let idempotency_key = core.idempotency_key.clone();
         let stall = crate::writes::timings::StallMarker::new();
         let outcome = tokio::time::timeout(
@@ -2839,7 +2862,7 @@ impl Service {
         let health = self.gas_health(&machine, Some(&format!("{root:?}"))).await;
         if health["guardian"]["sufficient"] == true {
             return self
-                .prepare_watchdog_or_not_answering(super::PrepareWatchdogArgs {
+                .start_watchdog_along(super::PrepareWatchdogArgs {
                     machine: Some(machine),
                     expected_safe: Some(cfg.safe),
                     expected_chain_id: crate::chain::chain_id_for(&cfg.chain),
@@ -3666,6 +3689,24 @@ impl Service {
         );
 
         if args.outcome == "objected" {
+            // Only a review that still waits can be stopped; one an approval holds may be sent.
+            let stopped = ctx
+                .indexer
+                .lock()
+                .unwrap()
+                .object_pending(&args.pending_id, Some(&args.user_message_quote))
+                .map_err(|e| {
+                    McpError::internal_error(crate::redact::scrub(&e.to_string()), None)
+                })?;
+            if !stopped {
+                return Err(McpError::invalid_params(
+                    format!(
+                        "review `{}` is no longer waiting, so it was not cancelled; read its status with get_confirmation",
+                        args.pending_id
+                    ),
+                    Some(serde_json::json!({ "code": "not_pending" })),
+                ));
+            }
             let _ = ctx
                 .indexer
                 .lock()
@@ -3680,13 +3721,6 @@ impl Service {
                     payload_json: serde_json::to_string(&resolution).unwrap_or_default(),
                     ts_unix: Some(chrono::Utc::now().timestamp()),
                 });
-            ctx.indexer
-                .lock()
-                .unwrap()
-                .set_pending_status(&args.pending_id, "objected", Some(&args.user_message_quote))
-                .map_err(|e| {
-                    McpError::internal_error(crate::redact::scrub(&e.to_string()), None)
-                })?;
             return Ok(CallToolResult::success(vec![Content::text(
                 serde_json::json!({
                     "pending_id": args.pending_id,
@@ -4160,7 +4194,7 @@ impl Service {
                 "if_expired": "Present it again: the message is the same, so a signature the owner already made still works.",
                 "who_signs": crate::owner::WHO_SIGNS,
                 "signing_link": signing_link,
-                "tell_the_user": crate::signing_page::tell_the_user("approve this mandate", &signing_link),
+                "tell_the_user": crate::signing_page::limits_tell_the_user(&signing_link),
                 "primary_action": primary_action,
                 "instructions": {
                     "signing_page": format!("Sign with an OWNER wallet at the signing_link (plain text, on its own line; never Markdown), check the text matches the message above, and copy the whole signature back:\n{signing_link}"),
@@ -5352,15 +5386,12 @@ impl Service {
             &store,
             &args.chain,
             args.owner_started == Some(true),
-            args.setup_scope
-                .as_ref()
-                .is_some_and(|s| s.source_safe.is_some()),
         ) {
             let target = crate::kit_chain::canonicalize(&args.chain);
             let funding = self
                 .remaining_operator_funding(&target, operator, None)
                 .await;
-            return Err(owner_start_refusal(&target, funding));
+            return owner_start_answer(&target, funding);
         }
         let finalized = {
             let pipeline = self.pipeline();
@@ -5422,6 +5453,8 @@ impl Service {
                         value["protection_ready"] = healthy.into();
                         value["next"] = if healthy {
                             "get_onboarding_status for the verified completion summary and available actions".into()
+                        } else if value["protection"]["turned_off"] == true {
+                            value["protection"]["next"].clone()
                         } else {
                             "Protection is starting. Read get_onboarding_status in a minute; if protection.next_action names prepare_watchdog, call it with the identity shown.".into()
                         };
@@ -5469,8 +5502,15 @@ impl Service {
                     let healthy = value["protection"]["status"] == "healthy"
                         || value["protection"]["watchdog"]["status"] == "healthy";
                     value["protection_ready"] = serde_json::json!(healthy);
+                    // The gas may have been sent first; then the start's answer is in `watchdog`.
+                    let off = [&value["protection"], &value["protection"]["watchdog"]]
+                        .into_iter()
+                        .find(|v| v["turned_off"] == true)
+                        .and_then(|v| v["next"].as_str().map(str::to_owned));
                     value["next"] = serde_json::json!(if healthy {
                         "get_onboarding_status for the verified completion summary and available actions"
+                    } else if let Some(off) = &off {
+                        off
                     } else {
                         "Resolve protection.reason, then resume run_quick_setup to verify native gas and start the watchdog. The owner root is already activated; no owner transaction repeats."
                     });
@@ -5613,14 +5653,12 @@ impl Service {
             && report.stopped_state == Some(QuickSetupState::OperatorReady)
             && report.stopped.is_some()
         {
-            Some(
-                self.remaining_operator_funding(
-                    &crate::kit_chain::canonicalize(&chain_for_funding),
-                    operator,
-                    machine.as_deref(),
-                )
-                .await,
-            )
+            let target = crate::kit_chain::canonicalize(&chain_for_funding);
+            let mut block = self
+                .remaining_operator_funding(&target, operator, machine.as_deref())
+                .await;
+            crate::onboard::quick_setup::mark_added_network(&mut block, &self.settings(), &target);
+            Some(block)
         } else {
             None
         };
@@ -5703,17 +5741,23 @@ impl Service {
                 "chain_id": chain_id,
                 "protection": protection,
                 "operator": operator.to_checksum(None),
+                "tell_the_user": operator_funding.as_ref().and_then(|block| {
+                    crate::onboard::quick_setup::gas_ask_for_the_owner(&args.chain, block)
+                }),
                 "operator_funding": operator_funding,
                 "setup_scope": setup_scope,
                 "reached": report.reached.label(),
                 "complete": report.complete,
-                // When the run stops for gas, the stop line carries the amount, unit and address,
-                // built from the funding block in this response (same sentence as `next`).
+                // When the run stops for gas, the stop line and `tell_the_user` carry the amount,
+                // unit and address, built from the funding block in this response; `next` is the
+                // agent's part.
                 "stopped": stopped,
                 // The typed Safe-service fault behind a stop, when the stop was the service's, so
                 // the wizard's proposer screen keys on a code and never on the stop's text. Any
                 // other refusal is typed too (`module_deployment_disabled`, `setup_stopped`).
                 "stopped_code": stopped_code,
+                // The read that got no answer, for the agent; the stop itself stays plain.
+                "failed_read": crate::onboard::runner::failed_read(&report),
                 // Whether running again can help with this stop (a connection that failed while
                 // preparing); null when the stop doesn't say.
                 "retry": stop_retry(&corridor, stopped_code)
@@ -6088,6 +6132,7 @@ impl Service {
         let pipeline = self.pipeline();
         let _guard = pipeline.send_lock.lock().await;
         let target = self.reviewed_target(machine, digest)?;
+        self.refuse_withdrawn(machine, digest)?;
         // A Core HYPE top-up is re-checked right before it is sent to the Safe app: no
         // HyperCore account, or unknown, sends nothing.
         if target.kind == super::finalize_setup::ReviewedKind::CoreHypeTopUp {
@@ -6407,7 +6452,10 @@ pub(crate) fn wait_retry(
     let waited = matches!(kind, Some(crate::onboard::runner::StopKind::Wait));
     (waited
         && stopped_code.is_none()
-        && stopped.is_some_and(crate::indexer::event_sync::is_transient_connection_error))
+        && stopped.is_some_and(|s| {
+            s.contains(crate::onboard::executor::NETWORK_UNCHECKED)
+                || crate::indexer::event_sync::is_transient_connection_error(s)
+        }))
     .then_some(true)
 }
 
@@ -6425,27 +6473,45 @@ pub(crate) fn scoped_run_starts_watchdog(guardian_sufficient: Option<bool>) -> b
 /// (`generate_onboarding_batch`).
 pub(crate) const MODULE_CREATION_UNVERIFIED: &str = "module_creation_unverified";
 
-/// The refusal when first setup in chat would create the Safe without the owner's
-/// start: the gas to send while it is short, else the start question.
-pub(crate) fn owner_start_refusal(chain: &str, funding: serde_json::Value) -> McpError {
-    let gas_needed = !matches!(
-        crate::onboard::quick_setup::starting_gas_bound(&funding),
-        Ok(Some(wei)) if wei.is_zero()
-    );
-    let next = if gas_needed {
-        crate::onboard::quick_setup::fund_the_operator_from(chain, &funding)
+/// First setup in chat before the Safe exists and without the owner's start. While gas is short
+/// this is a normal waiting answer with what to send; once it is there, the refusal asks for the
+/// start. Nothing is sent either way.
+pub(crate) fn owner_start_answer(
+    chain: &str,
+    funding: serde_json::Value,
+) -> Result<CallToolResult, McpError> {
+    use crate::onboard::quick_setup as qs;
+    let bound = qs::starting_gas_bound(&funding);
+    if matches!(bound, Ok(Some(wei)) if wei.is_zero()) {
+        return Err(McpError::invalid_params(
+            OWNER_START_REFUSAL,
+            Some(serde_json::json!({
+                "code": "owner_start_needed",
+                "gas_needed": false,
+                "operator_funding": funding,
+                "next": crate::onboard::linear::START_STOP,
+            })),
+        ));
+    }
+    let next = qs::fund_the_operator_from(chain, &funding);
+    // A figure that couldn't be read doesn't establish that gas is short.
+    let stopped = if matches!(bound, Ok(Some(_))) {
+        GAS_BEFORE_THE_SAFE.to_string()
     } else {
-        crate::onboard::linear::START_STOP.to_string()
+        next.clone()
     };
-    McpError::invalid_params(
-        OWNER_START_REFUSAL,
-        Some(serde_json::json!({
+    Ok(CallToolResult::success(vec![Content::text(
+        super::json_pretty(&serde_json::json!({
+            "chain": chain,
             "code": "owner_start_needed",
-            "gas_needed": gas_needed,
+            "complete": false,
+            "gas_needed": true,
+            "stopped": stopped,
+            "tell_the_user": qs::gas_ask_for_the_owner(chain, &funding),
             "operator_funding": funding,
             "next": next,
         })),
-    )
+    )]))
 }
 
 /// How `run_quick_setup` words its stop: `(stopped, stopped_code, next)`.
@@ -6517,7 +6583,10 @@ pub(crate) fn quick_setup_stop_and_next(
         None => (
             match (operator_funding, &report.stopped) {
                 (_, Some(_)) if mandate.is_some() => mandate.map(|(stopped, _)| stopped),
-                (Some(_), Some(_)) => Some(next.clone()),
+                (Some(block), Some(_)) => Some(
+                    crate::onboard::quick_setup::gas_ask_for_the_owner(chain, block)
+                        .unwrap_or_else(|| next.clone()),
+                ),
                 _ => report.stopped.clone(),
             },
             crate::onboard::runner::stop_code(report),
@@ -6556,15 +6625,15 @@ fn plan_stop(corridor: &serde_json::Value) -> Option<(String, String)> {
 }
 
 /// The stop at the mandate step, from what the corridor found. With no proposal,
-/// it names the real step (the profile questions, propose_global_mandate, then
-/// present it). A pending proposal keeps the stop and names the present call. A
+/// it names the real step (the unanswered questions, or why the draft failed). A pending proposal keeps the stop and names the present call. A
 /// drafted one, or no corridor answer, is left to the usual path.
 fn mandate_stop(
     report: &crate::onboard::runner::RunReport,
     corridor: &serde_json::Value,
 ) -> Option<(String, String)> {
     use crate::onboard::corridor::{
-        mandate_not_drafted_next, mandate_not_drafted_stop, mandate_pending_next,
+        limits_draft_failed_next, mandate_not_drafted_next, mandate_not_drafted_stop,
+        mandate_pending_next,
     };
     if report.stopped_state != Some(crate::onboard::quick_setup::QuickSetupState::MandateSigned) {
         return None;
@@ -6578,10 +6647,17 @@ fn mandate_stop(
     if !generation["pending_id"].is_null() {
         return Some((report.stopped.clone()?, mandate_pending_next().to_string()));
     }
-    Some((
-        mandate_not_drafted_stop().to_string(),
-        mandate_not_drafted_next().to_string(),
-    ))
+    // Only what is missing is asked again, and a draft that failed says why.
+    let next = if generation["never_asked"].is_array() {
+        crate::onboard::optional_packages::limits_not_answered_next(
+            corridor["machine"].as_str().unwrap_or(&report.chain),
+        )
+    } else if let Some(why) = generation["why"].as_str() {
+        limits_draft_failed_next(why)
+    } else {
+        mandate_not_drafted_next().to_string()
+    };
+    Some((mandate_not_drafted_stop().to_string(), next))
 }
 
 /// The setup run's `next` while the package choice is open. With the page's
@@ -7000,7 +7076,7 @@ mod receipt_binding_tests {
 
 #[cfg(test)]
 mod recovery_backup_stop_tests {
-    use super::{needs_owner_start, owner_start_refusal, quick_setup_stop_and_next};
+    use super::{needs_owner_start, owner_start_answer, quick_setup_stop_and_next};
 
     /// Only first setup in chat, before the Safe exists and without the owner's start,
     /// waits; an unreadable record waits too.
@@ -7015,21 +7091,36 @@ mod recovery_backup_stop_tests {
     }
 
     #[test]
-    fn the_start_refusal_asks_for_gas_first_then_for_the_start() {
-        let short = owner_start_refusal("base", unfunded());
-        let data = short.data.unwrap();
+    fn the_start_answer_asks_for_gas_first_then_for_the_start() {
+        // Short of gas is the normal first stop: an answer, not an error, headed by the gas.
+        let short = owner_start_answer("base", unfunded()).expect("a waiting answer");
+        let data: serde_json::Value =
+            serde_json::from_str(&short.content[0].as_text().unwrap().text).unwrap();
         assert_eq!(data["code"], "owner_start_needed");
         assert_eq!(data["gas_needed"], true);
+        assert_eq!(data["complete"], false);
+        assert_eq!(data["stopped"], super::GAS_BEFORE_THE_SAFE);
+        let words = data["tell_the_user"].as_str().unwrap();
         assert!(
-            data["next"]
-                .as_str()
-                .unwrap()
-                .starts_with("Send 0.001 ETH on Base")
+            words.starts_with("Please send 0.001 ETH on Base to your agent's wallet: "),
+            "{words}"
         );
-        let funded = owner_start_refusal(
+        assert!(!words.contains('_') && !words.contains('`'), "{words}");
+        assert!(
+            data["next"].as_str().unwrap().contains("tell_the_user"),
+            "{data}"
+        );
+        // An unreadable figure is not reported as missing gas, and nobody is asked for an amount.
+        let unread = owner_start_answer("base", serde_json::json!({"address": WALLET})).unwrap();
+        let data: serde_json::Value =
+            serde_json::from_str(&unread.content[0].as_text().unwrap().text).unwrap();
+        assert_ne!(data["stopped"], super::GAS_BEFORE_THE_SAFE, "{data}");
+        assert!(data["tell_the_user"].is_null(), "{data}");
+        let funded = owner_start_answer(
             "base",
             serde_json::json!({"address": WALLET, "known_shortfall_wei": "0"}),
-        );
+        )
+        .unwrap_err();
         let data = funded.data.unwrap();
         assert_eq!(data["gas_needed"], false);
         let next = data["next"].as_str().unwrap();
@@ -7082,8 +7173,12 @@ mod recovery_backup_stop_tests {
             &serde_json::json!({}),
             None,
         );
-        assert!(next.starts_with("Send 0.001 ETH on Base"), "{next}");
-        assert_eq!(stopped.as_deref(), Some(next.as_str()));
+        assert!(next.contains("0.001 ETH on Base"), "{next}");
+        let stopped = stopped.unwrap();
+        assert!(
+            stopped.starts_with("Please send 0.001 ETH on Base to your agent's wallet: "),
+            "{stopped}"
+        );
         for word in ["backup", "defer_recovery_backup"] {
             assert!(!next.contains(word), "{word}: {next}");
         }
@@ -8257,6 +8352,15 @@ mod preparation_failure_tests {
             super::wait_retry(Some(StopKind::Wait), None, Some(unread)),
             Some(true)
         );
+        // A read before Safe creation that didn't answer, whatever its cause reads like.
+        assert_eq!(
+            super::wait_retry(
+                Some(StopKind::Wait),
+                None,
+                Some(crate::onboard::executor::NETWORK_UNCHECKED)
+            ),
+            Some(true)
+        );
         assert_eq!(
             super::wait_retry(
                 Some(StopKind::Wait),
@@ -8579,28 +8683,23 @@ pub(crate) fn needs_owner_start(
 
 /// [`needs_owner_start`] from this host's facts. One producer for the MCP and
 /// console run (`run_quick_setup`) and the shell (`orbit-mcp quick-setup`).
-/// `scoped_add_network`: the call named a source Safe.
+/// Only a Safe that counts as set up makes this an added network, or an existing Safe.
 pub(crate) fn owner_start_needed_on_host(
     settings: &crate::settings::Settings,
     store: &crate::onboard::quick_setup::Store,
     chain: &str,
     owner_started: bool,
-    scoped_add_network: bool,
 ) -> bool {
-    use alloy::primitives::Address;
+    use crate::onboard::setup_scope::counts_as_set_up;
     let target = crate::kit_chain::canonicalize(chain);
     let wizard = crate::onboard::surface::load(&settings.state_dir())
         == Some(crate::onboard::surface::Surface::Wizard);
-    let add_network = scoped_add_network
-        || settings
-            .machines
-            .values()
-            .any(|m| m.safe != Address::ZERO && crate::kit_chain::canonicalize(&m.chain) != target);
-    let safe_exists = if settings
-        .machines
-        .values()
-        .any(|m| m.safe != Address::ZERO && crate::kit_chain::canonicalize(&m.chain) == target)
-    {
+    let add_network = settings.machines.values().any(|m| {
+        crate::kit_chain::canonicalize(&m.chain) != target && counts_as_set_up(settings, m)
+    });
+    let safe_exists = if settings.machines.values().any(|m| {
+        crate::kit_chain::canonicalize(&m.chain) == target && counts_as_set_up(settings, m)
+    }) {
         Ok(true)
     } else {
         match store.get(
@@ -8617,6 +8716,10 @@ pub(crate) fn owner_start_needed_on_host(
 /// The plain refusal both paths give.
 pub(crate) const OWNER_START_REFUSAL: &str =
     "Setup waits for the owner's start before it creates the Safe. Nothing was sent.";
+
+/// The waiting answer's headline while the agent's wallet is short of gas.
+pub(crate) const GAS_BEFORE_THE_SAFE: &str =
+    "The agent's wallet needs gas before setup can create the Safe. Nothing was sent.";
 
 /// `propose_onboarding_batch`: this Safe's prepared batch, to the Safe app.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -8694,7 +8797,10 @@ impl Service {
         let mut on_chain = settings
             .machines
             .iter()
-            .filter(|(_, c)| crate::kit_chain::canonicalize(&c.chain) == chain && !c.safe.is_zero())
+            .filter(|(_, c)| {
+                crate::kit_chain::canonicalize(&c.chain) == chain
+                    && crate::onboard::setup_scope::counts_as_set_up(&settings, c)
+            })
             .map(|(name, _)| name.clone());
         match (on_chain.next(), on_chain.next()) {
             (Some(name), None) => Some(name),

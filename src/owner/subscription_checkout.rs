@@ -369,6 +369,51 @@ fn continuation(
     })
 }
 
+/// Whether the payment records leave this plan's payment still to be made: none for the plan, or
+/// one that collected nothing, and no payment of the other plan under way. A record that can't be
+/// read is `false`.
+fn nothing_paid_yet(state: &std::path::Path, quote: &consent::Quote, tier: &str) -> bool {
+    ["basic", "pro"].into_iter().all(|t| {
+        match crate::onboard::paid_progress::load(
+            state,
+            quote.payer.safe_address,
+            &quote.curator,
+            &quote.endpoint,
+            t,
+        ) {
+            Ok(None) => true,
+            Ok(Some(p)) if t == tier => p.state == "not_collected",
+            Ok(Some(p)) => matches!(p.state.as_str(), "not_collected" | "active" | "expired"),
+            Err(_) => false,
+        }
+    })
+}
+
+/// Whether this plan payment waits only for the agent: the approval instruction for the exact
+/// confirmed terms is in the Safe's active permissions, no refusal of its collection stands, and
+/// no payment is under way or done. Local records only; anything unread or not confirmed is
+/// `false`.
+pub(crate) fn waits_for_agent(ctx: &PipelineCtx, payment: &consent::Reference, tier: &str) -> bool {
+    let state = ctx.settings.state_dir();
+    let now = chrono::Utc::now().timestamp();
+    let Ok(reviewed) = consent::authorize(&state, payment, tier, now) else {
+        return false;
+    };
+    if payer(ctx, payment).is_err()
+        || consent::standing_refusal(&state, payment, tier).is_some()
+        || !nothing_paid_yet(&state, &reviewed.quote, tier)
+    {
+        return false;
+    }
+    let Ok(package) = installed(ctx, payment) else {
+        return false;
+    };
+    ctx.libraries
+        .get(&payment.payer.safe)
+        .filter(|l| !l.is_placeholder())
+        .is_some_and(|lib| matches!(continuation(ctx, payment, &package, lib, now), Ok(Some(_))))
+}
+
 /// Which case an empty active accounting is. The ACTIVE root's
 /// persisted composition, compared with what the INSTALLED package composes
 /// from (its positions and its integrations pin).
@@ -1215,6 +1260,105 @@ mod tests {
         assert_eq!(missing.status, Status::NeedsRoot);
         assert!(missing.required_root.is_none());
         assert!(missing.continuation.is_none());
+    }
+    /// #378: a confirmed plan payment the agent can make now shows in Needs you with what to
+    /// tell the agent. Without the approval in the active permissions the owner's own approval
+    /// comes first, and the notice says that instead.
+    #[tokio::test]
+    async fn a_plan_payment_that_waits_for_the_agent_says_what_to_tell_it() {
+        use crate::owner::{checkout_drafts, pending_changes as pc};
+        let t = temp();
+        let mut f = fixture(t.path(), true).await;
+        PackageRegistry::new(f.ctx.settings.registry_dir())
+            .install("demo", f.package.clone())
+            .unwrap();
+        let scope = pc::scope_of(&f.ctx, "demo").unwrap();
+        let intent = checkout_drafts::Intent::Subscription {
+            tier: "basic".into(),
+            payment: f.reference.clone(),
+        };
+        checkout_drafts::add(&f.ctx, &scope, 0, intent).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let items = pc::needs_items(&f.ctx, now);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "checkout_pending:demo");
+        assert_eq!(items[0].title, "Your plan isn’t active yet");
+        assert!(
+            items[0]
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("Tell your agent: “Finish my plan payment.”")
+        );
+        assert_eq!(items[0].open, Some("changes"));
+        // A payment that is under way or done is not still to be made by the agent.
+        let mut progress = crate::onboard::paid_progress::Progress {
+            safe: f.reference.payer.safe_address,
+            curator: f.quote.curator.clone(),
+            endpoint: f.quote.endpoint.clone(),
+            tier: "basic".into(),
+            confirmation_unix: 1,
+            started_unix: 1,
+            state: String::new(),
+            tx_hash: None,
+            indexed_as_of: None,
+            entitled_until: None,
+            observed_unix: 1,
+            renewal_period: None,
+            paid_at: None,
+        };
+        for (tier, state, waits) in [
+            ("basic", "sending", false),
+            ("basic", "pending", false),
+            ("basic", "awaiting_index", false),
+            ("basic", "unknown", false),
+            ("basic", "active", false),
+            ("basic", "expired", false),
+            ("basic", "a-later-state", false),
+            ("basic", "not_collected", true),
+            ("pro", "sending", false),
+            ("pro", "pending", false),
+            ("pro", "awaiting_index", false),
+            ("pro", "unknown", false),
+            ("pro", "a-later-state", false),
+            ("pro", "expired", true),
+            ("pro", "active", true),
+        ] {
+            progress.tier = tier.into();
+            progress.state = state.into();
+            crate::onboard::paid_progress::save(t.path(), &progress).unwrap();
+            let items = pc::needs_items(&f.ctx, now);
+            let title = if waits {
+                "Your plan isn’t active yet"
+            } else {
+                "Finish approving your changes"
+            };
+            assert_eq!(items[0].title, title, "{tier} {state}");
+        }
+        // A record that can't be read says nothing about the payment.
+        let records = t.path().join("subscription-progress");
+        for entry in std::fs::read_dir(&records).unwrap() {
+            std::fs::write(entry.unwrap().path(), b"not a record").unwrap();
+        }
+        assert_eq!(
+            pc::needs_items(&f.ctx, now)[0].title,
+            "Finish approving your changes"
+        );
+        std::fs::remove_dir_all(&records).unwrap();
+        assert_eq!(
+            pc::needs_items(&f.ctx, now)[0].title,
+            "Your plan isn’t active yet"
+        );
+        f.ctx.libraries = Arc::new(BTreeMap::new());
+        let items = pc::needs_items(&f.ctx, now);
+        assert_eq!(items[0].title, "Finish approving your changes");
+        assert!(
+            items[0]
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("your approval keys")
+        );
     }
     #[tokio::test]
     async fn actual_fresh_candidate_uses_composed_provenance_before_owner_review() {

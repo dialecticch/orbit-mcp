@@ -792,11 +792,10 @@ pub fn status_with(safe: &str, f: &StageFacts, x: &StageExtras) -> OnboardingSta
                 .iter()
                 .any(|r| r.stage == *s && r.state == StageState::Unknown) =>
         {
-            format!(
-                "couldn't check: {} — Orbit couldn't read whether this stage is done just now, \
-                 so it asks nothing of anyone until it can",
-                s.label()
-            )
+            // No stage name: the owner page shows this sentence, and `current` carries it.
+            "Orbit couldn't check this wallet's setup just now, so it asks nothing of anyone until \
+             it can"
+                .to_string()
         }
         (Some(s), _) => format!("next: {} — {} (actor: {})", s.label(), s.what(), s.actor()),
         // Every stage done and still not ready. That is either a third-party blocker or an

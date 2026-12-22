@@ -65,12 +65,15 @@ impl Service {
         root_read: bool,
     ) -> Option<serde_json::Value> {
         let handoff = self.pending_root_update_handoff(machine)?;
-        if !root_read {
-            return Some(handoff);
-        }
         let state = self.settings().state_dir();
         let binding: Binding =
             serde_json::from_slice(&std::fs::read(binding_path(&state, machine)).ok()?).ok()?;
+        if !root_read {
+            // A withdrawal is Orbit's own record and needs no chain read.
+            let digest = crate::onboard::batch_show::digest(&binding.preimage).ok()?;
+            let withdrawn = super::withdraw::is_withdrawn(&state, machine, digest);
+            return Some(card_for(handoff, None, binding.preimage.nonce, withdrawn));
+        }
         let live = match self.providers().get(&binding.chain) {
             Ok(p) => super::FinalizationSafe::new(binding.preimage.safe, &p)
                 .nonce()
@@ -80,7 +83,9 @@ impl Service {
                 .and_then(|n| u64::try_from(n).ok()),
             Err(_) => None,
         };
-        Some(card_for(handoff, live, binding.preimage.nonce))
+        let digest = crate::onboard::batch_show::digest(&binding.preimage).ok()?;
+        let withdrawn = super::withdraw::is_withdrawn(&state, machine, digest);
+        Some(card_for(handoff, live, binding.preimage.nonce, withdrawn))
     }
 }
 
@@ -90,11 +95,13 @@ pub(crate) const UPDATE_CANNOT_RUN: &str = "The permission update prepared earli
 pub(crate) const UPDATE_CANNOT_RUN_NEXT: &str = "The permission update prepared earlier can't run any more: the Safe's nonce has moved past it. Don't give its file to the owner. If the owner still wants the change, prepare it again.";
 
 /// [`Service::pending_root_update_card`]'s decision: past the batch's nonce, `cannot_run` with no
-/// file and no link; otherwise the handoff as it is.
+/// file and no link; `withdrawn` likewise for an update withdrawn since; otherwise the handoff
+/// as it is.
 pub(crate) fn card_for(
     handoff: serde_json::Value,
     live_nonce: Option<u64>,
     batch_nonce: u64,
+    withdrawn: bool,
 ) -> serde_json::Value {
     match live_nonce {
         Some(n) if n > batch_nonce => serde_json::json!({
@@ -103,10 +110,16 @@ pub(crate) fn card_for(
             "tell_the_user": UPDATE_CANNOT_RUN,
             "next": UPDATE_CANNOT_RUN_NEXT,
         }),
+        _ if withdrawn => serde_json::json!({
+            "state": "withdrawn",
+            "reviewed_batch": handoff["reviewed_batch"],
+            "tell_the_user": super::withdraw::UPDATE_WITHDRAWN,
+            "next": super::withdraw::UPDATE_WITHDRAWN_NEXT,
+        }),
         _ => handoff,
     }
 }
 
 #[cfg(test)]
 #[path = "root_update_handoff_tests.rs"]
-mod tests;
+pub(super) mod tests;

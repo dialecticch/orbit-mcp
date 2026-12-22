@@ -552,7 +552,7 @@ fn public(id_: B256, record: &Record, prior: Option<(B256, &str)>) -> Value {
   // A sending plan is sized at today's gas price; say when to re-quote.
   "gas_price_note":(!r.amount.is_zero()).then(|| writes::operator_native::gas_price_note(r.expires_at)),
   "lastEnable":last.1,"lastEnableRevision":last.0,"completion_confirmed":record.status=="confirmed",
-  "next":match record.status.as_str() {"funded"=>Some(AWAITING_CYCLE_NEXT),"confirmed"|"refused"|"prepared"|FUNDED_WATCHDOG_FAILED=>record.next.as_deref(),_=>None},
+  "next":match record.status.as_str() {"funded" if record.next.as_deref()==Some(TURNED_OFF_NEXT)=>Some(TURNED_OFF_NEXT),"funded"=>Some(AWAITING_CYCLE_NEXT),"confirmed"|"refused"|"prepared"|FUNDED_WATCHDOG_FAILED=>record.next.as_deref(),_=>None},
   // Also when the last enable funded the guardian but its watchdog did not start, read from a
   // fresh plan that has not run yet.
   "watchdog_start_failed":record.status==FUNDED_WATCHDOG_FAILED||last.1==WATCHDOG_START_FAILED_OUTCOME,
@@ -678,6 +678,24 @@ async fn guardian_funded_now(ctx: &PipelineCtx, r: &Review) -> bool {
         .flatten()
         .unwrap_or(false)
 }
+
+/// Whether the guardian can start protection as it is ([`crate::setup::protection_can_start`]), at
+/// its balance and the gas price read now, never at an earlier plan's price. `None` when either
+/// can't be read (a price of zero is not a price): neither enough nor empty.
+async fn can_start_now(ctx: &PipelineCtx, r: &Review) -> Option<bool> {
+    let provider = ctx.providers.get(&r.chain).ok()?;
+    let read = async {
+        let balance = provider.get_balance(r.guardian).await.ok()?;
+        let price = provider.get_gas_price().await.ok()?;
+        (price != 0).then(|| crate::setup::protection_can_start(balance, price))
+    };
+    tokio::time::timeout(crate::owner::needs_sources::OWNER_READ_TIMEOUT, read)
+        .await
+        .ok()
+        .flatten()
+}
+/// The guardian's gas couldn't be read before starting protection with what it holds.
+pub(crate) const GUARDIAN_GAS_UNREAD: &str = "Orbit couldn't check the gas in your protection wallet just now, so protection isn't on yet. Nothing was sent. Try again in a minute.";
 
 /// The approval source when the owner's setup approval covers it.
 pub(crate) const SETUP_APPROVAL: &str = "setup_approval";
@@ -1328,6 +1346,12 @@ fn with_live_state(ctx: &PipelineCtx, identity: &Identity, mut v: Value) -> Valu
         .is_ok_and(|o| o["healthy"] == true);
     if v["completion_confirmed"] == true && !healthy_now {
         v["completion_confirmed"] = json!(false);
+        if v["reason"] == PROTECTION_ON {
+            v["reason"] = json!(PROTECTION_NOT_CONFIRMED_NOW);
+        }
+        if v["next"] == PROTECTION_ON_NEXT {
+            v["next"] = json!(PROTECTION_NOT_CONFIRMED_NEXT);
+        }
     }
     // A failed start is history once the watchdog runs healthy: the flag says what is true now.
     if healthy_now {
@@ -1475,6 +1499,8 @@ impl Service {
                 && chrono::Utc::now().timestamp() <= record.review.expires_at
                 && quote_fresh
                 && !guardian_funded_now(&ctx, &record.review).await
+                && (self.protection_watching(&identity)
+                    || can_start_now(&ctx, &record.review).await != Some(true))
             {
                 return Ok(public(*revision, record, None));
             }
@@ -1598,9 +1624,23 @@ impl Service {
         if record.status != "prepared" {
             return Ok(public(current, &record, None));
         }
+        // Protection that isn't on yet starts with what the guardian holds, when that is enough at
+        // today's price: nothing is sent, so neither the spending plan nor a new quote matters. A
+        // plan that sends nothing is started only on that reading.
+        let sends = !record.review.amount.is_zero();
+        let starts_as_it_is = if self.protection_watching(&args.identity) {
+            false
+        } else {
+            match can_start_now(&ctx, &record.review).await {
+                Some(enough) => enough,
+                None if sends => false,
+                None => return Err(GUARDIAN_GAS_UNREAD.into()),
+            }
+        };
         // The guardian's gas from the agent's own wallet is the approved spending plan's to pay while
         // its guardian line is open; enable never pays it outside the plan's accounting.
-        if matches!(record.review.source, Source::OperatorNative { .. })
+        if !starts_as_it_is
+            && matches!(record.review.source, Source::OperatorNative { .. })
             && self
                 .funding_plan_guardian_line_open(&record.review.chain, args.identity.expected_safe)
         {
@@ -1609,9 +1649,10 @@ impl Service {
         // Gas moved since the review, or its quote expired. Refresh it under the same consent; within
         // the disclosed caps the approval still covers it, and outside them it is a new review that
         // needs a new approval, with nothing sent.
-        if let Some((next_id, mut next)) = self
-            .refresh_within_consent(&ctx, &args.identity, &record)
-            .await?
+        if !starts_as_it_is
+            && let Some((next_id, mut next)) = self
+                .refresh_within_consent(&ctx, &args.identity, &record)
+                .await?
         {
             if consent_revision(&next)? != args.revision {
                 if next.next.is_none() {
@@ -1625,7 +1666,12 @@ impl Service {
         // Read the guardian's balance at send time. If it already has its gas, nothing is sent: the
         // plan is built again (nothing to send) under the same consent and protection turns on with no transfer.
         let mut nothing_to_send = false;
-        if guardian_funded_now(&ctx, &record.review).await {
+        let no_longer_enough =
+            !sends && !starts_as_it_is && !self.protection_watching(&args.identity);
+        if (sends && starts_as_it_is)
+            || no_longer_enough
+            || guardian_funded_now(&ctx, &record.review).await
+        {
             let anchor = carried_anchor(&ctx, &args.identity, &record);
             let (review, _) = self
                 .build_under(&ctx, &args.identity, anchor.as_ref())
@@ -1867,7 +1913,17 @@ impl Service {
             amount_cap: None,
             steps_expire_at: None,
         };
-        if !observed.amount_raw.is_zero() {
+        // Protection that isn't on yet starts with what the guardian holds, when that is enough at
+        // the price just read; a top-up up to the full reserve stays advised, and possible.
+        let starts_as_it_is = !observed.amount_raw.is_zero()
+            && !self.protection_watching(identity)
+            && observed.gas_bid.is_some_and(|price| {
+                crate::setup::protection_can_start(observed.guardian_balance_raw, price)
+            });
+        if starts_as_it_is {
+            review.reason = "Guardian gas is enough to start. Enable monitoring for this exact Safe. Its gas is below the usual reserve, so a small top-up is advised.".into();
+        }
+        if !observed.amount_raw.is_zero() && !starts_as_it_is {
             let root = crate::instructions::verify::fetch_onchain_root(provider, observed.module)
                 .await
                 .map_err(|_| "Active permission root unavailable")?;
@@ -2366,6 +2422,12 @@ impl Service {
         if !writes::guardian_funding::same_context(ctx, &self.pipeline(), identity) {
             return Err("Protection context changed after funding".into());
         }
+        if let Some(off) = self.turned_off_words() {
+            // Funded as approved; turning protection on again is the person's to ask for.
+            record.next = Some(TURNED_OFF_NEXT.into());
+            save(&ctx.settings.state_dir(), revision, record)?;
+            return Err(off);
+        }
         let result = match self.start_watchdog(identity).await {
             Ok(result) => result,
             Err(failure) => {
@@ -2393,11 +2455,8 @@ impl Service {
             .can_act();
         if body["status"] == "healthy" && monitoring["healthy"] == true && funded {
             record.status = "confirmed".into();
-            record.message = Some(confirmed_words());
-            record.next = Some(
-                "Protection is on. Now `get_onboarding_status` and give the completion summary."
-                    .into(),
-            );
+            record.message = Some(PROTECTION_ON.into());
+            record.next = Some(PROTECTION_ON_NEXT.into());
             Ok(())
         } else {
             Err(AWAITING_CYCLE.into())
@@ -2416,6 +2475,12 @@ impl Service {
             return Ok(());
         }
         let identity = record.review.identity.clone();
+        if let Some(off) = self.turned_off_words() {
+            record.status = "funded".into();
+            record.message = Some(off);
+            record.next = Some(TURNED_OFF_NEXT.into());
+            return save(&ctx.settings.state_dir(), revision, record);
+        }
         // A watchdog that didn't start is started again here (local; nothing is sent). It is waited on
         // only once it runs.
         if record.status == FUNDED_WATCHDOG_FAILED {
@@ -2443,13 +2508,11 @@ impl Service {
             record.next = Some(NEEDS_GAS_AGAIN_NEXT.into());
         } else if crate::watchdog_settings::overview(&ctx.settings, &identity)?["healthy"] == true {
             record.status = "confirmed".into();
-            record.message = Some(confirmed_words());
-            record.next = Some(
-                "Protection is on. Now `get_onboarding_status` and give the completion summary."
-                    .into(),
-            );
+            record.message = Some(PROTECTION_ON.into());
+            record.next = Some(PROTECTION_ON_NEXT.into());
         } else {
             record.message = Some(AWAITING_CYCLE.into());
+            record.next = None;
         }
         if !writes::guardian_funding::same_context(ctx, &self.pipeline(), &identity) {
             return Err("Protection context changed".into());
@@ -2506,6 +2569,39 @@ impl Service {
         }
     }
 
+    /// "Protection has been turned off on this computer …, so it wasn't started." while a person's
+    /// turn-off holds and nothing runs. Every step that only starts protection along the way asks
+    /// this first; prepare_watchdog itself is how it is turned on again.
+    fn turned_off_words(&self) -> Option<String> {
+        let off = crate::watchdog_autostart::turned_off_words(&self.settings().state_dir())?;
+        Some(format!("{off}, so it wasn't started."))
+    }
+
+    /// The watchdog start as a part of another step (a top-up, a setup run): it never turns on
+    /// protection that a person turned off here.
+    pub(crate) async fn start_watchdog_along(
+        &self,
+        args: super::PrepareWatchdogArgs,
+    ) -> std::result::Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+        let Some(off) = self.turned_off_words() else {
+            return self.prepare_watchdog_or_not_answering(args).await;
+        };
+        let answer = serde_json::json!({
+            "status": "turned_off",
+            "turned_off": true,
+            "reason": off,
+            "next": TURNED_OFF_NEXT,
+            "next_action": {"tool": "prepare_watchdog", "args": {
+                "safe": args.machine,
+                "expected_safe": args.expected_safe,
+                "expected_chain_id": args.expected_chain_id,
+            }},
+        });
+        Ok(rmcp::model::CallToolResult::success(vec![
+            rmcp::model::Content::text(answer.to_string()),
+        ]))
+    }
+
     /// prepare_watchdog for callers that hand its answer on: bounded like
     /// [`Self::prepare_watchdog_within`], and a start that gives no answer in time is a normal
     /// answer ([`watchdog_not_answering`]), never an error that drops what the caller already did.
@@ -2534,7 +2630,7 @@ impl Service {
         &self,
         args: super::PrepareWatchdogArgs,
     ) -> serde_json::Value {
-        match self.prepare_watchdog_or_not_answering(args).await {
+        match self.start_watchdog_along(args).await {
             Ok(v) => first_json(&v).unwrap_or_default(),
             Err(e) => serde_json::json!({"status":"blocked","reason":e.message}),
         }
@@ -2548,7 +2644,7 @@ impl Service {
     ) -> serde_json::Value {
         let identity = serde_json::json!({"safe":args.machine,"expected_safe":args.expected_safe,
             "expected_chain_id":args.expected_chain_id});
-        match self.prepare_watchdog_or_not_answering(args).await {
+        match self.start_watchdog_along(args).await {
             Ok(r) => first_json(&r).unwrap_or_else(|| serde_json::json!({"status":"unknown"})),
             Err(e) => serde_json::json!({"status":"blocked","reason":e.message,
                 "next_action":{"tool":"prepare_watchdog","args":identity}}),
@@ -2668,14 +2764,14 @@ fn watchdog_failed(record: &mut Record, identity: &Identity, failure: &WatchdogS
     ));
 }
 
-/// What a confirmation proves: one check, at one time. Whether it still holds is
-/// `completion_confirmed`, read live.
-fn confirmed_words() -> String {
-    format!(
-        "Guardian reserve and one fresh watchdog check of this Safe were verified at {}. Whether protection is on now is read live each time (completion_confirmed).",
-        chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC")
-    )
-}
+/// Said when the watchdog's check of this Safe confirmed protection. It is stored with the enable,
+/// so [`with_live_state`] replaces it whenever the watchdog isn't confirming now.
+const PROTECTION_ON: &str = "Protection is on. It watches your wallet from this computer and can pause your agent if something looks wrong.";
+const PROTECTION_NOT_CONFIRMED_NOW: &str = "Protection was turned on, but Orbit can't confirm it is running right now. Ask your agent to check it.";
+/// The matching `next`, stored and replaced the same way.
+const PROTECTION_ON_NEXT: &str =
+    "Protection is on. Now `get_onboarding_status` and give the completion summary.";
+const PROTECTION_NOT_CONFIRMED_NEXT: &str = "Orbit can't confirm the watchdog right now. Read watchdog_now and follow its fix, then `get_onboarding_status`. Don't tell the user protection is on until it is confirmed.";
 
 /// When one step of a reviewed plan stops being sendable. The conversion swap is held to its quote's
 /// life (`expires_at` was cut to it); every other step, the top-up after the swap included, to the
@@ -2797,6 +2893,8 @@ const WATCHDOG_START_FAILED: &str = "Your guardian has its gas, but protection c
 /// that answered with an error).
 pub(crate) const WATCHDOG_NOT_ANSWERING: &str = "Your guardian has its gas, but the watchdog on this computer is not answering, so protection couldn't start yet. Nothing was sent again.";
 
+/// The agent's step while protection is turned off on this computer by a person.
+const TURNED_OFF_NEXT: &str = "A person turned protection off on this computer. Tell the user it is off. Only when they want it on, call prepare_watchdog for this Safe.";
 /// The agent's step while a funded review waits for its first fresh cycle.
 const AWAITING_CYCLE_NEXT: &str = "Call enable_guardian_protection again with this same revision in a minute; it only reads, and confirms once the watchdog reports a fresh check. If it is still not confirmed, read get_protection_plan and call enable_guardian_protection with the revision it shows.";
 
@@ -2969,7 +3067,7 @@ mod protection_recovery_tests {
                 relay_fee_cap: None,
                 top_up: None,
             })
-            .starts_with("Up to 0.0008 ETH to your guardian")
+            .starts_with("Up to 0.0008 ETH to your protection wallet")
         );
         // The hash binds every limit.
         let mut other = l.clone();
@@ -3418,6 +3516,8 @@ mod protection_recovery_tests {
         /// on (counted from 1): the guardian's need changes between two reads.
         guardian_reads: usize,
         guardian_balance_from_read: Option<(usize, U256)>,
+        /// Reads of the guardian's balance fail.
+        guardian_unread: bool,
         /// The agent wallet's transaction count.
         nonce: u64,
         /// A receipt that appears right after the next nonce read (mined between two reads).
@@ -3449,6 +3549,10 @@ mod protection_recovery_tests {
             }
             "eth_getBalance" => {
                 let who: Address = request["params"][0].as_str().unwrap().parse().unwrap();
+                if who == state.guardian && state.guardian_unread {
+                    return axum::Json(json!({"jsonrpc":"2.0","id":request["id"],
+                        "error":{"code":-32000,"message":"unavailable"}}));
+                }
                 if who == state.guardian {
                     state.guardian_reads += 1;
                     if let Some((from, balance)) = state.guardian_balance_from_read
@@ -3749,6 +3853,7 @@ mod protection_recovery_tests {
             gas_price_step: 0,
             guardian_reads: 0,
             guardian_balance_from_read: None,
+            guardian_unread: false,
             nonce: 7,
             receipt_after_count: None,
             receipts_fail_after_count: false,
@@ -3890,6 +3995,7 @@ mod protection_recovery_tests {
         .unwrap();
         let done = f.recover(revision).await.unwrap();
         assert_eq!(done["completion_confirmed"], true, "{done}");
+        assert_eq!(done["reason"], PROTECTION_ON, "{done}");
         assert_eq!(load(f.dir.path(), revision).unwrap().status, "confirmed");
         assert!(
             done["next"]
@@ -3905,6 +4011,8 @@ mod protection_recovery_tests {
             .unwrap();
         let plan = f.service.protection_plan(f.identity.clone()).await.unwrap();
         assert_eq!(plan["completion_confirmed"], false, "{plan}");
+        assert_ne!(plan["reason"], PROTECTION_ON, "{plan}");
+        assert_ne!(plan["next"], PROTECTION_ON_NEXT, "{plan}");
         assert_eq!(plan["watchdog_now"]["status"], "missing", "{plan}");
         assert!(
             plan["watchdog_now"]["detail"]
@@ -4036,6 +4144,29 @@ mod protection_recovery_tests {
         assert!(err.contains("run_funding_plan"));
         assert!(f.rpc.lock().unwrap().sends.is_empty(), "nothing was sent");
         assert_eq!(load(f.dir.path(), revision).unwrap().status, "prepared");
+        // One unit under three pauses: still the plan's to pay.
+        let three = crate::setup::one_pause_wei(1_000_000_000) * U256::from(3u64);
+        f.rpc.lock().unwrap().guardian_balance = Some(three - U256::from(1u64));
+        assert_eq!(f.recover(revision).await.unwrap_err(), PLAN_PAYS_GUARDIAN);
+        // Four pauses: protection starts with them. Nothing is sent, and the plan's line stays open
+        // with the caps the owner approved.
+        let figures = f
+            .service
+            .funding_plan_guardian_figures("mainnet", f.identity.expected_safe);
+        f.rpc.lock().unwrap().guardian_balance = Some(three + three / U256::from(3u64));
+        let answer = f.recover(revision).await.unwrap();
+        assert_eq!(answer["nothing_to_send"], true, "{answer}");
+        assert!(f.rpc.lock().unwrap().sends.is_empty(), "nothing was sent");
+        assert!(
+            f.service
+                .funding_plan_guardian_line_open("mainnet", f.identity.expected_safe)
+        );
+        assert!(figures.is_some());
+        assert_eq!(
+            f.service
+                .funding_plan_guardian_figures("mainnet", f.identity.expected_safe),
+            figures
+        );
     }
 
     #[tokio::test]
@@ -4341,6 +4472,47 @@ mod protection_recovery_tests {
         assert!(err.contains("expected_chain_id"), "{err}");
     }
 
+    /// Protection a person turned off, with a guardian short of gas: the first enable pays the gas once
+    /// and leaves protection off, also when it is asked again. Any start would hang here and show as a
+    /// failed one; prepare_watchdog, asked by name, is the only one that tries it.
+    #[tokio::test]
+    async fn a_first_enable_pays_the_gas_and_leaves_turned_off_protection_off() {
+        let f = fixture().await;
+        let marker =
+            crate::watchdog_runtime::directory(&f.service.state_dir()).join("turned-off.json");
+        crate::watchdog_config::save(&marker, b"{\"since\":1}").unwrap();
+        let _hung = HungWatchdogForTest::new(f.service.state_dir());
+        let plan = f.service.protection_plan(f.identity.clone()).await.unwrap();
+        assert_eq!(plan["route"], "operator_native", "{plan}");
+        let revision: B256 = serde_json::from_value(plan["revision"].clone()).unwrap();
+        // The transfer is accepted and its answer is lost, then it is mined.
+        let sent = f.recover(revision).await.unwrap();
+        assert_eq!(sent["completion_confirmed"], false, "{sent}");
+        {
+            let mut rpc = f.rpc.lock().unwrap();
+            assert_eq!(rpc.sends.len(), 1, "{sent}");
+            let hash = alloy::primitives::keccak256(&rpc.sends[0]);
+            let guardian = rpc.guardian;
+            rpc.guardian_funded = true;
+            rpc.receipts
+                .insert(hash, receipt(hash, f.ctx.operator.unwrap(), guardian));
+        }
+        for _ in 0..2 {
+            let off = f.recover(revision).await.unwrap();
+            assert_eq!(off["next"], TURNED_OFF_NEXT, "{off}");
+            assert_eq!(off["watchdog_start_failed"], false, "{off}");
+            assert_eq!(off["completion_confirmed"], false, "{off}");
+        }
+        assert!(marker.exists());
+        assert_eq!(f.rpc.lock().unwrap().sends.len(), 1, "paid once");
+        let args = crate::tools::PrepareWatchdogArgs {
+            machine: Some(f.identity.safe.clone()),
+            expected_safe: Some(f.identity.expected_safe),
+            expected_chain_id: Some(f.identity.expected_chain_id),
+        };
+        assert!(f.service.prepare_watchdog_within(args).await.is_none());
+    }
+
     /// A watchdog that fails to start after the guardian is funded is its own state with the start
     /// error and prepare_watchdog as the step, never the "wait a minute" of a running watchdog; a
     /// later enable tries the start again and keeps the reason.
@@ -4476,6 +4648,18 @@ mod protection_recovery_tests {
         watchdog_failed(&mut stored, &f.identity, &WatchdogStart::NotAnswering);
         save(f.dir.path(), revision, &stored).unwrap();
         let _hung = HungWatchdogForTest::new(f.service.state_dir());
+        // Turned off by a person meanwhile: enable says so, starts nothing and sends nothing.
+        let marker =
+            crate::watchdog_runtime::directory(&f.service.state_dir()).join("turned-off.json");
+        crate::watchdog_config::save(&marker, b"{\"since\":1}").unwrap();
+        let off = f.recover(revision).await.unwrap();
+        assert_eq!(off["next"], TURNED_OFF_NEXT, "{off}");
+        assert_eq!(off["completion_confirmed"], false, "{off}");
+        assert_eq!(off["watchdog_start_failed"], false, "{off}");
+        assert!(marker.exists());
+        assert_eq!(f.rpc.lock().unwrap().sends.len(), 1, "never sent twice");
+        std::fs::remove_file(&marker).unwrap();
+        save(f.dir.path(), revision, &stored).unwrap();
         let bound = WATCHDOG_START_WITHIN * 20;
         for attempt in 0..2 {
             let answer = tokio::time::timeout(bound, f.recover(revision))
@@ -4770,6 +4954,34 @@ mod bounded_start_callers_tests {
         let value = text_json(&answer);
         assert_eq!(value["status"], "not_answering", "{value}");
         assert_eq!(value["watchdog_not_answering"], true, "{value}");
+    }
+
+    /// Protection a person turned off stays off through every step that would start it along the way.
+    /// The start hangs here, so an answer other than `turned_off` means one was tried.
+    #[tokio::test]
+    async fn steps_that_start_protection_along_the_way_leave_it_turned_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = crate::tools::tests::offline_service(dir.path()).await;
+        let state = service.state_dir();
+        let marker = crate::watchdog_runtime::directory(&state).join("turned-off.json");
+        crate::watchdog_config::save(&marker, b"{\"since\":1}").unwrap();
+        let _hang = HungWatchdogForTest::new(state);
+        let enough = text_json(&service.start_watchdog_along(args()).await.unwrap());
+        let funded = service.watchdog_after_funding(args()).await;
+        let setup = service.scoped_run_protection(args()).await;
+        for value in [enough, funded, setup] {
+            assert_eq!(value["status"], "turned_off", "{value}");
+            assert_eq!(value["next_action"]["tool"], "prepare_watchdog", "{value}");
+        }
+        assert!(marker.exists());
+        // Asked for by name, it is tried.
+        let asked = text_json(
+            &service
+                .prepare_watchdog_or_not_answering(args())
+                .await
+                .unwrap(),
+        );
+        assert_eq!(asked["status"], "not_answering", "{asked}");
     }
 
     /// fund_guardian after a top-up: the watchdog part says not_answering, so the answer that

@@ -268,21 +268,12 @@ pub(crate) fn already_broadcast(
     store: &Arc<Mutex<IndexerStore>>,
     key: &str,
 ) -> Result<Option<(Option<String>, String)>> {
-    Ok(store.lock().unwrap().get_operation(key)?.and_then(|op| {
-        if crate::reliability::is_probed_pending(&op) {
-            return Some((None, op.status));
-        }
-        match (&op.tx_hash, op.status.as_str()) {
-            (Some(h), _) => Some((Some(h.clone()), op.status)),
-            (
-                None,
-                crate::reliability::status::SEND_UNCONFIRMED
-                | crate::reliability::status::MANUAL_CHECK_REQUIRED
-                | crate::reliability::status::EXECUTED_ATTESTED,
-            ) => Some((None, op.status)),
-            (None, _) => None,
-        }
-    }))
+    Ok(store
+        .lock()
+        .unwrap()
+        .get_operation(key)?
+        .filter(crate::reliability::may_have_been_sent)
+        .map(|op| (op.tx_hash, op.status)))
 }
 
 /// The refusal a retry gets when a broadcast may be in flight under its key.
@@ -551,6 +542,14 @@ pub(crate) async fn acquire_send_locks(
     Ok((send, gate, turn))
 }
 
+/// A live call through the module of a Safe that has none.
+fn refuse_without_a_module(cfg: &MachineConfig, to: Address) -> Result<()> {
+    if cfg.module.is_zero() && to.is_zero() {
+        return Err(Error::Config(crate::portfolio::poller::NEVER_SET_UP.into()));
+    }
+    Ok(())
+}
+
 pub async fn execute(
     machine: &str,
     cfg: &MachineConfig,
@@ -654,6 +653,11 @@ pub async fn execute(
         &core.idempotency_key,
     )
     .map_err(Error::Config)?;
+
+    // A Safe with no module has nothing that could act for it: a call to the zero address would be mined and do nothing.
+    if matches!(core.target, ExecTarget::Mainnet) {
+        refuse_without_a_module(cfg, built.to)?;
+    }
 
     // 2. Target gate: mainnet is authorized by a non-dev signer + an active owner-signed mandate, and gated by the soft runtime pause.
     let target_label = core.target.label();
@@ -2325,3 +2329,26 @@ mod mixed_gate_tests {
 #[cfg(test)]
 #[path = "execute_gas_short_tests.rs"]
 mod execute_gas_short_tests;
+
+#[cfg(test)]
+mod no_module_tests {
+    use super::*;
+
+    /// A Safe without a module can't send: its calls would go to the zero address, which accepts
+    /// anything and does nothing. A Safe with one, and a call to a real address, pass.
+    #[test]
+    fn a_safe_without_a_module_sends_nothing() {
+        let toml = |module: Address| -> MachineConfig {
+            ::toml::from_str(&format!(
+                "chain = \"base\"\nsafe = \"{:?}\"\nmodule = \"{module:?}\"\n",
+                Address::repeat_byte(0x5a)
+            ))
+            .unwrap()
+        };
+        let module = Address::repeat_byte(0x6b);
+        let e = refuse_without_a_module(&toml(Address::ZERO), Address::ZERO).unwrap_err();
+        assert!(e.to_string().contains("never set up with Orbit"), "{e}");
+        refuse_without_a_module(&toml(Address::ZERO), module).unwrap();
+        refuse_without_a_module(&toml(module), module).unwrap();
+    }
+}

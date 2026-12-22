@@ -254,6 +254,30 @@ pub(crate) fn note_reading(
     }
 }
 
+/// Boot sweep of reviews stranded `executing`. A review claimed before this process's poller was
+/// spawned was claimed by one that ended: single_instance leaves no other actor, and
+/// `claim_pending` refuses non-`pending` rows. The owner page is up while the sweep's turn comes, so
+/// a review claimed since then is being sent and stays claimed.
+fn sweep_stranded_at_start(
+    store: &IndexerStore,
+    started_unix: i64,
+    now: i64,
+) -> crate::Result<Vec<crate::indexer::store::PendingConfirmation>> {
+    store.sweep_stranded_executing(started_unix - 1, now)
+}
+
+/// Log each review a stranded sweep changed, and hand the executed ones to the stop clean-up.
+fn note_recovered(rows: &[crate::indexer::store::PendingConfirmation]) {
+    for p in rows {
+        tracing::warn!(pending_id = %p.id, machine = %p.machine, status = %p.status, "review was stranded `executing` by a dead claimer — recovered");
+        #[cfg(feature = "write")]
+        if p.status == "executed" {
+            crate::pipeline::note_recovered_execution(p);
+            crate::pipeline::reviewed_send_done();
+        }
+    }
+}
+
 pub fn spawn(
     settings: Arc<std::sync::RwLock<Settings>>,
     providers: Arc<std::sync::RwLock<Providers>>,
@@ -278,6 +302,9 @@ pub fn spawn(
             crate::reliability::heartbeat_dir_in(&s.state_dir()),
         )
     };
+    // Before anything waits on the network: a review claimed from here on is being sent by this
+    // process ([`sweep_stranded_at_start`]).
+    let started_unix = Utc::now().timestamp();
     tokio::spawn(async move {
         tracing::info!(interval_s = interval, "portfolio poller started");
         // Reconcile on restart (once, before the loop): re-resolve pending operations
@@ -307,19 +334,12 @@ pub fn spawn(
             let _ =
                 crate::reliability::reconcile_pending(&store, &p, &s, Utc::now().timestamp()).await;
         }
-        // Boot sweep of reviews stranded `executing`: at boot any claimed row is
-        // stranded by definition (a fresh process, single_instance, no other actor),
-        // and `claim_pending` refuses non-`pending` rows.
+        match sweep_stranded_at_start(&store.lock().unwrap(), started_unix, Utc::now().timestamp())
         {
-            let now = Utc::now().timestamp();
-            match store.lock().unwrap().sweep_stranded_executing(now, now) {
-                Ok(recovered) => {
-                    for p in &recovered {
-                        tracing::warn!(pending_id = %p.id, machine = %p.machine, "review was stranded `executing` by a dead claimer — recovered to pending (re-approvable)");
-                    }
-                }
-                Err(e) => tracing::warn!(error = %e, "stranded-executing sweep failed"),
+            Ok(recovered) => {
+                note_recovered(&recovered);
             }
+            Err(e) => tracing::warn!(error = %e, "stranded-executing sweep failed"),
         }
         // ...and periodically thereafter: `never_broadcast` requires the operator's
         // nonce to stay unconsumed across two reads NONCE_UNCONSUMED_CONFIRM_S apart,
@@ -741,9 +761,7 @@ pub fn spawn(
                         .unwrap()
                         .sweep_stranded_executing(now_ts - 1_800, now_ts)
                     {
-                        for p in &recovered {
-                            tracing::warn!(pending_id = %p.id, machine = %p.machine, "review stranded `executing` recovered to pending");
-                        }
+                        note_recovered(&recovered);
                     }
                 }
                 tokio::time::sleep(CYCLE_SLEEP).await;
@@ -782,7 +800,7 @@ pub fn spawn(
                                     tracing::warn!(pending_id = %item.id, error = %e, "veto-window execution failed")
                                 }
                                 Err(_) => {
-                                    tracing::warn!(pending_id = %item.id, "veto-window execution exceeded 300s — abandoned by the poller; the operations ledger + boot sweep recover it")
+                                    tracing::warn!(pending_id = %item.id, "veto-window execution exceeded 300s — abandoned by the poller; the stranded sweep recovers it from the ledger")
                                 }
                             }
                         }
@@ -926,11 +944,45 @@ pub(crate) fn module_seen_created(store: &crate::indexer::IndexerStore, machine:
         || crate::indexer::event_sync::cached_deploy_block(store, machine).is_some()
 }
 
+/// Said wherever a Safe that was never set up is listed.
+pub(crate) const NEVER_SET_UP: &str = "This wallet was never set up with Orbit, so Orbit can't read it or send from it. A new wallet from setup works with everything.";
+
+/// Whether this Safe was never set up here: its configuration names no module, and neither a saved
+/// reading, a recorded start block nor a setup record says it ever had one. Local only. Anything
+/// that can't be read answers `false`, so the Safe keeps every rule of one that was set up.
+///
+/// Known gap: the reading and the start block are kept by configured name. A Safe set up elsewhere,
+/// removed and added again by hand under a new name with no module, counts as never set up. Then
+/// only its own failed reading goes unrecorded; a real disagreement still pauses, and it can't send.
+pub(crate) fn never_set_up(
+    store: &crate::indexer::IndexerStore,
+    state_dir: &std::path::Path,
+    machine: &str,
+    cfg: &crate::settings::MachineConfig,
+) -> bool {
+    use crate::indexer::event_sync::{deploy_cache_key, deploy_checked_key};
+    cfg.module.is_zero()
+        && cfg.deploy_block.is_none()
+        && matches!(store.latest_snapshot(machine), Ok(None))
+        && [deploy_cache_key(machine), deploy_checked_key(machine)]
+            .iter()
+            .all(|key| matches!(store.get_flag(key), Ok(None)))
+        && crate::onboard::quick_setup::Store::new(state_dir.join("quick-setup"))
+            .module_recorded_for(&cfg.chain, cfg.safe)
+            == Ok(false)
+}
+
 /// A reading the configured connection failed pauses its network
 /// (`record_reading_failure`), except while the Safe's module waits for the
 /// owner's setup batch: never read, recorded as created by that batch, not enabled
 /// by the Safe, and no code there now
 /// ([`crate::onboard::quick_setup::module_pending_in_owner_batch`]).
+///
+/// A Safe that was never set up ([`never_set_up`]) has no module to read. That its reading fails
+/// says nothing about the network connection, so nothing is recorded. A difference the background
+/// check finds on it is recorded by that check and still pauses the network. A pause an earlier
+/// version saved for its failed reading lifts at the next background check that agrees, never
+/// without one: a disagreement seen just before the failure is kept under the same entry.
 pub(crate) async fn record_failed_reading<P>(
     provider: &P,
     state_dir: &std::path::Path,
@@ -942,7 +994,20 @@ pub(crate) async fn record_failed_reading<P>(
 ) where
     P: alloy::providers::Provider<alloy::network::Ethereum>,
 {
-    let seen = module_seen_created(&store.lock().unwrap(), machine);
+    let (seen, never_set_up) = {
+        let store = store.lock().unwrap();
+        (
+            module_seen_created(&store, machine),
+            never_set_up(&store, state_dir, machine, cfg),
+        )
+    };
+    if never_set_up {
+        tracing::info!(
+            machine,
+            "this Safe was never set up; there is no module to read"
+        );
+        return;
+    }
     if !seen
         && crate::onboard::quick_setup::module_pending_in_owner_batch(
             provider, state_dir, &cfg.chain, cfg.safe, cfg.module, None,
@@ -1043,6 +1108,45 @@ mod reconcile_cadence_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An approval made on the owner page while the start-up checks still read the network keeps its
+    /// review; only one claimed before this start goes back to waiting.
+    #[test]
+    fn the_start_up_sweep_leaves_a_review_claimed_since_the_start() {
+        let d = tempfile::tempdir().unwrap();
+        let store = IndexerStore::open(&d.path().join("index.sqlite3")).unwrap();
+        for id in ["before", "since"] {
+            store
+                .insert_pending(&crate::indexer::store::PendingConfirmation {
+                    id: id.into(),
+                    machine: "m1".into(),
+                    call_spec_json: "{}".into(),
+                    summary_json: "{}".into(),
+                    sim_json: "{}".into(),
+                    reason: "above threshold".into(),
+                    initiator: "agent".into(),
+                    created_unix: 100,
+                    expires_unix: 100_000,
+                    status: "pending".into(),
+                    result_json: None,
+                    mode: "explicit_approval".into(),
+                    resolve_after: None,
+                    target: "dev".into(),
+                })
+                .unwrap();
+        }
+        assert!(store.claim_pending("before", 999).unwrap());
+        assert!(store.claim_pending("since", 1_000).unwrap());
+        let back = sweep_stranded_at_start(&store, 1_000, 1_020).unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].id, "before");
+        assert!(!store.object_pending("since", None).unwrap(), "being sent");
+        // The start is noted before anything waits.
+        let src = include_str!("poller.rs");
+        let body = &src[src.find("\npub fn spawn(").unwrap()..];
+        assert!(body.find("let started_unix").unwrap() < body.find("tokio::spawn(").unwrap());
+        assert!(body.find("let started_unix").unwrap() < body.find(".await").unwrap());
+    }
 
     #[cfg(feature = "write")]
     #[test]

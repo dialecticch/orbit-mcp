@@ -79,6 +79,9 @@ describe('Home: protection that needs attention (#203)',()=>{
  it('names gas and a stopped check in plain words, and nothing when it is fine or unknown',()=>{
   expect(protectionNeeds([scope],[st('needs_funding')])[0].title).toBe('Protection on Base needs network fees');
   expect(protectionNeeds([scope],[st('needs_watchdog')])[0].title).toBe('Protection isn’t running on Base');
+  const with_=(o:object)=>{const s=st('needs_watchdog') as unknown as {protection:object};return {...s,protection:{...s.protection,...o}} as never;};
+  expect(protectionNeeds([scope],[with_({status:'watchdog_stuck',state:'needs_restart',reason:'Why.'})])[0]).toMatchObject({title:'Protection on Base isn’t checking your wallet',detail:'Why.',action:{label:'Open protection'}});
+  expect(protectionNeeds([scope],[with_({turned_off:true,reason:'Turned off since.'})])[0]).toMatchObject({title:'Protection is turned off on Base',detail:'Turned off since.'});
   expect(protectionNeeds([scope],[st('watchdog_unverified')])).toEqual([]);
   for(const s of [st('healthy',true),st('unknown'),st('unsupported_host')])expect(protectionNeeds([scope],[s])).toEqual([]);
   expect(protectionNeeds([scope],[null])).toEqual([]);
