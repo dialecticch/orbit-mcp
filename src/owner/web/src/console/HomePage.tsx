@@ -28,7 +28,7 @@ import {Do,FullAddress,Icon,Row} from './ui';
 import {reviewable,safeLabel,why,type SafeNames} from './ActivityParts';
 import {clock,dayLabel,transactionLink} from './timelineModel';
 import {useValueHistory,type ValuePoint} from './valueHistory';
-import {atText,protectionLine,readAt,staleWallets} from './readState';
+import {atText,protectionLine,readAt,staleWallets,type ProtectionLine} from './readState';
 import './ui/pages-overview.css';
 import './ui/overview.css';
 
@@ -261,6 +261,13 @@ export function overviewPageNeeds(scopes:SafeScope[],statuses:(OnboardingStatus|
  return {items,setupScope,setupChain,rows};
 }
 
+/** Protection for the wallets in view, in one word: Overview's line and the header's badge both say this one. `rows`: each
+ *  one's setup status. */
+export function pageProtection(s:HomeSummary|null|undefined,statuses:{value:unknown;failed:boolean},rows:(OnboardingStatus|null)[],scope?:SafeScope):ProtectionLine {
+ const fallback=statuses.failed&&!statuses.value?'unread':statuses.value?(rows.some(r=>r?.protection?.status==='unknown')?'unread':protectionWord(rows)):null;
+ return protectionLine(s?.protection?.networks?.filter(n=>!scope||n.safe===scope.safe)??null,fallback,rows.length);
+}
+
 const docOk=(d:unknown):d is GlobalPortfolioSnapshot=>!!d&&Array.isArray((d as GlobalPortfolioSnapshot).safes)&&!!(d as GlobalPortfolioSnapshot).global;
 /** Hyperliquid money is in the total: wallet-by-wallet history leaves it out, so it can't draw the line. */
 export const countsHyperliquid=(doc:GlobalPortfolioSnapshot)=>globalPortfolioModel(doc).coreAccounts.some(a=>a.counted!==0n||a.partial);
@@ -303,9 +310,7 @@ export function HomePage({scopes,scope,onNeed,onOpen,noSafes,onboardingChain=nul
  const at=(sc:SafeScope)=>rows[scopes.findIndex(x=>x.safe===sc.safe)]??null;
  const covered=scope?[scope]:scopes;
  const offAt=covered.find(sc=>{const p=at(sc)?.protection;return !!p&&p.ready!==true;});
- const fallback=statuses.failed&&!statuses.value?'unread':statuses.value?(covered.some(sc=>at(sc)?.protection?.status==='unknown')?'unread':protectionWord(covered.map(at))):null;
- const nets=s?.protection?.networks?.filter(n=>!scope||n.safe===scope.safe)??null;
- const line=protectionLine(nets,fallback,covered.length);
+ const line=pageProtection(s,statuses,covered.map(at),scope);
  // Every network, whatever Safe is chosen: the lift covers every paused network.
  const onchain=useOnchainPause(agent.state,summary.retry);
  const network=useNetworkCheck(agent.state,summary.retry);

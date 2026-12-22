@@ -11,7 +11,7 @@ import {completedSetupFor} from './setupDone';
 import {scopeForSafe} from './ownerShellModel';
 import {initialOwnerSection,defaultSettingsItem,type SettingsGroup,type SettingsItem} from './ownerNavigation';
 import {OwnerShell,shellSafes} from './OwnerShell';
-import {HomePage,bellNote,overviewPageNeeds,useOverviewReads} from './HomePage';
+import {HomePage,bellNote,overviewPageNeeds,pageProtection,useOverviewReads} from './HomePage';
 import {bellNeeds} from './NeedsYouCard';
 import {RulesPage,agentProposal} from './RulesPage';
 import {SettingsPage} from './SettingsPage';
@@ -22,7 +22,7 @@ import {wiredRenewal} from './RenewalStep';
 import {PackagesPage} from './PackagesPage';
 import {ActivityPage} from './ActivityPage';
 import {planScope,usePlanStatus,useRereadOnReturn} from './homeReads';
-import {planDueNeeds,planLine,protectionWord,wholeList} from './homeModel';
+import {planDueNeeds,planLine,wholeList} from './homeModel';
 import {startPlanApproval} from './planApproval';
 import {AREA_LABELS,AREA_LEDES,areaDefaultItem,areaOfRoute,groupsForArea,networksHavePerps,sidebarRoute,type SidebarItem} from './sidebarModel';
 import type {NeedsYouAction} from './homeModel';
@@ -251,7 +251,7 @@ function ControlledConsole({route,navigate,safes,scopes,safesError=null,onboardi
  const pageState=overviewPageNeeds(scopes,overview.statuses.value,noSafes,onboardingChain);
  const settingUp=!!pageState.setupChain;
  // Same reading as Overview's protection line, for the wallet in view (or all of them).
- const protectionOff=!noSafes&&!!overview.statuses.value&&protectionWord((scope?[scope]:scopes).map(sc=>pageState.rows[scopes.findIndex(x=>x.safe===sc.safe)]??null))==='off';
+ const protectionOff=!noSafes&&pageProtection(overview.summary.value,overview.statuses,(scope?[scope]:scopes).map(sc=>pageState.rows[scopes.findIndex(x=>x.safe===sc.safe)]??null),scope)?.state==='off';
  const listed=wholeList(serverNeeds,!!overview.summary.value?.overview,[...planNeeds,...shellNeeds.items],scopes);
  const bell=listed.server?bellNeeds(listed.server,listed.page,onNeed,()=>navigate({page:'home',...(scope?{scope}:{})})):undefined;
  const scopeLabel=scope?shellSafes(safes,scopes).find(x=>x.scope.safe===scope.safe)?.label:undefined;
