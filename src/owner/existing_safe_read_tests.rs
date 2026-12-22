@@ -118,7 +118,11 @@ async fn a_connected_safe_without_receipts_loads_on_the_page_with_and_without_a_
         // is confirmed: a Safe connected without that has none, before this change and after
         // (this change touches only the owner page's setup reads). Whatever is there never
         // carries the receipt refusal.
-        let (protection, readiness) = super::portal_routes::wallet_reads(&svc).await;
+        let super::overview::WalletReads {
+            protection,
+            readiness,
+            ..
+        } = super::portal_routes::wallet_reads(&svc).await;
         let ready = readiness.iter().find(|e| e["safe"] == "demo").cloned();
         let entry = protection.iter().find(|e| e["safe"] == "demo").cloned();
         eprintln!("module {module}: readiness {ready:?} protection {entry:?}");
