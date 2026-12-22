@@ -6,6 +6,7 @@ import { setupDoneByOrbit } from '../src/onboard.js';
 import type { RpcCall } from '../src/faults.js';
 import type { Owner } from '../src/owner.js';
 import { Finish, nothingSentTwice } from '../src/finish.js';
+import { Protect } from '../src/protect.js';
 
 test.use({ chains: ['base'] });
 
@@ -106,13 +107,15 @@ async function approveThroughFaults(owner: Owner, page: Page) {
 const RETRY = /^(Check again|Check now|Try again|Retry)$/;
 
 /** Wait for Orbit's own word, pressing the page's offered retry as a person would while they wait. */
-async function waitPressingRetries<T>(page: Page, what: string, f: () => T | null | Promise<T | null>, timeoutMs: number): Promise<T> {
+async function waitPressingRetries<T>(page: Page, what: string, f: () => T | null | Promise<T | null>, timeoutMs: number,
+  asking: () => Promise<boolean> = async () => false): Promise<T> {
   const retry = page.getByRole('button', { name: RETRY });
   let last = 0;
   return eventually(what, async () => {
     const v = await f();
     if (v !== null && v !== undefined) return v;
-    if (Date.now() - last > 5_000 && await retry.first().isVisible().catch(() => false)) {
+    // While the page asks the owner to approve something, a person answers that and doesn't press a retry beside it.
+    if (Date.now() - last > 5_000 && !await asking() && await retry.first().isVisible().catch(() => false)) {
       last = Date.now();
       await retry.first().click({ timeout: 5_000 }).catch(() => {});
     }
@@ -148,7 +151,8 @@ async function upToLimits(owner: Owner, world: World) {
  * nobody presses Prepare or the preparation's Try again).
  *
  * The page's own finish after the setup went through is refused once too: “Finish” is on screen, a person presses it, and
- * setup then ends with protection on and nothing sent twice.
+ * setup then ends with protection on and nothing sent twice. When the faults stop Orbit from turning protection on by
+ * itself, the page asks once more, and a person approves it there.
  */
 test('first setup completes through a rate-limited, flaky connection', async ({ owner, world, page }) => {
   test.setTimeout(45 * 60_000 + 2 * PATIENCE);
@@ -163,7 +167,10 @@ test('first setup completes through a rate-limited, flaky connection', async ({ 
   // Try again is counted: preparation must get past its connection fault by itself.
   const retry = page.getByRole('button', { name: RETRY });
   let preparationPresses = 0;
+  const protect = new Protect(page, world, 'base');
   await page.addLocatorHandler(retry, async () => {
+    // The owner is asked to approve protection: that is pressed (or about to be), not “Check again” beside it.
+    if (await protect.shown()) return;
     if (await page.getByText(NETWORK_WORDS).isVisible().catch(() => false)) preparationPresses++;
     await retry.first().click().catch(() => {});
   }, { noWaitAfter: true, times: 200 });
@@ -191,14 +198,21 @@ test('first setup completes through a rate-limited, flaky connection', async ({ 
 
   await approveThroughFaults(owner, page);
   expect(limitSignatures(owner), 'the limits were never asked again').toBe(1);
+  protect.watch();
   await waitPressingRetries(page, 'Orbit to finish setup with protection on', async () => {
+    protect.fail();
     await finish.pressIfShown();
     return (await setupDoneByOrbit(world, 'base').catch(() => false)) || null;
-  }, PATIENCE || 900_000).finally(() => { if (!finish.worked) note('finish', `pressed: ${finish.presses.join(' | ') || 'never'}`); });
+  }, PATIENCE || 900_000, () => protect.shown()).finally(() => {
+    if (!finish.worked) note('finish', `pressed: ${finish.presses.join(' | ') || 'never'}`);
+    if (protect.presses.length) note('protection', `pressed: ${protect.presses.join(' | ')}`);
+  });
+  await protect.stop();
   finish.check();
   note('finish', `${new Date().toISOString().slice(11, 19)} setup done with protection on`);
   expect(await moduleEnabled(world, 'base', safe)).toBe(true);
   await nothingSentTwice(world, 'base', start);
+  await protect.check(start);
 
   note('faults', `${relay.injected.length} of ${relay.methods.length} requests refused or dropped`);
   expect(relay.injected.length, 'the relay did inject faults').toBeGreaterThan(0);
