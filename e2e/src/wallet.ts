@@ -16,6 +16,17 @@ export interface TestWallet {
   chainId(): number;
 }
 
+/** What the wallet is asked to sign or send, by kind only: the log never carries the content. */
+export function askedToSign(method: string, params: unknown[]): string | null {
+  switch (method) {
+    case 'personal_sign': return /^0x[0-9a-fA-F]{64}$/.test(String(params[0])) ? 'signature of a 32-byte code' : 'signature of a readable text';
+    case 'eth_sign': return 'signature of raw data';
+    case 'eth_signTypedData_v4': return 'signature of typed data';
+    case 'eth_sendTransaction': return 'transaction';
+    default: return null;
+  }
+}
+
 /**
  * An EIP-1193 wallet announced over EIP-6963 (the way installed wallets are
  * found), backed by Anvil's dev account #0. Each request crosses into Node
@@ -40,6 +51,8 @@ export async function installWallet(context: BrowserContext, world: World, start
 
   await context.exposeBinding('__orbitTestWallet', async (_src, method: string, params: unknown[]) => {
     calls.push({ method, params });
+    const kind = askedToSign(method, params);
+    if (kind) console.log(`wallet ${new Date().toISOString()} on ${CHAIN_OF_ID[chainId] ?? chainId}: ${kind}`);
     if (rejects.has(method)) { rejects.delete(method); return { error: { code: 4001, message: 'User rejected the request.' } }; }
     try {
       switch (method) {
