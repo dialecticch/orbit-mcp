@@ -46,6 +46,21 @@ fn bad(reason: &str) -> Error {
     Error::InvalidParams(format!("Core margin observation unavailable: {reason}"))
 }
 
+/// Two answers to one account summary as the limits must count it: the lower account value, the
+/// higher margin in use and the higher position total, so neither connection can loosen a limit.
+/// `rawUsd` reaches no limit and stays the configured connection's (`ours`). `None` when either
+/// answer is unreadable.
+pub(crate) fn stricter(ours: &[u8], theirs: &[u8]) -> Option<Bytes> {
+    let (a, b) = (decode(ours).ok()?, decode(theirs).ok()?);
+    let wire = AccountMarginSummary {
+        accountValue: a.account_value.min(b.account_value),
+        marginUsed: a.margin_used.max(b.margin_used),
+        ntlPos: a.gross_position_notional.max(b.gross_position_notional),
+        rawUsd: a.raw_usd,
+    };
+    Some(Bytes::from(wire.abi_encode()))
+}
+
 pub(crate) fn decode(bytes: &[u8]) -> Result<MarginAmounts> {
     let wire = AccountMarginSummary::abi_decode(bytes).map_err(|_| bad("invalid ABI"))?;
     if wire.abi_encode() != bytes {

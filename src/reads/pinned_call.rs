@@ -11,6 +11,7 @@
 //! bound. A failure that survives it is marked [`PinnedReadError::node_side`] so the caller can
 //! refuse it as "try again".
 use crate::chain::RootProvider;
+use crate::reads::hypercore_margin::MARGIN_SUMMARY;
 use alloy::{
     primitives::{Address, Bytes},
     providers::Provider,
@@ -281,12 +282,17 @@ pub const SPOT_PRICE: Address =
 /// differ on them, so a difference is never a contradiction: the order is judged by the stricter
 /// answer instead. Every read not named here is compared exactly.
 pub fn follows_the_market(to: Address) -> bool {
-    [MARK_PRICE, ORACLE_PRICE, SPOT_PRICE].contains(&to)
+    [MARK_PRICE, ORACLE_PRICE, SPOT_PRICE, MARGIN_SUMMARY].contains(&to)
 }
 
-/// A usable answer to one of the [`follows_the_market`] reads: a price above zero.
+/// A usable answer to one of the [`follows_the_market`] reads: a price above zero, or a whole
+/// account summary.
 pub fn market_answer_is_valid(to: Address, bytes: &[u8]) -> bool {
-    follows_the_market(to) && price_in(bytes).is_some()
+    if to == MARGIN_SUMMARY {
+        crate::reads::hypercore_margin::decode(bytes).is_ok()
+    } else {
+        follows_the_market(to) && price_in(bytes).is_some()
+    }
 }
 
 fn price_in(bytes: &[u8]) -> Option<u64> {
@@ -516,15 +522,21 @@ async fn pinned_call_timed(
     block: u64,
     second_pass: Option<SecondPass>,
 ) -> Result<Bytes, PinnedReadError> {
+    let refuse = |why: &str| PinnedReadError {
+        to,
+        block,
+        attempts: vec![why.into()],
+        node_side: false,
+    };
     match pinned_pair_timed(ep, to, input, block, second_pass).await? {
         (ours, None) => Ok(ours),
+        // Every account summary read goes through here, so each one gets the stricter figures.
+        (ours, Some(theirs)) if to == MARGIN_SUMMARY => {
+            crate::reads::hypercore_margin::stricter(&ours, &theirs)
+                .ok_or_else(|| refuse("the account summary is unreadable"))
+        }
         // A price is read with [`pinned_price`], which hands both answers on.
-        (_, Some(_)) => Err(PinnedReadError {
-            to,
-            block,
-            attempts: vec!["the market moved between two reads".into()],
-            node_side: false,
-        }),
+        (_, Some(_)) => Err(refuse("the market moved between two reads")),
     }
 }
 

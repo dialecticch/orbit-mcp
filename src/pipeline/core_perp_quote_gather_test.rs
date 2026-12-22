@@ -24,6 +24,8 @@ struct Chain {
     mark: Option<u64>,
     /// The position read: (szi, isolatedRawUsd, isIsolated); a cross long of 100 when unset.
     core_position: Option<(i64, i64, bool)>,
+    /// The account summary (accountValue, marginUsed, ntlPos, rawUsd).
+    margin: Option<(i64, u64, u64, i64)>,
     /// Addresses with no contract code at the pinned block.
     no_code: Vec<Address>,
     /// The account's resting orders; `[]` when unset.
@@ -198,7 +200,9 @@ async fn harness() -> Harness {
                             }
                             .abi_encode()
                         } else if hex.ends_with("080f") {
-                            (1_000_000_000i64, 20_000_000u64, 100_000_000u64, 0i64).abi_encode()
+                            c.margin
+                                .unwrap_or((1_000_000_000, 20_000_000, 100_000_000, 0))
+                                .abi_encode()
                         } else if to == MODULE {
                             let selector: [u8; 4] = data[..4].try_into().unwrap();
                             if selector == IOracleRegistry::getReferencePriceCall::SELECTOR {
@@ -1142,6 +1146,47 @@ async fn a_moved_mark_price_pauses_nothing_and_counts_at_the_higher_answer() {
     let (risk, contradiction, _) = live_noted(&h, &reference, "place_limit_order", false).await;
     assert!(risk.is_err());
     assert_eq!(contradiction, None);
+}
+
+/// With an open position the account summary moves with the price. Two answers record nothing, and
+/// each limit counts the stricter figure, whichever connection gave it.
+#[tokio::test]
+async fn a_moved_account_summary_pauses_nothing_and_counts_the_stricter_figures() {
+    let (h, reference) = (harness().await, harness().await);
+    let set = |ours, theirs| {
+        h.chain.lock().unwrap().margin = Some(ours);
+        reference.chain.lock().unwrap().margin = Some(theirs);
+    };
+    let one = (1_000_000_000, 20_000_000, 100_000_000, 7);
+    let other = (990_000_000, 21_000_000, 105_000_000, 9);
+    let strict = (990_000_000, 21_000_000, 105_000_000, 7);
+    let mut seen = Vec::new();
+    for (ours, theirs) in [(strict, strict), (one, other), (other, one)] {
+        set(ours, theirs);
+        let (risk, contradiction, _) = live_noted(&h, &reference, "place_limit_order", false).await;
+        assert_eq!(contradiction, None);
+        let risk = risk.unwrap().unwrap();
+        let e = risk.exposure.unwrap().unwrap();
+        let l = risk.leverage.unwrap().unwrap();
+        seen.push((
+            e.account_value,
+            e.position_margin_after,
+            e.account_margin_after,
+            l.gross_after,
+            l.equity,
+        ));
+    }
+    assert_eq!(seen[1], seen[0]);
+    assert_eq!(seen[2], seen[0]);
+    // An account below zero on either side is never counted as an account.
+    let below = (-1, 20_000_000, 100_000_000, 0);
+    for (ours, theirs) in [(one, below), (below, one)] {
+        set(ours, theirs);
+        let (risk, contradiction, _) = live_noted(&h, &reference, "place_limit_order", false).await;
+        assert_eq!(contradiction, None);
+        let gap = risk.unwrap().unwrap().exposure.unwrap().unwrap_err();
+        assert_eq!(gap.gap, Gap::NegativeValue);
+    }
 }
 
 /// A position that differs is still a difference: refused, and recorded.
