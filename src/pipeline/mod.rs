@@ -14888,19 +14888,22 @@ mod protection_review_tests {
     async fn an_unreadable_ledger_keeps_the_review_claimed() {
         for (table, damage) in [
             ("executions", "UPDATE executions SET sim_receipt_id = x'00'"),
-            ("operations", "DROP TABLE operations"),
+            ("operations", "UPDATE operations SET reason = x'00'"),
         ] {
             let (_dir, ctx, _built, _review) = fixture().await;
             let id = "pc_unreadable";
             live_review(&ctx, id);
-            if table == "executions" {
-                ctx.indexer
-                    .lock()
-                    .unwrap()
-                    .insert_execution(&sent_exec(id, "success"))
-                    .unwrap();
+            {
+                let store = ctx.indexer.lock().unwrap();
+                if table == "executions" {
+                    store.insert_execution(&sent_exec(id, "success")).unwrap();
+                } else {
+                    store
+                        .record_operation(&sent_op(id, "pending", Some("0xcd")))
+                        .unwrap();
+                }
+                store.run_sql_for_tests(damage);
             }
-            ctx.indexer.lock().unwrap().run_sql_for_tests(damage);
             let e = run_confirmed(&ctx, id, &ReviewResolution::owner_page("approved"))
                 .await
                 .unwrap_err();
