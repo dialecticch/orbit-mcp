@@ -2,8 +2,8 @@
 //! correct for that route? This counts actions, not words: a route offering zero correct actions
 //! is invisible to wording assertions.
 //!
-//! * HaveSafe (a Safe, no module): `orbit-mcp quick-setup` deploys a new Safe and does not count;
-//!   `discover-module` must be offered.
+//! * HaveSafe (a Safe, no module): it can't be set up, so the screen must say that setup creates a
+//!   new Safe and offer `orbit-mcp quick-setup`.
 //! * AddChain (base done, mainnet being added): the chain being added must appear as an action.
 //!
 //! Stated as the property so any further route that loses its action fails here too.
@@ -71,8 +71,7 @@ fn config(entries: &[(&str, &str, &str)]) -> String {
 }
 
 /// A route is served when the screen offers a command that can actually move it
-/// forward. `quick-setup` does not count for a route that already has a Safe:
-/// it deploys a NEW one, and its own point-of-action line says so.
+/// forward.
 fn assert_offers_one_of(route: &str, text: &str, acceptable: &[&str]) {
     let offered = commands_offered(text);
     assert!(
@@ -86,8 +85,10 @@ fn assert_offers_one_of(route: &str, text: &str, acceptable: &[&str]) {
     );
 }
 
+/// The user has a Safe that was never set up here. Setup makes a new one, so `quick-setup` is the way
+/// forward, and the screen says why it isn't the Safe they have. It names no other way.
 #[test]
-fn have_safe_is_offered_a_way_to_get_a_module() {
+fn have_safe_is_told_that_setup_creates_a_new_one() {
     for chain in ["base", "mainnet"] {
         let home = tempfile::tempdir().unwrap();
         let out = run_onboard(&config(&[("existing-safe", chain, ZERO)]), home.path());
@@ -96,14 +97,13 @@ fn have_safe_is_offered_a_way_to_get_a_module() {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        // `discover-module` finds and verifies an existing module; `configure_safe`
-        // adopts one by address. Either moves this user forward. `quick-setup` does
-        // not: they already have the Safe.
-        assert_offers_one_of(
-            "have_safe",
-            &text,
-            &["discover-module", "configure_safe", "call"],
-        );
+        assert_offers_one_of("have_safe", &text, &["quick-setup"]);
+        let said = "Setup creates a new Safe. Using a Safe you already have isn't possible yet; \
+                    the new one can have the same approval keys.";
+        assert_eq!(text.matches(said).count(), 1, "{chain}:\n{text}");
+        for other in ["discover-module", "configure_safe"] {
+            assert!(!text.contains(other), "{chain}: {other}:\n{text}");
+        }
     }
 }
 
@@ -149,6 +149,7 @@ fn a_blank_slate_is_still_offered_quick_setup() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_offers_one_of("blank_slate", &text, &["quick-setup", "init"]);
+    assert!(!text.contains("a Safe you already have"), "{text}");
 }
 
 /// The rail promises one next action: a screen with two "DO THIS NEXT" markers must fail.

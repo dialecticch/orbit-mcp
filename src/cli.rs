@@ -521,6 +521,10 @@ pub(crate) async fn onboard_access_code_step(
     Err(3)
 }
 
+/// Said beside a connected Safe that was never set up, while the next step is a new setup.
+const SETUP_CREATES_A_NEW_SAFE: &str = "Setup creates a new Safe. Using a Safe you already have \
+     isn't possible yet; the new one can have the same approval keys.";
+
 /// `orbit-mcp onboard [--safe NAME]`. Onboarding state is never persisted: every
 /// stage is re-derived from config, disk and chain on each call, so the command
 /// is idempotent and a stage can go backwards.
@@ -641,6 +645,10 @@ pub async fn run_onboard(argv: &[String]) -> i32 {
     print_targets(&status);
     print_quick_setup(&status);
     print_stages(&status);
+    // A connected Safe that was never set up doesn't hold back a new setup, and can't be set up itself.
+    if status["initial_setup"] == true {
+        println!("{SETUP_CREATES_A_NEW_SAFE}");
+    }
     if status["ready"].as_bool() == Some(true) {
         0
     } else {
