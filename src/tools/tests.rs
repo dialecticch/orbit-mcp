@@ -1244,6 +1244,45 @@ async fn verify_setup_does_not_prescribe_a_mandate_for_corridor_ops() {
     );
 }
 
+/// With this Safe's first setup approval prepared, `verify_setup` points to it instead of asking for
+/// a second one. An approval for another module does not count.
+#[cfg(feature = "write")]
+#[tokio::test]
+async fn verify_setup_points_to_a_first_setup_already_prepared() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = offline_service_with(dir.path(), |s| {
+        s.machines.get_mut("demo").unwrap().rootfile = None;
+    })
+    .await;
+    let cfg = svc.settings().machines["demo"].clone();
+    let verify = || async {
+        let res = svc
+            .verify_setup(Parameters(VerifySetupArgs {
+                machine: Some("demo".into()),
+            }))
+            .await
+            .unwrap();
+        serde_json::from_str::<serde_json::Value>(&tool_text(&res)).unwrap()
+    };
+    let prepared = crate::setup::SETUP_APPROVAL_PREPARED;
+
+    let v = verify().await;
+    assert!(v["unrooted"].is_object(), "{v}");
+    assert_ne!(v["note"], prepared, "nothing is prepared yet: {v}");
+
+    let other = alloy::primitives::Address::repeat_byte(9);
+    crate::tools::finalize_setup::write_test_setup_binding(dir.path(), "demo", &cfg, other);
+    let v = verify().await;
+    assert_ne!(v["note"], prepared, "another module's approval: {v}");
+
+    crate::tools::finalize_setup::write_test_setup_binding(dir.path(), "demo", &cfg, cfg.module);
+    let v = verify().await;
+    assert_eq!(v["ready"], false);
+    assert_eq!(v["note"], prepared, "{v}");
+    assert_eq!(v["instructions"], serde_json::json!([prepared]));
+    assert_eq!(v["unrooted"]["setup_approval_prepared"], true);
+}
+
 #[tokio::test]
 async fn verify_setup_all_machines_when_omitted() {
     let dir = tempfile::tempdir().unwrap();
