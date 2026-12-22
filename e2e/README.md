@@ -18,6 +18,14 @@ What runs in each flow (`src/world.ts`):
   Forks are separate chains, so gas Orbit moves from Base to a new network
   under the "Add <network>" fees never lands; the harness gives the agent's
   wallet that gas on the new network's fork instead.
+- **Around each fork** (`src/upstream.ts`): requests reach it one at a time,
+  so runs are steady and repeatable (they don't show how Orbit does with
+  requests reaching a chain at the same time). It reads its upstream
+  through a proxy that asks each state read once, keeps few requests open and
+  tries refused ones again. The reads that at least two earlier runs needed are
+  loaded before the chain starts, always at the run's own block; which reads
+  those are (never their answers) is kept in `.cache/known-reads`, or in
+  `ORBIT_E2E_KNOWN_READS`. A run's new wallets are read from the upstream.
 - **Fault relay** (`src/faults.ts`): Orbit reaches each fork only through a
   loopback relay that can answer 429 or drop requests at a set, seeded rate,
   for every request, some methods (`only`) or chosen calls (`match`).

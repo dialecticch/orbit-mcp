@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { rpcRelay, upstreamProxy, type RpcRelay, type UpstreamProxy } from './faults.js';
+import { rpcRelay, type RpcRelay } from './faults.js';
+import { oneAtATime, upstreamProxy, type Door, type UpstreamProxy } from './upstream.js';
 import { scrub } from './scrub.js';
 import { Mcp } from './mcp.js';
 import { freePort, start, stop, until, type Proc } from './procs.js';
@@ -52,7 +53,7 @@ export function missing(chains: Chain[]): string | null {
 }
 
 export interface Fork {
-  chain: Chain; url: string; relay: RpcRelay; upstream: UpstreamProxy; proc: Proc; clock: NodeJS.Timeout;
+  chain: Chain; url: string; relay: RpcRelay; door: Door; upstream: UpstreamProxy; proc: Proc; clock: NodeJS.Timeout;
   /** Set once the test chain itself stopped answering (an environment fault, not Orbit's or the page's). */
   fault: string | null;
   /** Called once, with `fault`, when the test chain stops answering. */
@@ -79,6 +80,10 @@ const FORK_SILENT_MS = 90_000;
  */
 const ANVIL_UPSTREAM_TIMEOUT_MS = 30_000;
 const ANVIL_UPSTREAM_RETRIES = 3;
+/** Anvil's worker threads: the same number on every machine (its default is one per processor). */
+const ANVIL_WORKERS = '64';
+/** Which state reads earlier runs needed (no answers, nothing secret): loaded before the chain starts. */
+const knownReads = (chain: Chain) => join(process.env.ORBIT_E2E_KNOWN_READS || join(E2E, '.cache/known-reads'), `${chain}.json`);
 
 export interface World {
   dir: string;
@@ -125,18 +130,22 @@ async function fork(chain: Chain, logDir: string): Promise<Fork> {
   // anvil forks from a loopback proxy: the upstream URL never reaches its argv, log or errors.
   const up = await upstreamProxy(upstream(chain)!);
   // One quick upstream read first: a network that can't reach its upstream is an environment fault, said as one.
+  const pinned = process.env[BLOCK_VAR[chain]];
+  let block: number;
   try {
-    await jsonRpc(up.url, 'eth_blockNumber', [], 20_000);
+    const head = Number(await jsonRpc(up.url, 'eth_blockNumber', [], 60_000));
+    block = pinned ? Number(pinned) : head;
+    await up.preload(block, knownReads(chain));
   } catch (e) {
     await up.close();
     throw new Error(`environment fault: anvil-${chain} can't start, its upstream does not answer (${String((e as Error)?.message ?? e).slice(0, 200)})`);
   }
   const args = ['--fork-url', up.url, '--port', String(port), '--host', '127.0.0.1', '--timeout', String(ANVIL_UPSTREAM_TIMEOUT_MS), '--retries', String(ANVIL_UPSTREAM_RETRIES)];
   if (chain === 'base') args.unshift('--base');
-  const block = process.env[BLOCK_VAR[chain]];
-  if (block) args.push('--fork-block-number', block);
-  const proc = start(`anvil-${chain}`, baseAnvil(), args, { log: join(logDir, `anvil-${chain}.log`), env: { PATH: process.env.PATH ?? '' } });
-  const url = `http://127.0.0.1:${port}`;
+  args.push('--fork-block-number', String(block));
+  const proc = start(`anvil-${chain}`, baseAnvil(), args, { log: join(logDir, `anvil-${chain}.log`), env: { PATH: process.env.PATH ?? '', TOKIO_WORKER_THREADS: ANVIL_WORKERS } });
+  const door = await oneAtATime(`http://127.0.0.1:${port}`);
+  const url = door.url;
   try {
     // Ready, or exited (its upstream failed under it): whichever comes first.
     let exited: () => void = () => {};
@@ -152,6 +161,7 @@ async function fork(chain: Chain, logDir: string): Promise<Fork> {
     }
   } catch (e) {
     await stop(proc);
+    await door.close();
     await up.close();
     // An upstream that failed under anvil is an environment fault naming it, not a timeout.
     throw new Error(startFault(chain, logDir) ?? String((e as Error)?.message ?? e));
@@ -159,12 +169,12 @@ async function fork(chain: Chain, logDir: string): Promise<Fork> {
   const relay = await rpcRelay(url);
   const listeners: ((fault: string) => void)[] = [];
   const f: Fork = {
-    chain, url, relay, upstream: up, proc, clock: undefined as unknown as NodeJS.Timeout, fault: null, stopping: false,
+    chain, url, relay, door, upstream: up, proc, clock: undefined as unknown as NodeJS.Timeout, fault: null, stopping: false,
     onFault(cb) { if (f.fault) cb(f.fault); else listeners.push(cb); },
   };
   const fail = (why: string) => {
     if (f.fault || f.stopping) return;
-    f.fault = `environment fault: anvil-${chain} (the test ${chain} chain) ${why}; see logs/anvil-${chain}.log`;
+    f.fault = `environment fault: anvil-${chain} (the test ${chain} chain) ${why} (${door.report()}; ${up.report()}); see logs/anvil-${chain}.log`;
     for (const cb of listeners.splice(0)) cb(f.fault);
   };
   proc.child.once('exit', (code, signal) => fail(`exited (${signal ?? `code ${code}`})`));
@@ -223,7 +233,11 @@ export async function startWorld(o: WorldOptions): Promise<World> {
     for (const f of Object.values(forks)) { f!.stopping = true; clearInterval(f!.clock); }
     for (const f of Object.values(forks)) await f!.relay.close();
     for (const p of procs.reverse()) await stop(p);
-    for (const f of Object.values(forks)) await f!.upstream.close();
+    for (const f of Object.values(forks)) {
+      await f!.door.close();
+      await f!.upstream.close();
+      try { f!.upstream.remember(knownReads(f!.chain)); } catch { /* the next run asks again */ }
+    }
   };
   try {
     for (const c of o.chains) { const f = await fork(c, logs); forks[c] = f; procs.push(f.proc); }
