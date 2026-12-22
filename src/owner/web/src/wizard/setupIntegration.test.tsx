@@ -57,6 +57,27 @@ describe('observed funding and protection',()=>{
   vi.mocked(consoleCall).mockResolvedValue({...value,balances:[{...value.balances[0],raw:'unknown'}]});await expect(readSafeFunding(scope)).rejects.toThrow('could not be read');
   vi.mocked(consoleCall).mockRejectedValue(new Error('Balance unavailable'));await expect(readSafeFunding(scope)).rejects.toThrow('Balance unavailable');
  });
+ const answer=(over:Record<string,unknown>={},observation:Record<string,unknown>={})=>({scope:{safe:scope.safe,expected_safe:scope.address,expected_chain_id:scope.chainId,module:address('4')},safe:scope.safe,safe_address:scope.address,chain:scope.chain,chain_id:scope.chainId,module:address('4'),block:123,block_hash:hash,observed_at:new Date().toISOString(),data_age_seconds:0,balance_observation:{status:'observed',universe:'known_active_feeds_and_root_tokens',complete_for_requested_tokens:true,missing:[],...observation},balances:[],feeds:[],feed_inventory:{complete:true,note:null},...over});
+ const unread={complete_for_requested_tokens:false,missing:[{address:address('7'),symbol:'WETH',reason:'the network was busy'}]};
+ it('one unread balance is named and does not hold the setup back',async()=>{
+  vi.mocked(consoleCall).mockResolvedValue(answer({},unread));const read=await readSafeFunding(scope);
+  expect(read.available).toBe(false);expect(read.missing).toEqual([{address:address('7'),symbol:'WETH'}]);
+  expect(setupReady(scope,status(),identity,review(),read,protection())).toBe(true);
+  // Everything else still decides: another wallet, protection, and a setup that isn't this wallet's own executed one.
+  expect(setupReady({...scope,address:address('9')},status(),identity,review(),read,protection())).toBe(false);
+  expect(setupReady(scope,status(),identity,review(),read,null)).toBe(false);
+  expect(setupReady(scope,status(),identity,null,read,protection())).toBe(false);
+ });
+ it('an answer that fails, or is incomplete without saying what is missing, finishes nothing',async()=>{
+  for(const missing of [[],undefined]){vi.mocked(consoleCall).mockResolvedValue(answer({},{...unread,missing}));expect(setupReady(scope,status(),identity,review(),await readSafeFunding(scope),protection())).toBe(false);}
+  vi.mocked(consoleCall).mockResolvedValue(answer({},{...unread,status:'failed'}));expect(setupReady(scope,status(),identity,review(),await readSafeFunding(scope),protection())).toBe(false);
+  vi.mocked(consoleCall).mockRejectedValue(new Error('Balance unavailable'));await expect(readSafeFunding(scope)).rejects.toThrow('Balance unavailable');
+  expect(setupReady(scope,status(),identity,review(),null,protection())).toBe(false);
+ });
+ it('takes balances up to 90 seconds old and none older',async()=>{
+  for(const age of [0,1,90]){vi.mocked(consoleCall).mockResolvedValue(answer({data_age_seconds:age}));expect((await readSafeFunding(scope)).available).toBe(true);}
+  for(const age of [91,-1,undefined,null,'5x']){vi.mocked(consoleCall).mockResolvedValue(answer({data_age_seconds:age}));await expect(readSafeFunding(scope)).rejects.toThrow('could not be read');}
+ });
  it('permits known zero assets but never unknown funding, missing backup or partial protection',()=>{expect(setupReady(scope,status(),identity,review(),funding,protection())).toBe(true);expect(setupReady(scope,status(),identity,review(),{...funding,available:false},protection())).toBe(false);expect(setupReady(scope,status(),identity,review(),null,protection())).toBe(false);expect(setupReady(scope,{...status(),recovery_backup:{required:true,saved_by_user:false}},identity,review(),funding,protection())).toBe(false);expect(setupReady(scope,status(),identity,review(),funding,null)).toBe(false);});
  /**
   * The completion card waits on the outcome, not on the guardian funding operation record (which stays "pending" when nothing

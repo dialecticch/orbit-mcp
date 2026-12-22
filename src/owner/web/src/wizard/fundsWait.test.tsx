@@ -10,7 +10,7 @@ const funds=vi.fn(async()=>({balances:[] as {raw:string}[]}));
 vi.mock('./setupReads',()=>({readSafeFunding:(...a:unknown[])=>funds(...(a as [])),readProtection:async()=>({}),guardianPlanMatches:()=>true,setupReady:()=>true,initialPrompts:[],bridgePrompt:()=>null}));
 vi.mock('./SetupReview',()=>({SetupReview:()=>null}));
 vi.mock('./RecoveryBackup',()=>({RecoveryBackup:()=>null,backupAskedAfterSetup:()=>false,backupHoldsSetup:()=>false}));
-const {SetupFunding,fundsWaitLine}=await import('./SetupFunding');
+const {SetupFunding,fundsWaitLine,unreadBalances}=await import('./SetupFunding');
 let view:ReactTestRenderer|undefined;
 afterEach(async()=>{await act(async()=>view?.unmount());view=undefined;vi.unstubAllGlobals();vi.useRealTimers();});
 const scope={safe:'base-safe',chain:'base',chainId:8453,address:'0x'+'1'.repeat(40)};
@@ -40,6 +40,32 @@ it('says what it waits for, and checks at once when the owner comes back to the 
 it('words the wait plainly, with and without a first check',()=>{
  expect(fundsWaitLine(null)).toBe('Waiting for your money. This page moves on by itself as soon as Orbit sees it.');
  expect(fundsWaitLine('11:24 PM')).toBe('Waiting for your money. This page moves on by itself as soon as Orbit sees it (last check 11:24 PM).');
+});
+
+it('asks nobody for money while a balance is unread, and names it',async()=>{
+ vi.stubGlobal('sessionStorage',{getItem:()=>null,setItem:()=>{},removeItem:()=>{}});
+ vi.stubGlobal('document',{hidden:false,addEventListener:()=>{},removeEventListener:()=>{}});
+ const protection={plan:vi.fn(async()=>({})) as unknown as ()=>Promise<GuardianFundingPlan>,enable:vi.fn()};
+ funds.mockResolvedValue({available:false,missing:[{address:'0x'+'7'.repeat(40),symbol:'USDC'}],balances:[{raw:'0'}]} as never);
+ await act(async()=>{view=create(<SetupFunding context={{chain:'base',chainId:8453,destination:scope}} identity={{safe:scope.safe,expected_safe:scope.address,expected_chain_id:8453,safe_tx_hash:'0x'+'4'.repeat(64)}} live={{recheck:()=>{}} as LiveSetupContext} protection={protection as never} token="" onIdentity={()=>{}} navigate={()=>{}} onAddChain={()=>{}}/>);});
+ await settle();
+ expect(heading()).toBe('Orbit can’t check your balance right now.');
+ let text=JSON.stringify(view!.toJSON());
+ expect(text).toContain('Orbit couldn’t read your balance of USDC just now. That doesn’t mean it’s zero.');
+ for(const no of ['Fund your Orbit wallet','Waiting for your money','Send USDC',scope.address])expect(text).not.toContain(no);
+ // The person can go on; the finished screen still names it.
+ await act(async()=>{view!.root.findAll(n=>n.type==='button'&&n.props.children==='Continue')[0].props.onClick();});await settle();
+ expect(heading()).toBe('Your Orbit is ready.');text=JSON.stringify(view!.toJSON());
+ expect(text).toContain('Orbit couldn’t read your balance of USDC just now.');
+ await act(async()=>view?.unmount());view=undefined;funds.mockReset();funds.mockResolvedValue({balances:[]});
+});
+
+it('names unread balances, a few at most',()=>{
+ const t=(symbol:string|null,n='7')=>({address:'0x'+n.repeat(40),symbol});
+ expect(unreadBalances([])).toBeNull();expect(unreadBalances(undefined)).toBeNull();
+ expect(unreadBalances([t('USDC'),t(null)])).toBe('Orbit couldn’t read your balance of USDC and 1 other token just now. That doesn’t mean it’s zero.');
+ expect(unreadBalances([t(null),t('X'.repeat(40))])).toBe('Orbit couldn’t read your balance of 2 tokens just now. That doesn’t mean it’s zero.');
+ expect(unreadBalances([t('A'),t('B'),t('C'),t('D'),t('E')])).toBe('Orbit couldn’t read your balance of A, B, C and 2 other tokens just now. That doesn’t mean it’s zero.');
 });
 
 it('never says it waits for money when Orbit cannot read the balance (#248)',async()=>{

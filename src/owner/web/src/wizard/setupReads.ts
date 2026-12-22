@@ -4,7 +4,7 @@ import type {SafeScope} from '../console/ownerNavigation';
 import {sameScope} from '../console/ownerNavigation';
 import type {SetupArtifact,SafeFundingRead,GuardianFundingPlan,SetupProtectionTransport} from './setupIntegration';
 import {reviewedMatchesScope,exactExecution,statusMatchesScope} from './setupIntegration';
-export interface BalanceResponse {scope:{safe:string;expected_safe:string;expected_chain_id:number;module:string};safe:string;safe_address:string;chain:string;chain_id:number;module:string;block:number;block_hash:string;observed_at:string;data_age_seconds:number;balance_observation:{status:string;universe:string;complete_for_requested_tokens:boolean};balances:SafeFundingRead['balances'];feeds:SafeFundingRead['feeds'];feed_inventory:{complete:boolean;note:string|null}}
+export interface BalanceResponse {scope:{safe:string;expected_safe:string;expected_chain_id:number;module:string};safe:string;safe_address:string;chain:string;chain_id:number;module:string;block:number;block_hash:string;observed_at:string;data_age_seconds:number;balance_observation:{status:string;universe:string;complete_for_requested_tokens:boolean;/** Tokens this answer could not read; an older Orbit leaves it out. */missing?:{address:string;symbol:string|null}[]};balances:SafeFundingRead['balances'];feeds:SafeFundingRead['feeds'];feed_inventory:{complete:boolean;note:string|null}}
 export function validateSetupArtifact(artifact:SetupArtifact,scope:SafeScope,expected?:ReviewedBatchIdentity):SetupArtifact {
  const rootOk=artifact.body.installs_root===true||(artifact.body.installs_root===false&&artifact.body.nothing_to_root===true);
  if(!reviewedMatchesScope(artifact.identity,scope)||!reviewedMatchesScope(artifact.body.reviewed_batch,scope)||artifact.body.reviewed_batch.safe_tx_hash.toLowerCase()!==artifact.identity.safe_tx_hash.toLowerCase()||!rootOk||!artifact.json.trim())throw new Error('The reviewed setup artifact does not match this wallet, chain and root installation.');
@@ -18,13 +18,18 @@ export async function generateSetupArtifact(scope:SafeScope):Promise<SetupArtifa
  if(!json||!result.body.reviewed_batch)throw new Error('No exact reviewed root batch was returned. Check preparation before continuing.');
  return validateSetupArtifact({identity:result.body.reviewed_batch,json,body:result.body},scope);
 }
+/** Orbit keeps good answers for its next attempt; an answer older than this is refused. */
+const FUNDING_AGE_MAX_S=90;
 export async function readSafeFunding(scope:SafeScope):Promise<SafeFundingRead> {
  const balances=await consoleCall<BalanceResponse>('get_setup_funding_balances',{safe:scope.safe,expected_safe:scope.address,expected_chain_id:scope.chainId});
  const bound=balances.scope;
  if(!bound||bound.safe!==scope.safe||bound.expected_safe.toLowerCase()!==scope.address.toLowerCase()||bound.expected_chain_id!==scope.chainId||balances.safe!==scope.safe||balances.chain!==scope.chain||balances.chain_id!==scope.chainId||balances.safe_address.toLowerCase()!==scope.address.toLowerCase()||bound.module.toLowerCase()!==balances.module.toLowerCase()||!/^0x[0-9a-f]{40}$/i.test(balances.module))throw new Error('Funding data does not match this wallet and chain.');
- if(!Array.isArray(balances.balances)||!Array.isArray(balances.feeds)||!Number.isSafeInteger(balances.block)||!/^0x[0-9a-f]{64}$/i.test(balances.block_hash)||!Number.isFinite(Date.parse(balances.observed_at))||balances.data_age_seconds!==0||balances.balances.some(row=>!/^\d+$/.test(row.raw)))throw new Error('Wallet balances could not be read.');
- const available=balances.balance_observation?.status==='observed'&&balances.balance_observation.complete_for_requested_tokens===true&&balances.balance_observation.universe==='known_active_feeds_and_root_tokens';
- return {scope,block:balances.block,available,reason:available?undefined:'Current wallet balances are unavailable. Refresh to retry.',balances:balances.balances,feeds:balances.feeds,feedInventory:{complete:balances.feed_inventory?.complete===true,note:balances.feed_inventory?.note||'The feed inventory could not be verified as complete.'}};
+ if(!Array.isArray(balances.balances)||!Array.isArray(balances.feeds)||!Number.isSafeInteger(balances.block)||!/^0x[0-9a-f]{64}$/i.test(balances.block_hash)||!Number.isFinite(Date.parse(balances.observed_at))||!(Number.isFinite(balances.data_age_seconds)&&balances.data_age_seconds>=0&&balances.data_age_seconds<=FUNDING_AGE_MAX_S)||balances.balances.some(row=>!/^\d+$/.test(row.raw)))throw new Error('Wallet balances could not be read.');
+ const seen=balances.balance_observation,observed=seen?.status==='observed'&&seen.universe==='known_active_feeds_and_root_tokens';
+ const available=observed&&seen.complete_for_requested_tokens===true;
+ // Named only when Orbit says exactly which ones; an incomplete answer that names none stays "not read" as a whole.
+ const missing=observed&&!available&&Array.isArray(seen.missing)?seen.missing.map(t=>({address:t.address,symbol:t.symbol??null})):[];
+ return {scope,block:balances.block,available,missing,reason:available?undefined:'Current wallet balances are unavailable. Refresh to retry.',balances:balances.balances,feeds:balances.feeds,feedInventory:{complete:balances.feed_inventory?.complete===true,note:balances.feed_inventory?.note||'The feed inventory could not be verified as complete.'}};
 
 }
 export interface ProtectionRead {settings:SafeSettings;watchdog:WatchdogSettings}
@@ -51,11 +56,13 @@ export function protectionReady(scope:SafeScope,status:OnboardingStatus|null,rea
  if(g.sufficient!==true&&(!/^\d+$/.test(g.floor_base_units??'')||!/^\d+$/.test(g.balance_base_units??'')||BigInt(g.floor_base_units!)<=0n||BigInt(g.balance_base_units!)<BigInt(g.floor_base_units!)||BigInt(observed.value!)<BigInt(g.floor_base_units!)))return false;
  return w.identity.safe===scope.safe&&w.identity.expected_chain_id===scope.chainId&&w.identity.expected_safe.toLowerCase()===scope.address.toLowerCase()&&w.scope.chain_id===scope.chainId&&w.scope.safe.toLowerCase()===scope.address.toLowerCase()&&w.scope.guardian.toLowerCase()===g.address.toLowerCase()&&w.scope.module.toLowerCase()===s.module.toLowerCase()&&w.configured&&w.scope_configured&&w.application==='applied'&&w.process==='live'&&w.healthy&&w.cycle?.healthy===true&&w.covered_safes.some(row=>row.name===scope.safe&&row.chain===scope.chain&&row.safe.toLowerCase()===scope.address.toLowerCase()&&row.module.toLowerCase()===s.module.toLowerCase());
 }
+/** Finished is about the setup, not about the money: a balance Orbit couldn't read this time doesn't hold it back, as long as
+ *  Orbit answered for exactly this wallet and says which ones are missing. */
 export function setupReady(scope:SafeScope,status:OnboardingStatus|null,identity:ReviewedBatchIdentity,review:ReviewedBatchStatus|null,funding:SafeFundingRead|null,protection:ProtectionRead|null):boolean {
  const p=status?.batch_prerequisites;
  const configOnlyDone=!!status&&p?.configuration_only===true&&p.execution_confirmed===true&&statusMatchesScope(status,scope);
  const rootedDone=exactExecution(review,identity,scope)&&review?.local_root_active===true&&p?.local_root_active===true;
- return (rootedDone||configOnlyDone)&&!(status?.recovery_backup&&backupHoldsSetup(status.recovery_backup))&&!!funding&&sameScope(funding.scope,scope)&&funding.available&&protectionReady(scope,status,protection);
+ return (rootedDone||configOnlyDone)&&!(status?.recovery_backup&&backupHoldsSetup(status.recovery_backup))&&!!funding&&sameScope(funding.scope,scope)&&(funding.available||!!funding.missing?.length)&&protectionReady(scope,status,protection);
 }
 // First things a new user can ask, in their words, matching the starter packages.
 /** The Ready suggestions fit whatever the user sent (USDC, WETH or another token); none assumes USDC. */

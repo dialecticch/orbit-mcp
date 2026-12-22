@@ -115,7 +115,16 @@ export function fundsWaitLine(lastSeen:string|null,unreadable=false):string{
  if(unreadable)return lastSeen?`Orbit can’t check your balance right now. This page moves on by itself once it can (last try ${lastSeen}).`:'Orbit can’t check your balance right now. This page moves on by itself once it can.';
  return lastSeen?`Waiting for your money. This page moves on by itself as soon as Orbit sees it (last check ${lastSeen}).`:'Waiting for your money. This page moves on by itself as soon as Orbit sees it.';
 }
-export function SetupCompletion({scope,source,prompt,navigate,backupOpen=false,onSaveBackup,backupSaved=false,protectionOn=false}:{scope:SafeScope;source?:SafeScope;prompt:string|null;navigate:Navigate;
+/** Which balances Orbit couldn't read this time, or null when it read them all. Unknown is never called zero. */
+export function unreadBalances(missing:SafeFundingRead['missing']):string|null{
+ if(!missing?.length)return null;
+ // A token without a usable name is counted, not named.
+ const names=missing.map(t=>t.symbol).filter((n):n is string=>!!n&&n.length<=20).slice(0,3),more=missing.length-names.length;
+ const rest=more?`${more} ${names.length?'other ':''}token${more>1?'s':''}`:null,all=rest?[...names,rest]:names;
+ return `Orbit couldn’t read your balance of ${all.length>1?`${all.slice(0,-1).join(', ')} and ${all[all.length-1]}`:all[0]} just now. That doesn’t mean it’s zero.`;
+}
+export function SetupCompletion({scope,source,prompt,navigate,unread=null,backupOpen=false,onSaveBackup,backupSaved=false,protectionOn=false}:{scope:SafeScope;source?:SafeScope;prompt:string|null;navigate:Navigate;
+ /** The balances this setup couldn't read, in words. */ unread?:string|null;
  /** Orbit reports protection healthy for this wallet (its status `healthy`); only then does Ready tick it. */ protectionOn?:boolean;
  /** The backup is saved, so Ready ticks it. */ backupSaved?:boolean;
  /** The backup is still unsaved and Orbit asks for it after setup. */ backupOpen?:boolean;onSaveBackup?:()=>void;onAddChain:(scope:SafeScope,returnTo:'onboarding_completion')=>void}) {
@@ -124,7 +133,7 @@ export function SetupCompletion({scope,source,prompt,navigate,backupOpen=false,o
  // An added chain shows the one bridge prompt when there is one, otherwise the standard prompts for the new chain.
  const quotes=source?(prompt?[prompt]:initialPrompts):initialPrompts;
  // The checks it passed, in plain words; funding has its own screen before this one.
- return <section className="wz-stop" data-stop="complete"><h2 className="wz-h">{source?`${fundingChainName(scope.chain).replace(/ mainnet$/,'')} is added.`:'Your Orbit is ready.'}</h2><ul className="setup-ready-ticks" aria-label="What is ready"><li>Permissions active</li>{protectionOn&&<li>Protection on</li>}{backupSaved&&<li>Backup saved</li>}</ul>{backupOpen&&onSaveBackup&&<section className="setup-allows setup-backup-open" aria-labelledby="setup-backup-title"><h3 id="setup-backup-title" className="setup-allows-title">Save your backup</h3><p className="setup-allows-line">It’s the only way to recover your agent’s wallet and the gas money on it. Keep it somewhere safe, like a password manager.</p><button type="button" className="wz-ghost" onClick={onSaveBackup}>Save backup</button></section>}<h3>{source&&prompt?'Try this with your agent':'Try these with your agent'}</h3><p className="wz-small wz-muted">Click one to copy it, then paste it into your agent.</p><div className="setup-prompts">{quotes.map(text=><CopyPrompt key={text} text={text}/>)}</div><div className="actions"><button className="wz-primary" onClick={()=>navigate({page:'home',scope})}>Open console</button></div></section>;
+ return <section className="wz-stop" data-stop="complete"><h2 className="wz-h">{source?`${fundingChainName(scope.chain).replace(/ mainnet$/,'')} is added.`:'Your Orbit is ready.'}</h2><ul className="setup-ready-ticks" aria-label="What is ready"><li>Permissions active</li>{protectionOn&&<li>Protection on</li>}{backupSaved&&<li>Backup saved</li>}</ul>{unread&&<p className="wz-small" role="status">{unread}</p>}{backupOpen&&onSaveBackup&&<section className="setup-allows setup-backup-open" aria-labelledby="setup-backup-title"><h3 id="setup-backup-title" className="setup-allows-title">Save your backup</h3><p className="setup-allows-line">It’s the only way to recover your agent’s wallet and the gas money on it. Keep it somewhere safe, like a password manager.</p><button type="button" className="wz-ghost" onClick={onSaveBackup}>Save backup</button></section>}<h3>{source&&prompt?'Try this with your agent':'Try these with your agent'}</h3><p className="wz-small wz-muted">Click one to copy it, then paste it into your agent.</p><div className="setup-prompts">{quotes.map(text=><CopyPrompt key={text} text={text}/>)}</div><div className="actions"><button className="wz-primary" onClick={()=>navigate({page:'home',scope})}>Open console</button></div></section>;
 }
 /** A protection request Orbit refused (a typed 4xx answer: refused before anything was sent) in plain words:
  *  Orbit's own owner_words when it gives them, otherwise one plain line. Null for anything that isn't a refusal. */
@@ -519,13 +528,18 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
  // Protection that ran here before and needs a restart is a card of its own, never "Finishing your setup." (N6).
  if(!ready&&protection&&read?.status.protection&&restart.show)return <ProtectionRestartCard scope={scope} status={read.status.protection} onOn={recheck}/>;
  if(!ready&&autoRunning&&pressedLater.current!==key&&!restart.seen&&(activeSeen.current||!read))return <FinishingList activated protection="active"/>;
+ // Some balances weren't read and none that was holds money: whether there is money isn't known, so nobody is asked to send any.
+ const unread=unreadBalances(funding?.missing);
+ if(ready&&!walletFunded&&!fundLater&&unread)return <section className="wz-stop" data-stop="funds-unread"><h2 className="wz-h">Orbit can’t check your balance right now.</h2>
+  <p className="wz-lede" role="status">{unread} This page moves on by itself once Orbit can read it. <button type="button" className="wz-text-link" onClick={()=>setFundsCheck(n=>n+1)}>Check now</button></p>
+  <button type="button" className="wz-primary" onClick={()=>{setFundLater(true);try{sessionStorage.setItem(fundLaterKey,'yes');}catch{/* this visit only */}}}>Continue</button></section>;
  // Adding a network funds the new wallet the same way as first setup, before its done screen.
  if(ready&&!walletFunded&&!fundLater)return <FundingDestination title={context.source?`Fund your Orbit wallet on ${fundingChainName(scope.chain).replace(/ mainnet$/,'')}.`:"Fund your Orbit wallet."} description={fundingWords(scope.chain).description} note={fundingWords(scope.chain).note} address={scope.address} chain={scope.chain} label="Orbit wallet"
   status={<>{fundsWaitLine(fundsSeenAt,fundsReadFailed||funding?.available===false)} <button type="button" className="wz-text-link" onClick={()=>setFundsCheck(n=>n+1)}>Check now</button></>}>
   {safeHomeUrl(scope.chain,scope.address)&&<p className="wz-small"><a className="wz-text-link" href={safeHomeUrl(scope.chain,scope.address)!} target="_blank" rel="noopener noreferrer">Check this address in the Safe app</a></p>}
   <p className="wz-small"><button type="button" className="wz-text-link" onClick={()=>{setFundLater(true);try{sessionStorage.setItem(fundLaterKey,'yes');}catch{/* this visit only */}}}>I’ll add funds later</button></p>
  </FundingDestination>;
- if(ready)return <SetupCompletion scope={scope} source={context.source} prompt={prompt} navigate={navigate} onAddChain={onAddChain} backupOpen={backupAskedAfterSetup(read?.status.recovery_backup)} backupSaved={read?.status.recovery_backup?.saved_by_user===true} protectionOn={read?.status.protection?.status==='healthy'} onSaveBackup={()=>setSavingBackup(true)}/>;
+ if(ready)return <SetupCompletion unread={unread} scope={scope} source={context.source} prompt={prompt} navigate={navigate} onAddChain={onAddChain} backupOpen={backupAskedAfterSetup(read?.status.recovery_backup)} backupSaved={read?.status.recovery_backup?.saved_by_user===true} protectionOn={read?.status.protection?.status==='healthy'} onSaveBackup={()=>setSavingBackup(true)}/>;
  // A failed HTTP response does not prove the backend refused before sending.
  // Only a reconciled typed refusal may offer another funding route.
  const refusedTransfer=!!error&&!pending&&plan?.lastEnable==='refused'&&plan.route==='operator_native';
