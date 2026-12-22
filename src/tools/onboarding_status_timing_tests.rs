@@ -36,6 +36,8 @@ struct Knobs {
     limited: Mutex<Vec<String>>,
     /// Request keys answered with a revert (not a busy network).
     reverted: Mutex<Vec<String>>,
+    /// The module's live root, when it is no longer the one the Safe was finished with.
+    live_root: Mutex<Option<B256>>,
     in_flight: std::sync::atomic::AtomicUsize,
     max_in_flight: std::sync::atomic::AtomicUsize,
 }
@@ -64,6 +66,7 @@ async fn slow_base_rpc(
                 knobs.in_flight.fetch_sub(1, SeqCst);
                 let limited = knobs.limited.lock().unwrap().clone();
                 let reverted = knobs.reverted.lock().unwrap().clone();
+                let root = knobs.live_root.lock().unwrap().unwrap_or(root);
                 let mut slowed = false;
                 let mut revert = false;
                 let mut one = |m: &serde_json::Value| -> serde_json::Value {
@@ -537,4 +540,225 @@ async fn a_rate_limited_protection_read_is_unknown_never_an_action() {
         assert_eq!(p["status"], "unknown", "{limited}: {p}");
         server.abort();
     }
+}
+
+/// Rootfile fixtures: the permissions in force, and the ones an update would bring.
+const IN_FORCE: &str = "base_rootfile.toml";
+const UPDATED: &str = "mainnet_rootfile.toml";
+
+/// Save a fixture rootfile as what Orbit composed for the Safe at `ts`; its root.
+async fn composed(dir: &std::path::Path, ts: i64, fixture: &str) -> B256 {
+    let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    std::fs::create_dir_all(dir.join("calibers")).unwrap();
+    let to = dir.join(format!("calibers/demo-{ts}.rootfile.toml"));
+    std::fs::copy(from.join(fixture), &to).unwrap();
+    let source = makinax::ext::RootfileSource::Local(to);
+    let lib = crate::instructions::library::InstructionLibrary::load(&source).await;
+    lib.unwrap().root()
+}
+
+/// [`finished_base_safe_with`] with its packages installed and its permissions composed by Orbit.
+async fn finished_with_packages(
+    dir: &std::path::Path,
+    knobs: Arc<Knobs>,
+) -> (Service, Counts, tokio::task::JoinHandle<()>, B256) {
+    let (svc, counts, server) = finished_base_safe_with(dir, knobs).await;
+    for id in crate::onboard::setup_plan::required_package_ids(8453) {
+        let mut manifest = crate::packages::test_support::demo_manifest(&id, None);
+        manifest["verification"]["manifest_sig"] = serde_json::json!("");
+        let package = crate::packages::registry::InstalledPackage {
+            package_id: id,
+            version: "test".into(),
+            installed_at_unix: 0,
+            api_key: None,
+            content_hash: None,
+            signed_manifest: None,
+            manifest: serde_json::from_value(manifest).unwrap(),
+        };
+        svc.inner.packages.install("demo", package).unwrap();
+    }
+    let root = composed(dir, 100, IN_FORCE).await;
+    assert_eq!(svc.libraries()["demo"].root(), root);
+    (svc, counts, server, root)
+}
+
+/// A finished Safe with an update prepared; `(service, counts, server, in force, prepared)`.
+async fn with_a_prepared_update(
+    dir: &std::path::Path,
+    knobs: Arc<Knobs>,
+) -> (Service, Counts, tokio::task::JoinHandle<()>, B256, B256) {
+    let (svc, counts, server, root) = finished_with_packages(dir, knobs).await;
+    let next = composed(dir, 200, UPDATED).await;
+    assert_ne!(root, next);
+    crate::tools::finalize_setup::save_update_between(&svc, Some(root), next, 0);
+    (svc, counts, server, root, next)
+}
+
+/// The watchdog's own record of a healthy check of this Safe by a running process.
+fn watchdog_checks(svc: &Service) {
+    let cfg = svc.machine_cfg("demo").unwrap();
+    let scope = crate::watchdog_runtime::Scope {
+        chain_id: 8453,
+        safe: cfg.safe,
+        module: cfg.module,
+        guardian: guardian(),
+    };
+    let state = svc.settings().state_dir();
+    crate::watchdog_runtime::record(&state, "d", vec![scope], None).unwrap();
+}
+
+/// The same record, left by a process that is gone.
+fn watchdog_stops(svc: &Service) {
+    let dir = crate::watchdog_runtime::directory(&svc.settings().state_dir());
+    let mut changed = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        if v["pid"].is_null() {
+            continue;
+        }
+        v["pid"] = 4_000_000.into();
+        v["process_start"] = "not-this-process".into();
+        std::fs::write(&path, v.to_string()).unwrap();
+        changed += 1;
+    }
+    assert!(changed > 0);
+}
+
+/// What the pages list for this status.
+fn listed(svc: &Service, status: &serde_json::Value) -> Vec<String> {
+    use crate::owner::needs_sources::Listed;
+    use crate::owner::overview::{WalletRead, WalletReads, overview};
+    let mut status = status.clone();
+    // The backup has its own item; it is not what these tests are about.
+    status["recovery_backup"] = serde_json::json!({"required": false});
+    let reads = WalletReads {
+        wallets: vec![WalletRead {
+            safe: "demo".into(),
+            address: svc.machine_cfg("demo").unwrap().safe.to_checksum(None),
+            chain: "base".into(),
+            status: Some(status),
+        }],
+        ..Default::default()
+    };
+    let list = Listed {
+        items: vec![],
+        unread: vec![],
+    };
+    let needs = overview(Some(list), &reads, None, 1).needs.unwrap();
+    needs.into_iter().map(|n| n.title).collect()
+}
+
+/// After a withdrawal the Safe is finished with the permissions in force: protection is read and
+/// shown, and the pages ask for nothing. Before it, the waiting update is shown as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withdrawn_update_leaves_a_finished_safe_with_its_protection() {
+    let dir = tempfile::tempdir().unwrap();
+    let (svc, counts, server, root, _) = with_a_prepared_update(dir.path(), Arc::default()).await;
+    watchdog_checks(&svc);
+    let (waiting, _, _) = measure(&svc, &counts).await;
+    let p = &waiting["batch_prerequisites"];
+    assert_eq!(p["root_update"]["state"], "waiting", "{p}");
+    assert_eq!(p["execution_confirmed"], false, "{p}");
+    assert_eq!(svc.root_kept_by_withdrawal("demo", Some(root)), None);
+    assert_eq!(
+        listed(&svc, &waiting),
+        ["Approve a permissions update on Base"]
+    );
+
+    assert!(svc.withdraw_waiting_update("demo").await.unwrap().is_some());
+    let (body, _, _) = measure(&svc, &counts).await;
+    let p = &body["batch_prerequisites"];
+    assert_eq!(p["root_update"]["state"], "withdrawn", "{p}");
+    assert_eq!(p["first_setup_complete"], true, "{p}");
+    assert_eq!(p["execution_confirmed"], true, "{p}");
+    assert_eq!(p["local_root_active"], true, "{p}");
+    assert_eq!(body["next"], p["root_update"]["next"], "{body}");
+    assert_eq!(protection_of(&body)["status"], "healthy", "{body}");
+    assert!(listed(&svc, &body).is_empty(), "{:?}", listed(&svc, &body));
+    server.abort();
+}
+
+/// A watchdog that stopped is listed after a withdrawal like at any other time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_watchdog_is_listed_after_a_withdrawal() {
+    let dir = tempfile::tempdir().unwrap();
+    let (svc, counts, server, _, _) = with_a_prepared_update(dir.path(), Arc::default()).await;
+    watchdog_checks(&svc);
+    watchdog_stops(&svc);
+    assert!(svc.withdraw_waiting_update("demo").await.unwrap().is_some());
+    let (body, _, _) = measure(&svc, &counts).await;
+    assert_eq!(protection_of(&body)["status"], "needs_watchdog", "{body}");
+    assert_eq!(listed(&svc, &body), ["Protection isn’t running on Base"]);
+    server.abort();
+}
+
+/// The owner signs the earlier file after all: the withdrawn update is an executed one that Orbit
+/// finishes, as without the withdrawal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withdrawn_update_that_ran_after_all_is_an_executed_one() {
+    let mut seen = Vec::new();
+    for withdraw in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let knobs = Arc::new(Knobs::default());
+        let (svc, counts, server, _, next) =
+            with_a_prepared_update(dir.path(), knobs.clone()).await;
+        if withdraw {
+            assert!(svc.withdraw_waiting_update("demo").await.unwrap().is_some());
+        }
+        *knobs.live_root.lock().unwrap() = Some(next);
+        assert_eq!(svc.root_kept_by_withdrawal("demo", Some(next)), None);
+        let (body, _, _) = measure(&svc, &counts).await;
+        let p = &body["batch_prerequisites"];
+        assert_eq!(p["root_update"]["state"], "executed", "{p}");
+        assert_eq!(p["execution_confirmed"], true, "{p}");
+        // The new permissions are not loaded yet: Orbit still has to finish.
+        assert_eq!(p["local_root_active"], false, "{p}");
+        seen.push((
+            body["current"].clone(),
+            body["next"].clone(),
+            p["next"].clone(),
+        ));
+        server.abort();
+    }
+    assert_eq!(seen[0], seen[1]);
+}
+
+/// Only a withdrawn update, over the permissions it would have replaced: never a first setup, never
+/// other live permissions, never none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withdrawal_keeps_only_the_permissions_it_would_have_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let (svc, counts, server, root, _) = with_a_prepared_update(dir.path(), Arc::default()).await;
+    assert!(svc.withdraw_waiting_update("demo").await.unwrap().is_some());
+    let kept = |live| svc.root_kept_by_withdrawal("demo", live);
+    assert_eq!(kept(Some(root)), Some(root));
+    for live in [None, Some(B256::ZERO), Some(B256::repeat_byte(9))] {
+        assert_eq!(kept(live), None, "{live:?}");
+    }
+    // A first setup's batch is not an update: even a mark naming it leaves the setup unfinished.
+    let next = composed(dir.path(), 300, UPDATED).await;
+    let digest = crate::tools::finalize_setup::save_update_between(&svc, None, next, 0);
+    let mark = dir
+        .path()
+        .join("withdrawn-permission-updates")
+        .join(format!("{}.json", hex::encode("demo")));
+    std::fs::write(
+        mark,
+        serde_json::json!({"safe_tx_hash": digest}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(kept(Some(root)), None);
+    let (body, _, _) = measure(&svc, &counts).await;
+    let p = &body["batch_prerequisites"];
+    assert_eq!(p["execution_confirmed"], false, "{p}");
+    assert_eq!(p["first_setup_complete"], false, "{p}");
+    assert!(body["protection"].is_null(), "{body}");
+    assert_eq!(listed(&svc, &body), ["Finish setting up Base"]);
+    server.abort();
 }

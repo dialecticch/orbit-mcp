@@ -6,6 +6,8 @@ pub(crate) use batch_nonce::handoff_safe_nonce;
 pub(crate) mod discard;
 mod owner_change;
 mod root_update_handoff;
+#[cfg(test)]
+pub(crate) use root_update_handoff::tests::save_update_between;
 mod settings_adoption;
 mod simulation;
 pub(crate) mod withdraw;

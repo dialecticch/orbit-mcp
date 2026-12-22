@@ -3911,7 +3911,13 @@ impl Service {
                 && selection_error.is_none()
                 && crate::onboard::latest_compose_attempt(&settings.state_dir(), machine)
                     == crate::onboard::ComposeAttempt::Composed;
-            let expected_root = composed_root.map(|(_, root)| root);
+            // After a withdrawal the permissions in force are the ones to compare with, not the
+            // composition the owner withdrew.
+            #[cfg(feature = "write")]
+            let kept_root = self.root_kept_by_withdrawal(machine, live_root);
+            #[cfg(not(feature = "write"))]
+            let kept_root: Option<alloy::primitives::B256> = None;
+            let expected_root = kept_root.or(composed_root.map(|(_, root)| root));
             let configuration_only = crate::chain::chain_id_for(&cfg.chain).is_some_and(|id| {
                 crate::packages::configuration_only(
                     &crate::packages::setup_scoped(
@@ -3936,7 +3942,7 @@ impl Service {
                     } else if let Some(expected) = expected_root {
                         setup_plan.is_some()
                             && missing.is_empty()
-                            && composed
+                            && (composed || kept_root.is_some())
                             && expected != alloy::primitives::B256::ZERO
                             && live_root == Some(expected)
                             && enabled == Some(true)
@@ -4333,7 +4339,8 @@ impl Service {
                 first_setup_done && root_update_applies && self.root_update_pending(machine);
             #[cfg(not(feature = "write"))]
             let update_pending = false;
-            let update = match (update_pending, execution_confirmed) {
+            // A withdrawn update never ran: what is confirmed then is the permissions it left in force.
+            let update = match (update_pending, execution_confirmed && kept_root.is_none()) {
                 (false, _) => crate::onboard::root_update::RootUpdate::None,
                 (true, false) => crate::onboard::root_update::RootUpdate::Waiting,
                 (true, true) => crate::onboard::root_update::RootUpdate::Executed,

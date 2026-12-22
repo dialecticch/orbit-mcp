@@ -8,6 +8,17 @@ fn save_update(svc: &crate::tools::Service, previous: bool) -> B256 {
 
 /// [`save_update`] with the batch's nonce: another nonce is another batch.
 fn save_update_at(svc: &crate::tools::Service, previous: bool, nonce: u64) -> B256 {
+    let previous = previous.then(|| B256::repeat_byte(1));
+    save_update_between(svc, previous, B256::repeat_byte(3), nonce)
+}
+
+/// [`save_update_at`] from the permissions `previous` to `root`; no `previous` is a first setup.
+pub(crate) fn save_update_between(
+    svc: &crate::tools::Service,
+    previous: Option<B256>,
+    root: B256,
+    nonce: u64,
+) -> B256 {
     let cfg = svc.machine_cfg("demo").unwrap();
     let chain_id = crate::chain::chain_id_for(&cfg.chain).unwrap();
     let call = ShownCall {
@@ -23,7 +34,7 @@ fn save_update_at(svc: &crate::tools::Service, previous: bool, nonce: u64) -> B2
         module: cfg.module,
         rootfile: "r".into(),
         file_hash: B256::ZERO,
-        root: B256::repeat_byte(3),
+        root,
         from_block: 0,
         preimage: BatchPreimage {
             safe: cfg.safe,
@@ -32,9 +43,9 @@ fn save_update_at(svc: &crate::tools::Service, previous: bool, nonce: u64) -> B2
             calls: vec![call.clone()],
             value_route: false,
         },
-        previous: previous.then(|| PreviousRoot {
+        previous: previous.map(|root| PreviousRoot {
             source: "s".into(),
-            root: B256::repeat_byte(1),
+            root,
             file_hash: B256::ZERO,
         }),
         finalized: false,

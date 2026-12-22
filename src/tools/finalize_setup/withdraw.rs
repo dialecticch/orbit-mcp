@@ -138,6 +138,23 @@ impl Service {
             .is_ok_and(|w| w.is_some_and(|(_, digest)| is_withdrawn(&state, machine, digest)))
     }
 
+    /// The permissions a withdrawn update left in force: the ones it would have replaced, when they
+    /// are still live on chain. `None` without a withdrawn update, and once its batch ran after all.
+    pub(crate) fn root_kept_by_withdrawal(
+        &self,
+        machine: &str,
+        live_root: Option<B256>,
+    ) -> Option<B256> {
+        let live = live_root.filter(|r| *r != B256::ZERO)?;
+        let state = self.settings().state_dir();
+        let cfg = self.machine_cfg(machine).ok()?;
+        let (binding, digest) = waiting_update(&state, machine, &cfg).ok()??;
+        (is_withdrawn(&state, machine, digest)
+            && binding.root != live
+            && binding.previous?.root == live)
+            .then_some(live)
+    }
+
     /// Read the chain, then withdraw the waiting permission update. `Ok(None)`, with no chain
     /// read, when none waits. Callers hold the setup mutation and send locks.
     pub(crate) async fn withdraw_waiting_update(

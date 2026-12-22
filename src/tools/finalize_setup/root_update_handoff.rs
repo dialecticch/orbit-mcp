@@ -122,4 +122,4 @@ pub(crate) fn card_for(
 
 #[cfg(test)]
 #[path = "root_update_handoff_tests.rs"]
-mod tests;
+pub(super) mod tests;
