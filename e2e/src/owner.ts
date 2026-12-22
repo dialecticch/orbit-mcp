@@ -256,7 +256,8 @@ export class Owner {
       const stay = this.button('Leave');
       if (await stay.isVisible().catch(() => false)) await stay.click();
       await this.nav('Settings');
-      await this.button('Add a network').click();
+      // The row's name carries its explanation too (“Add a network Orbit sets up a wallet for you on another network.”).
+      await this.button(/^Add a network\b/).click();
       await expect(this.page.getByText('Which network would you like to add?')).toBeVisible();
       await this.page.getByRole('radio', { name: new RegExp(network) }).check();
       // With the agent short of gas on Base, the choice of where the gas comes from replaces Continue.
@@ -320,7 +321,9 @@ export class Owner {
     const fees = this.page.getByText('Fee top-ups.');
     const sign = this.signButton();
     const approve = this.button('Approve with your wallet');
-    let planned = false, confirmed = false, sent = false, feesDone = false, signed = false;
+    // Once the gas is there and nothing else is being read, the page offers to create the wallet with its own button.
+    const start = this.button('Start Orbit setup');
+    let started = false, planned = false, confirmed = false, sent = false, feesDone = false, signed = false;
     for (;;) {
       let next = approve.or(connection);
       if (!planned) next = next.or(packages);
@@ -328,6 +331,7 @@ export class Owner {
       if (!signed) next = next.or(sign);
       if (!feesDone) next = next.or(fees);
       if (!sent) next = next.or(send);
+      if (!started) next = next.or(start);
       await expect(next.first()).toBeVisible({ timeout: 900_000 });
       if (await approve.isVisible()) break;
       if (await connection.isVisible()) {
@@ -344,6 +348,7 @@ export class Owner {
       if (!confirmed && await confirm.isVisible()) { await this.button('Continue to agent wallet').click(); confirmed = true; continue; }
       if (!signed && await sign.isVisible()) { await this.signSetupApproval(); signed = true; continue; }
       if (!feesDone && await fees.isVisible()) { await this.button('Continue').click(); feesDone = true; continue; }
+      if (!started && await start.isVisible()) { await start.click(); started = true; continue; }
       if (!sent && await send.isVisible()) {
         const before = this.wallet.sent.length;
         await send.click();

@@ -23,7 +23,8 @@ test('buying the Pro plan on Base', async ({ owner, world, page }) => {
   await world.orbit.mcp.call('get_balances', { safe: 'base-safe', fresh: true });
 
   await owner.nav('Billing');
-  await expect(page.getByText('Current plan')).toBeVisible();
+  const plan = page.locator('[data-page="billing"] [data-cell="plan"]');
+  await expect(plan).toContainText('Free');
   await owner.button('Change plan').click();
   await owner.button('Upgrade to Pro').click();
   await expect(page.getByText(/Your Base wallet, which holds 100 USDC/)).toBeVisible({ timeout: 60_000 });
@@ -42,8 +43,8 @@ test('buying the Pro plan on Base', async ({ owner, world, page }) => {
   note('check_now', checked instanceof Error ? checked.message.slice(0, 400) : JSON.stringify(checked).slice(0, 400));
 
   await owner.nav('Billing');
-  const shown = await expect.poll(async () => (await page.locator('body').innerText()).replace(/\s+/g, ' '), { timeout: 300_000 })
-    .toMatch(/Current plan Pro .*Paid and active/).then(() => true, () => false);
+  const shown = await expect.poll(async () => (await plan.innerText().catch(() => '')).replace(/\s+/g, ' '), { timeout: 300_000 })
+    .toMatch(/^Pro\b.*Paid and active/).then(() => true, () => false);
   const faults = [
     ...owner.faults,
     ...(shown ? [] : [`After the curator reports Pro current for this Safe and the agent ran check_now, Billing does not show Pro within 5 minutes. Shown: ${(await page.locator('body').innerText()).replace(/\s+/g, ' ').slice(0, 300)}; check_now: ${test.info().annotations.at(-1)?.description}`]),

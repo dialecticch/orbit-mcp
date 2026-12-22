@@ -11,6 +11,8 @@ test.use({ chains: ['base'] });
 /** The share of Orbit's RPC requests refused, from the environment so a night can turn it up. */
 const RATE_429 = Number(process.env.ORBIT_E2E_FAULT_429 ?? 0.1);
 const RATE_DROP = Number(process.env.ORBIT_E2E_FAULT_DROP ?? 0.02);
+/** How long one slow stretch may take before the flow calls it stuck, in minutes (0: each step's own limit). */
+const PATIENCE = Number(process.env.ORBIT_E2E_PATIENCE_MIN ?? 0) * 60_000;
 /** What the page says once preparation kept losing its connection. */
 const NETWORK_WORDS = 'Orbit couldn’t reach the network just now. Nothing was sent.';
 /** `allowedInstrRoot()`: the module's root, the read composition can't do without. */
@@ -72,7 +74,9 @@ function listen(page: Page) {
   return seen;
 }
 
-const limitSignatures = (owner: Owner) => owner.wallet.calls.filter(c => c.method === 'personal_sign').length;
+// The limits are signed as a readable text; the setup's own signature is a 32-byte code, which is not counted here.
+const isCode = (data: unknown) => /^0x[0-9a-fA-F]{64}$/.test(String(data));
+const limitSignatures = (owner: Owner) => owner.wallet.calls.filter(c => c.method === 'personal_sign' && !isCode(c.params[0])).length;
 
 /**
  * The setup approval from the wallet, as a person does it on a flaky day: Approve, and when the page says the
@@ -88,7 +92,7 @@ async function approveThroughFaults(owner: Owner, page: Page) {
   const before = asked();
   const done = () => bySelf ? owner.signedAfterLimits() : asked() > before;
   const again = page.getByRole('button', { name: 'Try again', exact: true });
-  const end = Date.now() + 600_000;
+  const end = Date.now() + (PATIENCE || 600_000);
   while (!done()) {
     if (Date.now() > end) throw new Error(bySelf ? 'the wallet was never asked to approve the setup by itself' : 'the wallet was never asked to approve the setup');
     if (await again.first().isVisible().catch(() => false)) await again.first().click().catch(() => {});
@@ -143,7 +147,7 @@ async function upToLimits(owner: Owner, world: World) {
  * nobody presses Prepare or the preparation's Try again).
  */
 test('first setup completes through a rate-limited, flaky connection', async ({ owner, world, page }) => {
-  test.setTimeout(45 * 60_000);
+  test.setTimeout(45 * 60_000 + 2 * PATIENCE);
   const relay = world.forks.base!.relay;
   const steady = () => relay.set({ rate429: RATE_429, rateDrop: RATE_DROP, only: undefined, match: undefined });
   steady();
@@ -180,7 +184,7 @@ test('first setup completes through a rate-limited, flaky connection', async ({ 
 
   await approveThroughFaults(owner, page);
   expect(limitSignatures(owner), 'the limits were never asked again').toBe(1);
-  await waitPressingRetries(page, 'Orbit to finish setup with protection on', async () => (await setupDoneByOrbit(world, 'base').catch(() => false)) || null, 900_000);
+  await waitPressingRetries(page, 'Orbit to finish setup with protection on', async () => (await setupDoneByOrbit(world, 'base').catch(() => false)) || null, PATIENCE || 900_000);
   expect(await moduleEnabled(world, 'base', safe)).toBe(true);
 
   note('faults', `${relay.injected.length} of ${relay.methods.length} requests refused or dropped`);
@@ -215,7 +219,9 @@ test('preparation that keeps losing its connection says so, and Try again works 
 
   relay.clear();
   await again.click();
-  await expect(owner.button('Approve with your wallet')).toBeVisible({ timeout: 600_000 });
+  // The limits were signed from “Approve with your wallet”: once the setup is prepared, the wallet is asked for it by itself.
+  if (owner.setupStartsBySelf()) await expect.poll(() => owner.signedAfterLimits(), { message: 'the wallet was asked for the setup by itself', timeout: 600_000 }).toBe(true);
+  else await expect(owner.button('Approve with your wallet')).toBeVisible({ timeout: 600_000 });
   await expect(words).toBeHidden();
   expect(limitSignatures(owner), 'the wallet signed the limits once').toBe(1);
 });
