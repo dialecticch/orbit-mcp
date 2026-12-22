@@ -1783,3 +1783,46 @@ async fn rpc_scans_discovery_keeps_every_pass_while_a_bridge_is_in_flight() {
     reconcile_at(&h, NOW + 30).await;
     assert!(burn_scans(&h) > first, "in flight: every pass, as before");
 }
+
+/// An install that comes from 0.1.18 with a saved size of 1 and 4.58 million blocks behind, on a
+/// connection that answers normally: full size within the first pass, closer with every pass, at
+/// the newest block after 8. A transfer made outside Orbit near the head is found when the search
+/// gets there, not before.
+#[tokio::test]
+async fn a_saved_size_of_one_millions_of_blocks_behind_catches_up() {
+    use crate::bridges::cctp_discover::cursor_key;
+    let knobs = Arc::new(Knobs::default());
+    knobs.logs_by_topic.store(true, Ordering::SeqCst);
+    let mut h = harness(knobs).await;
+    h.settings.mcp.event_chunk_size = 10_000;
+    let head = BURN_BLOCK + 20;
+    let window = format!("{}:window", cursor_key("source"));
+    let mut at = head - 4_580_000;
+    {
+        let s = h.store.lock().unwrap();
+        s.set_checkpoint(&cursor_key("source"), at).unwrap();
+        s.set_checkpoint(&window, 1).unwrap();
+    }
+    facts_checked(&h);
+    let mut passes = 0;
+    while at < head {
+        let rows = h.store.lock().unwrap().operations_by_tx_hash(BURN_TX);
+        assert!(rows.unwrap().is_empty(), "pass {passes}: found too early");
+        reconcile_at(&h, NOW + 30 * passes).await;
+        passes += 1;
+        let reached = discovery_cursor(&h).unwrap();
+        assert!(
+            reached >= (at + 500_000).min(head),
+            "pass {passes}: {at} to {reached}"
+        );
+        at = reached;
+        let saved = h.store.lock().unwrap().checkpoint(&window).unwrap();
+        assert_eq!(saved, Some(10_000), "pass {passes}");
+    }
+    assert!(passes <= 8, "{passes}");
+    let rows = h.store.lock().unwrap().operations_by_tx_hash(BURN_TX);
+    assert!(
+        !rows.unwrap().is_empty(),
+        "found once the search gets there"
+    );
+}
