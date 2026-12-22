@@ -850,6 +850,85 @@ fn the_effective_cap_never_exceeds_the_approved_cap() {
     assert_eq!(effective_cap(None, None), None);
 }
 
+/// [`most_sent`] against the check itself: for every mix of amounts and caps, never below the
+/// record's own amount nor below any refresh the consent accepts, and never above both.
+#[test]
+fn the_most_an_approval_can_send_is_what_the_check_accepts() {
+    let n = |v: u64| U256::from(v);
+    let caps = [None, Some(n(1)), Some(n(3)), Some(n(5)), Some(n(7))];
+    let review = |amount: u64, amount_cap: Option<U256>| Review {
+        amount: n(amount),
+        amount_cap,
+        ..latest_review_stub()
+    };
+    for own in 1..=6u64 {
+        for own_cap in caps {
+            for original in std::iter::once(None).chain(
+                (1..=6u64)
+                    .flat_map(|a| caps.map(|c| Some(review(a, c))))
+                    .filter(|o| within_consent(o.as_ref().unwrap(), &review(own, own_cap))),
+            ) {
+                let record = Record {
+                    review: review(own, own_cap),
+                    status: "prepared".into(),
+                    message: None,
+                    completed_steps: 0,
+                    next: None,
+                    consent: original.clone().map(|original| Consent {
+                        original,
+                        approved: false,
+                        approved_by: None,
+                    }),
+                };
+                let anchor = original.as_ref().unwrap_or(&record.review);
+                let accepted = (1..=9u64)
+                    .filter(|a| within_consent(anchor, &review(*a, None)))
+                    .max()
+                    .unwrap_or(0);
+                assert_eq!(
+                    most_sent(&record),
+                    n(accepted.max(own)),
+                    "amount {own}, cap {own_cap:?}, original {:?}",
+                    original.map(|o| (o.amount, o.amount_cap))
+                );
+            }
+        }
+    }
+}
+
+/// Along a plan's life (first, fees down, back up, past the ceiling, expired in between), the most
+/// shown covers the amount shown and the cap the send is checked against.
+#[tokio::test]
+async fn the_most_shown_covers_every_plan_of_a_scope() {
+    let f = fixture().await;
+    f.rpc.lock().unwrap().root = B256::ZERO;
+    for (step, price) in [
+        ("first", GWEI),
+        ("down", GWEI / 4),
+        ("back up", 19 * GWEI / 10),
+        ("past the ceiling", 5 * GWEI / 2),
+        ("a little down", 2 * GWEI),
+    ] {
+        f.rpc.lock().unwrap().gas_price = price;
+        let plan = f.service.protection_plan(f.identity.clone()).await.unwrap();
+        let (_, record) = latest(&f.ctx, &f.identity).unwrap().unwrap();
+        let most = most_sent(&record);
+        assert_eq!(
+            plan["plain"]["atMost"],
+            json!(plain_native(most, "ETH")),
+            "{step}: {plan}"
+        );
+        assert!(most >= record.review.amount, "{step}: {plan}");
+        let anchor = record
+            .consent
+            .as_ref()
+            .map_or(&record.review, |c| &c.original);
+        assert!(most >= anchor.amount_cap.unwrap(), "{step}: {plan}");
+        expire_latest(&f);
+    }
+    assert!(f.rpc.lock().unwrap().sends.is_empty());
+}
+
 fn latest_review_stub() -> Review {
     Review {
         identity: Identity {

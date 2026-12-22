@@ -176,6 +176,19 @@ fn effective_cap(original: Option<&Review>, own: Option<U256>) -> Option<U256> {
         (own, approved) => own.or(approved),
     }
 }
+/// The most one approval of this record can send. Enable sends the record's own amount as it is,
+/// or a refresh within its consent, which [`consent_gap`] holds to the original's cap. The amount
+/// can be above that cap: a plan outside the setup approval carries that approval's lower cap.
+fn most_sent(record: &Record) -> U256 {
+    let original = record
+        .consent
+        .as_ref()
+        .map_or(&record.review, |c| &c.original);
+    original
+        .amount_cap
+        .unwrap_or(original.amount)
+        .max(record.review.amount)
+}
 /// The consent a fresh review may inherit from `previous`: only from a
 /// review that was never run (`prepared`) for this same scope.
 fn carried_anchor(ctx: &PipelineCtx, identity: &Identity, previous: &Record) -> Option<Consent> {
@@ -539,12 +552,10 @@ fn public(id_: B256, record: &Record, prior: Option<(B256, &str)>) -> Value {
     let approved_cap = original
         .and_then(|o| o.amount_cap)
         .filter(|a| Some(*a) != cap);
-    // What the send is checked against: the approved review's cap, also after fees fell.
-    let covered = original.and_then(|o| o.amount_cap).or(r.amount_cap);
     let mut value = json!({"scope":{"safe":r.identity.safe,"chain":r.chain,"chainId":r.identity.expected_chain_id,"address":r.identity.expected_safe},
   // The figures the owner reads, plain and rounded up; the exact base units stay in the
   // technical fields below.
-  "plain":plain_figures(r, cap, covered),
+  "plain":plain_figures(r, cap, most_sent(record)),
   "revision":revision,"approved":record.consent.as_ref().is_some_and(|c| c.approved),
   "fundingCapBaseUnits":cap.map(|c| c.to_string()),"available":r.shortfall.is_zero()&&record.status=="prepared"&&chrono::Utc::now().timestamp()<=r.expires_at,
   "reason":record.message.as_deref().unwrap_or(&r.reason),"route":route,"sourceAddress":source,"guardianAddress":r.guardian,"nativeSymbol":r.native_symbol,
@@ -647,15 +658,15 @@ fn plain_native(v: U256, symbol: &str) -> String {
 }
 /// The plan's owner-facing figures: what is sent, the fee, the reserve the agent keeps, and the
 /// most a refresh may send under the same approval. `atMost` is the most this approval can send,
-/// `covered`, the cap the send is checked against; null when nothing is sent.
-fn plain_figures(r: &Review, cap: Option<U256>, covered: Option<U256>) -> Value {
+/// `most` ([`most_sent`]); null when nothing is sent.
+fn plain_figures(r: &Review, cap: Option<U256>, most: U256) -> Value {
     let s = r.native_symbol.as_str();
     json!({
         "amount": plain_native(r.amount, s),
         "estimatedFee": plain_native(r.fee, s),
         "operatorReserve": plain_native(r.reserve, s),
         "fundingCap": cap.map(|c| plain_native(c, s)),
-        "atMost": covered.filter(|_| !r.amount.is_zero()).map(|c| plain_native(c, s)),
+        "atMost": (!r.amount.is_zero()).then(|| plain_native(most, s)),
         "shortfall": (!r.shortfall.is_zero()).then(|| plain_native(r.shortfall, s)),
     })
 }
@@ -3400,6 +3411,62 @@ mod protection_recovery_tests {
             "{answer}"
         );
         assert!(f.rpc.lock().unwrap().sends.is_empty(), "nothing was sent");
+    }
+
+    /// Gas rose past the setup approval: the plan carries that approval's lower cap, yet the most
+    /// it can send is said as its own amount, which is what one approval then sends.
+    #[tokio::test]
+    async fn the_most_shown_is_never_below_the_amount_sent() {
+        use alloy::eips::Decodable2718 as _;
+        let f = fixture().await;
+        {
+            let mut rpc = f.rpc.lock().unwrap();
+            rpc.root = B256::ZERO;
+            rpc.module_enabled = false;
+        }
+        let digest = B256::repeat_byte(0x72);
+        let shown = f
+            .service
+            .disclose_protection_for_setup("demo", digest, true)
+            .await
+            .unwrap();
+        let ack: B256 = serde_json::from_value(shown["protection_revision"].clone()).unwrap();
+        f.service
+            .record_owner_protection_ack("demo", digest, ack)
+            .unwrap();
+        {
+            let mut rpc = f.rpc.lock().unwrap();
+            rpc.module_enabled = true;
+            rpc.gas_price *= 4;
+            rpc.revert_sends = true;
+        }
+        let answer = f
+            .service
+            .enable_under_disclosure("demo", digest)
+            .await
+            .expect("answered");
+        assert_eq!(answer["outside_setup_approval"], true, "{answer}");
+        let plan = f.service.protection_plan(f.identity.clone()).await.unwrap();
+        let (_, record) = latest(&f.ctx, &f.identity).unwrap().unwrap();
+        let review = record.review;
+        assert!(review.amount_cap.unwrap() < review.amount, "{plan}");
+        assert_eq!(
+            plan["plain"]["atMost"],
+            json!(plain_native(review.amount, "ETH")),
+            "{plan}"
+        );
+        assert!(f.rpc.lock().unwrap().sends.is_empty(), "nothing was sent");
+
+        let revision: B256 = serde_json::from_value(plan["revision"].clone()).unwrap();
+        let sent = f.recover(revision).await.unwrap();
+        let sends = f.rpc.lock().unwrap().sends.clone();
+        assert_eq!(sends.len(), 1, "{sent}");
+        let tx = alloy::consensus::TxEnvelope::decode_2718(&mut sends[0].as_ref()).unwrap();
+        assert_eq!(
+            alloy::consensus::Transaction::value(&tx),
+            review.amount,
+            "{sent}"
+        );
     }
 
     /// An acknowledgement whose disclosure changed afterwards is void.
