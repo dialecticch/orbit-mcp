@@ -643,6 +643,7 @@ fn listed(svc: &Service, status: &serde_json::Value) -> Vec<String> {
             address: svc.machine_cfg("demo").unwrap().safe.to_checksum(None),
             chain: "base".into(),
             status: Some(status),
+            not_confirmed: false,
         }],
         ..Default::default()
     };
