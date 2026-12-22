@@ -411,11 +411,14 @@ pub fn is_rate_limit_error(method: &str, code: i64, message: &str, has_data: boo
 /// Whether every request in `req` may be asked again: read-only families, nothing that sends,
 /// signs or submits.
 pub fn retryable(req: &RequestPacket) -> bool {
-    req.method_names().all(|m| {
-        let lower = m.to_ascii_lowercase();
-        (lower.starts_with("eth_") || lower.starts_with("net_") || lower.starts_with("web3_"))
-            && !["send", "sign", "submit"].iter().any(|w| lower.contains(w))
-    })
+    req.method_names().all(is_read_method)
+}
+
+/// Whether `method` only reads: the rule [`retryable`] applies to every request of a packet.
+pub fn is_read_method(method: &str) -> bool {
+    let lower = method.to_ascii_lowercase();
+    (lower.starts_with("eth_") || lower.starts_with("net_") || lower.starts_with("web3_"))
+        && !["send", "sign", "submit"].iter().any(|w| lower.contains(w))
 }
 
 /// How long a read waits before its one further try after a transient failure.

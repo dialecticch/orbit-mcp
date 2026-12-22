@@ -25,7 +25,8 @@ pub struct SafeForkSession(
     makinax::ext::SafeForkSession,
     crate::writes::fork::ForkTurn,
     std::time::Duration,
-    String,
+    /// The restore point: replaced when a run starts over ([`SafeForkSession::run`]).
+    std::sync::Mutex<String>,
 );
 
 impl std::ops::Deref for SafeForkSession {
@@ -136,7 +137,12 @@ impl SafeForkSession {
         deadline: std::time::Duration,
     ) -> Result<Self, String> {
         match tokio::time::timeout(deadline, session.checkpoint()).await {
-            Ok(Ok(checkpoint)) => Ok(Self(session, turn, deadline, checkpoint)),
+            Ok(Ok(checkpoint)) => Ok(Self(
+                session,
+                turn,
+                deadline,
+                std::sync::Mutex::new(checkpoint),
+            )),
             _ => {
                 let _ = tokio::time::timeout(deadline, session.teardown()).await;
                 crate::writes::fork::mark_dirty(&mut turn);
@@ -163,12 +169,80 @@ impl SafeForkSession {
             .unwrap_or_else(|_| Err(timed_out(self.2)))
     }
 
+    /// Run `trial`, and once more on this same fork when `network` says the first run ended because the network didn't
+    /// answer. Before the second run the fork goes back to its restore point, so it proves the whole batch from the same
+    /// block, reusing what the fork already loaded. Any other result stands and is never run again.
+    ///
+    /// The second run only gets what the first left of the fork budget; when it can't finish in that, the first result stands.
+    pub async fn run<T, F, Fut>(&self, network: impl Fn(&T) -> bool, trial: F) -> T
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = T>,
+    {
+        let started = std::time::Instant::now();
+        let first = trial().await;
+        if !network(&first) {
+            return first;
+        }
+        let again = async {
+            if !self.start_over().await {
+                return None;
+            }
+            tracing::info!(
+                "a trial run ended because the network didn't answer; running it once more on the same fork"
+            );
+            Some(trial().await)
+        };
+        match tokio::time::timeout(self.2.saturating_sub(started.elapsed()), again).await {
+            Ok(Some(second)) => second,
+            _ => first,
+        }
+    }
+
+    /// Back to the restore point, with a new one set. `false`: the fork couldn't be restored, and nothing may run on it
+    /// (teardown then finds its restore point gone and marks the turn dirty).
+    async fn start_over(&self) -> bool {
+        use alloy::providers::{Provider, ProviderBuilder};
+        let from = self.restore_point().clone();
+        let Ok(url) = self.0.url().parse() else {
+            return false;
+        };
+        if !revert(self.0.url(), &from).await {
+            return false;
+        }
+        // A call whose receipt never came may still wait in the fork's pool; it must not run next to the new one.
+        let emptied = ProviderBuilder::new()
+            .connect_client(crate::chain::pacing::client(url))
+            .raw_request::<_, serde_json::Value>("anvil_dropAllTransactions".into(), ())
+            .await
+            .is_ok();
+        if !emptied {
+            return false;
+        }
+        match self.0.checkpoint().await {
+            Ok(new) => {
+                *self.restore_point() = new;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn restore_point(&self) -> std::sync::MutexGuard<'_, String> {
+        self.3
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Revert to the session's restore point and check that it took, then
     /// makinax's teardown (outer snapshot, stop impersonating), each bounded.
     /// Anything that fails or runs out of time marks the turn dirty, so the
     /// next user starts from a fresh fork. Then the turn is given back.
     pub async fn teardown(self) {
         let Self(session, mut turn, deadline, checkpoint) = self;
+        let checkpoint = checkpoint
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let reverted = matches!(
             tokio::time::timeout(deadline, revert(session.url(), &checkpoint)).await,
             Ok(true)
@@ -194,6 +268,14 @@ async fn revert(url: &str, checkpoint: &str) -> bool {
         .raw_request::<_, bool>("evm_revert".into(), (checkpoint.to_string(),))
         .await
         .unwrap_or(false)
+}
+
+/// Whether a run that couldn't finish ended for the network. A reason that names a revert is the batch's own.
+pub fn is_network(failure: &ApplyFailure) -> bool {
+    match failure {
+        ApplyFailure::Infra(reason) => !reason.to_ascii_lowercase().contains("revert"),
+        ApplyFailure::Reverted { .. } => false,
+    }
 }
 
 fn timed_out(deadline: std::time::Duration) -> ApplyFailure {
@@ -345,6 +427,108 @@ mod tests {
             assert!(!*next, "the next turn never starts dirty");
             assert_eq!(forks.dirty_resets(), resets, "reverts={reverts}");
         }
+    }
+
+    /// How many trials ran, and which result stood, when the trials answer `results` in turn.
+    async fn runs(reverts: bool, results: &[&'static str]) -> (usize, &'static str) {
+        let forks = ForkManager::new();
+        let turn = forks.exclusive("chain").await;
+        let session =
+            makinax::ext::SafeForkSession::attach(fake_fork(Some(reverts)).await, Address::ZERO)
+                .await
+                .unwrap();
+        let session = SafeForkSession::guarded(session, turn, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        let ran = std::sync::atomic::AtomicUsize::new(0);
+        let stood = session
+            .run(
+                |r| *r == "network",
+                || async { results[ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst)] },
+            )
+            .await;
+        session.teardown().await;
+        (ran.into_inner(), stood)
+    }
+
+    #[tokio::test]
+    async fn a_trial_run_starts_over_once_and_only_for_the_network() {
+        assert_eq!(runs(true, &["network", "proven"]).await, (2, "proven"));
+        assert_eq!(runs(true, &["network", "refused"]).await, (2, "refused"));
+        assert_eq!(runs(true, &["network", "network"]).await, (2, "network"));
+        assert_eq!(runs(true, &["refused"]).await, (1, "refused"));
+        assert_eq!(runs(true, &["proven"]).await, (1, "proven"));
+        // Nothing runs on a fork that couldn't go back to its restore point.
+        assert_eq!(runs(false, &["network", "proven"]).await, (1, "network"));
+    }
+
+    #[test]
+    fn a_reason_that_names_a_revert_is_not_the_networks() {
+        let infra = |s: &str| ApplyFailure::Infra(s.into());
+        assert!(is_network(&infra("receipt for call #1 never arrived")));
+        assert!(is_network(&timed_out(std::time::Duration::from_secs(1))));
+        assert!(!is_network(&infra(
+            "eth_sendTransaction: execution reverted: GS013"
+        )));
+    }
+
+    /// On a real anvil: a call that reverts runs once and is refused; a second run starts from the state before the first.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "spawns a local anvil; run with --ignored"]
+    async fn a_real_revert_stands_and_a_second_run_starts_clean() {
+        use alloy::providers::{Provider, ProviderBuilder};
+        let anvil = alloy::node_bindings::Anvil::new().try_spawn().unwrap();
+        let p = ProviderBuilder::new().connect_http(anvil.endpoint_url());
+        let reverting = Address::repeat_byte(0x42);
+        p.raw_request::<_, serde_json::Value>("anvil_setCode".into(), (reverting, "0x60006000fd"))
+            .await
+            .unwrap();
+        let forks = ForkManager::new();
+        let safe = Address::repeat_byte(0x51);
+        let session = makinax::ext::SafeForkSession::attach(anvil.endpoint(), safe)
+            .await
+            .unwrap();
+        let turn = forks.exclusive("chain").await;
+        let session = SafeForkSession::guarded(session, turn, std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
+        let network = |r: &Result<u64, ApplyFailure>| r.as_ref().is_err_and(is_network);
+        let ran = std::sync::atomic::AtomicUsize::new(0);
+        let count = || ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+        let refused = session
+            .run(network, || async {
+                count();
+                session
+                    .apply_single(&reverting.to_string(), "0x")
+                    .await
+                    .map(|()| 0)
+            })
+            .await;
+        assert!(matches!(refused, Err(ApplyFailure::Reverted { .. })));
+        assert_eq!(count(), 1, "a real refusal is not run again");
+
+        // The refused call used one nonce; every run of this trial must start from the same one.
+        let to = Address::repeat_byte(0x61).to_string();
+        let started_at = std::sync::Mutex::new(Vec::new());
+        let second = session
+            .run(network, || async {
+                let nonce = p.get_transaction_count(safe).await.unwrap();
+                started_at.lock().unwrap().push(nonce);
+                session.apply_single(&to, "0x").await?;
+                if started_at.lock().unwrap().len() == 1 {
+                    return Err(ApplyFailure::Infra(
+                        "receipt for call #2 never arrived".into(),
+                    ));
+                }
+                Ok(p.get_transaction_count(safe).await.unwrap())
+            })
+            .await;
+        let started_at = started_at.into_inner().unwrap();
+        assert_eq!(started_at.len(), 2);
+        assert_eq!(started_at[0], started_at[1], "the second run starts clean");
+        assert_eq!(second.ok(), Some(started_at[0] + 1));
+        session.teardown().await;
     }
 
     /// A teardown whose revert runs out of time counts as failed: the next turn starts from a fresh fork.

@@ -12,6 +12,9 @@ pub use makinax::ext::{ExecTarget, ForkReadiness, ForkStats, SpawnOptions};
 
 use crate::{error::Result, settings::Settings};
 
+#[path = "fork_start.rs"]
+mod start;
+
 /// Where this product's installers put the Base-capable anvil, relative to the running executable's directory, in the order tried. Homebrew installs the payload under `share/`; older updaters copied `share/` but only knew the original executable names.
 pub const BUNDLED_BASE_ANVIL: &[&str] = &[
     "orbit-base-anvil",
@@ -243,7 +246,8 @@ impl ForkManager {
     /// Dev/fork endpoint for a chain: `[dev_rpc_urls.<chain>]` if configured
     /// (attach), else the warm spawned anvil fork (spawned lazily, cached).
     pub async fn endpoint(&self, chain: &str, settings: &Settings) -> Result<String> {
-        let url = self.0.endpoint(chain, &settings.makinax_config()).await;
+        let cfg = settings.makinax_config();
+        let url = start::watched(chain, &cfg, self.0.endpoint(chain, &cfg)).await;
         self.report_children();
         Ok(url?)
     }
@@ -262,10 +266,8 @@ impl ForkManager {
         settings: &Settings,
         target: ExecTarget,
     ) -> Result<String> {
-        let url = self
-            .0
-            .fresh_endpoint(chain, &settings.makinax_config(), target)
-            .await;
+        let cfg = settings.makinax_config();
+        let url = start::watched(chain, &cfg, self.0.fresh_endpoint(chain, &cfg, target)).await;
         self.report_children();
         Ok(url?)
     }
