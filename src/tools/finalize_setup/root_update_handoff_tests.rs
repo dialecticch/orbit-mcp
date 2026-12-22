@@ -12,7 +12,8 @@ fn save_update_at(svc: &crate::tools::Service, previous: bool, nonce: u64) -> B2
     save_update_between(svc, previous, B256::repeat_byte(3), nonce)
 }
 
-/// [`save_update_at`] from the permissions `previous` to `root`; no `previous` is a first setup.
+/// [`save_update_at`] from the permissions `previous` to `root`; no `previous` is a first setup, and a
+/// zero one is a finished setup without permissions.
 pub(crate) fn save_update_between(
     svc: &crate::tools::Service,
     previous: Option<B256>,
@@ -43,10 +44,13 @@ pub(crate) fn save_update_between(
             calls: vec![call.clone()],
             value_route: false,
         },
-        previous: previous.map(|root| PreviousRoot {
-            source: "s".into(),
-            root,
-            file_hash: B256::ZERO,
+        previous: previous.map(|root| match root {
+            B256::ZERO => PreviousRoot::none_yet(),
+            root => PreviousRoot {
+                source: "s".into(),
+                root,
+                file_hash: B256::ZERO,
+            },
         }),
         finalized: false,
         kind: ReviewKind::Root,
