@@ -3143,11 +3143,14 @@ impl Service {
         // Keep a selected Safe when it still exists; replace a removed starter context.
         {
             let mut context = self.inner.context.lock().unwrap();
-            if context
-                .default_machine
-                .as_ref()
-                .is_none_or(|name| !fresh.machines.contains_key(name))
-            {
+            if context.default_machine.as_ref().is_none_or(|name| {
+                fresh.machines.get(name).is_none_or(|m| {
+                    // Never a connected Safe that can't be used, once another is the default.
+                    !m.safe.is_zero()
+                        && fresh.default_machine().is_some()
+                        && !crate::onboard::setup_scope::counts_as_set_up(&fresh, m)
+                })
+            }) {
                 context.default_machine = fresh.default_machine().map(str::to_string);
             }
         }

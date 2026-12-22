@@ -229,6 +229,14 @@ async fn a_wallet_never_set_up_does_not_block_a_new_setup() {
     let svc = connected(dir.path(), &zero).await;
     assert!(starts(&svc.settings(), "base"));
     assert!(starts(&svc.settings(), "mainnet"));
+    // Holding the name setup gives its own Safe, it is refused before anything is created.
+    let mut taken = svc.settings();
+    let demo = taken.machines.remove("demo").unwrap();
+    taken.machines.insert("base-safe".into(), demo);
+    let e = crate::onboard::setup_scope::validate_detailed(&taken, "base", None).unwrap_err();
+    assert_eq!(e.data.unwrap()["code"], "setup_name_taken");
+    assert!(e.message.contains("created nothing"), "{}", e.message);
+    assert!(validate(&taken, "mainnet", None).is_ok());
     // Its own setup actions are still refused by name.
     let named: crate::onboard::setup_scope::Scope =
         serde_json::from_str(&scope_query()["setup_scope"]).unwrap();
@@ -242,6 +250,39 @@ async fn a_wallet_never_set_up_does_not_block_a_new_setup() {
     let svc = connected(dir.path(), MODULE).await;
     assert!(!starts(&svc.settings(), "base"));
     assert!(!starts(&svc.settings(), "mainnet"));
+    // The same wallet once Orbit can't confirm it as the user's: the new wallet it offers can be
+    // made, also when connecting recorded the module's block.
+    let mut settings = svc.settings();
+    settings.machines.get_mut("demo").unwrap().deploy_block = Some(7);
+    let safe: Address = SAFE.parse().unwrap();
+    let stranger = Address::repeat_byte(0xee);
+    crate::onboard::connected_safe::mark(dir.path(), 8453, safe, &[stranger]).unwrap();
+    assert!(starts(&settings, "base"));
+    assert!(starts(&settings, "mainnet"));
+    // Known to be the user's own: it has to be named, as without a mark.
+    {
+        use crate::onboard::owner_pin::{OwnerPin, PinSource, path};
+        let pin = OwnerPin::new(8453, safe, &[stranger], 1, PinSource::OwnerPage).unwrap();
+        let at = path(dir.path(), 8453, safe);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(&at, serde_json::to_vec(&pin).unwrap()).unwrap();
+        assert!(!starts(&settings, "base"));
+        std::fs::remove_file(&at).unwrap();
+        assert!(starts(&settings, "base"));
+    }
+    // A mark that can't be read, or a setup made here: it has to be named again.
+    let mark = std::fs::read_dir(dir.path().join("connected-safes"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let saved = std::fs::read(&mark).unwrap();
+    std::fs::write(&mark, "{").unwrap();
+    assert!(!starts(&settings, "base"));
+    std::fs::write(&mark, saved).unwrap();
+    setup_made(dir.path(), safe);
+    assert!(!starts(&settings, "base"));
 
     let dir = tempfile::tempdir().unwrap();
     let svc = connected(dir.path(), &zero).await;

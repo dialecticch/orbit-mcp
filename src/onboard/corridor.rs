@@ -404,6 +404,9 @@ pub struct ExistingMachine {
     pub chain: String,
     pub safe: Address,
     pub module: Address,
+    pub default: bool,
+    /// Whether it [`counts_as_set_up`](super::setup_scope::counts_as_set_up).
+    pub set_up: bool,
 }
 
 impl ExistingMachine {
@@ -416,6 +419,8 @@ impl ExistingMachine {
                 chain: m.chain.clone(),
                 safe: m.safe,
                 module: m.module,
+                default: m.default_context,
+                set_up: super::setup_scope::counts_as_set_up(settings, m),
             })
             .collect()
     }
@@ -511,7 +516,22 @@ pub fn record_deployed_safe(
         ));
     }
     let placeholder = placeholders.first().map(|m| m.name.clone());
-    let set_default = placeholder.is_none() && existing.is_empty();
+    // A default Safe that was never set up, or that Orbit can't confirm as the user's, hands the
+    // default to the Safe setup made; it stays listed under its name.
+    let yields = existing
+        .iter()
+        .find(|m| m.default && !m.safe.is_zero() && !m.set_up);
+    let set_default = match yields {
+        Some(m) => {
+            crate::safe_config::clear_default(config_path, &m.name)?;
+            true
+        }
+        None => {
+            !existing.iter().any(|m| m.default)
+                && existing.iter().all(|m| m.safe.is_zero() || !m.set_up)
+                && (placeholder.is_none() || existing.len() > 1)
+        }
+    };
     write_safe_blocks(
         config_path,
         &safe.to_checksum(None),
@@ -794,6 +814,8 @@ mod tests {
             chain: "base".into(),
             safe: Address::ZERO,
             module: Address::ZERO,
+            default: true,
+            set_up: false,
         }];
         let out = record_deployed_safe(&path, "base", safe, module, &existing, 1_700_000_000, None)
             .expect("write");
@@ -831,6 +853,8 @@ mod tests {
                 chain: "base".into(),
                 safe,
                 module,
+                default: true,
+                set_up: true,
             }],
             1_700_000_002,
             None,
@@ -842,6 +866,45 @@ mod tests {
                 machine: "base-safe".into()
             }
         );
+    }
+
+    /// A default Safe that was never set up hands the default to the one setup made and stays
+    /// listed as it is; one that is set up keeps it.
+    #[test]
+    fn a_safe_never_set_up_hands_over_the_default() {
+        for set_up in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            let starter = crate::host_ops::starter_config();
+            let old = Address::repeat_byte(0x31);
+            std::fs::write(
+                &path,
+                starter.replace(
+                    "0x0000000000000000000000000000000000000000",
+                    &old.to_checksum(None),
+                ),
+            )
+            .unwrap();
+            let s = crate::settings::Settings::load_from(&path).unwrap();
+            let (name, was) = s.machines.first_key_value().unwrap();
+            assert!(was.default_context);
+            let existing = [ExistingMachine {
+                name: name.clone(),
+                chain: was.chain.clone(),
+                safe: old,
+                module: was.module,
+                default: true,
+                set_up,
+            }];
+            let made = Address::repeat_byte(0x77);
+            let module = Address::repeat_byte(0x78);
+            record_deployed_safe(&path, "base", made, module, &existing, 1, Some(7)).unwrap();
+            let s = crate::settings::Settings::load_from(&path).unwrap();
+            assert_eq!(s.machines["base-safe"].safe, made);
+            assert_eq!(s.machines[name].safe, old);
+            let default = if set_up { name.as_str() } else { "base-safe" };
+            assert_eq!(s.default_machine(), Some(default));
+        }
     }
 
     /// #256: a new setup's Safe is recorded with the block from its own creation

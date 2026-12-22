@@ -3307,6 +3307,8 @@ impl Service {
                         .filter(|(name, _)| {
                             settings.machines.get(name).is_some_and(|cfg| {
                                 cfg.module != alloy::primitives::Address::ZERO
+                                    // For a wallet Orbit can't confirm as the user's, a new one is what it offers.
+                                    && !crate::onboard::connected_safe::mark_stands(&settings, cfg)
                                     // Not the Safe this chain's own quick setup created while that setup is still running.
                                     && !(store
                                         .get(
@@ -5286,17 +5288,27 @@ impl Service {
         }
         // `orbit-mcp init`'s zero-address placeholder machine, if the host
         // booted from the starter: the first block replaces it in place.
+        // A wallet Orbit can't confirm as the user's takes neither its place, nor the name setup gives
+        // its own Safe, nor the default: those stay free for the new wallet setup makes.
+        let unconfirmed = !marks.is_empty();
         let placeholder: Option<String> = settings
             .machines
             .iter()
-            .find(|(_, m)| m.safe == alloy::primitives::Address::ZERO)
+            .find(|(_, m)| m.safe == alloy::primitives::Address::ZERO && !unconfirmed)
             .map(|(n, _)| n.clone());
-        let any_default = settings.machines.values().any(|m| m.default_context);
+        let any_default = unconfirmed || settings.machines.values().any(|m| m.default_context);
 
         // Identify the module per chain (non-interactive core).
         let mut taken: Vec<String> = settings.machines.keys().cloned().collect();
         if let Some(ph) = &placeholder {
             taken.retain(|t| t != ph);
+        }
+        if unconfirmed {
+            taken.extend(
+                picks
+                    .iter()
+                    .map(|p| crate::onboard::corridor::machine_name(&p.chain)),
+            );
         }
         let mut blocks: Vec<sc::SafeBlock> = Vec::new();
         let mut chain_reports: Vec<serde_json::Value> = Vec::new();

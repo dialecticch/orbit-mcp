@@ -28,7 +28,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use super::owner_pin::{self, PinSource};
-use crate::settings::Settings;
+use crate::settings::{MachineConfig, Settings};
 
 /// What the user is told about a marked wallet.
 pub const NOT_CONFIRMED: &str = "Orbit can't confirm that this wallet is yours, so don't send \
@@ -162,20 +162,40 @@ pub fn mark(
 /// Whether the configured Safe `name` is marked and still not known to be the user's. Local files
 /// only. A mark that can't be read counts.
 pub fn not_confirmed(settings: &Settings, name: &str) -> bool {
-    let Some(cfg) = settings.machines.get(name).filter(|m| !m.safe.is_zero()) else {
-        return false;
-    };
-    let Some(chain_id) = crate::chain::chain_id_for(&cfg.chain) else {
-        return false;
-    };
-    let bytes = match std::fs::read(path(&settings.state_dir(), chain_id, cfg.safe)) {
-        Ok(b) => b,
-        Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
-    };
-    let Ok(mark) = serde_json::from_slice::<Mark>(&bytes) else {
-        return true;
-    };
-    judge(settings, chain_id, cfg.safe, &mark.owners) != Ownership::Known
+    settings
+        .machines
+        .get(name)
+        .and_then(|cfg| read_mark(settings, cfg))
+        .is_some_and(|mark| mark.is_none_or(|m| stands(settings, &m)))
+}
+
+/// Whether this Safe has a mark that can be read and still counts. Unlike [`not_confirmed`], a mark
+/// that can't be read doesn't: setup then asks which wallet is meant instead of starting a new one.
+pub fn mark_stands(settings: &Settings, cfg: &MachineConfig) -> bool {
+    read_mark(settings, cfg)
+        .flatten()
+        .is_some_and(|m| stands(settings, &m))
+}
+
+fn stands(settings: &Settings, mark: &Mark) -> bool {
+    judge(settings, mark.chain_id, mark.safe, &mark.owners) != Ownership::Known
+}
+
+/// This Safe's mark: `None` when it has none, `Some(None)` when it can't be read.
+fn read_mark(settings: &Settings, cfg: &MachineConfig) -> Option<Option<Mark>> {
+    if cfg.safe.is_zero() {
+        return None;
+    }
+    let chain_id = crate::chain::chain_id_for(&cfg.chain)?;
+    match std::fs::read(path(&settings.state_dir(), chain_id, cfg.safe)) {
+        Ok(bytes) => Some(
+            serde_json::from_slice::<Mark>(&bytes)
+                .ok()
+                .filter(|m| m.chain_id == chain_id && m.safe == cfg.safe),
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(None),
+    }
 }
 
 /// The approval keys and approvals needed of a Safe about to be connected. On a network Orbit has
@@ -247,6 +267,61 @@ pub const MONEY_REQUESTS: &[&str] = &[
 
 /// Tools whose answer is a fixed text about no Safe in particular.
 const ABOUT_NO_SAFE: &[&str] = &["get_guide", "open_tools"];
+
+/// Chat answers that only tell the user about their wallets. In them a marked Safe's address is
+/// short, so it can't be copied as a place to send money. A tool that prepares, checks or sends
+/// something for the Safe keeps the whole address: that step is about exactly this address.
+const SHORT_ADDRESS_IN: &[&str] = &[
+    "get_balances",
+    "get_billing_status",
+    "get_onboarding_status",
+    "get_portfolio",
+    "health_check",
+    "verify_setup",
+];
+
+/// The short form the paired page shows.
+fn short(address: &str) -> String {
+    format!("{}\u{2026}{}", &address[..6], &address[address.len() - 4..])
+}
+
+/// Replace each of these addresses in every text of `value`, however it is written.
+fn shorten(value: &mut serde_json::Value, addresses: &[String]) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => addresses.iter().fold(false, |hit, full| {
+            let mut found = false;
+            while let Some(at) = s.to_ascii_lowercase().find(full) {
+                let end = at + full.len();
+                let cut = short(&s[at..end]);
+                s.replace_range(at..end, &cut);
+                found = true;
+            }
+            hit | found
+        }),
+        Value::Array(rows) => rows
+            .iter_mut()
+            .fold(false, |hit, v| shorten(v, addresses) | hit),
+        Value::Object(map) => map
+            .values_mut()
+            .fold(false, |hit, v| shorten(v, addresses) | hit),
+        _ => false,
+    }
+}
+
+/// Shorten every marked Safe's address in a chat answer ([`SHORT_ADDRESS_IN`]). The owner page
+/// matches wallets by address and hides it itself, so its answers keep it.
+fn shorten_marked(settings: &Settings, tool: &str, answer: &mut serde_json::Value) -> bool {
+    if !SHORT_ADDRESS_IN.contains(&tool) {
+        return false;
+    }
+    let addresses: Vec<String> = marked(settings)
+        .iter()
+        .filter_map(|name| settings.machines.get(name))
+        .map(|m| format!("{:#x}", m.safe))
+        .collect();
+    !addresses.is_empty() && shorten(answer, &addresses)
+}
 
 /// Whether this sentence asks for money to be sent to a Safe.
 pub fn asks_for_money(sentence: &str) -> bool {
@@ -344,7 +419,8 @@ pub fn hold_answer(
     hold_value(answer, settings, &marked, held)
 }
 
-/// [`hold_answer`] over a tool's result or refusal.
+/// [`hold_answer`] over a tool's result or refusal in chat, where a marked Safe's address is also
+/// short ([`SHORT_ADDRESS_IN`]).
 pub fn hold_outcome(
     settings: &Settings,
     tool: &str,
@@ -354,7 +430,8 @@ pub fn hold_outcome(
     use serde_json::Value;
     let text = |t: &str| -> Option<String> {
         let mut v = serde_json::from_str(t).unwrap_or_else(|_| Value::String(t.to_string()));
-        hold_answer(settings, tool, args, &mut v).then(|| match v {
+        let held = hold_answer(settings, tool, args, &mut v);
+        (shorten_marked(settings, tool, &mut v) | held).then(|| match v {
             Value::String(s) => s,
             v => serde_json::to_string_pretty(&v).unwrap_or_else(|_| NOT_CONFIRMED.to_string()),
         })
@@ -370,6 +447,7 @@ pub fn hold_outcome(
             }
             if let Some(v) = result.structured_content.as_mut() {
                 hold_answer(settings, tool, args, v);
+                shorten_marked(settings, tool, v);
             }
             Ok(result)
         }
@@ -379,6 +457,7 @@ pub fn hold_outcome(
             }
             if let Some(v) = e.data.as_mut() {
                 hold_answer(settings, tool, args, v);
+                shorten_marked(settings, tool, v);
             }
             Err(e)
         }

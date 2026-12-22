@@ -89,6 +89,9 @@ pub fn scope_owner_words(code: &str) -> &'static str {
         "source_safe_required" => {
             "Pick the wallet you're adding this network to, then continue. Nothing was changed."
         }
+        "setup_name_taken" => {
+            "A wallet connected here earlier can't be used with Orbit and holds the name the new wallet needs. Ask your agent to rename it in Orbit's settings. Nothing was changed."
+        }
         "context_revision_required" => {
             "This page is out of date. Open Add a network again to continue. Nothing was changed."
         }
@@ -179,16 +182,18 @@ fn safe_required(
 
 /// Whether a configured Safe counts as set up when a setup call names none. One that was connected
 /// without Orbit's module, and that no setup here made, doesn't: it can't be used, so it never
-/// stands in the way of setting up a wallet that can. A setup record that can't be read counts.
+/// stands in the way of setting up a wallet that can. Neither does one Orbit can't confirm as the
+/// user's ([`super::connected_safe::mark_stands`]): what it offers instead is a new wallet. A setup
+/// record that can't be read counts.
 pub(crate) fn counts_as_set_up(settings: &Settings, cfg: &crate::settings::MachineConfig) -> bool {
     if cfg.safe.is_zero() {
         return false;
     }
     let records = super::quick_setup::Store::new(settings.state_dir().join("quick-setup"));
-    !cfg.module.is_zero()
-        || cfg.deploy_block.is_some()
-        || records.set_up_here(&cfg.chain, cfg.safe) != Ok(false)
+    records.set_up_here(&cfg.chain, cfg.safe) != Ok(false)
         || records.module_recorded_for(&cfg.chain, cfg.safe) != Ok(false)
+        || ((!cfg.module.is_zero() || cfg.deploy_block.is_some())
+            && !super::connected_safe::mark_stands(settings, cfg))
 }
 
 /// Whether any configured Safe [`counts_as_set_up`].
@@ -197,6 +202,28 @@ pub(crate) fn any_set_up(settings: &Settings) -> bool {
         .machines
         .values()
         .any(|c| counts_as_set_up(settings, c))
+}
+
+/// Refuse a new setup on `chain`, before anything is created, when a Safe that can't be used holds
+/// the name setup gives its own Safe there: the new one could not be saved.
+fn name_is_free(settings: &Settings, chain: &str) -> Result<(), ScopeError> {
+    let name = super::corridor::machine_name(chain);
+    let store = super::quick_setup::Store::new(settings.state_dir().join("quick-setup"));
+    let made = store
+        .get(chain, super::quick_setup::QuickSetupState::SafeDeployed)
+        .map_err(|e| e.to_string())?
+        .and_then(|r| r.actual);
+    match settings.machines.get(&name) {
+        Some(cfg) if !cfg.safe.is_zero() && Some(cfg.safe) != made => Err(ScopeError {
+            message: format!(
+                "A new wallet can't be set up on {} yet: the wallet {} connected there earlier can't be used with Orbit, and it holds the name \"{name}\" that the new wallet needs. This step created nothing. The user can have it renamed in Orbit's settings file ([safes.{name}]), which leaves the wallet itself as it is; then start setup again.",
+                crate::kit_chain::display_name(chain),
+                cfg.safe.to_checksum(None),
+            ),
+            data: Some(serde_json::json!({"code": "setup_name_taken", "safe": name})),
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// The scope an owner page READ uses when its link names no Safe: the one Safe set up on that
@@ -316,7 +343,12 @@ fn validate_with(
                 .find(|(n, _)| *n == name)
                 .ok_or("Destination Safe is not configured on this chain")?,
         ),
-        None if !in_the_way => None,
+        None if !in_the_way => {
+            if !read_only {
+                name_is_free(settings, network.key)?;
+            }
+            None
+        }
         None => return Err(safe_required(settings, chain, &configured)),
     };
     let store = super::quick_setup::Store::new(settings.state_dir().join("quick-setup"));

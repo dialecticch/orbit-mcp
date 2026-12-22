@@ -224,13 +224,18 @@ async fn an_unknown_owner_is_listed_marked_and_never_asked_for_money() {
     assert_eq!(row(&page, "base-safe")["ownership_not_confirmed"], true);
     assert!(row(&page, "demo")["ownership_not_confirmed"].is_null());
 
-    // get_first_action and get_onboarding_status: nothing asks for money or names the address.
-    let first = svc
-        .get_first_action(Parameters(
+    // get_first_action and get_onboarding_status: nothing asks for money.
+    #[cfg(feature = "write")]
+    let first = Some(
+        svc.get_first_action(Parameters(
             serde_json::from_value(serde_json::json!({"safe": "base-safe"})).unwrap(),
         ))
         .await
-        .unwrap();
+        .unwrap(),
+    );
+    // The read-only build has no first action.
+    #[cfg(not(feature = "write"))]
+    let first: Option<CallToolResult> = None;
     let status = svc
         .get_onboarding_status(Parameters(OnboardingStatusArgs {
             detail: Some(true),
@@ -239,7 +244,8 @@ async fn an_unknown_owner_is_listed_marked_and_never_asked_for_money() {
         }))
         .await
         .unwrap();
-    for (what, r) in [("first action", first), ("status", status)] {
+    let first = first.map(|r| ("first action", r));
+    for (what, r) in first.into_iter().chain([("status", status)]) {
         let text = r.content[0].as_text().unwrap().text.clone();
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(v["ownership_not_confirmed"], true, "{what}: {v}");
@@ -249,6 +255,132 @@ async fn an_unknown_owner_is_listed_marked_and_never_asked_for_money() {
             "{what}: {text}"
         );
     }
+}
+
+/// An unconfirmed wallet leaves the place, the name and the default free for the wallet setup
+/// makes. That one is then saved beside it, is the default, and stays it after a reload; the
+/// unconfirmed one stays listed with its mark.
+#[tokio::test]
+async fn setup_saves_its_wallet_beside_an_unconfirmed_one() {
+    use crate::onboard::corridor::{ExistingMachine, record_deployed_safe};
+    for starter in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let url = rpc::serve(network(Some(STRANGER))).await;
+        let svc = crate::tools::tests::offline_service_with(dir.path(), |s| {
+            s.rpc_urls
+                .insert("base".into(), crate::settings::Endpoints::One(url));
+            let mut placeholder = s.machines["demo"].clone();
+            s.machines.clear();
+            if starter {
+                placeholder.safe = Address::ZERO;
+                placeholder.module = Address::ZERO;
+                placeholder.default_context = true;
+                s.machines.insert("my-safe".into(), placeholder);
+            }
+        })
+        .await;
+        let path = svc.settings().config_path();
+        std::fs::write(&path, toml::to_string(&svc.settings()).unwrap()).unwrap();
+        connect(&svc, true).await.unwrap();
+        let load = || {
+            let mut s = crate::settings::Settings::load_from(&path).unwrap();
+            s.state_dir = Some(dir.path().to_path_buf());
+            s
+        };
+        let s = load();
+        let name = "base-safe-2266";
+        assert_eq!(s.machines[name].safe, SAFE);
+        assert!(!s.machines[name].default_context);
+        assert_eq!(s.machines.contains_key("my-safe"), starter);
+        assert!(connected_safe::not_confirmed(&s, name));
+        crate::onboard::setup_scope::validate(&s, "base", None).unwrap();
+
+        let made = Address::repeat_byte(0x77);
+        record_deployed_safe(
+            &path,
+            "base",
+            made,
+            Address::repeat_byte(0x78),
+            &ExistingMachine::from_settings(&s),
+            1_700_000_000,
+            Some(7),
+        )
+        .unwrap();
+        let s = load();
+        assert_eq!(s.machines["base-safe"].safe, made);
+        assert_eq!(s.default_machine(), Some("base-safe"), "starter {starter}");
+        assert_eq!(s.machines[name].safe, SAFE);
+        assert!(connected_safe::not_confirmed(&s, name));
+    }
+}
+
+/// What only tells the user about their wallets never gives a marked wallet's address in full, and
+/// the status doesn't call the new setup it offers needless. A step for exactly that Safe keeps it.
+#[tokio::test]
+async fn chat_answers_give_no_address_of_an_unconfirmed_wallet_to_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path(), &rpc::serve(network(Some(STRANGER))).await).await;
+    configured(&svc);
+    svc.inner
+        .settings
+        .write()
+        .unwrap()
+        .machines
+        .get_mut("base-safe")
+        .unwrap()
+        .module = MODULE;
+    let full = format!("{SAFE:#x}");
+    let status = async |named: Option<&str>| {
+        let args = OnboardingStatusArgs {
+            detail: Some(true),
+            machine: named.map(Into::into),
+            chain: Some("base".into()),
+        };
+        let sent = serde_json::json!({"safe": named}).as_object().cloned();
+        let r = connected_safe::hold_outcome(
+            &svc.settings(),
+            "get_onboarding_status",
+            sent.as_ref(),
+            svc.get_onboarding_status(Parameters(args)).await,
+        )
+        .unwrap();
+        r.content[0].as_text().unwrap().text.clone()
+    };
+    // Without a mark the address is there, and this network needs no new setup.
+    let text = status(Some("base-safe")).await;
+    assert!(text.to_lowercase().contains(&full), "{text}");
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(v["quick_setup"]["base"]["not_needed"].is_string(), "{v}");
+
+    connected_safe::mark(dir.path(), 8453, SAFE, &[STRANGER]).unwrap();
+    for named in [Some("base-safe"), Some("demo"), None] {
+        let text = status(named).await;
+        assert!(!text.to_lowercase().contains(&full), "{named:?}: {text}");
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(v["quick_setup"]["base"].is_object(), "{named:?}: {v}");
+        assert!(v["quick_setup"]["base"]["not_needed"].is_null(), "{v}");
+    }
+
+    let answer = serde_json::json!({"rows": [
+        {"safe": "base-safe", "safe_address": SAFE.to_checksum(None)},
+        {"safe": "demo", "safe_address": OTHER_SAFE.to_checksum(None)},
+    ], "note": format!("[safes.base-safe] = {full}.")});
+    let through = |tool: &str| {
+        let text = serde_json::to_string(&answer).unwrap();
+        let sent = CallToolResult::success(vec![Content::text(text)]);
+        let r = connected_safe::hold_outcome(&svc.settings(), tool, None, Ok(sent)).unwrap();
+        serde_json::from_str::<serde_json::Value>(&r.content[0].as_text().unwrap().text).unwrap()
+    };
+    for tool in ["get_balances", "get_portfolio", "health_check"] {
+        let v = through(tool);
+        assert_eq!(v["rows"][0]["safe_address"], "0xf39F\u{2026}2266", "{tool}");
+        assert_eq!(v["rows"][1], answer["rows"][1], "{tool}");
+        assert_eq!(
+            v["note"], "[safes.base-safe] = 0xf39f\u{2026}2266.",
+            "{tool}"
+        );
+    }
+    assert_eq!(through("finalize_setup"), answer);
 }
 
 /// A record taken from the network says who controls the Safe, not that the user does.

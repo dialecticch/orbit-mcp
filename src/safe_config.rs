@@ -367,6 +367,31 @@ pub struct SafeBlock {
     pub deploy_block: Option<u64>,
 }
 
+/// Take the default from the Safe `name`. Everything else in the file stays, comments included.
+pub fn clear_default(path: &std::path::Path, name: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let raw = std::fs::read_to_string(path)?;
+    let mut out = raw
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| std::io::Error::other("Existing Safe configuration is invalid"))?;
+    out.get_mut("safes")
+        .and_then(|safes| safes.get_mut(name))
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .ok_or_else(|| std::io::Error::other("Safe table is missing"))?
+        .remove("default_context");
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("Configuration has no parent"))?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    staged
+        .as_file()
+        .set_permissions(std::fs::metadata(path)?.permissions())?;
+    staged.write_all(out.to_string().as_bytes())?;
+    staged.as_file().sync_all()?;
+    staged.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
 /// Appends `[safes.<name>]` blocks (and any `[rpc_urls]` line a custom chain needs) to an existing
 /// config, timestamped backup first, nothing else touched. A missing file gets the starter template
 /// instead (`write_bootstrap_config`).
@@ -461,6 +486,14 @@ pub fn write_safe_blocks(
             table["default_context"] = toml_edit::value(true);
         }
         safes.insert(&b.name, toml_edit::Item::Table(table));
+    }
+    if set_default_context
+        && replaced_first
+        && let Some(table) = safes
+            .get_mut(&first.name)
+            .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        table.insert("default_context", toml_edit::value(true));
     }
     let out = out.to_string();
     out.parse::<toml::Value>()
