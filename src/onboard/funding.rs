@@ -55,8 +55,14 @@ pub fn align_chat_next(body: &mut Value, chain: &str) {
         {
             body["tell_the_user"] = json!(words);
         }
-        body["summary"] =
-            json!("Next: add gas to your agent's wallet so Orbit can create your Safe.");
+        let offer = &body["operator_funding"]["gas_route_offer"];
+        let plan_goes_on =
+            offer["funding_plan"] == true && offer["reason"] == "route_price_pending";
+        body["summary"] = json!(if plan_goes_on {
+            "Next: Orbit moves the gas with the spending plan you approved. You don't need to send anything."
+        } else {
+            "Next: add gas to your agent's wallet so Orbit can create your Safe."
+        });
         if body["rail"].is_object() {
             body["rail"]["next"] = json!(ask);
         }

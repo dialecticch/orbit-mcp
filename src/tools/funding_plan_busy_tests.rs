@@ -69,6 +69,41 @@ async fn a_send_refused_for_now_waits_and_the_next_run_finishes_it() {
     assert_eq!(asked(&relay), 6, "the sixth was refused");
     assert_eq!(f.base_send_count(), 1);
 
+    // Until then nobody is asked for money, on any surface the agent or the owner reads.
+    let route = crate::tools::gas_route_tools::GasRoute::Catalog(f.routes.clone());
+    let need = Some(U256::from(10u128.pow(16)));
+    let mut offer = crate::tools::operator_funding::route_offer(
+        &f.ctx, &route, "arbitrum", operator, None, need,
+    )
+    .await;
+    assert_eq!(offer["reason"], "route_price_pending", "{offer}");
+    svc.note_plan_on_offer("arbitrum", &mut offer);
+    let mut status = json!({
+        "current": "deploy",
+        "operator_funding": {"address": operator, "balance_wei": "0", "added_network": true,
+            "known_shortfall_wei": "10000000000000000", "gas_route_offer": offer},
+        "quick_setup": {"arbitrum": {"next": {"kind": "needs_person", "state": "operator_ready"}}},
+    });
+    crate::onboard::funding::align_chat_next(&mut status, "arbitrum");
+    let next = status["next"].as_str().unwrap();
+    assert!(
+        next.contains("`run_funding_plan` again in a minute"),
+        "{next}"
+    );
+    assert!(
+        next.contains("ask nobody to approve or send anything"),
+        "{next}"
+    );
+    assert_eq!(
+        status["quick_setup"]["arbitrum"]["next"]["next_action"],
+        next
+    );
+    assert!(status["tell_the_user"].is_null(), "{status}");
+    let said = status.to_string().to_lowercase();
+    for ask in ["please send", "send it themselves", "add gas", "you: "] {
+        assert!(!said.contains(ask), "{ask}: {said}");
+    }
+
     pass(&f, 60);
     let out = svc.funding_plan_run().await.unwrap();
     assert_eq!(out["steps"].as_array().unwrap().len(), 1, "{out}");

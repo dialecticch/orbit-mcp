@@ -456,16 +456,7 @@ impl Service {
                 .flatten();
             value["gas_route_offer"] =
                 route_offer(&self.pipeline(), route, chain, operator, machine, need).await;
-            // The spending plan already approved this spend, so nobody is asked again.
-            if value["gas_route_offer"]["available"] == true
-                && self.funding_plan_covers_route(chain)
-            {
-                value["gas_route_offer"]["funding_plan"] = json!(true);
-            } else if self.funding_plan_covers_route(chain) && self.funding_plan_tops_up_base() {
-                // The agent is short on Base, and the approved plan has its Safe top it up first, then moves the gas.
-                value["gas_route_offer"]["funding_plan"] = json!(true);
-                value["gas_route_offer"]["funding_plan_top_up"] = json!(true);
-            }
+            self.note_plan_on_offer(chain, &mut value["gas_route_offer"]);
         }
         // The one figure to send, formatted where the agent's ask is.
         if let Some(amount) = crate::onboard::quick_setup::send_amount(&value) {
@@ -482,6 +473,23 @@ impl Service {
             value["known_shortfall_amount"] = json!(known);
         }
         value
+    }
+
+    /// The spending plan already approved this spend, so nobody is asked again.
+    pub(crate) fn note_plan_on_offer(&self, chain: &str, offer: &mut Value) {
+        if !self.funding_plan_covers_route(chain) {
+            return;
+        }
+        // Without a price for the moment, the plan's next run moves the gas.
+        if offer["available"] == true || offer["reason"] == "route_price_pending" {
+            offer["funding_plan"] = json!(true);
+        }
+        if offer["available"] != true && self.funding_plan_tops_up_base() {
+            // The agent is short on Base, and the approved plan has its Safe top it up first, then
+            // moves the gas.
+            offer["funding_plan"] = json!(true);
+            offer["funding_plan_top_up"] = json!(true);
+        }
     }
 
     /// The later networks the one gas figure on Base covers. The figure's later-networks row and a

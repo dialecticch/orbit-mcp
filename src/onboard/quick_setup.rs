@@ -1034,6 +1034,12 @@ pub fn fund_the_operator_from(chain_name: &str, funding: &serde_json::Value) -> 
             "The spending plan the owner approved covers this: the owner's Safe on Base first tops up the agent's own gas there, then Orbit moves it to {network}. Call `run_funding_plan` (ask nobody to approve or send anything) until the gas to {network} is sent, then `get_gas_send_status` until it says delivered, then run `run_quick_setup` again."
         );
     }
+    if needed && offer["reason"] == "route_price_pending" && offer["funding_plan"] == true {
+        let from = crate::kit_chain::display_name(offer["from_chain"].as_str().unwrap_or("base"));
+        return format!(
+            "The spending plan the owner approved covers this: Orbit moves it from the agent's own gas on {from} to {network}, but couldn't get a price for that right now. Call `run_funding_plan` again in a minute (ask nobody to approve or send anything), then `get_gas_send_status` until it says delivered, then run `run_quick_setup` again."
+        );
+    }
     if needed && offer["reason"] == "route_price_pending" {
         let from = crate::kit_chain::display_name(offer["from_chain"].as_str().unwrap_or("base"));
         let themselves = direct_gas_ask_words(chain_name, funding)
