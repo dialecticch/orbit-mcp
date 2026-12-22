@@ -18,7 +18,7 @@ import {NeedsYouCard} from './NeedsYouCard';
 import {OnchainSection,useOnchainPause} from './OnchainPause';
 import {NetworkCheckSection,useNetworkCheck} from './NetworkCheck';
 import {TransfersSection} from './TransfersCard';
-import {activityStatus,doneBy,entriesFor,missingSentence,portfolioSummary,scopeDoc,signedMoney,type PortfolioSummary} from './overviewModel';
+import {activityStatus,doneBy,entriesFor,missingSentence,unpricedSentences,portfolioSummary,scopeDoc,signedMoney,type PortfolioSummary} from './overviewModel';
 import {globalPortfolioModel,money,type GlobalPortfolioSnapshot} from './portfolioModel';
 import {completedSetupFor,openSetupStep,orbitFinishingChange,setupUnread} from './setupDone';
 import {HomeSetup} from './HomeSetup';
@@ -151,7 +151,7 @@ function MoneyCard({portfolio,since,week,notSetUp,wallets=[],staleAt,onOpen}:Pic
  const link=<p className="v-ov-go-line"><button type="button" className="v-link" onClick={()=>onOpen('portfolio')}>View portfolio</button></p>;
  if(!s&&portfolio.failed&&!notSetUp)return <section className="v-card v-ov-money" aria-labelledby="v-mh" data-home-section="portfolio"><div>{head}<Warn onRetry={portfolio.retry}>Couldn’t load your balances just now.</Warn></div></section>;
  if(!s&&!notSetUp)return <section className="v-card v-ov-money" aria-labelledby="v-mh" data-home-section="portfolio"><div>{head}<span className="v-ov-sk big"/><p className="v-ov-since" role="status">Reading your balances…</p></div><span className="v-ov-sk line"/></section>;
- const empty=notSetUp||(!!s&&(s.total===null||s.total<=0n)&&!s.groups.length&&!s.unreadable&&!s.missing.length);
+ const empty=notSetUp||(!!s&&(s.total===null||s.total<=0n)&&!s.groups.length&&!s.unreadable&&!s.missing.length&&!s.unpricedNames.length);
  if(empty)return <section className="v-card" aria-labelledby="v-mh" data-home-section="portfolio">
   <div className="v-ov-money one"><div>{head}<div className="v-ov-big">$0.00</div><p className="v-ov-since">{notSetUp?'Your balances show here once your wallet is set up.':'Nothing here yet. When you add money to your wallet, it shows here.'}</p></div></div>
   {!notSetUp&&wallets.length>0&&<div className="v-ov-wallets">{wallets.map(w=><Row key={w.scope.safe} id={`add:${w.scope.safe}`} icon={<NetworkIcon chain={w.scope.chainId} name={w.name}/>} label={w.name} open={who===w.scope.safe} onToggle={()=>setWho(x=>x===w.scope.safe?null:w.scope.safe)}>
@@ -162,8 +162,9 @@ function MoneyCard({portfolio,since,week,notSetUp,wallets=[],staleAt,onOpen}:Pic
  const old=portfolio.old??null,stale=portfolio.stale??[];
  const approx=s!.approximate||s!.missing.length>0||stale.length>0;
  const note=old?(staleAt?<p className="v-ov-since">{`Last known value, from ${old}`}</p>:<Warn onRetry={portfolio.retry}>{`Couldn’t read your balances just now. This is the last known value, from ${old}.`}</Warn>)
-  :stale.length?<Warn onRetry={portfolio.retry}>{stale.map(x=>`Couldn’t read ${x.network} just now. Its last known value is counted, from ${x.at}.`).join(' ')}</Warn>
-  :s!.missing.length?<Warn onRetry={portfolio.retry}>{s!.missing.map(missingSentence).join(' ')}</Warn>
+  :stale.length?<Warn onRetry={portfolio.retry}>{stale.map(x=>`Couldn’t read ${x.network} just now. Its last known value is counted, from ${x.at}.`).concat(unpricedSentences(s!)).join(' ')}</Warn>
+  :s!.missing.length?<Warn onRetry={portfolio.retry}>{s!.missing.map(missingSentence).concat(unpricedSentences(s!)).join(' ')}</Warn>
+  :s!.unpricedNames.length?<p className="v-ov-since">{unpricedSentences(s!).join(' ')}</p>
   :s!.approximate?<p className="v-ov-since">Some holdings couldn’t be priced, so this is what could be.</p>
   :since!=null?<p className="v-ov-since" data-since><b>{signedMoney(since)}</b> since yesterday<span className="v-sr">. Deposits, withdrawals and moves between networks count too, so this isn’t profit.</span></p>:null;
  const big=<div className={old?'v-ov-big old':'v-ov-big'} data-total>{approx&&<><Glyph c="≈"/>{' '}</>}{money(s!.total,'USD')}</div>;
@@ -208,7 +209,7 @@ export function HomeView(props:HomeViewProps) {
  // With nothing else waiting, the heading says what the held card says, never "Nothing needs you." above it.
  const heldLine=heldOut.length?(heldOut[0].phase==='approving'?REVIEW_SENDING:heldOut[0].line):null;
  const down=portfolio.failed&&!portfolio.value&&needs.server===null&&needs.failed&&!notSetUp;
- const s=portfolio.value,empty=!!s&&(s.total===null||s.total<=0n)&&!s.groups.length&&!s.unreadable&&!s.missing.length;
+ const s=portfolio.value,empty=!!s&&(s.total===null||s.total<=0n)&&!s.groups.length&&!s.unreadable&&!s.missing.length&&!s.unpricedNames.length;
  const setupShown=!!setup&&!props.setupEmpty;
  const [lead,rest]=leadSentence({agent:agent.state,needs:needs.server===null&&!notSetUp?null:count,down,staleAt:down?null:props.staleAt??null,notSetUp,setupUnfinished:setupShown,setupUnread:!!props.setupUnread,unread:!!props.needsUnread,termsOpen:!!props.termsOpen,empty,held:heldLine});
  const stale=!!props.staleAt&&!down;

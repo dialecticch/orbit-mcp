@@ -28,6 +28,23 @@ const text=(node:Node):string=>node.children.map(c=>typeof c==='string'?c:text(c
 let view:ReactTestRenderer|undefined;
 afterEach(async()=>{await act(async()=>view?.unmount());view=undefined;vi.resetAllMocks();});
 
+describe('a holding without a price',()=>{
+ const token=(name:string,amount:string)=>({token:name,address:'0x'+(name==='wstETH'?'c':'d').repeat(40),amount,quantity_unit:name,registered_in:'feed_only',pricing_issue:{code:'pricing_error',reason:'no data'}}) as unknown as PortfolioSnapshot['idle_balances'][number];
+ const both=(d:GlobalPortfolioSnapshot)=>{const s=portfolioSummary(d);return [renderToStaticMarkup(<HomeView {...props({portfolio:{value:s,failed:false,retry:vi.fn()}})}/>),renderToStaticMarkup(<PortfolioSummaryView summary={s} sub="" doc={d} asOf={null} old={null} busy={false} onRefresh={vi.fn()}/>)];};
+ const plus=(...t:ReturnType<typeof token>[])=>{const x=safe();return doc([{...x,idle_balances:[...x.idle_balances,...t]}]);};
+ it('is named on both pages, and the rest still counts',()=>{
+  for(const html of both(plus(token('wstETH','0.40')))){
+   expect(html).toContain('wstETH has no price just now, so it isn’t in the total.');expect(html).not.toContain('Some holdings couldn’t be priced');expect(html).toContain('≈');
+  }
+  for(const html of both(plus(token('wstETH','0.40'),token('cbETH','1'))))expect(html).toContain('cbETH and wstETH have no price just now, so they aren’t in the total.');
+ });
+ it('nothing held of it: not named',()=>{for(const html of both(plus(token('wstETH','0.00'))))expect(html).not.toContain('wstETH');});
+ it('the only thing held: never "Nothing here yet"',()=>{
+  const d=doc([{...safe(),positions:[],idle_balances:[token('wstETH','0.40')]}]);
+  for(const html of both(d)){expect(html).toContain('wstETH has no price just now');expect(html).not.toContain('Nothing here yet');expect(html).not.toContain('Add money to get started');expect(html).not.toContain('$0.00');}
+ });
+});
+
 describe('when something was read',()=>{
  it('says the time the way the drafts do',()=>{
   const today=new Date();today.setHours(9,12,0,0);
