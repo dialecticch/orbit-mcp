@@ -2,7 +2,7 @@
 // Holdings group as Tokens (by symbol, one row per network, nothing merged across networks), Earning (lent out, a vault or
 // a pool) and Trading (the Hyperliquid account).
 import {chainName} from './ChainIcon';
-import {globalPortfolioModel,holdingGroups,partialEligible,partialPortfolio,visibleHoldingGroups,decimal,type GlobalPortfolioSnapshot,type HoldingGroup,type PortfolioRow,type PortfolioSnapshot} from './portfolioModel';
+import {globalPortfolioModel,holdingGroups,partialEligible,realWallets,partialPortfolio,visibleHoldingGroups,decimal,type GlobalPortfolioSnapshot,type HoldingGroup,type PortfolioRow,type PortfolioSnapshot} from './portfolioModel';
 import {unpricedCount} from './purposeModel';
 import type {SafeScope} from './ownerNavigation';
 import type {TimelineEntry} from '../api';
@@ -89,7 +89,8 @@ function missingParts(doc:GlobalPortfolioSnapshot,rows:readonly SafeRow[]):Missi
 }
 
 /** The document narrowed to one Safe (and its Hyperliquid account). No scope: unchanged. */
-export function scopeDoc(doc:GlobalPortfolioSnapshot,scope?:SafeScope|null):GlobalPortfolioSnapshot {
+export function scopeDoc(given:GlobalPortfolioSnapshot,scope?:SafeScope|null):GlobalPortfolioSnapshot {
+ const doc=realWallets(given);
  if(!scope)return doc;
  const address=scope.address.toLowerCase();
  const mine=(s:GlobalPortfolioSnapshot['safes'][number])=>'error' in s?s.safe===scope.safe

@@ -10,7 +10,7 @@ import {consoleCall,type NetworkCapability,type OnboardingStatus} from '../api';
 import {completedSetupFor} from './setupDone';
 import {scopeForSafe} from './ownerShellModel';
 import {initialOwnerSection,defaultSettingsItem,type SettingsGroup,type SettingsItem} from './ownerNavigation';
-import {OwnerShell,shellSafes} from './OwnerShell';
+import {OwnerShell,WalletAddress,shellSafes} from './OwnerShell';
 import {HomePage,bellNote,overviewPageNeeds,pageProtection,useOverviewReads} from './HomePage';
 import {bellNeeds} from './NeedsYouCard';
 import {RulesPage,agentProposal} from './RulesPage';
@@ -212,7 +212,7 @@ function ControlledConsole({route,navigate,safes,scopes,safesError=null,onboardi
    case 'on-chain-limits':return gated('on-chain limits',()=>adapters.onchain?.(scope)??<p role="status">On-chain controls are unavailable in this build. Price feeds and transfer permissions remain available in their sections.</p>);
    case 'pending-changes':{const update=waitingRootUpdate(setupStatus,scope.safe);return <>{update&&<PendingRootUpdateCard update={update} safe={scope.safe}/>}<UpdateInFlight.Provider value={updateInFlightFor(setupStatus,scope.safe)}>{adapters.checkout?.(scope)??<p role="status">Pending changes are unavailable in this build.</p>}</UpdateInFlight.Provider></>;}
    case 'mandate-proposals':return pendingApprovals;
-   case 'owners-networks':return <section data-console-panel="settings"><SafeSettingsPanel key={safe??'none'} safe={safe} onApiKey={()=>open('api-key')}/><section aria-label="Connected networks"><h3>Networks</h3>{safesError?<p role="status">Your networks could not be read just now, so this list may be incomplete. Nothing has changed on your wallets.</p>:!safes.length&&<p>No networks are configured yet.</p>}{safes.map(s=><div key={s.name} className="console-context"><ChainIcon chain={s.chain}/><strong>{chainName(s.chain)}</strong><span>{s.display_name||s.name}</span><Address value={s.safe} label="Wallet" chain={s.chain}/></div>)}</section></section>;
+   case 'owners-networks':return <section data-console-panel="settings"><SafeSettingsPanel key={safe??'none'} safe={safe} onApiKey={()=>open('api-key')}/><section aria-label="Connected networks"><h3>Networks</h3>{safesError?<p role="status">Your networks could not be read just now, so this list may be incomplete. Nothing has changed on your wallets.</p>:!safes.length&&<p>No networks are configured yet.</p>}{safes.map(s=><div key={s.name} className="console-context"><ChainIcon chain={s.chain}/><strong>{chainName(s.chain)}</strong><span>{s.display_name||s.name}</span><WalletAddress value={s.safe} chain={s.chain}/></div>)}</section></section>;
    case 'add-network':return <section data-console-panel="add-network"><h3>Add a network</h3><p>Set up this wallet on another network. Your approval keys, settings and packages carry over where the network allows it.</p><div className="actions"><button className="primary" onClick={()=>onAddChain(scope,'manage_networks')}>Add a network</button></div></section>;
    case 'endpoints':return <SettingsPanel bare safe={safe} onApprovals={onApprovals} onStage={stageModule} navigation={{section:'networks',onChange:()=>{}}}/>;
    case 'recovery':return <RecoveryBackup settings/>;
@@ -236,6 +236,8 @@ function ControlledConsole({route,navigate,safes,scopes,safesError=null,onboardi
  // stage into Pending changes exactly as the catalog does.
  const packagesPage=():ReactNode=><PackagesPage route={route} scopes={scopes} navigate={navigate} stage={adapters.stageChange}/>;
  const payer=planScope(scopes);
+ // A new network copies its setup from a wallet that is the user's.
+ const addFrom=scope&&!scopes.some(s=>s.notConfirmed&&s.safe===scope.safe)?scope:planScope(scopes.filter(s=>!s.notConfirmed));
  const billingNav:BillingNav={
   changePlan:tier=>navigate({page:'billing',section:'plans',...(tier==='basic'||tier==='pro'?{planPick:tier}:{}),...(scope?{scope}:{})}),
   billing:()=>navigate({page:'billing',...(scope?{scope}:{})}),
@@ -285,11 +287,11 @@ function ControlledConsole({route,navigate,safes,scopes,safesError=null,onboardi
   {section==='activity'&&<ActivityPage safes={safes} scope={scope} onReview={()=>navigate({page:'home',...(scope?{scope}:{})})}/>}
   {section==='settings'&&area==='settings'&&<SettingsPage item={item} scope={scope} safes={safes} scopes={scopes} panelFor={settingsPanelFor}
    actions={setupActions} note={scope&&setupRetired?<p className="v-muted v-small">Setup is not available for this network in this release.</p>:null}
-   onOpen={(next,at)=>navigate(settingsRoute(next,at??scope))} onAddNetwork={(scope??planScope(scopes))?()=>onAddChain((scope??planScope(scopes))!,'manage_networks'):undefined} onRules={()=>navigate({page:'rules',...(scope?{scope}:{})})} onContinueSetup={sc=>onSetup(sc)}/>}
+   onOpen={(next,at)=>navigate(settingsRoute(next,at??scope))} onAddNetwork={addFrom?()=>onAddChain(addFrom,'manage_networks'):undefined} onRules={()=>navigate({page:'rules',...(scope?{scope}:{})})} onContinueSetup={sc=>onSetup(sc)}/>}
   {section==='settings'&&area!=='settings'&&<div className="op-manage" data-settings-page>
    <div className="workspace-heading"><div><p className="eyebrow">{AREA_LABELS[area]}</p><h2>{current?current.display_name||current.name:AREA_LABELS[area]}</h2></div><div className="op-management-actions">{scope&&waitingRootUpdate(setupStatus,scope.safe)?<button onClick={()=>open('pending-changes')}>Review pending change</button>:(scope&&openSetupStep(setupStatus,scope)==='backup'?<button onClick={()=>open('recovery')}>Save your backup</button>:scope&&!completedSetup(setupStatus,scope)&&!setupRetired&&<button onClick={()=>onSetup(scope)}>{setupStatus?.safe===safe?'Resume setup':'Setup'}</button>)}{scope&&setupRetired&&<p className="small muted">Setup is not available for this network in this release.</p>}</div></div>
    <label className="field op-safe-switch"><span>Wallet</span><select value={safe??''} onChange={e=>selectSafe(e.target.value)}><option value="">Select a wallet</option>{scopes.map(s=><option key={s.safe} value={s.safe}>{safes.find(row=>row.name===s.safe)?.display_name||s.safe} · {chainName(s.chain)}</option>)}</select></label>
-   {current&&<div className="op-manage-context"><ChainIcon chain={current.chain}/><div><strong>{current.display_name||current.name} <span className="muted">· {chainName(current.chain)}</span></strong><Address value={current.safe} label="Wallet" chain={current.chain}/></div></div>}
+   {current&&<div className="op-manage-context"><ChainIcon chain={current.chain}/><div><strong>{current.display_name||current.name} <span className="muted">· {chainName(current.chain)}</span></strong>{!current.ownership_not_confirmed&&<Address value={current.safe} label="Wallet" chain={current.chain}/>}</div></div>}
    {!scope&&<p role="status">{scopes.length?'Choose a wallet above to see its settings.':'No wallet is configured yet. Finish setup to see its settings here.'}</p>}
    <p className="op-area-lede">{AREA_LEDES[area]}</p>
    {!group?<div className="op-settings-groups" role="list">{areaGroups.map(g=><button key={g.id} type="button" role="listitem" className="op-settings-group" onClick={()=>openGroup(g.id)}><strong>{g.label}</strong><span>{g.sub}</span><small>{g.items.map(i=>i.label).join(' · ')}</small></button>)}</div>

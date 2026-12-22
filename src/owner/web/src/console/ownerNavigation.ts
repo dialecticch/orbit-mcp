@@ -263,7 +263,7 @@ export function serializeOwnerNavigation(route: OwnerRoute): string {
   return '?'+result;
 }
 export interface NetworkIdentity {chain:string;chain_id:number}
-export interface ManagedSafeIdentity {name:string;chain:string;safe:string}
+export interface ManagedSafeIdentity {name:string;chain:string;safe:string;/** Connected, and Orbit can't confirm it is the user's: never a wallet to choose. */ownership_not_confirmed?:boolean}
 export interface CatalogIdentity {package_id:string;name:string;curator:{id:string};tier?:string;chains?:number[]}
 export interface NavigationSnapshot {
   // undefined means unavailable/not loaded, [] means authoritative empty response.
@@ -323,7 +323,7 @@ export function resolveOwnerNavigation(route:OwnerRoute,snapshot:NavigationSnaps
       const d=journey.destination;checkNetwork(d.chain,d.chainId,'destination');
       if(d.scope)checkScope(d.scope,'destination');
       else if(snapshot.safes===undefined)fail('unavailable_safes','destination');
-      else if(snapshot.safes.some(s=>s.chain===d.chain&&!/^0x0{40}$/i.test(s.safe)))fail('destination_selection_required','destination');
+      else if(snapshot.safes.some(s=>s.chain===d.chain&&!s.ownership_not_confirmed&&!/^0x0{40}$/i.test(s.safe)))fail('destination_selection_required','destination');
     }
   }
   let selectedPackage:CatalogIdentity|undefined;

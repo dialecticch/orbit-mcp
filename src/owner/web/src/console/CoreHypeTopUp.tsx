@@ -1,4 +1,4 @@
-import {Address} from '../wizard/Address';
+import {WalletAddress} from './OwnerShell';
 import {SignedSteps} from './SignedSteps';
 import {useEffect,useRef,useState} from 'react';
 import {consoleCall} from '../api';
@@ -50,7 +50,7 @@ export function CoreHypeTopUp({safe,safeAddress,chainId}:{safe:string;safeAddres
   {status&&status.route_available&&<>
    <p>Your wallet sends HYPE to HyperCore itself, so the credit lands on your wallet's Core account. Orbit prepares one batch for you to review and execute. {coreHypeSteps(status)} Orbit does not execute this; you do.</p>
    <dl className="readable-details">
-    <div><dt>Wallet</dt><dd><Address value={status.safe_address} label="Wallet" chain="hyperevm"/></dd></div>
+    <div><dt>Wallet</dt><dd><WalletAddress value={status.safe_address} chain="hyperevm"/></dd></div>
     <div><dt>Amount</dt><dd>{pending&&status.batch?`${status.batch.amount_hype} HYPE`:<input className="wz-input" inputMode="decimal" aria-label="Amount of HYPE" value={amount} disabled={busy} onChange={e=>setAmount(e.target.value)} placeholder="0.05"/>}</dd></div>
     <div><dt>Current Core HYPE</dt><dd>{current===null?'Unavailable':`${current} HYPE`}</dd></div>
     <div><dt>Expected Core HYPE after execution</dt><dd>{pending&&status.batch?(expectedAfter(status.batch.before_core_hype_units,status.batch.amount_hype)===null?'Unavailable':`${expectedAfter(status.batch.before_core_hype_units,status.batch.amount_hype)} HYPE`):after===null?'Enter an amount':`${after} HYPE`}</dd></div>

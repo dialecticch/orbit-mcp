@@ -289,7 +289,14 @@ function externalTransitCredit(doc:GlobalPortfolioSnapshot,safe:PortfolioSnapsho
  if((safe.bridges_in_flight??[]).filter(b=>b.op_id===transit.opId).length!==1)return false;
  return doc.safes.every(entry=>!('error' in entry)&&Number.isSafeInteger(entry.chain_id)&&entry.chain_id!>0&&!!entry.safe_address&&entry.chain_id!==transit.destinationChainId);
 }
-export function globalPortfolioModel(doc: GlobalPortfolioSnapshot, now=Date.now()) {
+/** Only wallets: Orbit also lists the empty place a first setup fills later, with no address and no value. A wallet whose
+ *  value is missing counts as not read. */
+export function realWallets(doc:GlobalPortfolioSnapshot):GlobalPortfolioSnapshot {
+ if(doc.safes.every(s=>'error' in s||!!s.nav))return doc;
+ return {...doc,safes:doc.safes.flatMap(s=>'error' in s||s.nav?[s]:s.safe_address?[{safe:s.safe??s.machine??'',error:'no value'}]:[])};
+}
+export function globalPortfolioModel(given: GlobalPortfolioSnapshot, now=Date.now()) {
+ const doc=realWallets(given);
  const coreAccounts:CoreAccountModel[]=(doc.core_accounts??[]).flatMap(scope=>coreAccountModels(scope,now));
  const coreCounted=coreAccounts.reduce((s,a)=>s+a.counted,0n);
  const chain=withCoreBucket(chainAllocationModel(doc.global.chain_allocation),coreCounted,doc.global.chain_allocation), rows:PortfolioRow[]=[], holdings:Allocation[]=[], warnings:string[]=[...(doc.global.warnings??[]).filter(w=>!/Core balances and native-perp equity are shown separately|Core holdings are counted in the owner page/.test(w))], identities=new Set<string>();

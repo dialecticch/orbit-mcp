@@ -36,6 +36,13 @@ export function configuredSafeCount(safes: { safe: string }[] | null): number | 
   return safes ? safes.filter((s) => !/^0x0{40}$/i.test(s.safe)).length : null;
 }
 
+/// The only wallets Orbit lists are ones it can't confirm as the user's. The page then opens on Overview, which says so: a first
+/// setup beside such a wallet starts only from a link that asks for setup.
+export function onlyUnconfirmedSafes(safes: { safe: string; ownership_not_confirmed?: boolean }[] | null): boolean {
+  const real = (safes ?? []).filter((s) => !/^0x0{40}$/i.test(s.safe));
+  return real.length > 0 && real.every((s) => s.ownership_not_confirmed === true);
+}
+
 /// Which tab opens.
 ///
 /// `?tab=` wins in both directions: it is how someone gets back to the ceremonies page mid-setup, and how a probe reaches the

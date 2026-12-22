@@ -25,7 +25,7 @@ import { productionAdapters } from "./console/productionAdapters";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { fetchRail } from "./wizard/envelope";
 import { presetsOrReason, type ServedPresets } from "./wizard/presets";
-import { configuredSafeCount, initialTab, onboardingFrom, type Tab } from "./landing";
+import { configuredSafeCount, initialTab, onboardingFrom, onlyUnconfirmedSafes, type Tab } from "./landing";
 import { DegradedSign } from "./components/DegradedSign";
 import { boundaryProbeRequested } from "./probe";
 
@@ -151,7 +151,7 @@ function Root() {
         setBoot({
           networks: cfg.networks,
           chain,
-          tab: initialTab(REQUESTED_TAB, onboardingFrom(env, configuredSafeCount(safes))),
+          tab: initialTab(REQUESTED_TAB, onlyUnconfirmedSafes(safes) ? "settled" : onboardingFrom(env, configuredSafeCount(safes))),
           presets: presetsOrReason(cfg.presets),
         });
       })

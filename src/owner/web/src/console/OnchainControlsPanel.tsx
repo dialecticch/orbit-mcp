@@ -1,4 +1,5 @@
 import {Address} from '../wizard/Address';
+import {WalletAddress} from './OwnerShell';
 import {WaitSelect,isWaitChoice} from '../components/WaitChoice';
 import {chainName,NETWORK_IDS} from './ChainIcon';
 import {Trouble} from '../wizard/Trouble';
@@ -187,7 +188,7 @@ export function ControlFields({snapshot,pending=[],disabled=false,onStage,onInsp
  const current=snapshot.state.controls;
  const rows=[...fields.map(f=>({edit:{kind:'set_control',field:f.key,value:current?.values[f.key]??''} as ControlEdit,...f})),...Object.entries(current?.bridge_loss_bps??{}).map(([id,value])=>({edit:{kind:'set_bridge_loss',id:Number(id),bps:Number(value??0)} as ControlEdit,key:`bridge:${id}`,label:`Bridge ${id} max loss`,group:'loss',help:'The most value a guarded transfer through this bridge may lose. This does not make a route available.'}))];
  const submit=async(edit:ControlEdit)=>{try{validateControlEdit(edit);setError(null);if(await onStage(edit)){setEditing(null);setAdding(false);}}catch(e){setError((e as Error).message);}};
- return <fieldset disabled={disabled} className="onchain-fieldset onchain-controls"><dl className="readable-details"><div><dt>Wallet</dt><dd><Address value={snapshot.safe} label="Wallet" chain={snapshot.chain}/></dd></div><div><dt>Module</dt><dd><Address value={snapshot.module} label="Module" chain={snapshot.chain}/></dd></div><div><dt>Read on {chainName(snapshot.chain)}</dt><dd>Block {snapshot.block}</dd></div></dl>
+ return <fieldset disabled={disabled} className="onchain-fieldset onchain-controls"><dl className="readable-details"><div><dt>Wallet</dt><dd><WalletAddress value={snapshot.safe} chain={snapshot.chain}/></dd></div><div><dt>Module</dt><dd><Address value={snapshot.module} label="Module" chain={snapshot.chain}/></dd></div><div><dt>Read on {chainName(snapshot.chain)}</dt><dd>Block {snapshot.block}</dd></div></dl>
   {(['loss','cooldown'] as const).map(group=><section key={group}><h4>{group==='loss'?'Loss limits':'Waiting times'}</h4>{rows.filter(row=>row.group===group).map(row=>{
    const active=controlValue(row.edit,snapshot.state),isEditing=editing&&label(editing)===row.label,draft=pending.find(p=>label(p.edit)===row.label);
    return <div className="mandate-field-row" key={row.key}><div className="mandate-field-value"><strong>{row.label}</strong><span>{displayControl(row.edit,snapshot.state)}</span>{unboundedNote(row.key,active)&&<p className="small" role="note">{unboundedNote(row.key,active)}</p>}{draft&&<span className="small">Pending: {displayControl(draft.edit,draft.after)}</span>}

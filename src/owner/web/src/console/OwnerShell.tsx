@@ -1,7 +1,8 @@
 // The console frame: a left sidebar with the ORBIT wordmark and seven pages; a top bar with the Safe switcher, the
 // agent's state with Pause or Resume (shown once, here), and a bell for what needs the owner. On a phone the sidebar
 // is a drawer behind a menu button. Pages render inside it unchanged.
-import {useEffect,useRef,useState,type ReactNode,type Ref} from 'react';
+import {createContext,useContext,useEffect,useRef,useState,type ReactNode,type Ref} from 'react';
+import {Address} from '../wizard/Address';
 import type {OwnerRoute,SafeScope} from './ownerNavigation';
 import type {Navigate} from './ownerNavigationHost';
 import {SIDEBAR_ITEMS,scopedRoute,sidebarItemOf,sidebarRoute,type SidebarItem} from './sidebarModel';
@@ -19,6 +20,12 @@ import './ui/legacy.css';
 /** One configured Safe as the switcher shows it. */
 /** Said instead of the address of a connected wallet Orbit can't confirm as the user's. */
 export const NOT_CONFIRMED_NOTE="Orbit can’t confirm that this wallet is yours, so don’t send money to it. Setup creates a new wallet that you control.";
+const NotConfirmedAddresses=createContext<readonly string[]>([]);
+/** A connected wallet's own address, as a page shows it. For one Orbit can't confirm as the user's: the note, never the
+ *  address. A list of what is about to be approved names its wallets exactly, and uses `Address`. */
+export function WalletAddress({value,chain}:{value:string;chain?:string|number|null}) {
+ return useContext(NotConfirmedAddresses).includes(value.toLowerCase())?<span className="small" role="note">{NOT_CONFIRMED_NOTE}</span>:<Address value={value} label="Wallet" chain={chain}/>;
+}
 export interface ShellSafe {scope:SafeScope;label:string;/** Connected, and Orbit can't confirm it is the user's: no address to copy. */notConfirmed?:boolean}
 /** One thing waiting for the owner, as the bell lists it. */
 export interface ShellNeed {title:string;onOpen:()=>void}
@@ -208,7 +215,7 @@ export function OwnerShell({route,navigate,waiting=0,plan=null,defaultScope,safe
  const toggle=(which:Exclude<Menu,null>)=>setMenu(m=>m===which?null:which);
  const selectSafe=(scope?:SafeScope)=>{setMenu(null);if(scope?!sameSafe(scope,route.scope):!!route.scope)navigate(scopedRoute(route,scope));};
  const closeDrawer=()=>{setDrawer(false);menuButton.current?.focus?.();};
- return <ShellContext.Provider value={{agent:control,plan}}>
+ return <NotConfirmedAddresses.Provider value={safes.filter(s=>s.notConfirmed).map(s=>s.scope.address.toLowerCase())}><ShellContext.Provider value={{agent:control,plan}}>
   <div className="owner-portfolio op-app v15 v-shell" data-drawer={drawer?'open':'closed'}>
    <a className="v-skip" href="#page" onClick={e=>{e.preventDefault();document.getElementById('page')?.focus();}}>Skip to the page</a>
    <Sidebar current={current} onNavigate={go} onClose={closeDrawer} waiting={count} closeRef={closeButton}/>
@@ -224,9 +231,9 @@ export function OwnerShell({route,navigate,waiting=0,plan=null,defaultScope,safe
      {!agentHidden&&<AgentStatus agent={control} settingUp={settingUp} protectionOff={protectionOff}/>}
      <NeedsBell needs={needs} waiting={waiting} note={needsNote} open={menu==='needs'} onToggle={()=>toggle('needs')} onOverview={()=>{setMenu(null);go('home');}}/>
     </header>
-    <main className="v-content" id="page" tabIndex={-1}>{shown?.notConfirmed&&<p className="v-warnp" role="note" data-wallet-not-confirmed>{NOT_CONFIRMED_NOTE}</p>}{children}</main>
+    <main className="v-content" id="page" tabIndex={-1}>{(shown?shown.notConfirmed:safes.length>0&&safes.every(s=>s.notConfirmed))&&<p className="v-warnp" role="note" data-wallet-not-confirmed>{NOT_CONFIRMED_NOTE}</p>}{children}</main>
    </div>
    {confirming&&<PauseDialog busy={control.busy} error={control.error} onConfirm={confirm} onCancel={cancel} pausedNow={pausedNow}/>}
   </div>
- </ShellContext.Provider>;
+ </ShellContext.Provider></NotConfirmedAddresses.Provider>;
 }
