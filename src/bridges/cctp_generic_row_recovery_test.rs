@@ -1717,20 +1717,27 @@ async fn rpc_scans_a_failed_discovery_window_keeps_the_cursor_and_backs_off() {
     assert_eq!(burn_scans(&h), 3);
     assert_eq!(discovery_cursor(&h), Some(QUIET_CURSOR));
 
-    // The endpoint answers again: the next due pass reads to the head, and
-    // the next one waits for the cadence.
+    // The endpoint answers again: the next due pass reads to the head, in small steps that grow
+    // because nothing was answered so far, and the next one waits for the cadence.
     h.knobs.burn_logs_fail.store(false, Ordering::SeqCst);
     reconcile_at(&h, NOW + 360 + 480).await;
-    assert_eq!(burn_scans(&h), 4);
+    let healed = h.knobs.burn_scans.lock().unwrap().clone();
+    assert_eq!(healed[3].0, QUIET_CURSOR);
+    assert!(
+        healed[3..].windows(2).all(|w| w[1].0 == w[0].1 + 1),
+        "no block skipped or read twice: {healed:?}"
+    );
+    assert_eq!(healed.last().unwrap().1, BURN_BLOCK + 20);
+    assert!(healed.len() <= 3 + 5, "{healed:?}");
     assert_eq!(discovery_cursor(&h), Some(BURN_BLOCK + 20));
     reconcile_at(&h, NOW + 360 + 510).await;
     assert_eq!(
         burn_scans(&h),
-        4,
+        healed.len(),
         "idle: the mode's cadence, not every pass"
     );
     reconcile_at(&h, NOW + 360 + 540).await;
-    assert_eq!(burn_scans(&h), 5);
+    assert_eq!(burn_scans(&h), healed.len() + 1);
 }
 
 /// With no bridge in flight, discovery runs at the background

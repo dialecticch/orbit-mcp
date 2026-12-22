@@ -152,7 +152,13 @@ async fn find_mint_inner(
             .topic2(nonce)
             .from_block(cursor)
             .to_block(to);
-        match super::log_scan::read(dest, &filter).await {
+        // The caller's time limit can end this pass while the read waits. Then the next pass goes on
+        // as after a read without an answer.
+        let saved = p.dest_scan_window;
+        p.dest_scan_window = Some(scan.window_after(super::log_scan::NO_ANSWER));
+        let answer = super::log_scan::read(dest, &filter).await;
+        p.dest_scan_window = saved;
+        match answer {
             Ok(logs) => {
                 if scan.answered() {
                     p.dest_scan_window = Some(scan.window());
@@ -1108,6 +1114,87 @@ mod receipt_binding_tests {
             c["method"].as_str(),
             Some("eth_chainId" | "eth_blockNumber" | "eth_getLogs" | "eth_getTransactionReceipt")
         )));
+        server.abort();
+    }
+    /// A connection that never answers more than 38 blocks. The caller's time limit ends the pass
+    /// before the read's own does, and the next pass still starts smaller and gets to the head.
+    #[tokio::test]
+    async fn an_arrival_search_that_gets_no_answer_in_time_goes_on_with_smaller_ranges() {
+        use axum::{Json, Router, routing::post};
+        use serde_json::{Value, json};
+        let d = deployment();
+        let app = Router::new().route(
+            "/",
+            post(|Json(request): Json<Value>| async move {
+                let result = match request["method"].as_str().unwrap() {
+                    "eth_chainId" => json!("0x2105"),
+                    "eth_blockNumber" => json!("0x3e7"),
+                    "eth_getLogs" => {
+                        let block = |k: &str| {
+                            let hex = request["params"][0][k].as_str().unwrap();
+                            u64::from_str_radix(hex.trim_start_matches("0x"), 16).unwrap()
+                        };
+                        if block("toBlock") - block("fromBlock") + 1 > 38 {
+                            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                        }
+                        json!([])
+                    }
+                    other => panic!("unexpected RPC method: {other}"),
+                };
+                Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        crate::chain::pacing::forget(&url);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut settings: Settings =
+            serde_json::from_value(json!({"rpc_urls":{"base":url},"safes":{}})).unwrap();
+        settings.mcp.event_chunk_size = 1000;
+        let providers = Providers::from_settings(&settings).await.unwrap();
+        let safe = Address::repeat_byte(6);
+        let mut pending: PendingBridge = serde_json::from_value(json!({"bridge":"cctp_v2","bridge_id":3,"source_chain":"mainnet","dest_chain":"base","dest_chain_id":8453,"input_token":d.usdc,"output_token":d.usdc,"input_amount":"50","min_output_amount":"50","output_amount":"50","recipient":safe,"sent_unix":1,"state":"sent"})).unwrap();
+        pending.cctp_route = Some(super::super::metadata::Route {
+            from_chain: 1,
+            to_chain: 8453,
+            source: d.clone(),
+            destination: d,
+            finality: super::super::metadata::Finality::Standard,
+            message_sender: None,
+        });
+        pending.dest_scan_from = Some(0);
+        let op = OperationRow {
+            id: "no-answer".into(),
+            machine: "demo".into(),
+            kind: "bridge".into(),
+            status: "pending".into(),
+            reason_code: None,
+            reason: None,
+            remediation: None,
+            tx_hash: None,
+            detail_json: serde_json::to_string(&pending).unwrap(),
+            created_unix: 1,
+            updated_unix: 1,
+        };
+        // Nothing, then one range before the larger step gets no answer, then up to the head.
+        for (scanned_to, window) in [(None, 31), (Some(30), 31), (Some(999), 31)] {
+            let (found, scanned) = find_mint_with_budget(
+                &mut pending,
+                &op,
+                &providers,
+                &settings,
+                B256::repeat_byte(7),
+                2,
+                std::time::Duration::from_secs(1),
+            )
+            .await;
+            assert!(found.is_none());
+            assert_eq!(scanned, scanned_to);
+            assert_eq!(pending.dest_scan_window, Some(window));
+            if let Some(to) = scanned {
+                pending.dest_scan_from = Some(to + 1);
+            }
+        }
         server.abort();
     }
     #[test]

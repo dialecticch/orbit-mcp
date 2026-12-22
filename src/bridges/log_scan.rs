@@ -174,13 +174,22 @@ impl Scan {
         }
         self.window != before
     }
-    /// The window to save when a read ended the pass. Normally the same as before. But a pass in
-    /// which nothing was answered because of "too many requests" may have asked too much at once,
-    /// and the same size would be refused every time: the next pass starts much smaller, because
-    /// failed passes are minutes apart. If it was a real rate limit, a few answers bring the size
-    /// back.
+    fn is_past_head(&self, error: &str) -> bool {
+        match past_the_newest_block(error) {
+            Position::Yes => true,
+            // Only trusted for a range that ends at the head, and for the rest of that pass.
+            Position::Maybe => self.at_head || self.behind,
+            Position::No => false,
+        }
+    }
+    /// The window to save when a read ended the pass. Normally the same as before. But when nothing
+    /// was answered in the pass, the size itself may be what the connection doesn't answer, whether
+    /// it says so, says something else or stays silent, and the same size would fail every time: the
+    /// next pass starts much smaller, because failed passes are minutes apart. If the size was not
+    /// the reason (the connection was down, say), it grows back within one pass. A refusal about the
+    /// newest block is never about the size.
     pub(super) fn window_after(&self, error: &str) -> u64 {
-        if self.any_answer || !is_rate_limit(error) {
+        if self.any_answer || self.is_past_head(error) {
             return self.window;
         }
         if self.asked < self.window {
@@ -206,12 +215,7 @@ impl Scan {
         if !makinax::ext::is_range_error(error) && !grown && !grew_earlier {
             return false;
         }
-        let past_head = match past_the_newest_block(error) {
-            Position::Yes => true,
-            // Only trusted for a range that ends at the head, and for the rest of that pass.
-            Position::Maybe => self.at_head || self.behind,
-            Position::No => false,
-        };
+        let past_head = self.is_past_head(error);
         self.behind |= past_head;
         if grown {
             // Trying a larger step never makes the pass itself shorter.
@@ -235,13 +239,6 @@ impl Scan {
         self.refused = true;
         true
     }
-}
-
-fn is_rate_limit(error: &str) -> bool {
-    let e = error.to_ascii_lowercase();
-    ["429", "rate limit", "too many requests", "request limit"]
-        .iter()
-        .any(|text| e.contains(text))
 }
 
 /// Whether a refusal is about where the range lies, not how large it is: past the newest block of
@@ -268,13 +265,16 @@ fn past_the_newest_block(error: &str) -> Position {
 /// (`indexer::sync_stuck`). No number of Orbit's own.
 pub(super) const LOG_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The error of a log read that got no answer in time.
+pub(super) const NO_ANSWER: &str = "Log read timed out";
+
 pub(super) async fn read(
     provider: &crate::chain::RootProvider,
     filter: &Filter,
 ) -> Result<Vec<Log>, String> {
     tokio::time::timeout(LOG_READ_TIMEOUT, provider.get_logs(filter))
         .await
-        .map_err(|_| "Log read timed out".to_string())?
+        .map_err(|_| NO_ANSWER.to_string())?
         .map_err(|e| e.to_string())
 }
 #[cfg(test)]
@@ -712,12 +712,16 @@ mod tests {
         assert!(searches.iter().all(|s| s.0.requests == 64));
     }
 
-    /// A size nobody answered yet, refused with "too many requests" (a new install, or a saved size
-    /// after a restart): the pass ends after one request, and the third or fourth one moves on.
+    /// A size nobody answered yet (a new install, or a saved size after a restart), refused with
+    /// "too many requests", refused in other words, or not answered at all: the pass ends after one
+    /// request, and the third one moves on at the latest.
     #[test]
-    fn a_first_size_that_is_refused_with_429_gets_smaller_from_pass_to_pass() {
-        for (n, first) in [None, Some(76)].into_iter().enumerate() {
-            let urls = connection(&format!("first-{n}"));
+    fn a_first_size_that_is_never_answered_gets_smaller_from_pass_to_pass() {
+        for (first, text) in [None, Some(76)]
+            .into_iter()
+            .flat_map(|f| REFUSALS.map(|t| (f, t)))
+        {
+            let urls = connection(&format!("first-{first:?}-{}", text.len()));
             let (mut saved, mut from, mut stopped) = (first, 0, 0);
             for _ in 0..6 {
                 let mut scan = Scan::new(saved, 10_000).on(Some(&urls));
@@ -730,17 +734,17 @@ mod tests {
                     if end - from < 38 {
                         scan.answered();
                         from = end + 1;
-                    } else if !scan.retry_smaller(REFUSALS[0]) {
+                    } else if !scan.retry_smaller(text) {
                         assert_eq!(scan.requests, 1);
-                        saved = Some(scan.window_after(REFUSALS[0]));
+                        saved = Some(scan.window_after(text));
                         stopped += 1;
                         break;
                     }
                 }
-                assert!(from > start || stopped <= 2, "{first:?}: {saved:?}");
+                assert!(from > start || stopped <= 2, "{first:?}, {text}: {saved:?}");
             }
             assert!(stopped >= 1);
-            assert!(from > 3 * 1_024, "{first:?}: {from}");
+            assert!(from > 3 * 1_024, "{first:?}, {text}: {from}");
         }
     }
 
@@ -764,17 +768,45 @@ mod tests {
         assert_eq!(scan.window_after(REFUSALS[0]), 1);
     }
 
-    /// Only "too many requests" with no answer at all in the pass changes the saved size.
+    /// A connection that is down makes the saved size small, but not for long: the first pass it
+    /// answers again is back at full size.
     #[test]
-    fn other_failures_leave_the_saved_size() {
+    fn a_connection_that_was_down_is_back_at_full_size_in_one_pass() {
+        let urls = connection("down");
+        let mut saved = 10_000;
+        for _ in 0..5 {
+            let mut scan = Scan::new(Some(saved), 10_000).on(Some(&urls));
+            scan.end(0, 5_500_000);
+            let error = "error sending request for url (http://down.invalid/)";
+            assert!(!scan.retry_smaller(error));
+            saved = scan.window_after(error);
+        }
+        assert_eq!(saved, 1);
+        let mut scan = Scan::new(Some(saved), 10_000).on(Some(&urls));
+        assert!(pass(&mut scan, 0, 5_500_000, 10_000, "").0 > 500_000);
+        assert_eq!(scan.window(), 10_000);
+    }
+
+    /// Two failures that say nothing about the size: one after an answer in the same pass, and one
+    /// about the newest block.
+    #[test]
+    fn a_failure_that_is_not_about_the_size_leaves_the_saved_size() {
         let mut scan = Scan::new(None, 10_000);
         scan.end(0, 1_000_000);
-        assert_eq!(scan.window_after("Unauthorized"), 10_000);
-        assert_eq!(scan.window_after("Log read timed out"), 10_000);
-        assert_eq!(scan.window_after(REFUSALS[0]), 312);
         scan.answered();
         scan.end(10_000, 1_000_000);
-        assert_eq!(scan.window_after(REFUSALS[0]), 10_000);
+        for text in REFUSALS {
+            assert_eq!(scan.window_after(text), 10_000, "{text}");
+        }
+        for text in [
+            "error code -32602: invalid block range",
+            "block range extends beyond current head block",
+        ] {
+            let mut scan = Scan::new(None, 10_000);
+            assert_eq!(scan.end(160, 160), Some(160));
+            assert!(!scan.retry_smaller(text));
+            assert_eq!(scan.window_after(text), 10_000, "{text}");
+        }
     }
 
     /// HyperEVM: a server behind the head says nothing about size, so nothing is remembered and
