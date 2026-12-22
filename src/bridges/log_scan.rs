@@ -3,7 +3,11 @@ use alloy::{
     providers::Provider,
     rpc::types::{Filter, Log},
 };
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
 
 /// One pass over a block range, in steps the connection answers.
 ///
@@ -15,7 +19,8 @@ use std::time::{Duration, Instant};
 /// Every answered full step doubles the step, up to the configured size, so a saved window of 1 is
 /// back to normal within one pass. Only a size that was answered is saved. If the larger step is
 /// refused, for whatever reason, the pass goes on with the last size that worked and doesn't grow
-/// again; a rate limit ends the pass as always.
+/// again. The refused request doesn't count towards the pass, and later passes leave that size alone
+/// for a while ([`LargerSteps`]). A rate limit on a size that worked ends the pass as always.
 pub(super) struct Scan {
     window: u64,
     step: u64,
@@ -27,7 +32,36 @@ pub(super) struct Scan {
     behind: bool,
     requests: usize,
     started: Instant,
+    asked_at: Instant,
+    /// Whose refusals to remember between passes; `None` remembers nothing.
+    connection: Option<String>,
+    /// What was known about the connection before the larger step now asked.
+    before: Option<LargerSteps>,
 }
+
+/// What larger steps showed about one connection. Some connections refuse them every time, and each
+/// refusal costs several requests and a slower pace after it, so a refused size is asked again only
+/// after [`FIRST_WAIT`], then twice as long each time, up to [`LONGEST_WAIT`]. Forgotten once the
+/// configured size is answered. Kept in memory only.
+#[derive(Clone, Copy)]
+struct LargerSteps {
+    /// The smallest size that was refused, or whose answer never came.
+    refused: u64,
+    /// No size from `refused` up is tried before this.
+    until: Instant,
+    times: u32,
+    /// The smallest size that was reached by trying a larger step.
+    reached: u64,
+}
+const FIRST_WAIT: Duration = Duration::from_secs(60);
+const LONGEST_WAIT: Duration = Duration::from_secs(3600);
+static LARGER_STEPS: LazyLock<Mutex<HashMap<String, LargerSteps>>> =
+    LazyLock::new(Default::default);
+
+fn larger_steps() -> std::sync::MutexGuard<'static, HashMap<String, LargerSteps>> {
+    LARGER_STEPS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl Scan {
     /// `saved` is the window an earlier pass learned, `max` the configured size.
     pub(super) fn new(saved: Option<u64>, max: u64) -> Self {
@@ -43,7 +77,56 @@ impl Scan {
             behind: false,
             requests: 0,
             started: Instant::now(),
+            asked_at: Instant::now(),
+            connection: None,
+            before: None,
         }
+    }
+    /// Remembers refused larger steps for these endpoints. The URLs can carry keys: they are a key
+    /// in memory only and never logged.
+    pub(super) fn on(mut self, endpoints: Option<&[String]>) -> Self {
+        self.connection = endpoints.map(|urls| urls.join(","));
+        self
+    }
+    fn known(&self) -> Option<LargerSteps> {
+        larger_steps().get(self.connection.as_ref()?).copied()
+    }
+    fn remember(&self, known: Option<LargerSteps>) {
+        let Some(connection) = self.connection.clone() else {
+            return;
+        };
+        match known {
+            Some(known) => larger_steps().insert(connection, known),
+            None => larger_steps().remove(&connection),
+        };
+    }
+    /// Counted as refused before the answer: a pass that is cut off while it waits must not ask
+    /// again next time. An answer takes it back.
+    fn larger_step_asked(&mut self) {
+        self.before = self.known();
+        let times = self.before.map_or(0, |k| k.times);
+        let wait = FIRST_WAIT
+            .saturating_mul(1u32.checked_shl(times).unwrap_or(u32::MAX))
+            .min(LONGEST_WAIT);
+        self.remember(Some(LargerSteps {
+            refused: self.before.map_or(u64::MAX, |k| k.refused).min(self.asked),
+            until: Instant::now() + wait,
+            times: times.saturating_add(1),
+            reached: self.before.map_or(u64::MAX, |k| k.reached),
+        }));
+    }
+    fn larger_step_answered(&self) {
+        if self.asked >= self.max {
+            return self.remember(None);
+        }
+        let mut known = self.before.unwrap_or(LargerSteps {
+            refused: u64::MAX,
+            until: Instant::now(),
+            times: 0,
+            reached: u64::MAX,
+        });
+        known.reached = known.reached.min(self.asked);
+        self.remember(Some(known));
     }
     pub(super) fn end(&mut self, cursor: u64, head: u64) -> Option<u64> {
         if cursor > head || self.requests >= 64 || self.started.elapsed() >= Duration::from_secs(20)
@@ -54,6 +137,10 @@ impl Scan {
         let to = cursor.saturating_add(self.step - 1).min(head);
         self.asked = (to - cursor).saturating_add(1);
         self.at_head = to == head;
+        self.asked_at = Instant::now();
+        if self.asked > self.window {
+            self.larger_step_asked();
+        }
         Some(to)
     }
     /// The window to save for the next pass.
@@ -63,12 +150,19 @@ impl Scan {
     /// The range just asked was answered. A read that ended at the head says nothing about larger
     /// ranges, so only a full step counts. True when the window to save changed.
     pub(super) fn answered(&mut self) -> bool {
+        if self.asked > self.window {
+            self.larger_step_answered();
+        }
         if self.refused || self.asked < self.step || self.at_head {
             return false;
         }
         let before = self.window;
         self.window = self.window.max(self.asked);
-        self.step = self.step.saturating_mul(2).min(self.max);
+        let larger = self.step.saturating_mul(2).min(self.max);
+        let wait = |k: LargerSteps| larger >= k.refused && Instant::now() < k.until;
+        if !self.known().is_some_and(wait) {
+            self.step = larger;
+        }
         self.window != before
     }
     pub(super) fn retry_smaller(&mut self, error: &str) -> bool {
@@ -79,8 +173,13 @@ impl Scan {
         // Range-too-large / result-limit vs. everything else (rate limits, an unauthenticated
         // endpoint, a dead transport, ...) is classified by the same shared check
         // `makinax::ext::read_module_events` uses for its own RPC errors.
+        // A larger step than the one that worked is given up whatever the text says: some
+        // connections answer a range they find too large with "too many requests". The same goes,
+        // once a pass, for a size that only trying larger steps led to: servers behind one address
+        // can differ. A real rate limit refuses the smaller range too, and that ends the pass.
         let grown = self.asked > self.window;
-        if !makinax::ext::is_range_error(error) && (!grown || is_rate_limit(error)) {
+        let grew_earlier = !self.refused && self.known().is_some_and(|k| self.asked >= k.reached);
+        if !makinax::ext::is_range_error(error) && !grown && !grew_earlier {
             return false;
         }
         let past_head = match past_the_newest_block(error) {
@@ -90,6 +189,14 @@ impl Scan {
             Position::No => false,
         };
         self.behind |= past_head;
+        if grown {
+            // Trying a larger step never makes the pass itself shorter.
+            self.requests -= 1;
+            self.started += self.asked_at.elapsed();
+            if past_head {
+                self.remember(self.before);
+            }
+        }
         self.step = if grown { self.window } else { self.asked / 2 };
         tracing::info!(
             asked = self.asked,
@@ -104,13 +211,6 @@ impl Scan {
         self.refused = true;
         true
     }
-}
-
-fn is_rate_limit(error: &str) -> bool {
-    let e = error.to_ascii_lowercase();
-    ["429", "rate limit", "too many requests", "request limit"]
-        .iter()
-        .any(|text| e.contains(text))
 }
 
 /// Whether a refusal is about where the range lies, not how large it is: past the newest block of
@@ -327,8 +427,219 @@ mod tests {
                 assert_eq!(scan.window(), 16, "{text}, round {round}");
                 (saved, from) = (scan.window(), from + covered);
             }
-            // All but a rate limit go on with the size that worked, within the same pass.
-            assert_eq!(from > 5_000, !text.contains("429"), "{text}: {from}");
+            // Every pass goes on with the size that worked.
+            assert!(from > 5_000, "{text}: {from}");
         }
+    }
+
+    /// The refusals a public Base server gives a range of 76 blocks while it answers 38.
+    const REFUSALS: [&str; 3] = [
+        r#"HTTP error 429 with body: {"jsonrpc":"2.0","id":19,"error":{"code":-32011,"message":"request limit reached"}}"#,
+        r#"HTTP error 403 with body: {"jsonrpc":"2.0","error":{"code":-32602,"message":"Archive requests require a personal token"},"id":106}"#,
+        "Log read timed out",
+    ];
+
+    fn connection(name: &str) -> [String; 1] {
+        [format!("http://{name}.invalid")]
+    }
+    fn wait_is_over(connection: &[String]) {
+        if let Some(known) = larger_steps().get_mut(&connection.join(",")) {
+            known.until = Instant::now();
+        }
+    }
+
+    /// The main condition: where every larger range is refused, each pass covers what 0.1.18
+    /// covered (64 requests of the saved size), also in the passes that try the larger size.
+    #[test]
+    fn a_connection_that_always_refuses_the_larger_step_is_as_fast_as_before() {
+        for (n, text) in REFUSALS.into_iter().enumerate() {
+            let urls = connection(&format!("always-{n}"));
+            let (mut saved, mut from, mut tries) = (38, 0, 0);
+            for round in 0..40 {
+                if round % 10 == 9 {
+                    wait_is_over(&urls);
+                }
+                let start = from;
+                let mut scan = Scan::new(Some(saved), 10_000).on(Some(&urls));
+                while let Some(end) = scan.end(from, 5_500_000) {
+                    if end - from + 1 > 38 {
+                        tries += 1;
+                        assert!(scan.retry_smaller(text), "{text}, round {round}");
+                        continue;
+                    }
+                    scan.answered();
+                    from = end + 1;
+                }
+                saved = scan.window();
+                assert_eq!(saved, 38, "{text}, round {round}");
+                assert_eq!(from - start, 64 * 38, "{text}, round {round}");
+            }
+            assert_eq!(tries, 5, "{text}: once, then once after each wait");
+        }
+    }
+
+    /// The same over HTTP, through the connection layer with its own retries: the larger range costs
+    /// one bounded round of requests, and the next pass doesn't ask it at all.
+    #[tokio::test]
+    async fn a_larger_range_answered_with_429_is_asked_once_not_every_pass() {
+        use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+        use serde_json::{Value, json};
+        use std::sync::{Arc, Mutex};
+        let asked = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let seen = asked.clone();
+        let app = Router::new().route(
+            "/",
+            post(move |Json(request): Json<Value>| {
+                let seen = seen.clone();
+                async move {
+                    assert_eq!(request["method"], "eth_getLogs");
+                    let block = |k: &str| {
+                        let hex = request["params"][0][k].as_str().unwrap();
+                        u64::from_str_radix(hex.trim_start_matches("0x"), 16).unwrap()
+                    };
+                    let size = block("toBlock") - block("fromBlock") + 1;
+                    seen.lock().unwrap().push(size);
+                    let id = &request["id"];
+                    if size > 38 {
+                        let error = json!({"code": -32011, "message": "request limit reached"});
+                        let body = json!({"jsonrpc": "2.0", "id": id, "error": error});
+                        return (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
+                    }
+                    Json(json!({"jsonrpc": "2.0", "id": id, "result": []})).into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        crate::chain::pacing::forget(&url);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let provider = alloy::providers::ProviderBuilder::new()
+            .connect_client(crate::chain::pacing::timed_client(url.parse().unwrap()))
+            .erased();
+        let urls = [url];
+        let retries = crate::chain::pacing::MAX_RETRIES as usize;
+        for larger in [1 + retries, 0] {
+            asked.lock().unwrap().clear();
+            let mut scan = Scan::new(Some(38), 10_000).on(Some(&urls));
+            let mut from = 0;
+            while let Some(to) = scan.end(from, 5_500_000) {
+                let filter = Filter::new().from_block(from).to_block(to);
+                match read(&provider, &filter).await {
+                    Ok(_) => {
+                        scan.answered();
+                        from = to + 1;
+                    }
+                    Err(e) => assert!(scan.retry_smaller(&e), "{e}"),
+                }
+            }
+            assert_eq!(from, 64 * 38);
+            let asked = asked.lock().unwrap().clone();
+            assert_eq!(asked.iter().filter(|s| **s > 38).count(), larger);
+            assert_eq!(asked.len(), 64 + larger);
+        }
+        server.abort();
+    }
+
+    /// A real rate limit refuses the smaller range too: one more request, then the pass ends.
+    #[test]
+    fn a_rate_limit_on_everything_ends_the_pass_after_one_more_request() {
+        let urls = connection("busy");
+        let mut scan = Scan::new(Some(38), 10_000).on(Some(&urls));
+        assert_eq!(scan.end(0, 1_000_000), Some(37));
+        scan.answered();
+        assert_eq!(scan.end(38, 1_000_000), Some(113));
+        assert!(scan.retry_smaller(REFUSALS[0]));
+        assert_eq!(scan.end(38, 1_000_000), Some(75));
+        assert!(!scan.retry_smaller(REFUSALS[0]));
+        assert_eq!(scan.window(), 38);
+        // The next pass asks once and stops.
+        let mut scan = Scan::new(Some(38), 10_000).on(Some(&urls));
+        assert_eq!(scan.end(38, 1_000_000), Some(75));
+        assert!(!scan.retry_smaller(REFUSALS[0]));
+    }
+
+    /// Once the connection answers larger ranges again, the search is back at full size in the
+    /// first pass after the wait, and nothing is remembered.
+    #[test]
+    fn a_connection_that_recovers_gets_full_steps_again() {
+        let urls = connection("recovers");
+        let mut scan = Scan::new(Some(38), 10_000).on(Some(&urls));
+        assert_eq!(pass(&mut scan, 0, 5_500_000, 38, REFUSALS[0]).0, 64 * 38);
+        // Within the wait the larger size isn't asked, even though it would be answered.
+        let mut scan = Scan::new(Some(38), 10_000).on(Some(&urls));
+        assert_eq!(pass(&mut scan, 0, 5_500_000, 10_000, "").0, 64 * 38);
+        wait_is_over(&urls);
+        let mut scan = Scan::new(Some(38), 10_000).on(Some(&urls));
+        assert!(pass(&mut scan, 0, 5_500_000, 10_000, "").0 > 500_000);
+        assert_eq!(scan.window(), 10_000);
+        assert!(!larger_steps().contains_key(&urls.join(",")));
+    }
+
+    /// The waits get longer, up to an hour.
+    #[test]
+    fn the_wait_doubles_up_to_an_hour() {
+        let urls = connection("waits");
+        for minutes in [1, 2, 4, 8, 16, 32, 60, 60] {
+            wait_is_over(&urls);
+            let before = Instant::now();
+            let mut scan = Scan::new(Some(38), 10_000).on(Some(&urls));
+            pass(&mut scan, 0, 5_500_000, 38, REFUSALS[0]);
+            let wait = larger_steps()[&urls.join(",")].until - before;
+            let expected = Duration::from_secs(minutes * 60);
+            assert!(
+                wait >= expected && wait < expected + Duration::from_secs(30),
+                "{minutes}: {wait:?}"
+            );
+        }
+    }
+
+    /// The caller's time limit can cut a pass off while the larger step is unanswered.
+    #[test]
+    fn a_larger_step_that_was_cut_off_is_not_asked_again_at_once() {
+        let urls = connection("cut-off");
+        let mut scan = Scan::new(Some(38), 10_000).on(Some(&urls));
+        scan.end(0, 1_000_000);
+        scan.answered();
+        assert_eq!(scan.end(38, 1_000_000), Some(113));
+        drop(scan);
+        let mut scan = Scan::new(Some(38), 10_000).on(Some(&urls));
+        assert_eq!(pass(&mut scan, 38, 1_000_000, 38, "").0, 64 * 38);
+    }
+
+    /// Servers behind one address can differ: a size answered once and then refused again goes back
+    /// to the smaller one instead of ending every pass.
+    #[test]
+    fn a_size_that_is_refused_again_goes_back_to_the_smaller_one() {
+        for refused_first in [true, false] {
+            let urls = connection(&format!("differs-{refused_first}"));
+            if refused_first {
+                let mut scan = Scan::new(Some(38), 10_000).on(Some(&urls));
+                pass(&mut scan, 0, 5_500_000, 38, REFUSALS[0]);
+                wait_is_over(&urls);
+            }
+            let mut scan = Scan::new(Some(38), 10_000).on(Some(&urls));
+            pass(&mut scan, 0, 5_500_000, 76, REFUSALS[0]);
+            assert_eq!(scan.window(), 76);
+            let mut scan = Scan::new(Some(76), 10_000).on(Some(&urls));
+            assert_eq!(
+                pass(&mut scan, 0, 5_500_000, 38, REFUSALS[0]).0,
+                63 * 38,
+                "refused first: {refused_first}"
+            );
+            assert_eq!(scan.window(), 38);
+        }
+    }
+
+    /// HyperEVM: a server behind the head says nothing about size, so nothing is remembered and
+    /// the next pass grows as before.
+    #[test]
+    fn a_server_behind_the_head_is_not_remembered_as_a_size() {
+        let urls = connection("behind");
+        let mut scan = Scan::new(Some(1), 10_000).on(Some(&urls));
+        assert_eq!(scan.end(0, 2), Some(0));
+        scan.answered();
+        assert_eq!(scan.end(1, 2), Some(2));
+        assert!(scan.retry_smaller("error code -32602: invalid block range"));
+        assert!(!larger_steps().contains_key(&urls.join(",")));
     }
 }

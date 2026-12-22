@@ -406,7 +406,8 @@ async fn scan_windows(
     };
     let window_key = format!("{}:window", cursor_key(machine));
     let learned_window = store.lock().unwrap().checkpoint(&window_key).ok().flatten();
-    let mut scan = super::log_scan::Scan::new(learned_window, chunk);
+    let mut scan =
+        super::log_scan::Scan::new(learned_window, chunk).on(providers.endpoints(&cfg.chain));
     while let Some(to) = scan.end(cursor, head) {
         let filter = Filter::new()
             .address(deployment.token_messenger)
