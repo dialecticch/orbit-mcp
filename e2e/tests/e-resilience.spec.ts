@@ -7,6 +7,7 @@ import type { RpcCall } from '../src/faults.js';
 import type { Owner } from '../src/owner.js';
 import { Finish, nothingSentTwice } from '../src/finish.js';
 import { Protect } from '../src/protect.js';
+import { Retry } from '../src/retry.js';
 
 test.use({ chains: ['base'] });
 
@@ -85,53 +86,46 @@ const limitSignatures = (owner: Owner) => owner.wallet.calls.filter(c => c.metho
  * approval couldn't be sent, its own Try again, until the wallet is asked. (A locator handler doesn't fire while
  * a poll waits, so the presses are made here.)
  */
-async function approveThroughFaults(owner: Owner, page: Page) {
+async function approveThroughFaults(owner: Owner, page: Page, retry: Retry) {
   // After limits signed from “Approve with your wallet”, the setup approval (step 2 of 2) starts by itself once Orbit
   // has prepared it: nothing is pressed for it, only the page's “Try again” when offered. Otherwise the owner presses.
   const bySelf = owner.setupStartsBySelf();
-  const approve = owner.button('Approve with your wallet');
   const asked = () => owner.wallet.calls.filter(c => /^(personal_sign|eth_signTypedData_v4|eth_sendTransaction)$/.test(c.method)).length;
   const before = asked();
   const done = () => bySelf ? owner.signedAfterLimits() : asked() > before;
-  const again = page.getByRole('button', { name: 'Try again', exact: true });
   const end = Date.now() + (PATIENCE || 600_000);
   while (!done()) {
-    if (Date.now() > end) throw new Error(bySelf ? 'the wallet was never asked to approve the setup by itself' : 'the wallet was never asked to approve the setup');
-    if (await again.first().isVisible().catch(() => false)) await again.first().click().catch(() => {});
-    else if (!bySelf && await approve.isVisible().catch(() => false) && await approve.isEnabled().catch(() => false)) await approve.click().catch(() => {});
+    if (Date.now() > end) throw new Error(`${bySelf ? 'the wallet was never asked to approve the setup by itself' : 'the wallet was never asked to approve the setup'}; pressed: ${retry.said()}`);
+    await retry.pressOffered(!bySelf, 'Try again');
     await page.waitForTimeout(3_000);
   }
 }
 
-/** The page's own retry buttons, which a person presses when offered (a locator handler doesn't fire while a poll waits). */
-const RETRY = /^(Check again|Check now|Try again|Retry)$/;
-
 /** Wait for Orbit's own word, pressing the page's offered retry as a person would while they wait. */
-async function waitPressingRetries<T>(page: Page, what: string, f: () => T | null | Promise<T | null>, timeoutMs: number,
+async function waitPressingRetries<T>(retry: Retry, what: string, f: () => T | null | Promise<T | null>, timeoutMs: number,
   asking: () => Promise<boolean> = async () => false): Promise<T> {
-  const retry = page.getByRole('button', { name: RETRY });
   let last = 0;
   return eventually(what, async () => {
     const v = await f();
     if (v !== null && v !== undefined) return v;
     // While the page asks the owner to approve something, a person answers that and doesn't press a retry beside it.
-    if (Date.now() - last > 5_000 && !await asking() && await retry.first().isVisible().catch(() => false)) {
+    if (Date.now() - last > 5_000 && !await asking()) {
       last = Date.now();
-      await retry.first().click({ timeout: 5_000 }).catch(() => {});
+      await retry.pressOffered(false);
     }
     return null;
   }, timeoutMs);
 }
 
 /** The first setup up to the limits screen, the same steps a person takes. */
-async function upToLimits(owner: Owner, world: World) {
+async function upToLimits(owner: Owner, world: World, retry: Retry) {
   await owner.open();
   await owner.accessCode();
   await owner.connectWallet();
   await owner.continueWithWallet();
   await owner.createAgentWalletAndBackup();
   await owner.fundAgent();
-  const safe = await waitPressingRetries(owner.page, 'Orbit to record the new Safe', () => safeOf(world, 'base'), 600_000);
+  const safe = await waitPressingRetries(retry, 'Orbit to record the new Safe', () => safeOf(world, 'base'), 600_000);
   expect(await isOwner(world, 'base', safe, OWNER)).toBe(true);
   await owner.choosePackages();
   await owner.limits('1000', 'Cautious');
@@ -165,17 +159,12 @@ test('first setup completes through a rate-limited, flaky connection', async ({ 
   await finish.refuseFirst();
   // A person presses the page's own retry when it offers one; nothing else. A press on the preparation's own
   // Try again is counted: preparation must get past its connection fault by itself.
-  const retry = page.getByRole('button', { name: RETRY });
-  let preparationPresses = 0;
+  const retry = new Retry(page, NETWORK_WORDS);
   const protect = new Protect(page, world, 'base');
-  await page.addLocatorHandler(retry, async () => {
-    // The owner is asked to approve protection: that is pressed (or about to be), not “Check again” beside it.
-    if (await protect.shown()) return;
-    if (await page.getByText(NETWORK_WORDS).isVisible().catch(() => false)) preparationPresses++;
-    await retry.first().click().catch(() => {});
-  }, { noWaitAfter: true, times: 200 });
+  // The owner is asked to approve protection: that is pressed (or about to be), not “Check again” beside it.
+  await retry.whileActing(() => protect.shown());
 
-  const safe = await upToLimits(owner, world);
+  const safe = await upToLimits(owner, world, retry);
 
   // (a) The limits are signed once. Orbit's first check of the signature can't read the owners (every
   // eth_blockNumber dropped, its own second read too), says retryable, and the page sends the same signature again.
@@ -196,14 +185,15 @@ test('first setup completes through a rate-limited, flaky connection', async ({ 
   steady();
   note('forced', `limits approvals ${seen.approvals.map(a => a.status).join(',')}; setup runs ${seen.runs}, composition lost its connection in ${seen.composeRetry}`);
 
-  await approveThroughFaults(owner, page);
+  await approveThroughFaults(owner, page, retry).finally(() => retry.report());
   expect(limitSignatures(owner), 'the limits were never asked again').toBe(1);
   protect.watch();
-  await waitPressingRetries(page, 'Orbit to finish setup with protection on', async () => {
+  await waitPressingRetries(retry, 'Orbit to finish setup with protection on', async () => {
     protect.fail();
     await finish.pressIfShown();
     return (await setupDoneByOrbit(world, 'base').catch(() => false)) || null;
   }, PATIENCE || 900_000, () => protect.shown()).finally(() => {
+    retry.report();
     if (!finish.worked) note('finish', `pressed: ${finish.presses.join(' | ') || 'never'}`);
     if (protect.presses.length) note('protection', `pressed: ${protect.presses.join(' | ')}`);
   });
@@ -218,7 +208,7 @@ test('first setup completes through a rate-limited, flaky connection', async ({ 
   expect(relay.injected.length, 'the relay did inject faults').toBeGreaterThan(0);
   const ready = await owner.readyOnceOrbitIsDone();
   expect(ready.byItself, `the page says “Your Orbit is ready.” by itself once Orbit is done. Shown: ${ready.shown}`).toBe(true);
-  expect(preparationPresses, 'nobody pressed Try again on preparation').toBe(0);
+  expect(retry.countedPresses, 'nobody pressed Try again on preparation').toBe(0);
   expect(owner.faults).toEqual([]);
 });
 
@@ -230,12 +220,13 @@ test('preparation that keeps losing its connection says so, and Try again works 
   test.setTimeout(30 * 60_000);
   const relay = world.forks.base!.relay;
   const seen = listen(page);
-  await upToLimits(owner, world);
+  await upToLimits(owner, world, new Retry(page, NETWORK_WORDS));
   relay.set({ rate429: 0, rateDrop: 1, match: compositionReads(world) });
   await owner.signSetupApproval();
   const words = page.getByText(NETWORK_WORDS);
   await expect(words).toBeVisible({ timeout: 900_000 });
-  const again = owner.button('Try again');
+  // The words' own button: another message on the page can carry a “Try again” too.
+  const again = page.locator('.setup-preparation-inline').filter({ has: words }).getByRole('button', { name: 'Try again', exact: true });
   await expect(again).toBeEnabled();
   expect(seen.composeRetry, 'the page prepared again by itself before saying so').toBeGreaterThan(1);
   // Nothing more runs by itself once the page has said so.
