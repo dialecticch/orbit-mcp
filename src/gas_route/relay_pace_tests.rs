@@ -4,6 +4,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::chain::ProvidersExt as _;
 use crate::gas_route::relay::BUSY;
 use crate::gas_route::tests::{DEPOSIT, Fixture, fixture};
 use crate::gas_route::{PlanError, Role, prepare, price_for_plan, send};
@@ -30,7 +31,7 @@ impl Limit {
 /// The page asks for a refused plan again after this long, and offers sending the gas yourself
 /// after the second refusal in a row.
 const PAGE_ASKS_AGAIN: u64 = 45;
-const FOUR: [&str; 4] = ["hyperevm", "mainnet", "arbitrum", "optimism"];
+const FOUR: [&str; 4] = ["hyperevm", "mainnet", "optimism", "robinhood"];
 const TWO: [&str; 2] = ["hyperevm", "mainnet"];
 const BOUND: Duration = Duration::from_secs(25);
 

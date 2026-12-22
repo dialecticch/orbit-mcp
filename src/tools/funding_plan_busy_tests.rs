@@ -3,7 +3,7 @@ use super::*;
 use crate::gas_route::relay_pace::tests::{asked, pass, plan, setup};
 use crate::onboard::funding_plan as fp;
 
-const TWO: [&str; 2] = ["mainnet", "arbitrum"];
+const TWO: [&str; 2] = ["mainnet", "optimism"];
 
 fn route_line(chain: &str, operator: Address) -> Line {
     Line {
@@ -32,6 +32,7 @@ fn route_line(chain: &str, operator: Address) -> Line {
 async fn a_send_refused_for_now_waits_and_the_next_run_finishes_it() {
     let (f, relay) = setup(true).await;
     f.count_base_sends_in_the_nonce();
+    f.mine_base_sends();
     let svc = &f.service;
     let operator = f.ctx.operator.unwrap();
     // Base is set up, and the route is the signed one.
@@ -73,18 +74,18 @@ async fn a_send_refused_for_now_waits_and_the_next_run_finishes_it() {
     let route = crate::tools::gas_route_tools::GasRoute::Catalog(f.routes.clone());
     let need = Some(U256::from(10u128.pow(16)));
     let mut offer = crate::tools::operator_funding::route_offer(
-        &f.ctx, &route, "arbitrum", operator, None, need,
+        &f.ctx, &route, "optimism", operator, None, need,
     )
     .await;
     assert_eq!(offer["reason"], "route_price_pending", "{offer}");
-    svc.note_plan_on_offer("arbitrum", &mut offer);
+    svc.note_plan_on_offer("optimism", &mut offer);
     let mut status = json!({
         "current": "deploy",
         "operator_funding": {"address": operator, "balance_wei": "0", "added_network": true,
             "known_shortfall_wei": "10000000000000000", "gas_route_offer": offer},
-        "quick_setup": {"arbitrum": {"next": {"kind": "needs_person", "state": "operator_ready"}}},
+        "quick_setup": {"optimism": {"next": {"kind": "needs_person", "state": "operator_ready"}}},
     });
-    crate::onboard::funding::align_chat_next(&mut status, "arbitrum");
+    crate::onboard::funding::align_chat_next(&mut status, "optimism");
     let next = status["next"].as_str().unwrap();
     assert!(
         next.contains("`run_funding_plan` again in a minute"),
@@ -95,7 +96,7 @@ async fn a_send_refused_for_now_waits_and_the_next_run_finishes_it() {
         "{next}"
     );
     assert_eq!(
-        status["quick_setup"]["arbitrum"]["next"]["next_action"],
+        status["quick_setup"]["optimism"]["next"]["next_action"],
         next
     );
     assert!(status["tell_the_user"].is_null(), "{status}");
@@ -107,7 +108,7 @@ async fn a_send_refused_for_now_waits_and_the_next_run_finishes_it() {
     pass(&f, 60);
     let out = svc.funding_plan_run().await.unwrap();
     assert_eq!(out["steps"].as_array().unwrap().len(), 1, "{out}");
-    assert_eq!(out["steps"][0]["id"], "gas_route:arbitrum", "{out}");
+    assert_eq!(out["steps"][0]["id"], "gas_route:optimism", "{out}");
     assert_eq!(out["steps"][0]["state"], "sent", "{out}");
     assert_eq!(out["status"], "complete", "{out}");
     assert_eq!(asked(&relay), 8);

@@ -2681,6 +2681,10 @@ pub(crate) mod tests {
             base.call_checks_value = checks_value;
             base.balance_error = balance_error;
         }
+        /// Every deposit is mined as soon as it is broadcast.
+        pub(crate) fn mine_base_sends(&self) {
+            self.stub.lock().unwrap().base.mined = Some(true);
+        }
         /// The source network counts each broadcast in the pending nonce.
         pub(crate) fn count_base_sends_in_the_nonce(&self) {
             self.stub.lock().unwrap().base.nonce_follows_sends = true;
