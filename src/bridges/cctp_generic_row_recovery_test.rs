@@ -75,6 +75,9 @@ struct Knobs {
     burn_logs_fail: AtomicBool,
     /// The same, only for windows that reach this block or a later one (0: off).
     burn_logs_fail_from: AtomicU64,
+    /// The burn search gets only the logs it asked for, as from a real server. Without it the
+    /// search meets the receipt's other logs, which it can't read, and stops before the burn.
+    logs_by_topic: AtomicBool,
     /// Both chains refuse larger log ranges than this (0: off), without saying why.
     logs_at_most: AtomicU64,
     /// Burn-discovery `eth_getLogs` calls the source received,
@@ -383,7 +386,11 @@ async fn rpc(chain_id: u64, burns: Value, knobs: Arc<Knobs>) -> String {
                             }
                         }
                         Some(if chain_id == 999 && from_block <= BURN_BLOCK && BURN_BLOCK <= to_block {
-                            receipt["logs"].clone()
+                            let mut logs = receipt["logs"].as_array().unwrap().clone();
+                            if knobs.logs_by_topic.load(Ordering::SeqCst) {
+                                logs.retain(|l| l["topics"][0] == json!(burn_topic));
+                            }
+                            json!(logs)
                         } else {
                             json!([])
                         })
@@ -1161,6 +1168,7 @@ mod claims_159 {
         use crate::bridges::cctp_discover::cursor_key;
         for settled in [false, true] {
             let c = claims().await;
+            c.h.knobs.logs_by_topic.store(true, Ordering::SeqCst);
             let mut row = c.h.row(OP);
             if settled {
                 let mut p = c.detail();
@@ -1207,6 +1215,7 @@ mod claims_159 {
     async fn a_failed_read_and_a_restart_leave_no_gap_while_the_step_grows() {
         use crate::bridges::cctp_discover::cursor_key;
         let c = claims().await;
+        c.h.knobs.logs_by_topic.store(true, Ordering::SeqCst);
         let window = format!("{}:window", cursor_key("source"));
         {
             let s = c.h.store.lock().unwrap();
@@ -1237,6 +1246,8 @@ mod claims_159 {
         assert!(second[0].0 <= stopped + 1, "no gap: {stopped} {second:?}");
         assert!(second.windows(2).all(|w| w[1].0 == w[0].1 + 1));
         assert_eq!(second.last().unwrap().1, BURN_BLOCK + 20);
+        let saved = store.lock().unwrap().checkpoint(&cursor_key("source"));
+        assert_eq!(saved.unwrap(), Some(BURN_BLOCK + 20), "read up to the head");
         assert_eq!(
             store
                 .lock()
@@ -1364,6 +1375,7 @@ mod claims_159 {
         use crate::bridges::{FOUND_LATER_UNCHECKED, cctp_discover::cursor_key};
         let h = harness(Arc::new(Knobs::default())).await;
         facts_checked(&h);
+        h.knobs.logs_by_topic.store(true, Ordering::SeqCst);
         let search = async |at: i64| {
             h.store
                 .lock()
