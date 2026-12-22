@@ -66,6 +66,9 @@ struct Knobs {
     single_burn: AtomicBool,
     /// `usedNonces` on the destination says the message was received.
     nonce_used: AtomicBool,
+    /// The destination answers everything but that question; the count says it was asked.
+    nonce_unread: AtomicBool,
+    nonce_unread_asked: AtomicU64,
     /// Our message was claimed in one transaction with another one: the nonce the scan
     /// asked for, once it asked.
     bundled_claim: AtomicBool,
@@ -397,6 +400,16 @@ async fn rpc(chain_id: u64, burns: Value, knobs: Arc<Knobs>) -> String {
                     }
                     "eth_getCode" if claimable => Some(json!("0x6001")),
                     "eth_getCode" => Some(json!("0x")),
+                    "eth_call"
+                        if knobs.nonce_unread.load(Ordering::SeqCst)
+                            && req["params"][0]
+                                .to_string()
+                                .contains(&selector("usedNonces(bytes32)")) =>
+                    {
+                        knobs.nonce_unread_asked.fetch_add(1, Ordering::SeqCst);
+                        return Json(json!({"jsonrpc": "2.0", "id": req["id"],
+                            "error": {"code": -32603, "message": "internal error"}}));
+                    }
                     "eth_call" if claimable => Some(destination_call(
                         req["params"][0]["data"]
                             .as_str()
@@ -1353,9 +1366,15 @@ mod claims_159 {
             c.h.knobs.claimable.store(false, Ordering::SeqCst);
             c.one_shot(&c.h.store, NOW).await;
             assert_eq!(counted(&c, &c.h.store).await, before, "no answer");
+            c.h.knobs.claimable.store(true, Ordering::SeqCst);
+            c.h.knobs.nonce_unread.store(true, Ordering::SeqCst);
+            c.one_shot(&c.h.store, NOW + 5).await;
+            assert!(c.h.knobs.nonce_unread_asked.load(Ordering::SeqCst) > 0);
+            assert_eq!(counted(&c, &c.h.store).await, before, "only this unread");
+            assert_eq!(c.sends(), 0, "unread is no permission to claim");
             let store = c.fresh_store();
             assert_eq!(counted(&c, &store).await, before, "after a restart");
-            c.h.knobs.claimable.store(true, Ordering::SeqCst);
+            c.h.knobs.nonce_unread.store(false, Ordering::SeqCst);
             let after = if received { U256::ZERO } else { amount };
             for round in 1..4 {
                 c.one_shot(&store, NOW + 10 * round).await;
