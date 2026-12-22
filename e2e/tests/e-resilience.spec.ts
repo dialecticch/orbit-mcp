@@ -1,4 +1,4 @@
-import type { Page, Response } from '@playwright/test';
+import type { Page, Request, Response } from '@playwright/test';
 import { test, expect, note } from '../src/fixtures.js';
 import { OWNER, type World } from '../src/world.js';
 import { eventually, isOwner, moduleEnabled, moduleOf, safeOf } from '../src/chain.js';
@@ -41,6 +41,33 @@ function compositionReads(world: World): (c: RpcCall) => boolean {
     }
     return false;
   };
+}
+
+/**
+ * The first setup run that starts from now on fails as a whole: Orbit can't read the network's id, whose requests are cut
+ * from the moment the page asks for the run until Orbit has said so. Later runs get through. `match` is for the relay;
+ * `failed` and `again` say when that run failed and when the page asked for the next one, `missing` how often Orbit then
+ * answered that packages aren't installed yet.
+ */
+function failNextRun(page: Page) {
+  let armed = false, asked: Request | null = null;
+  const run = { failed: 0, answer: '', again: 0, missing: 0, match: (c: RpcCall) => armed && c.method === 'eth_chainId' };
+  const is = (r: Request, tool: string) => r.method() === 'POST' && new URL(r.url()).pathname === `/api/console/${tool}`;
+  page.on('request', r => {
+    if (!is(r, 'run_quick_setup')) return;
+    if (run.failed) { run.again ||= Date.now(); return; }
+    if (!asked) { asked = r; armed = true; }
+  });
+  page.on('response', async r => {
+    const req = r.request();
+    if (req === asked) {
+      armed = false;
+      // The time first: the page may ask for the next run while the answer is still being read here.
+      run.failed = Date.now();
+      run.answer = `${r.status()} ${/"code":"([a-z_]+)"/.exec(await r.text().catch(() => ''))?.[1] ?? 'no code'}`;
+    } else if (is(req, 'generate_onboarding_batch') && r.status() === 400 && (await r.text().catch(() => '')).includes('"packages_not_installed"')) run.missing++;
+  });
+  return run;
 }
 
 /** Every `composed` object in an answer, also inside a JSON text a tool answer carries. */
@@ -148,11 +175,13 @@ async function upToLimits(owner: Owner, world: World, retry: Retry) {
  * ORBIT_E2E_FAULT_SEED). The owner does exactly what they do on a good day,
  * plus the page's own "Check again" / "Check now" / "Try again" when offered.
  *
- * On top of the steady faults, two forced ones prove the page gets past them
+ * On top of the steady faults, three forced ones prove the page gets past them
  * by itself: Orbit's check of the limits signature loses its owner read (the
- * page sends the same signature again; the wallet signs once), and composing
- * the setup loses its connection after the limits (the page prepares again;
- * nobody presses Prepare or the preparation's Try again).
+ * page sends the same signature again; the wallet signs once), the run that
+ * installs the packages after the limits fails as a whole (the page starts it
+ * again; nobody presses anything), and composing the setup then loses its
+ * connection (the page prepares again; nobody presses Prepare or the
+ * preparation's Try again).
  *
  * The page's own finish after the setup went through is refused once too: “Finish” is on screen, a person presses it, and
  * setup then ends with protection on and nothing sent twice. When the faults stop Orbit from turning protection on by
@@ -184,15 +213,24 @@ test('first setup completes through a rate-limited, flaky connection', async ({ 
   await owner.signSetupApproval();
   retry.limitsSigned(owner.setupStartsBySelf());
   await first;
-  // (b) From here, composition loses its connection until Orbit has told the page so once.
-  relay.set({ rate429: 0, rateDrop: 1, only: undefined, match: compositionReads(world) });
+  // (b) The next setup run fails as a whole, once. (c) In the runs after it, composition loses its connection until Orbit
+  // has told the page so once.
+  const install = failNextRun(page), composition = compositionReads(world);
+  relay.set({ rate429: 0, rateDrop: 1, only: undefined, match: c => install.match(c) || (install.failed > 0 && composition(c)) });
   await expect.poll(() => seen.approvals.length, { message: 'the first limits answer was read' }).toBeGreaterThan(0);
   expect(seen.approvals[0], 'the first limits check could not read the owners').toMatchObject({ status: 422, retryable: true });
   await expect.poll(() => seen.approvals.some(a => a.status === 200), { message: 'the page sent the limits signature again and it was accepted', timeout: 120_000 }).toBe(true);
   expect(new Set(seen.approvals.map(a => a.signature)).size, 'every approval carried the same signature').toBe(1);
   expect(limitSignatures(owner), 'the wallet signed the limits once').toBe(1);
 
-  await expect.poll(() => seen.composeRetry, { message: 'a setup run whose composition lost its connection', timeout: 900_000 }).toBeGreaterThan(0);
+  await expect.poll(() => install.failed, { message: 'the setup run after the limits was answered', timeout: 300_000 }).toBeGreaterThan(0);
+  await expect.poll(() => install.answer, { message: 'that run failed because Orbit could not reach the network' }).toBe('400 rpc_unreachable');
+  const composedBefore = seen.composeRetry, pressedBefore = retry.presses.length;
+  await expect.poll(() => install.again, { message: 'the page started the install again by itself after it failed', timeout: 300_000 }).toBeGreaterThan(0);
+  expect(retry.presses.length, 'nothing was pressed between the failed install and the next one').toBe(pressedBefore);
+  note('install', `failed once; started again by itself after ${Math.round((install.again - install.failed) / 1000)} s; packages missing in ${install.missing} answers`);
+
+  await expect.poll(() => seen.composeRetry, { message: 'a setup run whose composition lost its connection', timeout: 900_000 }).toBeGreaterThan(composedBefore);
   steady();
   note('forced', `limits approvals ${seen.approvals.map(a => a.status).join(',')}; setup runs ${seen.runs}, composition lost its connection in ${seen.composeRetry}`);
 
