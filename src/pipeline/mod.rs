@@ -41,6 +41,7 @@ use crate::{
 };
 
 pub mod agent_approval;
+mod borrow_limit;
 pub mod breaker;
 pub(crate) mod core_perp;
 pub mod core_transfer;
@@ -3319,7 +3320,7 @@ async fn predicted_currency_refusal(
 /// tighter denominator, not a blocking re-read.
 async fn global_gate(
     ctx: &PipelineCtx,
-    _machine: &str,
+    machine: &str,
     cfg: &MachineConfig,
     g1: &crate::policy::global::GlobalMandate,
     gathered: &GatheredFacts,
@@ -3390,6 +3391,16 @@ async fn global_gate(
                 gap.map_or("unreadable", |g| g.gap.code()),
             );
         }
+    }
+    // Only a borrow under a signed borrowing limit needs a reading newer than the Safe's last
+    // send. A practice run sends nothing from the Safe.
+    let judges_borrow =
+        is_increase && gathered.is_debt_position && g1.global.caps.max_group_leverage.is_some();
+    if judges_borrow && !dev {
+        crate::heap_future::on_heap(|| {
+            borrow_limit::bring_up_to_date(ctx, machine, || borrow_limit::read_again(ctx, machine))
+        })
+        .await;
     }
     // Every governed safe's latest doc, served from cache. The acting machine's snapshot is
     // refreshed inline at the tool boundary (`ensure_nav_fresh`); a live fleet-wide sweep here
@@ -3490,6 +3501,10 @@ async fn global_gate(
                 ));
             }
             let denial = crate::policy::global_eval::concentration_unverifiable_no_snapshot();
+            return (Some(denial.clone()), vec![denial.rule], None);
+        }
+        if judges_borrow {
+            let denial = crate::policy::global_eval::borrow_unverifiable();
             return (Some(denial.clone()), vec![denial.rule], None);
         }
         // Missing NAV is unknown, not "no global limit": a global-NAV cap is unevaluated here (the
@@ -3732,8 +3747,29 @@ async fn global_gate(
         _ => basis,
     };
 
-    // Deployments across every safe, recomputed per read (never a stored copy). The Core group
-    // goes first, so the position's own lookup finds it.
+    // A borrow is judged by what it leaves behind in this Safe.
+    let own = docs.iter().find(|d| {
+        ctx.settings.machines.get(&d.machine).is_some_and(|m| {
+            m.safe == cfg.safe
+                && crate::policy::overlay_scope::canonical_chain(&m.chain)
+                    .is_ok_and(|c| c.0 == canonical_chain)
+        })
+    });
+    if judges_borrow
+        && !dev
+        && !own.is_some_and(|d| {
+            chrono::DateTime::parse_from_rfc3339(&d.as_of)
+                .is_ok_and(|t| borrow_limit::is_current(ctx, &d.machine, d.block, t.timestamp()))
+        })
+    {
+        let denial = crate::policy::global_eval::borrow_unverifiable();
+        return (Some(denial.clone()), vec![denial.rule], None);
+    }
+    let after_borrow =
+        borrow_limit::group_after(own, ctx.lib(machine).ok(), &canonical_chain, gathered);
+    let borrows_at = after_borrow.as_ref().map(|g| g.protocol.clone());
+    // Deployments across every safe, recomputed per read (never a stored copy). The Core group or
+    // the borrow's goes first, so the position's own lookup finds it.
     let deployments: Vec<crate::portfolio::exposure::ExposureGroup> = core_global
         .and_then(|(_, _, margin, protocol)| {
             let margin = margin?.get();
@@ -3755,6 +3791,7 @@ async fn global_gate(
             })
         })
         .into_iter()
+        .chain(after_borrow)
         .chain(docs.iter().flat_map(|d| d.exposure_groups.iter().cloned()))
         .collect();
     let chain_nav = governed_chain_nav(
@@ -3769,6 +3806,7 @@ async fn global_gate(
     // position has no snapshot row; its rooted action's label is the same source.
     let protocol = match core_global {
         Some((_, _, _, protocol)) => Some(protocol.to_string()),
+        None if borrows_at.is_some() => borrows_at,
         None => gathered.position_id.as_deref().and_then(|pid| {
             docs.iter()
                 .flat_map(|d| d.positions.iter())
@@ -6605,6 +6643,7 @@ pub(crate) const REVIEW_KEPT_FOR_READING_MAX: u32 = 2;
 #[cfg(feature = "write")]
 pub(crate) fn reading_rule(rule: &str) -> bool {
     rule.ends_with(".nav_stale_safe")
+        || rule == format!("{}.unverifiable", crate::policy::global_eval::BORROW_RULE)
         || rule.ends_with(&format!(".{}", crate::policy::global_eval::NAV_UNREAD_SAFE))
 }
 
@@ -15590,6 +15629,10 @@ mod cadence_scope_tests;
 #[cfg(test)]
 #[path = "no_market_data_warning_tests.rs"]
 mod no_market_data_warning_tests;
+
+#[cfg(test)]
+#[path = "borrow_limit_tests.rs"]
+mod borrow_limit_tests;
 
 #[cfg(test)]
 #[path = "future_size_tests.rs"]

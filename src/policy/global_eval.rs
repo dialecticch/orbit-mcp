@@ -24,7 +24,7 @@ use crate::{
     policy::global::{ChainOverlay, GlobalMandate, effective_pct},
     portfolio::{
         Signed,
-        exposure::{ExposureGroup, GLOBAL_SCALE, UNKNOWN_PROTOCOL, UNVERIFIABLE},
+        exposure::{ExposureGroup, GLOBAL_SCALE, LEVERAGE_ONE, UNKNOWN_PROTOCOL, UNVERIFIABLE},
     },
 };
 
@@ -801,64 +801,85 @@ pub fn protocol_concentration(
     None
 }
 
-/// Rule 4 — `max_group_leverage`: `gross_credit ÷ net` per deployment.
+/// The rule a borrow refuses under when it would pass the signed borrowing limit.
+pub const BORROW_RULE: &str = "global.caps.max_group_leverage";
+const BORROW_STAYS: &str =
+    "This borrow wasn't sent. Paying back and adding collateral are not affected.";
+const BORROW_REMEDY: &str = "borrow less, add collateral first, or change the limit on your Orbit \
+                             page, under Rules (Most borrowing in one protocol)";
+
+/// A borrow whose effect can't be measured is not shown to fit the signed limit: refused, never
+/// skipped.
+pub fn borrow_unverifiable() -> Denial {
+    deny(
+        &format!("{BORROW_RULE}.unverifiable"),
+        format!(
+            "Orbit couldn't read what you have put in and borrowed there just now, so this borrow \
+             can't be checked against your borrowing limit. {BORROW_STAYS}"
+        ),
+        "refresh your portfolio reading (refresh_state), then try again",
+    )
+}
+
+/// Rule 4 — `max_group_leverage`: `gross_credit ÷ net` of one provider on one network, as a
+/// borrow would leave it.
 ///
-/// **Cannot punish deleveraging or a collateral top-up**, and that is
-/// arithmetic rather than a special case: adding collateral Δ raises gross and
-/// net EQUALLY, and `(g+Δ)/(n+Δ) < g/n` whenever `g > n`. So every pure
-/// collateral deposit moves leverage toward 1. Only a new borrow raises it.
+/// Judges borrows only. For a borrow, `deployments` carries the group AFTER it
+/// (`pipeline::borrow_limit`), so the first borrow is judged like any other. Adding collateral Δ
+/// raises gross and net equally and `(g+Δ)/(n+Δ) < g/n` whenever `g > n`, so collateral is never
+/// refused here; a repay is no increase.
 pub fn group_leverage(m: &GlobalMandate, f: &GlobalFacts<'_>) -> Option<Denial> {
-    if !f.is_increase || f.is_debt_position {
+    if !f.is_increase || !f.is_debt_position {
         return None;
     }
     let cap_raw = m.global.caps.max_group_leverage.as_ref()?;
-    let cap = Signed::parse_units(cap_raw, 2).ok()?;
-    let g = group_of(f)?;
-    if g.is_unverifiable() {
-        return None; // concentration already refused on this ground, with the better message
-    }
-    // No debt in the deployment ⇒ leverage is 1.00 by construction.
-    if g.gross_debt == "0.00" {
+    let read = || {
+        let cap = Signed::parse_units(cap_raw, 2).ok()?;
+        let g = group_of(f).filter(|g| !g.is_unverifiable())?;
+        let credit = Signed::parse_humanized(&g.gross_credit, GLOBAL_SCALE).ok()?;
+        let net = Signed::parse_humanized(&g.net, GLOBAL_SCALE).ok()?;
+        Some((cap, g, credit.abs(), net))
+    };
+    let Some((cap, g, credit, net)) = read() else {
+        return Some(borrow_unverifiable());
+    };
+    // Compared exactly: credit ÷ net > cap ⇔ credit × 100 > net × cap(2dp).
+    let (Some(hundredfold), Some(bound)) = (
+        credit.checked_mul(U256::from(100u64)),
+        net.abs().checked_mul(cap),
+    ) else {
+        return Some(borrow_unverifiable());
+    };
+    if net.is_positive() && hundredfold <= bound {
         return None;
     }
-    let net = Signed::parse_humanized(&g.net, GLOBAL_SCALE).ok()?;
-    if !net.is_positive() {
-        return Some(deny(
-            "global.caps.max_group_leverage.net_non_positive",
-            format!(
-                "the {}:{} deployment's net exposure is {} — leverage is gross ÷ net, which is \
-                 undefined at or below zero, so increases into it are refused. Deleveraging \
-                 (repay, withdraw) is always allowed and is how this clears.",
-                g.protocol,
-                g.chain,
-                net.humanize(GLOBAL_SCALE)
-            ),
-            "repay debt in this deployment; a repay is never denied by this rule",
-        ));
-    }
-    let leverage = g
-        .leverage
-        .as_ref()
-        .and_then(|l| Signed::parse_units(l, 2).ok())?;
-    if leverage > cap {
-        return Some(deny(
-            "global.caps.max_group_leverage",
-            format!(
-                "the {}:{} deployment is at {}× leverage (gross credit {} ÷ net {}), above the \
-                 mandate's {}× bound, so it may not be increased further. Adding COLLATERAL \
-                 lowers leverage toward 1 and repaying lowers it directly — neither is denied \
-                 by this rule; only a further borrow raises it.",
-                g.protocol,
-                g.chain,
-                crate::portfolio::humanize_u256(leverage, 2),
-                g.gross_credit,
-                g.net,
-                crate::portfolio::humanize_u256(cap, 2),
-            ),
-            "repay or add collateral to bring the deployment's leverage under the bound",
-        ));
-    }
-    None
+    let network = crate::kit_chain::display_name(&g.chain);
+    let limit = if cap == LEVERAGE_ONE {
+        "Your limits allow no borrowing (Most borrowing in one protocol: 1×).".to_string()
+    } else {
+        format!(
+            "Your limit \"Most borrowing in one protocol\" is {}×.",
+            crate::portfolio::humanize_u256(cap, 2)
+        )
+    };
+    let after = if net.is_positive() {
+        // Rounded up, so a refused figure never reads as equal to the limit.
+        format!(
+            "bring you to {}× at {} on {network}",
+            crate::portfolio::humanize_u256(hundredfold.div_ceil(net.abs()), 2),
+            g.protocol
+        )
+    } else {
+        format!(
+            "make you owe at least as much at {} on {network} as you have put in there",
+            g.protocol
+        )
+    };
+    Some(deny(
+        BORROW_RULE,
+        format!("{limit} This borrow would {after}. {BORROW_STAYS}"),
+        BORROW_REMEDY,
+    ))
 }
 
 pub const PERP_RULE: &str = "global.caps.max_perp_leverage";
@@ -1500,12 +1521,10 @@ above_daily = "200"
                 );
             }
             last = Some(lev);
-            // At 1.50 the bound denies; every top-up walks it back toward 1.
+            // At 1.50 a further borrow is over the bound; a top-up never is.
             let f = facts(&groups, "mainnet", Some("aavev3"), nav(14.58 + topup));
             let d = group_leverage(&m, &f);
-            if topup >= 20.0 {
-                assert_eq!(d, None, "a large enough top-up must clear a 1.40x bound");
-            }
+            assert_eq!(d, None, "a top-up is never refused by this rule");
         }
     }
 
@@ -1537,7 +1556,7 @@ above_daily = "200"
 
     /// The looping acceptance: supply 10 → borrow 5 → re-supply 5 nets to 10,
     /// so the re-supply passes a cap that the 15 gross would breach; a
-    /// `max_group_leverage = 2` then denies the next borrow-and-resupply round.
+    /// `max_group_leverage = 2` then denies the next round's borrow.
     #[test]
     fn looping_passes_at_net_until_the_leverage_bound_bites() {
         let after_loop = vec![
@@ -1569,13 +1588,19 @@ above_daily = "200"
         let g2 = group_positions(&deeper, "mainnet", 18);
         assert_eq!(g2[0].net, "10.00");
         assert_eq!(g2[0].leverage.as_deref(), Some("2.25"));
-        let f2 = facts(&g2, "mainnet", Some("aavev3"), nav(10.0));
-        let d = group_leverage(&m, &f2).expect("2.25x must breach a 2x bound");
+        let mut f2 = facts(&g2, "mainnet", Some("aavev3"), nav(10.0));
+        assert_eq!(
+            group_leverage(&m, &f2),
+            None,
+            "supplying again is never what this rule refuses"
+        );
+        f2.is_debt_position = true;
+        let d = group_leverage(&m, &f2).expect("the borrow to 2.25x must breach a 2x bound");
         assert_eq!(d.rule, "global.caps.max_group_leverage");
         assert!(d.explanation.contains("2.25"), "{}", d.explanation);
         assert!(
-            d.explanation.contains("Adding COLLATERAL lowers leverage"),
-            "the refusal must say what clears it: {}",
+            d.explanation.contains("adding collateral"),
+            "the refusal must say what stays possible: {}",
             d.explanation
         );
     }

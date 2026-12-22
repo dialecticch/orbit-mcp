@@ -1627,6 +1627,37 @@ impl IndexerStore {
         Ok(out)
     }
 
+    /// Whether this Safe sent something a reading at `block`, begun at `began_unix`, can miss: a
+    /// send mined after that block, one the chain has not settled, or one whose outcome only a
+    /// person can tell or told since. Reverted and lost sends changed nothing.
+    pub fn sent_since_reading(&self, machine: &str, block: u64, began_unix: i64) -> Result<bool> {
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM executions WHERE machine = ?1 AND (status IN {} \
+                       OR (status NOT IN ('reverted','lost') \
+                           AND (block > ?2 OR (block IS NULL AND ts_unix >= ?3))))) \
+                     OR EXISTS(SELECT 1 FROM operations o WHERE o.machine = ?1 \
+                       AND json_valid(o.detail_json) \
+                       AND json_extract(o.detail_json, '$.broadcast_probe') IS NOT NULL \
+                       AND json_extract(o.detail_json, '$.broadcast_probe.target') IS NOT 'dev' \
+                       AND (o.status IN {} OR (o.status IN ('manual_check_required','executed_attested') \
+                           AND o.updated_unix >= ?3)) \
+                       AND NOT EXISTS(SELECT 1 FROM executions e WHERE e.idempotency_key = o.id))",
+                    crate::broadcast_outcome::UNRESOLVED_EXEC_STATUSES_SQL,
+                    crate::reliability::RESOLVABLE_STATUSES_SQL,
+                ),
+                params![machine, block, began_unix],
+                |r| r.get(0),
+            )
+            .map_err(|e| {
+                Error::Internal(eyre::eyre!(
+                    "{}",
+                    crate::redact::scrub(&format!("sends since a reading: {}", e))
+                ))
+            })
+    }
+
     /// Record a reconciled execution's receipt block. Only fills a
     /// missing block; a block already recorded is never rewritten.
     pub fn set_execution_block(&self, idempotency_key: &str, block: u64) -> Result<()> {
