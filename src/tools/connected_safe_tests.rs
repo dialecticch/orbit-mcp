@@ -531,6 +531,10 @@ fn every_request_for_money_is_held_back_or_is_about_something_else() {
     let mut files = vec![root.clone()];
     let mut read = 0;
     let mut loose = Vec::new();
+    let own_tests =
+        regex::Regex::new(r"\n#\[cfg\((all\()?test[^\n]*\]\n(pub(\(crate\))? )?mod \w+ \{")
+            .unwrap();
+    let continued = regex::Regex::new(r"\\\n\s*").unwrap();
     while let Some(path) = files.pop() {
         if path.is_dir() {
             if path != root.join("owner").join("web") {
@@ -545,17 +549,8 @@ fn every_request_for_money_is_held_back_or_is_about_something_else() {
         read += 1;
         let source = std::fs::read_to_string(&path).unwrap();
         // Up to the file's own tests, with continued strings joined.
-        let code =
-            regex::Regex::new(r"\n#\[cfg\((all\()?test[^\n]*\]\n(pub(\(crate\))? )?mod \w+ \{")
-                .unwrap()
-                .split(&source)
-                .next()
-                .unwrap()
-                .to_string();
-        let code = regex::Regex::new(r"\\\n\s*")
-            .unwrap()
-            .replace_all(&code, "")
-            .to_string();
+        let code = own_tests.split(&source).next().unwrap();
+        let code = continued.replace_all(code, "");
         for line in code.lines().map(str::trim) {
             if line.starts_with("//") || !line.contains('"') || !asks.is_match(line) {
                 continue;
