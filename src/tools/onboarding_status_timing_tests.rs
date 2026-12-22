@@ -900,3 +900,31 @@ async fn a_withdrawn_first_update_leaves_a_finished_safe_with_its_protection() {
         server.abort();
     }
 }
+
+/// Zero live permissions finish a setup only through a withdrawn update from none: not while the
+/// update waits, not when the root couldn't be read, and never for a first setup or an update from
+/// permissions that are gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_permissions_count_as_kept_only_after_a_withdrawn_first_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let (svc, counts, server, next, _) = with_a_first_update(dir.path(), true).await;
+    let none_kept = |live| svc.no_permissions_kept_by_withdrawal("demo", live);
+    assert!(!none_kept(Some(B256::ZERO)), "it still waits");
+    assert!(svc.withdraw_waiting_update("demo").await.unwrap().is_some());
+    assert!(none_kept(Some(B256::ZERO)));
+    assert!(!none_kept(None) && !none_kept(Some(next)));
+    for previous in [None, Some(B256::repeat_byte(9))] {
+        let digest = crate::tools::finalize_setup::save_update_between(&svc, previous, next, 0);
+        let mark = dir
+            .path()
+            .join("withdrawn-permission-updates")
+            .join(format!("{}.json", hex::encode("demo")));
+        let named = serde_json::json!({"safe_tx_hash": digest}).to_string();
+        std::fs::write(mark, named).unwrap();
+        assert!(!none_kept(Some(B256::ZERO)), "{previous:?}");
+        let (body, _, _) = measure(&svc, &counts).await;
+        let p = &body["batch_prerequisites"];
+        assert_eq!(p["execution_confirmed"], false, "{previous:?}: {p}");
+    }
+    server.abort();
+}

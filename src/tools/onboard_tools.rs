@@ -3800,6 +3800,9 @@ impl Service {
         let mut execution_unread: Option<&'static str> = None;
         // The live root this call already read, so the protection verdict below does not ask the network again.
         let mut batch_live_root: Option<alloy::primitives::B256> = None;
+        // The first permissions update was withdrawn: the finished setup has no permissions to activate.
+        #[cfg_attr(not(feature = "write"), allow(unused_mut))]
+        let mut none_kept = false;
         Box::pin(async {
         if let Some((machine, cfg)) = batch_target {
             let setup_plan = crate::onboard::setup_plan::resolve(&settings.state_dir(), &cfg.chain)
@@ -3920,6 +3923,10 @@ impl Service {
             let kept_root = self.root_kept_by_withdrawal(machine, live_root);
             #[cfg(not(feature = "write"))]
             let kept_root: Option<alloy::primitives::B256> = None;
+            #[cfg(feature = "write")]
+            {
+                none_kept = self.no_permissions_kept_by_withdrawal(machine, live_root);
+            }
             let expected_root = kept_root.or(composed_root.map(|(_, root)| root));
             let configuration_only = crate::chain::chain_id_for(&cfg.chain).is_some_and(|id| {
                 crate::packages::configuration_only(
@@ -3942,6 +3949,11 @@ impl Service {
                         op,
                     ) {
                         true
+                    } else if none_kept {
+                        setup_plan.is_some()
+                            && missing.is_empty()
+                            && enabled == Some(true)
+                            && op == Some(true)
                     } else if let Some(expected) = expected_root {
                         setup_plan.is_some()
                             && missing.is_empty()
@@ -4113,7 +4125,7 @@ impl Service {
                             "Owner execution is confirmed, and this Safe is COMPLETE for what is installed: every installed package declares no positions on this chain, so there is NO instruction root to activate and none should be composed — an empty root would satisfy a message, not a need. The module is enabled and configured; it governs nothing, and the agent is authorised for nothing, until a package WITH positions on this chain is installed and composed. `verify_setup` checks the configuration that is live."
                         );
                     }
-                } else {
+                } else if !none_kept {
                     // `safe` named, so the run is not refused for a missing scope.
                     crate::onboard::linear::set_cursor(
                         &mut body,
@@ -4127,7 +4139,7 @@ impl Service {
             }
             // Once the reviewed root is active (or none is owed), the quick-setup picture's `complete` names verify_setup.
             if execution_confirmed
-                && (local_root_active || configuration_only)
+                && (local_root_active || configuration_only || none_kept)
                 && body["quick_setup"][cfg.chain.as_str()]["next"]["kind"] == "complete"
             {
                 body["quick_setup"][cfg.chain.as_str()]["next"]["next_action"] = serde_json::json!(
@@ -4298,7 +4310,8 @@ impl Service {
                 "credential": credential, "handoff": handoff,
                 // Null when the chain reads that decide it did not answer: "can't check right now", never "not done".
                 "execution_confirmed": if execution_unread.is_some() { serde_json::Value::Null } else { serde_json::json!(execution_confirmed) },
-                "first_setup_complete": if first_done || execution_unread.is_none() { serde_json::json!(first_done) } else { serde_json::Value::Null },
+                // Setup had finished before an update was withdrawn from it, with or without permissions.
+                "first_setup_complete": if first_done || execution_unread.is_none() { serde_json::json!(first_done || (none_kept && execution_confirmed)) } else { serde_json::Value::Null },
                 "local_root_active": local_root_active,
                 // An absent root is the finished state here, not a missing step; a reader must be able to tell those apart.
                 "configuration_only": configuration_only,
@@ -4553,7 +4566,8 @@ impl Service {
         if let Some((machine, cfg)) = batch_target {
             if body["batch_prerequisites"]["execution_confirmed"] == true
                 && (body["batch_prerequisites"]["local_root_active"] == true
-                    || body["batch_prerequisites"]["configuration_only"] == true)
+                    || body["batch_prerequisites"]["configuration_only"] == true
+                    || none_kept)
             {
                 body["protection"] = crate::read_timing::timed(
                     "protection",
