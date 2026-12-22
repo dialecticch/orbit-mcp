@@ -343,7 +343,24 @@ pub fn unrooted_setup_under_way_report(
 }
 
 pub const SETUP_APPROVAL_PREPARED: &str = "A setup approval is already prepared for this Safe. Do not prepare another. Read get_reviewed_batch_status: if it ran, failed or was rejected, follow its next. If the owner hasn't approved it, follow get_onboarding_status.next: it says whether to send it or wait.";
+/// The module isn't there yet because the owner's setup approval creates it.
+pub const MODULE_CREATED_BY_APPROVAL: &str = "The owner's setup approval creates this Safe's module. Nothing is missing, and there is nothing to ask Makina. Follow get_onboarding_status.next: it says whether to send the approval or wait for it.";
 pub const SETUP_NOT_FINISHED: &str = "Setup isn't finished. Follow get_onboarding_status.next.";
+
+/// While the owner's setup approval still has to create the module, that approval is the one next
+/// step: every other gap is something the same approval sets, or can't be read before it. The
+/// checks stay in the report.
+pub fn name_the_approval_first(report: &mut SetupReport) {
+    let waits = report.checks.iter().any(|c| {
+        c.fix
+            .as_ref()
+            .is_some_and(|f| f.action == MODULE_CREATED_BY_APPROVAL)
+    });
+    if waits {
+        report.instructions = vec![MODULE_CREATED_BY_APPROVAL.into()];
+        report.note = Some(MODULE_CREATED_BY_APPROVAL.into());
+    }
+}
 
 /// Corridor packages are installed but the root is not composed yet.
 /// First sitting still owes `compose_root` (no mandate).
