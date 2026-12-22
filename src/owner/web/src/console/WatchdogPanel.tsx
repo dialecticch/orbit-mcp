@@ -160,10 +160,10 @@ function WatchdogSession({identity,signedPolicy,compact,onOn}:{identity:Watchdog
  const refreshStatus=async()=>{const sequence=++readSequence.current;const value=await readWatchdog(identity);if(alive.current&&sequence===readSequence.current)adopt(value);return value;};
  useEffect(()=>{try{remember(readRestartReview(sessionStorage,identity));}catch(e){setStorageBlocked(true);setError((e as Error).message);}},[]);
  useEffect(()=>{let stopped=false,timer:ReturnType<typeof setTimeout>;const tick=async()=>{try{await refreshStatus();if(!stopped&&alive.current)setPollFailed(false);}catch{if(!stopped&&alive.current)setPollFailed(true);}if(!stopped)timer=setTimeout(()=>void tick(),5000);};void tick();return()=>{stopped=true;clearTimeout(timer);readSequence.current++;};},[refresh]);
- const [needsGas,setNeedsGas]=useState<{words:string;plan:TopUpPlan|null}|null>(null);
+ const [needsGas,setNeedsGas]=useState<{words:string;plan:TopUpPlan|null;note?:string|null}|null>(null);
  const current=status&&matchesWatchdogScope(status,identity)?status:null,pending=!!restart?.attempted&&restart.phase!=='verified';
  const run=async(task:(valid:()=>boolean)=>Promise<void>)=>{const ticket=operation.begin();if(!ticket)return;setBusy(true);setError(null);try{await task(()=>alive.current&&operation.valid(ticket));}catch(e){if(operation.valid(ticket))setError(safeWatchdogText((e as Error).message));}finally{if(operation.finish(ticket))setBusy(false);}};
- const act=(kind:'apply'|'prepare')=>run(async valid=>{
+ const act=(kind:'apply'|'prepare',note:string|null=null)=>run(async valid=>{
   if(!current||pollFailed||pending||storageBlocked)return;
   if(kind==='apply'){
    if(!draft||!current.desired_revision)throw new Error('Settings changed. Refresh before applying.');
@@ -172,7 +172,7 @@ function WatchdogSession({identity,signedPolicy,compact,onOn}:{identity:Watchdog
   }else{
    const answer=await consoleCall<{status?:string;owner_words?:string;protection_plan?:TopUpPlan|null}>('prepare_watchdog',identity);if(!valid())return;
    // Final server L2: the guardian needs gas. Orbit's words and its plan's top-up, approved here; nothing was started.
-   if(answer?.status==='needs_gas'&&typeof answer.owner_words==='string'){setNeedsGas({words:answer.owner_words,plan:answer.protection_plan??null});return;}
+   if(answer?.status==='needs_gas'&&typeof answer.owner_words==='string'){setNeedsGas({words:answer.owner_words,plan:answer.protection_plan??null,note});return;}
    setNeedsGas(null);setStatus(null);
   }
   await refreshStatus();
@@ -207,7 +207,7 @@ function WatchdogSession({identity,signedPolicy,compact,onOn}:{identity:Watchdog
   {!said&&<p role="status">{current&&!pollFailed?protectionLine(state,current):error||pollFailed?protectionLine('unverified',null):'Reading protection status…'}</p>}
   {!compact&&current&&!pollFailed&&current.process==='live'&&current.after_restart?.note&&<p className="small muted" data-after-restart>{current.after_restart.note}</p>}
   {(error||pollFailed)&&<Trouble sentence="Something didn’t go through. Check again."/>}
-  {needsGas?<ProtectionTopUp key={needsGas.plan?.revision??'none'} identity={identity} words={needsGas.words} plan={needsGas.plan} onDone={()=>{setNeedsGas(null);setStatus(null);setRefresh(n=>n+1);}} onCheck={()=>void act('prepare')}/>
+  {needsGas?<ProtectionTopUp key={needsGas.plan?.revision??'none'} identity={identity} words={needsGas.words} plan={needsGas.plan} note={needsGas.note} onDone={()=>{setNeedsGas(null);setStatus(null);setRefresh(n=>n+1);}} onCheck={()=>void act('prepare')} onPlanChanged={words=>{setNeedsGas(null);void act('prepare',words);}}/>
    :primary&&<div className="actions"><button className={compact?'wz-primary':'primary'} disabled={!primaryEnabled} onClick={onPrimary}>{busy?'Checking…':primary}</button></div>}
   {current&&<>
    {(state==='restart'||state==='stuck')&&!current.restart?.available&&current.restart?.reason&&<p className="small muted">{safeWatchdogText(current.restart.reason)}</p>}

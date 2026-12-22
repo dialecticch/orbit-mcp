@@ -13,9 +13,12 @@ const refusalWords=(e:unknown):string=>{
  return typeof w==='string'&&w.trim()?w.trim():'Protection wasn’t turned on. Check the amount again; nothing was sent twice.';
 };
 
-export function ProtectionTopUp({identity,words,plan,onDone,onCheck}:{identity:WatchdogIdentity;words:string;plan:TopUpPlan|null;onDone:()=>void;
+const planChanged=(e:unknown)=>{const x=e as {data?:{code?:unknown};body?:{data?:{code?:unknown}}}|null;return (x?.body?.data?.code??x?.data?.code)==='protection_plan_changed';};
+
+export function ProtectionTopUp({identity,words,plan,note,onDone,onCheck,onPlanChanged}:{identity:WatchdogIdentity;words:string;plan:TopUpPlan|null;/** Why this plan replaced the one just refused. */ note?:string|null;onDone:()=>void;
+ /** Orbit refused because the plan changed: read the new one, so the next approval is for the amount shown. Gets Orbit's words. */ onPlanChanged?:(words:string)=>void;
  /** Asks Orbit for the plan again (it rebuilds when the guardian's balance changes); nothing is kept. */ onCheck?:()=>void}){
- const [busy,setBusy]=useState(false),[line,setLine]=useState<string|null>(null);
+ const [busy,setBusy]=useState(false),[line,setLine]=useState<string|null>(note??null);
  const sending=useRef(false);
  const inFlight=plan?.lastEnable==='pending'||plan?.lastEnable==='unknown';
  const approve=async()=>{
@@ -25,7 +28,7 @@ export function ProtectionTopUp({identity,words,plan,onDone,onCheck}:{identity:W
    await consoleCall('enable_guardian_protection',{...identity,revision:plan.revision});
    await consoleCall('prepare_watchdog',identity);
    onDone();
-  }catch(e){setLine(refusalWords(e));}
+  }catch(e){if(onPlanChanged&&planChanged(e))onPlanChanged(refusalWords(e));else setLine(refusalWords(e));}
   finally{sending.current=false;setBusy(false);}
  };
  const amount=plan?.plain?.amount,fee=plan?.plain?.estimatedFee;
@@ -54,7 +57,7 @@ const planExpired=(p:TopUpPlan|null,nowMs=Date.now())=>!!p&&typeof p.expires_at=
 /** Settings › Protection for a wallet whose protection is off: Orbit's plan read here, its top-up approved here. A plan
  *  this page can't send (the spending plan pays it, or the agent wallet itself is short) goes to the setup step. */
 export function ProtectionOffCard({identity,network,onSetup,onChanged}:{identity:WatchdogIdentity;network:string;onSetup:()=>void;onChanged:()=>void}){
- const [plan,setPlan]=useState<(TopUpPlan&{already_approved_by?:string|null})|null>(null),[state,setState]=useState<'reading'|'read'|'failed'>('reading'),[tick,setTick]=useState(0);
+ const [plan,setPlan]=useState<(TopUpPlan&{already_approved_by?:string|null})|null>(null),[state,setState]=useState<'reading'|'read'|'failed'>('reading'),[tick,setTick]=useState(0),[note,setNote]=useState<string|null>(null);
  useEffect(()=>{let alive=true;setState('reading');
   consoleCall<TopUpPlan&{already_approved_by?:string|null}>('get_protection_plan',identity).then(p=>{if(alive){setPlan(p&&typeof p.revision==='string'?p:null);setState(p&&typeof p.revision==='string'?'read':'failed');}},()=>{if(alive){setPlan(p=>planExpired(p)?null:p);setState('failed');}});
   return()=>{alive=false;};
@@ -70,5 +73,6 @@ export function ProtectionOffCard({identity,network,onSetup,onChanged}:{identity
  if((state==='reading'&&!plan)||planExpired(plan))return <p className="small muted" role="status">Checking protection…</p>;
  const viaSetup=state==='failed'||!plan||plan.already_approved_by==='spending_plan'||plan.route==='operator_recovery';
  if(viaSetup)return <div data-protection-setup-off=""><p role="status">{protectionOffWords(network,plan)}</p><div className="actions"><button type="button" className="primary" onClick={onSetup}>Turn on protection</button></div></div>;
- return <ProtectionTopUp key={plan.revision} identity={identity} words={protectionOffWords(network,plan)} plan={plan} onDone={()=>{setTick(n=>n+1);onChanged();}} onCheck={()=>{setPlan(null);setTick(n=>n+1);}}/>;
+ return <ProtectionTopUp key={plan.revision} identity={identity} words={protectionOffWords(network,plan)} plan={plan} note={note} onDone={()=>{setNote(null);setTick(n=>n+1);onChanged();}} onCheck={()=>{setNote(null);setPlan(null);setTick(n=>n+1);}}
+  onPlanChanged={words=>{setNote(words);setPlan(null);setTick(n=>n+1);}}/>;
 }
