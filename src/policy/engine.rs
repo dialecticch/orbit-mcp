@@ -183,6 +183,12 @@ pub struct ActionFacts<'a> {
     /// the caliber's provenance — the key the per-target caps are matched on.
     /// `None` for every call that is not such a leaf.
     pub leaf_recipient: Option<alloy::primitives::Address>,
+    /// Who receives the money, when the signed permission fixes it (Token Transfers, a gas
+    /// top-up, a bridge to a recipient the owner set). Read from the permission. A limit the
+    /// owner signed for this address binds; without one nothing is checked or refused.
+    pub fixed_recipient: Option<alloy::primitives::Address>,
+    /// An address with a signed limit that this action names while its recipient can't be read.
+    pub unread_recipient: Option<alloy::primitives::Address>,
     /// The verb is declared as a `request` in its package's `async_actions`: it
     /// starts an exit, so the gates that spare exits (L2 staleness, curator exit-only
     /// severity) spare it too. Filled by `pipeline::starts_declared_exit`.
@@ -235,6 +241,9 @@ pub struct Counters {
     /// not such a leaf (or the reading was not taken) — a per-target daily
     /// cap that finds `None` fails CLOSED, it never assumes zero.
     pub spent_24h_to_recipient: Option<U256>,
+    /// That total holds sends which could not be matched to an address and are counted in full.
+    /// The last one leaves the window at this time.
+    pub unmatched_until: Option<i64>,
     /// `Some(reason)` when `spent_24h_raw` is KNOWN to be a partial reading —
     /// e.g. a G1 fleet aggregate that had to drop a governed safe with no
     /// recorded accounting scale, or a global aggregation that errored and
@@ -419,6 +428,45 @@ pub fn classify(facts: &ActionFacts) -> &'static str {
         }
         _ => "increase",
     }
+}
+
+/// The entry a per-address cap table has for `to`, whatever the letter case of its key.
+fn per_address(
+    caps: &std::collections::BTreeMap<String, String>,
+    to: alloy::primitives::Address,
+) -> Option<String> {
+    let key = to.to_checksum(None);
+    caps.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(&key))
+        .map(|(_, v)| v.clone())
+}
+
+/// Why a day's total to one address may be higher than what went there, and when that ends.
+fn unmatched_words(until: i64) -> String {
+    let when = chrono::DateTime::from_timestamp(until, 0)
+        .map(|t| t.format("%-d %b %Y, %H:%M UTC").to_string())
+        .unwrap_or_else(|| "24 hours after the last such send".into());
+    format!(
+        "Orbit can't tell which address some transfers of the last 24 hours went to, so it counts \
+         them in full towards the limit you signed for this address. That ends by {when}"
+    )
+}
+
+/// Names the address and what the owner signed for it, so the refusal can be understood.
+fn unread_words(to: alloy::primitives::Address, caps: &crate::policy::mandate::Caps) -> String {
+    let signed: Vec<String> = [
+        (per_address(&caps.per_target, to), "per transfer"),
+        (per_address(&caps.per_target_daily, to), "per day"),
+    ]
+    .into_iter()
+    .filter_map(|(cap, per)| Some(format!("{} {per}", cap?)))
+    .collect();
+    format!(
+        "you signed a limit for {} ({}), and Orbit can't tell how much this action sends there, \
+         so nothing was sent",
+        to.to_checksum(None),
+        signed.join(", ")
+    )
 }
 
 fn humanize(raw: U256, decimals: u8) -> String {
@@ -697,7 +745,7 @@ pub fn evaluate_with_reasons(
         } else {
             None
         },
-        spend_recipient: facts.leaf_recipient,
+        spend_recipient: facts.fixed_recipient.or(facts.leaf_recipient),
         // A Core order's own charge, keyed on the order itself.
         core_order_notional_raw: if is_increase && facts.core_order_direction.is_some() {
             facts.notional_raw
@@ -1023,6 +1071,48 @@ pub fn evaluate_with_reasons(
         }
     }
 
+    // A transfer to an address with a signed limit that would run on an arm without caps is refused:
+    // its amount would be neither checked nor counted.
+    if !is_increase
+        && let Some(to) = facts.fixed_recipient
+        && (per_address(&mandate.caps.per_target, to).is_some()
+            || per_address(&mandate.caps.per_target_daily, to).is_some())
+    {
+        rules.push("caps.per_target".into());
+        return base(
+            deny(
+                "caps.per_target.unevaluable",
+                unread_words(to, &mandate.caps),
+                Some(
+                    "reinstall the package this transfer comes from, or have the owner sign a permissions update",
+                ),
+            ),
+            rules,
+            remaining_daily,
+        );
+    }
+
+    // The same for a harvest nobody declares a direction for that names such an address while its
+    // recipient can't be read. Declared actions, reward claims and every way back stay free.
+    if classification == "neutral"
+        && matches!(facts.call, CallSpec::Harvest { .. })
+        && facts.manifest_direction.is_none()
+        && let Some(capped) = facts.unread_recipient
+    {
+        rules.push("caps.per_target".into());
+        return base(
+            deny(
+                "caps.per_target.unevaluable",
+                unread_words(capped, &mandate.caps),
+                Some(
+                    "install the package that declares this action, or have the owner remove the limit",
+                ),
+            ),
+            rules,
+            remaining_daily,
+        );
+    }
+
     // Caps apply to deployments (increases). Exits and neutral actions skip
     // value caps — the conservative direction is to always allow derisking —
     // but still count toward cadence below.
@@ -1094,20 +1184,19 @@ pub fn evaluate_with_reasons(
             return draft;
         }
 
-        // 6b. per-target caps: an owner-composed egress leaf is money leaving the
-        // Safe to a named recipient. The per-tx cap is not a bound on that, so a leaf
-        // whose recipient has no `per_target` entry is refused (fail closed), one with
-        // an entry is bound by it, and by its own rolling-24h cap when the mandate
-        // sets one.
-        if let Some(recipient) = facts.leaf_recipient {
-            rules.push("caps.per_target".into());
+        // 6b. per-target caps. An owner-composed egress leaf is money leaving the Safe to a named
+        // recipient, and the per-tx cap is not a bound on that: one whose recipient has no
+        // `per_target` entry is refused (fail closed). Any other transfer whose permission fixes
+        // the recipient is bound by what the owner signed for that address, and by nothing when
+        // nothing was signed.
+        if let Some(recipient) = facts.fixed_recipient.or(facts.leaf_recipient) {
             let key = recipient.to_checksum(None);
-            let lookup = |m: &std::collections::BTreeMap<String, String>| -> Option<String> {
-                m.iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(&key))
-                    .map(|(_, v)| v.clone())
-            };
-            let Some(cap_s) = lookup(&mandate.caps.per_target) else {
+            let cap_s = per_address(&mandate.caps.per_target, recipient);
+            let daily_s = per_address(&mandate.caps.per_target_daily, recipient);
+            if cap_s.is_some() || facts.leaf_recipient.is_some() {
+                rules.push("caps.per_target".into());
+            }
+            if cap_s.is_none() && facts.leaf_recipient.is_some() {
                 return base(
                     deny(
                         "caps.per_target.unset",
@@ -1121,37 +1210,39 @@ pub fn evaluate_with_reasons(
                     rules,
                     remaining_daily,
                 );
-            };
-            let cap = match parse_amount(&cap_s, d) {
-                Ok(c) => c,
-                Err(e) => {
+            }
+            if let Some(cap_s) = cap_s {
+                let cap = match parse_amount(&cap_s, d) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return base(
+                            deny(
+                                "caps.per_target.unevaluable",
+                                format!("caps.per_target.{key} = `{cap_s}` does not parse: {e}"),
+                                Some("fix the mandate value and re-sign"),
+                            ),
+                            rules,
+                            remaining_daily,
+                        );
+                    }
+                };
+                if notional > cap {
                     return base(
                         deny(
-                            "caps.per_target.unevaluable",
-                            format!("caps.per_target.{key} = `{cap_s}` does not parse: {e}"),
-                            Some("fix the mandate value and re-sign"),
+                            "caps.per_target",
+                            format!(
+                                "transfer of {} to {key} exceeds the per-transfer cap {} signed for that address",
+                                humanize(notional, d),
+                                humanize(cap, d)
+                            ),
+                            Some("reduce the size or propose a mandate change"),
                         ),
                         rules,
                         remaining_daily,
                     );
                 }
-            };
-            if notional > cap {
-                return base(
-                    deny(
-                        "caps.per_target",
-                        format!(
-                            "transfer of {} to owner-added target {key} exceeds its per-transfer cap {}",
-                            humanize(notional, d),
-                            humanize(cap, d)
-                        ),
-                        Some("reduce the size or propose a mandate change"),
-                    ),
-                    rules,
-                    remaining_daily,
-                );
             }
-            if let Some(daily_s) = lookup(&mandate.caps.per_target_daily) {
+            if let Some(daily_s) = daily_s {
                 rules.push("caps.per_target_daily".into());
                 let daily = match parse_amount(&daily_s, d) {
                     Ok(c) => c,
@@ -1198,7 +1289,7 @@ pub fn evaluate_with_reasons(
                     );
                 }
                 if sent + notional > daily {
-                    return base(
+                    let mut draft = base(
                         deny(
                             "caps.per_target_daily",
                             format!(
@@ -1213,8 +1304,32 @@ pub fn evaluate_with_reasons(
                         rules,
                         remaining_daily,
                     );
+                    if let Some(until) = counters.unmatched_until {
+                        let words = unmatched_words(until);
+                        if let Verdict::Deny { explanation, .. } = &mut draft.verdict {
+                            explanation.push_str(". ");
+                            explanation.push_str(&words);
+                        }
+                        draft.limit_in_words = Some(words);
+                    }
+                    return draft;
                 }
             }
+        }
+
+        if let Some(capped) = facts.unread_recipient {
+            rules.push("caps.per_target".into());
+            return base(
+                deny(
+                    "caps.per_target.unevaluable",
+                    unread_words(capped, &mandate.caps),
+                    Some(
+                        "use Token Transfers for this address, or have the owner remove its limit",
+                    ),
+                ),
+                rules,
+                remaining_daily,
+            );
         }
 
         // 7. daily deployment (rolling 24h)
@@ -1778,6 +1893,8 @@ denied_position_ids = ["9"]
             manifest_direction: None,
             harvest_refusal: None,
             leaf_recipient: None,
+            fixed_recipient: None,
+            unread_recipient: None,
             starts_exit: false,
             collect_record_open: None,
             core_open_position: None,
@@ -1789,6 +1906,7 @@ denied_position_ids = ["9"]
         Counters {
             spent_24h_raw: U256::ZERO,
             spent_24h_to_recipient: None,
+            unmatched_until: None,
             spend_incomplete: None,
             actions_last_hour: 0,
             actions_last_day: 0,
@@ -2146,6 +2264,7 @@ denied_position_ids = ["9"]
         let counters = Counters {
             spent_24h_raw: U256::from(1_950u64) * U256::from(1_000_000u64),
             spent_24h_to_recipient: None,
+            unmatched_until: None,
             spend_incomplete: None,
             actions_last_hour: 0,
             actions_last_day: 0,
@@ -2177,6 +2296,7 @@ denied_position_ids = ["9"]
         let counters = Counters {
             spent_24h_raw: U256::from(10u64) * U256::from(1_000_000u64),
             spent_24h_to_recipient: None,
+            unmatched_until: None,
             spend_incomplete: Some(
                 "governed safe(s) with no recorded accounting scale were dropped: base_safe".into(),
             ),
@@ -2669,6 +2789,46 @@ allow_debt_positions = false
         );
     }
 
+    /// An action whose recipient can't be read and that names a limited address: refused when it
+    /// puts money out, never when it brings money back.
+    #[test]
+    fn an_unread_recipient_refuses_money_out_and_never_a_way_back() {
+        use crate::instructions::direction::Direction;
+        let key = RECIPIENT.to_checksum(None);
+        let m = mandate_with_targets(&format!("[caps.per_target]\n\"{key}\" = \"300\""), "");
+        let h = f(100);
+        for (direction, refused) in [
+            (Direction::Increase, true),
+            (Direction::Decrease, false),
+            (Direction::Neutral, false),
+        ] {
+            let mut fx = facts(&h, Some(100));
+            fx.manifest_direction = Some(direction);
+            fx.unread_recipient = Some(RECIPIENT);
+            let r = evaluate(
+                &m,
+                &fx,
+                &zero_counters(),
+                StalenessTier::None,
+                Severity::Normal,
+                "OPEN",
+            );
+            match &r.verdict {
+                Verdict::Deny {
+                    rule, explanation, ..
+                } if refused => {
+                    assert_eq!(rule, "caps.per_target.unevaluable");
+                    assert!(explanation.contains(&key), "{explanation}");
+                    assert!(explanation.contains("300 per transfer"), "{explanation}");
+                }
+                v => assert!(
+                    !refused && matches!(v, Verdict::Allow),
+                    "{direction:?}: {v:?}"
+                ),
+            }
+        }
+    }
+
     /// A leaf that is not owner-composed (`leaf_recipient` = None) never sees the
     /// per-target gate.
     #[test]
@@ -2815,6 +2975,7 @@ allow_debt_positions = false
         let counters = Counters {
             spent_24h_raw: U256::from(900u64) * U256::from(1_000_000u64),
             spent_24h_to_recipient: None,
+            unmatched_until: None,
             spend_incomplete: None,
             actions_last_hour: 0,
             actions_last_day: 0,
@@ -3279,6 +3440,7 @@ allow_debt_positions = false
         let counters = Counters {
             spent_24h_raw: U256::ZERO,
             spent_24h_to_recipient: None,
+            unmatched_until: None,
             spend_incomplete: None,
             actions_last_hour: 99,
             actions_last_day: 99,
@@ -3311,6 +3473,7 @@ allow_debt_positions = false
         Counters {
             spent_24h_raw: U256::ZERO,
             spent_24h_to_recipient: None,
+            unmatched_until: None,
             spend_incomplete: None,
             actions_last_hour: 4,
             actions_last_day: 4,
@@ -3736,6 +3899,7 @@ allow_debt_positions = false
         let at_cap = Counters {
             spent_24h_raw: U256::ZERO,
             spent_24h_to_recipient: None,
+            unmatched_until: None,
             spend_incomplete: None,
             actions_last_hour: 3,
             actions_last_day: 3,
@@ -3754,6 +3918,7 @@ allow_debt_positions = false
         let over = Counters {
             spent_24h_raw: U256::ZERO,
             spent_24h_to_recipient: None,
+            unmatched_until: None,
             spend_incomplete: None,
             actions_last_hour: 4,
             actions_last_day: 4,

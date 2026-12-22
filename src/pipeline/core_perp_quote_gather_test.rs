@@ -50,6 +50,8 @@ struct Chain {
     empty_decimals: bool,
     /// `decimals()` answers a transport-level error.
     decimals_fail: bool,
+    /// Every `balanceOf` (raw units).
+    held: U256,
 }
 
 /// What a reference answers at a block after 100.
@@ -252,7 +254,7 @@ async fn harness() -> Harness {
                             }
                         } else if data[..4] == IERC20::balanceOfCall::SELECTOR {
                             // The policy NAV reads the Safe's idle balances at the facts block.
-                            U256::ZERO.abi_encode()
+                            c.held.abi_encode()
                         } else {
                             panic!("unexpected eth_call to {hex}")
                         };
@@ -2651,3 +2653,6 @@ async fn a_core_transfer_simulated_without_the_fork_is_refused() {
     );
     h.server.abort();
 }
+
+#[path = "signed_recipient_tests.rs"]
+mod signed_recipient_tests;

@@ -46,6 +46,8 @@ pub(crate) mod core_perp;
 pub mod core_transfer;
 pub(crate) mod limit_refusal;
 pub(crate) mod reference_unavailable;
+mod signed_recipient;
+use signed_recipient::{capped_but_unread, earlier_send, fixed_recipient, rows_to_recipient};
 
 /// Everything the pipeline (and the owner endpoint) needs. Cheap to clone.
 #[derive(Clone)]
@@ -1815,16 +1817,18 @@ fn global_counters_for(
 /// What every Safe the signed limits name, and the acting one, sent to `recipient` in the last 24 h,
 /// in `decimals`. Read as [`global_counters_for`] reads the fleet total: from the ledger by the
 /// signed name, so a Safe no longer in config counts, each at the scale of its latest snapshot.
-/// `Err` when any Safe's part can't be read: a smaller sum is never returned.
+/// `Err` when any Safe's part can't be read: a smaller sum is never returned. With it, when the last
+/// send that could not be matched to an address, and is counted in full, leaves the window.
 fn fleet_sent_to(
     ctx: &PipelineCtx,
     g1: &crate::policy::global::GlobalMandate,
     acting: &str,
     recipient: alloy::primitives::Address,
     decimals: u8,
-) -> std::result::Result<U256, String> {
+) -> std::result::Result<(U256, Option<i64>), String> {
     let since = chrono::Utc::now().timestamp() - 86_400;
     let key = recipient.to_checksum(None);
+    let mut unmatched_until = None;
     let mut safes: std::collections::BTreeSet<&str> =
         g1.mandate.safes.iter().map(String::as_str).collect();
     safes.insert(acting);
@@ -1834,8 +1838,13 @@ fn fleet_sent_to(
         let rows = guard
             .spends_since(safe, since)
             .map_err(|e| format!("{safe}: its 24h spend couldn't be read: {e}"))?;
+        let (rows, unmatched) = rows_to_recipient(&rows, recipient, |ref_id| {
+            let op = guard.get_operation(ref_id).ok().flatten();
+            earlier_send(op.as_ref(), ctx.libraries.get(safe), recipient)
+        });
+        unmatched_until = unmatched_until.max(unmatched);
         let (sent, corrupt) = net_spend_window(
-            &rows_to_recipient(&rows, &key),
+            &rows,
             |ref_id| guard.charge_ts(safe, ref_id).ok().flatten(),
             since,
         );
@@ -1850,12 +1859,14 @@ fn fleet_sent_to(
         parts.push(g1_contributor(safe, sent, scale)?);
     }
     let total = crate::policy::g1_runtime::aggregate_spend(&parts, &Default::default(), Vec::new());
-    crate::portfolio::Signed::parse_units(&total.spent_24h, decimals).map_err(|e| {
-        format!(
-            "the 24h total sent to {key} ({}) does not convert at this safe's decimals: {e}",
-            total.spent_24h
-        )
-    })
+    crate::portfolio::Signed::parse_units(&total.spent_24h, decimals)
+        .map(|sent| (sent, unmatched_until))
+        .map_err(|e| {
+            format!(
+                "the 24h total sent to {key} ({}) does not convert at this safe's decimals: {e}",
+                total.spent_24h
+            )
+        })
 }
 
 /// The internal bridge sends in a Safe's 24 h window and what they were charged: each charge row
@@ -1948,22 +1959,6 @@ fn net_spend_window(
     (spent, incomplete)
 }
 
-/// The ledger rows that belong to one recipient's window: charges recorded with that recipient,
-/// and their releases (joined by `ref_id`). Case-insensitive on the address text.
-fn rows_to_recipient(
-    rows: &[crate::indexer::SpendRow],
-    recipient: &str,
-) -> Vec<crate::indexer::SpendRow> {
-    rows.iter()
-        .filter(|s| {
-            s.recipient
-                .as_deref()
-                .is_some_and(|x| x.eq_ignore_ascii_case(recipient))
-        })
-        .cloned()
-        .collect()
-}
-
 /// Whether the action cadence counts across every Safe (the signed G1 limits, or a mixed
 /// fleet's exits under them) rather than per Safe.
 pub(crate) fn cadence_is_fleet_wide(ctx: &PipelineCtx) -> bool {
@@ -1974,8 +1969,8 @@ pub(crate) fn cadence_is_fleet_wide(ctx: &PipelineCtx) -> bool {
     )
 }
 
-/// Per-safe counters. `recipient` is the owner-leaf recipient of the action under evaluation,
-/// when it is one: its rolling-24h window is netted from the same ledger rows, filtered by the
+/// Per-safe counters. `recipient` is who the action under evaluation sends money to, when the
+/// signed permission fixes it: its rolling-24h window is netted from the same ledger rows, filtered by the
 /// recipient the charge recorded. Under G1, `policy_for` replaces it with [`fleet_sent_to`].
 fn counters_for(
     ctx: &PipelineCtx,
@@ -1996,10 +1991,16 @@ fn counters_for(
         |ref_id| guard.charge_ts(machine, ref_id).ok().flatten(),
         now - 86_400,
     );
+    let mut unmatched_until = None;
     let spent_24h_to_recipient = recipient.map(|r| {
         let key = r.to_checksum(None);
+        let (rows, unmatched) = rows_to_recipient(&spends, r, |ref_id| {
+            let op = guard.get_operation(ref_id).ok().flatten();
+            earlier_send(op.as_ref(), ctx.libraries.get(machine), r)
+        });
+        unmatched_until = unmatched;
         let (to_r, inc) = net_spend_window(
-            &rows_to_recipient(&spends, &key),
+            &rows,
             |ref_id| guard.charge_ts(machine, ref_id).ok().flatten(),
             now - 86_400,
         );
@@ -2010,6 +2011,7 @@ fn counters_for(
     Ok(Counters {
         spent_24h_raw: spent,
         spent_24h_to_recipient,
+        unmatched_until,
         spend_incomplete: (!incomplete.is_empty()).then(|| incomplete.join("; ")),
         // Cadence counts fleet-wide under G1 and per-safe under the per-chain schema, as each
         // document means; a global cap counted per machine would permit N times the cap.
@@ -3939,8 +3941,18 @@ pub async fn policy_for(
         None => governing_mandate(ctx, machine, &sim.operating_mode)
             .ok_or_else(|| Error::MandateRequired(machine.to_string()))?,
     };
-    let recipient = owner_leaf_for(ctx, machine, call).map(|l| l.recipient);
-    let mut counters = counters_for(ctx, machine, gathered.ccy_decimals, recipient)?;
+    let leaf_recipient = owner_leaf_for(ctx, machine, call).map(|l| l.recipient);
+    let sent_to = fixed_recipient(ctx, machine, call);
+    // The permission itself decides over Orbit's record of it.
+    let recipient = sent_to.or(leaf_recipient);
+    // The day's total is read only for an address with a signed daily limit, so a reading that
+    // fails can hold back no other transfer.
+    let day_of = recipient.filter(|r| {
+        let caps = mandate.caps.per_target_daily.keys();
+        caps.into_iter()
+            .any(|k| k.eq_ignore_ascii_case(&r.to_checksum(None)))
+    });
+    let mut counters = counters_for(ctx, machine, gathered.ccy_decimals, day_of)?;
 
     // Under G1 the daily budget is global: spend on one chain consumes the other's headroom. The
     // per-safe ledgers stay the source; this replaces only the reading the cap compares against,
@@ -3981,7 +3993,7 @@ pub async fn policy_for(
         }
         // The recipient's daily total is the fleet's too, under the same document. One that can't be
         // read in full is not there, which the cap refuses.
-        if let Some(r) = recipient {
+        if let Some(r) = day_of {
             counters.spent_24h_to_recipient = match fleet_sent_to(
                 ctx,
                 g,
@@ -3989,7 +4001,10 @@ pub async fn policy_for(
                 r,
                 gathered.ccy_decimals,
             ) {
-                Ok(sent) => Some(sent),
+                Ok((sent, unmatched)) => {
+                    counters.unmatched_until = unmatched;
+                    Some(sent)
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, "the fleet's 24h total to this recipient is incomplete");
                     counters.spend_incomplete.get_or_insert(e);
@@ -4066,7 +4081,16 @@ pub async fn policy_for(
         ),
         manifest_direction: manifest_direction(ctx, machine, gathered.position_id.as_deref(), call),
         harvest_refusal: harvest_refusal(ctx, machine, call),
-        leaf_recipient: owner_leaf_for(ctx, machine, call).map(|l| l.recipient),
+        leaf_recipient,
+        fixed_recipient: sent_to,
+        unread_recipient: capped_but_unread(
+            &mandate.caps,
+            call,
+            built,
+            ctx.libraries.get(machine),
+            &[cfg.safe, cfg.module],
+            recipient,
+        ),
         starts_exit: starts_declared_exit(ctx, machine, call),
         collect_record_open: declared_collect_record(ctx, machine, call),
         core_open_position: gathered.core_open_position,
@@ -6727,7 +6751,10 @@ async fn record_spend_if_deployment(
                         call,
                     ),
                     harvest_refusal: harvest_refusal(ctx, machine, call),
-                    leaf_recipient: owner_leaf_for(ctx, machine, call).map(|l| l.recipient),
+                    // Classification only; the row below takes the recipient itself.
+                    leaf_recipient: None,
+                    fixed_recipient: None,
+                    unread_recipient: None,
                     // `classify` never reads `starts_exit` (only the engine's severity/L2 gates do), so skip the
                     // registry/provenance read.
                     starts_exit: false,
@@ -6743,8 +6770,10 @@ async fn record_spend_if_deployment(
         };
         (kind, gathered.notional_raw)
     };
-    // An owner-composed egress leaf charges its recipient's window too.
-    let recipient = owner_leaf_for(ctx, machine, call).map(|l| l.recipient.to_checksum(None));
+    // A transfer the permission fixes the recipient of charges that recipient's window too.
+    let recipient = fixed_recipient(ctx, machine, call)
+        .or_else(|| owner_leaf_for(ctx, machine, call).map(|l| l.recipient))
+        .map(|r| r.to_checksum(None));
     if let Some(n) = notional {
         // This row is the daily-deployment counter: a swallowed failure means the next action's 24h cap
         // compares against a sum missing this deployment (fail-open). Never fail the execution over
@@ -14430,7 +14459,7 @@ mandate_path = "{nomandate}"
 
 #[cfg(test)]
 mod spend_window_tests {
-    use super::{net_spend_window, rows_to_recipient};
+    use super::{net_spend_window, rows_to_recipient, signed_recipient::Earlier};
     use alloy::primitives::U256;
 
     fn row_to(
@@ -14469,7 +14498,9 @@ mod spend_window_tests {
         ];
         let charge_ts = |_: &str| Some(window_start + 20);
         // Lower-cased key still matches the checksum text.
-        let mine = rows_to_recipient(&rows, &r.to_lowercase());
+        let to = r.to_lowercase().parse().unwrap();
+        let (mine, unmatched) = rows_to_recipient(&rows, to, |_| Earlier::Elsewhere);
+        assert!(unmatched.is_none());
         assert_eq!(mine.len(), 3, "{mine:?}");
         let (spent, incomplete) = net_spend_window(&mine, charge_ts, window_start);
         assert_eq!(spent, U256::from(300u64));

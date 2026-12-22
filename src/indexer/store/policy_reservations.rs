@@ -10,7 +10,8 @@ pub enum Hold {
 
 impl IndexerStore {
     /// A retry of identical intent (same machine, operation id, kind,
-    /// amount and recipient) reuses its hold; anything else is refused.
+    /// amount and recipient) reuses its hold; anything else is refused. A hold from before Orbit
+    /// noted the recipient has none; its retry reuses it and fills the recipient in.
     pub fn reserve_or_reuse_policy(&self, row: &SpendRow) -> Result<Hold> {
         let existing: Option<(String, String, Option<String>)> = self
             .conn
@@ -26,13 +27,13 @@ impl IndexerStore {
             Some((kind, notional, recipient))
                 if kind == row.kind
                     && notional == row.notional_raw
-                    && recipient == row.recipient =>
+                    && (recipient.is_none() || recipient == row.recipient) =>
             {
                 // Counted from this attempt, so the cap window sees it now.
                 self.conn
                     .execute(
-                        "UPDATE policy_reservations SET ts_unix=?3 WHERE machine=?1 AND ref_id=?2",
-                        params![row.machine, row.ref_id, row.ts_unix],
+                        "UPDATE policy_reservations SET ts_unix=?3, recipient=?4 WHERE machine=?1 AND ref_id=?2",
+                        params![row.machine, row.ref_id, row.ts_unix, row.recipient],
                     )
                     .map_err(db_error)?;
                 Ok(Hold::Reused)

@@ -293,6 +293,8 @@ fn verdict(
         manifest_direction: None,
         harvest_refusal: None,
         leaf_recipient: None,
+        fixed_recipient: None,
+        unread_recipient: None,
         starts_exit: false,
         collect_record_open: None,
         core_open_position: None,
@@ -301,6 +303,7 @@ fn verdict(
     let counters = crate::policy::engine::Counters {
         spent_24h_raw: U256::ZERO,
         spent_24h_to_recipient: None,
+        unmatched_until: None,
         spend_incomplete: None,
         actions_last_hour: 0,
         actions_last_day: 0,

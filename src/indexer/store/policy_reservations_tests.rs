@@ -151,6 +151,40 @@ fn identical_intent_reuses_its_hold_and_different_intent_is_refused() {
     );
 }
 
+/// A transfer held before Orbit noted the recipient, and tried again after the update.
+#[test]
+fn a_hold_without_a_recipient_is_reused_and_takes_the_retrys() {
+    let s = store();
+    let to = |to: &str| SpendRow {
+        recipient: Some(to.into()),
+        ..reservation("a", "k", "70")
+    };
+    s.reserve_policy(&reservation("a", "k", "70")).unwrap();
+    // Another amount is still another action.
+    let mut other = to("0xaa");
+    other.notional_raw = "71".into();
+    assert!(s.reserve_or_reuse_policy(&other).is_err());
+    assert_eq!(
+        s.reserve_or_reuse_policy(&to("0xaa")).unwrap(),
+        Hold::Reused
+    );
+    let rows = s.spends_since("a", 0).unwrap();
+    assert_eq!(rows.len(), 1, "one hold, never two");
+    assert_eq!(rows[0].recipient.as_deref(), Some("0xaa"));
+    // From here on it is a transfer to that address only.
+    for different in [to("0xbb"), reservation("a", "k", "70")] {
+        let err = s.reserve_or_reuse_policy(&different).unwrap_err();
+        assert!(err.to_string().contains("nothing was sent"), "{err}");
+    }
+    assert_eq!(
+        s.reserve_or_reuse_policy(&to("0xaa")).unwrap(),
+        Hold::Reused
+    );
+    s.commit_policy_reservation("a", "k").unwrap();
+    let rows = s.spends_since("a", 0).unwrap();
+    assert_eq!(rows[0].recipient.as_deref(), Some("0xaa"), "{rows:?}");
+}
+
 /// A retry reusing a hold refreshes its time, and a send made under it is
 /// charged even if reconcile released the hold meanwhile.
 #[test]
