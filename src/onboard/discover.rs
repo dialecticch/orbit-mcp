@@ -82,6 +82,27 @@ pub async fn enabled_modules(provider: &DynProvider, safe: Address) -> crate::Re
     Ok(page.array)
 }
 
+/// An answer that says the call itself reverts (JSON-RPC code 3, or the node's own "revert"
+/// words).
+///
+/// A value on the owner's connection against a reference that says the same read reverts, at
+/// the same block, is never an agreement and never lets an action through (the action is
+/// refused, fail closed), and it is never recorded as a pause: it is not proof, since a
+/// sub-call out of gas inside a reference's Multicall3 batch also looks like a revert. The
+/// background check, which lets nothing through, counts it as unverifiable.
+pub(crate) fn is_revert_error(e: &alloy::transports::TransportError) -> bool {
+    matches!(
+        e,
+        alloy::transports::RpcError::ErrorResp(p)
+            if p.code == 3 || p.message.to_ascii_lowercase().contains("revert")
+    )
+}
+
+/// [`is_revert_error`] for a contract call's error.
+pub(crate) fn is_call_revert(e: &alloy::contract::Error) -> bool {
+    matches!(e, alloy::contract::Error::TransportError(t) if is_revert_error(t))
+}
+
 /// Probe one address for the makinaX module read interface.
 ///
 /// The reads together are specific: `allowedInstrRoot` is the merkle whitelist,
@@ -96,8 +117,7 @@ pub async fn probe(provider: &DynProvider, addr: Address) -> Candidate {
     let code_bytes = code.map(|c| c.len()).unwrap_or(0);
     // A revert, or an answer that isn't this getter's, is the contract's own answer.
     let mut no_answer = |e: &alloy::contract::Error| {
-        unread |= matches!(e, alloy::contract::Error::TransportError(_))
-            && !crate::onboard::reference_rpc::is_call_revert(e);
+        unread |= matches!(e, alloy::contract::Error::TransportError(_)) && !is_call_revert(e);
     };
     let m = IMakinaXModule::new(addr, provider);
     let mut matched = Vec::new();

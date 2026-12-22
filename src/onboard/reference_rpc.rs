@@ -988,28 +988,8 @@ fn side<T>(r: Bounded<T>) -> Side<T> {
     }
 }
 
-/// An answer that says the call itself reverts (JSON-RPC code 3, or the node's own "revert"
-/// words).
-///
-/// A value on the owner's connection against a reference that says the same read reverts, at
-/// the same block, is never an agreement and never lets an action through (the action is
-/// refused, fail closed), and it is never recorded as a pause: it is not proof, since a
-/// sub-call out of gas inside a reference's Multicall3 batch also looks like a revert. The
-/// background check, which lets nothing through, counts it as unverifiable.
-pub(crate) fn is_revert_error(e: &alloy::transports::TransportError) -> bool {
-    matches!(
-        e,
-        alloy::transports::RpcError::ErrorResp(p)
-            if p.code == 3 || p.message.to_ascii_lowercase().contains("revert")
-    )
-}
-
-/// [`is_revert_error`] for a contract call's error.
-// Used by the HyperCore confirming reads (write builds).
-#[cfg_attr(not(feature = "write"), allow(dead_code))]
-pub(crate) fn is_call_revert(e: &alloy::contract::Error) -> bool {
-    matches!(e, alloy::contract::Error::TransportError(t) if is_revert_error(t))
-}
+#[cfg_attr(not(feature = "write"), allow(unused_imports))]
+pub(crate) use super::discover::{is_call_revert, is_revert_error};
 
 /// Whether `to` called with `data` at `block` on `p` answers that
 /// it reverts (and only that: a value, an error or no answer is `false`).
