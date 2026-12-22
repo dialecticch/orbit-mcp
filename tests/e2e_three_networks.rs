@@ -2119,9 +2119,21 @@ mod beta {
                     let prepared = w.call("prepare_hyperliquid_signer", args).await?;
                     let executed = owner_executes(&w, "hyperevm", *hsafe, &prepared["batch"]).await;
                     if executed.is_ok() {
-                        // Core now lists Orbit's wallet for the Safe.
+                        // Core now lists the wallet the owner approved: Orbit's separate
+                        // Hyperliquid key, never the operator wallet (since 0.1.16).
+                        let key = prepared["batch"]["signers"][0]["address"]
+                            .as_str()
+                            .and_then(|a| a.parse::<Address>().ok())
+                            .ok_or(format!("the batch names no signer: {}", prepared["batch"]))?;
+                        let sent = prepared["batch"]["tx_builder_json"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        if key == w.operator || !sent.contains(&alloy::hex::encode(key)) {
+                            return Err("the batch doesn't register Orbit's Hyperliquid key".into());
+                        }
                         core.lock().unwrap()["extraAgents"] = serde_json::json!([{
-                            "address": format!("{:#x}", w.operator), "name": "dialectic-safe",
+                            "address": format!("{key:#x}"), "name": "dialectic-safe",
                             "validUntil": 4_102_444_800_000u64}]);
                     }
                     let status = w
