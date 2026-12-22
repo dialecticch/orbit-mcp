@@ -549,3 +549,37 @@ async fn nothing_is_asked_for_a_wallet_not_confirmed_as_the_users() {
         assert_eq!(paired_titles(&paired), titles(&home));
     }
 }
+
+/// The paired page is told which wallet isn't confirmed, so it never shows that address in full.
+#[tokio::test]
+async fn the_paired_page_is_told_which_wallet_is_not_confirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let safes = [
+        ("main", address("main"), vec![owner().address()]),
+        ("hyper", address("hyper"), vec![owner().address()]),
+    ];
+    let service = signed_service_with(dir.path(), &safes).await;
+    let stranger = alloy::primitives::Address::repeat_byte(0xee);
+    let id = crate::chain::chain_id_for(&service.settings().machines["hyper"].chain).unwrap();
+    crate::onboard::connected_safe::mark(
+        &service.settings().state_dir(),
+        id,
+        address("hyper"),
+        &[stranger],
+    )
+    .unwrap();
+    let r = reads(vec![
+        wallet("main", "base", Some(status("main", "base"))),
+        wallet("hyper", "base", Some(status("hyper", "base"))),
+    ]);
+    let owned = ["main".to_string(), "hyper".to_string()];
+    let given = std::future::ready((r, None));
+    let parts = portal_snapshot::parts_from(&service, &owned, vec![], given).await;
+    let sent = json!(parts.protection);
+    let entry = |name: &str| {
+        let rows = sent.as_array().unwrap();
+        rows.iter().find(|w| w["name"] == name).unwrap().clone()
+    };
+    assert_eq!(entry("hyper")["not_confirmed"], true);
+    assert!(entry("main").get("not_confirmed").is_none());
+}

@@ -102,6 +102,9 @@ pub struct Wallet {
     pub module: Option<String>,
     /// The Safe's name here.
     pub name: String,
+    /// Connected, and Orbit can't confirm it is the user's: the page never shows its address in full.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub not_confirmed: bool,
     /// The owner page's protection entry for it, cleaned.
     pub status: Value,
 }

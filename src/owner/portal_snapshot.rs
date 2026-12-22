@@ -215,6 +215,7 @@ pub(super) async fn parts_from(
                 chain: crate::chain::chain_id_for(&cfg.chain)?,
                 safe: cfg.safe.to_checksum(None),
                 module: (!cfg.module.is_zero()).then(|| cfg.module.to_checksum(None)),
+                not_confirmed: crate::onboard::connected_safe::not_confirmed(&settings, &name),
                 name,
                 status: e,
             })

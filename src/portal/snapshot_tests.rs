@@ -65,6 +65,7 @@ fn parts() -> Parts {
             safe: format!("0x{}", "11".repeat(20)),
             module: Some(format!("0x{}", "22".repeat(20))),
             name: "main".into(),
+            not_confirmed: false,
             status: json!({"status": "on", "recovery": {"backup": "…"}, "access_code": "123456"}),
         }],
         ..Default::default()
