@@ -766,6 +766,26 @@ impl IndexerStore {
             })
     }
 
+    /// The block of `machine`'s first kept reading at or after `ts_unix`, the
+    /// other end of a window ([`Self::snapshot_block_at_or_before`]).
+    pub fn snapshot_block_at_or_after(&self, machine: &str, ts_unix: i64) -> Result<Option<u64>> {
+        self.conn
+            .query_row(
+                "SELECT block FROM snapshots WHERE machine = ?1 AND ts_unix >= ?2 \
+                 ORDER BY ts_unix ASC, id ASC LIMIT 1",
+                params![machine, ts_unix],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map(|b| b.map(|b| b.max(0) as u64))
+            .map_err(|e| {
+                Error::Internal(eyre::eyre!(
+                    "{}",
+                    crate::redact::scrub(&format!("snapshot_block_at_or_after: {}", e))
+                ))
+            })
+    }
+
     /// SQLite's `quick_check` of this database, with the tables its
     /// problems name. Empty problems means it is sound.
     pub fn quick_check(&self) -> Result<crate::indexer::integrity::Report> {
@@ -1405,6 +1425,8 @@ impl IndexerStore {
         Ok(out)
     }
 
+    /// The newest `limit` events of a window: by their own time, or by block range
+    /// for those stored without one.
     pub fn events_in_window_latest(
         &self,
         machine: &str,
@@ -1418,8 +1440,8 @@ impl IndexerStore {
             .conn
             .prepare(
                 "SELECT machine, block, tx_hash, log_index, kind, initiator, payload_json, ts_unix \
-                 FROM events WHERE machine = ?1 AND ((block >= ?2 AND block <= ?3) \
-                 OR (block = 0 AND ts_unix IS NOT NULL AND ts_unix >= ?4 AND ts_unix <= ?5)) \
+                 FROM events WHERE machine = ?1 AND ((ts_unix IS NULL AND block >= ?2 AND block <= ?3) \
+                 OR (ts_unix >= ?4 AND ts_unix <= ?5)) \
                  ORDER BY COALESCE(ts_unix, 0) DESC, block DESC, tx_hash DESC, log_index DESC LIMIT ?6",
             )
             .map_err(|e| Error::Internal(eyre::eyre!("{}", crate::redact::scrub(&format!("prepare events window: {}", e)))))?;
