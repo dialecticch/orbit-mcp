@@ -8,6 +8,14 @@ quotes or proof a route is enabled. Use the installed Orbit’s supported route
 metadata and returned quote for the selected chain and amount. A missing current
 quote remains unverified. Owner permissions and execution consent still apply.
 
+## New transfers: USDC through Circle only
+
+Orbit no longer starts transfers through Across (`bridge_across_off`), even where a
+package lists that route. To move another token, swap it to USDC, send the USDC,
+then swap back on the other network. A transfer sent through Across earlier is
+still followed, and so is its refund. Everything about Across below describes
+those earlier transfers; it is not a route to choose.
+
 ## Current RC24 behavior — supersedes historical release notes below
 
 RC24 implements Across send and CCTP v2 send, discovery, tracking and claim
@@ -71,7 +79,7 @@ record; do not infer that all six completed from one passing direction.
 | **claim step** | **none** — the relayer delivers | **YES** — Orbit's claim executor submits it from the operator EOA *(rc.10)*; before rc.10 a human submits it | none | none |
 | **direction asymmetry** | a fill costs **destination** gas, so mainnet→Base is cheap and Base→mainnet is expensive | the **claim** costs destination gas — same asymmetry, same direction | the fee itself differs per lane (15× between the two above) | as forwarded |
 | **hazards** | small transfers may **never fill** — no relayer profit. An honest loss cap refuses them first | Attestation, destination gas and successful claim execution remain necessary; observe actual state | Observe actual destination settlement; submission alone is not arrival | **24h `expirationBlock`** — after that the attestation needs re-requesting. The one real expiry hazard |
-| **use when** | the token is not USDC, or it is USDC and the relayer spread beats the forward fee | USDC, any size, and waiting is acceptable | USDC, speed matters, and size is above the floor | opt-in only, and deliberately |
+| **use when** | never for a new transfer: Orbit refuses it | USDC, any size, and waiting is acceptable | USDC, speed matters, and size is above the floor | opt-in only, and deliberately |
 
 Choose only among routes the installed Orbit currently supports and can verify
 for the requested transfer. Compare current fees, destination gas, claim

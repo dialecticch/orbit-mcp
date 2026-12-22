@@ -395,7 +395,7 @@ pub async fn scoped_checks(
 /// checks would otherwise wave the send through.
 fn deferred_bridge_name(bridge_id: u16) -> Option<&'static str> {
     match crate::bridges::BridgeKind::from_id(bridge_id) {
-        // Across is the only lane with tracker/claim support.
+        // `pipeline::resolve_call` refuses a new Across send before this gate.
         Some(crate::bridges::BridgeKind::AcrossV4) => None,
         // Names come from `BridgeKind::protocol`, never restated here.
         Some(other) => Some(other.protocol()),
@@ -443,7 +443,8 @@ pub async fn gate(
                 "{name} bridge sends (bridgeId {bridge_id}) have no tracker/claim support yet"
             ),
             instructions:
-                "use Across (bridgeId 1); CCTP/LZ sends have no tracker/claim support yet"
+                "send USDC with kind \"bridge\" and bridge_id 3 instead of a raw call; no other \
+                 bridge is available"
                     .to_string(),
             owners: "kit".to_string(),
             checks_json: "[]".to_string(),
@@ -778,7 +779,8 @@ mod tests {
                         kind.id(),
                         kind.protocol()
                     );
-                    assert!(instructions.contains("Across"), "{instructions}");
+                    assert!(instructions.contains("bridge_id 3"), "{instructions}");
+                    assert!(!instructions.contains("Across"), "{instructions}");
                 }
                 other => panic!("expected SetupIncomplete for {kind:?}, got {other:?}"),
             }

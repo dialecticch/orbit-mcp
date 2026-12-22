@@ -1,5 +1,10 @@
 # Bridge Setup Runbook
 
+> **History.** Orbit no longer starts transfers through Across, so the setup and
+> first-bridge steps below no longer lead to a send. The parts about following a
+> transfer and its refund still apply to transfers sent earlier. For new
+> transfers see [BRIDGING.md](BRIDGING.md).
+
 Cross-chain bridge operations on makinaX via Across, enabled by the `orbit-mcp` MCP server. This runbook covers setup coordination, live first bridge, and failure handling.
 
 ## 1. Setup responsibilities and dated deployment observations

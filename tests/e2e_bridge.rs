@@ -8,10 +8,9 @@
 //! The live module reverts `getBridgeEncoder` for bridgeId 1 (see
 //! `tests/e2e_verify_setup.rs` and `src/chain/module.rs`), so no real
 //! cross-chain send can be forked end to end. What is pinned on a fork:
-//!   1. the execute-time hard gate refuses a fully-typed `CallSpec::Bridge`
-//!      call with `Error::SetupIncomplete` and sends nothing;
-//!   2. `simulate_with_policy` on the same call carries the settlement
-//!      caveat (and the same setup gaps) even though the sim itself reverts;
+//!   1. `execute_with_policy` refuses a new Across send and sends nothing, and the
+//!      setup gate still names the missing recipient and loss cap of its lane;
+//!   2. `simulate_with_policy` refuses the same call;
 //!   3. the destination-event resolver (`bridges::resolve::poll_pending`)
 //!      times out a synthetic pending bridge op stored against the fork's own
 //!      settings/store, with no destination chain needed.
@@ -223,16 +222,14 @@ fn spawn_fork() -> alloy::node_bindings::AnvilInstance {
     anvil
 }
 
-/// Test 1: the full pipeline entrypoint refuses a fully-typed native
-/// `CallSpec::Bridge` with `Error::SetupIncomplete` even with a bogus/absent sim
-/// receipt (the gate runs before the receipt peek, see `execute_with_policy_inner`
-/// in `src/pipeline/mod.rs`), and sends nothing: operator nonce and block number
-/// are unchanged.
+/// Test 1: the full pipeline entrypoint refuses a new Across send, and sends nothing:
+/// operator nonce and block number are unchanged.
 ///
-/// On the live module `getBridgeEncoder(1)` reverts, so `BridgeEncoder` and
-/// `BridgeRoute` come back `unverified`, never `missing`. Verifiably `missing`
-/// are the recipient for bridgeId 1 / base and the max-loss-bps cap, both
-/// surfaced with fix instructions (`addRecipient`, `setMaxBridgeLossBps`).
+/// The setup gate, asked directly about the same call, still names what its lane lacks. On the
+/// live module `getBridgeEncoder(1)` reverts, so `BridgeEncoder` and `BridgeRoute` come back
+/// `unverified`, never `missing`. Verifiably `missing` are the recipient for bridgeId 1 / base
+/// and the max-loss-bps cap, both surfaced with fix instructions (`addRecipient`,
+/// `setMaxBridgeLossBps`).
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "spawns an anvil mainnet fork; run with --ignored"]
 async fn bridge_preflight_refuses_typed_no_send() {
@@ -296,6 +293,19 @@ async fn bridge_preflight_refuses_typed_no_send() {
         &orbit_mcp::writes::timings::StallMarker::new(),
     )
     .await;
+    assert!(
+        matches!(
+            res,
+            Err(Error::InputRefused {
+                code: "bridge_across_off",
+                ..
+            })
+        ),
+        "{res:?}"
+    );
+
+    let lib = ctx.lib(machine).unwrap();
+    let res = orbit_mcp::setup::preflight::gate(&ctx, machine, &cfg, lib, &call).await;
     let (instructions, checks_json) = match res {
         Err(Error::SetupIncomplete {
             machine: m,
@@ -307,11 +317,11 @@ async fn bridge_preflight_refuses_typed_no_send() {
             (instructions, checks_json)
         }
         other => panic!(
-            "expected SetupIncomplete from execute_with_policy, got {:?}",
+            "expected SetupIncomplete from the setup gate, got {:?}",
             other
         ),
     };
-    println!("execute_with_policy refused typed: {instructions}");
+    println!("the setup gate refused typed: {instructions}");
     assert!(
         instructions.contains("addRecipient"),
         "instructions: {instructions}"
@@ -356,15 +366,10 @@ async fn bridge_preflight_refuses_typed_no_send() {
     println!("bridge_preflight_refuses_typed_no_send complete");
 }
 
-/// Test 2: `simulate_with_policy` (backend `None`, forced to the fork backend for
-/// `CallSpec::Bridge`, see `src/pipeline/mod.rs`) never hard-blocks on setup
-/// gaps, but the raw send reverts on the fork (RouteNotRegistered / no
-/// recipient), so `success` is `false` and the resulting `sim_failed` policy
-/// block carries both the settlement caveat (`settlement.status ==
-/// "not_confirmed_by_sim"`) and the same `setup_gaps` Test 1 pins.
+/// Test 2: `simulate_with_policy` refuses the same call, before its fork run.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "spawns an anvil mainnet fork; run with --ignored"]
-async fn bridge_sim_carries_settlement_caveat() {
+async fn bridge_sim_refuses_a_new_across_send() {
     if !e2e_accounts::configured(&[&SAFE, &MODULE]) {
         return;
     }
@@ -402,7 +407,7 @@ async fn bridge_sim_carries_settlement_caveat() {
     )
     .await;
 
-    let sim = pipeline::simulate_with_policy(
+    let e = pipeline::simulate_with_policy(
         &ctx,
         machine,
         &call,
@@ -412,47 +417,19 @@ async fn bridge_sim_carries_settlement_caveat() {
         &orbit_mcp::writes::timings::StallMarker::new(),
     )
     .await
-    .expect("simulate_with_policy runs even though the call is doomed");
-    println!(
-        "sim: success={} backend={:?} error={:?}",
-        sim.success, sim.backend, sim.error
-    );
+    .expect_err("a new Across send is refused");
     assert!(
-        !sim.success,
-        "the bridge sim must revert (no recipient / route unregistered) — that's the gap under test"
+        matches!(
+            e,
+            Error::InputRefused {
+                code: "bridge_across_off",
+                ..
+            }
+        ),
+        "{e:?}"
     );
 
-    let policy = sim
-        .policy
-        .as_ref()
-        .expect("policy block present even on sim failure");
-    let policy_str = serde_json::to_string_pretty(policy).unwrap();
-    println!("sim policy block: {policy_str}");
-
-    let settlement = policy
-        .get("settlement")
-        .expect("settlement caveat present on sim-failed bridge policy");
-    assert_eq!(
-        settlement.get("status").and_then(|v| v.as_str()),
-        Some("not_confirmed_by_sim"),
-        "{policy_str}"
-    );
-
-    let gaps = policy
-        .get("setup_gaps")
-        .expect("setup_gaps present in the sim-failed policy block");
-    let gap_instructions = gaps
-        .get("instructions")
-        .and_then(|v| v.as_array())
-        .expect("setup_gaps.instructions is an array");
-    assert!(
-        gap_instructions
-            .iter()
-            .any(|v| v.as_str().is_some_and(|s| s.contains("addRecipient"))),
-        "setup_gaps.instructions must mention addRecipient: {policy_str}"
-    );
-
-    println!("bridge_sim_carries_settlement_caveat complete");
+    println!("bridge_sim_refuses_a_new_across_send complete");
 }
 
 /// Build a synthetic pending-bridge `OperationRow` (kind "bridge", status

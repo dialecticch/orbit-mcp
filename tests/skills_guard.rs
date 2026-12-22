@@ -1186,14 +1186,14 @@ fn the_guides_do_not_make_an_agent_over_cautious() {
         "keep its decoded revert reason and `refusal.status_for_the_user`",
         // A queued vault's relative exit is a request.
         "For a queued vault it requests the full exit instead",
-        // Moving money between the owner's networks: the schema's own names, the USDC-only check
-        // scoped to USDC, and a floor below the amount for Across.
+        // Moving money between the owner's networks: the schema's own names, the USDC route, and
+        // the way for every other token.
         "it does not have to come from outside",
         "`call: {kind: \"bridge\", order: {...}}`",
         "`input_token` and `output_token` (both required)",
         "USDC uses Circle's transfer (`bridge_id: 3`). Check the route first with `get_setup_bridge_eligibility`",
-        "Other tokens use Across (`bridge_id: 1`); that eligibility check does not cover them, and the simulation is the route check.",
-        "`min_output` must sit below `amount` by enough for that fee",
+        "Other tokens can't be sent directly: swap to USDC, send the USDC, then swap back on the other network.",
+        "Orbit no longer starts transfers through Across (`bridge_id: 1`), even if a package lists that route.",
         "A successful send means the money has left, not that it has arrived",
         // A partial total.
         "A partial total leaves out only the named part",
@@ -1216,10 +1216,13 @@ fn the_guides_do_not_make_an_agent_over_cautious() {
         ),
         "orbit-funding-the-safe must point at moving money between networks"
     );
-    // The 1:1 floor is CCTP's alone; never offered for Across.
     assert!(
         !portfolio.contains("the same as the amount for a 1:1 transfer"),
-        "orbit-portfolio must not give Across a 1:1 floor"
+        "orbit-portfolio must word the 1:1 floor for the USDC route only"
+    );
+    assert!(
+        !portfolio.contains("Other tokens use Across"),
+        "orbit-portfolio must not offer Across for a new transfer"
     );
     let construction = read("orbit-portfolio-construction");
     for needed in [

@@ -90,8 +90,8 @@ pub enum CallSpec {
 pub struct BridgeOrderArgs {
     // This field's doc ships in the MCP tool schema; `bridges::BridgeKind` is the single source for the ids, and `the_bridge_id_schema_doc_agrees_with_bridge_kind` asserts the doc agrees with it. Keep the doc short.
     /// On-chain bridge id: 1 = Across v4, 2 = LayerZero OFT, 3 = Circle CCTP v2.
-    /// Across and CCTP are buildable; LayerZero is refused, naming Across.
-    /// CHOOSING: non-USDC → Across. USDC → CCTP. See docs/BRIDGING.md.
+    /// Only CCTP can be sent; Across and LayerZero are refused.
+    /// CHOOSING: USDC → CCTP. Another token: swap to USDC, send it, swap back. See docs/BRIDGING.md.
     pub bridge_id: u16,
     /// Destination chain NAME (e.g. "mainnet") — resolved via chain_id_for.
     pub dest_chain: String,
@@ -585,6 +585,11 @@ mod tests {
                 "the shipped schema doc still carries the transposed pairing `{wrong}`: {doc}"
             );
         }
+        // It must not send another token to a bridge Orbit refuses.
+        assert!(
+            doc.contains("Across and LayerZero are refused") && !doc.contains("→ Across"),
+            "{doc}"
+        );
         // It must also not claim CCTP is unbuildable.
         for stale in ["Only Across is buildable", "only Across is buildable"] {
             assert!(

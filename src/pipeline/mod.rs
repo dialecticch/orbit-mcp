@@ -2142,20 +2142,32 @@ pub fn resolve_bridge_recipient(
 
 /// A LayerZero send, in plain words.
 pub(crate) const BRIDGE_LZ_UNAVAILABLE: &str = "Orbit can't send through LayerZero yet, so \
-     nothing was sent. Use a bridge your packages offer for that network; \
-     get_setup_bridge_eligibility shows which.";
+     nothing was sent. Send USDC instead; get_setup_bridge_eligibility shows whether that route \
+     is ready.";
 
-/// An Across send Orbit could not watch arrive, in plain words. The operator's way out stays,
-/// after the owner's sentence.
-pub(crate) fn across_untracked_words(dest_chain: &str) -> String {
-    let to = crate::kit_chain::display_name(dest_chain);
-    format!(
-        "Orbit can't send this through Across to {to}: it has no way to see the transfer \
-         arrive there, so nothing was sent. Use a bridge your packages offer for {to}; \
-         get_setup_bridge_eligibility shows which. (For whoever runs Orbit: arrivals on {to} \
-         can be watched once its Across SpokePool is added under \
-         `[bridges.across_v4.spoke_pools]`.)"
-    )
+/// The typed code of [`across_off`].
+pub(crate) const BRIDGE_ACROSS_OFF: &str = "bridge_across_off";
+
+/// A new Across send, in plain words, with the way that works.
+pub(crate) const BRIDGE_ACROSS_OFF_WORDS: &str = "Orbit no longer starts transfers through \
+     Across, so nothing was sent. Swap to USDC, send the USDC to the other network, then swap \
+     back there; get_setup_bridge_eligibility shows whether the USDC route is ready.";
+
+/// No new transfer goes out through Across, however the call is written. Transfers sent earlier
+/// are still followed, and so are their refunds (`bridges::resolve`).
+fn across_off() -> Error {
+    Error::InputRefused {
+        code: BRIDGE_ACROSS_OFF,
+        message: BRIDGE_ACROSS_OFF_WORDS.into(),
+    }
+}
+
+/// Whether a raw call is the module's own bridge send through Across.
+fn raw_across_send(cfg: &MachineConfig, call: &CallSpec) -> bool {
+    crate::setup::preflight::decode_bridge_order(cfg, call).is_some_and(|order| {
+        crate::bridges::BridgeKind::from_id(order.bridgeId)
+            == Some(crate::bridges::BridgeKind::AcrossV4)
+    })
 }
 
 /// A bridge that would send more than the Safe holds is refused before the fork run, in plain
@@ -2296,13 +2308,17 @@ pub(crate) fn bridge_destination_refused(d: BridgeDestination, dest_chain: &str)
 /// configured swapperId → on-chain target verification (getSwapperTargets must match the quoted
 /// router) → materialized SwapOrderArgs. A quote that expired between simulation and execution
 /// is auto-re-quoted once with identical parameters, and the re-quote is recorded in the result.
-/// Raw orders without a quote_id are dev-mode only. Non-swap specs pass through untouched.
+/// Raw orders without a quote_id are dev-mode only. A bridge is checked here, and a new Across
+/// send refused, written as a bridge or as a raw call. Other specs pass through untouched.
 pub async fn resolve_call(
     ctx: &PipelineCtx,
     machine: &str,
     cfg: &MachineConfig,
     call: &CallSpec,
 ) -> Result<ResolvedCall> {
+    if raw_across_send(cfg, call) {
+        return Err(across_off());
+    }
     if let CallSpec::Bridge { order } = call {
         let kind = crate::bridges::BridgeKind::from_id(order.bridge_id).ok_or_else(|| {
             Error::InvalidParams(format!(
@@ -2321,7 +2337,8 @@ pub async fn resolve_call(
                 // Plain words, naming no other bridge that may be refused too.
                 return Err(Error::InvalidParams(BRIDGE_LZ_UNAVAILABLE.into()));
             }
-            crate::bridges::BridgeKind::AcrossV4 => {}
+            // Before anything is read: simulate, execute and an approved review all resolve here.
+            crate::bridges::BridgeKind::AcrossV4 => return Err(across_off()),
         }
         crate::chain::chain_id_for(&order.dest_chain).ok_or_else(|| {
             Error::InvalidParams(format!(
@@ -2329,18 +2346,6 @@ pub async fn resolve_call(
                 order.dest_chain
             ))
         })?;
-        // Refuses rather than warns. Settlement for an Across send is observed by scanning the
-        // destination SpokePool for the fill; with no SpokePool for that chain Orbit could not answer
-        // "did this arrive?". `[bridges.across_v4.spoke_pools]` overrides the shipped table and needs
-        // no release.
-        if matches!(kind, crate::bridges::BridgeKind::AcrossV4) {
-            crate::bridges::across_spoke_pool(&ctx.settings, &order.dest_chain).map_err(
-                |cause| {
-                    tracing::debug!(?cause, dest = %order.dest_chain, "across send not trackable");
-                    Error::InvalidParams(across_untracked_words(&order.dest_chain))
-                },
-            )?;
-        }
         refuse_short_bridge(ctx, cfg, order).await?;
         let mut order = order.clone();
         let recipient = resolve_bridge_recipient(&ctx.settings, cfg, &order)?;
@@ -7246,7 +7251,35 @@ async fn run_confirmed_inner(
             order: Some(fresh_order),
         }
     } else {
-        let resolved = resolve_call(ctx, &machine, cfg, &call).await?;
+        let resolved = match resolve_call(ctx, &machine, cfg, &call).await {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                // This refusal never changes, so the review ends with its reason instead of
+                // waiting to be tried again.
+                if matches!(
+                    err,
+                    Error::InputRefused {
+                        code: BRIDGE_ACROSS_OFF,
+                        ..
+                    }
+                ) {
+                    let guard = ctx.indexer.lock().unwrap();
+                    guard.set_pending_status(pending_id, "failed", Some(&err.to_string()))?;
+                    let _ = guard.record_review_event(
+                        &machine,
+                        pending_id,
+                        "ReviewFailed",
+                        "failed",
+                        "system",
+                        serde_json::json!({ "phase": "before the send", "reason": err.to_string() }),
+                        now,
+                    );
+                    drop(guard);
+                    record_review_exit(ctx, &machine, pending_id, &call, &err);
+                }
+                return Err(err);
+            }
+        };
         approved_claim = resolved.claim;
         resolved.call
     };
@@ -10286,29 +10319,14 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
         }
     }
 
-    /// The send refuses a lane Orbit cannot watch.
-    ///
-    /// Not a warning: the refusal is fair because the operator has a one-line way out that needs no
-    /// release, so the refusal must say so, and the escape hatch is asserted here alongside it.
+    /// The bridge refusals are plain words, and none sends the reader to another refused bridge.
     #[tokio::test]
-    async fn an_across_lane_with_no_tracker_is_refused_at_send() {
-        let mut s = crate::setup::requirements::tests_support::demo_settings_dead_rpc();
-        // A Safe on Arbitrum, so the refusals below are the tracker's and the route's, not the destination's.
-        let mut arb = s.machines["demo"].clone();
-        arb.chain = "arbitrum".into();
-        arb.safe = Address::repeat_byte(0x44);
-        s.machines.insert("arb".into(), arb);
+    async fn the_bridge_refusals_are_plain_and_name_no_refused_bridge() {
+        let s = crate::setup::requirements::tests_support::demo_settings_dead_rpc();
         let cfg = s.machines["demo"].clone();
         let ctx = crate::setup::requirements::tests_support::offline_pipeline_ctx(&s).await;
-        let across = crate::bridges::BridgeKind::AcrossV4.id();
-
-        // Arbitrum: a real chain, no measured SpokePool, none configured.
-        let err = resolve_call(&ctx, "demo", &cfg, &bridge_call("arbitrum", across))
-            .await
-            .unwrap_err()
-            .to_string();
-        // The other bridge refusals in plain words.
         assert!(!BRIDGE_LZ_UNAVAILABLE.contains("Across"));
+        assert!(!BRIDGE_ACROSS_OFF_WORDS.contains("LayerZero"));
         let short = short_bridge_words(U256::from(1_500_000u64), Some(6), Some("USDC"));
         assert_eq!(
             short,
@@ -10326,32 +10344,14 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
         .unwrap_err()
         .to_string();
         assert!(lz.contains(BRIDGE_LZ_UNAVAILABLE), "{lz}");
-        // Plain words first, the operator's way out after.
-        assert!(err.contains("no way to see the transfer arrive"), "{err}");
-        assert!(
-            err.contains("[bridges.across_v4.spoke_pools]"),
-            "the refusal must carry its own way out: {err}"
-        );
-        assert!(!err.contains("NoSpokePool"), "{err}");
 
-        // Base and mainnet ship one, so the tracker gate accepts the same send (mainnet, with no Safe
-        // of this setup there, is then refused for its destination, not for tracking).
-        for chain in ["mainnet", "base"] {
-            if let Err(e) = resolve_call(&ctx, "demo", &cfg, &bridge_call(chain, across)).await {
-                assert!(
-                    matches!(
-                        e,
-                        Error::InputRefused {
-                            code: "bridge_destination_no_safe",
-                            ..
-                        }
-                    ),
-                    "{chain} ships a SpokePool and must not be refused for tracking: {e}"
-                );
-            }
-        }
-
-        // CCTP requires its own signed route; it must not use Across's tracker.
+        // Circle's transfer requires its own signed route, and gets no Across wording.
+        let mut s = s.clone();
+        let mut arb = s.machines["demo"].clone();
+        arb.chain = "arbitrum".into();
+        arb.safe = Address::repeat_byte(0x44);
+        s.machines.insert("arb".into(), arb);
+        let ctx = crate::setup::requirements::tests_support::offline_pipeline_ctx(&s).await;
         let error = resolve_call(
             &ctx,
             "demo",
@@ -10361,10 +10361,7 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
         .await
         .unwrap_err()
         .to_string();
-        assert!(
-            !error.contains("SpokePool") && !error.contains("spoke_pools"),
-            "the Across tracking gate must not leak onto CCTP: {error}"
-        );
+        assert!(!error.contains("Across"), "{error}");
         assert!(
             error.contains("CCTP"),
             "CCTP must refuse the absent signed route: {error}"
@@ -10421,7 +10418,7 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
         let s = crate::setup::requirements::tests_support::demo_settings_dead_rpc();
         let cfg = s.machines["demo"].clone();
         let ctx = crate::setup::requirements::tests_support::offline_pipeline_ctx(&s).await;
-        let err = resolve_call(&ctx, "demo", &cfg, &bridge_call("not-a-chain", 1))
+        let err = resolve_call(&ctx, "demo", &cfg, &bridge_call("not-a-chain", 3))
             .await
             .unwrap_err();
         assert!(err.to_string().contains("not-a-chain"));
@@ -10434,7 +10431,7 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
         let s = demo_settings_with_toml(
             r#"
 [[safes.demo.bridge_intents]]
-bridge_id = 1
+bridge_id = 3
 dest_chain = "mainnet"
 input_token = "0x4200000000000000000000000000000000000006"
 output_token = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
@@ -10449,7 +10446,7 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
             .as_str(),
         );
         let cfg = s.machines["demo"].clone();
-        let CallSpec::Bridge { order } = bridge_call("mainnet", 1) else {
+        let CallSpec::Bridge { order } = bridge_call("mainnet", 3) else {
             unreachable!()
         };
         assert_eq!(
@@ -10459,7 +10456,7 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
         // An owner-set recipient that isn't a Safe there is accepted only once the module allows it;
         // unreadable here, so it fails closed with "try again", before any simulation.
         let ctx = crate::setup::requirements::tests_support::offline_pipeline_ctx(&s).await;
-        let err = resolve_call(&ctx, "demo", &cfg, &bridge_call("mainnet", 1))
+        let err = resolve_call(&ctx, "demo", &cfg, &bridge_call("mainnet", 3))
             .await
             .unwrap_err()
             .to_string();
@@ -10481,17 +10478,25 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
             .as_str(),
         );
         let cfg = s.machines["demo"].clone();
-        let ctx = crate::setup::requirements::tests_support::offline_pipeline_ctx(&s).await;
-        let resolved = resolve_call(&ctx, "demo", &cfg, &bridge_call("mainnet", 1))
-            .await
-            .unwrap();
-        let CallSpec::Bridge { order } = resolved.call else {
-            panic!("expected Bridge")
+        let CallSpec::Bridge { order } = bridge_call("mainnet", 3) else {
+            unreachable!()
         };
+        let recipient = resolve_bridge_recipient(&s, &cfg, &order).unwrap();
         assert_eq!(
-            order.recipient.unwrap().to_lowercase(),
+            format!("{recipient:?}"),
             "0x2222222222222222222222222222222222222222"
         );
+        assert_eq!(
+            bridge_destination(&s, &cfg, &order, recipient),
+            BridgeDestination::Safe
+        );
+        // `resolve_call` accepts that destination: what stops it here is the missing signed route.
+        let ctx = crate::setup::requirements::tests_support::offline_pipeline_ctx(&s).await;
+        let err = resolve_call(&ctx, "demo", &cfg, &CallSpec::Bridge { order })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("CCTP"), "{err}");
     }
 
     /// A 429 after signing leaves the outcome unknown. The row keeps `send_unconfirmed` and its
@@ -11079,20 +11084,10 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
             let original = CallSpec::Bridge {
                 order: order.clone(),
             };
-            let resolved = resolve_call(&ctx, "demo", &cfg, &original).await.unwrap();
-            let CallSpec::Bridge { order: executed } = resolved.call else {
-                unreachable!()
-            };
+            // A transfer sent by an earlier Orbit: only what is recorded about it is checked here.
+            let executed = resolve_bridge_recipient(&s, &cfg, &order).unwrap();
             let expected = if index == 0 { explicit } else { intent };
-            assert_eq!(
-                executed
-                    .recipient
-                    .as_deref()
-                    .unwrap()
-                    .parse::<Address>()
-                    .unwrap(),
-                expected
-            );
+            assert_eq!(executed, expected);
             let result: ExecutionResult = serde_json::from_value(serde_json::json!({
                 "idempotency_key":format!("recipient-{index}"), "duplicate":false,
                 "status":"success", "tx_hash":"0xdeadbeef", "block":123,
@@ -11121,7 +11116,6 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
             let pending: crate::bridges::PendingBridge =
                 serde_json::from_str(&row.detail_json).unwrap();
             assert_eq!(pending.recipient.parse::<Address>().unwrap(), expected);
-            assert_eq!(pending.recipient, executed.recipient.unwrap());
             assert_eq!(pending.deposit_id.as_deref(), Some("42"));
             assert_eq!(pending.state, crate::bridges::BridgeState::Sent);
         }
@@ -11130,18 +11124,7 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
         };
         for invalid in ["not-an-address", "", "0x1234"] {
             order.recipient = Some(invalid.into());
-            assert!(
-                resolve_call(
-                    &ctx,
-                    "demo",
-                    &cfg,
-                    &CallSpec::Bridge {
-                        order: order.clone()
-                    }
-                )
-                .await
-                .is_err()
-            );
+            assert!(resolve_bridge_recipient(&s, &cfg, &order).is_err());
         }
     }
 
@@ -11152,7 +11135,7 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
         let s = crate::setup::requirements::tests_support::demo_settings_dead_rpc();
         let cfg = s.machines["demo"].clone();
         let ctx = crate::setup::requirements::tests_support::offline_pipeline_ctx(&s).await;
-        let err = resolve_call(&ctx, "demo", &cfg, &bridge_call("mainnet", 1))
+        let err = resolve_call(&ctx, "demo", &cfg, &bridge_call("mainnet", 3))
             .await
             .unwrap_err();
         assert!(
@@ -12410,6 +12393,27 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
                 .unwrap()
                 .is_none()
         );
+
+        // A transfer an earlier Orbit sent through Across: answered, though a new one is refused.
+        let (sent, _) = bridge_success("sent-across");
+        ctx.indexer
+            .lock()
+            .unwrap()
+            .insert_execution(&ledger_row(
+                "sent-across",
+                "demo",
+                crate::writes::RunOn::Live,
+                Some(&request_digest(&sent)),
+            ))
+            .unwrap();
+        let ExecOutcome::Executed(r) =
+            execute_with_policy(&ctx, "demo", &sent, live_core("sent-across"), &stall)
+                .await
+                .expect("the transfer's original result")
+        else {
+            panic!()
+        };
+        assert!(r.duplicate);
 
         // A swap by an expired quote id: resolve_call would error first.
         let swap = CallSpec::Swap {
@@ -15626,6 +15630,10 @@ mod g1_contributor_tests {
 #[cfg(test)]
 #[path = "bridge_destination_tests.rs"]
 mod bridge_destination_tests;
+
+#[cfg(all(test, feature = "write"))]
+#[path = "across_off_tests.rs"]
+mod across_off_tests;
 
 #[cfg(test)]
 #[path = "cadence_scope_tests.rs"]

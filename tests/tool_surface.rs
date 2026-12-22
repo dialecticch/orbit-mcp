@@ -406,7 +406,7 @@ default_context = true
             "{name}: {description}"
         );
         assert!(
-            description.contains("LayerZero is refused"),
+            description.contains("Across and LayerZero are refused"),
             "{name}: {description}"
         );
         let lower = description.to_ascii_lowercase();
