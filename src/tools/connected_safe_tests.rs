@@ -516,6 +516,7 @@ fn every_request_for_money_is_held_back_or_is_about_something_else() {
         (
             "what the agent may do with money already there",
             &[
+                "swap to usdc, send the usdc to the other network",
                 "your agent may send funds to",
                 "your agent could send funds to",
                 "lets your agent send funds to",
