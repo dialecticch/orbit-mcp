@@ -138,11 +138,23 @@ fn sibling_raw(db: &Path, suffix: &str) -> PathBuf {
     db.with_file_name(name)
 }
 
-/// Move the damaged file (and its `-wal`/`-shm`) to `backup`, then the
-/// rebuilt file into its place. If the second move fails, the first is
-/// undone.
+/// Give the damaged file its second name, `backup`, while `db` keeps the first: a crash
+/// before the rebuilt file is in place then never leaves the path empty, which the next
+/// start would fill with a new, empty history. Where the disk can't give a file two names
+/// it is moved, as before.
+fn keep_as(db: &Path, backup: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(db, backup).or_else(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            return Err(e);
+        }
+        std::fs::rename(db, backup)
+    })
+}
+
+/// Keep the damaged file as `backup` (its `-wal`/`-shm` move there), then put the rebuilt
+/// file in its place in one step. If that fails, the original is back as it was.
 fn swap(db: &Path, fresh: &Path, backup: &Path) -> Result<(), String> {
-    std::fs::rename(db, backup).map_err(|e| {
+    keep_as(db, backup).map_err(|e| {
         format!("the damaged file couldn't be moved aside ({e}); nothing was changed")
     })?;
     for (from, to) in sidecars(db).into_iter().zip(sidecars(backup)) {
@@ -151,7 +163,12 @@ fn swap(db: &Path, fresh: &Path, backup: &Path) -> Result<(), String> {
         }
     }
     if let Err(e) = std::fs::rename(fresh, db) {
-        let _ = std::fs::rename(backup, db);
+        // Renaming one name of a file onto its other does nothing, so the extra one goes.
+        if db.exists() {
+            let _ = std::fs::remove_file(backup);
+        } else {
+            let _ = std::fs::rename(backup, db);
+        }
         for (from, to) in sidecars(backup).into_iter().zip(sidecars(db)) {
             if from.exists() {
                 let _ = std::fs::rename(&from, &to);
@@ -335,3 +352,48 @@ fn rebuild(src: &Path, fresh: &Path, keep: Keep) -> Result<Vec<(String, i64)>, S
 #[cfg(test)]
 #[path = "repair_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod swap_tests {
+    use super::*;
+
+    fn text(p: &Path) -> String {
+        std::fs::read_to_string(p).unwrap()
+    }
+
+    #[test]
+    fn the_history_file_is_never_missing_during_a_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, fresh, backup) = (
+            dir.path().join("p.db"),
+            dir.path().join("p.db.new"),
+            dir.path().join("p.db.damaged-1"),
+        );
+        std::fs::write(&db, "old").unwrap();
+        std::fs::write(&fresh, "new").unwrap();
+        // The step a crash could interrupt: both names hold the file.
+        keep_as(&db, &backup).unwrap();
+        assert_eq!((text(&db), text(&backup)), ("old".into(), "old".into()));
+        // A backup that is already there is never overwritten.
+        assert!(keep_as(&db, &backup).is_err());
+        std::fs::remove_file(&backup).unwrap();
+
+        std::fs::write(dir.path().join("p.db-wal"), "wal").unwrap();
+        swap(&db, &fresh, &backup).unwrap();
+        assert_eq!((text(&db), text(&backup)), ("new".into(), "old".into()));
+        assert_eq!(text(&dir.path().join("p.db.damaged-1-wal")), "wal");
+        assert!(!dir.path().join("p.db-wal").exists());
+    }
+
+    #[test]
+    fn a_swap_that_fails_leaves_the_original_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, backup) = (dir.path().join("p.db"), dir.path().join("p.db.damaged-1"));
+        std::fs::write(&db, "old").unwrap();
+        std::fs::write(dir.path().join("p.db-wal"), "wal").unwrap();
+        assert!(swap(&db, &dir.path().join("missing"), &backup).is_err());
+        assert_eq!(text(&db), "old");
+        assert_eq!(text(&dir.path().join("p.db-wal")), "wal");
+        assert!(!backup.exists());
+    }
+}
