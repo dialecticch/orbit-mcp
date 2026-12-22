@@ -466,7 +466,7 @@ jobs:
             t --test e2e_manage_loss_roundtrip a_real_loss_is_measured_and_trips_after_a_price_rise -- --ignored
             t --test e2e_manage_loss_roundtrip a_loss_found_late_still_counts_toward_a_trip -- --ignored
             t --test e2e_bridge bridge_preflight_refuses_typed_no_send -- --ignored
-            t --test e2e_bridge bridge_sim_carries_settlement_caveat -- --ignored
+            t --test e2e_bridge bridge_sim_refuses_a_new_across_send -- --ignored
             t --test e2e_bridge bridge_tracker_reconciles_synthetic_op -- --ignored
             t --test e2e_verify_setup verify_setup_report_on_live_fork -- --ignored
             t --test e2e_verify_setup preflight_refuses_bridge_and_sends_nothing -- --ignored
