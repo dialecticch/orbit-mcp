@@ -680,6 +680,9 @@ pub struct GatheredFacts {
     /// it could not be established. `None` off Core.
     pub core_exposure: Option<std::result::Result<core_perp::CoreExposure, core_perp::ExposureGap>>,
     pub position_value_after_raw: Option<U256>,
+    /// Whether that value was measured by a real accounting step ([`accounting_measured`]). Without
+    /// one the module answers 0. The borrowing limit asks; the other limits use the value as it is.
+    pub accounting_measured: bool,
     pub ccy_decimals: u8,
     /// The machine's accounting currency. `Address::ZERO` = the oracle's USD reference.
     pub acct_ccy: Address,
@@ -1146,6 +1149,7 @@ pub async fn gather_facts(
         position_id,
         nav_raw,
         position_value_after_raw,
+        accounting_measured: accounting_measured(built, sim),
         ccy_decimals,
         acct_ccy,
         matrix,
@@ -13400,6 +13404,7 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
     /// 10,000 NAV) on a 6-decimal safe.
     fn facts_9k_position() -> GatheredFacts {
         GatheredFacts {
+            accounting_measured: true,
             facts_unconfirmed: None,
             breaker_cooldown_s: None,
             notional_raw: Some(U256::from(9_000_000_000u64)),

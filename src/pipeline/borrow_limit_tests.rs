@@ -89,6 +89,7 @@ fn limits(borrowing: &str) -> crate::policy::global::GlobalMandate {
 /// What the pipeline gathers for an action on `id` that leaves it at `after`.
 fn action(id: &str, is_debt: bool, after: Option<U256>) -> GatheredFacts {
     GatheredFacts {
+        accounting_measured: true,
         facts_unconfirmed: None,
         breaker_cooldown_s: None,
         notional_raw: Some(usd(100)),
@@ -411,4 +412,54 @@ async fn a_reading_that_never_answers_ends_in_a_refusal() {
     let borrow = action(DEBT, true, Some(usd(2_500)));
     let denial = refusal(&ctx, &g1, &borrow, true).await;
     assert_eq!(denial.map(|d| d.rule).as_deref(), Some(UNREAD));
+}
+
+/// Without a real accounting step the module answers 0 for the debt: unknown, not nothing owed.
+#[tokio::test]
+async fn a_borrow_without_an_accounting_step_is_refused() {
+    let ctx = ctx().await;
+    save(&ctx, &[position(COLLATERAL, 10_000, false)]);
+    let g1 = limits("max_group_leverage = \"1.40\"");
+    let mut borrow = action(DEBT, true, Some(U256::ZERO));
+    borrow.accounting_measured = false;
+    let denial = refusal(&ctx, &g1, &borrow, true).await;
+    assert_eq!(denial.map(|d| d.rule).as_deref(), Some(UNREAD));
+    // The same borrow, measured.
+    let borrow = action(DEBT, true, Some(usd(2_500)));
+    assert_eq!(refusal(&ctx, &g1, &borrow, true).await, None);
+}
+
+/// One Safe under two names, its network spelled in two ways: a send under one outdates the
+/// other's reading. A network nobody knows is never current; another network doesn't matter.
+#[tokio::test]
+async fn a_send_under_the_safes_other_name_counts() {
+    for (spelling, current) in [
+        ("8453", false),
+        ("mainnet", true),
+        ("no-such-network", false),
+    ] {
+        let mut ctx = ctx().await;
+        let mut other = ctx.settings.machines[SAFE_NAME].clone();
+        other.chain = spelling.into();
+        ctx.settings.machines.insert("other_name".into(), other);
+        save(&ctx, &[position(COLLATERAL, 10_000, false)]);
+        let read = now();
+        if spelling != "no-such-network" {
+            assert!(
+                borrow_limit::is_current(&ctx, SAFE_NAME, 1, read),
+                "{spelling}: no send yet"
+            );
+            sent(&ctx, "success", Some(5));
+            let store = ctx.indexer.lock().unwrap();
+            let mut row = store.executions(Some(SAFE_NAME), 0, 1).unwrap().remove(0);
+            row.idempotency_key = "under-the-other-name".into();
+            row.machine = "other_name".into();
+            store.insert_execution(&row).unwrap();
+            store
+                .set_execution_status("success-Some(5)", "reverted")
+                .unwrap();
+        }
+        let got = borrow_limit::is_current(&ctx, SAFE_NAME, 1, read);
+        assert_eq!(got, current, "{spelling}");
+    }
 }

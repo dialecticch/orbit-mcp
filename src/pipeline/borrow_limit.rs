@@ -5,6 +5,7 @@
 //! simulated value after the action. Another Safe's group with the same provider is not mixed in.
 use super::{GatheredFacts, PipelineCtx};
 use crate::instructions::library::InstructionLibrary;
+use crate::policy::overlay_scope::canonical_chain;
 use crate::portfolio::{
     PortfolioDoc, PositionEntry, Signed, VALUATION_ACCOUNTING,
     exposure::{ExposureGroup, UNKNOWN_PROTOCOL, group_positions},
@@ -16,6 +17,9 @@ pub(super) fn is_current(ctx: &PipelineCtx, machine: &str, block: u64, read_unix
     let Some(cfg) = ctx.settings.machines.get(machine) else {
         return false;
     };
+    let Ok((_, id)) = canonical_chain(&cfg.chain) else {
+        return false;
+    };
     let age = chrono::Utc::now().timestamp() - read_unix;
     if age > ctx.settings.mcp.poll_interval_s as i64 * 3 {
         return false;
@@ -23,12 +27,16 @@ pub(super) fn is_current(ctx: &PipelineCtx, machine: &str, block: u64, read_unix
     // A reading is stamped when it ends; it began at most one read's time budget earlier.
     let began = read_unix - crate::portfolio::poller::MACHINE_POLL_TIMEOUT_S as i64;
     let store = ctx.indexer.lock().unwrap();
-    // The same Safe can be set up under two names.
+    // The same Safe can be set up under two names, and its network spelled in two ways.
     ctx.settings
         .machines
         .iter()
-        .filter(|(_, m)| m.safe == cfg.safe && m.chain == cfg.chain)
-        .all(|(name, _)| matches!(store.sent_since_reading(name, block, began), Ok(false)))
+        .filter(|(_, m)| m.safe == cfg.safe)
+        .all(|(name, m)| match canonical_chain(&m.chain) {
+            Ok((_, other)) if other != id => true,
+            Ok(_) => matches!(store.sent_since_reading(name, block, began), Ok(false)),
+            Err(_) => false,
+        })
 }
 
 fn saved_is_current(ctx: &PipelineCtx, machine: &str) -> bool {
@@ -103,7 +111,7 @@ pub(super) fn group_after(
         last_accounted_block: 0,
         exposure_raw: gathered
             .position_value_after_raw
-            .filter(|_| same_unit)
+            .filter(|_| same_unit && gathered.accounting_measured)
             .map(|raw| Signed::with_is_debt(raw, true)),
         protocol: protocol.clone(),
     };

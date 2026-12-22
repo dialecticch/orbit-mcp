@@ -822,6 +822,7 @@ async fn another_governed_hyperevm_safe_is_counted_toward_concentration() {
     .unwrap();
     let usdc = |v: u64| U256::from(v) * U256::from(1_000_000u64);
     let facts_with = |isolated: bool| super::super::GatheredFacts {
+        accounting_measured: true,
         facts_unconfirmed: None,
         breaker_cooldown_s: None,
         core_order_direction: Some(crate::policy::engine::Direction::Increase),
@@ -954,6 +955,7 @@ async fn another_governed_hyperevm_safe_is_counted_toward_concentration() {
     let usd18 = |cents: u64| U256::from(cents) * U256::from(10u64).pow(U256::from(16u64));
     let price = U256::from(999_000_000_000_000_000u64);
     let usd_facts = super::super::GatheredFacts {
+        accounting_measured: true,
         facts_unconfirmed: None,
         breaker_cooldown_s: None,
         core_order_direction: Some(crate::policy::engine::Direction::Increase),
@@ -1168,6 +1170,7 @@ async fn the_other_safes_count_carries_its_unconfirmed_mark_out() {
     .unwrap();
     let usdc = |v: u64| U256::from(v) * U256::from(1_000_000u64);
     let facts = super::super::GatheredFacts {
+        accounting_measured: true,
         facts_unconfirmed: None,
         breaker_cooldown_s: None,
         core_order_direction: Some(crate::policy::engine::Direction::Increase),
