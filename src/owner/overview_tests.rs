@@ -34,6 +34,7 @@ fn wallet(name: &str, chain: &str, status: Option<Value>) -> WalletRead {
         address: address(name).to_checksum(None),
         chain: chain.into(),
         status,
+        not_confirmed: false,
     }
 }
 
@@ -505,4 +506,46 @@ async fn a_paired_page_gets_only_its_owners_wallets() {
     assert_eq!(paired["overview"]["not_read"], json!([]));
     assert_eq!(paired["overview"]["protection"], "on");
     assert_eq!(paired["protection"].as_array().unwrap().len(), 1);
+}
+
+/// A connected wallet Orbit can't confirm as the user's: neither page asks to finish its setup, save
+/// a backup for it or pay its network fees. What is asked for the other wallet stays.
+#[tokio::test]
+async fn nothing_is_asked_for_a_wallet_not_confirmed_as_the_users() {
+    let open = |name: &str| {
+        with(
+            status(name, "base"),
+            "/batch_prerequisites/first_setup_complete",
+            json!(false),
+        )
+    };
+    let no_fees = with(
+        status("hyper", "base"),
+        "/protection",
+        json!({"ready": false, "status": "needs_funding", "chain": "base"}),
+    );
+    let unsaved = with(
+        status("hyper", "base"),
+        "/recovery_backup/saved_by_user",
+        json!(false),
+    );
+    for asked in [open("hyper"), no_fees, unsaved] {
+        let own = Some(open("main"));
+        let mut r = reads(vec![
+            wallet("main", "base", own),
+            wallet("hyper", "base", Some(asked)),
+        ]);
+        r.readiness = vec![
+            json!({"safe": "hyper", "chain": "base", "readiness": {"ready": false, "items": [
+                {"key": "gas_low", "chain": "base", "words": "Your wallet needs network fees.",
+                 "action": null, "blocks_trading": true},
+            ]}}),
+        ];
+        let before = overview(listed(), &r, None, NOW).needs.unwrap().len();
+        assert_eq!(before, 3, "asked for a wallet that is the user's");
+        r.wallets[1].not_confirmed = true;
+        let (home, paired) = both(r, None, &["main", "hyper"]).await;
+        assert_eq!(titles(&home), ["Finish setting up Base"]);
+        assert_eq!(paired_titles(&paired), titles(&home));
+    }
 }

@@ -748,6 +748,7 @@ pub(super) async fn read_wallets(service: &crate::tools::Service) -> WalletReads
                 address: address.to_checksum(None),
                 chain: chain.clone(),
                 status,
+                not_confirmed: crate::onboard::connected_safe::not_confirmed(&settings, &machine),
             });
         }
         let ready = match ready {

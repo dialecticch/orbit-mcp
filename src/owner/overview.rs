@@ -17,6 +17,8 @@ pub(crate) struct WalletRead {
     pub address: String,
     pub chain: String,
     pub status: Option<Value>,
+    /// Connected, and Orbit can't confirm it is the user's (`connected_safe`): nothing is asked for it.
+    pub not_confirmed: bool,
 }
 
 /// Each wallet's reads for one overview.
@@ -106,16 +108,23 @@ pub(crate) fn overview(
                 what: "setup",
             });
         }
-        if let Some(s) = &w.status {
+        if let Some(s) = w.status.as_ref().filter(|_| !w.not_confirmed) {
             own.extend(wallet_need(w, s, now));
         }
     }
     let needs = list.map(|list| {
         let Listed { mut items, unread } = list;
         not_read.extend(unread);
-        items.extend(
-            needs_sources::readiness(&reads.readiness, now).filter(|line| !covered(line, &own)),
-        );
+        let asked: Vec<_> = reads
+            .readiness
+            .iter()
+            .filter(|r| {
+                let same = |w: &WalletRead| r["safe"] == w.safe.as_str();
+                !reads.wallets.iter().any(|w| w.not_confirmed && same(w))
+            })
+            .cloned()
+            .collect();
+        items.extend(needs_sources::readiness(&asked, now).filter(|line| !covered(line, &own)));
         super::needs_you::order(&mut items);
         let renewal_listed = items.iter().any(|i| i.id.starts_with("renewal:"));
         if !renewal_listed {
@@ -236,6 +245,7 @@ fn first_setup(now: i64) -> NeedItem {
         address: String::new(),
         chain: String::new(),
         status: None,
+        not_confirmed: false,
     };
     NeedItem {
         network: None,
@@ -406,6 +416,7 @@ fn plan_due(p: &PlanRead, now: i64) -> Option<NeedItem> {
         address: p.address.clone(),
         chain: p.chain.clone(),
         status: None,
+        not_confirmed: false,
     };
     let title = format!("Your {tier} plan needs renewing");
     Some(notice(
