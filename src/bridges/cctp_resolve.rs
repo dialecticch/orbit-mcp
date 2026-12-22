@@ -639,6 +639,13 @@ pub(crate) async fn resolve_cctp_with_iris(
         p.dest_scan_from = Some(to.saturating_add(1));
     }
 
+    // "Not received" is the answer a transfer found later waited for: it counts as in transit now.
+    let newly_not_received = obs.nonce_used == Some(false)
+        && p.settled_by.as_deref() == Some(super::FOUND_LATER_UNCHECKED);
+    if newly_not_received {
+        p.settled_by = None;
+    }
+
     let facts = ClaimFacts {
         attestation: obs.attestation.clone(),
         nonce_used: obs.nonce_used,
@@ -831,6 +838,7 @@ pub(crate) async fn resolve_cctp_with_iris(
                     // (the reason, an event, the attestation, or scan progress), as the Wait arm does.
                     let unchanged = op.reason.as_deref() == Some(reason.as_str())
                         && events.is_empty()
+                        && !newly_not_received
                         && p.dest_scan_window == previous_window
                         && p.dest_scan_from == previous_scan_from
                         && previous_attestation.as_deref() == p.attestation_status.as_deref();
@@ -853,6 +861,7 @@ pub(crate) async fn resolve_cctp_with_iris(
             // waiting on Circle does not rewrite its row every five seconds.
             let learned = p.dest_scan_window != previous_window
                 || scanned_to.is_some()
+                || newly_not_received
                 || p.attestation_status.as_deref() != Some(obs.attestation.label())
                 || !events.is_empty();
             if learned {

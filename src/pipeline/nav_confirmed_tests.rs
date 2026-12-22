@@ -662,6 +662,56 @@ async fn two_ledger_rows_sharing_one_receipt_are_credited_once() {
     );
 }
 
+/// A transfer the search found later is left out of the confirmed NAV until the destination was
+/// asked. The NAV stays known: limits don't loosen, and an exit still runs. (A pause only sets a
+/// flag; it reads no NAV.)
+#[tokio::test]
+async fn a_transfer_found_later_is_left_out_and_the_nav_stays_known() {
+    let w = world().await;
+    ledger_send_as(&w, "cctp-discovered:0xabc:1");
+    note_found_later(&w, "cctp-discovered:0xabc:1");
+    send_receipt(&w.configured);
+    send_receipt(&w.reference);
+    let gathered = gather(&w).await.unwrap();
+    assert_eq!(gathered.nav_raw, Some(honest_nav()));
+    assert_eq!(
+        concentration(&gathered, gathered.nav_raw).as_deref(),
+        Some("caps.concentration"),
+        "no more room than without the transfer"
+    );
+    let exit = CallSpec::ManagePosition {
+        mgmt_action: "aavev3.withdraw_collateral.USDC".into(),
+        mgmt_params: Default::default(),
+        acct_action: None,
+        acct_params: Default::default(),
+    };
+    let mut m = mandate();
+    m.caps.max_position_concentration_pct = None;
+    assert_eq!(verdict(&m, &exit, &gathered, gathered.nav_raw), None);
+}
+
+/// Without the note (an older version's row, or the destination said it has not arrived) it counts.
+#[tokio::test]
+async fn a_transfer_found_later_counts_in_the_confirmed_nav_without_the_note() {
+    let w = world().await;
+    ledger_send_as(&w, "cctp-discovered:0xabc:1");
+    send_receipt(&w.configured);
+    send_receipt(&w.reference);
+    assert_eq!(
+        gather(&w).await.unwrap().nav_raw,
+        Some(Signed::credit(usd(4_500)))
+    );
+}
+
+fn note_found_later(w: &World, id: &str) {
+    let store = w.ctx.indexer.lock().unwrap();
+    let mut row = store.get_operation(id).unwrap().unwrap();
+    let mut detail: serde_json::Value = serde_json::from_str(&row.detail_json).unwrap();
+    detail["settled_by"] = serde_json::json!(crate::bridges::FOUND_LATER_UNCHECKED);
+    row.detail_json = detail.to_string();
+    store.record_operation(&row).unwrap();
+}
+
 /// 500 USDC sent from the Safe to the agent (or through the module to the agent)
 /// is not a bridge send, even on the reference.
 #[tokio::test]

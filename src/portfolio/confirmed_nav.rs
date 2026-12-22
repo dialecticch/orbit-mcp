@@ -509,10 +509,11 @@ fn in_flight(
         return None;
     }
     let mut out = Vec::new();
-    for (_, p) in parsed {
+    for (id, p) in parsed {
         if p.state.is_terminal()
             || (p.sent_block.is_none() && p.deposit_id.is_none())
             || crate::bridges::arrived_mint_unread(&p)
+            || crate::bridges::found_later_may_have_arrived(&id, &p)
         {
             continue;
         }

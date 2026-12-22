@@ -574,6 +574,7 @@ async fn c_confirmed_burn_recovers_the_pipeline_row_once_and_restarts_are_idempo
     );
     assert_eq!(p.min_output_amount, EXACT_FLOOR);
     assert_eq!(p.state, BridgeState::Sent);
+    assert_eq!(p.settled_by, None, "a recovered send is a normal one");
     assert_eq!(
         p.source_tx.as_deref().map(str::to_lowercase),
         Some(BURN_TX.into())
@@ -1284,6 +1285,113 @@ mod claims_159 {
             assert!(arrivals > arrivals_at, "round {round}: {arrivals}");
             (burns_at, arrivals_at) = (burns, arrivals);
         }
+    }
+
+    /// The only open row is one the search found, with the note of this version or without it.
+    async fn found_row(noted: bool) -> Claims {
+        let c = claims().await;
+        let mut row = c.h.row(OP);
+        let mut sent = row.clone();
+        sent.status = status::EXECUTED.into();
+        c.h.persist(sent);
+        let mut detail: Value = serde_json::from_str(&row.detail_json).unwrap();
+        let fields = detail.as_object_mut().unwrap();
+        fields.remove("settled_by");
+        if noted {
+            fields.insert(
+                "settled_by".into(),
+                json!(crate::bridges::FOUND_LATER_UNCHECKED),
+            );
+        }
+        row.id = discovered_id(8);
+        row.reason_code = Some("discovered_unrecorded_burn".into());
+        row.detail_json = detail.to_string();
+        c.h.persist(row);
+        c
+    }
+
+    /// What the found row adds to the total. USDC is the accounting currency here, so it needs no
+    /// price. The rest of the total has to stay known.
+    async fn counted(c: &Claims, store: &Arc<Mutex<IndexerStore>>) -> U256 {
+        let provider = c.h.providers.get("hyperevm").unwrap();
+        let (credit, entries, _, readable) = crate::portfolio::in_flight_credit(
+            store,
+            "source",
+            provider,
+            MODULE.parse().unwrap(),
+            c.detail().input_token.parse().unwrap(),
+        )
+        .await;
+        assert!(readable, "the rest of the total stays known");
+        assert_eq!(entries.len(), 1, "still listed");
+        assert_eq!(entries[0].valuation_complete, Some(true));
+        credit
+    }
+
+    /// A row this version found counts only once the destination said it has not received the
+    /// transfer; a restart before the answer changes nothing. A row an older version found counts
+    /// from the first moment, so an update moves no total. Once received, neither counts.
+    #[tokio::test]
+    async fn a_transfer_found_later_waits_for_the_answer_and_an_older_row_counts_as_before() {
+        let amount: U256 = EXACT_AMOUNT.parse().unwrap();
+        for (noted, received) in [(true, false), (true, true), (false, false), (false, true)] {
+            let c = found_row(noted).await;
+            c.h.knobs.nonce_used.store(received, Ordering::SeqCst);
+            let before = if noted { U256::ZERO } else { amount };
+            assert_eq!(counted(&c, &c.h.store).await, before, "nobody asked yet");
+            c.h.knobs.claimable.store(false, Ordering::SeqCst);
+            c.one_shot(&c.h.store, NOW).await;
+            assert_eq!(counted(&c, &c.h.store).await, before, "no answer");
+            let store = c.fresh_store();
+            assert_eq!(counted(&c, &store).await, before, "after a restart");
+            c.h.knobs.claimable.store(true, Ordering::SeqCst);
+            let after = if received { U256::ZERO } else { amount };
+            for round in 1..4 {
+                c.one_shot(&store, NOW + 10 * round).await;
+                assert_eq!(
+                    counted(&c, &store).await,
+                    after,
+                    "{noted} {received}, round {round}"
+                );
+            }
+        }
+    }
+
+    /// Every row the search writes has the note from its first write, also two in one pass.
+    /// Finding them again changes nothing, neither while the note stands nor after it is gone.
+    #[tokio::test]
+    async fn every_row_the_search_writes_has_the_note_and_finding_it_again_changes_nothing() {
+        use crate::bridges::{FOUND_LATER_UNCHECKED, cctp_discover::cursor_key};
+        let h = harness(Arc::new(Knobs::default())).await;
+        facts_checked(&h);
+        let search = async |at: i64| {
+            h.store
+                .lock()
+                .unwrap()
+                .set_checkpoint(&cursor_key("source"), BURN_BLOCK - 10)
+                .unwrap();
+            reconcile_at(&h, at).await;
+        };
+        let notes = || -> Vec<Option<String>> {
+            h.bridge_rows()
+                .iter()
+                .map(|row| recovery::canonical(row).unwrap().settled_by)
+                .collect()
+        };
+        let noted = Some(FOUND_LATER_UNCHECKED.to_string());
+        search(NOW).await;
+        assert_eq!(notes(), [noted.clone(), noted.clone()]);
+        search(NOW + 3_600).await;
+        assert_eq!(notes(), [noted.clone(), noted.clone()]);
+        let mut row = h.row(&discovered_id(8));
+        let mut p = recovery::canonical(&row).unwrap();
+        p.settled_by = None;
+        row.detail_json = serde_json::to_string(&p).unwrap();
+        h.persist(row);
+        search(NOW + 7_200).await;
+        assert_eq!(h.bridge_rows().len(), 2);
+        let again = recovery::canonical(&h.row(&discovered_id(8))).unwrap();
+        assert_eq!(again.settled_by, None, "not noted a second time");
     }
 
     /// The search for the arrival heals the same way and still finds it.

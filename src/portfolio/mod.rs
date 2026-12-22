@@ -421,6 +421,11 @@ pub async fn in_flight_credit(
                     "bridge op {id} send not yet confirmed on-chain; excluded from NAV"
                 ));
                 false
+            } else if crate::bridges::found_later_may_have_arrived(id, p) {
+                warnings.push(format!(
+                    "bridge op {id} was found later and may have arrived already; excluded from NAV until the destination says it has not"
+                ));
+                false
             } else {
                 true
             }
@@ -3438,6 +3443,40 @@ mod tests {
                 updated_unix: 1_800_000_000,
             })
             .unwrap();
+    }
+
+    /// A transfer the search found later may be in a balance already: it is listed, but counts only
+    /// once the destination said it has not received it. A normal send, and a row an older version
+    /// found, count from the start.
+    #[tokio::test]
+    async fn a_transfer_found_later_counts_only_after_the_destination_was_asked() {
+        let acct_ccy = Address::repeat_byte(0xc0);
+        let provider =
+            crate::chain::provider_from_endpoints(&["http://127.0.0.1:1".to_string()], "test")
+                .unwrap();
+        let found = "cctp-discovered:0xabc:1";
+        for (id, noted, expected) in [
+            (found, Some(crate::bridges::FOUND_LATER_UNCHECKED), 0u64),
+            (found, Some(crate::bridges::RECEIVED_MINT_SEARCHED_AGAIN), 0),
+            (found, None, 1000),
+            ("op-sent", None, 1000),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Mutex::new(IndexerStore::open(&dir.path().join("t.db")).unwrap());
+            let mut p = sample_pending_bridge(
+                &format!("{acct_ccy:?}"),
+                "1000",
+                crate::bridges::BridgeState::Sent,
+            );
+            p.settled_by = noted.map(str::to_string);
+            insert_bridge_op(&store, id, "m1", &serde_json::to_string(&p).unwrap());
+            let (credit, entries, _, readable) =
+                in_flight_credit(&store, "m1", &provider, Address::ZERO, acct_ccy).await;
+            assert_eq!(credit, U256::from(expected), "{id} {noted:?}");
+            assert_eq!(entries.len(), 1, "still listed");
+            assert_eq!(entries[0].valuation_complete, Some(true));
+            assert!(readable, "the rest of the total stays known");
+        }
     }
 
     /// NAV holds across the flight: a pending bridge send of the ACCOUNTING currency

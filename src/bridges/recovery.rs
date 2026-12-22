@@ -344,7 +344,7 @@ async fn recover_cctp(
         depositor: event.depositor,
     };
     Recovery::Recovered(
-        burn.to_pending_with_route(&cfg.chain, &order.dest_chain, Some(route)),
+        burn.record(&cfg.chain, &order.dest_chain, Some(route)),
         floor_note,
     )
 }

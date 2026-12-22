@@ -43,6 +43,11 @@ alloy::sol! {
 /// A burn older than this and unknown to the ledger is not discovered automatically.
 pub const FIRST_SCAN_LOOKBACK_BLOCKS: u64 = 7 * 24 * 60 * 60 / 2;
 
+/// Whether a ledger row was written by this search, not by a send.
+pub(crate) fn is_discovered(op_id: &str) -> bool {
+    op_id.starts_with("cctp-discovered:")
+}
+
 /// The checkpoint key for this scan. A synthetic key in the `checkpoints` table, so
 /// it cannot collide with the event indexer's own per-machine cursor.
 pub fn cursor_key(machine: &str) -> String {
@@ -81,7 +86,22 @@ impl DiscoveredBurn {
         self.to_pending_with_route(source_chain, dest_chain, None)
     }
 
+    /// The row the search writes. It says from its first write that the destination hasn't been
+    /// asked yet ([`super::FOUND_LATER_UNCHECKED`]).
     pub fn to_pending_with_route(
+        &self,
+        source_chain: &str,
+        dest_chain: &str,
+        route: Option<super::metadata::Route>,
+    ) -> PendingBridge {
+        PendingBridge {
+            settled_by: Some(super::FOUND_LATER_UNCHECKED.into()),
+            ..self.record(source_chain, dest_chain, route)
+        }
+    }
+
+    /// The record of this burn alone, as a send of Orbit's own has it.
+    pub(super) fn record(
         &self,
         source_chain: &str,
         dest_chain: &str,
@@ -849,6 +869,21 @@ mod tests {
             "a three-day-old burn must be loud the FIRST time it is discovered"
         );
         assert!(esc.unwrap().message().contains("4320 minutes"));
+    }
+
+    /// The search's note is the only difference to the record of a send of Orbit's own.
+    #[test]
+    fn only_a_row_the_search_writes_has_the_note() {
+        let mut own = serde_json::to_value(burn().record("base", "mainnet", None)).unwrap();
+        let mut found = serde_json::to_value(burn().to_pending("base", "mainnet")).unwrap();
+        assert!(own["settled_by"].is_null());
+        assert_eq!(
+            found["settled_by"],
+            serde_json::json!(crate::bridges::FOUND_LATER_UNCHECKED)
+        );
+        found["settled_by"] = serde_json::Value::Null;
+        own["settled_by"] = serde_json::Value::Null;
+        assert_eq!(found, own);
     }
 
     /// The row carries the recipient from the EVENT, so settlement matching gets a

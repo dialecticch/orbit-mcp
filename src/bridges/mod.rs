@@ -49,6 +49,17 @@ pub(crate) fn arrived_mint_unread(p: &PendingBridge) -> bool {
     )
 }
 
+/// `settled_by` of a transfer the search found later, from the moment its row is written until the
+/// destination says whether it received the message. Rows of an older version don't have it.
+pub(crate) const FOUND_LATER_UNCHECKED: &str = "found_later_unchecked";
+
+/// A transfer the search found later that may be in a balance already: nobody has asked the
+/// destination yet, or it said it received the message. It counts in no total.
+pub(crate) fn found_later_may_have_arrived(op_id: &str, p: &PendingBridge) -> bool {
+    p.settled_by.as_deref() == Some(FOUND_LATER_UNCHECKED)
+        || (cctp_discover::is_discovered(op_id) && arrived_mint_unread(p))
+}
+
 /// Resolve a configured lane's default recipient. An explicit order recipient
 /// is handled by the caller before this fallback. Setup and execution share
 /// the same protocol/token/destination identity and destination-Safe rule.
