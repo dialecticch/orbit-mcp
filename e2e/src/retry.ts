@@ -4,9 +4,11 @@ import { note } from './fixtures.js';
 /** The page's own retry buttons, which a person presses when offered. */
 export const RETRY = /^(Check again|Check now|Try again|Retry)$/;
 /** The setup approval from the wallet: its button asks the wallet, and says “Try again” once the approval couldn't be sent. */
-const APPROVAL = '[data-approve="wallet"]';
-/** How long presses may fail one after the other before the test says so and stops. */
-const FAILING = 60_000;
+const APPROVAL = '[data-approve="wallet"]', PRESENT = '/api/console/present_batch_for_signing';
+/** How long “Approve with your wallet” must stand there without a break, so the page's own start always comes first. */
+const STANDS = 10_000;
+/** Presses that fail one after the other for a minute stop the test: at least five, and never more than 20 s between two. */
+const FAILING = 60_000, FAILURES = 5, APART = 20_000;
 const time = () => new Date().toISOString().slice(11, 19);
 const flat = (s: string) => s.replace(/\s+/g, ' ').trim();
 
@@ -14,18 +16,32 @@ const flat = (s: string) => s.replace(/\s+/g, ' ').trim();
  * Presses the retry a person would press when the page offers one, or two at once: an older message at the top can keep
  * its own “Try again” while the approval below asks for another try. The approval's button belongs to the step, so it goes
  * first; while the approval waits for the wallet nothing is pressed; another retry only when no approval is on screen.
+ * An interrupted try can come back as “Approve with your wallet”: that is pressed only when the page had started the
+ * approval by itself before (or the owner starts it), and only after it stood there for ten seconds.
  * Every press is noted with its time and button, and a press that failed with its reason.
  */
 export class Retry {
   readonly presses: string[] = [];
   /** Presses on another retry while `counted` was on screen. */
   countedPresses = 0;
-  private failingSince: number | null = null;
+  /** When the presses failed that followed each other; a press that worked, or no button to press, ends the row. */
+  private failures: number[] = [];
   private failure: Error | null = null;
   private pressing = false;
+  /** The limits are signed, so the approval is due; and when the page then asked Orbit for it before anything was pressed there. */
+  private due = false;
+  private started: string | null = null;
+  private approvalPressed = false;
   private readonly twice = new Set<string>();
 
-  constructor(private readonly page: Page, private readonly counted: string) {}
+  constructor(private readonly page: Page, private readonly counted: string) {
+    page.on('request', r => {
+      if (this.due && !this.started && !this.approvalPressed && new URL(r.url()).pathname === PRESENT) this.started = `by itself at ${time()}`;
+    });
+  }
+
+  /** The limits were just signed. `bySelf`: the page has to start the setup approval, and the test never does it for the page. */
+  limitsSigned(bySelf: boolean) { this.due = true; if (!bySelf) this.started = 'by the owner'; }
 
   approval() { return this.page.locator(APPROVAL); }
 
@@ -42,24 +58,26 @@ export class Retry {
     }, { noWaitAfter: true, times: 200 });
   }
 
-  /** Presses what the page offers right now, once. `first` also takes the approval's button before it was ever pressed. */
-  async pressOffered(first: boolean, others: string | RegExp = RETRY): Promise<void> {
+  /** Presses what the page offers right now, once. */
+  async pressOffered(others: string | RegExp = RETRY): Promise<void> {
     this.fail();
     await this.noteTwo().catch(() => {});
-    try { await this.pressOne(first, others); } catch (e) { this.failed(`${time()} looking for the button`, e as Error); }
+    try { await this.pressOne(others); } catch (e) { this.failed(`${time()} looking for the button`, e as Error); }
     this.fail();
   }
 
-  private async pressOne(first: boolean, others: string | RegExp) {
+  private async pressOne(others: string | RegExp) {
     if (await this.approval().count() > 0) {
-      const button = this.approval().getByRole('button', { name: first ? /^(Try again|Approve with your wallet)$/ : 'Try again', exact: true, disabled: false });
-      if (await button.isVisible()) await this.press(button, 'the approval’s');
-      else this.failingSince = null;
+      const offered = (name: string) => this.approval().getByRole('button', { name, exact: true, disabled: false });
+      const again = offered('Try again'), plain = offered('Approve with your wallet');
+      if (await again.isVisible()) await this.press(again, 'the approval’s');
+      else if (this.started && await this.stands(plain)) await this.press(plain, 'the approval’s');
+      else this.failures = [];
       return;
     }
     const other = this.elsewhere(others);
     if (await other.isVisible()) await this.press(other);
-    else this.failingSince = null;
+    else this.failures = [];
   }
 
   /** Stops the test once presses have failed for a minute, with exactly that reason. */
@@ -68,27 +86,33 @@ export class Retry {
   /** What was pressed, for the notes and for an error. */
   said() { return this.presses.join(' | ') || 'never'; }
   report() {
-    note('retry', `pressed: ${this.said()}`);
+    note('retry', `setup approval started ${this.started ?? 'neither by itself nor by the owner'}; pressed: ${this.said()}`);
     if (this.twice.size) note('retry', `more than one retry on screen at once: ${[...this.twice].join(' | ')}`);
   }
 
+  private async stands(button: Locator): Promise<boolean> {
+    for (const end = Date.now() + STANDS; Date.now() < end; await new Promise(r => setTimeout(r, 200))) if (!await button.isVisible()) return false;
+    return button.isVisible();
+  }
+
   private async press(button: Locator, whose = 'another message’s') {
-    const at = time();
+    const at = time(), approval = whose === 'the approval’s';
     this.pressing = true;
+    if (approval) this.approvalPressed = true;
     try {
       // The words around the button say which message it belongs to.
       const label = flat(await button.innerText({ timeout: 1_000 }).catch(() => '?'));
-      const near = flat(await button.evaluate(b => {
+      const near = flat(approval ? (await this.approval().getByRole('status').allInnerTexts().catch(() => [])).join(' ') || 'no sentence beside it' : await button.evaluate(b => {
         let at = b.parentElement;
         while (at?.parentElement && at.innerText.trim() === (b as HTMLElement).innerText.trim()) at = at.parentElement;
         return at?.innerText ?? '';
       }, undefined, { timeout: 1_000 }).catch(() => ''));
-      const which = `${at} ${whose} “${label}”${near && near !== label ? ` (${near.slice(0, 120)})` : ''}`;
+      const which = `${at} ${whose} “${label}”${near && near !== label ? ` (${near.slice(0, 160)})` : ''}`;
       try {
-        const counts = whose !== 'the approval’s' && await this.page.getByText(this.counted).first().isVisible();
+        const counts = !approval && await this.page.getByText(this.counted).first().isVisible();
         await button.click({ timeout: 5_000 });
         this.presses.push(which);
-        this.failingSince = null;
+        this.failures = [];
         if (counts) this.countedPresses++;
       } catch (e) { this.failed(which, e as Error); }
     } finally { this.pressing = false; }
@@ -97,8 +121,10 @@ export class Retry {
   private failed(which: string, e: Error) {
     const why = flat(e.message).slice(0, 200);
     this.presses.push(`${which} FAILED: ${why}`);
-    this.failingSince ??= Date.now();
-    if (Date.now() - this.failingSince >= FAILING) this.failure = new Error(`presses have failed for a minute, last ${which}: ${why}`);
+    const now = Date.now();
+    if (now - (this.failures.at(-1) ?? now) > APART) this.failures = [];
+    this.failures.push(now);
+    if (this.failures.length >= FAILURES && now - this.failures[0] >= FAILING) this.failure = new Error(`presses have failed for a minute, last ${which}: ${why}`);
   }
 
   private async noteTwo() {

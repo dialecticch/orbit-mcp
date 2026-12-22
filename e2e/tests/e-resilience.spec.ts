@@ -88,7 +88,8 @@ const limitSignatures = (owner: Owner) => owner.wallet.calls.filter(c => c.metho
  */
 async function approveThroughFaults(owner: Owner, page: Page, retry: Retry) {
   // After limits signed from “Approve with your wallet”, the setup approval (step 2 of 2) starts by itself once Orbit
-  // has prepared it: nothing is pressed for it, only the page's “Try again” when offered. Otherwise the owner presses.
+  // has prepared it: nothing is pressed for it, only the page's “Try again” when offered, or the
+  // approval's own button once the page had started it and it stands there again. Otherwise the owner presses.
   const bySelf = owner.setupStartsBySelf();
   const asked = () => owner.wallet.calls.filter(c => /^(personal_sign|eth_signTypedData_v4|eth_sendTransaction)$/.test(c.method)).length;
   const before = asked();
@@ -96,7 +97,7 @@ async function approveThroughFaults(owner: Owner, page: Page, retry: Retry) {
   const end = Date.now() + (PATIENCE || 600_000);
   while (!done()) {
     if (Date.now() > end) throw new Error(`${bySelf ? 'the wallet was never asked to approve the setup by itself' : 'the wallet was never asked to approve the setup'}; pressed: ${retry.said()}`);
-    await retry.pressOffered(!bySelf, 'Try again');
+    await retry.pressOffered('Try again');
     await page.waitForTimeout(3_000);
   }
 }
@@ -111,7 +112,7 @@ async function waitPressingRetries<T>(retry: Retry, what: string, f: () => T | n
     // While the page asks the owner to approve something, a person answers that and doesn't press a retry beside it.
     if (Date.now() - last > 5_000 && !await asking()) {
       last = Date.now();
-      await retry.pressOffered(false);
+      await retry.pressOffered();
     }
     return null;
   }, timeoutMs);
@@ -172,6 +173,7 @@ test('first setup completes through a rate-limited, flaky connection', async ({ 
   relay.set({ rate429: 0, rateDrop: 1, only: ['eth_blockNumber'], match: undefined });
   const first = page.waitForResponse(r => /\/approve$/.test(r.url()) && r.request().method() === 'POST', { timeout: 120_000 });
   await owner.signSetupApproval();
+  retry.limitsSigned(owner.setupStartsBySelf());
   await first;
   // (b) From here, composition loses its connection until Orbit has told the page so once.
   relay.set({ rate429: 0, rateDrop: 1, only: undefined, match: compositionReads(world) });
