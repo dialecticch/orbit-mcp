@@ -34,6 +34,10 @@ pub use makinax::ext::bridges::{
 /// [`metadata::Route`] captured before broadcast (never retargeted on package update).
 pub type PendingBridge = makinax::ext::bridges::PendingBridge<metadata::Route>;
 
+/// `settled_by` of a CCTP transfer whose message was received on the destination while its
+/// mint is not matched. The row stays pending until the mint is read.
+pub(crate) const RECEIVED_MINT_UNREAD: &str = "received_mint_unread";
+
 /// Resolve a configured lane's default recipient. An explicit order recipient
 /// is handled by the caller before this fallback. Setup and execution share
 /// the same protocol/token/destination identity and destination-Safe rule.

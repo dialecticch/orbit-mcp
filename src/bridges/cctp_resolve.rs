@@ -684,7 +684,9 @@ pub(crate) async fn resolve_cctp_with_iris(
         }
         ClaimAction::AlreadyClaimed { nonce } => {
             // Someone received the message; the mint either shares that block or
-            // is moments away. Stay pending — the mint is what settles.
+            // is moments away. Stay pending — the mint is what settles. Kept on the row, so a
+            // later pass that cannot read the nonce does not undo it.
+            p.settled_by = Some(super::RECEIVED_MINT_UNREAD.into());
             let reason = format!(
                 "CCTP message {nonce} already received on {} (the claim is permissionless — us, \
                  Circle's forwarder, or anyone). Awaiting the mint, which is what settles it.",

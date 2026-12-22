@@ -200,6 +200,10 @@ impl NavInputs {
     /// that deadline plus the resolver's `TIMEOUT_GRACE_S`: it may have been
     /// refunded to the Safe, and only the agent's connection would say so.
     ///
+    /// A CCTP send has no deadline. It is credited for `ESCALATE_AFTER_S` after its own
+    /// block, both times read on the reference, and not once its message was received
+    /// ([`crate::bridges::RECEIVED_MINT_UNREAD`]).
+    ///
     /// Each log confirms one send only: two ledger rows pointing at the same
     /// receipt need two distinct pairs of logs. The ledger's block came from
     /// the agent's connection, so a send that connection invented (the tokens
@@ -336,21 +340,7 @@ impl NavInputs {
                 }
                 let now = match facts_time {
                     Some(t) => t,
-                    None => {
-                        let t = tokio::time::timeout(
-                            std::time::Duration::from_secs(
-                                crate::onboard::reference_rpc::REFERENCE_READ_TIMEOUT_S,
-                            ),
-                            reference.get_block_by_number(at.into()),
-                        )
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok().flatten())
-                        .map(|b| b.header.timestamp)
-                        .ok_or_else(crate::onboard::reference_rpc::receipt_unconfirmed)?;
-                        facts_time = Some(t);
-                        t
-                    }
+                    None => *facts_time.insert(block_time(reference, at).await?),
                 };
                 if i64::try_from(now).unwrap_or(i64::MAX)
                     > deadline.saturating_add(crate::bridges::resolve::TIMEOUT_GRACE_S)
@@ -358,6 +348,19 @@ impl NavInputs {
                     continue;
                 }
                 deposit_key = Some(key);
+            } else {
+                // A CCTP burn carries no deadline: it counts for the time a transfer is
+                // expected to take, measured between its own block and the facts block.
+                let now = match facts_time {
+                    Some(t) => t,
+                    None => *facts_time.insert(block_time(reference, at).await?),
+                };
+                let sent = block_time(reference, sent_block).await?;
+                if now.saturating_sub(sent)
+                    > crate::bridges::cctp_claim::ESCALATE_AFTER_S.unsigned_abs()
+                {
+                    continue;
+                }
             }
             used.insert(out_key);
             used.insert(in_key);
@@ -366,6 +369,20 @@ impl NavInputs {
         }
         Ok(())
     }
+}
+
+/// A block's time, read on `reference`. One that cannot be read refuses (retryable).
+async fn block_time(reference: &crate::chain::RootProvider, number: u64) -> Result<u64, String> {
+    use alloy::providers::Provider as _;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(crate::onboard::reference_rpc::REFERENCE_READ_TIMEOUT_S),
+        reference.get_block_by_number(number.into()),
+    )
+    .await
+    .ok()
+    .and_then(|r| r.ok().flatten())
+    .map(|b| b.header.timestamp)
+    .ok_or_else(crate::onboard::reference_rpc::receipt_unconfirmed)
 }
 
 /// An Across deposit event, as far as the in-flight credit binds it to a
@@ -493,7 +510,10 @@ fn in_flight(
     }
     let mut out = Vec::new();
     for (_, p) in parsed {
-        if p.state.is_terminal() || (p.sent_block.is_none() && p.deposit_id.is_none()) {
+        if p.state.is_terminal()
+            || (p.sent_block.is_none() && p.deposit_id.is_none())
+            || p.settled_by.as_deref() == Some(crate::bridges::RECEIVED_MINT_UNREAD)
+        {
             continue;
         }
         let amount = p.input_amount.parse::<U256>().ok()?;
