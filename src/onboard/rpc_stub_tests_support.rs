@@ -36,6 +36,8 @@ pub struct StubState {
     pub code_also: Vec<Address>,
     /// Answer blocks and heads, but every `eth_call` and `eth_getCode` with HTTP 429.
     pub reads_busy: bool,
+    /// This address has no code yet: a call to it answers empty data, as a real node does.
+    pub no_code_at: Option<Address>,
     /// Count of getOwners calls answered.
     pub owner_reads: usize,
     /// Claim this address is a contract whose `isValidSignature` approves anything.
@@ -202,6 +204,9 @@ fn answer_call_at(
     at: Option<u64>,
 ) -> Option<Vec<u8>> {
     st.call_log.push((to, data.to_vec()));
+    if st.no_code_at == Some(to) {
+        return Some(Vec::new());
+    }
     if let Some((from, b)) = st.calls_from.get(&(to, data.to_vec()))
         && (at_latest || at.is_some_and(|n| n >= *from))
     {

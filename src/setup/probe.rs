@@ -165,7 +165,7 @@ fn vault_share_suspicion(
 
 /// Does this declared requirement concern a price-feed route? Either it is typed `feed_route` or its set-call is a `setFeedRoute`,
 /// so the manifest's own `check` cannot decide a route through either.
-fn is_feed_route(declared: &crate::packages::RuntimeRequirement) -> bool {
+pub(super) fn is_feed_route(declared: &crate::packages::RuntimeRequirement) -> bool {
     declared.req_type == "feed_route"
         || declared
             .set
@@ -807,6 +807,10 @@ pub const REREAD_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
 /// [`run_checks`], then, after [`REREAD_PAUSE`], one more read of only the requirements the chain
 /// did not answer, so one busy moment of the endpoint doesn't decide a setup batch. Never more than
 /// one retry, so a busy endpoint isn't hit harder.
+///
+/// A module the owner's approval has not created yet is not asked at all, and its checks are not
+/// read again: they come out exactly as an address without code answers them
+/// (see [`crate::setup::absent_module`]).
 pub async fn run_checks_rereading_unread(
     providers: &Providers,
     settings: &Settings,
@@ -815,16 +819,28 @@ pub async fn run_checks_rereading_unread(
     lib: &InstructionLibrary,
     reqs: &[Requirement],
 ) -> Vec<Check> {
-    let first = run_checks(providers, settings, machine, cfg, lib, reqs).await;
-    reread_unread(
-        first,
-        reqs,
+    use crate::setup::absent_module as absent;
+    let without = absent::providers_without_module(providers, settings, cfg).await;
+    let asked = without.as_ref().unwrap_or(providers);
+    let mut checks = run_checks(asked, settings, machine, cfg, lib, reqs).await;
+    // Looked at again after the round: a module that has appeared meanwhile is read as usual.
+    let still_absent = without.is_some() && absent::module_has_no_code(providers, cfg).await;
+    let again: Vec<usize> = (0..checks.len().min(reqs.len()))
+        .filter(|&i| !(still_absent && absent::asks_the_module_first(&reqs[i], cfg)))
+        .collect();
+    let reread = reread_unread(
+        again.iter().map(|&i| checks[i].clone()).collect(),
+        &again.iter().map(|&i| reqs[i].clone()).collect::<Vec<_>>(),
         REREAD_PAUSE,
         |unread: Vec<Requirement>| async move {
             run_checks(providers, settings, machine, cfg, lib, &unread).await
         },
     )
-    .await
+    .await;
+    for (i, check) in again.into_iter().zip(reread) {
+        checks[i] = check;
+    }
+    checks
 }
 
 /// Reads the unread requirements of `checks` (parallel to `reqs`) once more after `pause`, and

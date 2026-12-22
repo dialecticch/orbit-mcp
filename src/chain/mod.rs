@@ -70,6 +70,16 @@ mod paced_providers {
             }
         }
 
+        /// The same providers, with `provider` answering the reads of `chain`.
+        pub(crate) fn with_provider(&self, chain: &str, provider: RootProvider) -> Self {
+            let mut mainnet = (*self.mainnet).clone();
+            mainnet.insert(chain.to_string(), provider);
+            Self {
+                inner: self.inner.clone(),
+                mainnet: Arc::new(mainnet),
+            }
+        }
+
         /// Raw RPC URL string for a given (chain, mode).
         pub fn url_for_mode(&self, chain: &str, mode: ProviderMode) -> makinax::ext::Result<&str> {
             self.inner.url_for_mode(chain, mode)
