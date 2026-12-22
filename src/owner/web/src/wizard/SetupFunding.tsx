@@ -60,6 +60,27 @@ export function useGuardianPlanFresh({plan,active,read}:{plan:GuardianFundingPla
  },[plan,active,tick]); // eslint-disable-line react-hooks/exhaustive-deps
  return active&&!clockAhead&&(stale||guardianPlanExpired(plan));
 }
+/** How long a round's status read may take; the other reads have their own limits (transport.ts, PLAN_READ_MS). */
+export const STATUS_READ_MS=45_000;
+/**
+ * One round of reads at a time. A round that is still open is never cut: with answers slower than the timers, none would ever
+ * count. It ends with its answers or at its reads' limits. The owner's press meanwhile is remembered, and one new round
+ * follows it; a timer's turn is just left out. Another wallet, network or transaction starts afresh at once.
+ */
+function useRounds(){
+ const open=useRef<object|null>(null),next=useRef<(()=>void)|null>(null);
+ return {
+  ask(start:()=>void,byItself=false){if(!open.current)start();else if(!byItself)next.current=start;},
+  /** `end`: every read answered or gave up. `drop`: the page no longer wants this round. */
+  begin(){
+   const mine={};open.current=mine;next.current=null;
+   return {
+    end(){if(open.current!==mine)return;const start=next.current;open.current=next.current=null;start?.();},
+    drop(){if(open.current===mine)open.current=next.current=null;},
+   };
+  },
+ };
+}
 /** How often the finishing list re-checks while the watchdog starts. */
 export const PROTECTION_RECHECK_MS=4_000;
 /** How often "Fund your Orbit wallet." checks the balance while it waits, when Orbit hasn't said its own pace. */
@@ -319,7 +340,7 @@ export function useGuardianEnable({context,protection,onSent}:{context:SetupCont
 export function SetupProtection({context,live,protection,navigate}:{context:SetupContext;live:LiveSetupContext;protection?:SetupProtectionTransport;navigate:Navigate}) {
  const scope=context.destination,key=scope?`${scope.safe}:${scope.chainId}:${scope.address}`:'';
  const [plan,setPlan]=useState<GuardianFundingPlan|null>(null),[refresh,setRefresh]=useState(0),[loading,setLoading]=useState(false),[fundDirectly,setFundDirectly]=useState(false),[planFailed,setPlanFailed]=useState(false),[planRetry,setPlanRetry]=useState(0);const retries=useRef({round:'',done:0});
- const recheck=()=>{setRefresh(v=>v+1);live.recheck();};
+ const rounds=useRounds(),newRound=()=>{setRefresh(v=>v+1);live.recheck();},recheck=()=>rounds.ask(newRound),recheckByItself=()=>rounds.ask(newRound,true);
  const guard=useGuardianEnable({context,protection,onSent:recheck});
  const {busy,pending,error,refusal}=guard;
  // A wait for gas re-checks by itself, then the request is tried again.
@@ -332,11 +353,11 @@ export function SetupProtection({context,live,protection,navigate}:{context:Setu
  const [firstRead,setFirstRead]=useState(false);
  useEffect(()=>{setFundDirectly(false);setPlan(null);setFirstRead(false);},[key]);
  useEffect(()=>{
-  if(!scope||!protection)return;planRound(retries.current,`${key}:${refresh}:${status}`);let alive=true,retry:ReturnType<typeof setTimeout>|undefined;setLoading(true);setPlanFailed(false);
+  if(!scope||!protection)return;planRound(retries.current,`${key}:${refresh}:${status}`);let alive=true,retry:ReturnType<typeof setTimeout>|undefined;const round=rounds.begin();setLoading(true);setPlanFailed(false);
   boundedPlan(protection.plan(context)).then(current=>{
    if(!alive)return;if(!guardianPlanMatches(current,scope))throw new Error('The funding plan belongs to another wallet.');setPlan(current);setFirstRead(true);guard.reconcile(current);
-  }).catch(()=>{if(alive){setFirstRead(true);setPlanFailed(true);retry=retryPlan(retries.current,setPlanRetry);}}).finally(()=>{if(alive)setLoading(false);});
-  return()=>{alive=false;clearTimeout(retry);};
+  }).catch(()=>{if(alive){setFirstRead(true);setPlanFailed(true);retry=retryPlan(retries.current,setPlanRetry);}}).finally(()=>{if(alive)setLoading(false);round.end();});
+  return()=>{alive=false;round.drop();clearTimeout(retry);};
  },[key,refresh,protection,status,planRetry]);
  const enable=()=>guard.enable(plan,setPlan);
  const enableByOwner=()=>guard.enable(plan,setPlan,true);
@@ -344,7 +365,7 @@ export function SetupProtection({context,live,protection,navigate}:{context:Setu
  const stale=useGuardianPlanFresh({plan,active:!!protection&&status!=='healthy'&&!busy&&!loading,read:readPlan});
  // The same automatic protection as the setup page (shared hook); the settings-only page waits on the
  // finishing list while it works, and says plainly when the plan can't pay.
- const {bySetup,autoActive,sentByUs,planPays,planRunning,planPhase,planStop,holding,checkPlanAgain}=useProtectionAuto({plan,key,protectionStatus:status,byPressOnly:holdAutoStart(live.status?.protection),pending,busy,loading,error,enable,recheck,afterSetup:true});
+ const {bySetup,autoActive,sentByUs,planPays,planRunning,planPhase,planStop,holding,checkPlanAgain}=useProtectionAuto({plan,key,protectionStatus:status,byPressOnly:holdAutoStart(live.status?.protection),pending,busy,loading,error,enable,recheck,recheckByItself,afterSetup:true});
  const restart=useRestartCard(key,live.status?.protection,sentByUs);
  // Once turned on, a watchdog that hasn't reported yet is still finishing.
  const awaitingReport=status==='watchdog_unverified'&&(pending||plan?.lastEnable==='confirmed'||plan?.lastEnable==='pending');
@@ -365,7 +386,7 @@ export function SetupProtection({context,live,protection,navigate}:{context:Setu
   &&(unverifiedWait||(!error&&((status==='watchdog_unverified'&&!!scope&&!plan&&!firstRead)||(plan?.lastEnable==='pending'&&!!plan.transactionHash)||autoActive||planRunning||holding||bySetup)));
  useEffect(()=>{if(!finishing)return;const t=setTimeout(()=>setFinishingLong(true),FINISHING_LONG_MS);return()=>clearTimeout(t);},[finishing,key]);
  // While protection turns on, check again by itself every few seconds, as setup does.
- useEffect(()=>{if(!finishing||(!sentByUs&&!bySetup&&!unverifiedWait))return;const t=setInterval(()=>recheck(),PROTECTION_RECHECK_MS);return()=>clearInterval(t);},[finishing,sentByUs,bySetup,unverifiedWait]); // eslint-disable-line react-hooks/exhaustive-deps
+ useEffect(()=>{if(!finishing||(!sentByUs&&!bySetup&&!unverifiedWait))return;const t=setInterval(recheckByItself,PROTECTION_RECHECK_MS);return()=>clearInterval(t);},[finishing,sentByUs,bySetup,unverifiedWait]); // eslint-disable-line react-hooks/exhaustive-deps
  if(!protection)return <section className="wz-stop" data-stop="watchdog-plan" data-adapter="missing"><h2 className="wz-h">Protection can’t be enabled from this page.</h2><p className="wz-lede" role="status">Ask your agent to enable the watchdog, or reload and try again.</p><button className="wz-primary" onClick={()=>window.location.reload()}>Reload</button></section>;
  if(planPays&&planPhase==='failed')return <Trouble sentence={planStop==='ended'?PLAN_ENDED:planStop==='line_failed'?PLAN_LINE_FAILED:PLAN_RUN_STOPPED} primary={{label:'Check again',onClick:checkPlanAgain,disabled:loading}}/>;
  if(scope&&live.status?.protection&&restart.show)return <ProtectionRestartCard scope={scope} status={live.status.protection} onOn={recheck}/>;
@@ -410,14 +431,14 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
  const readFailing=useRef(false);
  const lastFunding=useRef<{key:string;at:number;value:SafeFundingRead}|null>(null);
  const [fundDirectly,setFundDirectly]=useState(false);const [read,setRead]=useState<Read|null>(null),[plan,setPlan]=useState<GuardianFundingPlan|null>(null),[refresh,setRefresh]=useState(0),[loading,setLoading]=useState(false),[prompt,setPrompt]=useState<string|null>(null),[planFailed,setPlanFailed]=useState(false),[planRetry,setPlanRetry]=useState(0);const retries=useRef({round:'',done:0});
- const recheck=()=>{setRefresh(v=>v+1);live.recheck();};
+ const rounds=useRounds(),newRound=()=>{setRefresh(v=>v+1);live.recheck();},recheck=()=>rounds.ask(newRound),recheckByItself=()=>rounds.ask(newRound,true);
  const enableGuard=useGuardianEnable({context,protection,onSent:recheck});
  const {busy,pending,error,setError,refusal}=enableGuard;
  // A wait for gas re-checks by itself, then the request is tried again.
  useEffect(()=>{if(!refusal?.waiting)return;const t=setTimeout(()=>{enableGuard.setRefusal(null);recheck();},WAITING_GAS_RECHECK_MS);return()=>clearTimeout(t);},[refusal]); // eslint-disable-line react-hooks/exhaustive-deps
  useEffect(()=>{setFundDirectly(false);},[key]);
  useEffect(()=>{
-  if(!scope||!identity)return;planRound(retries.current,`${key}:${identity.safe_tx_hash}:${refresh}`);let alive=true,retry:ReturnType<typeof setTimeout>|undefined;const controller=new AbortController();const deadline=setTimeout(()=>controller.abort(),30000);
+  if(!scope||!identity)return;planRound(retries.current,`${key}:${identity.safe_tx_hash}:${refresh}`);let alive=true,retry:ReturnType<typeof setTimeout>|undefined;const controller=new AbortController();const deadline=setTimeout(()=>controller.abort(),STATUS_READ_MS);const round=rounds.begin();
   // A re-read of the same wallet keeps the last answer on screen until the next one lands. Another wallet or transaction starts clean.
   const readKey=`${key}:${identity.safe_tx_hash}`;if(lastReadKey.current!==readKey){lastReadKey.current=readKey;readFailing.current=false;setRead(null);setPlan(null);}if(!readFailing.current){setPlanFailed(false);setError(null);}setLoading(true);
   (async()=>{
@@ -428,8 +449,8 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
    if(protection){const current=await boundedPlan(protection.plan(context));if(!alive)return;if(!guardianPlanMatches(current,scope))throw new Error('The funding plan belongs to another scope or has incomplete amounts.');setPlan(current);lastEnableByKey.set(key,current.lastEnable);enableGuard.reconcile(current);}
    // The ref turns last: a render between these updates still sees the read failing, never an enable error.
    if(readFailing.current){setPlanFailed(false);setError(null);readFailing.current=false;}
-  })().catch(e=>{if(alive){readFailing.current=true;setError((e as Error).message);setPlanFailed(true);retry=retryPlan(retries.current,setPlanRetry);}}).finally(()=>{clearTimeout(deadline);if(alive)setLoading(false);});
-  return()=>{alive=false;controller.abort();clearTimeout(deadline);clearTimeout(retry);};
+  })().catch(e=>{if(alive){readFailing.current=true;setError((e as Error).message);setPlanFailed(true);retry=retryPlan(retries.current,setPlanRetry);}}).finally(()=>{clearTimeout(deadline);if(alive)setLoading(false);round.end();});
+  return()=>{alive=false;round.drop();controller.abort();clearTimeout(deadline);clearTimeout(retry);};
  },[key,identity?.safe_tx_hash,refresh,token,protection,planRetry]);
  // The agent's wallet can't pay the protection wallet's fees (route operator_recovery): protection is off until it is
  // topped up, so the setup is not ready and the funding card for the agent's wallet shows instead of Ready.
@@ -465,7 +486,7 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
  const openedConfirmed=useRef<Record<string,boolean>>({});
  if(plan&&scope&&guardianPlanMatches(plan,scope)&&!(key in openedConfirmed.current))openedConfirmed.current[key]=plan.lastEnable==='confirmed';
  const afterSetup=readySeen.current===key||openedConfirmed.current[key]===true;
- const {bySetup,autoActive,sentByUs,planPays,planRunning,planPhase,planStop,holding,checkPlanAgain}=useProtectionAuto({plan,key,protectionStatus,byPressOnly:holdAutoStart(read?.status.protection),pending,busy,loading,error,enable,recheck,afterSetup});
+ const {bySetup,autoActive,sentByUs,planPays,planRunning,planPhase,planStop,holding,checkPlanAgain}=useProtectionAuto({plan,key,protectionStatus,byPressOnly:holdAutoStart(read?.status.protection),pending,busy,loading,error,enable,recheck,recheckByItself,afterSetup});
  const restart=useRestartCard(key,read?.status.protection,sentByUs);
  // Waiting for the watchdog's first healthy cycle is the normal running state, not a card of its own.
  // Once protection was turned on, a watchdog that hasn't reported yet is still finishing.
@@ -510,26 +531,28 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
  // After finishing, "Fund your Orbit wallet." waits for money by itself (or "I'll add funds later"), then Done.
  const fundLaterKey=`orbit:setup-fund-later:${key}`;
  const [fundLater,setFundLater]=useState(()=>{try{return sessionStorage.getItem(fundLaterKey)==='yes';}catch{return false;}});
- const [fundsCheck,setFundsCheck]=useState(0),[freshFunding,setFreshFunding]=useState<SafeFundingRead|null>(null),[fundsSeenAt,setFundsSeenAt]=useState<string|null>(null),[fundsReadFailed,setFundsReadFailed]=useState(false);
+ const [freshFunding,setFreshFunding]=useState<SafeFundingRead|null>(null),[fundsSeenAt,setFundsSeenAt]=useState<string|null>(null),[fundsReadFailed,setFundsReadFailed]=useState(false),[fundsPressed,setFundsPressed]=useState(false);const fundsRounds=useRounds();
+ const fundsPoll=useRef<()=>void>(()=>{}),checkFunds=()=>{setFundsPressed(true);fundsRounds.ask(()=>fundsPoll.current());};
  const funding=freshFunding??read?.funding??null;
  const walletFunded=!!funding&&Array.isArray(funding.balances)&&funding.balances.some(b=>/^\d+$/.test(b.raw)&&BigInt(b.raw)>0n);
  const waitingForFunds=ready&&!walletFunded&&!fundLater;
  useEffect(()=>{
-  if(!waitingForFunds||!scope)return;let alive=true;
-  const poll=()=>{if(typeof document!=='undefined'&&document.hidden)return;void readSafeFunding(scope).then(f=>{if(alive){setFreshFunding(f);setFundsReadFailed(false);setFundsSeenAt(new Date().toLocaleTimeString());}}).catch(()=>{if(alive){setFundsReadFailed(true);setFundsSeenAt(new Date().toLocaleTimeString());}});};
+  if(!waitingForFunds||!scope)return;let alive=true,open:{drop:()=>void}|undefined;setFundsPressed(false);
+  const poll=()=>{if(typeof document!=='undefined'&&document.hidden)return;const round=fundsRounds.begin();open=round;void readSafeFunding(scope).then(f=>{if(alive){setFreshFunding(f);setFundsReadFailed(false);setFundsSeenAt(new Date().toLocaleTimeString());}}).catch(()=>{if(alive){setFundsReadFailed(true);setFundsSeenAt(new Date().toLocaleTimeString());}}).finally(()=>{if(alive)setFundsPressed(false);round.end();});};
+  fundsPoll.current=poll;
   // Coming back to this tab (after sending from a wallet app or an exchange) checks at once, so
   // the money is seen without waiting out a whole check interval. One read per return; the pace itself is unchanged.
-  const back=()=>{if(typeof document!=='undefined'&&!document.hidden)poll();};
+  const back=()=>{if(typeof document!=='undefined'&&!document.hidden)fundsRounds.ask(poll);};
   if(typeof document!=='undefined')document.addEventListener('visibilitychange',back);
-  poll();const t=setInterval(poll,fundsRecheckMs(read?.status));return()=>{alive=false;clearInterval(t);if(typeof document!=='undefined')document.removeEventListener('visibilitychange',back);};
- },[waitingForFunds,key,fundsCheck,fundsRecheckMs(read?.status)]); // eslint-disable-line react-hooks/exhaustive-deps
+  poll();const t=setInterval(()=>fundsRounds.ask(poll,true),fundsRecheckMs(read?.status));return()=>{alive=false;open?.drop();clearInterval(t);if(typeof document!=='undefined')document.removeEventListener('visibilitychange',back);};
+ },[waitingForFunds,key,fundsRecheckMs(read?.status)]); // eslint-disable-line react-hooks/exhaustive-deps
  useEffect(()=>{
   if(ready){finishingSinceByKey.delete(key);return;}if(!autoRunning)return;
   let s=finishingSinceByKey.get(key);if(!s){s={since:Date.now(),revision:plan?.revision};finishingSinceByKey.set(key,s);}
   const t=setTimeout(()=>setFinishingLong(true),Math.max(0,s.since+FINISHING_LONG_MS-Date.now()));return()=>clearTimeout(t);
  },[autoRunning,ready,key]); // eslint-disable-line react-hooks/exhaustive-deps
  // While protection turns on, check again by itself every few seconds until the watchdog reports healthy.
- useEffect(()=>{if(ready||!autoRunning||(!sentByUs&&!bySetup&&!awaitingReport)||(!!error&&!reportWait))return;const t=setInterval(()=>recheck(),PROTECTION_RECHECK_MS);return()=>clearInterval(t);},[ready,autoRunning,sentByUs,bySetup,error,awaitingReport,reportWait]); // eslint-disable-line react-hooks/exhaustive-deps
+ useEffect(()=>{if(ready||!autoRunning||(!sentByUs&&!bySetup&&!awaitingReport)||(!!error&&!reportWait))return;const t=setInterval(recheckByItself,PROTECTION_RECHECK_MS);return()=>clearInterval(t);},[ready,autoRunning,sentByUs,bySetup,error,awaitingReport,reportWait]); // eslint-disable-line react-hooks/exhaustive-deps
  if(!scope||!identity)return <SetupReview context={context} live={live} identity={identity} onIdentity={onIdentity} transport={transport} onVerified={recheck} finishingNext quietUntilKnown/>;
  if(read&&!exactExecution(read.review,identity,scope)||read&&!read.review.local_root_active)return <SetupReview context={context} live={live} identity={identity} onIdentity={onIdentity} transport={transport} onVerified={recheck} finishingNext/>;
  if(read?.status.recovery_backup&&backupHoldsSetup(read.status.recovery_backup))return <RecoveryBackup onSaved={recheck}/>;
@@ -539,18 +562,18 @@ export function SetupFunding({context,identity,live,transport,protection,token,o
  if(read&&exactExecution(read.review,identity,scope)&&read.review.local_root_active)activeSeen.current=true;
  // This view only opens once Orbit reports the setup locally active, so before the first read the list already stands.
  // After a reload, nothing is claimed before the first read lands; the first heading is the real one.
- if(!read&&!activeSeen.current)return <QuietChecking chain={scope.chain} onCheck={recheck}/>;
+ if(!read&&!activeSeen.current)return <QuietChecking chain={scope.chain} onCheck={byItself=>byItself?recheckByItself():recheck()}/>;
  // Protection that ran here before and needs a restart is a card of its own, never "Finishing your setup." (N6).
  if(!ready&&protection&&read?.status.protection&&restart.show)return <ProtectionRestartCard scope={scope} status={read.status.protection} onOn={recheck}/>;
  if(!ready&&(autoRunning||(catchingUp&&!catchUpLong))&&pressedLater.current!==key&&!restart.seen&&(activeSeen.current||!read))return <FinishingList activated protection="active"/>;
  // Some balances weren't read and none that was holds money: whether there is money isn't known, so nobody is asked to send any.
  const unread=unreadBalances(funding?.missing);
  if(ready&&!walletFunded&&!fundLater&&unread)return <section className="wz-stop" data-stop="funds-unread"><h2 className="wz-h">Orbit can’t check your balance right now.</h2>
-  <p className="wz-lede" role="status">{unread} This page moves on by itself once Orbit can read it. <button type="button" className="wz-text-link" onClick={()=>setFundsCheck(n=>n+1)}>Check now</button></p>
+  <p className="wz-lede" role="status">{unread} This page moves on by itself once Orbit can read it. <button type="button" className="wz-text-link" disabled={fundsPressed} onClick={checkFunds}>{fundsPressed?'Checking…':'Check now'}</button></p>
   <button type="button" className="wz-primary" onClick={()=>{setFundLater(true);try{sessionStorage.setItem(fundLaterKey,'yes');}catch{/* this visit only */}}}>Continue</button></section>;
  // Adding a network funds the new wallet the same way as first setup, before its done screen.
  if(ready&&!walletFunded&&!fundLater)return <FundingDestination title={context.source?`Fund your Orbit wallet on ${fundingChainName(scope.chain).replace(/ mainnet$/,'')}.`:"Fund your Orbit wallet."} description={fundingWords(scope.chain).description} note={fundingWords(scope.chain).note} address={scope.address} chain={scope.chain} label="Orbit wallet"
-  status={<>{fundsWaitLine(fundsSeenAt,fundsReadFailed||funding?.available===false)} <button type="button" className="wz-text-link" onClick={()=>setFundsCheck(n=>n+1)}>Check now</button></>}>
+  status={<>{fundsWaitLine(fundsSeenAt,fundsReadFailed||funding?.available===false)} <button type="button" className="wz-text-link" disabled={fundsPressed} onClick={checkFunds}>{fundsPressed?'Checking…':'Check now'}</button></>}>
   {safeHomeUrl(scope.chain,scope.address)&&<p className="wz-small"><a className="wz-text-link" href={safeHomeUrl(scope.chain,scope.address)!} target="_blank" rel="noopener noreferrer">Check this address in the Safe app</a></p>}
   <p className="wz-small"><button type="button" className="wz-text-link" onClick={()=>{setFundLater(true);try{sessionStorage.setItem(fundLaterKey,'yes');}catch{/* this visit only */}}}>I’ll add funds later</button></p>
  </FundingDestination>;
@@ -576,8 +599,8 @@ export function fundingWords(chain:string):{description:string;note:string}{
 /** Protection that turns on by itself shared by the setup page and the settings-only
  *  add-network page: the guard enables when the setup already pays the guardian or it has gas; the
  *  approved spending plan is run when it pays the guardian; nothing is ever sent from the operator wallet by itself. */
-function useProtectionAuto({plan,key,protectionStatus,byPressOnly,pending,busy,loading,error,enable,recheck,afterSetup}:{plan:GuardianFundingPlan|null;key:string;
- protectionStatus?:string;/** Turned off by the person, stuck, or not read yet: nothing here starts or pays by itself. */byPressOnly:boolean;pending:boolean;busy:boolean;loading:boolean;error:string|null;enable:()=>Promise<unknown>|void;recheck:()=>void;
+function useProtectionAuto({plan,key,protectionStatus,byPressOnly,pending,busy,loading,error,enable,recheck,recheckByItself,afterSetup}:{plan:GuardianFundingPlan|null;key:string;
+ protectionStatus?:string;/** Turned off by the person, stuck, or not read yet: nothing here starts or pays by itself. */byPressOnly:boolean;pending:boolean;busy:boolean;loading:boolean;error:string|null;enable:()=>Promise<unknown>|void;recheck:()=>void;/** A timer's turn: nothing while a round is still open. */recheckByItself:()=>void;
  /** First setup was seen complete: only then does a confirmed enable hold the automatic step back. */afterSetup:boolean}){
  // The server's own field decides and the route must agree (defence in depth): never from the operator wallet; null, absent or
  // "spending_plan" keep the explicit screen.
@@ -659,7 +682,7 @@ function useProtectionAuto({plan,key,protectionStatus,byPressOnly,pending,busy,l
  // While protection isn't on, the step reads the plan again by itself, so gas that arrives (nothing_to_send)
  // turns protection on above with no reload and no click.
  const notOn=protectionStatus==='needs_funding'||protectionStatus==='needs_watchdog'||protectionStatus==='watchdog_unverified'||protectionStatus==='watchdog_stuck';
- useEffect(()=>{if(!plan||!notOn||busy)return;const t=setInterval(()=>recheck(),WAITING_GAS_RECHECK_MS);return()=>clearInterval(t);},[!!plan,notOn,busy]); // eslint-disable-line react-hooks/exhaustive-deps
+ useEffect(()=>{if(!plan||!notOn||busy)return;const t=setInterval(recheckByItself,WAITING_GAS_RECHECK_MS);return()=>clearInterval(t);},[!!plan,notOn,busy]); // eslint-disable-line react-hooks/exhaustive-deps
  const holding=!planPays&&sentHold.current>0&&!!plan&&plan.already_approved_by!=='setup_permission'&&plan.already_approved_by!=='nothing_to_send';
  useEffect(()=>{
   if(!holding||loading)return;

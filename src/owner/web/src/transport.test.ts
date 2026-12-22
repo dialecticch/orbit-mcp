@@ -45,6 +45,8 @@ describe('the one way to Orbit', () => {
   expect(readLimitMs('/api/owner/home', 'GET')).toBe(15_000);
   expect(readLimitMs('/api/console/list_safes', 'POST')).toBe(15_000);
   expect(readLimitMs('/api/console/get_onboarding_status', 'POST')).toBeGreaterThan(15_000);
+  // Reads of the setup page that take up to 30 s: they end too, or a round of reads would never end.
+  for (const tool of ['get_setup_funding_balances', 'get_reviewed_batch_status']) expect(readLimitMs(`/api/console/${tool}`, 'POST')).toBe(45_000);
   expect(readLimitMs('/api/console/run_quick_setup', 'POST')).toBeUndefined();
   expect(readLimitMs('/api/proposals/1/approve', 'POST')).toBeUndefined();
  });

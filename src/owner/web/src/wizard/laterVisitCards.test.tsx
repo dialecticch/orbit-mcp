@@ -232,7 +232,8 @@ it('a plan re-read while the fees card is shown does not label the button as sen
   return reads===1?Promise.resolve(p):new Promise<GuardianFundingPlan>(r=>{release=()=>r(p);});});
  await mount({plan,enable});
  expect(button('Add fees')).toBeDefined();
- await step(61_000);
+ // Second by second, as in a browser: a read that hangs ends after its time and the next one follows.
+ for(let i=0;i<61;i++)await step(1000);
  expect(reads).toBeGreaterThan(1);
  // The re-read is in flight and nothing is being sent.
  expect(enable).not.toHaveBeenCalled();

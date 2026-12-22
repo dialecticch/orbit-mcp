@@ -14,13 +14,13 @@ export class OrbitSilent extends Error {
  constructor() {super('Orbit didn’t answer in time.');this.name = 'OrbitSilent';}
 }
 const READ_LIMIT_MS = 15_000;
-/** Reads that ask several networks, or Orbit's slowest one. */
-const SLOW_READS: Readonly<Record<string, number>> = {get_onboarding_status: 45_000, get_portfolio: 30_000};
+/** Reads that ask several networks, or Orbit's slowest ones. The last two are never shared or kept (READ_TOOLS), only limited. */
+const SLOW_READS: Readonly<Record<string, number>> = {get_onboarding_status: 45_000, get_portfolio: 30_000, get_setup_funding_balances: 45_000, get_reviewed_batch_status: 45_000};
 /** How long a request may take; undefined for anything that isn't a read, which may have gone through. */
 export function readLimitMs(path: string, method: string): number | undefined {
  if (method.toUpperCase() === 'GET') return READ_LIMIT_MS;
  const tool = /^\/api\/console\/([a-z0-9_]+)$/.exec(path)?.[1];
- return tool && tool in READ_TOOLS ? SLOW_READS[tool] ?? READ_LIMIT_MS : undefined;
+ return tool && (tool in READ_TOOLS || tool in SLOW_READS) ? SLOW_READS[tool] ?? READ_LIMIT_MS : undefined;
 }
 
 /** One request with its whole answer. `limitMs` covers the answer's end, not just its start. */
