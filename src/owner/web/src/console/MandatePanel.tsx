@@ -371,7 +371,7 @@ export function MandateFields({fields,values,busy,readOnly=false,plainRules=fals
 const fieldHelp:Record<string,string>={
  'caps.per_tx':'Maximum value of one exposure-increasing action on any wallet. Exits and neutral actions skip this cap.',
  'caps.per_token':'Per-action overrides for matching outflow token addresses. None uses the general per-action cap.',
- 'caps.per_target':'Maximum value per transfer to each recipient you added. A recipient without an entry is refused.',
+ 'caps.per_target':'Maximum value per transfer to one address. A recipient you added is refused without an entry.',
  'caps.per_target_daily':'Optional cap per recipient over rolling 24 hours. The per-transfer and global daily caps still apply.',
  'caps.daily_deployment':'Deployment budget shared by all wallets over rolling 24 hours. Exits and recognized internal bridges to mandate-governed wallets are exempt.',
  'caps.max_position_concentration_pct':'Maximum share of global NAV in one position, measured net of linked debt. None means no concentration limit.',

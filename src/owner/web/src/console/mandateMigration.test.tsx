@@ -54,7 +54,7 @@ it('V1: literal interview words render as their signed meanings, per-chain rows 
  ]});
  await act(async()=>{view=create(<MandatePanel settingsView readOnly/>);});
  const text=JSON.stringify(view!.toJSON());
- for(const expected of ['No recipients allowed','Same as per-action cap','No limit','No cap','Inherits global','15 min'])expect(text).toContain(expected);
+ for(const expected of ['No limit per address set','Same as per-action cap','No limit','No cap','Inherits global','15 min'])expect(text).toContain(expected);
  expect(text).not.toContain('"none"');expect(text).not.toContain('no cap"');expect(text).not.toContain('inherit"');expect(text).not.toContain('Question chains');
  expect(text).not.toContain('15 min"},{"type":"span"');
  expect(text).toContain('2500');expect(text).toContain('accounting currency');

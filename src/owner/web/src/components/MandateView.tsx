@@ -53,7 +53,7 @@ export function fieldName(field: string): string {
 export function fieldValue(field: string, value: string): string {
   if (value === "<none>" || value === "") {
     if (field === "review.mode") return "No review";
-    if (field.startsWith("caps.per_target")) return "No recipients allowed";
+    if (field.startsWith("caps.per_target")) return "No limit per address set";
     if (field.startsWith("caps.per_token")) return "Same as per-action cap";
     if (field.endsWith("allow_debt_positions")) return "Inherits global";
     if (field === "caps.max_perp_leverage") return "No cap";
@@ -71,7 +71,7 @@ export function fieldValue(field: string, value: string): string {
  * What state is this row's value in?
  *
  * `fieldValue`'s readings of an absent value (No limit, No review, No
- * recipients allowed) are true only of a SIGNED mandate. On a proposed row the
+ * limit per address set) are true only of a SIGNED mandate. On a proposed row the
  * same words would assert a permission nobody has granted.
  */
 export type MandateRowState='signed'|'proposed'|'edited'|'unset';
