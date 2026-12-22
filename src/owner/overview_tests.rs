@@ -69,6 +69,11 @@ fn plan(state: &str, tier: &str) -> PlanRead {
     }
 }
 
+/// The store's list, read and empty.
+fn listed() -> Option<Listed> {
+    Some(Listed::default())
+}
+
 fn shown(o: &Overview) -> Vec<(String, String)> {
     o.needs
         .iter()
@@ -79,7 +84,7 @@ fn shown(o: &Overview) -> Vec<(String, String)> {
 
 fn one(status: Value) -> Vec<(String, String)> {
     let r = reads(vec![wallet("main", "base", Some(status))]);
-    shown(&overview(Some(vec![]), &r, None, NOW))
+    shown(&overview(listed(), &r, None, NOW))
 }
 
 fn item(id: &str, title: &str) -> Vec<(String, String)> {
@@ -117,7 +122,7 @@ fn each_state_of_a_wallet_asks_for_one_thing() {
     off["protection"]["turned_off"] = json!(true);
     off["protection"]["reason"] = json!("Turned off since Monday.");
     let r = reads(vec![wallet("main", "base", Some(off))]);
-    let o = overview(Some(vec![]), &r, None, NOW);
+    let o = overview(listed(), &r, None, NOW);
     assert_eq!(
         shown(&o),
         item("protection:main", "Protection is turned off on Base")
@@ -151,19 +156,19 @@ fn an_installation_without_a_wallet_asks_for_the_first_setup() {
     let mut r = reads(vec![]);
     r.none_set_up = true;
     assert_eq!(
-        shown(&overview(Some(vec![]), &r, None, NOW)),
+        shown(&overview(listed(), &r, None, NOW)),
         item("setup", "Finish setting up your agent")
     );
     // An owner none of the wallets belongs to is not a new installation.
     let r = reads(vec![wallet("main", "base", Some(status("main", "base")))]);
-    let o = overview(Some(vec![]), &r.only(|_| false), None, NOW);
+    let o = overview(listed(), &r.only(|_| false), None, NOW);
     assert!(shown(&o).is_empty());
 }
 
 #[test]
 fn protection_on_never_stands_beside_a_status_that_says_off() {
     let mut r = reads(vec![wallet("main", "base", Some(status("main", "base")))]);
-    let line = |r: &WalletReads| overview(Some(vec![]), r, None, NOW).protection;
+    let line = |r: &WalletReads| overview(listed(), r, None, NOW).protection;
     assert_eq!(line(&r), Some("on"));
     let s = r.wallets[0].status.as_mut().unwrap();
     s["protection"] = json!({"ready": false, "status": "needs_watchdog", "chain": "base"});
@@ -173,7 +178,7 @@ fn protection_on_never_stands_beside_a_status_that_says_off() {
 #[test]
 fn a_due_plan_is_listed_once() {
     let r = reads(vec![wallet("main", "base", Some(status("main", "base")))]);
-    let due = overview(Some(vec![]), &r, Some(&plan("due", "pro")), NOW);
+    let due = overview(listed(), &r, Some(&plan("due", "pro")), NOW);
     assert_eq!(
         shown(&due),
         item("plan-due", "Your Pro plan needs renewing")
@@ -183,7 +188,7 @@ fn a_due_plan_is_listed_once() {
         detail.as_deref(),
         Some("Payment was due on 20 December 2026.")
     );
-    let paid = overview(Some(vec![]), &r, Some(&plan("current", "pro")), NOW);
+    let paid = overview(listed(), &r, Some(&plan("current", "pro")), NOW);
     assert!(shown(&paid).is_empty());
 
     let w = wallet("main", "base", None);
@@ -195,8 +200,37 @@ fn a_due_plan_is_listed_once() {
         "billing",
         NOW,
     );
-    let both = overview(Some(vec![renewal]), &r, Some(&plan("due", "pro")), NOW);
+    let both = overview(
+        Some(vec![renewal].into()),
+        &r,
+        Some(&plan("due", "pro")),
+        NOW,
+    );
     assert_eq!(shown(&both), item("renewal:main", "Renew"));
+}
+
+/// Two finished networks and one unsaved backup: one item, also when the readiness line names the
+/// second wallet.
+#[test]
+fn an_unsaved_backup_is_asked_for_once() {
+    let unsaved = |safe: &str, chain: &str| {
+        let s = with(
+            status(safe, chain),
+            "/recovery_backup/saved_by_user",
+            json!(false),
+        );
+        wallet(safe, chain, Some(s))
+    };
+    let mut r = reads(vec![unsaved("main", "base"), unsaved("second", "hyperevm")]);
+    let once = item("backup:main", "Save your backup");
+    assert_eq!(shown(&overview(listed(), &r, None, NOW)), once);
+    r.readiness = vec![
+        json!({"safe": "second", "chain": "hyperevm", "readiness": {"ready": false, "items": [
+            {"key": "backup_unsaved", "chain": "hyperevm", "words": "Your backup isn't saved.",
+             "action": null, "blocks_trading": false},
+        ]}}),
+    ];
+    assert_eq!(shown(&overview(listed(), &r, None, NOW)), once);
 }
 
 #[test]
@@ -214,11 +248,11 @@ fn the_readiness_line_is_dropped_only_for_the_same_fact() {
     let mut r = reads(vec![wallet("main", "base", Some(unsaved))]);
     r.readiness = vec![line("backup_unsaved", "Your backup isn't saved.", "base")];
     assert_eq!(
-        shown(&overview(Some(vec![]), &r, None, NOW)),
+        shown(&overview(listed(), &r, None, NOW)),
         item("backup:main", "Save your backup")
     );
     r.readiness = vec![line("protection_off", "Protection is off.", "base")];
-    let titles = shown(&overview(Some(vec![]), &r, None, NOW));
+    let titles = shown(&overview(listed(), &r, None, NOW));
     assert_eq!(titles.len(), 2, "another fact stays: {titles:?}");
 }
 
@@ -230,7 +264,7 @@ fn what_could_not_be_read_is_said() {
     ]);
     let mut unread_plan = plan("due", "pro");
     unread_plan.status = None;
-    let o = overview(Some(vec![]), &r, Some(&unread_plan), NOW);
+    let o = overview(listed(), &r, Some(&unread_plan), NOW);
     let named: Vec<_> = o
         .not_read
         .iter()
@@ -242,6 +276,60 @@ fn what_could_not_be_read_is_said() {
     let o = overview(None, &r, None, NOW);
     assert!(o.needs.is_none(), "a failed list is not an empty one");
     assert!(!o.part(None).needs_read);
+}
+
+/// A curator that was asked and didn't report the plan leaves it unread; without a key or a package
+/// nothing was asked, and a free installation never says it couldn't check.
+#[tokio::test]
+async fn a_plan_is_unread_only_when_a_curator_was_asked() {
+    use crate::tools::billing_feed_access_tests as billing;
+    const DOWN: &str = "http://127.0.0.1:1";
+    let dir = tempfile::tempdir().unwrap();
+    let service = billing::service(dir.path(), DOWN).await;
+    let free = portal_routes::plan_answer(&service, "demo").await;
+    assert!(free.is_some(), "no package");
+
+    billing::install_with_key(&service, DOWN, None);
+    let no_key = portal_routes::plan_answer(&service, "demo").await.unwrap();
+    assert_eq!(no_key["curators"][0]["read"], "no_key", "{no_key}");
+
+    billing::install(&service, DOWN);
+    assert!(portal_routes::plan_answer(&service, "demo").await.is_none());
+    assert!(!portal_routes::plan_kept(None));
+}
+
+#[test]
+fn a_due_plan_is_read_again_each_time() {
+    assert!(portal_routes::plan_kept(
+        plan("current", "pro").status.as_ref()
+    ));
+    assert!(!portal_routes::plan_kept(
+        plan("due", "pro").status.as_ref()
+    ));
+}
+
+/// Who controls a wallet couldn't be read: said, beside a list that was read otherwise.
+#[tokio::test]
+async fn an_approval_key_check_that_failed_is_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let down = crate::tools::billing_feed_access_tests::service(dir.path(), "http://127.0.0.1:1");
+    let list = needs_sources::wallets_read(&down.await.pipeline(), NOW).await;
+    let what: Vec<_> = list
+        .unread
+        .iter()
+        .map(|u| (u.safe.as_str(), u.what))
+        .collect();
+    assert_eq!(what, [("demo", "wallet")]);
+    let r = reads(vec![wallet("main", "base", Some(status("main", "base")))]);
+    let o = overview(Some(list), &r, None, NOW);
+    assert!(shown(&o).is_empty() && o.needs.is_some());
+    assert_eq!(o.part(None).not_read[0].what, "wallet");
+
+    let dir = tempfile::tempdir().unwrap();
+    let safes = [("main", address("main"), vec![owner().address()])];
+    let up = signed_service_with(dir.path(), &safes).await;
+    let list = needs_sources::wallets_read(&up.pipeline(), NOW).await;
+    assert!(list.unread.is_empty(), "{:?}", list.unread);
 }
 
 #[test]

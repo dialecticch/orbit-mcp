@@ -149,7 +149,7 @@ async fn curator(renewed: Value, older: Value) -> Curator {
 
 /// A Base Safe with the signed catalog and a Base RPC on `endpoint`. Called
 /// again on the same directory, it is a restart: only the files remain.
-async fn service(dir: &std::path::Path, endpoint: &str) -> Service {
+pub(crate) async fn service(dir: &std::path::Path, endpoint: &str) -> Service {
     let endpoint = endpoint.to_string();
     crate::tools::tests::offline_service_with(dir, move |settings| {
         settings.machines.get_mut("demo").unwrap().chain = "base".into();
@@ -166,7 +166,11 @@ async fn service(dir: &std::path::Path, endpoint: &str) -> Service {
     .await
 }
 
-fn install(svc: &Service, endpoint: &str) {
+pub(crate) fn install(svc: &Service, endpoint: &str) {
+    install_with_key(svc, endpoint, Some("dlk_rc4_billing_fixture".into()));
+}
+
+pub(crate) fn install_with_key(svc: &Service, endpoint: &str, api_key: Option<String>) {
     let mut v = demo_manifest(PACKAGE, Some(endpoint));
     sign_manifest(&mut v, VECTORS_KEY);
     let manifest: crate::packages::PackageManifest = serde_json::from_value(v).unwrap();
@@ -178,7 +182,7 @@ fn install(svc: &Service, endpoint: &str) {
                 package_id: manifest.package_id.clone(),
                 version: manifest.version.clone(),
                 installed_at_unix: 0,
-                api_key: Some("dlk_rc4_billing_fixture".into()),
+                api_key,
                 manifest,
                 content_hash: None,
                 signed_manifest: None,

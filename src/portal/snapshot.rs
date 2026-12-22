@@ -64,7 +64,7 @@ pub struct OverviewPart {
     pub protection: Option<&'static str>,
     /// `open` while Orbit's Terms wait to be accepted, `accepted`, or null when that couldn't be read.
     pub terms: Option<&'static str>,
-    /// Whose setup (`setup`) or plan (`plan`) couldn't be read.
+    /// What couldn't be read, per wallet ([`NotRead::what`]). Never left out.
     pub not_read: Vec<NotRead>,
 }
 
@@ -195,7 +195,8 @@ pub struct NotRead {
     pub safe: String,
     pub wallet: String,
     pub account: Option<String>,
-    /// `wallet`, `hyperliquid` or `transfers` in holdings, `setup` or `plan` in the overview; the
+    /// `wallet`, `hyperliquid` or `transfers` in holdings, `setup`, `plan`, `wallet`
+    /// (who controls it) or `earlier_address` in the overview; the
     /// page words it.
     pub what: &'static str,
 }

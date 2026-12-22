@@ -77,7 +77,7 @@ fn renewal_consent_in(ctx: &crate::pipeline::PipelineCtx, machine: &str) -> bool
 pub(super) async fn needs(
     ctx: &crate::pipeline::PipelineCtx,
     now: i64,
-) -> crate::error::Result<Vec<needs_you::NeedItem>> {
+) -> crate::error::Result<needs_sources::Listed> {
     let mut items = needs_you::collect(
         &ctx.indexer,
         &ctx.settings.state_dir(),
@@ -97,12 +97,13 @@ pub(super) async fn needs(
     #[cfg(feature = "write")]
     items.extend(needs_sources::hl_key_gone_from_ctx(ctx));
     items.extend(needs_sources::connections_from_settings(ctx, now));
-    items.extend(needs_sources::wallets_live(ctx, now).await);
-    items.extend(needs_sources::earlier_addresses_live(ctx, now).await);
     // Unfinished checkouts (local files only).
     items.extend(super::pending_changes::needs_items(ctx, now));
-    needs_you::order(&mut items);
-    Ok(items)
+    let mut list = needs_sources::Listed::from(items);
+    list.extend(needs_sources::wallets_live(ctx, now).await);
+    list.extend(needs_sources::earlier_addresses_live(ctx, now).await);
+    needs_you::order(&mut list.items);
+    Ok(list)
 }
 
 async fn read(
@@ -506,10 +507,42 @@ pub(super) async fn timeline(
     (entries, complete)
 }
 
-/// How long a billing answer that arrived is used again: the plan's state changes by the day.
+/// Whether every curator that was asked reported the plan. Without a key, or without a curator,
+/// nothing was asked, and that is no failed read.
+fn plan_reported(status: &Value) -> bool {
+    status["curators"].as_array().is_some_and(|all| {
+        all.iter().all(|c| {
+            matches!(
+                c["read"].as_str(),
+                Some("reported" | "no_key" | "key_not_for_this_endpoint")
+            )
+        })
+    })
+}
+
+/// How long a reported plan is used again: its state changes by the day. One that is due is read
+/// each time, so the item goes as soon as it is paid.
 const PLAN_REUSE: std::time::Duration = std::time::Duration::from_secs(300);
 type LastPlan = Option<(std::time::Instant, PlanRead)>;
 static LAST_PLAN: std::sync::Mutex<LastPlan> = std::sync::Mutex::new(None);
+
+pub(super) fn plan_kept(status: Option<&Value>) -> bool {
+    status.is_some_and(|s| super::rules_read::current_plan(s)["state"] != "due")
+}
+
+/// One wallet's billing answer; `None` when it failed, or a curator that was asked didn't report.
+/// Passive: it runs on its own while a page is paired, and must not touch a payment.
+pub(super) async fn plan_answer(service: &crate::tools::Service, safe: &str) -> Option<Value> {
+    let input = json!({"safe": safe, "refresh_index": false});
+    tokio::time::timeout(
+        needs_sources::OWNER_READ_TIMEOUT,
+        read(service, ConsoleAction::BillingStatus, input),
+    )
+    .await
+    .ok()
+    .flatten()
+    .filter(plan_reported)
+}
 
 /// The paying wallet's plan (the one on Base, else the first), within the owner-read bound.
 /// `None` when no wallet is set up.
@@ -532,14 +565,8 @@ pub(super) async fn plan_read(service: &crate::tools::Service) -> Option<PlanRea
     {
         return Some(p.clone());
     }
-    plan.status = tokio::time::timeout(
-        needs_sources::OWNER_READ_TIMEOUT,
-        read(service, ConsoleAction::BillingStatus, json!({"safe": name})),
-    )
-    .await
-    .ok()
-    .flatten();
-    if plan.status.is_some()
+    plan.status = plan_answer(service, name).await;
+    if plan_kept(plan.status.as_ref())
         && let Ok(mut last) = LAST_PLAN.lock()
     {
         *last = Some((std::time::Instant::now(), plan.clone()));
@@ -572,7 +599,7 @@ pub(super) async fn needs_you_get(
     match items {
         Ok(items) => {
             let Some((reads, plan)) = wallets else {
-                return Json(json!({ "items": items, "readiness": null })).into_response();
+                return Json(json!({ "items": items.items, "readiness": null })).into_response();
             };
             let now = chrono::Utc::now().timestamp();
             let all = overview(Some(items), &reads, plan.as_ref(), now);
@@ -613,7 +640,7 @@ pub(super) async fn activity_get(
     let ctx = state.ctx();
     // Reviews only belong on the newest page.
     let reviews = if q.before.is_none() {
-        needs(&ctx, now).await.unwrap_or_default()
+        needs(&ctx, now).await.unwrap_or_default().items
     } else {
         Vec::new()
     };
@@ -784,7 +811,7 @@ pub(super) async fn home_doc(
     let ((items, (mut activity, _)), portfolio, (reads, plan)) = futures::join!(
         async {
             let items = needs(ctx, now).await;
-            let reviews = items.as_ref().map(Vec::as_slice).unwrap_or_default();
+            let reviews = items.as_ref().map_or(&[][..], |l| &l.items);
             let activity = timeline(service, reviews, now - 7 * DAY, now, false).await;
             (items, activity)
         },

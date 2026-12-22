@@ -89,6 +89,13 @@ impl Scope {
         let own = [n.open_safe.as_deref(), n.reset_safe.as_deref()];
         self.sees(&named_safes(&n.technical, &own), n.network.as_deref())
     }
+
+    /// An earlier address belongs to no wallet here, so its network decides, as for its item.
+    pub(crate) fn sees_unread(&self, u: &super::needs_sources::Unread) -> bool {
+        let own = [u.safe.as_str()];
+        let named = if u.safe.is_empty() { &[][..] } else { &own };
+        self.sees(named, Some(&u.chain))
+    }
 }
 
 /// The Safes a row names, by name or address.
@@ -132,7 +139,7 @@ pub(super) async fn parts_from(
         .collect();
     let scope = Scope::new(&all_safes, owned);
     let list = portal_routes::needs(&ctx, now).await.ok();
-    let reviews = list.as_deref().unwrap_or_default();
+    let reviews = list.as_ref().map_or(&[][..], |l| &l.items);
     let (mut activity, _) =
         portal_routes::timeline(service, reviews, now - 7 * DAY, now, false).await;
     activity.retain(|e| scope.sees_entry(e));
@@ -140,7 +147,11 @@ pub(super) async fn parts_from(
     let (reads, plan) = reads.await;
     let reads = reads.only(ours);
     let plan = plan.filter(|p| ours(&p.safe));
-    let list = list.map(|l| l.into_iter().filter(|n| scope.sees_need(n)).collect());
+    let list = list.map(|mut l| {
+        l.items.retain(|n| scope.sees_need(n));
+        l.unread.retain(|u| scope.sees_unread(u));
+        l
+    });
     let shown = super::overview::overview(list, &reads, plan.as_ref(), now);
     let state = agent_state::read_state(&ctx.indexer, ctx.settings.mcp.execution_paused);
     let home = json!({

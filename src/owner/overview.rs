@@ -5,6 +5,7 @@
 
 use serde_json::{Value, json};
 
+use super::needs_sources::{Listed, Unread};
 use super::needs_you::NeedItem;
 use super::{needs_sources, onchain_pause, rules_read};
 use crate::portal::snapshot::{NotRead, OverviewPart};
@@ -50,16 +51,6 @@ pub(crate) struct PlanRead {
     pub status: Option<Value>,
 }
 
-/// Something the overview couldn't read.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Unread {
-    pub safe: String,
-    pub address: String,
-    pub chain: String,
-    /// `setup` or `plan`.
-    pub what: &'static str,
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct Overview {
     /// `None`: the list couldn't be read. What the wallets need is then not told apart from it.
@@ -95,12 +86,12 @@ impl Overview {
 
 /// `list`: the store's list ([`super::portal_routes::needs`]), `None` when it couldn't be read.
 pub(crate) fn overview(
-    list: Option<Vec<NeedItem>>,
+    list: Option<Listed>,
     reads: &WalletReads,
     plan: Option<&PlanRead>,
     now: i64,
 ) -> Overview {
-    let mut own = Vec::new();
+    let mut own: Vec<NeedItem> = Vec::new();
     if reads.none_set_up {
         own.push(first_setup(now));
     }
@@ -119,7 +110,9 @@ pub(crate) fn overview(
             own.extend(wallet_need(w, s, now));
         }
     }
-    let needs = list.map(|mut items| {
+    let needs = list.map(|list| {
+        let Listed { mut items, unread } = list;
+        not_read.extend(unread);
         items.extend(
             needs_sources::readiness(&reads.readiness, now).filter(|line| !covered(line, &own)),
         );
@@ -128,6 +121,11 @@ pub(crate) fn overview(
         if !renewal_listed {
             items.extend(plan.and_then(|p| plan_due(p, now)));
         }
+        // One backup covers every wallet of this installation: it is asked for once.
+        let mut backup_listed = false;
+        own.retain(|i| {
+            !i.id.starts_with("backup:") || !std::mem::replace(&mut backup_listed, true)
+        });
         items.extend(own);
         items
     });

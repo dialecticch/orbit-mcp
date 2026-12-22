@@ -53,6 +53,8 @@ pub mod arg_schema;
 #[cfg(feature = "write")]
 pub(crate) mod base_gas_top_up;
 mod billing_feed_access;
+#[cfg(all(test, feature = "write"))]
+pub(crate) use billing_feed_access::tests as billing_feed_access_tests;
 mod bridge_claims;
 #[cfg(feature = "write")]
 pub(crate) mod bridge_eligibility;
@@ -3828,6 +3830,7 @@ impl Service {
 
     /// `machine`'s saved reading as the owner page names it, or `None` when it has none. Reads no
     /// chain: unlike [`Self::portfolio_read_capped`] it leaves out the policy block, which does.
+    #[cfg(feature = "write")]
     pub(crate) async fn saved_portfolio(
         &self,
         machine: &str,
